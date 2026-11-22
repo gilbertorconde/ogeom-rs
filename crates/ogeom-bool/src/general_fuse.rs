@@ -1138,13 +1138,33 @@ pub(crate) fn general_fuse_as(
         // the narrowing keeps that strand's own two ends apart, not the
         // vertex's.
         let edge_end = |k: usize| strands[ends[k].0].boundary;
+        // Two ends that a piece of a pole's line joins are that piece's two
+        // ends, one point in space within the pole's collapse: the pole
+        // keeps them apart in the chart however near they stand there, as
+        // its own strand is never welded. Welded within either's reach, one
+        // boundary edge would meet the next past the pole and leave the
+        // pole's piece hanging.
+        let pole_apart = |i: usize, j: usize| -> bool {
+            let (a, b) = (ends[i].2, ends[j].2);
+            strands.iter().any(|st| {
+                matches!(st.tag, Tag::Pole { .. })
+                    && st.polyline.len() >= 2
+                    && {
+                        let (p, q) = (st.polyline[0], st.polyline[st.polyline.len() - 1]);
+                        (p.distance(a) <= PARAM_SNAP && q.distance(b) <= PARAM_SNAP)
+                            || (p.distance(b) <= PARAM_SNAP && q.distance(a) <= PARAM_SNAP)
+                    }
+            })
+        };
         for i in 0..ends.len() {
             let wide = reach[i] > face_snap;
             for j in 0..ends.len() {
                 if j == i || !wide && (j < i || !edge_end(i) || !edge_end(j)) {
                     continue;
                 }
-                if wide && ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j) {
+                if !pole_apart(i, j)
+                    && (wide && ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j))
+                {
                     let (ri, rj) = (root(&mut class, i), root(&mut class, j));
                     if ri != rj {
                         class[ri.max(rj)] = ri.min(rj);

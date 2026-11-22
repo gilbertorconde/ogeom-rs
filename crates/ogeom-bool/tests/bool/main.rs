@@ -18,6 +18,7 @@ mod contact;
 mod left_handed;
 mod marched_fuse;
 mod on_face;
+mod pole_joint;
 mod revolution_booleans;
 mod self_union;
 mod sheet_booleans;
