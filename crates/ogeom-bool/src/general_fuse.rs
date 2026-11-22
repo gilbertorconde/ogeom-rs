@@ -550,6 +550,45 @@ pub(crate) fn general_fuse_as(
                 sag,
             });
         }
+        // A degenerate edge is a pole only where the surface collapses
+        // along its line: the row's whole width in the chart lifts within
+        // the pole vertex's radius, as a joint is read a pole. A file also leaves an
+        // edge without a curve where a run of edges falls within one loose
+        // vertex, on a surface that is regular there: a stub, a short stretch
+        // of boundary like any other, whose ends weld as theirs do and which
+        // is dust where they land on one node.
+        let stub: Vec<bool> = {
+            use ogeom_geom::Curve2d as _;
+            let ((u0, u1), (v0, v1)) = face.surface.domain();
+            let mut stub = Vec::with_capacity(face.poles.len());
+            for pole in &face.poles {
+                let (a, b) = (
+                    pole.pcurve.point_at(pole.prange.0, tol)?,
+                    pole.pcurve.point_at(pole.prange.1, tol)?,
+                );
+                let along_u = (b.x - a.x).abs() >= (b.y - a.y).abs();
+                let width = if along_u {
+                    (u1 - u0).abs()
+                } else {
+                    (v1 - v0).abs()
+                };
+                let mut regular = false;
+                for s in [0.0, 0.5, 1.0] {
+                    let q = Point2::new(a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s);
+                    if let Ok((du, dv)) = face.surface.d1_at(q.x, q.y, tol) {
+                        let rate = if along_u {
+                            du.magnitude()
+                        } else {
+                            dv.magnitude()
+                        };
+                        regular |= width.is_finite() && rate * width > pole.radius;
+                    }
+                }
+                stub.push(regular);
+            }
+            stub
+        };
+        let true_pole = |tag: &Tag| matches!(tag, Tag::Pole { pole, .. } if !stub[*pole]);
         // A section's end the paving read at a pole (its crossing within
         // the window that reads a crossing as an edge's end vertex, at the
         // pole vertex of a seam) stands beside the pole in space by at most
@@ -573,11 +612,11 @@ pub(crate) fn general_fuse_as(
                 let Ok(q) = face.surface.point_at(at.x, at.y, tol) else {
                     continue;
                 };
-                for pole in &face.poles {
+                for (pi, pole) in face.poles.iter().enumerate() {
                     let PlanarCurve::Line(line) = &pole.pcurve else {
                         continue;
                     };
-                    if q.distance(pole.point) > window {
+                    if stub[pi] || q.distance(pole.point) > window {
                         continue;
                     }
                     let axis = line.axis();
@@ -604,11 +643,11 @@ pub(crate) fn general_fuse_as(
                 let Ok(q) = face.surface.point_at(at.x, at.y, tol) else {
                     continue;
                 };
-                for pole in &face.poles {
+                for (pi, pole) in face.poles.iter().enumerate() {
                     let PlanarCurve::Line(line) = &pole.pcurve else {
                         continue;
                     };
-                    if q.distance(pole.point) > window {
+                    if stub[pi] || q.distance(pole.point) > window {
                         continue;
                     }
                     let axis = line.axis();
@@ -915,7 +954,7 @@ pub(crate) fn general_fuse_as(
         // the face across that edge.
         let mut ends: Vec<(usize, usize, Point2, Point, f64)> = Vec::new();
         for (si, st) in strands.iter().enumerate() {
-            if st.polyline.len() < 2 || matches!(st.tag, Tag::Pole { .. }) {
+            if st.polyline.len() < 2 || true_pole(&st.tag) {
                 continue;
             }
             let last = st.polyline.len() - 1;
@@ -1013,8 +1052,8 @@ pub(crate) fn general_fuse_as(
                 .fold(near, |acc, e| acc.max(e.4));
             match strands[si].tag {
                 Tag::Section { section, .. } => at_ends.max(everywhere(other(section))),
-                Tag::Pole { .. } => f64::INFINITY,
-                Tag::Boundary { .. } | Tag::Contact { .. } => at_ends,
+                Tag::Pole { pole, .. } if !stub[pole] => f64::INFINITY,
+                Tag::Pole { .. } | Tag::Boundary { .. } | Tag::Contact { .. } => at_ends,
             }
         };
         let loosest = reach.iter().copied().fold(face_snap, f64::max);
@@ -1091,7 +1130,7 @@ pub(crate) fn general_fuse_as(
         // there. Two ends at one point in space are no such gap: apart in
         // the chart, they stand on a pole's line, whose ends the pole keeps
         // apart.
-        let poled = strands.iter().any(|st| matches!(st.tag, Tag::Pole { .. }));
+        let poled = strands.iter().any(|st| true_pole(&st.tag));
         let one_vertex = |i: usize, j: usize| -> bool {
             let (a, b) = (ends[i].3, ends[j].3);
             let (from, to) = (ends[i].2, ends[j].2);
@@ -1147,13 +1186,11 @@ pub(crate) fn general_fuse_as(
         let pole_apart = |i: usize, j: usize| -> bool {
             let (a, b) = (ends[i].2, ends[j].2);
             strands.iter().any(|st| {
-                matches!(st.tag, Tag::Pole { .. })
-                    && st.polyline.len() >= 2
-                    && {
-                        let (p, q) = (st.polyline[0], st.polyline[st.polyline.len() - 1]);
-                        (p.distance(a) <= PARAM_SNAP && q.distance(b) <= PARAM_SNAP)
-                            || (p.distance(b) <= PARAM_SNAP && q.distance(a) <= PARAM_SNAP)
-                    }
+                true_pole(&st.tag) && st.polyline.len() >= 2 && {
+                    let (p, q) = (st.polyline[0], st.polyline[st.polyline.len() - 1]);
+                    (p.distance(a) <= PARAM_SNAP && q.distance(b) <= PARAM_SNAP)
+                        || (p.distance(b) <= PARAM_SNAP && q.distance(a) <= PARAM_SNAP)
+                }
             })
         };
         // Two ends at one point in space, whose stretch in the chart
@@ -1173,7 +1210,7 @@ pub(crate) fn general_fuse_as(
                 return false;
             }
             let near_pole = strands.iter().any(|st| {
-                matches!(st.tag, Tag::Pole { .. })
+                true_pole(&st.tag)
                     && st.polyline.windows(2).any(|w| {
                         let (p, q) = (w[0], w[1]);
                         let (dx, dy) = (q.x - p.x, q.y - p.y);
@@ -1192,7 +1229,11 @@ pub(crate) fn general_fuse_as(
                 && (1..16).all(|k| {
                     let t = f64::from(k) / 16.0;
                     face.surface
-                        .point_at(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, tol)
+                        .point_at(
+                            from.x + (to.x - from.x) * t,
+                            from.y + (to.y - from.y) * t,
+                            tol,
+                        )
                         .is_ok_and(|q| q.distance(a) <= tol.confusion())
                 })
         };

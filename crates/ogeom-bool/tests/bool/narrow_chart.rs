@@ -43,7 +43,9 @@ fn two_ends_at_one_vertex_a_narrow_chart_holds_apart_are_welded() {
         .unwrap()
         .into_iter()
         .find(|e| {
-            let (c, (a, b)) = ogeom_algo::placed_edge_curve(&model, e, T).unwrap().unwrap();
+            let (c, (a, b)) = ogeom_algo::placed_edge_curve(&model, e, T)
+                .unwrap()
+                .unwrap();
             let mid = c.point_at(0.5 * (a + b), T).unwrap();
             mid.distance(Point::new(-0.01, 0.0, 1.0)) <= 1e-9
         })
@@ -55,7 +57,10 @@ fn two_ends_at_one_vertex_a_narrow_chart_holds_apart_are_welded() {
         panic!("the edge has a pcurve on the top");
     };
     let old = model.geometry().pcurve(curve).unwrap().clone();
-    let (p, q) = (old.point_at(range.0, T).unwrap(), old.point_at(range.1, T).unwrap());
+    let (p, q) = (
+        old.point_at(range.0, T).unwrap(),
+        old.point_at(range.1, T).unwrap(),
+    );
     let at_corner = |c: Point2| surface.point_at(c.x, c.y, T).unwrap().distance(corner) <= 1e-9;
     let short = |from: Point2, to: Point2| {
         let d = from.distance(to);
