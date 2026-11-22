@@ -1156,6 +1156,46 @@ pub(crate) fn general_fuse_as(
                     }
             })
         };
+        // Two ends at one point in space, whose stretch in the chart
+        // between them lies at that point too, are that point however far
+        // apart the chart holds them: a chart that shrinks a direction to
+        // a hundredth (a narrow patch's span) keeps two ends a curve and
+        // its neighbour bring to one vertex a hundred times their gap in
+        // space apart, past a weld read in the chart. A stretch along a
+        // pole's line lies at one point too, and the pole keeps its ends
+        // apart: no such stretch is taken where a pole's strand passes
+        // near it.
+        let same_point = |i: usize, j: usize| -> bool {
+            let (a, b) = (ends[i].3, ends[j].3);
+            let (from, to) = (ends[i].2, ends[j].2);
+            let gap = from.distance(to);
+            if gap <= 0.0 || a.distance(b) > tol.confusion() {
+                return false;
+            }
+            let near_pole = strands.iter().any(|st| {
+                matches!(st.tag, Tag::Pole { .. })
+                    && st.polyline.windows(2).any(|w| {
+                        let (p, q) = (w[0], w[1]);
+                        let (dx, dy) = (q.x - p.x, q.y - p.y);
+                        let len2 = dx * dx + dy * dy;
+                        [from, to].iter().any(|c| {
+                            let t = if len2 > 0.0 {
+                                (((c.x - p.x) * dx + (c.y - p.y) * dy) / len2).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            Point2::new(p.x + dx * t, p.y + dy * t).distance(*c) <= gap * 2.0
+                        })
+                    })
+            });
+            !near_pole
+                && (1..16).all(|k| {
+                    let t = f64::from(k) / 16.0;
+                    face.surface
+                        .point_at(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, tol)
+                        .is_ok_and(|q| q.distance(a) <= tol.confusion())
+                })
+        };
         for i in 0..ends.len() {
             let wide = reach[i] > face_snap;
             for j in 0..ends.len() {
@@ -1165,6 +1205,17 @@ pub(crate) fn general_fuse_as(
                 if !pole_apart(i, j)
                     && (wide && ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j))
                 {
+                    let (ri, rj) = (root(&mut class, i), root(&mut class, j));
+                    if ri != rj {
+                        class[ri.max(rj)] = ri.min(rj);
+                        welded = true;
+                    }
+                }
+            }
+        }
+        for i in 0..ends.len() {
+            for j in i + 1..ends.len() {
+                if !pole_apart(i, j) && same_point(i, j) {
                     let (ri, rj) = (root(&mut class, i), root(&mut class, j));
                     if ri != rj {
                         class[ri.max(rj)] = ri.min(rj);

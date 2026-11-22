@@ -17,6 +17,7 @@ mod boolean_spline_sided_prism;
 mod contact;
 mod left_handed;
 mod marched_fuse;
+mod narrow_chart;
 mod on_face;
 mod pole_joint;
 mod revolution_booleans;
