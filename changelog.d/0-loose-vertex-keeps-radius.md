@@ -1,0 +1,3 @@
+- **Fixed: a loose vertex grew on every boolean, even one far from it, when the curves ending on it stopped either side of it.**
+  - Each curve end on the vertex was seeded as a junction of its own, and their overlapping balls were merged into one about their centroid, wider than the vertex and off it. A cube's corner widened to 5e-3 came out of a slot cut far from it at 7.1e-3, and grew again on the next cut.
+  - A boolean now seeds one junction per input vertex, at the vertex and with its radius, and never merges two input vertices unless one stands within the other's radius. A group stands on its vertex only where the vertex's ball holds every member; otherwise it is welded between them as before.

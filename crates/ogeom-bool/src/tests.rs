@@ -6,6 +6,98 @@ use ogeom_mesh::Deflection;
 const T: Tolerances = Tolerances::millimetres();
 const PI: f64 = core::f64::consts::PI;
 
+/// Two input vertices a millimetre and a half apart, of radii
+/// 1.231e-2 and 4.99e-3: their balls overlap, and a junction the
+/// arrangement found between them overlaps both. Merged, they stay two
+/// junctions, each on its vertex and as wide as the vertex states, and
+/// merging the result again changes nothing: a second merge measuring
+/// growth against the reaches the first one produced let them swell
+/// round after round.
+#[test]
+fn two_stated_vertices_are_never_merged_into_one_junction() {
+    let mut model = Model::new();
+    let (a, b) = (Point::new(1.0, 2.0, 3.0), Point::new(1.015, 2.0, 3.0));
+    let va = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let vb = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, b).shape);
+    let stated = |at: Point, reach: f64, vertex: EdgeKey| Junction {
+        at,
+        reach,
+        onto_vertex: false,
+        vertex: Some(vertex),
+        found: reach,
+    };
+    let mut junctions = vec![
+        stated(a, 1.231e-2, va),
+        stated(b, 4.99e-3, vb),
+        stated(a, 1.231e-2, va),
+        stated(b, 4.99e-3, vb),
+        stated(a, 1.231e-2, va),
+    ];
+    junctions.push(Junction {
+        at: Point::new(1.008, 2.0, 3.0),
+        reach: 3e-3,
+        onto_vertex: false,
+        vertex: None,
+        found: 0.0,
+    });
+    // A third vertex a tenth of a millimetre off the first, within its
+    // radius, tight: two names for one point, merged into the first,
+    // which stays as wide as it states.
+    let vc = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    junctions.push(stated(Point::new(1.0, 2.0, 3.0 + 1e-4), 4e-6, vc));
+    let once = merge_junctions(junctions);
+    assert_eq!(once.len(), 2, "{once:?}");
+    for j in &once {
+        assert!(j.reach <= 1.231e-2 + 1e-15, "{j:?}");
+        let (at, vertex) = if j.vertex == Some(va) {
+            (a, va)
+        } else {
+            (b, vb)
+        };
+        assert_eq!(j.vertex, Some(vertex));
+        assert_eq!(j.at, at);
+    }
+    let twice = merge_junctions(once.clone());
+    assert_eq!(twice.len(), once.len());
+    for (x, y) in once.iter().zip(&twice) {
+        assert_eq!((x.at, x.reach, x.vertex), (y.at, y.reach, y.vertex));
+    }
+}
+
+/// A section crossing an edge 0.02 from a vertex of radius 0.017 is not
+/// the vertex: the vertex does not claim it, and the junction welding the
+/// two stands between them, as wide as holds both, for no vertex. Centred
+/// on the vertex, it carried the crossing onto the corner and closed the
+/// sliver the section leaves beside it.
+#[test]
+fn a_crossing_beyond_a_vertex_s_radius_is_welded_between_the_two() {
+    let mut model = Model::new();
+    let (a, crossing) = (Point::new(0.0, 0.0, 10.0), Point::new(0.02, 0.0, 10.0));
+    let vertex = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let junctions = vec![
+        Junction {
+            at: a,
+            reach: 0.017,
+            onto_vertex: false,
+            vertex: Some(vertex),
+            found: 0.017,
+        },
+        Junction {
+            at: crossing,
+            reach: 0.034,
+            onto_vertex: false,
+            vertex: None,
+            found: 0.0,
+        },
+    ];
+    let merged = merge_junctions(junctions);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let j = merged[0];
+    assert!(j.at.distance(a.midpoint(crossing)) < 1e-12, "{j:?}");
+    assert!((j.reach - 0.044).abs() < 1e-12, "{j:?}");
+    assert_eq!(j.vertex, None);
+}
+
 #[test]
 fn a_hug_measures_the_curve_rather_than_its_sampling_chords() {
     let circle = ogeom_math::Circle::new(Frame::WORLD, 100.0, T).unwrap();

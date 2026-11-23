@@ -57,6 +57,9 @@ pub(crate) struct Occurrence {
     /// between the ends of the curves it closes, each within its radius;
     /// the curve's end where it has none.
     vertices: [Point; 2],
+    /// Each end's vertex node, where it has one: two ends of one vertex
+    /// are one vertex, however far apart their curves stop.
+    vertex_nodes: [Option<EdgeKey>; 2],
     /// The loosest tolerance either of its vertices states.
     ends_tolerance: f64,
     /// The box of seventeen points along the curve, the box of the chord
@@ -81,12 +84,14 @@ impl Occurrence {
         let (a, b) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
         let mut ends = [(a, tol.confusion()), (b, tol.confusion())];
         let mut at_vertex = [a, b];
+        let mut vertex_nodes = [None, None];
         for v in &vertices {
             if let Some(d) = model.node(v).and_then(|n| n.data().as_vertex()) {
                 let at = v.transform(model.datums())?.apply(d.point);
                 let k = usize::from(at.distance(b) < at.distance(a));
                 ends[k].1 = ends[k].1.max(d.tolerance.get());
                 at_vertex[k] = at;
+                vertex_nodes[k] = Some(EdgeKey::of(v));
             }
         }
         let mut previous: Option<Point> = None;
@@ -110,6 +115,7 @@ impl Occurrence {
             curve: std::sync::Arc::new(curve),
             ends,
             vertices: at_vertex,
+            vertex_nodes,
             ends_tolerance,
             sampled: (points, mids, sag),
         })
@@ -177,6 +183,8 @@ pub(crate) struct BoundaryEdge {
     /// Each end's vertex where the vertex itself stands (see
     /// [`Occurrence::vertices`]).
     pub(crate) vertices: [Point; 2],
+    /// Each end's vertex node (see [`Occurrence::vertex_nodes`]).
+    pub(crate) vertex_nodes: [Option<EdgeKey>; 2],
     /// A conservative box round the edge: its samples, grown by twice the
     /// sag measured between them and by its own radius.
     pub(crate) bound: ogeom_math::Aabb,
@@ -715,6 +723,7 @@ pub(crate) fn gather(
                 ends_tolerance: occurrence.ends_tolerance,
                 ends: occurrence.ends,
                 vertices: occurrence.vertices,
+                vertex_nodes: occurrence.vertex_nodes,
                 bound: ogeom_math::Aabb::EMPTY,
             });
         }

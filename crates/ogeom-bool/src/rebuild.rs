@@ -63,11 +63,25 @@ impl Rebuild<'_> {
             let j = &self.junctions[*slot].0;
             j.at.distance(p) <= j.reach + slack
         };
+        // Of the junctions holding the point, one it stands inside without
+        // the slack, then the one whose centre is nearest: the first found
+        // was whichever the bins listed first, and a wide merged ball took
+        // ends a vertex beside it owns.
+        let nearest = |x: &usize, y: &usize| {
+            let depth = |s: &usize| {
+                let j = &self.junctions[*s].0;
+                let g = j.at.distance(p);
+                ((g - j.reach).max(0.0), g)
+            };
+            depth(x)
+                .partial_cmp(&depth(y))
+                .unwrap_or(core::cmp::Ordering::Equal)
+        };
         let mut near = core::mem::take(&mut self.near);
         let first = if self.junction_bins.near_into(p, reach + slack, &mut near) {
-            near.iter().copied().find(inside)
+            near.iter().copied().filter(inside).min_by(nearest)
         } else {
-            (0..self.junctions.len()).find(inside)
+            (0..self.junctions.len()).filter(inside).min_by(nearest)
         };
         if let Some(slot) = first {
             let junction = self.junctions[slot].0;

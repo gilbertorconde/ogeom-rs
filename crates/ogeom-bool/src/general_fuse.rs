@@ -183,6 +183,11 @@ pub(crate) fn general_fuse_as(
         kept_bins.insert(*at, index);
     }
     let mut near_kept = Vec::new();
+    // One junction for each vertex, at the vertex, however many edges end
+    // on it: seeded at each curve's end, a vertex the curves stop either
+    // side of stood as several balls, and merging them grew a ball wider
+    // than the vertex states.
+    let mut seeded: ogeom_core::FastSet<EdgeKey> = ogeom_core::FastSet::default();
     for face in ga.faces.iter().chain(gb.faces.iter()) {
         // An input vertex that owns a span (the corner an earlier boolean
         // welded three rims into, each ending a fraction of a micron from
@@ -190,7 +195,12 @@ pub(crate) fn general_fuse_as(
         // weld reaches only a few honesties, and minted separately those
         // ends stand as three vertices with hairlines between them.
         for e in &face.edges {
-            for (at, radius) in e.ends {
+            for k in 0..2 {
+                let (radius, vertex) = (e.ends[k].1, e.vertex_nodes[k]);
+                let at = e.vertices[k];
+                if vertex.is_some_and(|v| !seeded.insert(v)) {
+                    continue;
+                }
                 let mut kept = || {
                     !kept_points.is_empty()
                         && if kept_bins.near_into(at, radius, &mut near_kept) {
@@ -210,6 +220,8 @@ pub(crate) fn general_fuse_as(
                         at,
                         reach: radius,
                         onto_vertex: false,
+                        vertex,
+                        found: radius,
                     });
                 }
             }
@@ -1203,6 +1215,8 @@ pub(crate) fn general_fuse_as(
                         at: ends[k].3,
                         reach: spread_of[r] + tol.confusion() * 1e2,
                         onto_vertex: false,
+                        vertex: None,
+                        found: 0.0,
                     });
                 }
             }
@@ -1575,6 +1589,8 @@ pub(crate) fn general_fuse_as(
                         at: from.midpoint(to),
                         reach: from.distance(to) / 2.0 + tol.confusion() * 1e2,
                         onto_vertex: false,
+                        vertex: None,
+                        found: 0.0,
                     });
                 }
             }
@@ -1630,6 +1646,8 @@ pub(crate) fn general_fuse_as(
                         at: from.midpoint(to),
                         reach: from.distance(to) / 2.0 + tol.confusion() * 1e2,
                         onto_vertex: false,
+                        vertex: None,
+                        found: 0.0,
                     });
                 }
                 for (i, st) in strands.iter_mut().enumerate() {
