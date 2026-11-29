@@ -976,6 +976,18 @@ const CONIC_AIM: f64 = 0.5;
 /// spaced by the cosine so they gather toward both ends, first station
 /// repeated at the end where `closed`: one row per station.
 fn conic_stations(sections: &[([Point; 3], f64)], count: usize, closed: bool) -> Vec<Vec<Point>> {
+    conic_samples(sections, count, closed)
+        .into_iter()
+        .map(|row| row.into_iter().map(|(q, _)| q).collect())
+        .collect()
+}
+
+/// [`conic_stations`] with each point's parameter on its conic.
+fn conic_samples(
+    sections: &[([Point; 3], f64)],
+    count: usize,
+    closed: bool,
+) -> Vec<Vec<(Point, f64)>> {
     const FINE: u32 = 512;
     let n = sections.len();
     (0..n + usize::from(closed))
@@ -1009,7 +1021,7 @@ fn conic_stations(sections: &[([Point; 3], f64)], count: usize, closed: bool) ->
                     } else {
                         t1
                     };
-                    conic_point(p, w, t)
+                    (conic_point(p, w, t), t)
                 })
                 .collect()
         })
@@ -2659,7 +2671,7 @@ pub(crate) fn build_held_band_by(
         _ => None,
     };
     let fitted = match (ruled, &conics) {
-        (Some(_), Some(sections)) => fit_open_conic(sections, tol)?,
+        (Some(_), Some(sections)) => fit_open_conic(sections, true, tol)?,
         (Some(_), None) => fit_open_ruled(blend, tol)?,
         (None, _) => fit_open_band_by(blend, (!varies).then_some(radius), pinched, tol)?,
     };
@@ -3428,20 +3440,31 @@ pub(crate) fn conic_fit_met(
     Ok(if loops {
         fit_closed_conic(&sections, aim, tol)?.0.met
     } else {
-        fit_open_conic(&sections, tol).is_ok()
+        fit_open_conic(&sections, false, tol).is_ok()
     })
 }
 
 /// The open band through each station's conic section, as
 /// [`fit_open_ruled`] fits the chords, held to the same target.
+///
+/// Held to the position target alone, a polynomial fit of the conics may
+/// still lean off them by far more than its distance, and a band meeting
+/// another at a junction parts from it by that lean. With `in_angle`, where
+/// the fitted slope across a station leaves the conic's own by more than
+/// [`BAND_TURN_TARGET`], the band is refitted sampled more finely across
+/// and with both passes held tighter: the slope along a station is not
+/// read off one conic, and the end rows' is the fit's own. Each refit is
+/// kept only while the lean falls; a pass fine enough to ring between
+/// samples ends the search.
 fn fit_open_conic(
     sections: &[([Point; 3], f64)],
+    in_angle: bool,
     tol: Tolerances,
 ) -> OgeomResult<ogeom_geom::BSplineSurface> {
     let fit_target = band_fit_target(tol);
+    let aim = fit_target * 0.5 * CONIC_AIM;
     let stations = conic_stations(sections, ACROSS_CONIC, false);
-    let fitted =
-        ogeom_geom::fit::fit_surface_grid_chordal(&stations, 3, fit_target * 0.5 * CONIC_AIM, tol)?;
+    let fitted = ogeom_geom::fit::fit_surface_grid_chordal(&stations, 3, aim, tol)?;
     if fitted.error > fit_target {
         ogeom_bail!(
             NotDone,
@@ -3449,7 +3472,78 @@ fn fit_open_conic(
             fitted.error
         );
     }
-    Ok(fitted.curve)
+    if !in_angle {
+        return Ok(fitted.curve);
+    }
+    let lean = conic_lean(&fitted.curve, sections, ACROSS_CONIC, tol)?;
+    let mut best = (fitted.curve, lean);
+    let (mut across, mut aim) = (ACROSS_CONIC, aim);
+    while best.1 > BAND_TURN_TARGET && across < ACROSS_CONIC_FINEST {
+        across = 2 * across - 1;
+        aim *= 0.1;
+        let stations = conic_stations(sections, across, false);
+        let fitted = ogeom_geom::fit::fit_surface_grid_chordal_by(
+            &stations,
+            3,
+            (aim, aim),
+            fit_target,
+            tol,
+        )?;
+        if fitted.error > fit_target {
+            break;
+        }
+        let lean = conic_lean(&fitted.curve, sections, across, tol)?;
+        if lean >= best.1 {
+            break;
+        }
+        best = (fitted.curve, lean);
+    }
+    Ok(best.0)
+}
+
+/// The most samples [`fit_open_conic`] crosses a section with: two
+/// refinements of [`ACROSS_CONIC`].
+const ACROSS_CONIC_FINEST: usize = 4 * ACROSS_CONIC - 3;
+
+/// The widest angle, over the stations' samples, by which `surface`'s
+/// slope across a section leaves the slope of the exact conic there.
+fn conic_lean(
+    surface: &ogeom_geom::BSplineSurface,
+    sections: &[([Point; 3], f64)],
+    across: usize,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    use ogeom_geom::Surface as _;
+    let samples = conic_samples(sections, across, false);
+    let stations: Vec<Vec<Point>> = samples
+        .iter()
+        .map(|row| row.iter().map(|(q, _)| *q).collect())
+        .collect();
+    let (u_at, v_at) = ogeom_geom::fit::grid_parameters(&stations, (true, true))?;
+    let mut worst = 0.0_f64;
+    for (((p, w), row), v) in sections.iter().zip(&samples).zip(&v_at) {
+        for ((_, t), u) in row.iter().zip(&u_at) {
+            let want = conic_tangent(*p, *w, *t);
+            let (du, _) = surface.d1_at(*u, *v, tol)?;
+            let (mu, mw) = (du.magnitude(), want.magnitude());
+            if mu > tol.confusion() && mw > tol.confusion() {
+                let cos = du.dot(want) / (mu * mw);
+                worst = worst.max(cos.clamp(-1.0, 1.0).acos());
+            }
+        }
+    }
+    Ok(worst)
+}
+
+/// The derivative of [`conic_point`] in `t`.
+fn conic_tangent(p: [Point; 3], w: f64, t: f64) -> Vector {
+    let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+    let (d0, d1, d2) = (-2.0 * (1.0 - t), 2.0 * w * (1.0 - 2.0 * t), 2.0 * t);
+    let sum = b0 + b1 + b2;
+    let dsum = d0 + d1 + d2;
+    let at = (p[0].to_vector() * b0 + p[1].to_vector() * b1 + p[2].to_vector() * b2) / sum;
+    let rate = p[0].to_vector() * d0 + p[1].to_vector() * d1 + p[2].to_vector() * d2;
+    (rate - at * dsum) / sum
 }
 
 /// The closed band through each station's conic section round the loop,

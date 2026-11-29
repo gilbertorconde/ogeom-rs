@@ -4511,52 +4511,128 @@ fn rounded_corner_chain(m: &mut Model) -> (Shape, [Shape; 3], Shape, f64) {
     (s, [front, arc, right], top, length)
 }
 
+/// The point `t` across the section square to the rounded corner's chain
+/// at `sigma` along it, by arc length: legs `d(sigma)` (along the top,
+/// down the wall), weight `w`.
+fn chain_section(sigma: f64, t: f64, d: impl Fn(f64) -> (f64, f64), w: f64) -> Vector {
+    let arc = 1.5 * core::f64::consts::PI;
+    // The crease point and the top's leg inward.
+    let (c, u) = if sigma <= 17.0 {
+        (Point::new(sigma, 0.0, 4.0), Y)
+    } else if sigma <= 17.0 + arc {
+        let th = (sigma - 17.0) / 3.0;
+        (
+            Point::new(17.0 + 3.0 * th.sin(), 3.0 - 3.0 * th.cos(), 4.0),
+            Vector::new(-th.sin(), th.cos(), 0.0),
+        )
+    } else {
+        (Point::new(20.0, 3.0 + sigma - 17.0 - arc, 4.0), -X)
+    };
+    let (a, b) = d(sigma);
+    let c = c - Point::ORIGIN;
+    let (p0, p2) = (c + u * a, c - Vector::new(0.0, 0.0, b));
+    let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+    (p0 * b0 + c * b1 + p2 * b2) * (1.0 / (b0 + b1 + b2))
+}
+
+/// The unit normal of the sections square to the rounded corner's chain
+/// at `t` across the one at `sigma`, the along-derivative taken on the
+/// side `side` (-1 before, 1 after, 0 both).
+fn chain_normal(
+    sigma: f64,
+    t: f64,
+    side: f64,
+    d: impl Fn(f64) -> (f64, f64) + Copy,
+    w: f64,
+) -> Vector {
+    let h = 1e-6;
+    let at = |s: f64, t: f64| chain_section(s, t, d, w);
+    let across = at(sigma, t + h) - at(sigma, t - h);
+    let along = at(sigma + h * side.max(0.0), t) - at(sigma + h * side.min(0.0), t);
+    let n = across.cross(if side == 0.0 { along * 0.5 } else { along });
+    n * (1.0 / n.magnitude())
+}
+
 /// The tangent planes' gap at a junction of the rounded corner's chain
 /// `sigma` along it, of the round whose sections stand square to the
-/// crease: legs `d(sigma)` (along the top, down the wall), weight `w`.
-/// Where the laws vary, a section's points move along the crease at a pace
-/// that jumps at the junction by how far each point stands in from the
-/// crease over the arc's radius, while the laws move them across it alike
-/// on both sides; so the two bands' tangent planes part there by an angle
-/// of the laws' slope times that jump. The largest over the section, each
-/// side's along-derivative taken one-sidedly.
-fn junction_gap(sigma: f64, d: impl Fn(f64) -> (f64, f64), w: f64) -> f64 {
-    use core::f64::consts::PI;
-    let arc = 1.5 * PI;
-    // The crease point and the top's leg inward, by arc length.
-    let crease = |s: f64| -> (Point, Vector) {
-        if s <= 17.0 {
-            (Point::new(s, 0.0, 4.0), Y)
-        } else if s <= 17.0 + arc {
-            let th = (s - 17.0) / 3.0;
-            (
-                Point::new(17.0 + 3.0 * th.sin(), 3.0 - 3.0 * th.cos(), 4.0),
-                Vector::new(-th.sin(), th.cos(), 0.0),
-            )
-        } else {
-            (Point::new(20.0, 3.0 + s - 17.0 - arc, 4.0), -X)
-        }
-    };
-    let section = |s: f64, t: f64| -> Vector {
-        let (c, u) = crease(s);
-        let (a, b) = d(s);
-        let c = c - Point::ORIGIN;
-        let (p0, p2) = (c + u * a, c - Vector::new(0.0, 0.0, b));
-        let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
-        (p0 * b0 + c * b1 + p2 * b2) * (1.0 / (b0 + b1 + b2))
-    };
-    let h = 1e-6;
+/// crease ([`chain_section`]). Where the laws vary, a section's points
+/// move along the crease at a pace that jumps at the junction by how far
+/// each point stands in from the crease over the arc's radius, while the
+/// laws move them across it alike on both sides; so the two bands'
+/// tangent planes part there by an angle of the laws' slope times that
+/// jump. The largest over the section, each side's along-derivative taken
+/// one-sidedly.
+fn junction_gap(sigma: f64, d: impl Fn(f64) -> (f64, f64) + Copy, w: f64) -> f64 {
     let mut worst = 0.0_f64;
     for k in 1..64 {
         let t = f64::from(k) / 64.0;
-        let p = section(sigma, t);
-        let across = section(sigma, t + h) - section(sigma, t - h);
-        let n = |v: Vector| v * (1.0 / v.magnitude());
-        let before = n(across.cross(p - section(sigma - h, t)));
-        let after = n(across.cross(section(sigma + h, t) - p));
+        let (before, after) = (
+            chain_normal(sigma, t, -1.0, d, w),
+            chain_normal(sigma, t, 1.0, d, w),
+        );
         worst = worst.max(before.dot(after).clamp(-1.0, 1.0).acos());
     }
     worst
+}
+
+/// How far the bands of `s` stand from the sections square to the
+/// rounded corner's chain ([`chain_section`]), as the widest angle
+/// between a band's normal and the sections' and the widest distance:
+/// each band at both junctions' sections, from its own side, and the
+/// arc's band along its run. Each band is the one nearest the section's
+/// middle a little way into its side.
+fn bands_off_their_sections(
+    m: &Model,
+    s: &Shape,
+    d: impl Fn(f64) -> (f64, f64) + Copy,
+    w: f64,
+) -> (f64, f64) {
+    use ogeom_geom::Surface as _;
+    let arc = 1.5 * core::f64::consts::PI;
+    let bands: Vec<_> = explore_unique(m, s, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter_map(|f| {
+            let data = m.node(&f).unwrap().data().as_face().unwrap();
+            let surface = m.geometry().surface(data.surface).unwrap().clone();
+            (!matches!(
+                surface,
+                ogeom_geom::SurfaceGeometry::Plane(_) | ogeom_geom::SurfaceGeometry::Cylinder(_)
+            ))
+            .then_some(surface)
+        })
+        .collect();
+    let nearest = |p: Point| {
+        bands
+            .iter()
+            .map(|b| (b, ogeom_geom::project_on_surface(b, p, 16, T).unwrap()))
+            .min_by(|a, b| a.1.distance.total_cmp(&b.1.distance))
+            .unwrap()
+            .0
+    };
+    let mut stations = Vec::new();
+    for sigma in [17.0, 17.0 + arc] {
+        stations.push((sigma, -1.0));
+        stations.push((sigma, 1.0));
+    }
+    for k in 1..8 {
+        stations.push((17.0 + arc * f64::from(k) / 8.0, 0.0));
+    }
+    let (mut angle, mut gap) = (0.0_f64, 0.0_f64);
+    for (sigma, side) in stations {
+        let band = nearest(Point::ORIGIN + chain_section(sigma + 0.2 * side, 0.5, d, w));
+        for k in 1..64 {
+            let t = f64::from(k) / 64.0;
+            let p = Point::ORIGIN + chain_section(sigma, t, d, w);
+            let foot = ogeom_geom::project_on_surface(band, p, 16, T).unwrap();
+            let (u, v) = foot.parameters;
+            let n = band.normal_at(u, v, T).unwrap().vector();
+            let want = chain_normal(sigma, t, side, d, w);
+            angle = angle.max(n.dot(want).abs().min(1.0).acos());
+            gap = gap.max(foot.distance);
+        }
+    }
+    (angle, gap)
 }
 
 /// Each place two bands of `s` meet (a band being a face on neither a
@@ -4629,12 +4705,15 @@ fn junctions_hold(
 /// distances: along the straight edges it takes that corner's area,
 /// round the arc its area times `(R - c) / R`, `c` its centroid's depth
 /// into the top, by Pappus station by station; the laws run from the
-/// front edge's start the way it runs. Valid, the edges consumed, each
-/// band tangent to the faces it meets within the march's fit, and within
-/// that fit of what the band takes. At each junction the bands meet as
-/// the sections square to the crease do ([`junction_gap`]), within the
-/// march's fit. The walls are three faces, so naming the front alone is
-/// refused by name.
+/// front edge's start the way it runs. Valid, the edges consumed, and
+/// its volume within 1e-6 of what the band takes, relative. Each band's normal stands within
+/// 1e-4 rad of the sections square to the crease and its points within
+/// 1e-5 of them, at both junctions from its own side and along the arc
+/// ([`bands_off_their_sections`]); so each band meets its faces tangent
+/// within 1e-4 rad, and at each junction the bands meet as those sections
+/// do ([`junction_gap`]) within 1e-4 rad, the straight band being exact.
+/// The walls are three faces, so naming the front alone is refused by
+/// name.
 #[test]
 fn distances_varying_along_a_tangent_chain_take_the_integral_of_their_corners() {
     use core::f64::consts::PI;
@@ -4690,7 +4769,7 @@ fn distances_varying_along_a_tangent_chain_take_the_integral_of_their_corners() 
         }
         let v = volume(&m, &built.shape);
         assert!(
-            (v - exact).abs() <= 1e-4 * taken,
+            (v - exact).abs() <= 1e-6 * taken,
             "{profile:?}: volume {v} against {exact}"
         );
         let mut worst = 0.0_f64;
@@ -4727,10 +4806,15 @@ fn distances_varying_along_a_tangent_chain_take_the_integral_of_their_corners() 
             }
         }
         assert!(
-            worst <= 1e-3,
+            worst <= 1e-4,
             "{profile:?}: a band meets a face at {worst} rad"
         );
-        junctions_hold(&m, &built.shape, at, w, 1e-3, &format!("{profile:?}"));
+        let (angle, gap) = bands_off_their_sections(&m, &built.shape, at, w);
+        assert!(
+            angle <= 1e-4 && gap <= 1e-5,
+            "{profile:?}: a band stands {angle:.3e} rad and {gap:.3e} off its sections"
+        );
+        junctions_hold(&m, &built.shape, at, w, 1e-4, &format!("{profile:?}"));
         // Naming the walls: each straight edge's wall and the drum are
         // different faces, so the chain names the top only.
         let front = face_at(&m, &s, Point::new(10.0, 0.0, 2.0));

@@ -2876,10 +2876,11 @@ Rules:
       to 1.0 on the walls over about 30.7, corner radius 3) the sections
       part by 1.2e-3 and 1.4e-3 rad at the two junctions with the
       elliptical section, and 3.8e-4 and 4.3e-4 with the conic of rho
-      0.65. The built bands meet within 1.3e-4 of that elliptically and
-      6e-4 conically, the march's fit. Under one radius law of 0.6 to 1.2
-      the circular round meets as its sections do, 1.42e-3 and 1.60e-3,
-      to 1e-6.
+      0.65. The built bands meet within 2.4e-5 of that, elliptically and
+      conically, since the marched conic band holds its fit in angle
+      (amendment "marched conic bands hold their fit in angle"). Under
+      one radius law of 0.6 to 1.2 the circular round meets as its
+      sections do, 1.42e-3 and 1.60e-3, to 1e-6.
     - The few hundredths of a radian first reported here (0.07, and 0.016
       for the circular law) were the sewing's, not the bands': the
       marched band's end edge was carried onto the straight band's end
@@ -5808,6 +5809,42 @@ and, with hold edge and trim through off, is refused).
 They give the same faces, area and volume to the bit, or the same refusal
 text; the checked and partial readings the same edges named; the readings
 the same `BlendLimit`. Each refused combination is pinned by its text.
+
+### Amendment: marched conic bands hold their fit in angle (#1237)
+
+The marched band of an asymmetric round, fitted through each station's
+conic section, was held to the band fit target in distance alone. The
+ball's band also holds its normal to the exact ball's (amendment
+"marched bands hold their fit in angle"), but the conic's did not, and
+its normal stood off the sections' by 3.6e-4 to 7.7e-4 rad evenly along
+the band. At a junction of a tangent chain the straight band is exact,
+so the two bands parted by that much past the gap the sections
+themselves leave there: 6e-4 rad over a 3.8e-4 rad gap on the rounded
+corner's chain with the conic of rho 0.65.
+
+**The fit.** An open conic band is fitted as before. Its slope across
+each station is then read against the exact conic's at every sample.
+Where it leans past 5e-5 rad, the band is fitted again with each conic
+sampled twice as finely and both grid passes held a tenth as tight, up
+to 129 samples across, at most three fits. Along a station the exact
+slope is not read off one conic, and the end rows' slope along the band
+is the fit's own: tightening across alone left the band's end sections
+2e-4 to 3.7e-4 rad off near the wall's contact, so both passes tighten
+together. A refit is kept only while the lean falls; a fit fine enough
+to ring between samples ends the search. A band already within the lean
+is not refitted, so it is unchanged. No distance bound is loosened. A
+closed conic band is fitted as before.
+
+| Rounded corner's chain (laws 0.6 to 1.2 and 0.4 to 1.0) | elliptical | conic (rho 0.65) |
+|---|---|---|
+| band normal off its sections, widest, before | 4.8e-4 rad | 7.7e-4 rad |
+| band normal off its sections, widest, after (asserted 1e-4) | 7.4e-5 rad | 8.9e-5 rad |
+| junction gap over the sections' own, before | 1.3e-4 rad | 6.0e-4 rad |
+| junction gap over the sections' own, after (asserted 1e-4) | 2.4e-5 rad | 1.8e-5 rad |
+| band against its faces, widest, before | 6.6e-4 rad | not read |
+| band against its faces, widest, after (asserted 1e-4) | 7.5e-5 rad | 7.1e-5 rad |
+| volume against Pappus, relative, before | 4.2e-7 | 2.3e-6 |
+| volume against Pappus, relative, after (asserted 1e-6) | 1.7e-7 | 4.3e-7 |
 
 ## 12. Acceptance corpus
 

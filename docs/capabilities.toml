@@ -1830,7 +1830,7 @@ between a straight edge and an arc, sections square to the crease leave \
 the two tangent planes apart by about the laws' slope times the share of \
 the arc's radius a point stands in from the crease (about 1e-3 rad on \
 a 0.6 to 1.2 law round a radius 3 corner), and the bands meet as those \
-sections do, within the march's fit; the circular law's chain the same. \
+sections do, within 1e-4 rad; the circular law's chain the same. \
 Any other crease the march seats (a spline's crease along a wall, \
 a bore's rim on a drum, open or closed) takes a band fitted to the \
 march's target through the conic sections station by station: each leg \
