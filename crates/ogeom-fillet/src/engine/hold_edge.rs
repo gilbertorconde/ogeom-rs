@@ -41,6 +41,13 @@
 //! both pieces G1, and the faces past the two edges trim the round where
 //! it passes over them.
 //!
+//! A chain that turns (a line, an arc and a line in `a`'s plane, the wall
+//! about the arc a cylinder on its axis) is held on one of its lines, its
+//! held stretches short of that line's ends, as a straight round left open
+//! at the arc; past it the ball is the band's, the round there the torus
+//! the band's section sweeps about the arc's axis and the band along the
+//! other line (`turn`).
+//!
 //! The region between the edge and the round is one closed tool, cut from
 //! the solid; it is built only where nothing else of the solid stands
 //! within its reach, the cut takes the tool's whole volume (where the ball
@@ -59,6 +66,8 @@ use super::curved::{Curved, SheetCurve, read};
 use super::overflow::{ToolFace, arc, boundary_from, closed, segment};
 use super::trimmed::{faces_of, outward};
 use super::{Id, id};
+
+mod turn;
 
 /// Planar sections through each fitted piece.
 const STATIONS: usize = 160;
@@ -439,9 +448,18 @@ pub(crate) struct Hold {
     b: usize,
     a_faces: Vec<usize>,
     b_faces: Vec<usize>,
-    ends: [usize; 2],
-    /// The end faces' outward normals.
+    /// The end faces; `None` at an end where the chain turns on.
+    ends: [Option<usize>; 2],
+    /// The end faces' outward normals; square to the edge where the chain
+    /// turns on.
     end_normals: [Vector; 2],
+    /// The end where the chain turns on, a plain band past it, and that
+    /// band's faces and the chain's other edges, which the room around
+    /// the round may meet.
+    open: Option<usize>,
+    tail: Option<turn::Tail>,
+    also_faces: Vec<usize>,
+    chain: Vec<Id>,
     /// The edge's start, its unit direction and its length.
     origin: Point,
     along: Vector,
@@ -1248,6 +1266,10 @@ impl Hold {
         let mut ends: [Option<(f64, Vector)>; 2] = [None; 2];
         let last = self.pieces.len() - 1;
         for (k, index) in [(0, 0), (1, last)] {
+            // Where the chain turns on, the band runs on round the turn.
+            if self.open == Some(k) {
+                continue;
+            }
             let (at, seats) = self.past_end(k)?;
             let seat = self.pieces[index].seat;
             let simple =
@@ -1559,7 +1581,7 @@ fn rims_of(
     curved: &Curved,
     skip: &[Id],
     a: &[usize],
-    ends: [usize; 2],
+    ends: [Option<usize>; 2],
     (a_kind, na, along): (Front, Vector, Vector),
     room: &Aabb,
     tol: Tolerances,
@@ -1576,7 +1598,8 @@ fn rims_of(
         }
         seen.push(*e);
         let between = faces_of(curved, *e);
-        if between.iter().any(|f| ends.contains(f)) || between.iter().all(|f| a.contains(f)) {
+        if between.iter().any(|f| ends.contains(&Some(*f))) || between.iter().all(|f| a.contains(f))
+        {
             continue;
         }
         let reach = model
@@ -1621,7 +1644,7 @@ fn rims_of(
         }
         let mut stops = [None, None];
         for (k, v) in ends_at.into_iter().enumerate() {
-            if whole || ends.iter().any(|f| touches(curved, *f, v)) {
+            if whole || ends.iter().flatten().any(|f| touches(curved, *f, v)) {
                 continue;
             }
             let at = corners.iter().position(|c| c.id == v).unwrap_or_else(|| {
@@ -1771,14 +1794,14 @@ pub(crate) fn reach(
     tol: Tolerances,
 ) -> OgeomResult<Option<Hold>> {
     let eps = tol.confusion();
-    let ang = tol.angular();
     if edges.is_empty() || !radius.is_finite() || radius <= eps {
         return Ok(None);
     }
-    // Only a straight chain is held, and placing a curve keeps its kind, so
-    // an edge on any other stored curve is refused here, before the
-    // convexity probes below that a refusal would otherwise pay for.
-    if edges.iter().any(|e| stored_off_line(model, e)) {
+    // Only a straight chain or one that turns (two lines and an arc) is
+    // held, and placing a curve keeps its kind, so any other mix of stored
+    // curves is refused here, before the convexity probes below that a
+    // refusal would otherwise pay for.
+    if !held_kinds(model, edges) {
         return Ok(None);
     }
     for edge in edges {
@@ -1806,23 +1829,46 @@ pub(crate) fn reach(
     if ids.iter().any(|e| !curved.edges.contains_key(e)) {
         return Ok(None);
     }
-    let Some((v0, v1)) = chain_of(&curved, &ids, eps) else {
-        return Ok(None);
-    };
+    if let Some(ends) = chain_of(&curved, &ids, eps) {
+        return straight(model, solid, &curved, (&ids, ends), None, radius, tol);
+    }
+    turn::reach(model, solid, &curved, &ids, radius, tol)
+}
+
+/// The edges `ids`, from `v0` to `v1` along one line, read as [`reach`]
+/// reads a straight round. Where they are one line of a chain that turns
+/// (`turned`: the end `k` where it turns on, every edge of the chain and
+/// the faces of the band past that end), that end has no end face: the
+/// round runs on there as a plain band, and the room around it may meet
+/// those faces and edges.
+#[allow(clippy::too_many_lines, reason = "the request read in turn")]
+fn straight(
+    model: &Model,
+    solid: &Shape,
+    curved: &Curved,
+    (ids, (v0, v1)): (&[Id], (Id, Id)),
+    turned: Option<(usize, &[Id], &[usize])>,
+    radius: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<Hold>> {
+    let eps = tol.confusion();
+    let ang = tol.angular();
+    let open = turned.map(|(k, _, _)| k);
+    let chain = turned.map_or(ids, |(_, chain, _)| chain);
     let (p0, p1) = (curved.points[&v0], curved.points[&v1]);
     let len = p0.distance(p1);
     let along = (p1 - p0) / len;
-    let [f0, f1] = faces_of(&curved, ids[0])[..] else {
+    let [f0, f1] = faces_of(curved, ids[0])[..] else {
         return Ok(None);
     };
-    let normal = |fi: usize| outward(&curved, fi, p0);
+    let normal = |fi: usize| outward(curved, fi, p0);
     let (Some(n0), Some(n1)) = (normal(f0), normal(f1)) else {
         return Ok(None);
     };
     // Every edge of the chain lies between a face of each plane.
     let mut sides: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-    for e in &ids {
-        let [g, h] = faces_of(&curved, *e)[..] else {
+    for e in ids {
+        let [g, h] = faces_of(curved, *e)[..] else {
             return Ok(None);
         };
         for fi in [g, h] {
@@ -1888,33 +1934,37 @@ pub(crate) fn reach(
         return Ok(None);
     }
     // Inside the chain nothing else meets it.
-    for e in &ids {
+    for e in ids {
         let edge = &curved.edges[e];
         for v in [edge.ends.0, edge.ends.1] {
-            if v != v0 && v != v1 && !others_at(&curved, v, &ours).is_empty() {
+            if v != v0 && v != v1 && !others_at(curved, v, &ours).is_empty() {
                 return Ok(None);
             }
         }
     }
     // The end faces: one plane at each end, its normal within 60 degrees of
     // the edge, the way out of the band.
-    let mut ends = [0; 2];
+    let mut ends = [None; 2];
     let mut end_normals = [along; 2];
     for (k, v) in [v0, v1].into_iter().enumerate() {
-        let [end] = others_at(&curved, v, &ours)[..] else {
+        let out = if k == 0 { -along } else { along };
+        if open == Some(k) {
+            end_normals[k] = out;
+            continue;
+        }
+        let [end] = others_at(curved, v, &ours)[..] else {
             return Ok(None);
         };
         let SurfaceGeometry::Plane(_) = &curved.faces[end].surface else {
             return Ok(None);
         };
-        let Some(n) = outward(&curved, end, curved.points[&v]) else {
+        let Some(n) = outward(curved, end, curved.points[&v]) else {
             return Ok(None);
         };
-        let out = if k == 0 { -along } else { along };
         if n.dot(out) < 0.5 {
             return Ok(None);
         }
-        ends[k] = end;
+        ends[k] = Some(end);
         end_normals[k] = n;
     }
     let mut found: Vec<Hold> = Vec::new();
@@ -1936,6 +1986,10 @@ pub(crate) fn reach(
             continue;
         };
         let curved_a = !matches!(a_kind, Front::Plane);
+        // A chain that turns is read between two planes.
+        if open.is_some() && (curved_a || !matches!(front, Front::Plane)) {
+            continue;
+        }
         // On a cylinder an end face leaning over the band cuts `b` in an
         // ellipse: the round runs on past it, cut by the boolean.
         let leaning = [
@@ -1952,8 +2006,8 @@ pub(crate) fn reach(
         let room = Aabb::of_points(&[p0 - spare, p0 + spare, p1 - spare, p1 + spare]);
         let Some((rims, corners)) = rims_of(
             model,
-            &curved,
-            &ids,
+            curved,
+            chain,
             &a_faces,
             ends,
             (a_kind, na, along),
@@ -1965,13 +2019,17 @@ pub(crate) fn reach(
         };
         let mut hold = Hold {
             curved: curved.clone(),
-            edges: ids.clone(),
+            edges: ids.to_vec(),
             a: a_faces[0],
             b: b_faces[0],
             a_faces,
             b_faces,
             ends,
             end_normals,
+            open,
+            tail: None,
+            also_faces: turned.map_or_else(Vec::new, |(_, _, faces)| faces.to_vec()),
+            chain: chain.to_vec(),
             origin: p0,
             along,
             len,
@@ -2016,6 +2074,24 @@ pub(crate) fn reach(
         // seat, as the largest-radius readings say, not held.
         if pieces.iter().all(|p| p.seat == Seat::Face)
             || pieces.iter().all(|p| p.seat != Seat::Face)
+        {
+            continue;
+        }
+        // Where the chain turns on, the ball there is the band's.
+        let turning = match open {
+            Some(0) => Some(first),
+            Some(_) => Some(last),
+            None => None,
+        };
+        if turning.is_some_and(|p| p.seat != Seat::Face) {
+            continue;
+        }
+        // On a chain that turns, the held stretches stand short of the
+        // other end too, and its end face stands square to the edge.
+        let square =
+            |k: usize| end_normals[k].dot(if k == 0 { -along } else { along }) >= 1.0 - ang;
+        if open.is_some()
+            && (first.seat != Seat::Face || last.seat != Seat::Face || !square(0) || !square(1))
         {
             continue;
         }
@@ -2068,19 +2144,27 @@ pub(crate) fn reach(
     Ok(Some(hold.clone()))
 }
 
-/// Whether `edge` stands on a stored curve in space other than a line.
-fn stored_off_line(model: &Model, edge: &Shape) -> bool {
-    let Some(EdgeRepr::Curve3d { curve, .. }) = model
-        .node(edge)
-        .and_then(|n| n.data().as_edge())
-        .and_then(|d| d.curve3d())
-    else {
-        return false;
-    };
-    model
-        .geometry()
-        .curve(*curve)
-        .is_some_and(|c| !matches!(c, Curve::Line(_)))
+/// Whether the stored curves in space of `edges` can make a chain that is
+/// held: all lines, or two lines and one circle, as `turn` reads a chain
+/// that turns. An edge with no stored curve in space is left to the chain
+/// readers.
+fn held_kinds(model: &Model, edges: &[Shape]) -> bool {
+    let mut circles = 0;
+    for edge in edges {
+        let Some(EdgeRepr::Curve3d { curve, .. }) = model
+            .node(edge)
+            .and_then(|n| n.data().as_edge())
+            .and_then(|d| d.curve3d())
+        else {
+            continue;
+        };
+        match model.geometry().curve(*curve) {
+            None | Some(Curve::Line(_)) => {}
+            Some(Curve::Circle(_)) => circles += 1,
+            Some(_) => return false,
+        }
+    }
+    circles == 0 || (circles == 1 && edges.len() == 3)
 }
 
 /// Whether nothing of the solid but the round's faces, its end faces and
@@ -2134,10 +2218,11 @@ fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
     let mut ours = [
         hold.a_faces.clone(),
         hold.b_faces.clone(),
-        hold.ends.to_vec(),
+        hold.ends.iter().flatten().copied().collect(),
+        hold.also_faces.clone(),
     ]
     .concat();
-    let mut held = hold.edges.clone();
+    let mut held = [hold.edges.clone(), hold.chain.clone()].concat();
     for piece in &hold.pieces {
         match piece.seat {
             Seat::Face => {}
@@ -2784,7 +2869,32 @@ fn tool(
             out: hold.na_at(on_mid + (ma - on_mid) * 0.5),
         },
     ];
+    // Where the chain turns on, the section there is left open for the
+    // band past it.
+    let mut open = None;
     for (k, end) in [(0, hold.ends[0]), (last, hold.ends[1])] {
+        let Some(end) = end else {
+            open = Some(if k == 0 {
+                turn::Open {
+                    edge: e0,
+                    b: at_b[0],
+                    a: at_a[0].1,
+                    b_seg: b_start,
+                    section: sections[0].1,
+                    a_seg: a_start,
+                }
+            } else {
+                turn::Open {
+                    edge: e1,
+                    b: at_b[last],
+                    a: at_a[last].0,
+                    b_seg: b_end,
+                    section: sections[last].0,
+                    a_seg: a_end,
+                }
+            });
+            continue;
+        };
         let (pe, out) = if k == 0 {
             (points[e0], hold.end_normals[0])
         } else {
@@ -2873,10 +2983,24 @@ fn tool(
             out: -lune,
         });
     }
+    let round_to = faces.len();
+    let past = match (&hold.tail, open) {
+        (None, None) => Vec::new(),
+        (Some(tail), Some(open)) => {
+            let Some(past) = tail.extend(hold, open, &mut points, &mut curves, &mut faces, tol)?
+            else {
+                return Ok(None);
+            };
+            past
+        }
+        _ => return Ok(None),
+    };
     let Some((solid, made)) = closed(model, &points, &curves, &faces, tol)? else {
         return Ok(None);
     };
-    Ok(Some((solid, made[round_from..].to_vec())))
+    let mut rounds = made[round_from..round_to].to_vec();
+    rounds.extend(past.iter().map(|k| made[*k].clone()));
+    Ok(Some((solid, rounds)))
 }
 
 /// The round of `hold` cut from `solid` as one tool; `None` where the tool

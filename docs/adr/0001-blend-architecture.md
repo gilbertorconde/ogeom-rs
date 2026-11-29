@@ -4301,6 +4301,9 @@ With the corner's radius at 1e-9 it gives the polyline's distances to
 - The widening chain with its arc at r 1.5 has its foot jump from line to
   line and is not held: the request gets the same refusal as with hold
   edge off.
+- Here the held edges turn and the round stays straight; a round whose
+  own chain turns is the part "Hold edge, a round whose chain turns"
+  below.
 
 **Hold edge, two edges at once (#1237).** The parts above leave the ball
 resting on two edges at once to trim through: where `a`'s region turns
@@ -4710,6 +4713,83 @@ to 1e-10 (the part is symmetric).
   between ends leaning to `x = 0.3 z` and `x = 30 + 0.3 z`, and a slot
   across the drum whose sides cut it in circles give the same as hold
   edge off.
+
+**Hold edge, a round whose chain turns (#1237).** The parts above hold a
+round of a straight edge, or of edges along one line; the part "Hold
+edge, chains that turn" lets the held edges turn, not the round. A round
+of a tangent chain that turns (a line, an arc and a line) whose contact
+runs past a sharp edge of `a` beside one of its lines was not held. The
+rule is the rolling-ball definition of the parts above [2]: along the
+whole chain the ball touches `b` and rests on the nearest point of `a`'s
+region.
+
+- **The first case.** The chain lies in `a`'s plane (a top), the arc's
+  axis square to it, and `b` is the wall below the chain: a plane square
+  to `a` along each line and, about the arc, a cylinder on the arc's
+  axis, so the walls meet the cylinder tangentially at the joins. The
+  held edges lie on `a`, and every held stretch lies on one line, short
+  of both its ends.
+- **Past the join.** Where the line meets the arc the ball is the band's.
+  A turn about the arc's axis carries `a`'s plane and the wall's cylinder
+  onto themselves, so the band's ball at the join, turned, stays tangent
+  to both: the round over the arc is the torus its section sweeps about
+  the axis, exactly, and over the other line the band's cylinder. Each
+  shares the band's section with the next at the join, and the walls are
+  tangent there, so the pieces meet G1.
+- **Construction.** The held line is read as a straight round, its end
+  at the arc left open; the tool goes on round the torus and along the
+  other line's band to that line's end face, one closed tool, cut as in
+  the parts above. The box the band past the join takes up, station by
+  station, must meet no face of the solid but the band's own, its end
+  face and the held line's faces, and no edge of theirs but the chain's
+  and those between them.
+- **Not held**, the request going on to trim through, as with hold edge
+  off: a held stretch over the arc (the round there is not a torus); held
+  stretches beside both lines (the band past either join passes the
+  other's rim); a held stretch reaching the join or the held line's end
+  face; an end face of either line that leans from square; held edges on
+  the wall rather than on `a`; a convex corner whose radius is no more
+  than twice the round's (the section would sweep a torus that is not a
+  ring); and any other chain, as before.
+
+**What is built.** A round of a line, an arc and a line, tangent at both
+joins, between a plane `a` holding the chain and a wall square to it
+(planes along the lines, a cylinder on the arc's axis about the arc),
+either way round: the solid inside the arc's cylinder (a convex corner)
+or outside it (a concave one). The end faces stand square to the lines.
+The held line is read as the parts above read a straight round; past
+its join the round is the band's torus and cylinder, exact.
+
+**Oracle** (`tests/hold_edge_turning.rs`). Independent of the
+construction. Along the held line the reference is the definition
+sampled, as in `tests/hold_edge.rs`: the ball's centre stands `r` behind
+the front, at depth `sqrt(r^2 - h^2)`, `h` the distance from its contact
+to the pocket's rim; the cut is integrated by Gauss-Legendre on 24 and
+48 points, split at the seat changes, the bound their difference. Round
+the arc the band's section, of area `r^2 (1 - pi/4)` with its centroid
+`r (10 - 3 pi) / (12 - 3 pi)` from each face, sweeps a quarter turn
+about the axis, and Pappus gives its volume; along the other line it is
+that area times the line's length. Self-check: the area and centroid
+match the section integrated directly to 1e-12. The reading matches the
+closed form on the plain chain to 6e-13.
+
+| case (r 4, pocket r 5 sunk 8, arc r 12) | cut away (built) | reference | error | bound | worst G1 | rim off its circle |
+|---|---|---|---|---|---|---|
+| convex turn, pocket at `(15, 7)` beside the first line | 190.683536495 | 190.683536364 | 1.3e-7 | 6.5e-9 | 1.7e-6 rad | 2.7e-15 |
+| convex turn, pocket at `(33, 18)` beside the second line | 190.683536495 | 190.683536364 | 1.3e-7 | 6.5e-9 | 1.7e-6 rad | 3.6e-15 |
+| concave turn, pocket at `(15, 7)` | 220.923250583 | 220.923250452 | 1.3e-7 | 6.5e-9 | 1.7e-6 rad | 2.7e-15 |
+
+The volume tolerance is 1e-6 plus the bound: the fitted piece over the
+rim stands within its fit's chordal tolerance of the balls' envelope.
+
+- Each result is valid and closed, every round face meets its
+  neighbours, the top and the wall within 1e-5 rad of tangent, the rim
+  is kept over the held stretch, and every edge of the chain is rounded.
+- With hold edge and trim through off it is refused naming hold edge.
+- A pocket beside the arc, pockets beside both lines, a held stretch
+  reaching the join or the held line's end face, a leaning end face, a
+  hole through the wall within the band's contact on it, and a convex
+  corner of radius 6 give the same as hold edge off.
 
 ### Amendment: largest-size readings confirmed by the build (#1173)
 
