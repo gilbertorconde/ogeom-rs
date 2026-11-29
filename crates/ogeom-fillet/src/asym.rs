@@ -899,9 +899,11 @@ pub(crate) fn rim_fits(
 /// square to the crease, as the band's own legs walk it, at stations over
 /// the edge, and the reading also stops where the faces' tangents at a
 /// station's contacts no longer meet in front of the crease: the shoulder
-/// the conic stands on, gone to infinity where a leg turns a quarter round
-/// a drum, and on a concave crease past the other face's contact once the
-/// drum's tangent crosses that face's line beyond it. That reading only
+/// the conic stands on, gone to infinity where a drum's leg turns until
+/// its tangent runs parallel to the other face (a quarter round a half
+/// drum, further round a drum cut beyond its axis), and on a concave
+/// crease past the other face's contact once the drum's tangent crosses
+/// that face's line beyond it. That reading only
 /// starts the search: the answer is [`blend_limit`](crate::blend_limit)'s
 /// for [`BlendSizing::RoundDistances`](crate::BlendSizing::RoundDistances)
 /// with the elliptical section, confirmed by building the round on a copy
@@ -1038,14 +1040,14 @@ fn largest_marched(
             return Ok(false);
         };
         // Each section's conic stands on the shoulder its faces' tangents
-        // meet on in front of the crease: a leg turned a quarter round a
-        // drum leaves it no corner.
+        // meet on in front of the crease: a drum's leg turned until its
+        // tangent runs parallel to the other face leaves it no corner.
         if found.shouldered.iter().any(|s| !s) {
             return Ok(false);
         }
         // On a ruled seat the section is read whole, and its conic must not
-        // cross a drum it is tangent to, which it does well short of the
-        // quarter turn where the drum's leg turns far past the flat's.
+        // cross a drum it is tangent to, which it can do well short of the
+        // shoulder where the drum's leg turns far past the flat's.
         let asked = Asymmetric {
             edge: edge.clone(),
             face: face.clone(),

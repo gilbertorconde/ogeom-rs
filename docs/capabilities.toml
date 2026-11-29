@@ -1805,8 +1805,9 @@ round's. A straight edge where a flat or a drum meets a drum along its \
 ruling (a half drum's flat side, a drum standing in a slab's corner), \
 convex or concave, takes the shoulder conic extruded along the edge, \
 exact: each leg runs its distance along its face's section, round the \
-drum's arc, and the conic is tangent to both there, its ends square caps \
-at end faces square to the edge. A tangent chain of such edges, asked in \
+drum's arc, past a quarter turn where the faces' tangents still meet, \
+and the conic is tangent to both there, its ends square caps at end \
+faces square to the edge. A tangent chain of such edges, asked in \
 one blend_edges request naming one face with the same distances (a pad's \
 top loop, a pocket's floor loop), closes: each band is capped in its end \
 sections, which the bands either side of a junction share. On a straight \
@@ -1871,9 +1872,10 @@ a pair that builds (fillet.largest-size): its search started from the \
 seat on a straight edge between planes or a rim, and on any other seat \
 from each leg walked along its face's section at stations over the edge, \
 also stopping where the faces' tangents at a station's contacts no \
-longer meet in front of the crease (a leg turned a quarter round a drum; \
-a concave drum's tangent crossing the other face's line past its \
-contact). Refused by name: two bands meeting where a third edge is left \
+longer meet in front of the crease (a drum's leg turned until its \
+tangent runs parallel to the flat: a quarter round a half drum, further \
+round a drum cut beyond its axis; a concave drum's tangent crossing \
+the other face's line past its contact). Refused by name: two bands meeting where a third edge is left \
 sharp when either is curved other than as above, a bevel's prism ends at \
 a face not square to it, or one cuts and the other fills where either is \
 curved or the sharp edge is concave; a fill at a concave edge's end \

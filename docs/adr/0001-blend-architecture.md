@@ -5846,6 +5846,46 @@ closed conic band is fitted as before.
 | volume against Pappus, relative, before | 4.2e-7 | 2.3e-6 |
 | volume against Pappus, relative, after (asserted 1e-6) | 1.7e-7 | 4.3e-7 |
 
+### Amendment: a convex ruling past a quarter turn (#1237)
+
+The amendment "asymmetric rounds' last leftovers" read the convex
+ruling's limit on the half drum alone, where the flat meets the drum
+square and the shoulder goes to infinity at a quarter turn. The exact
+ruled section stopped at a quarter turn of a drum's leg on every drum,
+and the round went on to the marched band, which does not seat there
+and refused ("sections do not seat all along the edge").
+`largest_fillet_distances` then answered the quarter turn. On a drum cut
+beyond its axis the faces meet at more than a right angle inside the
+solid, and their tangents still meet in front of the crease past a
+quarter turn. The geometry's limit lies further on.
+
+- **The rule.** The ruled section takes a drum's leg at any turn short
+  of half way round. It is bounded by its own tests: the shoulder must
+  stand in front of the crease, the conic must not cross the drum, and
+  each contact must stay on its face. Each refuses by name. On a convex
+  ruling the shoulder gives out where the drum's tangent at its contact
+  runs parallel to the flat. That is a quarter turn on a half drum. On a
+  drum cut at `x = c`, keeping `x > c`, it is `r` times the crease's
+  angle about the axis from the direction `+x` square to the flat:
+  `5 atan2(4, -3) = 11.0715` for radius 5 cut at `x = -3`.
+- **No boolean change.** The band's tool and its cut are as before, an
+  exact prism of the section. The refusal came from routing, not from
+  the boolean.
+- **Concave rulings** are unchanged in practice. Their shoulder gives
+  out where the drum's tangent crosses the other face's line, which
+  comes before a quarter turn on the drums measured (slab side 2 and 3.5
+  below the axis).
+
+**Oracles** (`tests/asymmetric.rs`): the drum of radius 5 and height 4
+cut at `x = -3`, legs 0.5 and 1 per unit of scale, elliptical.
+
+| measure | value | asserted |
+|---|---|---|
+| volume against Green's theorem over the section, scales 5, 9, 10.5, 11 | 5.7e-14, 3.7e-13, 4.2e-12, 9.3e-12 | 1e-8 |
+| band against its faces along its contacts | 0 rad | 1e-7 rad |
+| largest scale against `5 atan2(4, -3)`, relative | 5.4e-5 | 1e-4 |
+| refusal at 1.001 times the shoulder | "do not meet in front of the crease" | by name |
+
 ## 12. Acceptance corpus
 
 From #902:

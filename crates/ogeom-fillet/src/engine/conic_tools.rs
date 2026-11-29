@@ -752,7 +752,7 @@ fn ruled_section(
     // The legs' turn on a cylinder stays short of half way round.
     for i in 0..2 {
         if let Ruled::Circle(_, radius) = sections[i]
-            && d[i] >= radius * core::f64::consts::PI * 0.5
+            && d[i] >= radius * core::f64::consts::PI
         {
             return Ok(None);
         }
