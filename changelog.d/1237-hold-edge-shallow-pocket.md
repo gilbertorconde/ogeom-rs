@@ -1,0 +1,4 @@
+- **Added: hold edge beside a shallow pocket** (#1237).
+  - A pocket whose floor lies within the box the round can take up, but below the region it cuts away, no longer stops hold edge: the ball rests on the pocket's rims as beside a deep pocket, jumping between them at its corners, where the walls trim the round. It used to go on to trim through.
+  - Front top edge r 4, a slanted pocket sunk 1 with two jumps: cut away 92.927741790 against a reference of 92.927741752 (bound 3.1e-7). A round pocket sunk 0.3: 96.443822407 against 96.443822276.
+  - A floor that the region cut away would reach is still not held, and goes on to trim through. The rule is in ADR 0001, part "Hold edge, a shallow pocket".

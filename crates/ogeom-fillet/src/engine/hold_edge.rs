@@ -50,9 +50,11 @@
 //!
 //! The region between the edge and the round is one closed tool, cut from
 //! the solid; it is built only where nothing else of the solid stands
-//! within its reach, the cut takes the tool's whole volume (where the ball
-//! jumps between edges, its volume within the solid), the result is valid
-//! and the held edges are still there under every ball's foot.
+//! within its reach but planes facing as `a` does behind it (a shallow
+//! pocket's floor) that the tool stands clear of, the cut takes the tool's
+//! whole volume (where the ball jumps between edges, its volume within the
+//! solid), the result is valid and the held edges are still there under
+//! every ball's foot.
 
 use core::f64::consts::TAU;
 
@@ -487,6 +489,10 @@ pub(crate) struct Hold {
     ends_at: [Option<(Point, Vector)>; 2],
     /// The stretch of the spine along the edge itself.
     real: (f64, f64),
+    /// Planes facing as `a` does, behind it, within the box the tool can
+    /// take up but none of its own faces (a shallow pocket's floor): the
+    /// built tool must stand clear of each.
+    floors: Vec<usize>,
 }
 
 /// A ball of the round: its centre, its contact on `b`, and its touch on
@@ -2046,6 +2052,7 @@ fn straight(
             at_end: false,
             ends_at: [None; 2],
             real: (0.0, len),
+            floors: Vec::new(),
         };
         hold.across = {
             let v = along.cross(na);
@@ -2138,10 +2145,12 @@ fn straight(
             return Ok(None);
         }
     }
-    if !clear(model, hold, tol)? {
+    let Some(floors) = clear(model, hold, tol)? else {
         return Ok(None);
-    }
-    Ok(Some(hold.clone()))
+    };
+    let mut hold = hold.clone();
+    hold.floors = floors;
+    Ok(Some(hold))
 }
 
 /// Whether the stored curves in space of `edges` can make a chain that is
@@ -2170,15 +2179,18 @@ fn held_kinds(model: &Model, edges: &[Shape]) -> bool {
 /// Whether nothing of the solid but the round's faces, its end faces and
 /// the faces past its held edges and vertices stands within the box the
 /// tool can take up, and no edge of theirs but the round's, the held
-/// edges and those between them.
-fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
+/// edges and those between them. A plane facing as a planar `a` does,
+/// wholly behind it, may stand in the box too, with its edges on those
+/// faces: the floors returned, which the built tool must stand clear of.
+/// `None` where anything else does.
+fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<Option<Vec<usize>>> {
     let eps = tol.confusion();
     let mut points = vec![hold.on_edge(0.0), hold.on_edge(hold.len)];
     let mut at: Vec<f64> = (0..=64).map(|k| hold.len * f64::from(k) / 64.0).collect();
     at.extend(hold.pieces.iter().map(|p| p.to));
     for x in at {
         let Some((ball, _)) = hold.ball(x, None) else {
-            return Ok(false);
+            return Ok(None);
         };
         points.push(ball.on_a);
         // A cylinder bulges between the edge and the contact on it.
@@ -2189,7 +2201,7 @@ fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
     // end.
     for k in [0, hold.pieces.len()] {
         let Some((pb, pa)) = hold.end_cut(k) else {
-            return Ok(false);
+            return Ok(None);
         };
         points.extend([pb, pa]);
     }
@@ -2197,7 +2209,7 @@ fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
     // corner between the two edges.
     for k in 1..hold.pieces.len() {
         let Some(jump) = hold.jump_into(k) else {
-            return Ok(false);
+            return Ok(None);
         };
         if let Some(j) = jump {
             let w = j.normal.cross(j.from);
@@ -2210,7 +2222,7 @@ fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
     let room = Aabb::of_points(&points);
     let margin = hold.radius * 1e-3 + eps * 10.0;
     let (Some(lo), Some(hi)) = (room.low(), room.high()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let pad = Vector::new(margin, margin, margin);
     let room = Aabb::of_points(&[lo - pad, hi + pad]);
@@ -2246,7 +2258,7 @@ fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
             continue;
         }
         let Some((rims, corners)) = hold.walk(i, j) else {
-            return Ok(false);
+            return Ok(None);
         };
         for r in rims {
             held.push(hold.rims[r].id);
@@ -2259,12 +2271,16 @@ fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
     }
     ours.sort_unstable();
     ours.dedup();
+    let mut floors = Vec::new();
     for (fi, face) in c.faces.iter().enumerate() {
         if ours.contains(&fi) {
             continue;
         }
         if ogeom_algo::shape_bounds(model, &face.shape, tol)?.intersects(&room) {
-            return Ok(false);
+            if !floor(hold, fi, margin) {
+                return Ok(None);
+            }
+            floors.push(fi);
         }
     }
     for &fi in &ours {
@@ -2273,18 +2289,34 @@ fn clear(model: &Model, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
                 continue;
             }
             let between = faces_of(c, *e);
-            if between.iter().all(|f| ours.contains(f)) && between.len() == 2 {
+            if between.len() == 2
+                && between
+                    .iter()
+                    .all(|f| ours.contains(f) || floors.contains(f))
+            {
                 continue;
             }
             if between == [fi] {
                 continue;
             }
             if ogeom_algo::shape_bounds(model, &c.edges[e].shape, tol)?.intersects(&room) {
-                return Ok(false);
+                return Ok(None);
             }
         }
     }
-    Ok(true)
+    Ok(Some(floors))
+}
+
+/// Whether face `fi` is a plane facing as a planar `a` does, more than
+/// `margin` behind `a`'s plane.
+fn floor(hold: &Hold, fi: usize, margin: f64) -> bool {
+    let SurfaceGeometry::Plane(plane) = &hold.curved.faces[fi].surface else {
+        return false;
+    };
+    let at = plane.plane().origin();
+    matches!(hold.a_kind, Front::Plane)
+        && outward(&hold.curved, fi, at).is_some_and(|n| n.dot(hold.na) >= 1.0 - 1e-9)
+        && (at - hold.origin).dot(hold.na) < -margin
 }
 
 /// The piece on `seat` over `from..to` fitted through its sections,
@@ -3019,6 +3051,9 @@ pub(crate) fn held(
     let Some((cut, rounds)) = tool(model, hold, tol)? else {
         return Ok(None);
     };
+    if !floors_clear(model, &cut, hold, tol)? {
+        return Ok(None);
+    }
     let deflection = ogeom_mesh::Deflection::default();
     let before = ogeom_algo::volume_properties(model, solid, deflection, tol)?.mass;
     // Where the foot jumps the tool passes over the faces past the edges,
@@ -3058,6 +3093,38 @@ pub(crate) fn held(
         return Ok(None);
     }
     Ok(Some(built))
+}
+
+/// Whether the tool stands clear of every floor in its box: more than the
+/// box's margin from it, and a vertex of the floor outside it. A floor
+/// the tool reaches would be a seat of the ball.
+fn floors_clear(model: &Model, cut: &Shape, hold: &Hold, tol: Tolerances) -> OgeomResult<bool> {
+    let margin = hold.radius * 1e-3 + tol.confusion() * 10.0;
+    for &fi in &hold.floors {
+        let face = &hold.curved.faces[fi].shape;
+        let apart = ogeom_algo::distance_between_shapes(
+            model,
+            cut,
+            face,
+            ogeom_intersect::ExtremaOptions::default(),
+            tol,
+        )?;
+        if apart.distance <= margin {
+            return Ok(false);
+        }
+        let Some(corner) = ogeom_topo::explore_unique(model, face, ogeom_topo::ShapeType::Vertex)?
+            .first()
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let at = crate::setback::point_of(model, &corner)?;
+        let outside = ogeom_algo::classify_in_solid_exact(model, cut, at, tol);
+        if !matches!(outside, Ok(ogeom_algo::Containment::Out)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the result's edges lying on the held edges' curves still hold

@@ -2023,7 +2023,10 @@ past the face, ends there square to the edge or in its last ball's \
 plane, and the cut trims it by the face. The \
 region between the edge and the round is one tool cut from the solid, \
 built only where nothing else of the solid stands within the box it can \
-take up, the cut taking its whole volume (its volume within the solid \
+take up but planes facing as the first plane does, behind it, that the \
+built tool stands clear of (a shallow pocket's floor below the cut; a \
+floor the cut would reach is not held and goes on to trim through), the \
+cut taking its whole volume (its volume within the solid \
 where the ball jumps or the round runs on past an end face) and the held \
 edges kept under every foot. A piece whose every foot rests on one \
 point (a vertex, or a held edge square to the edge such as a square \
@@ -2210,6 +2213,13 @@ tests = [
     "crates/ogeom-fillet/tests/hold_edge_on_drum.rs::a_rim_on_the_drum_reaching_an_end_goes_on_to_trim_through",
     "crates/ogeom-fillet/tests/hold_edge_on_drum.rs::a_rim_on_the_drum_between_leaning_ends_goes_on_to_trim_through",
     "crates/ogeom-fillet/tests/hold_edge_on_drum.rs::a_slot_across_the_drum_goes_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_shallow_pocket.rs",
+    "crates/ogeom-fillet/tests/hold_edge_shallow_pocket.rs::hold_edge_rests_the_ball_on_a_shallow_pocket_s_corners",
+    "crates/ogeom-fillet/tests/hold_edge_shallow_pocket.rs::a_ball_on_a_shallow_pocket_s_corners_cuts_away_the_reference",
+    "crates/ogeom-fillet/tests/hold_edge_shallow_pocket.rs::hold_edge_keeps_a_shallow_round_pocket_s_rim",
+    "crates/ogeom-fillet/tests/hold_edge_shallow_pocket.rs::a_shallow_round_pocket_s_rim_cuts_away_the_reference",
+    "crates/ogeom-fillet/tests/hold_edge_shallow_pocket.rs::a_floor_the_cut_would_reach_is_not_held",
+    "crates/ogeom-fillet/tests/hold_edge_shallow_pocket.rs::a_shallow_pocket_with_hold_edge_off_is_refused_by_name",
     "crates/ogeom-fillet/tests/hold_edge_turning.rs",
     "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_chain_turning_round_a_convex_corner_holds_the_rim",
     "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_rim_beside_the_line_after_the_turn_is_held",
