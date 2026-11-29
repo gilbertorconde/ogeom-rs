@@ -3712,7 +3712,8 @@ alone, so there is no choice to make beyond what the part builds.
     rounds' tangent lines are no lines (a boss on a drum by its rounded
     end);
   - a bevel up a cone, whose leg on a leaning wall is not read as the
-    round's offset is; a bevel whose arcs meet at a rounded corner, which
+    round's offset is (the part "Blend into round, a bevel up a cone"
+    below builds it); a bevel whose arcs meet at a rounded corner, which
     needs the ball's nearest-point reading.
 
 **Oracle** (`tests/blend_into_round.rs`, `tests/chamfer_overflow.rs`).
@@ -3742,8 +3743,7 @@ alone, so there is no choice to make beyond what the part builds.
 
 With blend into round off each gets trim through's refusal or its own
 different solid, and with every behaviour off a refusal naming blend into
-round. The milled top, the drum and the conical boss's bevel get what
-trim through gives.
+round. The milled top and the drum get what trim through gives.
 
 **Blend into round, an open arc ending beside the axis (#1237).** An end
 face may be a plane parallel to the wall's axis that does not hold it: a
@@ -3861,6 +3861,60 @@ to 64 points per range.
 Along the line each piece meets the round under the closing's angle
 `phi - asin(s / r)`, within 5.3e-7 rad. Each result is valid and closed;
 blend into round off gives trim through's refusal by name, and every
+behaviour off a refusal naming blend into round.
+
+**Blend into round, a bevel up a cone (#1237).** A boss's wall may be a
+cone, narrowing away from the floor or widening as an undercut, up to 45
+degrees, as for a round. A bevel's legs are measured along its faces
+from the edge, as the plain chamfer measures them, so the leg on the wall
+runs `rise` up the cone's slant: it stands `rise / sqrt(1 + k^2)` over
+the floor, `k` the cone's change of radius per unit of height, at the
+radius the cone has there. The leg on the floor is the first case's: the
+circle `out` from the foot on the floor, carried straight down onto each
+round past its tangent line. It depends on the floor alone, so the
+wall's lean does not move it.
+
+- **Sections.** Each section is the straight ruling between the two legs
+  in the plane through the axis, as on a cylinder. Over the floor the
+  bevel is the cone between the two leg circles, which is the plain
+  chamfer's cone, so away from the rounds the result is the plain
+  chamfer. Past each tangent line the pieces share the ruling where the
+  leg crosses the line and meet G1 there, since the round leaves the
+  floor tangentially.
+- **Built.** On a closed rim or an open arc whose ends stand on planes
+  through the axis, reaching convex or concave rounds over arcs apart,
+  the cone of either sense of lean.
+- **The ruling must lean in.** From its leg on the floor to its leg on
+  the wall the ruling leans in toward the axis by at least a hundredth of
+  a radian. Under an undercut whose leg on the wall stands out about as
+  far as the leg on the floor, the bevel would stand square on the floor
+  or overhang its own leg there; such a foot is not blended. It goes on to
+  trim through, pinned by a test.
+- **Not blended**, as before (these go on to trim through, pinned by
+  tests): a bevel whose arcs meet round a rounded corner, which needs the
+  ball's nearest-point reading; a crease reached by a bevel.
+
+**Oracle** (`tests/chamfer_overflow.rs`). The bevel's definition of the
+part "harder feet", given the wall's lean: in each plane through the
+axis, a column at radius `rho` runs from the floor, or from the wall
+where it narrows over the floor, up to the ruling, or up to the wall
+where it overhangs. The radii are also split at the foot and at the leg
+on the wall. On a boss clear of any round the section is the triangle of
+the foot and the two legs, and the reference reproduces Pappus over the
+whole turn and over half of it to 1e-9, for leans of `+-2/15` and
+`+-1/2`. Block 40 by 30 by 15, its top edge along `y = 0` rounded at 5;
+bevel 3 on both legs; cones r 6 at the floor, 15 tall. The bound is the
+change from 32 to 64 points per range.
+
+| case | fill built | reference | error | bound | worst G1 |
+|---|---|---|---|---|---|
+| cone r 6 to 4 at (20, 12), edge round r 5 | 189.988363822 | 189.988363832 | 1.1e-8 | 1e-9 | 2.9e-7 rad |
+| cone r 6 to 8 (undercut) at (20, 12), edge round r 5 | 198.218354841 | 198.218354851 | 9.4e-9 | 1e-9 | 3.4e-7 rad |
+| half cone r 6 to 4 cut at `y = 12`, edge round r 5 | 93.748314265 | 93.748314275 | 1.1e-8 | 1e-9 | 2.9e-7 rad |
+| cone r 6 to 4 at (20, 21), concave round r 6 | 194.530888558 | 194.530888549 | 8.8e-9 | 1e-9 | 6.3e-7 rad |
+
+Each result is valid and closed, with one fitted piece; blend into round
+off gives trim through's refusal or its own different solid, and every
 behaviour off a refusal naming blend into round.
 
 **Narrow passages.** A concave zone is a narrow passage where it is

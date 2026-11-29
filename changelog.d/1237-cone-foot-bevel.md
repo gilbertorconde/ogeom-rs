@@ -1,0 +1,4 @@
+- **Added: blend into round for a bevel up a cone** (#1237).
+  - A conical boss's foot bevel (narrowing, or widening as an undercut, up to 45 degrees), on a closed rim or an open arc ending on planes through the axis, now runs on over the convex or concave rounds its leg on the floor reaches. It used to go on to trim through.
+  - The leg on the wall runs up the cone's slant, as the plain chamfer measures it, so away from the rounds the bevel is the plain chamfer's cone.
+  - Still not blended: an undercut whose ruling would lean in by under 0.01 rad, a bevel whose arcs meet at a rounded corner, and a crease reached by a bevel. The rule is in ADR 0001, part "a bevel up a cone".
