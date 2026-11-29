@@ -22,6 +22,13 @@ machines where milliseconds do not. The minimum is compared because load on
 a shared machine only adds time. Even so, two runs on an idle machine
 differ by up to about 10 percent, so a drift smaller than that is noise.
 
+On a CPU with cores of different speeds, the same binary can differ by more
+than that depending on the core it lands on: about 13 percent between a
+5.4 GHz and a slower core in one measurement. When comparing two commits or
+renewing the baseline on such a machine, pin every run to one fast core
+(`taskset -c <core> cargo run ...` on Linux) and alternate the two binaries,
+A B then B A. Pinned runs of one binary agree within about 1 percent.
+
 ## Thread counts
 
 The kernel's parallel stages use `ogeom_core::parallel::threads()`: the
