@@ -460,7 +460,10 @@ pub fn fillet_edges(
 ///   round.
 ///   On a closed rim the arcs may meet where convex rounds of one radius
 ///   run on into each other round a corner a torus or a sphere rounds:
-///   the ball rests on each in turn.
+///   the ball rests on each in turn. Round a cylinder's closed rim a
+///   convex round may instead turn down from the floor at a crease: the
+///   ball rests on the crease's line, then on the round if it reaches
+///   that far, and the result keeps an edge along the line.
 /// - `hold_edge`: where the ball would roll over a sharp edge of the body,
 ///   the edge is kept and the ball rests on it: it touches the other face
 ///   and the round there is the canal surface it sweeps, meeting the band

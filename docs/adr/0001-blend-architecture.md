@@ -3706,7 +3706,8 @@ alone, so there is no choice to make beyond what the part builds.
 - **Not blended** (these go on to trim through, pinned by tests):
   - a round not tangent to the floor, where the ball would rest on the
     crease between them, an edge seat (a top milled down across its edge
-    round);
+    round). The part "Blend into round, a round meeting the floor at a
+    crease" below builds the convex crease round a cylinder's closed rim;
   - a curved floor, where the round over the floor is no torus and the
     rounds' tangent lines are no lines (a boss on a drum by its rounded
     end);
@@ -3805,6 +3806,62 @@ one fitted piece; blend into round off gives trim through's own solid or
 its refusal by name, and every behaviour off a refusal naming blend into
 round. A boss cut at `y = 17.5`, whose end plane leans 66 degrees, gets
 what trim through gives.
+
+**Blend into round, a round meeting the floor at a crease (#1237).** A
+convex round of the floor may meet it at an angle instead of tangentially:
+a top milled down across its edge round leaves the round turning down
+from the floor by its lean `phi` along a line, a convex crease. No new
+rule: the closing by the rolling ball gives it. The floor and the round
+make a convex body near the line, so the ball's centre stands at its
+radius from the nearest point of that body, which past the line is first
+the line itself and then the round.
+
+- **Seats.** Measured by how far past the line the centre stands, `s`:
+  - up to nought, the floor, the centre at height `r`;
+  - up to `r sin(phi)`, the line, the centre on the pipe of radius `r`
+    about it, at height `sqrt(r^2 - s^2)`;
+  - past that, the round, the centre on its offset.
+  The three heights meet with one slope, so the centre's path is smooth
+  and each pair of pieces shares the ball's arc where the seat changes:
+  they meet G1. While the ball rests on the line it meets the round
+  there under the angle `phi - asin(s / r)`, so the result keeps an edge
+  along the line that closes up to tangency where the ball leaves it.
+  This is what the closing does at any convex edge: it does not round it.
+- **Built.** A round of a cylinder's foot, round a closed rim, reaching
+  convex rounds at creases (and tangent rounds as before) over arcs
+  apart. Over each creased arc the blend is one fitted piece where the
+  ball rests on the line throughout, or three (over the line, over the
+  round, over the line) where it reaches the round, with the round's face
+  under the middle one in the tool. Where the ball leaves the line within
+  a hundredth of a radian of its seats or of where it comes back, the
+  middle piece would be a sliver and the foot is not blended. The tool is
+  closed and proved as before.
+- **Not blended** (these go on to trim through, pinned by tests): a round
+  rising from the floor at a concave crease, where the ball would rest on
+  the floor and the round at once; a crease reached by a cone's foot, by
+  an open arc, or by a bevel; a creased corner, as before.
+
+**Oracle** (`tests/blend_into_round.rs`). The closing of the part "more
+feet", its floor's offset taken over the convex body: the plane, the pipe
+about the line inside the cone between the floor's normal and the
+round's, and the round's offset past it, each projection kept only where
+it lands on its own seat. The angles are split where the ball reaches the
+line and where it leaves it; each radial is split where it crosses the
+line, where the ground turns down. A self-check holds the offset's
+closed form over the line and the single slope `-tan(phi)` where the
+seat changes. Block 40 by 30 by 15, its top edge along `y = 0` rounded
+at 5, then milled down; foot round r 3. The bound is the change from 32
+to 64 points per range.
+
+| case | fill built | reference | error | bound | worst G1 |
+|---|---|---|---|---|---|
+| milled by 1 (crease at 36.9 degrees), boss r 6 at (20, 9): line, round, line | 73.876056917 | 73.876056916 | 1.4e-9 | 5.5e-8 | 7.0e-7 rad |
+| milled by 2 (crease at 53.1 degrees), boss r 6 at (20, 8.5): line throughout | 77.091852428 | 77.091852426 | 1.9e-9 | 1e-9 | 2.2e-6 rad |
+
+Along the line each piece meets the round under the closing's angle
+`phi - asin(s / r)`, within 5.3e-7 rad. Each result is valid and closed;
+blend into round off gives trim through's refusal by name, and every
+behaviour off a refusal naming blend into round.
 
 **Narrow passages.** A concave zone is a narrow passage where it is
 tighter than the radius, so that the ball cannot roll through touching its

@@ -1351,3 +1351,47 @@ fn a_conical_boss_s_foot_bevel_is_not_blended() {
         (a, b) => panic!("the default {a:?} against trim through {b:?}"),
     }
 }
+
+/// The block with its top edge along `y = 0` rounded at 5, then milled
+/// down by 1 to `z = 14`: the round meets the floor at a crease along
+/// `y = 2`. The boss at `(20, 9)`: the bevel's leg on the floor, the circle
+/// of radius 9, crosses that line by 2. A crease is read for a round, not
+/// a bevel. Not blended: the default gives what blend into round off gives.
+#[test]
+fn a_foot_bevel_reaching_a_round_not_tangent_to_the_floor_is_not_blended() {
+    let mut m = Model::new();
+    let block = ogeom_algo::make_box(&mut m, at(0.0, 0.0, 0.0), BLOCK, T)
+        .unwrap()
+        .shape;
+    let top = edges_where(&m, &block, |p| {
+        p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
+    });
+    let rounded = fillet_edges(&mut m, &block, &top, EDGE_ROUND, T)
+        .unwrap()
+        .shape;
+    let mill = ogeom_algo::make_box(&mut m, at(-1.0, -1.0, 14.0), (42.0, 32.0, 5.0), T)
+        .unwrap()
+        .shape;
+    let milled = ogeom_bool::cut(&mut m, &rounded, &mill, T).unwrap().shape;
+    let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 9.0, 14.0), BOSS, BOSS_HIGH, T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &milled, &boss, T).unwrap().shape;
+    let foot = foot_of(&m, &s, (20.0, 9.0, 14.0));
+    let specs: Vec<(Shape, Chamfer)> = foot
+        .iter()
+        .map(|e| (e.clone(), Chamfer::Symmetric(3.0)))
+        .collect();
+    let corner = ChamferCorner::Facet;
+    let mut off = Overflow::default();
+    off.blend_into_round = false;
+    let default = chamfer_edges_overflow(&mut m, &s, &specs, corner, Overflow::default(), T);
+    let trimmed = chamfer_edges_overflow(&mut m, &s, &specs, corner, off, T);
+    match (default, trimmed) {
+        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+        (Ok(a), Ok(b)) => {
+            assert!((volume(&m, &a.shape) - volume(&m, &b.shape)).abs() < 1e-9);
+        }
+        (a, b) => panic!("the default {a:?} against trim through {b:?}"),
+    }
+}
