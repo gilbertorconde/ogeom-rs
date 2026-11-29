@@ -3921,6 +3921,76 @@ over the height of the part above agrees within its own bound.
 - Refused by name: the rib's far edge not asked; a rib whose far side
   runs from 1 to 1.5 off its near side.
 
+**Narrow passages, walls lower than the radius.** A wall lower than
+the radius gives no band of the part "Narrow passages": its section would
+stand above the wall's top, material over the top face in the air. The
+rule here is the one round of such a wall already has, carried into the
+passage.
+
+- **Each wall's round.** The ball touches the floor and rests on the
+  wall's top edge, the far-edge round of amendment "M5d": the wall is the
+  narrow face, the edge its far edge. A wall `h` high holds the ball's
+  centre `r` above the floor and `d = sqrt(h (2 r - h))` out from the
+  wall, where it touches the floor. The section closes on the crease
+  between the floor and the wall, so the wall is buried whole and the
+  round meets the top face at the edge at a kink, `acos((r - h) / r)`
+  between their normals. This follows the public documentation surveyed
+  above for a round wider than its wall (part "Hold edge, more seats"):
+  the ball touches one original face and is supported by the kept edge,
+  and the round ends on that edge rather than staying tangent to the
+  wall's plane and standing above the top face.
+- **In a passage.** The fill is the union of the two walls' sections,
+  as in every narrow passage: where the two rounds meet over the floor
+  they are trimmed to their intersection, a G0 crease, and the floor is
+  buried. The two balls' centres stand at one height, so the crease runs
+  midway between them.
+- **Built** for a through slot only: two straight floor edges along
+  facing walls square to a planar floor, over the same run, each wall a
+  rectangle under a plane facing up, the ends flush on end faces square
+  to the edges. Both floor touches must lie on the floor (`d < w` for each
+  wall, `w` the slot's width), so neither section reaches the far wall,
+  and the sections must meet (`w <= d + d'`); otherwise the request goes
+  on as before. Nothing of the solid but the floor, the walls, their top
+  faces and the end faces may stand in the box the two balls take up
+  rolling the run (from behind each top edge to the balls' tops), and none
+  of those faces' edges but the request's and those between two of them.
+  Each section is one prism fused into the solid, under the checks of the
+  part "Narrow passages". The tight zone is the request's own rounds
+  crossing over the floor, so it needs `narrow_blend_made` (or a later
+  strategy); with all three off it is refused by name.
+- **Still refused by name**: a slot narrower than a ball's reach on the
+  floor (the section would pass under the far wall); a low wall facing a
+  wall at least the radius high; low walls meeting at corners (a pocket);
+  any other low wall. Each goes on to the engine, which refuses it.
+
+**Oracle** (`tests/narrow_passage.rs`). The section is in closed form.
+The area under one arc is `r d - G(d)`, `G` the integral of
+`sqrt(r^2 - u^2)`, and the two arcs cross `delta = (d + d' - w) / 2` in
+from each ball's touch, so the union is
+`r d - G(d) + r d' - G(d') - 2 (r delta - G(delta))`, times the run's
+length. Self-checks: each arc passes its top edge and touches the floor
+flat, both arcs pass the closed form's crossing, and Gauss-Legendre on
+200 points either side of the crossing agrees with the closed form to
+1e-12 (48 points leave 1e-12 on the 3.5 high wall, whose arc is steep
+at the wall). The built solid is also measured against the closed form's
+geometry: the angle between the round's and the top face's normals along
+each top edge, and the crease's place.
+
+| case (r 4, floor 7 deep, 20 long) | strategy | fill built | reference | error | test tolerance |
+|---|---|---|---|---|---|
+| through slot 6 wide, walls 3 high | blend-made | 119.303631057 | 119.303631057 | 1.7e-13 | 1e-9 |
+| through slot 5 wide, walls 2 and 3.5 high | blend-made | 103.624071420 | 103.624071420 | 8.0e-13 | 1e-9 |
+
+- Each result checks valid with a closed shell; no face of the floor or of
+  either wall is left.
+- Along each of the two top edges the angle between the round's and the
+  top face's normals is within 2.2e-16 rad of `acos((r - h) / r)`, and
+  the one crease lies within 8.9e-16 of its closed-form line (tolerance
+  1e-9 for both).
+- With every narrow-passage strategy off the 6 wide slot is refused by
+  name. A slot 3 wide with walls 3 high (each ball touching the floor
+  3.87 out, past the far wall) goes on to the engine's refusal by name.
+
 **Hold edge, more seats.** The public documentation surveyed above
 gives the edge seat by the ball (it touches one original face and is
 supported by the kept edge) and adds that the ball may roll onto
