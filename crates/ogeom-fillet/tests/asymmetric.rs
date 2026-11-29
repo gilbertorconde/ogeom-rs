@@ -3053,6 +3053,191 @@ fn the_largest_pair_on_a_convex_ruling_stops_where_its_section_reaches_the_drum(
     assert!(past.is_err(), "a scale past the largest is not refused");
 }
 
+/// A drum of radius 5 and height 4 cut by the plane x = -3, the side
+/// x > -3 kept, more than half of it: the straight edge where the flat
+/// meets the drum at (-3, 4, z), along the drum's ruling, and the flat.
+/// The faces meet at more than a right angle inside the solid, so the
+/// drum's tangent at a contact turns parallel to the flat only past a
+/// quarter turn, at the contact (5, 0).
+fn wide_drum() -> (Model, Shape, Shape, Shape) {
+    let mut m = Model::new();
+    let drum = ogeom_algo::make_cylinder(&mut m, Frame::WORLD, 5.0, 4.0, T)
+        .unwrap()
+        .shape;
+    let at = Frame::new(Point::new(-15.0, -6.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let rest = ogeom_algo::make_box(&mut m, at, (12.0, 12.0, 6.0), T)
+        .unwrap()
+        .shape;
+    let d = ogeom_bool::cut(&mut m, &drum, &rest, T).unwrap().shape;
+    let side = edge_where(&m, &d, |p| {
+        (p.x + 3.0).abs() < 1e-9 && (p.y - 4.0).abs() < 1e-9
+    });
+    let flat = face_at(&m, &d, Point::new(-3.0, 0.0, 2.0));
+    (m, d, side, flat)
+}
+
+/// The elliptical round of [`wide_drum`]'s edge, `on_flat` down the flat
+/// and `on_drum` round the drum.
+fn wide_drum_round(
+    m: &mut Model,
+    s: &Shape,
+    side: &Shape,
+    flat: &Shape,
+    on_flat: f64,
+    on_drum: f64,
+) -> ogeom_core::OgeomResult<ogeom_algo::Built> {
+    ogeom_fillet::BlendRequest::new()
+        .edge(side.clone(), wide_drum_section(flat, on_flat, on_drum))
+        .build(m, s, T)
+}
+
+fn wide_drum_section(flat: &Shape, on_flat: f64, on_drum: f64) -> ogeom_fillet::BlendSection {
+    ogeom_fillet::BlendSection::RoundDistances {
+        face: flat.clone(),
+        on_face: on_flat,
+        on_other: on_drum,
+        profile: RoundProfile::Elliptical,
+    }
+}
+
+/// The area the elliptical round of [`wide_drum`]'s edge takes off its
+/// section, legs `on_flat` down the flat and `on_drum` round the drum.
+/// The contacts are `(-3, 4 - on_flat)` and the drum's point at the angle
+/// `atan2(4, -3) - on_drum / 5`; the shoulder is where the drum's tangent
+/// there meets the flat's line, and the weight the sine of half the angle
+/// at the shoulder. The region between the conic, the drum's arc back to
+/// the crease and the flat is integrated by Green's theorem, the rational
+/// arc's `x y' - y x'` by Gauss-Legendre in 64 pieces.
+fn wide_drum_taken(on_flat: f64, on_drum: f64) -> f64 {
+    let r = 5.0_f64;
+    let crease = 4.0_f64.atan2(-3.0);
+    let th = crease - on_drum / r;
+    let p0 = (-3.0, 4.0 - on_flat);
+    let p2 = (r * th.cos(), r * th.sin());
+    let along = (-3.0 - p2.0) / -th.sin();
+    let shoulder = (-3.0, along.mul_add(th.cos(), p2.1));
+    let (u, v) = (
+        (p0.0 - shoulder.0, p0.1 - shoulder.1),
+        (p2.0 - shoulder.0, p2.1 - shoulder.1),
+    );
+    let cos = (u.0 * v.0 + u.1 * v.1) / (u.0.hypot(u.1) * v.0.hypot(v.1));
+    let w = ((1.0 - cos) * 0.5).sqrt();
+    let swept = |t: f64| {
+        let (b0, b1, b2) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t);
+        let (d0, d1, d2) = (-2.0 * (1.0 - t), 2.0 * w * (1.0 - 2.0 * t), 2.0 * t);
+        let s = b0 + b1 + b2;
+        let ds = d0 + d1 + d2;
+        let nx = b0 * p0.0 + b1 * shoulder.0 + b2 * p2.0;
+        let ny = b0 * p0.1 + b1 * shoulder.1 + b2 * p2.1;
+        let dnx = d0 * p0.0 + d1 * shoulder.0 + d2 * p2.0;
+        let dny = d0 * p0.1 + d1 * shoulder.1 + d2 * p2.1;
+        let (x, y) = (nx / s, ny / s);
+        let (dx, dy) = ((dnx * s - nx * ds) / (s * s), (dny * s - ny * ds) / (s * s));
+        x * dy - y * dx
+    };
+    let nodes = [
+        (-0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+        (-0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
+        (-0.525_532_409_916_329, 0.313_706_645_877_887_3),
+        (-0.183_434_642_495_649_8, 0.362_683_783_378_362),
+        (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+        (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+        (0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
+        (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+    ];
+    let mut conic = 0.0;
+    for k in 0..64 {
+        let (a, b) = (f64::from(k) / 64.0, f64::from(k + 1) / 64.0);
+        for (x, wt) in nodes {
+            conic += wt * (b - a) * 0.5 * swept((b - a).mul_add(x, a + b) * 0.5);
+        }
+    }
+    let arc = r * r * (crease - th);
+    let flat = (-3.0_f64).mul_add(p0.1, -4.0 * p0.0);
+    (0.5 * (conic + arc + flat)).abs()
+}
+
+/// [`wide_drum`]'s convex ruling asked 0.5 down the flat and 1 round the
+/// drum per unit of scale, the drum's leg turning past a quarter turn
+/// (5 pi / 2 = 7.854). The faces' tangents still meet in front of the
+/// crease up to the scale `5 atan2(4, -3)` (about 11.0715), where the
+/// drum's contact reaches (5, 0) and its tangent runs parallel to the
+/// flat, and the conic keeps inside the drum's circle all the way. The
+/// band builds valid on both sides of the quarter turn, tangent to both
+/// faces, of the section's area over the drum's height; past the shoulder
+/// it is refused by name.
+#[test]
+fn a_convex_ruling_builds_past_a_quarter_turn_until_its_shoulder() {
+    let shoulder = 5.0 * 4.0_f64.atan2(-3.0);
+    let section = 25.0 * (-0.6_f64).acos() + 12.0;
+    for scale in [5.0, 9.0, 10.5, 11.0] {
+        let (mut m, s, side, flat) = wide_drum();
+        let built = wide_drum_round(&mut m, &s, &side, &flat, 0.5 * scale, scale)
+            .unwrap_or_else(|e| panic!("scale {scale}: {e}"));
+        let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
+        assert!(
+            diagnosis.is_valid(),
+            "scale {scale}: {:?}",
+            diagnosis.problems
+        );
+        let exact = 4.0 * (section - wide_drum_taken(0.5 * scale, scale));
+        let v = volume(&m, &built.shape);
+        assert!(
+            (v - exact).abs() <= 1e-8,
+            "scale {scale}: volume {v} against the exact {exact}"
+        );
+        for (_, tangency) in &contacts(&m, &built.shape) {
+            assert!(
+                tangency.abs() <= 1e-7,
+                "scale {scale}: meets at {tangency} rad"
+            );
+        }
+    }
+    let (mut m, s, side, flat) = wide_drum();
+    let scale = shoulder * 1.001;
+    let message = wide_drum_round(&mut m, &s, &side, &flat, 0.5 * scale, scale)
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        message.contains("do not meet in front of the crease"),
+        "{message}"
+    );
+}
+
+/// The largest pair on [`wide_drum`]'s convex ruling asked 0.5 down the
+/// flat and 1 round the drum: the shoulder's scale `5 atan2(4, -3)`, past
+/// the quarter turn. The answer builds valid, and a scale a hundredth past
+/// it is refused.
+#[test]
+fn the_largest_pair_on_a_convex_ruling_past_a_quarter_turn_is_its_shoulder() {
+    let want = 5.0 * 4.0_f64.atan2(-3.0);
+    let (mut m, s, side, flat) = wide_drum();
+    let largest = ogeom_fillet::BlendRequest::new()
+        .edge(side.clone(), wide_drum_section(&flat, 0.5, 1.0))
+        .largest(&m, &s, ogeom_fillet::Vary::Scale, 100.0, T)
+        .unwrap()
+        .expect("a pair fits");
+    assert!(
+        (largest - want).abs() <= 1e-4 * want,
+        "the largest scale {largest}, not {want}"
+    );
+    for (factor, fits) in [(1.0, true), (1.01, false)] {
+        let built = wide_drum_round(
+            &mut m,
+            &s,
+            &side,
+            &flat,
+            0.5 * largest * factor,
+            largest * factor,
+        );
+        assert_eq!(built.is_ok(), fits, "scale {}", largest * factor);
+        if let Ok(built) = built {
+            let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
+            assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+        }
+    }
+}
+
 /// How far a square corner's conic section of legs `a` along one face and
 /// `b` along the other, of weight `w`, stands off the first face at `u`
 /// along it from the crease: the corner's depth there, 0 past `a`. Read
