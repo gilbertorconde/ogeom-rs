@@ -178,17 +178,21 @@ fn slot(m: &mut Model, w: f64) -> Shape {
 
 /// [`slot`], the slot `depth` deep.
 fn slot_deep(m: &mut Model, w: f64, depth: f64) -> Shape {
+    slot_walls(m, w, depth, depth)
+}
+
+/// [`slot`], its wall at `y = 10` `near` high and the other `far` high.
+fn slot_walls(m: &mut Model, w: f64, near: f64, far: f64) -> Shape {
     let (y0, y1) = (10.0, 10.0 + w);
-    let top = FLOOR + depth;
     let section = [
         (0.0, 0.0),
         (30.0, 0.0),
-        (30.0, top),
-        (y1, top),
+        (30.0, FLOOR + far),
+        (y1, FLOOR + far),
         (y1, FLOOR),
         (y0, FLOOR),
-        (y0, top),
-        (0.0, top),
+        (y0, FLOOR + near),
+        (0.0, FLOOR + near),
     ];
     let n = section.len();
     let mut points: Vec<Point> = section
@@ -638,18 +642,190 @@ fn the_reference_reproduces_the_closed_forms() {
     }
 }
 
+/// Where the ball resting on the floor and on the top edge of a wall `h`
+/// high (below the radius) touches the floor, out from the wall: its
+/// centre stands `R` up and `R` from the edge.
+fn low_reach(h: f64) -> f64 {
+    (R * R - (R - h).powi(2)).sqrt()
+}
+
+/// That wall's section height `x` out from it: under the ball's arc, which
+/// passes the top edge and touches the floor at [`low_reach`].
+fn low_section(h: f64, x: f64) -> f64 {
+    let d = low_reach(h);
+    if x >= d {
+        return 0.0;
+    }
+    R - (R * R - (x - d).powi(2)).sqrt()
+}
+
+/// The union of the two walls' sections across a slot `w` wide, walls `a`
+/// and `b` high, in closed form; and where the two arcs cross (out from
+/// the first wall, up from the floor). The two balls' centres stand `R`
+/// up, so their arcs cross midway between them, `delta` from each, and
+/// `R d - G(d)` is the area under one arc, `G` the integral of
+/// `sqrt(R^2 - u^2)`.
+fn low_slot(w: f64, a: f64, b: f64) -> (f64, (f64, f64)) {
+    let g = |u: f64| (u * (R * R - u * u).sqrt() + R * R * (u / R).asin()) / 2.0;
+    let under = |d: f64| R.mul_add(d, -g(d));
+    let (da, db) = (low_reach(a), low_reach(b));
+    let delta = (da + db - w) / 2.0;
+    let crossing = (da - delta, R - (R * R - delta * delta).sqrt());
+    (under(da) + under(db) - 2.0 * under(delta), crossing)
+}
+
 #[test]
-fn a_slot_shallower_than_the_radius_is_refused_by_name() {
-    // The walls end inside the bands' room: the request goes on to the
-    // engine, which refuses it by name.
+fn the_low_wall_reference_holds_its_pieces() {
+    for (w, a, b) in [(6.0, 3.0, 3.0), (5.0, 2.0, 3.5)] {
+        let (area, (x, z)) = low_slot(w, a, b);
+        let (fa, fb) = (|x: f64| low_section(a, x), |x: f64| low_section(b, w - x));
+        // Each arc passes its wall's top edge and touches the floor flat.
+        assert!((fa(0.0) - a).abs() < 1e-12 && (fb(w) - b).abs() < 1e-12);
+        let d = low_reach(a);
+        assert!(fa(d - 1e-6) < 1e-11);
+        // The arcs cross where the closed form says.
+        assert!((fa(x) - z).abs() < 1e-12 && (fb(x) - z).abs() < 1e-12);
+        // The union's area: the taller section integrated across, either
+        // side of the crossing, where each is smooth. A wall near the
+        // radius high leaves its arc steep at the wall: 200 points.
+        let direct = plain(fa, 0.0, x, 200) + plain(fb, x, w, 200);
+        println!("low slot {w} wide, walls {a} and {b}: {area:.15} against {direct:.15}");
+        assert!((area - direct).abs() < 1e-12, "{area} {direct}");
+    }
+}
+
+/// The round of both walls of a slot `w` wide whose walls `a` and `b` high
+/// are lower than the radius, checked against [`low_slot`]: valid and
+/// closed, the floor and both walls buried, each round meeting its wall's
+/// top face at the edge at the angle of its ball's normal there, and the
+/// two rounds crossing on the line [`low_slot`] gives.
+fn check_low(w: f64, a: f64, b: f64) {
     let mut m = Model::new();
-    let s = slot_deep(&mut m, 6.0, 3.0);
+    let s = slot_walls(&mut m, w, a, b);
     let edges = rim(&m, &s);
     assert_eq!(edges.len(), 2);
-    let why = fillet_edges(&mut m, &s, &edges, R, T)
+    let before = volume(&m, &s);
+    let built = BlendRequest::new()
+        .round(edges, R)
+        .build(&mut m, &s, T)
+        .unwrap();
+    assert!(valid(&m, &built.shape), "the result checks invalid");
+    let shell = explore_unique(&m, &built.shape, ShapeType::Shell).unwrap();
+    assert!(ogeom_algo::is_shell_closed(&m, &shell[0]).unwrap());
+    let added = volume(&m, &built.shape) - before;
+    let (area, (x, z)) = low_slot(w, a, b);
+    let expected = area * 20.0;
+    assert!(!floor_left(&m, &built.shape), "the floor is left");
+    // Every face of the result: no wall of the slot is left.
+    for f in explore_unique(&m, &built.shape, ShapeType::Face).unwrap() {
+        if let SurfaceGeometry::Plane(p) = surface_of(&m, &f) {
+            let o = p.plane().frame().origin();
+            let n = p.plane().normal().vector();
+            let wall = n.cross(Vector::Y).magnitude() < 1e-9
+                && ((o.y - 10.0).abs() < 1e-9 || (o.y - 10.0 - w).abs() < 1e-9);
+            assert!(!wall, "a wall of the slot is left");
+        }
+    }
+    // The edges between a round and a top face, and between the rounds.
+    let (mut kink, mut kinks, mut crease, mut creases) = (0.0_f64, 0, 0.0_f64, 0);
+    for e in explore_unique(&m, &built.shape, ShapeType::Edge).unwrap() {
+        let faces = ancestors_of(&m, &built.shape, &e, ShapeType::Face).unwrap();
+        let [fa, fb] = &faces[..] else {
+            continue;
+        };
+        let (sa, sb) = (surface_of(&m, fa), surface_of(&m, fb));
+        let round = |g: &SurfaceGeometry| matches!(g, SurfaceGeometry::Cylinder(c) if (c.cylinder().radius() - R).abs() < 1e-9);
+        let (c, (lo, hi)) = ogeom_algo::placed_edge_curve(&m, &e, T).unwrap().unwrap();
+        let points: Vec<Point> = (1..20)
+            .map(|k| c.point_at(lo + (hi - lo) * f64::from(k) / 20.0, T).unwrap())
+            .collect();
+        let normal = |g: &SurfaceGeometry, p: Point| -> Vector {
+            let foot = ogeom_geom::project::project_on_surface(g, p, 16, T).unwrap();
+            let (u, v) = foot.parameters;
+            g.normal_at(u, v, T).unwrap().vector()
+        };
+        if round(&sa) && round(&sb) {
+            creases += 1;
+            for p in &points {
+                crease = crease.max((p.y - 10.0 - x).abs().max((p.z - FLOOR - z).abs()));
+            }
+            continue;
+        }
+        let top = match (&sa, &sb) {
+            (g, SurfaceGeometry::Plane(p)) | (SurfaceGeometry::Plane(p), g) if round(g) => {
+                p.plane().normal().vector().cross(Vector::Z).magnitude() < 1e-9
+            }
+            _ => false,
+        };
+        if !top {
+            continue;
+        }
+        kinks += 1;
+        for p in &points {
+            let h = p.z - FLOOR;
+            let want = ((R - h) / R).acos();
+            let angle = normal(&sa, *p)
+                .dot(normal(&sb, *p))
+                .abs()
+                .clamp(0.0, 1.0)
+                .acos();
+            kink = kink.max((angle - want).abs());
+        }
+    }
+    println!(
+        "low slot {w} wide, walls {a} and {b}: fill {added:.9}, reference {expected:.9}, \
+         error {:.1e}; kink off its closed form by {kink:.1e} rad over {kinks} edges; \
+         crease off its line by {crease:.1e} over {creases} edges",
+        (added - expected).abs()
+    );
+    assert!(
+        (added - expected).abs() < 1e-9,
+        "fill {added} against {expected}"
+    );
+    assert!(kinks == 2 && kink < 1e-9, "kinks {kinks}, off by {kink}");
+    assert!(
+        creases == 1 && crease < 1e-9,
+        "creases {creases}, off by {crease}"
+    );
+}
+
+#[test]
+fn a_slot_shallower_than_the_radius_rounds_on_its_walls_top_edges() {
+    check_low(6.0, 3.0, 3.0);
+}
+
+#[test]
+fn a_slot_whose_walls_are_low_and_unequal_rounds_on_both_top_edges() {
+    check_low(5.0, 2.0, 3.5);
+}
+
+#[test]
+fn a_shallow_slot_needs_a_narrow_passage_strategy() {
+    let mut m = Model::new();
+    let s = slot_deep(&mut m, 6.0, 3.0);
+    let why = refusal(&mut m, &s, narrow_off());
+    assert!(
+        why.contains("every narrow-passage strategy is off"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_shallow_slot_narrower_than_its_rounds_reach_is_refused_by_name() {
+    // The walls 3 high: each ball touches the floor 3.87 out, past the far
+    // wall 3 away. The request goes on to the engine, which refuses it by
+    // name.
+    let mut m = Model::new();
+    let s = slot_deep(&mut m, 3.0, 3.0);
+    let edges = rim(&m, &s);
+    assert_eq!(edges.len(), 2);
+    let why = BlendRequest::new()
+        .round(edges, R)
+        .build(&mut m, &s, T)
         .expect_err("refused by name")
         .to_string();
-    assert!(why.contains("radius 4") || why.contains("blend"), "{why}");
+    println!("slot 3 wide, walls 3 high: {why}");
+    assert!(why.contains("a blend of radius 4"), "{why}");
 }
 
 /// `fillet_edges_overflow` on the slot `w` wide, run on its own thread

@@ -2043,8 +2043,13 @@ of one's length only (a pocket narrow up to a step). Walls leaning from \
 square to the floor are built by the engine as the same union. A band \
 may cross a thin rib into the air behind it where the rib's far wall is \
 parallel to the band's wall and has its own band spanning it, which then \
-holds all that comes out. A band that would cross a thin wall into air \
-beyond otherwise, walls lower than the radius, a curved floor, an elliptic corner whose radius of curvature \
+holds all that comes out. A through slot whose two facing walls stand \
+lower than the radius is built where each wall's ball (resting on the \
+floor and on the wall's top edge) touches the floor short of the far wall \
+and the two sections meet over the floor: each round meets its wall's top \
+face at that edge at a kink, the walls and the floor are buried, and the \
+two rounds meet in a G0 crease. A band that would cross a thin wall into air \
+beyond otherwise, other walls lower than the radius, a curved floor, an elliptic corner whose radius of curvature \
 reaches the radius somewhere, or a corner surface other than a circular \
 or elliptic cylinder go on to the engine, which refuses them by name. A passage that the strategies \
 switched on do not take is refused by name. The other round \
@@ -2159,7 +2164,11 @@ tests = [
     "crates/ogeom-fillet/tests/narrow_passage.rs::a_pocket_whose_corners_are_kinked_arcs",
     "crates/ogeom-fillet/tests/narrow_passage.rs::each_strategy_off_passes_a_blend_made_passage_on",
     "crates/ogeom-fillet/tests/narrow_passage.rs::a_kinked_corner_needs_whole_face_or_partial_face",
-    "crates/ogeom-fillet/tests/narrow_passage.rs::a_slot_shallower_than_the_radius_is_refused_by_name",
+    "crates/ogeom-fillet/tests/narrow_passage.rs::a_slot_shallower_than_the_radius_rounds_on_its_walls_top_edges",
+    "crates/ogeom-fillet/tests/narrow_passage.rs::a_slot_whose_walls_are_low_and_unequal_rounds_on_both_top_edges",
+    "crates/ogeom-fillet/tests/narrow_passage.rs::a_shallow_slot_needs_a_narrow_passage_strategy",
+    "crates/ogeom-fillet/tests/narrow_passage.rs::a_shallow_slot_narrower_than_its_rounds_reach_is_refused_by_name",
+    "crates/ogeom-fillet/tests/narrow_passage.rs::the_low_wall_reference_holds_its_pieces",
     "crates/ogeom-fillet/tests/narrow_passage.rs::a_pocket_narrow_over_part_of_a_wall_rounds_through_its_step",
     "crates/ogeom-fillet/tests/narrow_passage.rs::a_through_slot_no_wider_than_the_radius",
     "crates/ogeom-fillet/tests/narrow_passage.rs::a_narrow_pocket_whose_walls_meet_at_other_angles",

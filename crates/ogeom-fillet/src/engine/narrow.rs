@@ -25,7 +25,9 @@
 //! section entering the solid through a wall never comes out into air
 //! again but through a thin rib's far wall whose own band, parallel and
 //! spanning that wall, holds all that comes out, the fuses add no more
-//! than the pieces hold, and the result is valid.
+//! than the pieces hold, and the result is valid. Walls lower than the
+//! radius are built only as [`low`] reads them: a through slot's two facing
+//! walls, each band's arc running from the floor up to its wall's top edge.
 
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -39,6 +41,8 @@ use super::curved::{Curved, read};
 use super::overflow::{arc, segment};
 use super::trimmed::{faces_of, outward};
 use super::{Id, id};
+
+mod low;
 
 /// Which narrow-passage strategy a passage needs at the least. Each
 /// strategy takes what the ones before it take.
@@ -77,6 +81,9 @@ struct Band {
     /// The planes its prism is cut by, at the corners where it runs on to
     /// a wall not square to it: a point and the wall's normal into the air.
     trims: Vec<(Point, Vector)>,
+    /// The wall's height where it is lower than the radius: the ball rests
+    /// on the floor and on the wall's top edge (see [`low`]).
+    top: Option<f64>,
 }
 
 /// A convex corner of the walls (the floor's rim turning outward): the
@@ -359,6 +366,12 @@ pub(crate) fn reach(
         rims.push(rim);
         walls.push(wall);
     }
+    // Walls lower than the radius: no band here stands as tall as the
+    // radius, so only the case `low` reads is built.
+    let pa = |k: usize| curved.points[&curved.edges[&ids[k]].ends.0];
+    if (0..walls.len()).any(|k| low::height(&curved, walls[k], pa(k), up) < radius - eps) {
+        return low::reach(model, &curved, &ids, edges, floor, &walls, up, radius, tol);
+    }
     // Which edges of the request meet at each vertex.
     let mut at: ogeom_core::FastMap<Id, Vec<usize>> = ogeom_core::FastMap::default();
     for (k, rim) in rims.iter().enumerate() {
@@ -522,6 +535,7 @@ pub(crate) fn reach(
             lead: ext,
             reaches,
             trims,
+            top: None,
         };
         band_of[k] = Some(bands.len());
         bands.push(band);
@@ -826,7 +840,10 @@ fn covers(
 
 /// The band's fill: its spandrel (the region between the wall, the floor
 /// and the round's quarter circle) swept along the band; the prism and
-/// its round face.
+/// its round face. Under a wall `h` high, lower than the radius, the arc
+/// runs from the floor up to the wall's top edge instead: it touches the
+/// floor `d = sqrt(h (2 r - h))` out, its centre `r` above that, and turns
+/// through `atan2(d, r - h)`.
 fn prism(
     model: &mut Model,
     band: &Band,
@@ -835,15 +852,22 @@ fn prism(
     tol: Tolerances,
 ) -> OgeomResult<Option<(Shape, Shape)>> {
     let e = band.start;
-    let on_floor = e + band.inward * r;
-    let on_wall = e + up * r;
-    let centre = e + (up + band.inward) * r;
+    let (out, rise, sweep) = match band.top {
+        Some(h) => {
+            let d = (h * 2.0f64.mul_add(r, -h)).sqrt();
+            (d, h, d.atan2(r - h))
+        }
+        None => (r, r, FRAC_PI_2),
+    };
+    let on_floor = e + band.inward * out;
+    let on_wall = e + up * rise;
+    let centre = on_floor + up * r;
     let corner = ogeom_algo::make_vertex(model, e).shape;
     let foot = ogeom_algo::make_vertex(model, on_floor).shape;
     let top = ogeom_algo::make_vertex(model, on_wall).shape;
     let (c0, r0) = segment(e, on_floor, tol)?;
     let first = ogeom_algo::make_edge_between(model, c0, r0, &corner, &foot, tol)?.shape;
-    let (c1, r1) = arc(centre, up.cross(band.inward), -up, r, FRAC_PI_2, tol)?;
+    let (c1, r1) = arc(centre, up.cross(band.inward), -up, r, sweep, tol)?;
     let round = ogeom_algo::make_edge_between(model, c1, r1, &foot, &top, tol)?.shape;
     let (c2, r2) = segment(on_wall, e, tol)?;
     let last = ogeom_algo::make_edge_between(model, c2, r2, &top, &corner, tol)?.shape;
