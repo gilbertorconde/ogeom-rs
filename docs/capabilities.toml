@@ -1860,6 +1860,10 @@ of a rim ending there in a plane through its axis, both convex or both \
 concave, and the third is left sharp, the two bands run to their end \
 faces and meet by intersection, their union cut or filled (a bevel's \
 ends square to it; an arc's band its section revolved over the arc). \
+A convex arc may also end there in a plane parallel to the axis but off \
+it, turning into the arc's own turn (a drum's top cut by a flat short \
+of the axis): the material by the end then lies inside the meridians \
+at the arc's ends, so the same cut takes it. \
 Where a bevel and an asymmetric round on straight edges between planes \
 meet there, one cutting and the other filling, the bevel is cut first \
 and the round taken on what it left, its edge ending in the bevel's \
@@ -1876,7 +1880,9 @@ longer meet in front of the crease (a drum's leg turned until its \
 tangent runs parallel to the flat: a quarter round a half drum, further \
 round a drum cut beyond its axis; a concave drum's tangent crossing \
 the other face's line past its contact). Refused by name: two bands meeting where a third edge is left \
-sharp when either is curved other than as above, a bevel's prism ends at \
+sharp when either is curved other than as above (an elliptic or other \
+curved edge; an arc whose end plane turns away from the arc, leans from \
+the axis, or bounds a fill), a bevel's prism ends at \
 a face not square to it, or one cuts and the other fills where either is \
 curved or the sharp edge is concave; a fill at a concave edge's end \
 meeting a face that is not a plane, a cylinder or a sphere, or a sphere \

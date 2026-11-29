@@ -3093,6 +3093,57 @@ it by less than 3e-12. Measured: constant within 1.5e-10, asserted to
 1e-11. Valid, tangent to top and slab within 1e-7, the same solid to the
 bit whichever face is named.
 
+### Amendment: a rim's arc ending off the axis beside an edge left sharp (#1237)
+
+Amendment "asymmetric rounds' last leftovers" ends a round on a rim's
+arc, beside an edge left sharp, in the meridians at the arc's ends, and requires each face
+following the rim at the vertex to be a plane through the axis. Item 14
+of #1237 asks for other curved edges there. The first one with a sound
+reference is a plane parallel to the axis but off it. No new rule:
+amendment "a rim arc ending obliquely on a flat" ends an arc by running
+its band on past the end and trimming it by the end face's plane, kept
+on the arc's side. Mainstream CAD documents the same for a round meeting
+another band at a sharp edge: each band runs to its end faces and the
+two meet by intersection.
+
+- **Built**: a round on the arc, circular or asymmetric, cut away, where
+  each following plane is parallel to the axis and a step from the
+  vertex toward the axis leaves the material (the plane's outward normal
+  does not point along the radial out to the vertex). The plane then
+  turns into the arc's own turn: on a drum's top cut by a flat at
+  `x = c > 0`, the top's corner at each vertex is acute. Each point of
+  the material within the band's reach of the rim lies inside the
+  meridians at the arc's ends, since a line's polar angle is monotone
+  and moves into the arc from the vertex. So the band over the arc's own
+  turn is the run-on band trimmed by the plane, and no run-on is built.
+  The straight band beside it stops square at the vertex: the drum
+  curves back inside its square end, as it does where the flat holds the
+  axis.
+- **Refused by name**, each pinned:
+  - a plane parallel to the axis that turns away from the arc (the flat
+    past the axis): the material by the ends stands past the meridians
+    and past the straight band's square end, so both bands would have
+    to run on, and a cut band runs on only to planes;
+  - a plane leaning from the axis;
+  - a fill (a cut drum's foot on a plate): past the flat off the axis
+    the arc's run-on would stand against no wall, beside the sharp
+    upright, and no reference settles that fill;
+  - an elliptic or other curved edge, as before;
+  - a bevel beside such an arc: its prism stops square at the drum, as
+    before.
+
+**Oracle** (`tests/rim_arc_sharp_vertex.rs`): the drum of radius 5 and
+height 4 cut by the flat `x = 1.5`, the top's arc and straight edge
+rounded, the uprights sharp. Both bands hang from the top, so the solid
+loses the deeper of their two depths under each point of the top's
+circular segment, the straight band's at the distance from the flat and
+the arc's at the distance in from the rim, integrated over the segment
+split where either contact or their crossing runs. The segment's own
+area and first moment are closed forms. Asymmetric arc with a round or
+an asymmetric straight band, and a circular arc with an asymmetric one,
+each in either order: volume within 2.2e-9 and centre's x within 3.4e-11,
+asserted to 1e-8 and 1e-10.
+
 ### Amendment: overflow handling
 
 A round often runs into geometry that is not one of its own two faces: an
