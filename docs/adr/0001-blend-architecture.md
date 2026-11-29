@@ -4442,9 +4442,10 @@ checks against the sampled reference.
   the drum within 1e-5 rad of tangent, and the pocket's rim is kept on
   its circle within 1e-9 over every foot. The test tolerance is 1e-9.
 - Hold edge at the end off holds it the same (the held stretch lies
-  inside the band). Hold edge off goes on to trim through, which refuses
-  this part by name, as before; with trim through off too, it is refused
-  naming hold edge.
+  inside the band). Hold edge off goes on to trim through, which builds
+  the band run on over the pocket's mouth (amendment "a ruled seat carried
+  out over an opening"); with trim through off too, it is refused naming
+  hold edge.
 - Still with trim through, each pinned to give the same as hold edge
   off: feet that never reach the end face (a top's edge bending at
   `(18, 2.5)` down to 0.4 behind the front at the end); a held edge
@@ -5974,6 +5975,65 @@ cut at `x = -3`, legs 0.5 and 1 per unit of scale, elliptical.
 | band against its faces along its contacts | 0 rad | 1e-7 rad |
 | largest scale against `5 atan2(4, -3)`, relative | 5.4e-5 | 1e-4 |
 | refusal at 1.001 times the shoulder | "do not meet in front of the crease" | by name |
+
+### Amendment: a ruled seat carried out over an opening (#1377)
+
+A straight edge between a plane and a drum along it (a cylinder whose
+axis runs along the edge) was built where its end faces stood square to
+it, and refused where they leaned, the routes for a ruled seat ending its
+band in the sections square to the edge. Where the ball's contact fell in
+an opening of its face (a bore's mouth in the drum), the ruled seat's own
+check refused it as "touches outside its face", while the general check
+lets a band run on over an opening and refuses only a contact in the
+material.
+
+- **Rule: carried out.** Where no other route builds such an edge and
+  both its ends run out of the solid (a point half a radius past the end,
+  a tenth of a radius into the corner, stands outside it), its band is
+  carried on past both ends and the faces it meets there trim it, as
+  amendment "M5e" carries a straight crease between planes out. The
+  band's section is the same all along, so the tool is the spandrel's
+  prism (`engine/ruling_out.rs`), cut from the solid as it stands. It
+  must meet the solid in one piece, and its section's side off the drum
+  must clear the drum.
+- **Rule: over an opening.** Along the edge, every way from the edge to a
+  contact across its face runs on the solid's boundary or in air. A way
+  in air is a contact in an opening: the band runs on over it, and the
+  cut keeps what lies in the solid. This is trim through's construction
+  (amendment "overflow handling"), so with trim through off a band
+  changing the bore's face is refused by name as amendment "trim through
+  holds per blend" reads it. A way in the material (a boss standing on
+  the face) would cut under it, and the route declines; so does a seat
+  where no station holds both ways whole.
+- **The ruled seat's check.** The station check of a ruled seat follows
+  the general one: a contact off its face on the solid's boundary stands
+  on the face it ran on to, one in air cuts that station off, one in the
+  material is refused, and a seat no station holds is refused.
+- **Order.** The route is tried after the routes that build a ruled seat
+  between square end faces, so those keep their construction.
+
+**Oracle** (`tests/hold_edge_on_drum.rs`, `tests/hold_edge_ends.rs`).
+Independent of the construction: the cut is the spandrel's section
+between the top, the drum and the ball's arc, each height's width (or
+each section's area and first moment) times its run between the end
+planes, less the opening's chord over the section, which the opening had
+already taken. Integrated by Gauss-Legendre of 24 and 48 points in
+substitutions that take each square root's end, the bound their
+difference. Self-checks: the sampled band matches its closed form, and on
+square ends the bored reference matches the square part's.
+
+| case (r 4, hold edge off) | cut away (built) | reference | error | bound |
+|---|---|---|---|---|
+| drum part 30 long of amendment "hold edge, a held edge on a drum", ends `x = 0.3 z` and `x = 30 + 0.3 z` | 31.537901423 | 31.537901423 | 3.1e-12 | 2.5e-14 |
+| the same, bored r 2 along `y` about `(x, z) = (15, -4.5)`, the contact in the bore's mouth over `x = 14.20 .. 15.80` | 31.537797486 | 31.537797486 | 7.4e-13 | 2.5e-14 |
+| drum part with a pocket r 5 about `(x, y) = (15, 6.5)` in its top, ends `x = 0` and `x = 30 + 0.25 z`, the contact on the top in the pocket's mouth | 31.330851995 | 31.330851995 | 6.7e-12 | 7.1e-15 |
+
+- Each result is valid and closed and holds the band's exact cylinder.
+- Hold edge on gives the same solid as hold edge off on the leaning bored
+  part. With trim through off, the bored one is refused naming trim
+  through; the unbored one builds.
+- A boss on the drum under the contact is refused, not built.
+- Each test holds the error within 1e-9 plus the bound.
 
 ## 12. Acceptance corpus
 

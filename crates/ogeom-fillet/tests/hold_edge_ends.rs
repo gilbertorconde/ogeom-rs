@@ -110,6 +110,12 @@ fn drum(m: &mut Model, (k0, k1): (f64, f64)) -> Shape {
 /// coordinates about the ball's centre, Gauss-Legendre of `n` points over
 /// each side of the direction to the edge (the top's side, the drum's).
 fn band_moment(n: usize) -> f64 {
+    band_section(n).1
+}
+
+/// The band's section on the drum part, its area and its first moment
+/// `∫ z dA`, as [`band_moment`] reads them.
+fn band_section(n: usize) -> (f64, f64) {
     let (ay, az, ar) = DRUM;
     let rho = ar - R;
     // The band's centre: `R` under the top, `rho` from the drum's axis, on
@@ -129,17 +135,46 @@ fn band_moment(n: usize) -> f64 {
         top.min(drum)
     };
     let g = gauss(n);
-    let mut sum = 0.0;
+    let (mut area, mut moment) = (0.0, 0.0);
     for (a, b) in [(to_top, to_edge), (to_edge, to_drum)] {
         let h = 0.5 * (b - a);
         for (x, w) in &g {
             let th = a + h * (x + 1.0);
             let d = reach(th);
             let inner = cz * (d * d - R * R) / 2.0 + th.sin() * (d.powi(3) - R.powi(3)) / 3.0;
-            sum += w * h * inner;
+            area += w * h * (d * d - R * R) / 2.0;
+            moment += w * h * inner;
         }
     }
-    sum
+    (area, moment)
+}
+
+/// The volume trim through cuts away from the drum part between the ends
+/// `x = k0 z` and `x = 30 + k1 z`: the band's section run between the end
+/// planes, `30 A + (k1 - k0) ∫ z dA`, less what the pocket had already
+/// taken. The pocket reaches below the band, so over each `y` of the band's
+/// section past the pocket's rim it takes the pocket's chord along `x`
+/// times the section's column there, from the ball's arc up to the top.
+/// That is integrated in `y = py - pr cos p`, which takes the chord's
+/// square root's end.
+fn trim_through_reference(n: usize, (k0, k1): (f64, f64)) -> f64 {
+    let (ay, az, ar) = DRUM;
+    let (_, py, pr) = POCKET;
+    let (area, moment) = band_section(n);
+    let cy = ay - ((ar - R).powi(2) - (R + az).powi(2)).sqrt();
+    let column = |y: f64| R - (R * R - (y - cy).powi(2)).sqrt();
+    let to = ((py - cy) / pr).acos();
+    let g = gauss(n);
+    let h = 0.5 * to;
+    let taken: f64 = g
+        .iter()
+        .map(|(x, w)| {
+            let p = h * (x + 1.0);
+            let y = py - pr * p.cos();
+            w * h * 2.0 * pr * p.sin() * column(y) * pr * p.sin()
+        })
+        .sum();
+    30.0 * area + (k1 - k0) * moment - taken
 }
 
 /// Gauss-Legendre nodes and weights on [-1, 1], by Newton on the
@@ -308,12 +343,15 @@ fn hold_edge_runs_the_round_on_past_a_leaning_end_on_a_drum() {
 
 /// The options on the leaning drum: hold edge at the end off still holds
 /// the rim (the held stretch lies inside the band); hold edge off goes on
-/// to trim through, which refuses this part by name, as before; with trim
-/// through off too, it is refused naming hold edge.
+/// to trim through, whose band runs on over the pocket's mouth, where its
+/// contact on the top falls, and past both ends until the end faces trim
+/// it, kept where it lies in the solid; with trim through off too, it is
+/// refused naming hold edge.
 #[test]
 fn a_leaning_end_on_a_drum_follows_the_options() {
+    let leans = (0.0, 0.25);
     let mut m = Model::new();
-    let s = drum(&mut m, (0.0, 0.25));
+    let s = drum(&mut m, leans);
     let edge = front_edge(&m, &s);
     let before = volume(&m, &s);
     let held = fillet_edges(&mut m, &s, &edge, R, T).unwrap().shape;
@@ -324,10 +362,25 @@ fn a_leaning_end_on_a_drum_follows_the_options() {
     assert!((before - volume(&m, &same.shape) - held).abs() < 1e-9);
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let through = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap();
+    let found = ogeom_algo::check(&m, &through.shape, T).unwrap();
+    assert!(found.is_valid(), "{:?}", found.problems);
+    for shell in explore_unique(&m, &through.shape, ShapeType::Shell).unwrap() {
+        assert!(ogeom_algo::is_shell_closed(&m, &shell).unwrap(), "closed");
+    }
+    let got = before - volume(&m, &through.shape);
+    let (coarse, fine) = (
+        trim_through_reference(24, leans),
+        trim_through_reference(48, leans),
+    );
+    let bound = (fine - coarse).abs();
+    eprintln!(
+        "trim through: cut away {got:.9}, reference {fine:.9}, bound {bound:.1e}, error {:.1e}",
+        (got - fine).abs()
+    );
     assert!(
-        err.to_string().contains("touches outside its face"),
-        "{err}"
+        (got - fine).abs() < 1e-9 + bound,
+        "cut away {got} against the reference {fine} (within {bound})"
     );
     off.trim_through = false;
     let err = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();

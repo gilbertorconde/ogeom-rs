@@ -2039,7 +2039,12 @@ end) off and trim through off, a request hold edge would take is refused \
 by name. Trim through is the engine's own \
 construction (the round keeps its surface, the faces it reaches are \
 trimmed or extended), and where it does not build a request the request \
-is refused by name as before. With trim through off, a result with a blend changing a face it is not seated on (its edge's faces and those at its ends, whichever other edge of the request is seated there), or carrying a face on past its side over nothing, is refused by name, and so is a foot blend into round would take while it is off. Narrow passages (a concave zone tighter than the radius) take three \
+is refused by name as before. A straight edge between a plane and a drum \
+along it whose two ends run out of the solid is built by its band carried \
+on past both ends, the faces it meets there trimming it, leaning end faces \
+included; where the ball's contact falls in an opening of its face (a \
+bore's mouth) the band runs on over it, kept where it lies in the solid, \
+and a contact in the material is refused. With trim through off, a result with a blend changing a face it is not seated on (its edge's faces and those at its ends, whichever other edge of the request is seated there), or carrying a face on past its side over nothing, is refused by name, and so is a foot blend into round would take while it is off. Narrow passages (a concave zone tighter than the radius) take three \
 more switches, on by default and each taking what the cheaper ones take: \
 blend-made only, whole face, partial face. Built for a planar floor's rim \
 with planar walls square to it, joined at sharp corners of any angle (a \
