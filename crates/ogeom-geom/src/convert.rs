@@ -72,9 +72,15 @@ impl Curve {
     /// rational quadratic needs knot insertion at a parameter that has to be
     /// solved for, while building the arc directly is a closed form.
     ///
+    /// A circle's or ellipse's range past a full turn by no more than the
+    /// conic tells apart (the parametric confusion, or the confusion in
+    /// length along the major radius) is the closed conic; past that it is
+    /// refused.
+    ///
     /// # Errors
     ///
-    /// As [`Curve::to_bspline`].
+    /// As [`Curve::to_bspline`], and where a circle's or ellipse's range
+    /// covers it more than once.
     pub fn to_bspline_over(&self, range: (f64, f64), tol: Tolerances) -> OgeomResult<BSplineCurve> {
         let (lo, hi) = range;
         if !lo.is_finite() || !hi.is_finite() || hi <= lo + tol.parametric() {
@@ -202,13 +208,28 @@ fn conic_arc(
     to: f64,
     tol: Tolerances,
 ) -> OgeomResult<BSplineCurve> {
+    // A sweep past a full turn by no more than the conic tells apart, in
+    // parameter or in length along it, is the closed conic. A conic of no
+    // size (a cone's apex section) tells apart only the parameter.
     let sweep = to - from;
-    if sweep.abs() > TAU + tol.parametric() {
+    let excess = sweep.abs() - TAU;
+    let reach = major.max(minor);
+    let along = if reach > 0.0 {
+        tol.confusion() / reach
+    } else {
+        0.0
+    };
+    if excess > tol.parametric().max(along) {
         ogeom_bail!(
             Construction,
             "an arc of {sweep} radians covers the conic more than once"
         );
     }
+    let sweep = if excess > 0.0 {
+        TAU.copysign(sweep)
+    } else {
+        sweep
+    };
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -1040,6 +1061,26 @@ mod tests {
                 .unwrap()
                 .is_equal(backwards.point_at(FRAC_PI_2, T).unwrap(), T)
         );
+    }
+
+    #[test]
+    fn a_turn_past_full_by_less_than_the_conic_tells_apart_is_the_closed_conic() {
+        // A circle of radius 2 drawn from 0 to a hair past a full turn, the
+        // excess 2e-8 along it, under the confusion: the closed circle. The
+        // same excess on a circle of radius 100 runs 1e-6 along it and is a
+        // second lap.
+        let small: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 2.0, T).unwrap()).into();
+        let over = small.to_bspline_over((0.0, TAU + 1e-8), T).unwrap();
+        let closed = small.to_bspline_over((0.0, TAU), T).unwrap();
+        assert_eq!(over.control_points().len(), closed.control_points().len());
+        for (a, b) in over.control_points().iter().zip(closed.control_points()) {
+            assert!(a.point().is_equal(b.point(), T), "{a:?} against {b:?}");
+        }
+        assert!(deviation(&small, &over, 500) < 1e-12);
+        let large: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 100.0, T).unwrap()).into();
+        let err = large.to_bspline_over((0.0, TAU + 1e-8), T).unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+        assert!(small.to_bspline_over((0.0, TAU + 1e-3), T).is_err());
     }
 
     #[test]

@@ -572,3 +572,84 @@ fn a_slot_across_the_drum_goes_on_to_trim_through() {
     let edge = front_edge(&m, &s);
     as_with_hold_edge_off(&mut m, &s, &edge);
 }
+
+/// The volume trim through cuts away from the bored part: the band's
+/// section along the whole edge, less what of it the bore had already taken.
+/// Trim through runs the band as if the bore were not there and keeps the
+/// round where it lies in the solid, so the bore removes, besides what it
+/// removed before, the strip of the band's cut over its section: at height
+/// `z`, from the drum forward to the round, over the bore's chord. The chord
+/// is integrated in `z = bz + br sin t`, which takes the square root's end.
+fn trim_through_reference(n: usize) -> f64 {
+    let g = gauss(n);
+    let (ay, az, ar) = DRUM;
+    let (_, bz, br) = BORE;
+    let b = ball(0.0, false);
+    let round = |z: f64| b.centre.y - (R * R - (z - b.centre.z).powi(2)).sqrt();
+    let drum = |z: f64| ay - (ar * ar - (z - az).powi(2)).sqrt();
+    let from = ((b.foot.z - bz) / br).asin();
+    let taken = integral(&g, from, 0.5 * PI, |t| {
+        let (s, c) = t.sin_cos();
+        let z = bz + br * s;
+        2.0 * br * c * (round(z) - drum(z)) * br * c
+    });
+    band_section() * LEN - taken
+}
+
+/// With hold edge off, the rim on the drum goes to trim through: the band
+/// runs the edge's length and the bore trims it. The bore's face is a whole
+/// turn of a cylinder, its boundary drawn a hair past the turn in its chart.
+#[test]
+fn a_rim_on_the_drum_with_hold_edge_off_trims_through() {
+    let mut m = Model::new();
+    let s = part(&mut m, Some(BORE.0), 0.0);
+    let edge = front_edge(&m, &s);
+    let before = volume(&m, &s);
+    let mut off = Overflow::default();
+    off.hold_edge = false;
+    let built = BlendRequest::new()
+        .round(edge.clone(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap();
+
+    let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
+    assert!(found.is_valid(), "{:?}", found.problems);
+    for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {
+        assert!(ogeom_algo::is_shell_closed(&m, &shell).unwrap(), "closed");
+    }
+    assert!(!built.history.generated(&edge[0]).is_empty(), "the round");
+
+    let got = before - volume(&m, &built.shape);
+    let (coarse, fine) = (trim_through_reference(24), trim_through_reference(48));
+    let bound = (fine - coarse).abs();
+    eprintln!(
+        "cut away {got:.9}, reference {fine:.9}, bound {bound:.1e}, error {:.1e}",
+        (got - fine).abs()
+    );
+    assert!(
+        (got - fine).abs() < 1e-6 + bound,
+        "cut away {got} against the reference {fine} (within {bound})"
+    );
+}
+
+/// Between leaning ends, with hold edge off, the band's contact on the
+/// drum at the edge's middle falls in the bore's mouth, and trim through
+/// refuses it by name there.
+#[test]
+fn a_rim_on_the_drum_between_leaning_ends_with_hold_edge_off_is_refused_at_the_mouth() {
+    let mut m = Model::new();
+    let s = part(&mut m, Some(BORE.0), 0.3);
+    let edge = front_edge(&m, &s);
+    let mut off = Overflow::default();
+    off.hold_edge = false;
+    let err = BlendRequest::new()
+        .round(edge, R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("touches outside its face"),
+        "{err}"
+    );
+}
