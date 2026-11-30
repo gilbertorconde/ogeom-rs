@@ -4352,7 +4352,8 @@ that sphere meets `a`'s plane among the edges of its face there. It is
 built only where nothing but the faces already counted, the faces past
 every edge joining the two edges through the vertices where they stop, and
 the faces at those vertices stands within the box it can take up, that
-arc's points counted in the box. It passes over void, so the cut must take
+arc's points counted in the box. (The part "Hold edge, a shallow pocket" below
+also lets a pocket's floor stand there, clear of the tool.) It passes over void, so the cut must take
 the tool's volume within the solid (the common of the two), not its whole
 volume. The result must check valid and keep the held edges under every
 foot, as before.
@@ -4790,6 +4791,55 @@ rim stands within its fit's chordal tolerance of the balls' envelope.
   reaching the join or the held line's end face, a leaning end face, a
   hole through the wall within the band's contact on it, and a convex
   corner of radius 6 give the same as hold edge off.
+
+**Hold edge, a shallow pocket (#1237).** The parts above build the tool
+only where nothing but the faces they count stands within the box it can
+take up. That box runs down to the balls' centres, so a pocket whose
+floor lies above them was not held, though the region cut away at its
+corners dips well short of the floor: on the pocket of the part "Hold
+edge, two edges at once", 0.43 below the top at its front left corner.
+The rolling-ball papers [2] define the round by the balls alone; a face
+the region cut away never meets does not change it.
+
+- **A floor in the box (decision).** A plane facing as `a` does, wholly
+  behind `a`'s plane by more than the box's margin, may stand in the box
+  with its edges on the faces counted. Once the tool is built, it must
+  stand more than that margin from each such floor, and a vertex of the
+  floor must lie outside it. Then the cut is the one the deep pocket
+  gives.
+- **A floor the cut reaches (decision).** Where the tool meets the floor,
+  the ball would rest on it too, a seat these parts do not read. The
+  round is not held and the request goes on to trim through, as with
+  hold edge off.
+
+**What is built.** The parts above, with such floors in the box. Nothing
+else changes: the walls still trim the round at each jump, and the cut
+takes the tool's volume within the solid.
+
+**Oracle** (`tests/hold_edge_shallow_pocket.rs`). The definition sampled
+as in the part "Hold edge, two edges at once", the solid now the block
+less the pocket with its floor: each column of the cut is counted as far
+behind the front as the solid runs at its depth, and the columns are
+split where the floor stands. Self-check: the cut's depth at each of the
+pocket's front corners, read from the same definition, stands short of
+the floor.
+
+| case (r 4, block 30 long) | cut away (built) | reference | error | bound | worst G1 |
+|---|---|---|---|---|---|
+| pocket `(10, 2)`, `(20, 2.6)`, `(21.5, 10)`, `(8.5, 10)` sunk 1, two jumps | 92.927741790 | 92.927741752 | 3.8e-8 | 3.1e-7 | 3.2e-6 rad |
+| pocket r 5 about `(15, 7)` sunk 0.3, no jump | 96.443822407 | 96.443822276 | 1.3e-7 | 1.4e-11 | 1.7e-6 rad |
+
+The volume tolerance is 1e-6 plus the bound, as in the parts above.
+
+- Each result is valid and closed and holds the round in its history.
+  On the slanted pocket it holds one sphere patch per jump, and each rim
+  is kept on its line within 1e-9 from its first foot to its last.
+- The cut dips 0.43 and 0.18 below the top at the slanted pocket's front
+  corners. Sunk 0.3, that pocket's floor is reached, so it is not held:
+  with trim through on the result is the one hold edge off gives, and
+  with trim through off it is refused by name.
+- With hold edge and trim through off, the shallow pocket is refused
+  naming hold edge.
 
 ### Amendment: largest-size readings confirmed by the build (#1173)
 
