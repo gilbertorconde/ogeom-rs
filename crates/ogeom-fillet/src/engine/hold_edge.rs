@@ -14,10 +14,15 @@
 //! drum `a` (a cylinder whose axis runs along the edge, the solid inside
 //! it) and a plane `b`, the held edges any curves on the drum but circles,
 //! each held stretch short of the band's ends, the end faces square to the
-//! edge, no foot on a vertex and none jumping. On a cylinder the band's
-//! centres still lie on a line, and off the band a ball's centre rises
-//! round the axis on `b`'s offset, or beside a drum `a` runs along the
-//! plane's offset toward the drum. Each
+//! edge, no foot on a vertex and none jumping; or between a plane `a` and
+//! a cone `b` the edge is a ruling of, the solid inside it, with the same
+//! limits as on a drum. On a cylinder the band's centres still lie on a
+//! line, and off the band a ball's centre rises round the axis on `b`'s
+//! offset, or beside a drum `a` runs along the plane's offset toward the
+//! drum. Beside a cone they lie on the conic where the offsets meet, the
+//! band is fitted like the pieces off it, and off the band a ball's centre
+//! turns about the cone's axis on its offset to the first seat it meets.
+//! Each
 //! ball's arc runs from its contact on `b` to its foot, on its
 //! characteristic circle. Where the seat changes the ball touches both
 //! seats at once and the two offsets are tangent, so neighbouring pieces
@@ -79,6 +84,8 @@ const ACROSS: usize = 65;
 const SAMPLES: usize = 64;
 /// Stations along the edge where the ball's seat is read.
 const READINGS: usize = 1024;
+/// Steps along a ball's path round a cone's axis, read for its first seat.
+const RISE_STEPS: usize = 64;
 
 /// The curve of a sharp edge of `a`: a line through `at` along `along`,
 /// the circle of `radius` about `centre` in the plane square to `normal`,
@@ -426,8 +433,12 @@ struct Jump {
 
 /// A face beside the edge: a plane, or a cylinder whose axis runs along the
 /// edge, through `axis`, of `radius`, `sense` 1 where the solid lies inside
-/// it and -1 where it lies outside. With one of the two faces a plane the
-/// band's centres lie on a line along the edge.
+/// it and -1 where it lies outside, or, for `b` only, a cone the edge is a
+/// ruling of, the solid inside it: its apex, the unit axis along which the
+/// edge's nappe opens and its half angle. With one of the two faces a plane
+/// and the other a plane or a cylinder the band's centres lie on a line
+/// along the edge; beside a cone they lie on the conic where the two
+/// offsets meet.
 #[derive(Debug, Clone, Copy)]
 enum Front {
     Plane,
@@ -435,6 +446,11 @@ enum Front {
         axis: Point,
         radius: f64,
         sense: f64,
+    },
+    Cone {
+        apex: Point,
+        axis: Vector,
+        half: f64,
     },
 }
 
@@ -509,8 +525,22 @@ impl Hold {
         self.origin + self.along * x
     }
 
-    fn band(&self, x: f64) -> Point {
-        self.centre + self.along * x
+    /// The band's centre at `x` along the edge, in the plane square to the
+    /// edge there: on the line of the centres, or beside a cone on the
+    /// conic where the offsets meet.
+    fn band(&self, x: f64) -> Option<Point> {
+        match self.front {
+            Front::Cone { .. } => band_centre(
+                self.on_edge(x),
+                self.along,
+                self.na,
+                self.nb,
+                self.front,
+                self.radius,
+                0.0,
+            ),
+            Front::Plane | Front::Cylinder { .. } => Some(self.centre + self.along * x),
+        }
     }
 
     /// The outward normal of `b` at the point of it nearest `p`.
@@ -533,6 +563,11 @@ impl Hold {
                 let radial = q - self.along * q.dot(self.along);
                 radial * (sense / radial.magnitude())
             }
+            Front::Cone { apex, axis, half } => {
+                let q = p - apex;
+                let radial = q - axis * q.dot(axis);
+                radial * (half.cos() / radial.magnitude()) - axis * half.sin()
+            }
         }
     }
 
@@ -540,7 +575,8 @@ impl Hold {
     /// the cylinder along the radius through it.
     fn on_a(&self, p: Point) -> Point {
         match self.a_kind {
-            Front::Plane => p - self.na * (p - self.origin).dot(self.na),
+            // `a` is read as a plane or a drum, never a cone.
+            Front::Plane | Front::Cone { .. } => p - self.na * (p - self.origin).dot(self.na),
             Front::Cylinder { axis, radius, .. } => {
                 let hub = axis + self.along * (p - axis).dot(self.along);
                 let radial = p - hub;
@@ -555,7 +591,7 @@ impl Hold {
         let q = p - self.origin;
         let x = q.dot(self.along);
         match self.a_kind {
-            Front::Plane => (x, q.dot(self.across)),
+            Front::Plane | Front::Cone { .. } => (x, q.dot(self.across)),
             Front::Cylinder { axis, radius, .. } => {
                 let w = p - axis;
                 let radial = w - self.along * w.dot(self.along);
@@ -581,6 +617,22 @@ impl Hold {
     fn across_on(&self, kind: Front, from: Point, to: Point, tol: Tolerances) -> OgeomResult<Arc> {
         match kind {
             Front::Plane => segment(from, to, tol),
+            Front::Cone { apex, axis, half } => {
+                let Some(points) = cone_points(apex, axis, half, (from, to), self.along, 64) else {
+                    ogeom_core::ogeom_bail!(
+                        Construction,
+                        "no curve on the cone runs between the tool's points"
+                    );
+                };
+                let spline = ogeom_geom::fit::interpolate(
+                    &points,
+                    3,
+                    ogeom_geom::fit::Spacing::Chordal,
+                    tol,
+                )?;
+                let range = spline.domain();
+                Ok((Curve::BSpline(spline), range))
+            }
             Front::Cylinder { axis, radius, .. } => {
                 let hub = axis + self.along * (from - axis).dot(self.along);
                 let (u, w) = (from - hub, to - hub);
@@ -607,6 +659,10 @@ impl Hold {
     fn across_points(&self, kind: Front, from: Point, to: Point) -> Vec<Point> {
         match kind {
             Front::Plane => vec![from, to],
+            Front::Cone { apex, axis, half } => {
+                cone_points(apex, axis, half, (from, to), self.along, 8)
+                    .unwrap_or_else(|| vec![from, to])
+            }
             Front::Cylinder { axis, radius, .. } => {
                 let hub = axis + self.along * (from - axis).dot(self.along);
                 (0..=8)
@@ -640,13 +696,22 @@ impl Hold {
                 let w0 = if w0.dot(na) < 0.0 { -w0 } else { w0 };
                 (None, foot, v0, w0)
             }
+            // Round the cone's axis, at the centre's height along it: the
+            // circle stays on the cone's offset.
+            Front::Cone { apex, axis, .. } => {
+                let foot = apex + axis * (c - apex).dot(axis);
+                let v0 = c - foot;
+                let w0 = axis.cross(v0);
+                let w0 = if w0.dot(na) < 0.0 { -w0 } else { w0 };
+                (None, foot, v0, w0)
+            }
         };
         let at = move |s: f64| match step {
             Some(g) => foot + g * s,
             None => foot + v0 * s.cos() + w0 * s.sin(),
         };
         let reach = match (step, self.a_kind) {
-            (Some(g), Front::Plane) => -height(c) / g.dot(na),
+            (Some(g), Front::Plane | Front::Cone { .. }) => -height(c) / g.dot(na),
             // Where the line leaves the cylinder `a`, the solid inside it.
             (Some(g), Front::Cylinder { axis, radius, .. }) => {
                 let q = c - axis;
@@ -658,7 +723,7 @@ impl Hold {
                 }
                 -half + disc.sqrt()
             }
-            (None, Front::Cylinder { .. }) => return None,
+            (None, Front::Cylinder { .. } | Front::Cone { .. }) => return None,
             (None, Front::Plane) => {
                 // The arc's highest point, or where it reaches the plane
                 // before that.
@@ -678,7 +743,16 @@ impl Hold {
 
     /// How far into `a` the band's contact lies from the edge.
     fn contact_depth(&self) -> f64 {
-        self.a_coords(self.on_a(self.band(0.0))).1
+        self.a_coords(self.on_a(self.centre)).1
+    }
+
+    /// How far into `a` the contact of the band's ball about `c` lies from
+    /// the edge: the same all along a straight band, varying beside a cone.
+    fn depth_at(&self, c: Point) -> f64 {
+        match self.front {
+            Front::Cone { .. } => self.a_coords(self.on_a(c)).1,
+            Front::Plane | Front::Cylinder { .. } => self.contact_depth(),
+        }
     }
 
     /// Whether the point `x` along the edge and `y` into `a` ([`Self::a_coords`])
@@ -836,13 +910,13 @@ impl Hold {
     /// the band's centre toward `a`'s plane.
     fn ball(&self, x: f64, seat: Option<Seat>) -> Option<(Ball, Seat)> {
         let r = self.radius;
-        let c = self.band(x);
+        let c = self.band(x)?;
         let band = Ball {
             centre: c,
             on_b: c + self.nb_at(c) * r,
             on_a: self.on_a(c),
         };
-        if seat == Some(Seat::Face) || (seat.is_none() && self.inside_at(x, self.contact_depth())) {
+        if seat == Some(Seat::Face) || (seat.is_none() && self.inside_at(x, self.depth_at(c))) {
             return Some((band, Seat::Face));
         }
         let (path, reach) = self.rise(c)?;
@@ -851,6 +925,21 @@ impl Hold {
         // centre; where rounding puts it nearer, the ball is the band's.
         let s = if f(0.0)? <= 0.0 {
             0.0
+        } else if let Front::Cone { .. } = self.front {
+            // Round a cone's axis the path may pass over a held edge's far
+            // side before it reaches `a`: the first seat it meets.
+            let mut lo = 0.0;
+            let mut found = None;
+            for k in 1..=RISE_STEPS {
+                #[expect(clippy::cast_precision_loss, reason = "a few dozen steps")]
+                let hi = reach * k as f64 / RISE_STEPS as f64;
+                if f(hi)? <= 0.0 {
+                    found = Some(root(f, lo, hi)?);
+                    break;
+                }
+                lo = hi;
+            }
+            found?
         } else {
             root(f, 0.0, reach)?
         };
@@ -1011,11 +1100,13 @@ impl Hold {
             fits &= match (before, pieces[k].seat) {
                 // The band's contact crosses the edge there.
                 (Seat::Face, Seat::Rim(i)) | (Seat::Rim(i), Seat::Face) => {
-                    let contact = self.on_a(self.band(x));
-                    self.rims[i]
-                        .cliff
-                        .foot(contact)
-                        .is_some_and(|f| f.distance(contact) <= self.radius * 1e-6)
+                    self.band(x).is_some_and(|c| {
+                        let contact = self.on_a(c);
+                        self.rims[i]
+                            .cliff
+                            .foot(contact)
+                            .is_some_and(|f| f.distance(contact) <= self.radius * 1e-6)
+                    })
                 }
                 (Seat::Rim(i), Seat::Corner(c)) | (Seat::Corner(c), Seat::Rim(i)) => {
                     self.rims[i].stops.contains(&Some(c))
@@ -1189,6 +1280,10 @@ impl Hold {
         let square = self.pieces[k - 1].seat == Seat::Face || self.pieces[k].seat == Seat::Face;
         let (ball, _) = self.ball(x, Some(seat))?;
         if square {
+            // Beside a cone the band's spine runs along the conic.
+            if let Front::Cone { .. } = self.front {
+                return Some((ball.centre, self.spine(x, Seat::Face)?));
+            }
             return Some((ball.centre, self.along));
         }
         Some((ball.centre, self.spine(x, seat)?))
@@ -1204,7 +1299,7 @@ impl Hold {
             (self.len, self.pieces[last - 1])
         };
         let (at, normal) = self.plane_at(x, k, piece.seat)?;
-        if piece.seat == Seat::Face {
+        if piece.seat == Seat::Face && !matches!(self.front, Front::Cone { .. }) {
             // The band's contact lines, straight along the edge, met by
             // the end face's plane.
             let (ball, _) = self.ball(0.0, Some(Seat::Face))?;
@@ -1234,7 +1329,7 @@ impl Hold {
         let margin = r * 1e-3;
         // Far enough for a ball's centre, standing off the edge by at most
         // the band's offset and its rise, to stand a radius past the face.
-        let offset = (self.band(0.0) - self.origin).magnitude() + r;
+        let offset = (self.centre - self.origin).magnitude() + r;
         let span = (r + offset) / lean + r;
         let step = r / 64.0;
         let mut seats = Vec::new();
@@ -1342,7 +1437,7 @@ impl Hold {
         let (meet, normal) = if seat == Seat::Face {
             (x, self.along * out)
         } else {
-            if matches!(self.front, Front::Cylinder { .. }) {
+            if !matches!(self.front, Front::Plane) {
                 return None;
             }
             let spine = self.spine(x, seat)? * out;
@@ -1489,6 +1584,8 @@ fn cliff_of(
             let q = p - axis;
             ((q - along * q.dot(along)).magnitude() - radius).abs() <= reach.max(tol.confusion())
         }
+        // `a` is never read as a cone.
+        Front::Cone { .. } => false,
     };
     match &edge.curve {
         Curve::Line(line) => {
@@ -1499,6 +1596,7 @@ fn cliff_of(
                 Front::Cylinder { .. } => {
                     dir.cross(along).magnitude() <= eps && on_a(axis.location, axis.location)
                 }
+                Front::Cone { .. } => false,
             };
             lies.then_some(Cliff::Line {
                 at: axis.location,
@@ -1539,6 +1637,7 @@ fn cliff_of(
             let drum = match a_kind {
                 Front::Plane => None,
                 Front::Cylinder { axis, radius, .. } => Some((axis, along, radius)),
+                Front::Cone { .. } => return None,
             };
             let mut cliff = Cliff::General {
                 curve: curve.clone(),
@@ -1736,10 +1835,11 @@ fn chain_of(curved: &Curved, ids: &[Id], eps: f64) -> Option<(Id, Id)> {
     (straight && (total - len).abs() <= eps * 10.0).then_some((first, last))
 }
 
-/// The band's centre at `p0` on the edge: the radius inside `a`'s plane
-/// (outward normal `na`) and inside `b`, on `b`'s offset; on a cylinder, of
-/// the two points where the offsets meet, the one nearer the edge. `None`
-/// where they do not meet, or the cylinder's offset closes up.
+/// The band's centre at `p0` on the edge, in the plane square to the edge
+/// there: the radius inside `a`'s plane (outward normal `na`) and inside
+/// `b`, on `b`'s offset; on a cylinder or a cone, of the points where the
+/// offsets meet in that plane, the one nearer the edge. `None` where they do
+/// not meet, or the cylinder's offset closes up.
 fn band_centre(
     p0: Point,
     along: Vector,
@@ -1777,7 +1877,87 @@ fn band_centre(
                 .map(|s| o + w * s)
                 .min_by(|a, b| a.distance(p0).total_cmp(&b.distance(p0)))
         }
+        Front::Cone { apex, axis, half } => {
+            // The cone's offset inside it: the same half angle about the
+            // same axis, its apex moved on along the axis by the radius over
+            // the half angle's sine. Its points `p` on the edge's nappe hold
+            // `((p - apex) . axis)^2 = |p - apex|^2 cos^2`, `(p - apex) . axis`
+            // positive, met along the line `o + w s`.
+            let apex = apex + axis * (r / half.sin());
+            let o = p0 - na * r;
+            let w = along.cross(na);
+            let cos2 = half.cos().powi(2);
+            let q = o - apex;
+            let (qd, wd) = (q.dot(axis), w.dot(axis));
+            let a2 = wd * wd - cos2;
+            let a1 = qd * wd - cos2 * q.dot(w);
+            let a0 = qd * qd - cos2 * q.dot(q);
+            let roots = if a2.abs() <= 1e-12 {
+                if a1.abs() <= 1e-300 {
+                    return None;
+                }
+                vec![-a0 / (2.0 * a1)]
+            } else {
+                let disc = a1 * a1 - a2 * a0;
+                if disc < 0.0 {
+                    return None;
+                }
+                vec![(-a1 - disc.sqrt()) / a2, (-a1 + disc.sqrt()) / a2]
+            };
+            roots
+                .into_iter()
+                .map(|s| o + w * s)
+                .filter(|p| (*p - apex).dot(axis) > 0.0)
+                .min_by(|a, b| a.distance(p0).total_cmp(&b.distance(p0)))
+        }
     }
+}
+
+/// `n + 1` points on a cone (apex, unit axis, half angle) from `from` to
+/// `to`, both on its nappe along `axis`: where its rulings, their angle
+/// about the axis running evenly from the one through `from` to the one
+/// through `to`, meet the plane through both nearest square to `along`.
+/// `None` where a ruling runs along that plane.
+fn cone_points(
+    apex: Point,
+    axis: Vector,
+    half: f64,
+    (from, to): (Point, Point),
+    along: Vector,
+    n: usize,
+) -> Option<Vec<Point>> {
+    let chord = to - from;
+    let m2 = chord.dot(chord);
+    let normal = if m2 > 0.0 {
+        along - chord * (along.dot(chord) / m2)
+    } else {
+        along
+    };
+    let q = from - apex;
+    let u1 = q - axis * q.dot(axis);
+    let m = u1.magnitude();
+    if m <= 0.0 || normal.magnitude() <= 1e-12 {
+        return None;
+    }
+    let u1 = u1 / m;
+    let u2 = axis.cross(u1);
+    let w = to - apex;
+    let sweep = w.dot(u2).atan2(w.dot(u1));
+    let (sin, cos) = half.sin_cos();
+    let mut points = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        #[expect(clippy::cast_precision_loss, reason = "a few dozen points")]
+        let phi = sweep * k as f64 / n as f64;
+        let g = axis * cos + (u1 * phi.cos() + u2 * phi.sin()) * sin;
+        let gn = g.dot(normal);
+        if gn.abs() <= 1e-12 {
+            return None;
+        }
+        points.push(apex + g * (q.dot(normal) / gn));
+    }
+    points[0] = from;
+    points[n] = to;
+    Some(points)
 }
 
 /// `edges` read as one straight round of `radius` between a plane and a
@@ -1818,7 +1998,12 @@ pub(crate) fn reach(
                 .and_then(|n| n.data().as_face())
                 .and_then(|d| model.geometry().surface(d.surface))
                 .is_some_and(|s| {
-                    matches!(s, SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_))
+                    matches!(
+                        s,
+                        SurfaceGeometry::Plane(_)
+                            | SurfaceGeometry::Cylinder(_)
+                            | SurfaceGeometry::Cone(_)
+                    )
                 })
         });
         if kinds.len() != 2 || !planes {
@@ -1894,14 +2079,40 @@ fn straight(
         side.sort_unstable();
         side.dedup();
     }
-    // Each side's faces: planes, or faces of one cylinder whose axis runs
-    // along the edge.
+    // Each side's faces: planes, faces of one cylinder whose axis runs
+    // along the edge, or faces of one cone the edge is a ruling of, the
+    // solid inside it.
     let front_of = |side: &[usize]| -> Option<Front> {
         let mut found: Option<(Point, f64, f64)> = None;
+        let mut coned: Option<(Point, Vector, f64)> = None;
         let mut plane = false;
         for fi in side {
             match &curved.faces[*fi].surface {
                 SurfaceGeometry::Plane(_) => plane = true,
+                SurfaceGeometry::Cone(c) => {
+                    let cone = c.cone();
+                    let apex = cone.apex();
+                    let q = p0 - apex;
+                    let axis = cone.axis().direction.vector();
+                    let axis = if q.dot(axis) < 0.0 { -axis } else { axis };
+                    // The edge's line runs through the apex.
+                    if (q - along * q.dot(along)).magnitude() > eps {
+                        return None;
+                    }
+                    let radial = q - axis * q.dot(axis);
+                    if outward(curved, *fi, p0).is_none_or(|n| n.dot(radial) <= 0.0) {
+                        return None;
+                    }
+                    let this = (apex, axis, cone.half_angle().abs());
+                    if let Some((at, d, h)) = coned
+                        && (at.distance(this.0) > eps
+                            || d.dot(this.1) < 1.0 - ang
+                            || (h - this.2).abs() > ang)
+                    {
+                        return None;
+                    }
+                    coned = Some(this);
+                }
                 SurfaceGeometry::Cylinder(c) => {
                     let axis = c.cylinder().axis();
                     if axis.direction.vector().cross(along).magnitude() > ang {
@@ -1924,6 +2135,9 @@ fn straight(
                 }
                 _ => return None,
             }
+        }
+        if let Some((apex, axis, half)) = coned {
+            return (!plane && found.is_none()).then_some(Front::Cone { apex, axis, half });
         }
         match found {
             None => Some(Front::Plane),
@@ -1992,6 +2206,7 @@ fn straight(
             continue;
         };
         let curved_a = !matches!(a_kind, Front::Plane);
+        let coned = matches!(front, Front::Cone { .. });
         // A chain that turns is read between two planes.
         if open.is_some() && (curved_a || !matches!(front, Front::Plane)) {
             continue;
@@ -2003,8 +2218,9 @@ fn straight(
             end_normals[1].dot(along) < 1.0 - ang,
         ];
         let forced = leaning.map(|l| l && matches!(front, Front::Cylinder { .. }));
-        // A leaning end face cuts a drum `a` in an ellipse.
-        if curved_a && leaning.iter().any(|l| *l) {
+        // A leaning end face cuts a drum `a` in an ellipse; beside a cone
+        // only end faces square to the edge are read.
+        if (curved_a || coned) && leaning.iter().any(|l| *l) {
             continue;
         }
         // The room the band's balls take up, with a radius to spare.
@@ -2062,15 +2278,19 @@ fn straight(
         let Some(pieces) = hold.read_pieces() else {
             continue;
         };
-        // On a drum `a` the ball rests on the band and on held edges, each
-        // stretch short of the band's ends: a vertex seat, and a stretch
-        // reaching an end face, are not read there.
+        // On a drum `a`, or beside a cone, the ball rests on the band and on
+        // held edges, each stretch short of the band's ends: a vertex seat,
+        // and a stretch reaching an end face, are not read there; nor,
+        // beside a cone, a foot jumping between edges.
         let ends_band = |p: Option<&Piece>| p.is_some_and(|p| p.seat == Seat::Face);
-        if curved_a
+        if (curved_a || coned)
             && (pieces.iter().any(|p| matches!(p.seat, Seat::Corner(_)))
                 || !ends_band(pieces.first())
                 || !ends_band(pieces.last()))
         {
+            continue;
+        }
+        if coned && pieces.iter().any(|p| p.jump) {
             continue;
         }
         let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
@@ -2107,7 +2327,7 @@ fn straight(
         let Some(hold) = hold.run_on(forced) else {
             continue;
         };
-        if curved_a && hold.ends_at.iter().any(Option::is_some) {
+        if (curved_a || coned) && hold.ends_at.iter().any(Option::is_some) {
             continue;
         }
         found.push(hold);
@@ -2552,7 +2772,7 @@ fn band_end(
     tol: Tolerances,
 ) -> OgeomResult<Option<(bool, Arc)>> {
     let r = hold.radius;
-    let axis = hold.band(0.0);
+    let axis = hold.centre;
     let slope = hold.along.dot(normal);
     if slope.abs() <= tol.angular() {
         return Ok(None);
@@ -2648,8 +2868,10 @@ fn tool(
     let pins: Vec<Option<Point>> = (0..last).map(|k| hold.pin(k)).collect();
     // Each piece off the band, fitted once.
     let mut surfaces = Vec::with_capacity(last);
+    // Beside a cone the band is fitted too: its centres run on a conic.
+    let coned = matches!(hold.front, Front::Cone { .. });
     for (k, piece) in pieces.iter().enumerate() {
-        surfaces.push(if piece.seat == Seat::Face {
+        surfaces.push(if piece.seat == Seat::Face && !coned {
             None
         } else {
             // A piece whose balls all pass through one point is revolved
@@ -2966,7 +3188,7 @@ fn tool(
             s.clone().into()
         } else {
             let frame = Frame::new(
-                hold.band(0.0),
+                hold.centre,
                 Direction::new(hold.along, tol)?,
                 Direction::new(hold.nb, tol)?,
                 tol,
