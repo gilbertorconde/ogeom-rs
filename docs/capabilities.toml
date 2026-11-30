@@ -2047,7 +2047,19 @@ toward the drum until it stands the radius from the held edge, each \
 piece fitted and meeting the band G1. On the drum a vertex seat, a foot \
 jumping between edges, a circle across the drum, a stretch reaching an \
 end face, a leaning end face, a cylinder on the other side and a concave \
-drum are not held: they go on to trim through. With hold edge (or hold edge at the end, for a stretch at the \
+drum are not held: they go on to trim through. Hold edge is also built \
+for a round of a tangent chain that turns (a line, an arc and a line in \
+the top's plane, the wall below it planes square to the top along the \
+lines and a cylinder on the arc's axis about the arc, the corner convex \
+or concave), ending on end faces square to the lines, whose contact on \
+the top runs past sharp edges of it beside one line, short of that \
+line's ends: that line is held as a straight round, and past its join \
+the ball is the band's, the round the exact torus its section sweeps \
+about the arc's axis and the band along the other line. On such a chain \
+a held stretch beside the arc, held stretches beside both lines, a held \
+stretch reaching the join or the line's end, a leaning end face, held \
+edges on the wall and a convex corner no larger than twice the radius \
+are not held: they go on to trim through. With hold edge (or hold edge at the end, for a stretch at the \
 end) off and trim through off, a request hold edge would take is refused \
 by name. Trim through is the engine's own \
 construction (the round keeps its surface, the faces it reaches are \
@@ -2198,6 +2210,19 @@ tests = [
     "crates/ogeom-fillet/tests/hold_edge_on_drum.rs::a_rim_on_the_drum_reaching_an_end_goes_on_to_trim_through",
     "crates/ogeom-fillet/tests/hold_edge_on_drum.rs::a_rim_on_the_drum_between_leaning_ends_goes_on_to_trim_through",
     "crates/ogeom-fillet/tests/hold_edge_on_drum.rs::a_slot_across_the_drum_goes_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_chain_turning_round_a_convex_corner_holds_the_rim",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_rim_beside_the_line_after_the_turn_is_held",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_chain_turning_round_a_concave_corner_holds_the_rim",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::the_spandrel_s_area_and_centroid_are_the_closed_forms",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_turning_chain_with_hold_edge_off_is_refused_by_name",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_rim_beside_the_arc_goes_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::rims_beside_both_lines_go_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_held_stretch_reaching_the_join_goes_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_held_stretch_reaching_the_line_s_end_goes_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_leaning_end_on_the_held_line_goes_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_rim_on_the_wall_goes_on_to_trim_through",
+    "crates/ogeom-fillet/tests/hold_edge_turning.rs::a_corner_tighter_than_twice_the_radius_goes_on_to_trim_through",
     "crates/ogeom-fillet/tests/hold_edge_seats.rs::hold_edge_holds_a_vertex_piece_cut_by_the_end_face",
     "crates/ogeom-fillet/tests/hold_edge_seats.rs::a_vertex_piece_cut_by_the_end_face_cuts_away_the_reference",
     "crates/ogeom-fillet/tests/narrow_passage.rs",
