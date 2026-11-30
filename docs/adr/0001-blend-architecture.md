@@ -4466,9 +4466,10 @@ dominating); the builds, joins and kept edges are in the default one.
   (cutting more); the ellipse's and the B-spline's parts are refused by
   trim through by name. With trim through off too, each is refused
   naming hold edge.
-- A cone beside the edge, and a bore's rim on the drum, give the same
-  as hold edge off. (The part "Hold edge, a held edge on a drum" below
-  builds the bore's rim; its test moved to `tests/hold_edge_on_drum.rs`.)
+- A cone beside the edge, and a bore's rim on the drum, gave the same
+  as hold edge off. The parts "Hold edge, a held edge on a drum" and
+  "Hold edge, beside a cone" below build them; their tests are in
+  `tests/hold_edge_on_drum.rs` and `tests/hold_edge_beside_cone.rs`.
 
 **Hold edge, end faces (#1237).** The parts above cut the round at an
 end face by one piece's section: the band's ellipse, or a fitted piece's
@@ -4670,9 +4671,8 @@ ball touching `b` and resting on the nearest point of `a`'s region.
   plane), a circle across the drum (it is read as a seat by neither
   rule), a held stretch reaching an end face, a leaning end face (it cuts
   the drum in an ellipse), a cylinder for `b`, and a drum with the solid
-  outside it. A cone beside the edge stays as the part "Hold edge, curved
-  faces and general held edges" left it: its offset meets `a`'s in a
-  conic, and the band is not straight.
+  outside it. A cone beside the edge, whose offset meets `a`'s in a
+  conic, is the part "Hold edge, beside a cone".
 
 **What is built.** The parts above with `a` a drum and `b` a plane, the
 end faces square to the edge, every edge of the drum within reach a
@@ -4840,6 +4840,87 @@ The volume tolerance is 1e-6 plus the bound, as in the parts above.
   with trim through off it is refused by name.
 - With hold edge and trim through off, the shallow pocket is refused
   naming hold edge.
+
+**Hold edge, beside a cone (#1237).** The parts above keep the band's
+centres on a line along the edge. A cone `b` the edge is a ruling of
+breaks that: its tangent plane is the same all along the ruling, but its
+offset curves away from it, and the offset meets `a`'s plane in a conic.
+The first case taken is a plane `a` and a cone `b` with the solid inside
+it. The rule is the rolling-ball definition of the parts above [2]: the
+ball touches the cone and rests on the nearest point of `a`'s region.
+
+- **The band.** The offset of a cone the solid lies inside is the cone
+  of the same half angle about the same axis, its apex moved on along
+  the axis by the radius over the half angle's sine. The band's ball at
+  a station along the edge has its centre where that offset and `a`'s
+  offset meet in the plane square to the edge there, the point nearer
+  the edge. The centres run on the conic; the ball's arc runs from its
+  contact on the cone to its touch on `a`, square to the conic.
+- **The band is fitted (decision).** A ball of fixed radius swept along a
+  conic is none of the exact surfaces, so the band is fitted through its
+  sections like the pieces off it, within the same tolerance.
+- **The ball off the band.** Its centre stays on the cone's offset and
+  turns about the cone's axis, on the circle through the band's centre,
+  toward `a`, until it first stands the radius from its seat. The first
+  seat is the one the ball meets (decision): round the axis the circle
+  can pass a held edge and come over the far side of a pocket before it
+  reaches `a`'s plane, so the circle is read in 64 steps and the first
+  step that reaches a seat is solved.
+- **Where the seat changes.** The band and the piece off it share the
+  ball's arc there, in the plane square to the conic, not to the edge,
+  and the end pieces' sections turn from the end face's plane to that
+  plane. Past an end face the centres run on as they are and the end
+  face's plane cuts the band (amendment "M5f").
+- **Not held beside a cone**, the request going on to trim through as
+  with hold edge off: an end face leaning from square to the edge, a
+  held stretch reaching an end face, a foot on a vertex, a foot jumping
+  between edges, a cone with the solid outside it, a cone for `a`, and a
+  chain that turns. Each is a further case with its own oracle.
+
+**What is built.** A straight edge between a plane `a` and a cone `b` the
+edge is a ruling of, the solid inside the cone, the end faces square to
+the edge, every edge of `a` within reach any curve in its plane, the ball
+resting on the band and on held edges only, each held stretch short of
+the band's ends. The tool's edges across the cone at the ends are curves
+on the cone in the end planes, interpolated through 65 points of the
+cone's rulings there; the cone's bulge between the edge and the contact
+is counted in the box the tool can take up. The tool, its proofs and the
+options are those of the parts above.
+
+**Oracle** (`tests/hold_edge_beside_cone.rs`). Independent of the
+construction. A ball's centre is found in the plane `x` along the edge:
+on the offset cone's section by that plane, walked down from under the
+edge (the offset's ruling parallel to it) to the first point the radius
+from its seat, the top or the pocket's rim by its own formula, by
+bisection. The volume cut away is the divergence theorem about the
+cone's apex: the top and the cone both pass through it, so they count
+nothing, and the volume is a third of the round's flux
+`(p - apex) . n` plus that of the two end planes, each its distance from
+the apex times the area the cut takes from it. The round is the balls'
+arcs, each station's derivative a fourth-order central difference; each
+end area is Green's theorem round the top, the arc cut by the plane and
+the cone. Gauss-Legendre on 24 and 48 points, the stations split where
+the seat changes; the bound is their difference. Self-checks: on the part
+with no pocket the reference matches the plain round the engine builds
+its own way to 6.2e-6, and at the seat changes the two seats' balls
+coincide to 1e-9.
+
+| case (r 4, part 30 long) | cut away (built) | reference | error | bound | worst G1 | rim off its circle |
+|---|---|---|---|---|---|---|
+| front the cone with apex `(-40, 0, 0)`, slope 0.25, axis leaning toward `(0, 0.8, -0.6)`; pocket r 5 about `(15, 6.5)` sunk 8, held from `x = 12.383627` to `17.572393` | 25.997700577 | 25.997700650 | 7.3e-8 | 9.8e-12 | 1.7e-6 rad | 2.7e-15 |
+
+The volume tolerance is 1e-6 plus the bound, as in the parts above. The
+tests are in the default tier but the leaning ends' (about 15 s, trim
+through built twice), which is in the heavy one.
+
+- The result is valid and closed and holds the round in its history;
+  its three fitted pieces meet each other, the cone and the top within
+  1e-5 rad of tangent, and the rim is kept over every foot.
+- With hold edge and trim through off it is refused naming hold edge.
+- A pocket the balls rest on up to an end face, the same part between
+  ends leaning to `x = 0.3 z`, a square pocket the foot jumps across, a
+  pocket whose front notch puts the foot on a vertex, and a cone with the
+  solid outside it give the same as hold edge off.
 
 ### Amendment: largest-size readings confirmed by the build (#1173)
 
