@@ -111,6 +111,17 @@ pub(crate) fn ruled_seat(
 /// Exact ball contacts for the same ruled seat used by the builder. The
 /// tangent-plane setback is not a width on a cylindrical wall: solve the
 /// two offset supports, then measure the actual contact's reach instead.
+///
+/// A contact off its face is held as [`crate::support::ball_fits`] holds
+/// one: on the solid's boundary it stands on the face it ran on to; in air
+/// (a bore's mouth) the band runs on over it and is cut off there, the
+/// station adding no contacts; in the material it is refused. A seat no
+/// station holds is refused too.
+///
+/// # Errors
+///
+/// [`ogeom_core::OgeomError::Construction`] where a contact falls outside
+/// its face in the material, or at every station.
 pub(crate) fn contacts(
     model: &Model,
     solid: &Shape,
@@ -140,7 +151,8 @@ pub(crate) fn contacts(
         second: if sign * seat.hosts[1].1 > 0.0 { 1 } else { -1 },
     };
     let mut contacts = Vec::new();
-    for fraction in [0.25, 0.5, 0.75] {
+    let mut missed: Option<ogeom_math::Point> = None;
+    'stations: for fraction in [0.25, 0.5, 0.75] {
         let t = seat.range.0 + (seat.range.1 - seat.range.0) * fraction;
         let p = seat.guide.point_at(t, tol)?;
         let a = ogeom_algo::project_on_surface(&seat.hosts[0].0, p, 32, tol)?.parameters;
@@ -155,6 +167,7 @@ pub(crate) fn contacts(
             [a.0, a.1, b.0, b.1],
             tol,
         )?;
+        let mut station = Vec::with_capacity(2);
         for (i, (u, v)) in [(x[0], x[1]), (x[2], x[3])].into_iter().enumerate() {
             let at = seat.hosts[i].0.point_at(u, v, tol)?;
             // A drum's angle is read a turn either way: its face's chart
@@ -176,17 +189,35 @@ pub(crate) fn contacts(
                 }
             }
             if !held {
-                ogeom_bail!(
-                    Construction,
-                    "a ruled blend of radius {radius} touches outside its face at {at:?}"
-                );
+                match ogeom_algo::classify_in_solid_exact(model, solid, at, tol)? {
+                    ogeom_algo::Containment::On => {}
+                    ogeom_algo::Containment::Out => {
+                        missed.get_or_insert(at);
+                        continue 'stations;
+                    }
+                    ogeom_algo::Containment::In => ogeom_bail!(
+                        Construction,
+                        "a ruled blend of radius {radius} touches outside its face at {at:?}, \
+                         in the material"
+                    ),
+                }
             }
-            contacts.push(crate::support::Contact {
+            station.push(crate::support::Contact {
                 face: seat.faces[i].clone(),
                 at,
                 setback: crate::support::distance_to_edge(&seat.guide, seat.range, at, tol)?,
             });
         }
+        contacts.extend(station);
+    }
+    if contacts.is_empty()
+        && let Some(at) = missed
+    {
+        ogeom_bail!(
+            Construction,
+            "a ruled blend of radius {radius} touches outside its face at {at:?} at every \
+             station"
+        );
     }
     Ok(Some(contacts))
 }

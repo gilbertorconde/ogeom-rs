@@ -78,6 +78,90 @@ pub(crate) fn rounds(
             return Ok(None);
         }
     }
+    carried(model, solid, &curved, &ruling, tol)
+}
+
+/// The rounds of `asked` (one edge) where it is such a ruling and each of
+/// its ends runs out of the solid: its band carried on past both ends, the
+/// faces it meets there trimming it, as amendment "M5e" carries a straight
+/// crease between planes out (ADR 0001, amendment "a ruled seat carried out
+/// over an opening"). A contact falling in an opening of its face, in air,
+/// lets the band run on over it, and the cut takes only what the solid
+/// holds; a contact in the material declines, as does a seat no station
+/// holds whole. `None` otherwise, or where a tool or a boolean will not
+/// build.
+///
+/// # Errors
+///
+/// As reading the solid, classifying points and building the tool.
+pub(crate) fn carried_out(
+    model: &mut Model,
+    solid: &Shape,
+    asked: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    let [(edge, radius)] = asked else {
+        return Ok(None);
+    };
+    let Some(curved) = read(model, solid, tol)? else {
+        return Ok(None);
+    };
+    let Some(ruling) = ruling_of(&curved, edge, *radius, tol)? else {
+        return Ok(None);
+    };
+    for end in [ruling.a, ruling.a + ruling.u * ruling.length] {
+        if !runs_out(model, solid, &curved, &ruling, end, tol)? {
+            return Ok(None);
+        }
+    }
+    if !seated_over_openings(model, solid, &curved, &ruling, tol)? {
+        return Ok(None);
+    }
+    carried(model, solid, &curved, &ruling, tol)
+}
+
+/// Whether the ruling's band, carried on past its end at `end`, leaves the
+/// solid: a point half a radius past the end, a tenth of a radius into the
+/// corner between its faces, stands outside it.
+fn runs_out(
+    model: &Model,
+    solid: &Shape,
+    curved: &Curved,
+    ruling: &Ruling,
+    end: Point,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let (Some(np), Some(nc)) = (
+        outward(curved, ruling.plane, end),
+        outward(curved, ruling.wall, end),
+    ) else {
+        return Ok(false);
+    };
+    let inward = -(np + nc);
+    if inward.magnitude() <= tol.confusion() {
+        return Ok(false);
+    }
+    let inward = inward / inward.magnitude();
+    let mid = ruling.a + ruling.u * (ruling.length * 0.5);
+    let away = (end - mid) / end.distance(mid);
+    let probe = end + away * (ruling.radius * 0.5) + inward * (ruling.radius * 0.1);
+    Ok(
+        ogeom_algo::classify_in_solid_exact(model, solid, probe, tol)?
+            == ogeom_algo::Containment::Out,
+    )
+}
+
+/// The ruling's spandrel carried on past both ends as far as the solid
+/// reaches, cut from the solid as it stands: `None` where the prism or the
+/// boolean will not build, the prism meets the solid in more than one
+/// piece, or the result does not prove within its material.
+fn carried(
+    model: &mut Model,
+    solid: &Shape,
+    curved: &Curved,
+    ruling: &Ruling,
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
     // Carried on along the ruling past both ends as far as the solid
     // reaches: the cut takes only what the solid holds.
     let (mut lo, mut hi) = (
@@ -91,7 +175,7 @@ pub(crate) fn rounds(
     }
     let reach = (hi - lo).magnitude() + 4.0 * ruling.radius;
     let mut scratch = model.clone();
-    let Some((tool, band)) = prism(&mut scratch, &curved, &ruling, reach, tol)? else {
+    let Some((tool, band)) = prism(&mut scratch, curved, ruling, reach, tol)? else {
         {
             return Ok(None);
         }
@@ -348,42 +432,88 @@ fn seated(
     tol: Tolerances,
 ) -> OgeomResult<bool> {
     for i in 1..ALONG {
-        let at = ruling.a + ruling.u * (ruling.length * f64::from(i) / f64::from(ALONG));
-        let Some([p, _, on_plane, on_wall]) = ball(curved, ruling, at, tol)? else {
-            {
-                return Ok(false);
-            }
+        let Some(ways) = ways(curved, ruling, i, tol)? else {
+            return Ok(false);
         };
-        for (contact, face) in [(on_plane, ruling.plane), (on_wall, ruling.wall)] {
-            for j in 1..=ACROSS {
-                let mut q = p + (contact - p) * (f64::from(j) / f64::from(ACROSS));
-                // On the cylinder, the way to the contact over its surface.
-                if face == ruling.wall
-                    && let SurfaceGeometry::Cylinder(cyl) = &curved.faces[face].surface
-                {
-                    let cyl = cyl.cylinder();
-                    let axis = cyl.axis();
-                    let d = axis.direction.vector();
-                    let o = axis.location + d * d.dot(q - axis.location);
-                    q = o + (q - o) * (cyl.radius() / (q - o).magnitude());
-                }
-                let held = ogeom_algo::classify_in_solid_exact(model, solid, q, tol)?;
-                if held == ogeom_algo::Containment::On {
-                    continue;
-                }
-                if held == ogeom_algo::Containment::Out
-                    && let Some(n) = outward(curved, face, q)
-                    && cut_back(model, solid, curved, (q, n), 4.0 * ruling.radius, tol)?
-                {
-                    continue;
-                }
-                {
-                    return Ok(false);
-                }
+        for (q, face) in ways {
+            let held = ogeom_algo::classify_in_solid_exact(model, solid, q, tol)?;
+            if held == ogeom_algo::Containment::On {
+                continue;
             }
+            if held == ogeom_algo::Containment::Out
+                && let Some(n) = outward(curved, face, q)
+                && cut_back(model, solid, curved, (q, n), 4.0 * ruling.radius, tol)?
+            {
+                continue;
+            }
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether the ruling's ball sits on its faces as a band carried on over
+/// its faces' openings does: at every station each way to a contact runs
+/// on the solid's boundary or in air (a bore's mouth, the band then running
+/// on over it), never in the material (where the band would cut under it),
+/// and at one station at least both ways run on the boundary whole.
+fn seated_over_openings(
+    model: &Model,
+    solid: &Shape,
+    curved: &Curved,
+    ruling: &Ruling,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_algo::Containment;
+    let mut whole = false;
+    for i in 1..ALONG {
+        let Some(ways) = ways(curved, ruling, i, tol)? else {
+            return Ok(false);
+        };
+        let mut held = true;
+        for (q, _) in ways {
+            match ogeom_algo::classify_in_solid_exact(model, solid, q, tol)? {
+                Containment::On => {}
+                Containment::Out => held = false,
+                Containment::In => return Ok(false),
+            }
+        }
+        whole |= held;
+    }
+    Ok(whole)
+}
+
+/// The points of the ways from the edge to the ball's two contacts at
+/// station `i` of [`ALONG`], each with the face it runs over: across the
+/// plane straight, over the cylinder's surface. `None` where no ball sits
+/// in the corner there.
+fn ways(
+    curved: &Curved,
+    ruling: &Ruling,
+    i: u32,
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<(Point, usize)>>> {
+    let at = ruling.a + ruling.u * (ruling.length * f64::from(i) / f64::from(ALONG));
+    let Some([p, _, on_plane, on_wall]) = ball(curved, ruling, at, tol)? else {
+        return Ok(None);
+    };
+    let mut ways = Vec::with_capacity(2 * ACROSS as usize);
+    for (contact, face) in [(on_plane, ruling.plane), (on_wall, ruling.wall)] {
+        for j in 1..=ACROSS {
+            let mut q = p + (contact - p) * (f64::from(j) / f64::from(ACROSS));
+            if face == ruling.wall
+                && let SurfaceGeometry::Cylinder(cyl) = &curved.faces[face].surface
+            {
+                let cyl = cyl.cylinder();
+                let axis = cyl.axis();
+                let d = axis.direction.vector();
+                let o = axis.location + d * d.dot(q - axis.location);
+                q = o + (q - o) * (cyl.radius() / (q - o).magnitude());
+            }
+            ways.push((q, face));
+        }
+    }
+    Ok(Some(ways))
 }
 
 /// Whether `p`, a point of a face's surface (outward normal `n`) in air
@@ -473,6 +603,21 @@ fn prism(
     let off = r * 0.25;
     let past = p + (p - on_plane) / p.distance(on_plane) * off;
     let out = on_wall + nc * off;
+    // The section's side from off the cylinder back to past the edge must
+    // clear the cylinder, or the tool would leave the material under that
+    // chord of it.
+    let SurfaceGeometry::Cylinder(cyl) = &curved.faces[ruling.wall].surface else {
+        return Ok(None);
+    };
+    let cyl = cyl.cylinder();
+    let axis = cyl.axis();
+    let d = axis.direction.vector();
+    let o = axis.location + d * d.dot(start - axis.location);
+    let side = past - out;
+    let t = ((o - out).dot(side) / side.dot(side)).clamp(0.0, 1.0);
+    if (out + side * t).distance(o) < cyl.radius() + tol.confusion() {
+        return Ok(None);
+    }
     let [vp, vq, vo, vw] =
         [on_plane, past, out, on_wall].map(|q| ogeom_algo::make_vertex(model, q).shape);
     let mut line = |from: Point, to: Point, a: &Shape, b: &Shape| -> OgeomResult<Shape> {

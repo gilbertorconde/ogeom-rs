@@ -633,23 +633,158 @@ fn a_rim_on_the_drum_with_hold_edge_off_trims_through() {
     );
 }
 
-/// Between leaning ends, with hold edge off, the band's contact on the
-/// drum at the edge's middle falls in the bore's mouth, and trim through
-/// refuses it by name there.
+/// The volume trim through cuts away from the part between the leaning
+/// ends `x = k z` and `x = LEN + k z`, its bore given or not: at each height
+/// `z` of the band's section, the width from the drum forward to the round
+/// times the run between the end planes there, less the bore's chord at
+/// that height, which the bore had already taken. The width is integrated
+/// in `z = -R + R sin p` about the ball's centre, the chord in
+/// `z = bz + br sin t`, each taking its square root's end.
+fn leaning_reference(n: usize, k: f64, bored: bool) -> f64 {
+    let g = gauss(n);
+    let (ay, az, ar) = DRUM;
+    let (_, bz, br) = BORE;
+    let b = ball(0.0, false);
+    let round = |z: f64| b.centre.y - (R * R - (z - b.centre.z).powi(2)).sqrt();
+    let drum = |z: f64| ay - (ar * ar - (z - az).powi(2)).sqrt();
+    let run = |z: f64| (LEN + k * z) - k * z;
+    let low = ((b.foot.z - b.centre.z) / R).asin();
+    let whole = integral(&g, low, 0.5 * PI, |p| {
+        let z = b.centre.z + R * p.sin();
+        (round(z) - drum(z)) * run(z) * R * p.cos()
+    });
+    if !bored {
+        return whole;
+    }
+    let from = ((b.foot.z - bz) / br).asin();
+    let taken = integral(&g, from, 0.5 * PI, |t| {
+        let (s, c) = t.sin_cos();
+        let z = bz + br * s;
+        2.0 * br * c * (round(z) - drum(z)) * br * c
+    });
+    whole - taken
+}
+
+/// Whether the result holds the band's exact cylinder: radius `R`, its axis
+/// along `x` through the ball's centre.
+fn holds_the_band(m: &Model, s: &Shape) -> bool {
+    let c = ball(0.0, false).centre;
+    explore_unique(m, s, ShapeType::Face)
+        .unwrap()
+        .iter()
+        .any(|f| {
+            let data = m.node(f).unwrap().data().as_face().unwrap();
+            let SurfaceGeometry::Cylinder(cy) = m.geometry().surface(data.surface).unwrap() else {
+                return false;
+            };
+            let cy = cy.cylinder();
+            let axis = cy.axis();
+            let d = axis.direction.vector();
+            let off = (c - axis.location) - d * d.dot(c - axis.location);
+            (cy.radius() - R).abs() < 1e-9
+                && d.cross(Vector::X).magnitude() < 1e-12
+                && off.magnitude() < 1e-9
+        })
+}
+
+/// Between leaning ends, with hold edge off, trim through builds the part,
+/// bored or not: the band runs the edge's length as if the bore were not
+/// there, on past both ends until the leaning end faces trim it, and is
+/// kept where it lies in the solid. Where the band's contact on the drum
+/// falls in the bore's mouth, it runs on over it.
 #[test]
-fn a_rim_on_the_drum_between_leaning_ends_with_hold_edge_off_is_refused_at_the_mouth() {
+fn a_rim_on_the_drum_between_leaning_ends_with_hold_edge_off_trims_through() {
+    let k = 0.3;
+    for bore in [None, Some(BORE.0)] {
+        let mut m = Model::new();
+        let s = part(&mut m, bore, k);
+        let edge = front_edge(&m, &s);
+        let before = volume(&m, &s);
+        let mut off = Overflow::default();
+        off.hold_edge = false;
+        let built = BlendRequest::new()
+            .round(edge.clone(), R)
+            .overflow(off)
+            .build(&mut m, &s, T)
+            .unwrap();
+
+        let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
+        assert!(found.is_valid(), "{:?}", found.problems);
+        for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {
+            assert!(ogeom_algo::is_shell_closed(&m, &shell).unwrap(), "closed");
+        }
+        assert!(!built.history.generated(&edge[0]).is_empty(), "the round");
+        assert!(holds_the_band(&m, &built.shape), "the band's cylinder");
+
+        let got = before - volume(&m, &built.shape);
+        let bored = bore.is_some();
+        let (coarse, fine) = (
+            leaning_reference(24, k, bored),
+            leaning_reference(48, k, bored),
+        );
+        let bound = (fine - coarse).abs();
+        eprintln!(
+            "bored {bored}: cut away {got:.9}, reference {fine:.9}, bound {bound:.1e}, error {:.1e}",
+            (got - fine).abs()
+        );
+        assert!(
+            (got - fine).abs() < 1e-9 + bound,
+            "cut away {got} against the reference {fine} (within {bound})"
+        );
+    }
+}
+
+/// The leaning reference reads the band's closed form through its own
+/// sections, and on the square part it is the square part's reference.
+#[test]
+fn the_leaning_reference_reads_the_band() {
+    let whole = leaning_reference(48, 0.3, false);
+    let closed = band_section() * LEN;
+    eprintln!("band {closed:.12}, sampled {whole:.12}");
+    assert!((whole - closed).abs() < 1e-10, "{whole} against {closed}");
+    let (square, bored) = (trim_through_reference(48), leaning_reference(48, 0.0, true));
+    assert!((square - bored).abs() < 1e-10, "{square} against {bored}");
+}
+
+/// Between leaning ends with hold edge and trim through off, the band run
+/// on over the bore's mouth is trim through's, and is refused by name.
+#[test]
+fn a_rim_on_the_drum_between_leaning_ends_with_trim_through_off_is_refused_by_name() {
     let mut m = Model::new();
     let s = part(&mut m, Some(BORE.0), 0.3);
     let edge = front_edge(&m, &s);
     let mut off = Overflow::default();
     off.hold_edge = false;
+    off.trim_through = false;
     let err = BlendRequest::new()
         .round(edge, R)
         .overflow(off)
         .build(&mut m, &s, T)
         .unwrap_err();
     assert!(
-        err.to_string().contains("touches outside its face"),
+        err.to_string()
+            .contains("reaches a face it is not seated on"),
         "{err}"
     );
+}
+
+/// A boss standing on the drum's front where the band's contact falls,
+/// between leaning ends: the band would cut under the boss, which is no
+/// opening, and with hold edge off the round is refused, not built.
+#[test]
+fn a_boss_under_the_contact_between_leaning_ends_is_refused() {
+    let mut m = Model::new();
+    let s = part(&mut m, None, 0.3);
+    let boss = ogeom_algo::make_box(&mut m, at(13.0, -4.0, -4.0), (4.0, 3.0, 2.0), T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &s, &boss, T).unwrap().shape;
+    let edge = front_edge(&m, &s);
+    let mut off = Overflow::default();
+    off.hold_edge = false;
+    let built = BlendRequest::new()
+        .round(edge, R)
+        .overflow(off)
+        .build(&mut m, &s, T);
+    assert!(built.is_err(), "built over the boss");
 }

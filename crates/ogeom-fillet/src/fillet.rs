@@ -1374,6 +1374,12 @@ fn rounds_by_engine_unplaced(
     {
         return Ok(Some(built));
     }
+    // The same for a drum's ruling against a plane no route closes, its
+    // band run on over an opening its contact falls in (amendment "a ruled
+    // seat carried out over an opening").
+    if let Some(built) = crate::engine::ruling_carried_out(model, solid, &once, tol)? {
+        return Ok(Some(built));
+    }
     // Straight concave creases, each fill run on past both ends until the
     // end faces' surfaces trim it (amendment "a concave band ends against
     // its end face").
