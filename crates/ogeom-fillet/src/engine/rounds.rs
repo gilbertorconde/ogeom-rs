@@ -1371,30 +1371,29 @@ pub(crate) fn assemble(
         );
         let (mut lo, mut hi) = (corners_lo, corners_hi);
         for end in path(a).into_iter().chain(path(b)) {
-            if let Some((curve, (t0, t1))) = &edges[end].curve {
-                for k in 0..=END_SAMPLES {
-                    let t = t0 + (t1 - t0) * f64::from(k) / f64::from(END_SAMPLES);
-                    let p = ogeom_geom::Curve3d::point_at(curve, t, tol)?;
-                    let station = (p - section.crease(0.0)).dot(seat.along);
-                    lo = lo.min(station);
-                    hi = hi.max(station);
-                }
+            if let Some((curve, range)) = &edges[end].curve {
+                let (l, h) = station_span(
+                    curve,
+                    *range,
+                    |p| (p - section.crease(0.0)).dot(seat.along),
+                    tol,
+                )?;
+                lo = lo.min(l);
+                hi = hi.max(h);
             }
         }
-        // Between samples an end's station strays less than the sag of a
-        // thirty-second of its arc, a thousandth of the radius: where an end
-        // reaches past its corners, the span is widened by that much too.
-        let margin = 1e-3 * sections[edge].1;
+        // The span holds every end whole, and the reach beyond an end that
+        // reaches farther than that past its corners.
         let (lo, hi) = (
             if lo < corners_lo - reach {
-                lo - margin
+                lo - reach
             } else {
-                corners_lo
+                lo
             },
             if hi > corners_hi + reach {
-                hi + margin
+                hi + reach
             } else {
-                corners_hi
+                hi
             },
         );
         let surface = section.surface((lo, hi), tol)?;
@@ -2058,6 +2057,71 @@ pub(crate) fn assemble(
 
 /// The points read along a strip's end for the stations it reaches.
 const END_SAMPLES: u32 = 32;
+
+/// The least and greatest of `station` along `curve` over `(t0, t1)`. The
+/// samples bracket each turn of it, and each turn is found where it peaks:
+/// an end cut by a face leaning steeply across the crease swings its
+/// station by many radii over its arc, and its peak falls between samples,
+/// as near an end of the arc as anywhere. A turn is taken to come at most
+/// once between neighbouring samples, as it does along a thirty-second of
+/// a section's arc.
+fn station_span(
+    curve: &Curve,
+    (t0, t1): (f64, f64),
+    station: impl Fn(Point) -> f64,
+    tol: Tolerances,
+) -> OgeomResult<(f64, f64)> {
+    let read = |t: f64| ogeom_geom::Curve3d::point_at(curve, t, tol).map(&station);
+    let at: Vec<f64> = (0..=END_SAMPLES)
+        .map(|k| t0 + (t1 - t0) * f64::from(k) / f64::from(END_SAMPLES))
+        .collect();
+    let samples = at
+        .iter()
+        .map(|&t| read(t))
+        .collect::<OgeomResult<Vec<f64>>>()?;
+    let (mut lo, mut hi) = samples
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &s| {
+            (l.min(s), h.max(s))
+        });
+    let last = samples.len() - 1;
+    for k in 0..=last {
+        let (before, after) = (k.saturating_sub(1), (k + 1).min(last));
+        // A peak, then a trough: `sign` turns the trough into a peak. A
+        // sample is one where it stands at least as high as its neighbours
+        // and higher than one of them.
+        for sign in [1.0, -1.0] {
+            let h = sign * samples[k];
+            let neighbours = [before, after].map(|j| sign * samples[j]);
+            let higher = |j: usize, n: f64| j != k && h > n;
+            if neighbours.iter().any(|&n| n > h)
+                || !(higher(before, neighbours[0]) || higher(after, neighbours[1]))
+            {
+                continue;
+            }
+            let mut failed = None;
+            let found = ogeom_math::solve::minimize(
+                |t| match read(t) {
+                    Ok(s) => -sign * s,
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        f64::INFINITY
+                    }
+                },
+                at[before],
+                at[after],
+                ogeom_math::solve::Criteria::default(),
+            )?;
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            let s = -sign * found.residual;
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+    }
+    Ok((lo, hi))
+}
 
 fn section_length(planar: &Planar, seat: &Seat) -> f64 {
     planar.points[&seat.ends.0].distance(planar.points[&seat.ends.1])
