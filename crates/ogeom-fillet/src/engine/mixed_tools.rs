@@ -363,7 +363,8 @@ struct Corners {
 /// all in the request, each straight, or a vertex of three edges two of
 /// which are blended and of one convexity, each a round or bevel on a
 /// straight edge between planes or a round on a rim's arc ending there in
-/// a plane through the axis, the third left sharp; and no
+/// a plane through the axis (or, cut away, in one parallel to the axis
+/// turning into the arc), the third left sharp; and no
 /// edge at either meets an edge of the request elsewhere other than at
 /// another such vertex.
 fn read_corners(
@@ -502,7 +503,8 @@ fn read_corners(
                  edge is left sharp, and the two bands meet there only where both cut or \
                  both fill and each is a round or a bevel on a straight edge between \
                  planes, or a round on a rim's arc ending there in a plane through the \
-                 rim's axis, or where a convex and a concave round of a \
+                 rim's axis or, cutting, in a plane parallel to the axis that turns into \
+                 the arc's own turn, or where a convex and a concave round of a \
                  request of rounds alone close on one patch; see docs/CAPABILITIES.md, \
                  fillet.asymmetric-rounds"
             );
@@ -669,11 +671,23 @@ fn rim_arc_sense(
     let Some(planes) = crate::support::following_planes(model, solid, &a.edge, hosts, at)? else {
         return Ok(None);
     };
-    let radial = planes.iter().all(|(_, origin, normal)| {
+    // The tool stops in the meridian half-plane at `at`. A plane through
+    // the axis ends the material there. A plane parallel to the axis that a
+    // step from `at` toward the axis leaves (its outward normal against the
+    // radial) turns the material's edge into the arc's own turn, so the
+    // material by the end lies inside the tool's window and a band cut away
+    // over that window takes all of it. A fill there would stand past the
+    // plane, where there is no material to fill against.
+    let off = at - rim.seat.centre;
+    let flat = off - rim.seat.up * off.dot(rim.seat.up);
+    let radial = flat / flat.magnitude();
+    let cut = !rim.seat.additive();
+    let ends = planes.iter().all(|(_, origin, normal)| {
+        let through = (rim.seat.centre - *origin).dot(*normal).abs() <= tol.confusion();
         normal.dot(rim.seat.up).abs() <= tol.angular()
-            && (rim.seat.centre - *origin).dot(*normal).abs() <= tol.confusion()
+            && (through || (cut && normal.dot(radial) <= tol.angular()))
     });
-    Ok(radial.then_some(!rim.seat.additive()))
+    Ok(ends.then_some(cut))
 }
 
 /// The circular round of `radius` on an open arc of a rim as the
