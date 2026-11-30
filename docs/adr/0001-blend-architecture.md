@@ -3144,6 +3144,53 @@ an asymmetric straight band, and a circular arc with an asymmetric one,
 each in either order: volume within 2.2e-9 and centre's x within 3.4e-11,
 asserted to 1e-8 and 1e-10.
 
+### Amendment: a signed pair beside a bevel (#1237)
+
+Amendment "the rest of asymmetric rounds" closes a convex and
+a concave band beside an edge left sharp on one signed patch, but only
+in a request of rounds alone: a request with a bevel anywhere stays
+refused by name. Item 14 of #1237 asks for that pair beside a bevel. No
+new rule: section 13, question 3 makes a request holding both kinds two
+features, the bevels first, then the rounds on what the bevels left.
+
+- **Built**: a request with an asymmetric round whose bevels share no
+  vertex with any round of the request. The bevels are cut first, as one
+  set, and the rounds are then the request of rounds alone on that
+  result, each edge and named face traced through the bevels. So the
+  signed corner closes as it does with no bevel asked, and the bevel is
+  its own prism. A request of circular rounds and bevels already took
+  this order.
+- **Refused by name**, each pinned:
+  - a bevel meeting one of the pair's edges at its far end: the corners
+    of that request are read together, and the signed corner is not
+    closed among them ("both cut or both fill");
+  - a concave edge left sharp, with a bevel apart as with none;
+  - the pair at a vertex where a face is curved.
+- **Setback corners that do not stand either side of the vertex.**
+  Still unreachable at three planes (amendment "asymmetric rounds' last
+  leftovers"). The first vertex where they could occur has a curved
+  face, and a signed pair there is refused by name before any setback is
+  read: the L-bracket's front cut to a cylinder along x, its floor's
+  front edge a ruling and its upright's front edge an arc. No reference
+  settles that corner, so nothing is built there.
+
+**Oracle** (`tests/signed_corner_beside_bevel.rs`): the L-bracket's
+front corner, an asymmetric round (conic 0.4, legs 2 along the floor and
+1 down the front) on the floor's front edge, a round of 1.5 in the
+re-entrant edge and the upright's front edge sharp, and a bevel of 1.2
+by 0.8 on the upright's top back edge, more than ten from the corner.
+
+- The bevel's prism, `20 p q / 2`, comes off whole: measured 1.8e-12
+  against the pair with no bevel, asserted to 1e-10.
+- The bracket less the convex conic corner along 12 and the bevel's
+  prism, plus the fill along 20, each a closed form: the corner's
+  remainder -0.129, within the cube of the widest leg (8).
+- Every mesh point within 6 of the corner lies in the bracket or the
+  fill: measured 3.6e-8, asserted to 1e-6. None stands inside the convex
+  band's conic past the corner: 1.5e-15, asserted to 1e-9.
+- The bevel's face has its corners where the legs put them.
+- Either order, and naming the other faces, the same solid.
+
 ### Amendment: overflow handling
 
 A round often runs into geometry that is not one of its own two faces: an

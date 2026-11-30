@@ -214,12 +214,113 @@ fn blended_as_today(
     {
         return Ok(built);
     }
+    if !asymmetric.is_empty()
+        && !bevels.is_empty()
+        && let Some(built) = bevels_apart_first(
+            model, solid, &rounds, &bevels, asymmetric, corner, overflow, tol,
+        )?
+    {
+        return Ok(built);
+    }
     if !asymmetric.is_empty() {
         return crate::engine::mixed_asymmetric(
             model, solid, &rounds, &bevels, asymmetric, corner, tol,
         );
     }
     blend_symmetric(model, solid, rounds, bevels, corner, overflow, tol)
+}
+
+/// A request of asymmetric rounds whose bevels share no vertex with any
+/// round: the bevels, then the rounds as a request of rounds alone on what
+/// the bevels left (ADR 0001, section 13, question 3). So a corner of the
+/// rounds closes as it does with no bevel in the request, a convex and a
+/// concave band beside an edge left sharp included. `None` where a bevel
+/// meets a round at a vertex, or a round's edge or named face does not
+/// come through the bevels as one.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the request's three kinds, the corner and the overflow"
+)]
+fn bevels_apart_first(
+    model: &mut Model,
+    solid: &Shape,
+    rounds: &[(Shape, f64)],
+    bevels: &[(Shape, Chamfer)],
+    asymmetric: &[crate::asym::Asymmetric],
+    corner: ChamferCorner,
+    overflow: Overflow,
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    let ends = |model: &Model, edge: &Shape| -> OgeomResult<Vec<Shape>> {
+        Ok(match ogeom_algo::edge_vertices(model, edge)? {
+            Some((a, b)) => vec![a, b],
+            None => Vec::new(),
+        })
+    };
+    let mut at_rounds: Vec<Shape> = Vec::new();
+    for edge in rounds
+        .iter()
+        .map(|(e, _)| e)
+        .chain(asymmetric.iter().map(|a| &a.edge))
+    {
+        at_rounds.extend(ends(model, edge)?);
+    }
+    for (edge, _) in bevels {
+        if ends(model, edge)?
+            .iter()
+            .any(|v| at_rounds.iter().any(|w| w.is_same(v)))
+        {
+            return Ok(None);
+        }
+    }
+    let mut sorted = bevels.to_vec();
+    sorted.sort_by_key(|(e, _)| e.node());
+    let mut scratch = model.clone();
+    let beveled = crate::chamfer_overflow::bevels_overflow(
+        &mut scratch,
+        solid,
+        &sorted,
+        corner,
+        overflow,
+        tol,
+    )?;
+    let one = |shape: &Shape| match beveled.history.trace(shape) {
+        [one] => Some(one.clone()),
+        _ => None,
+    };
+    let mut traced = Vec::with_capacity(rounds.len());
+    for (edge, r) in rounds {
+        let Some(edge) = one(edge) else {
+            return Ok(None);
+        };
+        traced.push((edge, *r));
+    }
+    let mut traced_asym = Vec::with_capacity(asymmetric.len());
+    for a in asymmetric {
+        let (Some(edge), Some(face)) = (one(&a.edge), one(&a.face)) else {
+            return Ok(None);
+        };
+        traced_asym.push(crate::asym::Asymmetric {
+            edge,
+            face,
+            ..a.clone()
+        });
+    }
+    let rounded = blended_as_today(
+        &mut scratch,
+        &beveled.shape,
+        traced,
+        Vec::new(),
+        &traced_asym,
+        corner,
+        overflow,
+        tol,
+    )?;
+    *model = scratch;
+    Ok(Some(Built {
+        shape: rounded.shape.clone(),
+        history: beveled.history.then(&rounded.history),
+    }))
 }
 
 /// [`blend_edges`] of the rounds and bevels of one radius each.
