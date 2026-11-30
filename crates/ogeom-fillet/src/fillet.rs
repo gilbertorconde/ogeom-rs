@@ -458,9 +458,9 @@ pub fn fillet_edges(
 ///   axis, leaning from the plane through it by at most 60 degrees, the
 ///   rounds it reaches inside it: each end's plane caps or trims the
 ///   round.
-///   On a closed rim of a cylinder the arcs may meet where convex rounds
-///   of one radius run on into each other round a corner a torus or a
-///   sphere rounds: the ball rests on each in turn.
+///   On a closed rim the arcs may meet where convex rounds of one radius
+///   run on into each other round a corner a torus or a sphere rounds:
+///   the ball rests on each in turn.
 /// - `hold_edge`: where the ball would roll over a sharp edge of the body,
 ///   the edge is kept and the ball rests on it: it touches the other face
 ///   and the round there is the canal surface it sweeps, meeting the band
