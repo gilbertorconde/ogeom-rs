@@ -74,18 +74,36 @@ fn rounded_block(m: &mut Model, corner: bool) -> Shape {
 
 /// A straight round of the floor, seen from above: a point of its tangent
 /// line, the direction square to it past the line (away from the boss),
-/// its radius, and whether it is concave.
+/// its radius, whether it is concave, and how steeply a convex one turns
+/// down from the floor at the line (nought where it leaves tangentially).
 #[derive(Clone, Copy)]
 struct Round {
     p: (f64, f64),
     n: (f64, f64),
     radius: f64,
     concave: bool,
+    lean: f64,
 }
 
 impl Round {
     fn past(&self, x: f64, y: f64) -> f64 {
         (x - self.p.0).mul_add(self.n.0, (y - self.p.1) * self.n.1)
+    }
+
+    /// A convex round's axis in the plane square to its line: `s` past the
+    /// line and the height over the floor.
+    fn axis(&self) -> (f64, f64) {
+        (
+            -self.radius * self.lean.sin(),
+            -self.radius * self.lean.cos(),
+        )
+    }
+
+    /// Whether the point `s` past the line at height `z` lies beyond the
+    /// ray from the axis through the line: nearer the round than the line.
+    fn beyond(&self, s: f64, z: f64) -> bool {
+        let (as_, az) = self.axis();
+        (s - as_).mul_add(self.lean.cos(), -(z - az) * self.lean.sin()) > 0.0
     }
 }
 
@@ -168,10 +186,13 @@ impl Closing {
         }
         match self.past(x, y) {
             None => 0.0,
-            Some((r, s)) => {
+            Some((r, s)) if r.concave => {
                 let s = s.min(r.radius);
-                let rise = r.radius - r.radius.mul_add(r.radius, -s * s).sqrt();
-                if r.concave { rise } else { -rise }
+                r.radius - r.radius.mul_add(r.radius, -s * s).sqrt()
+            }
+            Some((r, s)) => {
+                let (as_, az) = r.axis();
+                r.radius.powi(2).sub_sq(s - as_).sqrt() + az
             }
         }
     }
@@ -187,7 +208,12 @@ impl Closing {
         match self.past(c.x, c.y) {
             None => c.z - FOOT,
             Some((r, s)) if r.concave => r.radius - s.hypot(c.z - r.radius) - FOOT,
-            Some((r, s)) => s.hypot(c.z + r.radius) - r.radius - FOOT,
+            // Off a crease, the line itself is nearest.
+            Some((r, s)) if !r.beyond(s, c.z) => s.hypot(c.z) - FOOT,
+            Some((r, s)) => {
+                let (as_, az) = r.axis();
+                (s - as_).hypot(c.z - az) - r.radius - FOOT
+            }
         }
     }
 
@@ -217,7 +243,11 @@ impl Closing {
         match self.past(x, y) {
             None => FOOT,
             Some((r, s)) if r.concave => r.radius - (r.radius - FOOT).powi(2).sub_sq(s).sqrt(),
-            Some((r, s)) => (r.radius + FOOT).powi(2).sub_sq(s).sqrt() - r.radius,
+            Some((r, s)) if s <= FOOT * r.lean.sin() => FOOT.powi(2).sub_sq(s).sqrt(),
+            Some((r, s)) => {
+                let (as_, az) = r.axis();
+                (r.radius + FOOT).powi(2).sub_sq(s - as_).sqrt() + az
+            }
         }
     }
 
@@ -292,24 +322,35 @@ impl Closing {
         for r in self.rounds.iter().filter(|_| self.corner.is_none()) {
             let s = r.past(p.x, p.y);
             let (centre, size) = if r.concave {
-                (r.radius, r.radius - FOOT)
+                ((0.0, r.radius), r.radius - FOOT)
             } else {
-                (-r.radius, r.radius + FOOT)
+                (r.axis(), r.radius + FOOT)
             };
-            let (ds, dz) = (s, p.z - centre);
-            let m = ds.hypot(dz);
-            if m <= 0.0 {
-                continue;
-            }
-            let (qs, qz) = (ds * size / m, centre + dz * size / m);
-            let q = Point::new(
-                (qs - s).mul_add(r.n.0, p.x),
-                (qs - s).mul_add(r.n.1, p.y),
-                qz,
-            );
-            let own = self.past(q.x, q.y).is_some_and(|(o, _)| o.p == r.p);
-            if qs >= 0.0 && own && self.beside(q) >= -1e-12 {
-                best = best.min(p.distance(q));
+            // The round's offset, and a crease's: the pipe about its line.
+            for (centre, size, crease) in [(centre, size, false), ((0.0, 0.0), FOOT, true)] {
+                if crease && r.lean == 0.0 {
+                    continue;
+                }
+                let (ds, dz) = (s - centre.0, p.z - centre.1);
+                let m = ds.hypot(dz);
+                if m <= 0.0 {
+                    continue;
+                }
+                let (qs, qz) = (centre.0 + ds * size / m, centre.1 + dz * size / m);
+                let q = Point::new(
+                    (qs - s).mul_add(r.n.0, p.x),
+                    (qs - s).mul_add(r.n.1, p.y),
+                    qz,
+                );
+                let own = self.past(q.x, q.y).is_some_and(|(o, _)| o.p == r.p);
+                let seat = if r.concave {
+                    qs >= 0.0
+                } else {
+                    qs >= 0.0 && r.beyond(qs, qz) != crease
+                };
+                if seat && own && self.beside(q) >= -1e-12 {
+                    best = best.min(p.distance(q));
+                }
             }
         }
         // The spine, near the point's own angle.
@@ -565,6 +606,11 @@ impl Closing {
                 let mid = r.n.1.atan2(r.n.0);
                 let half = (gap / reach).acos();
                 cuts.extend([mid - half, mid + half]);
+                // Where the ball leaves a crease's line for the round.
+                let k = FOOT.mul_add(r.lean.sin(), gap) / reach;
+                if r.lean > 0.0 && k < 1.0 {
+                    cuts.extend([mid - k.acos(), mid + k.acos()]);
+                }
             }
         }
         if cuts.is_empty() {
@@ -594,11 +640,26 @@ impl Closing {
                 let out = self.edge(t, self.foot, reach + FOOT);
                 let mut ring = 0.0;
                 if self.slope == 0.0 {
+                    // Past a crease the ground turns down sharply: the
+                    // radial is split where it crosses the line.
+                    let mut end = out;
+                    for r in self.rounds.iter().filter(|r| r.lean > 0.0) {
+                        let towards = r.n.0.mul_add(t.cos(), r.n.1 * t.sin());
+                        let cross = -r.past(self.axis.0, self.axis.1) / towards;
+                        if towards > 0.0 && cross > self.foot && cross < end {
+                            end = cross;
+                        }
+                    }
                     for (gs, ws) in &g {
                         let s = FRAC_PI_2 * 0.5 * (gs + 1.0);
-                        let rho = (out - self.foot).mul_add(-s.cos(), out);
-                        let drho = (out - self.foot) * s.sin() * FRAC_PI_2 * 0.5;
+                        let rho = (end - self.foot).mul_add(-s.cos(), end);
+                        let drho = (end - self.foot) * s.sin() * FRAC_PI_2 * 0.5;
                         ring += ws * self.column(rho, t) * rho * drho;
+                        if end < out {
+                            let h = 0.5 * (out - end);
+                            let rho = end + h * (gs + 1.0);
+                            ring += ws * self.column(rho, t) * rho * h;
+                        }
                     }
                 } else if self.slope > 0.0 {
                     ring = self.slanted_ring(t, out, &g);
@@ -803,6 +864,7 @@ fn convex_edge_round() -> Round {
         n: (0.0, -1.0),
         radius: 5.0,
         concave: false,
+        lean: 0.0,
     }
 }
 
@@ -917,6 +979,7 @@ fn concave() -> Case {
                 n: (0.0, -1.0),
                 radius: 6.0,
                 concave: true,
+                lean: 0.0,
             }],
             corner: None,
         },
@@ -1594,25 +1657,288 @@ fn a_foot_round_reaching_a_creased_corner_is_not_blended() {
     not_blended(m, &s, &foot);
 }
 
-/// The block of [`rounded_block`] with its top milled down by 1 to
-/// `z = 14`: the edge round now meets the floor along `y = 2` at a crease,
-/// 37 degrees from tangent. A boss r 6 at `(20, 9)`: its foot round's
-/// contact circle (radius 9) crosses that edge, where the ball would rest
-/// on the crease, an edge seat. Not blended: the default gives what blend
-/// into round off gives.
-#[test]
-fn a_foot_round_reaching_a_round_not_tangent_to_the_floor_is_not_blended() {
-    let mut m = Model::new();
-    let rounded = rounded_block(&mut m, false);
-    let mill = ogeom_algo::make_box(&mut m, at(-1.0, -1.0, 14.0), (42.0, 32.0, 5.0), T)
+/// The block of [`rounded_block`] with its top milled down by `depth`: the
+/// edge round about `y = 5`, `z = 10` now meets the floor at `z = 15 -
+/// depth` in a crease along `y = 5 - sqrt(25 - (5 - depth)^2)`, turning
+/// down from it by `asin(sqrt(25 - (5 - depth)^2) / 5)`. Its floor's
+/// height, the crease's `y`, and that lean.
+fn milled_block(m: &mut Model, depth: f64) -> (Shape, (f64, f64, f64)) {
+    let rounded = rounded_block(m, false);
+    let top = 15.0 - depth;
+    let mill = ogeom_algo::make_box(m, at(-1.0, -1.0, top), (42.0, 32.0, 5.0), T)
         .unwrap()
         .shape;
-    let milled = ogeom_bool::cut(&mut m, &rounded, &mill, T).unwrap().shape;
-    let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 9.0, 14.0), 6.0, 15.0, T)
+    let milled = ogeom_bool::cut(m, &rounded, &mill, T).unwrap().shape;
+    let half = 25.0f64.sub_sq(top - 10.0).sqrt();
+    (milled, (top, 5.0 - half, (half / 5.0).asin()))
+}
+
+/// A part whose foot round reaches a round meeting the floor at a crease:
+/// the case, and the crease's floor height, `y` and lean.
+struct Creased {
+    case: Case,
+    crease: (f64, f64, f64),
+    boss: ((f64, f64), f64),
+}
+
+/// A boss of radius `r` at `(x, y)` on the block of [`milled_block`]
+/// milled by `depth`, its foot round reaching the creased edge round.
+fn creased(depth: f64, (x, y): (f64, f64), r: f64, rounds: usize) -> Creased {
+    let mut m = Model::new();
+    let (milled, (top, line, lean)) = milled_block(&mut m, depth);
+    let boss = ogeom_algo::make_cylinder(&mut m, at(x, y, top), r, 15.0, T)
         .unwrap()
         .shape;
     let s = ogeom_bool::fuse(&mut m, &milled, &boss, T).unwrap().shape;
-    let foot = foot_rim(&m, &s, (20.0, 9.0, 14.0), 6.0);
+    let foot = foot_rim(&m, &s, (x, y, top), r);
+    Creased {
+        case: Case {
+            m,
+            s,
+            foot,
+            reference: Closing {
+                axis: (x, y),
+                foot: r,
+                slope: 0.0,
+                rounds: vec![Round {
+                    p: (0.0, line),
+                    lean,
+                    ..convex_edge_round()
+                }],
+                corner: None,
+            },
+            rounds,
+        },
+        crease: (top, line, lean),
+        boss: ((x, y), r),
+    }
+}
+
+/// Milled by 1 (a crease along `y = 2`, leaning 36.9 degrees): a boss r 6
+/// at `(20, 9)` whose contact circle (radius 9) crosses the line by 2. The
+/// ball rests on the line until its centre stands `3 sin(lean) = 1.8`
+/// past it, then on the round: three fitted pieces.
+fn crease_onto_round() -> Creased {
+    creased(1.0, (20.0, 9.0), 6.0, 3)
+}
+
+/// Milled by 2 (a crease along `y = 1`, leaning 53.1 degrees): a boss r 6
+/// at `(20, 8.5)` whose contact circle crosses the line by 1.5, short of
+/// `3 sin(lean) = 2.4`: the ball rests on the line throughout, one fitted
+/// piece.
+fn crease_only() -> Creased {
+    creased(2.0, (20.0, 8.5), 6.0, 1)
+}
+
+/// The part's foot rounded at `FOOT` by default: valid and closed, its
+/// fitted pieces meeting each other and the torus G1. Where a piece meets
+/// the round along the crease's line the angle between them is the
+/// closing's: the lean less the ball's tilt there, `asin(s / FOOT)`, `s`
+/// how far past the line its centre stands, on the wall's offset.
+/// Blend into round off gives trim through's own result.
+fn crease_blends(part: Creased) {
+    let Creased {
+        mut case,
+        crease: (top, line, lean),
+        boss: ((bx, by), br),
+    } = part;
+    let (m, s, foot) = (&mut case.m, &case.s, &case.foot);
+    let built = round_foot(m, s, foot, Overflow::default()).unwrap();
+    let found = ogeom_algo::check(m, &built.shape, T).unwrap();
+    assert!(found.is_valid(), "{:?}", found.problems);
+    for shell in explore_unique(m, &built.shape, ShapeType::Shell).unwrap() {
+        assert!(ogeom_algo::is_shell_closed(m, &shell).unwrap(), "closed");
+    }
+    for e in foot {
+        assert!(!built.history.generated(e).is_empty(), "the rim's round");
+    }
+    let fitted = |g: &SurfaceGeometry| matches!(g, SurfaceGeometry::BSpline(_));
+    let pieces = explore_unique(m, &built.shape, ShapeType::Face)
+        .unwrap()
+        .iter()
+        .filter(|f| fitted(&surface_of(m, f)))
+        .count();
+    assert_eq!(pieces, case.rounds, "the fitted pieces");
+    let on_line = |p: Point| (p.y - line).abs() < 1e-6 && (p.z - top).abs() < 1e-6;
+    let (mut smooth, mut off_closing, mut along) = (0.0_f64, 0.0_f64, 0);
+    for e in explore_unique(m, &built.shape, ShapeType::Edge).unwrap() {
+        let faces = ancestors_of(m, &built.shape, &e, ShapeType::Face).unwrap();
+        let [a, b] = &faces[..] else {
+            continue;
+        };
+        let (sa, sb) = (surface_of(m, a), surface_of(m, b));
+        if !fitted(&sa) && !fitted(&sb) {
+            continue;
+        }
+        let (c, (lo, hi)) = ogeom_algo::placed_edge_curve(m, &e, T).unwrap().unwrap();
+        let samples: Vec<Point> = (1..20)
+            .map(|k| c.point_at(lo + (hi - lo) * f64::from(k) / 20.0, T).unwrap())
+            .collect();
+        let crease = samples.iter().all(|p| on_line(*p));
+        along += usize::from(crease);
+        for p in samples {
+            let normal = |g: &SurfaceGeometry| -> Vector {
+                let foot = ogeom_geom::project::project_on_surface(g, p, 16, T).unwrap();
+                let (u, v) = foot.parameters;
+                g.normal_at(u, v, T).unwrap().vector()
+            };
+            let angle = normal(&sa).dot(normal(&sb)).abs().clamp(0.0, 1.0).acos();
+            if crease {
+                let past = (br + FOOT).powi(2).sub_sq(p.x - bx).sqrt() - (by - line);
+                let tilt = (past / FOOT).clamp(-1.0, 1.0).asin();
+                off_closing = off_closing.max((angle - (lean - tilt)).abs());
+            } else {
+                smooth = smooth.max(angle);
+            }
+        }
+    }
+    println!("worst G1 {smooth:.2e}, crease angle off the closing's by {off_closing:.2e}");
+    // Along the line at each end of the arc, or one piece all along it.
+    let ends = if case.rounds == 1 { 1 } else { 2 };
+    assert_eq!(along, ends, "the pieces meeting the round along the line");
+    assert!(smooth < 1e-5, "the round's joins crease by {smooth}");
+    assert!(
+        off_closing < 1e-5,
+        "the crease's angle off by {off_closing}"
+    );
+
+    let mut off = Overflow::default();
+    off.blend_into_round = false;
+    let err = round_foot(m, s, foot, off).unwrap_err();
+    assert!(
+        err.to_string().contains("does not reach so far"),
+        "trim through's refusal: {err}"
+    );
+    let err = round_foot(m, s, foot, Overflow::none()).unwrap_err();
+    assert!(err.to_string().contains("blend into round"), "{err}");
+}
+
+#[test]
+fn a_foot_round_blends_over_a_crease_onto_the_round() {
+    crease_blends(crease_onto_round());
+}
+
+#[test]
+fn a_foot_round_blends_along_a_crease() {
+    crease_blends(crease_only());
+}
+
+#[test]
+#[ignore = "heavy: the sampled reference takes about 10 s"]
+fn a_foot_round_over_a_crease_onto_the_round_fills_as_the_closing() {
+    fills_as_the_closing(crease_onto_round().case);
+}
+
+#[test]
+#[ignore = "heavy: the sampled reference takes about 10 s"]
+fn a_foot_round_along_a_crease_fills_as_the_closing() {
+    fills_as_the_closing(crease_only().case);
+}
+
+/// The reference over a crease, checked against its closed form where
+/// the ball's centre runs on: over the line its height is `sqrt(r^2 -
+/// s^2)`, past `r sin(lean)` the round's offset, and the two meet with
+/// one slope there, `-tan(lean)`.
+#[test]
+fn the_crease_reference_seats_the_ball_on_the_line_then_the_round() {
+    let part = crease_onto_round();
+    let (_, line, lean) = part.crease;
+    let reference = &part.case.reference;
+    let at = |s: f64| reference.offset_height(20.0, line - s);
+    let turn = FOOT * lean.sin();
+    for s in [0.3, 1.0, 1.7] {
+        assert!((at(s) - FOOT.powi(2).sub_sq(s).sqrt()).abs() < 1e-12);
+    }
+    let h = 1e-6;
+    let slope = |s: f64| (at(s + h) - at(s - h)) / (2.0 * h);
+    assert!(
+        (at(turn - 1e-9) - at(turn + 1e-9)).abs() < 1e-8,
+        "continuous"
+    );
+    assert!(
+        (slope(turn - 1e-4) + lean.tan()).abs() < 1e-3,
+        "{}",
+        slope(turn - 1e-4)
+    );
+    assert!(
+        (slope(turn + 1e-4) + lean.tan()).abs() < 1e-3,
+        "{}",
+        slope(turn + 1e-4)
+    );
+    // A centre over the line is FOOT from it, and farther from the round.
+    let c = Point::new(20.0, line - 1.0, at(1.0));
+    assert!(reference.above(c).abs() < 1e-12);
+}
+
+/// Milled by 1 as [`crease_onto_round`], the boss at `(20, 9.1998)`: the
+/// ball leaves the line for the round over less than 0.01 rad, too narrow
+/// a piece. Not blended: the default gives what blend into round off
+/// gives.
+#[test]
+fn a_crease_the_ball_barely_leaves_is_not_blended() {
+    let Creased { case, .. } = creased(1.0, (20.0, 9.1998), 6.0, 3);
+    not_blended(case.m, &case.s, &case.foot);
+}
+
+/// A conical boss (radius 6 at the floor, 4 at the top) at `(20, 9)` on
+/// the block milled by 1: its foot round reaches the creased round. A
+/// crease is read for a cylinder's foot only. Not blended.
+#[test]
+fn a_conical_boss_s_foot_round_reaching_a_crease_is_not_blended() {
+    let mut m = Model::new();
+    let (milled, (top, _, _)) = milled_block(&mut m, 1.0);
+    let boss = ogeom_algo::make_cone(&mut m, at(20.0, 9.0, top), 6.0, 4.0, 15.0, T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &milled, &boss, T).unwrap().shape;
+    let foot = foot_rim(&m, &s, (20.0, 9.0, top), 6.0);
+    not_blended(m, &s, &foot);
+}
+
+/// The boss of [`crease_onto_round`] cut by the plane `y = 9` through its
+/// axis, the half toward the crease kept: an open arc whose round reaches
+/// the crease inside it. A crease is read round a closed rim only. Not
+/// blended.
+#[test]
+fn an_open_arc_reaching_a_crease_is_not_blended() {
+    let mut m = Model::new();
+    let (milled, (top, _, _)) = milled_block(&mut m, 1.0);
+    let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 9.0, top), 6.0, 15.0, T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &milled, &boss, T).unwrap().shape;
+    let away = ogeom_algo::make_box(&mut m, at(-1.0, 9.0, top - 0.5), (42.0, 22.0, 20.0), T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::cut(&mut m, &s, &away, T).unwrap().shape;
+    let foot = edges_where(&m, &s, |p| {
+        (p.z - top).abs() < 1e-9 && ((p.x - 20.0).hypot(p.y - 9.0) - 6.0).abs() < 1e-9
+    });
+    assert!(!foot.is_empty(), "the foot arc");
+    not_blended(m, &s, &foot);
+}
+
+/// A rod r 5 along `x`, its axis at `y = 0`, `z = 12`, laid on the block
+/// 40 by 30 by 14: it rises from the floor `z = 14` along `y = 4.58`, a
+/// crease the ball would sit in against the rod, on two faces at once. A
+/// boss r 6 at `(20, 13)`: its contact circle crosses that line. Not
+/// blended.
+#[test]
+fn a_foot_round_reaching_a_round_rising_from_the_floor_is_not_blended() {
+    let mut m = Model::new();
+    let block = ogeom_algo::make_box(&mut m, at(0.0, 0.0, 0.0), (40.0, 30.0, 14.0), T)
+        .unwrap()
+        .shape;
+    let frame = Frame::new(Point::new(0.0, 0.0, 12.0), Direction::X, Direction::Y, T).unwrap();
+    let rod = ogeom_algo::make_cylinder(&mut m, frame, 5.0, 40.0, T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &block, &rod, T).unwrap().shape;
+    let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 13.0, 14.0), 6.0, 15.0, T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &s, &boss, T).unwrap().shape;
+    let foot = foot_rim(&m, &s, (20.0, 13.0, 14.0), 6.0);
     not_blended(m, &s, &foot);
 }
 

@@ -17,6 +17,14 @@
 //! the round, the wall, the floor and the existing rounds is one closed
 //! tool, fused into the solid.
 //!
+//! Round a cylinder's closed rim a convex round may turn down from the
+//! floor at a crease instead of leaving it tangentially. Past the line the
+//! ball rests on the line itself, its centre on the wall's offset and the
+//! pipe about the line, until the centre stands `r sin(lean)` past it;
+//! beyond that it rests on the round. Pieces over the line and over the
+//! round share the ball's arc where it leaves the line, so they meet G1,
+//! and the pieces over the line meet the round at an edge along it.
+//!
 //! A round's rim may also be an open arc of the foot circle whose two ends
 //! stand on planes parallel to the wall's axis, the rounds it reaches
 //! inside the arc (amendment "a rim arc ending obliquely on a flat"). An
@@ -135,6 +143,11 @@ struct Crossing {
     round_radius: f64,
     /// Whether the round is concave: its axis stands above the floor.
     concave: bool,
+    /// How steeply a convex round turns down from the floor at the line,
+    /// in radians: nought where it leaves the floor tangentially. Past a
+    /// crease the ball rests on the line until its centre stands
+    /// `r sin(lean)` past it, then on the round.
+    lean: f64,
 }
 
 /// The plane of an end face standing beside the wall's axis, by a point of
@@ -431,7 +444,8 @@ impl Reach {
         (under(z), z, (at(z) - z).abs())
     }
 
-    /// The ball centre's height over a round `s` past its tangent line.
+    /// The ball centre's height over a round `s` past its tangent line:
+    /// over the floor, over a crease's line, or over the round.
     fn height_on(&self, c: &Crossing, s: f64) -> f64 {
         let r = self.radius;
         if s <= 0.0 {
@@ -439,10 +453,30 @@ impl Reach {
         }
         let ra = c.round_radius;
         if c.concave {
-            ra - (ra - r).mul_add(ra - r, -s * s).max(0.0).sqrt()
-        } else {
-            (ra + r).mul_add(ra + r, -s * s).max(0.0).sqrt() - ra
+            return ra - (ra - r).mul_add(ra - r, -s * s).max(0.0).sqrt();
         }
+        if s <= r * c.lean.sin() {
+            return r.mul_add(r, -s * s).max(0.0).sqrt();
+        }
+        let t = ra.mul_add(c.lean.sin(), s);
+        (ra + r).mul_add(ra + r, -t * t).max(0.0).sqrt() - ra * c.lean.cos()
+    }
+
+    /// The angle either side of a crossing's `across` within which the ball
+    /// rests on its round rather than on a crease's line; `None` where it
+    /// never leaves the line. The whole arc where the round is tangent.
+    fn on_round_half(&self, c: &Crossing) -> Option<f64> {
+        if c.lean == 0.0 {
+            return Some(self.half_angle(c));
+        }
+        let k = self.radius.mul_add(c.lean.sin(), c.gap) / self.reach_radius();
+        (k < 1.0).then(|| k.acos())
+    }
+
+    /// Whether the ball whose centre is `centre` rests on a crease's line.
+    fn on_crease(&self, c: &Crossing, centre: Point) -> bool {
+        let s = (centre - self.base).dot(c.across) - c.gap;
+        c.lean > 0.0 && s <= self.radius * c.lean.sin()
     }
 
     /// The ball centre's height above the floor at `theta`, where the
@@ -497,13 +531,17 @@ impl Reach {
     }
 
     /// The point of a crossing's tangent line under the ball's centre
-    /// `centre`, and the round's axis below or above it.
+    /// `centre`, and the round's axis below or above it (behind a crease's
+    /// line, past it).
     fn round_axis(&self, c: &Crossing, centre: Point) -> (Point, Point) {
         let line = self.base + c.across * c.gap;
         let along = self.up.cross(c.across);
         let under = line + along * (centre - line).dot(along);
-        let side = if c.concave { 1.0 } else { -1.0 };
-        (under, under + self.up * (side * c.round_radius))
+        if c.concave {
+            return (under, under + self.up * c.round_radius);
+        }
+        let back = self.up * c.lean.cos() + c.across * c.lean.sin();
+        (under, under - back * c.round_radius)
     }
 
     /// Where the ball touches the floor or the existing round at `theta`,
@@ -529,7 +567,10 @@ impl Reach {
         let Some((c, _)) = found else {
             return centre - self.up * self.radius;
         };
-        let (_, axis) = self.round_axis(c, centre);
+        let (under, axis) = self.round_axis(c, centre);
+        if self.on_crease(c, centre) {
+            return under;
+        }
         let w = centre - axis;
         axis + w * (c.round_radius / w.magnitude())
     }
@@ -957,21 +998,32 @@ fn crossing_reach(
         let p = line.axis().location;
         let off = p - round_axis.location;
         let off = off - along * off.dot(along);
-        let concave = if (off - up * round_radius).magnitude() <= eps * 10.0 {
-            false
-        } else if (off + up * round_radius).magnitude() <= eps * 10.0 {
-            true
-        } else {
-            continue;
-        };
-        if outward(&curved, round_face, p).is_none_or(|n| n.dot(up) < 1.0 - ang) {
-            continue;
-        }
         let to = p - base;
         let to = to - up * to.dot(up);
         let to = to - along * to.dot(along);
         let gap = to.magnitude();
         if gap <= foot_radius + eps * 10.0 {
+            continue;
+        }
+        let across = to / gap;
+        // Tangent to the floor, or a convex round turning down from it at
+        // a crease: its axis below the floor and past the line. A crease
+        // is read for a round from a cylinder's wall round a closed rim.
+        let (concave, lean) = if (off - up * round_radius).magnitude() <= eps * 10.0 {
+            (false, 0.0)
+        } else if (off + up * round_radius).magnitude() <= eps * 10.0 {
+            (true, 0.0)
+        } else {
+            let (dz, ds) = (off.dot(up), off.dot(across));
+            let square = (off - up * dz - across * ds).magnitude() <= eps * 10.0;
+            if !round || slope != 0.0 || arc_ends.is_some() || !square || dz <= 0.0 || ds <= 0.0 {
+                continue;
+            }
+            (false, ds.atan2(dz))
+        };
+        // The solid's outward normal there: the round's, up the floor's.
+        let normal = up * lean.cos() + across * lean.sin();
+        if outward(&curved, round_face, p).is_none_or(|n| n.dot(normal) < 1.0 - ang) {
             continue;
         }
         if !round && gap < reach_radius + eps * 10.0 {
@@ -996,7 +1048,6 @@ fn crossing_reach(
         if !seated {
             return Ok(None);
         }
-        let across = to / gap;
         crossings.push(Crossing {
             line: *e,
             round: round_face,
@@ -1005,6 +1056,7 @@ fn crossing_reach(
             gap,
             round_radius,
             concave,
+            lean,
         });
     }
     if crossings.is_empty() {
@@ -1067,6 +1119,15 @@ fn crossing_reach(
         size,
         radius,
     };
+    // Past a crease the ball leaves the line for the round, if it does,
+    // clear of the seats, so each piece between has width.
+    for c in reach.crossings.iter().filter(|c| c.lean > 0.0) {
+        if let Some(w) = reach.on_round_half(c)
+            && (w < APART || reach.half_angle(c) - w < APART)
+        {
+            return Ok(None);
+        }
+    }
     if !run_on(&mut reach, tol) {
         return Ok(None);
     }
@@ -2390,6 +2451,19 @@ fn tool(
     }
     // Over each existing round.
     for (c, &(i, j)) in reach.crossings.iter().zip(&over_rounds) {
+        if c.lean > 0.0 {
+            if !crease_pieces(
+                reach,
+                c,
+                (ring[i], ring[j]),
+                (&mut points, &mut curves),
+                (&mut faces, &mut blends),
+                tol,
+            )? {
+                return Ok(None);
+            }
+            continue;
+        }
         let Some(band) = strip(reach, c, tol)? else {
             return Ok(None);
         };
@@ -2538,6 +2612,129 @@ fn tool(
         return Ok(None);
     }
     Ok(Some((solid, made)))
+}
+
+/// The tool's faces over the crossing `c`, whose round turns down from the
+/// floor at a crease, between its seats `s` and `e`: the wall and the floor
+/// under the arc, and the blend's fitted pieces, over the line while the
+/// ball rests on it and over the round between where the ball leaves the
+/// line and comes back, with the round's face under that one. `false`
+/// where a piece will not fit.
+fn crease_pieces(
+    reach: &Reach,
+    c: &Crossing,
+    (s, e): (Seat, Seat),
+    (points, curves): (&mut Vec<Point>, &mut Vec<SheetCurve>),
+    (faces, blends): (&mut Vec<ToolFace>, &mut Vec<usize>),
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let (up, r) = (reach.up, reach.radius);
+    let push = |curves: &mut Vec<SheetCurve>,
+                ends: (usize, usize),
+                (curve, range): (Curve, (f64, f64))| {
+        curves.push(SheetCurve { ends, curve, range });
+        curves.len() - 1
+    };
+    let (a, b) = reach.span(c);
+    let on_round = reach.on_round_half(c);
+    let mut cuts = vec![a];
+    if let Some(w) = on_round {
+        cuts.extend([c.angle - w, c.angle + w]);
+    }
+    cuts.push(b);
+    // At each seat change: the wall's touch, the line's or the round's, and
+    // the ball's arc between them, in the plane of its centre and both.
+    let mut seats = vec![(s.wall, s.line, s.section)];
+    for &theta in &cuts[1..cuts.len() - 1] {
+        let at = points.len();
+        points.extend([reach.wall_touch(theta), reach.floor_touch(theta)]);
+        let centre = reach.centre(theta);
+        let x = (points[at] - centre) / r;
+        let y = (points[at + 1] - centre) / r;
+        let sweep = x.dot(y).clamp(-1.0, 1.0).acos();
+        let section = push(
+            curves,
+            (at, at + 1),
+            arc(centre, x.cross(y), x, r, sweep, tol)?,
+        );
+        seats.push((at, at + 1, section));
+    }
+    seats.push((e.wall, e.line, e.section));
+    let (mut walls, mut lows) = (Vec::new(), Vec::new());
+    for (k, w) in cuts.windows(2).enumerate() {
+        let Some(band) = strip_over(reach, (w[0], w[1]), tol)? else {
+            return Ok(false);
+        };
+        let (p, q) = (seats[k], seats[k + 1]);
+        let Some(wall_side) = boundary_from(&band, points, (p.0, q.0), tol)? else {
+            return Ok(false);
+        };
+        let Some(low_side) = boundary_from(&band, points, (p.1, q.1), tol)? else {
+            return Ok(false);
+        };
+        let wall_b = push(curves, wall_side.ends, (wall_side.curve, wall_side.range));
+        let low_b = push(curves, low_side.ends, (low_side.curve, low_side.range));
+        let (at, out) = reach.blend_mid(0.5 * (w[0] + w[1]));
+        blends.push(faces.len());
+        faces.push(ToolFace {
+            surface: band.into(),
+            curves: vec![wall_b, q.2, low_b, p.2],
+            at,
+            out,
+        });
+        walls.push(wall_b);
+        lows.push(low_b);
+    }
+    let curved = &reach.curved;
+    let foot = push(
+        curves,
+        (s.foot, e.foot),
+        arc(
+            reach.base,
+            up,
+            reach.radial(a),
+            reach.foot_radius,
+            b - a,
+            tol,
+        )?,
+    );
+    let mut wall_loop = vec![foot, e.up, s.up];
+    wall_loop.extend(&walls);
+    faces.push(ToolFace {
+        surface: curved.faces[reach.wall].surface.clone(),
+        curves: wall_loop,
+        at: reach.foot(c.angle) + up * (0.5 * (reach.wall_touch(c.angle) - reach.base).dot(up)),
+        out: -c.across,
+    });
+    // The floor runs out to the line; where the ball reaches the round,
+    // the line between the seats where it leaves and comes back bounds the
+    // round's face under the middle piece too.
+    let mut floor_loop = vec![foot, e.ray, s.ray, lows[0]];
+    if on_round.is_some() {
+        floor_loop.push(lows[2]);
+        let (d1, d2) = (seats[1].1, seats[2].1);
+        let line_b = push(curves, (d1, d2), segment(points[d1], points[d2], tol)?);
+        floor_loop.push(line_b);
+        let line_at = reach.base + c.across * c.gap;
+        let (_, axis) = reach.round_axis(c, line_at);
+        let t = reach.floor_touch(c.angle) - axis;
+        let l = line_at - axis;
+        let m = t / t.magnitude() + l / l.magnitude();
+        let m = m / m.magnitude();
+        faces.push(ToolFace {
+            surface: curved.faces[c.round].surface.clone(),
+            curves: vec![lows[1], line_b],
+            at: axis + m * c.round_radius,
+            out: -m,
+        });
+    }
+    faces.push(ToolFace {
+        surface: curved.faces[reach.floor].surface.clone(),
+        curves: floor_loop,
+        at: reach.base + c.across * (0.5 * (reach.foot_radius + c.gap)),
+        out: -up,
+    });
+    Ok(true)
 }
 
 /// The tool's faces over the run `run`, between the seats `first` and

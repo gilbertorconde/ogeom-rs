@@ -1979,7 +1979,13 @@ floor, corners rounded by spheres), the ball rests on each round in turn, \
 its centre over the nearest point of the outline, with one fitted piece \
 per round meeting the next G1 where the ball passes over the edge \
 between them; on a cone the point under the centre and its height are \
-solved together, so the seats between rounds move with them. The round is the torus over the floor and, past \
+solved together, so the seats between rounds move with them. Round a \
+cylinder's closed rim a convex round may meet the floor at a crease, \
+turning down from it: past the line the ball rests on the line until its \
+centre stands r sin(lean) past it, then on the round, one fitted piece \
+over the line or three (line, round, line), meeting G1 where the seat \
+changes and meeting the round along the line at the edge the closing \
+leaves there. The round is the torus over the floor and, past \
 each tangent line, the ball resting on the wall and that round, fitted \
 through its exact sections within a confusion, the pieces meeting G1 \
 where the ball touches the tangent line; the fill is one tool fused into \
@@ -1989,8 +1995,9 @@ a ball. A concave round is taken only where the ball stays inside its \
 cylinder. A bevel is blended from a cylindrical wall into convex or \
 concave rounds over arcs apart, on a closed rim or an open arc. \
 Crossings whose arcs meet at a creased corner (two \
-rounds meeting in an edge) or at concave rounds, a round not tangent to the \
-floor, a curved floor, a bevel up a cone or where its arcs meet, and an open arc ending \
+rounds meeting in an edge) or at concave rounds, a round rising from the \
+floor at a concave crease, a crease reached by a cone's foot, an open arc \
+or a bevel (or left by the ball within 0.01 rad of a seat), a curved floor, a bevel up a cone or where its arcs meet, and an open arc ending \
 on a plane leaning more than 60 degrees from the plane through the axis, \
 on a plane that would cut a piece over a round, or on a round's seat are \
 not blended into the round: they go \
@@ -2168,7 +2175,15 @@ tests = [
     "crates/ogeom-fillet/tests/blend_into_round.rs::an_open_arc_ending_on_its_round_s_seat_is_not_blended",
     "crates/ogeom-fillet/tests/blend_into_round.rs::an_undercut_boss_s_foot_round_blends_into_the_edge_round",
     "crates/ogeom-fillet/tests/blend_into_round.rs::an_undercut_boss_s_foot_round_fills_as_the_closing",
-    "crates/ogeom-fillet/tests/blend_into_round.rs::a_foot_round_reaching_a_round_not_tangent_to_the_floor_is_not_blended",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::a_foot_round_blends_over_a_crease_onto_the_round",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::a_foot_round_blends_along_a_crease",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::a_foot_round_over_a_crease_onto_the_round_fills_as_the_closing",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::a_foot_round_along_a_crease_fills_as_the_closing",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::the_crease_reference_seats_the_ball_on_the_line_then_the_round",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::a_crease_the_ball_barely_leaves_is_not_blended",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::a_conical_boss_s_foot_round_reaching_a_crease_is_not_blended",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::an_open_arc_reaching_a_crease_is_not_blended",
+    "crates/ogeom-fillet/tests/blend_into_round.rs::a_foot_round_reaching_a_round_rising_from_the_floor_is_not_blended",
     "crates/ogeom-fillet/tests/blend_into_round.rs::a_foot_round_on_a_curved_floor_is_not_blended",
     "crates/ogeom-fillet/tests/blend_into_round.rs::a_conical_boss_s_foot_round_blends_across_a_torus_corner",
     "crates/ogeom-fillet/tests/blend_into_round.rs::a_conical_boss_s_foot_round_blends_across_a_sphere_corner",
@@ -2404,6 +2419,7 @@ tests = [
     "crates/ogeom-fillet/tests/chamfer_overflow.rs::an_open_arc_s_bevel_ending_beside_the_axis_blends_into_the_edge_round",
     "crates/ogeom-fillet/tests/chamfer_overflow.rs::an_open_arc_s_bevel_ending_beside_the_axis_fills_as_defined",
     "crates/ogeom-fillet/tests/chamfer_overflow.rs::a_conical_boss_s_foot_bevel_is_not_blended",
+    "crates/ogeom-fillet/tests/chamfer_overflow.rs::a_foot_bevel_reaching_a_round_not_tangent_to_the_floor_is_not_blended",
     "crates/ogeom-fillet/tests/checked_overflow.rs::a_foot_bevel_refused_by_its_options_is_named",
     "crates/ogeom-fillet/tests/checked_overflow.rs::a_notch_refused_with_trim_through_off_is_named",
 ]
