@@ -1,0 +1,1026 @@
+//! One wire's boundary ring and its edges' samples, refined in the chart.
+
+use super::*;
+
+/// The boundary of one wire, in the face's parameter space.
+///
+/// Each edge is drawn at its own polyline's points ([`edge_polyline`]) and
+/// its pcurve evaluated at their parameters, so two faces sharing the edge
+/// agree on where its points are.
+/// With `in_chart`, each edge's samples are also refined until its chords
+/// keep to its pcurve in the chart ([`refine_in_chart`]): a ring to place
+/// points against rather than to weld a mesh along.
+pub(super) fn boundary_ring(
+    model: &Model,
+    wire: &Shape,
+    surface: ogeom_topo::SurfaceId,
+    deflection: Deflection,
+    finer: &EdgeChords,
+    in_chart: bool,
+    tol: Tolerances,
+) -> OgeomResult<WalkedRing> {
+    let mut ring: Vec<Point2> = Vec::new();
+    let mut anchors: Vec<Option<Point>> = Vec::new();
+    // Ambiguous folds: where an edge was translated a whole period to
+    // continue the walk from a start that already coincided modulo the
+    // period; the fold was one of two defensible choices, recorded so a
+    // mis-wound ring can be unwound.
+    let mut folds: Vec<(usize, f64)> = Vec::new();
+    // Half-period jumps whose side could not be decided when walked.
+    let mut ties: Vec<usize> = Vec::new();
+    let mut met = true;
+    // Whether the ring's first and last points are vertices drawn one step
+    // past their curves' ends.
+    let mut stepped_ring = [false; 2];
+    // Whether each chart direction comes back on itself: periodic, or
+    // closed without repeating. Asked once here: closure on a spline is a
+    // walk down a control column, too costly to repeat at every edge of
+    // every face.
+    let (wraps_u, wraps_v) = model
+        .geometry()
+        .surface(surface)
+        .map_or((false, false), |g| {
+            use ogeom_geom::Surface as _;
+            (
+                g.is_periodic_u() || g.is_closed_u(tol),
+                g.is_periodic_v() || g.is_closed_v(tol),
+            )
+        });
+
+    // Start the walk off a seam if the wire allows it: a seam's side is
+    // chosen by continuity with the point already walked to, and continuity
+    // needs something to continue from. The ring is cyclic, so rotating the
+    // walk changes nothing it reports.
+    let mut children = model.ordered_children_of(wire)?;
+    let is_seam = |model: &Model, e: &Shape| -> bool {
+        model
+            .node(e)
+            .and_then(|n| n.data().as_edge())
+            .and_then(|d| d.pcurve_for(surface, e.location()))
+            .is_some_and(|r| matches!(r, EdgeRepr::Seam { .. }))
+    };
+    if let Some(start) = children.iter().position(|e| !is_seam(model, e)) {
+        children.rotate_left(start);
+    }
+
+    // The column each seam edge's first traversal effectively walked (after
+    // folding), and whether its two sides differ in u or in v. A seam bounds
+    // its face twice, and the two traversals must bracket the ring exactly
+    // one period apart; the walk checks the second against this record.
+    let mut seam_walked: ogeom_core::FastMap<ogeom_topo::TShapeId, Point2> =
+        ogeom_core::FastMap::default();
+
+    for edge in children {
+        let Some(node) = model.node(&edge) else {
+            ogeom_bail!(Dangling, "edge is not in this model");
+        };
+        let NodeData::Edge(data) = node.data() else {
+            ogeom_bail!(Construction, "edge node holds no edge data");
+        };
+        // Whether this edge is a seam, and if so whether its two sides
+        // differ in u (true) or in v.
+        let mut seam: Option<bool> = None;
+        let (pcurve_id, pcurve_range) = match data.pcurve_for(surface, edge.location()) {
+            Some(EdgeRepr::PCurve { curve, range, .. }) => (*curve, *range),
+            // A seam edge runs along a closed surface's join and bounds its
+            // face twice: up one side of the parameter rectangle and down
+            // the other. Which side this occurrence takes is decided by the
+            // ring itself: the side whose oriented start continues the point
+            // already walked to. Orientation flags cannot answer it (a
+            // reversed face flips every occurrence while the chart columns
+            // stay where they were built), but the chart can.
+            Some(EdgeRepr::Seam {
+                forward,
+                reversed,
+                range,
+                ..
+            }) => {
+                let (f, r) = (*forward, *reversed);
+                let side_start = |id: ogeom_topo::PCurveId| -> Option<Point2> {
+                    model.geometry().pcurve(id)?.point_at(range.0, tol).ok()
+                };
+                seam = Some(match (side_start(f), side_start(r)) {
+                    (Some(a), Some(b)) => (a.x - b.x).abs() >= (a.y - b.y).abs(),
+                    _ => true,
+                });
+                let picked = if let Some(last) = ring.last().copied() {
+                    let start_of = |id: ogeom_topo::PCurveId| -> Option<Point2> {
+                        let pc = model.geometry().pcurve(id)?;
+                        let t = if edge.orientation() == Orientation::Reversed {
+                            range.1
+                        } else {
+                            range.0
+                        };
+                        pc.point_at(t, tol).ok()
+                    };
+                    match (start_of(f), start_of(r)) {
+                        (Some(a), Some(b)) => {
+                            if last.distance(a) <= last.distance(b) {
+                                f
+                            } else {
+                                r
+                            }
+                        }
+                        _ => f,
+                    }
+                } else if edge.orientation() == Orientation::Reversed {
+                    r
+                } else {
+                    f
+                };
+                (picked, *range)
+            }
+            _ => ogeom_bail!(
+                Construction,
+                "edge has no pcurve on this face, so the face cannot be \
+                 triangulated in its own parameter space"
+            ),
+        };
+        let Some(pcurve) = model.geometry().pcurve(pcurve_id) else {
+            ogeom_bail!(Dangling, "pcurve is not in this model");
+        };
+
+        // Sample where the *3D* curve says to, so an adjacent face lands on
+        // the same points, and *anchor* the boundary vertices to that curve
+        // too: two faces sharing an edge lift the same parameters through
+        // different surfaces, and on an imported file those surfaces
+        // disagree by the file's own slop. The edge is the shared authority,
+        // so its points are the positions both faces use, and the weld is a
+        // matter of identity rather than luck.
+        let mut edge_anchors: Vec<Option<Point>> = Vec::new();
+        // An edge drawn finer is drawn finer for *every* face that bounds
+        // it, which is the whole point: the two sides must agree point for
+        // point or the weld has nothing to join.
+        let along = match finer.get(&edge.node().index()) {
+            Some(chord) => Deflection {
+                chord: *chord,
+                ..deflection
+            },
+            None => deflection,
+        };
+        // The ends drawn from the edge's vertices rather than its curve.
+        let mut snapped_ends: Vec<usize> = Vec::new();
+        // Whether the edge's start and end are vertices drawn one step past
+        // its curve's ends, in the curve's direction.
+        let mut stepped_ends = [false; 2];
+        let samples = match sample_parameters(model, data, along, tol)? {
+            Some((parameters, edge_met)) => {
+                met &= edge_met;
+                let mut parameters = match (in_chart, model.geometry().surface(surface)) {
+                    (true, Some(geometry)) => {
+                        let (refined, chart_met) = refine_in_chart(
+                            parameters,
+                            |t| to_pcurve_parameter(t, data, pcurve_range),
+                            pcurve,
+                            geometry,
+                            along,
+                            tol,
+                        );
+                        met &= chart_met;
+                        refined
+                    }
+                    _ => parameters,
+                };
+                if let Some(EdgeRepr::Curve3d { curve, .. }) = data.curve3d()
+                    && let Some(geometry) = model.geometry().curve(*curve)
+                    && let Ok(edge_placement) = edge.transform(model.datums())
+                {
+                    for t in &parameters {
+                        edge_anchors.push(
+                            geometry
+                                .point_at(*t, tol)
+                                .ok()
+                                .map(|p| edge_placement.apply(p)),
+                        );
+                    }
+                    // An edge's curve may end off its vertex by up to the
+                    // vertex's tolerance, and the next edge's off it on
+                    // another side: each face round the vertex would then
+                    // close its own gap between two of the ends, and
+                    // between them the faces leave a hole. Drawn from the
+                    // vertex itself, every face round it meets at one
+                    // point.
+                    //
+                    // Moved onto a vertex further off than the chord, an
+                    // end takes the edge's last segment off its faces by
+                    // that much along the whole segment: a straight edge
+                    // is one segment, and a face bounded by such edges
+                    // alone is drawn wholly beside its surface. The edge
+                    // then takes one more point on its curve, as far in
+                    // from the end as the vertex stands off it, and only
+                    // the step from there to the vertex leaves the curve.
+                    // The point is the edge's own, so every face along the
+                    // edge draws it, and every face round the vertex still
+                    // meets there. In the chart the vertex keeps the
+                    // curve's end: solved onto the vertex, it can stand
+                    // inside the face, where the triangulation joins it
+                    // across the face and takes the face off its surface
+                    // again.
+                    let chord = along.chord * edge_placement.scale_factor().abs();
+                    let corners: Vec<(Point, f64)> = model
+                        .ordered_children_of(&edge)?
+                        .iter()
+                        .filter_map(|v| {
+                            let data = model.node(v)?.data().as_vertex()?;
+                            let at = v.transform(model.datums()).ok()?.apply(data.point);
+                            Some((at, data.tolerance.get()))
+                        })
+                        .collect();
+                    let reach = data.tolerance.get();
+                    // The end last, so the start's index still holds.
+                    let mut snapped = [false; 2];
+                    for i in [edge_anchors.len().saturating_sub(1), 0] {
+                        let Some(Some(end)) = edge_anchors.get(i).copied() else {
+                            continue;
+                        };
+                        let Some(&(at, within)) = corners
+                            .iter()
+                            .min_by(|a, b| a.0.distance(end).total_cmp(&b.0.distance(end)))
+                        else {
+                            continue;
+                        };
+                        let off = at.distance(end);
+                        if off > within + reach {
+                            continue;
+                        }
+                        let next = if i == 0 { 1 } else { i - 1 };
+                        let mut stepped = false;
+                        if off > chord
+                            && let (Some(&from), Some(&to)) =
+                                (parameters.get(i), parameters.get(next))
+                            && let Some(Some(inner)) = edge_anchors.get(next).copied()
+                            && inner.distance(end) > 2.0 * off
+                        {
+                            let t = from + (to - from) * off / inner.distance(end);
+                            let step = if i == 0 { 1 } else { i };
+                            parameters.insert(step, t);
+                            edge_anchors.insert(
+                                step,
+                                geometry
+                                    .point_at(t, tol)
+                                    .ok()
+                                    .map(|p| edge_placement.apply(p)),
+                            );
+                            stepped = true;
+                        }
+                        let i = if i == 0 { 0 } else { edge_anchors.len() - 1 };
+                        edge_anchors[i] = Some(at);
+                        snapped[usize::from(i != 0)] = !stepped;
+                        stepped_ends[usize::from(i != 0)] = stepped;
+                    }
+                    if snapped[0] {
+                        snapped_ends.push(0);
+                    }
+                    if snapped[1] {
+                        snapped_ends.push(edge_anchors.len() - 1);
+                    }
+                }
+                map_to_pcurve(&parameters, data, pcurve_range)
+            }
+            // No 3D curve to defer to: the pcurve's own shape, measured in
+            // space through the surface, so the chord tolerance means the
+            // same thing it means everywhere else.
+            None => {
+                let Some(geometry) = model.geometry().surface(surface) else {
+                    ogeom_bail!(Dangling, "face refers to a surface not in this model");
+                };
+                // At the chord the faces agreed for this edge, like the
+                // 3D path above: a face that asked for finer gets it here
+                // too.
+                let (_, parameters) = crate::discretize::discretize_on_surface(
+                    pcurve,
+                    pcurve_range,
+                    geometry,
+                    along,
+                    tol,
+                )?;
+                if in_chart {
+                    let (refined, chart_met) =
+                        refine_in_chart(parameters, |t| t, pcurve, geometry, along, tol);
+                    met &= chart_met;
+                    refined
+                } else {
+                    parameters
+                }
+            }
+        };
+
+        let mut points: Vec<Point2> = samples
+            .iter()
+            .map(|u| pcurve.point_at(*u, tol))
+            .collect::<OgeomResult<_>>()?;
+        // A point drawn from the vertex stands where the vertex does in the
+        // chart too, or the boundary runs from the curve's end to the
+        // vertex and back, a fold the triangulation covers twice. Solved
+        // onto the vertex from the pcurve's own end.
+        if !snapped_ends.is_empty()
+            && let Some(geometry) = model.geometry().surface(surface)
+            && let Ok(placement) = wire.transform(model.datums())
+            && let Ok(local) = placement.inverse()
+        {
+            use ogeom_geom::Surface as _;
+            for &i in &snapped_ends {
+                let (Some(Some(target)), Some(start)) = (edge_anchors.get(i), points.get(i)) else {
+                    continue;
+                };
+                let target = local.apply(*target);
+                let mut uv = *start;
+                let mut solved = false;
+                for _ in 0..8 {
+                    let Ok(jet) = geometry.jet_at(uv.x, uv.y, tol) else {
+                        break;
+                    };
+                    let r = jet.point - target;
+                    if r.magnitude() <= tol.confusion() {
+                        solved = true;
+                        break;
+                    }
+                    let (a, b, c) = (jet.du.dot(jet.du), jet.du.dot(jet.dv), jet.dv.dot(jet.dv));
+                    let det = a.mul_add(c, -(b * b));
+                    if det.abs() <= f64::MIN_POSITIVE {
+                        break;
+                    }
+                    let (gu, gv) = (jet.du.dot(r), jet.dv.dot(r));
+                    uv = Point2::new(
+                        uv.x - (c * gu - b * gv) / det,
+                        uv.y - (a * gv - b * gu) / det,
+                    );
+                }
+                // Short of the vertex, the point that came nearest it.
+                if !solved
+                    && let Ok(p) = geometry.point_at(uv.x, uv.y, tol)
+                    && let Ok(q) = geometry.point_at(start.x, start.y, tol)
+                {
+                    solved = p.distance(target) < q.distance(target);
+                }
+                if solved && let Some(slot) = points.get_mut(i) {
+                    *slot = uv;
+                }
+            }
+        }
+        if edge.orientation() == Orientation::Reversed {
+            points.reverse();
+            edge_anchors.reverse();
+            stepped_ends.reverse();
+        }
+        if edge_anchors.len() != points.len() {
+            edge_anchors = vec![None; points.len()];
+        }
+        // The ends of an edge belong to its *vertices* (the one authority
+        // every face and every neighbouring edge shares), but only within the
+        // tolerance the vertex itself records. An imported curve ends within
+        // the vertex's widened tolerance of it, and lifting the ends through
+        // the curve alone would leave each corner split as many ways as there
+        // are curves meeting there. A vertex that sits *beyond* its stated
+        // tolerance from the curve is not describing the curve's end at all,
+        // and the curve stays the authority.
+        if !points.is_empty()
+            && let Ok(vs) = model.children_of(&edge)
+            && vs.len() >= 2
+            && let Ok(edge_placement) = edge.transform(model.datums())
+        {
+            let point_of = |v: &Shape| -> Option<(Point, f64)> {
+                let data = model.node(v)?.data().as_vertex()?;
+                Some((edge_placement.apply(data.point), data.tolerance.get()))
+            };
+            let (from, to) = if edge.orientation() == Orientation::Reversed {
+                (&vs[vs.len() - 1], &vs[0])
+            } else {
+                (&vs[0], &vs[vs.len() - 1])
+            };
+            if let Some((p, within)) = point_of(from)
+                && let Some(a) = edge_anchors.first_mut()
+                && a.is_none_or(|end| end.distance(p) <= within + tol.confusion())
+            {
+                *a = Some(p);
+            }
+            if let Some((p, within)) = point_of(to)
+                && let Some(a) = edge_anchors.last_mut()
+                && a.is_none_or(|end| end.distance(p) <= within + tol.confusion())
+            {
+                *a = Some(p);
+            }
+        }
+        // Fold onto the branch that continues the ring. Two faces sharing an
+        // edge share its pcurve, and on a periodic surface the pcurve sits in
+        // *one* face's window: a cylinder split into two halves has a ruling
+        // at u = 0 that the other half needs at u = 2pi. The chart cannot
+        // store both. Continuity with the ring being walked recovers the
+        // right branch, exactly as the seam sides are chosen.
+        if let Some(last) = ring.last().copied()
+            && let Some(first) = points.first().copied()
+            && let Some(geometry) = model.geometry().surface(surface)
+        {
+            use ogeom_geom::Surface as _;
+            let ((ua, ub), (va, vb)) = geometry.domain();
+            // Nearest whole period, ties broken toward *not moving*: a jump
+            // of exactly half a period is what a boundary crossing a
+            // degenerate row looks like (two rulings into an apex stand
+            // half a turn apart, and the connecting run along the apex row
+            // lifts to nothing), and folding it would drag the edge a full
+            // period from the column its own projection put it on.
+            let whole_periods = |gap: f64, span: f64| -> f64 {
+                let r = gap / span;
+                if (r.fract().abs() - 0.5).abs() <= 1e-9 {
+                    r.trunc() * span
+                } else {
+                    r.round() * span
+                }
+            };
+            let mut shift = Point2::new(0.0, 0.0);
+            // A repeated seam edge folds like any other, but never onto its
+            // own first traversal. The two traversals bound the face up one
+            // side of the chart and down the other, one period apart, and at
+            // a degenerate row continuity cannot say so: a cone walked to
+            // its apex reaches a corner that maps to the whole row, both
+            // sides continue it equally, and folding by nearness closes the
+            // ring over nothing. The record decides instead: land exactly a
+            // period from the first walk, on the side the ring occupies.
+            let prior = seam.and_then(|_| seam_walked.get(&edge.node())).copied();
+            if wraps_u && (ub - ua) > 0.0 {
+                let span = ub - ua;
+                let gap = last.x - first.x;
+                shift.x = whole_periods(gap, span);
+                let mut bracketed = false;
+                if seam == Some(true)
+                    && let Some(prior) = prior
+                    && (first.x + shift.x - prior.x).abs() < span * 0.5
+                {
+                    let (lo, hi) = ring
+                        .iter()
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                            (lo.min(p.x), hi.max(p.x))
+                        });
+                    // Bracketing is for the face that wraps the period: a
+                    // band whose rims run the whole way round, its two seam
+                    // columns a period apart. A *slit* uses one edge twice
+                    // without wrapping: the ring stays in a fraction of the
+                    // chart, both traversals stand on one column, and
+                    // forcing them apart winds the ring, invites a pole row
+                    // it never touches, and meshes the complement of the
+                    // face. The ring's own reach
+                    // says which face this is.
+                    if hi - lo >= span * 0.5 {
+                        let side = if f64::midpoint(lo, hi) >= prior.x {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        shift.x = prior.x + side * span - first.x;
+                        bracketed = true;
+                    }
+                }
+                if !bracketed {
+                    if shift.x != 0.0 && (gap - shift.x).abs() <= span * 1e-6 {
+                        // The start already stood a whole period from the walk
+                        // (the same 3D point), so this fold is a choice, not a
+                        // repair; recorded so a mis-wound ring can be unwound.
+                        folds.push((ring.len(), shift.x));
+                    } else if ((gap / span).fract().abs() - 0.5).abs() <= 1e-9 {
+                        // A half-period tie: either side of the degenerate row
+                        // was defensible, and if the ring comes out wound the
+                        // unwinding starts here rather than at the later fold.
+                        ties.push(ring.len());
+                    }
+                }
+            }
+            if wraps_v && (vb - va) > 0.0 {
+                let span = vb - va;
+                shift.y = whole_periods(last.y - first.y, span);
+                if seam == Some(false)
+                    && let Some(prior) = prior
+                    && (first.y + shift.y - prior.y).abs() < span * 0.5
+                {
+                    let (lo, hi) = ring
+                        .iter()
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                            (lo.min(p.y), hi.max(p.y))
+                        });
+                    let side = if f64::midpoint(lo, hi) >= prior.y {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    shift.y = prior.y + side * span - first.y;
+                }
+            }
+            if shift.x != 0.0 || shift.y != 0.0 {
+                for p in &mut points {
+                    p.x += shift.x;
+                    p.y += shift.y;
+                }
+            }
+        }
+        if seam.is_some()
+            && let Some(first) = points.first().copied()
+        {
+            seam_walked.entry(edge.node()).or_insert(first);
+        }
+        // The previous edge already contributed the shared vertex, but only
+        // where the chart agrees it is shared. Two rulings meeting at an
+        // apex share the *vertex* while standing apart in the chart, and the
+        // run between them along the degenerate row is boundary the ring
+        // needs: dropping its start would cut the corner straight through
+        // the face's interior.
+        //
+        // Two things have to hold for a gap to be such a run, and neither
+        // alone is enough. It has to be wide: two ends that disagree by the
+        // file's slop stand a micron over a radius apart, and a thousandth
+        // of the period is three orders above that. And what lies between
+        // has to be degenerate: a run along an apex row lifts to one point
+        // the whole way, so its chart midpoint lands on the shared vertex,
+        // where a wide gap on a live row lifts to somewhere the width of the
+        // gap away. Width alone keeps slop on fitted splines. The lift alone
+        // keeps every gap too small for its midpoint to land anywhere else.
+        // And no fraction of the period alone is right at all: rulings into
+        // an apex can stand exactly a quarter turn apart, and a threshold at
+        // that fraction reads them as not apart and loses the triangle at
+        // the apex.
+        let keep_gap = if let (Some(last), Some(first)) = (ring.last(), points.first()) {
+            model.geometry().surface(surface).is_some_and(|geometry| {
+                use ogeom_geom::Surface as _;
+                let ((ua, ub), (va, vb)) = geometry.domain();
+                let wide = (wraps_u && (last.x - first.x).abs() > (ub - ua) * 1e-3)
+                    || (wraps_v && (last.y - first.y).abs() > (vb - va) * 1e-3);
+                if !wide {
+                    return false;
+                }
+                let mid = Point2::new(
+                    f64::midpoint(last.x, first.x),
+                    f64::midpoint(last.y, first.y),
+                );
+                let reach = tol.confusion() * 1e4;
+                match (
+                    geometry.point_at(last.x, last.y, tol),
+                    geometry.point_at(mid.x, mid.y, tol),
+                    geometry.point_at(first.x, first.y, tol),
+                ) {
+                    (Ok(a), Ok(m), Ok(b)) => a.distance(m) <= reach && m.distance(b) <= reach,
+                    _ => false,
+                }
+            })
+        } else {
+            false
+        };
+        if !ring.is_empty() && !points.is_empty() && !keep_gap {
+            points.remove(0);
+            edge_anchors.remove(0);
+        }
+        if ring.is_empty() {
+            stepped_ring[0] = stepped_ends[0];
+        }
+        stepped_ring[1] = stepped_ends[1];
+        ring.extend(points);
+        anchors.extend(edge_anchors);
+    }
+
+    // A closed ring repeats its first point at the end; the triangulator wants
+    // it named once.
+    if ring.len() > 2
+        && let (Some(first), Some(last)) = (ring.first().copied(), ring.last().copied())
+    {
+        // Equal in the chart, or the same vertex in space: the last edge's
+        // curve ends where the first edge's begins to within the file's
+        // slop: up to ten microns in a real assembly, recorded on the
+        // vertex as its widened tolerance. Kept as two points, the ring
+        // closes with a fold back over its own first segment, a crossing
+        // a fraction of a micron deep that the triangulation refuses as a
+        // constraint and the face is then drawn six times finer for.
+        // The same vertex in space is not enough on its own: a ring that
+        // winds a periodic chart ends a whole period from where it began
+        // and lifts to the same point, and that closing is a seam, not
+        // slop. Close in the chart too (within a thousandth of the ring's
+        // own extent), or the ring is left to the winding rule below.
+        let extent = ring.iter().fold(
+            (
+                Point2::new(f64::INFINITY, f64::INFINITY),
+                Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+            ),
+            |(lo, hi), p| {
+                (
+                    Point2::new(lo.x.min(p.x), lo.y.min(p.y)),
+                    Point2::new(hi.x.max(p.x), hi.y.max(p.y)),
+                )
+            },
+        );
+        let extent = (extent.1.x - extent.0.x).max(extent.1.y - extent.0.y);
+        let near_in_chart = (first.x - last.x).hypot(first.y - last.y) <= extent * 1e-3;
+        let same_vertex = near_in_chart
+            && match (anchors.first(), anchors.last()) {
+                (Some(Some(a)), Some(Some(b))) => a.distance(*b) <= tol.confusion() * 1e5,
+                _ => false,
+            };
+        // A vertex drawn one step past both the last edge's curve and the
+        // first's stands at each curve's end in the chart: two points for
+        // one vertex, closed as the walk closes between any two edges. Ends
+        // a whole period apart lift to one point and stay to be wound.
+        let stepped = stepped_ring == [true, true]
+            && match (anchors.first(), anchors.last()) {
+                (Some(Some(a)), Some(Some(b))) => a.distance(*b) <= tol.confusion(),
+                _ => false,
+            }
+            && model.geometry().surface(surface).is_some_and(|geometry| {
+                use ogeom_geom::Surface as _;
+                match (
+                    geometry.point_at(first.x, first.y, tol),
+                    geometry.point_at(last.x, last.y, tol),
+                ) {
+                    (Ok(a), Ok(b)) => a.distance(b) > tol.confusion(),
+                    _ => false,
+                }
+            });
+        if first.is_equal(last, tol) || same_vertex || stepped {
+            ring.pop();
+            anchors.pop();
+        }
+    }
+    Ok((ring, anchors, met, folds, ties))
+}
+
+/// Close a ring that winds a periodic direction of its chart and found no
+/// partner to pair with.
+///
+/// A ring that winds one periodic direction of a doubly-periodic surface
+/// (a diagonal loop on a torus) ends a whole period from where it
+/// began, and the face is the band between the chain and its own
+/// translate one period over in the *other* periodic direction, joined
+/// at the ends by columns that lift to one 3D circle. The translate's
+/// anchors are the same 3D points, and the joining columns' two copies
+/// lift identically, so the weld closes them exactly as it closes a seam.
+/// On a cone or a sphere the ring closes against the row where the
+/// surface collapses to a point (the apex or the pole), which every `u`
+/// reaches: that closure costs no area, because the row has none.
+///
+/// A ring that has a partner (the other rim of a band) is not closed
+/// here but paired with it, or each rim would close the whole surface on
+/// its own and the two would cancel where they overlap.
+pub(super) fn close_wound_ring(
+    ring: &mut Vec<Point2>,
+    anchors: &mut Vec<Option<Point>>,
+    geometry: &SurfaceGeometry,
+    tol: Tolerances,
+) {
+    let (Some(first), Some(last)) = (ring.first().copied(), ring.last().copied()) else {
+        return;
+    };
+    use ogeom_geom::Surface as _;
+    let ((ua, ub), (va, vb)) = geometry.domain();
+    let du = last.x - first.x;
+    let dv = last.y - first.y;
+    let winds_u = geometry.is_periodic_u()
+        && (du.abs() - (ub - ua)).abs() <= (ub - ua) * 1e-3
+        && dv.abs() <= (vb - va).max(1.0) * 1e-3;
+    let winds_v = geometry.is_periodic_u()
+        && geometry.is_periodic_v()
+        && (dv.abs() - (vb - va)).abs() <= (vb - va) * 1e-3
+        && du.abs() <= (ub - ua).max(1.0) * 1e-3;
+    // Where does a u-winding ring close against? On a doubly
+    // periodic surface, its own translate one v-period over. On a
+    // cone or sphere, the row where the surface collapses to a point
+    // (the apex or the pole), which every u reaches: the closure
+    // costs no area error because the row has none.
+    let degenerate_row = |v: f64| -> bool {
+        let (Ok(p), Ok(q), Ok(r)) = (
+            geometry.point_at(ua, v, tol),
+            geometry.point_at(f64::midpoint(ua, ub), v, tol),
+            geometry.point_at(ub, v, tol),
+        ) else {
+            return false;
+        };
+        p.distance(q) <= tol.confusion() * 10.0 && p.distance(r) <= tol.confusion() * 10.0
+    };
+    let target_v = if winds_u && !geometry.is_periodic_v() {
+        // The nearer degenerate row, if either end has one.
+        let mid_v = f64::midpoint(first.y, last.y);
+        if degenerate_row(va) && (mid_v - va).abs() <= (mid_v - vb).abs() {
+            Some(va)
+        } else if degenerate_row(vb) {
+            Some(vb)
+        } else if degenerate_row(va) {
+            Some(va)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let column_steps = 8;
+    if let Some(v_apex) = target_v {
+        // Down the seam column to the apex row, across it, and back
+        // up: the row has no length in space, so the closure adds no
+        // area and its lifted points weld to the one apex.
+        let row_steps = ring.len().max(8);
+        for k in 1..=column_steps {
+            let f = f64::from(k) / f64::from(column_steps);
+            ring.push(Point2::new(last.x, last.y + (v_apex - last.y) * f));
+            anchors.push(None);
+        }
+        for k in 1..row_steps {
+            #[allow(clippy::cast_precision_loss)]
+            let f = k as f64 / row_steps as f64;
+            ring.push(Point2::new(last.x + (first.x - last.x) * f, v_apex));
+            anchors.push(None);
+        }
+        for k in 0..column_steps {
+            let f = f64::from(column_steps - k) / f64::from(column_steps);
+            ring.push(Point2::new(first.x, first.y + (v_apex - first.y) * f));
+            anchors.push(None);
+        }
+    } else if (winds_u && geometry.is_periodic_v()) || winds_v {
+        let shift = if winds_u {
+            Point2::new(0.0, -(vb - va))
+        } else {
+            Point2::new(-(ub - ua), 0.0)
+        };
+        let chain: Vec<Point2> = ring.clone();
+        let chain_anchors = anchors.clone();
+        // Down from the chain's end to its translate's end.
+        for k in 1..=column_steps {
+            let f = f64::from(k) / f64::from(column_steps);
+            ring.push(Point2::new(last.x + shift.x * f, last.y + shift.y * f));
+            anchors.push(None);
+        }
+        // The translate, walked back.
+        for (p, a) in chain.iter().rev().zip(chain_anchors.iter().rev()).skip(1) {
+            ring.push(Point2::new(p.x + shift.x, p.y + shift.y));
+            anchors.push(*a);
+        }
+        // Up from the translate's start back to the chain's start,
+        // stopping one step short of closing.
+        for k in 1..column_steps {
+            let f = f64::from(column_steps - k) / f64::from(column_steps);
+            ring.push(Point2::new(first.x + shift.x * f, first.y + shift.y * f));
+            anchors.push(None);
+        }
+    }
+}
+
+/// Parameters at which to sample an edge, taken from its 3D curve.
+fn sample_parameters(
+    model: &Model,
+    data: &ogeom_topo::EdgeData,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Option<(Vec<f64>, bool)>> {
+    Ok(edge_polyline(model, data, deflection, tol)?
+        .map(|line| (line.parameters, line.deflection_met)))
+}
+
+/// An edge's polyline in its curve's own frame: its 3D curve discretized
+/// at `deflection`, refined where a chart chord of it on a face it bounds
+/// sags past the repair's reach ([`refine_in_every_chart`]). Every face
+/// bounding the edge draws its boundary through these points, and the
+/// edge's own polyline is these points; `None` for an edge with no 3D
+/// curve.
+pub(crate) fn edge_polyline(
+    model: &Model,
+    data: &ogeom_topo::EdgeData,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Option<crate::discretize::Polyline>> {
+    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+        return Ok(None);
+    };
+    let Some(geometry) = model.geometry().curve(*curve) else {
+        ogeom_bail!(Dangling, "curve is not in this model");
+    };
+    let line = discretize(geometry, *range, deflection, tol)?;
+    let drawn = line.parameters.len();
+    let (parameters, met) =
+        refine_in_every_chart(model, data, line.parameters.clone(), deflection, tol);
+    if parameters.len() == drawn {
+        return Ok(Some(crate::discretize::Polyline {
+            deflection_met: line.deflection_met && met,
+            ..line
+        }));
+    }
+    let points = parameters
+        .iter()
+        .map(|&t| geometry.point_at(t, tol))
+        .collect::<OgeomResult<Vec<Point>>>()?;
+    Ok(Some(crate::discretize::Polyline {
+        points,
+        parameters,
+        deflection_met: line.deflection_met && met,
+    }))
+}
+
+/// Map parameters on the 3D curve onto the pcurve's own range.
+///
+/// The two are parameterized over their own intervals; `same_parameter` means
+/// they agree *proportionally*, which is what this converts.
+fn map_to_pcurve(
+    parameters: &[f64],
+    data: &ogeom_topo::EdgeData,
+    pcurve_range: (f64, f64),
+) -> Vec<f64> {
+    let Some(EdgeRepr::Curve3d { range, .. }) = data.curve3d() else {
+        return parameters.to_vec();
+    };
+    let (ca, cb) = *range;
+    let (pa, pb) = pcurve_range;
+    if (cb - ca).abs() <= f64::MIN_POSITIVE {
+        return parameters.to_vec();
+    }
+    parameters
+        .iter()
+        .map(|u| pa + (pb - pa) * (u - ca) / (cb - ca))
+        .collect()
+}
+
+/// [`map_to_pcurve`] for one parameter.
+fn to_pcurve_parameter(u: f64, data: &ogeom_topo::EdgeData, pcurve_range: (f64, f64)) -> f64 {
+    map_to_pcurve(&[u], data, pcurve_range)[0]
+}
+
+/// An edge's sample `parameters` refined until its polyline in the chart
+/// keeps within the chord of its pcurve, read in space through the
+/// surface's tangent scales, as a classifier's band reads a chart step:
+/// `(du |S_u|, dv |S_v|)`. Samples placed by the chord in space alone keep
+/// the edge's chords near the edge in space, but where the edge bends more
+/// in the chart than in space (a parabola on a cone) the chart's straight
+/// chords stand off its pcurve by many chords.
+///
+/// Each span is read at its quarters and its middle, the greatest of the
+/// three distances from its chart chord, and split at its middle where that
+/// exceeds the chord. `to_pcurve` maps a sample parameter onto the pcurve.
+/// A span whose surface has no tangents where read is left as drawn; the
+/// flag is false where `max_segments` stopped the refinement short.
+fn refine_in_chart(
+    parameters: Vec<f64>,
+    to_pcurve: impl Fn(f64) -> f64,
+    pcurve: &ogeom_geom::PlanarCurve,
+    surface: &SurfaceGeometry,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> (Vec<f64>, bool) {
+    let at = |t: f64| pcurve.point_at(to_pcurve(t), tol).ok();
+    let stands_off = |a: f64, b: f64| -> bool {
+        let (Some(pa), Some(pb)) = (at(a), at(b)) else {
+            return false;
+        };
+        [0.25, 0.5, 0.75].into_iter().any(|share| {
+            let t = (b - a).mul_add(share, a);
+            let Some(q) = at(t) else {
+                return false;
+            };
+            let Ok((du, dv)) = surface.d1_at(q.x, q.y, tol) else {
+                return false;
+            };
+            let (su, sv) = (du.magnitude(), dv.magnitude());
+            let scaled = |p: Point2| Point2::new((p.x - q.x) * su, (p.y - q.y) * sv);
+            let (a, b) = (scaled(pa), scaled(pb));
+            let d = b - a;
+            let squared = d.dot(d);
+            let w = if squared <= f64::MIN_POSITIVE {
+                0.0
+            } else {
+                (-(a.x * d.x + a.y * d.y) / squared).clamp(0.0, 1.0)
+            };
+            let foot = a + d * w;
+            foot.x.hypot(foot.y) > deflection.chord
+        })
+    };
+    let mut parameters = parameters;
+    let ceiling = deflection.max_segments.max(parameters.len());
+    let mut i = 0;
+    while i + 1 < parameters.len() {
+        let (a, b) = (parameters[i], parameters[i + 1]);
+        let mid = f64::midpoint(a, b);
+        if mid > a && mid < b && stands_off(a, b) {
+            if parameters.len() > ceiling {
+                return (parameters, false);
+            }
+            parameters.insert(i + 1, mid);
+        } else {
+            i += 1;
+        }
+    }
+    (parameters, true)
+}
+
+/// An edge's sample `parameters` refined until, on every curved surface
+/// it has a pcurve on, no span's chart chord lifts farther off the line
+/// through its lifted ends than the repair lets a chart edge sag
+/// ([`REPAIR_SAG`] chords). A face is drawn from its rings' chart chords,
+/// and the repair splits every triangle along one that sags so, but never
+/// a span the face shares with its neighbour: where an edge bends in the
+/// chart and not in space (a curve where a plane cuts a torus near the
+/// tube's rim), the triangles along such a span draw the repair's points
+/// towards it, off the face by the sag. Each span is read at its middle and split there, the
+/// pcurves taken in the order the edge holds them and the round repeated
+/// until none splits a span: the samples depend on the edge alone, so
+/// every face bounding it draws the same points. A plane's chart is its
+/// space and is not asked. The flag is false where `max_segments` stopped
+/// a refinement short.
+fn refine_in_every_chart(
+    model: &Model,
+    data: &ogeom_topo::EdgeData,
+    parameters: Vec<f64>,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> (Vec<f64>, bool) {
+    use ogeom_geom::Surface as _;
+    let charts: Vec<(&ogeom_geom::PlanarCurve, &SurfaceGeometry, (f64, f64))> = data
+        .representations
+        .iter()
+        .filter_map(|repr| {
+            let (curve, surface, range) = match repr {
+                EdgeRepr::PCurve {
+                    curve,
+                    surface,
+                    range,
+                    ..
+                } => (*curve, *surface, *range),
+                EdgeRepr::Seam {
+                    forward,
+                    surface,
+                    range,
+                    ..
+                } => (*forward, *surface, *range),
+                _ => return None,
+            };
+            let surface = model.geometry().surface(surface)?;
+            if matches!(surface, SurfaceGeometry::Plane(_)) {
+                return None;
+            }
+            Some((model.geometry().pcurve(curve)?, surface, range))
+        })
+        .collect();
+    let mut parameters = parameters;
+    let ceiling = deflection.max_segments.max(parameters.len());
+    loop {
+        let before = parameters.len();
+        for &(pcurve, surface, range) in &charts {
+            let at = |t: f64| {
+                pcurve
+                    .point_at(to_pcurve_parameter(t, data, range), tol)
+                    .ok()
+            };
+            let lift = |p: Point2| surface.point_at(p.x, p.y, tol).ok();
+            let bows = |a: f64, b: f64| -> bool {
+                let (Some(pa), Some(pb)) = (at(a), at(b)) else {
+                    return false;
+                };
+                let (Some(start), Some(end)) = (lift(pa), lift(pb)) else {
+                    return false;
+                };
+                lift(pa + (pb - pa) * 0.5)
+                    .is_some_and(|m| chord_sag(start, end, m, tol) > deflection.chord * REPAIR_SAG)
+            };
+            let mut i = 0;
+            while i + 1 < parameters.len() {
+                let (a, b) = (parameters[i], parameters[i + 1]);
+                let mid = f64::midpoint(a, b);
+                if mid > a && mid < b && bows(a, b) {
+                    if parameters.len() > ceiling {
+                        return (parameters, false);
+                    }
+                    parameters.insert(i + 1, mid);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if parameters.len() == before {
+            return (parameters, true);
+        }
+    }
+}
+
+/// The edge of a surface's domain, as a boundary ring.
+///
+/// Refined, not just the four corners. A triangulation only ever connects the
+/// points it is given, so a boundary named by its corners alone forces long
+/// triangles reaching right across the domain to find one: on a sphere, a
+/// sliver from the equator to the pole. The interior refinement cannot fix that;
+/// the missing points are on the boundary.
+pub(super) fn domain_ring(
+    surface: &SurfaceGeometry,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> Vec<Point2> {
+    let ((ua, ub), (va, vb)) = surface.domain();
+    if ![ua, ub, va, vb].iter().all(|x| x.is_finite()) {
+        return Vec::new();
+    }
+
+    let along_u = |v: f64| refine_line(surface, (ua, ub), |u| (u, v), deflection, tol).0;
+    let along_v = |u: f64| refine_line(surface, (va, vb), |v| (u, v), deflection, tol).0;
+
+    // Counter-clockwise around the rectangle. Each side drops its final point,
+    // which the next side contributes: a repeated vertex would be a
+    // zero-length boundary edge, and a constraint of zero length is not one.
+    let (bottom, top) = (along_u(va), along_u(vb));
+    let (left, right) = (along_v(ua), along_v(ub));
+    let mut ring = Vec::new();
+    ring.extend(
+        bottom[..bottom.len() - 1]
+            .iter()
+            .map(|u| Point2::new(*u, va)),
+    );
+    ring.extend(right[..right.len() - 1].iter().map(|v| Point2::new(ub, *v)));
+    ring.extend(top[1..].iter().rev().map(|u| Point2::new(*u, vb)));
+    ring.extend(left[1..].iter().rev().map(|v| Point2::new(ua, *v)));
+    ring
+}
