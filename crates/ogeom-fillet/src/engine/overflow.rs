@@ -44,15 +44,17 @@
 //! solved with its height, and the seats between rounds are where that
 //! point crosses the plane square to the outline at their vertex.
 //!
-//! A bevel of the same foot from a cylindrical wall, on a closed rim or an
-//! open arc, reaching rounds over arcs apart, is the cone between its two
-//! legs over the floor. Past a tangent line its leg on the floor is where
-//! the wall's offset meets the existing round, convex or concave, and its
-//! leg on the wall where the floor's offset meets the wall, so each
-//! section is the straight ruling between them in the plane through the
-//! wall's axis; the pieces share that ruling where the leg crosses the
+//! A bevel of the same foot, from a cylinder's or a cone's wall, on a
+//! closed rim or an open arc, reaching rounds over arcs apart, is the cone
+//! between its two legs over the floor. Its leg on the wall runs `rise` up
+//! the wall's ruling from the foot, as the chamfer measures it. Past a
+//! tangent line its leg on the floor stands straight below the circle
+//! `out` from the foot, on the existing round, convex or concave, so each
+//! section is the straight ruling between the legs in the plane through
+//! the wall's axis; the pieces share that ruling where the leg crosses the
 //! tangent line, and meet G1 there since the existing round leaves the
-//! floor tangentially.
+//! floor tangentially. The ruling leans in toward the axis from the floor
+//! to the wall by at least [`GRAZE`].
 
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
 
@@ -105,7 +107,8 @@ pub(crate) enum Size {
     Bevel {
         /// From the wall along the floor.
         out: f64,
-        /// Up the wall from the floor.
+        /// Up the wall from the floor, along its ruling: on a cone, along
+        /// the slant.
         rise: f64,
     },
 }
@@ -119,7 +122,8 @@ impl Size {
         }
     }
 
-    /// How far it reaches up the wall over the floor.
+    /// How far it reaches up the wall from the floor, along the wall's
+    /// ruling.
     const fn rise(self) -> f64 {
         match self {
             Self::Round(r) => r,
@@ -483,8 +487,8 @@ impl Reach {
     /// wall's offset and the floor's meet, or the height of the bevel's leg
     /// on the wall; with the residual of the solve.
     fn solved_height(&self, theta: f64) -> (f64, f64) {
-        if let Size::Bevel { rise, .. } = self.size {
-            return (rise, 0.0);
+        if let Size::Bevel { .. } = self.size {
+            return (self.wall_leg().0, 0.0);
         }
         if let Some((_, _, solved)) = self.run_solved(theta) {
             return solved;
@@ -516,6 +520,14 @@ impl Reach {
         self.base + self.radial(theta) * self.spine_radius(z) + self.up * z
     }
 
+    /// Where a bevel's leg on the wall ends: its height over the floor and
+    /// its distance from the axis, `rise` up the wall's ruling from the
+    /// foot.
+    fn wall_leg(&self) -> (f64, f64) {
+        let height = self.size.rise() / self.slope.hypot(1.0);
+        (height, self.slope.mul_add(height, self.foot_radius))
+    }
+
     /// The wall's normal into the fill at `theta`.
     fn wall_normal(&self, theta: f64) -> Vector {
         (self.radial(theta) - self.up * self.slope) / self.slope.hypot(1.0)
@@ -524,8 +536,9 @@ impl Reach {
     fn wall_touch(&self, theta: f64) -> Point {
         match self.size {
             Size::Round(r) => self.centre(theta) - self.wall_normal(theta) * r,
-            Size::Bevel { rise, .. } => {
-                self.base + self.radial(theta) * self.foot_radius + self.up * rise
+            Size::Bevel { .. } => {
+                let (height, radius) = self.wall_leg();
+                self.base + self.radial(theta) * radius + self.up * height
             }
         }
     }
@@ -687,15 +700,14 @@ impl Reach {
     }
 }
 
-/// The plane face and the wall's face (a cylinder, or for a round a cone
-/// too) `faces` holds, in that order.
-fn plane_and_wall(curved: &Curved, faces: &[usize], cone: bool) -> Option<(usize, usize)> {
+/// The plane face and the wall's face (a cylinder or a cone) `faces`
+/// holds, in that order.
+fn plane_and_wall(curved: &Curved, faces: &[usize]) -> Option<(usize, usize)> {
     let [a, b] = faces[..] else {
         return None;
     };
-    let wall = |s: &SurfaceGeometry| {
-        matches!(s, SurfaceGeometry::Cylinder(_)) || (cone && matches!(s, SurfaceGeometry::Cone(_)))
-    };
+    let wall =
+        |s: &SurfaceGeometry| matches!(s, SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_));
     match (&curved.faces[a].surface, &curved.faces[b].surface) {
         (SurfaceGeometry::Plane(_), s) if wall(s) => Some((a, b)),
         (s, SurfaceGeometry::Plane(_)) if wall(s) => Some((b, a)),
@@ -739,7 +751,6 @@ fn read_reach(
     if edges.is_empty() || [radius, rise].iter().any(|d| !d.is_finite() || *d <= eps) {
         return Ok(None);
     }
-    let round = matches!(size, Size::Round(_));
     // A plane and a wall either side of the first edge, before the solid is
     // read.
     let kinds: Vec<Option<SurfaceGeometry>> =
@@ -760,11 +771,7 @@ fn read_reach(
             .count()
     };
     let plane = count(|s| matches!(s, SurfaceGeometry::Plane(_)));
-    let walls = if round {
-        count(|s| matches!(s, SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_)))
-    } else {
-        count(|s| matches!(s, SurfaceGeometry::Cylinder(_)))
-    };
+    let walls = count(|s| matches!(s, SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_)));
     if kinds.len() != 2 || plane != 1 || walls != 1 {
         return Ok(None);
     }
@@ -777,7 +784,7 @@ fn read_reach(
     if asked.iter().any(|e| !curved.edges.contains_key(e)) {
         return Ok(None);
     }
-    let Some((floor, wall)) = plane_and_wall(&curved, &faces_of(&curved, asked[0]), round) else {
+    let Some((floor, wall)) = plane_and_wall(&curved, &faces_of(&curved, asked[0])) else {
         return Ok(None);
     };
     // Every edge the floor and the wall share is asked, and nothing else.
@@ -835,6 +842,17 @@ fn read_reach(
     };
     if foot_radius <= eps * 10.0 {
         return Ok(None);
+    }
+    // A bevel's ruling leans in toward the axis from its leg on the floor
+    // to its leg on the wall, by at least [`GRAZE`]: under an undercut
+    // whose leg on the wall stands out nearly as far as the one on the
+    // floor, the bevel would stand square or overhang.
+    if let Size::Bevel { out, rise } = size {
+        let height = rise / slope.hypot(1.0);
+        let on_wall = slope.mul_add(height, foot_radius);
+        if on_wall <= eps * 10.0 || (foot_radius + out - on_wall) / height < GRAZE.tan() {
+            return Ok(None);
+        }
     }
     let base = axis.location - up * (axis.location - plane.origin()).dot(up);
     // Every edge lies on the foot circle on the floor. Together they turn
@@ -966,7 +984,7 @@ fn crossing_reach(
     } = foot;
     let eps = tol.confusion();
     let ang = tol.angular();
-    let (radius, rise) = (size.out(), size.rise());
+    let radius = size.out();
     let round = matches!(size, Size::Round(_));
     // The floor's straight edges along which a round meets it tangentially,
     // those the contact circle crosses.
@@ -1145,7 +1163,7 @@ fn crossing_reach(
     }
     // The centres solve where the offsets meet, and the wall stands above
     // every touch on it.
-    let mut highest = rise;
+    let mut highest = if round { radius } else { reach.wall_leg().0 };
     for theta in reach.proof_angles() {
         let (_, residual) = reach.solved_height(theta);
         if residual > eps * 1e-3 {
@@ -2242,7 +2260,7 @@ pub(super) fn closed_within(
 /// between the bevel's legs.
 fn over_floor(reach: &Reach, tol: Tolerances) -> OgeomResult<SurfaceGeometry> {
     let (r, rr, up) = (reach.radius, reach.foot_radius, reach.up);
-    let Size::Bevel { rise, .. } = reach.size else {
+    let Size::Bevel { .. } = reach.size else {
         return Ok(TorusSurface::new(Torus::new(
             Frame::new(
                 reach.base + up * r,
@@ -2256,18 +2274,20 @@ fn over_floor(reach: &Reach, tol: Tolerances) -> OgeomResult<SurfaceGeometry> {
         )?)
         .into());
     };
-    // The cone's radius falls from `rr + r` on the floor to `rr` at the
-    // leg on the wall; its apex stands past that leg.
+    // The cone's radius falls from `rr + r` on the floor to the leg on the
+    // wall at its height; its apex stands past that leg.
+    let (height, on_wall) = reach.wall_leg();
+    let fall = rr + r - on_wall;
     let frame = Frame::new(
         reach.base,
         Direction::new(up, tol)?,
         Direction::new(reach.ex, tol)?,
         tol,
     )?;
-    let apex = rise * (rr + r) / r;
-    let pad = (0.1 * rise).min(0.5 * (apex - rise));
-    let cone = Cone::new(frame, rr + r, (-r / rise).atan(), tol)?;
-    Ok(ConeSurface::new(cone, (-pad, rise + pad))?.into())
+    let apex = height * (rr + r) / fall;
+    let pad = (0.1 * height).min(0.5 * (apex - height));
+    let cone = Cone::new(frame, rr + r, (-fall / height).atan(), tol)?;
+    Ok(ConeSurface::new(cone, (-pad, height + pad))?.into())
 }
 
 /// The curves at one seat change: up the wall, out along the floor, and
@@ -3000,8 +3020,9 @@ pub(crate) fn grazes(
 }
 
 /// The edges of `specs` and the one bevel they ask, where every spec asks
-/// the same legs on a rim between a cylinder's wall and a plane square to
-/// it; `None` for any other request.
+/// the same legs on a rim between a wall of revolution (a cylinder or a
+/// cone) and a plane; `None` for any other request. The leg on the wall
+/// runs along its ruling, as the chamfer measures it.
 ///
 /// # Errors
 ///
@@ -3016,14 +3037,11 @@ pub(crate) fn bevel_size(
     let eps = tol.confusion();
     let mut legs: Option<(f64, f64)> = None;
     for (edge, spec) in specs {
-        let Ok(crate::chamfer::Legs::Rim(seat, on_wall, on_cap)) =
+        let Ok(crate::chamfer::Legs::Rim(_, on_wall, on_cap)) =
             crate::chamfer::legs(model, solid, edge, spec, tol)
         else {
             return Ok(None);
         };
-        if seat.slope.abs() > tol.angular() {
-            return Ok(None);
-        }
         match legs {
             None => legs = Some((on_wall, on_cap)),
             Some((w, c)) if (w - on_wall).abs() <= eps && (c - on_cap).abs() <= eps => {}

@@ -758,15 +758,20 @@ impl Seat {
 }
 
 /// The reference of [`Reference`] for any foot whose floor at height
-/// `top` meets straight rounds tangentially, convex or concave, and for an
-/// open arc's wedge of angles: at each angle the bevel is the straight
-/// line from the wall at `rise` to the floor straight below the circle
-/// `out` from the wall. The columns are integrated by Gauss-Legendre
-/// quadrature, the angles split where the leg on the floor crosses a
-/// tangent line, the radii where a column does.
+/// `top` meets straight rounds tangentially, convex or concave, for a wall
+/// leaning by `slope` (its radius' change per unit of height: a cone), and
+/// for an open arc's wedge of angles: at each angle the bevel is the
+/// straight line from the wall `rise` up its slant to the floor straight
+/// below the circle `out` from the foot. A column at radius `rho` runs
+/// from the floor, or from the wall where it leans out over the floor, to
+/// that line, or to the wall where it overhangs. The columns are
+/// integrated by Gauss-Legendre quadrature, the angles split where the leg
+/// on the floor crosses a tangent line, the radii where a column does and
+/// at the foot and the leg on the wall.
 struct Feet {
     axis: (f64, f64),
     foot: f64,
+    slope: f64,
     top: f64,
     out: f64,
     rise: f64,
@@ -793,6 +798,12 @@ impl Feet {
         }
     }
 
+    /// The leg on the wall: its height over the top and its radius.
+    fn on_wall(&self) -> (f64, f64) {
+        let height = self.rise / self.slope.hypot(1.0);
+        (height, self.slope.mul_add(height, self.foot))
+    }
+
     fn column(&self, rho: f64, t: f64) -> f64 {
         let at = |r: f64| {
             self.floor(
@@ -801,9 +812,21 @@ impl Feet {
             )
         };
         let reach = self.foot + self.out;
-        let wall = self.top + self.rise;
-        let line = wall + (at(reach) - wall) * (rho - self.foot) / self.out;
-        (line - at(rho)).max(0.0)
+        let (height, radius) = self.on_wall();
+        let wall = self.top + height;
+        let mut upper = wall + (at(reach) - wall) * (rho - radius) / (reach - radius);
+        let mut lower = at(rho);
+        // The wall at `rho`: the boss stands above it where the wall
+        // narrows, below it where it overhangs.
+        if self.slope != 0.0 {
+            let on = self.top + (rho - self.foot) / self.slope;
+            if self.slope < 0.0 {
+                lower = lower.max(on);
+            } else {
+                upper = upper.min(on);
+            }
+        }
+        (upper - lower).max(0.0)
     }
 
     fn volume(&self, n: usize, wedge: Option<(f64, f64)>) -> f64 {
@@ -831,11 +854,13 @@ impl Feet {
             let ha = 0.5 * (w[1] - w[0]);
             for (ga, wa) in &g {
                 let t = w[0] + ha * (ga + 1.0);
-                let mut radii = vec![self.foot];
+                let on_wall = self.on_wall().1;
+                let inner = self.foot.min(on_wall);
+                let mut radii = vec![inner, self.foot.max(on_wall)];
                 for r in &self.rounds {
                     let towards = r.n.0.mul_add(t.cos(), r.n.1 * t.sin());
                     let cross = -r.past(self.axis.0, self.axis.1) / towards;
-                    if towards > 0.0 && cross > self.foot && cross < reach {
+                    if towards > 0.0 && cross > inner && cross < reach {
                         radii.push(cross);
                     }
                 }
@@ -855,11 +880,11 @@ impl Feet {
 }
 
 impl Feet {
-    /// The bevel's fill over the whole turn kept on the side `y <= c`: at
-    /// each angle the columns from the wall out to the leg on the floor,
-    /// clipped where the plane crosses the radial. Each angular range is
-    /// split where the seat changes and where the plane crosses the foot
-    /// circle or the leg's.
+    /// The bevel's fill on a cylindrical wall (`slope` nought) over the
+    /// whole turn kept on the side `y <= c`: at each angle the columns from
+    /// the wall out to the leg on the floor, clipped where the plane crosses
+    /// the radial. Each angular range is split where the seat changes and
+    /// where the plane crosses the foot circle or the leg's.
     fn volume_below(&self, n: usize, c: f64) -> f64 {
         let g = gauss(n);
         let reach = self.foot + self.out;
@@ -926,8 +951,9 @@ impl Feet {
 
 /// The largest angle between the normals either side of every edge
 /// bounding a fitted face, sampled and projected as in
-/// [`worst_transition`]; with how many fitted faces there are.
-fn worst_fitted_join(m: &Model, s: &Shape) -> (f64, usize) {
+/// [`worst_transition`], leaving out the boss's `wall`; with how many
+/// fitted faces there are.
+fn worst_fitted_join(m: &Model, s: &Shape, wall: &SurfaceGeometry) -> (f64, usize) {
     let fitted = explore_unique(m, s, ShapeType::Face)
         .unwrap()
         .iter()
@@ -946,7 +972,7 @@ fn worst_fitted_join(m: &Model, s: &Shape) -> (f64, usize) {
         // A fitted piece meets the floor's round and the wall at the
         // bevel's own angle; only its joins with the rest of the bevel are
         // smooth.
-        let bevel = |g: &SurfaceGeometry| matches!(kind(g), "cone" | "fitted");
+        let bevel = |g: &SurfaceGeometry| g != wall && matches!(kind(g), "cone" | "fitted");
         if !bevel(&sa) || !bevel(&sb) {
             continue;
         }
@@ -1025,6 +1051,7 @@ fn two_rounds() -> Part {
         reference: Feet {
             axis: (12.0, 12.0),
             foot: BOSS,
+            slope: 0.0,
             top: BLOCK.2,
             out: 3.0,
             rise: 3.0,
@@ -1065,6 +1092,7 @@ fn concave_round() -> Part {
         reference: Feet {
             axis: (20.0, 21.0),
             foot: BOSS,
+            slope: 0.0,
             top: 10.0,
             out: 3.0,
             rise: 3.0,
@@ -1124,6 +1152,7 @@ fn cut_boss_at(c: f64) -> Part {
         reference: Feet {
             axis: (20.0, 12.0),
             foot: BOSS,
+            slope: 0.0,
             top: BLOCK.2,
             out: 3.0,
             rise: 3.0,
@@ -1142,10 +1171,8 @@ fn cut_boss_at(c: f64) -> Part {
 /// round.
 fn bevel_blends(mut part: Part) {
     let (m, s, foot) = (&mut part.m, &part.s, &part.foot);
-    let built = BlendRequest::new()
-        .chamfer(foot.iter().cloned(), 3.0)
-        .build(m, s, T)
-        .unwrap();
+    let bevels = BlendRequest::new().chamfer(foot.iter().cloned(), 3.0);
+    let built = bevels.build(m, s, T).unwrap();
     let found = ogeom_algo::check(m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     for shell in explore_unique(m, &built.shape, ShapeType::Shell).unwrap() {
@@ -1154,26 +1181,30 @@ fn bevel_blends(mut part: Part) {
     for e in foot {
         assert!(!built.history.generated(e).is_empty(), "the rim's bevel");
     }
-    let (crease, fitted) = worst_fitted_join(m, &built.shape);
+    let wall = ancestors_of(m, s, &foot[0], ShapeType::Face)
+        .unwrap()
+        .iter()
+        .map(|f| surface_of(m, f))
+        .find(|g| !matches!(g, SurfaceGeometry::Plane(_)))
+        .unwrap();
+    let (crease, fitted) = worst_fitted_join(m, &built.shape, &wall);
     println!("worst join {crease:.2e} over {fitted} fitted faces");
     assert_eq!(fitted, part.rounds, "one fitted piece per round reached");
     assert!(crease < 1e-5, "the bevel's joins crease by {crease}");
 
-    let specs: Vec<(Shape, Chamfer)> = foot
-        .iter()
-        .map(|e| (e.clone(), Chamfer::Symmetric(3.0)))
-        .collect();
-    let corner = ChamferCorner::Facet;
     let mut off = Overflow::default();
     off.blend_into_round = false;
-    match chamfer_edges_overflow(m, s, &specs, corner, off, T) {
+    match bevels.clone().overflow(off).build(m, s, T) {
         Ok(next) => assert!(
             (volume(m, &next.shape) - volume(m, &built.shape)).abs() > 1e-6,
             "trim through's own result"
         ),
         Err(err) => assert!(err.to_string().contains("chamfer"), "by name: {err}"),
     }
-    let err = chamfer_edges_overflow(m, s, &specs, corner, Overflow::none(), T).unwrap_err();
+    let err = bevels
+        .overflow(Overflow::none())
+        .build(m, s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("blend into round"), "{err}");
 }
 
@@ -1212,6 +1243,7 @@ fn the_bevel_reference_reproduces_pappus() {
     let clear = Feet {
         axis: (20.0, 40.0),
         foot: BOSS,
+        slope: 0.0,
         top: BLOCK.2,
         out: 3.0,
         rise: 3.0,
@@ -1237,6 +1269,7 @@ fn the_trimmed_bevel_reference_reproduces_the_revolved_triangle() {
     let clear = Feet {
         axis: (20.0, 40.0),
         foot: BOSS,
+        slope: 0.0,
         top: BLOCK.2,
         out: 3.0,
         rise: 3.0,
@@ -1313,43 +1346,268 @@ fn an_open_arc_s_bevel_ending_beside_the_axis_fills_as_defined() {
     }
 }
 
-/// A conical boss r 6 narrowing to 4 over 15 at `(20, 12)`, its foot
-/// bevelled 3: the leg up a leaning wall is not read as the round's offset
-/// is, so blend into round does not take it. The default gives what blend
-/// into round off gives.
-#[test]
-fn a_conical_boss_s_foot_bevel_is_not_blended() {
+/// The block of [`bossed`] with a conical boss at `(20, 12)`, r 6 at the
+/// floor and `top` at its top 15 above, its half beyond `y = 12` cut away
+/// first where `half`: the leg on the floor (radius 9) reaches 2 past
+/// `y = 5`. The cone leans by `(top - 6) / 15`.
+fn cone_boss(top: f64, half: bool) -> Part {
     let mut m = Model::new();
     let block = ogeom_algo::make_box(&mut m, at(0.0, 0.0, 0.0), BLOCK, T)
         .unwrap()
         .shape;
-    let top = edges_where(&m, &block, |p| {
+    let edge = edges_where(&m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(&mut m, &block, &top, EDGE_ROUND, T)
+    let rounded = fillet_edges(&mut m, &block, &edge, EDGE_ROUND, T)
         .unwrap()
         .shape;
-    let boss = ogeom_algo::make_cone(&mut m, at(20.0, 12.0, BLOCK.2), BOSS, 4.0, BOSS_HIGH, T)
+    let mut boss = ogeom_algo::make_cone(&mut m, at(20.0, 12.0, BLOCK.2), BOSS, top, BOSS_HIGH, T)
+        .unwrap()
+        .shape;
+    if half {
+        let away = ogeom_algo::make_box(&mut m, at(0.0, 12.0, BLOCK.2), (40.0, 18.0, 20.0), T)
+            .unwrap()
+            .shape;
+        boss = ogeom_bool::cut(&mut m, &boss, &away, T).unwrap().shape;
+    }
+    let s = ogeom_bool::fuse(&mut m, &rounded, &boss, T).unwrap().shape;
+    let foot = foot_of(&m, &s, (20.0, 12.0, BLOCK.2));
+    Part {
+        m,
+        s,
+        foot,
+        reference: Feet {
+            axis: (20.0, 12.0),
+            foot: BOSS,
+            slope: (top - BOSS) / BOSS_HIGH,
+            top: BLOCK.2,
+            out: 3.0,
+            rise: 3.0,
+            rounds: vec![EDGE],
+        },
+        wedge: half.then_some((PI, TAU)),
+        below: None,
+        rounds: 1,
+    }
+}
+
+/// The step of [`concave_round`] with a conical boss r 6 narrowing to 4
+/// over 15 at `(20, 21)`: its leg on the floor climbs the concave round.
+fn cone_on_concave_round() -> Part {
+    let mut m = Model::new();
+    let base = ogeom_algo::make_box(&mut m, at(0.0, 0.0, 0.0), (40.0, 40.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let step = ogeom_algo::make_box(&mut m, at(0.0, 0.0, 10.0), (40.0, 8.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &base, &step, T).unwrap().shape;
+    let valley = edges_where(&m, &s, |p| {
+        (p.y - 8.0).abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9
+    });
+    let s = fillet_edges(&mut m, &s, &valley, 6.0, T).unwrap().shape;
+    let boss = ogeom_algo::make_cone(&mut m, at(20.0, 21.0, 10.0), BOSS, 4.0, BOSS_HIGH, T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &s, &boss, T).unwrap().shape;
+    let foot = foot_of(&m, &s, (20.0, 21.0, 10.0));
+    Part {
+        m,
+        s,
+        foot,
+        reference: Feet {
+            axis: (20.0, 21.0),
+            foot: BOSS,
+            slope: -2.0 / BOSS_HIGH,
+            top: 10.0,
+            out: 3.0,
+            rise: 3.0,
+            rounds: vec![Seat {
+                p: (0.0, 14.0),
+                n: (0.0, -1.0),
+                radius: 6.0,
+                concave: true,
+            }],
+        },
+        wedge: None,
+        below: None,
+        rounds: 1,
+    }
+}
+
+/// The reference against Pappus on a conical boss clear of any round: the
+/// section is the triangle between the foot, the leg on the floor and the
+/// leg on the wall, `rise` up the slant, turned about the axis; half of it
+/// over the wedge pi to 2 pi. Both senses of lean.
+#[test]
+fn the_bevel_reference_reproduces_pappus_on_a_cone() {
+    for slope in [-2.0 / BOSS_HIGH, 2.0 / BOSS_HIGH, -0.5, 0.5] {
+        let clear = Feet {
+            axis: (20.0, 40.0),
+            foot: BOSS,
+            slope,
+            top: BLOCK.2,
+            out: 3.0,
+            rise: 3.0,
+            rounds: Vec::new(),
+        };
+        let height = 3.0 / slope.hypot(1.0);
+        let on_wall = slope.mul_add(height, BOSS);
+        let area = 0.5 * 3.0 * height;
+        let centroid = (BOSS + (BOSS + 3.0) + on_wall) / 3.0;
+        let pappus = TAU * centroid * area;
+        for (wedge, share) in [(None, 1.0), (Some((PI, TAU)), 0.5)] {
+            let got = clear.volume(32, wedge);
+            assert!(
+                (got - share * pappus).abs() < 1e-9,
+                "slope {slope}: the reference {got} against Pappus {}",
+                share * pappus
+            );
+        }
+    }
+}
+
+/// A conical boss narrowing from r 6 to 4: the bevel's leg on the wall
+/// runs 3 up the cone's slant, the one on the floor runs on over the edge
+/// round, one fitted piece between the cone's pieces.
+#[test]
+fn a_conical_boss_s_foot_bevel_blends_into_the_edge_round() {
+    bevel_blends(cone_boss(4.0, false));
+}
+
+#[test]
+fn a_conical_boss_s_foot_bevel_fills_as_defined() {
+    bevel_fills_as_defined(cone_boss(4.0, false));
+}
+
+/// The same under an undercut, the boss widening from r 6 to 8: the leg
+/// on the wall stands out over the floor, short of the leg there.
+#[test]
+fn an_undercut_boss_s_foot_bevel_blends_into_the_edge_round() {
+    bevel_blends(cone_boss(8.0, false));
+}
+
+#[test]
+fn an_undercut_boss_s_foot_bevel_fills_as_defined() {
+    bevel_fills_as_defined(cone_boss(8.0, false));
+}
+
+/// The narrowing cone cut in half through its axis: an open arc's bevel,
+/// capped flush in the flat's plane.
+#[test]
+fn an_open_arc_s_bevel_up_a_cone_blends_into_the_edge_round() {
+    bevel_blends(cone_boss(4.0, true));
+}
+
+#[test]
+fn an_open_arc_s_bevel_up_a_cone_fills_as_defined() {
+    bevel_fills_as_defined(cone_boss(4.0, true));
+}
+
+/// A conical boss's foot bevel climbing a concave round.
+#[test]
+fn a_conical_boss_s_foot_bevel_blends_into_a_concave_round() {
+    bevel_blends(cone_on_concave_round());
+}
+
+#[test]
+fn a_conical_boss_s_foot_bevel_into_a_concave_round_fills_as_defined() {
+    bevel_fills_as_defined(cone_on_concave_round());
+}
+
+/// `specs` on `s` are not blended into round: the default gives what blend
+/// into round off gives, its solid or its refusal.
+fn not_blended(m: &mut Model, s: &Shape, specs: &[(Shape, Chamfer)]) {
+    let request = specs.iter().fold(BlendRequest::new(), |r, (e, spec)| {
+        r.edge(e.clone(), spec.clone())
+    });
+    let mut off = Overflow::default();
+    off.blend_into_round = false;
+    let default = request.clone().build(m, s, T);
+    let trimmed = request.overflow(off).build(m, s, T);
+    match (default, trimmed) {
+        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+        (Ok(a), Ok(b)) => {
+            assert!((volume(m, &a.shape) - volume(m, &b.shape)).abs() < 1e-9);
+        }
+        (a, b) => panic!("the default {a:?} against trim through {b:?}"),
+    }
+}
+
+/// An undercut boss leaning by a half, r 6 to 13.5, at `(20, 11.5)`, its
+/// foot bevelled 1 along the floor and 3 up the slant: the leg on the wall
+/// stands 7.34 from the axis, past the leg on the floor at 7, so the bevel
+/// would overhang it. Not blended.
+#[test]
+fn an_undercut_bevel_overhanging_its_leg_on_the_floor_is_not_blended() {
+    let mut m = Model::new();
+    let block = ogeom_algo::make_box(&mut m, at(0.0, 0.0, 0.0), BLOCK, T)
+        .unwrap()
+        .shape;
+    let edge = edges_where(&m, &block, |p| {
+        p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
+    });
+    let rounded = fillet_edges(&mut m, &block, &edge, EDGE_ROUND, T)
+        .unwrap()
+        .shape;
+    let boss = ogeom_algo::make_cone(&mut m, at(20.0, 11.5, BLOCK.2), BOSS, 13.5, BOSS_HIGH, T)
         .unwrap()
         .shape;
     let s = ogeom_bool::fuse(&mut m, &rounded, &boss, T).unwrap().shape;
-    let foot = foot_of(&m, &s, (20.0, 12.0, BLOCK.2));
+    let foot = foot_of(&m, &s, (20.0, 11.5, BLOCK.2));
+    let floor = ancestors_of(&m, &s, &foot[0], ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| matches!(surface_of(&m, f), SurfaceGeometry::Plane(_)))
+        .unwrap();
+    let specs: Vec<(Shape, Chamfer)> = foot
+        .iter()
+        .map(|e| {
+            (
+                e.clone(),
+                Chamfer::Distances {
+                    face: floor.clone(),
+                    on_face: 1.0,
+                    on_other: 3.0,
+                },
+            )
+        })
+        .collect();
+    not_blended(&mut m, &s, &specs);
+}
+
+/// The block's top edges along `y = 0` and `x = 0` and its upright edge at
+/// the origin rounded together at 5, a sphere rounding the corner, and a
+/// boss r 4 at `(9.5, 10)`, its foot bevelled 3: the leg on the floor
+/// (radius 7) crosses both tangent lines and passes beyond the top's
+/// corner at `(5, 5)`, so the arcs over the two rounds meet. A bevel is
+/// not read round a corner. Not blended.
+#[test]
+fn a_foot_bevel_whose_arcs_meet_at_a_rounded_corner_is_not_blended() {
+    let mut m = Model::new();
+    let block = ogeom_algo::make_box(&mut m, at(0.0, 0.0, 0.0), BLOCK, T)
+        .unwrap()
+        .shape;
+    let edges = edges_where(&m, &block, |p| {
+        ((p.y.abs() < 1e-9 || p.x.abs() < 1e-9) && (p.z - BLOCK.2).abs() < 1e-9)
+            || (p.x.abs() < 1e-9 && p.y.abs() < 1e-9)
+    });
+    let rounded = fillet_edges(&mut m, &block, &edges, EDGE_ROUND, T)
+        .unwrap()
+        .shape;
+    let boss = ogeom_algo::make_cylinder(&mut m, at(9.5, 10.0, BLOCK.2), 4.0, BOSS_HIGH, T)
+        .unwrap()
+        .shape;
+    let s = ogeom_bool::fuse(&mut m, &rounded, &boss, T).unwrap().shape;
+    let foot = edges_where(&m, &s, |p| {
+        (p.z - BLOCK.2).abs() < 1e-9 && ((p.x - 9.5).hypot(p.y - 10.0) - 4.0).abs() < 1e-9
+    });
+    assert!(!foot.is_empty(), "the foot rim");
     let specs: Vec<(Shape, Chamfer)> = foot
         .iter()
         .map(|e| (e.clone(), Chamfer::Symmetric(3.0)))
         .collect();
-    let corner = ChamferCorner::Facet;
-    let mut off = Overflow::default();
-    off.blend_into_round = false;
-    let default = chamfer_edges_overflow(&mut m, &s, &specs, corner, Overflow::default(), T);
-    let trimmed = chamfer_edges_overflow(&mut m, &s, &specs, corner, off, T);
-    match (default, trimmed) {
-        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
-        (Ok(a), Ok(b)) => {
-            assert!((volume(&m, &a.shape) - volume(&m, &b.shape)).abs() < 1e-9);
-        }
-        (a, b) => panic!("the default {a:?} against trim through {b:?}"),
-    }
+    not_blended(&mut m, &s, &specs);
 }
 
 /// The block with its top edge along `y = 0` rounded at 5, then milled
