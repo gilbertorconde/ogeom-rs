@@ -46,9 +46,11 @@ use ogeom_math::{KnotVector, Point, Point2};
 use crate::curve::BSplineCurve;
 use crate::curve2d::BSpline2d;
 
+mod chart;
 mod fixed;
 mod seeded;
 
+pub use chart::{chart_weights, unweighed_chart, weighed_chart};
 pub use fixed::{Spacing, approximate, approximate_within, interpolate};
 #[doc(hidden)]
 pub use fixed::{interpolate_at, spaced};
