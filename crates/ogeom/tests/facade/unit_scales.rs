@@ -516,18 +516,15 @@ fn drums_a_thousandth_apart_keep_their_volumes_in_every_unit() {
 
 /// Annuli and a crescent a few hundred times the confusion distance wide.
 /// The edges' least tolerance is that distance in every unit, so the
-/// arrangement does not weld them shut in metres. The crescent in
-/// micrometres is refused (the kept pieces do not close), with or without
-/// the floor, so that unit is not in its list.
+/// arrangement does not weld them shut in metres. The crescent's drums are
+/// met in closed form within a stray bound that follows the unit, so in
+/// micrometres they are not handed to the march.
 #[test]
 fn drums_a_few_hundredths_of_a_micron_apart_keep_their_volumes_in_every_unit() {
-    for radius in [2.00003, 2.00002] {
+    for (radius, offset) in [(2.00003, 0.0), (2.00002, 0.0), (2.0, 1e-4)] {
         for mm_per_unit in [1e-3, 1.0, 25.4, 1e3] {
-            drums_keep_their_volumes(radius, 0.0, mm_per_unit);
+            drums_keep_their_volumes(radius, offset, mm_per_unit);
         }
-    }
-    for mm_per_unit in [1.0, 25.4, 1e3] {
-        drums_keep_their_volumes(2.0, 1e-4, mm_per_unit);
     }
 }
 
