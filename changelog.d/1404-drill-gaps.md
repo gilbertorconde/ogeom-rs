@@ -1,0 +1,2 @@
+- **Fixed: a drill through a rounded corner's tangent vertex cuts** (#1404).
+  - A drill whose wall passes through the vertex where a rounded box's flat face, two rounds and a corner ball meet cuts, where it was refused with "edge 2 ends where edge 3 does not begin". A section piece standing nearer a curved face's rim than the rim's chords bow in the face's chart is now read against the rim's exact pcurves, as on a plane.

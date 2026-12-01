@@ -415,22 +415,32 @@ pub(crate) fn rings_near(outlines: &[Vec<Point2>], probes: &[Point2]) -> Vec<boo
         .collect()
 }
 
-/// Whether a chart point lies inside a planar face, counted exactly: the
+/// Whether a chart point lies inside a face, counted exactly: the
 /// crossings of a ray from it with the boundary's own pcurves, not their
 /// polylines. A trim's chords bow inside a curved rim by more than the
 /// width of a sliver beside it (the annulus a drum a few hundredths of a
 /// millimetre wider leaves on a cap), and a point in that sliver reads
-/// outside the polyline. `None` for a face that is not a plane or has no
-/// curved edge, or where every ray tried meets the boundary at an end, a
-/// tangency or the start.
-pub(crate) fn inside_plane_exactly(face: &GFace, p: Point2, tol: Tolerances) -> Option<bool> {
+/// outside the polyline. On a curved face the outline's chords stand within
+/// about [`strand_sag`] of the pcurves in the chart, so only a point that
+/// near `outline` is counted again. `None` for a face with no curved edge,
+/// a curved face's point clear of its outline, or where every ray tried
+/// meets the boundary at an end, a tangency or the start.
+pub(crate) fn inside_exactly(
+    face: &GFace,
+    p: Point2,
+    outline: &[&[Point2]],
+    tol: Tolerances,
+) -> Option<bool> {
     // A boundary of straight edges is its own polyline: nothing to correct.
-    if !matches!(face.surface, SurfaceGeometry::Plane(_))
-        || face
-            .edges
-            .iter()
-            .all(|e| matches!(e.pcurve, PlanarCurve::Line(_)))
+    if face
+        .edges
+        .iter()
+        .all(|e| matches!(e.pcurve, PlanarCurve::Line(_)))
     {
+        return None;
+    }
+    let plane = matches!(face.surface, SurfaceGeometry::Plane(_));
+    if !plane && !near_outline(outline, p, 4.0 * strand_sag(&face.surface, tol)) {
         return None;
     }
     // On the boundary to well within the weld distance (three quarters of
@@ -448,13 +458,24 @@ pub(crate) fn inside_plane_exactly(face: &GFace, p: Point2, tol: Tolerances) -> 
             return None;
         }
     }
-    let reach = face
-        .edges
-        .iter()
-        .map(|e| e.bound.diagonal())
-        .sum::<f64>()
-        .max(1.0)
-        * 4.0;
+    // The ray runs past the boundary: a plane's chart is its space, a
+    // curved face's chart is spanned by its outline.
+    let reach = if plane {
+        face.edges
+            .iter()
+            .map(|e| e.bound.diagonal())
+            .sum::<f64>()
+            .max(1.0)
+            * 4.0
+    } else {
+        outline
+            .iter()
+            .flat_map(|line| line.iter())
+            .map(|q| q.distance(p))
+            .fold(0.0, f64::max)
+            .max(1.0)
+            * 4.0
+    };
     let mut curves: Vec<(PlanarCurve, (f64, f64))> = Vec::new();
     for e in &face.edges {
         curves.push((e.pcurve.clone(), e.prange));
@@ -503,4 +524,21 @@ pub(crate) fn inside_plane_exactly(face: &GFace, p: Point2, tol: Tolerances) -> 
         return Some(crossings % 2 == 1);
     }
     None
+}
+
+/// Whether `p` stands within `within` of a chord of `outline`.
+fn near_outline(outline: &[&[Point2]], p: Point2, within: f64) -> bool {
+    outline.iter().any(|line| {
+        line.windows(2).any(|w| {
+            let (a, b) = (w[0], w[1]);
+            let ab = b - a;
+            let length2 = ab.dot(ab);
+            let t = if length2 > 0.0 {
+                ((p - a).dot(ab) / length2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (a + ab * t).distance(p) <= within
+        })
+    })
 }
