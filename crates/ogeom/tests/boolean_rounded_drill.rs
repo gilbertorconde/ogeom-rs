@@ -10,8 +10,10 @@
 )]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom::algo::{check, make_box, make_cone, make_cylinder, volume_properties};
-use ogeom::core::Tolerances;
+use ogeom::algo::{
+    Built, check, make_box, make_cone, make_cylinder, surface_properties, volume_properties,
+};
+use ogeom::core::{OgeomResult, Tolerances};
 use ogeom::math::{Direction, Frame, Point, Vector};
 use ogeom::mesh::Deflection;
 use ogeom::topo::{Model, Shape, ShapeType, explore_unique};
@@ -313,4 +315,73 @@ fn a_drill_with_its_seam_on_a_rounds_tangent_line_cuts_fills_and_is_cut() {
             &what,
         );
     }
+}
+
+/// The area of a box of sides `dims` rounded at `r`: the shrunk box's
+/// faces, quarter drums along its edges and eighth balls at its corners.
+fn steiner_area(dims: (f64, f64, f64), r: f64) -> f64 {
+    use core::f64::consts::PI;
+    let (a, b, c) = (dims.0 - 2.0 * r, dims.1 - 2.0 * r, dims.2 - 2.0 * r);
+    2.0 * (a * b + b * c + a * c) + 2.0 * PI * r * (a + b + c) + 4.0 * PI * r * r
+}
+
+/// A drill a few thousandths off level whose wall passes through the vertex
+/// where a 20 by 14 by 10 box rounded at 2 has its bottom face, two rounds
+/// and a corner ball meet, all four tangent there. It dips 2.6e-5 into the
+/// ball and the round beside it. The section on the ball crosses the ball's
+/// edge with that round at the vertex and again 1.2e-4 short of the drill's
+/// seam, and the stretch between stands 3e-5 inside the ball's trim in its
+/// chart, nearer than the trim's chords bow: it is read on the exact
+/// pcurves, and the ball's piece closes. The dent holds about 4e-9, so
+/// the cut keeps Steiner's volume and area to well within 1e-9 of them,
+/// and the drill less the part keeps the drill's.
+#[test]
+fn a_drill_through_a_rounded_corner_s_tangent_vertex_cuts() {
+    use core::f64::consts::PI;
+    let dims = (20.0, 14.0, 10.0);
+    let mut model = Model::new();
+    let rounded = rounded_box(&mut model, Frame::WORLD, dims, 2.0);
+    let (r, length) = (2.374_962_561_588_095, 41.251_553_528_623_18);
+    let at = frame(
+        (
+            -2.613_085_651_134_533,
+            2.122_335_763_364_345_6,
+            -2.479_687_117_390_954,
+        ),
+        (
+            0.999_969_512_574_439_3,
+            -0.005_931_207_574_011,
+            0.005_078_848_132_434_906,
+        ),
+        (-0.005_078_937_469_758_27, 0.0, 0.999_987_102_113_911_4),
+    );
+    let drill = make_cylinder(&mut model, at, r, length, T).unwrap().shape;
+    three_ways_add_up(
+        &mut model,
+        &rounded,
+        &drill,
+        steiner(dims, 2.0),
+        PI * r * r * length,
+        "through the tangent vertex",
+    );
+    let area = |model: &mut Model, made: OgeomResult<Built>| {
+        let made = made.unwrap();
+        surface_properties(model, &made.shape, Deflection::with_chord(1e-3).unwrap(), T)
+            .unwrap()
+            .mass
+    };
+    let cut = ogeom::boolean::cut(&mut model, &rounded, &drill, T);
+    let cut = area(&mut model, cut);
+    let whole = steiner_area(dims, 2.0);
+    assert!(
+        (cut - whole).abs() < whole * 1e-9,
+        "the cut's area {cut} against Steiner's {whole}"
+    );
+    let rest = ogeom::boolean::cut(&mut model, &drill, &rounded, T);
+    let rest = area(&mut model, rest);
+    let wall = 2.0 * PI * r * (r + length);
+    assert!(
+        (rest - wall).abs() < wall * 1e-9,
+        "the drill less the part's area {rest} against the drill's {wall}"
+    );
 }

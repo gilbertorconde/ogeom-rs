@@ -126,7 +126,10 @@ fn tanh_sinh(a: f64, b: f64, level: i32, f: impl Fn(f64) -> f64) -> f64 {
 /// A frustum of radius 6 at its base and 3 at its top, 10 high, drilled
 /// along y by drills lying on its base whose lowest line touches the base's
 /// circle at its seam vertex. The section of each with the frustum's wall
-/// touches the circle there to the fourth order. The common is the
+/// touches the circle there to the fourth order. On the widest drill it
+/// runs within the hug width of the circle eight times as far either side
+/// of the touch as the circle runs onto the drill as a contact, and past
+/// the contact that stretch splits the drill on both sides. The common is the
 /// frustum's chord along y, twice the root of the radius squared less x
 /// squared at each height, integrated over the drill's disc.
 #[test]
@@ -134,6 +137,7 @@ fn drills_lying_on_a_frustum_s_base_through_its_rim_cut() {
     for (radius, across) in [
         (0.408_601_624_444_871_8, Vector::new(0.0, 0.0, -1.0)),
         (1.003_123_901_254_259_9, Vector::new(-1.0, 0.0, 0.0)),
+        (2.101_890_415_988_687, Vector::new(-1.0, 0.0, 0.0)),
     ] {
         let mut model = Model::new();
         let part = make_cone(&mut model, Frame::WORLD, 6.0, 3.0, 10.0, T)
