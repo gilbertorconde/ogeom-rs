@@ -1,3 +1,0 @@
-- **Fixed: a round whose end runs into a face leaning steeply across its crease no longer refuses with a domain error** (#1396).
-  - A strip's surface spans the exact farthest station of each of its ends: the samples bracket each turn of an end's station and each turn is found where it peaks, beside an end of the arc too. The fixed margin of a thousandth of the radius fell short where an end's station swings by many radii.
-  - An end standing past its corners by less than the reach is held whole too, rather than cut back to the corners.

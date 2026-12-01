@@ -1,6 +1,6 @@
 # Changelog
 
-The fifteen library crates are one kernel and move together: they share a
+The seventeen library crates are one kernel and move together: they share a
 version, and an entry here covers all of them. `tools/` is not published and
 is not recorded here.
 
@@ -10,6 +10,501 @@ Dates are the release date. The format follows
 bump may break the API and a patch bump may not.
 
 ## [Unreleased]
+
+## [0.22.0] - 2026-12-01
+
+A minor release that breaks the API for direct users of `ogeom-algo`:
+fitting and mesh to solid move to two new crates, `ogeom-fit` and
+`ogeom-recon`, while every `ogeom::` path stays where it was. Edge blends get
+one request, `BlendRequest`, and the 43 option-named calls it replaces are
+deprecated. Lengths and tolerances follow the model's unit, so a part in
+metres or inches builds as it does in millimetres.
+
+- **Breaking: fitting and mesh to solid left `ogeom-algo`** (#1264). Code
+  that goes through `ogeom::` needs no change. A direct dependent of
+  `ogeom-algo` adds `ogeom-fit` and `ogeom-recon` and renames:
+  - `ogeom_algo::{fit, network, held, orient, register, outline,
+    segments_2d, rest, recognize}` and their root items (`Cutoff`,
+    `Network`, `fit_network`, `Outline`, `fit_outline`, `Segments`,
+    `resting_faces`, `recognize_points` and the rest listed under #1264) to
+    `ogeom_fit::`.
+  - `ogeom_algo::mesh_solid` and its root items (`MeshSolid`,
+    `MeshSolidOptions`, `solid_from_mesh`, `refine_solid` and the rest), and
+    `ogeom_bool::cut_by_mesh_region`, to `ogeom_recon::`.
+  - `ogeom_algo::{Spacing, interpolate, approximate, approximate_within}`
+    and `ogeom_algo::single_precision_quantum` still resolve, and go in
+    0.23.0; use `ogeom_geom::fit::` and `ogeom_mesh::`.
+- **Breaking: the `ogeom` facade lists its items by name** (#1260). Each
+  `ogeom::<module>` is a module, no longer an alias for the whole crate.
+  Every documented `ogeom::<module>::<item>` path resolves as before. Paths
+  to `#[doc(hidden)]` items and `ogeom::boolean::work` (`test-hooks` only)
+  are gone; a caller that used one depends on the `ogeom-*` crate directly.
+- **Breaking: the `OGEOM_DEBUG_*` variables are gone** (#1268). Name the
+  channel in `OGEOM_DEBUG` instead (`OGEOM_DEBUG_SEW=1` is
+  `OGEOM_DEBUG=sew`; the full table is under #1268), or call
+  `ogeom::core::diag::set_enabled`. `OGEOM_MESH_DEBUG` has no replacement.
+- **Breaking: trim through off holds per blend** (#1305). With
+  `Overflow { trim_through: false, .. }`, a blend that trims a face it is not
+  seated on is refused by name even where another edge of the request sits
+  on that face. A request that relied on that needs `trim_through` on.
+- **Changed: the least entity tolerance is `1e-7` mm in every unit**
+  (#1346). It was `1e-7` model units. In millimetres every value is bit for
+  bit as before. A model in metres or inches now welds, fuses and fits at
+  the same physical sizes as in millimetres, so its results can differ from
+  0.21.0. `Tolerance::new`, `Tolerance::MIN` and the old constructors keep
+  the millimetre floor; the `*_in` constructors take the model's
+  `Tolerances`.
+- **Deprecated, removed in 0.23.0: the option-named edge-blend calls**
+  (#1265). `fillet_edges*`, `chamfer_edge*`, `blend_edges*`, the
+  `largest_*` readings, `blend_limit`, `blend_seat`, `Blend`,
+  `BlendSizing`, `LawSize` and `DistanceLawSize` still compile and behave
+  as before. Build a `BlendRequest` instead: `fillet_edges(m, s, &e, r, t)`
+  is `BlendRequest::new().round(e, r).build(m, s, t)`; `_corner` adds
+  `.round_corner(c)`, `_overflow` adds `.overflow(o)`, and `_checked` and
+  `_partial` end in `.build_checked(..)` and `.build_partial(..)`. Each
+  deprecation note names its replacement, and
+  `docs/design/1265-fillet-request.md` has the full table.
+- **Also:** `make_thread`, `make_prism_until`, `thicken_open_wire`,
+  `fuse_all`, `make_thick_solid_sided`, `faces_from_planar_wires`,
+  `icp_onto_shape`, `resting_faces`, `grow_smooth` and `FaceMeshCache`
+  bounds are new; sweeps trace each profile edge to its walls; hold edge,
+  blend into round and narrow passages cover many more shapes; and the
+  `ogeom-io` feature `iges-csg` lets it build without the booleans.
+
+- **Fixed: drills leaving a rounded corner's tangent edge at a shallow angle cut** (#1405).
+  - A drill whose wall passes through the vertex where a rounded box's flat face, two rounds and a corner ball meet, and whose section leaves the edge between the face and a round at about a hundredth of a radian, cuts, where its kept pieces did not close into a shell. A section running along a face's edge now leaves it where the edge pierces the other face's surface, which is where the section on the face across the edge crosses it, not where the fitted curve drifts a fit's width off the edge, several tenths of a micron further along.
+  - Two sections beside one edge are taken as both running along it only where each stays within its own hug width or the welds there. An exact section standing a tenth of a micron off the edge is no longer taken along it at the other section's wider fitted width, which left the drill's split and the face's edge apart.
+
+- **Fixed: drills grazing a rounded corner or a frustum's rim cut** (#1404, #1405).
+  - A drill whose wall passes through the vertex where a rounded box's flat face, two rounds and a corner ball meet cuts, where it was refused with "edge 2 ends where edge 3 does not begin". A section piece standing nearer a curved face's rim than the rim's chords bow in the face's chart is now read against the rim's exact pcurves, as on a plane.
+  - A drill lying on a frustum's base and touching its rim at a point cuts, where its kept pieces did not close into a shell. A section running along the rim is the drill's split where it only meets the stretch of rim lying on the drill as a contact at its end; before, any contact on that rim dropped it.
+
+- **Fixed: a face blend on a chamfered bore refused with a domain error** (#1403).
+  - `blend_faces` between a bore's wall and the block's top, after the engine chamfered the rim, rounds where it was refused with "parameter 9.42477796076938 outside curve domain". The engine leaves one arc of the chamfer's foot on parameters past the end of its circle's turn. Where the boolean finds two faces on one surface, it now images the other face's edge onto that surface over the edge's own range, not over its curve's domain.
+
+- **Fixed: rounds on a straight edge between planes where a corner of a face's outline reaches inside the band** (#1401).
+  - The ball's contact on each face was read at a few stations along the edge only, so a corner of the face's outline between them (a fused block's corner standing on the face, or a seam to a coplanar piece of it) went unseen, and the sheet trimmed the face along a line crossing its own side: the final check refused a face whose boundary crosses itself. The sheet now holds each contact line to its face end to end, and the ball is also read at every vertex of the edge's faces that stands inside the band.
+  - Past a seam to a coplanar piece of the face, the round is built as the ball sweeps it. Where a block standing on the face reaches inside the band, the ball has no seat there, and the round is refused by name ("sets back ... across a face that does not reach so far") rather than built across the block's corner.
+
+- **Fixed: a face blend round a closed seat the ball leaves at a single station** (#1398).
+  - Where the ball rolled round a closed seat leaves a face at one station only (a pocket's or a wedge's corner reaching across the line of contact by a step of the march), the run read round the loop from that station ended on the station before it, on the face, and the line of contact was refused as not cutting the face from boundary to boundary. The run now closes back on the station it starts at, so it starts and ends off the face whatever the gap's width, and the round is capped across the gap as a wider one is.
+
+- **Fixed: a round whose end runs into a face leaning steeply across its crease no longer refuses with a domain error** (#1396).
+  - A strip's surface spans the exact farthest station of each of its ends: the samples bracket each turn of an end's station and each turn is found where it peaks, beside an end of the arc too. The fixed margin of a thousandth of the radius fell short where an end's station swings by many radii.
+  - An end standing past its corners by less than the reach is held whole too, rather than cut back to the corners.
+
+- **Fixed: a face split along a projected curve fits the same cut in every unit** (#1390).
+  - The fit of a projected curve and its trace counted a chart's angle or free-form parameter as one model unit, so in metres it held the chart a thousand times finer than in millimetres and could fit a control to every sample. It now counts such a parameter as one millimetre and a length parameter as itself, as the intersection fit does.
+  - A spline face cut along a line dropped along its normals now gives the millimetre cut in metres, 44 controls where it fitted 97. Millimetre results are unchanged.
+  - `ogeom::geom::fit` gains `chart_weights`, `weighed_chart` and `unweighed_chart`, the chart weighing a joint fit takes.
+
+- **Fixed: trim through builds a round between a plane and a drum along it whose ends both run out of the solid** (#1377). The band is carried on past both ends and the end faces trim it, leaning ones included. Where the ball's contact falls in an opening of its face, such as a bore's mouth in the drum, the band runs on over the opening and is kept where it lies in the solid. That request used to be refused with "a ruled blend ... touches outside its face". The ruled seat's own check now follows the general rule: a contact in an opening is cut off, and only a contact in the material, or a seat that no station holds, is refused.
+
+- **Fixed: a circle or ellipse converted over a hair more than a full turn is the closed conic** (#1375). A range past the turn by no more than the conic tells apart (the parametric confusion, or the confusion in length along it) used to be refused as covering the conic more than once. That refusal stopped trim through on a whole-turn cylinder face whose boundary is drawn just past the seam, such as a bore into a drum part rounded with hold edge off, which now builds.
+
+- **Fixed: a loosely held fitted edge that leaves another edge tangentially from its own end is a touch, not a shared stretch** (#1371).
+  - The boolean read such an edge as running along the other for as long as the two stood within the loose measuring width. It then split the other edge there, and nothing split that edge's twin on the fitted edge's own solid, so the result refused with "the kept pieces did not close into a shell". A fill fused beside a ball cut through its centre hit this: its end profile, held to 0.0057, ends on the ball's cut flat tangent to the ball's rim arc.
+  - A stretch that starts at the fitted edge's own end and parts from the other edge as fast as a touch does (halfway out, at least an eighth of the final distance) is now a touch, however loosely the edge is held.
+  - Checked on a closed-form fill (a torus written as a rational spline, its end profiles held to 0.005) fused beside a quarter ball on a plate: `fuse` and `fuse_seated` give valid solids whose volume and area match the closed forms to 2e-15.
+
+- **Fixed: an intersection curve's fit does the same work in every unit** (#1364).
+  - The joint fit of a marched section and its two pcurves counted a chart's angle as one model unit, so in metres it held the charts a thousand times finer than in millimetres. It now counts an angle or free-form parameter as one millimetre and a length parameter as itself.
+  - A torus cut by a tilted plane now sections in about the same time in micrometres, millimetres, inches and metres (metres was about 13 times slower), and gives the millimetre curve's length in every unit. Millimetre results are unchanged.
+
+- **Fixed: a meshed round cut off from part of itself by a few corners standing off its surface comes back whole on its surface** (#1359). The mesh converter widens its fit distance to just past those corners, at most to sixteen times the default, where triangles lying on a recognized surface are cut off from its region by triangles whose corners miss it by a little. The radius-8 round of `nist_ftc_10` meshed at a thousandth of its diagonal now comes back as 1121.7 mm² on its cylinder, the source face's 1120.2 mm² within the chord band, where it came back as 939.0 mm² with the rest as planes.
+
+- **Fixed: the least vertex, edge and face tolerance is a physical length, so thin features survive in metres** (#1346).
+  - Every entity was clamped to `1e-7` model units, which is `1e-4` mm in metres. The boolean welds at the stated tolerances, so annuli and crescents thinner than that collapsed: drums of radius 2 and 2.00002 mm fused to the wrong volume in metres.
+  - The floor is now `Tolerances::least_tolerance()` = `1e-7 / unit()`, `1e-7` mm in every unit. In millimetres every value is bit for bit what it was.
+  - New: `Tolerance::new_in(value, tol)` and `Tolerance::least(tol)` in `ogeom-core`; `VertexData::new_in`, `VertexData::with_tolerance_in`, `EdgeData::new_in`, `EdgeData::on_curve_in`, `FaceData::new_in` and `FaceData::natural_in` in `ogeom-topo`. Every builder in the kernel uses them with the model's tolerances. `Tolerance::new`, `Tolerance::MIN` and the old constructors keep the millimetre floor.
+  - `Model::add_point` uses the model's own floor. The native reader reads stored tolerances back unclamped in any unit.
+
+- **Fixed: a cut and a round state the same edge tolerances in every unit** (#1346).
+  - A point projected onto a line was refined to a billionth of a model unit along it, so in metres a section piece ended up to 0.4 nm from the junction it was welded into, and its edge stated that gap. The step is now a length in the model's unit, the same in every unit. Added `Tolerances::parametric_length`.
+  - The closest approach of two space curves stopped once the gap times a tangent fell under a hundredth of the confusion distance. That product is a squared length, so in kilometres the solve stopped at its seed: the corner where a fitted round's contact passes a circle stood 1.3e-5 mm off, the exact strip ends were refused and the round was marched, its four exact edges stated at the fit target. The threshold is now read in the model's unit squared.
+  - In millimetres both are unchanged, bit for bit.
+
+- **Fixed: `is_wire_closed` answers the same for a wire and its reverse** (#1340).
+  - It compared the first stored edge's start with the last stored edge's end; under a reversed wire, such as the boundary of a face used against its stored sense, those are not the walk's ends, so a closed wire of three or more edges read as open.
+  - It now walks the edges in traversal order, so `make_loft`, `make_loft_solid` and the skinned lofts take a reversed closed wire as a section.
+
+- **Fixed: the boolean's fixed lengths, and a band's seam, follow the model's unit** (#1335).
+  - `Tolerances::unit()` is the model's millimetres per unit, and `Tolerances::read_at(mm_per_unit)` reads the thresholds at another scale and keeps the unit. A fuzzy boolean and the boolean's widened retries use it, so the lengths inside stay in the model's unit.
+  - The plane strand sag (1e-4 mm), the chart node snap on a plane (1e-6 mm) and the quiet-edge length (1e-2 mm) now read in the model's unit. In metres they were 1000 times wider. Two drums a thousandth of a millimetre apart in radius or in axis were refused in metres and now fuse, cut and common as in millimetres.
+  - `make_band_between` floored a cylinder's chart stretch at 1 model unit. In metres a ring start a hair off the other's column took a helix seam a fraction of a nanoradian long, and the boolean that applied the band refused. The floor is now 1 mm. A marched fillet in metres (a post leaning out of a slab, its elliptical seat rounded) builds.
+  - Nothing changes at 1 mm per unit.
+
+- **Added: option defaults for a model's unit** (#1335).
+  - `IntersectOptions::for_tolerances`, `Marching::for_tolerances`, `CurveCurveOptions::for_tolerances`, `CurveSurfaceOptions::for_tolerances` and `Deflection::for_tolerances` give the defaults in the unit of the `Tolerances` passed: a fitted-curve tolerance of 1e-6 mm, a marching chord of 1e-4 mm, a gap of the confusion distance and a tessellation chord of 0.1 mm.
+  - `Default` is unchanged and is documented as the millimetre value: `for_tolerances(Tolerances::millimetres())`, bit for bit.
+  - The library's own calls that have the model's tolerances now use them: `section_face`, `remove_faces`, and calls in the fillets, offsets, algorithms, hidden lines and the STEP reader. Models in millimetres give the same results. A tilted section of a torus now gives the same curve in micrometres, inches and metres as in millimetres; before, micrometres ran out of points and inches split the curve in two.
+
+- **Fixed: a projected pcurve is fitted to its length target along both chart axes** (#1335).
+  - `fit_projected_pcurve_within` and `fit_projected_pcurve_aimed` turned their length target into one chart target through the trace's ratio of chart run to space run. On a chart whose axes measure differently (a cone's angle and height, a strip's knot units) a miss along the stiffer axis could be several times the target, and how many times depended on the model's unit.
+  - Each axis's miss is now read in length, through the most one chart unit of it moves the surface along the trace, and the fit is held to the target in that measure.
+  - Added `ogeom_geom::fit::fit_points_2d_at_weighted`: the fixed-parameter 2D fit with its residuals weighted per coordinate.
+  - A round of a cut cone's two rulings now states the same edge tolerances in micrometres, millimetres, inches and metres. Before, its widest edge was 2e-5 mm in millimetres, 5.2e-5 mm in micrometres and 6.7e-5 mm in inches and metres.
+  - Millimetre results change where a fit's chart was uneven: those fits are now tighter, and the edges they widen state smaller tolerances.
+  - The STEP reader's edge with a fitted pcurve states the pcurve's same-parameter gap, not only its nearest-point gap. A fitted pcurve claims same parameter, and a boolean splitting the edge reads it at its curve's parameter: a cut through a spline fillet's seam met its pieces 4.6e-6 mm apart, under edges stating 2.2e-7 mm, and the common's volume was read 1e-3 mm³ short.
+  - A projected pcurve's samples land where the curve runs when it leaves a row that its patch collapses to a point. A projection seeded on such a row could settle on the row's far end and follow it, up to 1e-2 mm off the patch, while the curve stayed within 6e-6 mm of it. A seeded landing much farther off than its seed's own sample is now checked against the grid projection, and the nearer of the two is kept. An imported corner blend's 0.023 mm edge stated 9.95e-3 mm, and a tighter fit through those stray samples stated 4.4e-2 mm, wider than the edge. It now fits to 1.1e-5 mm.
+
+- **Fixed: `split_face` refused a curve crossing a slab-cut drum half as missing the face** (#1317).
+  - The trace of a curve entering a face that spans less than a turn of a periodic surface is cut where it crosses the line half a period from the face, and each part is followed as its own path. The part lying beside the face cut nothing and was refused as "does not cross the face", although the other part crossed it. A miss is now judged per entry of `edges`, as `Split::missed` already reported it.
+  - Drum r 10 h 10 cut by a 1 thick slab across y = 0, a sheet line from 67° on one half to 205° on the other: the lower half splits into the wall sector triangle 2.99541 and the rest 301.15969, both within 1e-14 relative of the closed form, along the normals and on the face.
+
+- **Fixed: a Frenet pipe shell holds its skin tolerance down a helix** (#1315). Each station's Frenet normal is now read from the second derivative of the spine curve it stands on, not from its neighbours' tangents. A tangent difference at a spine's two ends sits half a step from its station, and on a helix that leaned the section about the tangent by a few thousandths of a radian. A square swept three turns down a helix of radius 10 and pitch 5 at a 1e-3 skin stood 3.9e-3 off the closed-form Frenet sweep; it now stands 1.1e-4 off.
+
+- **Fixed: a rim round trimming through a pocket, with the pocket's floor rounds in one request, builds** (#1312).
+  - The engine's seat check read a straight contact at parameters 0 and 1. A short edge's contact is trimmed to a shorter domain, so the request failed with `domain error: parameter 1 outside curve domain`. The check now reads each contact inside its own domain; an edge whose ends fall outside its contact leaves the ball no seat, and the engine takes its other routes.
+  - A plate with a boss r 5, its rim rounded r 1 beside a pocket 0.5 square, the pocket's floor edges rounded r 0.05 or r 0.1: 6785.555674383 against the closed form 6785.555674389, and 6785.558557864 against 6785.558557870.
+
+- **Fixed: trim through off holds per blend** (#1305).
+  - **Changed:** with `Overflow { trim_through: false, .. }`, a blend that trims a face it is not seated on is now refused by name even where another edge of the same request is seated on that face. Before, the faces allowed were taken over the whole request, so a plate's floor notch built once a corner's bottom edges joined it.
+  - **Changed:** a result that carries a face of the solid on past its side over nothing is refused by name with trim through off: a foot bevel's floor ring laid flat as a ledge over an edge round, which changed no face and so built with every option off.
+  - Each point where the result newly runs along a face is attributed to the request edge nearest it, its distance read in that blend's size (a round's largest radius, a bevel's longer leg).
+  - Covers `chamfer_edges_overflow`, `fillet_edges_overflow`, `fillet_edges_corner_overflow`, `fillet_edges_variable_overflow`, `fillet_edge_distances_overflow`, `blend_edges_overflow` and the checked calls built on them. The rule is in ADR 0001, amendment "trim through holds per blend".
+
+- **Fixed: `cut` and `common` through a face whose chart closes to a point along a side** (#1296).
+  - A face whose whole chart side collapses to one point (a fitted patch whose rows all end at an apex, as hold edge's pieces resting on one point are) left that side out of the outline its sections are tested against. A section through the face then read as outside it, split nothing, and the boolean refused with "the kept pieces did not close into a shell". The side is now part of the outline.
+  - A cone over a base bounded by an arc, its side such a patch, cut by a box at three heights: `cut` and `common` match the closed form to 1e-12 and check valid.
+  - Hold edge now holds a vertex piece cut by an end face: a top's edge bending at `(19.3, 1.8)` to 1.45 at the end, front top edge r 4, cuts away 58.208017878 against a sampled reference of 58.208017917 (bound 8.3e-8), worst G1 5.5e-6 rad. It used to go on to trim through, which refuses that part by name.
+  - Hold edge's tool for a square pocket now passes `cut` and `common`.
+
+- **Fixed: hold edge at a steep end face, and on one point of a square pocket's side** (#1296).
+  - At an end face leaning past about 45 degrees, the end piece's section planes turned faster than they moved along the edge, so neighbouring sections crossed and the fitted piece folded back on the front. The boolean then refused the tool ("arrangement left no piece of the face") and the request went on to trim through. The sections now turn about the line where the piece's start and end planes meet, so they never cross; a piece whose sections still would cross is not built.
+  - A canal ending on `x = 20 + 1.3 z`, `x = 20 + 1.5 z` or `x = 20 + z` (cliffs 6 to 2, 1, 0.5) is now held. Front top edge r 4, end `x = 20 + 1.3 z`: cuts away 61.051423316 against a sampled reference of 61.051423391 (bound 4.5e-9), worst G1 1.4e-6 rad. With trim through off these were refused by name.
+  - A piece whose feet all rest on one point beside a plane is the ball's arc revolved about the line through that point square to the plane. It is now built exactly instead of fitted, and meets the band and the jump's sphere G1 (worst 2.7e-7 rad; the fit near the point where it closes was 8.6e-5 rad off).
+  - So a square pocket is now held: a pocket `(10, 2)` to `(20, 10)` sunk 8 beside a front top edge r 4 cuts away 90.790969752 against a sampled reference of 90.790971893 (bound 1.9e-5). It used to go on to trim through.
+
+- **Fixed: face unification and edge joining record what they dissolve** (#1294).
+  - `unify_same_domain`, `unify_same_domain_with` and `unify_same_domain_around` now delete, in their history, the shared edges they dissolve inside a merged face and any vertex left with no edge. Before, those traced to themselves although the result no longer held them.
+  - `merge_edges` now modifies both edges of a joined pair into the joined edge (the second was deleted) and deletes the vertex between them (it was left unrecorded).
+  - Every face, edge and vertex given to these now traces only to shapes the result holds, or is deleted. `fuse_all` and the fillet's flush rejoin no longer patch this up themselves.
+
+- **Fixed: each end cap of a prism or a part revolution carries its own role** (#1277).
+  - `make_prism` over a face and `make_revolution` through less than a full turn built both caps on the profile's own face node, and a node holds one identity, so both caps read `SWEEP_TOP` and the profile lost its own role. Each cap is now a face node of its own over the profile's surface and rings: the near cap reads `SWEEP_BOTTOM`, the far one `SWEEP_TOP`, both derived from the profile, and the profile keeps its provenance. No edge, vertex or surface is copied.
+  - Checked for a plain face, a face with a hole wound either way, a profile presented backwards, a slanted travel and a 1 rad turn: the near cap's bounds match the profile's and the far cap's sit one travel along (deviation 0, bound 1e-9); the near cap faces against the travel and the far one with it (normal along the travel -1 and +1, or -0.8111 and +0.8111 for the slanted one, 5 over the square root of 38).
+
+- **Added: the welded mesh names each triangle's face** (#1276).
+  - `ogeom::mesh::triangulate_with_faces` returns a `WeldedMesh`: the welded, sealed mesh `triangulate_with_face_meshes` gives, its chords and face meshes, and `triangle_faces`, one index per triangle into the shape's faces in exploration order.
+  - A triangle the weld keeps or splits keeps its face. A triangle that seals a crack between two faces takes the face of the triangle across the crack side it closes.
+  - `Triangulation` gains `welded_with_sources`, `border_welded_with_sources` and `sealed_with_sources`, which give the input triangle behind each output triangle.
+  - A 30 x 20 x 10 block drilled r 4: every centroid lies on its face's surface (planes 0 off, bore 0.068 off, bound the 0.1 chord), each face's triangles sum to its closed-form area (flat faces exact; pierced faces 0.863 off, bound 2.51; bore 1.49 off, bound 6.28), and the weld keeps 64 vertices, the same as a brute-force weld.
+
+- **Fixed: `offset_wire` through a closing neck whose walls line up** (#1275).
+  - When an inward offset closed a neck and the pieces that survived on either side lay on one line, the offset refused with "the offset's survivors close no loop". Pieces on one line or circle are now cut where the other piece ends. A shared stretch running the same way is kept once, and one running opposite ways is dropped. The rule is written up in the offsets guide.
+  - Two 10-squares joined by a 4x2 neck, offset by -1.5, now give two loops. With intersection joins the area is 98.000000000 against 98. With arc joins it is 98.480162016 against 98.480157569 (bound 1e-3, sampled shoelace). Every sampled point is at the offset from the polygon within 1.2e-15. A neck exactly 3 wide also gives two loops.
+
+- **Fixed: a face sectioned through its seam keeps the curve on the seam** (#1274).
+  - `section_face` kept a stretch of a section only where its middle lay inside the face, so a stretch on the face's boundary was dropped: a cylinder cut by a plane through its seam lost the line on the seam, a torus cut through its outer equator lost that circle, and a box cut through one of its edges by an oblique plane gave nothing. A stretch on the boundary is now kept, once: the face across a shared edge, the other side of a seam and a coplanar face's boundary give the same stretch, and the first one found stands for all of them.
+  - Cylinder r 5 by y = 0: two lines of length 12 at x = -5 and x = +5; torus R 8, r 2 by z = 0: circles r 6 and r 10; sphere r 4 by y = 0: the whole great circle, 25.13274 against 2π·4 (bound 1e-4 relative). Sampled points lie on both surfaces within 1e-9.
+
+- **Fixed: marched blends and drafts no longer loosen with the model's unit** (#1269).
+  - The fit targets of the marched blend (two tenths of a micron) and of a drafted wall (a tenth of a micron) had a floor written in millimetres. Above 1 mm per unit the floor won: a part in inches was fitted 25.4 times looser than the same part in millimetres, one in metres 1000 times looser. Both now follow `Tolerances` alone, so nothing changes for a part in millimetres or below.
+  - The margin a drafted window grows by was one model unit. It is now one millimetre in every unit. An extruded wall's growth was measured on its profile's parameter, which is no length; it is now the profile's reach in space. As a result an extruded spline wall's draft in millimetres can come out with a slightly different net: 9 by 89 poles where it was 9 by 87.
+  - A leaning post's seat filleted r 1 mm states its band edges to 2.0e-4 mm in micrometres, millimetres and inches (inches was 5.08e-3 mm). A spline wall drafted 0.1 rad comes out 9 by 89 poles in micrometres, millimetres, inches and metres. It was 9 by 86 in micrometres and 4 by 49 in inches, and metres was refused as folding onto itself.
+
+- **Fixed: more lengths follow the model's unit** (#1269).
+  - The fillet's fit targets, its rolled-run edge width, its sheet merge cap, the options it traces its own sections with, and an overflow reading were fixed millimetre values. They now follow `Tolerances`. A part in inches or metres is fitted as tightly as the same part in millimetres, and a part in micrometres no more tightly.
+  - The bound a closed-form drum section (near-parallel drums, a drum through a ball) may stray by is 1e-5 mm in every unit. In micrometres it was 1e-8 mm, tighter than the confusion distance.
+  - The distance code's trim band (`distance_between_shapes`, `PointDistance`) is 1e-3 mm in every unit. In metres it was 1 mm, and a nearest point within a millimetre of a face's edge was dropped.
+  - The general draft meshes its face at a chord of 0.05 mm in every unit, and the boolean's section dedup grid has no floor.
+  - The marched blend's and the drafted wall's fit targets are again exactly 2e-4 mm and 1e-4 mm at 1 mm per unit. The previous fix moved them by a rounding step.
+  - Nothing changes for a part in millimetres.
+
+- **Changed: one diagnostics facility, `ogeom_core::diag`, in place of 14 `OGEOM_DEBUG_*` variables** (#1268).
+  - Each area writes to a named `Channel`. All channels are off by default, and a probe on an off channel costs one atomic load. `OGEOM_DEBUG` names the channels to switch on (`OGEOM_DEBUG=sew,wire`, or `all`), or a host calls `diag::set_enabled`. `all` leaves out `bool-audit`, which runs a second fill and asserts, so that one has to be named.
+  - Lines go to stderr by default. A host sends them elsewhere with `diag::set_sink`, and back to stderr with `diag::reset_sink`. Probes write with the `ogeom_core::diag!` macro. The facade exports the module and the macro as `ogeom::core::diag`.
+  - The old variables are gone. Use the channel instead: `OGEOM_ARRANGE_DEBUG` → `arrange`, `OGEOM_BOOL_AUDIT_BOUNDS` → `bool-audit`, `OGEOM_DEBUG_DEFEATURE` → `defeature`, `OGEOM_DEBUG_DOMAIN` → `domain`, `OGEOM_DEBUG_EDGE` → `edge`, `OGEOM_DEBUG_RUNOUT` → `fillet`, `OGEOM_DEBUG_MASS` → `mass`, `OGEOM_MESH_DEBUG_REFINE` → `mesh`, `OGEOM_DEBUG_SEW` → `sew`, `OGEOM_DEBUG_STRANDS` → `strands`, `OGEOM_DEBUG_SWEEP` and `OGEOM_DEBUG_RING` → `sweep`, `OGEOM_DEBUG_WIRE` → `wire`. `OGEOM_MESH_DEBUG` is removed, with no replacement.
+  - Library crates no longer print to stdout or stderr outside `diag`, and clippy now rejects a new `eprintln!`, `println!` or `dbg!` in library code. `OGEOM_THREADS` is unchanged.
+
+- **Changed: N-sided filling lives in `ogeom-algo`** (#1266).
+  - `make_filling_n`, `FillBoundary`, `FillSide` and `Filled` moved from `ogeom-fillet` to `ogeom-algo`. They are now also reached as `ogeom::algo::{make_filling_n, FillBoundary, FillSide, Filled}`. `ogeom_fillet::`, `ogeom::fillet::make_filling_n`, `ogeom_offset::` and `ogeom::offset::` keep re-exporting them for one release.
+  - Behaviour is unchanged.
+
+- **Added: `BlendRequest`, one edge-blend request for rounds, laws, distances and bevels** (#1265).
+  - A builder: `round(edges, r)`, `chamfer(edges, d)`, `edge(e, section)` and `chain(c, section)` add blends; `round_corner`, `chamfer_corner`, `setback` and `overflow` set the options, each defaulting as the call without it does. `BlendSection` names a section (`Round`, `RoundLaw`, `RoundDistances`, `DistanceLaws`, `Chamfer`); `Blend` and `Chamfer` convert to it.
+  - `build`, `build_checked` (every refused edge, in request order), `build_partial`, and the readings `limit`, `largest` and `seat` with a `Vary` (`Scale`, a law station, or a station of either distance law).
+  - Each call routes to the existing function that builds that request, with the arguments it takes today, so results and refusal texts are that function's own. A combination no function builds (a law under rolling corners, setbacks with bevels, a checked reading of mixed blends, a reading of rounds of several radii) is refused by name.
+  - `ChamferCorner` implements `Default` (`Facet`). No existing function changes. The rules are in ADR 0001, amendment "the public request", and `docs/design/1265-fillet-request.md`.
+
+- **Deprecated: the option-named edge-blend calls, in favour of `BlendRequest`** (#1265).
+  - Deprecated since 0.22.0, and removed in the next release: the 43 calls `fillet_edge`, `fillet_edges{,_with,_overflow,_corner,_corner_overflow,_cornered,_checked,_corner_checked,_corner_overflow_checked,_partial}`, `fillet_edge_variable`, `fillet_edges_variable{,_overflow}`, `fillet_edge_distances{,_overflow,_variable}`, `fillet_edges_distances_variable`, `chamfer_edge{,_angle,_distances}`, `chamfer_edges{,_with,_cornered,_overflow,_checked,_overflow_checked,_partial}`, `blend_edges{,_overflow}`, `largest_fillet_radius{,_all,_overflow}`, `largest_fillet_distances`, `largest_chamfer_distance{,_all,_overflow,_all_overflow}`, `largest_law_radius`, `largest_law_scale`, `largest_law_distances`, `blend_limit` and `blend_seat`; and the types `Blend`, `BlendSizing`, `LawSize` and `DistanceLawSize`.
+  - Each deprecation note names the `BlendRequest` call that replaces it. They still compile, behave as before and are re-exported at `ogeom::fillet::`.
+  - Migration, for the common paths: `fillet_edges(m, s, &e, r, t)` is `BlendRequest::new().round(e, r).build(m, s, t)`; `fillet_edges_corner` adds `.round_corner(c)`; `fillet_edges_variable` is `.chain(c, BlendSection::RoundLaw(law))`; `chamfer_edges_with` is one `.edge(e, spec)` per spec; `blend_edges` is one `.edge(e, blend)` per pair (`Blend` converts) then `.chamfer_corner(c)`; the `_overflow` calls add `.overflow(o)`; the `_checked` and `_partial` calls end in `.build_checked(..)` and `.build_partial(..)`; `largest_fillet_radius_all(m, s, &e, up, t)` is `.round(e, 1.0).largest(m, s, Vary::Scale, up, t)`. The full table is in `docs/design/1265-fillet-request.md`, "Migration for downstream".
+  - Different on the request: the five one-edge constructions (`fillet_edge`, `chamfer_edge`, `chamfer_edge_angle`, `chamfer_edge_distances`, `fillet_edge_variable`) build through the many-edge bodies, and the checked calls `fillet_edges_checked`, `fillet_edges_corner_checked` and `chamfer_edges_checked` name every refused edge in request order instead of the first culprit and its neighbours. A request of rounds all of one radius, of no setback corners, or of one blend kind alone builds as that kind's own call, where `fillet_edges_with`, `fillet_edges_cornered` and `blend_edges{,_overflow}` used bodies of their own (ADR 0001, amendment "the public request").
+
+- **Changed: mesh conversion and fitting moved out of `ogeom-algo`** (#1264).
+  - `docs/SCOPE.md` names the two crates that hold them, `ogeom-fit` and `ogeom-recon`. Every `ogeom::` path stays as it is.
+  - `ogeom_algo::{check_wire, edge_spanned_past, volume_as_flagged, VolumeKept, self_crossings_kept, to_mesh_with, Pseudonormals}` are reachable for those crates. They are `#[doc(hidden)]` and not part of the API.
+  - `Spacing`, `interpolate`, `approximate` and `approximate_within` moved down to `ogeom_geom::fit`. `ogeom::algo::` and `ogeom::algo::fit::` reach them as before, and `ogeom::geom::fit::` now does too. The `ogeom_algo::{Spacing, interpolate, approximate, approximate_within}` root paths are kept until 0.23.0, which removes them; use `ogeom_geom::fit::*`.
+  - `single_precision_quantum` moved down to `ogeom_mesh`. `ogeom::algo::` and `ogeom::algo::mesh_solid::` reach it as before, and `ogeom::mesh::` now does too. The `ogeom_algo::single_precision_quantum` root path is kept until 0.23.0, which removes it; use `ogeom_mesh::single_precision_quantum`.
+  - The new crate `ogeom-fit` holds the fitting: the modules `fit`, `network`, `held`, `orient`, `register`, `outline`, `segments_2d` and `rest`, and `Cutoff`, from `ogeom-algo`. Every `ogeom::algo::` path resolves as before. Direct users of `ogeom-algo` add `ogeom-fit` and rename `ogeom_algo::X` to `ogeom_fit::X` for these modules and for `Cutoff`, `NetOutside`, `net_held_within`, `Across`, `ChainedPatch`, `CurveDef`, `IrregularCorner`, `LoopSide`, `Network`, `NetworkOptions`, `PatchDef`, `PatchFit`, `PatchSide`, `fit_loop_quads`, `fit_network`, `fit_network_chained`, `Outline`, `Piece2`, `Wire2d`, `fit_outline`, `Segment2`, `Segments`, `fit_segments_2d`, `Rest`, `resting_faces` and `resting_faces_of`. The old `ogeom_algo` paths are gone: a re-export would make `ogeom-algo` depend on the crate above it.
+  - The new crate `ogeom-recon` holds mesh to solid: the module `mesh_solid` from `ogeom-algo`, and `cut_by_mesh_region` from `ogeom-bool`. The module `recognize` moved from `ogeom-algo` to `ogeom-fit`. Every `ogeom::algo::` and `ogeom::boolean::` path resolves as before. Direct users rename `ogeom_algo::X` to `ogeom_recon::X` for `mesh_solid`, `FallbackReason`, `FitConstraints`, `MeshRegion`, `MeshRegions`, `MeshSolid`, `MeshSolidOptions`, `MeshSolidReport`, `RegionFallback`, `RegionId`, `RegionRefusal`, `SurfaceKind`, `refine_solid` and `solid_from_mesh`; `ogeom_algo::X` to `ogeom_fit::X` for `recognize`, `Canonical`, `Recognized` and `recognize_points`; and `ogeom_bool::cut_by_mesh_region` to `ogeom_recon::cut_by_mesh_region`. The old paths are gone, for the same reason as above. `MeshRegions::find_as_listed` is behind `ogeom-recon`'s `test-hooks` feature.
+  - `ogeom_algo::weld_points` (`#[doc(hidden)]`, not part of the API) is now `ogeom_mesh::weld_points`.
+  - Behaviour is unchanged.
+
+- **Added: `ogeom-io` feature `iges-csg`, on by default** (#1262).
+  - It evaluates IGES boolean trees (entity 180) and is the only reason `ogeom-io` depends on `ogeom-bool`. With `default-features = false`, `ogeom-io` builds without the booleans. A boolean tree is then skipped with a warning that names the feature. Primitives, assemblies and instances still read.
+  - The facade `ogeom` turns it on, so `ogeom::io::read_iges` reads as before. `ogeom-heal`'s tests leave it off.
+
+- **Changed: the pole re-chart lives in `ogeom-algo`** (#1261).
+  - `rechart_clear_of_poles`, `Recharted` and `POLE_MARGIN` moved from `ogeom-bool` to `ogeom-algo`, and are now also reached as `ogeom::algo::{rechart_clear_of_poles, Recharted, POLE_MARGIN}`. `ogeom_bool::` and `ogeom::boolean::` keep re-exporting them for one release.
+  - `ogeom-heal` no longer depends on `ogeom-bool`. Behaviour is unchanged.
+
+- **Changed: the `ogeom` facade lists its items by name** (#1260).
+  - Each `ogeom::<module>` is now a module of the facade that re-exports every item of the crate under it by name. It is no longer an alias for the whole crate. Every existing `ogeom::<module>::<item>` path still resolves to the same item, and these paths stay put when an item moves between the `ogeom-*` crates.
+  - The crate documentation groups the modules by task. `tools/facade.py check` (run by `tools/check.sh`) fails when a crate root has a public item that the facade does not list.
+  - `ogeom::boolean::work` is gone. It existed only with the `test-hooks` feature and was never a supported interface; `ogeom_bool::work` is unchanged.
+
+- **Fixed: `order_edges` orders an open chain whose end edges point inward** (#1259).
+  - A free end was looked for only at an edge's start, so a chain such as B -> A, B -> C was refused as "not one connected path". A free end at an edge's finish now starts the walk along that edge reversed.
+  - Every orientation of every edge of open chains of 2, 3 and 5 edges, in every rotation of the bag (192 cases), orders to the chain's own vertex sequence one way or the other, each edge once, consecutive edges sharing a vertex; a loop of four edges in all 16 orientations orders to a closed wire; a branch is still refused.
+
+- **Fixed: `Editable::components` keeps faces wound against each other in one piece** (#1258).
+  - Pieces were followed only across the edges the joining rule joins, so a face wound the same way as a neighbour along an edge, a fin on a sheet and two bodies sharing an edge came back as separate pieces. A piece is now every face reached across shared edges, whatever the winding; faces meeting only at a point stay apart. Winding and non-manifold edges are still reported by `non_manifold` and `rims`.
+  - A closed box of 12 triangles with one flipped: 1 piece of 12 (was 2), as a union-find over shared vertex pairs gives; a second, disjoint box with a flipped face: 2 pieces of 12; dropping pieces under 6 faces from the flipped box beside a tetrahedron keeps all 12 box triangles.
+
+- **Added: `FaceMeshCache` bounds, eviction and counts** (#1257).
+  - `retain_used` drops every face not looked up or stored since the call before: called after each mesh of a body, the cache holds that body's faces and meshing it again draws none.
+  - `with_byte_limit` and `with_face_limit` cap the cache, dropping the least recently used face first. The byte count covers the keys, meshes, chords and the tables indexing them; measured against the allocator, it stays at or above what the cache frees (within 0.4% on a drilled-block workload).
+  - `len`, `is_empty`, `bytes`, `forget(model, face)`, `clear` and `stats` (faces, bytes, hits, misses, evicted, dropped). A face is one entry for all the deflections and passes it was drawn at. Recency is an access count, so the cache behaves the same on wasm32.
+  - Facade: `ogeom::mesh::FaceMeshCacheStats`.
+
+- **Added: a smooth free-form region grown over a mesh from clicks** (#1256).
+  - `grow_smooth(mesh, index, seeds, crease, options, tol)` floods from the triangles nearest the seeds across edges where the smoothed normals turn by no more than `crease`, and returns the region's triangles, vertices and points with no surface fitted, for a free-form fit. Seeds on separate smooth parts give their union.
+  - Normals are smoothed by bilateral filtering whose range is set from the mesh's own median edge turn, so a scan's noise is averaged out while creases keep their turn. Tangent seams join whatever the curvature does across them; vertices within the confusion distance are one, so patches meshed apart join along a shared border.
+  - `GrowOptions::peel` takes back rim triangles that turn past every turn inside the region, the rows of a scanner's rounded edge the region climbed; `max_triangles` caps growth.
+  - `GrowOptions` gains `smoothing_rounds` (default 3), which only `grow_smooth` reads.
+  - Facade: `ogeom::algo::fit::{grow_smooth, GrownRegion}`.
+
+- **Added: prisms and revolutions of a profile of several faces sharing edges** (#1255).
+  - `make_prism` and `make_revolution` take a shell or compound of planar faces in one plane, a sketch's adjacent regions. Each face sweeps a solid of its own; an edge two faces share sweeps one wall, held by both solids from opposite sides; the solids come back as a compsolid (a compound where some share no wall).
+  - History: each profile edge generates its wall (a shared edge its one wall), each face its top cap and its solid, the profile the result. Caps carry `SWEEP_BOTTOM` / `SWEEP_TOP` from their own face.
+  - New `outer_solid`: a compsolid as one solid, the faces two members share dropped.
+  - Refused by name: faces out of one plane, boundaries crossing or running along each other without shared edges and vertices, one face holding part of another, a revolution's faces on both sides of the axis.
+
+- **Added: `boolean::fuse_all`, the union of many solids in one call** (#1254).
+  - Takes solids and compounds of solids. Solids that meet become one solid. Groups that stay apart come back as a compound of separate solids, never as one solid with several outer shells, and a solid that meets nothing is handed back as it is.
+  - Solids whose bounds overlap nothing of each other go into one compound, and those compounds are fused in a balanced tree. Fifty cubes in a row take one boolean instead of 49.
+  - Faces of different solids that meet on one carrier are merged, and the edges continuing one curve across them are joined: fifty cubes in a row come back as one box of six faces. Each solid's own splits are kept. If the merge would not leave a valid solid, the union comes back unmerged.
+  - The order of the inputs does not change the result, except between solids whose bounds coincide. One history covers everything: each input face, edge and vertex traces to its images or is deleted, and each input solid and compound traces to the result solids holding it.
+  - If the boolean refuses the solids together, they are fused one at a time. If that refuses too, the error names the two inputs that do not fuse, or the input that does not fuse with the union of its neighbours.
+  - New `History::joined` and `History::only_for`.
+
+- **Changed: face unification, edge merging and `Reshape` are defined in `ogeom-algo`** (#1254).
+  - `unify_same_domain`, `unify_same_domain_with`, `unify_same_domain_around`, `UnifyOptions`, `merge_edges`, `same_domain`, `reduce_tolerances` and `Reshape` move from `ogeom-heal` to `ogeom-algo`, and are also under `ogeom::algo`. This lets the booleans use them without `ogeom-heal` depending on `ogeom-bool`.
+  - Every `ogeom_heal::` and `ogeom::heal::` path, including `ogeom_heal::upgrade::*` and `ogeom_heal::reshape::Reshape`, re-exports the same items. No behaviour change.
+
+- **Added: `resting_faces` and `resting_faces_of`, the ways a part can lie on a flat bed** (#1253).
+  - Each plane of the part's convex hull it can lie on, as a `Rest`: the way it faces the bed, the contact area of its own faces in that plane, its height and its centre of mass's height, the footprint (support polygon) in a bed frame, the static stability margin, the tip angle and whether it is stable at uniform density.
+  - A curved wall is no rest: where the hull turns by less than 30° across two opposite edges of a face and the part tips over one of them, the part rolls. A cylinder lies on its caps only and a sphere nowhere; a flat face with rounded edges stays a rest.
+  - Stable rests first, then by contact area, lower centre of mass and `down` nearest −z. The solid version takes its centre of mass and contact areas from the exact geometry.
+  - Box 30 × 20 × 10: six stable rests, areas, heights and margins exact to 1e-9. L-bracket: the inside faces are no rests, the two end faces tip (margins −16.65 and −1.65), the bed across the opening stands on two edges with no contact area. Cylinder r 5: caps only, contact area π r² to 1e-6 on the solid.
+
+- **Added: registration onto a shape's exact faces** (#1252).
+  - `icp_onto_shape` registers points onto a B-rep as `icp` does onto a mesh: each sample pairs with its foot on the nearest face as trimmed (or on an edge or at a vertex where it leaves every face), measured on the surfaces themselves with the face's normal for the point-to-plane step. Residuals, score and pose no longer floor at a tessellation's chord: exact points on a box, a cylinder and a fitted patch come back within 1e-9 mm and 1e-9 rad.
+  - The options, cutoff, score, starts and free motions are `icp`'s; the score's cap is the shape's box diagonal, and the principal-axes starts read the shape's triangulation only to place the starts.
+  - `icp`, `icp_onto_shape` and `symmetry_plane` never cut a pair within the confusion distance: on noise-free points the median cutoff otherwise cut by rounding, and could drop a whole face's samples.
+  - Facade: `ogeom::algo::register::icp_onto_shape`.
+
+- **Fixed: `Surface::curvature_at` beside a pole** (#1251).
+  - Just off a collapsed side at an umbilic (a sphere a hundred-thousandth of its latitude from its pole) the principal direction was rounding-sized and the call failed; any tangent now stands in there.
+
+- **Fixed: `face_curvature_samples` keeps the sign on a mirrored face** (#1251).
+  - A mirroring placement turned the curvatures and normal round, so a convex mirrored face read positive against an inward normal. A mirror now changes neither, as the mesh's normals do.
+
+- **Added: `face_curvature_at`, a face's curvature at the point of it nearest a given one** (#1251).
+  - `ogeom::fillet::face_curvature_at(model, face, p, hint, tol)` returns a `FaceCurvature`: the principal curvatures and directions as placed and as oriented (signed as `face_curvature_samples` signs them, convex negative), the foot point, its surface parameters and its distance. Placement, scale, orientation, projection (with an optional parameter hint for continuity) and the trim are handled inside; a foot outside the face is refused with `Domain`.
+  - Where the surface's chart collapses (a sphere's pole, a patch's collapsed row) the curvature is the limit approaching it; at an apex, where no limit exists, the point is refused.
+  - Measured against closed forms: plane 0; cylinder r 4 turned, `0` and `-0.25` to 6e-17; sphere r 5 scaled 2, `-0.1` (`0.1` reversed) to 1.5e-9, mean to 1e-12; torus 10/3 at both equators exact; a cubic patch against finite differences of its own points to 7.4e-8; across a spline tube's seam the two sides agree to 1.7e-16.
+
+- **Added: `resolve_self_intersections_with`, a resolved mesh that stays embedded on the grid it is stored on** (#1250).
+  - `Quantum::{F64, F32, Grid(h)}` names the grid. `F64` gives `resolve_self_intersections` bit for bit.
+  - Under `F32` or `Grid`, every vertex of the result is on the grid, and the result is checked on the rounded coordinates by the exact predicates of `self_intersections`: no crossing, no flat triangle, every shell outward. Edges that round to a point are collapsed and flat triangles flipped away; a result still crossing itself is resolved again from the rounded coordinates, at most three more times, and begun again once from the rounded input where that would leave parts touching. Otherwise the call refuses by name.
+  - `Resolved::rounding` now also counts the moves onto the grid. No point of the result lies farther than it from the input surface, and it is at most five times `√3 · Quantum::half_step` of the largest coordinate plus the `f64` rounding.
+  - `Resolved` is unchanged in shape; `Quantum` and `resolve_self_intersections_with` are exported from `ogeom::mesh`.
+
+- **Added: `faces_from_planar_wires` and `PlanarFaces`** (#1249).
+  - Turns closed wires lying in one plane, given in any order and either direction, into faces under the even-odd rule: a wire inside an odd number of others is a hole in the innermost one around it, otherwise it starts a face. Outer wires run counterclockwise about the plane's normal and holes clockwise; every face faces the normal and carries exact pcurves.
+  - Nesting, crossing and orientation are decided on the exact curves (closed-form or Newton-polished intersections, ray crossings, Green's-theorem areas), never on sampled polygons. Only wires whose boxes overlap are compared: 200 disjoint circles inside one ring classify 200 points.
+  - Refused by name: open wires, wires off the plane, a wire crossing itself, two wires crossing or sharing a stretch, and two wires of one face touching. Wires of different faces may touch, tangent ones included.
+
+- **Fixed: helical sweeps, revolutions up to a face, evolved sweeps, pipe shells, law pipes, sweep surfaces and lofts trace each profile edge to its walls** (#1248).
+  - These recorded only "the profile made the solid", so a wall could not be traced to the edge that swept it and naming fell back to geometry. Each profile edge now generates every face it swept (each piece of a mitred or run-by-run wall) and its images at the ends, each profile vertex the edges of its path, walls carry `SWEEP_SIDE` and paths `SWEEP_RAIL`, and the caps carry `SWEEP_BOTTOM` and `SWEEP_TOP` derived from the profile (from the limit face for `make_revolution_until`, from the last section for a loft). Every face of the result is reached from some input.
+  - Covers `make_helical_sweep`, `make_revolution_until`, `make_evolved`, `make_pipe_shell`, `make_pipe_shell_law`, `make_pipe_shell_with`, `make_pipe_shell_laws`, `make_pipe_shell_evolving`, `make_sweep_surface`, `make_loft` and `make_loft_skinned`, whichever internal path builds the result.
+  - Checked against each sweep's own motion on a square profile: every face recorded for an edge lies on that edge's swept surface (worst sample 4.0e-7 off for the helical sweep's fitted walls, bound 1e-3; 2.4e-6 for the scale and twist law pipe, bound 2e-4; 1.8e-15 or less for the exact ones, bound 1e-6), and every face not recorded for it stands at least 0.5 off. A mitred pipe's walls come out two pieces each; a fuse that splits a wall leaves both pieces traced to their edge.
+
+- **Added: `make_thread` and `ThreadForm`, a screw thread cut on a cylindrical face; `extent_along`, a shape's exact interval along an axis** (#1247).
+  - The side comes from the face: a shaft takes an external thread, a bore an internal one. The section is a trapezoid of crest, root, depth and flank angle that must close one pitch. `ThreadForm::metric` and `ThreadForm::metric_internal` give the ISO basic 60 degree forms, and `with_depth` cuts one to a given depth.
+  - Right or left hand, any number of starts, a length from either end of the face, a run-out over which the depth falls linearly to nothing, and a 45 degree lead-in chamfer. Where the solid stops at the face's end the groove runs out of the material; against a shoulder it ends square in the shoulder's plane. A thread longer than its face, a chamfer against a shoulder and a non-cylindrical face are refused.
+  - `extent_along` finds each end where the shape reaches it, on its exact edges and faces, as `tight_bounds` does along the world axes.
+
+- **Added: `rotation_minimizing_frames`, the frames a pipe sweep carries along a curve or a wire** (#1246).
+  - At any shares of the path's length in `[0, 1]`, as `CurveFrame`s (point, tangent, normal, binormal, edge and parameter), from a start normal of the caller's or the default one. The pipe sweeps now take their stations and double-reflection carrying from the same code in `ogeom_algo::frames`, so a pattern along a path and a pipe along it agree.
+  - A straight run keeps its frame; an inflection needs no curvature; a planar path keeps a normal square to its plane exactly; a sharp corner of a wire turns the frame about the corner's axis by its angle (a station on the corner takes the leaving frame, the path's end the arriving one).
+  - A closed path reports its holonomy as `CurveFrames::closing_twist`, not spread into the frames; `CurveFrames::closed_up` pays it off in proportion to length as the closed pipe does.
+  - Helix r 10, pitch 5, three turns: twist against its closed form off by 1.2e-9 rad. Circle, line and a planar S-curve: exact to 1e-15. A skew closed polygon's frames and holonomy match the composed corner turns to 1e-15. A C2 trefoil spline: frames and holonomy within 9.1e-6 rad of the frame equation integrated on its own. Frames orthonormal to 1e-12.
+
+- **Added: `make_thick_solid_sided`, `make_thick_sheet_sided` and `Walls`** (#1245).
+  - `make_thick_solid_sided` hollows a solid with its wall on either side of the faces or on both: `Walls::both(t)` centres the wall on the faces, `Walls::split(behind, ahead)` gives each side its own depth, and `Walls::behind` / `Walls::ahead` are the one-sided hollowing. A both-sided wall is one boolean between the faces moved out and the faces moved in, so each opening leaves one rim face on the removed face's surface instead of a rim split along the old face's edges. `Join::Arc` rounds each side about its own convex edges. History maps each kept face to its two walls.
+  - `make_thick_sheet_sided` thickens a sheet by a different depth to each side.
+  - Refused by name: a negative or missing depth, a side deeper than the solid has room for, and an opening that meets a neighbour tangentially (hollowed to one side only).
+
+- **Added: `SurfaceSheet::sheet_point`, the sheet's inverse map, and carried edges' pcurves on every face of the sheet's surface** (#1244).
+  - `sheet_point(p)` takes `p` to its nearest point on the surface and returns the sheet point landing there, `None` past the reach. A plane, a cylinder and a cone are unrolled in closed form, a sphere read along the great circle from the origin, other surfaces reached by shooting geodesics, and a flattened sheet's polynomial inverted. Where several sheet points land on `p`, the one nearest the origin is returned. Refused on a pole of the chart, at a sphere's antipode and past a fold.
+  - Round trips `sheet_point(lift(chart_point(s)))` against `s` measure 1e-14 mm on a plane, cylinder, cone and sphere, 8e-11 on a torus, 5e-12 on a fitted spline patch and 1e-10 through a torus's least-distortion flattening, against the 1e-9 asked.
+  - `chart_edge` and `chart_edges` hang the pcurve on every face of the model whose surface is the sheet's, or an equal surface of the same kind with the same chart, so an edge running onto a sibling face splits it without its trace being fitted again.
+  - **Fixed:** geodesics integrated on a spline surface stop at its knot lines, and a step's error in direction is weighed by the length still to go. A ray across a fitted patch had landed up to 13 times the accuracy asked from where it should, and at tight accuracies could not cross a knot at all. `chart_point` now lands integrated points to a thousandth of the confusion distance.
+
+- **Added: `heal::split_face_with` skips curves that miss the face and says which closed curves each piece lies inside** (#1243).
+  - New `SplitOptions { skip_misses }`, `Split { built, missed, pieces }` and `PieceOrigin { piece, inside_of }`. `split_face` is unchanged.
+  - With `skip_misses`, a curve whose projection never lands on the face, or whose trace lies wholly outside it, is left out and its index listed in `missed`.
+  - **Changed:** a stretch of a curve along the face's boundary, or along an earlier cut, now divides nothing and is passed over, in `split_face` too, instead of refusing the split. A curve that only runs along the boundary misses the face: refused as "does not cross the face" by default, listed in `missed` with `skip_misses`.
+  - Each piece lists the entries of `edges` that close into one loop round it on the face's chart. A loop closing only round a period or through a pole bounds no piece.
+  - `make_thick_sheet` documents that `thickness` is taken along the faces' oriented normals.
+  - Three nested circles on a 10 x 10 square: pieces of 100 - 16π, 7π, 5π and 4π, each listing the circles round it, area error at most 1.1e-15 relative.
+
+- **Added: `offset::thicken_open_wire` thickens an open chain to one side or both with flat, round or extended ends, and `offset::make_rib` grows a rib from an open chain until the solid stops it** (#1242).
+  - `thicken_open_wire(model, chain, plane, left, right, cap, join, tol)`: the closed outline between two offsets signed to the chain's left; `0` keeps the chain as one side. New `Cap { Flat, Round, Extended }`.
+  - `make_rib(model, solid, chain, plane, thickness, along_normal, tol)`: the chain's ends are carried into the walls they point at, the web is thickened across the plane (or in it) and grown in the plane square to the chain's chord (or along the normal), and the way the solid closes is fused on. A chain that meets no wall is refused by name. Next to a wall shorter than the chain the web ends square through the chain's end and does not run round the wall.
+  - **Changed:** `Join::Intersection` carries arcs on along their circles to the meeting nearest the corner, in `offset_wire` too, instead of refusing every curved side. Sides that never meet ahead of the corner are still refused by name.
+  - Closed forms: a straight chain thickened one side is its 10 by 2 rectangle, an L chain 32 inside its turn and 40 (or 36 + π with arc joins) outside it, a quarter arc the annular sector 9π/4 or 11π/4; a rib across a channel adds 2 x 10 x 10, a gusset past a short wall its polygon. Areas and volumes agree to 3e-15 relative; sampled side points stand within 9e-16 of their offset.
+
+- **Added: `tangent_chain_with` and `ChainRules`** (#1241).
+  - `through_fading` runs a tangent chain on through a vertex where both edges' creases fade (each edge's two faces turn tangent there), whatever the angle between the edges. Picking one arc of the seam where two equal drums cross now can take the whole seam; by default it takes the arc's ellipse, as before.
+  - `through_cusps` runs it on where two edges leave a vertex the same way. `tangent_chain` is unchanged. The rule is in ADR 0001, amendment "tangent chains through fading creases".
+
+- **Added: checked blends under overflow options** (#1240).
+  - `fillet_edges_corner_overflow_checked` and `chamfer_edges_overflow_checked` are the overflow calls whose refusal, a `BlendRefusal`, names every edge (or spec) the request refuses, by index. They work with every `Overflow` option set, with both round corners, and with both chamfer corners (`Point` too).
+  - A request that builds returns exactly the unchecked call's result. A refused request is read in order, each set built on a copy with the same corner and options. The named edges are the ones that did not join, so the request without them builds. Where two edges are refused only together, the later one is named.
+
+- **Added: a prism that stops on faces, and the first hit of a curve on a shape** (#1239).
+  - `make_prism_until` extrudes a planar face along a direction, each line of the sweep ending where it first meets one of the limits (faces, or parts whose faces all count) inside that face's trim, after an optional offset along the direction. Lines that meet no limit are refused by name; limits behind the profile stop nothing; a limit that bends back, a cylinder across the travel, leaves nothing past where each line first meets it. The near end carries `SWEEP_BOTTOM` derived from the profile, each far-end face `SWEEP_TOP` derived from the limit face it lies on.
+  - `curve_hit` answers where a curve over a range first or last meets a face of a shape, trimmed faces only, solved against the true surfaces: the face, the point and the curve's parameter.
+  - Facade: `ogeom::offset::make_prism_until`, `ogeom::algo::{curve_hit, Hit, CurveHit, hit}`.
+
+- **Added: the asymmetric rounds #1188 left refused by name** (#1237).
+  - A concave edge ending at a cylinder: the fill runs on, its laws held level, and the cylinder trims it, as a plane not square to it does. The constant fill used to stop square there, leaving a notch where the drum leans out and failing with folded faces where it leans in.
+  - A round on an open arc of a rim, circular or asymmetric, meets an asymmetric band beside an edge left sharp by intersection, where the arc ends in planes through its axis.
+  - A bevel and an asymmetric round of opposite sense beside an edge left sharp: the bevel is cut first and the round ends in its plane.
+  - Still refused by name: a fill ending at a face that is neither a plane nor a cylinder, varying distances at a cylinder that does not span the fill's end, and a convex and a concave band beside a concave sharp edge. The rule is in ADR 0001, amendment "asymmetric rounds' last leftovers".
+
+- **Added: blend into round where the foot meets two rounds** (#1237).
+  - On a cylinder's closed foot rim, the contact circle may now cross a stretch where two convex edge rounds of one radius run on into each other round a corner rounded by a torus or a sphere. The ball rests on the first round, the corner and the second in turn, with one fitted piece per round, each meeting the next G1.
+  - Two rounds meeting in a crease, concave rounds and cones there go on to trim through, as before.
+  - A block whose top edges are rounded r 5 round a corner, foot round r 3: a boss r 5 across a torus corner fills 59.918253068 against the closing of 59.918253429 (bound 1.8e-6); a boss r 4 across a sphere corner, 50.455154954 against 50.455154670 (bound 2.1e-6). Worst G1 1.5e-6 rad.
+
+- **Added: blend into round under an undercut wall, and for more foot bevels** (#1237).
+  - A boss's foot round on a cone widening away from the floor (an undercut, up to 45 degrees) now blends into the rounds it reaches, as on a narrowing cone. A cone r 6 to 8 over 15 by an edge round r 5, foot round r 3: fill 107.873066065 against the closing of 107.873066080. Worst G1 1.8e-6 rad.
+  - A foot bevel from a cylindrical wall now blends into several rounds whose arcs stand apart, into a concave round, and along an open arc whose ends stand on planes through the axis (capped flush there). Bevel 3, boss r 6: two rounds r 5, 193.743217880 against 193.743217900; a concave round r 6, 199.638554683 against 199.638554675; a half boss, 96.871608919 against 96.871608950.
+  - Still trim through, pinned by tests: a round not tangent to the floor, a curved floor, a bevel up a cone.
+  - Changed: these feet used to trim through (the bevels left a ledge or were refused by name); `fillet_edges` and `chamfer_edges` now build the blend.
+
+- **Added: blend into round for a bevel up a cone** (#1237).
+  - A conical boss's foot bevel (narrowing, or widening as an undercut, up to 45 degrees), on a closed rim or an open arc ending on planes through the axis, now runs on over the convex or concave rounds its leg on the floor reaches. It used to go on to trim through.
+  - The leg on the wall runs up the cone's slant, as the plain chamfer measures it, so away from the rounds the bevel is the plain chamfer's cone.
+  - Still not blended: an undercut whose ruling would lean in by under 0.01 rad, a bevel whose arcs meet at a rounded corner, and a crease reached by a bevel. The rule is in ADR 0001, part "a bevel up a cone".
+
+- **Added: blend into round for a conical boss's foot across a rounded corner** (#1237).
+  - A foot round on a cone, narrowing or undercut, whose ball reaches two rounds meeting round a corner a torus or a sphere rounds, now rests on each round in turn, as on a cylinder's foot. It used to go on to trim through.
+  - On a cone the ball's centre moves along the radial as it drops over the rounds, so the point under it and its height are solved together and the seats between rounds follow that point.
+  - Still not blended: a creased corner, concave rounds or rounds of different radii at the corner, an open arc or a bevel reaching a corner. The rule is in ADR 0001, part "a cone's foot round a corner".
+
+- **Fixed: a marched asymmetric round's band holds its conic sections in angle** (#1237). The band through the conic sections was fitted to its distance target alone, and its normal stood up to 7.7e-4 rad off the sections'. Where it leans past 5e-5 rad it is now refitted finer, as the ball's band is, and stands within 9e-5 rad. On a straight-to-arc tangent chain under varying laws the two bands now meet within 2.4e-5 rad of the gap their sections leave at the junction, against 6e-4 rad before, and each band meets its faces within 7.5e-5 rad. The rule is in ADR 0001, amendment "marched conic bands hold their fit in angle".
+
+- **Fixed: an asymmetric round along a drum's ruling builds past a quarter turn** (#1237). The exact ruled section used to stop at a quarter turn of the drum's leg, and the round then fell to the marched band, which refused. On a drum cut beyond its axis the faces' tangents still meet past a quarter turn, so the round now builds up to the shoulder, and `largest_fillet_distances` reports that limit: 11.0709 against the closed form 11.0715 on a drum of radius 5 cut at x = -3, where it used to report 7.8538. The rule is in ADR 0001, amendment "a convex ruling past a quarter turn".
+
+- **Added: blend into round over a round meeting the floor at a crease** (#1237).
+  - A cylinder's foot round, round a closed rim, whose ball reaches a convex round turning down from the floor at an angle (a top milled across its edge round) now rests on the crease's line and then on the round. It used to go on to trim through.
+  - The pieces meet G1 where the ball changes seat; along the line the result keeps the edge the closing leaves, closing up to tangency where the ball leaves the line.
+  - Still not blended: a concave crease, a crease reached by a cone's foot, an open arc or a bevel, and a ball leaving the line within 0.01 rad of a seat. The rule is in ADR 0001, part "a round meeting the floor at a crease".
+
+- **Added: a concave edge's asymmetric fill ending at a sphere** (#1237). The fill runs on, its laws held level, and the sphere trims it, as a cylinder at the edge's end does, where the sphere spans the fill's end. A sphere that does not span it, and any end face other than a plane, a cylinder or a sphere, are refused by name. The rule is in ADR 0001, amendment "a concave fill ending at a ball".
+
+- **Added: hold edge beside a cone** (#1237).
+  - A round of a straight edge between a plane and a cone the edge is a ruling of, the solid inside the cone, holds sharp edges of the plane that its contact runs past, such as a pocket's rim: the ball touches the cone and rests on the edge's nearest point. It used to go on to trim through.
+  - The band's centres run on the conic where the two offsets meet, and the band is fitted like the pieces off it.
+  - A part 30 long, front a cone of slope 0.25 with the edge a ruling, front top edge r 4, a pocket r 5 beside it: cut away 25.997700577 against a reference of 25.997700650 (bound 9.8e-12), joins within 1.7e-6 rad.
+  - Still not held beside a cone, going on to trim through: a leaning end face, a stretch reaching an end face, a vertex seat, a foot jumping between edges, a cone the solid lies outside, held edges on the cone and a chain that turns. The rule is in ADR 0001, part "Hold edge, beside a cone".
+
+- **Added: hold edge on a chain that turns (line, arc, line)** (#1237).
+  - Where the held edges of a face meet tangentially (a line, an arc and a line in its plane), the ball's foot passes from one to the next through their vertex, and the round there is one fitted piece per edge, each meeting the next G1 on the ball's arc at that vertex. Both turns are built: the top narrowing round a convex rounded corner, and widening round a concave one.
+  - A block 20 long, its front top edge r 4 under a cliff edge of line, arc r 8, line: cut away 56.964521731 against a reference of 56.964521704 (bound 7.3e-9); turning the other way round an arc r 6: 52.196848416 against 52.196848455 (bound 7.9e-8). The held edges stay on their curves within 2e-15.
+
+- **Added: hold edge beside a cylinder, and on held edges of any planar curve** (#1237).
+  - The face the ball runs on may be a cylinder whose axis runs along the edge (a drum bulging below a top): the band stays a cylinder, and off it the ball's centre rises round the drum's axis until it rests on the held edge.
+  - A held edge may be any curve in the held face's plane (an ellipse, a B-spline), not only a line or a circle. Past an end face an open one is carried on along its tangent there.
+  - A part 30 long under a drum r 10, front top edge r 4, a pocket r 5 sunk 8 beside it: cut away 30.869925920 against a reference of 30.869925919 (bound 1.2e-9).
+  - A part 20 long behind a cliff edge on an ellipse: 65.012388433 against 65.012388498 (bound 6.6e-9); on a cubic B-spline: 57.261089158 against 57.261089157 (bound 2.2e-9). Joins within 1.0e-6 rad; the held edges stay on their curves within 5e-15.
+  - Not held, still trim through as before: a cone or any other curved face beside the edge, and a held edge on a curved face.
+  - Changed: these parts used to trim through the face past the edge (a notch) or be refused by trim through; they now keep the edge.
+
+- **Added: hold edge keeps a held edge on a drum** (#1237).
+  - A round of a straight edge between a drum (a cylinder whose axis runs along the edge, the solid inside it) and a plane holds a sharp edge on the drum that its contact runs past, such as a bore's rim: the ball touches the plane and rests on the edge's nearest point. It used to go on to trim through.
+  - A fitted held edge is read projected onto the drum, within its own tolerance.
+  - A part 30 long under a drum r 10, front top edge r 4, a bore r 2 into the drum beside it: cut away 31.532301962 against a reference of 31.532301965 (bound 3.2e-12), joins within 4.8e-7 rad.
+  - Still not held on the drum, going on to trim through: a vertex seat, a foot jumping between edges, a circle across the drum, a stretch reaching an end face, a leaning end face, a cylinder on the other side and a concave drum. The rule is in ADR 0001, part "Hold edge, a held edge on a drum".
+
+- **Added: hold edge runs the round on past an end face where one piece's section cannot end it** (#1237).
+  - Past an end face the balls that still reach inside it are read. Where they change seat, the piece at the end rests on a vertex, or the face leans on a cylinder beside the edge, the round runs on to where it stands wholly past the face and the cut trims it there.
+  - A leaning end face on a cylinder beside the edge is now held: a drum part 30 long, front top edge r 4, a pocket r 5 beside it, far end `x = 30 + z / 4` cuts away 30.728596675; leaning the end changes the cut by the band section's first moment to 5.5e-13.
+  - Not held, still trim through: a held edge whose feet never reach the end face (no ball stands on it carried on past the face, or it crosses the round's own edge first).
+  - Changed: a leaning end face on a cylinder used to go on to trim through; with hold edge and trim through both off it is now refused naming hold edge.
+
+- **Added: hold edge beside a shallow pocket** (#1237).
+  - A pocket whose floor lies within the box the round can take up, but below the region it cuts away, no longer stops hold edge: the ball rests on the pocket's rims as beside a deep pocket, jumping between them at its corners, where the walls trim the round. It used to go on to trim through.
+  - Front top edge r 4, a slanted pocket sunk 1 with two jumps: cut away 92.927741790 against a reference of 92.927741752 (bound 3.1e-7). A round pocket sunk 0.3: 96.443822407 against 96.443822276.
+  - A floor that the region cut away would reach is still not held, and goes on to trim through. The rule is in ADR 0001, part "Hold edge, a shallow pocket".
+
+- **Added: hold edge on a round whose chain turns** (#1237).
+  - A round of a tangent chain of a line, an arc and a line, the arc in the top's plane and the wall about it a cylinder on its axis, convex or concave, holds a sharp edge of the top that its contact runs past beside one line, such as a pocket's rim. That line is held as a straight round; past its join the ball is the band's, and the round is the exact torus its section sweeps about the arc's axis, then the band along the other line. It used to go on to trim through.
+  - Front top chain r 4 of a part whose corner is an arc r 12, a pocket r 5 beside the first line: cut away 190.683536495 against a reference of 190.683536364 (quadrature bound 6.5e-9, fit tolerance 1e-6), joins within 1.7e-6 rad. The concave corner and the pocket beside the second line match theirs as closely.
+  - Still not held on such a chain, going on to trim through: a held stretch beside the arc, held stretches beside both lines, a held stretch reaching the join or the line's end, a leaning end face, held edges on the wall, and a convex corner no larger than twice the radius. The rule is in ADR 0001, part "Hold edge, a round whose chain turns".
+
+- **Added: hold edge where the ball rests on two edges at once** (#1237).
+  - Where the nearest point of the held face's region jumps from one sharp edge to another (a pocket's corner, or a chain's corner rounded less than the balls stand behind the face), the ball touches both. The round there is that ball's own sphere between its arcs to the two feet, meeting the pieces either side G1, and the faces past the two edges trim the round where it passes over them, so the edges between the two feet are cut away. Each held edge stays on its curve under every foot.
+  - A block 30 long, front top edge r 4, a pocket with leaning sides 2 behind the edge: cut away 92.927741790 against a reference of 92.927741349 (bound 1.2e-6). The chain line, arc r 1.5, line: 52.131868295 against 52.131868360 (bound 3.4e-9). Joins within 3.2e-6 rad.
+  - Not held, still trim through as before: a pocket whose sides stand square to the edge (the foot rests on one point of the side, and the band's section there lies in the side's own plane).
+  - Changed: with hold edge off and trim through off, these parts are now refused naming hold edge.
+
+- **Added: narrow passages through elliptic corner faces under `Overflow`** (#1237). A pocket corner or a stadium end that is an elliptic cylinder square to the floor, tighter than the radius all along, is built as the circular one is: each wall's band runs on through the corner and the fill is the union of the bands' fills, the corner face buried. It needs `narrow_whole_face` (refused by name with it and partial face off). An elliptic corner whose radius of curvature reaches the radius somewhere stays refused by name. The rule is in ADR 0001, amendment "overflow handling", part "Narrow passages, elliptic corners".
+
+- **Added: a narrow passage between walls lower than the radius under `Overflow`** (#1237). A through slot whose two facing walls stand lower than the radius, closer than the two rounds reach, is built: each wall's round rests on the floor and on that wall's top edge, meeting the top face there at a kink, and the fill is the union of the two sections, the walls and the floor buried. A slot narrower than one round's reach on the floor, a low-walled pocket with corners, and a low wall facing a tall one stay refused by name. The rule is in ADR 0001, amendment "overflow handling", part "Narrow passages, walls lower than the radius".
+
+- **Added: more narrow passages under `Overflow`** (#1237).
+  - A zone covering part of a wall's face: a pocket narrow up to a step and wider past it. The step's convex corner gets the spandrel turned about the walls' edge, and the request needs `narrow_partial_face` (refused by name with it off).
+  - Walls not square to each other: at a sharp corner of any angle each band runs on to the next wall's plane and is cut there (chamfered corners, a parallelogram pocket).
+  - Facing walls no farther apart than the radius: each band crosses the wall it faces and is cut there.
+  - Walls leaning from square to the floor were already built by the engine; a test now measures them against the union of the bands' fills.
+  - Still refused by name: a curved floor, corner faces that are not cylinders, a band that would cross a thin wall into air beyond, walls lower than the radius. The rules are in ADR 0001, amendment "overflow handling", part "Narrow passages, more shapes".
+
+- **Added: a narrow passage's band crossing a thin rib under `Overflow`** (#1237). A rib standing closer than the radius to a wall, with air behind it, is built where the rib's far wall is parallel to that wall and its edge is asked too: the wall's band crosses the gap and the rib, and what comes out behind lies within the rib's own back band, so the fill is the union of the bands. It needs `narrow_partial_face` where the rib's ends face the pocket's over part of a wall. A rib whose far side is not asked, or leans, and walls lower than the radius stay refused by name. The rule is in ADR 0001, amendment "overflow handling", part "Narrow passages, a band through a thin rib".
+
+- **Added: blend into round for an open arc ending beside the boss's axis** (#1237).
+  - An open arc of a foot may now end on planes parallel to the axis that do not hold it: a boss cut off its axis, or standing out of a wall by more or less than half. The round or bevel runs on round the axis past each end until its section stands wholly past the plane, and the plane trims it. Planes leaning up to 60 degrees from the plane through the axis are taken.
+  - A boss r 6 cut at `y = 13` (axis at `y = 12`), foot round r 3 reaching the edge round: fill 41.432100023 against the trimmed closing's 41.432099532 (bound 9.0e-6); cut at `y = 11`, 33.676608854 against 33.676608362. Bevel 3: 105.903433401 against 105.903433414, and 87.839784478 against 87.839784487. Worst G1 9.7e-7 rad.
+  - Still trim through: an end plane leaning more than 60 degrees, one that would cut a piece over a round, and an arc whose seat on a round reaches an end.
+  - Changed: these arcs used to go on to trim through.
+
+- **Added: blend into round for an open arc of a foot** (#1237).
+  - A foot rim that is an open arc of the foot circle, its ends on planes through the wall's axis (a boss cut through its axis, a half boss against a wall), now blends into the rounds it reaches inside the arc. Each end's plane caps the fill flush on the section there, which lies in it.
+  - An arc ending on a plane beside the axis, or whose seat on a round reaches an end, goes on to trim through, as before.
+  - A half boss r 6 by an edge round r 5, foot round r 3: cut through its axis, 37.554354418 against the closing within the arc's wedge of 37.554353947 (bound 9.0e-6); against a wall, 37.554354439. Worst G1 9.7e-7 rad.
+
+- **Added: a round on a rim's arc ending in a flat off the axis beside an edge left sharp** (#1237). Where the arc is cut away and the flat at the vertex is parallel to the axis and turns into the arc (a drum's top cut by a flat short of the axis), its band meets the straight edge's band by intersection, as where the flat holds the axis. The flat turning away from the arc or leaning from the axis, a fill there, an elliptic edge, and a bevel beside such an arc stay refused by name, now pinned by tests.
+
+- **Added: a convex and a concave band beside an edge left sharp, in a request with a bevel** (#1237). Where a request with an asymmetric round also bevels edges that share no vertex with any round, the bevels are cut first and the rounds then close as a request of rounds alone on what the bevels left, so the signed corner closes as it does with no bevel asked. A bevel meeting either band's edge at its far end, a concave edge left sharp and a curved face at the vertex stay refused by name, now pinned by tests.
+
+- **Fixed: a varying chain's bands meet at a junction as their sections do** (#1237).
+  - Sewing carried a twin edge's pcurves at their own pace wherever the two curves met at their middles. Two curves through one shoulder can pace the rest apart, as a straight band's end conic and a marched band's end edge do, so the marched band's pcurve on the junction edge stood up to 5.5e-2 along the section from the edge's curve at the same parameter. A carried pcurve is now refitted at the survivor's pace unless the quarters agree too, and a refit short of its fit target but within the sewing's reach is kept.
+  - On a straight-to-arc tangent chain under varying laws, the junction's tangent-plane gap read 7.5e-2 rad (elliptical) and 1.6e-2 rad (circular law), and now reads 1.23e-3 and 1.42e-3: the gap sections square to the crease leave there, 1.22e-3 and 1.42e-3, to the march's fit. The tests now assert it against that analytic gap at both junctions.
+
+- **Added: largest-size readings under `Overflow` for rolling corners, radius laws and two distances** (#1236).
+  - `BlendSizing::RoundsCornerOverflow { edges, corner, overflow }` probes `fillet_edges_corner_overflow`, so a `Rolling` request reads under its options.
+  - `BlendSizing::RoundLawOverflow { chain, law, size, overflow }` probes `fillet_edges_variable_overflow`. A law holding one radius on a boss's foot with blend into round off now reads about 1.01, where the build stops.
+  - `BlendSizing::RoundDistancesOverflow { .., overflow }` probes `fillet_edge_distances_overflow`.
+  - With `Overflow::default()` each reads as `Rounds`, `RoundLaw` and `RoundDistances` do. The rule is in ADR 0001, amendment "readings under overflow for every round call".
 
 ## [0.21.0] - 2026-11-21
 
@@ -15403,7 +15898,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.18.1...v0.19.0
