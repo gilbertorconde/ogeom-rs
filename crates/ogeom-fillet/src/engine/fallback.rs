@@ -959,7 +959,7 @@ fn run_on(
 /// Whether the segment `p` to `q` lies on face `fi`: its middle within the
 /// face, and the segment crossing none of the face's sides (touching one is
 /// on it).
-fn contact_on_face(planar: &Planar, fi: usize, p: Point, q: Point, eps: f64) -> bool {
+pub(super) fn contact_on_face(planar: &Planar, fi: usize, p: Point, q: Point, eps: f64) -> bool {
     let face = &planar.faces[fi];
     if !super::rounds::within_face(planar, fi, p + (q - p) * 0.5, eps) {
         return false;

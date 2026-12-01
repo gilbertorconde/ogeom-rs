@@ -644,8 +644,22 @@ fn seated_along(
     };
     let [(na, _), (nb, _)] = crease.planes;
     let centre = -(na + nb) * (crease.radius / (1.0 + na.dot(nb)));
-    for i in 1..CONTACT_STATIONS {
-        let at = crease.a + (crease.b - crease.a) * (f64::from(i) / f64::from(CONTACT_STATIONS));
+    // Evenly spread stations, and each corner of the crease's faces that
+    // stands inside the band.
+    let setback = (centre + na * crease.radius).magnitude();
+    let mut stations: Vec<f64> = (1..CONTACT_STATIONS)
+        .map(|i| f64::from(i) / f64::from(CONTACT_STATIONS))
+        .collect();
+    stations.extend(crate::support::corners_in_band(
+        model,
+        crease.faces.map(|f| &curved.faces[f].shape),
+        (crease.a, crease.b),
+        &|_| setback,
+        (0.0, 1.0),
+        tol,
+    )?);
+    for fraction in stations {
+        let at = crease.a + (crease.b - crease.a) * fraction;
         for (k, n) in [na, nb].into_iter().enumerate() {
             let contact = at + centre + n * crease.radius;
             for j in 1..=ACROSS_STATIONS {

@@ -1976,6 +1976,23 @@ pub(crate) fn ball_fits_within(
             }
         }
     }
+    let mut corners = Vec::new();
+    if matches!(curve, Curve::Line(_)) && planar(face0) && planar(face1) {
+        let middle = curve.point_at(f64::midpoint(range.0, range.1), tol)?;
+        if let (Some((_, n0)), Some((_, n1))) =
+            (normal_at(face0, middle)?, normal_at(face1, middle)?)
+        {
+            let half_turn = 0.5 * n0.dot(n1).clamp(-1.0, 1.0).acos();
+            corners = corners_in_band(
+                model,
+                [face0, face1],
+                (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?),
+                &|f| radius_at(f) * half_turn.tan(),
+                within,
+                tol,
+            )?;
+        }
+    }
     let trimmed_off = |p: Point| {
         overhangs
             .iter()
@@ -1993,14 +2010,20 @@ pub(crate) fn ball_fits_within(
     // runs past; a curved edge's band is not, so its contacts are held to
     // its faces.
     let curved = !matches!(curve, Curve::Line(_));
-    // The stations, then the reach probes near each end, which hold a
-    // concave band's contacts to its faces and add none.
-    let stations = fractions.iter().map(|f| (*f, false)).chain(
-        REACH_PROBES
-            .iter()
-            .map(|f| (within.0 + (within.1 - within.0) * f, true)),
-    );
-    'stations: for (fraction, probing) in stations {
+    // The stations; the corners of the faces inside a straight band, which
+    // refuse a contact standing inside the solid and add none; then the
+    // reach probes near each end, which hold a concave band's contacts to
+    // its faces and add none.
+    let stations = fractions
+        .iter()
+        .map(|f| (*f, false, false))
+        .chain(corners.iter().map(|f| (*f, false, true)))
+        .chain(
+            REACH_PROBES
+                .iter()
+                .map(|f| (within.0 + (within.1 - within.0) * f, true, false)),
+        );
+    'stations: for (fraction, probing, corner) in stations {
         let radius = radius_at(fraction);
         let t = range.0 + (range.1 - range.0) * fraction;
         let p = curve.point_at(t, tol)?;
@@ -2138,6 +2161,9 @@ pub(crate) fn ball_fits_within(
                 if !cut_off {
                     ogeom_bail!(Construction, "{refusal}");
                 }
+                if corner {
+                    continue;
+                }
                 missed = Some(refusal);
                 if !carry {
                     continue 'stations;
@@ -2166,7 +2192,7 @@ pub(crate) fn ball_fits_within(
                 station_missed = true;
                 continue;
             }
-            if probing {
+            if probing || corner {
                 continue;
             }
             contacts.push(Contact {
@@ -2175,7 +2201,7 @@ pub(crate) fn ball_fits_within(
                 setback,
             });
         }
-        if probing {
+        if probing || corner {
             continue;
         }
         held |= !station_missed;
@@ -2186,6 +2212,47 @@ pub(crate) fn ball_fits_within(
         ogeom_bail!(Construction, "{refusal}");
     }
     Ok(contacts)
+}
+
+/// Where along a straight crease from `ends.0` to `ends.1`, as fractions
+/// of it inside `within`, a vertex of one of its planar `faces` stands
+/// nearer the crease than the band's setback there (`setback` at that
+/// fraction). Along such a crease each face's line of contact is straight,
+/// so an outline of straight sides reaching inside the band (a fused
+/// block's corner standing on the face) reaches it at a vertex of the
+/// face: reading the ball there as well as at evenly spread stations
+/// misses no such corner, however narrow.
+///
+/// # Errors
+///
+/// As reading the vertices.
+pub(crate) fn corners_in_band(
+    model: &Model,
+    faces: [&Shape; 2],
+    ends: (Point, Point),
+    setback: &dyn Fn(f64) -> f64,
+    within: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Vec<f64>> {
+    let along = ends.1 - ends.0;
+    let length = along.magnitude();
+    let mut found = Vec::new();
+    if length <= tol.confusion() {
+        return Ok(found);
+    }
+    let margin = tol.confusion() / length;
+    let span = (within.0.max(0.0) + margin, within.1.min(1.0) - margin);
+    for face in faces {
+        for vertex in explore(model, face, Filter::OfType(ShapeType::Vertex))? {
+            let v = crate::sheet_curved::vertex_point(model, &vertex)?;
+            let f = (v - ends.0).dot(along) / (length * length);
+            let off = (v - ends.0 - along * f).magnitude();
+            if f > span.0 && f < span.1 && off > tol.confusion() && off < setback(f) {
+                found.push(f);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// A station of a band whose contact on a face runs off it: the edge's
