@@ -750,8 +750,11 @@ fn stationary_3d(
             ],
         )
     };
+    // Each residual is the gap times a tangent, a length times a length per
+    // unit parameter: a hundredth of the confusion distance times a
+    // millimetre, in the model's unit squared.
     let criteria = solve::Criteria {
-        residual: tol.confusion() * 0.01,
+        residual: tol.confusion() * 0.01 / tol.unit(),
         step: tol.parametric(),
         max_iterations: 40,
     };

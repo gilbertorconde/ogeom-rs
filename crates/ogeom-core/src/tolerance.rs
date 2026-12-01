@@ -194,6 +194,15 @@ impl Tolerances {
         P_CONFUSION
     }
 
+    /// Confusion along a parameter that is a length in model units, such as
+    /// a line's: the parametric confusion as a length in the model's
+    /// [`unit`](Self::unit), whatever scale the thresholds are read at.
+    /// [`parametric`](Self::parametric) in a model in millimetres.
+    #[must_use]
+    pub fn parametric_length(self) -> f64 {
+        P_CONFUSION / self.unit
+    }
+
     /// Length below which an entity is degenerate.
     #[must_use]
     pub fn degenerate(self) -> f64 {
