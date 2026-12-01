@@ -2338,13 +2338,14 @@ pub(crate) fn doubt_at(face: &GFace, p: Point, tol: Tolerances) -> OgeomResult<f
 /// sections while the crossed face welds the sliver between them to
 /// nothing, and the kept pieces do not close.
 ///
-/// Two such pieces are decided together. Where both stay along the edge
-/// and along each other within the widest of their hug widths and the
-/// weld at each point along them, the stretch is the edge's on both faces:
-/// both pieces hug it, admitted onto the crossed face as a hugging piece
-/// is. The weld at a point is the doubt of what lies near it on the three
-/// faces ([`doubt_at`]): a loose edge at one end of the stretch does not
-/// weld the rest of it.
+/// Two such pieces are decided together. Where they stay along each other
+/// within the widest of their hug widths and the weld at each point along
+/// them, and each stays along the edge within its own hug width or that
+/// weld, the stretch is the edge's on both faces: both pieces hug it,
+/// admitted onto the crossed face as a hugging piece is. The weld at a
+/// point is the doubt of what lies near it on the three faces
+/// ([`doubt_at`]): a loose edge at one end of the stretch does not weld
+/// the rest of it.
 pub(crate) fn share_hugs(
     pieces: &mut [SectionPiece],
     sections: &[SectionRec],
@@ -2437,13 +2438,14 @@ pub(crate) fn share_hugs(
                     &own.faces[fy],
                     &solids[1 - side].faces[crossed],
                 ];
-                let near = |at: Point| -> OgeomResult<f64> {
-                    let mut near = hugged;
+                let welded = |at: Point| -> OgeomResult<f64> {
+                    let mut near: f64 = 0.0;
                     for face in faces {
                         near = near.max(doubt_at(face, at, tol)?);
                     }
                     Ok(near)
                 };
+                let near = |at: Point| Ok(welded(at)?.max(hugged));
                 let middle = near(mx)?.max(near(my)?);
                 if mx.distance(my) > 2.0 * middle
                     || distance_to_edge_curve(&sx.curve, stretch(sx, px), my, tol)? > middle
@@ -2451,11 +2453,17 @@ pub(crate) fn share_hugs(
                 {
                     continue;
                 }
+                // Each piece runs along the edge within its own hug width
+                // or the welds there. The other piece's width is that
+                // section's slop, not this one's: a sliver between the edge
+                // and an exact section no chart welds is resolved as one.
+                let near_x = |at: Point| Ok(welded(at)?.max(hug_width(px, side)));
+                let near_y = |at: Point| Ok(welded(at)?.max(hug_width(py, side)));
                 for ex in &own.faces[fx].edges {
                     let Some(ey) = own.faces[fy].edges.iter().find(|e| e.node == ex.node) else {
                         continue;
                     };
-                    if along_edge(px, ex, &near)? && along_edge(py, ey, &near)? {
+                    if along_edge(px, ex, &near_x)? && along_edge(py, ey, &near_y)? {
                         if !px.hugs[side] {
                             adopted.push((x, side, ex.node));
                         }

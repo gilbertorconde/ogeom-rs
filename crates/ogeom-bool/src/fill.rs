@@ -1453,6 +1453,37 @@ pub(crate) fn fill(
                                     *t = f;
                                 }
                             }
+                            // A stretch ending inside the edge ends where the
+                            // edge pierces the other face's surface: the edge
+                            // lies in its own face's surface, so a point of it
+                            // on the other surface is on the section. The
+                            // overlap of the two curves places that end only
+                            // as far as they stay together, and where the
+                            // section leaves the edge at a shallow angle a
+                            // fitted section stays within reach of the edge
+                            // for its reach over the sine of that angle past
+                            // the piercing, while the face across the edge
+                            // meets the edge at the piercing itself.
+                            for (t, end) in window.iter_mut().zip(ends) {
+                                if end.is_none()
+                                    && let Some(f) = pierced_where_leaving(
+                                        section,
+                                        *t,
+                                        (drawn, drange),
+                                        &across.surface,
+                                        cc.gap,
+                                        tol,
+                                    )?
+                                {
+                                    ogeom_core::diag!(
+                                        Channel::Wire,
+                                        "PAVE s{si}: side {side} edge {} stretch end {:.6} moves to where the edge pierces the face across, {f:.6}",
+                                        e.node.index(),
+                                        *t
+                                    );
+                                    *t = f;
+                                }
+                            }
                             let [lo, hi] = window;
                             if hi - lo <= tol.parametric() {
                                 continue;
@@ -3795,4 +3826,63 @@ fn shared_stretch(contact: &ContactRec, ends: [Point; 2], tol: Tolerances) -> Og
         return Ok(0.0);
     }
     Ok(curve.point_at(lo, tol)?.distance(curve.point_at(hi, tol)?))
+}
+
+/// Where `section`, running along an edge up to its parameter `t`, leaves
+/// it: the section's parameter beside the point where the edge's curve
+/// (over its range) pierces `across`, the other surface the section lies
+/// on. Only a piercing within the stretch end's doubt along the edge
+/// counts: twice the overlap's `width` (or the end's own distance off the
+/// edge, where wider) over the sine of the angle the section leaves at,
+/// held to a hundredth of a millimetre. `None` where no such piercing
+/// lies within `width` of the section.
+fn pierced_where_leaving(
+    section: &SectionRec,
+    t: f64,
+    (edge, range): (&Curve, (f64, f64)),
+    across: &SurfaceGeometry,
+    width: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<f64>> {
+    let domain = section.curve.domain();
+    let on_section = at_param(t, domain, section.closed);
+    let at = section.curve.point_at(on_section, tol)?;
+    let foot = ogeom_algo::project_on_curve(edge, at, 64, tol)?;
+    let along_section = section.curve.d1_at(on_section, tol)?;
+    let along_edge = edge.d1_at(foot.parameter, tol)?;
+    let lengths = along_section.magnitude() * along_edge.magnitude();
+    if lengths <= 0.0 {
+        return Ok(None);
+    }
+    let sine = along_section.cross(along_edge).magnitude() / lengths;
+    let doubt =
+        (2.0 * width.max(foot.distance) / sine.max(f64::MIN_POSITIVE)).min(tol.confusion() * 1e5);
+    let met = ogeom_intersect::intersect_curve_surface(
+        edge,
+        across,
+        ogeom_intersect::CurveSurfaceOptions::for_tolerances(tol),
+        tol,
+    )?;
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let Some(pierced) = met
+        .crossings
+        .iter()
+        .filter(|p| p.on_curve >= lo - tol.parametric() && p.on_curve <= hi + tol.parametric())
+        .map(|p| (p.point, p.point.distance(foot.point)))
+        .filter(|(_, apart)| *apart <= doubt)
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|(point, _)| point)
+    else {
+        return Ok(None);
+    };
+    let onto = ogeom_algo::project_on_curve(&section.curve, pierced, 64, tol)?;
+    if onto.distance > width {
+        return Ok(None);
+    }
+    let mut f = onto.parameter;
+    if section.closed {
+        let period = domain.1 - domain.0;
+        f += period * ((t - f) / period).round();
+    }
+    Ok(Some(f))
 }
