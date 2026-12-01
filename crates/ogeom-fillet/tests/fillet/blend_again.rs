@@ -183,3 +183,64 @@ fn a_rounded_post_s_foot_blends_again() {
     let most = section * core::f64::consts::TAU * (2.0 + 0.25);
     assert!(after - before < most, "{} past {most}", after - before);
 }
+
+/// A block bored through on a leaning frame, its top rim chamfered by the
+/// blend engine, which leaves one arc of the chamfer's foot on parameters
+/// past the end of its circle's turn; then the wall and the top blended at
+/// a radius that swallows the chamfer. The cut that takes the round off
+/// must image that arc onto the wall over the arc's own range.
+/// The round past the chamfer leaves the solid a round on the sharp rim
+/// would: by Pappus, the spandrel of the sharp corner, `(1 - pi/4) r^2`,
+/// turned about the axis at its centroid, `r (10 - 3 pi) / (12 - 3 pi)`
+/// out from the bore's wall.
+#[test]
+fn a_chamfered_bore_whose_rim_arc_runs_past_the_turn_blends_again() {
+    use core::f64::consts::PI;
+    let mut m = Model::new();
+    let z = Direction::new(Vector::new(0.754_199, 0.551_889, 0.355_813), T).unwrap();
+    let x = Direction::new(Vector::new(0.0, 0.541_864, -0.840_466), T).unwrap();
+    let base = Frame::new(Point::new(2.414_492, -2.790_763, 2.248_487), z, x, T).unwrap();
+    let (axis, o) = (base.z().vector(), base.origin());
+    let (x, y) = (base.x().vector(), base.y().vector());
+    let (w, d, h, bore, bevel, radius) = (9.4321, 6.6697, 3.3337, 1.6019, 0.064_742_8, 0.765_911);
+    let block_frame = Frame::new(o - x * (w / 2.0) - y * (d / 2.0), base.z(), base.x(), T).unwrap();
+    let block = ogeom_algo::make_box(&mut m, block_frame, (w, d, h), T)
+        .unwrap()
+        .shape;
+    let drill = ogeom_algo::make_cylinder(
+        &mut m,
+        Frame::new(o - axis, base.z(), base.x(), T).unwrap(),
+        bore,
+        h + 2.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let bored = ogeom_bool::cut(&mut m, &block, &drill, T).unwrap().shape;
+    let on_wall = o + axis * (h / 2.0 - bevel) + (x * 2f64.cos() + y * 2f64.sin()) * bore;
+    let on_top = o + axis * h + (x * 2f64.cos() + y * 2f64.sin()) * (bore + d / 4.0);
+    let wall = face_at(&m, &bored, SurfaceKind::Cylinder, on_wall);
+    let top = face_at(&m, &bored, SurfaceKind::Plane, on_top);
+    let edges = rim(&m, &wall, &top);
+    assert!(!edges.is_empty());
+    let chamfered = ogeom_fillet::BlendRequest::new()
+        .chamfer(edges, bevel)
+        .build(&mut m, &bored, T)
+        .unwrap()
+        .shape;
+    let wall = face_at(&m, &chamfered, SurfaceKind::Cylinder, on_wall);
+    let top = face_at(&m, &chamfered, SurfaceKind::Plane, on_top);
+    let blended = ogeom_fillet::blend_faces(&mut m, &chamfered, &wall, &top, radius, T).unwrap();
+    assert!(ogeom_algo::check(&m, &blended.shape, T).unwrap().is_valid());
+    let after = volume(&m, &blended.shape);
+    let spandrel = (1.0 - PI / 4.0) * radius * radius;
+    let centroid = radius * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    // A millionth of the ring the round takes off: the chamfer it swallows
+    // is near two hundredths of that ring, so any of it left fails here.
+    let ring = spandrel * 2.0 * PI * (bore + centroid);
+    let expected = (w * d - PI * bore * bore) * h - ring;
+    assert!(
+        (after - expected).abs() < 1e-6 * ring,
+        "{after} against {expected}"
+    );
+}

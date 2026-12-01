@@ -214,21 +214,28 @@ pub(crate) fn fill(
                                 .map(|t| t.tolerance)
                                 .fold(e.tolerance, f64::max)
                                 .max(owner.tolerance + target.tolerance);
-                            let exact =
-                                ogeom_intersect::exact_pcurve_of(&e.curve, &target.surface, tol)
-                                    .or_else(|| {
-                                        if slop <= tol.confusion() {
-                                            return None;
-                                        }
-                                        let loose = tol
-                                            .read_at(tol.scale() * tol.confusion() / slop)
-                                            .ok()?;
-                                        ogeom_intersect::exact_pcurve_of(
-                                            &e.curve,
-                                            &target.surface,
-                                            loose,
-                                        )
-                                    });
+                            // Imaged over the edge's own range: an arc of a
+                            // periodic circle may run past the turn's end, and
+                            // the image read over the curve's domain stops there.
+                            let exact = ogeom_intersect::exact_pcurve_over(
+                                &e.curve,
+                                e.crange,
+                                &target.surface,
+                                tol,
+                            )
+                            .or_else(|| {
+                                if slop <= tol.confusion() {
+                                    return None;
+                                }
+                                let loose =
+                                    tol.read_at(tol.scale() * tol.confusion() / slop).ok()?;
+                                ogeom_intersect::exact_pcurve_over(
+                                    &e.curve,
+                                    e.crange,
+                                    &target.surface,
+                                    loose,
+                                )
+                            });
                             let mut clipped_contact = if exact.is_none()
                                 && !same_chart(&owner.surface, &target.surface, tol)
                                 && carried_across(
