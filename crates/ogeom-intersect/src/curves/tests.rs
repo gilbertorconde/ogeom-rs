@@ -961,3 +961,47 @@ fn the_boxed_nearest_segment_is_the_one_every_segment_finds() {
         }
     }
 }
+
+/// A bent curve passing a circle two tenths of a micron outside it, square
+/// to it, in a plane beside the circle's: the nearest approach is that gap,
+/// in every unit. The solve's residual is a gap times a tangent, so a
+/// threshold read as a length is met before the approach is found in a
+/// model in kilometres.
+#[test]
+fn a_near_miss_is_found_at_its_gap_in_every_unit() {
+    let miss = 2e-7;
+    for mm_per_unit in [1e-3, 1.0, 25.4, 1e3, 1e6] {
+        let tol = Tolerances::with_scale(mm_per_unit).unwrap();
+        let u = |mm: f64| mm / mm_per_unit;
+        let x = u(3.0 + miss);
+        let circle: Curve =
+            CircleCurve::new(Circle::new(Frame::WORLD, u(3.0), tol).unwrap()).into();
+        let bent: Curve = ogeom_geom::BSplineCurve::new(
+            KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+            vec![
+                Point::new(x, u(-1.0), u(-1.0)),
+                Point::new(x, u(1.0), 0.0),
+                Point::new(x, u(-1.0), u(1.0)),
+            ],
+            tol,
+        )
+        .unwrap()
+        .into();
+        let options = CurveCurveOptions {
+            gap: u(2e-5),
+            ..CurveCurveOptions::for_tolerances(tol)
+        };
+        let found = intersect_curves(&circle, &bent, options, tol).unwrap();
+        assert_eq!(
+            found.crossings.len(),
+            1,
+            "{mm_per_unit} mm per unit: {:?}",
+            found.crossings
+        );
+        let gap = found.crossings[0].gap * mm_per_unit;
+        assert!(
+            (gap - miss).abs() <= 1e-12,
+            "{mm_per_unit} mm per unit: {gap:e} mm, against {miss:e} mm"
+        );
+    }
+}

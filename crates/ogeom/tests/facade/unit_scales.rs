@@ -349,8 +349,9 @@ fn a_distance_near_a_face_edge_is_the_same_in_every_unit() {
 /// A frustum of radius 6 mm at its foot and 3 mm at its top, 6 mm tall,
 /// cut in half through its axis, the cut face's two rulings on the cone
 /// rounded at 0.5 mm: strips fitted through their exact sections. Returns
-/// the fitted strips' control net sizes.
-fn rounded_cone_rulings(mm_per_unit: f64) -> Vec<(usize, usize)> {
+/// the fitted strips' control net sizes and every edge's stated tolerance,
+/// in millimetres.
+fn rounded_cone_rulings(mm_per_unit: f64) -> (Vec<(usize, usize)>, Vec<f64>) {
     let tol = Tolerances::with_scale(mm_per_unit).unwrap();
     let u = |mm: f64| mm / mm_per_unit;
     let mut model = Model::with_tolerances(tol);
@@ -394,6 +395,7 @@ fn rounded_cone_rulings(mm_per_unit: f64) -> Vec<(usize, usize)> {
         diagnosis.is_valid(),
         "{mm_per_unit} mm per unit: {diagnosis:?}"
     );
+    let stated = edge_tolerances_mm(&model, &round, mm_per_unit);
     let mut nets: Vec<(usize, usize)> =
         ogeom::topo::explore_unique(&model, &round, ogeom::topo::ShapeType::Face)
             .unwrap()
@@ -406,20 +408,44 @@ fn rounded_cone_rulings(mm_per_unit: f64) -> Vec<(usize, usize)> {
             })
             .collect();
     nets.sort_unstable();
-    nets
+    (nets, stated)
 }
 
 /// The strips are fitted to twice the confusion distance, the same length
 /// in every unit, so each comes out with the same control net.
 #[test]
 fn a_cone_ruling_round_is_fitted_the_same_in_every_unit() {
-    let at_mm = rounded_cone_rulings(1.0);
+    let (at_mm, _) = rounded_cone_rulings(1.0);
     assert_eq!(at_mm.len(), 2, "two fitted strips: {at_mm:?}");
-    for mm_per_unit in [1e-3, 25.4, 1e3] {
+    for mm_per_unit in [1e-3, 25.4, 1e3, 1e6] {
         assert_eq!(
-            rounded_cone_rulings(mm_per_unit),
+            rounded_cone_rulings(mm_per_unit).0,
             at_mm,
             "{mm_per_unit} mm per unit"
+        );
+    }
+}
+
+/// The round states its edges at the same lengths in every unit: the four
+/// edges it leaves exact at the confusion distance, and the eight along the
+/// strips at their fit target, two hundredths of a micron. The spread
+/// between units is rounding, under a millionth of each value.
+#[test]
+fn a_cone_ruling_round_states_the_same_edge_tolerances_in_every_unit() {
+    let measured: Vec<f64> = [1e-7; 4].into_iter().chain([2e-5; 8]).collect();
+    for mm_per_unit in [1e-3, 1.0, 25.4, 1e3, 1e6] {
+        let (_, stated) = rounded_cone_rulings(mm_per_unit);
+        assert_eq!(
+            stated.len(),
+            measured.len(),
+            "{mm_per_unit} mm per unit: {stated:?}"
+        );
+        assert!(
+            stated
+                .iter()
+                .zip(&measured)
+                .all(|(t, m)| (t - m).abs() <= m * 1e-6),
+            "{mm_per_unit} mm per unit: {stated:?} mm, against {measured:?} mm"
         );
     }
 }
@@ -546,21 +572,17 @@ fn half_cone(mm_per_unit: f64) -> Vec<f64> {
 }
 
 /// The cut states its edges at the confusion distance, the same length in
-/// every unit: a tenth of a nanometre, not a model unit's ten-millionth. A
-/// section piece may own the gap to the junction it is welded into, a few
-/// times that, and nothing near the 1e-4 mm a metre's ten-millionth was.
+/// every unit: a tenth of a nanometre, not a model unit's ten-millionth.
+/// Each section piece ends where its line is found nearest the edge it
+/// crosses, to a length in the model's unit, so no piece owns a gap to the
+/// junction it is welded into.
 #[test]
 fn a_cut_cone_states_its_edges_at_the_same_length_in_every_unit() {
     for mm_per_unit in [1e-3, 1.0, 25.4, 1e3, 1e6] {
         let stated = half_cone(mm_per_unit);
         assert_eq!(stated.len(), 6, "{mm_per_unit} mm per unit: {stated:?}");
-        let least = stated[0];
         assert!(
-            (least - 1e-7).abs() <= 1e-16,
-            "{mm_per_unit} mm per unit: least edge tolerance {least:e} mm"
-        );
-        assert!(
-            stated.iter().all(|t| *t < 1e-6),
+            stated.iter().all(|t| (t - 1e-7).abs() <= 1e-16),
             "{mm_per_unit} mm per unit: {stated:?} mm"
         );
     }
