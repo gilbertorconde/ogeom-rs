@@ -1,0 +1,4 @@
+- **Fixed: a face split along a projected curve fits the same cut in every unit** (#1390).
+  - The fit of a projected curve and its trace counted a chart's angle or free-form parameter as one model unit, so in metres it held the chart a thousand times finer than in millimetres and could fit a control to every sample. It now counts such a parameter as one millimetre and a length parameter as itself, as the intersection fit does.
+  - A spline face cut along a line dropped along its normals now gives the millimetre cut in metres, 44 controls where it fitted 97. Millimetre results are unchanged.
+  - `ogeom::geom::fit` gains `chart_weights`, `weighed_chart` and `unweighed_chart`, the chart weighing a joint fit takes.

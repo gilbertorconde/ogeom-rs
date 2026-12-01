@@ -1379,8 +1379,13 @@ fn projected(
         seed = Some(uv);
     }
     unwrap(&mut chart, surface, tol);
+    // The fit holds space and the chart to one distance, so the chart
+    // enters it in lengths and its trace is read back in its parameters.
+    let weights = ogeom_geom::fit::chart_weights(surface, tol);
+    let chart = ogeom_geom::fit::weighed_chart(&chart, weights);
     let (fitted, trace, _) =
         ogeom_geom::fit::fit_points_joint(&points, &chart, &chart, 3, tol.confusion(), tol)?;
+    let trace = ogeom_geom::fit::unweighed_chart(&trace, weights, tol)?;
     let error = fitted.error;
     let fitted: Curve = Curve::BSpline(fitted.curve);
     let range = fitted.domain();

@@ -315,6 +315,11 @@ fn a_box_face_split_across_keeps_the_box_closed() {
 /// A bicubic patch over `[0, 10] x [0, 10]` whose `x` and `y` run with its
 /// parameters, `x = 10 u` and `y = 10 v`, rising and falling in `z`.
 fn bump() -> BSplineSurface {
+    bump_in(1.0, T)
+}
+
+/// [`bump`] in a model of `mm_per_unit`.
+fn bump_in(mm_per_unit: f64, tol: Tolerances) -> BSplineSurface {
     let heights = [
         [0.0, 1.0, 0.5, 0.0],
         [0.5, 3.0, 2.0, 1.0],
@@ -325,15 +330,15 @@ fn bump() -> BSplineSurface {
     for (i, row) in heights.iter().enumerate() {
         for (j, z) in row.iter().enumerate() {
             points.push(Point::new(
-                10.0 * f64::from(u8::try_from(i).unwrap()) / 3.0,
-                10.0 * f64::from(u8::try_from(j).unwrap()) / 3.0,
-                *z,
+                10.0 * f64::from(u8::try_from(i).unwrap()) / 3.0 / mm_per_unit,
+                10.0 * f64::from(u8::try_from(j).unwrap()) / 3.0 / mm_per_unit,
+                *z / mm_per_unit,
             ));
         }
     }
     let knots = KnotVector::new(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 3).unwrap();
     let grid = ControlGrid::new(points, 4, 4).unwrap();
-    BSplineSurface::new(knots.clone(), knots, &grid, T).unwrap()
+    BSplineSurface::new(knots.clone(), knots, &grid, tol).unwrap()
 }
 
 /// The area of the patch over `v` in `[v0, v1]`, by Gauss-Legendre
@@ -1574,4 +1579,107 @@ fn a_circle_round_a_drum_bounds_no_piece() {
     .unwrap();
     assert_eq!(split.pieces.len(), 2);
     assert!(split.pieces.iter().all(|o| o.inside_of.is_empty()));
+}
+
+/// The edge cut along a projection, as a fit came to: its curve's and
+/// trace's control counts, and points along both, the curve's read in
+/// millimetres.
+struct Cut {
+    controls: (usize, usize),
+    points: Vec<(Point, ogeom_math::Point2)>,
+}
+
+/// [`bump`] in a model of `mm_per_unit` cut along a line dropped along its
+/// normals, and how long the split took.
+fn bump_cut_in(mm_per_unit: f64) -> (Cut, f64) {
+    let tol = Tolerances::with_scale(mm_per_unit).unwrap();
+    let u = |mm: f64| mm / mm_per_unit;
+    let surface: SurfaceGeometry = bump_in(mm_per_unit, tol).into();
+    let mut model = Model::new();
+    let face = ogeom_algo::make_natural_face(&mut model, surface)
+        .unwrap()
+        .shape;
+    let (a, b) = (
+        Point::new(u(-30.0), u(4.0), u(5.0)),
+        Point::new(u(40.0), u(6.0), u(5.0)),
+    );
+    let along = b - a;
+    let line = LineCurve::new(Axis {
+        location: a,
+        direction: Direction::new(along, tol).unwrap(),
+    });
+    let line = make_edge(&mut model, Curve::from(line), (0.0, along.magnitude()), tol)
+        .unwrap()
+        .shape;
+    let start = ogeom_core::clock::Instant::now();
+    let built = split_face(
+        &mut model,
+        &face,
+        &face,
+        std::slice::from_ref(&line),
+        Projection::AlongNormals,
+        tol,
+    )
+    .unwrap();
+    let took = start.elapsed().as_secs_f64();
+    let cut = built.history.generated(&line)[0].clone();
+    let data = model.node(&cut).unwrap().data().as_edge().unwrap().clone();
+    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d().cloned() else {
+        panic!("the cut edge has a curve");
+    };
+    let Some(EdgeRepr::PCurve { curve: trace, .. }) = data
+        .representations
+        .iter()
+        .find(|r| matches!(r, EdgeRepr::PCurve { .. }))
+        .cloned()
+    else {
+        panic!("the cut edge has a trace");
+    };
+    let (Curve::BSpline(curve), ogeom_geom::PlanarCurve::BSpline(trace)) = (
+        model.geometry().curve(curve).unwrap().clone(),
+        model.geometry().pcurve(trace).unwrap().clone(),
+    ) else {
+        panic!("the cut edge is fitted");
+    };
+    let points = (0..=64)
+        .map(|k| {
+            let t = (range.1 - range.0).mul_add(f64::from(k) / 64.0, range.0);
+            let p = curve.point_at(t, tol).unwrap();
+            let p = Point::new(p.x * mm_per_unit, p.y * mm_per_unit, p.z * mm_per_unit);
+            (p, trace.point_at(t, tol).unwrap())
+        })
+        .collect();
+    let controls = (curve.control_points().len(), trace.control_points().len());
+    (Cut { controls, points }, took)
+}
+
+// Before the projection's fit weighed a chart parameter as a millimetre in
+// every unit, the cut in metres held the patch's parameters a thousand
+// times finer than in millimetres, and fitted a control to each of its 97
+// samples where millimetres fits 44.
+
+#[test]
+fn a_projected_cut_is_the_same_in_metres_as_in_millimetres() {
+    // Timed alternately and the fastest of each kept, so a busy machine
+    // slows both alike.
+    let (mut mm, mut m) = (f64::MAX, f64::MAX);
+    let mut cuts = None;
+    for _ in 0..5 {
+        let (in_mm, took_mm) = bump_cut_in(1.0);
+        let (in_m, took_m) = bump_cut_in(1e3);
+        (mm, m) = (mm.min(took_mm), m.min(took_m));
+        cuts = Some((in_mm, in_m));
+    }
+    let (in_mm, in_m) = cuts.unwrap();
+    assert_eq!(in_m.controls, in_mm.controls);
+    // Both fits are held to the confusion, 1e-7 mm in space and 1e-7 in
+    // the patch's parameters, which weigh a millimetre each.
+    for ((p, uv), (q, st)) in in_mm.points.iter().zip(&in_m.points) {
+        assert!(p.distance(*q) <= 1e-7, "{p:?} against {q:?}");
+        assert!(uv.distance(*st) <= 1e-7, "{uv:?} against {st:?}");
+    }
+    assert!(
+        m <= 2.0 * mm,
+        "{m} s in metres against {mm} s in millimetres"
+    );
 }
