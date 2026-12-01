@@ -655,14 +655,16 @@ fn gap_middle(n: usize, off: impl Fn(usize) -> bool) -> Option<usize> {
     best.map(|(length, start)| (start + length / 2) % n)
 }
 
-/// A closed march and its misses read round the loop from station `at`.
+/// A closed march and its misses read round the loop from station `at`
+/// and back to it, so a run opened at a station off a face starts and
+/// ends off it however narrow the gap there.
 fn opened(
     blend: &MarchedBlend,
     missed: &[Vec<bool>; 2],
     at: usize,
 ) -> (MarchedBlend, [Vec<bool>; 2]) {
     let n = blend.len();
-    let order: Vec<usize> = (0..n).map(|k| (at + k) % n).collect();
+    let order: Vec<usize> = (0..=n).map(|k| (at + k) % n).collect();
     let missed = [
         order.iter().map(|&i| missed[0][i]).collect(),
         order.iter().map(|&i| missed[1][i]).collect(),
