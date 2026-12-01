@@ -1,0 +1,14 @@
+//! The integration tests of `ogeom-algo`, in one test program so the
+//! crate links once.
+
+mod curve_hit;
+mod distance;
+mod extend_face;
+mod frames;
+mod history_properties;
+mod medial;
+mod medial_graph;
+mod multiface_sweep;
+mod nearest_local;
+mod thickness;
+mod tight;

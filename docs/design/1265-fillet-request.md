@@ -101,7 +101,7 @@ Neither document settles the API's shape, so this note does, inside ADR
 
 ### Downstream use
 
-The issue names these, and `crates/ogeom/tests/downstream_paths.rs` lists
+The issue names these, and `crates/ogeom/tests/facade/downstream_paths.rs` lists
 them: `fillet_edges`, `fillet_edges_variable`, `fillet_edges_corner`,
 `fillet_edges_corner_checked`, `fillet_edge_distances`, `blend_edges`,
 `chamfer_edges_checked`, `chamfer_edges_cornered`, `chamfer_edges_with`,

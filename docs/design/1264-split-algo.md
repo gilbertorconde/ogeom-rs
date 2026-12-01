@@ -242,7 +242,7 @@ everything ← ogeom           (facade gains fit and recon)
 - **Facade paths never change.** Every `ogeom::algo::*` and
   `ogeom::boolean::cut_by_mesh_region` path resolves before and after. The
   facade imports from the new crate, as `CONTRIBUTING.md` prescribes.
-  `crates/ogeom/tests/downstream_paths.rs` enforces this: it lists
+  `crates/ogeom/tests/facade/downstream_paths.rs` enforces this: it lists
   `ogeom::algo::fit::*`, `ogeom::algo::register::*`, `solid_from_mesh`,
   `single_precision_quantum` and `ogeom::boolean::cut_by_mesh_region`.
 - **Paths that move down keep their old crate path for one release** as a
