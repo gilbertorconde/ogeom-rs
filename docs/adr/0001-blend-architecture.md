@@ -1423,7 +1423,7 @@ out as the corner rounded in one call.
   corner. The current path's own corner tool already carries a band that
   ran out past the vertex back to the corner, so "one at a time, then the
   corner tool, is the corner in one call" still holds on every sheared
-  block and placement in `crates/ogeom/tests/blends.rs`. Its port (the
+  block and placement in `crates/ogeom/tests/facade/blends.rs`. Its port (the
   vertex agent, #902 tracker) inherits that contract unchanged.
 
 ### Amendment: a crease's seat past an earlier blend (#902)
@@ -2654,7 +2654,7 @@ concave rounds meet.
 Making `Rolling` the default corner is a separate decision and is not
 taken here.
 
-**Oracle** (`tests/rolling_curved.rs`), each with `Rolling` in three
+**Oracle** (`tests/fillet/rolling_curved.rs`), each with `Rolling` in three
 orders, sound and with no patch face:
 
 - the obround pocket's floor and rim, the kidney pocket's floor, the
@@ -2717,7 +2717,7 @@ between the same two faces.
   bevel stops at a concave floor" concerns convex bevels and is not
   touched.
 
-**Oracle** (`tests/chamfer_point_and_pockets.rs`), sound, within 1e-6:
+**Oracle** (`tests/fillet/chamfer_point_and_pockets.rs`), sound, within 1e-6:
 
 - the obround and kidney pocket floors at 1: the pocket plus `d²/2` along
   the lines and, by Pappus, round each arc, its centroid `d/3` from each
@@ -2817,7 +2817,7 @@ behaviour.
   check on such a seat, so the answer is the elliptical round built on a
   copy of the model; a refusal there is `NotDone`.
 
-**Oracles** (`tests/asymmetric.rs`):
+**Oracles** (`tests/fillet/asymmetric.rs`):
 
 - the ruling, convex and concave: the drum less (or plus) the drum's
   height times the shoulder conic's corner, less (or plus) the sliver
@@ -2944,7 +2944,7 @@ Rules:
     that end, so the end plane cuts the band in its own exact section.
     A fill does not run on: past the solid it would add material.
 
-**Oracles** (`tests/asymmetric.rs`):
+**Oracles** (`tests/fillet/asymmetric.rs`):
 
 - the chain round a block's rounded upright: each station's conic corner
   integrated along the straight edges, and round the arc times
@@ -3028,7 +3028,7 @@ No new survey: each rule below follows from rules this record holds.
   The test stays in the signed patch as a guard; no request of three
   planes reaches it.
 
-**Oracles** (`tests/asymmetric.rs`):
+**Oracles** (`tests/fillet/asymmetric.rs`):
 
 - the slab on a block ending in a drum, leaning out (within radius 20)
   and in (a radius 12 cut out): each point of the fill's section times its
@@ -3078,7 +3078,7 @@ face continued where the fill stands past it.
 - Any other end face (a cone, a torus, a free-form surface) stays refused
   by name.
 
-**Oracles** (`tests/asymmetric.rs`): the slab on a block ending in a ball,
+**Oracles** (`tests/fillet/asymmetric.rs`): the slab on a block ending in a ball,
 leaning in (the radius 12 ball about (35, 0, 5) cut out, the fill running
 past the edge's end above the top and stopping short below) and out (kept
 within the radius 45 ball about (-20, 10, 5)). Over the top's leg `u` and
@@ -3132,7 +3132,7 @@ two meet by intersection.
   - a bevel beside such an arc: its prism stops square at the drum, as
     before.
 
-**Oracle** (`tests/rim_arc_sharp_vertex.rs`): the drum of radius 5 and
+**Oracle** (`tests/fillet/rim_arc_sharp_vertex.rs`): the drum of radius 5 and
 height 4 cut by the flat `x = 1.5`, the top's arc and straight edge
 rounded, the uprights sharp. Both bands hang from the top, so the solid
 loses the deeper of their two depths under each point of the top's
@@ -3174,7 +3174,7 @@ features, the bevels first, then the rounds on what the bevels left.
   front edge a ruling and its upright's front edge an arc. No reference
   settles that corner, so nothing is built there.
 
-**Oracle** (`tests/signed_corner_beside_bevel.rs`): the L-bracket's
+**Oracle** (`tests/fillet/signed_corner_beside_bevel.rs`): the L-bracket's
 front corner, an asymmetric round (conic 0.4, legs 2 along the floor and
 1 down the front) on the floor's front edge, a round of 1.5 in the
 re-entrant edge and the upright's front edge sharp, and a bevel of 1.2
@@ -3278,7 +3278,7 @@ it is on, so the default request builds what it built before.
 - **Narrow passages** were not part of this step. The part "Narrow
   passages" below builds them under the same option set.
 
-**Oracle** (`tests/overflow.rs`). The case is a block 40 × 30 × 15 whose
+**Oracle** (`tests/fillet/overflow.rs`). The case is a block 40 × 30 × 15 whose
 long top edge is rounded r 5, with a boss r 6, 15 tall, standing at
 `y = 12`. Its foot round, r 3, reaches 2 past the edge round's tangent
 line.
@@ -3360,7 +3360,7 @@ describes no geometry past that, so the following is settled here.
   The part "Hold edge, curved faces and general held edges" builds a
   cylinder beside the edge and held edges of any curve in `a`'s plane.
 
-**Oracle** (`tests/hold_edge.rs`). The reference is the definition,
+**Oracle** (`tests/fillet/hold_edge.rs`). The reference is the definition,
 sampled without the construction: the ball's centres in closed form (at
 the radius under the top while the contact lies on it, else at the radius
 from the held edge's curve), and a point of the corner cut away where it
@@ -3431,7 +3431,7 @@ reaches other geometry is refused by name; it never yields a wrong solid.
   the default set, so the foot bevel above now blends into the round
   where it used to leave the ledge.
 
-**Oracle** (`tests/chamfer_overflow.rs`). The block and boss are the
+**Oracle** (`tests/fillet/chamfer_overflow.rs`). The block and boss are the
 round's, the foot bevelled 3 along the top and 3, then 2, up the wall: its
 leg on the top reaches 2 past the tangent line.
 
@@ -3499,7 +3499,7 @@ settled here, and it needs no choice beyond the seat.
   round from a cylindrical wall (the part "harder feet" below builds more
   bevels).
 
-**Oracle** (`tests/blend_into_round.rs`). The reference is the closing,
+**Oracle** (`tests/fillet/blend_into_round.rs`). The reference is the closing,
 sampled without the construction, as for the first case, generalised: the
 free centres are bounded by the wall's offset (a line in each plane
 through the axis) and the floor's offset (the plane at the radius, each
@@ -3556,7 +3556,7 @@ third face. Blend into round keeps that end.
   reaches one of its ends, where the end plane would cut the fitted piece;
   a bevel's open arc (the part "harder feet" below builds it).
 
-**Oracle** (`tests/blend_into_round.rs`). The reference is the closing of
+**Oracle** (`tests/fillet/blend_into_round.rs`). The reference is the closing of
 the whole boss, as above, integrated over the arc's wedge alone, the end
 planes cutting it there. On a boss clear of any round it reproduces
 Pappus over half a turn to 1e-6. The parts are the cone's block with a
@@ -3612,7 +3612,7 @@ depends on how the rounds meet.
   than 0.01 rad. A cone's foot was in this list; the part "a cone's foot
   round a corner" below builds it.
 
-**Oracle** (`tests/blend_into_round.rs`). The reference is the closing of
+**Oracle** (`tests/fillet/blend_into_round.rs`). The reference is the closing of
 the part "more feet", its top over the corner taken in closed form from
 the floor's region (the quadrant inside both tangent lines, its corner
 rounded): a point's distance from the top is its distance from the sunk
@@ -3660,7 +3660,7 @@ solve leaves a residual the foot is not blended.
 - **Not blended**, as before: an open arc, a bevel, and the other cases
   listed under "arcs that meet".
 
-**Oracle** (`tests/blend_into_round.rs`). The closing of the part "arcs
+**Oracle** (`tests/fillet/blend_into_round.rs`). The closing of the part "arcs
 that meet", given the cone's lean; its spine (where the two offsets meet)
 is solved by secant steps. Under the undercut its slanted lines are split
 where each leaves the floor's region round the corner. Block and foot
@@ -3716,7 +3716,7 @@ alone, so there is no choice to make beyond what the part builds.
     below builds it); a bevel whose arcs meet at a rounded corner, which
     needs the ball's nearest-point reading.
 
-**Oracle** (`tests/blend_into_round.rs`, `tests/chamfer_overflow.rs`).
+**Oracle** (`tests/fillet/blend_into_round.rs`, `tests/fillet/chamfer_overflow.rs`).
 
 - **Undercut.** The closing of the part "more feet", integrated in each
   plane through the axis along lines parallel to the wall, from the floor
@@ -3779,7 +3779,7 @@ section itself; beside it the plane cuts the run-on round obliquely.
   parallel to the axis; an arc whose seat on a round reaches an end, as
   before.
 
-**Oracle** (`tests/blend_into_round.rs`, `tests/chamfer_overflow.rs`). The
+**Oracle** (`tests/fillet/blend_into_round.rs`, `tests/fillet/chamfer_overflow.rs`). The
 fill is the closing of the whole boss (for a bevel, the `Feet` reference
 of the part "harder feet") kept on the arc's side of the end plane: over
 the whole turn, each column clipped where the plane crosses its radial,
@@ -3841,7 +3841,7 @@ the line itself and then the round.
   the floor and the round at once; a crease reached by a cone's foot, by
   an open arc, or by a bevel; a creased corner, as before.
 
-**Oracle** (`tests/blend_into_round.rs`). The closing of the part "more
+**Oracle** (`tests/fillet/blend_into_round.rs`). The closing of the part "more
 feet", its floor's offset taken over the convex body: the plane, the pipe
 about the line inside the cone between the floor's normal and the
 round's, and the round's offset past it, each projection kept only where
@@ -3894,7 +3894,7 @@ wall's lean does not move it.
   tests): a bevel whose arcs meet round a rounded corner, which needs the
   ball's nearest-point reading; a crease reached by a bevel.
 
-**Oracle** (`tests/chamfer_overflow.rs`). The bevel's definition of the
+**Oracle** (`tests/fillet/chamfer_overflow.rs`). The bevel's definition of the
 part "harder feet", given the wall's lean: in each plane through the
 axis, a column at radius `rho` runs from the floor, or from the wall
 where it narrows over the floor, up to the ruling, or up to the wall
@@ -4003,7 +4003,7 @@ rule settled here is the second statement's, carried across the zone:
 
   These go on to the engine, which refuses them by name.
 
-**Oracle** (`tests/narrow_passage.rs`). The reference is the union's
+**Oracle** (`tests/fillet/narrow_passage.rs`). The reference is the union's
 definition, sampled without the construction. Over a point of the floor
 at distance `s` from the nearest wall plane, the fill stands
 `H(s) = r - sqrt(r^2 - (r - s)^2)` tall. It is integrated over the air's
@@ -4087,7 +4087,7 @@ cross a thin wall into air beyond (the part "Narrow passages, a band
 through a thin rib" below builds one case); walls lower than the radius.
 Each goes on to the engine, which refuses it by name.
 
-**Oracle** (`tests/narrow_passage.rs`). The reference is the plan's
+**Oracle** (`tests/fillet/narrow_passage.rs`). The reference is the plan's
 erosion, computed without the construction. Over the plan `P` of the
 passage's air, the fill's section at height `z` above the floor is the
 part of `P` within `h(z)` of its rim (`h(s) = r - sqrt(r^2 - (r - s)^2)`
@@ -4145,7 +4145,7 @@ the floor, its rim edge an arc of an ellipse in the floor's plane.
 - A corner face of any other curve (a B-spline, for instance) stays
   refused by name.
 
-**Oracle** (`tests/narrow_passage.rs`). Over each point of the plan the
+**Oracle** (`tests/fillet/narrow_passage.rs`). Over each point of the plan the
 fill stands `H(s)` tall, `s` its distance to the nearer wall plane. The
 elliptic pocket's fill is the sharp rectangle's strip integral less, at
 each corner, the integral of `H(min(u, v))` over the corner material under
@@ -4198,7 +4198,7 @@ nearer than the radius, with air behind it) in one case.
   lower than the radius. The union is still the definition there, but no
   check here shows the prism's part behind the rib is held.
 
-**Oracle** (`tests/narrow_passage.rs`). The plan is a pocket 20 by 14
+**Oracle** (`tests/fillet/narrow_passage.rs`). The plan is a pocket 20 by 14
 less a rib 10 by 1 standing 2 from one long wall. Its part farther than
 `s` from the rim is the pocket moved in by `s` less the rib grown by `s`
 (a rectangle with quarter discs at its corners) where it lies within the
@@ -4265,7 +4265,7 @@ passage.
   wall at least the radius high; low walls meeting at corners (a pocket);
   any other low wall. Each goes on to the engine, which refuses it.
 
-**Oracle** (`tests/narrow_passage.rs`). The section is in closed form.
+**Oracle** (`tests/fillet/narrow_passage.rs`). The section is in closed form.
 The area under one arc is `r d - G(d)`, `G` the integral of
 `sqrt(r^2 - u^2)`, and the two arcs cross `delta = (d + d' - w) / 2` in
 from each ball's touch, so the union is
@@ -4369,7 +4369,7 @@ chart's straight sides, read exactly. The tool, its proofs and the
 options are those of the part above, every face past a held edge or at a
 held vertex counted with the faces past the held edge.
 
-**Oracle** (`tests/hold_edge_seats.rs`). The reference is the definition,
+**Oracle** (`tests/fillet/hold_edge_seats.rs`). The reference is the definition,
 sampled without the construction: the ball's centre stands the radius
 behind the front, at depth `sqrt(r^2 - h^2)` under the top, `h` the
 distance in the top's plane from its contact to the top's region, worked
@@ -4435,7 +4435,7 @@ their vertex within a millionth of the radius. Every other change,
 including a jump between edges that do not share a vertex, still goes
 on to trim through.
 
-**Oracle** (`tests/hold_edge_seats.rs`). As in the part above. The top's
+**Oracle** (`tests/fillet/hold_edge_seats.rs`). As in the part above. The top's
 region is the wedge between its two lines moved by the arc's radius toward
 the arc's centre, grown by that radius where the centre lies in front, the
 rest of the plane so grown where it lies behind. The distance `h` from
@@ -4515,7 +4515,7 @@ the tool's volume within the solid (the common of the two), not its whole
 volume. The result must check valid and keep the held edges under every
 foot, as before.
 
-**Oracle** (`tests/hold_edge_seats.rs`). As in the parts above, with the
+**Oracle** (`tests/fillet/hold_edge_seats.rs`). As in the parts above, with the
 material stated: the faces below the top's edges stand square to it,
 deeper than any ball reaches, so each column of the cut is counted only as
 far behind the front as the top runs before it first gives way, and the
@@ -4595,7 +4595,7 @@ plane and arcs on the cylinder, their points counted in the box it can
 take up. The tool, its proofs and the options are those of the parts
 above.
 
-**Oracle** (`tests/hold_edge_curved.rs`). As in the parts above. On the
+**Oracle** (`tests/fillet/hold_edge_curved.rs`). As in the parts above. On the
 drum the reference's centre rises on the circle 6 from the drum's axis,
 by bisection, until `sqrt(h^2 + z^2) = r`, `h` the distance in the top's
 plane from the point over it to the top's region; a point counts as cut
@@ -4626,7 +4626,7 @@ dominating); the builds, joins and kept edges are in the default one.
 - A cone beside the edge, and a bore's rim on the drum, gave the same
   as hold edge off. The parts "Hold edge, a held edge on a drum" and
   "Hold edge, beside a cone" below build them; their tests are in
-  `tests/hold_edge_on_drum.rs` and `tests/hold_edge_beside_cone.rs`.
+  `tests/fillet/hold_edge_on_drum.rs` and `tests/fillet/hold_edge_beside_cone.rs`.
 
 **Hold edge, end faces (#1237).** The parts above cut the round at an
 end face by one piece's section: the band's ellipse, or a fitted piece's
@@ -4681,7 +4681,7 @@ envelope of the balls past the face as well, and the end face trims it.
 (within 60 degrees of square), the band run on past it and trimmed. The
 ends the parts above built keep their construction.
 
-**Oracle** (`tests/hold_edge_ends.rs`). On the drum part's band, far
+**Oracle** (`tests/fillet/hold_edge_ends.rs`). On the drum part's band, far
 from the pocket, every section is the same: the corner between the top,
 the drum and the ball's arc. Leaning the far end plane to `x = 30 + k z`
 changes the volume cut away by `k` times that section's first moment
@@ -4713,7 +4713,7 @@ checks against the sampled reference.
   9 to 0.5, the end `x = 20 - z / 2`).
 - A vertex piece cut by the end face (a top's edge bending at
   `(19.3, 1.8)` down to 1.45 at the end, #1296) is checked in
-  `tests/hold_edge_seats.rs` against that suite's sampled reference: cut
+  `tests/fillet/hold_edge_seats.rs` against that suite's sampled reference: cut
   away 58.208017878 against 58.208017917 (bound 8.3e-8), worst G1 5.5e-6
   rad, both cliff edges kept. Hold edge at the end off, or hold edge off,
   goes on to trim through, which refuses it by name; with trim through
@@ -4762,7 +4762,7 @@ revolved only where its first, middle and last balls stand on one circle
 about the line within a billionth of the radius, its feet on `P`, and the
 patch's corners are their contacts on `b` and `P`.
 
-**Oracle** (`tests/hold_edge_seats.rs`). The sampled reference of the
+**Oracle** (`tests/fillet/hold_edge_seats.rs`). The sampled reference of the
 parts above. On a steep canal end the columns are integrated up to the end
 plane in `q` with `x = 20 - k q^2`, split where the seat changes (the
 cliff line meets `y = 4`). Built with trim through off.
@@ -4840,7 +4840,7 @@ face on `a` the drum, and the drum's bulge between the edge and each foot
 is counted in the box it can take up. The tool, its proofs and the
 options are those of the parts above.
 
-**Oracle** (`tests/hold_edge_on_drum.rs`). Independent of the
+**Oracle** (`tests/fillet/hold_edge_on_drum.rs`). Independent of the
 construction. Every centre lies on `b`'s offset, the plane `z = -r`, so
 over a point of it at distance `s` from the path of the centres the
 balls' upper envelope stands at `z = -r + sqrt(r^2 - s^2)`, from the
@@ -4918,9 +4918,9 @@ or outside it (a concave one). The end faces stand square to the lines.
 The held line is read as the parts above read a straight round; past
 its join the round is the band's torus and cylinder, exact.
 
-**Oracle** (`tests/hold_edge_turning.rs`). Independent of the
+**Oracle** (`tests/fillet/hold_edge_turning.rs`). Independent of the
 construction. Along the held line the reference is the definition
-sampled, as in `tests/hold_edge.rs`: the ball's centre stands `r` behind
+sampled, as in `tests/fillet/hold_edge.rs`: the ball's centre stands `r` behind
 the front, at depth `sqrt(r^2 - h^2)`, `h` the distance from its contact
 to the pocket's rim; the cut is integrated by Gauss-Legendre on 24 and
 48 points, split at the seat changes, the bound their difference. Round
@@ -4973,7 +4973,7 @@ the region cut away never meets does not change it.
 else changes: the walls still trim the round at each jump, and the cut
 takes the tool's volume within the solid.
 
-**Oracle** (`tests/hold_edge_shallow_pocket.rs`). The definition sampled
+**Oracle** (`tests/fillet/hold_edge_shallow_pocket.rs`). The definition sampled
 as in the part "Hold edge, two edges at once", the solid now the block
 less the pocket with its floor: each column of the cut is counted as far
 behind the front as the solid runs at its depth, and the columns are
@@ -5044,7 +5044,7 @@ cone's rulings there; the cone's bulge between the edge and the contact
 is counted in the box the tool can take up. The tool, its proofs and the
 options are those of the parts above.
 
-**Oracle** (`tests/hold_edge_beside_cone.rs`). Independent of the
+**Oracle** (`tests/fillet/hold_edge_beside_cone.rs`). Independent of the
 construction. A ball's centre is found in the plane `x` along the edge:
 on the offset cone's section by that plane, walked down from under the
 edge (the offset's ruling parallel to it) to the first point the radius
@@ -5149,23 +5149,23 @@ No reading is kept from one call to the next. A `Model` carries no
 revision, so a kept answer cannot tell that its solid changed. An app
 reads once per selection.
 
-**What the search found.** Pinned in `tests/exact_limits.rs`:
+**What the search found.** Pinned in `tests/fillet/exact_limits.rs`:
 
 - A 2 mm plate's edge bevels as a notch until its setbacks cross on the
   end faces. That happens where the bevel's plane passes the plate's far
   bottom edge, at 22 for the symmetric bevel and 20/3 + 2 for a scale of
-  3 along the top and 1 down the side. `tests/largest.rs` pinned the
+  3 along the top and 1 down the side. `tests/fillet/largest.rs` pinned the
   seat's 2 for both. Those tests now pin the new answers, since the notch
   is what the call builds.
 - The cone rim's round fails to build within 2e-4 of the exact seat
-  (3.6178 against 3.6180). `tests/largest.rs` had stepped under it by
+  (3.6178 against 3.6180). `tests/fillet/largest.rs` had stepped under it by
   hand; the reading now answers it.
 - Three rounds at a 2 mm plate's corner, radius 2, made the one-boolean
   fallback recurse without end. The polytope it rounds handed its own
   rounds to a polytope again, the same one. A polytope's rounds are no
   longer handed on. Those rounds now build up to the seat.
 
-**Oracles** (`tests/exact_limits.rs`). For every case the answer builds
+**Oracles** (`tests/fillet/exact_limits.rs`). For every case the answer builds
 valid a tolerance under it and is refused a tolerance over it. The cases
 are boxes square and oblique (one edge, all edges, a chamfer), a drum's
 rims, a bore's rim, a cone's rim, the corpus's L and U channels and
@@ -5257,7 +5257,7 @@ Not built: a lone round whose edge is an arc or a line not square to the
 cap (the sweep round its end is then a canal surface on an ellipse, not
 analytic), and a lone round beside a cone.
 
-**Oracle** (`tests/rolling_curved.rs`), sound in three orders, no patch
+**Oracle** (`tests/fillet/rolling_curved.rs`), sound in three orders, no patch
 face, every edge between two curved faces G1 within 1e-6 rad, volume
 within 1e-6:
 
@@ -5304,7 +5304,7 @@ non-local case of amendment "M5a", as before. A leg that reaches the
 concave edge exactly builds. A convex far side still rolls over (M5b): a
 drum's rim chamfered past its short wall is a notch.
 
-**Oracle** (`tests/curved_chamfer.rs`): a boss of radius 6, 1 high, on a
+**Oracle** (`tests/fillet/curved_chamfer.rs`): a boss of radius 6, 1 high, on a
 plate, its top rim chamfered 1.5 is refused by name; at 0.8 it builds
 the boss less the bevel's triangle turned about the axis by Pappus,
 within 1e-6; with 1 on the wall exactly it builds to its Pappus volume.
@@ -5382,7 +5382,7 @@ of the way, leaves the cap. The reading answers 6.2, since that is what
 the call builds. The round radius law on the same edge is refused at 6.
 That check is the engine's; this amendment does not change it.
 
-**Oracles** (`tests/law_limits.rs`). Each answer builds valid a tolerance
+**Oracles** (`tests/fillet/law_limits.rs`). Each answer builds valid a tolerance
 under it, is refused a tolerance over it, and stands at the closed form:
 
 - a linear law on a straight edge between planes, the end radius free,
@@ -5440,7 +5440,7 @@ pocket's floor) where a band is a torus: the D pocket's line band
 crosses its arc's torus band along their intersection. `Rolling` and
 `Setback` agree there, as the rounds at the vertex share their sense.
 
-**Oracle** (`tests/rolling_curved.rs`), sound, alike in three orders and
+**Oracle** (`tests/fillet/rolling_curved.rs`), sound, alike in three orders and
 under `Setback`, no patch face:
 
 - The D pocket (radius 5 on its chord, 5 deep in a 30 × 30 × 10 block),
@@ -5475,7 +5475,7 @@ the longest leg that still seats is read, and the rest of the leg is
 added to its reach. A spec whose contacts do not read at all is passed
 to the build, which reports it.
 
-**Oracle** (`tests/curved_chamfer.rs`, `tests/chamfer_marched_open.rs`):
+**Oracle** (`tests/fillet/curved_chamfer.rs`, `tests/fillet/chamfer_marched_open.rs`):
 the cylinder step (an arc about (9, 3) of radius `sqrt(10)` from the
 ledge at y = 4 up to the top at y = 6, 20 long) chamfered 3.5 is refused
 by name, the foot being `sqrt(10) acos(3/5)`, about 2.93, down the arc;
@@ -5570,7 +5570,7 @@ plane, a cylinder, a cone, a sphere or a torus holds for everything it
 builds today. Admitting the fitted pipe will relax it for these corners
 only.
 
-**Oracle** (`tests/rolling_curved.rs`), in three orders, `check` clean,
+**Oracle** (`tests/fillet/rolling_curved.rs`), in three orders, `check` clean,
 no patch face, every edge between two curved faces G1 within 1e-6 rad.
 At `t` within a round, the section of the boss or of the pocket's void
 is the outline rounded `r` in plan, grown or shrunk by the round's
@@ -5633,7 +5633,7 @@ their ends (`marched::carried_past_ends`):
 - the wedge's face on the clipping plane is credited to the end face,
   not to the round: the band is the round's only face.
 
-**Oracle** (`tests/leaning_end.rs`). The half frustum run on below the
+**Oracle** (`tests/fillet/leaning_end.rs`). The half frustum run on below the
 plate is convex, so rounding its uprights is its opening: the balls of
 radius `r` inside it, whose centres fill `E = {y ≥ 10 + r, ρ ≤ R(z) −
 r / cos α}`. A point is kept where it lies within `r` of `E`, the
@@ -5724,7 +5724,7 @@ to its plane cap, beside planes, cylinders along it or cones it is a
 ruling of: the lone bands go first, and the foot then rolls round them,
 through the pipe.
 
-**Oracle** (`tests/switch_over.rs`). Run on below the plate, the solid
+**Oracle** (`tests/fillet/switch_over.rs`). Run on below the plate, the solid
 is a plate under the opening `S = E ⊕ B_r` of a convex body. The free
 centres are `F = {z ≥ cap + r} ∖ int D`, `D = E ⊕ B_2r`, and a point
 outside `S` below `cap + r` is filled exactly where none of three holds:
@@ -5805,7 +5805,7 @@ changes reach it:
 are rounded first, their feet found on the cap's surface, and the chain
 then rolls round them, which is the two calls.
 
-**Oracles** (`tests/switch_over.rs`), each independent of the kernel:
+**Oracles** (`tests/fillet/switch_over.rs`), each independent of the kernel:
 
 - Convex: the opening of `(E ⊕ B_R) ∩ {z ≤ top}` by balls of `r`, which
   is `C ⊕ B_r` with `C = (E ⊕ B_{R−r}) ∩ {z ≤ top − r}`, convex. Its
@@ -5854,7 +5854,7 @@ there and probes `chamfer_edges_overflow` with all the bevels, the
 corner and the overflow options asked. `largest_chamfer_distance_all` returns that size under
 `ChamferCorner::Facet`.
 
-**What the search found** (`tests/limit_chamfers.rs`, the same under
+**What the search found** (`tests/fillet/limit_chamfers.rs`, the same under
 both corners):
 
 | Request | Seat | Confirmed | Probes |
@@ -5865,7 +5865,7 @@ both corners):
 | 20 x 20 x 2 plate, every edge, `Point` | 1.0 | 1.0 | 8 |
 
 The old reading gave 9.9615, 1.0, 2.0 and 1.0. The slot's floor and the
-post's corner (`tests/largest_chamfer_all.rs`) keep their closed forms,
+post's corner (`tests/fillet/largest_chamfer_all.rs`) keep their closed forms,
 since the request is refused just past them. A bar's narrow top keeps its
 closed form as the seat, and its answer is now where the ridge's build
 is refused.
@@ -5888,7 +5888,7 @@ that builds them. The readings `largest_fillet_radius_overflow`,
 `largest_chamfer_distance_all_overflow` take the options; with
 `Overflow::default()` each answers what its plain reading does.
 
-**What the search found** (`tests/limit_overflow.rs`). The block
+**What the search found** (`tests/fillet/limit_overflow.rs`). The block
 40 x 30 x 15, its top front edge rounded 5, with a boss of radius 6 fused
 on its top about `(20, 12)`:
 
@@ -5967,7 +5967,7 @@ own and those at their ends.
   the engine directly, as before, so for those calls these behaviours are
   not built.
 
-**Oracle** (`tests/overflow.rs`, `tests/rolling_corner.rs`). These cases
+**Oracle** (`tests/fillet/overflow.rs`, `tests/fillet/rolling_corner.rs`). These cases
 use the block and boss of amendment "overflow handling": a foot round of
 radius 3 reaching the edge round.
 
@@ -6029,7 +6029,7 @@ contact reaches other geometry, not where it does, so the seat is the
 plain sizing's. `fillet_edge_distances_variable` takes no options, so
 `DistanceLaws` has no form under them and reads with every behaviour on.
 
-**Oracle** (`tests/limit_overflow.rs`). Each reading builds under its
+**Oracle** (`tests/fillet/limit_overflow.rs`). Each reading builds under its
 options, and a `LIMIT_TOLERANCE` and 1% above it are refused. With
 `Overflow::default()` each `BlendLimit` equals its plain sizing's, probe
 for probe.
@@ -6169,7 +6169,7 @@ builds costs nothing more than the unchecked call.
   edges off the faces a refused feature trims, and bevel the one-round
   foot.
 
-**What the tests found** (`tests/checked_overflow.rs`). Each part holds a
+**What the tests found** (`tests/fillet/checked_overflow.rs`). Each part holds a
 feature some options refuse, and edges well clear of it whose blends have
 a closed form. The request puts the feature's edges second. The expected
 set is written from the construction. The request without the named edges
@@ -6357,7 +6357,7 @@ another's), reads its own body. A request of rounds whose one radius is
 not a number is still read as rounds of one radius, so the in-order
 checked calls and the partial readings refuse it with their bodies' text.
 
-**Tests** (`tests/blend_request.rs`). For each dispatch row the request and
+**Tests** (`tests/fillet/blend_request.rs`). For each dispatch row the request and
 the old call run on their own copies of one part (the block 20 by 20 by 10
 and its corner's three edges, and the pocketed block of amendment
 "checked blends under overflow", whose front round of 4 hold edge builds
@@ -6432,7 +6432,7 @@ quarter turn. The geometry's limit lies further on.
   comes before a quarter turn on the drums measured (slab side 2 and 3.5
   below the axis).
 
-**Oracles** (`tests/asymmetric.rs`): the drum of radius 5 and height 4
+**Oracles** (`tests/fillet/asymmetric.rs`): the drum of radius 5 and height 4
 cut at `x = -3`, legs 0.5 and 1 per unit of scale, elliptical.
 
 | measure | value | asserted |
@@ -6478,7 +6478,7 @@ material.
 - **Order.** The route is tried after the routes that build a ruled seat
   between square end faces, so those keep their construction.
 
-**Oracle** (`tests/hold_edge_on_drum.rs`, `tests/hold_edge_ends.rs`).
+**Oracle** (`tests/fillet/hold_edge_on_drum.rs`, `tests/fillet/hold_edge_ends.rs`).
 Independent of the construction: the cut is the spandrel's section
 between the top, the drum and the ball's arc, each height's width (or
 each section's area and first moment) times its run between the end

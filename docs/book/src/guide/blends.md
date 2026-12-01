@@ -7,7 +7,7 @@ build.
 ## Rounding one edge
 
 ```rust
-{{#include ../../../../crates/ogeom/tests/book.rs:fillet_an_edge}}
+{{#include ../../../../crates/ogeom/tests/facade/book.rs:fillet_an_edge}}
 ```
 
 What an edge sweeps is a `BlendSection`:
@@ -32,7 +32,7 @@ Edges blended in separate requests each stop flush against whatever they
 end on. Added to one request, they join:
 
 ```rust
-{{#include ../../../../crates/ogeom/tests/book.rs:edges_asked_together}}
+{{#include ../../../../crates/ogeom/tests/facade/book.rs:edges_asked_together}}
 ```
 
 - **Rounds** in one request trim neighbouring bands against each other, join
