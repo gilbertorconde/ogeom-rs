@@ -47,6 +47,7 @@ mod consumed_marched;
 mod consumed_rim;
 mod contact_regressions;
 mod corner_history;
+mod corner_in_band;
 mod curved_chamfer;
 mod exact_limits;
 mod extrusion_cap;

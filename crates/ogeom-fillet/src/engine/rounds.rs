@@ -214,16 +214,16 @@ pub(crate) fn assemble(
     }
 
     // Every strip's contact on each face within that face between its
-    // corners (ADR 0001, §3.5): one running off a face narrower than its
-    // setback rolls onto the face beyond (M5) and is not built here.
+    // corners (ADR 0001, §3.5), crossing none of its sides: one running off
+    // a face narrower than its setback, or across a corner of the face
+    // reaching inside the band, rolls onto the face beyond (M5) and is not
+    // built here.
     for (edge, _) in &sections {
         let seat = edge_seat[edge];
         for fi in seat.faces {
             let (a, b) = (corners[&(fi, seat.ends.0)], corners[&(fi, seat.ends.1)]);
-            for t in [0.25, 0.5, 0.75] {
-                if !within_face(planar, fi, a + (b - a) * t, reach) {
-                    return Ok(None);
-                }
+            if !super::fallback::contact_on_face(planar, fi, a, b, reach) {
+                return Ok(None);
             }
         }
     }
