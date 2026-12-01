@@ -1,0 +1,2 @@
+- **Fixed: a face blend on a chamfered bore refused with a domain error** (#1403).
+  - `blend_faces` between a bore's wall and the block's top, after the engine chamfered the rim, rounds where it was refused with "parameter 9.42477796076938 outside curve domain". The engine leaves one arc of the chamfer's foot on parameters past the end of its circle's turn. Where the boolean finds two faces on one surface, it now images the other face's edge onto that surface over the edge's own range, not over its curve's domain.
