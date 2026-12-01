@@ -1,2 +1,3 @@
-- **Fixed: a drill through a rounded corner's tangent vertex cuts** (#1404).
+- **Fixed: drills grazing a rounded corner or a frustum's rim cut** (#1404, #1405).
   - A drill whose wall passes through the vertex where a rounded box's flat face, two rounds and a corner ball meet cuts, where it was refused with "edge 2 ends where edge 3 does not begin". A section piece standing nearer a curved face's rim than the rim's chords bow in the face's chart is now read against the rim's exact pcurves, as on a plane.
+  - A drill lying on a frustum's base and touching its rim at a point cuts, where its kept pieces did not close into a shell. A section running along the rim is the drill's split where it only meets the stretch of rim lying on the drill as a contact at its end; before, any contact on that rim dropped it.

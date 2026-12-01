@@ -2141,13 +2141,31 @@ pub(crate) fn fill(
                     } else {
                         (&gb.faces[section.face_b], true, section.face_a)
                     };
-                    let carried = hugged[hugging].iter().any(|&ei| {
-                        contacts.iter().any(|c| {
-                            c.node == own.edges[ei].node
-                                && c.target_from_a == other_from_a
-                                && c.target_face == other_face
-                        })
-                    });
+                    // Carried where a contact lies along some of the
+                    // stretch the piece runs along: a contact holds only
+                    // the sub-range of its edge within reach of the other
+                    // face (a rim grazing a drum around the point they
+                    // touch at), and a stretch that only meets it at an
+                    // end is the other face's split all the same.
+                    let end = |t: f64| {
+                        let tf = if section.closed { fold(t, domain) } else { t };
+                        section.curve.point_at(tf, tol)
+                    };
+                    let ends = [end(lo)?, end(hi)?];
+                    let mut carried = false;
+                    for c in contacts.iter().filter(|c| {
+                        c.target_from_a == other_from_a
+                            && c.target_face == other_face
+                            && hugged[hugging]
+                                .iter()
+                                .any(|&ei| c.node == own.edges[ei].node)
+                    }) {
+                        let width = reach.max(hug_floor).max(c.tolerance * 2.0);
+                        if shared_stretch(c, ends, tol)? > width {
+                            carried = true;
+                            break;
+                        }
+                    }
                     if held[other] && !carried {
                         hug_key = hugged[hugging]
                             .first()
@@ -3742,4 +3760,39 @@ pub(crate) fn coincide_as_stated(fa: &GFace, fb: &GFace, as_stated: bool, tol: T
 /// few.
 pub(crate) fn partner_reach(face: &GFace, partner: &GFace, tol: Tolerances) -> f64 {
     (face.tolerance + partner.tolerance).max(tol.confusion() * 10.0)
+}
+
+/// How long a stretch of `contact`'s edge the run between `ends` covers:
+/// the ends projected onto the edge's curve, the shorter way round a
+/// periodic one, the range between them met with the contact's own, and
+/// the chord across what they share. Zero where they share no more than
+/// an end.
+fn shared_stretch(contact: &ContactRec, ends: [Point; 2], tol: Tolerances) -> OgeomResult<f64> {
+    let curve = &contact.curve;
+    let (a, b) = (
+        ogeom_algo::project_on_curve(curve, ends[0], 64, tol)?.parameter,
+        ogeom_algo::project_on_curve(curve, ends[1], 64, tol)?.parameter,
+    );
+    let (mut lo, mut hi) = (a.min(b), a.max(b));
+    let (clo, chi) = contact.crange;
+    let (lo, hi) = if curve.is_periodic() {
+        let (dlo, dhi) = curve.domain();
+        let period = dhi - dlo;
+        if hi - lo > period * 0.5 {
+            (lo, hi) = (hi, lo + period);
+        }
+        let turn = ((clo - lo) / period).floor();
+        [turn, turn + 1.0, turn - 1.0]
+            .into_iter()
+            .map(|k| (k.mul_add(period, lo), k.mul_add(period, hi)))
+            .map(|(a, b)| (a.max(clo), b.min(chi)))
+            .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))
+            .unwrap_or((0.0, 0.0))
+    } else {
+        (lo.max(clo), hi.min(chi))
+    };
+    if hi <= lo {
+        return Ok(0.0);
+    }
+    Ok(curve.point_at(lo, tol)?.distance(curve.point_at(hi, tol)?))
 }
