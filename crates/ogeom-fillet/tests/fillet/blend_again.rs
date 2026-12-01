@@ -244,3 +244,91 @@ fn a_chamfered_bore_whose_rim_arc_runs_past_the_turn_blends_again() {
         "{after} against {expected}"
     );
 }
+
+/// A post of radius 1.5 leaning 12 degrees toward `+x`, fused on a block
+/// 10 by 10 by 1 with its foot rounded 0.1, and a diamond pocket cut into
+/// the top beside it, its corner `d` across the line where a ball of 0.6
+/// in front of the post's wall and the top touches the top (at `+y` of the
+/// post, where that line runs along `x`; negative `d` keeps the pocket
+/// clear of it). The wall and the top blended at 0.6: the volume after.
+fn post_beside_a_pocket(d: f64) -> f64 {
+    let (post, r, lean) = (1.5_f64, 0.6_f64, 12.0_f64.to_radians());
+    let mut m = Model::new();
+    let block = ogeom_algo::make_box(&mut m, Frame::WORLD, (10.0, 10.0, 1.0), T)
+        .unwrap()
+        .shape;
+    let foot = Point::new(5.0, 4.0, 1.0);
+    let axis = Vector::new(lean.sin(), 0.0, lean.cos());
+    let sunk = 0.5 / lean.cos();
+    let at = Frame::new(
+        foot - axis * sunk,
+        Direction::new(axis, T).unwrap(),
+        Direction::Y,
+        T,
+    )
+    .unwrap();
+    let drum = ogeom_algo::make_cylinder(&mut m, at, post, sunk + 3.0, T)
+        .unwrap()
+        .shape;
+    let solid = ogeom_bool::fuse(&mut m, &block, &drum, T).unwrap().shape;
+    // The ball's centre stands r over the top and post + r from the axis,
+    // whose point r over the top is r tan(lean) along x from the foot: at
+    // +y the ball touches the top post + r beyond that point.
+    let reach = foot.y + post + r;
+    let corner = Point::new(foot.x + r * lean.tan(), reach - d, 0.6);
+    let diagonal = Direction::new(Vector::new(1.0, 1.0, 0.0), T).unwrap();
+    let pocket = Frame::new(corner, Direction::Z, diagonal, T).unwrap();
+    let pocket = ogeom_algo::make_box(&mut m, pocket, (0.8, 0.8, 1.0), T)
+        .unwrap()
+        .shape;
+    let solid = ogeom_bool::cut(&mut m, &solid, &pocket, T).unwrap().shape;
+    let wall_at = foot + axis * 2.0 - Vector::new(0.0, post, 0.0);
+    let top_at = Point::new(1.0, 1.0, 1.0);
+    let wall = face_at(&m, &solid, SurfaceKind::Cylinder, wall_at);
+    let top = face_at(&m, &solid, SurfaceKind::Plane, top_at);
+    let edges = rim(&m, &wall, &top);
+    assert!(!edges.is_empty());
+    let rounded = ogeom_fillet::fillet_edges(&mut m, &solid, &edges, 0.1, T)
+        .unwrap()
+        .shape;
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, wall_at);
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, top_at);
+    let blended = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T)
+        .unwrap_or_else(|e| panic!("pocket {d} across the line: {e}"));
+    assert!(ogeom_algo::check(&m, &blended.shape, T).unwrap().is_valid());
+    volume(&m, &blended.shape)
+}
+
+/// The leaning post's wall and the top blended again round its whole foot
+/// but where a pocket's corner reaches across the top's line of contact.
+/// There the ball leaves the top over a chord of about `2 d`: 0.1 for the
+/// wide pocket, 8e-3 for the narrow one, about one step of the ball rolled
+/// round the foot. Each blend is capped at its gap and leaves out the fill
+/// over it, which the blend with the pocket clear of the line keeps.
+///
+/// The fill left out is its section, `(1 - pi/4) (0.6^2 - 0.1^2)` in the
+/// right corner at `+y`, swept over the gap at a radius about the axis
+/// between the wall's 1.5 and the contact's 2.1 against the chord's own
+/// 2.1: per unit of `d`, between `2 A 1.5 / 2.1` and `2 A`. Both gaps must
+/// leave out the same fill per unit of `d`, within 5 % (the chord's
+/// curvature and the caps' slant are second order in `d`).
+#[test]
+#[ignore = "heavy"]
+fn a_blend_round_a_foot_caps_at_a_gap_one_step_wide() {
+    let whole = post_beside_a_pocket(-0.05);
+    let (wide, narrow) = (0.05, 0.004);
+    let per_d = |d: f64| (whole - post_beside_a_pocket(d)) / d;
+    let (wide, narrow) = (per_d(wide), per_d(narrow));
+    let section = (1.0 - core::f64::consts::FRAC_PI_4) * (0.36 - 0.01);
+    let (least, most) = (2.0 * section * 1.5 / 2.1, 2.0 * section);
+    for rate in [wide, narrow] {
+        assert!(
+            (least..most).contains(&rate),
+            "{rate} per unit of d, outside {least}..{most}"
+        );
+    }
+    assert!(
+        (narrow - wide).abs() < 0.05 * wide,
+        "the narrow gap leaves out {narrow} per unit of d, the wide {wide}"
+    );
+}
