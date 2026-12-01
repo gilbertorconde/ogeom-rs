@@ -1180,6 +1180,14 @@ pub fn project_on_curve(
             .map_or(f64::INFINITY, |p| p.square_distance(target))
     };
 
+    // A line's parameter is a length, so the refinement stops at a length
+    // in the model's unit; other parameters are angles or knot units.
+    let step = if matches!(curve, Curve::Line(_)) {
+        tol.parametric_length()
+    } else {
+        tol.parametric()
+    };
+
     // Coarse scan, then every local minimum of it refined, not only the
     // best sample's bracket: the nearest sample and the nearest point need
     // not share a bracket. A short stretch of a long fitted curve, seen
@@ -1207,7 +1215,7 @@ pub fn project_on_curve(
                 hi,
                 solve::Criteria {
                     residual: 0.0,
-                    step: tol.parametric(),
+                    step,
                     max_iterations: 100,
                 },
             )?;
