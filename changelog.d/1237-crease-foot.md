@@ -1,4 +1,0 @@
-- **Added: blend into round over a round meeting the floor at a crease** (#1237).
-  - A cylinder's foot round, round a closed rim, whose ball reaches a convex round turning down from the floor at an angle (a top milled across its edge round) now rests on the crease's line and then on the round. It used to go on to trim through.
-  - The pieces meet G1 where the ball changes seat; along the line the result keeps the edge the closing leaves, closing up to tangency where the ball leaves the line.
-  - Still not blended: a concave crease, a crease reached by a cone's foot, an open arc or a bevel, and a ball leaving the line within 0.01 rad of a seat. The rule is in ADR 0001, part "a round meeting the floor at a crease".

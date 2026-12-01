@@ -198,7 +198,7 @@ the skill before the task it covers.
 ## Releasing
 
 The seventeen library crates under `crates/` are published together, at one
-version, from `[workspace.package]`. The three crates under `tools/` have
+version, from `[workspace.package]`. The five crates under `tools/` have
 `publish = false`; they exist only for this repository.
 
 Before publishing, `tools/changelog.py release <version>` moves the

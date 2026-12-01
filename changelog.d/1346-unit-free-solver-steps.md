@@ -1,4 +1,0 @@
-- **Fixed: a cut and a round state the same edge tolerances in every unit** (#1346).
-  - A point projected onto a line was refined to a billionth of a model unit along it, so in metres a section piece ended up to 0.4 nm from the junction it was welded into, and its edge stated that gap. The step is now a length in the model's unit, the same in every unit. Added `Tolerances::parametric_length`.
-  - The closest approach of two space curves stopped once the gap times a tangent fell under a hundredth of the confusion distance. That product is a squared length, so in kilometres the solve stopped at its seed: the corner where a fitted round's contact passes a circle stood 1.3e-5 mm off, the exact strip ends were refused and the round was marched, its four exact edges stated at the fit target. The threshold is now read in the model's unit squared.
-  - In millimetres both are unchanged, bit for bit.

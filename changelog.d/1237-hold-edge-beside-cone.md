@@ -1,5 +1,0 @@
-- **Added: hold edge beside a cone** (#1237).
-  - A round of a straight edge between a plane and a cone the edge is a ruling of, the solid inside the cone, holds sharp edges of the plane that its contact runs past, such as a pocket's rim: the ball touches the cone and rests on the edge's nearest point. It used to go on to trim through.
-  - The band's centres run on the conic where the two offsets meet, and the band is fitted like the pieces off it.
-  - A part 30 long, front a cone of slope 0.25 with the edge a ruling, front top edge r 4, a pocket r 5 beside it: cut away 25.997700577 against a reference of 25.997700650 (bound 9.8e-12), joins within 1.7e-6 rad.
-  - Still not held beside a cone, going on to trim through: a leaning end face, a stretch reaching an end face, a vertex seat, a foot jumping between edges, a cone the solid lies outside, held edges on the cone and a chain that turns. The rule is in ADR 0001, part "Hold edge, beside a cone".
