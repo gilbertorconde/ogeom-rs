@@ -50,7 +50,8 @@
 //! opening are monotone in the ball), so such a strip blocks a round of
 //! radius `r` exactly where its own radius exceeds `r`: between faces of
 //! a solid it stands inside the ball, and for `fillet_faces` the ball's
-//! contacts fall on the stretch of each face it took off.
+//! contacts fall on the stretch of each face it took off, read to the
+//! chord as every contact is.
 
 use core::f64::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -1032,12 +1033,12 @@ impl Marched {
     }
 
     fn rolls(&self, spine: &Spine, sides: [f64; 2], r: f64, solid: bool) -> Rolls {
-        // Stations where a contact is off its face, and the last of them.
-        let mut off = [0_usize; 2];
-        let mut unsure = None;
-        let mut seen = None;
+        let band = reading(r);
+        // Each station's contacts and their margins.
+        let mut stations = Vec::with_capacity(STATIONS);
         for k in 0..STATIONS {
-            let c = (spine.at)(Self::station(k));
+            let t = Self::station(k);
+            let c = (spine.at)(t);
             for i in 0..2 {
                 let s = self.supports[i];
                 if !c.is_finite()
@@ -1045,12 +1046,29 @@ impl Marched {
                 {
                     return Rolls::Unsure("the centres' path left the offsets".into());
                 }
-                let q = s.foot(c);
-                let margin = self.margin(i, q);
-                if margin < -reading(r) {
+            }
+            let q = [0, 1].map(|i| self.supports[i].foot(c));
+            let m = [0, 1].map(|i| self.margin(i, q[i]));
+            stations.push((t, c, q, m));
+        }
+        // Stations where a contact is off its face, a contact off its face
+        // at a station or between two, and a contact on a face's edge.
+        let mut off = [0_usize; 2];
+        let mut seen = None;
+        let mut unsure = None;
+        for k in 0..STATIONS {
+            let (t0, _, q0, m0) = stations[k];
+            let (t1, _, q1, m1) = stations[(k + 1) % STATIONS];
+            let t1 = if k + 1 == STATIONS { TAU } else { t1 };
+            for i in 0..2 {
+                if m0[i] < -band {
                     off[i] += 1;
-                    seen = Some((i, q));
-                } else if margin <= reading(r) {
+                }
+                let least =
+                    self.least_between(spine, i, (t0, q0[i], m0[i]), (t1, q1[i], m1[i]), band);
+                if least.0 < -band {
+                    seen = Some((i, least.1));
+                } else if least.0 <= band {
                     unsure = Some(format!(
                         "a contact touches the edge of face {}",
                         "ab".as_bytes()[i] as char
@@ -1074,19 +1092,43 @@ impl Marched {
         }
         let mut found = unsure.map_or(Rolls::Yes, Rolls::Unsure);
         // The old round took each face back to its own line of contact. A
-        // smaller ball's contacts fall on what it took off, and between
-        // faces of a solid the old round stands inside the ball.
+        // smaller ball stands it inside its lune, read at [`TOUCH`] as any
+        // other face is. Without a solid only the contacts count, and they
+        // are read as every other contact is: how far past the faces' new
+        // edges they fall, to first order `(r - rho) tan(phi / 2)` with
+        // `phi` the angle between the contacts at the centre (for two planes
+        // the difference of the tangent lengths `r cot(theta / 2)`), banded
+        // at the chord.
         if let Some(rho) = self.strip {
-            found = found.and(Rolls::of_margin(r - rho, TOUCH, || {
-                if solid {
+            found = found.and(if solid {
+                Rolls::of_margin(r - rho, TOUCH, || {
                     format!("an old round of radius {rho} stands inside the ball")
-                } else {
+                })
+            } else {
+                let why = || {
                     format!(
                         "the ball's contacts fall where an old round of radius {rho} took the \
                          faces back"
                     )
+                };
+                let (least, most) = stations
+                    .iter()
+                    .map(|(_, c, q, _)| {
+                        (r - rho) * (angle_between(q[0] - *c, q[1] - *c) / 2.0).tan()
+                    })
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), m| {
+                        (a.min(m), b.max(m))
+                    });
+                if least > band {
+                    Rolls::Yes
+                } else if most < -band {
+                    Rolls::No(why())
+                } else if least < -band {
+                    Rolls::Capped(why())
+                } else {
+                    Rolls::Unsure(why())
                 }
-            }));
+            });
         }
         if !solid {
             return found;
@@ -1099,6 +1141,38 @@ impl Marched {
             }
         }
         found
+    }
+
+    /// The least margin of face `i`'s contact between two stations, and
+    /// where it falls. Every reach and cover is a distance, so the margin
+    /// changes no faster than the contact moves: over a stretch of path
+    /// length `l` between margins `m0` and `m1` it stays above
+    /// `(m0 + m1 - l) / 2`. A stretch whose bound could fall short of
+    /// `-band` is halved until it cannot, a contact past `-band` is found,
+    /// or the stretch is shorter than the band, finer than the chord reads.
+    fn least_between(
+        &self,
+        spine: &Spine,
+        i: usize,
+        a: (f64, Point, f64),
+        b: (f64, Point, f64),
+        band: f64,
+    ) -> (f64, Point) {
+        let worst = if a.2 <= b.2 { (a.2, a.1) } else { (b.2, b.1) };
+        // The chord, with room for the path's bend over a stretch.
+        let length = a.1.distance(b.1) * 1.01;
+        if worst.0 < -band || (a.2 + b.2 - length) / 2.0 >= -band || length < band {
+            return worst;
+        }
+        let t = f64::midpoint(a.0, b.0);
+        let q = self.supports[i].foot((spine.at)(t));
+        let mid = (t, q, self.margin(i, q));
+        let left = self.least_between(spine, i, a, mid, band);
+        if left.0 < -band {
+            return left;
+        }
+        let right = self.least_between(spine, i, mid, b, band);
+        if right.0 < left.0 { right } else { left }
     }
 
     /// The ball's frame at `t`: centre, unit tangent, the tangent's turn
@@ -2127,7 +2201,8 @@ fn dshaft(rng: &mut Rng) -> Result<Scene, Verdict> {
         ogeom::algo::make_box(
             &mut model,
             lid,
-            (2.0 * radius + 2.0, radius + 2.0, length + 2.0),
+            // From the flat to past the drum's top, wherever the flat sits.
+            (2.0 * radius + 2.0, radius - e + 2.0, length + 2.0),
             T,
         ),
     )?;
