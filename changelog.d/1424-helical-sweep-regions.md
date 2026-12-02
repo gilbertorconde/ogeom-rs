@@ -1,0 +1,3 @@
+- **Added: `sweep_each_face`; `make_helical_sweep` takes a profile of several faces** (#1424).
+  - `sweep_each_face(model, profile, axis, tol, sweep)` sweeps a shell or compound of planar faces in one plane with any sweep of one face. Faces apart give a compound of solids. An edge two faces share gives one wall between their solids, glued into a compsolid, where the two faces' walls along it coincide.
+  - `make_helical_sweep` takes such a profile, and the whole profile must clear itself one turn on.

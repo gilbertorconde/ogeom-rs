@@ -17,6 +17,12 @@ use super::*;
 /// fitted through each profile edge's exact screw images; the caps are the
 /// profile where it starts and where it ends.
 ///
+/// The profile may be a shell or compound of planar faces in one plane, as
+/// [`sweep_each_face`](ogeom_algo::sweep_each_face) takes them: faces apart
+/// sweep into a compound of solids, and an edge two faces share sweeps one
+/// wall between their solids, glued into a compsolid. One turn on, the
+/// whole profile must clear itself.
+///
 /// The history records each profile edge as generating the walls it
 /// swept and each profile vertex the edges of its path; the caps carry
 /// `SWEEP_BOTTOM` and `SWEEP_TOP` derived from the profile.
@@ -24,7 +30,8 @@ use super::*;
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
-/// the profile is not a planar face, meets the axis, would meet itself one
+/// the profile is not a planar face or a profile of several as above,
+/// meets the axis, would meet itself one
 /// turn on (its extent along the axis is not less than the pitch, or for a
 /// flat spiral its extent away from the axis not less than the taper), is
 /// carried partly forward through its own plane and partly back, or tapers
@@ -61,8 +68,33 @@ pub fn make_helical_sweep(
             "a helical sweep with no pitch and no taper turns the profile onto itself"
         );
     }
+    if matches!(
+        model.kind_of(profile)?,
+        ShapeType::Shell | ShapeType::Compound
+    ) {
+        // The whole profile clears itself a turn on, not only each face.
+        if turns > 1.0 {
+            let loops = explore(model, profile, Filter::OfType(ShapeType::Wire))?;
+            clears_a_turn_on(model, &loops, axis, pitch, taper_per_turn, tol)?;
+        }
+        return ogeom_algo::sweep_each_face(model, profile, Some(axis), tol, |model, face| {
+            make_helical_sweep(
+                model,
+                face,
+                axis,
+                pitch,
+                turns,
+                left_handed,
+                taper_per_turn,
+                tol,
+            )
+        });
+    }
     if model.kind_of(profile)? != ShapeType::Face {
-        ogeom_bail!(Construction, "a helical sweep sweeps a planar face");
+        ogeom_bail!(
+            Construction,
+            "a helical sweep sweeps a planar face, or a shell or compound of them"
+        );
     }
     let Some(plane) = ogeom_algo::find_plane(model, profile, tol)? else {
         ogeom_bail!(Construction, "a helical sweep sweeps a planar face");
@@ -184,35 +216,8 @@ pub fn make_helical_sweep(
             );
         }
     }
-    // One turn on, the profile must clear itself: along the axis by the
-    // pitch, or for a flat spiral away from it by the taper.
     if turns > 1.0 {
-        let mut low = f64::INFINITY;
-        let mut high = f64::NEG_INFINITY;
-        for wire in &loops {
-            for p in sample_wire(model, wire, 64, tol)? {
-                let h = if flat {
-                    p.distance(axis.project(p))
-                } else {
-                    (p - axis.location).dot(z)
-                };
-                low = low.min(h);
-                high = high.max(h);
-            }
-        }
-        let (clearance, across) = if flat {
-            (taper_per_turn.abs(), "away from the axis")
-        } else {
-            (pitch, "along the axis")
-        };
-        if high - low >= clearance - tol.confusion() {
-            ogeom_bail!(
-                Construction,
-                "the profile spans {} {across}, not less than the turn's advance \
-                 {clearance}; a turn on it meets itself",
-                high - low
-            );
-        }
+        clears_a_turn_on(model, &loops, axis, pitch, taper_per_turn, tol)?;
     }
     let tolerance = tol.confusion() * 100.0;
     // The walls in quarter turns, each a strip of its own sharing its
@@ -698,4 +703,46 @@ fn centre_of(model: &Model, profile: &Shape, tol: Tolerances) -> OgeomResult<Poi
         .iter()
         .fold(Vector::new(0.0, 0.0, 0.0), |acc, p| acc + p.to_vector());
     Ok(Point::from_vector(sum / n))
+}
+
+/// Refuse loops that one turn of a helical sweep on would meet: their
+/// extent along the axis must be less than the pitch, or for a flat spiral
+/// (no pitch) their extent away from the axis less than the taper.
+fn clears_a_turn_on(
+    model: &Model,
+    loops: &[Shape],
+    axis: ogeom_math::Axis,
+    pitch: f64,
+    taper_per_turn: f64,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let z = axis.direction.vector();
+    let flat = pitch <= tol.confusion();
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for wire in loops {
+        for p in sample_wire(model, wire, 64, tol)? {
+            let h = if flat {
+                p.distance(axis.project(p))
+            } else {
+                (p - axis.location).dot(z)
+            };
+            low = low.min(h);
+            high = high.max(h);
+        }
+    }
+    let (clearance, across) = if flat {
+        (taper_per_turn.abs(), "away from the axis")
+    } else {
+        (pitch, "along the axis")
+    };
+    if high - low >= clearance - tol.confusion() {
+        ogeom_bail!(
+            Construction,
+            "the profile spans {} {across}, not less than the turn's advance \
+             {clearance}; a turn on it meets itself",
+            high - low
+        );
+    }
+    Ok(())
 }
