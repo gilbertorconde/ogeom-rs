@@ -531,7 +531,10 @@ fn overlapping_or_unjoined_profiles_are_refused() {
     let a = sketch.face(&mut model, &[0, 1, 2, 3]);
     let b = sketch.face(&mut model, &[4, 5, 6, 7]);
     let profile = make_compound(&mut model, &[a, b]).unwrap().shape;
-    refused(make_prism(&mut model, &profile, up, T), "share no vertex");
+    refused(
+        make_prism(&mut model, &profile, up, T),
+        "inside an edge of each",
+    );
 
     // A small square inside a large one.
     let mut model = Model::new();
@@ -551,6 +554,31 @@ fn overlapping_or_unjoined_profiles_are_refused() {
     );
     let a = sketch.face(&mut model, &[0, 1, 2, 3]);
     let b = sketch.face(&mut model, &[4, 5, 6, 7]);
+    let profile = make_compound(&mut model, &[a, b]).unwrap().shape;
+    refused(
+        make_prism(&mut model, &profile, up, T),
+        "holds part of another",
+    );
+
+    // A triangle reaching into a square from the square's corner, on a
+    // vertex of its own there: the boundaries only touch at the corner,
+    // and the square holds the triangle.
+    let mut model = Model::new();
+    let mut sketch = Sketch::new(
+        &mut model,
+        Frame::WORLD,
+        &[
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (2.0, 2.0),
+            (0.0, 2.0),
+            (2.0, 2.0),
+            (0.5, 1.0),
+            (1.0, 0.5),
+        ],
+    );
+    let a = sketch.face(&mut model, &[0, 1, 2, 3]);
+    let b = sketch.face(&mut model, &[4, 5, 6]);
     let profile = make_compound(&mut model, &[a, b]).unwrap().shape;
     refused(
         make_prism(&mut model, &profile, up, T),
@@ -771,5 +799,164 @@ fn stacked_squares_revolve_on_a_flat_shared_wall() {
             ogeom_geom::SurfaceKind::Plane
         );
         shared_by(&model, &wall, &a, &b);
+    }
+}
+#[test]
+fn faces_touching_at_a_corner_without_a_shared_vertex_sweep_apart() {
+    // Two unit squares meeting only at (1, 1), each with its own vertex
+    // there: one solid each, a prism of volume two and a revolution of
+    // the square's area times the path of its centroid.
+    let corners = [
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (1.0, 1.0),
+        (2.0, 1.0),
+        (2.0, 2.0),
+        (1.0, 2.0),
+    ];
+    let mut model = Model::new();
+    let mut sketch = Sketch::new(&mut model, Frame::WORLD, &corners);
+    let p = sketch.face(&mut model, &[0, 1, 2, 3]);
+    let q = sketch.face(&mut model, &[4, 5, 6, 7]);
+    let pq = make_compound(&mut model, &[p, q]).unwrap().shape;
+    let built = make_prism(&mut model, &pq, Vector::new(0.0, 0.0, 2.0), T).unwrap();
+    assert_eq!(model.kind_of(&built.shape).unwrap(), ShapeType::Compound);
+    let solids = solids_of(&model, &built.shape);
+    assert_eq!(solids.len(), 2);
+    for solid in &solids {
+        assert_valid(&model, solid);
+        let v = volume(&model, solid);
+        assert!((v - 2.0).abs() <= EXACT, "{v}");
+    }
+
+    // The same squares in the xz plane, a quarter turn about the z axis:
+    // each is area one at a centroid radius of a half and of one and a
+    // half, so a quarter of 2 pi r.
+    let mut model = Model::new();
+    let frame = Frame::new(
+        Point::ORIGIN,
+        Direction::new(Vector::new(0.0, -1.0, 0.0), T).unwrap(),
+        Direction::X,
+        T,
+    )
+    .unwrap();
+    let mut sketch = Sketch::new(&mut model, frame, &corners);
+    let p = sketch.face(&mut model, &[0, 1, 2, 3]);
+    let q = sketch.face(&mut model, &[4, 5, 6, 7]);
+    let pq = make_compound(&mut model, &[p, q]).unwrap().shape;
+    let axis = Axis {
+        location: Point::ORIGIN,
+        direction: Direction::Z,
+    };
+    let built = make_revolution(&mut model, &pq, axis, FRAC_PI_2, T).unwrap();
+    let mut volumes: Vec<f64> = solids_of(&model, &built.shape)
+        .iter()
+        .map(|s| {
+            assert_valid(&model, s);
+            volume(&model, s)
+        })
+        .collect();
+    volumes.sort_by(f64::total_cmp);
+    for (v, r) in volumes.iter().zip([0.5, 1.5]) {
+        let want = FRAC_PI_2 * r;
+        assert!((v - want).abs() <= want * TURNED, "{v} against {want}");
+    }
+}
+
+#[test]
+fn a_corner_touching_another_face_inside_an_edge_sweeps_apart() {
+    // A triangle whose apex touches the middle of a square's top edge.
+    let mut model = Model::new();
+    let mut sketch = Sketch::new(
+        &mut model,
+        Frame::WORLD,
+        &[
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (2.0, 1.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (2.0, 3.0),
+            (0.0, 3.0),
+        ],
+    );
+    let square = sketch.face(&mut model, &[0, 1, 2, 3]);
+    let triangle = sketch.face(&mut model, &[4, 5, 6]);
+    let profile = make_compound(&mut model, &[square, triangle])
+        .unwrap()
+        .shape;
+    let built = make_prism(&mut model, &profile, Vector::new(0.0, 0.0, 1.0), T).unwrap();
+    let mut volumes: Vec<f64> = solids_of(&model, &built.shape)
+        .iter()
+        .map(|s| {
+            assert_valid(&model, s);
+            volume(&model, s)
+        })
+        .collect();
+    volumes.sort_by(f64::total_cmp);
+    assert_eq!(volumes.len(), 2);
+    assert!((volumes[0] - 2.0).abs() <= EXACT && (volumes[1] - 2.0).abs() <= EXACT);
+}
+
+/// The arc of the circle of `radius` about `(cx, 0)` in the xy plane from
+/// angle `a` to `b`, counter-clockwise.
+fn arc(model: &mut Model, cx: f64, radius: f64, a: f64, b: f64) -> Shape {
+    let frame = Frame::new(Point::new(cx, 0.0, 0.0), Direction::Z, Direction::X, T).unwrap();
+    let circle = ogeom_math::Circle::new(frame, radius, T).unwrap();
+    ogeom_algo::make_edge(
+        model,
+        ogeom_geom::CircleCurve::new(circle).into(),
+        (a, b),
+        T,
+    )
+    .unwrap()
+    .shape
+}
+
+#[test]
+fn the_crescents_of_two_crossing_circles_prism_apart() {
+    // Circles of radius 10 about (0, 0) and (10, 0) cross at x = 5, at
+    // angles of 60 degrees either side on the first and 120 on the second.
+    // Each crescent is its own wire, so the two meet at the crossings on
+    // vertices of their own.
+    let mut model = Model::new();
+    let third = PI / 3.0;
+    let left = {
+        let outer = arc(&mut model, 0.0, 10.0, third, 5.0 * third);
+        let inner = arc(&mut model, 10.0, 10.0, 2.0 * third, 4.0 * third).reversed();
+        ogeom_algo::make_wire_welded(&mut model, &[outer, inner], 1e-6, T)
+            .unwrap()
+            .shape
+    };
+    let right = {
+        let outer = arc(&mut model, 10.0, 10.0, 4.0 * third, 8.0 * third);
+        let inner = arc(&mut model, 0.0, 10.0, -third, third).reversed();
+        ogeom_algo::make_wire_welded(&mut model, &[outer, inner], 1e-6, T)
+            .unwrap()
+            .shape
+    };
+    let faces = ogeom_algo::faces_from_planar_wires(
+        &mut model,
+        Plane::new(Frame::WORLD),
+        &[left, right],
+        T,
+    )
+    .unwrap()
+    .faces;
+    assert_eq!(faces.len(), 2);
+    let profile = make_compound(&mut model, &faces).unwrap().shape;
+    let built = make_prism(&mut model, &profile, Vector::new(0.0, 0.0, 3.0), T).unwrap();
+    // A crescent is the disc less the lens: the lens of two radius-10
+    // circles 10 apart is 2 r^2 acos(1/2) - 5 sqrt(300).
+    let lens = 200.0 * third - 5.0 * 300.0_f64.sqrt();
+    let want = (PI * 100.0 - lens) * 3.0;
+    let solids = solids_of(&model, &built.shape);
+    assert_eq!(solids.len(), 2);
+    for solid in &solids {
+        assert_valid(&model, solid);
+        let v = volume(&model, solid);
+        assert!((v - want).abs() <= want * TURNED, "{v} against {want}");
     }
 }
