@@ -332,3 +332,32 @@ fn a_blend_round_a_foot_caps_at_a_gap_one_step_wide() {
         "the narrow gap leaves out {narrow} per unit of d, the wide {wide}"
     );
 }
+
+/// The same blend where the pocket's corner reaches less than a step of
+/// the ball across the top's line of contact: a gap off the top that no
+/// station of the march falls in. Each blend is capped there as the
+/// wider gaps are, not bridged over the corner on no support.
+///
+/// The fill left out grows by the same amount per unit of `d` once the
+/// round is capped at the gap: its section swept over a chord of about
+/// `2 d`, the chord's curvature and the caps' slant second order. The two
+/// narrow gaps must leave out what the line through the two gaps a station
+/// falls in, `d = 0.0035` and `0.004`, gives at their `d`, within 1 %.
+/// Bridged, a gap leaves out nothing.
+#[test]
+#[ignore = "heavy"]
+fn a_blend_round_a_foot_caps_at_a_gap_narrower_than_a_step() {
+    let whole = post_beside_a_pocket(-0.05);
+    let left_out = |d: f64| whole - post_beside_a_pocket(d);
+    let (a, b) = (0.0035, 0.004);
+    let (at_a, at_b) = (left_out(a), left_out(b));
+    let rate = (at_b - at_a) / (b - a);
+    for d in [0.002, 0.003] {
+        let trend = rate.mul_add(d - a, at_a);
+        let measured = left_out(d);
+        assert!(
+            (measured - trend).abs() < 0.01 * trend,
+            "pocket {d} across the line leaves out {measured}, the trend {trend}"
+        );
+    }
+}

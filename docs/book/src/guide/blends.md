@@ -65,6 +65,10 @@ that does build.
   no edge and no direction or axis (a B-spline face, a cylinder at a slant
   to a plane) are marched round where their surfaces cross. Where the ball
   leaves one face, the round ends in a flat cap in the ball's section.
+  A gap off a face narrower than one step of the march counts too: where
+  the face's boundary crosses the ball's line of contact between two
+  steps, the ball is seated again inside the crossing, and if it is off
+  the face there the round is capped at the gap. A gap is never bridged.
 - **`march_blend`** is the underlying marcher. It traces the contact circle
   and reports why it stopped (`BlendStop`). Use it to blend up to an
   obstruction on purpose.
