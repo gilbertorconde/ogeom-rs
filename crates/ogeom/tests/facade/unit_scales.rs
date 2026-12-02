@@ -98,8 +98,9 @@ fn widest_edge_mm(model: &Model, shape: &ogeom::topo::Shape, mm_per_unit: f64) -
 
 /// A slab with a post leaning twenty degrees out of it, fused, and the
 /// post's elliptical seat on the top filleted at 1 mm: a marched blend.
-/// Returns the greatest edge tolerance of the result, in millimetres.
-fn filleted_leaning_post(mm_per_unit: f64) -> f64 {
+/// Returns the greatest edge tolerance of the result, in millimetres, and
+/// its volume, in cubic millimetres.
+fn filleted_leaning_post(mm_per_unit: f64) -> (f64, f64) {
     let tol = Tolerances::with_scale(mm_per_unit).unwrap();
     let u = |mm: f64| mm / mm_per_unit;
     let mut model = Model::with_tolerances(tol);
@@ -149,22 +150,26 @@ fn filleted_leaning_post(mm_per_unit: f64) -> f64 {
         diagnosis.is_valid(),
         "{mm_per_unit} mm per unit: {diagnosis:?}"
     );
-    widest_edge_mm(&model, &round, mm_per_unit)
+    let chord = Deflection::with_chord(u(1e-3)).unwrap();
+    let volume = volume_properties(&model, &round, chord, tol).unwrap().mass * mm_per_unit.powi(3);
+    (widest_edge_mm(&model, &round, mm_per_unit), volume)
 }
 
 /// The marched band's edges are widened to its fit target, two tenths of a
-/// micron in every unit. A part in metres is refused: the march closes, but
-/// the boolean that applies the band leaves a strand of the tool's seam face
-/// dangling, so that unit is not in the list.
+/// micron in every unit, and the rounded part holds the same volume.
 #[test]
 fn a_marched_fillet_states_the_same_tolerance_in_every_unit() {
-    let at_mm = filleted_leaning_post(1.0);
-    for mm_per_unit in [1e-3, 25.4] {
-        let widest = filleted_leaning_post(mm_per_unit);
+    let (at_mm, volume_at_mm) = filleted_leaning_post(1.0);
+    for mm_per_unit in [1e-3, 25.4, 1e3] {
+        let (widest, volume) = filleted_leaning_post(mm_per_unit);
         assert!(
             (widest - at_mm).abs() <= at_mm * 1e-3,
             "{mm_per_unit} mm per unit: edges stated to {widest:e} mm, \
              against {at_mm:e} mm for the part in millimetres"
+        );
+        assert!(
+            (volume - volume_at_mm).abs() <= volume_at_mm * 1e-9,
+            "{mm_per_unit} mm per unit: {volume} mm³, against {volume_at_mm} mm³"
         );
     }
 }
