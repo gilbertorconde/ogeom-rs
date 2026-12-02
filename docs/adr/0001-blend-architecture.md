@@ -2611,6 +2611,26 @@ takes the cusp's second edge only with `through_cusps`.
   rule-based chain selection (systems C to F of amendment "tangent
   chains stop at a kink").
 
+### Amendment: tangent chains meet at the shared vertex (#1431)
+
+A downstream report: on imported parts, an arc and the line after it
+share a vertex and leave it in the same direction, but the chain from
+either is that edge alone. The walk took two ends as meeting only when
+they stood at one vertex and their curves' end points lay within the
+vertex's tolerance of each other. Exporters often leave an edge's curve
+further from its vertex than the vertex's tolerance claims (1.1e-6 mm
+against 6.8e-7 mm on the reported part).
+
+**Rule.** The vertex is the topology. Each end of an edge belongs to the
+nearer of its two vertices, and two ends at one vertex meet however far
+apart their curves' end points stand. Ends at two different vertices
+never meet, however close: joining those is a weld, not a walk.
+
+**Oracle.** A line and an arc tangent to it by construction share a
+vertex of tolerance 1e-7; the arc's curve starts 1e-6 past the vertex.
+The chain from either edge is both. With the arc turned 5 degrees at the
+vertex, the chain from the line is the line alone.
+
 ### Amendment: rolling corners on curved faces (#1145)
 
 Amendment "rolling corners" refused every vertex where rounds meet that
