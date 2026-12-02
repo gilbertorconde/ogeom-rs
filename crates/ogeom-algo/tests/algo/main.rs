@@ -12,3 +12,4 @@ mod multiface_sweep;
 mod nearest_local;
 mod thickness;
 mod tight;
+mod welded_wire;

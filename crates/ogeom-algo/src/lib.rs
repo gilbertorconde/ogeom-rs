@@ -140,8 +140,8 @@ pub use mass::{VolumeKept, volume_as_flagged};
 #[doc(hidden)]
 pub use self_cross::crossings as self_crossings_kept;
 pub use sew::{
-    Agreement, Sewn, agreeing_orientation, make_wire_unordered, order_edges, sew, sew_around,
-    sew_around_within, sew_within,
+    Agreement, Sewn, agreeing_orientation, make_wire_unordered, make_wire_welded, order_edges, sew,
+    sew_around, sew_around_within, sew_within,
 };
 pub use sheet::{SheetDistortion, SheetMethod, SheetPlacement, SurfaceSheet};
 pub use sphere_chart::{POLE_MARGIN, Recharted, rechart_clear_of_poles};

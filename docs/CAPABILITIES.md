@@ -38,7 +38,7 @@ per module. Each verdict cites the symbols and tests that back it, and
 - **algo.point-projection**: Projecting a point onto a curve or a surface, nearest first, all minima found · `covered`
 - **algo.primitives**: The primitive solids: box, wedge, cylinder, cone, sphere, torus, half-space, prism, revolution · `covered`
 - **algo.rotation-minimizing-frames**: Rotation-minimizing frames along a curve or a wire at shares of its length, with a closed path's holonomy, the frames the pipe sweeps use · `covered`
-- **algo.sewing**: Sewing faces into shells along coincident edges, or across a gap asked for, with spatial acceleration · `covered`
+- **algo.sewing**: Sewing faces into shells along coincident edges, or across a gap asked for, with spatial acceleration; wires welded across ends within a distance · `covered`
 - **algo.shape-distance**: Distance, proximity and overlap between whole shapes, and self-intersection · `covered`
 - **algo.signed-distance**: Signed distances from many points to a mesh or a shape's own faces, facing-aware · `covered`
 - **algo.spatial-acceleration**: Generic bounding-volume hierarchies · `divergent`
@@ -358,4 +358,4 @@ than a plane or a B-spline over its patch's parameters.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 19422ba2502c139f -->
+<!-- ledger-checksum: 1e14c1c178512326 -->
