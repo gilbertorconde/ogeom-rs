@@ -498,6 +498,13 @@ pub fn make_helical_sweep(
 /// limit: exact wherever every circle meets the surface within that half
 /// turn and does not come back to the profile's side before it ends.
 ///
+/// The profile may be a shell or compound of planar faces in one plane
+/// through the axis, every face on one side of it, as
+/// [`sweep_each_face`](ogeom_algo::sweep_each_face) takes them: each face
+/// turns up to the limit on its own, faces apart into a compound of
+/// solids, and an edge two faces share sweeps one wall between their
+/// solids, glued into a compsolid.
+///
 /// The history records each profile edge as generating the pieces of
 /// its wall the limit keeps; the start cap carries `SWEEP_BOTTOM` derived
 /// from the profile and the end cap, what is kept of the limit, carries
@@ -506,7 +513,9 @@ pub fn make_helical_sweep(
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
-/// profile is not a planar face whose plane holds the axis, a point's
+/// profile is not a planar face whose plane holds the axis (or a profile of
+/// several such faces, as [`sweep_each_face`](ogeom_algo::sweep_each_face)
+/// refuses them), a point's
 /// circle never meets the surface, or one meets it only past half a turn or
 /// crosses it back within the half turn; as the revolution, the half space
 /// and the boolean otherwise.
@@ -518,10 +527,18 @@ pub fn make_revolution_until(
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     use ogeom_geom::Surface as _;
+    if matches!(
+        model.kind_of(profile)?,
+        ShapeType::Shell | ShapeType::Compound
+    ) {
+        return ogeom_algo::sweep_each_face(model, profile, Some(axis), tol, |model, face| {
+            make_revolution_until(model, face, axis, limit, tol)
+        });
+    }
     if model.kind_of(profile)? != ShapeType::Face {
         ogeom_bail!(
             Construction,
-            "a revolution up to a face revolves a planar face"
+            "a revolution up to a face revolves a planar face, or a shell or compound of them"
         );
     }
     if model.kind_of(limit)? != ShapeType::Face {

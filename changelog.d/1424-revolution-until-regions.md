@@ -1,0 +1,1 @@
+- **Changed: `make_revolution_until` takes a profile of several faces** (#1424). A shell or compound of planar faces in one plane through the axis, every face on one side of it, turns face by face up to the limit through `sweep_each_face`: faces apart give a compound of solids, and an edge two faces share sweeps one wall between their solids, glued into a compsolid.
