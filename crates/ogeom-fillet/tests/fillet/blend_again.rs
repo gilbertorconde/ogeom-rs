@@ -245,14 +245,14 @@ fn a_chamfered_bore_whose_rim_arc_runs_past_the_turn_blends_again() {
     );
 }
 
-/// A post of radius 1.5 leaning 12 degrees toward `+x`, fused on a block
-/// 10 by 10 by 1 with its foot rounded 0.1, and a diamond pocket cut into
-/// the top beside it, its corner `d` across the line where a ball of 0.6
-/// in front of the post's wall and the top touches the top (at `+y` of the
-/// post, where that line runs along `x`; negative `d` keeps the pocket
-/// clear of it). The wall and the top blended at 0.6: the volume after.
-fn post_beside_a_pocket(d: f64) -> f64 {
-    let (post, r, lean) = (1.5_f64, 0.6_f64, 12.0_f64.to_radians());
+/// A post of radius 1.5 leaning 12 degrees toward `+x`, its seam at
+/// `seam`, fused on a block 10 by 10 by 1 with its foot rounded 0.1, and a
+/// diamond pocket cut into the top beside it, its corner `d` across the
+/// line where a ball of 0.6 in front of the post's wall and the top touches
+/// the top (at `+y` of the post, where that line runs along `x`; negative
+/// `d` keeps the pocket clear of it): the solid, its wall and its top.
+fn pocketed_post(d: f64, seam: Direction) -> (Model, Shape, Shape, Shape) {
+    let (post, lean) = (1.5_f64, 12.0_f64.to_radians());
     let mut m = Model::new();
     let block = ogeom_algo::make_box(&mut m, Frame::WORLD, (10.0, 10.0, 1.0), T)
         .unwrap()
@@ -263,7 +263,7 @@ fn post_beside_a_pocket(d: f64) -> f64 {
     let at = Frame::new(
         foot - axis * sunk,
         Direction::new(axis, T).unwrap(),
-        Direction::Y,
+        seam,
         T,
     )
     .unwrap();
@@ -271,18 +271,20 @@ fn post_beside_a_pocket(d: f64) -> f64 {
         .unwrap()
         .shape;
     let solid = ogeom_bool::fuse(&mut m, &block, &drum, T).unwrap().shape;
-    // The ball's centre stands r over the top and post + r from the axis,
-    // whose point r over the top is r tan(lean) along x from the foot: at
-    // +y the ball touches the top post + r beyond that point.
-    let reach = foot.y + post + r;
-    let corner = Point::new(foot.x + r * lean.tan(), reach - d, 0.6);
+    let corner = pocket_corner(d);
     let diagonal = Direction::new(Vector::new(1.0, 1.0, 0.0), T).unwrap();
-    let pocket = Frame::new(corner, Direction::Z, diagonal, T).unwrap();
+    let pocket = Frame::new(
+        Point::new(corner.x, corner.y, 0.6),
+        Direction::Z,
+        diagonal,
+        T,
+    )
+    .unwrap();
     let pocket = ogeom_algo::make_box(&mut m, pocket, (0.8, 0.8, 1.0), T)
         .unwrap()
         .shape;
     let solid = ogeom_bool::cut(&mut m, &solid, &pocket, T).unwrap().shape;
-    let wall_at = foot + axis * 2.0 - Vector::new(0.0, post, 0.0);
+    let wall_at = foot + axis * 2.0 - seam.vector() * post;
     let top_at = Point::new(1.0, 1.0, 1.0);
     let wall = face_at(&m, &solid, SurfaceKind::Cylinder, wall_at);
     let top = face_at(&m, &solid, SurfaceKind::Plane, top_at);
@@ -293,7 +295,30 @@ fn post_beside_a_pocket(d: f64) -> f64 {
         .shape;
     let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, wall_at);
     let top = face_at(&m, &rounded, SurfaceKind::Plane, top_at);
-    let blended = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T)
+    (m, rounded, wall, top)
+}
+
+/// The corner of [`pocketed_post`]'s pocket on the top. The ball's centre
+/// stands 0.6 over the top and 2.1 from the axis, whose point 0.6 over the
+/// top is `0.6 tan(lean)` along `x` from the foot: at `+y` the ball touches
+/// the top 2.1 beyond that point.
+fn pocket_corner(d: f64) -> Point {
+    Point::new(5.0 + 0.6 * 12.0_f64.to_radians().tan(), 4.0 + 2.1 - d, 1.0)
+}
+
+/// How far `p` lies inside [`pocketed_post`]'s pocket, square to its
+/// nearest side; negative outside it.
+fn into_pocket(p: Point, d: f64) -> f64 {
+    let corner = pocket_corner(d);
+    let (x, y) = (p.x - corner.x, p.y - corner.y);
+    let (u, v) = ((x + y) * 0.5_f64.sqrt(), (y - x) * 0.5_f64.sqrt());
+    u.min(v).min(0.8 - u).min(0.8 - v)
+}
+
+/// [`pocketed_post`]'s wall and top blended at 0.6: the volume after.
+fn post_beside_a_pocket(d: f64) -> f64 {
+    let (mut m, rounded, wall, top) = pocketed_post(d, Direction::Y);
+    let blended = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, 0.6, T)
         .unwrap_or_else(|e| panic!("pocket {d} across the line: {e}"));
     assert!(ogeom_algo::check(&m, &blended.shape, T).unwrap().is_valid());
     volume(&m, &blended.shape)
@@ -360,4 +385,81 @@ fn a_blend_round_a_foot_caps_at_a_gap_narrower_than_a_step() {
             "pocket {d} across the line leaves out {measured}, the trend {trend}"
         );
     }
+}
+
+/// [`pocketed_post`]'s wall and top rounded at 0.6 as separate faces, left
+/// as they are: the round's area, and how far its line of contact on the
+/// top runs into the pocket at most. The post's seam is turned to `-y`,
+/// away from the pocket.
+fn round_beside_a_pocket(d: f64) -> (f64, f64) {
+    let (mut m, _, wall, top) = pocketed_post(d, -Direction::Y);
+    let round = ogeom_fillet::fillet_faces(&mut m, &wall, &top, 0.6, false, T)
+        .unwrap_or_else(|e| panic!("pocket {d} across the line: {e}"))
+        .shape;
+    let area = ogeom_algo::surface_properties(&m, &round, ogeom_mesh::Deflection::default(), T)
+        .unwrap()
+        .mass;
+    let fine = ogeom_mesh::Deflection {
+        chord: 1e-5,
+        ..ogeom_mesh::Deflection::default()
+    };
+    let mut on_top = 0;
+    let mut deepest = f64::NEG_INFINITY;
+    for edge in explore_unique(&m, &round, ShapeType::Edge).unwrap() {
+        let line = ogeom_mesh::polyline_of_edge(&m, &edge, fine, T).unwrap();
+        if line.iter().any(|p| (p.z - 1.0).abs() > 1e-6) {
+            continue;
+        }
+        on_top += 1;
+        for w in line.windows(2) {
+            for k in 0..=16 {
+                let p = w[0] + (w[1] - w[0]) * (f64::from(k) / 16.0);
+                deepest = deepest.max(into_pocket(p, d));
+            }
+        }
+    }
+    assert!(
+        on_top > 0,
+        "pocket {d}: no edge of the round lies on the top"
+    );
+    (area, deepest)
+}
+
+/// The same corner rounded between the wall and the top taken as separate
+/// faces, where only a spread of the march's stations is read: the gap off
+/// the top falls between two read stations, and for `d` up to 0.004 within
+/// one step of the march. Each round is capped at the gap, never bridged.
+///
+/// The round's line of contact on the top must stay out of the pocket, to
+/// within 1e-6; bridged, it runs about `d / sqrt 2` into it. The round's
+/// area left out grows by the same amount per unit of `d`, its arc swept
+/// over a chord of about `2 d`: the narrow gaps must leave out what the
+/// line through `d = 0.0035` and `0.004` gives at their `d`, within 1 %.
+/// Bridged, a gap leaves out nothing.
+#[test]
+#[ignore = "heavy"]
+fn a_round_between_separate_faces_caps_at_a_gap_between_read_stations() {
+    let (whole, clear) = round_beside_a_pocket(-0.05);
+    assert!(clear < 0.0, "the pocket clear of the line: {clear}");
+    let left_out = |d: f64| {
+        let (area, deepest) = round_beside_a_pocket(d);
+        assert!(
+            deepest < 1e-6,
+            "pocket {d}: the line of contact runs {deepest} into it"
+        );
+        whole - area
+    };
+    let (a, b) = (0.0035, 0.004);
+    let (at_a, at_b) = (left_out(a), left_out(b));
+    let rate = (at_b - at_a) / (b - a);
+    for d in [0.002, 0.003] {
+        let trend = rate.mul_add(d - a, at_a);
+        let measured = left_out(d);
+        assert!(
+            (measured - trend).abs() < 0.01 * trend,
+            "pocket {d} across the line leaves out {measured}, the trend {trend}"
+        );
+    }
+    // A gap several read stations wide, opened in its middle.
+    left_out(0.05);
 }

@@ -38,7 +38,9 @@ use ogeom_geom::{
 };
 use ogeom_intersect::{IntersectOptions, Marching, SurfaceIntersection};
 use ogeom_math::{Aabb, Point, Point2, Vector, solve};
-use ogeom_topo::{Location, Model, Orientation, Shape, ShapeType, SurfaceId, explore_unique};
+use ogeom_topo::{
+    Filter, Location, Model, Orientation, Shape, ShapeType, SurfaceId, explore, explore_unique,
+};
 
 use crate::march::{BlendStop, MarchedBlend, Sides, march_blend_seeded, seat_section};
 use crate::marched::{band_fit_target, fit_open_band};
@@ -431,55 +433,91 @@ fn seat_along(
         );
     };
 
-    // Whether the ball touches each face at a spread of stations, and a
-    // station where it misses one. Between faces of a solid every station
-    // is read: where each face lets the ball go settles where the round
-    // ends.
+    // Whether the ball touches each face at a spread of stations. Between
+    // faces of a solid every station is read: where each face lets the
+    // ball go settles where the round ends.
     let deflection = reading(radius, tol);
-    let mut touching = [0usize; 2];
-    let mut missing = None;
-    let mut missed = [vec![false; blend.len()], vec![false; blend.len()]];
+    let n = blend.len();
+    let mut missed = [vec![false; n], vec![false; n]];
+    let mut read = vec![false; n];
     let sampled = if whole.is_some() {
-        (0..blend.len()).collect()
+        (0..n).collect()
     } else {
-        spread(blend.len(), 128)
+        spread(n, 128)
     };
-    for &i in &sampled {
+    let mut seat = |model: &Model, i: usize, missed: &mut [Vec<bool>; 2]| -> OgeomResult<()> {
+        read[i] = true;
         for (f, face) in faces.iter().enumerate() {
             let p = if f == 0 {
                 blend.touch_first[i]
             } else {
                 blend.touch_second[i]
             };
-            if ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
-                == ogeom_algo::Containment::Out
-            {
-                missing.get_or_insert(i);
-                missed[f][i] = true;
-            } else {
-                touching[f] += 1;
+            missed[f][i] = ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
+                == ogeom_algo::Containment::Out;
+        }
+        Ok(())
+    };
+    for &i in &sampled {
+        seat(model, i, &mut missed)?;
+    }
+    // A stretch off a face shorter than one step holds no station, and
+    // would read as the ball on the face all along: the line between
+    // each two stations is read against the face's boundary too. Between
+    // separate faces every station is read only between two read ones
+    // whose stretch a piece of a face's boundary comes near; elsewhere
+    // the line stays on one side of the boundary, the side its two ends
+    // are read on.
+    let rims = [
+        boundary_pieces(model, faces[0], deflection, tol)?,
+        boundary_pieces(model, faces[1], deflection, tol)?,
+    ];
+    let mut near = whole.is_some();
+    if whole.is_none() {
+        for w in sampled.windows(2) {
+            let (s0, s1) = (w[0], w[1]);
+            if s1 == s0 + 1 {
+                continue;
+            }
+            let reached = (0..2).any(|f| {
+                let touch = if f == 0 {
+                    &blend.touch_first
+                } else {
+                    &blend.touch_second
+                };
+                let stretch = (s0..s1).fold(Aabb::default(), |b, i| {
+                    b.union(&chord_box(touch, i, n, deflection))
+                });
+                rims[f]
+                    .iter()
+                    .any(|(_, _, bound)| stretch.intersects(bound))
+            });
+            if reached {
+                near = true;
+                for i in s0 + 1..s1 {
+                    seat(model, i, &mut missed)?;
+                }
             }
         }
     }
-    if touching.contains(&0) {
+    if (0..2).any(|f| (0..n).all(|i| !read[i] || missed[f][i])) {
         return Ok(None);
     }
 
     let closed = blend.stopped == BlendStop::Closed;
     let period = loop_period(guide, tol);
-    // A stretch off a face shorter than one step holds no station, and
-    // would read as the ball on the face all along: the line between
-    // each two stations is read against the face's boundary too.
-    let (blend, missed, sampled, missing) = if whole.is_some() {
-        let (blend, missed) = seated_in_gaps(
-            model, faces, hosts, guide, radius, blend, missed, period, deflection, tol,
-        )?;
-        let missing = (0..blend.len()).find(|&i| missed[0][i] || missed[1][i]);
-        let sampled = (0..blend.len()).collect();
-        (blend, missed, sampled, missing)
+    let (blend, missed, read) = if near {
+        seated_in_gaps(
+            model, faces, &rims, hosts, guide, radius, blend, missed, read, period, deflection, tol,
+        )?
     } else {
-        (blend, missed, sampled, missing)
+        (blend, missed, read)
     };
+    let sampled: Vec<usize> = (0..blend.len()).filter(|&i| read[i]).collect();
+    let missing = sampled
+        .iter()
+        .copied()
+        .find(|&i| missed[0][i] || missed[1][i]);
     let (blend, missed) = match (closed, missing) {
         (true, None) => {
             let probes = match whole {
@@ -509,30 +547,24 @@ fn seat_along(
                 period, tol,
             );
         }
-        // A loop the faces hold part of: opened where the ball misses a
-        // face, and read from there round as one run. Between faces of a
-        // solid it is opened where the ball misses every face it misses
-        // anywhere, so each such face's line of contact enters and leaves
-        // it once along the run.
-        (true, Some(at)) => {
-            let n = blend.len();
-            let at = if whole.is_some() {
-                // The middle of the longest stretch where the ball is off
-                // every face it leaves, so the run starts and ends inside it.
-                let left: Vec<usize> = (0..2).filter(|&f| missed[f].contains(&true)).collect();
-                let gone = |i: usize| left.iter().all(|&f| missed[f][i % n]);
-                let Some(at) = gap_middle(n, gone) else {
-                    ogeom_bail!(
-                        Invariant,
-                        "the ball is off every face it leaves at none of its seat's stations, \
-                         or at all of them"
-                    );
-                };
-                at
-            } else {
-                at
+        // A loop the faces hold part of: opened where the ball misses
+        // every face it misses anywhere, and read from there round as one
+        // run, so each such face's line of contact enters and leaves it
+        // once along the run. It is opened in the middle of the longest
+        // stretch of read stations off those faces, so the run starts and
+        // ends inside it, clear of the boundary.
+        (true, Some(_)) => {
+            let left: Vec<usize> = (0..2).filter(|&f| missed[f].contains(&true)).collect();
+            let m = sampled.len();
+            let gone = |k: usize| left.iter().all(|&f| missed[f][sampled[k % m]]);
+            let Some(gap) = gap_middle(m, gone) else {
+                ogeom_bail!(
+                    Invariant,
+                    "the ball is off every face it leaves at none of its seat's stations, or at \
+                     all of them"
+                );
             };
-            opened(&blend, &missed, at)
+            opened(&blend, &missed, sampled[gap])
         }
         (false, _) => (blend, missed),
     };
@@ -605,8 +637,40 @@ fn seat_along(
     Ok(Some((runs, Run::Open(Box::new([a, b])), Vec::new())))
 }
 
+/// A face's boundary as straight pieces at `deflection`, each with its
+/// box. A seam, walked both ways round the face, is left out: the surface
+/// runs on across it, and a line crossing it stays on the face.
+fn boundary_pieces(
+    model: &Model,
+    face: &Shape,
+    deflection: ogeom_mesh::Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Vec<(Point, Point, Aabb)>> {
+    let edges = explore(model, face, Filter::OfType(ShapeType::Edge))?;
+    let mut rim = Vec::new();
+    for edge in &edges {
+        if edges.iter().filter(|e| e.node() == edge.node()).count() > 1 {
+            continue;
+        }
+        let line = ogeom_mesh::polyline_of_edge(model, edge, deflection, tol)?;
+        for w in line.windows(2) {
+            rim.push((w[0], w[1], Aabb::of_corners(w[0], w[1])));
+        }
+    }
+    Ok(rim)
+}
+
+/// The box a piece of a face's boundary must reach for it to cross the
+/// chord from station `i` to the next of `n` (round a loop) on `touch`.
+fn chord_box(touch: &[Point], i: usize, n: usize, deflection: ogeom_mesh::Deflection) -> Aabb {
+    let (a, b) = (touch[i], touch[(i + 1) % n]);
+    Aabb::of_corners(a, b).expanded(a.distance(b) + deflection.chord)
+}
+
 /// The march with a station added inside each gap off a face that falls
-/// between two stations on it, and `missed` with it.
+/// between two stations on it, and `missed` and `read` with it: `rims` are
+/// the faces' [`boundary_pieces`], and only stations `read` hold the side
+/// of each face the ball is on.
 ///
 /// Where the ball leaves a face and comes back between two stations the
 /// face's boundary crosses the line of contact there twice. The chord
@@ -623,15 +687,17 @@ fn seat_along(
 fn seated_in_gaps(
     model: &Model,
     faces: [&Shape; 2],
+    rims: &[Vec<(Point, Point, Aabb)>; 2],
     hosts: &Hosts,
     guide: &Curve,
     radius: f64,
     blend: MarchedBlend,
     missed: [Vec<bool>; 2],
+    read: Vec<bool>,
     period: Option<f64>,
     deflection: ogeom_mesh::Deflection,
     tol: Tolerances,
-) -> OgeomResult<(MarchedBlend, [Vec<bool>; 2])> {
+) -> OgeomResult<(MarchedBlend, [Vec<bool>; 2], Vec<bool>)> {
     const CHUNK: usize = 32;
     let n = blend.len();
     let pairs = if blend.stopped == BlendStop::Closed {
@@ -649,20 +715,11 @@ fn seated_in_gaps(
         } else {
             &blend.touch_second
         };
-        let mut rim = Vec::new();
-        for edge in explore_unique(model, face, ShapeType::Edge)? {
-            let line = ogeom_mesh::polyline_of_edge(model, &edge, deflection, tol)?;
-            for w in line.windows(2) {
-                rim.push((w[0], w[1], Aabb::of_corners(w[0], w[1])));
-            }
-        }
+        let rim = &rims[f];
         if rim.is_empty() {
             continue;
         }
-        let strip = |i: usize| {
-            let (a, b) = (touch[i], touch[(i + 1) % n]);
-            Aabb::of_corners(a, b).expanded(a.distance(b) + deflection.chord)
-        };
+        let strip = |i: usize| chord_box(touch, i, n, deflection);
         // The pairs boxed in chunks, so a stretch of the boundary is tested
         // against a chunk before its pairs.
         let chunks: Vec<Aabb> = (0..pairs)
@@ -778,7 +835,7 @@ fn seated_in_gaps(
         }
     }
     if added.is_empty() {
-        return Ok((blend, missed));
+        return Ok((blend, missed, read));
     }
     // Each after its station, in order along the guide, both faces read
     // there.
@@ -789,6 +846,7 @@ fn seated_in_gaps(
     added.sort_by(|p, q| p.0.cmp(&q.0).then(past(p).total_cmp(&past(q))));
     let mut grown = blend;
     let mut off = missed;
+    let mut seen = read;
     for &(i, x, [p1, p2, centre]) in added.iter().rev() {
         let at = i + 1;
         grown.spine.insert(at, centre);
@@ -797,6 +855,7 @@ fn seated_in_gaps(
         grown.touch_first.insert(at, p1);
         grown.touch_second.insert(at, p2);
         grown.along.insert(at, x[4]);
+        seen.insert(at, true);
         for (f, face) in faces.iter().enumerate() {
             let p = if f == 0 { p1 } else { p2 };
             let out = ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
@@ -804,7 +863,7 @@ fn seated_in_gaps(
             off[f].insert(at, out);
         }
     }
-    Ok((grown, off))
+    Ok((grown, off, seen))
 }
 
 /// The overlaps of two faces' stretches along the guide, in the first
@@ -1651,6 +1710,11 @@ fn contact_cut(
     if cut.is_empty() {
         return Ok(None);
     }
+    // A line opened round a loop starts and ends at one point: an edge
+    // ending there is read at whichever end of the line its middle lies
+    // toward.
+    let ends = (line.point_at(domain.0, tol)?, line.point_at(domain.1, tol)?);
+    let looped = ends.0.distance(ends.1) <= tol.confusion();
     // A line that crosses the face more than once cuts it along a stretch
     // each time; each is read where it enters and leaves the face. Edges
     // that meet end to end on the face, the line crossing the face's seam,
@@ -1659,9 +1723,21 @@ fn contact_cut(
     for edge in cut {
         let (cut_curve, cut_range) = edge_curve(model, &edge, tol)?;
         let mut span = [0.0; 2];
+        let mut closing = [false; 2];
         for (k, t) in [cut_range.0, cut_range.1].into_iter().enumerate() {
             let p = cut_curve.point_at(t, tol)?;
             span[k] = project_on_curve(&line, p, 512, tol)?.parameter;
+            closing[k] = looped && p.distance(ends.0) <= target.max(tol.confusion());
+        }
+        if closing[0] != closing[1] {
+            let middle = cut_curve.point_at(f64::midpoint(cut_range.0, cut_range.1), tol)?;
+            let middle = project_on_curve(&line, middle, 512, tol)?.parameter;
+            let (k, other) = if closing[0] {
+                (0, span[1])
+            } else {
+                (1, span[0])
+            };
+            span[k] = if middle < other { domain.0 } else { domain.1 };
         }
         read.push((edge, (span[0].min(span[1]), span[0].max(span[1]))));
     }
