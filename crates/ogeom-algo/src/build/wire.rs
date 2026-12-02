@@ -1,0 +1,344 @@
+//! Polygons and wires, and how a wire closes and turns.
+
+use super::*;
+
+/// Build a wire of straight segments through a sequence of points.
+///
+/// `closed` adds a final segment back to the first point, and does it by
+/// naming the *first vertex again* rather than making a coincident second one,
+/// which is what keeps the wire closed under [`is_wire_closed`] rather than
+/// merely looking closed.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if there are fewer
+/// than two points, fewer than three for a closed polygon, if consecutive
+/// points coincide within tolerance (a zero-length edge is not an edge), or if
+/// a closed polygon's ends do not meet.
+pub fn make_polygon(
+    model: &mut Model,
+    points: &[Point],
+    closed: bool,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let least = if closed { 3 } else { 2 };
+    if points.len() < least {
+        ogeom_bail!(
+            Construction,
+            "a {} polygon needs at least {least} points, got {}",
+            if closed { "closed" } else { "open" },
+            points.len()
+        );
+    }
+    for i in 1..points.len() {
+        if points[i].is_equal(points[i - 1], tol) {
+            ogeom_bail!(
+                Construction,
+                "points {} and {i} coincide, so the edge between them has no \
+                 length",
+                i - 1
+            );
+        }
+    }
+    // Whether or not `closed` was asked for. A caller that repeated the first
+    // point at the end wants a loop, and building it as written would give the
+    // wire two vertices in the same place, which every later boundary walk
+    // treats as a gap that happens to be zero wide. `closed` produces the loop
+    // by naming the first vertex again, which is the thing that actually
+    // closes.
+    if points[0].is_equal(points[points.len() - 1], tol) {
+        ogeom_bail!(
+            Construction,
+            "the first and last points coincide; pass `closed` and drop the \
+             repeat, or the wire gets two vertices in one place rather than a \
+             closed loop"
+        );
+    }
+
+    let mut vertices: Vec<Shape> = Vec::with_capacity(points.len());
+    for point in points {
+        vertices.push(model.add_vertex(VertexData::new_in(*point, tol)));
+    }
+
+    let mut edges = Vec::with_capacity(points.len());
+    let segments = if closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    for i in 0..segments {
+        let (from, to) = (points[i], points[(i + 1) % points.len()]);
+        let curve: Curve = ogeom_geom::LineCurve::segment(from, to, tol)?.into();
+        edges.push(
+            make_edge_between(
+                model,
+                curve,
+                (0.0, from.distance(to)),
+                &vertices[i],
+                // The closing segment names the first vertex again rather than
+                // a second one at the same place.
+                &vertices[(i + 1) % points.len()],
+                tol,
+            )?
+            .shape,
+        );
+    }
+    make_wire(model, &edges, tol)
+}
+
+/// The plane a shape lies in, if it lies in one.
+///
+/// Fitted to the shape's geometry and then *checked*: the fit always produces a
+/// plane, and the answer is only useful if every sample is within tolerance of
+/// it. `None` means the shape is not planar, which is a fact about the shape
+/// rather than a failure.
+///
+/// Curved edges are sampled along their length, not only at their ends. A
+/// circular arc's endpoints lie in a great many planes that the arc does not.
+///
+/// # Errors
+///
+/// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle fails to
+/// resolve.
+pub fn find_plane(
+    model: &Model,
+    shape: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_math::Plane>> {
+    let points = sample_shape(model, shape, tol)?;
+    if points.len() < 3 {
+        return Ok(None);
+    }
+    let Some((centroid, normal)) = crate::measure::least_squares_plane(&points, tol) else {
+        return Ok(None);
+    };
+    // Fitting always yields a plane. Whether the shape is *in* it is the
+    // question, and it is answered by measuring, not by having fitted.
+    let reach = tol.confusion().max(
+        points
+            .iter()
+            .map(|p| normal.dot_vector(*p - centroid).abs())
+            .fold(0.0_f64, f64::max),
+    );
+    if reach > tol.confusion() {
+        return Ok(None);
+    }
+    Ok(Some(ogeom_math::Plane::new(ogeom_math::Frame::about(
+        centroid, normal,
+    ))))
+}
+
+/// Points along a shape's geometry: every vertex, and every curved edge sampled
+/// along its length.
+fn sample_shape(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<Point>> {
+    /// Enough to catch a curve leaving a candidate plane, without the cost of a
+    /// real discretization; this is a yes-or-no question, not a mesh.
+    const ALONG_EDGE: usize = 8;
+
+    let mut points = Vec::new();
+    for vertex in ogeom_topo::explore_unique(model, shape, ShapeType::Vertex)? {
+        if let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) {
+            points.push(vertex.transform(model.datums())?.apply(data.point));
+        }
+    }
+    for edge in ogeom_topo::explore_unique(model, shape, ShapeType::Edge)? {
+        let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+            continue;
+        };
+        let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+            continue;
+        };
+        let Some(geometry) = model.geometry().curve(*curve) else {
+            continue;
+        };
+        if geometry.kind() == ogeom_geom::CurveKind::Line {
+            continue;
+        }
+        let placement = edge.transform(model.datums())?;
+        for i in 1..ALONG_EDGE {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64 / ALONG_EDGE as f64;
+            let at = range.0 + (range.1 - range.0) * t;
+            points.push(placement.apply(geometry.point_at(at, tol)?));
+        }
+    }
+    Ok(points)
+}
+
+/// Build a wire from edges that meet end to end.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a child is not
+/// an edge, the list is empty, or consecutive edges do not share a vertex.
+pub fn make_wire(model: &mut Model, edges: &[Shape], tol: Tolerances) -> OgeomResult<Built> {
+    if edges.is_empty() {
+        ogeom_bail!(Construction, "a wire needs at least one edge");
+    }
+    check_connected(model, edges, tol)?;
+
+    let wire = model.add_wire(edges)?;
+    let mut history = History::new();
+    for edge in edges {
+        // The edges are not consumed: they are shared, and an edge between two
+        // faces belongs to both wires. Reporting them modified into the wire
+        // would claim the edge ceased to exist.
+        history.generate(edge, wire.clone());
+    }
+    Ok(Built::new(wire, history))
+}
+
+/// Verify that consecutive edges share a vertex.
+fn check_connected(model: &Model, edges: &[Shape], tol: Tolerances) -> OgeomResult<()> {
+    let mut ends: Vec<Option<(Shape, Shape)>> = Vec::with_capacity(edges.len());
+    for edge in edges {
+        ends.push(edge_vertices(model, edge)?);
+    }
+    for i in 0..edges.len().saturating_sub(1) {
+        let (Some((_, end)), Some((next_start, _))) = (&ends[i], &ends[i + 1]) else {
+            // An unbounded edge cannot be shown to join anything, and pretending
+            // otherwise is worse than saying so.
+            ogeom_bail!(
+                Construction,
+                "edge {i} or {} has no bounding vertices, so the wire cannot be \
+                 shown to connect",
+                i + 1
+            );
+        };
+        if !end.is_same(next_start)
+            && !model.same_position(end, next_start, tol)?
+            && !one_point(model, end, next_start, tol)?
+        {
+            if diag::enabled(Channel::Wire)
+                && let (Some(a), Some(b)) = (
+                    model.node(end).and_then(|n| n.data().as_vertex().cloned()),
+                    model
+                        .node(next_start)
+                        .and_then(|n| n.data().as_vertex().cloned()),
+                )
+            {
+                ogeom_core::diag!(
+                    Channel::Wire,
+                    "WIRE GAP: {:?} (tol {:.2e}) vs {:?} (tol {:.2e}), gap {:.3e}",
+                    a.point,
+                    a.tolerance.get(),
+                    b.point,
+                    b.tolerance.get(),
+                    a.point.distance(b.point)
+                );
+            }
+            ogeom_bail!(
+                Construction,
+                "edge {i} ends where edge {} does not begin; a wire whose edges \
+                 do not meet leaves a gap in every face built on it",
+                i + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether a wire's walk returns to where it starts: its last edge, in
+/// traversal order, ends at its first edge's start. The answer is the same
+/// for a wire and its reverse.
+///
+/// # Errors
+///
+/// As [`edge_vertices`].
+pub fn is_wire_closed(model: &Model, wire: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    let edges = model.ordered_children_of(wire)?;
+    let (Some(first), Some(last)) = (edges.first(), edges.last()) else {
+        return Ok(false);
+    };
+    let (Some((start, _)), Some((_, end))) =
+        (edge_vertices(model, first)?, edge_vertices(model, last)?)
+    else {
+        return Ok(false);
+    };
+    Ok(start.is_same(&end)
+        || model.same_position(&start, &end, tol)?
+        || one_point(model, &start, &end, tol)?)
+}
+
+/// Whether two occurrences of one vertex node land on one point: a vertex
+/// on a revolution's axis, turned, is itself under another placement.
+pub(crate) fn one_point(model: &Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    if a.node() != b.node() {
+        return Ok(false);
+    }
+    let Some(data) = model.node(a).and_then(|n| n.data().as_vertex()) else {
+        return Ok(false);
+    };
+    let pa = a.transform(model.datums())?.apply(data.point);
+    let pb = b.transform(model.datums())?.apply(data.point);
+    Ok(pa.distance(pb) <= data.tolerance.get().max(tol.confusion()))
+}
+
+/// A fresh wire walking `wire`'s edges the other way round.
+pub(crate) fn walked_back(model: &mut Model, wire: &Shape, tol: Tolerances) -> OgeomResult<Shape> {
+    let edges = model.ordered_children_of(&wire.reversed())?;
+    Ok(make_wire(model, &edges, tol)?.shape)
+}
+
+/// How a wire turns about `axis`: twice the area it encloses projected
+/// square to the axis, signed by the right-hand rule, from points sampled
+/// along its edges in traversal order.
+pub(crate) fn wire_turn(
+    model: &Model,
+    wire: &Shape,
+    axis: ogeom_math::Vector,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    edges_turn(model, &model.ordered_children_of(wire)?, axis, tol)
+}
+
+/// How a closed walk of edge occurrences turns about `axis`: twice the
+/// area it encloses projected square to the axis, signed by the right-hand
+/// rule, from points sampled along the edges in traversal order. Positive
+/// for a ring walked counter-clockwise about `axis`.
+///
+/// # Errors
+///
+/// As the model's placements and the curves' evaluation.
+pub fn edges_turn(
+    model: &Model,
+    edges: &[Shape],
+    axis: ogeom_math::Vector,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    let mut points: Vec<ogeom_math::Point> = Vec::new();
+    for edge in edges {
+        let Some(EdgeRepr::Curve3d { curve, range, .. }) = model
+            .node(edge)
+            .and_then(|n| n.data().as_edge())
+            .and_then(|d| d.curve3d())
+        else {
+            continue;
+        };
+        let Some(geometry) = model.geometry().curve(*curve) else {
+            continue;
+        };
+        let placement = edge.transform(model.datums())?;
+        const SAMPLES: u32 = 16;
+        for k in 0..SAMPLES {
+            let f = f64::from(k) / f64::from(SAMPLES);
+            let t = if edge.orientation() == ogeom_topo::Orientation::Reversed {
+                range.1 + (range.0 - range.1) * f
+            } else {
+                range.0 + (range.1 - range.0) * f
+            };
+            points.push(placement.apply(geometry.point_at(t, tol)?));
+        }
+    }
+    // About the walk's own first point: the sum is the same about any
+    // point, and about one far off it is a difference of huge products.
+    let Some(&anchor) = points.first() else {
+        return Ok(0.0);
+    };
+    let mut newell = ogeom_math::Vector::ZERO;
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()]);
+        newell += (a - anchor).cross(b - anchor);
+    }
+    Ok(newell.dot(axis))
+}
