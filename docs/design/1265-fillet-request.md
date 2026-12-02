@@ -216,6 +216,8 @@ Also:
   `RadiusLaw`, `RoundProfile`, `Setbacks`, `BlendRefusal`, `BlendLimit`,
   `LawStation` and the `LIMIT_*` constants. `BlendRefusal::edges` indexes the
   request's edges in the order they were added, with chains flattened.
+  (#1418 later added `BlendRefusal::culprits` and made the struct
+  `#[non_exhaustive]`.)
 
 ### How the old readings map onto the request
 
@@ -228,7 +230,7 @@ Also:
 | `_variable` (laws) | `BlendSection::RoundLaw` on `.chain(..)`. `fillet_edge_variable(e, a, b)` is `RoundLaw(RadiusLaw::Linear { start: a, end: b })` on that edge |
 | `_distances` | `BlendSection::RoundDistances`, `DistanceLaws`, or `Chamfer::Distances` / `Chamfer::Angle` |
 | `_with` (per-edge sizes) | one `.edge(e, section)` per edge |
-| `_checked` | `.build_checked(..)`: every refused edge, read in order (#1240) |
+| `_checked` | `.build_checked(..)`: every refused edge, read in order (#1240), in `BlendRefusal::edges`; the edges the old prefix calls named, sorted, in `BlendRefusal::culprits` (#1418) |
 | `_partial` | `.build_partial(..)` |
 | `largest_*`, `blend_limit`, `blend_seat` | `.largest(..)`, `.limit(..)`, `.seat(..)` with a `Vary` |
 
