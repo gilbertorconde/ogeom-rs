@@ -1,9 +1,9 @@
 //! Tangent propagation: the edges a blend picked on one edge runs on to.
 
-use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
+use ogeom_core::{FastMap, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Point, Vector};
-use ogeom_topo::{Model, NodeData, Shape, ShapeType, explore_unique};
+use ogeom_topo::{Filter, Model, NodeData, SameKey, Shape, ShapeType, explore, explore_unique};
 
 /// The widest turn, in radians, at which two edges meeting at a vertex
 /// still run on as one tangent chain by default: one degree (ADR 0001,
@@ -110,16 +110,22 @@ pub fn tangent_chain_with(
         );
     }
     let all = explore_unique(model, solid, ShapeType::Edge)?;
-    let mut ends: Vec<Vec<End>> = all
+    let ends: Vec<Vec<End>> = all
         .iter()
         .map(|e| edge_ends(model, e, tol))
         .collect::<OgeomResult<_>>()?;
-    let cos = angle.cos();
-    if rules.through_fading {
-        for (edge, ends) in all.iter().zip(&mut ends) {
-            mark_fading(model, solid, edge, ends, cos, tol)?;
+    // The edges with an end at each vertex, in edge order.
+    let mut at_vertex: FastMap<u32, Vec<usize>> = FastMap::default();
+    for (j, mine) in ends.iter().enumerate() {
+        for end in mine {
+            let list = at_vertex.entry(end.vertex).or_default();
+            if list.last() != Some(&j) {
+                list.push(j);
+            }
         }
     }
+    let cos = angle.cos();
+    let mut fading = Fading::new(all.len());
     let mut taken = vec![false; all.len()];
     let mut chain: Vec<Shape> = Vec::with_capacity(edges.len());
     let mut queue: Vec<usize> = Vec::new();
@@ -136,24 +142,41 @@ pub fn tangent_chain_with(
             queue.push(i);
         }
     }
+    let mut candidates: Vec<usize> = Vec::new();
     let mut next = 0;
     while next < queue.len() {
         let i = queue[next];
         next += 1;
-        for (j, theirs) in ends.iter().enumerate() {
+        candidates.clear();
+        for a in &ends[i] {
+            candidates.extend(at_vertex.get(&a.vertex).into_iter().flatten());
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        for &j in &candidates {
             if taken[j] {
                 continue;
             }
-            let meets = ends[i].iter().any(|a| {
-                theirs.iter().any(|b| {
+            let mut meets = false;
+            'pairs: for (ka, a) in ends[i].iter().enumerate() {
+                for (kb, b) in ends[j].iter().enumerate() {
+                    if a.vertex != b.vertex || a.at.distance(b.at) > a.reach.max(b.reach) {
+                        continue;
+                    }
                     let turn = a.leaving.dot(b.leaving);
-                    a.vertex == b.vertex
-                        && a.at.distance(b.at) <= a.reach.max(b.reach)
-                        && (-turn >= cos
-                            || (rules.through_cusps && turn >= cos)
-                            || (a.fades && b.fades))
-                })
-            });
+                    if -turn >= cos || (rules.through_cusps && turn >= cos) {
+                        meets = true;
+                        break 'pairs;
+                    }
+                    if rules.through_fading
+                        && fading.fades(model, solid, &all, &ends, i, ka, cos, tol)?
+                        && fading.fades(model, solid, &all, &ends, j, kb, cos, tol)?
+                    {
+                        meets = true;
+                        break 'pairs;
+                    }
+                }
+            }
             if meets {
                 taken[j] = true;
                 chain.push(all[j].clone());
@@ -164,52 +187,115 @@ pub fn tangent_chain_with(
     Ok(chain)
 }
 
-/// Marks the ends of `edge` where its crease fades: its two faces' outward
-/// normals agree within the angle of cosine `cos` at the end, and disagree
-/// somewhere inside the edge. An edge with other than two faces, or with
-/// one face on both sides (a seam), has no crease to fade.
-fn mark_fading(
-    model: &Model,
-    solid: &Shape,
-    edge: &Shape,
-    ends: &mut [End],
-    cos: f64,
-    tol: Tolerances,
-) -> OgeomResult<()> {
-    if ends.is_empty() {
-        return Ok(());
-    }
-    let faces = ogeom_topo::ancestors_of(model, solid, edge, ShapeType::Face)?;
-    let [f, g] = faces.as_slice() else {
-        return Ok(());
-    };
-    if f.is_same(g) {
-        return Ok(());
-    }
-    let agree = |p: Point| -> OgeomResult<Option<bool>> {
-        let (Some(n), Some(m)) = (outward(model, f, p, tol)?, outward(model, g, p, tol)?) else {
-            return Ok(None);
-        };
-        Ok(Some(n.dot(m) >= cos))
-    };
-    let Ok((curve, (s, t))) = crate::support::edge_curve(model, edge, tol) else {
-        return Ok(());
-    };
-    let mut creased = false;
-    for k in 1..8 {
-        let p = curve.point_at(s + (t - s) * f64::from(k) / 8.0, tol)?;
-        if agree(p)? == Some(false) {
-            creased = true;
-            break;
+/// Which ends of a solid's edges have a fading crease, each part worked
+/// out the first time the walk needs it.
+struct Fading {
+    /// Each edge's faces, by index into the solid's edges, gathered in one
+    /// pass over the solid the first time any end is asked about.
+    faces: Option<Vec<Vec<Shape>>>,
+    /// Per edge, whether its two faces' normals agree at each of its ends.
+    agree: Vec<[Option<bool>; 2]>,
+    /// Per edge, whether its two faces' normals disagree somewhere inside.
+    creased: Vec<Option<bool>>,
+}
+
+impl Fading {
+    fn new(edges: usize) -> Self {
+        Self {
+            faces: None,
+            agree: vec![[None; 2]; edges],
+            creased: vec![None; edges],
         }
     }
-    if !creased {
-        return Ok(());
+
+    /// Whether the crease of edge `i` of `all` fades at its end `k`: its
+    /// two faces' outward normals agree within the angle of cosine `cos`
+    /// there, and disagree somewhere inside the edge. An edge with other
+    /// than two faces, or with one face on both sides (a seam), has no
+    /// crease to fade. The end is tested first, the inside only where the
+    /// end agrees.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the walk's own state, passed down rather than captured"
+    )]
+    fn fades(
+        &mut self,
+        model: &Model,
+        solid: &Shape,
+        all: &[Shape],
+        ends: &[Vec<End>],
+        i: usize,
+        k: usize,
+        cos: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<bool> {
+        if self.agree[i][k] == Some(false) || self.creased[i] == Some(false) {
+            return Ok(false);
+        }
+        if self.faces.is_none() {
+            self.faces = Some(faces_of_edges(model, solid, all)?);
+        }
+        let faces = self.faces.as_ref().map_or(&[][..], |f| f[i].as_slice());
+        let [f, g] = faces else {
+            self.creased[i] = Some(false);
+            return Ok(false);
+        };
+        if f.is_same(g) {
+            self.creased[i] = Some(false);
+            return Ok(false);
+        }
+        let agree = |p: Point| -> OgeomResult<Option<bool>> {
+            let (Some(n), Some(m)) = (outward(model, f, p, tol)?, outward(model, g, p, tol)?)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(n.dot(m) >= cos))
+        };
+        if self.agree[i][k].is_none() {
+            self.agree[i][k] = Some(agree(ends[i][k].at)? == Some(true));
+        }
+        if self.agree[i][k] == Some(false) {
+            return Ok(false);
+        }
+        if self.creased[i].is_none() {
+            let mut creased = false;
+            if let Ok((curve, (s, t))) = crate::support::edge_curve(model, &all[i], tol) {
+                for step in 1..8 {
+                    let p = curve.point_at(s + (t - s) * f64::from(step) / 8.0, tol)?;
+                    if agree(p)? == Some(false) {
+                        creased = true;
+                        break;
+                    }
+                }
+            }
+            self.creased[i] = Some(creased);
+        }
+        Ok(self.creased[i] == Some(true))
     }
-    for end in ends {
-        end.fades = agree(end.at)? == Some(true);
+}
+
+/// The faces of `solid` holding each edge of `all`, a face listed once per
+/// time it appears in the solid.
+fn faces_of_edges(model: &Model, solid: &Shape, all: &[Shape]) -> OgeomResult<Vec<Vec<Shape>>> {
+    let index: FastMap<SameKey, usize> = all
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (SameKey(e.clone()), i))
+        .collect();
+    let mut out = vec![Vec::new(); all.len()];
+    let mut seen = Vec::new();
+    for face in explore(model, solid, Filter::OfType(ShapeType::Face))? {
+        seen.clear();
+        for edge in explore(model, &face, Filter::OfType(ShapeType::Edge))? {
+            if let Some(&i) = index.get(&SameKey(edge))
+                && !seen.contains(&i)
+            {
+                seen.push(i);
+                out[i].push(face.clone());
+            }
+        }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// `face`'s outward normal at the point of it nearest `p`.
@@ -226,14 +312,12 @@ fn outward(model: &Model, face: &Shape, p: Point, tol: Tolerances) -> OgeomResul
 
 /// An end of an edge: the vertex there, its point, the unit direction the
 /// edge leaves the vertex in, and how far apart two ends at one vertex may
-/// stand (the vertex's tolerance), and whether the edge's crease fades
-/// there (set only under [`ChainRules::through_fading`]).
+/// stand (the vertex's tolerance).
 struct End {
     vertex: u32,
     at: Point,
     leaving: Vector,
     reach: f64,
-    fades: bool,
 }
 
 /// `edge`'s ends, placed in the world; none for an edge with no curve, a
@@ -277,7 +361,6 @@ fn edge_ends(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Vec<En
             at,
             leaving: d / length,
             reach,
-            fades: false,
         });
     }
     Ok(out)
