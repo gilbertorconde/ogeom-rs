@@ -63,7 +63,10 @@ pub struct PlanarFaces {
 /// holes meeting): that face's boundary would meet itself.
 ///
 /// Containment, crossing and orientation are decided on the exact curves,
-/// never on samples of them: see the module documentation.
+/// never on samples of them: see the module documentation. Each edge's
+/// image covers the edge's own parameter range however narrow it is: a
+/// short arc of a very large circle spans less than the parametric
+/// confusion of its angle and is still read whole.
 ///
 /// # Errors
 ///
@@ -306,7 +309,16 @@ fn ring_of(
                 "wire {i}: edge {k}'s curve has no exact image in the plane"
             );
         };
-        let curve2 = windowed(image, range, tol)?;
+        let curve2 = match windowed(image, range, tol) {
+            Ok(curve2) => curve2,
+            Err(e) => ogeom_bail!(
+                Construction,
+                "wire {i}: edge {k}'s image in the plane cannot be trimmed to its \
+                 range [{}, {}]: {e}",
+                range.0,
+                range.1
+            ),
+        };
         let ends = [
             curve2.point_at(range.0, tol)?,
             curve2.point_at(range.1, tol)?,
@@ -409,7 +421,7 @@ fn windowed(image: PlanarCurve, range: (f64, f64), tol: Tolerances) -> OgeomResu
     if range.0 <= lo + tol.parametric() && range.1 >= hi - tol.parametric() {
         return Ok(basis);
     }
-    Ok(Trimmed2d::new(basis, range.0, range.1, tol)?.into())
+    Ok(Trimmed2d::spanning(basis, range.0, range.1, tol)?.into())
 }
 
 /// Half the integral of `(P - anchor) x P'` along `piece` from `range.0` to
