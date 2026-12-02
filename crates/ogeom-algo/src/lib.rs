@@ -149,7 +149,7 @@ pub use sphere_chart::{POLE_MARGIN, Recharted, rechart_clear_of_poles};
 // of the other operand, and how near a pole may come before they are.
 #[doc(hidden)]
 pub use sphere_chart::{TOUCHING as POLE_TOUCHING, turned as operands_clear_of_poles};
-pub use sweep::{make_prism, make_prism_tapered, make_revolution};
+pub use sweep::{make_prism, make_prism_tapered, make_revolution, sweep_each_face};
 pub use text::make_text;
 pub use thickness::{Thickness, thickness, thickness_of_shape};
 pub use tight::{extent_along, face_bounds, tight_bounds};

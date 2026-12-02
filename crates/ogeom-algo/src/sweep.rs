@@ -39,6 +39,7 @@ use crate::history::{Built, History};
 
 mod regions;
 use regions::Walls;
+pub use regions::sweep_each_face;
 
 /// Roles a sweep assigns.
 pub mod roles {

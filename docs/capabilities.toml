@@ -775,27 +775,34 @@ tests = ["crates/ogeom-algo/src/primitive.rs", "crates/ogeom/tests/facade/built_
 
 [[capability]]
 id = "algo.multiface-sweeps"
-title = "Prisms and revolutions of a profile of several faces sharing edges, a solid per face glued on shared walls"
+title = "Prisms, revolutions and helical sweeps of a profile of several faces sharing edges, a solid per face glued on shared walls"
 crate = "ogeom-algo"
 verdict = "partial"
-restriction = """`make_prism` and `make_revolution` take a shell or compound of \
-planar faces in one plane (for a revolution, a plane through the axis with \
-every face on one side): each face sweeps a solid of its own, an edge two \
-faces share sweeps one wall held by both solids from opposite sides, and \
-the solids glued that way come back as a compsolid (side by side in a \
-compound where some share no wall, faces touching at isolated points \
-among them, whether or not they share a vertex there). `outer_solid` makes \
-the compsolid one solid without its inner walls. Refused: faces out of one \
-plane, boundaries that cross inside an edge of each or run along each other \
-without sharing their edges (an edge not split where another runs on along \
-it), one face holding part of another, a revolution's faces on both sides of the axis. Not yet \
-taken by `make_revolution_until`, `make_helical_sweep` or \
-`make_pipe_shell_with`, which sweep one face."""
+restriction = """`make_prism`, `make_revolution` and `make_helical_sweep` take a \
+shell or compound of planar faces in one plane (for a turn about an axis, \
+every face on one side of it): each face sweeps a solid of its own, an edge \
+two faces share sweeps one wall held by both solids from opposite sides, \
+and the solids glued that way come back as a compsolid (side by side in a \
+compound where some share no wall, faces touching at isolated points among \
+them, whether or not they share a vertex there). `sweep_each_face` does the \
+same for any sweep of one face, gluing the walls of a shared edge where \
+they coincide. `outer_solid` makes the compsolid one solid without its \
+inner walls. Refused: faces out of one plane, boundaries that cross inside \
+an edge of each or run along each other without sharing their edges (an \
+edge not split where another runs on along it), one face holding part of \
+another, faces on both sides of the axis, and a shared edge whose walls do \
+not coincide. Not yet taken by `make_revolution_until`, \
+`make_pipe_shell_with`, `make_prism_tapered` or `make_prism_until`, which \
+sweep one face."""
 symbols = [
     "ogeom_algo::make_prism", "ogeom_algo::make_revolution",
     "ogeom_algo::outer_solid", "ogeom_algo::make_compsolid",
+    "ogeom_algo::sweep_each_face", "ogeom_offset::make_helical_sweep",
 ]
-tests = ["crates/ogeom-algo/tests/algo/multiface_sweep.rs"]
+tests = [
+    "crates/ogeom-algo/tests/algo/multiface_sweep.rs",
+    "crates/ogeom-offset/tests/offset/multiface.rs",
+]
 
 [[capability]]
 id = "geom.adaptors"

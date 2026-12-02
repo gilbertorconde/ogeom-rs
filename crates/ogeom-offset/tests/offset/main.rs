@@ -6,6 +6,7 @@ mod draft;
 mod filling_n;
 mod frames_match_pipe;
 mod middle;
+mod multiface;
 mod open_chain;
 mod open_wire_corners;
 mod open_wire_ring;

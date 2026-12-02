@@ -1,0 +1,325 @@
+//! The offset sweeps of a profile of several planar faces, against closed
+//! forms and each face swept alone: faces apart sweep into separate
+//! solids, and an edge two faces share sweeps walls both solids hold, once
+//! from each side.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+
+use core::f64::consts::TAU;
+
+use ogeom_algo::{Built, make_compound, make_edge_between, make_face, make_shell, make_wire};
+use ogeom_core::{FastMap, Tolerances};
+use ogeom_geom::{LineCurve, PlaneSurface, SurfaceGeometry};
+use ogeom_math::{Axis, Direction, Frame, Plane, Point, Vector};
+use ogeom_mesh::Deflection;
+use ogeom_topo::{Filter, Model, Shape, ShapeType, explore, explore_unique};
+
+const T: Tolerances = Tolerances::millimetres();
+
+/// Corners of one plane joined by edges that each pair of corners holds
+/// once, however many faces walk it.
+struct Sketch {
+    frame: Frame,
+    corners: Vec<Point>,
+    vertices: Vec<Shape>,
+    edges: FastMap<(usize, usize), Shape>,
+}
+
+impl Sketch {
+    fn new(model: &mut Model, frame: Frame, corners: &[(f64, f64)]) -> Self {
+        let corners: Vec<Point> = corners
+            .iter()
+            .map(|&(u, v)| frame.origin() + frame.x().vector() * u + frame.y().vector() * v)
+            .collect();
+        let vertices = corners
+            .iter()
+            .map(|&p| ogeom_algo::make_vertex(model, p).shape)
+            .collect();
+        Self {
+            frame,
+            corners,
+            vertices,
+            edges: FastMap::default(),
+        }
+    }
+
+    fn edge(&mut self, model: &mut Model, a: usize, b: usize) -> Shape {
+        if let Some(edge) = self.edges.get(&(a, b)) {
+            return edge.clone();
+        }
+        if let Some(edge) = self.edges.get(&(b, a)) {
+            return edge.reversed();
+        }
+        let (from, to) = (self.corners[a], self.corners[b]);
+        let length = (to - from).magnitude();
+        let line = LineCurve::over(
+            Axis {
+                location: from,
+                direction: Direction::new(to - from, T).unwrap(),
+            },
+            0.0,
+            length,
+        )
+        .unwrap();
+        let edge = make_edge_between(
+            model,
+            line.into(),
+            (0.0, length),
+            &self.vertices[a],
+            &self.vertices[b],
+            T,
+        )
+        .unwrap()
+        .shape;
+        self.edges.insert((a, b), edge.clone());
+        edge
+    }
+
+    fn face(&mut self, model: &mut Model, ring: &[usize]) -> Shape {
+        let edges: Vec<Shape> = (0..ring.len())
+            .map(|i| self.edge(model, ring[i], ring[(i + 1) % ring.len()]))
+            .collect();
+        let wire = make_wire(model, &edges, T).unwrap().shape;
+        let surface: SurfaceGeometry =
+            PlaneSurface::over(Plane::new(self.frame), (-50.0, 50.0), (-50.0, 50.0))
+                .unwrap()
+                .into();
+        make_face(model, surface, &[wire], T).unwrap().shape
+    }
+
+    fn shared(&self, a: usize, b: usize) -> Shape {
+        self.edges
+            .get(&(a, b))
+            .or_else(|| self.edges.get(&(b, a)))
+            .unwrap()
+            .clone()
+    }
+}
+
+/// The xz plane, faces on it facing -y.
+fn xz() -> Frame {
+    Frame::new(Point::ORIGIN, -Direction::Y, Direction::X, T).unwrap()
+}
+
+/// Two unit squares on the xz plane, z from 0 to 1: x from `a` to `a + 1`
+/// and from `b` to `b + 1`. With `b = a + 1` they share the edge x = b.
+fn two_squares(model: &mut Model, a: f64, b: f64) -> (Sketch, Shape, Shape) {
+    let mut corners = vec![(a, 0.0), (a + 1.0, 0.0), (a + 1.0, 1.0), (a, 1.0)];
+    let shared = (b - a - 1.0).abs() < 1e-12;
+    if shared {
+        corners.extend([(b + 1.0, 0.0), (b + 1.0, 1.0)]);
+    } else {
+        corners.extend([(b, 0.0), (b + 1.0, 0.0), (b + 1.0, 1.0), (b, 1.0)]);
+    }
+    let mut sketch = Sketch::new(model, xz(), &corners);
+    let left = sketch.face(model, &[0, 1, 2, 3]);
+    let right = if shared {
+        sketch.face(model, &[1, 4, 5, 2])
+    } else {
+        sketch.face(model, &[4, 5, 6, 7])
+    };
+    (sketch, left, right)
+}
+
+fn volume(model: &Model, shape: &Shape) -> f64 {
+    ogeom_algo::volume_properties(model, shape, Deflection::for_tolerances(T), T)
+        .unwrap()
+        .mass
+}
+
+fn assert_valid(model: &Model, shape: &Shape) {
+    let diagnosis = ogeom_algo::check(model, shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+}
+
+/// The solid `face` generated.
+fn solid_of(model: &Model, built: &Built, face: &Shape) -> Shape {
+    built
+        .history
+        .generated(face)
+        .iter()
+        .find(|s| model.kind_of(s).unwrap() == ShapeType::Solid)
+        .unwrap()
+        .clone()
+}
+
+/// The faces among what `edge` generated.
+fn walls_of(model: &Model, built: &Built, edge: &Shape) -> Vec<Shape> {
+    built
+        .history
+        .generated(edge)
+        .iter()
+        .filter(|s| model.kind_of(s).unwrap() == ShapeType::Face)
+        .cloned()
+        .collect()
+}
+
+/// Checks a sweep of two faces apart: a compound of two valid solids, each
+/// of the volume `want` gives for its face, and each face's solid as the
+/// same call on that face alone gives.
+fn check_apart(
+    model: &mut Model,
+    built: &Built,
+    faces: [&Shape; 2],
+    want: [f64; 2],
+    bound: f64,
+    alone: impl Fn(&mut Model, &Shape) -> Built,
+    name: &str,
+) {
+    assert_eq!(model.kind_of(&built.shape).unwrap(), ShapeType::Compound);
+    assert_valid(model, &built.shape);
+    assert_eq!(
+        explore(model, &built.shape, Filter::OfType(ShapeType::Solid))
+            .unwrap()
+            .len(),
+        2
+    );
+    for (face, want) in faces.into_iter().zip(want) {
+        let solid = solid_of(model, built, face);
+        assert_valid(model, &solid);
+        let v = volume(model, &solid);
+        let single = alone(model, face);
+        let v_alone = volume(model, &single.shape);
+        eprintln!("{name}, apart: {v} (alone {v_alone}) against {want}");
+        assert!((v - want).abs() <= bound * want, "{v} against {want}");
+        assert!(
+            (v - v_alone).abs() <= 1e-9 * want,
+            "{v} against {v_alone} alone"
+        );
+    }
+}
+
+/// Checks a sweep of two faces sharing `shared`: one valid compsolid of
+/// two solids of the volumes `want` gives, the walls the shared edge swept
+/// held by both solids from opposite sides and by no third face, and every
+/// profile edge generating walls.
+#[allow(clippy::too_many_arguments)]
+fn check_shared(
+    model: &Model,
+    built: &Built,
+    sketch: &Sketch,
+    faces: [&Shape; 2],
+    shared: &Shape,
+    want: [f64; 2],
+    bound: f64,
+    name: &str,
+) {
+    assert_eq!(model.kind_of(&built.shape).unwrap(), ShapeType::CompSolid);
+    assert_valid(model, &built.shape);
+    let solids = [
+        solid_of(model, built, faces[0]),
+        solid_of(model, built, faces[1]),
+    ];
+    for (solid, want) in solids.iter().zip(want) {
+        assert_valid(model, solid);
+        let v = volume(model, solid);
+        eprintln!("{name}, shared edge: {v} against {want}");
+        assert!((v - want).abs() <= bound * want, "{v} against {want}");
+    }
+    let walls = walls_of(model, built, shared);
+    assert!(!walls.is_empty());
+    for wall in &walls {
+        let held: Vec<Vec<Shape>> = solids
+            .iter()
+            .map(|s| {
+                explore(model, s, Filter::OfType(ShapeType::Face))
+                    .unwrap()
+                    .into_iter()
+                    .filter(|f| f.node() == wall.node())
+                    .collect()
+            })
+            .collect();
+        assert_eq!((held[0].len(), held[1].len()), (1, 1), "a shared wall");
+        assert_ne!(held[0][0].orientation(), held[1][0].orientation());
+    }
+    // No doubled wall: the faces of the two solids less the shared walls.
+    let count = |s: &Shape| explore_unique(model, s, ShapeType::Face).unwrap().len();
+    assert_eq!(
+        count(&built.shape),
+        count(&solids[0]) + count(&solids[1]) - walls.len()
+    );
+    for edge in sketch.edges.values() {
+        assert!(
+            !walls_of(model, built, edge).is_empty(),
+            "an edge sweeps no wall"
+        );
+    }
+}
+
+/// A helical sweep's volume for a profile in a plane through the axis: by
+/// Pappus, its area times the length its centroid runs round the axis,
+/// 2 pi r per turn (the advance along the axis lies in the profile's own
+/// plane and sweeps nothing).
+fn helical_pappus(area: f64, centroid_radius: f64, turns: f64) -> f64 {
+    area * TAU * centroid_radius * turns
+}
+
+#[test]
+fn a_helical_sweep_takes_faces_apart_and_faces_sharing_an_edge() {
+    let axis = Axis {
+        location: Point::ORIGIN,
+        direction: Direction::Z,
+    };
+    let (pitch, turns) = (3.0, 1.5);
+    let sweep = |model: &mut Model, profile: &Shape| {
+        ogeom_offset::make_helical_sweep(model, profile, axis, pitch, turns, false, 0.0, T).unwrap()
+    };
+    // The walls are fitted to a hundred confusions of the screw images.
+    let bound = 1e-5;
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 6.0);
+    let profile = make_compound(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = sweep(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&a, &b],
+        [
+            helical_pappus(1.0, 3.5, turns),
+            helical_pappus(1.0, 6.5, turns),
+        ],
+        bound,
+        sweep,
+        "helical sweep",
+    );
+
+    let mut model = Model::new();
+    let (sketch, a, b) = two_squares(&mut model, 3.0, 4.0);
+    let profile = make_shell(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = sweep(&mut model, &profile);
+    check_shared(
+        &model,
+        &built,
+        &sketch,
+        [&a, &b],
+        &sketch.shared(1, 2),
+        [
+            helical_pappus(1.0, 3.5, turns),
+            helical_pappus(1.0, 4.5, turns),
+        ],
+        bound,
+        "helical sweep",
+    );
+
+    // The whole profile clears itself a turn on, not only each face.
+    let mut model = Model::new();
+    let (_, a, _) = two_squares(&mut model, 3.0, 4.0);
+    let (_, c, _) = two_squares(&mut model, 3.0, 9.0);
+    let lifted = ogeom_algo::transformed(
+        &mut model,
+        &c,
+        ogeom_math::Transform::translation(Vector::new(0.0, 0.0, 2.5)),
+    )
+    .unwrap()
+    .shape;
+    let profile = make_compound(&mut model, &[a, lifted]).unwrap().shape;
+    let err =
+        ogeom_offset::make_helical_sweep(&mut model, &profile, axis, pitch, turns, false, 0.0, T)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("meets itself"), "{err}");
+}
