@@ -732,8 +732,9 @@ pub fn make_loft_skinned(
 /// A loft's records traced per section edge (see [`traced::traced`]): each
 /// closed section's edges generate the walls they lie on and each of its
 /// vertices the rail through it; the first section's face is the start
-/// cap and the last's the end cap, each named after its own section.
-pub(super) fn traced_loft(
+/// cap and the last's the end cap, each named after its own section. A
+/// section is a wire or a closed edge; a trailing vertex is the apex.
+pub(crate) fn traced_loft(
     model: &mut Model,
     mut built: Built,
     sections: &[Shape],
@@ -742,7 +743,11 @@ pub(super) fn traced_loft(
 ) -> OgeomResult<Built> {
     let rings: Vec<&Shape> = sections
         .iter()
-        .filter(|s| model.kind_of(s).is_ok_and(|k| k == ShapeType::Wire))
+        .filter(|s| {
+            model
+                .kind_of(s)
+                .is_ok_and(|k| matches!(k, ShapeType::Wire | ShapeType::Edge))
+        })
         .collect();
     let (Some(first), Some(last)) = (rings.first().copied(), rings.last().copied()) else {
         return Ok(built);
