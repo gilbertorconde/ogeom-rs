@@ -388,3 +388,65 @@ fn a_pipe_shell_takes_faces_apart_and_faces_sharing_an_edge() {
         "pipe shell",
     );
 }
+
+#[test]
+fn a_revolution_up_to_a_face_takes_faces_apart_and_faces_sharing_an_edge() {
+    // About the z axis up to the plane through it at an angle of one
+    // radian from the profile's: every point turns by one radian, so by
+    // Pappus a face's solid is its area times its centroid's distance
+    // from the axis.
+    let axis = Axis {
+        location: Point::ORIGIN,
+        direction: Direction::Z,
+    };
+    let turned = |model: &mut Model, profile: &Shape| {
+        let (s, c) = 1.0_f64.sin_cos();
+        let frame = Frame::new(
+            Point::ORIGIN,
+            Direction::new(Vector::new(-s, c, 0.0), T).unwrap(),
+            Direction::Z,
+            T,
+        )
+        .unwrap();
+        let surface: SurfaceGeometry =
+            PlaneSurface::over(Plane::new(frame), (-50.0, 50.0), (-50.0, 50.0))
+                .unwrap()
+                .into();
+        let limit = ogeom_algo::make_natural_face(model, surface).unwrap().shape;
+        ogeom_offset::make_revolution_until(model, profile, axis, &limit, T).unwrap()
+    };
+    let bound = 1e-6;
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 6.0);
+    let profile = make_compound(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = turned(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&a, &b],
+        [3.5, 6.5],
+        bound,
+        turned,
+        "revolution up to a face",
+    );
+
+    let mut model = Model::new();
+    let (sketch, a, b) = two_squares(&mut model, 3.0, 4.0);
+    let profile = make_shell(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = turned(&mut model, &profile);
+    check_shared(
+        &model,
+        &built,
+        &sketch,
+        [&a, &b],
+        &sketch.shared(1, 2),
+        [3.5, 4.5],
+        bound,
+        "revolution up to a face",
+    );
+}
