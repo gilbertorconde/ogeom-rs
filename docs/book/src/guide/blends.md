@@ -111,13 +111,20 @@ replacement. The common paths:
 | `largest_chamfer_distance(m, s, e, spec, up, t)` | `.edge(e, spec at measure 1.0).largest(.., Vary::Scale, ..)` |
 | `Blend` | `BlendSection` (`From<Blend>`) |
 
-- **The checked builds name edges differently.** The request names every
-  edge it refuses, in request order, so the request without them builds.
-  The old checked calls named the first culprit and its neighbours.
+- **The checked builds name edges two ways.** `BlendRefusal::edges` lists
+  every edge the request refuses, in request order, so the request without
+  them builds. `BlendRefusal::culprits` lists the edges the error describes,
+  in request order: the two whose bands overlap, the edge whose ball does
+  not sit on its faces, or the first edge the build refuses with the
+  earlier edges it meets. These are the edges the old checked calls named
+  in their `edges`, sorted. On a thin plate whose top and bottom rounds
+  overlap, `edges` names the uprights and `culprits` the overlapping pair.
+  `BlendRefusal` is `#[non_exhaustive]` since 0.23.0: read it, don't build
+  it.
 - **The one-edge calls built alone.** `fillet_edge`, `chamfer_edge` and
   their kin had a one-edge construction; the request builds a single edge
   the way it builds many.
 - **Unchanged:** `FilletCorner`, `ChamferCorner`, `RadiusLaw`,
-  `RoundProfile`, `Chamfer`, `BlendRefusal`, `fillet_faces`,
+  `RoundProfile`, `Chamfer`, `fillet_faces`,
   `fillet_sheet_edges`, `blend_faces`, `analyse_blend` and
   `make_blend_surface`.

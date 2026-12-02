@@ -8,14 +8,84 @@ use ogeom_core::{OgeomError, OgeomResult, Tolerances};
 use ogeom_topo::{Model, Shape, ShapeType, TShapeId};
 
 /// A blend request's refusal, naming the edges of the request it concerns.
+///
+/// Every index is into the request's edge list, in the order the edges
+/// were added, chains flattened into their edges.
+///
+/// What [`edges`](Self::edges) and [`culprits`](Self::culprits) hold
+/// depends on the call that refused:
+///
+/// | Refused by | `edges` | `culprits` |
+/// |---|---|---|
+/// | [`BlendRequest::build_checked`](crate::BlendRequest::build_checked) | the removal set: every edge the request read in order leaves out, in request order, so that the request without them builds | the edges the error describes (below), in request order |
+/// | [`BlendRequest::build_partial`](crate::BlendRequest::build_partial), each refusal | the edge refused, then the edges it collides with | the same edges, in request order |
+/// | the deprecated checked calls | the edges the error describes, the edge refused first | the same edges, in request order |
+///
+/// The edges the error describes, by refusal kind:
+///
+/// - **A ball that does not sit on its faces**: that edge alone.
+/// - **Two bands overlapping across a face they share**: the two edges
+///   whose bands overlap.
+/// - **A round the build refuses after those checks**: the first edge
+///   whose prefix of the request does not build, then, where that edge
+///   builds alone, the edges before it sharing a vertex or a face with it.
+///   Under overflow options other than the default the checks are not read
+///   (a request they refuse may build with another behaviour), and every
+///   round refusal is read this way, each prefix built with the request's
+///   corner and overflow.
+/// - **A bevel**: the spec whose wedge is refused (an edge not of the
+///   solid, a bevel cutting below a floor), or every spec where the bevels
+///   are declined together; under options other than the default facet
+///   corner and overflow, read by prefix as a round is.
+///
+/// For a request whose refusals both name edges, the overlap of a top and
+/// a bottom edge of a thin plate, say, `edges` may name the edges whose
+/// removal lets the rest build (the uprights between them) while
+/// `culprits` names the overlapping pair. Both are empty where the refusal
+/// is no edge's: a request of no edges, a cancelled one, and a combination
+/// the request refuses by name before building.
+///
+/// Marked `#[non_exhaustive]`: a refusal is read, not built, outside this
+/// crate.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BlendRefusal {
-    /// Indices into the request's edge list: the edge refused, then any
-    /// edge it collides with. Empty where the refusal is no edge's (a
-    /// request of no edges, a cancelled one).
+    /// The edges the refusal names, as the table above reads them for the
+    /// call that refused.
     pub edges: Vec<usize>,
+    /// The edges the error describes, in request order, as the list above
+    /// reads them.
+    pub culprits: Vec<usize>,
     /// Why.
     pub error: OgeomError,
+}
+
+impl BlendRefusal {
+    /// A refusal naming `edges`, which are also its culprits.
+    fn named(edges: Vec<usize>, error: OgeomError) -> Self {
+        Self {
+            culprits: in_request_order(&edges),
+            edges,
+            error,
+        }
+    }
+
+    /// A refusal that is no edge's.
+    pub(crate) const fn whole(error: OgeomError) -> Self {
+        Self {
+            edges: Vec::new(),
+            culprits: Vec::new(),
+            error,
+        }
+    }
+}
+
+/// `edges` sorted, each once.
+fn in_request_order(edges: &[usize]) -> Vec<usize> {
+    let mut sorted = edges.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
 }
 
 impl core::fmt::Display for BlendRefusal {
@@ -47,7 +117,7 @@ impl std::error::Error for BlendRefusal {
 /// As [`fillet_edges`](crate::fillet_edges), in a [`BlendRefusal`].
 #[deprecated(
     since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).build_checked(..)`, which names every refused edge"
+    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).build_checked(..)`: its refusal's `culprits` are the edges this call names, sorted"
 )]
 pub fn fillet_edges_checked(
     model: &mut Model,
@@ -62,26 +132,13 @@ pub fn fillet_edges_checked(
         Ok(built) => return Ok(built),
         Err(error) => error,
     };
-    if matches!(error, OgeomError::Cancelled) || edges.is_empty() {
-        return Err(BlendRefusal {
-            edges: Vec::new(),
-            error,
-        });
-    }
-    if let Err(Blamed { edges: named, .. }) =
-        crate::engine::request_fits(model, solid, edges, &vec![radius; edges.len()], tol)
-        && !named.is_empty()
-    {
-        return Err(BlendRefusal {
-            edges: named,
-            error,
-        });
-    }
     let build = |model: &mut Model, set: &[usize]| {
         let picked: Vec<Shape> = set.iter().map(|&i| edges[i].clone()).collect();
         crate::fillet::rounds(model, solid, &picked, radius, Overflow::default(), tol)
     };
-    Err(first_failing_prefix(model, solid, edges, error, build))
+    Err(rounds_named(
+        model, solid, edges, radius, true, error, build, tol,
+    ))
 }
 
 /// [`fillet_edges_corner`](crate::fillet_edges_corner), its refusal naming
@@ -95,7 +152,7 @@ pub fn fillet_edges_checked(
 /// [`BlendRefusal`].
 #[deprecated(
     since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).round_corner(c).build_checked(..)`, which names every refused edge"
+    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).round_corner(c).build_checked(..)`: its refusal's `culprits` are the edges this call names, sorted"
 )]
 #[allow(
     deprecated,
@@ -124,21 +181,6 @@ pub fn fillet_edges_corner_checked(
         Ok(built) => return Ok(built),
         Err(error) => error,
     };
-    if matches!(error, OgeomError::Cancelled) || edges.is_empty() {
-        return Err(BlendRefusal {
-            edges: Vec::new(),
-            error,
-        });
-    }
-    if let Err(Blamed { edges: named, .. }) =
-        crate::engine::request_fits(model, solid, edges, &vec![radius; edges.len()], tol)
-        && !named.is_empty()
-    {
-        return Err(BlendRefusal {
-            edges: named,
-            error,
-        });
-    }
     let build = |model: &mut Model, set: &[usize]| {
         let picked: Vec<Shape> = set.iter().map(|&i| edges[i].clone()).collect();
         crate::fillet::rounds_corner(
@@ -151,7 +193,9 @@ pub fn fillet_edges_corner_checked(
             tol,
         )
     };
-    Err(first_failing_prefix(model, solid, edges, error, build))
+    Err(rounds_named(
+        model, solid, edges, radius, true, error, build, tol,
+    ))
 }
 
 /// [`chamfer_edges_with`](crate::chamfer_edges_with), its refusal naming
@@ -171,7 +215,7 @@ pub fn fillet_edges_corner_checked(
 /// [`BlendRefusal`].
 #[deprecated(
     since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, spec)` per spec, then `.build_checked(..)`, which names every refused edge"
+    note = "use `BlendRequest`: one `.edge(e, spec)` per spec, then `.build_checked(..)`: its refusal's `culprits` are the specs this call names, sorted"
 )]
 pub fn chamfer_edges_checked(
     model: &mut Model,
@@ -179,10 +223,8 @@ pub fn chamfer_edges_checked(
     specs: &[(Shape, Chamfer)],
     tol: Tolerances,
 ) -> Result<Built, BlendRefusal> {
-    crate::chamfer::chamfer_edges_blamed(model, solid, specs, tol).map_err(|blamed| BlendRefusal {
-        edges: blamed.edges,
-        error: blamed.error,
-    })
+    crate::chamfer::chamfer_edges_blamed(model, solid, specs, tol)
+        .map_err(|blamed| BlendRefusal::named(blamed.edges, blamed.error))
 }
 
 /// [`fillet_edges_corner_overflow`](crate::fillet_edges_corner_overflow),
@@ -250,7 +292,22 @@ pub(crate) fn rounds_checked(
         let picked: Vec<Shape> = set.iter().map(|&i| edges[i].clone()).collect();
         crate::fillet::rounds_corner(model, solid, &picked, radius, corner, overflow, tol)
     };
-    Err(refused_in_order(model, solid, edges, error, build))
+    let removal = refused_in_order(model, solid, edges, error, build);
+    if removal.edges.is_empty() {
+        return Err(removal);
+    }
+    let checks = overflow == Overflow::default();
+    let named = rounds_named(
+        model,
+        solid,
+        edges,
+        radius,
+        checks,
+        removal.error.clone(),
+        build,
+        tol,
+    );
+    Err(with_culprits(removal, named))
 }
 
 /// [`chamfer_edges_overflow`](crate::chamfer_edges_overflow), its refusal
@@ -309,7 +366,25 @@ pub(crate) fn bevels_checked(
         let picked: Vec<(Shape, Chamfer)> = set.iter().map(|&i| specs[i].clone()).collect();
         bevelled(model, &picked)
     };
-    Err(refused_in_order(model, solid, &edges, error, build))
+    let removal = refused_in_order(model, solid, &edges, error, build);
+    if removal.edges.is_empty() {
+        return Err(removal);
+    }
+    let error = removal.error.clone();
+    let named = if corner == crate::ChamferCorner::Facet && overflow == Overflow::default() {
+        match crate::chamfer::chamfer_edges_blamed(&mut model.clone(), solid, specs, tol) {
+            Err(Blamed { error, .. }) if matches!(error, OgeomError::Cancelled) => {
+                BlendRefusal::whole(error)
+            }
+            Err(Blamed { edges: named, .. }) if !named.is_empty() => {
+                BlendRefusal::named(named, error)
+            }
+            _ => first_failing_prefix(model, solid, &edges, error, build),
+        }
+    } else {
+        first_failing_prefix(model, solid, &edges, error, build)
+    };
+    Err(with_culprits(removal, named))
 }
 
 /// Round what of a request can be rounded, leaving the rest sharp.
@@ -468,7 +543,7 @@ fn first_failing_prefix(
     error: OgeomError,
     build: impl Fn(&mut Model, &[usize]) -> OgeomResult<Built>,
 ) -> BlendRefusal {
-    let refusal = |edges: Vec<usize>, error: OgeomError| BlendRefusal { edges, error };
+    let refusal = |edges: Vec<usize>, error: OgeomError| BlendRefusal::named(edges, error);
     let n = edges.len();
     let mut culprit = (n - 1, error);
     for k in 0..n - 1 {
@@ -563,10 +638,7 @@ fn in_order(
             // The edge refused first, then those it collides with.
             let mut named_k = vec![k];
             named_k.extend(named.into_iter().filter(|&i| i != k));
-            refused.push(BlendRefusal {
-                edges: named_k,
-                error,
-            });
+            refused.push(BlendRefusal::named(named_k, error));
             continue;
         }
         let mut trial = model.clone();
@@ -584,10 +656,7 @@ fn in_order(
                         .copied()
                         .filter(|&j| meet(&touched[k], &touched[j])),
                 );
-                refused.push(BlendRefusal {
-                    edges: named,
-                    error,
-                });
+                refused.push(BlendRefusal::named(named, error));
             }
         }
     }
@@ -599,6 +668,7 @@ fn in_order(
 /// set built on a copy of `model` with the same options, so that the
 /// request without them builds (ADR 0001, amendment "checked blends under
 /// overflow"). Empty where cancelled or where the request holds no edge.
+/// Its culprits are left to the caller.
 fn refused_in_order(
     model: &Model,
     solid: &Shape,
@@ -607,25 +677,64 @@ fn refused_in_order(
     build: impl Fn(&mut Model, &[usize]) -> OgeomResult<Built>,
 ) -> BlendRefusal {
     if matches!(error, OgeomError::Cancelled) || edges.is_empty() {
-        return BlendRefusal {
-            edges: Vec::new(),
-            error,
-        };
+        return BlendRefusal::whole(error);
     }
+    let removal = |edges: Vec<usize>| BlendRefusal {
+        edges,
+        culprits: Vec::new(),
+        error: error.clone(),
+    };
     match in_order(model, solid, edges, build, |_, _| None) {
-        Ok((_, refused)) if !refused.is_empty() => BlendRefusal {
-            edges: refused.iter().map(|r| r.edges[0]).collect(),
-            error,
-        },
-        Err(e @ OgeomError::Cancelled) => BlendRefusal {
-            edges: Vec::new(),
-            error: e,
-        },
+        Ok((_, refused)) if !refused.is_empty() => {
+            removal(refused.iter().map(|r| r.edges[0]).collect())
+        }
+        Err(e @ OgeomError::Cancelled) => BlendRefusal::whole(e),
         // Every edge accepted is the whole request, which did not build;
         // or its edges did not read: the whole request is named.
-        _ => BlendRefusal {
-            edges: (0..edges.len()).collect(),
-            error,
-        },
+        _ => removal((0..edges.len()).collect()),
     }
+}
+
+/// The removal set of [`refused_in_order`] with the culprits of `named`,
+/// or `named` where reading it was cancelled.
+fn with_culprits(removal: BlendRefusal, named: BlendRefusal) -> BlendRefusal {
+    if matches!(named.error, OgeomError::Cancelled) {
+        return named;
+    }
+    BlendRefusal {
+        culprits: named.culprits,
+        ..removal
+    }
+}
+
+/// The reading of a round request that did not build with `error`, as the
+/// deprecated checked calls name its edges: where `checks`, the edge whose
+/// ball does not sit on its faces, or the two whose bands overlap, as the
+/// request's check names them; otherwise, or where the check names none,
+/// [`first_failing_prefix`] with `build`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the request, the reading's switch, and how a part of it is built"
+)]
+fn rounds_named(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    radius: f64,
+    checks: bool,
+    error: OgeomError,
+    build: impl Fn(&mut Model, &[usize]) -> OgeomResult<Built>,
+    tol: Tolerances,
+) -> BlendRefusal {
+    if matches!(error, OgeomError::Cancelled) || edges.is_empty() {
+        return BlendRefusal::whole(error);
+    }
+    if checks
+        && let Err(Blamed { edges: named, .. }) =
+            crate::engine::request_fits(model, solid, edges, &vec![radius; edges.len()], tol)
+        && !named.is_empty()
+    {
+        return BlendRefusal::named(named, error);
+    }
+    first_failing_prefix(model, solid, edges, error, build)
 }

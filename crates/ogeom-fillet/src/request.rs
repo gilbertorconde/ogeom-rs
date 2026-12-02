@@ -21,8 +21,8 @@ use crate::{
 
 /// Every edge blend of one operation, read as one set (ADR 0001, section 3).
 /// The order edges are added in carries no meaning for the shape built; it
-/// only numbers them for [`BlendRefusal::edges`], chains flattened into
-/// their edges.
+/// only numbers them for [`BlendRefusal::edges`] and
+/// [`BlendRefusal::culprits`], chains flattened into their edges.
 ///
 /// Each option is a method, and each has the default of the call without
 /// it: setback round corners, facet chamfer corners, no setback corners at
@@ -436,6 +436,13 @@ impl BlendRequest {
     /// [`chamfer_edges_overflow_checked`](crate::chamfer_edges_overflow_checked)
     /// for bevels alone, under the request's corner and overflow.
     ///
+    /// [`BlendRefusal::culprits`] names, beside that removal set, the edges
+    /// the refusal's error describes, in request order: for an overlap, the
+    /// two edges whose bands overlap. These are the edges
+    /// [`fillet_edges_corner_checked`](crate::fillet_edges_corner_checked)
+    /// and [`chamfer_edges_checked`](crate::chamfer_edges_checked) named,
+    /// sorted; [`BlendRefusal`] reads them per refusal kind.
+    ///
     /// # Errors
     ///
     /// The checked call's refusal; and, naming no edge, an
@@ -448,10 +455,7 @@ impl BlendRequest {
         solid: &Shape,
         tol: Tolerances,
     ) -> Result<Built, BlendRefusal> {
-        let whole = |error: OgeomError| BlendRefusal {
-            edges: Vec::new(),
-            error,
-        };
+        let whole = BlendRefusal::whole;
         let lowered = self.lower().map_err(whole)?;
         if !self.setbacks.is_empty() {
             return Err(whole(refused(

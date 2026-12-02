@@ -2142,7 +2142,11 @@ off; trim through off refuses by name a result with a blend changing a face it i
 fillet_edges_corner_overflow_checked names the request's edges a refusal \
 leaves out, read in request order with the same corner and options, so \
 that the request without them builds; where two edges are refused only \
-together the later is named."""
+together the later is named. BlendRefusal::culprits names, beside that \
+removal set and in request order, the edges the refusal's error describes \
+(the two whose bands overlap, the edge whose ball does not sit on its \
+faces, or the first edge whose prefix of the request does not build with \
+the earlier edges it meets), as the deprecated checked calls named them."""
 symbols = [
     "ogeom_fillet::Overflow",
     "ogeom_fillet::fillet_edges_overflow",
@@ -2206,6 +2210,14 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/checked_overflow.rs::a_rim_round_trimming_through_refused_by_its_options_is_named",
     "crates/ogeom-fillet/tests/fillet/checked_overflow.rs::a_narrow_passage_refused_by_its_options_is_named",
     "crates/ogeom-fillet/tests/fillet/checked_overflow.rs::a_request_that_builds_is_the_unchecked_result",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_thin_plate_s_overlap_names_the_two_edges_whose_bands_overlap",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::the_culprits_are_what_the_deprecated_checked_call_named",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_ball_off_its_face_names_its_edge_alone",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_rolling_corner_refused_by_the_build_names_the_edges_meeting_there",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_round_refused_by_its_options_names_the_edge_reaching_the_pocket",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_bevel_of_an_edge_not_of_the_solid_names_that_edge",
+    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_refusal_of_no_edge_names_no_culprit",
     "crates/ogeom-fillet/tests/fillet/rolling_corner.rs::the_stairs_roll_alike_with_every_overflow_option_off",
     "crates/ogeom-fillet/tests/fillet/hold_edge.rs",
     "crates/ogeom-fillet/tests/fillet/hold_edge.rs::hold_edge_keeps_a_pocket_rim_the_ball_would_roll_over",
