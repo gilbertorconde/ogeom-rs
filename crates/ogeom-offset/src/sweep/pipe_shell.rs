@@ -204,6 +204,12 @@ pub fn make_pipe_shell_law(
 /// corner's axis; inside either it runs on until its paths down the two
 /// legs cross.
 ///
+/// The profile may be a shell or compound of planar faces in one plane, as
+/// [`sweep_each_face`](ogeom_algo::sweep_each_face) takes them: each face
+/// is swept down the spine on its own, faces apart into a compound of
+/// solids, and an edge two faces share sweeps one wall between their
+/// solids, glued into a compsolid.
+///
 /// The history records each profile edge as generating every piece of
 /// the wall it swept and each profile vertex the edges of its path; the
 /// caps carry `SWEEP_BOTTOM` and `SWEEP_TOP` derived from the profile. A
@@ -212,7 +218,7 @@ pub fn make_pipe_shell_law(
 ///
 /// # Errors
 ///
-/// As [`make_pipe_shell`], and
+/// As [`make_pipe_shell`] and [`sweep_each_face`](ogeom_algo::sweep_each_face), and
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
 /// the law or the corners are asked of a spine they do not serve: an open
 /// wire swept round a corner run by run, or round an extended corner, or
@@ -241,6 +247,14 @@ pub fn make_pipe_shell_with(
     tolerance: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
+    if matches!(
+        model.kind_of(profile)?,
+        ShapeType::Shell | ShapeType::Compound
+    ) {
+        return ogeom_algo::sweep_each_face(model, profile, None, tol, |model, face| {
+            make_pipe_shell_with(model, face, spine, law, corners, tolerance, tol)
+        });
+    }
     let built = pipe_shell_ends(model, profile, spine, law, corners, false, tolerance, tol)?;
     traced_pipe(
         model,
