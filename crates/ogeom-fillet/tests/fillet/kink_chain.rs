@@ -359,6 +359,96 @@ fn a_box_edge_stops_at_its_corners_under_every_rule() {
     assert!(same(&chain, &[edge]), "{} edges", chain.len());
 }
 
+/// A line from (-10, 0, 0) and an arc of radius 10 meeting at one vertex
+/// at the origin of tolerance 1e-7, the arc turned `kink` radians about z
+/// there. The arc's curve starts 1e-6 past the vertex along +x, as a
+/// sloppy exporter writes it, the vertex's tolerance not widened. Returns
+/// the wire of the two, the line and the arc.
+fn sloppy_pair(m: &mut Model, kink: f64) -> (Shape, Shape, Shape) {
+    let v = m.add_vertex(ogeom_topo::VertexData::with_tolerance(Point::ORIGIN, 1e-7).unwrap());
+    let a = m.add_vertex(ogeom_topo::VertexData::new_in(
+        Point::new(-10.0, 0.0, 0.0),
+        T,
+    ));
+    let line = ogeom_geom::Curve::Line(
+        ogeom_geom::LineCurve::segment(Point::new(-10.0, 0.0, 0.0), Point::ORIGIN, T).unwrap(),
+    );
+    let line_range = ogeom_geom::Curve3d::domain(&line);
+    // The arc leaves its start along `ahead`, its centre 10 to the left.
+    let ahead = Vector::new(kink.cos(), kink.sin(), 0.0);
+    let start = Point::new(1e-6, 0.0, 0.0);
+    let centre = start + Vector::new(-ahead.y, ahead.x, 0.0) * 10.0;
+    let x = Direction::new(start - centre, T).unwrap();
+    let frame = Frame::new(centre, Direction::Z, x, T).unwrap();
+    let circle = ogeom_geom::Curve::Circle(ogeom_geom::CircleCurve::new(
+        Circle::new(frame, 10.0, T).unwrap(),
+    ));
+    let far = circle.point_at(0.5 * PI, T).unwrap();
+    let b = m.add_vertex(ogeom_topo::VertexData::new_in(far, T));
+    let edge = |m: &mut Model, curve: ogeom_geom::Curve, range, from: &Shape, to: &Shape| {
+        let id = m.geometry_mut().add_curve(curve);
+        let data =
+            ogeom_topo::EdgeData::on_curve_in(id, ogeom_topo::Location::identity(), range, T);
+        m.add_edge(data, &[from.clone(), to.clone()]).unwrap()
+    };
+    let line = edge(m, line, line_range, &a, &v);
+    let arc = edge(m, circle, (0.0, 0.5 * PI), &v, &b);
+    let wire = m.add_wire(&[line.clone(), arc.clone()]).unwrap();
+    (wire, line, arc)
+}
+
+/// Two ends at one vertex meet whatever the distance between their
+/// curves' end points: the vertex is the topology. The arc's curve starts
+/// 1e-6 from the vertex, ten times its tolerance, and leaves it the way the
+/// line arrives (measured from the curves' tangents, by construction), so
+/// the chain from either edge is both. Turned 5 degrees at the vertex, the
+/// arc stays out: the angle still decides.
+#[test]
+fn ends_at_one_vertex_meet_beyond_the_vertex_s_tolerance() {
+    let mut m = Model::new();
+    let (wire, line, arc) = sloppy_pair(&mut m, 0.0);
+    let (lc, (_, l1)) = ogeom_algo::placed_edge_curve(&m, &line, T)
+        .unwrap()
+        .unwrap();
+    let (ac, (a0, _)) = ogeom_algo::placed_edge_curve(&m, &arc, T).unwrap().unwrap();
+    let gap = lc
+        .point_at(l1, T)
+        .unwrap()
+        .distance(ac.point_at(a0, T).unwrap());
+    let arrive = lc.d1_at(l1, T).unwrap();
+    let leave = ac.d1_at(a0, T).unwrap();
+    let turn = angle(arrive, leave);
+    eprintln!("curve ends {gap:e} apart at a vertex of tolerance 1e-7, turn {turn:e} rad");
+    assert!((gap - 1e-6).abs() < 1e-12 && turn < 1e-12, "{gap} {turn}");
+    for pick in [&line, &arc] {
+        let chain = tangent_chain(
+            &m,
+            &wire,
+            std::slice::from_ref(pick),
+            TANGENT_CHAIN_ANGLE,
+            T,
+        )
+        .unwrap();
+        assert!(
+            same_set(&chain, &[line.clone(), arc.clone()]),
+            "{} edges",
+            chain.len()
+        );
+    }
+
+    let mut m = Model::new();
+    let (wire, line, _) = sloppy_pair(&mut m, 5.0_f64.to_radians());
+    let chain = tangent_chain(
+        &m,
+        &wire,
+        std::slice::from_ref(&line),
+        TANGENT_CHAIN_ANGLE,
+        T,
+    )
+    .unwrap();
+    assert!(same(&chain, &[line]), "{} edges", chain.len());
+}
+
 /// A prism 5 high on a profile with a cusp at the origin: the line from it
 /// to `(10, 0)`, a line on to `(6, 2)`, and back to the origin the arc of
 /// the circle about `(0, 10)` of radius 10, which leaves the origin along

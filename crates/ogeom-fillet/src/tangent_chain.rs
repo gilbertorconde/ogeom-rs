@@ -66,6 +66,13 @@ impl Default for ChainRules {
 /// on into each other with no corner only where the edges are tangent, and
 /// closes any other vertex of the chain as a corner.
 ///
+/// The vertex decides where two edges meet, not the distance between
+/// their curves: each end of an edge belongs to the nearer of its two
+/// vertices, and two ends at one vertex meet however far apart their
+/// curves' end points stand (an imported edge often leaves its vertex by
+/// more than the vertex's tolerance). Ends at two different vertices never
+/// meet, however close.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
@@ -160,7 +167,7 @@ pub fn tangent_chain_with(
             let mut meets = false;
             'pairs: for (ka, a) in ends[i].iter().enumerate() {
                 for (kb, b) in ends[j].iter().enumerate() {
-                    if a.vertex != b.vertex || a.at.distance(b.at) > a.reach.max(b.reach) {
+                    if a.vertex != b.vertex {
                         continue;
                     }
                     let turn = a.leaving.dot(b.leaving);
@@ -311,13 +318,11 @@ fn outward(model: &Model, face: &Shape, p: Point, tol: Tolerances) -> OgeomResul
 }
 
 /// An end of an edge: the vertex there, its point, the unit direction the
-/// edge leaves the vertex in, and how far apart two ends at one vertex may
-/// stand (the vertex's tolerance).
+/// edge leaves the vertex in.
 struct End {
     vertex: u32,
     at: Point,
     leaving: Vector,
-    reach: f64,
 }
 
 /// `edge`'s ends, placed in the world; none for an edge with no curve, a
@@ -329,12 +334,11 @@ fn edge_ends(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Vec<En
     let Ok((curve, (s, t))) = crate::support::edge_curve(model, edge, tol) else {
         return Ok(Vec::new());
     };
-    let vertex = |v: &Shape| -> Option<(u32, Point, f64)> {
+    let vertex = |v: &Shape| -> Option<(u32, Point)> {
         match model.node(v)?.data() {
             NodeData::Vertex(data) => Some((
                 v.node().index(),
                 v.transform(model.datums()).ok()?.apply(data.point),
-                data.tolerance.get().max(tol.confusion()),
             )),
             _ => None,
         }
@@ -351,7 +355,7 @@ fn edge_ends(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Vec<En
             continue;
         }
         // The vertex this end stands at: the nearer of the two.
-        let (vertex, _, reach) = if at.distance(a.1) <= at.distance(b.1) {
+        let (vertex, _) = if at.distance(a.1) <= at.distance(b.1) {
             a
         } else {
             b
@@ -360,7 +364,6 @@ fn edge_ends(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Vec<En
             vertex,
             at,
             leaving: d / length,
-            reach,
         });
     }
     Ok(out)
