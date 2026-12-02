@@ -43,6 +43,12 @@ use ogeom_topo::{Filter, Location, Model, NodeData, Shape, ShapeType, explore, e
 /// - A negative `offset` stops each line short of its limit by that much
 ///   along the direction, a positive one carries it past.
 ///
+/// The profile may be a shell or compound of planar faces in one plane, as
+/// [`sweep_each_face`](ogeom_algo::sweep_each_face) takes them: each face
+/// is extruded up to the limits on its own, faces apart into a compound of
+/// solids, and an edge two faces share sweeps one wall between their
+/// solids, glued into a compsolid.
+///
 /// History: each profile edge generates its pieces of wall, the profile
 /// survives as the near end, and each far-end face is derived from the
 /// limit face it lies on. The near end carries
@@ -91,8 +97,11 @@ pub fn make_prism_until(
 /// [`make_prism_until`]. The region a trimmed limit face casts past itself
 /// is the face cut to the tapered prism's reach and carried on along the
 /// direction, so a step between two limits stands along the direction, not
+/// direction, not
 /// along the taper. The direction is square to the profile, as the
-/// tapered prism's travel is. A zero taper is [`make_prism_until`].
+/// tapered prism's travel is. A zero taper is [`make_prism_until`]. A
+/// profile of several faces is taken as there, except that faces sharing
+/// an edge are refused, as the tapered prism refuses them.
 ///
 /// # Errors
 ///
@@ -128,8 +137,34 @@ fn prism_until(
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     let tapered = taper.abs() > tol.angular();
+    if matches!(
+        model.kind_of(profile)?,
+        ShapeType::Shell | ShapeType::Compound
+    ) {
+        if tapered {
+            let mut seen: Vec<Shape> = Vec::new();
+            for face in explore(model, profile, Filter::OfType(ShapeType::Face))? {
+                let edges = explore(model, &face, Filter::OfType(ShapeType::Edge))?;
+                if edges.iter().any(|e| seen.iter().any(|s| s.is_same(e))) {
+                    ogeom_bail!(
+                        Construction,
+                        "two faces of the profile share an edge, and a taper leans its \
+                         wall away from each face into the other; taper faces that share \
+                         no edge"
+                    );
+                }
+                seen.extend(edges);
+            }
+        }
+        return ogeom_algo::sweep_each_face(model, profile, None, tol, |model, face| {
+            prism_until(model, face, direction, taper, limits, offset, tol)
+        });
+    }
     if model.kind_of(profile)? != ShapeType::Face {
-        ogeom_bail!(Construction, "a prism up to faces extrudes a planar face");
+        ogeom_bail!(
+            Construction,
+            "a prism up to faces extrudes a planar face, or a shell or compound of them"
+        );
     }
     let Some(plane) = ogeom_algo::find_plane(model, profile, tol)? else {
         ogeom_bail!(Construction, "a prism up to faces extrudes a planar face");

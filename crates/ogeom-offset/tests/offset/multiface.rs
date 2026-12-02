@@ -491,3 +491,110 @@ fn a_tapered_prism_takes_faces_apart_and_refuses_faces_sharing_an_edge() {
             .to_string();
     assert!(err.contains("share an edge"), "{err}");
 }
+
+/// The planar face over x and z in [-20, 20] of the plane y = 3 + k x.
+fn leaning_stop(model: &mut Model, k: f64) -> Shape {
+    let corners = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)]
+        .map(|(x, z)| Point::new(x, 3.0 + k * x, z));
+    let wire = ogeom_algo::make_polygon(model, &corners, true, T)
+        .unwrap()
+        .shape;
+    let normal = Direction::new(Vector::new(-k, 1.0, 0.0), T).unwrap();
+    let frame = Frame::new(corners[0], normal, Direction::Z, T).unwrap();
+    let surface: SurfaceGeometry =
+        PlaneSurface::over(Plane::new(frame), (-100.0, 100.0), (-100.0, 100.0))
+            .unwrap()
+            .into();
+    make_face(model, surface, &[wire], T).unwrap().shape
+}
+
+#[test]
+fn a_prism_up_to_a_face_takes_faces_apart_and_faces_sharing_an_edge() {
+    // Along +y up to the plane y = 3 + x / 5: a unit square over x from a
+    // to a + 1 holds the integral of 3 + x / 5, 3 + (a + 1/2) / 5.
+    let until = |model: &mut Model, profile: &Shape| {
+        let stop = leaning_stop(model, 0.2);
+        ogeom_offset::make_prism_until(model, profile, Direction::Y, &[stop], 0.0, T).unwrap()
+    };
+    let want = |a: f64| 3.0 + (a + 0.5) / 5.0;
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 6.0);
+    let profile = make_compound(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = until(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&a, &b],
+        [want(3.0), want(6.0)],
+        1e-9,
+        until,
+        "prism up to a face",
+    );
+
+    let mut model = Model::new();
+    let (sketch, a, b) = two_squares(&mut model, 3.0, 4.0);
+    let profile = make_shell(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = until(&mut model, &profile);
+    check_shared(
+        &model,
+        &built,
+        &sketch,
+        [&a, &b],
+        &sketch.shared(1, 2),
+        [want(3.0), want(4.0)],
+        1e-9,
+        "prism up to a face",
+    );
+}
+
+#[test]
+fn a_tapered_prism_up_to_a_face_takes_faces_apart_and_refuses_faces_sharing_an_edge() {
+    // Up to the plane y = 3 with a taper of 0.05: the tapered prism 3
+    // high, h + 2 t h^2 + 4 t^2 h^3 / 3.
+    let (h, taper) = (3.0_f64, 0.05_f64);
+    let t = taper.tan();
+    let want = h + 2.0 * t * h * h + 4.0 * t * t * h * h * h / 3.0;
+    let until = |model: &mut Model, profile: &Shape| {
+        let stop = leaning_stop(model, 0.0);
+        ogeom_offset::make_prism_until_tapered(model, profile, Direction::Y, taper, &[stop], 0.0, T)
+            .unwrap()
+    };
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 6.0);
+    let profile = make_compound(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = until(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&a, &b],
+        [want, want],
+        1e-9,
+        until,
+        "tapered prism up to a face",
+    );
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 4.0);
+    let profile = make_shell(&mut model, &[a, b]).unwrap().shape;
+    let stop = leaning_stop(&mut model, 0.0);
+    let err = ogeom_offset::make_prism_until_tapered(
+        &mut model,
+        &profile,
+        Direction::Y,
+        taper,
+        &[stop],
+        0.0,
+        T,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("share an edge"), "{err}");
+}

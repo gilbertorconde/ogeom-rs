@@ -775,11 +775,11 @@ tests = ["crates/ogeom-algo/src/primitive.rs", "crates/ogeom/tests/facade/built_
 
 [[capability]]
 id = "algo.multiface-sweeps"
-title = "Prisms (also tapered), revolutions (also up to a face), helical sweeps and pipe shells of a profile of several faces sharing edges, a solid per face glued on shared walls"
+title = "Prisms (also tapered or up to faces), revolutions (also up to a face), helical sweeps and pipe shells of a profile of several faces sharing edges, a solid per face glued on shared walls"
 crate = "ogeom-algo"
 verdict = "partial"
 restriction = """`make_prism`, `make_revolution`, `make_revolution_until`, \
-`make_helical_sweep` and `make_pipe_shell_with` take a shell or compound of planar faces in one plane (for a turn about an axis, \
+`make_helical_sweep`, `make_pipe_shell_with` and `make_prism_until` take a shell or compound of planar faces in one plane (for a turn about an axis, \
 every face on one side of it): each face sweeps a solid of its own, an edge \
 two faces share sweeps one wall held by both solids from opposite sides, \
 and the solids glued that way come back as a compsolid (side by side in a \
@@ -791,15 +791,16 @@ inner walls. Refused: faces out of one plane, boundaries that cross inside \
 an edge of each or run along each other without sharing their edges (an \
 edge not split where another runs on along it), one face holding part of \
 another, faces on both sides of the axis, and a shared edge whose walls do \
-not coincide. `make_prism_tapered` takes faces that share no edge (a \
-taper would lean a shared wall two ways) and refuses the rest. Not yet \
-taken by `make_prism_until`, which sweeps one face."""
+not coincide. `make_prism_tapered` and `make_prism_until_tapered` take \
+faces that share no edge (a taper would lean a shared wall two ways) and \
+refuse the rest."""
 symbols = [
     "ogeom_algo::make_prism", "ogeom_algo::make_revolution",
     "ogeom_algo::outer_solid", "ogeom_algo::make_compsolid",
     "ogeom_algo::sweep_each_face", "ogeom_offset::make_helical_sweep",
     "ogeom_offset::make_pipe_shell_with", "ogeom_offset::make_revolution_until",
-    "ogeom_algo::make_prism_tapered",
+    "ogeom_algo::make_prism_tapered", "ogeom_offset::make_prism_until",
+    "ogeom_offset::make_prism_until_tapered",
 ]
 tests = [
     "crates/ogeom-algo/tests/algo/multiface_sweep.rs",

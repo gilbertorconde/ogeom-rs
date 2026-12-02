@@ -549,7 +549,11 @@ pub fn sweep_each_face(
         solids.push(solid);
         histories.push(history);
     }
-    glue_groups(model, profile, solids, histories, &links)
+    // A shared edge's wall is reported by both faces' sweeps, once from
+    // each side: one wall, listed once.
+    let mut built = glue_groups(model, profile, solids, histories, &links)?;
+    built.history = built.history.without_repeated_images();
+    Ok(built)
 }
 
 /// The faces among `generated` that bound `solid`, as it holds them.
