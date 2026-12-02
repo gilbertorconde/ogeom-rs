@@ -37,7 +37,7 @@ use ogeom_geom::{
     SurfaceGeometry,
 };
 use ogeom_intersect::{IntersectOptions, Marching, SurfaceIntersection};
-use ogeom_math::{Point, Point2, Vector, solve};
+use ogeom_math::{Aabb, Point, Point2, Vector, solve};
 use ogeom_topo::{Location, Model, Orientation, Shape, ShapeType, SurfaceId, explore_unique};
 
 use crate::march::{BlendStop, MarchedBlend, Sides, march_blend_seeded, seat_section};
@@ -467,6 +467,19 @@ fn seat_along(
 
     let closed = blend.stopped == BlendStop::Closed;
     let period = loop_period(guide, tol);
+    // A stretch off a face shorter than one step holds no station, and
+    // would read as the ball on the face all along: the line between
+    // each two stations is read against the face's boundary too.
+    let (blend, missed, sampled, missing) = if whole.is_some() {
+        let (blend, missed) = seated_in_gaps(
+            model, faces, hosts, guide, radius, blend, missed, period, deflection, tol,
+        )?;
+        let missing = (0..blend.len()).find(|&i| missed[0][i] || missed[1][i]);
+        let sampled = (0..blend.len()).collect();
+        (blend, missed, sampled, missing)
+    } else {
+        (blend, missed, sampled, missing)
+    };
     let (blend, missed) = match (closed, missing) {
         (true, None) => {
             let probes = match whole {
@@ -590,6 +603,208 @@ fn seat_along(
         )?);
     }
     Ok(Some((runs, Run::Open(Box::new([a, b])), Vec::new())))
+}
+
+/// The march with a station added inside each gap off a face that falls
+/// between two stations on it, and `missed` with it.
+///
+/// Where the ball leaves a face and comes back between two stations the
+/// face's boundary crosses the line of contact there twice. The chord
+/// between the two touch points stands off the line by the march's sag,
+/// far less than the band a station within the boundary reads as on the
+/// face, so the boundary crosses the chord as well. Between each two
+/// stations on a face whose chord the face's boundary crosses, the ball is
+/// seated at the middle of each stretch between two crossings, and abreast
+/// the two corners of the boundary farthest across the chord, the deepest
+/// points of a gap whose boundary is a polyline. The first seat off the
+/// face is added as a station. A chord the boundary passes nowhere near
+/// costs a box test.
+#[allow(clippy::too_many_arguments, reason = "one seat, all its data")]
+fn seated_in_gaps(
+    model: &Model,
+    faces: [&Shape; 2],
+    hosts: &Hosts,
+    guide: &Curve,
+    radius: f64,
+    blend: MarchedBlend,
+    missed: [Vec<bool>; 2],
+    period: Option<f64>,
+    deflection: ogeom_mesh::Deflection,
+    tol: Tolerances,
+) -> OgeomResult<(MarchedBlend, [Vec<bool>; 2])> {
+    const CHUNK: usize = 32;
+    let n = blend.len();
+    let pairs = if blend.stopped == BlendStop::Closed {
+        n
+    } else {
+        n - 1
+    };
+    let [first, second] = &hosts.surfaces;
+    // The station each seat follows, its solve, and its two touch points
+    // and centre.
+    let mut added: Vec<(usize, [f64; 5], [Point; 3])> = Vec::new();
+    for (f, face) in faces.iter().enumerate() {
+        let touch = if f == 0 {
+            &blend.touch_first
+        } else {
+            &blend.touch_second
+        };
+        let mut rim = Vec::new();
+        for edge in explore_unique(model, face, ShapeType::Edge)? {
+            let line = ogeom_mesh::polyline_of_edge(model, &edge, deflection, tol)?;
+            for w in line.windows(2) {
+                rim.push((w[0], w[1], Aabb::of_corners(w[0], w[1])));
+            }
+        }
+        if rim.is_empty() {
+            continue;
+        }
+        let strip = |i: usize| {
+            let (a, b) = (touch[i], touch[(i + 1) % n]);
+            Aabb::of_corners(a, b).expanded(a.distance(b) + deflection.chord)
+        };
+        // The pairs boxed in chunks, so a stretch of the boundary is tested
+        // against a chunk before its pairs.
+        let chunks: Vec<Aabb> = (0..pairs)
+            .step_by(CHUNK)
+            .map(|c| (c..(c + CHUNK).min(pairs)).fold(Aabb::default(), |b, i| b.union(&strip(i))))
+            .collect();
+        let mut near = vec![Vec::new(); pairs];
+        for (piece, (_, _, bound)) in rim.iter().enumerate() {
+            for (c, chunk) in chunks.iter().enumerate() {
+                if !chunk.intersects(bound) {
+                    continue;
+                }
+                for (i, near) in near.iter_mut().enumerate().skip(c * CHUNK).take(CHUNK) {
+                    if !missed[f][i] && !missed[f][(i + 1) % n] && strip(i).intersects(bound) {
+                        near.push(piece);
+                    }
+                }
+            }
+        }
+        for (i, near) in near.iter().enumerate() {
+            if near.is_empty() {
+                continue;
+            }
+            let j = (i + 1) % n;
+            let (a, b) = (touch[i], touch[j]);
+            let length = a.distance(b);
+            let (Ok(along), Ok(normal)) = (
+                (b - a).normalized(tol),
+                (blend.spine[i] - a).normalized(tol),
+            ) else {
+                continue;
+            };
+            let across = normal.cross(along);
+            let depth = length.max(deflection.chord);
+            let frame = |q: Point| {
+                let r = q - a;
+                (r.dot(along), r.dot(across), r.dot(normal))
+            };
+            let mut crossings = Vec::new();
+            let mut corners = Vec::new();
+            for &piece in near {
+                let (q0, q1, _) = rim[piece];
+                let ((s0, h0, z0), (s1, h1, z1)) = (frame(q0), frame(q1));
+                for (s, h, z) in [(s0, h0, z0), (s1, h1, z1)] {
+                    if s > 0.0 && s < length && h.abs() <= length && z.abs() <= depth {
+                        corners.push((h.abs(), s / length));
+                    }
+                }
+                if h0 * h1 > 0.0 || h0 == h1 {
+                    continue;
+                }
+                let k = h0 / (h0 - h1);
+                let (s, z) = ((s1 - s0).mul_add(k, s0), (z1 - z0).mul_add(k, z0));
+                if s > 0.0 && s < length && z.abs() <= depth {
+                    crossings.push(s / length);
+                }
+            }
+            if crossings.is_empty() {
+                continue;
+            }
+            // Between two crossings the chord is off the face. With an odd
+            // count one station stands just off the face, within the band
+            // it reads as on, and either end stretch may be the gap.
+            crossings.sort_by(f64::total_cmp);
+            let odd = crossings.len() % 2 == 1;
+            crossings.insert(0, 0.0);
+            crossings.push(1.0);
+            let last = crossings.len() - 2;
+            let mut shares: Vec<f64> = crossings
+                .windows(2)
+                .enumerate()
+                .filter(|&(k, _)| odd || (k != 0 && k != last))
+                .map(|(_, w)| f64::midpoint(w[0], w[1]))
+                .collect();
+            corners.sort_by(|x, y| y.0.total_cmp(&x.0));
+            shares.extend(corners.iter().take(2).map(|&(_, t)| t));
+            shares.truncate(6);
+            let (w0, mut w1) = (blend.along[i], blend.along[j]);
+            if let Some(period) = period {
+                w1 -= ((w1 - w0) / period).round() * period;
+            }
+            for share in shares {
+                let k = if share < 0.5 { i } else { j };
+                let seed = [
+                    blend.on_first[k].0,
+                    blend.on_first[k].1,
+                    blend.on_second[k].0,
+                    blend.on_second[k].1,
+                ];
+                let w = on_guide(guide, (w1 - w0).mul_add(share, w0));
+                let Ok(x) = seat_section(first, second, radius, guide, blend.sides, w, seed, tol)
+                else {
+                    continue;
+                };
+                let p1 = first.point_at(x[0], x[1], tol)?;
+                let p2 = second.point_at(x[2], x[3], tol)?;
+                let p = if f == 0 { p1 } else { p2 };
+                // Another seating lands off the stretch between the two.
+                if p.distance(a) + p.distance(b) > length.mul_add(3.0, tol.confusion()) {
+                    continue;
+                }
+                if ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
+                    != ogeom_algo::Containment::Out
+                {
+                    continue;
+                }
+                let (du, dv) = first.d1_at(x[0], x[1], tol)?;
+                let centre =
+                    p1 + du.cross(dv).normalized(tol)? * (f64::from(blend.sides.first) * radius);
+                added.push((i, x, [p1, p2, centre]));
+                break;
+            }
+        }
+    }
+    if added.is_empty() {
+        return Ok((blend, missed));
+    }
+    // Each after its station, in order along the guide, both faces read
+    // there.
+    let past = |&(i, x, _): &(usize, [f64; 5], [Point; 3])| {
+        let ahead = x[4] - blend.along[i];
+        period.map_or(ahead, |period| ahead.rem_euclid(period))
+    };
+    added.sort_by(|p, q| p.0.cmp(&q.0).then(past(p).total_cmp(&past(q))));
+    let mut grown = blend;
+    let mut off = missed;
+    for &(i, x, [p1, p2, centre]) in added.iter().rev() {
+        let at = i + 1;
+        grown.spine.insert(at, centre);
+        grown.on_first.insert(at, (x[0], x[1]));
+        grown.on_second.insert(at, (x[2], x[3]));
+        grown.touch_first.insert(at, p1);
+        grown.touch_second.insert(at, p2);
+        grown.along.insert(at, x[4]);
+        for (f, face) in faces.iter().enumerate() {
+            let p = if f == 0 { p1 } else { p2 };
+            let out = ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
+                == ogeom_algo::Containment::Out;
+            off[f].insert(at, out);
+        }
+    }
+    Ok((grown, off))
 }
 
 /// The overlaps of two faces' stretches along the guide, in the first
