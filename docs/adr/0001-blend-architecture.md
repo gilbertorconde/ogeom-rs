@@ -427,7 +427,7 @@ Classes from a survey of `main`.
 | `march.rs` (`march_blend`, `march_blend_law`, `seat_section`) | Marched sections; topology-free |
 | `pair_marched.rs` (`pair_seat`) | Guide where the surfaces or their offsets cross |
 | `support.rs` (`planar_seat`, `revolved_seat`), `fillet.rs` (`section_at`), `ruled.rs`, `asym.rs` (`seated_conic`, `conic_pieces`), `law.rs` | Closed-form sections and section laws |
-| `marched.rs` (`conic_section`, `fit_open_band`, `fit_closed_band`) | Band fitting. Not the wedge or run-out builders. |
+| `marched/ball.rs` (`conic_section`), `marched/band_fit.rs` (`fit_open_band`), `marched/closed_band.rs` (`fit_closed_band`) | Band fitting. Not the wedge or run-out builders. |
 | `fill_n.rs` (`make_filling_n_region`) | Fitter for general vertex patches, fed consistent corner data |
 | `fill_patch.rs`, `bridge.rs` | Hermite blend surfaces |
 | `between.rs`, `support.rs` (`ball_fits_by`, `bands_clear`) | Admissibility predicates, read on the original solid |
@@ -925,7 +925,7 @@ seam of two cylinders crossing, a converted solid's every edge, the
 rims of a pinched pair of drums) has its strip from the march: the
 ball's arcs marched along the crease and fitted into the band, closed
 into its wedge by its legs on the two faces and its caps. That
-construction exists (`marched.rs` and the constructions it calls) and is
+construction exists (`marched/` and the constructions it calls) and is
 not rewritten; the engine takes it as the strip builder for these seats.
 
 - **Scope.** A request one edge of which at least is a marched seat,
@@ -983,7 +983,7 @@ only who builds it does.
   planes or a ruled pair, a rim on a planar cap and its coaxial wall, or
   the march's. The fit and overlap guards (`request_fits`) are the
   engine's, and blame and the largest-fit searches ask them there.
-- **Strip builders.** The march's band (`marched.rs`, `pinched.rs`) and a
+- **Strip builders.** The march's band (`marched/`, `pinched.rs`) and a
   rim arc's exact torus band (`rim_arc.rs`) hand their wedge to a sink the
   engine passes them; nothing is intercepted. Junctions are fitted and
   joined by the engine (`engine/marched_junctions.rs`) with the junction
@@ -1187,7 +1187,7 @@ top loop of a pad whose sides are planes and whose corners are drums.
   - periodic round a closed one;
   - each edge taking its own window of it;
   - the ball one radius from either side of a junction.
-- **The band.** Each band is the march under the law (`marched.rs`), or
+- **The band.** Each band is the march under the law (`marched/`), or
   the exact envelope on a straight edge between planes. An open chain of
   arcs of one curve is one band over them all, named for the first arc;
   the others go with it. Each band is closed into its wedge and built on

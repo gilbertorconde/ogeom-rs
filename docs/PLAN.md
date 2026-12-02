@@ -373,7 +373,7 @@ ball holding that side at the crease's middle.
 **A pole leg whose edge winds round the pole and whose rail does not.** A
 marched band whose rail passes over a sphere's pole has a leg from the
 winding loop to the pole with the other loop cut out as a hole. When the
-winding loop is the rail, `pole_leg` in `marched.rs` splits it clear of the
+winding loop is the rail, `pole_leg` in `marched/legs.rs` splits it clear of the
 hole and starts the seam there. When it is the edge, the seam leaves from the
 edge's own vertex and can cross the hole. No measured part builds one.
 

@@ -166,7 +166,7 @@ explicitly marked test; the test column identifies the relevant owning suites.
 | `src/chamfer_marched.rs:151,164,485` | Old chamfer/asymmetric solids **and engine contact reader**; marched/crease chamfer tests | Keep/move `crease_contacts`; remove `marched_bevel[_with]` only after asymmetric callers move. |
 | `src/chamfer_sphere.rs:175,309,346` | `chamfer` **and engine**; sphere-rim chamfer suites | Keep/move `SphereSeat`, seat and ring-surface reading; remove obsolete wedge application/sector construction only after symbol-level caller check. |
 | `src/support.rs:1` | Nearly all retained geometry APIs, engine and old builders; private wedge tests | Never blanket-delete. Keep seats, geometry, distances and guards; remove collection/cut-off bookkeeping only after the unlogged bridge and tests stop needing it. |
-| `src/marched.rs:54,69,3542` | Old edge builder; retained face/sheet, pair marching, fills, engine and round patch layers; private trim/contact tests | Split reusable fitting/chart/geometry from old edge construction. Keep `band_fit_target`, fitting and retained face/sheet callees. |
+| `src/marched/` | Old edge builder; retained face/sheet, pair marching, fills, engine and round patch layers; private trim/contact tests | Split reusable fitting/chart/geometry from old edge construction. Keep `band_fit_target`, fitting and retained face/sheet callees. |
 | `src/pair_marched.rs:77,242,1955,2097` | `facepair`, `sheet_curved`, `between`, old consumed-marched; contact-accuracy unit test | Keep face-pair and sheet functionality; only prune exclusively old-edge callers. |
 | `src/between.rs:85` | `pair_marched`, `sheet_curved`, old shelf/rolled-rim; clearance unit test | Keep independent swept-ball clearance. |
 | `src/fill_n.rs:195,269`; `src/fill_patch.rs:1` | Public `make_filling_n`, `round/patch`, old cusp/sharp/setback; filling and solver tests | Keep public filling and its solver; old corner call sites can go. |
@@ -287,7 +287,7 @@ Keep `between::tests::a_run_clears_the_faces_beside_it_whichever_way_its_station
 (`src/pair_marched.rs:2903`),
 `support::tests::a_cone_s_farthest_exit_over_a_triangle_is_its_hull_exit`
 (`src/support.rs:3013`), the two chart/continuation tests at
-`src/marched.rs:5727,5771`, the two solver tests at
+`src/marched/tests.rs:11,55`, the two solver tests at
 `src/fill_patch.rs:506,542`, and the law-window test at `src/law.rs:581`.
 Their owners have retained face/sheet/fill/guard callers. Likewise keep the
 engine and `round/*` tests. The rollback test
