@@ -9,7 +9,7 @@ use ogeom_core::Tolerances;
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Plane, Point};
 use ogeom_mesh::Deflection;
-use ogeom_offset::{Cap, Join, make_rib, thicken_open_wire};
+use ogeom_offset::{Cap, Join, make_rib, make_rib_with_web, thicken_open_wire};
 use ogeom_topo::{Filter, Model, Shape, ShapeType, explore};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -561,4 +561,81 @@ fn a_rib_whose_chain_meets_no_wall_or_lies_inside_is_refused_by_name() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("inside the solid"), "{err}");
+}
+
+/// A U channel: a floor 2 thick over x in [`floor.0`, `floor.1`] and y in
+/// [0, 20], walls 2 thick and `wall` tall at x in [0, 2] and [18, 20].
+fn u_channel(model: &mut Model, floor: (f64, f64), wall: f64) -> Shape {
+    let base = cuboid(
+        model,
+        Point::new(floor.0, 0.0, 0.0),
+        (floor.1 - floor.0, 20.0, 2.0),
+    );
+    let left = cuboid(model, Point::ORIGIN, (2.0, 20.0, wall));
+    let right = cuboid(model, Point::new(18.0, 0.0, 0.0), (2.0, 20.0, wall));
+    let solid = ogeom_bool::fuse(model, &base, &left, T).unwrap().shape;
+    let solid = ogeom_bool::fuse(model, &solid, &right, T).unwrap().shape;
+    explore(model, &solid, Filter::OfType(ShapeType::Solid)).unwrap()[0].clone()
+}
+
+#[test]
+fn an_in_plane_rib_over_short_walls_fills_over_their_tops() {
+    // The chain at z = 12 from x = 6 to 14 on the plane y = 10, 2 thick
+    // across it. Over walls 8 tall its ends meet nothing and carry on over
+    // the walls' tops, which stand nearer the chain than the floor, to the
+    // walls' outer faces: between the walls from the floor to the chain,
+    // and over each wall's top to the chain, (16 x 10 + 2 x 2 x 4) x 2 =
+    // 352. With walls 20 tall the ends meet the walls: 16 x 10 x 2 = 320.
+    // With the floor running on past the walls (x from -5 to 25), the
+    // floor out there stands no nearer than under the chain's ends, so the
+    // web still stops at the walls' outer faces.
+    for (floor, wall, want) in [
+        ((0.0, 20.0), 8.0, 352.0),
+        ((0.0, 20.0), 20.0, 320.0),
+        ((-5.0, 25.0), 8.0, 352.0),
+    ] {
+        let mut model = Model::new();
+        let solid = u_channel(&mut model, floor, wall);
+        let base = volume(&model, &solid);
+        let chain = ogeom_algo::make_polygon(
+            &mut model,
+            &[Point::new(6.0, 10.0, 12.0), Point::new(14.0, 10.0, 12.0)],
+            false,
+            T,
+        )
+        .unwrap()
+        .shape;
+        let plane = Plane::new(
+            Frame::new(Point::new(0.0, 10.0, 0.0), -Direction::Y, Direction::X, T).unwrap(),
+        );
+        let rib =
+            make_rib_with_web(&mut model, &solid, &chain, plane, (1.0, 1.0), false, T).unwrap();
+        let added = volume(&model, &rib.solid.shape) - base;
+        let web = volume(&model, &rib.web);
+        eprintln!("floor {floor:?}, walls {wall}: web {added} (alone {web}) against {want}");
+        assert!(
+            (added - want).abs() < want * 1e-9,
+            "web {added}, want {want}"
+        );
+        assert!(
+            (web - want).abs() < want * 1e-9,
+            "web alone {web}, want {want}"
+        );
+        for shape in [&rib.solid.shape, &rib.web] {
+            let diagnosis = ogeom_algo::check(&model, shape, T).unwrap();
+            assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+        }
+        // The web stops square with the walls' outer faces.
+        let bounds = ogeom_algo::shape_bounds(&model, &rib.web, T).unwrap();
+        let (low, high) = (bounds.low().unwrap(), bounds.high().unwrap());
+        let (x0, x1) = if wall > 12.0 {
+            (2.0, 18.0)
+        } else {
+            (0.0, 20.0)
+        };
+        assert!(
+            (low.x - x0).abs() < 1e-6 && (high.x - x1).abs() < 1e-6,
+            "{low:?} {high:?}"
+        );
+    }
 }

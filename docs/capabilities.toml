@@ -2834,12 +2834,13 @@ verdict = "covered"
 symbols = [
     "ogeom_offset::feature_prism", "ogeom_offset::feature_revol",
     "ogeom_offset::feature_rib", "ogeom_offset::feature_slot",
-    "ogeom_offset::make_rib",
+    "ogeom_offset::make_rib", "ogeom_offset::make_rib_with_web",
 ]
 tests = [
     "crates/ogeom/tests/facade/features.rs::the_form_features_are_the_compositions_they_say_they_are",
     "crates/ogeom-offset/tests/offset/open_chain.rs::a_rib_across_a_channel_fills_the_slot_below_its_chain",
     "crates/ogeom-offset/tests/offset/open_chain.rs::a_gusset_past_a_short_wall_stays_within_the_chains_end",
+    "crates/ogeom-offset/tests/offset/open_chain.rs::an_in_plane_rib_over_short_walls_fills_over_their_tops",
 ]
 
 [[capability]]

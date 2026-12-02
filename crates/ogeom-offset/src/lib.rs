@@ -29,7 +29,7 @@ pub use feature::{Feature, feature_prism, feature_revol, feature_rib, feature_sl
 pub use fill::{FillBoundary, FillSide, Filled, make_filling, make_filling_n};
 pub use loft::make_loft_solid;
 pub use middle::{MiddlePath, middle_path};
-pub use open_chain::{Cap, make_rib, thicken_open_wire};
+pub use open_chain::{Cap, Rib, make_rib, make_rib_with_web, thicken_open_wire};
 pub use prism_until::{make_prism_until, make_prism_until_tapered};
 pub use project::{Projected, normal_projection};
 pub use shape::{

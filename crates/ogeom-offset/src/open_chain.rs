@@ -520,14 +520,20 @@ fn ray_entry(
 /// band grows along the plane's normal.
 ///
 /// Each end of the chain is first carried straight on along its tangent
-/// into the wall it points at; an end that points at nothing stays where
+/// into the wall it points at. An end that points at nothing stays where
 /// it is, and the web ends flat there, square to the growth, so it never
-/// runs round the end of a wall shorter than the chain. Of the two ways the
-/// web can grow, the ones the solid closes are kept: a way whose growth
-/// runs out past the solid meets no wall. Where both close, the smaller
-/// web is the rib.
+/// runs round the end of a wall shorter than the chain. In the plane, such
+/// an end is carried on along its tangent over any material that stands
+/// nearer it, along the growth, than the material the growth meets from
+/// the end itself (a wall shorter than the chain, under the chain's line),
+/// to that material's far end, and the web ends flat there: it fills over
+/// the wall's top up to the chain and stops square with the wall's outer
+/// face, never running down round it. Of the two ways the web can grow,
+/// the ones the solid closes are kept: a way whose growth runs out past
+/// the solid meets no wall. Where both close, the smaller web is the rib.
 ///
 /// The history reports the chain generating the result.
+/// [`make_rib_with_web`] gives the web on its own as well.
 ///
 /// # Errors
 ///
@@ -546,6 +552,36 @@ pub fn make_rib(
     along_normal: bool,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
+    Ok(make_rib_with_web(model, solid, chain, plane, thickness, along_normal, tol)?.solid)
+}
+
+/// A rib, and the web that was fused on to make it.
+#[derive(Debug, Clone)]
+pub struct Rib {
+    /// The solid with the web fused on, as [`make_rib`] gives it.
+    pub solid: Built,
+    /// The web alone: the solid of the thickened chain grown until the
+    /// solid stops it, before the fuse (a compound where it comes in
+    /// pieces). Its faces on the solid lie on the solid's own faces.
+    pub web: Shape,
+}
+
+/// [`make_rib`], and the web on its own: for a caller that copies the web
+/// in a pattern or shows it alone, without cutting it back out of the
+/// result.
+///
+/// # Errors
+///
+/// As [`make_rib`].
+pub fn make_rib_with_web(
+    model: &mut Model,
+    solid: &Shape,
+    chain: &Shape,
+    plane: Plane,
+    thickness: (f64, f64),
+    along_normal: bool,
+    tol: Tolerances,
+) -> OgeomResult<Rib> {
     let (t0, t1) = thickness;
     if !t0.is_finite() || !t1.is_finite() || t0 < 0.0 || t1 < 0.0 {
         ogeom_bail!(
@@ -583,6 +619,8 @@ pub fn make_rib(
         ogeom_bail!(Construction, "the chain has no edges");
     };
     let mut pieces = read.pieces.clone();
+    // Whether each end met a wall along its tangent.
+    let (mut start_met, mut end_met) = (false, false);
     let start = first.start_point();
     let back = -first.tangent(false);
     if let Some((entry, inside)) = ray_entry(
@@ -593,6 +631,7 @@ pub fn make_rib(
         reach,
         tol,
     )? {
+        start_met = true;
         let to = entry + inside / 2.0;
         if to > tol.confusion() {
             pieces.insert(
@@ -614,6 +653,7 @@ pub fn make_rib(
         reach,
         tol,
     )? {
+        end_met = true;
         let to = entry + inside / 2.0;
         if to > tol.confusion() {
             pieces.push(Piece::Seg {
@@ -656,9 +696,36 @@ pub fn make_rib(
                 );
             }
         }
+        let (head_tangent, tail_tangent) = (head.tangent(false), tail.tangent(true));
         for sign in [1.0, -1.0] {
             let d2 = left_of(u) * sign;
             let shift = d2 * reach;
+            // Each end that met no wall carried on over nearer material.
+            let mut pieces = pieces.clone();
+            let ends = [
+                (!start_met, -head_tangent, head.start_point()),
+                (!end_met, tail_tangent, tail.end_point()),
+            ];
+            for (k, (open, along, at)) in ends.into_iter().enumerate() {
+                if !open {
+                    continue;
+                }
+                let by = carried_over(
+                    model, solid, &boundary, &read, at, along, d2, &bounds, reach, tol,
+                )?;
+                if by <= tol.confusion() {
+                    continue;
+                }
+                let far = at + along * by;
+                if k == 0 {
+                    pieces.insert(0, Piece::Seg { from: far, to: at });
+                } else {
+                    pieces.push(Piece::Seg { from: at, to: far });
+                }
+            }
+            let (Some(head), Some(tail)) = (pieces.first(), pieces.last()) else {
+                ogeom_bail!(Construction, "the chain has no edges");
+            };
             let mut ring: Vec<(Piece, ())> = pieces.iter().map(|p| (p.clone(), ())).collect();
             let (a, b) = (head.start_point(), tail.end_point());
             ring.push((
@@ -790,7 +857,109 @@ pub fn make_rib(
         result = next;
     }
     result.history.generate(chain, result.shape.clone());
-    Ok(result)
+    let web = match web.as_slice() {
+        [one] => one.clone(),
+        _ => ogeom_algo::make_compound(model, &web)?.shape,
+    };
+    Ok(Rib { solid: result, web })
+}
+
+/// How far an in-plane web's end at `at` carries on along `along` (a unit
+/// vector in the plane, away from the chain) before it ends flat: to the
+/// far end of the last material under that line, along the growth `grow`,
+/// standing nearer the line than what the growth meets from `at` itself.
+/// Naught where none does. The line is searched as far as the solid's box
+/// reaches along it, in steps and then by halving, and the end is then
+/// met exactly on the face the material ends on.
+#[allow(clippy::too_many_arguments)]
+fn carried_over(
+    model: &Model,
+    solid: &Shape,
+    boundary: &SolidBoundary,
+    read: &Chain,
+    at: Point2,
+    along: Vector2,
+    grow: Vector2,
+    bounds: &ogeom_math::Aabb,
+    reach: f64,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    const STEPS: u32 = 32;
+    let from = read.lift(at);
+    let (dir, down) = (read.lift_vector(along), read.lift_vector(grow));
+    let length = bounds
+        .corners()
+        .iter()
+        .map(|c| (*c - from).dot(dir))
+        .fold(0.0_f64, f64::max);
+    if length <= tol.confusion() {
+        return Ok(0.0);
+    }
+    let meets = |s: f64| -> OgeomResult<Option<f64>> {
+        Ok(ray_entry(model, boundary, from + dir * s, down, reach, tol)?.map(|(entry, _)| entry))
+    };
+    let own = meets(0.0)?;
+    let nearer = |s: f64| -> OgeomResult<bool> {
+        Ok(match (meets(s)?, own) {
+            (Some(h), Some(own)) => h < own - tol.confusion() * 100.0,
+            (Some(_), None) => true,
+            (None, _) => false,
+        })
+    };
+    // The last sample over nearer material, then where it ends past it.
+    let mut last = None;
+    for i in 1..=STEPS {
+        let s = length * f64::from(i) / f64::from(STEPS);
+        if nearer(s)? {
+            last = Some(s);
+        }
+    }
+    let Some(mut held) = last else {
+        return Ok(0.0);
+    };
+    let mut past = held + length / f64::from(STEPS);
+    for _ in 0..80 {
+        if past - held <= tol.confusion() * 0.1 {
+            break;
+        }
+        let mid = f64::midpoint(held, past);
+        if nearer(mid)? {
+            held = mid;
+        } else {
+            past = mid;
+        }
+    }
+    // The face the material ends on, met exactly: out along the line from
+    // inside the material, well back from where the search ended and
+    // under where the growth meets it, by more than the boundary's own
+    // allowance (the bisection only finds the end to within that).
+    let allowance = tol.confusion() * 1e4;
+    let back = (held - allowance * 10.0).max(0.0);
+    if let Some(depth) = meets(back)? {
+        let under = (allowance * 10.0).max(length * 1e-4);
+        let inside = from + dir * back + down * (depth + under);
+        let span = past - back + length / f64::from(STEPS);
+        let line: ogeom_geom::Curve = ogeom_geom::LineCurve::over(
+            ogeom_math::Axis {
+                location: inside,
+                direction: ogeom_math::Direction::new(dir, tol)?,
+            },
+            0.0,
+            span,
+        )?
+        .into();
+        if let Some(hit) = ogeom_algo::curve_hit(
+            model,
+            solid,
+            &line,
+            (0.0, span),
+            ogeom_algo::Hit::First,
+            tol,
+        )? {
+            return Ok(back + hit.parameter);
+        }
+    }
+    Ok(held)
 }
 
 /// The face a planar outline bounds, in the chain's plane.

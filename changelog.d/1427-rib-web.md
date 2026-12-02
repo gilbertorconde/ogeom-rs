@@ -1,0 +1,3 @@
+- **Changed: an in-plane `make_rib` fills over walls shorter than its chain; `make_rib_with_web` gives the web too** (#1427).
+  - An end of the chain that meets no wall now carries on along its tangent over any material standing nearer the chain than what the growth meets from the end itself (the top of a wall shorter than the chain), to that material's far face. The web fills over the wall's top up to the chain and ends square with the wall's outer face. Ends that meet a wall, and ribs along the plane's normal, are built as before.
+  - `make_rib_with_web` returns `Rib { solid, web }`: the result `make_rib` gives, and the web on its own, before the fuse, with no second boolean.
