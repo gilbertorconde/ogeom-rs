@@ -1,0 +1,1 @@
+- **Changed: `make_pipe_shell_with` takes a profile of several faces** (#1424). A shell or compound of planar faces in one plane is swept face by face down the spine through `sweep_each_face`: faces apart give a compound of solids, and an edge two faces share sweeps one wall between their solids, glued into a compsolid.

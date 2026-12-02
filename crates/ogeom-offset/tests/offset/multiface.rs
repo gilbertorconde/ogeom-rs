@@ -323,3 +323,68 @@ fn a_helical_sweep_takes_faces_apart_and_faces_sharing_an_edge() {
             .to_string();
     assert!(err.contains("meets itself"), "{err}");
 }
+
+#[test]
+fn a_pipe_shell_takes_faces_apart_and_faces_sharing_an_edge() {
+    // Down a quarter turn of radius 10 about the line x = -10 along z,
+    // setting off along +y from the origin: each section turns about that
+    // line, so by Pappus a face's solid is its area times pi / 2 times its
+    // centroid's distance from the line.
+    let pipe = |model: &mut Model, profile: &Shape| {
+        let frame = Frame::new(Point::new(-10.0, 0.0, 0.0), Direction::Z, Direction::X, T).unwrap();
+        let arc = ogeom_algo::make_edge(
+            model,
+            ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(frame, 10.0, T).unwrap()).into(),
+            (0.0, core::f64::consts::FRAC_PI_2),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let spine = make_wire(model, &[arc], T).unwrap().shape;
+        ogeom_offset::make_pipe_shell_with(
+            model,
+            profile,
+            &spine,
+            &ogeom_offset::PipeLaw::RotationMinimizing,
+            ogeom_offset::PipeCorners::Mitre,
+            1e-4,
+            T,
+        )
+        .unwrap()
+    };
+    let quarter = |r: f64| core::f64::consts::FRAC_PI_2 * r;
+    let bound = 1e-6;
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 6.0);
+    let profile = make_compound(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = pipe(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&a, &b],
+        [quarter(13.5), quarter(16.5)],
+        bound,
+        pipe,
+        "pipe shell",
+    );
+
+    let mut model = Model::new();
+    let (sketch, a, b) = two_squares(&mut model, 3.0, 4.0);
+    let profile = make_shell(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = pipe(&mut model, &profile);
+    check_shared(
+        &model,
+        &built,
+        &sketch,
+        [&a, &b],
+        &sketch.shared(1, 2),
+        [quarter(13.5), quarter(14.5)],
+        bound,
+        "pipe shell",
+    );
+}
