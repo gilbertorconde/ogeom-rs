@@ -92,6 +92,7 @@ use ogeom::algo::make_torus as _;
 use ogeom::algo::make_vertex as _;
 use ogeom::algo::make_wire as _;
 use ogeom::algo::make_wire_unordered as _;
+use ogeom::algo::make_wire_welded as _;
 use ogeom::algo::medial_graph as _;
 use ogeom::algo::order_edges as _;
 use ogeom::algo::orient as _;

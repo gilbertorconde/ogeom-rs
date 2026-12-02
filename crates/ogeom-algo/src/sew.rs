@@ -28,8 +28,8 @@ use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d;
 use ogeom_math::Point;
 use ogeom_topo::{
-    EdgeRepr, Filter, Model, NodeData, Orientation, Shape, ShapeType, TShapeId, explore,
-    explore_unique,
+    EdgeData, EdgeRepr, Filter, Location, Model, NodeData, Orientation, Shape, ShapeType, TShapeId,
+    VertexData, explore, explore_unique,
 };
 
 use crate::bins::Bins;
@@ -64,6 +64,12 @@ pub mod roles {
 /// empty, an edge is unbounded, the edges do not form a single connected path,
 /// or a vertex joins three or more of them.
 pub fn order_edges(model: &Model, edges: &[Shape], tol: Tolerances) -> OgeomResult<Vec<Shape>> {
+    order_within(model, edges, tol.confusion())
+}
+
+/// [`order_edges`], two ends meeting where they lie within `reach` of each
+/// other.
+fn order_within(model: &Model, edges: &[Shape], reach: f64) -> OgeomResult<Vec<Shape>> {
     if edges.is_empty() {
         ogeom_bail!(Construction, "there are no edges to order");
     }
@@ -88,7 +94,7 @@ pub fn order_edges(model: &Model, edges: &[Shape], tol: Tolerances) -> OgeomResu
         for at in [ends[i].0, ends[i].1] {
             let meeting = ends
                 .iter()
-                .filter(|(a, b)| a.is_equal(at, tol) || b.is_equal(at, tol))
+                .filter(|(a, b)| a.is_within(at, reach) || b.is_within(at, reach))
                 .count();
             if meeting > 2 {
                 ogeom_bail!(
@@ -110,7 +116,7 @@ pub fn order_edges(model: &Model, edges: &[Shape], tol: Tolerances) -> OgeomResu
         !ends
             .iter()
             .enumerate()
-            .any(|(j, (a, b))| j != i && (a.is_equal(at, tol) || b.is_equal(at, tol)))
+            .any(|(j, (a, b))| j != i && (a.is_within(at, reach) || b.is_within(at, reach)))
     };
     let (start, backwards) = (0..edges.len())
         .find(|&i| free(i, ends[i].0))
@@ -125,7 +131,12 @@ pub fn order_edges(model: &Model, edges: &[Shape], tol: Tolerances) -> OgeomResu
     let mut used = vec![false; edges.len()];
     let mut out = Vec::with_capacity(edges.len());
     used[start] = true;
-    let mut reach = if backwards {
+    let origin = if backwards {
+        ends[start].1
+    } else {
+        ends[start].0
+    };
+    let mut at = if backwards {
         out.push(edges[start].reversed());
         ends[start].0
     } else {
@@ -140,16 +151,16 @@ pub fn order_edges(model: &Model, edges: &[Shape], tol: Tolerances) -> OgeomResu
                 continue;
             }
             let (a, b) = ends[i];
-            if a.is_equal(reach, tol) {
+            if a.is_within(at, reach) {
                 out.push(edges[i].clone());
-                reach = b;
-            } else if b.is_equal(reach, tol) {
+                at = b;
+            } else if b.is_within(at, reach) {
                 // The chain arrived at this edge's far end, so it is walked
                 // backwards. Reversing the occurrence is what keeps the wire a
                 // path; leaving it would make `make_wire` report a gap that is
                 // really a direction.
                 out.push(edges[i].reversed());
-                reach = a;
+                at = a;
             } else {
                 continue;
             }
@@ -158,10 +169,16 @@ pub fn order_edges(model: &Model, edges: &[Shape], tol: Tolerances) -> OgeomResu
             break;
         }
         if !stepped {
+            let gap = (0..edges.len())
+                .filter(|&i| !used[i])
+                .flat_map(|i| [ends[i].0, ends[i].1])
+                .flat_map(|p| [at.distance(p), origin.distance(p)])
+                .fold(f64::INFINITY, f64::min);
             ogeom_bail!(
                 Construction,
                 "the edges do not form one connected path: {} of {} could not \
-                 be reached from the first",
+                 be reached from the first; the nearest end left is {gap:.3e} \
+                 from the path's ends, farther than {reach:.3e}",
                 edges.len() - out.len(),
                 edges.len()
             );
@@ -184,6 +201,182 @@ pub fn make_wire_unordered(
 ) -> OgeomResult<Built> {
     let ordered = order_edges(model, edges, tol)?;
     make_wire(model, &ordered, tol)
+}
+
+/// Order `edges` end to end and build one wire from them, where two
+/// consecutive ends that are different vertices lie within `weld` of each
+/// other, rebuilding the edges on one vertex there.
+///
+/// The edges may come from different sources: an edge of one solid and an
+/// edge of another, or a solid's edge and a freshly built curve, each with
+/// its own vertices. Where two consecutive ends are different vertices
+/// within `weld`, a new vertex replaces both, at the point of the earlier
+/// edge's end in the walk, its tolerance widened to hold both vertices
+/// (their own tolerances included) and both curves' ends. Each edge with an end
+/// welded is rebuilt on the new vertex, its data carried over whole; the
+/// edges given, and the shapes they belong to, are left as they were. The
+/// last edge's end is welded to the first edge's start the same way where
+/// they lie within `weld`, closing the wire. Ends that are one vertex
+/// already are kept.
+///
+/// The history reports each rebuilt edge, and each welded vertex, modified
+/// into its new one, and every edge given generating the wire.
+///
+/// `weld` should be well under the shortest edge: an edge whose own two
+/// ends lie within it is refused, since welding would close it on itself.
+/// A `weld` below the confusion distance is read as the confusion
+/// distance.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `weld` is negative or not finite, an edge's two ends are different
+/// vertices within `weld` of each other, or as [`order_edges`] with ends
+/// compared within `weld` (two consecutive ends further apart than `weld`
+/// fail there, naming the gap), and as [`make_wire`].
+pub fn make_wire_welded(
+    model: &mut Model,
+    edges: &[Shape],
+    weld: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if !weld.is_finite() || weld < 0.0 {
+        ogeom_bail!(
+            Construction,
+            "a weld distance of {weld} is not a finite, non-negative length"
+        );
+    }
+    let reach = weld.max(tol.confusion());
+    for (i, edge) in edges.iter().enumerate() {
+        if let Some((start, finish)) = edge_vertices(model, edge)?
+            && !start.is_same(&finish)
+            && !crate::build::one_point(model, &start, &finish, tol)?
+        {
+            let gap = placed(model, &start)?.distance(placed(model, &finish)?);
+            if gap <= reach {
+                ogeom_bail!(
+                    Construction,
+                    "edge {i}'s two ends lie {gap:.3e} apart, within the weld of \
+                     {reach:.3e}; welding them would close the edge on itself"
+                );
+            }
+        }
+    }
+    let ordered = order_within(model, edges, reach)?;
+    let n = ordered.len();
+    let mut joins: Vec<(usize, usize)> = (1..n).map(|k| (k - 1, k)).collect();
+    if n > 1 {
+        joins.push((n - 1, 0));
+    }
+
+    // Per ordered edge, the vertices replaced on it: old node to new vertex.
+    let mut moved: Vec<Vec<(TShapeId, Shape)>> = vec![Vec::new(); n];
+    let mut history = History::new();
+    for (k, l) in joins {
+        let (Some((_, end)), Some((start, _))) = (
+            edge_vertices(model, &ordered[k])?,
+            edge_vertices(model, &ordered[l])?,
+        ) else {
+            ogeom_bail!(
+                Construction,
+                "an unbounded edge cannot be shown to join anything"
+            );
+        };
+        if end.is_same(&start) || crate::build::one_point(model, &end, &start, tol)? {
+            continue;
+        }
+        let (p, q) = (placed(model, &end)?, placed(model, &start)?);
+        if !p.is_within(q, reach) {
+            // Only the closing join can be apart: the path is open there.
+            continue;
+        }
+        // At the earlier edge's end, so an edge of a solid picked first
+        // keeps its corner where it is.
+        let at = p;
+        let mut hold = 0.0_f64;
+        for (vertex, point) in [(&end, p), (&start, q)] {
+            let own = model
+                .node(vertex)
+                .and_then(|node| node.data().as_vertex())
+                .map_or(0.0, |data| data.tolerance.get());
+            hold = hold.max(at.distance(point) + own);
+        }
+        for (edge, last) in [(&ordered[k], true), (&ordered[l], false)] {
+            if let Some((curve, (s, t))) = crate::build::placed_edge_curve(model, edge, tol)? {
+                let forward = edge.orientation() != Orientation::Reversed;
+                let u = if forward == last { t } else { s };
+                hold = hold.max(at.distance(curve.point_at(u, tol)?));
+            }
+        }
+        let vertex = model.add_vertex(VertexData::with_tolerance_in(at, hold, tol)?);
+        history.modify(&end, vertex.clone());
+        history.modify(&start, vertex.clone());
+        moved[k].push((end.node(), vertex.clone()));
+        moved[l].push((start.node(), vertex));
+    }
+
+    let mut rebuilt = Vec::with_capacity(n);
+    for (edge, moves) in ordered.iter().zip(&moved) {
+        if moves.is_empty() {
+            rebuilt.push(edge.clone());
+            continue;
+        }
+        let fresh = rebuild_on(model, edge, moves, tol)?;
+        history.modify(edge, fresh.clone());
+        rebuilt.push(fresh);
+    }
+    let wire = make_wire(model, &rebuilt, tol)?.shape;
+    for edge in edges {
+        history.generate(edge, wire.clone());
+    }
+    Ok(Built::new(wire, history))
+}
+
+/// `edge` built again with each of its vertices named in `moves` replaced
+/// by its new vertex, in the same orientation. An edge placed where it
+/// stands keeps its data whole; a placed one is rebuilt on its curve where
+/// it stands, its tolerance kept.
+fn rebuild_on(
+    model: &mut Model,
+    edge: &Shape,
+    moves: &[(TShapeId, Shape)],
+    tol: Tolerances,
+) -> OgeomResult<Shape> {
+    let Some(node) = model.node(edge) else {
+        ogeom_bail!(Dangling, "edge is not in this model");
+    };
+    let NodeData::Edge(data) = node.data().clone() else {
+        ogeom_bail!(Construction, "expected an edge");
+    };
+    let swap = |b: &Shape| match moves.iter().find(|(old, _)| *old == b.node()) {
+        Some((_, new)) => Shape::new(new.node(), Location::identity(), b.orientation()),
+        None => b.clone(),
+    };
+    let fresh = if edge.location().is_identity() {
+        let bounds: Vec<Shape> = node.children().iter().map(swap).collect();
+        model.add_edge(*data, &bounds)?
+    } else {
+        let Some((curve, range)) = crate::build::placed_edge_curve(model, edge, tol)? else {
+            ogeom_bail!(
+                Construction,
+                "a placed edge with no curve cannot be rebuilt"
+            );
+        };
+        let bounds: Vec<Shape> = model
+            .children_of(&edge.oriented(Orientation::Forward))?
+            .iter()
+            .map(swap)
+            .collect();
+        let id = model.geometry_mut().add_curve(curve);
+        let mut fresh = EdgeData::on_curve_in(id, Location::identity(), range, tol);
+        fresh.widen(data.tolerance);
+        model.add_edge(fresh, &bounds)?
+    };
+    Ok(if edge.orientation() == Orientation::Reversed {
+        fresh.reversed()
+    } else {
+        fresh
+    })
 }
 
 /// What sewing produced.

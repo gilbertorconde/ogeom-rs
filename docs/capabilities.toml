@@ -1067,14 +1067,15 @@ tests = [
 
 [[capability]]
 id = "algo.sewing"
-title = "Sewing faces into shells along coincident edges, or across a gap asked for, with spatial acceleration"
+title = "Sewing faces into shells along coincident edges, or across a gap asked for, with spatial acceleration; wires welded across ends within a distance"
 crate = "ogeom-algo"
 verdict = "covered"
 symbols = [
     "ogeom_algo::sew", "ogeom_algo::sew_within", "ogeom_algo::Sewn",
     "ogeom_algo::order_edges", "ogeom_algo::make_wire_unordered",
+    "ogeom_algo::make_wire_welded",
 ]
-tests = ["crates/ogeom-algo/src/sew.rs"]
+tests = ["crates/ogeom-algo/src/sew.rs", "crates/ogeom-algo/tests/algo/welded_wire.rs"]
 
 [[capability]]
 id = "algo.history"
