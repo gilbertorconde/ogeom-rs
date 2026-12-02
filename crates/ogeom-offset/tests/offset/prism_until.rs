@@ -10,7 +10,7 @@ use ogeom_core::{Provenance, Role, Tolerances};
 use ogeom_geom::PlaneSurface;
 use ogeom_math::{Direction, Frame, Plane, Point, Vector};
 use ogeom_mesh::Deflection;
-use ogeom_offset::make_prism_until;
+use ogeom_offset::{make_prism_until, make_prism_until_tapered};
 use ogeom_topo::{Filter, Model, NodeData, Shape, ShapeType, explore, explore_unique};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -317,4 +317,174 @@ fn a_silhouette_over_the_profile_is_refused() {
         matches!(refused, Err(ogeom_core::OgeomError::Construction(_))),
         "{refused:?}"
     );
+}
+/// The 4 x 10 rectangle on x = 30, y in [-2, 2] and z in [0, 10], facing
+/// -X.
+fn facing_cylinder(model: &mut Model) -> Shape {
+    let corners =
+        [(-2.0, 0.0), (-2.0, 10.0), (2.0, 10.0), (2.0, 0.0)].map(|(y, z)| Point::new(30.0, y, z));
+    planar_face(model, &corners)
+}
+
+/// A natural face of the cylinder of `radius` about Z, 100 tall about the
+/// origin, or of the surface `offset` out from it.
+fn cylinder_surface(model: &mut Model, radius: f64, offset: Option<f64>) -> Shape {
+    let frame = Frame::new(Point::ORIGIN, Direction::Z, Direction::X, T).unwrap();
+    let cylinder: ogeom_geom::SurfaceGeometry = ogeom_geom::CylinderSurface::new(
+        ogeom_math::Cylinder::new(frame, radius, T).unwrap(),
+        (-50.0, 50.0),
+    )
+    .unwrap()
+    .into();
+    let surface = match offset {
+        Some(by) => ogeom_geom::SurfaceGeometry::Offset(Box::new(
+            ogeom_geom::OffsetSurface::new(cylinder, by).unwrap(),
+        )),
+        None => cylinder,
+    };
+    ogeom_algo::make_natural_face(model, surface).unwrap().shape
+}
+
+/// Up to the whole surface of a cylinder of radius 10 about Z from the
+/// plane x = 30: a line at y stops at x = sqrt(r^2 - y^2), so the volume
+/// is 10 times the integral over y in [-2, 2] of 30 - sqrt(r^2 - y^2),
+/// 10 (120 - 2 sqrt(r^2 - 4) - r^2 asin(2 / r)). Every far vertex lies on
+/// the surface and nothing past it survives.
+#[test]
+fn a_prism_stops_on_the_whole_surface_of_a_cylinder() {
+    for (offset, r) in [(None, 10.0_f64), (Some(1.0), 11.0)] {
+        let mut model = Model::new();
+        let profile = facing_cylinder(&mut model);
+        let limit = cylinder_surface(&mut model, 10.0, offset);
+        let built = make_prism_until(
+            &mut model,
+            &profile,
+            -Direction::X,
+            std::slice::from_ref(&limit),
+            0.0,
+            T,
+        )
+        .unwrap();
+        let want = 10.0 * (120.0 - 2.0 * (r * r - 4.0).sqrt() - r * r * (2.0 / r).asin());
+        holds(
+            &model,
+            &built,
+            want,
+            1e-6 * want,
+            &format!("up to the surface r = {r}"),
+        );
+        let far = with_role(&model, &built.shape, SWEEP_TOP);
+        assert_eq!(far.len(), 1);
+        for p in points_of(&model, &far[0].0) {
+            let at = (p.x * p.x + p.y * p.y).sqrt();
+            assert!((at - r).abs() <= T.confusion(), "{p:?} at radius {at}");
+        }
+        let low = ogeom_algo::shape_bounds(&model, &built.shape, T)
+            .unwrap()
+            .low()
+            .unwrap();
+        assert!(
+            low.x > r - 1.0,
+            "a piece past the surface survives: {low:?}"
+        );
+    }
+}
+
+/// A profile standing on both sides of a whole surface is refused: its
+/// middle inside the cylinder, its corners outside.
+#[test]
+fn a_profile_across_a_whole_surface_is_refused() {
+    let mut model = Model::new();
+    let corners =
+        [(-2.0, 0.0), (-2.0, 10.0), (2.0, 10.0), (2.0, 0.0)].map(|(y, z)| Point::new(9.9, y, z));
+    let profile = planar_face(&mut model, &corners);
+    let limit = cylinder_surface(&mut model, 10.0, None);
+    let err = make_prism_until(&mut model, &profile, -Direction::X, &[limit], 0.0, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("both sides"), "{err}");
+}
+/// The volume of the 10 x 4 rectangle [0, 10] x [0, 4] tapered out by
+/// `taper` and cut by the plane z = h + k (x - 5): at height z the section
+/// is the rectangle grown by z tan(taper) on every side, less the part
+/// where the plane stands below z. Integrated by Simpson's rule over steps
+/// fine enough that its error is far under the bound the test uses.
+fn tapered_under_plane(taper: f64, h: f64, k: f64) -> f64 {
+    let t = taper.tan();
+    let area = |z: f64| {
+        let x_from = (-t * z).max(5.0 + (z - h) / k);
+        let width = (10.0 + t * z - x_from).max(0.0);
+        width * (4.0 + 2.0 * t * z)
+    };
+    let top = h + k * (10.0 + t * 40.0);
+    let n = 400_000;
+    let step = top / f64::from(n);
+    let mut sum = area(0.0) + area(top);
+    for i in 1..n {
+        sum += area(step * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * step / 3.0
+}
+
+/// A 10 x 4 rectangle tapered out by 5 degrees up to the plane
+/// z = 8 + tan(30) (x - 5), leaning 30 degrees: the far end lies on the
+/// plane, each wall on the plane through its profile edge leaning out by
+/// the taper, and the volume is the integral of the sections.
+#[test]
+fn a_tapered_prism_stops_on_a_leaning_plane() {
+    let taper = 5.0_f64.to_radians();
+    let k = 30.0_f64.to_radians().tan();
+    let mut model = Model::new();
+    let profile = rectangle(&mut model, 0.0, 10.0);
+    let corners = [(-10.0, -10.0), (20.0, -10.0), (20.0, 15.0), (-10.0, 15.0)]
+        .map(|(x, y)| Point::new(x, y, 8.0 + k * (x - 5.0)));
+    let stop = planar_face(&mut model, &corners);
+    let built = make_prism_until_tapered(
+        &mut model,
+        &profile,
+        Direction::Z,
+        taper,
+        std::slice::from_ref(&stop),
+        0.0,
+        T,
+    )
+    .unwrap();
+    let want = tapered_under_plane(taper, 8.0, k);
+    holds(&model, &built, want, 1e-6, "tapered up to a leaning plane");
+    let far = with_role(&model, &built.shape, SWEEP_TOP);
+    assert_eq!(far.len(), 1);
+    assert_eq!(
+        far[0].1,
+        model.identity_of(&stop).into_iter().collect::<Vec<_>>()
+    );
+    for p in points_of(&model, &far[0].0) {
+        let off = (p.z - (8.0 + k * (p.x - 5.0))).abs() * 30.0_f64.to_radians().cos();
+        assert!(off <= T.confusion(), "{p:?} stands {off} off the plane");
+    }
+    // Every vertex off the profile lies on two of the leaning wall planes:
+    // x = -z t, x = 10 + z t, y = -z t, y = 4 + z t.
+    let t = taper.tan();
+    for p in points_of(&model, &built.shape) {
+        if p.z.abs() <= T.confusion() {
+            continue;
+        }
+        let walls = [
+            p.x + p.z * t,
+            p.x - 10.0 - p.z * t,
+            p.y + p.z * t,
+            p.y - 4.0 - p.z * t,
+        ];
+        let on = walls.iter().filter(|w| w.abs() <= T.confusion()).count();
+        assert!(on >= 2, "{p:?} lies on {on} wall planes");
+    }
+    // The walls are generated by their profile edges and carry no top role.
+    for edge in explore_unique(&model, &profile, ShapeType::Edge).unwrap() {
+        let walls: Vec<&Shape> = built
+            .history
+            .generated(&edge)
+            .iter()
+            .filter(|g| model.kind_of(g).unwrap() == ShapeType::Face)
+            .collect();
+        assert_eq!(walls.len(), 1);
+    }
 }

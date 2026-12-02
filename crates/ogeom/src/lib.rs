@@ -278,12 +278,12 @@ pub mod offset {
         make_loft, make_loft_skinned, make_loft_skinned_aligned, make_loft_skinned_closed,
         make_loft_solid, make_loft_surface, make_pipe, make_pipe_sections, make_pipe_shell,
         make_pipe_shell_evolving, make_pipe_shell_law, make_pipe_shell_laws, make_pipe_shell_with,
-        make_pipe_skinned, make_prism_until, make_revolution_until, make_rib, make_ruled,
-        make_sweep_surface, make_sweep_two_rails, make_thick_sheet, make_thick_sheet_sided,
-        make_thick_solid, make_thick_solid_sided, make_thick_solid_with, make_thread, middle,
-        middle_path, move_faces, normal_projection, offset_faces, offset_shape, offset_sheet,
-        offset_wire, open_chain, place_on_spine, project, shape, sheet, sweep, thick,
-        thicken_open_wire, thread, wire2d,
+        make_pipe_skinned, make_prism_until, make_prism_until_tapered, make_revolution_until,
+        make_rib, make_ruled, make_sweep_surface, make_sweep_two_rails, make_thick_sheet,
+        make_thick_sheet_sided, make_thick_solid, make_thick_solid_sided, make_thick_solid_with,
+        make_thread, middle, middle_path, move_faces, normal_projection, offset_faces,
+        offset_shape, offset_sheet, offset_wire, open_chain, place_on_spine, project, shape, sheet,
+        sweep, thick, thicken_open_wire, thread, wire2d,
     };
 }
 

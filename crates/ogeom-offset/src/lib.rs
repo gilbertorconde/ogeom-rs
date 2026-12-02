@@ -30,7 +30,7 @@ pub use fill::{FillBoundary, FillSide, Filled, make_filling, make_filling_n};
 pub use loft::make_loft_solid;
 pub use middle::{MiddlePath, middle_path};
 pub use open_chain::{Cap, make_rib, thicken_open_wire};
-pub use prism_until::make_prism_until;
+pub use prism_until::{make_prism_until, make_prism_until_tapered};
 pub use project::{Projected, normal_projection};
 pub use shape::{
     Walls, make_thick_solid, make_thick_solid_sided, make_thick_solid_with, move_faces,

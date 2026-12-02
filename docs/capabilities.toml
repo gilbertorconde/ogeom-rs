@@ -2844,10 +2844,13 @@ tests = [
 
 [[capability]]
 id = "offset.sweep-until"
-title = "Sweeps that stop on faces: a prism up to faces or the next face of a part, a revolution up to a face"
+title = "Sweeps that stop on faces: a prism, straight or tapered, up to faces, whole surfaces or the next face of a part, a revolution up to a face"
 crate = "ogeom-offset"
 verdict = "covered"
-symbols = ["ogeom_offset::make_prism_until", "ogeom_offset::make_revolution_until"]
+symbols = [
+    "ogeom_offset::make_prism_until", "ogeom_offset::make_prism_until_tapered",
+    "ogeom_offset::make_revolution_until",
+]
 tests = [
     "crates/ogeom-offset/tests/offset/prism_until.rs", "crates/ogeom/tests/facade/revolution_until.rs",
 ]

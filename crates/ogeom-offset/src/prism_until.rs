@@ -16,12 +16,14 @@ use ogeom_topo::{Filter, Location, Model, NodeData, Shape, ShapeType, explore, e
 ///
 /// The rules it keeps:
 ///
-/// - A limit is met as trimmed, never as its whole surface: each line
-///   stops on the first limit face it crosses inside that face's trim, as
-///   [`curve_hit`] finds it. A line that meets no limit is refused by name;
-///   to run on to a face's whole surface, bound the prism by that
-///   surface's half space ([`make_half_space`](ogeom_algo::make_half_space))
-///   instead.
+/// - A limit is met as trimmed: each line stops on the first limit face it
+///   crosses inside that face's trim, as [`curve_hit`] finds it. A face
+///   with no boundary (a natural face, [`make_natural_face`](ogeom_algo::make_natural_face),
+///   of a cylinder, a plane, an offset surface) is its whole surface: each
+///   line stops where it first meets that surface, and nothing past the
+///   meeting survives, the part of the prism beyond a surface that bends
+///   back over the profile included. The profile stands on one side of
+///   such a surface. A line that meets no limit is refused by name.
 /// - Only what lies ahead of the profile counts: a limit, or the part of
 ///   one, behind the profile's plane stops nothing, so a limit wholly
 ///   behind leaves its lines with nothing to meet. The direction is the
@@ -62,8 +64,9 @@ use ogeom_topo::{Filter, Location, Model, NodeData, Shape, ShapeType, explore, e
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
 /// the profile is not a planar face, the direction lies in its plane, the
 /// offset is not finite, the limits hold no face, every limit lies behind
-/// the profile, some line meets no limit, or a curved limit face turns
-/// edge-on to the direction over the profile;
+/// the profile, some line meets no limit, a curved limit face turns
+/// edge-on to the direction over the profile, or the profile stands on
+/// both sides of a limit's whole surface;
 /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if the built
 /// prism does not end where its lines meet the limits; as the prism and
 /// the booleans otherwise.
@@ -75,12 +78,65 @@ pub fn make_prism_until(
     offset: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
+    prism_until(model, profile, direction, 0.0, limits, offset, tol)
+}
+
+/// [`make_prism_until`] with every wall leaning by `taper`, as
+/// [`make_prism_tapered`](ogeom_algo::make_prism_tapered) leans them: a
+/// tapered pad up to faces.
+///
+/// Each wall is the tapered prism's own, drawing in (a negative taper) or
+/// out at the taper's angle from the profile, and the solid ends on the
+/// limits by the same rules and with the same history and roles as
+/// [`make_prism_until`]. The region a trimmed limit face casts past itself
+/// is the face cut to the tapered prism's reach and carried on along the
+/// direction, so a step between two limits stands along the direction, not
+/// along the taper. The direction is square to the profile, as the
+/// tapered prism's travel is. A zero taper is [`make_prism_until`].
+///
+/// # Errors
+///
+/// As [`make_prism_until`], and
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// the direction is not square to the profile, the taper is not below a
+/// right angle, or the tapered prism refuses the profile (an edge neither
+/// straight nor a full circle, a loop the taper collapses before the
+/// limits).
+pub fn make_prism_until_tapered(
+    model: &mut Model,
+    profile: &Shape,
+    direction: Direction,
+    taper: f64,
+    limits: &[Shape],
+    offset: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if !taper.is_finite() {
+        ogeom_bail!(Construction, "a taper of {taper} is not an angle");
+    }
+    prism_until(model, profile, direction, taper, limits, offset, tol)
+}
+
+/// The prism up to faces, its walls leaning by `taper` (zero for upright).
+fn prism_until(
+    model: &mut Model,
+    profile: &Shape,
+    direction: Direction,
+    taper: f64,
+    limits: &[Shape],
+    offset: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let tapered = taper.abs() > tol.angular();
     if model.kind_of(profile)? != ShapeType::Face {
         ogeom_bail!(Construction, "a prism up to faces extrudes a planar face");
     }
     let Some(plane) = ogeom_algo::find_plane(model, profile, tol)? else {
         ogeom_bail!(Construction, "a prism up to faces extrudes a planar face");
     };
+    // The profile is read in its own chart: points inside it are asked of
+    // it, as the prism asks.
+    ogeom_algo::trimmed_or_fitted_where_bare(model, profile, tol)?;
     if !offset.is_finite() {
         ogeom_bail!(Construction, "an offset of {offset} is not a distance");
     }
@@ -90,6 +146,12 @@ pub fn make_prism_until(
         ogeom_bail!(
             Construction,
             "the direction lies in the profile's plane; a prism leaves its plane"
+        );
+    }
+    if tapered && rise.abs() < 1.0 - tol.angular() {
+        ogeom_bail!(
+            Construction,
+            "a tapered prism up to faces travels square to its profile"
         );
     }
     let ahead = Ahead {
@@ -115,11 +177,22 @@ pub fn make_prism_until(
         ogeom_bail!(Construction, "the limits hold no face to stop on");
     }
 
-    // A prism reaching past every limit.
+    // A face with no boundary stands for its whole surface.
+    let mut surfaces: Vec<bool> = Vec::with_capacity(faces.len());
+    for (_, moved) in &faces {
+        surfaces.push(model.children_of(moved)?.is_empty());
+    }
+
+    // A prism reaching past every limit: past a trimmed face's box, and
+    // past where the profile's lines first meet a whole surface.
     let profile_box = ogeom_algo::shape_bounds(model, profile, tol)?;
     let mut far = f64::NEG_INFINITY;
-    for (_, moved) in &faces {
-        far = far.max(ahead.span(&ogeom_algo::shape_bounds(model, moved, tol)?).1);
+    for ((_, moved), surface) in faces.iter().zip(&surfaces) {
+        far = far.max(if *surface {
+            first_meeting(model, profile, moved, direction, &profile_box, tol)?
+        } else {
+            ahead.span(&ogeom_algo::shape_bounds(model, moved, tol)?).1
+        });
     }
     if far <= tol.confusion() {
         ogeom_bail!(
@@ -128,16 +201,41 @@ pub fn make_prism_until(
              along its direction only"
         );
     }
-    let reach = far + 0.25 * (far + profile_box.diagonal()) + 1.0;
-    let prism = ogeom_algo::make_prism(model, profile, d * reach, tol)?;
+    let mut reach = far + 0.25 * (far + profile_box.diagonal()) + 1.0;
+    let (prism, column) = if tapered {
+        // A taper drawing in collapses the profile at some height: the
+        // prism reaches as far short of that as it must.
+        let mut tries = 0;
+        loop {
+            match ogeom_algo::make_prism_tapered(model, profile, d * reach, taper, tol) {
+                Ok(prism) => {
+                    let column =
+                        upright_cover(model, &plane, &prism.shape, d * (2.0 * reach), tol)?;
+                    break (prism, column);
+                }
+                Err(_) if tries < 6 && reach > far * 1.01 => {
+                    reach = (far * 1.01).max(reach * 0.75);
+                    tries += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        let prism = ogeom_algo::make_prism(model, profile, d * reach, tol)?;
+        let column = ogeom_algo::make_prism(model, profile, d * (2.0 * reach), tol)?.shape;
+        (prism, column)
+    };
     let mut history = prism.history;
     let mut solid = prism.shape;
+    let lines = tapered.then(|| solid.clone());
 
     // Less the region each limit face casts ahead of itself, each face
     // first cut to the column of lines the prism sweeps: what of it lies
     // outside that column, or behind the profile, stops none of them.
-    let column = ogeom_algo::make_prism(model, profile, d * (2.0 * reach), tol)?.shape;
-    for (_, moved) in &faces {
+    for ((_, moved), surface) in faces.iter().zip(&surfaces) {
+        if *surface {
+            continue;
+        }
         for cast in casting(model, moved, &column, &ahead, direction, tol)? {
             let shadow = ogeom_algo::make_prism(model, &cast, d * (2.0 * reach), tol)?.shape;
             let cut = ogeom_bool::cut(model, &solid, &shadow, tol)?;
@@ -150,6 +248,51 @@ pub fn make_prism_until(
                 );
             }
         }
+    }
+
+    // Less what lies past each whole surface: the prism kept on the
+    // profile's side of it, and of what that leaves, only the pieces that
+    // stand on the profile.
+    if surfaces.iter().any(|s| *s) {
+        let inside = profile_point(model, profile, tol)?;
+        for ((_, moved), surface) in faces.iter().zip(&surfaces) {
+            if !*surface {
+                continue;
+            }
+            one_side(model, profile, moved, inside, tol)?;
+            let half = ogeom_algo::make_half_space(model, moved, inside, tol)?.shape;
+            let common = ogeom_bool::common(model, &solid, &half, tol)?;
+            history = history.then(&common.history);
+            solid = common.shape;
+        }
+        let pieces = explore(model, &solid, Filter::OfType(ShapeType::Solid))?;
+        let mut kept = Vec::new();
+        let mut dropped = ogeom_algo::History::new();
+        for piece in pieces {
+            let mut on_profile = false;
+            for vertex in explore_unique(model, &piece, ShapeType::Vertex)? {
+                on_profile |=
+                    ahead.along(point_of(model, &vertex)?).abs() <= tol.confusion() * 10.0;
+            }
+            if on_profile {
+                kept.push(piece);
+            } else {
+                for kind in [ShapeType::Face, ShapeType::Edge, ShapeType::Vertex] {
+                    for part in explore_unique(model, &piece, kind)? {
+                        dropped.delete(&part);
+                    }
+                }
+            }
+        }
+        solid = match kept.as_slice() {
+            [] => ogeom_bail!(
+                Construction,
+                "the limits meet the profile itself; nothing is left to extrude"
+            ),
+            [one] => one.clone(),
+            _ => ogeom_algo::make_compound(model, &kept)?.shape,
+        };
+        history = history.then(&dropped);
     }
 
     // A line that met nothing still reaches the long prism's end.
@@ -167,7 +310,15 @@ pub fn make_prism_until(
     }
 
     measured(
-        model, profile, &plane, &solid, &faces, direction, reach, tol,
+        model,
+        profile,
+        &plane,
+        &solid,
+        &faces,
+        direction,
+        reach,
+        lines.as_ref(),
+        tol,
     )?;
     rolled(model, profile, &ahead, &solid, &faces, &mut history, tol)?;
     history.generate(profile, solid.clone());
@@ -197,6 +348,156 @@ impl Ahead {
                 (lo.min(t), hi.max(t))
             })
     }
+}
+
+/// The farthest travel along `direction` at which a line from the profile
+/// (from each of its vertices and a point inside it) first meets `face`'s
+/// whole surface, searched to ten thousand times the profile's size: none
+/// where no line does.
+fn first_meeting(
+    model: &Model,
+    profile: &Shape,
+    face: &Shape,
+    direction: Direction,
+    profile_box: &Aabb,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    let mut starts: Vec<Point> = Vec::new();
+    for vertex in explore_unique(model, profile, ShapeType::Vertex)? {
+        starts.push(point_of(model, &vertex)?);
+    }
+    starts.push(profile_point(model, profile, tol)?);
+    // Far enough to cross any surface the profile's lines can reach in
+    // a model of the profile's scale.
+    let size = profile_box.diagonal().max(1.0);
+    let length = size * 1e4;
+    let mut far = f64::NEG_INFINITY;
+    for at in starts {
+        let line: Curve = LineCurve::over(
+            Axis {
+                location: at,
+                direction,
+            },
+            0.0,
+            length,
+        )?
+        .into();
+        if let Some(hit) = curve_hit(model, face, &line, (0.0, length), Hit::First, tol)? {
+            far = far.max(hit.parameter);
+        }
+    }
+    Ok(far)
+}
+
+/// A point inside the profile: the first of a lattice over its box, in its
+/// plane, that it holds, from the middle out.
+fn profile_point(model: &Model, profile: &Shape, tol: Tolerances) -> OgeomResult<Point> {
+    const N: u32 = 7;
+    let Some(plane) = ogeom_algo::find_plane(model, profile, tol)? else {
+        ogeom_bail!(Construction, "a prism up to faces extrudes a planar face");
+    };
+    let frame = plane.frame();
+    let bounds = ogeom_algo::shape_bounds(model, profile, tol)?;
+    let (lo, hi) = in_frame(&frame, &bounds);
+    let deflection = Deflection::with_chord((bounds.diagonal() * 1e-4).max(tol.confusion()))?;
+    // Off the lattice a profile is usually drawn on.
+    let mut steps: Vec<f64> = (0..N)
+        .map(|i| (f64::from(i) + 0.5 + 0.137) / f64::from(N))
+        .collect();
+    steps.sort_by(|a, b| (a - 0.5).abs().total_cmp(&(b - 0.5).abs()));
+    for &i in &steps {
+        for &j in &steps {
+            let local = Point::new(lo.0 + (hi.0 - lo.0) * i, lo.1 + (hi.1 - lo.1) * j, 0.0);
+            let p = frame.to_world(local);
+            if ogeom_algo::classify_on_face(model, profile, p, deflection, tol)? == Containment::In
+            {
+                return Ok(p);
+            }
+        }
+    }
+    ogeom_bail!(Construction, "the profile encloses no area")
+}
+
+/// A box's least and greatest coordinates in `frame`'s xy plane.
+fn in_frame(frame: &ogeom_math::Frame, bounds: &Aabb) -> ((f64, f64), (f64, f64)) {
+    let (mut lo, mut hi) = (
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for c in bounds.corners() {
+        let p = frame.to_local(c);
+        lo = (lo.0.min(p.x), lo.1.min(p.y));
+        hi = (hi.0.max(p.x), hi.1.max(p.y));
+    }
+    (lo, hi)
+}
+
+/// The upright prism along `travel` of the rectangle in `plane` covering
+/// `shape`'s box seen along the plane's normal: a column a tapered
+/// prism's lines stay within.
+fn upright_cover(
+    model: &mut Model,
+    plane: &Plane,
+    shape: &Shape,
+    travel: Vector,
+    tol: Tolerances,
+) -> OgeomResult<Shape> {
+    let frame = plane.frame();
+    let bounds = ogeom_algo::shape_bounds(model, shape, tol)?;
+    let (lo, hi) = in_frame(&frame, &bounds);
+    let margin = bounds.diagonal() * 0.01 + tol.confusion() * 100.0;
+    let corners = [
+        (lo.0 - margin, lo.1 - margin),
+        (hi.0 + margin, lo.1 - margin),
+        (hi.0 + margin, hi.1 + margin),
+        (lo.0 - margin, hi.1 + margin),
+    ]
+    .map(|(x, y)| frame.to_world(Point::new(x, y, 0.0)));
+    let wire = ogeom_algo::make_polygon(model, &corners, true, tol)?.shape;
+    let surface: SurfaceGeometry = ogeom_geom::PlaneSurface::new(*plane).into();
+    let face = ogeom_algo::make_face(model, surface, &[wire], tol)?.shape;
+    Ok(ogeom_algo::make_prism(model, &face, travel, tol)?.shape)
+}
+
+/// Refuse a whole surface the profile stands on both sides of: which part
+/// of the prism lies before it would depend on the line.
+fn one_side(
+    model: &Model,
+    profile: &Shape,
+    face: &Shape,
+    inside: Point,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    // A vertex on the far side is one the straight way to it from the
+    // inside point crosses the surface on.
+    for vertex in explore_unique(model, profile, ShapeType::Vertex)? {
+        let at = point_of(model, &vertex)?;
+        let length = at.distance(inside);
+        if length <= tol.confusion() {
+            continue;
+        }
+        let Ok(direction) = Direction::new(at - inside, tol) else {
+            continue;
+        };
+        let way: Curve = LineCurve::over(
+            Axis {
+                location: inside,
+                direction,
+            },
+            0.0,
+            length,
+        )?
+        .into();
+        let hit = curve_hit(model, face, &way, (0.0, length), Hit::First, tol)?;
+        if hit.is_some_and(|h| h.parameter < length - tol.confusion()) {
+            ogeom_bail!(
+                Construction,
+                "the profile stands on both sides of a limit's whole surface; \
+                 which part of the prism lies before it is not decided"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A vertex's point, placed.
@@ -305,7 +606,10 @@ fn normal_spread(
 }
 
 /// Refuse a prism whose length along a lattice of the profile's lines is
-/// not where [`curve_hit`] finds each line's limit.
+/// not where [`curve_hit`] finds each line's limit. Under a taper, a line
+/// is measured only where it meets its limit inside the tapered prism
+/// `column`: a wall drawing in leaves the lines near it before they reach
+/// a limit.
 #[allow(clippy::too_many_arguments)]
 fn measured(
     model: &Model,
@@ -315,6 +619,7 @@ fn measured(
     faces: &[(Shape, Shape)],
     direction: Direction,
     reach: f64,
+    column: Option<&Shape>,
     tol: Tolerances,
 ) -> OgeomResult<()> {
     const N: u32 = 9;
@@ -375,6 +680,12 @@ fn measured(
                      stops every line on one"
                 );
             };
+            if let Some(column) = column
+                && ogeom_algo::classify_in_solid(model, column, met.point, deflection, tol)?
+                    != Containment::In
+            {
+                continue;
+            }
             let ends = curve_hit(model, solid, &line, (start, reach), Hit::First, tol)?;
             match ends {
                 Some(end) if (end.parameter - met.parameter).abs() <= bound => {}
