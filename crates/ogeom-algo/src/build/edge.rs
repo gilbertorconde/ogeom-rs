@@ -68,7 +68,9 @@ pub fn make_edge(
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if either shape is
-/// not a vertex, or the curve's ends do not reach them within tolerance.
+/// not a vertex, the curve's ends do not reach them within tolerance, or
+/// the curve is a circle or an ellipse so large, or so far out, that
+/// rounding in evaluating it exceeds the confusion distance.
 pub fn make_edge_between(
     model: &mut Model,
     curve: Curve,
@@ -82,6 +84,7 @@ pub fn make_edge_between(
             ogeom_bail!(Construction, "an edge is bounded by vertices");
         }
     }
+    evaluable_to_confusion(&curve, tol)?;
     // The geometry has to actually reach the vertices it claims to join. An
     // edge whose curve stops short leaves a gap that only shows up later, in
     // whatever first tries to walk the boundary.
@@ -130,6 +133,33 @@ pub fn make_edge_between(
     let data = EdgeData::on_curve_in(id, Location::identity(), range, tol);
     let edge = model.add_edge(data, &[from.clone(), to.clone()])?;
     Ok(Built::from_nothing(edge))
+}
+
+/// Refuses a circle or an ellipse so large, or so far out, that rounding
+/// in evaluating it exceeds the confusion distance. A conic's points are
+/// its centre plus its radii turned, so each carries a rounding error of a
+/// few units in the last place of the larger of the two: past the
+/// confusion distance, no point of the curve, its ends included, can be
+/// placed to it, and every boundary walk over the edge reads noise as
+/// crossings.
+fn evaluable_to_confusion(curve: &Curve, tol: Tolerances) -> OgeomResult<()> {
+    let (centre, radius) = match curve {
+        Curve::Circle(c) => (c.circle().centre(), c.circle().radius()),
+        Curve::Ellipse(e) => (e.ellipse().centre(), e.ellipse().major_radius()),
+        _ => return Ok(()),
+    };
+    let noise = 4.0 * f64::EPSILON * (centre.to_vector().magnitude() + radius);
+    if noise > tol.confusion() {
+        ogeom_bail!(
+            Construction,
+            "a conic of radius {radius:.3e} about a centre {:.3e} from the origin \
+             cannot be evaluated to the confusion distance of {:.1e}: rounding \
+             alone moves its points by up to {noise:.1e}",
+            centre.to_vector().magnitude(),
+            tol.confusion()
+        );
+    }
+    Ok(())
 }
 
 /// The vertices an edge runs between, in the direction it is traversed.

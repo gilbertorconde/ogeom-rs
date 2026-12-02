@@ -559,3 +559,143 @@ fn no_wires_make_no_faces() {
     let built = faces_from_planar_wires(&mut m, Plane::XY, &[], tol()).unwrap();
     assert!(built.faces.is_empty() && built.wire_of.is_empty());
 }
+
+/// A box `c` wide whose top side is the arc through `(0, 0)`, `(c/2, s
+/// c/2)` and `(c, 0)`, its other sides lines down to `y = -c/2`, the arc
+/// built by `make_edge_between` over its circle's own range from `(0, 0)`.
+/// `None` where `make_edge_between` refuses the arc.
+fn arc_topped_box(m: &mut Model, c: f64, s: f64) -> Option<Shape> {
+    let t = tol();
+    let h = s * c / 2.0;
+    let radius = (h * h + c * c / 4.0) / (2.0 * h);
+    let centre = p(c / 2.0, h - radius);
+    // Clockwise about +z from (0, 0) over the top to (c, 0).
+    let x = Direction::new(p(0.0, 0.0) - centre, t).ok()?;
+    let frame = Frame::new(centre, -Direction::Z, x, t).ok()?;
+    let circle = Circle::new(frame, radius, t).ok()?;
+    let span = 2.0 * (c / (2.0 * radius)).asin();
+    let corners = [p(0.0, 0.0), p(c, 0.0), p(c, -c / 2.0), p(0.0, -c / 2.0)];
+    let v: Vec<Shape> = corners.iter().map(|q| make_vertex(m, *q).shape).collect();
+    let arc = make_edge_between(
+        m,
+        CircleCurve::new(circle).into(),
+        (0.0, span),
+        &v[0],
+        &v[1],
+        t,
+    )
+    .ok()?
+    .shape;
+    let mut edges = vec![arc];
+    for k in 1..4 {
+        let (curve, range) = segment(corners[k], corners[(k + 1) % 4]);
+        edges.push(
+            make_edge_between(m, curve, range, &v[k], &v[(k + 1) % 4], t)
+                .unwrap()
+                .shape,
+        );
+    }
+    Some(make_wire(m, &edges, t).unwrap().shape)
+}
+
+/// The area of the arc-topped box: the rectangle `c` by `c/2` and the
+/// circular segment above the chord, `r^2 (theta - sin theta) / 2` for the
+/// arc's angle `theta`, by its series where `theta` is small enough for the
+/// difference to cancel.
+fn arc_topped_area(c: f64, s: f64) -> f64 {
+    let h = s * c / 2.0;
+    let r = (h * h + c * c / 4.0) / (2.0 * h);
+    let theta = 2.0 * (c / (2.0 * r)).asin();
+    let lens = if theta < 1e-3 {
+        r * r * theta.powi(3) / 12.0 * (1.0 - theta * theta / 20.0)
+    } else {
+        r * r * (theta - theta.sin()) / 2.0
+    };
+    c * c / 2.0 + lens
+}
+
+/// A box 1e-5 wide topped by an arc of a circle of radius about 1.25e6,
+/// spanning about 8e-12 rad: an arc 1e-5 long, far above the confusion
+/// distance, whose parameter range is narrower than the parametric
+/// confusion. One face, its area the rectangle's and the circular
+/// segment's (closed form) within the confusion distance squared.
+#[test]
+fn a_box_topped_by_a_very_flat_short_arc_builds_its_face() {
+    for s in [2e-12, 1e-11] {
+        let mut m = Model::new();
+        let c = 1e-5;
+        let Some(wire) = arc_topped_box(&mut m, c, s) else {
+            panic!("s = {s}: make_edge_between refuses the arc");
+        };
+        let built = faces_from_planar_wires(&mut m, Plane::XY, &[wire], tol())
+            .unwrap_or_else(|e| panic!("s = {s}: {e}"));
+        let areas = checked(&m, &built, Vector::Z);
+        let want = arc_topped_area(c, s);
+        eprintln!("s = {s}: area {} against {want}", areas[0]);
+        assert!(
+            (areas[0] - want).abs() <= tol().confusion().powi(2),
+            "s = {s}: {} against {want}",
+            areas[0]
+        );
+    }
+}
+
+/// Over chords from 1e-5 to 1e3 and arc sines from 2e-13 to 1e-2, the box
+/// builds a face, of the closed-form area within the confusion distance
+/// times the box's size, exactly where `make_edge_between` builds its arc.
+#[test]
+fn arc_topped_boxes_build_a_face_wherever_their_arc_is_built() {
+    let mut built_arcs = 0;
+    for c in [1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 1e1, 1e2, 1e3] {
+        for s in [
+            2e-13, 1e-12, 2e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-6, 1e-4, 1e-2,
+        ] {
+            let mut m = Model::new();
+            let Some(wire) = arc_topped_box(&mut m, c, s) else {
+                continue;
+            };
+            built_arcs += 1;
+            let built = faces_from_planar_wires(&mut m, Plane::XY, &[wire], tol())
+                .unwrap_or_else(|e| panic!("c = {c}, s = {s}: {e}"));
+            let areas = checked(&m, &built, Vector::Z);
+            let want = arc_topped_area(c, s);
+            assert!(
+                (areas[0] - want).abs() <= tol().confusion() * c,
+                "c = {c}, s = {s}: {} against {want}",
+                areas[0]
+            );
+        }
+    }
+    eprintln!("{built_arcs} of 90 arcs built");
+    assert!(built_arcs > 0);
+}
+
+/// A circle so large that rounding in evaluating it passes the confusion
+/// distance (radius 1e10: about 1e-6 in the last place of its centre's
+/// coordinates) is refused by `make_edge_between`, naming why, rather than
+/// built into a wire every boundary walk then reads as crossing itself.
+#[test]
+fn make_edge_between_refuses_a_circle_too_large_to_evaluate() {
+    let t = tol();
+    let mut m = Model::new();
+    let r = 1e10;
+    let frame = Frame::new(p(0.0, -r), -Direction::Z, Direction::Y, t).unwrap();
+    let circle = Circle::new(frame, r, t).unwrap();
+    let span = 1e-12;
+    let a = make_vertex(&mut m, p(0.0, 0.0)).shape;
+    let b = make_vertex(&mut m, CircleCurve::new(circle).point_at(span, t).unwrap()).shape;
+    let err = make_edge_between(
+        &mut m,
+        CircleCurve::new(circle).into(),
+        (0.0, span),
+        &a,
+        &b,
+        t,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("cannot be evaluated to the confusion distance"),
+        "{err}"
+    );
+}

@@ -594,6 +594,37 @@ impl Trimmed2d {
         })
     }
 
+    /// Restrict `basis` to `[start, end]` however narrow the range, for a
+    /// range that comes from an edge the kernel built: a short arc of a
+    /// very large circle spans less than the parametric confusion of its
+    /// angle while still covering a real length. [`Trimmed2d::new`]
+    /// refuses such a range as empty; this refuses only a range that is
+    /// empty or reversed.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if `end` is not
+    /// past `start`, or the range leaves the basis curve's domain.
+    pub fn spanning(
+        basis: PlanarCurve,
+        start: f64,
+        end: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<Self> {
+        let (a, b) = basis.domain();
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            ogeom_bail!(Domain, "trim range [{start}, {end}] is empty");
+        }
+        if !basis.is_periodic() && (start < a - tol.parametric() || end > b + tol.parametric()) {
+            ogeom_bail!(Domain, "trim range [{start}, {end}] leaves [{a}, {b}]");
+        }
+        Ok(Self {
+            basis,
+            domain: (start, end),
+            reversed: false,
+        })
+    }
+
     /// The curve being trimmed.
     #[must_use]
     pub const fn basis(&self) -> &PlanarCurve {
@@ -1486,6 +1517,29 @@ mod tests {
             core::f64::consts::PI,
             epsilon = 1e-12
         );
+    }
+
+    /// An arc of a circle of radius 1.25e6 over 8e-12 rad is 1e-5 long:
+    /// `spanning` keeps it, its ends the circle's own at those angles
+    /// (`centre + r (cos t, sin t)`), where `new` reads the range as empty.
+    /// An empty or reversed range is refused by both.
+    #[test]
+    fn spanning_trims_a_range_narrower_than_the_parametric_confusion() {
+        let r = 1.25e6;
+        let base: PlanarCurve =
+            Circle2d::new(Circle2::centred(Point2::new(0.0, -r), r, T).unwrap()).into();
+        let span = 8e-12;
+        assert!(Trimmed2d::new(base.clone(), 0.0, span, T).is_err());
+        let arc = Trimmed2d::spanning(base.clone(), 0.0, span, T).unwrap();
+        assert_eq!(arc.domain(), (0.0, span));
+        for t in [0.0, span] {
+            let want = Point2::new(r * t.cos(), -r + r * t.sin());
+            assert!((arc.point_at(t, T).unwrap() - want).magnitude() < 1e-9);
+        }
+        let length = (arc.point_at(span, T).unwrap() - arc.point_at(0.0, T).unwrap()).magnitude();
+        assert!((length - r * span).abs() < 1e-9, "{length}");
+        assert!(Trimmed2d::spanning(base.clone(), 1.0, 1.0, T).is_err());
+        assert!(Trimmed2d::spanning(base, 1.0, 0.5, T).is_err());
     }
 
     #[test]
