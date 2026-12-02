@@ -388,13 +388,12 @@ fn a_blend_round_a_foot_caps_at_a_gap_narrower_than_a_step() {
 }
 
 /// [`pocketed_post`]'s wall and top rounded at 0.6 as separate faces, left
-/// as they are: the round's area, and how far its line of contact on the
-/// top runs into the pocket at most. The post's seam is turned to `-y`,
-/// away from the pocket.
-fn round_beside_a_pocket(d: f64) -> (f64, f64) {
-    let (mut m, _, wall, top) = pocketed_post(d, -Direction::Y);
+/// as they are, the post's seam at `seam`: the round's area, and how far
+/// its line of contact on the top runs into the pocket at most.
+fn round_beside_a_pocket(d: f64, seam: Direction) -> (f64, f64) {
+    let (mut m, _, wall, top) = pocketed_post(d, seam);
     let round = ogeom_fillet::fillet_faces(&mut m, &wall, &top, 0.6, false, T)
-        .unwrap_or_else(|e| panic!("pocket {d} across the line: {e}"))
+        .unwrap_or_else(|e| panic!("pocket {d} across the line, seam {seam:?}: {e}"))
         .shape;
     let area = ogeom_algo::surface_properties(&m, &round, ogeom_mesh::Deflection::default(), T)
         .unwrap()
@@ -436,19 +435,43 @@ fn round_beside_a_pocket(d: f64) -> (f64, f64) {
 /// over a chord of about `2 d`: the narrow gaps must leave out what the
 /// line through `d = 0.0035` and `0.004` gives at their `d`, within 1 %.
 /// Bridged, a gap leaves out nothing.
+///
+/// The post's seam is turned to `-y`, away from the pocket, and to `+y`,
+/// across the gap, where the loop is opened. The part is mirror symmetric
+/// about the plane through the post's axis and `y` either way, and a
+/// capped round is opened in the gap on that plane either way, so the two
+/// rounds' areas must agree to 1e-9 of the area. The round with the pocket
+/// clear is closed, its band's seam where the march starts, which turns
+/// with the post's seam: the two are fitted through different stations,
+/// each far inside its target, and must agree to 1e-7.
 #[test]
 #[ignore = "heavy"]
 fn a_round_between_separate_faces_caps_at_a_gap_between_read_stations() {
-    let (whole, clear) = round_beside_a_pocket(-0.05);
-    assert!(clear < 0.0, "the pocket clear of the line: {clear}");
     let left_out = |d: f64| {
-        let (area, deepest) = round_beside_a_pocket(d);
+        let mut areas = [0.0; 2];
+        for (k, seam) in [-Direction::Y, Direction::Y].into_iter().enumerate() {
+            let (area, deepest) = round_beside_a_pocket(d, seam);
+            assert!(
+                d < 0.0 || deepest < 1e-6,
+                "pocket {d}, seam {seam:?}: the line of contact runs {deepest} into it"
+            );
+            if d < 0.0 {
+                assert!(deepest < 0.0, "the pocket clear of the line: {deepest}");
+            }
+            areas[k] = area;
+        }
+        let bound = if d < 0.0 { 1e-7 } else { 1e-9 };
         assert!(
-            deepest < 1e-6,
-            "pocket {d}: the line of contact runs {deepest} into it"
+            (areas[0] - areas[1]).abs() <= bound * areas[0],
+            "pocket {d}: the round has area {} with the seam away from the pocket, {} with it \
+             toward the pocket",
+            areas[0],
+            areas[1]
         );
-        whole - area
+        areas[0]
     };
+    let whole = left_out(-0.05);
+    let left_out = |d: f64| whole - left_out(d);
     let (a, b) = (0.0035, 0.004);
     let (at_a, at_b) = (left_out(a), left_out(b));
     let rate = (at_b - at_a) / (b - a);

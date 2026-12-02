@@ -557,14 +557,27 @@ fn seat_along(
             let left: Vec<usize> = (0..2).filter(|&f| missed[f].contains(&true)).collect();
             let m = sampled.len();
             let gone = |k: usize| left.iter().all(|&f| missed[f][sampled[k % m]]);
-            let Some(gap) = gap_middle(m, gone) else {
+            let Some(gap) = longest_gap(m, gone) else {
                 ogeom_bail!(
                     Invariant,
                     "the ball is off every face it leaves at none of its seat's stations, or at \
                      all of them"
                 );
             };
-            opened(&blend, &missed, sampled[gap])
+            if whole.is_some() {
+                opened(&blend, &missed, sampled[(gap.0 + gap.1 / 2) % m])
+            } else {
+                // Between separate faces a face the ball never leaves is
+                // cut along its whole closed line, which starts where the
+                // loop is opened; a split refuses a closed line starting
+                // on the face's own seam. Between faces of a solid such a
+                // face is never cut.
+                let (blend, missed, at) = opening_off_seams(
+                    model, faces, hosts, guide, radius, blend, missed, &sampled, gap, period,
+                    deflection, tol,
+                )?;
+                opened(&blend, &missed, at)
+            }
         }
         (false, _) => (blend, missed),
     };
@@ -646,10 +659,23 @@ fn boundary_pieces(
     deflection: ogeom_mesh::Deflection,
     tol: Tolerances,
 ) -> OgeomResult<Vec<(Point, Point, Aabb)>> {
+    edge_pieces(model, face, false, deflection, tol)
+}
+
+/// A face's seams (`seams`), each an edge walked both ways round the face
+/// and so given twice, or its other edges, as straight pieces at
+/// `deflection`, each with its box.
+fn edge_pieces(
+    model: &Model,
+    face: &Shape,
+    seams: bool,
+    deflection: ogeom_mesh::Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Vec<(Point, Point, Aabb)>> {
     let edges = explore(model, face, Filter::OfType(ShapeType::Edge))?;
     let mut rim = Vec::new();
     for edge in &edges {
-        if edges.iter().filter(|e| e.node() == edge.node()).count() > 1 {
+        if (edges.iter().filter(|e| e.node() == edge.node()).count() > 1) != seams {
             continue;
         }
         let line = ogeom_mesh::polyline_of_edge(model, edge, deflection, tol)?;
@@ -814,9 +840,8 @@ fn seated_in_gaps(
                 else {
                     continue;
                 };
-                let p1 = first.point_at(x[0], x[1], tol)?;
-                let p2 = second.point_at(x[2], x[3], tol)?;
-                let p = if f == 0 { p1 } else { p2 };
+                let seated = seated_at(hosts, blend.sides, radius, x, tol)?;
+                let p = seated[f];
                 // Another seating lands off the stretch between the two.
                 if p.distance(a) + p.distance(b) > length.mul_add(3.0, tol.confusion()) {
                     continue;
@@ -826,10 +851,7 @@ fn seated_in_gaps(
                 {
                     continue;
                 }
-                let (du, dv) = first.d1_at(x[0], x[1], tol)?;
-                let centre =
-                    p1 + du.cross(dv).normalized(tol)? * (f64::from(blend.sides.first) * radius);
-                added.push((i, x, [p1, p2, centre]));
+                added.push((i, x, seated));
                 break;
             }
         }
@@ -847,21 +869,12 @@ fn seated_in_gaps(
     let mut grown = blend;
     let mut off = missed;
     let mut seen = read;
-    for &(i, x, [p1, p2, centre]) in added.iter().rev() {
+    for &(i, x, seated) in added.iter().rev() {
         let at = i + 1;
-        grown.spine.insert(at, centre);
-        grown.on_first.insert(at, (x[0], x[1]));
-        grown.on_second.insert(at, (x[2], x[3]));
-        grown.touch_first.insert(at, p1);
-        grown.touch_second.insert(at, p2);
-        grown.along.insert(at, x[4]);
+        with_station(
+            model, faces, &mut grown, &mut off, at, x, seated, deflection, tol,
+        )?;
         seen.insert(at, true);
-        for (f, face) in faces.iter().enumerate() {
-            let p = if f == 0 { p1 } else { p2 };
-            let out = ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
-                == ogeom_algo::Containment::Out;
-            off[f].insert(at, out);
-        }
     }
     Ok((grown, off, seen))
 }
@@ -918,15 +931,195 @@ fn loop_period(guide: &Curve, tol: Tolerances) -> Option<f64> {
 /// neighbours where `off` holds, round the loop; `None` where it holds at
 /// none, or at all.
 fn gap_middle(n: usize, off: impl Fn(usize) -> bool) -> Option<usize> {
+    longest_gap(n, off).map(|(start, length)| (start + length / 2) % n)
+}
+
+/// Of a loop of `n` stations, the longest stretch of neighbours where
+/// `off` holds, round the loop: its first station and its length, which
+/// may run past `n`. `None` where it holds at none, or at all.
+fn longest_gap(n: usize, off: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
     let starts = (0..n).filter(|&i| off(i) && !off(i + n - 1));
     let mut best: Option<(usize, usize)> = None;
     for i in starts {
         let length = (0..n).take_while(|&k| off(i + k)).count();
-        if best.is_none_or(|(held, _)| length > held) {
-            best = Some((length, i));
+        if best.is_none_or(|(_, held)| length > held) {
+            best = Some((i, length));
         }
     }
-    best.map(|(length, start)| (start + length / 2) % n)
+    best
+}
+
+/// The station a closed march between separate faces is opened at, in the
+/// longest stretch `gap` (its first read station and its length) of read
+/// stations `sampled` off every face the ball leaves, and the march and
+/// `missed` with any station added.
+///
+/// The station nearest the gap's middle whose touch point on each face the
+/// ball never leaves stands clear of that face's seams. Where every one
+/// stands on a seam, as where the gap holds one station and the seam lies
+/// across it, the ball is seated between that station and a neighbour, at
+/// halving shares of the way, until a seat falls in the gap off every face
+/// the ball leaves; the seat at half that share, clear of the seams and
+/// off those faces too, is added as a station, so the opening stands
+/// inside the gap and clear of its ends. With none found the middle
+/// station is taken.
+#[allow(clippy::too_many_arguments, reason = "one seat, all its data")]
+fn opening_off_seams(
+    model: &Model,
+    faces: [&Shape; 2],
+    hosts: &Hosts,
+    guide: &Curve,
+    radius: f64,
+    mut blend: MarchedBlend,
+    mut missed: [Vec<bool>; 2],
+    sampled: &[usize],
+    (start, length): (usize, usize),
+    period: Option<f64>,
+    deflection: ogeom_mesh::Deflection,
+    tol: Tolerances,
+) -> OgeomResult<(MarchedBlend, [Vec<bool>; 2], usize)> {
+    let m = sampled.len();
+    let middle = start + length / 2;
+    let held: Vec<usize> = (0..2).filter(|&f| !missed[f].contains(&true)).collect();
+    // Far enough off a seam that the split takes the stretch of the line
+    // between the seam and the opening as an edge of its own.
+    let reach = tol.confusion() * 1e2;
+    let fine = ogeom_mesh::Deflection {
+        chord: reach,
+        ..ogeom_mesh::Deflection::default()
+    };
+    let mut seams = Vec::with_capacity(held.len());
+    for &f in &held {
+        seams.push(edge_pieces(model, faces[f], true, fine, tol)?);
+    }
+    let clear = |touch: [Point; 2]| {
+        held.iter().zip(&seams).all(|(&f, seam)| {
+            seam.iter()
+                .all(|&(a, b, _)| distance_to_segment(touch[f], a, b) > reach)
+        })
+    };
+    let mut ks: Vec<usize> = (start..start + length).collect();
+    ks.sort_by_key(|&k| k.abs_diff(middle));
+    for k in ks {
+        let i = sampled[k % m];
+        if clear([blend.touch_first[i], blend.touch_second[i]]) {
+            return Ok((blend, missed, i));
+        }
+    }
+    let i = sampled[middle % m];
+    let n = blend.len();
+    let [first, second] = &hosts.surfaces;
+    let seed = [
+        blend.on_first[i].0,
+        blend.on_first[i].1,
+        blend.on_second[i].0,
+        blend.on_second[i].1,
+    ];
+    for (j, at) in [((i + 1) % n, i + 1), ((i + n - 1) % n, i)] {
+        let (w0, mut w1) = (blend.along[i], blend.along[j]);
+        if let Some(period) = period {
+            w1 -= ((w1 - w0) / period).round() * period;
+        }
+        let mut entered = false;
+        for halving in 1..=40 {
+            let share = 0.5_f64.powi(halving);
+            let w = on_guide(guide, (w1 - w0).mul_add(share, w0));
+            let Ok(x) = seat_section(first, second, radius, guide, blend.sides, w, seed, tol)
+            else {
+                continue;
+            };
+            let seated = seated_at(hosts, blend.sides, radius, x, tol)?;
+            let mut off = true;
+            for f in 0..2 {
+                if missed[f].contains(&true) {
+                    off &=
+                        ogeom_algo::classify_on_face(model, faces[f], seated[f], deflection, tol)?
+                            == ogeom_algo::Containment::Out;
+                }
+            }
+            if !off {
+                if entered {
+                    break;
+                }
+                continue;
+            }
+            if entered && clear([seated[0], seated[1]]) {
+                with_station(
+                    model,
+                    faces,
+                    &mut blend,
+                    &mut missed,
+                    at,
+                    x,
+                    seated,
+                    deflection,
+                    tol,
+                )?;
+                return Ok((blend, missed, at));
+            }
+            entered = true;
+        }
+    }
+    Ok((blend, missed, i))
+}
+
+/// The distance from `p` to the segment from `a` to `b`.
+fn distance_to_segment(p: Point, a: Point, b: Point) -> f64 {
+    let ab = b - a;
+    let span = ab.dot(ab);
+    let t = if span > 0.0 {
+        ((p - a).dot(ab) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// The ball seated at solve `x`: its touch points on the first and second
+/// hosts, and its centre.
+fn seated_at(
+    hosts: &Hosts,
+    sides: Sides,
+    radius: f64,
+    x: [f64; 5],
+    tol: Tolerances,
+) -> OgeomResult<[Point; 3]> {
+    let [first, second] = &hosts.surfaces;
+    let p1 = first.point_at(x[0], x[1], tol)?;
+    let p2 = second.point_at(x[2], x[3], tol)?;
+    let (du, dv) = first.d1_at(x[0], x[1], tol)?;
+    let centre = p1 + du.cross(dv).normalized(tol)? * (f64::from(sides.first) * radius);
+    Ok([p1, p2, centre])
+}
+
+/// The ball seated at solve `x` (touch points and centre `seated`) added
+/// to the march as station `at`, and to `missed` with both faces read
+/// there.
+#[allow(clippy::too_many_arguments, reason = "one station, all its data")]
+fn with_station(
+    model: &Model,
+    faces: [&Shape; 2],
+    blend: &mut MarchedBlend,
+    missed: &mut [Vec<bool>; 2],
+    at: usize,
+    x: [f64; 5],
+    [p1, p2, centre]: [Point; 3],
+    deflection: ogeom_mesh::Deflection,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    blend.spine.insert(at, centre);
+    blend.on_first.insert(at, (x[0], x[1]));
+    blend.on_second.insert(at, (x[2], x[3]));
+    blend.touch_first.insert(at, p1);
+    blend.touch_second.insert(at, p2);
+    blend.along.insert(at, x[4]);
+    for (f, face) in faces.iter().enumerate() {
+        let p = if f == 0 { p1 } else { p2 };
+        let out = ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
+            == ogeom_algo::Containment::Out;
+        missed[f].insert(at, out);
+    }
+    Ok(())
 }
 
 /// A closed march and its misses read round the loop from station `at`
