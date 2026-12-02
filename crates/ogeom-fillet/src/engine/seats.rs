@@ -69,6 +69,9 @@ pub(crate) enum NotSeated {
     OntoTheFaceBeyond,
     /// No centre a radius from both seats at a station.
     NoCentre,
+    /// The centre's path turns tighter than the radius toward the ball's
+    /// arc: the balls' envelope turns back on itself there (a swallowtail).
+    FoldsOver,
 }
 
 impl NotSeated {
@@ -85,6 +88,9 @@ impl NotSeated {
                 "a round's ball would come down on the face beyond the edge it rests on"
             }
             Self::NoCentre => "a round's ball cannot rest on the edge its contact leaves over",
+            Self::FoldsOver => {
+                "the rolling ball's sweep folds over itself where it rests on an edge: its centre turns tighter than its radius"
+            }
         }
     }
 }
@@ -190,11 +196,16 @@ pub(crate) fn edge_run(
     let joints: Vec<(Point, Vector)> = (0..chain.len().saturating_sub(1))
         .map(|k| {
             let (lo, hi) = curves[k].domain();
-            let at = if forward_of(curved, &chain, k) { hi } else { lo };
+            let at = if forward_of(curved, &chain, k) {
+                hi
+            } else {
+                lo
+            };
             Ok((curves[k].point_at(at, tol)?, curves[k].d1_at(at, tol)?))
         })
         .collect::<OgeomResult<_>>()?;
     let mut at_joints: Option<Vec<f64>> = None;
+    let mut folds_read = false;
     let mut stations = spread(s0, s1, &[], FIRST_STATIONS - 1);
     loop {
         let n = stations.len();
@@ -250,6 +261,17 @@ pub(crate) fn edge_run(
             at_joints = Some(found);
             continue;
         };
+        // Once, on the stations the joints stand among: whether the sweep
+        // folds anywhere along the run.
+        if !folds_read {
+            folds_read = true;
+            let step = |s: f64| -> OgeomResult<f64> {
+                Ok(FOLD_STEP * radius / spine.d1_at(s, tol)?.magnitude().max(tol.confusion()))
+            };
+            if let Some(why) = folds(&ball, &step, &stations, &centres, radius, tol)? {
+                return Ok(Err(why));
+            }
+        }
         let joint_rows: Vec<usize> = at_joints
             .iter()
             .filter_map(|j| stations.iter().position(|s| s == j))
@@ -418,6 +440,160 @@ fn joint_stations(
         }
     }
     Ok(found)
+}
+
+/// The length along the centre's path, in radii, its curvature is read
+/// over.
+const FOLD_STEP: f64 = 1e-3;
+
+/// What two neighbouring stations' readings reach, at least, for the
+/// greatest between them to be searched for.
+const FOLD_NEAR: f64 = 0.9;
+
+/// Whether the balls' envelope folds anywhere along a run read at
+/// `stations` (their centres `centres`): `Some(FoldsOver)` where it does,
+/// `Some(NoCentre)` where a ball read for it is not found.
+///
+/// The envelope's point a radius from the centre along `d` (a direction of
+/// the ball's arc, square to the path) moves on with the ball only while
+/// `1 - radius * k . d > 0`, `k` the path's curvature vector: at or past
+/// it the point runs back into balls already passed. The path's curvature
+/// jumps where a seat changes (the crossings, a joint of the chain, each
+/// a station), so at a station it is read on each side: from the balls at
+/// `s`, `s + h`, `s + 2 h` and `s + 4 h`, the curvatures at `s + h` and
+/// `s + 2 h` carried back to `s`. Between two stations either of whose
+/// readings toward the other reaches [`FOLD_NEAR`], the greatest is
+/// searched for. The threshold is 1 itself.
+///
+/// # Errors
+///
+/// As reading the balls.
+fn folds(
+    ball: &dyn Fn(f64, Option<Point>) -> OgeomResult<Option<Ball>>,
+    step: &dyn Fn(f64) -> OgeomResult<f64>,
+    stations: &[f64],
+    centres: &[Point],
+    radius: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<NotSeated>> {
+    let tiny = tol.confusion() * 1e-3;
+    let bent = |a: Point, b: Point, c: Point| -> Option<Vector> {
+        let (u, v) = (b - a, c - b);
+        let (lu, lv) = (u.magnitude(), v.magnitude());
+        (lu > tiny && lv > tiny).then(|| (v / lv - u / lu) / (0.5 * (lu + lv)))
+    };
+    // The greatest of `radius * k . d` over the ball's arc, from its foot
+    // round to its touch on the edge: where `k` points between them, its
+    // length in their plane; at the nearer end otherwise.
+    let reach = |k: Vector, b: &Ball| -> OgeomResult<f64> {
+        let (p, q) = ((b.1 - b.0) / radius, (b.2.1.point - b.0) / radius);
+        let axis = p.cross(q).normalized(tol)?;
+        let side = axis.cross(p);
+        let sweep = p.dot(q).clamp(-1.0, 1.0).acos();
+        let (x, y) = (k.dot(p), k.dot(side));
+        Ok(radius
+            * if (0.0..=sweep).contains(&y.atan2(x)) {
+                x.hypot(y)
+            } else {
+                x.max(k.dot(q))
+            })
+    };
+    // At station `s`, read toward `towards`, within an eighth of the way.
+    let one_sided = |s: f64, towards: f64, guess: Point| -> OgeomResult<Option<f64>> {
+        let h = step(s)?.min(0.125 * (towards - s).abs()) * (towards - s).signum();
+        let mut balls = Vec::with_capacity(4);
+        let mut near = guess;
+        for at in [s, s + h, s + 2.0 * h, s + 4.0 * h] {
+            let Some(b) = ball(at, Some(near))? else {
+                return Ok(None);
+            };
+            near = b.0;
+            balls.push(b);
+        }
+        let (Some(k1), Some(k2)) = (
+            bent(balls[0].0, balls[1].0, balls[2].0),
+            bent(balls[0].0, balls[2].0, balls[3].0),
+        ) else {
+            return Ok(Some(0.0));
+        };
+        Ok(Some(reach(k1 * 2.0 - k2, &balls[0])?))
+    };
+    // Between stations, about `m` each way.
+    let central = |m: f64, guess: Point| -> OgeomResult<Option<f64>> {
+        let h = step(m)?;
+        let (Some(a), Some(b), Some(c)) = (
+            ball(m - h, Some(guess))?,
+            ball(m, Some(guess))?,
+            ball(m + h, Some(guess))?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(bent(a.0, b.0, c.0).map_or(Ok(0.0), |k| reach(k, &b))?))
+    };
+    let n = stations.len();
+    let mut ahead = vec![0.0; n];
+    let mut behind = vec![0.0; n];
+    for i in 0..n {
+        for (j, read) in [(i + 1, &mut ahead[i]), (i.wrapping_sub(1), &mut behind[i])] {
+            let Some(&towards) = stations.get(j) else {
+                continue;
+            };
+            let Some(f) = one_sided(stations[i], towards, centres[i])? else {
+                return Ok(Some(NotSeated::NoCentre));
+            };
+            if f >= 1.0 {
+                return Ok(Some(NotSeated::FoldsOver));
+            }
+            *read = f;
+        }
+    }
+    for i in 0..n.saturating_sub(1) {
+        if ahead[i].max(behind[i + 1]) < FOLD_NEAR {
+            continue;
+        }
+        // Golden-section search for the greatest reading between the two,
+        // clear of each by a step (their own readings cover that).
+        let (a, b) = (stations[i], stations[i + 1]);
+        let way = (b - a).signum();
+        let (mut lo, mut hi) = (a + step(a)? * way, b - step(b)? * way);
+        if (hi - lo) * way <= 0.0 {
+            continue;
+        }
+        let guess = centres[i].midpoint(centres[i + 1]);
+        let gold = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let at = |x: f64| -> OgeomResult<Option<f64>> { central(x, guess) };
+        let (mut x1, mut x2) = (hi - gold * (hi - lo), lo + gold * (hi - lo));
+        let (Some(mut f1), Some(mut f2)) = (at(x1)?, at(x2)?) else {
+            return Ok(Some(NotSeated::NoCentre));
+        };
+        for _ in 0..60 {
+            if f1.max(f2) >= 1.0 {
+                return Ok(Some(NotSeated::FoldsOver));
+            }
+            if (hi - lo).abs() <= step(x1)? {
+                break;
+            }
+            if f1 >= f2 {
+                (hi, x2, f2) = (x2, x1, f1);
+                x1 = hi - gold * (hi - lo);
+                let Some(f) = at(x1)? else {
+                    return Ok(Some(NotSeated::NoCentre));
+                };
+                f1 = f;
+            } else {
+                (lo, x1, f1) = (x1, x2, f2);
+                x2 = lo + gold * (hi - lo);
+                let Some(f) = at(x2)? else {
+                    return Ok(Some(NotSeated::NoCentre));
+                };
+                f2 = f;
+            }
+        }
+        if f1.max(f2) >= 1.0 {
+            return Ok(Some(NotSeated::FoldsOver));
+        }
+    }
+    Ok(None)
 }
 
 /// The edges of face `face`'s loop from `first` to `last`, each running on

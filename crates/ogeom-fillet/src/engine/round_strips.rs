@@ -147,10 +147,12 @@ pub(crate) fn round(
                 Ok(run) => run,
                 // A ball that would pass a vertex of the edge it rests on, or
                 // leave that edge at its end, takes a vertex for a seat, which
-                // is refused by name (ADR 0001, section 13, question 8).
+                // is refused by name (ADR 0001, section 13, question 8); so
+                // is a sweep that folds over itself on the edge.
                 Err(
                     why @ (super::seats::NotSeated::PastAVertex
-                    | super::seats::NotSeated::OffTheEdge),
+                    | super::seats::NotSeated::OffTheEdge
+                    | super::seats::NotSeated::FoldsOver),
                 ) => ogeom_core::ogeom_bail!(Construction, "{}", why.name()),
                 // A seat change not built here is handed back.
                 Err(_) => return Ok(None),

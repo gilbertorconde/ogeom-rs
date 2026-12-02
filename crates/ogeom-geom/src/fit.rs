@@ -746,7 +746,10 @@ fn joined_knots(
             knots.push(mean);
         }
         if k + 2 < ends.len() {
-            knots.extend(std::iter::repeat_n(parameters[w[1]], multiplicity.clamp(1, degree)));
+            knots.extend(std::iter::repeat_n(
+                parameters[w[1]],
+                multiplicity.clamp(1, degree),
+            ));
         }
     }
     knots.extend(std::iter::repeat_n(parameters[n - 1], degree + 1));
@@ -869,7 +872,11 @@ pub fn fit_surface_grid_through_joints(
     let mut worst = 0.0_f64;
     for (j, row) in rows.iter().enumerate() {
         for (i, p) in row.iter().enumerate() {
-            worst = worst.max(surface.point_at(u_params[i], v_params[j], tol)?.distance(*p));
+            worst = worst.max(
+                surface
+                    .point_at(u_params[i], v_params[j], tol)?
+                    .distance(*p),
+            );
         }
     }
     Ok(Fitted {

@@ -94,6 +94,7 @@ mod round_entries;
 mod rounded_corner_booleans;
 mod setback;
 mod signed_corner_beside_bevel;
+mod swallowtail;
 mod switch_over;
 mod tangent_chain;
 mod tee_crease;
