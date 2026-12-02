@@ -4,8 +4,8 @@
 //! Each face sweeps into a solid of its own, and the solids glue into one
 //! compsolid along the walls their shared edges sweep. A shared edge sweeps
 //! one wall, bounding the solid on each side of it, once from each side;
-//! faces touching nowhere, or only at a vertex, stay separate solids in a
-//! compound. The outer boundary of the result is the single solid the
+//! faces touching nowhere, or only at isolated points, stay separate solids
+//! in a compound, whether or not they share a vertex there. The outer boundary of the result is the single solid the
 //! regions make together ([`outer_solid`](crate::outer_solid)).
 //!
 //! The pieces may not overlap: overlapping regions would sweep solids
@@ -13,6 +13,9 @@
 //! if its faces are not in one plane, if two of their boundaries cross or
 //! run along each other without sharing an edge, if one face holds part of
 //! another, or (for a revolution) if they lie on both sides of the axis.
+//! Two boundaries that meet where either edge ends only touch there: a
+//! corner on a corner, or a corner on an edge. Whether the faces overlap
+//! beside such a point is the containment test's to say.
 
 use ogeom_core::{FastMap, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve3d, Surface as _, SurfaceKind};
@@ -115,8 +118,11 @@ pub(super) fn one_plane(
 ///
 /// Two planar regions overlap only if their boundaries cross, run along each
 /// other, or one region holds a point of the other's boundary. Edges both
-/// faces share are their common boundary and are skipped; a contact at a
-/// vertex both share is where the boundaries meet, not a crossing.
+/// faces share are their common boundary and are skipped. Two edges meeting
+/// where either of them ends, at a vertex both share or at two vertices (or
+/// a vertex and an edge's inside) in one place, touch there and do not
+/// cross: where the boundaries go on into each other's regions from such a
+/// point, the containment test below finds it.
 ///
 /// # Errors
 ///
@@ -181,17 +187,15 @@ pub(super) fn apart(model: &Model, faces: &[Shape], tol: Tolerances) -> OgeomRes
                         );
                     }
                     for crossing in &met.crossings {
-                        let shared = a.ends.iter().any(|(va, pa)| {
-                            (crossing.point - *pa).magnitude() <= near
-                                && b.ends.iter().any(|(vb, _)| vb.is_same(va))
-                        });
-                        if !shared {
+                        let at_end = |ends: &[(Shape, Point)]| {
+                            ends.iter()
+                                .any(|(_, p)| (crossing.point - *p).magnitude() <= near)
+                        };
+                        if !at_end(&a.ends) && !at_end(&b.ends) {
                             ogeom_bail!(
                                 Construction,
-                                "the boundaries of two faces of the profile meet \
-                                 at {:?} where they share no vertex: the faces \
-                                 overlap, or one edge ends on another that is \
-                                 not split there",
+                                "the boundaries of two faces of the profile cross \
+                                 at {:?}, inside an edge of each: the faces overlap",
                                 crossing.point
                             );
                         }
@@ -201,8 +205,9 @@ pub(super) fn apart(model: &Model, faces: &[Shape], tol: Tolerances) -> OgeomRes
         }
     }
 
-    // The boundaries meet only where they share topology, so each face
-    // either holds the other's unshared edges whole or holds none of them.
+    // The boundaries cross nowhere, so each face either holds the other's
+    // unshared edges whole or holds none of them, beyond the points where
+    // the two touch.
     let deflection = ogeom_mesh::Deflection {
         chord: tol.confusion() * 100.0,
         ..ogeom_mesh::Deflection::for_tolerances(tol)
@@ -216,11 +221,17 @@ pub(super) fn apart(model: &Model, faces: &[Shape], tol: Tolerances) -> OgeomRes
                 if bounds[i].iter().any(|a| a.edge.is_same(&b.edge)) {
                     continue;
                 }
+                // An edge's points away from its ends: a point of it on the
+                // face's boundary is where the two touch, and only a point
+                // inside the face is held by it.
                 let (lo, hi) = b.curve.domain();
-                let mid = b.curve.point_at(f64::midpoint(lo, hi), tol)?;
-                if crate::classify_on_face(model, face, mid, deflection, tol)?
-                    != crate::Containment::Out
-                {
+                let mut held = false;
+                for share in [0.25, 0.5, 0.75] {
+                    let at = b.curve.point_at(lo + (hi - lo) * share, tol)?;
+                    held |= crate::classify_on_face(model, face, at, deflection, tol)?
+                        == crate::Containment::In;
+                }
+                if held {
                     ogeom_bail!(
                         Construction,
                         "one face of the profile holds part of another: the \

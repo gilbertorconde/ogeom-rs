@@ -783,11 +783,12 @@ planar faces in one plane (for a revolution, a plane through the axis with \
 every face on one side): each face sweeps a solid of its own, an edge two \
 faces share sweeps one wall held by both solids from opposite sides, and \
 the solids glued that way come back as a compsolid (side by side in a \
-compound where some share no wall). `outer_solid` makes the compsolid one \
-solid without its inner walls. Refused: faces out of one plane, boundaries \
-that cross or run along each other without sharing their edges and \
-vertices (an edge not split where another ends on it), one face holding \
-part of another, a revolution's faces on both sides of the axis. Not yet \
+compound where some share no wall, faces touching at isolated points \
+among them, whether or not they share a vertex there). `outer_solid` makes \
+the compsolid one solid without its inner walls. Refused: faces out of one \
+plane, boundaries that cross inside an edge of each or run along each other \
+without sharing their edges (an edge not split where another runs on along \
+it), one face holding part of another, a revolution's faces on both sides of the axis. Not yet \
 taken by `make_revolution_until`, `make_helical_sweep` or \
 `make_pipe_shell_with`, which sweep one face."""
 symbols = [
