@@ -3399,11 +3399,11 @@ symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_i
 tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
     "crates/ogeom-io/tests/io/iges_construction.rs",
     "crates/ogeom-io/tests/io/sheet_export.rs",
-    "crates/ogeom-io/src/iges/read.rs::hyperbola_and_parabola_conic_arcs_read_as_their_curves",
-    "crates/ogeom-io/src/iges/read.rs::a_ruled_surface_reads_as_the_patch_between_its_curves",
-    "crates/ogeom-io/src/iges/read.rs::offset_entities_displace_the_way_the_file_says",
-    "crates/ogeom-io/src/iges/read.rs::copious_data_paths_read_as_their_polylines",
-    "crates/ogeom-io/src/iges/read.rs::a_parameter_space_trim_lifts_through_a_revolved_ellipse",
+    "crates/ogeom-io/src/iges/read/tests.rs::hyperbola_and_parabola_conic_arcs_read_as_their_curves",
+    "crates/ogeom-io/src/iges/read/tests.rs::a_ruled_surface_reads_as_the_patch_between_its_curves",
+    "crates/ogeom-io/src/iges/read/tests.rs::offset_entities_displace_the_way_the_file_says",
+    "crates/ogeom-io/src/iges/read/tests.rs::copious_data_paths_read_as_their_polylines",
+    "crates/ogeom-io/src/iges/read/tests.rs::a_parameter_space_trim_lifts_through_a_revolved_ellipse",
     "crates/ogeom/tests/facade/iges_surface_decks.rs",
 ]
 
