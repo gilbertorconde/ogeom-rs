@@ -450,3 +450,44 @@ fn a_revolution_up_to_a_face_takes_faces_apart_and_faces_sharing_an_edge() {
         "revolution up to a face",
     );
 }
+
+#[test]
+fn a_tapered_prism_takes_faces_apart_and_refuses_faces_sharing_an_edge() {
+    // Unit squares 2 along y with a taper of 0.05: the section at height z
+    // is the square grown by z tan(0.05) on every side, so the volume is
+    // the integral of (1 + 2 z t)^2, h + 2 t h^2 + 4 t^2 h^3 / 3.
+    let (h, taper) = (2.0_f64, 0.05_f64);
+    let t = taper.tan();
+    let want = h + 2.0 * t * h * h + 4.0 * t * t * h * h * h / 3.0;
+    let tapered = |model: &mut Model, profile: &Shape| {
+        ogeom_algo::make_prism_tapered(model, profile, Vector::new(0.0, h, 0.0), taper, T).unwrap()
+    };
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 6.0);
+    let profile = make_compound(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let built = tapered(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&a, &b],
+        [want, want],
+        1e-9,
+        tapered,
+        "tapered prism",
+    );
+    for edge in explore_unique(&model, &profile, ShapeType::Edge).unwrap() {
+        assert_eq!(walls_of(&model, &built, &edge).len(), 1);
+    }
+
+    let mut model = Model::new();
+    let (_, a, b) = two_squares(&mut model, 3.0, 4.0);
+    let profile = make_shell(&mut model, &[a, b]).unwrap().shape;
+    let err =
+        ogeom_algo::make_prism_tapered(&mut model, &profile, Vector::new(0.0, h, 0.0), taper, T)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("share an edge"), "{err}");
+}

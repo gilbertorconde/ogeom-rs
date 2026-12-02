@@ -154,10 +154,16 @@ pub fn make_prism(
 /// walls come out as exact tilted planes, and a full circular hole's wall
 /// is an exact cone.
 ///
+/// The profile may be a shell or compound of planar faces in one plane that
+/// share no edge, as [`sweep_each_face`] takes them: each tapers on its
+/// own, into a compound of solids. Faces sharing an edge are refused: the
+/// taper leans that edge's wall away from each face, into the other, so
+/// the two would sweep different walls along it and their solids overlap.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
-/// profile is not a planar face, the travel is not square to it, a profile
+/// profile is not a planar face (or faces as above), the travel is not square to it, a profile
 /// edge is neither straight nor a full circle (the curved-wall taper needs a
 /// fitted ruling), or the taper collapses a loop over the height.
 pub fn make_prism_tapered(
@@ -179,10 +185,33 @@ pub fn make_prism_tapered(
     if !travel.is_finite() || travel <= tol.confusion() {
         ogeom_bail!(Construction, "a sweep along {vector:?} goes nowhere");
     }
+    if matches!(
+        model.kind_of(profile)?,
+        ShapeType::Shell | ShapeType::Compound
+    ) {
+        let faces = regions::profile_faces(model, profile)?;
+        let mut seen: Vec<Shape> = Vec::new();
+        for face in &faces {
+            let edges =
+                ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Edge))?;
+            if edges.iter().any(|e| seen.iter().any(|s| s.is_same(e))) {
+                ogeom_bail!(
+                    Construction,
+                    "two faces of the profile share an edge, and a taper leans its wall \
+                     away from each face into the other; taper faces that share no edge"
+                );
+            }
+            seen.extend(edges);
+        }
+        return sweep_each_face(model, profile, None, tol, |model, face| {
+            make_prism_tapered(model, face, vector, taper, tol)
+        });
+    }
     if model.kind_of(profile)? != ShapeType::Face {
         ogeom_bail!(
             Construction,
-            "a tapered prism encloses volume; sweep a planar face"
+            "a tapered prism encloses volume; sweep a planar face, or a shell or \
+             compound of them"
         );
     }
     // A placed profile is swept where it was built, the travel taken into
