@@ -444,3 +444,76 @@ fn a_cusp_pair_is_one_chain_only_with_through_cusps() {
     let both = tangent_chain_with(&m, &s, pick, cusps, T).unwrap();
     assert!(same(&both, &[line, arc]), "{} edges", both.len());
 }
+
+/// A 140 x 140 x 5 plate with 14 x 14 through holes of radius 2: 992
+/// edges. The chain from a hole's rim edge is its rim, under either rule:
+/// the plate's top meets each hole's wall square all round, so no crease
+/// fades. Testing fading creases only at the ends the walk reaches keeps
+/// the walk with `through_fading` within three times the plain walk (the
+/// best of five runs of each), where testing every edge of the solid first
+/// costs over a hundred times as much.
+#[test]
+fn fading_is_tested_only_where_the_walk_reaches() {
+    let mut m = Model::new();
+    let plate = ogeom_algo::make_box(&mut m, Frame::WORLD, (140.0, 140.0, 5.0), T)
+        .unwrap()
+        .shape;
+    let pins: Vec<Shape> = (0..14)
+        .flat_map(|i| (0..14).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let at = Point::new(5.0 + 10.0 * f64::from(i), 5.0 + 10.0 * f64::from(j), -1.0);
+            let f = Frame::new(at, Direction::Z, Direction::X, T).unwrap();
+            ogeom_algo::make_cylinder(&mut m, f, 2.0, 7.0, T)
+                .unwrap()
+                .shape
+        })
+        .collect();
+    let pins = ogeom_bool::fuse_all(&mut m, &pins, T).unwrap().shape;
+    let s = ogeom_bool::cut(&mut m, &plate, &pins, T).unwrap().shape;
+    let edges = explore_unique(&m, &s, ShapeType::Edge).unwrap();
+    assert_eq!(edges.len(), 992);
+
+    // The rim of the hole about (5, 5) on the top: every edge whose
+    // samples all lie on its circle at z = 5.
+    let rim: Vec<Shape> = edges
+        .iter()
+        .filter(|e| {
+            samples(&m, e).iter().all(|p| {
+                (p.z - 5.0).abs() < 1e-9 && ((p.x - 5.0).hypot(p.y - 5.0) - 2.0).abs() < 1e-9
+            })
+        })
+        .cloned()
+        .collect();
+    assert!(!rim.is_empty());
+    let pick = std::slice::from_ref(&rim[0]);
+    let fading = ChainRules {
+        through_fading: true,
+        ..ChainRules::default()
+    };
+    let best = |rules: ChainRules| {
+        let mut chain = Vec::new();
+        let mut best = f64::INFINITY;
+        for _ in 0..5 {
+            let start = ogeom_core::clock::Instant::now();
+            chain = tangent_chain_with(&m, &s, pick, rules, T).unwrap();
+            best = best.min(start.elapsed().as_secs_f64());
+        }
+        (chain, best)
+    };
+    let (plain_chain, plain) = best(ChainRules::default());
+    let (fading_chain, faded) = best(fading);
+    eprintln!(
+        "{} edges: plain {:.3} ms, through fading {:.3} ms, ratio {:.2}",
+        edges.len(),
+        plain * 1e3,
+        faded * 1e3,
+        faded / plain
+    );
+    assert!(same_set(&plain_chain, &rim), "{} edges", plain_chain.len());
+    assert!(
+        same(&fading_chain, &plain_chain),
+        "{} edges",
+        fading_chain.len()
+    );
+    assert!(faded <= 3.0 * plain, "{faded} s against {plain} s");
+}
