@@ -1373,3 +1373,182 @@ fn an_open_wire_down_a_cornered_spine_traces_each_sheet_strip() {
         m.worst_on, m.least_off
     );
 }
+
+/// The faces among `generated`.
+fn faces_among(model: &Model, generated: &[Shape]) -> Vec<Shape> {
+    generated
+        .iter()
+        .filter(|g| model.kind_of(g).unwrap() == ShapeType::Face)
+        .cloned()
+        .collect()
+}
+
+/// Checks a solid loft of `sections` up the frustum of [`frustum_run`]:
+/// walls against the first section's swept surfaces, the later sections'
+/// walls among the first's, the caps on the end sections' planes, and
+/// each first-section edge generating `runs` walls.
+fn check_frustum_loft(
+    model: &Model,
+    built: &ogeom_algo::Built,
+    sections: &[&Shape],
+    runs: usize,
+) -> Measured {
+    let (first, rest) = sections.split_first().unwrap();
+    let last = rest.last().unwrap();
+    let m = check_sweep(
+        model,
+        &built.shape,
+        &built.history,
+        first,
+        Some(rest),
+        &frustum_run(),
+        1e-6,
+        &[
+            (
+                roles::SWEEP_BOTTOM,
+                first,
+                Some(Plane::through(Point::ORIGIN, Direction::Z)),
+            ),
+            (
+                roles::SWEEP_TOP,
+                last,
+                Some(Plane::through(Point::new(0.0, 0.0, 2.0), Direction::Z)),
+            ),
+        ],
+    );
+    for later in rest {
+        later_section_walls(model, &built.history, first, later);
+    }
+    // Each first-section edge generates its walls, no two edges the same.
+    let mut seen: Vec<Shape> = Vec::new();
+    for edge in explore_unique(model, first, ShapeType::Edge).unwrap() {
+        let walls = faces_among(model, built.history.generated(&edge));
+        assert_eq!(walls.len(), runs, "an edge generates {} walls", walls.len());
+        for wall in walls {
+            assert!(
+                !seen.iter().any(|s| s.is_same(&wall)),
+                "two edges share a wall"
+            );
+            seen.push(wall);
+        }
+    }
+    m
+}
+
+#[test]
+fn a_ruled_solid_loft_traces_each_wall_to_its_edge() {
+    let mut model = Model::new();
+    let bottom = ring_at(&mut model, 1.0, 0.0);
+    let top = ring_at(&mut model, 0.5, 2.0);
+    let built =
+        ogeom_offset::make_loft_solid(&mut model, &[bottom.clone(), top.clone()], &[], true, T)
+            .unwrap();
+    let m = check_frustum_loft(&model, &built, &[&bottom, &top], 1);
+    eprintln!(
+        "ruled solid loft: recorded walls within {:e}, others at least {:e} off",
+        m.worst_on, m.least_off
+    );
+}
+
+#[test]
+fn a_solid_loft_through_three_sections_traces_each_run() {
+    for ruled in [true, false] {
+        let mut model = Model::new();
+        let sections = [
+            ring_at(&mut model, 1.0, 0.0),
+            ring_at(&mut model, 0.75, 1.0),
+            ring_at(&mut model, 0.5, 2.0),
+        ];
+        let built = ogeom_offset::make_loft_solid(&mut model, &sections, &[], ruled, T).unwrap();
+        let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+        // Two caps and four walls per run between sections, or one smooth
+        // wall per edge.
+        let runs = if ruled { 2 } else { 1 };
+        assert_eq!(faces.len(), 2 + 4 * runs, "ruled {ruled}");
+        let m = check_frustum_loft(
+            &model,
+            &built,
+            &[&sections[0], &sections[1], &sections[2]],
+            runs,
+        );
+        eprintln!(
+            "solid loft through three sections (ruled {ruled}): recorded walls within {:e}, \
+             others at least {:e} off",
+            m.worst_on, m.least_off
+        );
+    }
+}
+
+#[test]
+fn a_ruled_solid_loft_from_a_square_to_a_circle_traces_the_split_circle() {
+    // The circle is split into four quarter arcs to pair with the square's
+    // sides; each side generates the one wall it bounds, and the circle's
+    // one edge all four.
+    let mut model = Model::new();
+    let square = ring_at(&mut model, 1.0, 0.0);
+    let frame = ogeom_math::Frame::new(
+        Point::new(0.0, 0.0, 2.0),
+        Direction::Z,
+        Direction::new(Vector::new(1.0, -1.0, 0.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let circle = ogeom_math::Circle::new(frame, 0.5, T).unwrap();
+    let circle = ogeom_algo::make_edge(
+        &mut model,
+        ogeom_geom::CircleCurve::new(circle).into(),
+        (0.0, 2.0 * core::f64::consts::PI),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let built =
+        ogeom_offset::make_loft_solid(&mut model, &[square.clone(), circle.clone()], &[], true, T)
+            .unwrap();
+    let mut seen: Vec<Shape> = Vec::new();
+    for edge in explore_unique(&model, &square, ShapeType::Edge).unwrap() {
+        let walls = faces_among(&model, built.history.generated(&edge));
+        assert_eq!(walls.len(), 1);
+        // The wall holds the side's middle.
+        let (a, b) = ends_of(&model, &edge);
+        let middle = a + (b - a) * 0.5;
+        let on = ogeom_algo::classify_on_face(
+            &model,
+            &walls[0],
+            middle,
+            ogeom_mesh::Deflection::default(),
+            T,
+        )
+        .unwrap();
+        assert_ne!(on, ogeom_algo::Containment::Out);
+        assert!(!seen.iter().any(|s| s.is_same(&walls[0])));
+        seen.push(walls[0].clone());
+    }
+    // The circle is its section's one edge, so it also generates the end
+    // cap as the last section.
+    let (top, arcs): (Vec<Shape>, Vec<Shape>) =
+        faces_among(&model, built.history.generated(&circle))
+            .into_iter()
+            .partition(|f| role_of(&model, f).is_some_and(|(r, _)| r == roles::SWEEP_TOP));
+    assert_eq!((top.len(), arcs.len()), (1, 4));
+    assert!(arcs.iter().all(|w| seen.iter().any(|s| s.is_same(w))));
+    // The walls keep the first section's names.
+    let square_ids: Vec<_> = explore_unique(&model, &square, ShapeType::Edge)
+        .unwrap()
+        .iter()
+        .filter_map(|e| model.identity_of(e))
+        .collect();
+    for wall in &seen {
+        let (role, named) = role_of(&model, wall).unwrap();
+        assert_eq!(role, roles::SWEEP_SIDE);
+        assert!(named.len() == 1 && square_ids.contains(&named[0]));
+    }
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    let role = |r: Role| {
+        faces
+            .iter()
+            .filter(|f| role_of(&model, f).is_some_and(|(x, _)| x == r))
+            .count()
+    };
+    assert_eq!((role(roles::SWEEP_BOTTOM), role(roles::SWEEP_TOP)), (1, 1));
+}

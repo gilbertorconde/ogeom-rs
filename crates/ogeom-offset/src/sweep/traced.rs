@@ -107,6 +107,18 @@ pub(crate) fn traced(
     let mut seeded: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut cap = vec![false; n];
     let mut bottom = vec![false; n];
+    // A later section's pass leaves the caps the first pass found alone: a
+    // section of one edge has no rail to stop its strip short of them.
+    let mut earlier_cap = vec![false; n];
+    if !ends.caps {
+        for (fi, face) in graph.faces.iter().enumerate() {
+            let role = model
+                .provenance_of(face)
+                .and_then(ogeom_core::Provenance::role);
+            earlier_cap[fi] =
+                matches!(role, Some(r) if r == roles::SWEEP_BOTTOM || r == roles::SWEEP_TOP);
+        }
+    }
     let placements: Vec<Option<ogeom_math::Transform>> = core::iter::once(None)
         .chain(ends.carried.iter().copied().map(Some))
         .collect();
@@ -198,7 +210,7 @@ pub(crate) fn traced(
     // The strips, grown a ring of faces at a time from the first walls.
     let mut owner: Vec<Owner> = (0..n)
         .map(|fi| match seeded[fi].as_slice() {
-            _ if cap[fi] => Owner::Cap,
+            _ if cap[fi] || earlier_cap[fi] => Owner::Cap,
             [] => Owner::Free,
             [one] => Owner::Edge(*one),
             _ => Owner::Shared,
@@ -276,7 +288,11 @@ pub(crate) fn traced(
             Owner::Shared => seeded[fi].clone(),
             Owner::Cap | Owner::Free | Owner::Contested => Vec::new(),
         };
-        if let [one] = by.as_slice() {
+        // A later section's records add to the first's; the walls keep
+        // the first section's names.
+        if let [one] = by.as_slice()
+            && ends.caps
+        {
             set_derived_fresh(model, &face, &named_edges[*one], roles::SWEEP_SIDE, profile)?;
         }
         for &ei in &by {
@@ -312,13 +328,15 @@ pub(crate) fn traced(
     for (vi, edges) in rails_of.iter().enumerate() {
         for &e in edges {
             let edge = graph.edges[e].clone();
-            set_derived_fresh(
-                model,
-                &edge,
-                &named_vertices[vi],
-                roles::SWEEP_RAIL,
-                profile,
-            )?;
+            if ends.caps {
+                set_derived_fresh(
+                    model,
+                    &edge,
+                    &named_vertices[vi],
+                    roles::SWEEP_RAIL,
+                    profile,
+                )?;
+            }
             built.history.generate(&named_vertices[vi], edge);
         }
     }

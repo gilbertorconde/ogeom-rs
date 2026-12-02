@@ -36,6 +36,11 @@ use crate::sheet::make_loft_surface;
 /// and the quarter arcs they pair with, and its caps the two sections'
 /// planes. Aligning the sections' starts is the caller's authorship.
 ///
+/// The history records each section edge as generating the walls it lies
+/// on and each section vertex the edges through it; the start cap carries
+/// `SWEEP_BOTTOM` from the first section and the end cap `SWEEP_TOP` from
+/// the last. Every section and guide also generates the whole solid.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a
@@ -93,7 +98,9 @@ pub fn make_loft_solid(
     for section in sections.iter().chain(guides) {
         built.history.generate(section, built.shape.clone());
     }
-    Ok(built)
+    // The walls pass through the sections exactly, so a section edge's
+    // points lie on its walls to within the sewing's own tolerance.
+    crate::sweep::traced_loft(model, built, sections, tol.confusion(), tol)
 }
 
 /// The face on `plane` bounded by `wire`, the ring of `edges`, each edge

@@ -90,7 +90,8 @@ use skin::{
     closed_skinned_solid, fractions, skinned_ring_strip, skinned_solid, skinned_solid_to_apex,
     skinned_strip, skinned_wall, state_new_gaps, wound_alike,
 };
-use skinned_loft::{SectionMotion, loft_skinned_along, loft_to_point, traced_loft};
+pub(crate) use skinned_loft::traced_loft;
+use skinned_loft::{SectionMotion, loft_skinned_along, loft_to_point};
 pub use skinned_loft::{make_loft_skinned, make_loft_skinned_aligned, make_loft_skinned_closed};
 
 /// Sweep a circular profile of `radius` along a spine edge or wire.
