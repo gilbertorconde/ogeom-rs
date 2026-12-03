@@ -121,7 +121,10 @@ pub struct SplitOptions {
     ///
     /// Projected along a direction, a curve whose bound, swept along the
     /// direction both ways, misses the surface's bound is known to land
-    /// nowhere and is left out without being projected.
+    /// nowhere and is left out without being projected. Laid on the face,
+    /// a curve carrying its own trace on the face's surface whose bound in
+    /// the chart stands clear of the face's, every period's copy of it,
+    /// is known to miss and is left out without being traced.
     pub skip_misses: bool,
 }
 
@@ -212,6 +215,9 @@ fn split(
     {
         ogeom_bail!(Construction, "the face to split is not a face of the shape");
     }
+    // The surface the caller's face stands on: an edge laid on the face
+    // before the shape is baked carries its trace on this one.
+    let given_surface = face_data(model, face)?.surface;
     // Each edge to cut along, with the entry of `edges` it came from.
     let mut sources: Vec<(Shape, usize)> = Vec::new();
     for (i, given) in edges.iter().enumerate() {
@@ -255,6 +261,12 @@ fn split(
     };
     ogeom_algo::build::trimmed_where_bare(model, &target, tol)?;
     let window = chart_bounds(&rings(model, &forward(&target), data.surface, tol)?, tol);
+    // The caller's face's surface, where baking and trimming made the face
+    // a copy of it: its chart may be the face's.
+    let given = (given_surface != data.surface && face.location().is_identity())
+        .then(|| model.geometry().surface(given_surface).cloned())
+        .flatten()
+        .map(|g| (given_surface, g));
 
     let mut segments: Vec<Segment> = Vec::new();
     // Each entry's traces before they are brought into the face's window,
@@ -265,6 +277,22 @@ fn split(
         // A curve no line along the projection carries onto the surface's
         // bound lands nowhere: it is the miss projecting it would find.
         if options.skip_misses && !may_land(model, source, &surface, projection, tol)? {
+            whole_entry[*i] = false;
+            continue;
+        }
+        // A curve laid on the surface whose own trace there stands clear
+        // of the face in the chart cuts nothing, and encloses nothing of it.
+        if options.skip_misses
+            && projection == Projection::OnFace
+            && chart_clear(
+                model,
+                source,
+                (data.surface, &surface),
+                given.as_ref().map(|(id, g)| (*id, g)),
+                window,
+                tol,
+            )?
+        {
             whole_entry[*i] = false;
             continue;
         }
@@ -794,6 +822,111 @@ fn may_land(
         last = last.min(a.max(b));
     }
     Ok(first <= last)
+}
+
+/// Whether `edge`'s own trace in the face's chart stands clear of the
+/// face's chart bound `window` and of every copy of it a period away: the
+/// pcurve it carries, over its whole range, on the face's surface `own`,
+/// or on `also` (the surface the face was copied from) where that surface
+/// places the trace's and the window's corners where the face's does.
+/// `false` where the edge carries no such trace.
+///
+/// The trace's bound is its samples' grown by the longest step between
+/// them, which a trace not doubling back within a step stays inside; the
+/// window, drawn from samples too, is grown by a hundredth of its size.
+fn chart_clear(
+    model: &Model,
+    edge: &Shape,
+    own: (SurfaceId, &SurfaceGeometry),
+    also: Option<(SurfaceId, &SurfaceGeometry)>,
+    window: Bounds,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    const STEPS: u32 = 64;
+    let data = edge_data(model, edge)?;
+    if !(edge.location().is_identity() && data.same_parameter()) {
+        return Ok(false);
+    }
+    let Some(EdgeRepr::Curve3d { range, .. }) = data.curve3d() else {
+        return Ok(false);
+    };
+    let (on_own, found) = match data.pcurve_for(own.0, edge.location()) {
+        Some(found) => (true, found),
+        None => match also.and_then(|(id, _)| data.pcurve_for(id, edge.location())) {
+            Some(found) => (false, found),
+            None => return Ok(false),
+        },
+    };
+    let EdgeRepr::PCurve {
+        curve, range: r, ..
+    } = found
+    else {
+        return Ok(false);
+    };
+    if r != range {
+        return Ok(false);
+    }
+    let Some(trace) = model.geometry().pcurve(*curve) else {
+        return Ok(false);
+    };
+    let mut points = Vec::with_capacity(STEPS as usize + 1);
+    for k in 0..=STEPS {
+        let t = (range.1 - range.0).mul_add(f64::from(k) / f64::from(STEPS), range.0);
+        points.push(trace.point_at(t, tol)?);
+    }
+    let step = points
+        .windows(2)
+        .map(|w| w[0].distance(w[1]))
+        .fold(0.0, f64::max);
+    let (mut lo, mut hi) = (points[0], points[0]);
+    for p in &points {
+        lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
+        hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
+    }
+    let surface = own.1;
+    if !on_own {
+        let Some((_, other)) = also else {
+            return Ok(false);
+        };
+        let corners = [
+            (lo.x, lo.y),
+            (lo.x, hi.y),
+            (hi.x, lo.y),
+            (hi.x, hi.y),
+            (window.0.0, window.1.0),
+            (window.0.0, window.1.1),
+            (window.0.1, window.1.0),
+            (window.0.1, window.1.1),
+        ];
+        for (u, v) in corners {
+            let (Ok(a), Ok(b)) = (surface.point_at(u, v, tol), other.point_at(u, v, tol)) else {
+                return Ok(false);
+            };
+            if a.distance(b) > tol.confusion() {
+                return Ok(false);
+            }
+        }
+    }
+    let (pu, pv) = periods(surface, tol);
+    let clear = |(a, b): (f64, f64), (w0, w1): (f64, f64), period: f64| -> bool {
+        if !(w0.is_finite() && w1.is_finite() && a.is_finite() && b.is_finite()) {
+            return false;
+        }
+        let grow = 0.01 * (w1 - w0) + tol.confusion();
+        let (a, b, w0, w1) = (a - step, b + step, w0 - grow, w1 + grow);
+        if period <= 0.0 {
+            return b < w0 || a > w1;
+        }
+        if (b - a) + (w1 - w0) >= period {
+            return false;
+        }
+        // The trace's range moved by whole periods to start in the
+        // window's copy from `w0`: clear of that copy and the next.
+        let k = ((a - w0) / period).floor();
+        let (a, b) = (a - k * period, b - k * period);
+        a > w1 && b < w0 + period
+    };
+    Ok(clear((lo.x, hi.x), window.0, pu) || clear((lo.y, hi.y), window.1, pv))
 }
 
 /// The surface carried on past its parameter window, where it continues in
