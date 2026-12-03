@@ -2587,7 +2587,8 @@ side plane along its start edge as the scale narrows it, joins that \
 extension however shallowly it leaves, so long as it rises past ten \
 confusion distances by the first sample in. The multisection pipe takes faces with holes, as many \
 in every section, each hole swept through the sections and cut from the \
-outer solid; round a sharp corner of its spine it mitres its legs, each \
+outer solid, its bore walls traced to the first section's hole edges \
+and its caps named as an unholed pipe's; round a sharp corner of its spine it mitres its legs, each \
 skinned on its own, run on by the prism of its section at the corner and \
 trimmed on the halving plane, the face between the two legs' sections \
 there traced to the first section as a whole, and a spine that all but \
