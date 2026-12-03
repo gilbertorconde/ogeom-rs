@@ -20,6 +20,7 @@ mod walks;
 mod absorb;
 mod analysis;
 mod blend_after_refusal;
+mod blend_slanted_rim;
 mod blends;
 mod book;
 mod boolean_chart_offsets;
