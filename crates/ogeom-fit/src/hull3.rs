@@ -33,6 +33,66 @@ struct Face {
     alive: bool,
     outside: Vec<u32>,
     normal: Vector,
+    side: Side,
+}
+
+/// A face's plane drawn once, to tell which side of it a point is on as
+/// [`Exact::orient3d`] of its corners and the point does.
+///
+/// `orient3d(a, b, c, p)` is the sign of `-(p - a) · ((b - a) × (c - a))`.
+/// That expression in floating point is a cofactor expansion of the
+/// determinant of the three differences, the shape Shewchuk's first
+/// filter bounds: it is within `(7 + 56ε) ε` times its permanent (the
+/// same sum over the products' sizes) of the exact value, so where it
+/// stands further from zero its sign is the exact one. Closer, the exact
+/// predicate answers.
+struct Side {
+    a: [f64; 3],
+    /// `(b - a) × (c - a)`, as computed.
+    n: [f64; 3],
+    /// The sizes of the products each component of `n` is made of, summed.
+    size: [f64; 3],
+}
+
+/// Shewchuk's first error bound for a 3 × 3 determinant of differences.
+const ORIENT3D_BOUND: f64 = (7.0 + 56.0 * f64::EPSILON / 2.0) * f64::EPSILON / 2.0;
+
+impl Side {
+    fn of(points: &[Point], [a, b, c]: [u32; 3]) -> Self {
+        let [a, b, c] = [a, b, c].map(|i| points[i as usize].to_array());
+        let ba = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ca = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        Self {
+            a,
+            n: [
+                ba[1] * ca[2] - ba[2] * ca[1],
+                ba[2] * ca[0] - ba[0] * ca[2],
+                ba[0] * ca[1] - ba[1] * ca[0],
+            ],
+            size: [
+                (ba[1] * ca[2]).abs() + (ba[2] * ca[1]).abs(),
+                (ba[2] * ca[0]).abs() + (ba[0] * ca[2]).abs(),
+                (ba[0] * ca[1]).abs() + (ba[1] * ca[0]).abs(),
+            ],
+        }
+    }
+
+    /// `Exact::orient3d(a, b, c, p)` where the plane makes its sign certain;
+    /// `None` where only the exact predicate can say.
+    fn orient(&self, p: [f64; 3]) -> Option<Sign> {
+        let d = [p[0] - self.a[0], p[1] - self.a[1], p[2] - self.a[2]];
+        let det = d[0] * self.n[0] + d[1] * self.n[1] + d[2] * self.n[2];
+        let permanent =
+            d[0].abs() * self.size[0] + d[1].abs() * self.size[1] + d[2].abs() * self.size[2];
+        let bound = ORIENT3D_BOUND * permanent;
+        if det > bound {
+            Some(Sign::Negative)
+        } else if -det > bound {
+            Some(Sign::Positive)
+        } else {
+            None
+        }
+    }
 }
 
 /// The hull of `points`, or `None` where they lie in one plane, or where
@@ -41,7 +101,14 @@ struct Face {
 /// tests cannot settle into a convex shape).
 pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
     let at = |i: u32| points[i as usize].to_array();
-    let orient = |f: &[u32; 3], p: u32| Exact::orient3d(at(f[0]), at(f[1]), at(f[2]), at(p));
+    let orient = |f: &Face, p: u32| {
+        f.side.orient(at(p)).unwrap_or_else(|| {
+            let [a, b, c] = f.corners;
+            Exact::orient3d(at(a), at(b), at(c), at(p))
+        })
+    };
+    let corners_orient =
+        |f: &[u32; 3], p: u32| Exact::orient3d(at(f[0]), at(f[1]), at(f[2]), at(p));
     let mut seen_point: FastSet<[u64; 3]> = FastSet::default();
     let unique: Vec<u32> = (0..u32::try_from(points.len()).ok()?)
         .filter(|&i| {
@@ -67,7 +134,7 @@ pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
         ([a, c, d], b),
         ([b, c, d], a),
     ] {
-        let corners = if orient(&corners, opposite) == Sign::Positive {
+        let corners = if corners_orient(&corners, opposite) == Sign::Positive {
             corners
         } else {
             [corners[0], corners[2], corners[1]]
@@ -79,6 +146,7 @@ pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
             alive: true,
             outside: Vec::new(),
             normal,
+            side: Side::of(points, corners),
         });
     }
     let mut by_edge: FastMap<(u32, u32), usize> = FastMap::default();
@@ -96,17 +164,21 @@ pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
         if [a, b, c, d].contains(&p) {
             continue;
         }
-        if let Some(face) = faces
-            .iter_mut()
-            .find(|f| orient(&f.corners, p) == Sign::Negative)
-        {
-            face.outside.push(p);
+        if let Some(f) = (0..faces.len()).find(|&f| orient(&faces[f], p) == Sign::Negative) {
+            faces[f].outside.push(p);
         }
     }
 
     let mut pending: Vec<usize> = (0..faces.len()).collect();
     let mut mark: Vec<u32> = vec![0; faces.len()];
     let mut epoch = 0_u32;
+    // Each eye's scratch, kept between eyes for its capacity.
+    let mut seen: Vec<usize> = Vec::new();
+    let mut walk: Vec<usize> = Vec::new();
+    let mut horizon: Vec<(u32, u32, usize)> = Vec::new();
+    let mut from: FastMap<u32, usize> = FastMap::default();
+    let mut to: FastMap<u32, usize> = FastMap::default();
+    let mut orphans: Vec<u32> = Vec::new();
     while let Some(f) = pending.pop() {
         if !faces[f].alive || faces[f].outside.is_empty() {
             continue;
@@ -119,19 +191,21 @@ pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
             .max_by(|&p, &q| height(p).total_cmp(&height(q)).then(q.cmp(&p)))?;
 
         epoch += 1;
-        let mut seen: Vec<usize> = vec![f];
-        let mut walk: Vec<usize> = vec![f];
+        seen.clear();
+        seen.push(f);
+        walk.clear();
+        walk.push(f);
         mark[f] = epoch;
         // Each horizon edge, from a seen face: its two corners in the seen
         // face's winding and the unseen face across it.
-        let mut horizon: Vec<(u32, u32, usize)> = Vec::new();
+        horizon.clear();
         while let Some(g) = walk.pop() {
             for k in 0..3 {
                 let h = faces[g].across[k];
                 if mark[h] == epoch {
                     continue;
                 }
-                if orient(&faces[h].corners, eye) == Sign::Positive {
+                if orient(&faces[h], eye) == Sign::Positive {
                     let corners = faces[g].corners;
                     horizon.push((corners[k], corners[(k + 1) % 3], h));
                 } else {
@@ -146,8 +220,8 @@ pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
         horizon.retain(|&(_, _, h)| mark[h] != epoch);
 
         let first_new = faces.len();
-        let mut from: FastMap<u32, usize> = FastMap::default();
-        let mut to: FastMap<u32, usize> = FastMap::default();
+        from.clear();
+        to.clear();
         for (i, &(u, v, h)) in horizon.iter().enumerate() {
             let n = first_new + i;
             if from.insert(u, n).is_some() || to.insert(v, n).is_some() {
@@ -166,6 +240,7 @@ pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
                 alive: true,
                 outside: Vec::new(),
                 normal,
+                side: Side::of(points, corners),
             });
             mark.push(0);
         }
@@ -175,17 +250,17 @@ pub(crate) fn convex_hull(points: &[Point]) -> Option<Hull> {
             face.across[2] = *to.get(&u)?;
         }
 
-        let mut orphans: Vec<u32> = Vec::new();
+        orphans.clear();
         for &g in &seen {
             faces[g].alive = false;
             orphans.append(&mut faces[g].outside);
         }
-        for p in orphans {
+        for &p in &orphans {
             if p == eye {
                 continue;
             }
             if let Some(n) =
-                (first_new..faces.len()).find(|&n| orient(&faces[n].corners, p) == Sign::Negative)
+                (first_new..faces.len()).find(|&n| orient(&faces[n], p) == Sign::Negative)
             {
                 faces[n].outside.push(p);
             }
@@ -320,6 +395,60 @@ mod tests {
         let hull = convex_hull(&points).unwrap();
         check_closed_and_convex(&points, &hull);
         assert_eq!(hull.faces.len(), 2 * n as usize - 4);
+    }
+
+    /// Where a face's plane answers, it answers as the exact predicate
+    /// does: over faces and points drawn at random, at scales from 1e-3
+    /// to 1e6 and offsets to 1e6, and over points on each face's plane,
+    /// on its edges' lines and a few units in the last place off it.
+    #[test]
+    fn a_planes_sign_is_the_exact_one_wherever_it_answers() {
+        let mut state = 0x1432_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let (mut answered, mut deferred) = (0, 0);
+        for case in 0..20_000 {
+            let scale = 10f64.powf(next().mul_add(9.0, -3.0));
+            let offset = (next() - 0.5) * 2e6 * f64::from(u8::from(case % 3 == 0));
+            let mut point = || {
+                Point::new(
+                    (next() - 0.5).mul_add(scale, offset),
+                    (next() - 0.5).mul_add(scale, offset),
+                    (next() - 0.5).mul_add(scale, offset),
+                )
+            };
+            let (a, b, c) = (point(), point(), point());
+            let points = [a, b, c, point()];
+            let side = Side::of(&points, [0, 1, 2]);
+            let (s, t) = (next(), next());
+            let on_plane = a + (b - a) * s + (c - a) * t;
+            let on_line = a + (b - a) * s;
+            let mut probes = vec![points[3], on_plane, on_line];
+            for ulps in [-3.0, -1.0, 1.0, 3.0] {
+                let nudge = |x: f64| x + ulps * f64::EPSILON * x.abs().max(f64::MIN_POSITIVE);
+                probes.push(Point::new(on_plane.x, on_plane.y, nudge(on_plane.z)));
+            }
+            for p in probes {
+                let exact = Exact::orient3d(a.to_array(), b.to_array(), c.to_array(), p.to_array());
+                match side.orient(p.to_array()) {
+                    Some(sign) => {
+                        assert_eq!(sign, exact, "{a:?} {b:?} {c:?} {p:?}");
+                        answered += 1;
+                    }
+                    None => deferred += 1,
+                }
+            }
+        }
+        // Both ways are exercised: random points are decided by the plane,
+        // points on it are left to the exact predicate.
+        assert!(
+            answered > 20_000 && deferred > 20_000,
+            "{answered} {deferred}"
+        );
     }
 
     #[test]

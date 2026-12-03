@@ -320,3 +320,106 @@ fn a_flat_ending_in_rounds_is_a_rest_and_the_rounds_roll() {
         assert!((flat.centre_height - r).abs() < 1e-9);
     }
 }
+
+/// A ball of `n` × `n` quads, radius 20, centred 25 above the bed, on a
+/// 30 × 30 × 5 block it touches at its lowest point, the two closed pieces
+/// in one mesh: every point of the ball is on the hull.
+fn ball_on_block(n: u32) -> Triangulation {
+    let mut mesh = Triangulation::new();
+    for i in 0..=n {
+        let polar = PI * f64::from(i) / f64::from(n);
+        for j in 0..=n {
+            let around = 2.0 * PI * f64::from(j) / f64::from(n);
+            mesh.positions.push(Point::new(
+                20.0 * polar.sin() * around.cos(),
+                20.0 * polar.sin() * around.sin(),
+                20.0f64.mul_add(polar.cos(), 25.0),
+            ));
+        }
+    }
+    let at = |i: u32, j: u32| i * (n + 1) + j;
+    for i in 0..n {
+        for j in 0..n {
+            mesh.triangles
+                .push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            mesh.triangles
+                .push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let base = u32::try_from(mesh.positions.len()).unwrap();
+    for z in [0.0, 5.0] {
+        for (x, y) in [(-15.0, -15.0), (15.0, -15.0), (15.0, 15.0), (-15.0, 15.0)] {
+            mesh.positions.push(Point::new(x, y, z));
+        }
+    }
+    for t in [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ] {
+        mesh.triangles.push(t.map(|k| base + k));
+    }
+    mesh
+}
+
+/// The rests of a ball on a block: the block's base, stable, and four
+/// beds each through one of its bottom edges and tangent to the ball.
+/// Such a bed's outward normal `(0, -c, -s)` through the edge at
+/// `y = -15` meets the plane `15 c` from the origin and, tangent to the
+/// ball, passes `20` from its centre: `25 s = 20 - 15 c`, so on the unit
+/// circle `850 c² - 600 c - 225 = 0`. The ball's facets stand inside it by
+/// the chord's sag, which tilts the beds from the closed form by about the
+/// sag over the ball's reach from the edge.
+fn check_ball_on_block(rests: &[Rest], bound: f64) {
+    assert_eq!(rests.len(), 5, "{rests:?}");
+    let base = &rests[0];
+    assert!(base.stable, "{base:?}");
+    assert!(close(down(base), Vector::new(0.0, 0.0, -1.0)), "{base:?}");
+    assert!((base.area - 900.0).abs() < 1e-9, "{base:?}");
+    assert!(
+        (polygon_area(&base.footprint) - 900.0).abs() < 1e-9,
+        "{base:?}"
+    );
+    let c = (600.0 + (600.0_f64 * 600.0 + 4.0 * 850.0 * 225.0).sqrt()) / 1700.0;
+    let s = (20.0 - 15.0 * c) / 25.0;
+    for out in [
+        Vector::new(0.0, -c, -s),
+        Vector::new(0.0, c, -s),
+        Vector::new(-c, 0.0, -s),
+        Vector::new(c, 0.0, -s),
+    ] {
+        let found = rests[1..]
+            .iter()
+            .find(|r| (down(r) - out).magnitude() < bound);
+        assert!(found.is_some_and(|r| r.area == 0.0), "{out:?}: {rests:?}");
+    }
+}
+
+#[test]
+fn a_ball_on_a_block_rests_on_the_block_and_on_four_tangent_beds() {
+    check_ball_on_block(&resting_faces(&ball_on_block(64), T).unwrap(), 1e-3);
+}
+
+/// Half a million triangles, every point of the ball on the hull, within
+/// the time a scan over them takes several times over. The bound is
+/// generous: the work is near a quarter second on one core in an
+/// optimised build.
+#[test]
+#[ignore = "heavy: a timing over half a million triangles"]
+fn a_half_million_triangle_ball_on_a_block_rests_in_well_under_two_seconds() {
+    let mesh = ball_on_block(512);
+    let started = ogeom_core::clock::Instant::now();
+    let rests = resting_faces(&mesh, T).unwrap();
+    let took = started.elapsed();
+    check_ball_on_block(&rests, 1e-4);
+    assert!(took.as_secs_f64() < 2.0, "{took:?}");
+}
