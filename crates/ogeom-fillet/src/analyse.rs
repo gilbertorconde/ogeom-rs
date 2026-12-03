@@ -399,6 +399,9 @@ pub struct FaceCurvatureProbe<'m> {
     inverse: ogeom_math::Transform,
     flip: bool,
     reach: f64,
+    /// How near `p`, in the surface's own frame, a foot refined from the
+    /// hint is kept with no global projection.
+    kept_within: f64,
     trim: ogeom_algo::classify::FaceTrim<'m>,
     tol: Tolerances,
 }
@@ -437,9 +440,26 @@ impl<'m> FaceCurvatureProbe<'m> {
             inverse: placement.inverse()?,
             flip: face.orientation() == Orientation::Reversed,
             reach: tol.confusion().max(data.tolerance.get()),
+            kept_within: tol.confusion(),
             trim,
             tol,
         })
+    }
+
+    /// The probe, told that every point asked lies on the face within
+    /// `reach` (a mesh's vertices rounded to `f32`, say): a foot refined
+    /// from the hint within `reach` of the point is kept, no global
+    /// projection made. A `reach` below the confusion distance, or not a
+    /// number, is the confusion distance.
+    ///
+    /// A reading then differs from [`face_curvature_at`]'s only where the
+    /// surface comes back within `reach` of the point somewhere other than
+    /// near the hint's foot: a fold of the surface thinner than `reach`.
+    #[must_use]
+    pub fn with_reach(mut self, reach: f64) -> Self {
+        let scale = self.placement.scale_factor().abs();
+        self.kept_within = reach.max(self.tol.confusion() * scale) / scale;
+        self
     }
 
     /// The curvature of the face at the point of its surface nearest `p`,
@@ -449,7 +469,9 @@ impl<'m> FaceCurvatureProbe<'m> {
     /// of `p` (a point on the surface, such as a vertex of the face's own
     /// mesh), no global projection is made: none could be nearer by more
     /// than the confusion distance, so the hint's foot is the one
-    /// [`face_curvature_at`] keeps.
+    /// [`face_curvature_at`] keeps. [`with_reach`](Self::with_reach)
+    /// widens that distance for points known to lie off the surface by
+    /// more.
     ///
     /// # Errors
     ///
@@ -465,7 +487,7 @@ impl<'m> FaceCurvatureProbe<'m> {
             ogeom_algo::project_on_surface_from(self.surface, local, (hint.x, hint.y), tol).ok()
         });
         let foot = match near {
-            Some(near) if near.distance <= tol.confusion() => near,
+            Some(near) if near.distance <= self.kept_within => near,
             near => {
                 // The grid only seeds a surface with neither a closed form
                 // nor spans; 32 a side tells the near and far sides of a
