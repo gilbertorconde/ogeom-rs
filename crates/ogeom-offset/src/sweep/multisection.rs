@@ -103,7 +103,15 @@ pub fn make_pipe_sections(
         PipeLaw::RotationMinimizing
     };
     let stations = frames::path_stations(model, spine, tol)?;
-    let stations = evenly(model, spine, stations, 24, false, tol)?;
+    let mut stations = evenly(model, spine, stations, 24, false, tol)?;
+    // Where two spine edges meet tangent the joint is a station of each,
+    // one point heading one way: one ring there, since two rings on one
+    // place leave the skin no order across them.
+    stations.dedup_by(|later, kept| {
+        later.at.distance(kept.at) <= tol.confusion()
+            && later.tangent.dot(kept.tangent) > 0.0
+            && later.tangent.cross(kept.tangent).magnitude() <= tol.angular()
+    });
     let normals = law_normals(model, spine, &stations, &law, tolerance, tol)?;
     // Length run along the spine at each station.
     let mut run = vec![0.0_f64];

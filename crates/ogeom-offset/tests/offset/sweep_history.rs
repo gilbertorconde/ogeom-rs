@@ -2355,3 +2355,119 @@ fn a_multisection_pipe_of_holed_sections_round_a_quarter_turn_names_its_end_cap(
         bound,
     );
 }
+
+/// A spine of a straight leg of 10 and a quarter circle of radius 10,
+/// tangent where they meet: up the z axis then round to (10, 0, 20), or
+/// (`arc_first`) round from the origin to (10, 0, 10) then on along x to
+/// (20, 0, 10). With `tail`, a further straight leg of 10 along x after
+/// the first form's arc. The spine and where it ends.
+fn line_and_arc(model: &mut Model, arc_first: bool, tail: bool) -> (Shape, Point) {
+    let (a, b, c, centre) = if arc_first {
+        (
+            Point::ORIGIN,
+            Point::new(10.0, 0.0, 10.0),
+            Point::new(20.0, 0.0, 10.0),
+            Point::new(10.0, 0.0, 0.0),
+        )
+    } else {
+        (
+            Point::ORIGIN,
+            Point::new(0.0, 0.0, 10.0),
+            Point::new(10.0, 0.0, 20.0),
+            Point::new(10.0, 0.0, 10.0),
+        )
+    };
+    let frame = ogeom_math::Frame::new(centre, Direction::Y, -Direction::X, T).unwrap();
+    let arc = ogeom_algo::make_edge(
+        model,
+        ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(frame, 10.0, T).unwrap()).into(),
+        (0.0, core::f64::consts::FRAC_PI_2),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let line = if arc_first {
+        path(model, &[b, c])
+    } else {
+        path(model, &[a, b])
+    };
+    let mut edges = explore_unique(model, &line, ShapeType::Edge).unwrap();
+    if arc_first {
+        edges.insert(0, arc);
+    } else {
+        edges.push(arc);
+    }
+    let mut end = c;
+    if tail && !arc_first {
+        end = Point::new(20.0, 0.0, 20.0);
+        let on = path(model, &[c, end]);
+        edges.extend(explore_unique(model, &on, ShapeType::Edge).unwrap());
+    }
+    let spine = ogeom_algo::make_wire_welded(model, &edges, 1e-6, T)
+        .unwrap()
+        .shape;
+    (spine, end)
+}
+
+#[test]
+fn a_multisection_pipe_tapering_through_a_curvature_jump_keeps_a_wall_per_edge() {
+    // A square of half-width 2 at the start, square to the spine, to one
+    // of half-width `end` at the end, down a line into a tangent arc and
+    // down an arc into a tangent line.
+    // Down a line, a tangent arc and a tangent line as well.
+    for (arc_first, tail) in [(false, false), (true, false), (false, true)] {
+        let length = if tail { 20.0 } else { 10.0 } + 5.0 * core::f64::consts::PI;
+        for end in [1.0, 2.0] {
+            let mut model = Model::new();
+            let (spine, at) = line_and_arc(&mut model, arc_first, tail);
+            let a = square_face(
+                &mut model,
+                Point::ORIGIN,
+                Vector::new(1.0, 0.0, 0.0),
+                Vector::new(0.0, 1.0, 0.0),
+                2.0,
+            );
+            let b = square_face(
+                &mut model,
+                at,
+                Vector::new(0.0, 1.0, 0.0),
+                Vector::new(0.0, 0.0, 1.0),
+                end,
+            );
+            let tolerance = 1e-3;
+            let built = ogeom_offset::make_pipe_sections(
+                &mut model,
+                &[a.clone(), b],
+                &spine,
+                false,
+                tolerance,
+                T,
+            )
+            .unwrap_or_else(|e| panic!("arc first {arc_first}, tail {tail}, end {end}: {e}"));
+            check_square_pipe(
+                &model,
+                &built,
+                &a,
+                Plane::through(Point::ORIGIN, Direction::Z),
+                Plane::through(at, Direction::X),
+            );
+            // Pappus: the sections stand square to the spine, centred on
+            // it, their side running linearly with the length.
+            let (s0, s1) = (4.0, 2.0 * end);
+            let want = length / 3.0 * (s0 * s0 + s0 * s1 + s1 * s1);
+            let v = ogeom_algo::volume_properties(
+                &model,
+                &built.shape,
+                ogeom_mesh::Deflection::for_tolerances(T),
+                T,
+            )
+            .unwrap()
+            .mass;
+            let bound = 4.0 * (s0 + s1) / 2.0 * length * tolerance;
+            eprintln!(
+                "arc first {arc_first}, tail {tail}, end {end}: volume {v} against {want} (bound {bound})"
+            );
+            assert!((v - want).abs() < bound, "{v} against {want}");
+        }
+    }
+}
