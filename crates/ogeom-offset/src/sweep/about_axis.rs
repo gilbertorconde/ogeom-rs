@@ -21,7 +21,9 @@ use super::*;
 /// [`sweep_each_face`](ogeom_algo::sweep_each_face) takes them: faces apart
 /// sweep into a compound of solids, and an edge two faces share sweeps one
 /// wall between their solids, glued into a compsolid. One turn on, the
-/// whole profile must clear itself.
+/// profile must clear itself: no face may meet itself, or another face,
+/// any whole number of turns on within `turns`. Faces at different radii
+/// may so stack past the pitch along the axis.
 ///
 /// The history records each profile edge as generating the walls it
 /// swept and each profile vertex the edges of its path; the caps carry
@@ -32,8 +34,9 @@ use super::*;
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
 /// the profile is not a planar face or a profile of several as above,
 /// meets the axis, would meet itself one
-/// turn on (its extent along the axis is not less than the pitch, or for a
-/// flat spiral its extent away from the axis not less than the taper), is
+/// turn on (a face's extent along the axis is not less than the pitch, or
+/// for a flat spiral its extent away from the axis not less than the
+/// taper), has a face that meets another a whole number of turns on, is
 /// carried partly forward through its own plane and partly back, or tapers
 /// onto the axis; if a taper is asked of a profile whose plane neither
 /// holds the axis nor stands square to it; if `turns` is not positive,
@@ -72,10 +75,10 @@ pub fn make_helical_sweep(
         model.kind_of(profile)?,
         ShapeType::Shell | ShapeType::Compound
     ) {
-        // The whole profile clears itself a turn on, not only each face.
+        // Each face clears itself a turn on (its own sweep checks that),
+        // and every other face as well.
         if turns > 1.0 {
-            let loops = explore(model, profile, Filter::OfType(ShapeType::Wire))?;
-            clears_a_turn_on(model, &loops, axis, pitch, taper_per_turn, tol)?;
+            faces_clear_each_other(model, profile, axis, pitch, turns, taper_per_turn, tol)?;
         }
         return ogeom_algo::sweep_each_face(model, profile, Some(axis), tol, |model, face| {
             make_helical_sweep(
@@ -763,4 +766,143 @@ fn clears_a_turn_on(
         );
     }
     Ok(())
+}
+
+/// Refuse a profile of several faces one of which meets another a whole
+/// number of turns on. In the profile's half-plane through the axis a
+/// helical sweep's turn `j` stands at the profile moved `j` pitches along
+/// the axis and `j` tapers away from it, so face `a` meets face `b`'s
+/// sweep exactly where `a` meets `b` so moved, for some `j` from one to
+/// `turns`. Each face's own clearance is its sweep's to check. Faces
+/// touching at a boundary count as meeting, as a face touching its own
+/// turn does.
+fn faces_clear_each_other(
+    model: &Model,
+    profile: &Shape,
+    axis: ogeom_math::Axis,
+    pitch: f64,
+    turns: f64,
+    taper_per_turn: f64,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let z = axis.direction.vector();
+    // Each face as rings in the half-plane: (away from the axis, along it).
+    let mut regions: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+    for face in explore(model, profile, Filter::OfType(ShapeType::Face))? {
+        let mut rings = Vec::new();
+        for wire in explore(model, &face, Filter::OfType(ShapeType::Wire))? {
+            rings.push(
+                dense_wire(model, &wire, tol)?
+                    .into_iter()
+                    .map(|p| (p.distance(axis.project(p)), (p - axis.location).dot(z)))
+                    .collect(),
+            );
+        }
+        regions.push(rings);
+    }
+    let near = tol.confusion() * 10.0;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let most = (turns + tol.parametric()).floor() as u32;
+    for (a, first) in regions.iter().enumerate() {
+        for (b, second) in regions.iter().enumerate() {
+            if a == b {
+                continue;
+            }
+            for j in 1..=most {
+                let (dr, dz) = (taper_per_turn * f64::from(j), pitch * f64::from(j));
+                let moved: Vec<Vec<(f64, f64)>> = second
+                    .iter()
+                    .map(|ring| ring.iter().map(|&(r, h)| (r + dr, h + dz)).collect())
+                    .collect();
+                if regions_meet(first, &moved, near) {
+                    ogeom_bail!(
+                        Construction,
+                        "face {a} of the profile meets face {b} {j} turn(s) on; their \
+                         sweeps would pass through each other"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether two regions of the plane, each given as rings (the outer one
+/// first, then its holes), meet within `near`: their boundaries come that
+/// close, or a point of one's outer ring lies inside the other.
+fn regions_meet(a: &[Vec<(f64, f64)>], b: &[Vec<(f64, f64)>], near: f64) -> bool {
+    let bounds = |rings: &[Vec<(f64, f64)>]| {
+        rings.iter().flatten().fold(
+            (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            |(x0, x1, y0, y1), &(x, y)| (x0.min(x), x1.max(x), y0.min(y), y1.max(y)),
+        )
+    };
+    let (ba, bb) = (bounds(a), bounds(b));
+    if ba.0 > bb.1 + near || bb.0 > ba.1 + near || ba.2 > bb.3 + near || bb.2 > ba.3 + near {
+        return false;
+    }
+    let segments = |rings: &[Vec<(f64, f64)>]| -> Vec<((f64, f64), (f64, f64))> {
+        rings
+            .iter()
+            .flat_map(|ring| (0..ring.len()).map(move |i| (ring[i], ring[(i + 1) % ring.len()])))
+            .collect()
+    };
+    let (sa, sb) = (segments(a), segments(b));
+    for &(p, q) in &sa {
+        for &(r, s) in &sb {
+            if segment_gap(p, q, r, s) <= near {
+                return true;
+            }
+        }
+    }
+    // Even-odd over every ring: inside the outer one and none of its holes.
+    let inside = |rings: &[Vec<(f64, f64)>], (x, y): (f64, f64)| {
+        let mut odd = false;
+        for ring in rings {
+            for i in 0..ring.len() {
+                let ((x0, y0), (x1, y1)) = (ring[i], ring[(i + 1) % ring.len()]);
+                if (y0 > y) != (y1 > y) && x < x0 + (y - y0) / (y1 - y0) * (x1 - x0) {
+                    odd = !odd;
+                }
+            }
+        }
+        odd
+    };
+    a.first()
+        .and_then(|r| r.first())
+        .is_some_and(|&p| inside(b, p))
+        || b.first()
+            .and_then(|r| r.first())
+            .is_some_and(|&p| inside(a, p))
+}
+
+/// The least distance between segments `p`-`q` and `r`-`s` of the plane.
+fn segment_gap(p: (f64, f64), q: (f64, f64), r: (f64, f64), s: (f64, f64)) -> f64 {
+    let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    };
+    let (d1, d2) = (cross(r, s, p), cross(r, s, q));
+    let (d3, d4) = (cross(p, q, r), cross(p, q, s));
+    if ((d1 > 0.0) != (d2 > 0.0)) && ((d3 > 0.0) != (d4 > 0.0)) {
+        return 0.0;
+    }
+    let to = |x: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx * dx + dy * dy;
+        let t = if len > 0.0 {
+            (((x.0 - a.0) * dx + (x.1 - a.1) * dy) / len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (x.0 - a.0 - dx * t).hypot(x.1 - a.1 - dy * t)
+    };
+    to(p, r, s)
+        .min(to(q, r, s))
+        .min(to(r, p, q))
+        .min(to(s, p, q))
 }
