@@ -43,6 +43,9 @@ INTERNAL: set[str] = {
     "ogeom_algo::self_crossings_kept",
     "ogeom_algo::to_mesh_with",
     "ogeom_algo::Pseudonormals",
+    # Reached as `ogeom::algo::make_revolution` through the sweeps crate,
+    # whose revolution unions faces on both sides of the axis.
+    "ogeom_algo::make_revolution",
     # The welding the mesh conversion and the fitting share.
     "ogeom_mesh::weld_points",
 }
