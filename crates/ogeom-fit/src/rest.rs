@@ -226,16 +226,6 @@ fn centre_of(points: &[Point], triangles: &[[u32; 3]], flat: f64) -> Option<Poin
     (volume > flat * size * size).then(|| origin + moment / volume)
 }
 
-/// A hull face grown over its neighbours in one plane.
-struct Facet {
-    normal: Vector,
-    offset: f64,
-    corners: Vec<u32>,
-    /// Each boundary edge's two corners, in the facet's winding, and the
-    /// facet across it, if any.
-    edges: Vec<(u32, u32, Option<usize>)>,
-}
-
 fn rests_of(
     points: &[Point],
     triangles: &[[u32; 3]],
@@ -257,26 +247,28 @@ fn rests_of(
 
     // Grown from the largest hull faces first, so a plane's facet is
     // seeded by a face that settles its direction.
+    let lengths: Vec<f64> = normals.iter().map(|n| n.magnitude()).collect();
     let mut order: Vec<usize> = (0..hull.faces.len()).collect();
-    order.sort_by(|&f, &g| {
-        normals[g]
-            .magnitude()
-            .total_cmp(&normals[f].magnitude())
-            .then(f.cmp(&g))
-    });
+    order.sort_by(|&f, &g| lengths[g].total_cmp(&lengths[f]).then(f.cmp(&g)));
+    // Each facet (hull faces grown over their neighbours in one plane) is
+    // the run of `members` from its start to the next one's.
     let mut facet_of: Vec<Option<usize>> = vec![None; hull.faces.len()];
-    let mut members: Vec<Vec<usize>> = Vec::new();
+    let mut members: Vec<usize> = Vec::with_capacity(hull.faces.len());
+    let mut starts: Vec<usize> = Vec::new();
+    let mut walk: Vec<usize> = Vec::new();
     for &seed in &order {
-        let length = normals[seed].magnitude();
+        let length = lengths[seed];
         if facet_of[seed].is_some() || length == 0.0 {
             continue;
         }
         let n = normals[seed] / length;
         let base = at(hull.faces[seed][0]);
-        let id = members.len();
+        let id = starts.len();
+        starts.push(members.len());
         facet_of[seed] = Some(id);
-        let mut grown = vec![seed];
-        let mut walk = vec![seed];
+        members.push(seed);
+        walk.clear();
+        walk.push(seed);
         while let Some(f) = walk.pop() {
             for &g in &hull.across[f] {
                 let in_plane = hull.faces[g]
@@ -284,56 +276,54 @@ fn rests_of(
                     .all(|&i| n.dot(at(i) - base).abs() <= flat);
                 if facet_of[g].is_none() && in_plane && normals[g].dot(n) >= 0.0 {
                     facet_of[g] = Some(id);
-                    grown.push(g);
+                    members.push(g);
                     walk.push(g);
                 }
             }
         }
-        members.push(grown);
     }
-    let facets: Vec<Facet> = members
-        .iter()
-        .enumerate()
-        .map(|(id, grown)| {
-            let sum = grown.iter().fold(Vector::ZERO, |s, &f| s + normals[f]);
-            let normal = sum / sum.magnitude();
-            let mut corners: Vec<u32> = grown.iter().flat_map(|&f| hull.faces[f]).collect();
-            corners.sort_unstable();
-            corners.dedup();
-            let offset = corners
-                .iter()
-                .map(|&i| normal.dot(at(i) - Point::ORIGIN))
-                .fold(f64::NEG_INFINITY, f64::max);
-            let mut edges = Vec::new();
-            for &f in grown {
-                for k in 0..3 {
-                    let g = hull.across[f][k];
-                    if facet_of[g] != Some(id) {
-                        let face = hull.faces[f];
-                        edges.push((face[k], face[(k + 1) % 3], facet_of[g]));
-                    }
-                }
-            }
-            Facet {
-                normal,
-                offset,
-                corners,
-                edges,
-            }
+    starts.push(members.len());
+    let grown = |id: usize| &members[starts[id]..starts[id + 1]];
+    let facet_normals: Vec<Vector> = (0..starts.len() - 1)
+        .map(|id| {
+            let sum = grown(id).iter().fold(Vector::ZERO, |s, &f| s + normals[f]);
+            sum / sum.magnitude()
         })
         .collect();
 
     let mut rests = Vec::new();
-    for facet in &facets {
-        let n = facet.normal;
-        let centre_height = facet.offset - n.dot(centre - Point::ORIGIN);
+    // Each facet's corners, and its boundary edges (two corners in the
+    // facet's winding and the facet across, if any), drawn afresh per facet.
+    let mut corners: Vec<u32> = Vec::new();
+    let mut edges: Vec<(u32, u32, Option<usize>)> = Vec::new();
+    let mut smooth: Vec<(Vector, bool)> = Vec::new();
+    for (id, &n) in facet_normals.iter().enumerate() {
+        corners.clear();
+        corners.extend(grown(id).iter().flat_map(|&f| hull.faces[f]));
+        corners.sort_unstable();
+        corners.dedup();
+        let offset = corners
+            .iter()
+            .map(|&i| n.dot(at(i) - Point::ORIGIN))
+            .fold(f64::NEG_INFINITY, f64::max);
+        edges.clear();
+        for &f in grown(id) {
+            for k in 0..3 {
+                let g = hull.across[f][k];
+                if facet_of[g] != Some(id) {
+                    let face = hull.faces[f];
+                    edges.push((face[k], face[(k + 1) % 3], facet_of[g]));
+                }
+            }
+        }
+        let centre_height = offset - n.dot(centre - Point::ORIGIN);
         let foot = centre + n * centre_height;
         let mut margin = f64::INFINITY;
         // Each edge the hull turns smoothly across: its inward direction
         // in the facet and whether the part tips over it before the next
         // hull face comes down.
-        let mut smooth: Vec<(Vector, bool)> = Vec::new();
-        for &(u, v, across) in &facet.edges {
+        smooth.clear();
+        for &(u, v, across) in &edges {
             let inward = n.cross(at(v) - at(u));
             let length = inward.magnitude();
             if length == 0.0 {
@@ -343,7 +333,7 @@ fn rests_of(
             let m = inward.dot(foot - at(u));
             margin = margin.min(m);
             let turn = across.map_or(core::f64::consts::FRAC_PI_2, |g| {
-                n.dot(facets[g].normal).clamp(-1.0, 1.0).acos()
+                n.dot(facet_normals[g]).clamp(-1.0, 1.0).acos()
             });
             if turn < SMOOTH_TURN {
                 smooth.push((inward, m.atan2(centre_height) <= turn));
@@ -358,8 +348,7 @@ fn rests_of(
         let down = Direction::new(n, Tolerances::millimetres())?;
         let up = Direction::new(-n, Tolerances::millimetres())?;
         let bed = Frame::about(foot, up);
-        let local: Vec<Point2> = facet
-            .corners
+        let local: Vec<Point2> = corners
             .iter()
             .map(|&i| {
                 let p = bed.to_local(at(i));
@@ -370,7 +359,7 @@ fn rests_of(
             .iter()
             .map(|p| n.dot(*p - Point::ORIGIN))
             .fold(f64::INFINITY, f64::min);
-        let near = |i: u32| (facet.offset - n.dot(at(i) - Point::ORIGIN)).abs() <= flat;
+        let near = |i: u32| (offset - n.dot(at(i) - Point::ORIGIN)).abs() <= flat;
         let area = triangles
             .iter()
             .filter(|t| t.iter().all(|&i| near(i)))
@@ -381,7 +370,7 @@ fn rests_of(
         rests.push(Rest {
             down,
             area,
-            height: facet.offset - lowest,
+            height: offset - lowest,
             centre_height,
             bed,
             footprint: crate::fit::segments::hull(&local),
