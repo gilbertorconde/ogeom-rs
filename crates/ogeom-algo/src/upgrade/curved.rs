@@ -90,6 +90,27 @@ pub(super) fn carrier_of(
     }))
 }
 
+/// The map taking `from`'s chart onto `to`'s, both surfaces stored
+/// unplaced, where the two are one carrier: each parameter run one way or
+/// the other, then shifted. Read off the frames exactly and measured over
+/// `window` in `from`'s chart; `None` where the frames do not relate so.
+pub(super) fn bare_chart_map(
+    from: (SurfaceId, &SurfaceGeometry),
+    to: (SurfaceId, &SurfaceGeometry),
+    window: (Point2, Point2),
+    tol: Tolerances,
+) -> Option<((bool, bool), Vector2)> {
+    let bare = |(id, surface): (SurfaceId, &SurfaceGeometry), window| Curved {
+        id,
+        surface: surface.clone(),
+        placement: Transform::IDENTITY,
+        reversed: false,
+        window,
+        seamed: false,
+    };
+    chart_map(&bare(from, window), &bare(to, window), tol).map(|map| (map.flip, map.shift))
+}
+
 /// Whether two curved carriers are one surface facing one way.
 pub(super) fn same_carrier(a: &Curved, b: &Curved, tol: Tolerances) -> bool {
     chart_map(a, b, tol).is_some_and(|map| faces_one_way(a, b, &map))

@@ -149,17 +149,50 @@ fn halved_drum_with_squares(
     reach: f64,
     corners: &[(f64, f64)],
 ) -> (Shape, Shape, Vec<Shape>) {
+    halved_drum_with_squares_on(model, false, reach, corners)
+}
+
+/// The face of `shape` holding `p` inside it.
+fn face_holding(model: &Model, shape: &Shape, p: Point) -> Shape {
+    use ogeom::algo::{Containment, classify_on_face};
+    faces(model, shape)
+        .into_iter()
+        .find(|f| {
+            classify_on_face(model, f, p, Deflection::default(), T)
+                .is_ok_and(|c| c == Containment::In)
+        })
+        .unwrap()
+}
+
+/// [`halved_drum_with_squares`], each half on a circle of its own where
+/// `turned`: the back half's circle has its frame's x axis along -X, so
+/// each arc spans 0 to pi on its own circle and the two halves stand on
+/// two cylinders, one surface, whose charts are half a turn apart.
+fn halved_drum_with_squares_on(
+    model: &mut Model,
+    turned: bool,
+    reach: f64,
+    corners: &[(f64, f64)],
+) -> (Shape, Shape, Vec<Shape>) {
     use ogeom::algo::{
         Containment, classify_on_face, faces_from_planar_wires, make_edge, make_prism,
         make_wire_welded,
     };
     use ogeom::geom::{CircleCurve, Curve};
     use ogeom::math::{Circle, Plane};
-    let circle = Circle::new(Frame::WORLD, 10.0, T).unwrap();
     let half = core::f64::consts::PI;
-    let arcs: Vec<Shape> = [(0.0, half), (half, 2.0 * half)]
+    let back = if turned {
+        (
+            Frame::new(Point::ORIGIN, Direction::Z, -Direction::X, T).unwrap(),
+            (0.0, half),
+        )
+    } else {
+        (Frame::WORLD, (half, 2.0 * half))
+    };
+    let arcs: Vec<Shape> = [(Frame::WORLD, (0.0, half)), back]
         .into_iter()
-        .map(|range| {
+        .map(|(frame, range)| {
+            let circle = Circle::new(frame, 10.0, T).unwrap();
             make_edge(model, Curve::Circle(CircleCurve::new(circle)), range, T)
                 .unwrap()
                 .shape
@@ -353,6 +386,176 @@ fn skipping_squares_laid_past_a_half_drum_costs_little() {
         let took = took.as_secs_f64();
         assert_eq!(split.pieces.len(), 3, "{:?}", split.missed);
         took
+    };
+    let (mut landing, mut all): (Vec<f64>, Vec<f64>) = (0..15)
+        .map(|_| (time(&squares[..2]), time(&squares)))
+        .unzip();
+    landing.sort_by(f64::total_cmp);
+    all.sort_by(f64::total_cmp);
+    let (landing, all) = (landing[7], all[7]);
+    eprintln!(
+        "medians: {:.2} ms with the misses, {:.2} ms landing alone, ratio {:.3}",
+        all * 1e3,
+        landing * 1e3,
+        all / landing
+    );
+    assert!(
+        all < 1.25 * landing,
+        "{:.1} ms with the misses, {:.1} ms without",
+        all * 1e3,
+        landing * 1e3
+    );
+}
+
+/// The squares of the two halves, the back half's on a cylinder whose
+/// chart is turned half a turn from the front half's, where the sheet and
+/// its squares' traces are: splitting the back half, the two squares laid
+/// on the front are listed missed, and the pieces are the split along the
+/// two landing squares alone, each square's area 9 and the rest of the
+/// half wall.
+#[test]
+fn squares_laid_past_a_half_drum_on_a_turned_twin_cylinder_are_missed_and_change_no_piece() {
+    use ogeom::geom::{Surface as _, SurfaceGeometry};
+    use ogeom::heal::{SplitOptions, split_face_with};
+    use ogeom::topo::NodeData;
+    let mut model = Model::new();
+    let (drum, _, squares) = halved_drum_with_squares_on(
+        &mut model,
+        true,
+        25.0,
+        &[(17.0, -6.0), (-21.0, 2.0), (-8.0, -6.0), (-6.0, 2.0)],
+    );
+    let front = face_holding(&model, &drum, Point::new(0.0, -10.0, 10.0));
+    let back = face_holding(&model, &drum, Point::new(0.0, 10.0, 10.0));
+    let surface = |f: &Shape| -> SurfaceGeometry {
+        let Some(NodeData::Face(data)) = model.node(f).map(|n| n.data()) else {
+            unreachable!()
+        };
+        model.geometry().surface(data.surface).unwrap().clone()
+    };
+    let (a, b) = (surface(&front), surface(&back));
+    assert!(
+        a.point_at(0.0, 5.0, T)
+            .unwrap()
+            .distance(b.point_at(0.0, 5.0, T).unwrap())
+            > 1.0,
+        "the charts are turned apart"
+    );
+    let options = SplitOptions { skip_misses: true };
+    let mut all = model.clone();
+    let with = split_face_with(
+        &mut all,
+        &drum,
+        &back,
+        &squares,
+        Projection::OnFace,
+        options,
+        T,
+    )
+    .unwrap();
+    let mut two = model.clone();
+    let without = split_face_with(
+        &mut two,
+        &drum,
+        &back,
+        &squares[..2],
+        Projection::OnFace,
+        options,
+        T,
+    )
+    .unwrap();
+    assert_eq!(with.missed, vec![2, 3]);
+    assert!(without.missed.is_empty());
+    let (x, y) = (pieces_of(&all, &with), pieces_of(&two, &without));
+    eprintln!("with the misses {x:?}\nwithout {y:?}");
+    assert_eq!(x.len(), 3);
+    assert_eq!(x.len(), y.len());
+    for ((p, i), (q, j)) in x.iter().zip(&y) {
+        assert!((p - q).abs() < 1e-9 * q.max(1.0), "{p} against {q}");
+        assert_eq!(i, j);
+    }
+    assert!(
+        (x[0].0 - 9.0).abs() < 1e-3 && (x[1].0 - 9.0).abs() < 1e-3,
+        "{x:?}"
+    );
+    let wall = 0.5 * core::f64::consts::TAU * 10.0 * 20.0;
+    assert!((x[2].0 - (wall - 18.0)).abs() < 1e-3, "{x:?}");
+    assert!(check(&all, &with.built.shape, T).unwrap().is_valid());
+}
+
+/// A square laid a whole turn round from one that lands on the back half,
+/// whose cylinder is a turned twin of the sheet's, lands where that one
+/// does: the trace carried into the back half's chart is held against
+/// every period's copy of the face, so it is not missed, and the pieces
+/// are those of the square laid without the turn.
+#[test]
+fn a_square_laid_a_whole_turn_round_onto_a_turned_twin_cylinder_still_cuts() {
+    use ogeom::heal::{SplitOptions, split_face_with};
+    let turn = core::f64::consts::TAU * 10.0;
+    let split = |corner: (f64, f64)| {
+        let mut model = Model::new();
+        let (drum, _, squares) =
+            halved_drum_with_squares_on(&mut model, true, 80.0, &[(17.0, -6.0), corner]);
+        let back = face_holding(&model, &drum, Point::new(0.0, 10.0, 10.0));
+        let s = split_face_with(
+            &mut model,
+            &drum,
+            &back,
+            &squares,
+            Projection::OnFace,
+            SplitOptions { skip_misses: true },
+            T,
+        )
+        .unwrap();
+        let mut pieces = pieces_of(&model, &s);
+        pieces.sort_by(|a, b| a.1.cmp(&b.1));
+        (s.missed.clone(), pieces)
+    };
+    let (missed, turned) = split((-21.0 + turn, 2.0));
+    let (_, plain) = split((-21.0, 2.0));
+    eprintln!("turned {turned:?}\nplain {plain:?}");
+    assert!(missed.is_empty(), "{missed:?}");
+    assert_eq!(turned.len(), 3);
+    assert_eq!(turned.len(), plain.len());
+    for ((x, i), (y, j)) in turned.iter().zip(&plain) {
+        assert!((x - y).abs() < 1e-6 * y.max(1.0), "{x} against {y}");
+        assert_eq!(i, j);
+    }
+}
+
+/// Skipping the squares laid past the back half costs little where the
+/// back half's cylinder is a turned twin of the sheet's: under 1.25 times
+/// the split along the landing squares alone, medians of 15 runs taking
+/// turns, on this thread's processor clock.
+#[test]
+#[ignore = "heavy: a timing comparison over thirty splits"]
+fn skipping_squares_laid_past_a_half_drum_on_a_turned_twin_cylinder_costs_little() {
+    use crate::cpu_time::cpu_time;
+    use ogeom::heal::{SplitOptions, split_face_with};
+    let mut model = Model::new();
+    let (drum, _, squares) = halved_drum_with_squares_on(
+        &mut model,
+        true,
+        25.0,
+        &[(17.0, -6.0), (-21.0, 2.0), (-8.0, -6.0), (-6.0, 2.0)],
+    );
+    let back = face_holding(&model, &drum, Point::new(0.0, 10.0, 10.0));
+    let time = |curves: &[Shape]| {
+        let mut copy = model.clone();
+        let (split, took) = cpu_time(|| {
+            split_face_with(
+                &mut copy,
+                &drum,
+                &back,
+                curves,
+                Projection::OnFace,
+                SplitOptions { skip_misses: true },
+                T,
+            )
+            .unwrap()
+        });
+        assert_eq!(split.pieces.len(), 3, "{:?}", split.missed);
+        took.as_secs_f64()
     };
     let (mut landing, mut all): (Vec<f64>, Vec<f64>) = (0..15)
         .map(|_| (time(&squares[..2]), time(&squares)))

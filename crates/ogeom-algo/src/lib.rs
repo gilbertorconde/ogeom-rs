@@ -153,7 +153,8 @@ pub use upgrade::{
     unify_same_domain_around, unify_same_domain_with,
 };
 // The healing's and the many-operand union's side of the upgrade: edges
-// joined at named vertices only, and an edge's measured deviation.
+// joined at named vertices only, an edge's measured deviation, and the map
+// between two charts of one curved carrier.
 #[doc(hidden)]
-pub use upgrade::{measure_edge, merge_edges_at};
+pub use upgrade::{carrier_chart_map, measure_edge, merge_edges_at};
 pub use volume_difference::{Form, Material, Region, volume_difference};
