@@ -907,3 +907,106 @@ fn corners_the_law_cannot_turn_are_refused_by_name() {
         "{err}"
     );
 }
+
+/// A square of half side `h` about `c` in the plane of `u` and `v`, as a
+/// face.
+fn square_face(model: &mut Model, c: Point, u: Vector, v: Vector, h: f64) -> Shape {
+    let points: Vec<Point> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .iter()
+        .map(|(a, b)| c + u * (a * h) + v * (b * h))
+        .collect();
+    let wire = make_polygon(model, &points, true, T).unwrap().shape;
+    let plane = ogeom::algo::find_plane(model, &wire, T).unwrap().unwrap();
+    let surface: SurfaceGeometry = PlaneSurface::new(plane).into();
+    make_face(model, surface, &[wire], T).unwrap().shape
+}
+
+/// A pipe through two squares of different size round a sharp corner of
+/// its spine is mitred: the face on the mitre plane is named from the
+/// first section, and the native text holds every entity its nodes carry.
+/// Read back into a fresh model, the solid checks valid with the same 17
+/// faces and the same volume, and the mitre face keeps its role. Up then
+/// across, and up then across and up again (two corners).
+#[test]
+fn a_multisection_pipe_round_a_sharp_corner_reads_back_from_its_native_text() {
+    use ogeom::algo::sweep::roles::SWEEP_MITRE;
+    use ogeom::io::native::{WriteOptions, read_into, write};
+    let x = Vector::new(1.0, 0.0, 0.0);
+    let y = Vector::new(0.0, 1.0, 0.0);
+    let z = Vector::new(0.0, 0.0, 1.0);
+    let spines: [(&[Point], Point, Vector, usize); 2] = [
+        (
+            &[
+                Point::ORIGIN,
+                Point::new(0.0, 0.0, 20.0),
+                Point::new(20.0, 0.0, 20.0),
+            ],
+            Point::new(20.0, 0.0, 20.0),
+            z,
+            17,
+        ),
+        (
+            &[
+                Point::ORIGIN,
+                Point::new(0.0, 0.0, 20.0),
+                Point::new(20.0, 0.0, 20.0),
+                Point::new(20.0, 0.0, 40.0),
+            ],
+            Point::new(20.0, 0.0, 40.0),
+            x,
+            0,
+        ),
+    ];
+    for (points, end, u, faces) in spines {
+        let mut model = Model::new();
+        let a = square_face(&mut model, Point::ORIGIN, x, y, 2.0);
+        let b = square_face(&mut model, end, u, y, 1.0);
+        let spine = make_polygon(&mut model, points, false, T).unwrap().shape;
+        let built =
+            ogeom::offset::make_pipe_sections(&mut model, &[a, b], &spine, false, 1e-3, T).unwrap();
+        assert!(check(&model, &built.shape, T).unwrap().is_valid());
+        let (volume, _) = measure(&model, &built.shape);
+        let count = explore_unique(&model, &built.shape, ShapeType::Face)
+            .unwrap()
+            .len();
+        let mitres = |m: &Model, s: &Shape| {
+            explore_unique(m, s, ShapeType::Face)
+                .unwrap()
+                .iter()
+                .filter(|f| m.provenance_of(f).and_then(|p| p.role()) == Some(SWEEP_MITRE))
+                .count()
+        };
+        let named = mitres(&model, &built.shape);
+        assert!(named >= points.len() - 2, "{named} mitre faces");
+        if faces > 0 {
+            assert_eq!(count, faces);
+        }
+
+        let text = write(
+            &model,
+            std::slice::from_ref(&built.shape),
+            WriteOptions {
+                triangulations: false,
+            },
+        )
+        .unwrap();
+        let mut back = Model::new();
+        let read = read_into(&mut back, &text).unwrap();
+        let solid = &read.shapes[0];
+        assert!(check(&back, solid, T).unwrap().is_valid());
+        let (again, _) = measure(&back, solid);
+        eprintln!(
+            "{} corners: {count} faces, {named} mitre, volume {volume} built, {again} read back",
+            points.len() - 2
+        );
+        assert_eq!(
+            explore_unique(&back, solid, ShapeType::Face).unwrap().len(),
+            count
+        );
+        assert!(
+            (again - volume).abs() <= 1e-9 * volume,
+            "{again} against {volume}"
+        );
+        assert_eq!(mitres(&back, solid), named);
+    }
+}
