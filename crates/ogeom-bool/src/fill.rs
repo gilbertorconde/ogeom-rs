@@ -1470,26 +1470,37 @@ pub(crate) fn fill(
                             // fitted section stays within reach of the edge
                             // for its reach over the sine of that angle past
                             // the piercing, while the face across the edge
-                            // meets the edge at the piercing itself.
-                            for (t, end) in window.iter_mut().zip(ends) {
-                                if end.is_none()
-                                    && let Some(f) = pierced_where_leaving(
-                                        section,
-                                        *t,
-                                        (drawn, drange),
-                                        &across.surface,
-                                        cc.gap,
-                                        tol,
-                                    )?
-                                {
-                                    ogeom_core::diag!(
-                                        Channel::Wire,
-                                        "PAVE s{si}: side {side} edge {} stretch end {:.6} moves to where the edge pierces the face across, {f:.6}",
-                                        e.node.index(),
-                                        *t
-                                    );
-                                    *t = f;
+                            // meets the edge at the piercing itself. An end
+                            // moves only within its own half of the stretch:
+                            // on a stretch shorter than that reach both ends
+                            // find the same piercing, and moving the far end
+                            // there too would close the stretch to nothing.
+                            let placed = window;
+                            for (k, end) in ends.iter().enumerate() {
+                                if end.is_some() {
+                                    continue;
                                 }
+                                let Some(f) = pierced_where_leaving(
+                                    section,
+                                    placed[k],
+                                    (drawn, drange),
+                                    &across.surface,
+                                    cc.gap,
+                                    tol,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                if (f - placed[k]).abs() >= (f - placed[1 - k]).abs() {
+                                    continue;
+                                }
+                                ogeom_core::diag!(
+                                    Channel::Wire,
+                                    "PAVE s{si}: side {side} edge {} stretch end {:.6} moves to where the edge pierces the face across, {f:.6}",
+                                    e.node.index(),
+                                    placed[k]
+                                );
+                                window[k] = f;
                             }
                             let [lo, hi] = window;
                             if hi - lo <= tol.parametric() {
