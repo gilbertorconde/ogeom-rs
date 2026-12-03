@@ -324,12 +324,11 @@ fn a_square_laid_a_whole_turn_round_a_half_drum_still_cuts() {
 
 /// Skipping the squares laid past the face costs little: the split with
 /// the two missing squares takes under 1.25 times the split along the two
-/// landing squares alone (medians of 15 runs taking turns), with the same
-/// three pieces.
+/// landing squares alone (medians of 15 runs taking turns, each on this
+/// thread's processor clock), with the same three pieces.
 #[test]
 #[ignore = "heavy: a timing comparison over thirty splits"]
 fn skipping_squares_laid_past_a_half_drum_costs_little() {
-    use ogeom::core::clock::Instant;
     use ogeom::heal::{SplitOptions, split_face_with};
     let mut model = Model::new();
     let (drum, front, squares) = halved_drum_with_squares(
@@ -339,18 +338,19 @@ fn skipping_squares_laid_past_a_half_drum_costs_little() {
     );
     let time = |curves: &[Shape]| {
         let mut copy = model.clone();
-        let started = Instant::now();
-        let split = split_face_with(
-            &mut copy,
-            &drum,
-            &front,
-            curves,
-            Projection::OnFace,
-            SplitOptions { skip_misses: true },
-            T,
-        )
-        .unwrap();
-        let took = started.elapsed().as_secs_f64();
+        let (split, took) = crate::cpu_time::cpu_time(|| {
+            split_face_with(
+                &mut copy,
+                &drum,
+                &front,
+                curves,
+                Projection::OnFace,
+                SplitOptions { skip_misses: true },
+                T,
+            )
+            .unwrap()
+        });
+        let took = took.as_secs_f64();
         assert_eq!(split.pieces.len(), 3, "{:?}", split.missed);
         took
     };
