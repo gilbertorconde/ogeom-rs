@@ -594,9 +594,10 @@ fn fading_is_tested_only_where_the_walk_reaches() {
         let mut chain = Vec::new();
         let mut best = f64::INFINITY;
         for _ in 0..5 {
-            let start = ogeom_core::clock::Instant::now();
-            chain = tangent_chain_with(&m, &s, pick, rules, T).unwrap();
-            best = best.min(start.elapsed().as_secs_f64());
+            let (found, took) =
+                crate::cpu_time::cpu_time(|| tangent_chain_with(&m, &s, pick, rules, T).unwrap());
+            chain = found;
+            best = best.min(took.as_secs_f64());
         }
         (chain, best)
     };
