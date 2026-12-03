@@ -639,3 +639,87 @@ fn an_in_plane_rib_over_short_walls_fills_over_their_tops() {
         );
     }
 }
+
+/// A box open at both ends in y: a floor 20 x 20 x 2, walls 2 thick and 22
+/// tall at x in [0, 2] and [18, 20], and a lid 20 x 20 x 2 at z = 20.
+fn lidded_box(model: &mut Model) -> Shape {
+    let solid = u_channel(model, (0.0, 20.0), 22.0);
+    let lid = cuboid(model, Point::new(0.0, 0.0, 20.0), (20.0, 20.0, 2.0));
+    let solid = ogeom_bool::fuse(model, &solid, &lid, T).unwrap().shape;
+    explore(model, &solid, Filter::OfType(ShapeType::Solid)).unwrap()[0].clone()
+}
+
+#[test]
+fn a_rib_between_two_plates_reaches_both() {
+    // A chain at z = 12 between the floor (top at z = 2) and the lid
+    // (underside at z = 20): the solid closes the growth both ways, and
+    // the web runs from the floor to the lid, 18 tall.
+    // Along the normal: the chain x = 6, y 4..16 on the plane z = 12,
+    // thickened 1 each side: 12 x 2 x 18 = 432.
+    // In the plane y = 10: the chain x 6..14 carried on to the walls'
+    // inner faces (x 2..18), 2 thick across: 16 x 2 x 18 = 576.
+    let cases = [
+        (
+            [Point::new(6.0, 4.0, 12.0), Point::new(6.0, 16.0, 12.0)],
+            Frame::new(Point::new(0.0, 0.0, 12.0), Direction::Z, Direction::X, T).unwrap(),
+            true,
+            432.0,
+            (Point::new(5.0, 4.0, 2.0), Point::new(7.0, 16.0, 20.0)),
+        ),
+        (
+            [Point::new(6.0, 10.0, 12.0), Point::new(14.0, 10.0, 12.0)],
+            Frame::new(Point::new(0.0, 10.0, 0.0), -Direction::Y, Direction::X, T).unwrap(),
+            false,
+            576.0,
+            (Point::new(2.0, 9.0, 2.0), Point::new(18.0, 11.0, 20.0)),
+        ),
+    ];
+    for (ends, frame, along_normal, want, (lo, hi)) in cases {
+        let mut model = Model::new();
+        let solid = lidded_box(&mut model);
+        let base = volume(&model, &solid);
+        let chain = ogeom_algo::make_polygon(&mut model, &ends, false, T)
+            .unwrap()
+            .shape;
+        let rib = make_rib_with_web(
+            &mut model,
+            &solid,
+            &chain,
+            Plane::new(frame),
+            (1.0, 1.0),
+            along_normal,
+            T,
+        )
+        .unwrap();
+        let added = volume(&model, &rib.solid.shape) - base;
+        let web = volume(&model, &rib.web);
+        eprintln!(
+            "rib between plates, along normal {along_normal}: web {added} (alone {web}) against {want}"
+        );
+        assert!(
+            (added - want).abs() < want * 1e-9,
+            "web {added}, want {want}"
+        );
+        assert!(
+            (web - want).abs() < want * 1e-9,
+            "web alone {web}, want {want}"
+        );
+        for shape in [&rib.solid.shape, &rib.web] {
+            let diagnosis = ogeom_algo::check(&model, shape, T).unwrap();
+            assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+        }
+        // The web is the one box from the floor to the lid.
+        let bounds = ogeom_algo::shape_bounds(&model, &rib.web, T).unwrap();
+        let (low, high) = (bounds.low().unwrap(), bounds.high().unwrap());
+        assert!(
+            low.distance(lo) < 1e-6 && high.distance(hi) < 1e-6,
+            "{low:?} {high:?}"
+        );
+        assert_eq!(
+            explore(&model, &rib.web, Filter::OfType(ShapeType::Solid))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

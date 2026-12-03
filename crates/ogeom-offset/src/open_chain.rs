@@ -530,7 +530,8 @@ fn ray_entry(
 /// the wall's top up to the chain and stops square with the wall's outer
 /// face, never running down round it. Of the two ways the web can grow,
 /// the ones the solid closes are kept: a way whose growth runs out past
-/// the solid meets no wall. Where both close, the smaller web is the rib.
+/// the solid meets no wall. Where both close (a rib between two plates),
+/// both are kept, and the web reaches each.
 ///
 /// The history reports the chain generating the result.
 /// [`make_rib_with_web`] gives the web on its own as well.
@@ -561,8 +562,8 @@ pub struct Rib {
     /// The solid with the web fused on, as [`make_rib`] gives it.
     pub solid: Built,
     /// The web alone: the solid of the thickened chain grown until the
-    /// solid stops it, before the fuse (a compound where it comes in
-    /// pieces). Its faces on the solid lie on the solid's own faces.
+    /// solid stops it, every way it closes, before the fuse (a compound
+    /// where it comes in pieces). Its faces on the solid lie on the solid's own faces.
     pub web: Shape,
 }
 
@@ -774,7 +775,7 @@ pub fn make_rib_with_web(
     // Probes just off the chain toward each way's growth, at the middle of
     // the web's thickness: the web is the piece of the cut that holds them.
     let nudge = (tol.confusion() * 1e4).max(reach * 1e-7);
-    let mut webs: Vec<(f64, Vec<Shape>)> = Vec::new();
+    let mut webs: Vec<Vec<Shape>> = Vec::new();
     let mut inside_everywhere = true;
     for (d, tool) in &ways {
         let mut probes: Vec<Point> = Vec::new();
@@ -824,17 +825,7 @@ pub fn make_rib_with_web(
         if leaks || kept.is_empty() {
             continue;
         }
-        let mut volume = 0.0;
-        for piece in &kept {
-            volume += ogeom_algo::volume_properties(
-                model,
-                piece,
-                ogeom_mesh::Deflection::for_tolerances(tol),
-                tol,
-            )?
-            .mass;
-        }
-        webs.push((volume, kept));
+        webs.push(kept);
     }
     if webs.is_empty() {
         if inside_everywhere {
@@ -849,10 +840,21 @@ pub fn make_rib_with_web(
              runs clear of the solid"
         );
     }
-    webs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (_, web) = webs.remove(0);
-    let mut result = ogeom_bool::fuse(model, solid, &web[0], tol)?;
-    for more in &web[1..] {
+    // Every way the solid closes is kept: the webs either side of the chain
+    // meet on its band and fuse into one.
+    let pieces: Vec<Shape> = webs.into_iter().flatten().collect();
+    let web = match pieces.as_slice() {
+        [one] => vec![one.clone()],
+        _ => {
+            let joined = ogeom_bool::fuse_all(model, &pieces, tol)?.shape;
+            explore(model, &joined, Filter::OfType(ShapeType::Solid))?
+        }
+    };
+    let Some((first_piece, more_pieces)) = web.split_first() else {
+        ogeom_bail!(Construction, "the rib's webs fused into nothing");
+    };
+    let mut result = ogeom_bool::fuse(model, solid, first_piece, tol)?;
+    for more in more_pieces {
         let next = ogeom_bool::fuse(model, &result.shape, more, tol)?;
         result = next;
     }
