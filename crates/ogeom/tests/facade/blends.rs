@@ -7721,3 +7721,178 @@ fn a_face_curvature_probe_with_a_reach_costs_at_f32_mesh_points_what_it_costs_on
     );
     assert!(reach <= 1.3 * on, "{reach} ms against {on} ms");
 }
+
+/// A curvature map through the probe told its points lie on the face
+/// costs what the plain loop it replaces costs: the turned ball meshed at
+/// three degrees, its vertices rounded to `f32`, each read from the last
+/// foot with the reach `f32` rounding leaves. The plain loop projects from
+/// the last foot, falls back to the global projection past 1e-3, and reads
+/// the curvature. Best of seven interleaved, on this thread's processor
+/// clock: the probe on the face within 1.35 times the loop (it measures
+/// 1.07 to 1.11, the pole vertices on the trim's boundary taking the full
+/// test and their twin place), every reading the loop's curvature to 1e-9
+/// and the probe's without `on_face` exactly. The probe without `on_face`
+/// is timed alongside.
+#[test]
+#[ignore = "heavy: a timing comparison over thousands of points"]
+fn a_face_curvature_probe_on_a_whole_window_trim_costs_a_projection_and_a_curvature() {
+    use ogeom::fillet::FaceCurvatureProbe;
+    use ogeom::geom::Surface as _;
+    let r = 4.0;
+    let mut model = Model::new();
+    let face = turned_ball(&mut model, r, core::f64::consts::TAU);
+    let surface = surface_of(&model, &face);
+    let fine = ogeom::mesh::Deflection {
+        angular: 3.0_f64.to_radians(),
+        ..ogeom::mesh::Deflection::default()
+    };
+    let mesh = ogeom::mesh::triangulate_face(&model, &face, fine, T).unwrap();
+    #[allow(clippy::cast_possible_truncation, reason = "the rounding under test")]
+    let round = |x: f64| f64::from(x as f32);
+    let points: Vec<Point> = mesh
+        .positions
+        .iter()
+        .map(|p| Point::new(round(p.x), round(p.y), round(p.z)))
+        .collect();
+    assert!(points.len() > 5_000, "{}", points.len());
+    let widest = points
+        .iter()
+        .map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs()))
+        .fold(0.0, f64::max);
+    let probe = FaceCurvatureProbe::new(&model, &face, T)
+        .unwrap()
+        .with_reach(widest * f64::from(f32::EPSILON));
+    let on_face = FaceCurvatureProbe::new(&model, &face, T)
+        .unwrap()
+        .with_reach(widest * f64::from(f32::EPSILON))
+        .on_face();
+
+    let plain = || {
+        let mut out = Vec::with_capacity(points.len());
+        let mut last: Option<(f64, f64)> = None;
+        for &p in &points {
+            let foot = last
+                .and_then(|g| ogeom::algo::project_on_surface_from(&surface, p, g, T).ok())
+                .filter(|f| f.distance <= 1e-3)
+                .or_else(|| ogeom::algo::project_on_surface(&surface, p, 16, T).ok());
+            if let Some(f) = foot {
+                last = Some(f.parameters);
+                out.push(surface.curvature_at(f.parameters.0, f.parameters.1, T).ok());
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    };
+    let probed = |probe: &FaceCurvatureProbe<'_>| {
+        let mut out = Vec::with_capacity(points.len());
+        let mut hint = None;
+        for &p in &points {
+            let c = probe.at(p, hint).unwrap();
+            hint = Some(c.uv);
+            out.push(c);
+        }
+        out
+    };
+    let mut best = [f64::INFINITY; 3];
+    let (mut loop_readings, mut probe_readings, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..7 {
+        let (read, took) = crate::cpu_time::cpu_time(plain);
+        best[0] = best[0].min(took.as_secs_f64());
+        loop_readings = read;
+        let (read, took) = crate::cpu_time::cpu_time(|| probed(&on_face));
+        best[1] = best[1].min(took.as_secs_f64());
+        probe_readings = read;
+        let (read, took) = crate::cpu_time::cpu_time(|| probed(&probe));
+        best[2] = best[2].min(took.as_secs_f64());
+        held = read;
+    }
+    let [best_plain, best_probe, best_held] = best;
+    eprintln!(
+        "{} f32 points: plain loop {:.1} ms, probe on the face {:.1} ms (ratio {:.3}), \
+         probe held to the trim {:.1} ms (ratio {:.3})",
+        points.len(),
+        best_plain * 1e3,
+        best_probe * 1e3,
+        best_probe / best_plain,
+        best_held * 1e3,
+        best_held / best_plain
+    );
+    assert_eq!(probe_readings, held);
+    // The same readings: the ball's surface is not placed, so the probe's
+    // curvature is the surface's at the same foot, signed against the
+    // face's normal (turned round, the largest and smallest trading
+    // places, where the face runs against its surface). At a pole the
+    // loop's reading is undefined and the probe's is the limit, 1/r both
+    // ways.
+    for (p, (once, c)) in points.iter().zip(loop_readings.iter().zip(&probe_readings)) {
+        match once {
+            Some(k) => {
+                let turned = k.normal.vector().dot(c.curvature.normal.vector()) < 0.0;
+                let (max, min) = if turned {
+                    (-k.min, -k.max)
+                } else {
+                    (k.max, k.min)
+                };
+                assert!(
+                    (max - c.curvature.max).abs() < 1e-9 && (min - c.curvature.min).abs() < 1e-9,
+                    "{p:?}: {k:?} against {c:?}"
+                );
+            }
+            None => assert!(
+                (c.curvature.max.abs() - 1.0 / r).abs() < 1e-8
+                    && (c.curvature.min.abs() - 1.0 / r).abs() < 1e-8,
+                "{p:?}: {c:?}"
+            ),
+        }
+    }
+    assert!(
+        best_probe <= 1.35 * best_plain,
+        "probe {best_probe} s, plain loop {best_plain} s"
+    );
+}
+
+/// Told its points lie on the face, the probe reads every point the probe
+/// held to the trim reads, the same reading exactly, and reads a point
+/// whose foot is off the face where the other refuses it: on half a turned
+/// ball, a grid of points round the whole ball, the far half's read as the
+/// surface's curvature there, -1/r or +1/r both ways to 1e-7.
+#[test]
+fn a_face_curvature_probe_on_the_face_reads_what_the_held_probe_reads_and_refuses_nothing() {
+    use ogeom::fillet::FaceCurvatureProbe;
+    let r = 4.0;
+    let mut model = Model::new();
+    let face = turned_ball(&mut model, r, core::f64::consts::PI);
+    let held = FaceCurvatureProbe::new(&model, &face, T).unwrap();
+    let free = FaceCurvatureProbe::new(&model, &face, T).unwrap().on_face();
+    let (mut read, mut refused) = (0, 0);
+    for i in 0..48 {
+        for j in 1..24 {
+            let (a, b) = (
+                core::f64::consts::TAU * f64::from(i) / 48.0,
+                core::f64::consts::PI * f64::from(j) / 24.0 - core::f64::consts::FRAC_PI_2,
+            );
+            // A hundredth of the radius off the ball.
+            let p = Point::ORIGIN
+                + Vector::new(b.cos() * a.cos(), b.cos() * a.sin(), b.sin()) * (1.01 * r);
+            let free_reading = free.at(p, None).unwrap();
+            assert!(
+                (free_reading.curvature.max.abs() - 1.0 / r).abs() < 1e-7
+                    && (free_reading.curvature.min.abs() - 1.0 / r).abs() < 1e-7,
+                "{p:?}: {free_reading:?}"
+            );
+            match held.at(p, None) {
+                Ok(reading) => {
+                    assert_eq!(reading, free_reading, "{p:?}");
+                    read += 1;
+                }
+                Err(ogeom::core::OgeomError::Domain(_)) => refused += 1,
+                Err(e) => panic!("{p:?}: {e:?}"),
+            }
+        }
+    }
+    assert!(
+        read > 400 && refused > 400,
+        "{read} read, {refused} refused"
+    );
+}

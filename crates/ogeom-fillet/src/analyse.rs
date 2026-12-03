@@ -406,6 +406,9 @@ pub struct FaceCurvatureProbe<'m> {
     /// hint is kept with no global projection.
     kept_within: f64,
     trim: ogeom_algo::classify::FaceTrim<'m>,
+    /// Whether the caller vouches every point asked lies on the face, so
+    /// no foot is refused by the trim.
+    on_face: bool,
     tol: Tolerances,
 }
 
@@ -445,6 +448,7 @@ impl<'m> FaceCurvatureProbe<'m> {
             reach: tol.confusion().max(data.tolerance.get()),
             kept_within: tol.confusion(),
             trim,
+            on_face: false,
             tol,
         })
     }
@@ -462,6 +466,21 @@ impl<'m> FaceCurvatureProbe<'m> {
     pub fn with_reach(mut self, reach: f64) -> Self {
         let scale = self.placement.scale_factor().abs();
         self.kept_within = reach.max(self.tol.confusion() * scale) / scale;
+        self
+    }
+
+    /// The probe, told that every point asked lies on the face (a vertex
+    /// of the face's own mesh, say): [`at`](Self::at) never refuses a foot
+    /// as outside the face.
+    ///
+    /// A reading is then [`face_curvature_at`]'s wherever that one is not
+    /// refused. A point whose foot lies off the face is read there instead
+    /// of refused: the surface's curvature past the face's boundary. Where
+    /// the surface covers the foot at two chart places, the trim still
+    /// picks the one the face covers.
+    #[must_use]
+    pub fn on_face(mut self) -> Self {
+        self.on_face = true;
         self
     }
 
@@ -505,11 +524,13 @@ impl<'m> FaceCurvatureProbe<'m> {
 
         // A surface covering the foot twice (a whole circle revolved) has
         // it at a second chart place with the opposite normal: the one the
-        // face covers is read, so a face reads one side everywhere.
+        // face covers is read, so a face reads one side everywhere. A probe
+        // told its points lie on the face still takes that place, and only
+        // skips the refusal.
         let (held, (u, v)) =
             self.trim
                 .holds_in_space(self.model, foot.parameters, self.reach, tol)?;
-        if held == ogeom_algo::Containment::Out {
+        if !self.on_face && held == ogeom_algo::Containment::Out {
             ogeom_bail!(
                 Domain,
                 "the nearest point of the surface, at ({}, {}), lies outside the face",
@@ -553,9 +574,11 @@ fn surface_curvature_or_limit(
     covers: &dyn Fn(f64, f64) -> ogeom_algo::Containment,
     tol: Tolerances,
 ) -> OgeomResult<SurfaceCurvature> {
-    if !surface.is_degenerate_at(u, v, tol)?
-        && let Ok(c) = surface.curvature_at(u, v, tol)
-    {
+    // The curvature reads the surface's normal, which is refused exactly
+    // where `is_degenerate_at` would say the surface degenerates: the same
+    // tangents held to the same bound. A reading is therefore one at a
+    // point that does not degenerate, with no separate test.
+    if let Ok(c) = surface.curvature_at(u, v, tol) {
         return Ok(c);
     }
     let ((ua, ub), (va, vb)) = surface.domain();
