@@ -7548,3 +7548,170 @@ fn a_face_curvature_probe_costs_about_a_projection_from_the_last_foot() {
         "probe {probed} s, direct {direct} s"
     );
 }
+
+/// A turned ball's mesh vertices, each coordinate rounded to `f32` as a
+/// GPU-bound mesh holds them.
+fn f32_vertices(model: &Model, face: &Shape) -> Vec<Point> {
+    let mesh =
+        ogeom::mesh::triangulate_face(model, face, ogeom::mesh::Deflection::default(), T).unwrap();
+    #[allow(clippy::cast_possible_truncation, reason = "the rounding under test")]
+    let round = |x: f64| f64::from(x as f32);
+    mesh.positions
+        .iter()
+        .map(|p| Point::new(round(p.x), round(p.y), round(p.z)))
+        .collect()
+}
+
+/// Told the points lie within 1e-5 of the ball, the probe keeps the foot
+/// it refines from the hint at mesh vertices rounded to `f32`, some of
+/// which stand farther off than the confusion distance. Each reading is
+/// `face_curvature_at`'s with the same hint to 1e-9, and the closed form's:
+/// the normal radial, `-1/r` both ways against an outward normal and `+1/r`
+/// against an inward one, the foot the radial one. The poles still read
+/// the limit, and a point whose foot is outside a half ball's trim is
+/// still refused.
+#[test]
+fn a_face_curvature_probe_with_a_reach_reads_f32_mesh_points_as_face_curvature_at_does() {
+    use ogeom::fillet::{FaceCurvatureProbe, face_curvature_at};
+    let r = 4.0;
+    let mut model = Model::new();
+    let face = turned_ball(&mut model, r, core::f64::consts::TAU);
+    let points = f32_vertices(&model, &face);
+    let off = points
+        .iter()
+        .filter(|p| ((**p - Point::ORIGIN).magnitude() - r).abs() > T.confusion())
+        .count();
+    let worst = points
+        .iter()
+        .map(|p| ((*p - Point::ORIGIN).magnitude() - r).abs())
+        .fold(0.0, f64::max);
+    eprintln!(
+        "{} f32 points, {off} farther than the confusion distance off the ball, worst {worst:e}",
+        points.len()
+    );
+    assert!(off > 0 && worst < 1e-5, "{off} {worst}");
+
+    let probe = FaceCurvatureProbe::new(&model, &face, T)
+        .unwrap()
+        .with_reach(1e-5);
+    let mut hint = None;
+    let mut differs = 0.0_f64;
+    for &p in &points {
+        let probed = probe.at(p, hint).unwrap();
+        let once = face_curvature_at(&model, &face, p, hint, T).unwrap();
+        let (k, g) = (&probed.curvature, &once.curvature);
+        differs = differs
+            .max((k.max - g.max).abs())
+            .max((k.min - g.min).abs());
+        assert!(
+            (k.max - g.max).abs() <= 1e-9 && (k.min - g.min).abs() <= 1e-9,
+            "{p:?}: {probed:?}\n{once:?}"
+        );
+        let out = (p - Point::ORIGIN) / (p - Point::ORIGIN).magnitude();
+        let facing = k.normal.vector().dot(out);
+        assert!((facing.abs() - 1.0).abs() < 1e-9, "{p:?}: {k:?}");
+        let expected = -facing.signum() / r;
+        assert!(
+            (k.max - expected).abs() < 1e-8 && (k.min - expected).abs() < 1e-8,
+            "{p:?}: {k:?}"
+        );
+        assert!(
+            probed.point.distance(Point::ORIGIN + out * r) <= T.confusion(),
+            "{p:?}: {probed:?}"
+        );
+        hint = Some(probed.uv);
+    }
+    eprintln!("principal curvatures differ from face_curvature_at's by {differs:e} at most");
+
+    for z in [r, -r] {
+        let pole = Point::new(0.0, 0.0, z);
+        for hint in [None, hint] {
+            let c = probe.at(pole, hint).unwrap();
+            let expected = -c
+                .curvature
+                .normal
+                .vector()
+                .dot(pole - Point::ORIGIN)
+                .signum()
+                / r;
+            assert!(
+                (c.curvature.max - expected).abs() < 1e-8
+                    && (c.curvature.min - expected).abs() < 1e-8,
+                "{c:?}"
+            );
+        }
+    }
+
+    let half = turned_ball(&mut model, r, core::f64::consts::PI);
+    let probe = FaceCurvatureProbe::new(&model, &half, T)
+        .unwrap()
+        .with_reach(1e-5);
+    let inside = probe.at(Point::new(0.0, 4.0, 1.0), None).unwrap();
+    let outside = Point::new(0.0, -4.0, 1.0);
+    let refused = probe.at(outside, Some(inside.uv)).unwrap_err().to_string();
+    assert!(refused.contains("outside the face"), "{refused}");
+}
+
+/// Told the points lie within 1e-5 of the ball, the probe over a mesh's
+/// `f32` vertices costs what it costs over the same points put exactly on
+/// the ball, where every hint's foot is kept: no global projection is
+/// left. The best of five runs of each, taking turns; the projection from
+/// the last foot with the surface's curvature is timed alongside.
+#[test]
+#[ignore = "heavy: a timing comparison over thousands of points"]
+fn a_face_curvature_probe_with_a_reach_costs_at_f32_mesh_points_what_it_costs_on_the_surface() {
+    use ogeom::core::clock::Instant;
+    use ogeom::fillet::FaceCurvatureProbe;
+    use ogeom::geom::Surface as _;
+    let r = 4.0;
+    let mut model = Model::new();
+    let face = turned_ball(&mut model, r, core::f64::consts::TAU);
+    let surface = surface_of(&model, &face);
+    let points = f32_vertices(&model, &face);
+    let exact: Vec<Point> = points
+        .iter()
+        .map(|p| Point::ORIGIN + (*p - Point::ORIGIN) * (r / (*p - Point::ORIGIN).magnitude()))
+        .collect();
+    let rounds = 20;
+    let probe = FaceCurvatureProbe::new(&model, &face, T).unwrap();
+    let reaching = FaceCurvatureProbe::new(&model, &face, T)
+        .unwrap()
+        .with_reach(1e-5);
+    let probed = |probe: &FaceCurvatureProbe<'_>, points: &[Point]| {
+        let start = Instant::now();
+        let mut hint = None;
+        for _ in 0..rounds {
+            for &p in points {
+                hint = Some(probe.at(p, hint).unwrap().uv);
+            }
+        }
+        start.elapsed().as_secs_f64()
+    };
+    let mut best = [f64::INFINITY; 4];
+    for _ in 0..5 {
+        best[0] = best[0].min(probed(&reaching, &points));
+        best[1] = best[1].min(probed(&probe, &points));
+        best[2] = best[2].min(probed(&probe, &exact));
+        let start = Instant::now();
+        let mut last = (0.0, 0.0);
+        for _ in 0..rounds {
+            for &p in &points {
+                let foot = ogeom::algo::project_on_surface_from(&surface, p, last, T).unwrap();
+                last = foot.parameters;
+                let _ = core::hint::black_box(surface.curvature_at(last.0, last.1, T));
+            }
+        }
+        best[3] = best[3].min(start.elapsed().as_secs_f64());
+    }
+    let [reach, plain, on, direct] = best.map(|t| t * 1e3);
+    eprintln!(
+        "{} f32 points x {rounds}: probe with reach {reach:.1} ms, without {plain:.1} ms, \
+         on the exact points {on:.1} ms, projection from the last foot {direct:.1} ms; \
+         reach / exact {:.2}, reach / projection {:.2}, without / projection {:.2}",
+        points.len(),
+        reach / on,
+        reach / direct,
+        plain / direct
+    );
+    assert!(reach <= 1.25 * on, "{reach} ms against {on} ms");
+}
