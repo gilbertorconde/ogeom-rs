@@ -138,3 +138,238 @@ fn a_line_crossing_onto_the_lower_half_of_a_slab_cut_drum_splits_it() {
         );
     }
 }
+
+/// A drum of radius 10 and height 20 whose side is two half faces (a
+/// circle of two arcs, extruded), a geodesic sheet reaching `reach` laid
+/// on the front half about (0, -10, 10), and 3 mm squares laid through
+/// `chart_edges` with their corners at each of `corners` in the sheet,
+/// each one compound. Returns the drum, its front half and the squares.
+fn halved_drum_with_squares(
+    model: &mut Model,
+    reach: f64,
+    corners: &[(f64, f64)],
+) -> (Shape, Shape, Vec<Shape>) {
+    use ogeom::algo::{
+        Containment, classify_on_face, faces_from_planar_wires, make_edge, make_prism,
+        make_wire_welded,
+    };
+    use ogeom::geom::{CircleCurve, Curve};
+    use ogeom::math::{Circle, Plane};
+    let circle = Circle::new(Frame::WORLD, 10.0, T).unwrap();
+    let half = core::f64::consts::PI;
+    let arcs: Vec<Shape> = [(0.0, half), (half, 2.0 * half)]
+        .into_iter()
+        .map(|range| {
+            make_edge(model, Curve::Circle(CircleCurve::new(circle)), range, T)
+                .unwrap()
+                .shape
+        })
+        .collect();
+    let rim = make_wire_welded(model, &arcs, 1e-6, T).unwrap().shape;
+    let floor = faces_from_planar_wires(model, Plane::new(Frame::WORLD), &[rim], T)
+        .unwrap()
+        .faces
+        .remove(0);
+    let drum = make_prism(model, &floor, Vector::new(0.0, 0.0, 20.0), T)
+        .unwrap()
+        .shape;
+    let front = faces(model, &drum)
+        .into_iter()
+        .find(|f| {
+            classify_on_face(
+                model,
+                f,
+                Point::new(0.0, -10.0, 10.0),
+                Deflection::default(),
+                T,
+            )
+            .is_ok_and(|c| c == Containment::In)
+        })
+        .unwrap();
+    let placement = SheetPlacement {
+        at: Point::new(0.0, -10.0, 10.0),
+        x_direction: Direction::X,
+        method: SheetMethod::Geodesic,
+    };
+    let sheet = SurfaceSheet::new(model, &front, &placement, reach, T).unwrap();
+    let squares = corners
+        .iter()
+        .map(|&(u, v)| {
+            let c = [
+                Point2::new(u, v),
+                Point2::new(u + 3.0, v),
+                Point2::new(u + 3.0, v + 3.0),
+                Point2::new(u, v + 3.0),
+            ];
+            let mut edges = Vec::new();
+            for k in 0..4 {
+                let side = Line2d::segment(c[k], c[(k + 1) % 4], T).unwrap();
+                edges.extend(
+                    sheet
+                        .chart_edges(model, &PlanarCurve::Line(side), (0.0, 3.0), 1e-4)
+                        .unwrap(),
+                );
+            }
+            model.add_compound(&edges).unwrap()
+        })
+        .collect();
+    (drum, front, squares)
+}
+
+/// Each piece's area and the squares it lies inside, sorted by area.
+fn pieces_of(model: &Model, split: &ogeom::heal::Split) -> Vec<(f64, Vec<usize>)> {
+    let mut out: Vec<(f64, Vec<usize>)> = split
+        .pieces
+        .iter()
+        .map(|p| (area(model, &p.piece), p.inside_of.clone()))
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+/// Two squares laid on the front half and two laid round the drum on the
+/// back half: with `skip_misses` the back two are listed missed, and the
+/// pieces are the split along the front two alone, the same areas (each
+/// square's is 9, its sides being geodesics of the sheet) and the same
+/// squares inside each.
+#[test]
+fn squares_laid_past_a_half_drum_are_missed_and_change_no_piece() {
+    use ogeom::heal::{SplitOptions, split_face_with};
+    let mut model = Model::new();
+    let (drum, front, squares) = halved_drum_with_squares(
+        &mut model,
+        25.0,
+        &[(-8.0, -6.0), (-6.0, 2.0), (17.0, -6.0), (-21.0, 2.0)],
+    );
+    let options = SplitOptions { skip_misses: true };
+    let mut all = model.clone();
+    let with = split_face_with(
+        &mut all,
+        &drum,
+        &front,
+        &squares,
+        Projection::OnFace,
+        options,
+        T,
+    )
+    .unwrap();
+    let mut two = model.clone();
+    let without = split_face_with(
+        &mut two,
+        &drum,
+        &front,
+        &squares[..2],
+        Projection::OnFace,
+        options,
+        T,
+    )
+    .unwrap();
+    assert_eq!(with.missed, vec![2, 3]);
+    assert!(without.missed.is_empty());
+    let (a, b) = (pieces_of(&all, &with), pieces_of(&two, &without));
+    eprintln!("with the misses {a:?}\nwithout {b:?}");
+    assert_eq!(a.len(), 3);
+    assert_eq!(a.len(), b.len());
+    for ((x, i), (y, j)) in a.iter().zip(&b) {
+        assert!((x - y).abs() < 1e-9 * y.max(1.0), "{x} against {y}");
+        assert_eq!(i, j);
+    }
+    assert!(
+        (a[0].0 - 9.0).abs() < 1e-3 && (a[1].0 - 9.0).abs() < 1e-3,
+        "{a:?}"
+    );
+    let wall = 0.5 * core::f64::consts::TAU * 10.0 * 20.0;
+    assert!((a[2].0 - (wall - 18.0)).abs() < 1e-3, "{a:?}");
+    assert!(check(&all, &with.built.shape, T).unwrap().is_valid());
+}
+
+/// A square laid a whole turn round the drum (its corner 20 pi further
+/// along the sheet) lands where the square laid without the turn does: the
+/// early out for curves clear of the face in the chart takes every
+/// period's copy of the face into account, so the square is not missed,
+/// and the pieces are those of the square laid without the turn.
+#[test]
+fn a_square_laid_a_whole_turn_round_a_half_drum_still_cuts() {
+    use ogeom::heal::{SplitOptions, split_face_with};
+    let turn = core::f64::consts::TAU * 10.0;
+    let options = SplitOptions { skip_misses: true };
+    let split = |corner: (f64, f64)| {
+        let mut model = Model::new();
+        let (drum, front, squares) =
+            halved_drum_with_squares(&mut model, 80.0, &[(-8.0, -6.0), corner]);
+        let s = split_face_with(
+            &mut model,
+            &drum,
+            &front,
+            &squares,
+            Projection::OnFace,
+            options,
+            T,
+        )
+        .unwrap();
+        let mut pieces = pieces_of(&model, &s);
+        pieces.sort_by(|a, b| a.1.cmp(&b.1));
+        (s.missed.clone(), pieces)
+    };
+    let (missed, turned) = split((-6.0 + turn, 2.0));
+    let (_, plain) = split((-6.0, 2.0));
+    eprintln!("turned {turned:?}\nplain {plain:?}");
+    assert!(missed.is_empty(), "{missed:?}");
+    assert_eq!(turned.len(), plain.len());
+    for ((x, i), (y, j)) in turned.iter().zip(&plain) {
+        assert!((x - y).abs() < 1e-6 * y.max(1.0), "{x} against {y}");
+        assert_eq!(i, j);
+    }
+}
+
+/// Skipping the squares laid past the face costs little: the split with
+/// the two missing squares takes under 1.25 times the split along the two
+/// landing squares alone (medians of 15 runs taking turns), with the same
+/// three pieces.
+#[test]
+#[ignore = "heavy: a timing comparison over thirty splits"]
+fn skipping_squares_laid_past_a_half_drum_costs_little() {
+    use ogeom::core::clock::Instant;
+    use ogeom::heal::{SplitOptions, split_face_with};
+    let mut model = Model::new();
+    let (drum, front, squares) = halved_drum_with_squares(
+        &mut model,
+        25.0,
+        &[(-8.0, -6.0), (-6.0, 2.0), (17.0, -6.0), (-21.0, 2.0)],
+    );
+    let time = |curves: &[Shape]| {
+        let mut copy = model.clone();
+        let started = Instant::now();
+        let split = split_face_with(
+            &mut copy,
+            &drum,
+            &front,
+            curves,
+            Projection::OnFace,
+            SplitOptions { skip_misses: true },
+            T,
+        )
+        .unwrap();
+        let took = started.elapsed().as_secs_f64();
+        assert_eq!(split.pieces.len(), 3, "{:?}", split.missed);
+        took
+    };
+    let (mut landing, mut all): (Vec<f64>, Vec<f64>) = (0..15)
+        .map(|_| (time(&squares[..2]), time(&squares)))
+        .unzip();
+    landing.sort_by(f64::total_cmp);
+    all.sort_by(f64::total_cmp);
+    let (landing, all) = (landing[7], all[7]);
+    eprintln!(
+        "medians: {:.2} ms with the misses, {:.2} ms landing alone, ratio {:.3}",
+        all * 1e3,
+        landing * 1e3,
+        all / landing
+    );
+    assert!(
+        all < 1.25 * landing,
+        "{:.1} ms with the misses, {:.1} ms without",
+        all * 1e3,
+        landing * 1e3
+    );
+}
