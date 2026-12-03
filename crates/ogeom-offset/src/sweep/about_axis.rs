@@ -475,6 +475,7 @@ pub fn make_helical_sweep(
         far: Some(screw(centre_of(model, profile, tol)?, total)?),
         caps: true,
         carried: Vec::new(),
+        further: Vec::new(),
     };
     traced::traced(
         model,
@@ -706,7 +707,7 @@ fn history_images(history: &History, input: &Shape) -> Vec<Shape> {
 }
 
 /// The centroid of a face's outer ring's samples.
-fn centre_of(model: &Model, profile: &Shape, tol: Tolerances) -> OgeomResult<Point> {
+pub(super) fn centre_of(model: &Model, profile: &Shape, tol: Tolerances) -> OgeomResult<Point> {
     let Some(wire) = explore(model, profile, Filter::OfType(ShapeType::Wire))?
         .into_iter()
         .next()

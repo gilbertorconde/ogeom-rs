@@ -360,6 +360,7 @@ pub(crate) fn traced_pipe(
         far: (!closed).then_some(last),
         caps: true,
         carried,
+        further: Vec::new(),
     };
     traced::traced(model, built, profile, given, &ends, tolerance, tol)
 }

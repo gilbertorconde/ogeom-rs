@@ -1830,3 +1830,199 @@ fn faces_in(model: &Model, generated: &[Shape]) -> Vec<Shape> {
         .cloned()
         .collect()
 }
+
+/// The volume of the pipe of [`a_multisection_pipe_mitres_a_sharp_corner_of_its_spine`]
+/// from its definition: each leg (the frustum of squares, half-side
+/// running from 2 to 1 by the length along the spine, carried on past
+/// the corner by the prism of its square there, half-side 1.5) kept on
+/// its side of the mitre plane x + z = 20. Each leg's sections are
+/// integrated along its own axis; between the breaks where a section's
+/// edge meets the plane they are quadratics, which Simpson's rule
+/// integrates exactly.
+fn mitred_frusta() -> f64 {
+    fn simpson(f: impl Fn(f64) -> f64, breaks: &[f64]) -> f64 {
+        breaks
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                (b - a) / 6.0 * (f(a) + 4.0 * f(f64::midpoint(a, b)) + f(b))
+            })
+            .sum()
+    }
+    // Up the first leg, at height z: x from -h to the plane, y across 2h.
+    let first = |z: f64| {
+        let h = if z <= 20.0 { 2.0 - z / 40.0 } else { 1.5 };
+        2.0 * h * (h.min(20.0 - z) + h).max(0.0)
+    };
+    // Along the second, at x: z from the plane to 20 + h, y across 2h.
+    let second = |x: f64| {
+        let h = if x >= 0.0 { 1.5 - x / 40.0 } else { 1.5 };
+        2.0 * h * (20.0 + h - (20.0 - h).max(20.0 - x)).max(0.0)
+    };
+    // The breaks: where each leg's inner edge meets the plane, and where
+    // its frustum gives way to its prism and the prism leaves the plane.
+    simpson(first, &[0.0, 240.0 / 13.0, 20.0, 21.5])
+        + simpson(second, &[-1.5, 0.0, 60.0 / 41.0, 20.0])
+}
+
+#[test]
+fn a_multisection_pipe_mitres_a_sharp_corner_of_its_spine() {
+    // Up 20, then across 20 from a sharp corner, a square of half-width
+    // two at the start and one at the end, each square to its leg. The
+    // side runs from four to two by the length along the spine, three at
+    // the corner. Each leg is run past the corner by the prism of that
+    // square and trimmed by the plane halving the corner; the volume is
+    // the definition's, [`mitred_frusta`].
+    let mut model = Model::new();
+    let a = square_face(
+        &mut model,
+        Point::ORIGIN,
+        Vector::new(1.0, 0.0, 0.0),
+        Vector::new(0.0, 1.0, 0.0),
+        2.0,
+    );
+    let b = square_face(
+        &mut model,
+        Point::new(20.0, 0.0, 20.0),
+        Vector::new(0.0, 0.0, 1.0),
+        Vector::new(0.0, 1.0, 0.0),
+        1.0,
+    );
+    let spine = path(
+        &mut model,
+        &[
+            Point::ORIGIN,
+            Point::new(0.0, 0.0, 20.0),
+            Point::new(20.0, 0.0, 20.0),
+        ],
+    );
+    let tolerance = 1e-3;
+    let built =
+        ogeom_offset::make_pipe_sections(&mut model, &[a.clone(), b], &spine, false, tolerance, T)
+            .unwrap();
+    assert!(
+        ogeom_algo::check(&model, &built.shape, T)
+            .unwrap()
+            .is_valid()
+    );
+    let want = mitred_frusta();
+    let v = ogeom_algo::volume_properties(
+        &model,
+        &built.shape,
+        ogeom_mesh::Deflection::for_tolerances(T),
+        T,
+    )
+    .unwrap()
+    .mass;
+    eprintln!("multisection pipe round a sharp corner: volume {v} against {want}");
+    assert!((v - want).abs() < want * 1e-9, "{v} against {want}");
+    // Every vertex is on an end section, on a leg's square at the corner
+    // (z = 20 up the first, x = 0 along the second, where the frustum meets
+    // its prism), or on the mitre plane x + z = 20; there each leg's inner
+    // edges meet it where the definition puts them, at x = 20 / 13 up the
+    // first leg and x = 60 / 41 along the second.
+    let ends = explore_unique(&model, &built.shape, ShapeType::Edge)
+        .unwrap()
+        .iter()
+        .flat_map(|e| {
+            let (a, b) = ends_of(&model, e);
+            [a, b]
+        })
+        .collect::<Vec<_>>();
+    let mut on_mitre = Vec::new();
+    for p in ends {
+        let on_square =
+            (p.z - 20.0).abs() <= 1e-9 && p.x <= 1e-9 || p.x.abs() <= 1e-9 && p.z >= 20.0 - 1e-9;
+        if p.z.abs() <= 1e-9 || (p.x - 20.0).abs() <= 1e-9 || on_square {
+            continue;
+        }
+        let off = (p.x + p.z - 20.0).abs() / 2.0_f64.sqrt();
+        assert!(off <= 1e-6, "{p:?} stands {off} off the mitre plane");
+        on_mitre.push(p);
+    }
+    for x in [20.0 / 13.0, 60.0 / 41.0] {
+        for y in [-x, x] {
+            let p = Point::new(x, y, 20.0 - x);
+            assert!(
+                on_mitre.iter().any(|q| q.distance(p) <= 1e-6),
+                "no vertex at {p:?}: {on_mitre:?}"
+            );
+        }
+    }
+    // Each edge of the first section generates its walls on both legs,
+    // no two edges the same wall, and every wall is some edge's.
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    let mut walls: Vec<Shape> = Vec::new();
+    for edge in explore_unique(&model, &a, ShapeType::Edge).unwrap() {
+        let mine = faces_in(&model, built.history.generated(&edge));
+        let points: Vec<Point> = mine.iter().flat_map(|w| samples(&model, w)).collect();
+        assert!(
+            points.iter().any(|p| p.z < 10.0) && points.iter().any(|p| p.x > 10.0),
+            "an edge's walls do not run along both legs"
+        );
+        for wall in mine {
+            assert!(
+                !walls.iter().any(|w| w.is_same(&wall)),
+                "two edges share a wall"
+            );
+            walls.push(wall);
+        }
+    }
+    let caps = |role: Role| {
+        faces
+            .iter()
+            .filter(|f| role_of(&model, f).is_some_and(|(r, _)| r == role))
+            .count()
+    };
+    assert_eq!((caps(roles::SWEEP_BOTTOM), caps(roles::SWEEP_TOP)), (1, 1));
+    // Every other face lies in the mitre plane, where the two legs'
+    // sections differ, and is the first section's as a whole.
+    let whole = faces_in(&model, built.history.generated(&a));
+    let mut across = 0;
+    for f in &faces {
+        if walls.iter().any(|w| w.is_same(f)) || role_of(&model, f).is_some() {
+            continue;
+        }
+        let off = samples(&model, f)
+            .iter()
+            .map(|p| (p.x + p.z - 20.0).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            off <= 1e-6,
+            "a face no edge swept stands {off} off the mitre plane"
+        );
+        assert!(
+            whole.iter().any(|w| w.is_same(f)),
+            "the mitre face is not the section's"
+        );
+        across += 1;
+    }
+    assert_eq!(walls.len() + 2 + across, faces.len());
+    assert!(across <= 1, "{across} faces across the mitre");
+}
+
+#[test]
+fn a_multisection_pipe_refuses_a_spine_that_doubles_back_by_its_corner() {
+    // Up 20, then back down nearly the way it came: no mitre joins legs
+    // turned so far, and the refusal names the corner.
+    let mut model = Model::new();
+    let a = square_face(
+        &mut model,
+        Point::ORIGIN,
+        Vector::new(1.0, 0.0, 0.0),
+        Vector::new(0.0, 1.0, 0.0),
+        1.0,
+    );
+    let end = Point::new(14.0, 0.0, 2.0);
+    let down = (end - Point::new(0.0, 0.0, 20.0)) / (end - Point::new(0.0, 0.0, 20.0)).magnitude();
+    let u = Vector::new(0.0, 1.0, 0.0).cross(down);
+    let b = square_face(&mut model, end, u, Vector::new(0.0, 1.0, 0.0), 0.5);
+    let spine = path(
+        &mut model,
+        &[Point::ORIGIN, Point::new(0.0, 0.0, 20.0), end],
+    );
+    let err = ogeom_offset::make_pipe_sections(&mut model, &[a, b], &spine, false, 1e-3, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("corner at") && err.contains("20.0"), "{err}");
+}

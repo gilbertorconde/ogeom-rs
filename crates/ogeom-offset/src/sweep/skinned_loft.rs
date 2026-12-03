@@ -767,6 +767,7 @@ pub(crate) fn traced_loft(
             far: if k == 0 { far } else { None },
             caps: k == 0,
             carried: Vec::new(),
+            further: Vec::new(),
         };
         built = traced::traced(model, built, ring, ring, &ends, tolerance, tol)?;
     }

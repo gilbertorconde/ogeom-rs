@@ -343,6 +343,7 @@ pub fn make_sweep_surface(
         far: None,
         caps: true,
         carried: Vec::new(),
+        further: Vec::new(),
     };
     crate::sweep::traced::traced(
         model,

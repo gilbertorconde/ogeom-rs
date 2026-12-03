@@ -191,6 +191,7 @@ pub fn make_evolved(
         far,
         caps: true,
         carried: Vec::new(),
+        further: Vec::new(),
     };
     traced::traced(
         model,
