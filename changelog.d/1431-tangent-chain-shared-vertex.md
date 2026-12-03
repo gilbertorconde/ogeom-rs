@@ -1,2 +1,0 @@
-- **Fixed: a tangent chain runs on through a shared vertex its edges' curves leave by more than its tolerance** (#1431).
-  - `tangent_chain` and `tangent_chain_with` took two ends at one vertex as meeting only when their curves' end points lay within the vertex's tolerance of each other, so imported edges that leave their vertex a little further out broke chains at a vertex both edges share. The vertex now decides alone: two ends at one vertex meet whatever the distance, and ends at different vertices still never meet.

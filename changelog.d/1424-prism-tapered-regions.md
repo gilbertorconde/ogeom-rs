@@ -1,1 +1,0 @@
-- **Changed: `make_prism_tapered` takes a profile of several faces that share no edge** (#1424). Each face of a shell or compound of planar faces in one plane tapers on its own into a compound of solids. Faces sharing an edge are refused by name: the taper leans that edge's wall away from each face, into the other.

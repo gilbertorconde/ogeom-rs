@@ -1,2 +1,0 @@
-- **Changed: `resting_faces` and `resting_faces_of` take about 40% less time on large meshes, with bit-identical results** (#1432).
-  - The convex hull decides each orientation test from the face's plane drawn once, under Shewchuk's error bound, and falls back to the exact predicate only where that bound cannot decide; it reuses its per-point scratch. Rests are drawn from flat arrays of the hull's facets instead of a vector per facet. On a 524k-triangle mesh whose every point is on the hull: 350 ms to 219 ms on one core.

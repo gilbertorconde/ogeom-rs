@@ -1,4 +1,0 @@
-- **Added: `FaceCurvatureProbe`, a face prepared once for reading its curvature at many points** (#1429).
-  - `FaceCurvatureProbe::new(model, face, tol)` draws the face's trim and placement once; `at(p, hint)` reads as `face_curvature_at(model, face, p, hint, tol)` does, including the limit at a pole and the refusal of a foot outside the trim.
-  - Where the foot refined from `hint` is within the confusion distance of `p`, the global projection is skipped: `face_curvature_at` would keep that foot anyway. A curvature map over a mesh's vertices, each hinted from the last, costs about what projecting from the last foot and reading the surface's curvature costs (about 5x less than `face_curvature_at` per point on a ball of revolution).
-  - `face_curvature_at` reads through a probe made for the one point, with the same skip.

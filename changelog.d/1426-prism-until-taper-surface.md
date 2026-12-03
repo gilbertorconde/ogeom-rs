@@ -1,3 +1,0 @@
-- **Added: `make_prism_until_tapered`, and a whole surface as a `make_prism_until` limit** (#1426).
-  - `make_prism_until_tapered` draws each line in or out at the taper angle and ends it on the first limit it meets, with the same rules and history as `make_prism_until`. The direction must be square to the profile.
-  - A face with no boundary (a natural face of a cylinder, plane or offset surface) is now a limit: each line stops where it first meets its whole surface, and nothing past the meeting survives, a piece beyond a surface that bends back over the profile included. A profile standing on both sides of such a surface is refused.
