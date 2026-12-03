@@ -23,6 +23,13 @@ fn volume(m: &Model, s: &Shape) -> f64 {
 
 /// The prism of `profile` in the plane z = 0, `height` up.
 fn prism(m: &mut Model, profile: &[(f64, f64)], height: f64) -> Shape {
+    let swept = swept_prism(m, profile, height);
+    ogeom_algo::baked_shape(m, &swept, T).unwrap().shape
+}
+
+/// [`prism`] as the sweep leaves it, not baked: its top edges and vertices
+/// are its bottom's nodes under the sweep's translation.
+fn swept_prism(m: &mut Model, profile: &[(f64, f64)], height: f64) -> Shape {
     let points: Vec<Point> = profile
         .iter()
         .map(|&(x, y)| Point::new(x, y, 0.0))
@@ -37,10 +44,9 @@ fn prism(m: &mut Model, profile: &[(f64, f64)], height: f64) -> Shape {
     let face = ogeom_algo::make_face(m, plane.into(), &[wire], T)
         .unwrap()
         .shape;
-    let swept = ogeom_algo::make_prism(m, &face, Vector::new(0.0, 0.0, height), T)
+    ogeom_algo::make_prism(m, &face, Vector::new(0.0, 0.0, height), T)
         .unwrap()
-        .shape;
-    ogeom_algo::baked_shape(m, &swept, T).unwrap().shape
+        .shape
 }
 
 /// The edge of `s` whose middle stands nearest `p`.
@@ -610,4 +616,132 @@ fn fading_is_tested_only_where_the_walk_reaches() {
         fading_chain.len()
     );
     assert!(faded <= 3.0 * plain, "{faded} s against {plain} s");
+}
+
+/// The prism, 5 high and not baked, of a 20 x 10 rounded rectangle in
+/// z = 0 with corners of radius 2: four lines and four quarter arcs.
+fn rounded_prism(m: &mut Model) -> Shape {
+    let (w, h, r) = (20.0, 10.0, 2.0);
+    // The rectangle's corner points, anticlockwise from (r, 0).
+    let p = [
+        Point::new(r, 0.0, 0.0),
+        Point::new(w - r, 0.0, 0.0),
+        Point::new(w, r, 0.0),
+        Point::new(w, h - r, 0.0),
+        Point::new(w - r, h, 0.0),
+        Point::new(r, h, 0.0),
+        Point::new(0.0, h - r, 0.0),
+        Point::new(0.0, r, 0.0),
+    ];
+    let v: Vec<Shape> = p
+        .iter()
+        .map(|&q| ogeom_algo::make_vertex(m, q).shape)
+        .collect();
+    let centres = [(w - r, r), (w - r, h - r), (r, h - r), (r, r)];
+    let mut edges = Vec::new();
+    for (k, &(cx, cy)) in centres.iter().enumerate() {
+        let (a, b) = (2 * k, 2 * k + 1);
+        let curve = ogeom_geom::Curve::Line(ogeom_geom::LineCurve::segment(p[a], p[b], T).unwrap());
+        let domain = ogeom_geom::Curve3d::domain(&curve);
+        edges.push(
+            ogeom_algo::make_edge_between(m, curve, domain, &v[a], &v[b], T)
+                .unwrap()
+                .shape,
+        );
+        // The quarter arc from p[b] about its corner's centre to the next
+        // line's start, anticlockwise.
+        let x = Direction::new(p[b] - Point::new(cx, cy, 0.0), T).unwrap();
+        let frame = Frame::new(Point::new(cx, cy, 0.0), Direction::Z, x, T).unwrap();
+        let circle = ogeom_geom::Curve::Circle(ogeom_geom::CircleCurve::new(
+            Circle::new(frame, r, T).unwrap(),
+        ));
+        let next = (b + 1) % 8;
+        edges.push(
+            ogeom_algo::make_edge_between(m, circle, (0.0, 0.5 * PI), &v[b], &v[next], T)
+                .unwrap()
+                .shape,
+        );
+    }
+    let plane = ogeom_geom::PlaneSurface::over(
+        Plane::through(Point::ORIGIN, Direction::Z),
+        (-100.0, 100.0),
+        (-100.0, 100.0),
+    )
+    .unwrap();
+    let face = ogeom_algo::make_face_with_pcurves(m, plane.into(), &[edges], T)
+        .unwrap()
+        .shape;
+    ogeom_algo::make_prism(m, &face, Vector::new(0.0, 0.0, 5.0), T)
+        .unwrap()
+        .shape
+}
+
+/// The edges of `s` whose samples all stand at height `z`.
+fn edges_at(m: &Model, s: &Shape, z: f64) -> Vec<Shape> {
+    explore_unique(m, s, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .filter(|e| samples(m, e).iter().all(|p| (p.z - z).abs() < 1e-9))
+        .collect()
+}
+
+/// A swept prism reuses each bottom edge and vertex node for the top,
+/// under the sweep's translation. Its top and bottom loops share nodes
+/// but no vertex, so a top edge's chain is the top loop, read from the
+/// edges' sampled heights, under every rule.
+#[test]
+fn a_swept_prism_s_top_loop_does_not_run_on_into_its_bottom_loop() {
+    let mut m = Model::new();
+    let s = rounded_prism(&mut m);
+    let top = edges_at(&m, &s, 5.0);
+    assert_eq!(top.len(), 8);
+    assert_eq!(edges_at(&m, &s, 0.0).len(), 8);
+    let all = ChainRules {
+        through_fading: true,
+        through_cusps: true,
+        ..ChainRules::default()
+    };
+    for pick in &top {
+        for rules in [ChainRules::default(), all] {
+            let chain = tangent_chain_with(&m, &s, std::slice::from_ref(pick), rules, T).unwrap();
+            assert!(
+                same_set(&chain, &top),
+                "{} edges under {rules:?}",
+                chain.len()
+            );
+        }
+    }
+}
+
+/// On a swept prism of a polygon with a 10 degree turn, the top side along
+/// y = 0 and the bottom side below it are one node, parallel: they would
+/// read as a cusp if they shared a vertex. They share none, so even with
+/// `through_cusps` the side comes back alone.
+#[test]
+fn a_swept_prism_s_top_side_is_no_cusp_with_the_side_below_it() {
+    let mut m = Model::new();
+    let (c, s10) = (10.0_f64.to_radians().cos(), 10.0_f64.to_radians().sin());
+    let s = swept_prism(
+        &mut m,
+        &[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0 + 10.0 * c, 10.0 * s10),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ],
+        5.0,
+    );
+    let side = edge_near(&m, &s, Point::new(5.0, 0.0, 5.0));
+    assert!(
+        samples(&m, &side)
+            .iter()
+            .all(|p| p.y.abs() < 1e-9 && (p.z - 5.0).abs() < 1e-9)
+    );
+    let rules = ChainRules {
+        through_cusps: true,
+        ..ChainRules::default()
+    };
+    let chain = tangent_chain_with(&m, &s, std::slice::from_ref(&side), rules, T).unwrap();
+    assert!(same(&chain, &[side]), "{} edges", chain.len());
 }

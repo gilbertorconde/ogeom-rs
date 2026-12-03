@@ -71,7 +71,9 @@ impl Default for ChainRules {
 /// vertices, and two ends at one vertex meet however far apart their
 /// curves' end points stand (an imported edge often leaves its vertex by
 /// more than the vertex's tolerance). Ends at two different vertices never
-/// meet, however close.
+/// meet, however close. A vertex is a node at one location: a swept
+/// solid's top loop reuses its bottom loop's nodes moved up, and the two
+/// loops share no vertex.
 ///
 /// # Errors
 ///
@@ -117,9 +119,10 @@ pub fn tangent_chain_with(
         );
     }
     let all = explore_unique(model, solid, ShapeType::Edge)?;
+    let mut vertices: FastMap<SameKey, u32> = FastMap::default();
     let ends: Vec<Vec<End>> = all
         .iter()
-        .map(|e| edge_ends(model, e, tol))
+        .map(|e| edge_ends(model, e, &mut vertices, tol))
         .collect::<OgeomResult<_>>()?;
     // The edges with an end at each vertex, in edge order.
     let mut at_vertex: FastMap<u32, Vec<usize>> = FastMap::default();
@@ -320,28 +323,35 @@ fn outward(model: &Model, face: &Shape, p: Point, tol: Tolerances) -> OgeomResul
 /// An end of an edge: the vertex there, its point, the unit direction the
 /// edge leaves the vertex in.
 struct End {
+    /// The vertex, numbered by node and location together: one node placed
+    /// twice (a swept solid's top and bottom) is two vertices.
     vertex: u32,
     at: Point,
     leaving: Vector,
 }
 
 /// `edge`'s ends, placed in the world; none for an edge with no curve, a
-/// degenerate one, or one that leaves a vertex with no direction.
-fn edge_ends(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Vec<End>> {
+/// degenerate one, or one that leaves a vertex with no direction. Each
+/// vertex is numbered in `vertices` the first time any edge reaches it.
+fn edge_ends(
+    model: &Model,
+    edge: &Shape,
+    vertices: &mut FastMap<SameKey, u32>,
+    tol: Tolerances,
+) -> OgeomResult<Vec<End>> {
     let Some((first, last)) = ogeom_algo::edge_vertices(model, edge)? else {
         return Ok(Vec::new());
     };
     let Ok((curve, (s, t))) = crate::support::edge_curve(model, edge, tol) else {
         return Ok(Vec::new());
     };
-    let vertex = |v: &Shape| -> Option<(u32, Point)> {
-        match model.node(v)?.data() {
-            NodeData::Vertex(data) => Some((
-                v.node().index(),
-                v.transform(model.datums()).ok()?.apply(data.point),
-            )),
-            _ => None,
-        }
+    let mut vertex = |v: &Shape| -> Option<(u32, Point)> {
+        let NodeData::Vertex(data) = model.node(v)?.data() else {
+            return None;
+        };
+        let at = v.transform(model.datums()).ok()?.apply(data.point);
+        let next = u32::try_from(vertices.len()).ok()?;
+        Some((*vertices.entry(SameKey(v.clone())).or_insert(next), at))
     };
     let (Some(a), Some(b)) = (vertex(&first), vertex(&last)) else {
         return Ok(Vec::new());
