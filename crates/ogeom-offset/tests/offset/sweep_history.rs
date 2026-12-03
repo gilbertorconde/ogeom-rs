@@ -1980,9 +1980,18 @@ fn a_multisection_pipe_mitres_a_sharp_corner_of_its_spine() {
     let whole = faces_in(&model, built.history.generated(&a));
     let mut across = 0;
     for f in &faces {
-        if walls.iter().any(|w| w.is_same(f)) || role_of(&model, f).is_some() {
+        let role = role_of(&model, f);
+        let cap = role
+            .as_ref()
+            .is_some_and(|(r, _)| *r == roles::SWEEP_BOTTOM || *r == roles::SWEEP_TOP);
+        if walls.iter().any(|w| w.is_same(f)) || cap {
             continue;
         }
+        assert_eq!(
+            role,
+            Some((roles::SWEEP_MITRE, vec![model.identity_of(&a).unwrap()])),
+            "the mitre face is not named from the first section"
+        );
         let off = samples(&model, f)
             .iter()
             .map(|p| (p.x + p.z - 20.0).abs())
@@ -1999,6 +2008,19 @@ fn a_multisection_pipe_mitres_a_sharp_corner_of_its_spine() {
     }
     assert_eq!(walls.len() + 2 + across, faces.len());
     assert!(across <= 1, "{across} faces across the mitre");
+    // Every name a node of the result carries has its entry, so a
+    // document holding the result can say where each came from.
+    for kind in [ShapeType::Face, ShapeType::Edge, ShapeType::Vertex] {
+        for s in explore_unique(&model, &built.shape, kind).unwrap() {
+            if let Some(id) = model.identity_of(&s) {
+                assert!(
+                    model.provenance().get(id).is_some(),
+                    "a {kind:?} carries entity {} with no entry",
+                    id.get()
+                );
+            }
+        }
+    }
 }
 
 #[test]

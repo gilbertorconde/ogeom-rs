@@ -53,6 +53,9 @@ pub mod roles {
     pub const SWEEP_SIDE: Role = Role::op_defined(22);
     /// An edge swept out by one vertex of the profile.
     pub const SWEEP_RAIL: Role = Role::op_defined(23);
+    /// A face on the plane halving a sharp corner of the path, where the
+    /// runs either side meet with different sections.
+    pub const SWEEP_MITRE: Role = Role::op_defined(24);
 }
 
 /// A map from the extrusion's chart to a canonical surface's own.
