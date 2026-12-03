@@ -56,7 +56,8 @@ mod tangent_chain;
 mod turned_pole;
 
 pub use analyse::{
-    BlendContact, FaceCurvature, analyse_blend, face_curvature_at, face_curvature_samples,
+    BlendContact, FaceCurvature, FaceCurvatureProbe, analyse_blend, face_curvature_at,
+    face_curvature_samples,
 };
 #[allow(
     deprecated,

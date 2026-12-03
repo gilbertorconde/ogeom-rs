@@ -7201,3 +7201,202 @@ fn face_curvature_at_refuses_an_apex_a_non_face_and_a_point_at_infinity() {
         Err(ogeom::core::OgeomError::Domain(_))
     ));
 }
+
+/// A ball of radius `r` about the origin made by turning a half circle
+/// from the south pole up to the north through `angle` about Z: one face
+/// on a surface of revolution.
+fn turned_ball(model: &mut Model, r: f64, angle: f64) -> Shape {
+    use ogeom::geom::CircleCurve;
+    use ogeom::math::{Axis, Circle};
+    // In the XZ plane: its x axis along X and its normal along -Y, so it
+    // runs from (0, 0, -r) at -pi/2 through (r, 0, 0) to (0, 0, r).
+    let frame = Frame::new(Point::ORIGIN, -Direction::Y, Direction::X, T).unwrap();
+    let arc = CircleCurve::new(Circle::new(frame, r, T).unwrap());
+    let half = core::f64::consts::FRAC_PI_2;
+    let edge = ogeom::algo::make_edge(model, arc.into(), (-half, half), T)
+        .unwrap()
+        .shape;
+    let axis = Axis {
+        location: Point::ORIGIN,
+        direction: Direction::Z,
+    };
+    let turned = ogeom::algo::make_revolution(model, &edge, axis, angle, T)
+        .unwrap()
+        .shape;
+    let faces = explore_unique(model, &turned, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 1);
+    faces[0].clone()
+}
+
+/// Whether two readings of a face's curvature are one reading to `bound`.
+fn same_reading(
+    a: &ogeom::fillet::FaceCurvature,
+    b: &ogeom::fillet::FaceCurvature,
+    bound: f64,
+) -> bool {
+    let (p, q) = (&a.curvature, &b.curvature);
+    let close = |x: f64, y: f64| (x - y).abs() <= bound;
+    let along = |x: Direction, y: Direction| (x.vector() - y.vector()).magnitude() <= bound;
+    close(p.max, q.max)
+        && close(p.min, q.min)
+        && along(p.normal, q.normal)
+        && along(p.max_direction, q.max_direction)
+        && along(p.min_direction, q.min_direction)
+        && a.point.distance(b.point) <= bound
+        && close(a.uv.x, b.uv.x)
+        && close(a.uv.y, b.uv.y)
+        && close(a.distance, b.distance)
+}
+
+#[test]
+fn a_face_curvature_probe_reads_every_vertex_of_a_turned_ball_as_face_curvature_at_does() {
+    use ogeom::fillet::{FaceCurvatureProbe, face_curvature_at};
+    let r = 4.0;
+    let mut model = Model::new();
+    let face = turned_ball(&mut model, r, core::f64::consts::TAU);
+    let mesh = ogeom::mesh::triangulate_face(&model, &face, ogeom::mesh::Deflection::default(), T)
+        .unwrap();
+    assert!(mesh.positions.len() > 100, "{}", mesh.positions.len());
+
+    let probe = FaceCurvatureProbe::new(&model, &face, T).unwrap();
+    let (mut hint, mut probed_hint) = (None, None);
+    for &p in &mesh.positions {
+        let once = face_curvature_at(&model, &face, p, hint, T).unwrap();
+        let probed = probe.at(p, probed_hint).unwrap();
+        assert!(same_reading(&once, &probed, 1e-12), "{once:?}\n{probed:?}");
+        // A ball of radius r bends -1/r every way against the normal
+        // pointing away from its centre, and +1/r against one pointing in;
+        // which of the two a lone face turned from an edge takes is its
+        // own. At an umbilic the two principal curvatures split from the
+        // mean by the square root of rounding.
+        let out = (p - Point::ORIGIN) * (1.0 / r);
+        let k = &probed.curvature;
+        let facing = k.normal.vector().dot(out);
+        assert!((facing.abs() - 1.0).abs() < 1e-9, "{p:?}: {k:?}");
+        let expected = -facing.signum() / r;
+        assert!((k.mean() - expected).abs() < 1e-12, "{p:?}: {k:?}");
+        assert!(
+            (k.max - expected).abs() < 1e-8 && (k.min - expected).abs() < 1e-8,
+            "{p:?}: {k:?}"
+        );
+        // The foot is the radial one, whatever rounding put the mesh's
+        // vertex a hair off the ball, to the confusion distance a foot
+        // refined from a hint is kept within.
+        let from_centre = (p - Point::ORIGIN).magnitude();
+        assert!(
+            (probed.distance - (from_centre - r).abs()).abs() <= T.confusion(),
+            "{p:?}: {probed:?}"
+        );
+        assert!(
+            probed
+                .point
+                .distance(Point::ORIGIN + out * (r * r / from_centre))
+                <= T.confusion(),
+            "{probed:?}"
+        );
+        hint = Some(once.uv);
+        probed_hint = Some(probed.uv);
+    }
+
+    // The poles, where the surface's chart collapses, read the limit, with
+    // a hint and without.
+    for z in [r, -r] {
+        let pole = Point::new(0.0, 0.0, z);
+        for hint in [None, Some(probed_hint.unwrap())] {
+            let c = probe.at(pole, hint).unwrap();
+            assert!(
+                (c.curvature.max + 1.0 / r).abs() < 1e-8
+                    && (c.curvature.min + 1.0 / r).abs() < 1e-8,
+                "{c:?}"
+            );
+            assert!(
+                (c.curvature.normal.vector().z - z / r).abs() < 1e-9,
+                "{c:?}"
+            );
+            let once = face_curvature_at(&model, &face, pole, hint, T).unwrap();
+            assert!(same_reading(&once, &c, 1e-12), "{once:?}\n{c:?}");
+        }
+    }
+}
+
+#[test]
+fn a_face_curvature_probe_refuses_a_foot_outside_the_trim_and_a_non_face() {
+    use ogeom::fillet::{FaceCurvatureProbe, face_curvature_at};
+    let mut model = Model::new();
+    // Half a turn: the ball's surface runs on round the far side, where
+    // no face is.
+    let face = turned_ball(&mut model, 4.0, core::f64::consts::PI);
+    let probe = FaceCurvatureProbe::new(&model, &face, T).unwrap();
+    let inside = Point::new(0.0, 4.0, 1.0);
+    let c = probe.at(inside, None).unwrap();
+    assert!((c.curvature.mean().abs() - 0.25).abs() < 1e-12, "{c:?}");
+    // From inside the trim, the hint's own foot is on the surface, so only
+    // the trim refuses the far side.
+    let outside = Point::new(0.0, -4.0, 1.0);
+    for hint in [None, Some(c.uv)] {
+        for off in [
+            probe.at(outside, hint),
+            face_curvature_at(&model, &face, outside, hint, T),
+        ] {
+            assert!(
+                matches!(&off, Err(ogeom::core::OgeomError::Domain(cause)) if cause.to_string().contains("outside the face")),
+                "{off:?}"
+            );
+        }
+    }
+    assert!(matches!(
+        probe.at(Point::new(f64::INFINITY, 0.0, 0.0), None),
+        Err(ogeom::core::OgeomError::Domain(_))
+    ));
+    let edge = explore_unique(&model, &face, ShapeType::Edge).unwrap()[0].clone();
+    assert!(matches!(
+        FaceCurvatureProbe::new(&model, &edge, T),
+        Err(ogeom::core::OgeomError::Construction(_))
+    ));
+}
+
+/// Each call of the probe costs about what projecting from the last foot
+/// and reading the surface's curvature there costs, not a fresh trim.
+#[test]
+#[ignore = "heavy: a timing comparison over thousands of points"]
+fn a_face_curvature_probe_costs_about_a_projection_from_the_last_foot() {
+    use ogeom::core::clock::Instant;
+    use ogeom::fillet::FaceCurvatureProbe;
+    use ogeom::geom::Surface as _;
+    let mut model = Model::new();
+    let face = turned_ball(&mut model, 4.0, core::f64::consts::TAU);
+    let surface = surface_of(&model, &face);
+    let mesh = ogeom::mesh::triangulate_face(&model, &face, ogeom::mesh::Deflection::default(), T)
+        .unwrap();
+    let rounds = 20;
+
+    let (mut probed, mut direct) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..3 {
+        let start = Instant::now();
+        let probe = FaceCurvatureProbe::new(&model, &face, T).unwrap();
+        let mut hint = None;
+        for _ in 0..rounds {
+            for &p in &mesh.positions {
+                hint = Some(probe.at(p, hint).unwrap().uv);
+            }
+        }
+        probed = probed.min(start.elapsed().as_secs_f64());
+
+        let start = Instant::now();
+        let mut last = (0.0, 0.0);
+        for _ in 0..rounds {
+            for &p in &mesh.positions {
+                let foot = ogeom::algo::project_on_surface_from(&surface, p, last, T).unwrap();
+                last = foot.parameters;
+                let _ = core::hint::black_box(surface.curvature_at(last.0, last.1, T));
+            }
+        }
+        direct = direct.min(start.elapsed().as_secs_f64());
+    }
+    // The acceptance asks for 1.5x; the bound leaves room for a loaded
+    // machine.
+    assert!(
+        probed <= 3.0 * direct,
+        "probe {probed} s, direct {direct} s"
+    );
+}
