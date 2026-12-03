@@ -1,2 +1,0 @@
-- **Changed: multi-face `make_prism` and `make_revolution` take faces that touch at isolated points without sharing a vertex there** (#1425).
-  - Two faces meeting corner to corner, or a corner on another face's edge, each on vertices of their own, now sweep apart into a compound of solids instead of being refused. This is the layout `faces_from_planar_wires` builds (two crescents of crossing circles, regions meeting at a corner). Boundaries crossing inside an edge of each are still refused, now named as such, and a face holding part of another still is.

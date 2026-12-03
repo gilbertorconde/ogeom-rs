@@ -1,2 +1,0 @@
-- **Changed: `tangent_chain_with` under `through_fading` costs about what the plain walk costs** (#1421).
-  - Fading creases are tested only at the ends the walk reaches, where the leaving directions do not already decide, and each edge's answer is kept. The walk finds the edges at a vertex through an index instead of scanning every edge of the solid. On a plate with 992 edges a one-edge chain under `through_fading` goes from about 200 times the plain walk to about 1.6 times. The chains are unchanged.

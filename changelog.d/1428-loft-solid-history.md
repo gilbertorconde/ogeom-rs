@@ -1,3 +1,0 @@
-- **Changed: `make_loft_solid` traces each section edge to its walls and names its caps** (#1428).
-  - Ruled or smooth, through any number of sections: each section edge generates the walls it lies on (one per run between sections for a ruled loft) and its images on the caps, each section vertex the edges through it, and the caps carry `SWEEP_BOTTOM` from the first section and `SWEEP_TOP` from the last. Sections and guides still generate the whole solid.
-  - In every traced loft, a later section's records no longer rename the walls and rails (they keep the first section's names), and a later section of one edge, such as a circle, no longer claims the start cap as its wall.
