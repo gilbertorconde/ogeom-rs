@@ -339,7 +339,10 @@ pub struct FaceCurvature {
 /// The foot must lie on the face: inside its trim, or on its boundary
 /// within the face's tolerance and the trim's default deflection. One
 /// outside it is refused rather than moved to the nearest point of the
-/// boundary: what is asked about is the surface's nearest point.
+/// boundary: what is asked about is the surface's nearest point. Where the
+/// surface passes through the foot at two chart places (a whole circle
+/// revolved), the one the face covers is read, whichever the projection
+/// found: a face reads one side everywhere.
 ///
 /// The curvatures are signed as [`face_curvature_samples`] signs them:
 /// against the face's outward normal, so a convex face reads negative and
@@ -500,11 +503,13 @@ impl<'m> FaceCurvatureProbe<'m> {
             }
         };
 
-        if self
-            .trim
-            .holds(self.model, foot.parameters, self.reach, tol)?
-            == ogeom_algo::Containment::Out
-        {
+        // A surface covering the foot twice (a whole circle revolved) has
+        // it at a second chart place with the opposite normal: the one the
+        // face covers is read, so a face reads one side everywhere.
+        let (held, (u, v)) =
+            self.trim
+                .holds_in_space(self.model, foot.parameters, self.reach, tol)?;
+        if held == ogeom_algo::Containment::Out {
             ogeom_bail!(
                 Domain,
                 "the nearest point of the surface, at ({}, {}), lies outside the face",
@@ -513,8 +518,12 @@ impl<'m> FaceCurvatureProbe<'m> {
             );
         }
 
-        let (u, v) = foot.parameters;
-        let curvature = surface_curvature_or_limit(self.surface, u, v, tol)?;
+        let covers = |s: f64, w: f64| {
+            self.trim
+                .holds(self.model, (s, w), self.reach, tol)
+                .unwrap_or(ogeom_algo::Containment::Out)
+        };
+        let curvature = surface_curvature_or_limit(self.surface, u, v, &covers, tol)?;
         Ok(FaceCurvature {
             curvature: placed(&curvature, &self.placement, self.flip, tol)?,
             point: self.placement.apply(foot.point),
@@ -529,7 +538,10 @@ impl<'m> FaceCurvatureProbe<'m> {
 /// that does not collapse.
 ///
 /// The surface is read twice, a ten-thousandth and a hundred-thousandth of
-/// that parameter's range in from the point. Where the two readings agree
+/// that parameter's range in from the point, from the side the face lies
+/// on by `covers`: a surface whose chart runs on past the face (a whole
+/// circle revolved, its far half the other side of the same points) is
+/// read on the face, not on the far side. Where the two readings agree
 /// to a hundredth (a smooth surface's curvature changes by the step's
 /// order between them, an apex's by the steps' ratio) the curvatures and
 /// the normal are carried on to the point along the line through them,
@@ -538,6 +550,7 @@ fn surface_curvature_or_limit(
     surface: &ogeom_geom::SurfaceGeometry,
     u: f64,
     v: f64,
+    covers: &dyn Fn(f64, f64) -> ogeom_algo::Containment,
     tol: Tolerances,
 ) -> OgeomResult<SurfaceCurvature> {
     if !surface.is_degenerate_at(u, v, tol)?
@@ -548,18 +561,41 @@ fn surface_curvature_or_limit(
     let ((ua, ub), (va, vb)) = surface.domain();
     let (du, dv) = surface.d1_at(u, v, tol)?;
     // The parameter whose derivative survives is the one to approach along,
-    // inward from whichever end of its range is nearer.
+    // inward from whichever end of its range is nearer, unless the face
+    // lies the other way. A periodic parameter has no end to keep within.
     let along_v = du.magnitude() <= dv.magnitude();
-    let (at, (lo, hi)) = if along_v {
-        (v, (va, vb))
+    let (at, (lo, hi), periodic) = if along_v {
+        (v, (va, vb), surface.is_periodic_v())
     } else {
-        (u, (ua, ub))
+        (u, (ua, ub), surface.is_periodic_u())
     };
     let span = if (hi - lo).is_finite() { hi - lo } else { 1.0 };
-    let inward = if at - lo <= hi - at { 1.0 } else { -1.0 };
+    let toward = |inward: f64, fraction: f64| -> (f64, f64) {
+        let t = (inward * fraction).mul_add(span, at);
+        let t = if periodic { t } else { t.clamp(lo, hi) };
+        if along_v { (u, t) } else { (t, v) }
+    };
+    // Which side the face is on, from the nearest step at which the two
+    // sides read differently: a step inside the trim's band of the point
+    // reads On both ways.
+    let nearer = if at - lo <= hi - at { 1.0 } else { -1.0 };
+    let rank = |inward: f64, fraction: f64| {
+        let (s, w) = toward(inward, fraction);
+        match covers(s, w) {
+            ogeom_algo::Containment::In => 0,
+            ogeom_algo::Containment::On => 1,
+            ogeom_algo::Containment::Out => 2,
+        }
+    };
+    let inward = [1e-5, 1e-4, 1e-3, 1e-2]
+        .into_iter()
+        .find_map(|fraction| {
+            let (ahead, behind) = (rank(nearer, fraction), rank(-nearer, fraction));
+            (ahead != behind).then_some(if ahead < behind { nearer } else { -nearer })
+        })
+        .unwrap_or(nearer);
     let read = |fraction: f64| -> Option<SurfaceCurvature> {
-        let t = (inward * fraction).mul_add(span, at).clamp(lo, hi);
-        let (s, w) = if along_v { (u, t) } else { (t, v) };
+        let (s, w) = toward(inward, fraction);
         surface.curvature_at(s, w, tol).ok()
     };
     let (Some(far), Some(near)) = (read(1e-4), read(1e-5)) else {

@@ -179,6 +179,14 @@ impl<'m> FaceTrim<'m> {
     /// Where the chart point `at` falls: [`Containment::On`] within `reach`
     /// in space of the trim, plus the sag of the rings' chords.
     ///
+    /// The answer is about the chart point, in any of its period copies.
+    /// Where the surface passes through the same point of space at a second
+    /// chart place (a whole circle revolved about an axis through its
+    /// centre covers its surface twice), the place the face does not cover
+    /// is [`Containment::Out`] although the other is not: the two have
+    /// opposite normals. [`holds_in_space`](Self::holds_in_space) asks about
+    /// the point of space instead.
+    ///
     /// # Errors
     ///
     /// As [`classify_on_face`].
@@ -189,18 +197,82 @@ impl<'m> FaceTrim<'m> {
         reach: f64,
         tol: Tolerances,
     ) -> OgeomResult<Containment> {
-        let placed = self.rings.place(self.surface, Point2::new(at.0, at.1), tol);
-        let band = parametric_band(self.surface, at, reach + self.deflection.chord, tol);
+        let folded = self.rings.fold(self.surface, Point2::new(at.0, at.1));
+        self.holds_folded(model, folded, reach, tol)
+    }
+
+    /// Where the point of the surface at the chart point `at` falls, read
+    /// in space as [`classify_on_face`] reads a point it has projected,
+    /// and the chart place the answer is at.
+    ///
+    /// As [`holds`](Self::holds), except that where the surface passes
+    /// through the same point at a second chart place (a whole circle
+    /// revolved covers its surface twice, so a projection's foot may land
+    /// on either), both places are asked and the one the face holds
+    /// answers: `In` before `On` before `Out`. The chart place returned is
+    /// that one, carried into the period the rings are drawn in; its normal
+    /// is the face's own.
+    ///
+    /// # Errors
+    ///
+    /// As [`classify_on_face`].
+    pub fn holds_in_space(
+        &self,
+        model: &Model,
+        at: (f64, f64),
+        reach: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<(Containment, (f64, f64))> {
+        let folded = self.rings.fold(self.surface, Point2::new(at.0, at.1));
+        let first = self.holds_folded(model, folded, reach, tol)?;
+        if first == Containment::In {
+            return Ok((first, (folded.x, folded.y)));
+        }
+        let Some(twin) = (match self.rings {
+            Rings::All(_) => revolution_twin(self.surface, Point2::new(at.0, at.1), tol),
+            Rings::Open { .. } => None,
+        }) else {
+            return Ok((first, (folded.x, folded.y)));
+        };
+        let twin = self.rings.fold(self.surface, twin);
+        let second = self.holds_folded(model, twin, reach, tol)?;
+        let rank = |c: Containment| match c {
+            Containment::In => 0,
+            Containment::On => 1,
+            Containment::Out => 2,
+        };
+        Ok(if rank(second) < rank(first) {
+            (second, (twin.x, twin.y))
+        } else {
+            (first, (folded.x, folded.y))
+        })
+    }
+
+    /// Where the chart point `at`, already carried into the rings' period,
+    /// falls.
+    fn holds_folded(
+        &self,
+        model: &Model,
+        at: Point2,
+        reach: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<Containment> {
+        let band = parametric_band(
+            self.surface,
+            (at.x, at.y),
+            reach + self.deflection.chord,
+            tol,
+        );
         if self
             .rings
-            .within(model, self.face, self.deflection, placed, band, tol)?
+            .within(model, self.face, self.deflection, at, band, tol)?
         {
             return Ok(Containment::On);
         }
         Ok(
             if self
                 .rings
-                .inside(model, self.face, self.deflection, placed, tol)?
+                .inside(model, self.face, self.deflection, at, tol)?
             {
                 Containment::In
             } else {
@@ -534,6 +606,14 @@ impl Rings {
             });
         }
         Ok(Rings::Open { outer, holes })
+    }
+
+    /// [`fold_toward_rings`]: on a plane the point stands where it is.
+    fn fold(&self, surface: &ogeom_geom::SurfaceGeometry, at: Point2) -> Point2 {
+        match self {
+            Rings::All(rings) => fold_toward_rings(surface, rings, at),
+            Rings::Open { .. } => at,
+        }
     }
 
     /// [`place_on_rings`]: on a plane the point stands where it is.
@@ -2318,25 +2398,40 @@ fn place_on_rings(
     if inside_boundary(rings, folded) {
         return folded;
     }
-    let ogeom_geom::SurfaceGeometry::Revolution(revolution) = surface else {
-        return folded;
-    };
-    let other = (|| -> Option<Point2> {
-        use ogeom_geom::Surface as _;
-        let point = surface.point_at(at.x, at.y, tol).ok()?;
-        let ((u0, u1), _) = surface.domain();
-        let half = core::f64::consts::PI;
-        let u = [at.x + half, at.x - half]
-            .into_iter()
-            .find(|u| *u >= u0 - tol.angular() && *u <= u1 + tol.angular())?;
-        let back = ogeom_math::Transform::rotation(revolution.axis(), -u).apply(point);
-        let found = crate::measure::project_on_curve(revolution.curve(), back, 64, tol).ok()?;
-        (found.distance <= tol.confusion()).then(|| Point2::new(u, found.parameter))
-    })();
-    other
+    revolution_twin(surface, at, tol)
         .map(|q| fold_toward_rings(surface, rings, q))
         .filter(|q| inside_boundary(rings, *q))
         .unwrap_or(folded)
+}
+
+/// The other chart place of the point at `at` on a revolution whose
+/// profile passes through it twice: `u` a half turn over, on the profile's
+/// far side. `None` on any other surface, or where the profile does not
+/// reach the point there.
+fn revolution_twin(
+    surface: &ogeom_geom::SurfaceGeometry,
+    at: Point2,
+    tol: Tolerances,
+) -> Option<Point2> {
+    use ogeom_geom::Surface as _;
+    let ogeom_geom::SurfaceGeometry::Revolution(revolution) = surface else {
+        return None;
+    };
+    let point = surface.point_at(at.x, at.y, tol).ok()?;
+    let ((u0, u1), _) = surface.domain();
+    let half = core::f64::consts::PI;
+    // A whole turn's chart takes the half turn over in whichever period
+    // the point was given in.
+    let u = if surface.is_periodic_u() {
+        at.x + half
+    } else {
+        [at.x + half, at.x - half]
+            .into_iter()
+            .find(|u| *u >= u0 - tol.angular() && *u <= u1 + tol.angular())?
+    };
+    let back = ogeom_math::Transform::rotation(revolution.axis(), -u).apply(point);
+    let found = crate::measure::project_on_curve(revolution.curve(), back, 64, tol).ok()?;
+    (found.distance <= tol.confusion()).then(|| Point2::new(u, found.parameter))
 }
 
 /// A distance of `reach` in space about a chart point, read in the chart.
