@@ -305,9 +305,11 @@ fn a_helical_sweep_takes_faces_apart_and_faces_sharing_an_edge() {
         "helical sweep",
     );
 
-    // The whole profile clears itself a turn on, not only each face.
+    // One face meets another a turn on: x 3..4 at z 0..1, and the same
+    // band lifted to z 2.5..3.5, which a turn (pitch 3) carries to
+    // z 5.5..6.5 and the first to 3..4, through it.
     let mut model = Model::new();
-    let (_, a, _) = two_squares(&mut model, 3.0, 4.0);
+    let (_, a, _) = two_squares(&mut model, 3.0, 9.0);
     let (_, c, _) = two_squares(&mut model, 3.0, 9.0);
     let lifted = ogeom_algo::transformed(
         &mut model,
@@ -321,7 +323,71 @@ fn a_helical_sweep_takes_faces_apart_and_faces_sharing_an_edge() {
         ogeom_offset::make_helical_sweep(&mut model, &profile, axis, pitch, turns, false, 0.0, T)
             .unwrap_err()
             .to_string();
-    assert!(err.contains("meets itself"), "{err}");
+    assert!(err.contains("turn(s) on"), "{err}");
+}
+
+/// A unit square on the xz plane with its lower left corner at (`x`, `z`).
+fn unit_square(model: &mut Model, x: f64, z: f64) -> Shape {
+    let mut sketch = Sketch::new(
+        model,
+        xz(),
+        &[(x, z), (x + 1.0, z), (x + 1.0, z + 1.0), (x, z + 1.0)],
+    );
+    sketch.face(model, &[0, 1, 2, 3])
+}
+
+#[test]
+fn a_helical_sweep_stacks_faces_at_different_radii_past_the_pitch() {
+    // x 5..6 at z 0..1 and x 10..11 at z 2..3: the profile spans 3 along
+    // the axis against a pitch of 2.5, but the two bands of radius never
+    // meet, so each face clears the other's turns.
+    let axis = Axis {
+        location: Point::ORIGIN,
+        direction: Direction::Z,
+    };
+    let (pitch, turns) = (2.5, 2.0);
+    let mut model = Model::new();
+    let a = unit_square(&mut model, 5.0, 0.0);
+    let b = unit_square(&mut model, 10.0, 2.0);
+    let profile = make_compound(&mut model, &[a.clone(), b.clone()])
+        .unwrap()
+        .shape;
+    let sweep = |model: &mut Model, profile: &Shape| {
+        ogeom_offset::make_helical_sweep(model, profile, axis, pitch, turns, false, 0.0, T).unwrap()
+    };
+    let built = sweep(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&a, &b],
+        [
+            helical_pappus(1.0, 5.5, turns),
+            helical_pappus(1.0, 10.5, turns),
+        ],
+        1e-5,
+        sweep,
+        "helical sweep stacked past the pitch",
+    );
+    let got = volume(&model, &built.shape);
+    let want = helical_pappus(1.0, 5.5, turns) + helical_pappus(1.0, 10.5, turns);
+    eprintln!("stacked helical sweep: volume {got} against Pappus {want}");
+    assert!((got - want).abs() <= 1e-4 * want, "{got} against {want}");
+
+    // The same bands two turns apart along the axis under a taper of 5 a
+    // turn: one turn on, the inner face stands at x 10..11, z 2.5..3.5,
+    // over the outer one. Refused, naming the faces.
+    let mut model = Model::new();
+    let a = unit_square(&mut model, 5.0, 0.0);
+    let b = unit_square(&mut model, 10.0, 2.0);
+    let profile = make_compound(&mut model, &[a, b]).unwrap().shape;
+    let err =
+        ogeom_offset::make_helical_sweep(&mut model, &profile, axis, pitch, turns, false, 5.0, T)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err.contains("face 1 of the profile meets face 0 1 turn(s) on"),
+        "{err}"
+    );
 }
 
 #[test]

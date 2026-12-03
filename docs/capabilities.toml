@@ -787,7 +787,10 @@ compound where some share no wall, faces touching at isolated points among \
 them, whether or not they share a vertex there). `sweep_each_face` does the \
 same for any sweep of one face, gluing the walls of a shared edge where \
 they coincide. `outer_solid` makes the compsolid one solid without its \
-inner walls. Refused: faces out of one plane, boundaries that cross inside \
+inner walls. A helical sweep's faces each clear themselves and every \
+other face a whole number of turns on, so faces at different radii may \
+stack past the pitch; a face meeting another's turn is refused, naming \
+both. Refused: faces out of one plane, boundaries that cross inside \
 an edge of each or run along each other without sharing their edges (an \
 edge not split where another runs on along it), one face holding part of \
 another, faces on both sides of the axis, and a shared edge whose walls do \
