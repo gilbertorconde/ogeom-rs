@@ -1,0 +1,3 @@
+- **Fixed: blends between separate curved faces are back to their earlier speed** (#1478).
+  - Since #1433 the seat of a blend between separate faces reads every station along a stretch a face's boundary comes near. Each read placed the point against the face's trim and drew the trim again each time, which made curved cases 2x to 11x slower.
+  - Each face's trim is now drawn once per seat and every read is placed against it. The same stations are read and each gets the same answer, so the narrow-gap rounds from #1419 and #1433 are unchanged.
