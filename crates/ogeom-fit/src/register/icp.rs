@@ -8,6 +8,7 @@ use ogeom_mesh::{Bvh, Deflection};
 use ogeom_topo::{Model, Shape, Triangulation};
 
 use super::{FreeMotion, Icp, Registration, Starts, is_finite, orientation, rigid};
+use crate::Cutoff;
 use ogeom_algo::distance::{DistanceOptions, Pseudonormals, Target, to_mesh_with};
 
 /// Register `source` onto the mesh `target` was built over: the rigid
@@ -257,13 +258,48 @@ impl<'a> Onto<'a> {
         // A pair within the confusion distance lies on the target, and is
         // never cut: residuals at rounding would otherwise cut by rounding.
         let threshold = opts.cutoff.threshold(&distances).max(opts.tol.confusion());
-        pairs.retain(|p| p.distance <= threshold);
+        let (kept, cut) = pairs.into_iter().partition(|p| p.distance <= threshold);
         #[allow(
             clippy::cast_precision_loss,
             reason = "sample counts are far below 2^52"
         )]
         let score = capped / samples.points.len() as f64;
-        Ok(Paired { kept: pairs, score })
+        Ok(Paired { kept, cut, score })
+    }
+
+    /// As [`Onto::pair`], the pairs a cutoff measured over the residuals
+    /// cut taken back where they hold a motion the kept pairs leave free.
+    ///
+    /// Such a cut judges a pair against the residuals of the others, which
+    /// say nothing of a motion only it holds: where the rest fit exactly
+    /// and the pose has not yet moved along that motion, the pair's
+    /// residual is the pose's error, not an outlier's. A pair holds a free
+    /// motion where its own row of the normal matrix, on its own, lifts
+    /// that motion above what [`NormalMatrix::free`] calls free. A fixed
+    /// distance is the caller's own bound, and is kept to.
+    fn pair_held(&self, samples: &Samples, opts: &Icp, pose: &Pose) -> OgeomResult<Paired> {
+        let mut paired = self.pair(samples, opts, pose)?;
+        if paired.kept.is_empty()
+            || paired.cut.is_empty()
+            || !matches!(opts.cutoff, Cutoff::Median(_) | Cutoff::Sigma(_))
+        {
+            return Ok(paired);
+        }
+        let held = NormalMatrix::of(&paired.kept);
+        let (free, threshold) = held.free_basis();
+        if free.is_empty() {
+            return Ok(paired);
+        }
+        let (back, cut): (Vec<Pair>, Vec<Pair>) = paired.cut.into_iter().partition(|p| {
+            let row = held.row(p);
+            free.iter().any(|v| row.dot(v).powi(2) > threshold)
+        });
+        paired.cut = cut;
+        if !back.is_empty() {
+            paired.kept.extend(back);
+            paired.kept.sort_by_key(|p| p.sample);
+        }
+        Ok(paired)
     }
 
     /// The rounds from `start`, and the pairs at the pose they end at.
@@ -272,7 +308,7 @@ impl<'a> Onto<'a> {
         let mut pose = start;
         let mut converged = false;
         for _ in 0..opts.max_iter {
-            let paired = self.pair(samples, opts, &pose)?;
+            let paired = self.pair_held(samples, opts, &pose)?;
             if paired.kept.is_empty() {
                 break;
             }
@@ -294,7 +330,7 @@ impl<'a> Onto<'a> {
                 break;
             }
         }
-        let paired = self.pair(samples, opts, &pose)?;
+        let paired = self.pair_held(samples, opts, &pose)?;
         Ok(Run {
             pose,
             converged,
@@ -432,6 +468,8 @@ pub(super) struct Pair {
 pub(super) struct Paired {
     /// The pairs the cutoff kept, in the samples' order.
     pub(super) kept: Vec<Pair>,
+    /// The pairs the cutoff cut, in the samples' order.
+    pub(super) cut: Vec<Pair>,
     /// The capped mean distance of every sample.
     pub(super) score: f64,
 }
@@ -505,8 +543,7 @@ impl NormalMatrix {
         let mut g = Vector6::zeros();
         let mut squares = 0.0;
         for p in pairs {
-            let turn = (p.at - centre).cross(p.normal) / scale;
-            let row = Vector6::new(turn.x, turn.y, turn.z, p.normal.x, p.normal.y, p.normal.z);
+            let row = row_of(p, centre, scale);
             let b = (p.foot - p.at).dot(p.normal);
             a += row * row.transpose();
             g += row * b;
@@ -520,6 +557,12 @@ impl NormalMatrix {
             noise: (squares / count).sqrt(),
             count: pairs.len(),
         }
+    }
+
+    /// A pair's row of the matrix: the rate its point-to-plane residual
+    /// changes at along each of the six unknowns.
+    fn row(&self, p: &Pair) -> Vector6<f64> {
+        row_of(p, self.centre, self.radius)
     }
 
     /// The eigenvalue below which a direction is zero to the rounding of
@@ -563,19 +606,27 @@ impl NormalMatrix {
         }
     }
 
+    /// The unit eigenvectors of the motions the pairs do not hold, and the
+    /// eigenvalue they are at or below: the largest times `(σ/r)²`, or its
+    /// rounding.
+    fn free_basis(&self) -> (Vec<Vector6<f64>>, f64) {
+        let eigen = SymmetricEigen::new(self.a);
+        let largest = eigen.eigenvalues.max();
+        let relative = self.noise / self.radius;
+        let threshold = (largest * relative * relative).max(self.rounding(largest));
+        let free = (0..6)
+            .filter(|&j| eigen.eigenvalues[j] <= threshold)
+            .map(|j| eigen.eigenvectors.column(j).into_owned())
+            .collect();
+        (free, threshold)
+    }
+
     /// The motions the pairs do not hold: the eigenvectors whose
     /// eigenvalues are no larger than the largest times `(σ/r)²` or its
     /// rounding, in the basis that diagonalises their rotation parts, the
     /// smallest rotation first.
     fn free(&self) -> Vec<FreeMotion> {
-        let eigen = SymmetricEigen::new(self.a);
-        let largest = eigen.eigenvalues.max();
-        let relative = self.noise / self.radius;
-        let threshold = (largest * relative * relative).max(self.rounding(largest));
-        let free: Vec<Vector6<f64>> = (0..6)
-            .filter(|&j| eigen.eigenvalues[j] <= threshold)
-            .map(|j| eigen.eigenvectors.column(j).into_owned())
-            .collect();
+        let (free, _) = self.free_basis();
         if free.is_empty() {
             return Vec::new();
         }
@@ -613,6 +664,13 @@ impl NormalMatrix {
             })
             .collect()
     }
+}
+
+/// A pair's row of the point-to-plane normal matrix about `centre`, the
+/// rotation measured in lengths at `scale`.
+fn row_of(p: &Pair, centre: Point, scale: f64) -> Vector6<f64> {
+    let turn = (p.at - centre).cross(p.normal) / scale;
+    Vector6::new(turn.x, turn.y, turn.z, p.normal.x, p.normal.y, p.normal.z)
 }
 
 /// The poses `opts.starts` names.

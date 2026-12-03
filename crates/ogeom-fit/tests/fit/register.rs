@@ -1129,6 +1129,111 @@ fn exact_points_register_back_onto_the_exact_faces() {
     }
 }
 
+/// Exact points the default cutoff would judge by the majority alone: once
+/// most of them fit to rounding, three times their median falls to the
+/// confusion floor, while the few on faces that alone hold some motion
+/// still carry the pose's error along it. Those are kept, and the pose
+/// comes back to rounding.
+///
+/// A cylinder with 144 points on its wall and 28 on its caps (only the
+/// caps hold the slide along the axis), and a box with nine in ten of its
+/// points on its top: every point is kept, each lands back on its own face
+/// within 1e-9 mm, and only the cylinder's spin is free.
+#[test]
+fn a_minority_of_exact_points_holding_a_motion_alone_is_kept() {
+    let tol = T;
+    let opts = Icp::default();
+
+    let mut model = Model::new();
+    let cylinder = make_cylinder(&mut model, Frame::WORLD, 10.0, 30.0, tol)
+        .unwrap()
+        .shape;
+    let mut points = Vec::new();
+    for ring in 0..6 {
+        let z = 2.0 + 5.0 * f64::from(ring);
+        for k in 0..24 {
+            let (s, c) = (f64::from(k) * std::f64::consts::TAU / 24.0).sin_cos();
+            points.push(Point::new(10.0 * c, 10.0 * s, z));
+        }
+    }
+    for z in [0.0, 30.0] {
+        for k in 0..12 {
+            let (s, c) = (f64::from(k) * std::f64::consts::TAU / 12.0).sin_cos();
+            points.push(Point::new(6.0 * c, 6.0 * s, z));
+        }
+        points.push(Point::new(0.0, 0.0, z));
+        points.push(Point::new(8.0, 0.0, z));
+    }
+    assert_eq!(points.len(), 172);
+    let about_y = Axis::new(Point::ORIGIN, Direction::Y);
+    let motion =
+        Transform::translation(Vector::new(1.5, -0.75, 0.5)) * Transform::rotation(about_y, 0.2);
+    let moved: Vec<Point> = points.iter().map(|&p| motion.apply(p)).collect();
+    let found = icp_onto_shape(&moved, None, &model, &cylinder, &opts, tol).unwrap();
+    assert_eq!(found.inliers, 172, "{found:?}");
+    assert!(found.converged && found.rms < 1e-9, "{found:?}");
+    assert_eq!(found.free_directions.len(), 1, "{found:?}");
+    for (&back, &was) in moved
+        .iter()
+        .map(|p| found.transform.apply(*p))
+        .collect::<Vec<_>>()
+        .iter()
+        .zip(&points)
+    {
+        let radius = back.x.hypot(back.y);
+        if was.z == 0.0 || was.z == 30.0 {
+            assert!(
+                (back.z - was.z).abs() < 1e-9,
+                "{was:?} came back at {back:?}"
+            );
+            assert!(
+                (radius - was.x.hypot(was.y)).abs() < 1e-9,
+                "{was:?} came back at {back:?}"
+            );
+        } else {
+            assert!(
+                (radius - 10.0).abs() < 1e-9,
+                "{was:?} came back at {back:?}"
+            );
+            assert!(
+                (back.z - was.z).abs() < 1e-9,
+                "{was:?} came back at {back:?}"
+            );
+        }
+    }
+
+    let mut model = Model::new();
+    let size = [40.0, 25.0, 15.0];
+    let block = make_box(&mut model, Frame::WORLD, (size[0], size[1], size[2]), tol)
+        .unwrap()
+        .shape;
+    let mut rng = Seeded(0x1430);
+    let mut points: Vec<Point> = (0..900)
+        .map(|_| Point::new(rng.range(1.0, 39.0), rng.range(1.0, 24.0), 15.0))
+        .collect();
+    // Twenty on each of the other five faces, off their edges.
+    for (axis, high) in [(0, false), (0, true), (1, false), (1, true), (2, false)] {
+        for _ in 0..20 {
+            let mut p = [0.0; 3];
+            for (k, x) in p.iter_mut().enumerate() {
+                *x = rng.range(1.0, size[k] - 1.0);
+            }
+            p[axis] = if high { size[axis] } else { 0.0 };
+            points.push(Point::new(p[0], p[1], p[2]));
+        }
+    }
+    let motion = rng.motion(Point::new(20.0, 12.0, 7.0), 15_f64.to_radians(), 3.0);
+    let moved: Vec<Point> = points.iter().map(|&p| motion.apply(p)).collect();
+    let found = icp_onto_shape(&moved, None, &model, &block, &opts, tol).unwrap();
+    assert_eq!(found.inliers, 1000, "{found:?}");
+    assert!(found.converged && found.rms < 1e-9, "{found:?}");
+    assert!(found.free_directions.is_empty(), "{found:?}");
+    let error = found.transform * motion;
+    let (off, turn) = (farthest_move(&error, &points), turn_of(&error));
+    eprintln!("box, nine in ten on its top: back within {off:.1e} mm and {turn:.1e} rad");
+    assert!(off < 1e-9 && turn < 1e-9, "{off:e} mm, {turn:e} rad");
+}
+
 /// With noise of 0.01 mm along the normals the residual reads the noise
 /// (within 0.7 and 1.1 of it: the cutoff trims the tails) and the pose
 /// comes back within four deviations of what the noise leaves any

@@ -25,7 +25,11 @@
 //! [`Icp::facing_limit`] among the triangles facing within the limit of the
 //! sample's own normal), keeps the pairs within [`Icp::cutoff`]'s threshold
 //! over the round's distances or within the confusion distance, and solves
-//! for an increment from the kept pairs:
+//! for an increment from the kept pairs. Under a median or sigma cutoff a
+//! pair past the threshold is kept too where it holds a motion the kept
+//! pairs leave free: their residuals say nothing of that motion, so they
+//! cannot mark the pair an outlier (on exact points the faces that alone
+//! hold a slide stay in once the rest fit to rounding). The step is:
 //!
 //! - **point to plane** (the default): the small rotation and translation
 //!   that minimise the squared distances of the samples to the planes
@@ -100,7 +104,8 @@ pub struct Icp {
     /// nearest points rather than to the points themselves.
     pub point_to_plane: bool,
     /// Which pairs a round keeps, by their distances; a pair within the
-    /// confusion distance is always kept.
+    /// confusion distance is always kept, and under a median or sigma
+    /// cutoff so is one that holds a motion the kept pairs leave free.
     pub cutoff: Cutoff,
     /// The farthest a sample's nearest point may be for the two to pair;
     /// `None` pairs at any distance.
