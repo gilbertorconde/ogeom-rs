@@ -103,11 +103,6 @@ pub use measure::{
 };
 pub use medial::{MedialAxis, medial_axis};
 pub use medial_graph::{MedialBranch, MedialGraph, MedialSite, MedialVertex, medial_graph};
-/// Moved to `ogeom_geom::fit`. These paths are kept until 0.23.0, which
-/// removes them.
-pub use ogeom_geom::fit::{Spacing, approximate, approximate_within, interpolate};
-/// Moved to `ogeom_mesh`. This path is kept until 0.23.0, which removes it.
-pub use ogeom_mesh::single_precision_quantum;
 pub use out_and_back::{
     Notch, OutAndBack, edge_uses, is_tail, notch_of, out_and_back, placed_edge_uses,
 };
