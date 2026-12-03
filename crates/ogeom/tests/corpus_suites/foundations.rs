@@ -1,9 +1,5 @@
 //! Cancellation that stops a long operation at its next checkpoint, and
 //! parallelism whose answer is bit-identical at any thread count.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::core::{OgeomError, Tolerances, parallel, progress};
@@ -61,7 +57,9 @@ fn parallel_mesh_conversion_is_bit_identical() {
         .unwrap()
         .shape;
     let edges = ogeom::topo::explore_unique(&source, &block, ogeom::topo::ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut source, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut source, &block, T)
         .unwrap()
         .shape;
     let mesh =
@@ -325,7 +323,9 @@ fn rounded_box_ops() -> String {
         .unwrap()
         .shape;
     let edges = ogeom::topo::explore_unique(&model, &block, ogeom::topo::ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let radius = 2.1;

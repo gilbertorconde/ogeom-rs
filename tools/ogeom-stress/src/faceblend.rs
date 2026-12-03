@@ -44,8 +44,8 @@
 //! `fillet_faces` returns no solid, so its rounds are judged on the
 //! envelope alone.
 //!
-//! Strips built by the kernel on a marched corner (an old round from
-//! `fillet_edges`) have no closed form here; a smaller ball's round lies
+//! Strips built by the kernel on a marched corner (an old round from a
+//! request of rounds) have no closed form here; a smaller ball's round lies
 //! wholly inside a larger one's corner (the morphological closing and
 //! opening are monotone in the ball), so such a strip blocks a round of
 //! radius `r` exactly where its own radius exceeds `r`: between faces of
@@ -1891,10 +1891,6 @@ fn find_face(model: &Model, solid: &Shape, p: Point, what: &str) -> Result<Shape
 /// between the faces or not: a chamfer or an old round by the kernel, or a
 /// wedge cut off or filled in by a prism tool, plane or B-spline, over the
 /// whole run or part of it.
-#[allow(
-    deprecated,
-    reason = "the one-edge constructions are kept verbatim until they are removed"
-)]
 fn planes(rng: &mut Rng, concave: bool) -> Result<Scene, Verdict> {
     let frame = random_frame(rng)?;
     let mut model = Model::new();
@@ -1999,7 +1995,16 @@ fn planes(rng: &mut Rng, concave: bool) -> Result<Scene, Verdict> {
             }
             let s = built(
                 "chamfer",
-                ogeom::fillet::chamfer_edge_distances(&mut model, &solid, &edge[0], &fa, d1, d2, T),
+                ogeom::fillet::BlendRequest::new()
+                    .edge(
+                        edge[0].clone(),
+                        ogeom::fillet::Chamfer::Distances {
+                            face: fa.clone(),
+                            on_face: d1,
+                            on_other: d2,
+                        },
+                    )
+                    .build(&mut model, &solid, T),
             )?;
             others.push(Piece::Seg(c1, c2));
             let cut = d1 * d2 * angle.sin() / 2.0;
@@ -2021,7 +2026,9 @@ fn planes(rng: &mut Rng, concave: bool) -> Result<Scene, Verdict> {
             }
             let s = built(
                 "round",
-                ogeom::fillet::fillet_edge(&mut model, &solid, &edge[0], rho, T),
+                ogeom::fillet::BlendRequest::new()
+                    .round([edge[0].clone()], rho)
+                    .build(&mut model, &solid, T),
             )?;
             let side = if concave { 1.0 } else { -1.0 };
             let centre = meet(
@@ -2600,10 +2607,6 @@ fn ring(pieces: &[Piece]) -> f64 {
 
 /// A drum's top rim (convex, plane square to a cylinder's axis), bare,
 /// chamfered unevenly, or rounded.
-#[allow(
-    deprecated,
-    reason = "the one-edge constructions are kept verbatim until they are removed"
-)]
 fn rim(rng: &mut Rng) -> Result<Scene, Verdict> {
     let frame = random_frame(rng)?;
     let mut model = Model::new();
@@ -2649,9 +2652,16 @@ fn rim(rng: &mut Rng) -> Result<Scene, Verdict> {
             let (dw, dt) = (small * rng.range(0.03, 0.35), small * rng.range(0.03, 0.35));
             solid = built(
                 "chamfer",
-                ogeom::fillet::chamfer_edge_distances(
-                    &mut model, &solid, &edges[0], &wall, dw, dt, T,
-                ),
+                ogeom::fillet::BlendRequest::new()
+                    .edge(
+                        edges[0].clone(),
+                        ogeom::fillet::Chamfer::Distances {
+                            face: wall.clone(),
+                            on_face: dw,
+                            on_other: dt,
+                        },
+                    )
+                    .build(&mut model, &solid, T),
             )?;
             let (c1, c2) = (P2::new(radius, height - dw), P2::new(radius - dt, height));
             input -= ring(&[Piece::Seg(v, c1), Piece::Seg(c1, c2), Piece::Seg(c2, v)]);
@@ -2662,7 +2672,9 @@ fn rim(rng: &mut Rng) -> Result<Scene, Verdict> {
             let rho = small * rng.range(0.03, 0.35);
             solid = built(
                 "round",
-                ogeom::fillet::fillet_edge(&mut model, &solid, &edges[0], rho, T),
+                ogeom::fillet::BlendRequest::new()
+                    .round([edges[0].clone()], rho)
+                    .build(&mut model, &solid, T),
             )?;
             let (arc, t) = old_round(supports, v, -1.0, rho).unwrap();
             input -= ring(&[supports[0].piece(v, t[0]), arc, supports[1].piece(t[1], v)]);

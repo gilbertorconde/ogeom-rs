@@ -1,8 +1,4 @@
 //! A carried round can rest only on the bounded circular edge.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, reason = "test constructions")]
 
 use ogeom_core::Tolerances;
@@ -58,7 +54,10 @@ fn a_shelf_round_refuses_contact_beyond_the_circular_edges_end() {
     // circular rim would raise it and miss that exact round by 0.00456 mm.
     // This extra support change must be refused: the engine refuses it by
     // name, its ball rolling past the vertex where the rim ends.
-    let refusal = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 3.0, T).unwrap_err();
+    let refusal = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 3.0)
+        .build(&mut model, &solid, T)
+        .unwrap_err();
     assert!(
         refusal.to_string().contains("roll past a vertex"),
         "{refusal}"

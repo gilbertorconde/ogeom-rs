@@ -1,9 +1,5 @@
 //! A round of varying radius through the blend engine: a box's edge, the
 //! ball's radius following a law along it, flush in the end faces.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::FRAC_PI_4;
@@ -43,7 +39,12 @@ fn a_box_edge_rounds_along_a_linear_law() {
         end: 2.0,
     };
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::fillet_edges_variable(&mut m, &s, std::slice::from_ref(&edge), &law, T)
+        ogeom_fillet::BlendRequest::new()
+            .chain(
+                std::slice::from_ref(&edge).iter().cloned(),
+                ogeom_fillet::BlendSection::RoundLaw(law.clone()),
+            )
+            .build(&mut m, &s, T)
             .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "built with no boolean");

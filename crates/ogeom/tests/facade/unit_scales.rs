@@ -1,10 +1,6 @@
 //! One part, stated in micrometres, millimetres, inches, metres and
 //! kilometres, builds, cuts, checks, measures and reads back the same: the
 //! unit scale moves every linear tolerance with the numbers.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{check, make_box, make_cylinder, volume_properties};
@@ -142,7 +138,9 @@ fn filleted_leaning_post(mm_per_unit: f64) -> (f64, f64) {
                     .is_some_and(|p| (p.z - u(2.0)).abs() < u(1e-6))
         })
         .expect("the fused part has its elliptical seat on the top");
-    let round = ogeom::fillet::fillet_edge(&mut model, &joined, &seat, u(1.0), tol)
+    let round = ogeom::fillet::BlendRequest::new()
+        .round([seat.clone()], u(1.0))
+        .build(&mut model, &joined, tol)
         .unwrap()
         .shape;
     let diagnosis = check(&model, &round, tol).unwrap();
@@ -392,7 +390,9 @@ fn rounded_cone_rulings(mm_per_unit: f64) -> (Vec<(usize, usize)>, Vec<f64>) {
         })
         .collect();
     assert_eq!(rulings.len(), 2);
-    let round = ogeom::fillet::fillet_edges(&mut model, &half, &rulings, u(0.5), tol)
+    let round = ogeom::fillet::BlendRequest::new()
+        .round(rulings.iter().cloned(), u(0.5))
+        .build(&mut model, &half, tol)
         .unwrap()
         .shape;
     let diagnosis = check(&model, &round, tol).unwrap();

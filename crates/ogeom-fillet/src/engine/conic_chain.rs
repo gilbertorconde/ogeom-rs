@@ -28,10 +28,6 @@ use crate::round::section::{PlanarSection, RoundSpec};
 /// open law is asked round a closed chain, a contact sets back past its
 /// face's side, or the bands do not join; and as the bands themselves.
 #[allow(clippy::too_many_lines, reason = "one chain, walked end to end")]
-#[allow(
-    deprecated,
-    reason = "level distance laws build as blend_edges builds the constant round"
-)]
 pub(crate) fn varying(
     model: &mut Model,
     solid: &Shape,
@@ -122,12 +118,12 @@ pub(crate) fn varying(
         Profile::new(laws[1], closed, tol)?,
     ];
     if profiles.iter().all(|p| p.level(tol)) {
-        let request: Vec<(Shape, crate::Blend)> = chain
+        let request: Vec<(Shape, crate::BlendSection)> = chain
             .iter()
             .map(|e| {
                 (
                     e.clone(),
-                    crate::Blend::RoundDistances {
+                    crate::BlendSection::RoundDistances {
                         face: face.clone(),
                         on_face: profiles[0].largest(),
                         on_other: profiles[1].largest(),
@@ -136,7 +132,14 @@ pub(crate) fn varying(
                 )
             })
             .collect();
-        return crate::blend_edges(model, solid, &request, crate::ChamferCorner::Point, tol);
+        return crate::blend::mixed(
+            model,
+            solid,
+            &request,
+            crate::ChamferCorner::Point,
+            crate::Overflow::default(),
+            tol,
+        );
     }
     let weight = match profile {
         RoundProfile::Elliptical => crate::marched::ConicWeight::Elliptical,

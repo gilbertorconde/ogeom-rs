@@ -1,10 +1,6 @@
 //! Every face of a boolean's result is reachable through its history from
 //! the input it came from, carried over unchanged or split, and the same
 //! through the fillets and chamfers that compose booleans.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{Built, make_box};
@@ -84,9 +80,15 @@ fn fillet_and_chamfer_faces_trace_to_their_inputs() {
         inputs.push(edge.clone());
         let built = if bevel {
             let spec = ogeom::fillet::Chamfer::Symmetric(1.0);
-            ogeom::fillet::chamfer_edges_with(&mut model, &block, &[(edge, spec)], T).unwrap()
+            ogeom::fillet::BlendRequest::new()
+                .edge(edge, spec)
+                .build(&mut model, &block, T)
+                .unwrap()
         } else {
-            ogeom::fillet::fillet_edges(&mut model, &block, &[edge], 1.0, T).unwrap()
+            ogeom::fillet::BlendRequest::new()
+                .round([edge.clone()], 1.0)
+                .build(&mut model, &block, T)
+                .unwrap()
         };
         assert_eq!(
             unreached(&model, &inputs, &built),

@@ -1,10 +1,6 @@
 //! What one fillet call costs on a solid with many faces away from it, and
 //! that rounding many edges of a holed plate at once gives the closed-form
 //! solid.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::cpu_time;
@@ -105,7 +101,11 @@ fn fillet(
     edges: &[Shape],
     radius: f64,
 ) -> (Duration, f64, usize) {
-    let (rounded, took) = cpu_time(|| ogeom_fillet::fillet_edges(model, solid, edges, radius, T));
+    let (rounded, took) = cpu_time(|| {
+        ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), radius)
+            .build(model, solid, T)
+    });
     let rounded = rounded.unwrap();
     assert!(
         ogeom_algo::check(model, &rounded.shape, T)
@@ -229,8 +229,11 @@ fn a_holed_plate_s_outer_fillet_time_against_the_plain_plate_s_is_reported() {
         .collect();
     let least = |(model, solid, edges): &mut (Model, Shape, Vec<Shape>)| {
         (0..3).fold(Duration::MAX, |least, _| {
-            let (rounded, took) =
-                cpu_time(|| ogeom_fillet::fillet_edges(model, solid, edges, 1.0, T));
+            let (rounded, took) = cpu_time(|| {
+                ogeom_fillet::BlendRequest::new()
+                    .round(edges.iter().cloned(), 1.0)
+                    .build(model, solid, T)
+            });
             rounded.unwrap();
             least.min(took)
         })
@@ -279,7 +282,11 @@ fn every_rim_of_a_holed_plate_fillets_in_about_linear_time() {
     let (mut small, mut large) = (plates[0].4, plates[2].4);
     let mut again = |at: usize| {
         let (model, holed, rims, holes, least) = &mut plates[at];
-        let (rounded, took) = cpu_time(|| ogeom_fillet::fillet_edges(model, holed, rims, 0.5, T));
+        let (rounded, took) = cpu_time(|| {
+            ogeom_fillet::BlendRequest::new()
+                .round(rims.iter().cloned(), 0.5)
+                .build(model, holed, T)
+        });
         rounded.unwrap();
         *least = least.min(took.as_secs_f64() / *holes);
         *least

@@ -3,10 +3,6 @@
 //! circular profile swept against its own axis, as a tool pushed down
 //! through a block is, makes a cylinder, so the rim is the circle it is and
 //! the circular blend takes it.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{
@@ -145,10 +141,11 @@ fn a_bore_rim_rounds_and_bevels() {
     let out = rho * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
     let bore = 40.0 * 30.0 * 12.0 - PI * radius * radius * 12.0;
     let want = bore - 2.0 * PI * (radius + out) * ring;
-    let rounded =
-        ogeom::fillet::fillet_edges(&mut model, &bored, std::slice::from_ref(&rim), rho, T)
-            .unwrap()
-            .shape;
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(std::slice::from_ref(&rim).iter().cloned(), rho)
+        .build(&mut model, &bored, T)
+        .unwrap()
+        .shape;
     assert!(check(&model, &rounded, T).unwrap().is_valid());
     assert_eq!(kinds(&model, &rounded), [6, 1, 0, 1]);
     let got = volume(&model, &rounded);
@@ -157,7 +154,9 @@ fn a_bore_rim_rounds_and_bevels() {
     // A symmetric bevel of 1: a right triangle of area a half, its
     // centroid a third of the way out from the rim.
     let bevel = ogeom::fillet::Chamfer::Symmetric(1.0);
-    let bevelled = ogeom::fillet::chamfer_edges_with(&mut model, &bored, &[(rim, bevel)], T)
+    let bevelled = ogeom::fillet::BlendRequest::new()
+        .edge(rim, bevel)
+        .build(&mut model, &bored, T)
         .unwrap()
         .shape;
     assert!(check(&model, &bevelled, T).unwrap().is_valid());
@@ -178,7 +177,9 @@ fn a_padded_drum_top_rounds() {
         .shape;
     let edge = circle_near(&model, &pad, Point::new(26.0, 15.0, 20.0));
     let (radius, rho) = (6.0, 2.0);
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &pad, &[edge], rho, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round([edge.clone()], rho)
+        .build(&mut model, &pad, T)
         .unwrap()
         .shape;
     assert!(check(&model, &rounded, T).unwrap().is_valid());

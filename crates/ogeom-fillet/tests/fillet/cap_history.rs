@@ -1,8 +1,4 @@
 //! A concave strip extends an inherited cap without generating it again.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, reason = "test constructions")]
 use ogeom_core::Tolerances;
 use ogeom_geom::SurfaceGeometry;
@@ -41,9 +37,10 @@ fn a_ruled_round_keeps_one_inherited_cap_at_each_end() {
                 })
         })
         .unwrap();
-    let rounded =
-        ogeom_fillet::fillet_edges(&mut model, &solid, std::slice::from_ref(&edge), 1.0, T)
-            .unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(std::slice::from_ref(&edge).iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     assert!(
         ogeom_algo::check(&model, &rounded.shape, T)
             .unwrap()

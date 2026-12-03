@@ -1,15 +1,9 @@
 //! Variable-radius rounds under a radius law: the straight planar seat's
 //! exact envelope, and closed curved seats marched with the law's radius.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    RadiusLaw, analyse_blend, fillet_edge, fillet_edge_variable, fillet_edges_variable,
-};
+use ogeom_fillet::{BlendRequest, BlendSection, RadiusLaw, analyse_blend};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Orientation, Shape, ShapeType, explore_unique};
@@ -96,7 +90,12 @@ fn a_linear_law_on_a_straight_edge_is_the_linear_fillet() {
         start: 1.0,
         end: 2.0,
     };
-    let by_law = fillet_edges_variable(&mut model, &block, std::slice::from_ref(&edge), &law, T)
+    let by_law = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&edge).iter().cloned(),
+            BlendSection::RoundLaw(law.clone()),
+        )
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     // The chain starts where the edge, as oriented, does.
@@ -105,7 +104,15 @@ fn a_linear_law_on_a_straight_edge_is_the_linear_fillet() {
     } else {
         (1.0, 2.0)
     };
-    let linear = fillet_edge_variable(&mut model, &block, &edge, from, to, T)
+    let linear = BlendRequest::new()
+        .edge(
+            edge.clone(),
+            BlendSection::RoundLaw(RadiusLaw::Linear {
+                start: from,
+                end: to,
+            }),
+        )
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     valid(&model, &by_law);
@@ -124,8 +131,13 @@ fn a_law_of_points_on_a_straight_edge_is_its_exact_envelope() {
         .unwrap()
         .shape;
     let edge = edge_near(&model, &block, [10.0, 0.0, 10.0]);
-    let rounded =
-        fillet_edges_variable(&mut model, &block, std::slice::from_ref(&edge), &hump(), T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&edge).iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &block, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     assert!(rounded.history.is_deleted(&edge));
 
@@ -237,8 +249,13 @@ fn a_law_of_points_rounds_a_drum_s_rim() {
         .unwrap()
         .shape;
     let rim = edge_near(&model, &drum, [0.0, -10.0, 20.0]);
-    let rounded =
-        fillet_edges_variable(&mut model, &drum, std::slice::from_ref(&rim), &hump(), T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&rim).iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &drum, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     assert!(rounded.history.is_deleted(&rim));
 
@@ -286,7 +303,11 @@ fn a_law_of_points_rounds_a_drum_s_rim() {
             .unwrap()
             .shape;
         let e = edge_near(&model, &d, [0.0, -10.0, 20.0]);
-        fillet_edge(&mut model, &d, &e, r, T).unwrap().shape
+        BlendRequest::new()
+            .round([e.clone()], r)
+            .build(&mut model, &d, T)
+            .unwrap()
+            .shape
     };
     let (one, two) = (constant(1.0), constant(2.0));
     let v = volume(&model, &rounded.shape, 1e-3);
@@ -341,11 +362,20 @@ fn a_law_of_points_rounds_a_marched_seat_tangent_to_both_faces() {
     let law = RadiusLaw::Points(vec![(0.0, 0.5), (0.5, 1.0)]);
     // One arc alone is a crease that closes through the other: its law
     // would be read round the whole loop the march walks.
-    match fillet_edges_variable(&mut model, &joined, &chain[..1], &law, T) {
+    match BlendRequest::new()
+        .chain(
+            chain[..1].iter().cloned(),
+            BlendSection::RoundLaw(law.clone()),
+        )
+        .build(&mut model, &joined, T)
+    {
         Err(e) => assert!(e.to_string().contains("closes through"), "{e}"),
         Ok(_) => panic!("one arc of a closed crease took a law of its own"),
     }
-    let rounded = fillet_edges_variable(&mut model, &joined, &chain, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(chain.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &joined, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     assert!(rounded.history.is_deleted(&seat));
 
@@ -378,7 +408,10 @@ fn a_law_of_points_rounds_a_marched_seat_tangent_to_both_faces() {
     // takes.
     let before = volume(&model, &joined, 1e-3);
     let removed = before - volume(&model, &rounded.shape, 1e-3);
-    let largest = fillet_edge(&mut model, &joined, &seat, 1.0, T).unwrap();
+    let largest = BlendRequest::new()
+        .round([seat.clone()], 1.0)
+        .build(&mut model, &joined, T)
+        .unwrap();
     let band: Vec<Shape> = largest
         .history
         .generated(&seat)
@@ -423,8 +456,13 @@ fn half_drum(model: &mut Model) -> (Shape, Shape) {
 fn a_law_of_points_rounds_an_open_arc_running_out_at_both_ends() {
     let mut model = Model::new();
     let (half, rim) = half_drum(&mut model);
-    let rounded =
-        fillet_edges_variable(&mut model, &half, std::slice::from_ref(&rim), &hump(), T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&rim).iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &half, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     assert!(rounded.history.is_deleted(&rim));
 
@@ -468,7 +506,11 @@ fn a_law_of_points_rounds_an_open_arc_running_out_at_both_ends() {
 
     let mut constant = |r: f64| {
         let (d, e) = half_drum(&mut model);
-        fillet_edge(&mut model, &d, &e, r, T).unwrap().shape
+        BlendRequest::new()
+            .round([e.clone()], r)
+            .build(&mut model, &d, T)
+            .unwrap()
+            .shape
     };
     let (one, two) = (constant(1.0), constant(2.0));
     let v = volume(&model, &rounded.shape, 1e-3);
@@ -509,7 +551,13 @@ fn a_law_of_points_rounds_an_open_chain_of_arcs_of_one_circle() {
     } else {
         vec![arcs[1].clone(), arcs[0].clone()]
     };
-    let rounded = fillet_edges_variable(&mut model, &half, &chain, &hump(), T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            chain.iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &half, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     assert!(chain.iter().all(|e| rounded.history.is_deleted(e)));
 
@@ -570,9 +618,13 @@ fn a_law_of_points_rounds_a_flat_meeting_a_drum_along_its_ruling() {
         .shape;
     let flat = ogeom_bool::cut(&mut model, &drum, &away, T).unwrap().shape;
     let ruling = edge_near(&model, &flat, [3.0, 4.0, 5.0]);
-    let rounded =
-        fillet_edges_variable(&mut model, &flat, std::slice::from_ref(&ruling), &hump(), T)
-            .unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&ruling).iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &flat, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     assert!(rounded.history.is_deleted(&ruling));
 
@@ -711,9 +763,13 @@ fn a_law_of_points_rounds_a_seam_pinched_where_two_drums_turn_tangent() {
             .1
     };
 
-    let rounded =
-        fillet_edges_variable(&mut model, &joined, std::slice::from_ref(&seam), &hump(), T)
-            .unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&seam).iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &joined, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     assert!(rounded.history.is_deleted(&seam));
 
@@ -832,7 +888,9 @@ fn a_law_of_points_rounds_the_top_loop_of_a_rounded_rectangle_pad() {
             (a.z - b.z).abs() > 5.0
         })
         .collect();
-    let pad = ogeom_fillet::fillet_edges(&mut model, &block, &verticals, 2.0, T)
+    let pad = ogeom_fillet::BlendRequest::new()
+        .round(verticals.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let top_loop: Vec<Shape> = explore_unique(&model, &pad, ShapeType::Edge)
@@ -853,7 +911,13 @@ fn a_law_of_points_rounds_the_top_loop_of_a_rounded_rectangle_pad() {
         };
         (2.0 * t * t * t - 3.0 * t * t + 1.0) * y0 + (3.0 * t * t - 2.0 * t * t * t) * y1
     };
-    let rounded = fillet_edges_variable(&mut model, &pad, &top_loop, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            top_loop.iter().cloned(),
+            BlendSection::RoundLaw(law.clone()),
+        )
+        .build(&mut model, &pad, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     for e in &top_loop {
         assert!(rounded.history.is_deleted(e));
@@ -914,7 +978,10 @@ fn a_law_of_points_rounds_the_top_loop_of_a_rounded_rectangle_pad() {
 
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &pad, &top_loop, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(top_loop.iter().cloned(), r)
+            .build(&mut model, &pad, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (thin, thick) = (constant(0.5), constant(1.0));
@@ -991,7 +1058,10 @@ fn a_law_of_points_rounds_two_edges_turning_at_a_convex_corner() {
         edge_near(&model, &block, [10.0, 0.0, 10.0]),
         edge_near(&model, &block, [0.0, 10.0, 10.0]),
     ];
-    let rounded = fillet_edges_variable(&mut model, &block, &two, &hump(), T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(two.iter().cloned(), BlendSection::RoundLaw(hump().clone()))
+        .build(&mut model, &block, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     for e in &two {
         assert!(rounded.history.is_deleted(e));
@@ -1015,7 +1085,10 @@ fn a_law_of_points_rounds_two_edges_turning_at_a_convex_corner() {
 
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &block, &two, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(two.iter().cloned(), r)
+            .build(&mut model, &block, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (one, two) = (constant(1.0), constant(2.0));
@@ -1038,7 +1111,10 @@ fn a_law_of_points_rounds_a_block_s_top_loop_turning_at_its_corners() {
         .map(|[x, y]| edge_near(&model, &block, [*x, *y, 10.0]))
         .collect();
     let law = RadiusLaw::Points(vec![(0.0, 1.0), (0.5, 2.0)]);
-    let rounded = fillet_edges_variable(&mut model, &block, &top, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(top.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &block, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     let start = {
         let (c, (a, b)) = ogeom_algo::placed_edge_curve(&model, &top[0], T)
@@ -1125,7 +1201,10 @@ fn a_law_of_points_rounds_a_top_loop_turning_obliquely_at_a_cut_corner() {
     .map(|[x, y]| edge_near(&model, &cut, [*x, *y, 10.0]))
     .collect();
     let law = RadiusLaw::Points(vec![(0.0, 1.0), (0.5, 2.0)]);
-    let rounded = fillet_edges_variable(&mut model, &cut, &top, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(top.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &cut, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     // A point a fifth in from both walls and below the top at each oblique
     // corner: in the block, and outside every ball of radius one or more
@@ -1148,7 +1227,10 @@ fn a_law_of_points_rounds_a_top_loop_turning_obliquely_at_a_cut_corner() {
     }
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &cut, &top, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(top.iter().cloned(), r)
+            .build(&mut model, &cut, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (one, two) = (constant(1.0), constant(2.0));
@@ -1182,7 +1264,9 @@ fn a_law_of_points_rounds_a_pad_s_top_loop_with_one_corner_left_sharp() {
         })
         .collect();
     assert_eq!(verticals.len(), 3);
-    let pad = ogeom_fillet::fillet_edges(&mut model, &block, &verticals, 2.0, T)
+    let pad = ogeom_fillet::BlendRequest::new()
+        .round(verticals.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let top_loop: Vec<Shape> = explore_unique(&model, &pad, ShapeType::Edge)
@@ -1195,11 +1279,20 @@ fn a_law_of_points_rounds_a_pad_s_top_loop_with_one_corner_left_sharp() {
         .collect();
     assert_eq!(top_loop.len(), 7, "four sides and three quarter turns");
     let law = RadiusLaw::Points(vec![(0.0, 0.5), (0.5, 1.0)]);
-    let rounded = fillet_edges_variable(&mut model, &pad, &top_loop, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            top_loop.iter().cloned(),
+            BlendSection::RoundLaw(law.clone()),
+        )
+        .build(&mut model, &pad, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &pad, &top_loop, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(top_loop.iter().cloned(), r)
+            .build(&mut model, &pad, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (thin, thick) = (constant(0.5), constant(1.0));
@@ -1237,11 +1330,17 @@ fn a_law_of_points_rounds_an_l_block_s_top_loop_across_its_re_entrant_corner() {
     .map(|[x, y]| edge_near(&model, &l, [*x, *y, 10.0]))
     .collect();
     let law = RadiusLaw::Points(vec![(0.0, 1.0), (0.5, 2.0)]);
-    let rounded = fillet_edges_variable(&mut model, &l, &top, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(top.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &l, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &l, &top, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(top.iter().cloned(), r)
+            .build(&mut model, &l, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (one, two) = (constant(1.0), constant(2.0));
@@ -1298,11 +1397,17 @@ fn a_linear_law_rounds_a_re_entrant_corner_beside_a_drafted_wall() {
         start: 1.0,
         end: 2.0,
     };
-    let rounded = fillet_edges_variable(&mut model, &l, &chain, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(chain.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &l, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &l, &chain, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(chain.iter().cloned(), r)
+            .build(&mut model, &l, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (one, two) = (constant(1.0), constant(2.0));
@@ -1378,11 +1483,17 @@ fn a_linear_law_rounds_a_convex_turn_beside_a_drafted_wall() {
         start: 1.0,
         end: 1.5,
     };
-    let rounded = fillet_edges_variable(&mut model, &l, &chain, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(chain.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &l, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &l, &chain, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(chain.iter().cloned(), r)
+            .build(&mut model, &l, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (one, most) = (constant(1.0), constant(1.5));
@@ -1459,11 +1570,17 @@ fn a_law_of_points_rounds_a_drafted_l_block_s_top_loop() {
     .map(|[x, y]| edge_near(&model, &l, [*x, *y, 10.0]))
     .collect();
     let law = RadiusLaw::Points(vec![(0.0, 1.0), (0.5, 2.0)]);
-    let rounded = fillet_edges_variable(&mut model, &l, &top, &law, T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(top.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &l, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     let v = volume(&model, &rounded.shape, 1e-3);
     let mut constant = |r: f64| {
-        let built = ogeom_fillet::fillet_edges(&mut model, &l, &top, r, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(top.iter().cloned(), r)
+            .build(&mut model, &l, T)
+            .unwrap();
         volume(&model, &built.shape, 1e-3)
     };
     let (one, two) = (constant(1.0), constant(2.0));
@@ -1536,9 +1653,13 @@ fn a_law_whose_ball_runs_off_a_narrow_face_is_cut_off_as_the_constant_round() {
         let mut model = Model::new();
         let (solid, front) = grooved(&mut model);
         let before = volume(&model, &solid, 1e-4);
-        let built =
-            fillet_edges_variable(&mut model, &solid, std::slice::from_ref(&front), &law, T)
-                .unwrap_or_else(|e| panic!("{law:?}: {e}"));
+        let built = BlendRequest::new()
+            .chain(
+                std::slice::from_ref(&front).iter().cloned(),
+                BlendSection::RoundLaw(law.clone()),
+            )
+            .build(&mut model, &solid, T)
+            .unwrap_or_else(|e| panic!("{law:?}: {e}"));
         valid(&model, &built.shape);
         let taken = before - volume(&model, &built.shape, 1e-4);
         let expected = along(&radius);
@@ -1553,15 +1674,17 @@ fn a_law_whose_ball_runs_off_a_narrow_face_is_cut_off_as_the_constant_round() {
     let mut model = Model::new();
     let (solid, front) = grooved(&mut model);
     let before = volume(&model, &solid, 1e-4);
-    let level = fillet_edges_variable(
-        &mut model,
-        &solid,
-        std::slice::from_ref(&front),
-        &linear(2.0, 2.0),
-        T,
-    )
-    .unwrap();
-    let constant = fillet_edge(&mut model, &solid, &front, 2.0, T).unwrap();
+    let level = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&front).iter().cloned(),
+            BlendSection::RoundLaw(linear(2.0, 2.0).clone()),
+        )
+        .build(&mut model, &solid, T)
+        .unwrap();
+    let constant = BlendRequest::new()
+        .round([front.clone()], 2.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let (a, b) = (
         volume(&model, &level.shape, 1e-4),
         volume(&model, &constant.shape, 1e-4),
@@ -1608,18 +1731,31 @@ fn a_law_whose_ball_runs_off_a_narrow_face_into_the_material_is_refused_by_name(
             end: 2.5,
         },
     ] {
-        says(fillet_edges_variable(
-            &mut model,
-            &stepped,
-            std::slice::from_ref(&front),
-            &law,
-            T,
-        ));
+        says(
+            BlendRequest::new()
+                .chain(
+                    std::slice::from_ref(&front).iter().cloned(),
+                    BlendSection::RoundLaw(law.clone()),
+                )
+                .build(&mut model, &stepped, T),
+        );
     }
-    says(fillet_edge_variable(
-        &mut model, &stepped, &front, 0.3, 2.0, T,
-    ));
-    says(fillet_edge(&mut model, &stepped, &front, 1.5, T));
+    says(
+        BlendRequest::new()
+            .edge(
+                front.clone(),
+                BlendSection::RoundLaw(RadiusLaw::Linear {
+                    start: 0.3,
+                    end: 2.0,
+                }),
+            )
+            .build(&mut model, &stepped, T),
+    );
+    says(
+        BlendRequest::new()
+            .round([front.clone()], 1.5)
+            .build(&mut model, &stepped, T),
+    );
 }
 
 /// A block with its front top edge bevelled 0.3 back, the bevel a strip
@@ -1637,29 +1773,29 @@ fn a_law_takes_a_narrow_strip_beside_its_edge_off_whole() {
         .unwrap()
         .shape;
     let top_front = edge_near(&model, &plain, [10.0, 0.0, 10.0]);
-    let bevelled = ogeom_fillet::chamfer_edge(&mut model, &plain, &top_front, 0.3, T)
+    let bevelled = ogeom_fillet::BlendRequest::new()
+        .chamfer([top_front.clone()], 0.3)
+        .build(&mut model, &plain, T)
         .unwrap()
         .shape;
     let beside = edge_near(&model, &bevelled, [10.0, 0.0, 9.7]);
     // From 1.2 the ball no longer sits on the bevel, whose width is 0.424
     // against a setback of 0.414 r.
     let high_hump = RadiusLaw::Points(vec![(0.0, 1.2), (0.5, 2.0), (1.0, 1.2)]);
-    let plain_round = fillet_edges_variable(
-        &mut model,
-        &plain,
-        std::slice::from_ref(&top_front),
-        &high_hump,
-        T,
-    )
-    .unwrap();
-    let bevel_round = fillet_edges_variable(
-        &mut model,
-        &bevelled,
-        std::slice::from_ref(&beside),
-        &high_hump,
-        T,
-    )
-    .unwrap();
+    let plain_round = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&top_front).iter().cloned(),
+            BlendSection::RoundLaw(high_hump.clone()),
+        )
+        .build(&mut model, &plain, T)
+        .unwrap();
+    let bevel_round = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&beside).iter().cloned(),
+            BlendSection::RoundLaw(high_hump.clone()),
+        )
+        .build(&mut model, &bevelled, T)
+        .unwrap();
     valid(&model, &bevel_round.shape);
     let (a, b) = (
         volume(&model, &plain_round.shape, 1e-3),
@@ -1669,8 +1805,26 @@ fn a_law_takes_a_narrow_strip_beside_its_edge_off_whole() {
         (a - b).abs() < 1e-4,
         "the plain round takes {a}, the bevelled {b}"
     );
-    let plain_linear = fillet_edge_variable(&mut model, &plain, &top_front, 1.2, 2.0, T).unwrap();
-    let bevel_linear = fillet_edge_variable(&mut model, &bevelled, &beside, 1.2, 2.0, T).unwrap();
+    let plain_linear = BlendRequest::new()
+        .edge(
+            top_front.clone(),
+            BlendSection::RoundLaw(RadiusLaw::Linear {
+                start: 1.2,
+                end: 2.0,
+            }),
+        )
+        .build(&mut model, &plain, T)
+        .unwrap();
+    let bevel_linear = BlendRequest::new()
+        .edge(
+            beside.clone(),
+            BlendSection::RoundLaw(RadiusLaw::Linear {
+                start: 1.2,
+                end: 2.0,
+            }),
+        )
+        .build(&mut model, &bevelled, T)
+        .unwrap();
     valid(&model, &bevel_linear.shape);
     let (a, b) = (
         volume(&model, &plain_linear.shape, 1e-3),
@@ -1691,7 +1845,9 @@ fn bevelled_block(model: &mut Model) -> (Shape, Shape) {
         .unwrap()
         .shape;
     let top_front = edge_near(model, &plain, [10.0, 0.0, 10.0]);
-    let bevelled = ogeom_fillet::chamfer_edge(model, &plain, &top_front, 0.3, T)
+    let bevelled = ogeom_fillet::BlendRequest::new()
+        .chamfer([top_front.clone()], 0.3)
+        .build(model, &plain, T)
         .unwrap()
         .shape;
     let beside = edge_near(model, &bevelled, [10.0, 0.0, 9.7]);
@@ -1704,16 +1860,18 @@ fn bevelled_block(model: &mut Model) -> (Shape, Shape) {
 fn raised_beyond_constant(r: f64, raise: f64) -> f64 {
     let mut model = Model::new();
     let (bevelled, beside) = bevelled_block(&mut model);
-    let constant = fillet_edge(&mut model, &bevelled, &beside, r, T).unwrap();
+    let constant = BlendRequest::new()
+        .round([beside.clone()], r)
+        .build(&mut model, &bevelled, T)
+        .unwrap();
     let law = RadiusLaw::Points(vec![(0.0, r), (0.5, r + raise), (1.0, r)]);
-    let lawful = fillet_edges_variable(
-        &mut model,
-        &bevelled,
-        std::slice::from_ref(&beside),
-        &law,
-        T,
-    )
-    .unwrap();
+    let lawful = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&beside).iter().cloned(),
+            BlendSection::RoundLaw(law.clone()),
+        )
+        .build(&mut model, &bevelled, T)
+        .unwrap();
     valid(&model, &lawful.shape);
     volume(&model, &constant.shape, 1e-3) - volume(&model, &lawful.shape, 1e-3)
 }
@@ -1745,9 +1903,24 @@ fn a_law_whose_ball_sits_on_a_narrow_strip_rounds_the_edge_beside_it() {
     let (bevelled, beside) = bevelled_block(&mut model);
     let given = volume(&model, &bevelled, 1e-3);
     let taken = |model: &Model, s: &Shape| given - volume(model, s, 1e-3);
-    let low = fillet_edge(&mut model, &bevelled, &beside, 0.9, T).unwrap();
-    let high = fillet_edge(&mut model, &bevelled, &beside, 1.0, T).unwrap();
-    let linear = fillet_edge_variable(&mut model, &bevelled, &beside, 0.9, 1.0, T).unwrap();
+    let low = BlendRequest::new()
+        .round([beside.clone()], 0.9)
+        .build(&mut model, &bevelled, T)
+        .unwrap();
+    let high = BlendRequest::new()
+        .round([beside.clone()], 1.0)
+        .build(&mut model, &bevelled, T)
+        .unwrap();
+    let linear = BlendRequest::new()
+        .edge(
+            beside.clone(),
+            BlendSection::RoundLaw(RadiusLaw::Linear {
+                start: 0.9,
+                end: 1.0,
+            }),
+        )
+        .build(&mut model, &bevelled, T)
+        .unwrap();
     valid(&model, &linear.shape);
     let (low, high, linear) = (
         taken(&model, &low.shape),
@@ -1764,7 +1937,15 @@ fn a_law_whose_ball_sits_on_a_narrow_strip_rounds_the_edge_beside_it() {
 fn a_law_sitting_on_a_narrow_strip_at_one_end_and_taking_it_off_at_the_other_is_refused() {
     let mut model = Model::new();
     let (bevelled, beside) = bevelled_block(&mut model);
-    let refusal = fillet_edge_variable(&mut model, &bevelled, &beside, 1.0, 1.5, T)
+    let refusal = BlendRequest::new()
+        .edge(
+            beside.clone(),
+            BlendSection::RoundLaw(RadiusLaw::Linear {
+                start: 1.0,
+                end: 1.5,
+            }),
+        )
+        .build(&mut model, &bevelled, T)
         .map(|_| ())
         .unwrap_err()
         .to_string();
@@ -1794,7 +1975,13 @@ fn a_law_of_points_rounds_a_drum_s_ruling_turning_into_its_rim() {
         edge_near(&model, &flat, [3.0, 4.0, 5.0]),
         edge_near(&model, &flat, [-5.0, 0.0, 10.0]),
     ];
-    let rounded = fillet_edges_variable(&mut model, &flat, &chain, &hump(), T).unwrap();
+    let rounded = BlendRequest::new()
+        .chain(
+            chain.iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &flat, T)
+        .unwrap();
     valid(&model, &rounded.shape);
     // The run is the ruling and the rim's arc round the far side, from
     // (3, -4) to (3, 4): the hump reads the same either way along it, so a
@@ -1836,7 +2023,10 @@ fn a_law_of_points_rounds_a_drum_s_ruling_turning_into_its_rim() {
     // largest, as any round of the two together is.
     let given = volume(&model, &flat, 1e-3);
     let mut alone = |edge: &Shape, r: f64| {
-        let built = fillet_edge(&mut model, &flat, edge, r, T).unwrap();
+        let built = BlendRequest::new()
+            .round([edge.clone()], r)
+            .build(&mut model, &flat, T)
+            .unwrap();
         given - volume(&model, &built.shape, 1e-3)
     };
     let least = alone(&chain[1], 1.0);
@@ -1860,13 +2050,14 @@ fn a_variable_radius_refuses_by_name_what_it_does_not_round() {
         Err(e) => e.to_string(),
         Ok(_) => panic!("rounded what it should refuse"),
     };
-    let jump = refusal(fillet_edges_variable(
-        &mut model,
-        &drum,
-        std::slice::from_ref(&rim),
-        &linear,
-        T,
-    ));
+    let jump = refusal(
+        BlendRequest::new()
+            .chain(
+                std::slice::from_ref(&rim).iter().cloned(),
+                BlendSection::RoundLaw(linear.clone()),
+            )
+            .build(&mut model, &drum, T),
+    );
     assert!(
         jump.contains("jumps where a closed chain meets its start"),
         "{jump}"
@@ -1874,7 +2065,11 @@ fn a_variable_radius_refuses_by_name_what_it_does_not_round() {
 
     let (half, rim) = half_drum(&mut model);
     let two = [rim, edge_near(&model, &half, [0.0, 0.0, 10.0])];
-    let mixed = refusal(fillet_edges_variable(&mut model, &half, &two, &hump(), T));
+    let mixed = refusal(
+        BlendRequest::new()
+            .chain(two.iter().cloned(), BlendSection::RoundLaw(hump().clone()))
+            .build(&mut model, &half, T),
+    );
     assert!(
         mixed.contains("a marched band meets a straight one"),
         "{mixed}"
@@ -1891,7 +2086,14 @@ fn a_variable_radius_refuses_by_name_what_it_does_not_round() {
             "rounds nothing",
         ),
     ] {
-        let why = refusal(fillet_edges_variable(&mut model, &half, &two[..1], &law, T));
+        let why = refusal(
+            BlendRequest::new()
+                .chain(
+                    two[..1].iter().cloned(),
+                    BlendSection::RoundLaw(law.clone()),
+                )
+                .build(&mut model, &half, T),
+        );
         assert!(why.contains(says), "{why}");
     }
 }
@@ -1914,8 +2116,13 @@ fn a_law_steep_at_an_open_arc_s_end_caps_in_the_cut_it_ends_on() {
         RadiusLaw::Points(vec![(0.0, 2.0), (0.85, 2.0), (1.0, 1.0)]),
     ] {
         let (half, rim) = half_drum(&mut model);
-        let rounded =
-            fillet_edges_variable(&mut model, &half, std::slice::from_ref(&rim), &law, T).unwrap();
+        let rounded = BlendRequest::new()
+            .chain(
+                std::slice::from_ref(&rim).iter().cloned(),
+                BlendSection::RoundLaw(law.clone()),
+            )
+            .build(&mut model, &half, T)
+            .unwrap();
         valid(&model, &rounded.shape);
         let (start, ahead) = {
             let (c, (lo, hi)) = ogeom_algo::placed_edge_curve(&model, &rim, T)
@@ -1979,7 +2186,11 @@ fn a_law_steep_at_an_open_arc_s_end_caps_in_the_cut_it_ends_on() {
         let v = volume(&model, &rounded.shape, 1e-3);
         let mut constant = |r: f64| {
             let (d, e) = half_drum(&mut model);
-            let built = fillet_edge(&mut model, &d, &e, r, T).unwrap().shape;
+            let built = BlendRequest::new()
+                .round([e.clone()], r)
+                .build(&mut model, &d, T)
+                .unwrap()
+                .shape;
             volume(&model, &built, 1e-3)
         };
         let (one, two) = (constant(1.0), constant(2.0));
@@ -2048,7 +2259,12 @@ fn a_law_over_a_chain_beside_a_narrow_face_is_cut_off_across_a_tangent_junction(
     ];
     assert!(!pieces[0].is_same(&pieces[1]));
     let before = volume(&model, &solid, 1e-4);
-    let built = fillet_edges_variable(&mut model, &solid, &pieces, &rise_and_fall_law(), T)
+    let built = BlendRequest::new()
+        .chain(
+            pieces.iter().cloned(),
+            BlendSection::RoundLaw(rise_and_fall_law().clone()),
+        )
+        .build(&mut model, &solid, T)
         .unwrap_or_else(|e| panic!("{e}"));
     valid(&model, &built.shape);
     let taken = before - volume(&model, &built.shape, 1e-4);
@@ -2072,9 +2288,17 @@ fn a_law_over_a_chain_beside_a_narrow_face_is_cut_off_across_a_convex_turn() {
     let side = edge_near(&model, &solid, [20.0, 0.25, 10.0]);
     let before = volume(&model, &solid, 1e-4);
     let chain = [front, side];
-    let constant = ogeom_fillet::fillet_edges(&mut model, &solid, &chain, 1.6, T).unwrap();
+    let constant = ogeom_fillet::BlendRequest::new()
+        .round(chain.iter().cloned(), 1.6)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let corner = before - volume(&model, &constant.shape, 1e-4);
-    let built = fillet_edges_variable(&mut model, &solid, &chain, &rise_and_fall_law(), T)
+    let built = BlendRequest::new()
+        .chain(
+            chain.iter().cloned(),
+            BlendSection::RoundLaw(rise_and_fall_law().clone()),
+        )
+        .build(&mut model, &solid, T)
         .unwrap_or_else(|e| panic!("{e}"));
     valid(&model, &built.shape);
     let taken = before - volume(&model, &built.shape, 1e-4);
@@ -2097,7 +2321,12 @@ fn a_law_over_a_chain_beside_a_narrow_face_is_cut_off_across_a_convex_turn() {
         edge_near(&model, &stepped, [10.0, 0.0, 10.0]),
         edge_near(&model, &stepped, [20.0, 0.25, 10.0]),
     ];
-    let why = fillet_edges_variable(&mut model, &stepped, &chain, &rise_and_fall_law(), T)
+    let why = BlendRequest::new()
+        .chain(
+            chain.iter().cloned(),
+            BlendSection::RoundLaw(rise_and_fall_law().clone()),
+        )
+        .build(&mut model, &stepped, T)
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -2191,8 +2420,10 @@ fn a_law_round_a_marched_rim_beside_a_narrow_face_is_cut_off_as_the_constant_rou
     let mut model = Model::new();
     let (solid, rim) = ringed_drum(&mut model);
     let before = volume(&model, &solid, 1e-4);
-    let built =
-        fillet_edges_variable(&mut model, &solid, &rim, &law, T).unwrap_or_else(|e| panic!("{e}"));
+    let built = BlendRequest::new()
+        .chain(rim.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &solid, T)
+        .unwrap_or_else(|e| panic!("{e}"));
     valid(&model, &built.shape);
     let taken = before - volume(&model, &built.shape, 1e-4);
     let n = 400;
@@ -2224,7 +2455,9 @@ fn a_law_round_a_marched_rim_beside_a_narrow_face_is_cut_off_as_the_constant_rou
         .unwrap()
         .shape;
     let rim = rim_arcs(&model, &stepped);
-    let why = fillet_edges_variable(&mut model, &stepped, &rim, &law, T)
+    let why = BlendRequest::new()
+        .chain(rim.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &stepped, T)
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -2236,7 +2469,10 @@ fn a_law_round_a_marched_rim_beside_a_narrow_face_is_cut_off_as_the_constant_rou
         ogeom_algo::volume_properties(&model, &stepped, ogeom_mesh::Deflection::default(), T)
             .unwrap()
             .mass;
-    let notched = ogeom_fillet::fillet_edges(&mut model, &stepped, &rim, 1.6, T).unwrap();
+    let notched = ogeom_fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 1.6)
+        .build(&mut model, &stepped, T)
+        .unwrap();
     assert!(
         ogeom_algo::check(&model, &notched.shape, T)
             .unwrap()
@@ -2271,7 +2507,9 @@ fn a_law_round_a_rim_crossing_a_bevel_s_width_is_refused_by_name() {
         .unwrap()
         .shape;
     let rim = rim_arcs(&model, &drum);
-    let bevelled = ogeom_fillet::chamfer_edges(&mut model, &drum, &rim, 0.3, T)
+    let bevelled = ogeom_fillet::BlendRequest::new()
+        .chamfer(rim.iter().cloned(), 0.3)
+        .build(&mut model, &drum, T)
         .unwrap()
         .shape;
     let low: Vec<Shape> = explore_unique(&model, &bevelled, ShapeType::Edge)
@@ -2291,7 +2529,9 @@ fn a_law_round_a_rim_crossing_a_bevel_s_width_is_refused_by_name() {
         .collect();
     assert!(!low.is_empty());
     let law = RadiusLaw::Points(vec![(0.0, 1.0), (0.5, 1.15)]);
-    let why = fillet_edges_variable(&mut model, &bevelled, &low, &law, T)
+    let why = BlendRequest::new()
+        .chain(low.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+        .build(&mut model, &bevelled, T)
         .err()
         .map(|e| e.to_string())
         .unwrap_or_default();
@@ -2307,9 +2547,7 @@ fn a_law_round_a_rim_crossing_a_bevel_s_width_is_refused_by_name() {
 #[test]
 #[ignore = "heavy"]
 fn variable_laws_and_conic_tools_build_valid_rounds_that_delete_their_edges() {
-    use ogeom_fillet::{
-        Blend, RoundProfile, blend_edges, fillet_edge_distances, fillet_edge_distances_variable,
-    };
+    use ogeom_fillet::RoundProfile;
     let mut model = Model::new();
     let block = ogeom_algo::make_box(&mut model, at(0.0, 0.0, 0.0), (10.0, 10.0, 10.0), T)
         .unwrap()
@@ -2317,7 +2555,13 @@ fn variable_laws_and_conic_tools_build_valid_rounds_that_delete_their_edges() {
     let edge = edge_near(&model, &block, [0.0, 0.0, 5.0]);
     let face = ogeom_topo::ancestors_of(&model, &block, &edge, ShapeType::Face).unwrap()[0].clone();
     for (start, end) in [(1.0, 2.0), (2.0, 2.0)] {
-        let built = fillet_edge_variable(&mut model, &block, &edge, start, end, T).unwrap();
+        let built = BlendRequest::new()
+            .edge(
+                edge.clone(),
+                BlendSection::RoundLaw(RadiusLaw::Linear { start, end }),
+            )
+            .build(&mut model, &block, T)
+            .unwrap();
         valid(&model, &built.shape);
         assert!(built.history.is_deleted(&edge));
     }
@@ -2325,17 +2569,18 @@ fn variable_laws_and_conic_tools_build_valid_rounds_that_delete_their_edges() {
         start: 1.0,
         end: 2.0,
     };
-    let built = fillet_edge_distances_variable(
-        &mut model,
-        &block,
-        &edge,
-        &face,
-        &linear,
-        &linear,
-        RoundProfile::Elliptical,
-        T,
-    )
-    .unwrap();
+    let built = BlendRequest::new()
+        .edge(
+            edge.clone(),
+            BlendSection::DistanceLaws {
+                face: face.clone(),
+                on_face: linear.clone(),
+                on_other: linear.clone(),
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .build(&mut model, &block, T)
+        .unwrap();
     valid(&model, &built.shape);
     assert!(built.history.is_deleted(&edge));
 
@@ -2344,39 +2589,42 @@ fn variable_laws_and_conic_tools_build_valid_rounds_that_delete_their_edges() {
         .shape;
     let rim = edge_near(&model, &drum, [-5.0, 0.0, 10.0]);
     let face = ogeom_topo::ancestors_of(&model, &drum, &rim, ShapeType::Face).unwrap()[0].clone();
-    let built =
-        fillet_edges_variable(&mut model, &drum, std::slice::from_ref(&rim), &hump(), T).unwrap();
+    let built = BlendRequest::new()
+        .chain(
+            std::slice::from_ref(&rim).iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &drum, T)
+        .unwrap();
     valid(&model, &built.shape);
     assert!(built.history.is_deleted(&rim));
-    let built = fillet_edge_distances(
-        &mut model,
-        &drum,
-        &rim,
-        &face,
-        1.0,
-        2.0,
-        RoundProfile::Elliptical,
-        T,
-    )
-    .unwrap();
-    valid(&model, &built.shape);
-    assert!(built.history.is_deleted(&rim));
-    let built = blend_edges(
-        &mut model,
-        &drum,
-        &[(
+    let built = BlendRequest::new()
+        .edge(
             rim.clone(),
-            Blend::RoundDistances {
+            BlendSection::RoundDistances {
+                face: face.clone(),
+                on_face: 1.0,
+                on_other: 2.0,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .build(&mut model, &drum, T)
+        .unwrap();
+    valid(&model, &built.shape);
+    assert!(built.history.is_deleted(&rim));
+    let built = BlendRequest::new()
+        .edge(
+            rim.clone(),
+            BlendSection::RoundDistances {
                 face,
                 on_face: 1.0,
                 on_other: 2.0,
                 profile: RoundProfile::Elliptical,
             },
-        )],
-        ogeom_fillet::ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
+        )
+        .chamfer_corner(ogeom_fillet::ChamferCorner::Point)
+        .build(&mut model, &drum, T)
+        .unwrap();
     valid(&model, &built.shape);
     assert!(built.history.is_deleted(&rim));
     let away = ogeom_algo::make_box(&mut model, at(3.0, -10.0, -1.0), (10.0, 20.0, 12.0), T)
@@ -2387,10 +2635,18 @@ fn variable_laws_and_conic_tools_build_valid_rounds_that_delete_their_edges() {
         edge_near(&model, &flat, [3.0, 4.0, 5.0]),
         edge_near(&model, &flat, [-5.0, 0.0, 10.0]),
     ];
-    let built = fillet_edges_variable(&mut model, &flat, &chain, &hump(), T).unwrap();
+    let built = BlendRequest::new()
+        .chain(
+            chain.iter().cloned(),
+            BlendSection::RoundLaw(hump().clone()),
+        )
+        .build(&mut model, &flat, T)
+        .unwrap();
     valid(&model, &built.shape);
     assert!(chain.iter().all(|edge| built.history.is_deleted(edge)));
-    let why = ogeom_fillet::fillet_edges(&mut model, &block, &[], 1.0, T)
+    let why = ogeom_fillet::BlendRequest::new()
+        .round([], 1.0)
+        .build(&mut model, &block, T)
         .unwrap_err()
         .to_string();
     assert!(why.contains("a chain of no edges rounds nothing"), "{why}");

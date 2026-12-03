@@ -4,16 +4,12 @@
 //! exactly what the plain call builds, and concave bevels round a pocket
 //! floor's tangent loop and on straight edges between planes build, to the
 //! section swept along each edge (Pappus round each arc).
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, ChamferCorner, chamfer_edges_checked, chamfer_edges_cornered};
+use ogeom_fillet::{BlendRequest, Chamfer, ChamferCorner};
 use ogeom_geom::{CircleCurve, Curve, Curve3d as _, LineCurve};
 use ogeom_math::{Circle, Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -89,7 +85,12 @@ fn symmetric(edges: &[Shape], d: f64) -> Vec<(Shape, Chamfer)> {
 /// `specs` on `s` by the plain call: it builds, sound; its volume.
 fn plain(name: &str, m: &Model, s: &Shape, specs: &[(Shape, Chamfer)]) -> f64 {
     let mut m = m.clone();
-    let built = chamfer_edges_checked(&mut m, s, specs, T)
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build_checked(&mut m, s, T)
         .unwrap_or_else(|e| panic!("{name}: the plain call refused: {}", e.error));
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{name}, plain: {:?}", found.problems);
@@ -99,7 +100,13 @@ fn plain(name: &str, m: &Model, s: &Shape, specs: &[(Shape, Chamfer)]) -> f64 {
 /// `specs` on `s` with `Point` corners: it builds, sound; its volume.
 fn pointed(name: &str, m: &Model, s: &Shape, specs: &[(Shape, Chamfer)]) -> f64 {
     let mut m = m.clone();
-    let built = chamfer_edges_cornered(&mut m, s, specs, ChamferCorner::Point, T)
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, s, T)
         .unwrap_or_else(|e| panic!("{name}: Point refused: {e}"));
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{name}, Point: {:?}", found.problems);
@@ -236,10 +243,21 @@ fn edges_of_a_seamed_block_chamfer_with_point_corners_as_the_plain_call() {
             // Both calls refuse it alike (ADR 0001, amendment "a bevel stops
             // at a concave floor").
             let specs = symmetric(std::slice::from_ref(&step_back), d);
-            let plain = chamfer_edges_checked(&mut m.clone(), &s, &specs, T)
+            let plain = specs
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .build_checked(&mut m.clone(), &s, T)
                 .expect_err("the plain call refuses the step at 2")
                 .error;
-            let point = chamfer_edges_cornered(&mut m.clone(), &s, &specs, ChamferCorner::Point, T)
+            let point = specs
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Point)
+                .build(&mut m.clone(), &s, T)
                 .expect_err("Point refuses the step at 2");
             assert_eq!(plain.to_string(), point.to_string());
         } else {

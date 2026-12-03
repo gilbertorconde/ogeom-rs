@@ -3,14 +3,10 @@
 //! cell (here a 1 × 1 × 1 void) would be lost from a solid that still
 //! checks valid. Each corner that cuts a cell refuses it by name instead.
 //! The engine's corners cut no cell: there a void clear of the round stays.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Blend, Chamfer, ChamferCorner, Setbacks};
+use ogeom_fillet::{BlendSection, Chamfer, ChamferCorner, Setbacks};
 use ogeom_geom::{Continuity, Curve3d as _};
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -145,9 +141,11 @@ fn setback_corners_through_fillet_edges_with_a_void_in_a_cell_are_refused_by_nam
         })
         .collect();
     assert_eq!(block_edges.len(), 12);
-    let got =
-        ogeom_fillet::fillet_edges_cornered(&mut m, &s, &block_edges, 2.0, &[(v, even(5.0))], T);
-    refused("fillet_edges_cornered", got, &m);
+    let got = ogeom_fillet::BlendRequest::new()
+        .round(block_edges.iter().cloned(), 2.0)
+        .setback(v, even(5.0))
+        .build(&mut m, &s, T);
+    refused("rounds with a setback corner", got, &m);
 }
 
 /// The void of the three-radii corner: a cube of 0.4 at (1.7, 1.7, 8.0),
@@ -172,14 +170,26 @@ fn a_corner_of_three_radii_keeps_a_void_clear_of_its_patch() {
     let mut plain = Model::new();
     let block = boxed(&mut plain, [0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
     let edges = asked(&plain, &block);
-    let rounded = ogeom_fillet::fillet_edges_with(&mut plain, &block, &edges, T).unwrap();
+    let rounded = edges
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(&mut plain, &block, T)
+        .unwrap();
     let want = volume(&plain, &rounded.shape) - SPOT[3].powi(3);
 
     let mut m = Model::new();
     let block = boxed(&mut m, [0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
     let s = voided_sized(&mut m, &block, [SPOT[0], SPOT[1], SPOT[2]], SPOT[3]);
     let edges = asked(&m, &s);
-    let built = ogeom_fillet::fillet_edges_with(&mut m, &s, &edges, T).unwrap();
+    let built = edges
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert_eq!(
@@ -193,7 +203,7 @@ fn a_corner_of_three_radii_keeps_a_void_clear_of_its_patch() {
     assert!((got - want).abs() < 1e-9, "{got} against {want}");
 }
 
-/// The box corner at the origin of `blend_edges`' own tests, with the void
+/// The box corner at the origin of the mixed-blend tests, with the void
 /// at (2.5, 2.5, 2.5) inside the corner's cell, clear of every band and of
 /// the ball's centre.
 fn origin_corner_with_void(m: &mut Model) -> (Shape, [Shape; 3]) {
@@ -207,26 +217,32 @@ fn origin_corner_with_void(m: &mut Model) -> (Shape, [Shape; 3]) {
     (s, e)
 }
 
-/// `request`'s bevels and rounds on the voided block's corner through
-/// `blend_edges`: built, valid, the void kept as a shell of its own, and
+/// `request`'s bevels and rounds on the voided block's corner in one
+/// request: built, valid, the void kept as a shell of its own, and
 /// the same solid as the bevels' own call and the rounds' own call on what
 /// it leaves (ADR 0001, section 13, question 3: two features, so no corner
 /// cell reaches the void, which stands clear of every band).
 fn the_bevels_then_the_rounds_keep_the_void(what: &str, kinds: &[(usize, bool)]) {
     let blend_of = |round: bool| {
         if round {
-            Blend::Round(2.0)
+            BlendSection::Round(2.0)
         } else {
-            Blend::Chamfer(Chamfer::Symmetric(2.0))
+            BlendSection::Chamfer(Chamfer::Symmetric(2.0))
         }
     };
     let mut m = Model::new();
     let (s, e) = origin_corner_with_void(&mut m);
-    let request: Vec<(Shape, Blend)> = kinds
+    let request: Vec<(Shape, BlendSection)> = kinds
         .iter()
         .map(|(k, round)| (e[*k].clone(), blend_of(*round)))
         .collect();
-    let got = ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T)
+    let got = request
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
         .unwrap_or_else(|why| panic!("{what}: {why}"));
     assert!(
         ogeom_algo::check(&m, &got.shape, T).unwrap().is_valid(),
@@ -246,15 +262,26 @@ fn the_bevels_then_the_rounds_keep_the_void(what: &str, kinds: &[(usize, bool)])
         .filter(|(_, round)| !*round)
         .map(|(k, _)| (e2[*k].clone(), Chamfer::Symmetric(2.0)))
         .collect();
-    let beveled =
-        ogeom_fillet::chamfer_edges_cornered(&mut n, &s2, &bevels, ChamferCorner::Point, T)
-            .unwrap();
+    let beveled = bevels
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut n, &s2, T)
+        .unwrap();
     let rounds: Vec<(Shape, f64)> = kinds
         .iter()
         .filter(|(_, round)| *round)
         .map(|(k, _)| (beveled.history.trace(&e2[*k])[0].clone(), 2.0))
         .collect();
-    let separate = ogeom_fillet::fillet_edges_with(&mut n, &beveled.shape, &rounds, T).unwrap();
+    let separate = rounds
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(&mut n, &beveled.shape, T)
+        .unwrap();
     let volume = |m: &Model, s: &Shape| {
         ogeom_algo::volume_properties(m, s, ogeom_mesh::Deflection::default(), T)
             .unwrap()
@@ -324,8 +351,10 @@ fn a_convex_and_a_concave_round_beside_a_void_they_do_not_reach_close_the_corner
                 .collect()
         };
         let (asked, plain_asked) = (on(&own, &s), on(&own, &bracket));
-        let what = format!("fillet_edges at a signed corner, {} edges", picks.len());
-        let rounded = ogeom_fillet::fillet_edges(&mut own, &s, &asked, 2.0, T)
+        let what = format!("rounds at a signed corner, {} edges", picks.len());
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(asked.iter().cloned(), 2.0)
+            .build(&mut own, &s, T)
             .unwrap_or_else(|e| panic!("{what}: {e}"))
             .shape;
         assert!(
@@ -339,7 +368,9 @@ fn a_convex_and_a_concave_round_beside_a_void_they_do_not_reach_close_the_corner
             2,
             "{what}: the void is a shell of its own"
         );
-        let plain = ogeom_fillet::fillet_edges(&mut own, &bracket, &plain_asked, 2.0, T)
+        let plain = ogeom_fillet::BlendRequest::new()
+            .round(plain_asked.iter().cloned(), 2.0)
+            .build(&mut own, &bracket, T)
             .unwrap()
             .shape;
         let (with, without) = (volume(&own, &rounded), volume(&own, &plain));

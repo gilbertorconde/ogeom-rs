@@ -33,8 +33,7 @@ use ogeom_topo::{Model, Shape};
 pub enum RoundProfile {
     /// The ellipse tangent to each face at its distance: the circular
     /// round's section stretched along each face to that face's distance.
-    /// With equal distances it is the circular round of
-    /// [`fillet_edge`](crate::fillet_edge).
+    /// With equal distances it is the circular round of that radius.
     Elliptical,
     /// The conic tangent to each face at its distance whose middle stands
     /// the share `rho` of the way from the middle of the chord between the
@@ -147,13 +146,14 @@ pub(crate) fn conic_pieces(p: [Point; 3], w: f64) -> (Vec<Point>, f64, Vec<f64>)
 
 /// Round a straight edge between two planar faces with a band that meets
 /// `face` `on_face` from the edge and the edge's other face `on_other`
-/// from it, its section `profile` between the two contacts.
+/// from it, its section `profile` between the two contacts: the
+/// construction of a [`BlendRequest`](crate::BlendRequest) of one round of
+/// two distances alone.
 ///
 /// The band is tangent to each face along its contact line. Naming the
 /// other face with the distances swapped builds the same solid, to the
 /// bit. With equal distances the elliptical profile is the circular round
-/// [`fillet_edge`](crate::fillet_edge) builds on the edge, by the radius
-/// whose ball touches each face that far from the edge: the same call.
+/// of the radius whose ball touches each face that far from the edge.
 /// Otherwise the band is the conic arc swept along the edge, exact, and
 /// its ends are the circular round's: square caps where the edge ends at
 /// a wall, run out across a face that cuts the corner away past an end,
@@ -161,6 +161,19 @@ pub(crate) fn conic_pieces(p: [Point; 3], w: f64) -> (Vec<Point>, f64, Vec<f64>)
 ///
 /// What `solid` shares with other shapes is copied before it is worked on
 /// ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
+///
+/// A round reaching geometry other than its own two faces is handled as
+/// `overflow` says. Two equal distances of the elliptical profile are the
+/// circular round, which takes blend into round as the rounds of one
+/// radius do where the edge is a boss's whole foot rim. Every other
+/// request takes trim through alone, this construction with no option
+/// set: blend into round is not built for two different distances or a
+/// conic profile, nor hold edge and the narrow passages, so switching them
+/// on changes nothing and switching them off refuses nothing. With trim
+/// through off, a result where the round changes a face other than the
+/// edge's own and those at its ends, or carries a face on past its side
+/// over nothing, is refused by name, as is a foot blend into round would
+/// take while both are off.
 ///
 /// # Errors
 ///
@@ -170,98 +183,8 @@ pub(crate) fn conic_pieces(p: [Point; 3], w: f64) -> (Vec<Point>, f64, Vec<f64>)
 /// edge is not straight between two planes, a contact sets back past
 /// its face's side, or on a drum's ruling the section's conic crosses the
 /// drum between its contacts; with equal distances and the elliptical
-/// profile, as
-/// [`fillet_edge`](crate::fillet_edge).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the chamfer's distances' own, and the profile"
-)]
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, BlendSection::RoundDistances { .. }).build(..)`"
-)]
-pub fn fillet_edge_distances(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    on_face: f64,
-    on_other: f64,
-    profile: RoundProfile,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .edge(
-            edge.clone(),
-            crate::BlendSection::RoundDistances {
-                face: face.clone(),
-                on_face,
-                on_other,
-                profile,
-            },
-        )
-        .build(model, solid, tol)
-}
-
-/// [`fillet_edge_distances`], a round reaching geometry other than its own
-/// two faces handled as `overflow` says.
-///
-/// With [`Overflow::default`](crate::Overflow::default) this is
-/// [`fillet_edge_distances`]. Two equal distances of the elliptical
-/// profile are the circular round, which takes blend into round as
-/// [`fillet_edges_overflow`](crate::fillet_edges_overflow) does where the
-/// edge is a boss's whole foot rim. Every other request takes trim through
-/// alone, the construction [`fillet_edge_distances`] built before this
-/// option set: blend into round is not built for two different distances
-/// or a conic profile, nor hold edge and the narrow passages for this
-/// call, so switching them on changes nothing and switching them off
-/// refuses nothing. With trim through off, a result where the round
-/// changes a face other than the edge's own and those at its ends, or
-/// carries a face on past its side over nothing, is refused by name, as is
-/// a foot blend into round would take while both are off.
-///
-/// # Errors
-///
-/// As [`fillet_edge_distances`], and
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
-/// name, where the round reaches other geometry and no behaviour that is
-/// on builds it.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the chamfer's distances' own, the profile and the overflow"
-)]
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, BlendSection::RoundDistances { .. }).overflow(o).build(..)`"
-)]
-pub fn fillet_edge_distances_overflow(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    on_face: f64,
-    on_other: f64,
-    profile: RoundProfile,
-    overflow: crate::Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .edge(
-            edge.clone(),
-            crate::BlendSection::RoundDistances {
-                face: face.clone(),
-                on_face,
-                on_other,
-                profile,
-            },
-        )
-        .overflow(overflow)
-        .build(model, solid, tol)
-}
-
-/// [`fillet_edge_distances_overflow`]'s construction, which a
-/// [`BlendRequest`](crate::BlendRequest) of one round of two distances
-/// alone builds.
+/// profile, as the circular round; and, by name, where the round reaches
+/// other geometry and no behaviour that is on builds it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the chamfer's distances' own, the profile and the overflow"
@@ -297,15 +220,11 @@ pub(crate) fn distance_round(
     crate::fillet::trimmed_through(model, solid, &sized, built, overflow, tol)
 }
 
-/// [`fillet_edge_distances`]' construction, the round keeping its own
+/// [`distance_round`]'s construction, the round keeping its own
 /// surface where it reaches other geometry.
 #[allow(
     clippy::too_many_arguments,
     reason = "the chamfer's distances' own, and the profile"
-)]
-#[allow(
-    deprecated,
-    reason = "the circular round is fillet_edge's own construction"
 )]
 fn distances_as_today(
     model: &mut Model,
@@ -345,7 +264,7 @@ fn distances_as_today(
     {
         // The circular round, by the same call.
         let radius = equal_round(model, solid, edge, face, on_face, tol)?;
-        return crate::fillet_edge(model, solid, edge, radius, tol);
+        return crate::fillet::round_alone(model, solid, edge, radius, tol);
     }
     // The blend engine first, as for a round of one radius: a straight edge
     // between two planes on a solid bounded by planes.
@@ -463,7 +382,7 @@ pub(crate) fn straight_seat(
 }
 
 /// The radius of the circular round an elliptical round of `distance` on
-/// each face is, refused as [`fillet_edge_distances`] refuses the request.
+/// each face is, refused as [`distance_round`] refuses the request.
 pub(crate) fn equal_round(
     model: &Model,
     solid: &Shape,
@@ -540,7 +459,8 @@ pub(crate) fn contacts_fit(
     Ok(())
 }
 
-/// One asymmetric round of a [`blend_edges`](crate::blend_edges) request.
+/// One asymmetric round of a request of several kinds
+/// ([`mixed`](crate::blend::mixed)).
 #[derive(Clone)]
 pub(crate) struct Asymmetric {
     /// The edge.
@@ -881,80 +801,30 @@ pub(crate) fn rim_fits(
     Ok(())
 }
 
-/// The largest common scale up to `up_to` of an asymmetric round's two
-/// distances at which [`fillet_edge_distances`] on `edge` builds, the
-/// round meeting `face` `s * on_face` from the edge and the other face
-/// `s * on_other` from it, its section elliptical: every scale probed
-/// below it builds and a scale [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE)
-/// above it is refused, whatever refuses it. None where no scale leaving
-/// both distances longer than the confusion distance builds.
+/// The seat reading a largest-scale reading of a round of two distances
+/// starts from: the largest common scale up to `up_to` at which each
+/// contact of the round stays on its face, read without building a band.
 ///
-/// The seat is read first, without building a band, as
-/// [`largest_chamfer_distance`](crate::largest_chamfer_distance) reads a
-/// bevel's legs: each contact walks square to the edge, its own distance
-/// per unit of scale into its face, and the seat is where the first walk
-/// leaves its face, a confusion distance short; on a rim the cap's contact
-/// stops short of the axis. On any other seat (a curved crease, an edge
-/// along a drum's ruling) each leg walks its face's section in the plane
-/// square to the crease, as the band's own legs walk it, at stations over
-/// the edge, and the reading also stops where the faces' tangents at a
-/// station's contacts no longer meet in front of the crease: the shoulder
-/// the conic stands on, gone to infinity where a drum's leg turns until
-/// its tangent runs parallel to the other face (a quarter round a half
-/// drum, further round a drum cut beyond its axis), and on a concave
-/// crease past the other face's contact once the drum's tangent crosses
-/// that face's line beyond it. That reading only
-/// starts the search: the answer is [`blend_limit`](crate::blend_limit)'s
-/// for [`BlendSizing::RoundDistances`](crate::BlendSizing::RoundDistances)
-/// with the elliptical section, confirmed by building the round on a copy
-/// of the model at scales bracketing it; another section is read there.
+/// Each contact walks square to the edge, its own distance per unit of
+/// scale into its face, and the seat is where the first walk leaves its
+/// face, a confusion distance short; on a rim the cap's contact stops
+/// short of the axis. On any other seat (a curved crease, an edge along a
+/// drum's ruling) each leg walks its face's section in the plane square to
+/// the crease, as the band's own legs walk it, at stations over the edge,
+/// and the reading also stops where the faces' tangents at a station's
+/// contacts no longer meet in front of the crease: the shoulder the conic
+/// stands on, gone to infinity where a drum's leg turns until its tangent
+/// runs parallel to the other face (a quarter round a half drum, further
+/// round a drum cut beyond its axis), and on a concave crease past the
+/// other face's contact once the drum's tangent crosses that face's line
+/// beyond it.
 ///
 /// # Errors
 ///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
-/// `up_to` or a distance is not a usable length, and as
-/// [`fillet_edge_distances`] where the seat is refused and no scale builds.
+/// As [`distance_round`] where the seat is refused at any scale.
 #[allow(
     clippy::too_many_arguments,
-    reason = "fillet_edge_distances' own, and the bound"
-)]
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, BlendSection::RoundDistances { .. }).largest(.., Vary::Scale, ..)`"
-)]
-pub fn largest_fillet_distances(
-    model: &Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    on_face: f64,
-    on_other: f64,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    crate::BlendRequest::new()
-        .edge(
-            edge.clone(),
-            crate::BlendSection::RoundDistances {
-                face: face.clone(),
-                on_face,
-                on_other,
-                profile: RoundProfile::Elliptical,
-            },
-        )
-        .largest(model, solid, crate::Vary::Scale, up_to, tol)
-}
-
-/// The seat reading [`largest_fillet_distances`] starts from: the largest
-/// common scale up to `up_to` at which each contact of the round stays on
-/// its face, read without building a band.
-///
-/// # Errors
-///
-/// As [`fillet_edge_distances`] where the seat is refused at any scale.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "fillet_edge_distances' own, and the bound"
+    reason = "the round of two distances' own, and the bound"
 )]
 pub(crate) fn seat_fillet_distances(
     model: &Model,

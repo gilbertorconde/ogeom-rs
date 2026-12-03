@@ -1,15 +1,11 @@
 //! Asymmetric rounds: a different distance onto each face of a straight
 //! edge between two planes, the section an ellipse or a conic.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Blend, ChamferCorner, RoundProfile};
+use ogeom_fillet::{BlendSection, ChamferCorner, RoundProfile};
 use ogeom_math::{Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -182,12 +178,30 @@ fn an_elliptical_round_meets_each_face_at_its_own_distance_whichever_is_named() 
     let (s, edge, top, front) = block(&mut m);
     let (d_top, d_front) = (3.0, 1.5);
     let profile = RoundProfile::Elliptical;
-    let a =
-        ogeom_fillet::fillet_edge_distances(&mut m, &s, &edge, &top, d_top, d_front, profile, T)
-            .unwrap();
-    let b =
-        ogeom_fillet::fillet_edge_distances(&mut m, &s, &edge, &front, d_front, d_top, profile, T)
-            .unwrap();
+    let a = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: d_top,
+                on_other: d_front,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
+    let b = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: front.clone(),
+                on_face: d_front,
+                on_other: d_top,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     let exact = 4000.0 - 20.0 * corner_area(d_top, d_front, FRAC_PI_2, elliptical(FRAC_PI_2));
     let lines = [
         (Point::new(0.0, d_top, 10.0), X),
@@ -207,14 +221,30 @@ fn a_conic_round_takes_off_its_conic_segment_for_every_rho() {
         let (s, edge, top, front) = block(&mut m);
         let (d_top, d_front) = (2.0, 4.0);
         let profile = RoundProfile::Conic(rho);
-        let a = ogeom_fillet::fillet_edge_distances(
-            &mut m, &s, &edge, &top, d_top, d_front, profile, T,
-        )
-        .unwrap();
-        let b = ogeom_fillet::fillet_edge_distances(
-            &mut m, &s, &edge, &front, d_front, d_top, profile, T,
-        )
-        .unwrap();
+        let a = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: top.clone(),
+                    on_face: d_top,
+                    on_other: d_front,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
+        let b = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: front.clone(),
+                    on_face: d_front,
+                    on_other: d_top,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
         let exact = 4000.0 - 20.0 * corner_area(d_top, d_front, FRAC_PI_2, conic(rho));
         let lines = [
             (Point::new(0.0, d_top, 10.0), X),
@@ -271,12 +301,30 @@ fn a_slanted_edge_takes_the_ellipse_of_its_own_dihedral() {
     let (d_top, d_slant) = (3.0, 2.0);
     let alpha = (150.0_f64).to_radians();
     let profile = RoundProfile::Elliptical;
-    let a =
-        ogeom_fillet::fillet_edge_distances(&mut m, &s, &edge, &top, d_top, d_slant, profile, T)
-            .unwrap();
-    let b =
-        ogeom_fillet::fillet_edge_distances(&mut m, &s, &edge, &slant, d_slant, d_top, profile, T)
-            .unwrap();
+    let a = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: d_top,
+                on_other: d_slant,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
+    let b = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: slant.clone(),
+                on_face: d_slant,
+                on_other: d_top,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     let exact = 20.0 * (area - corner_area(d_top, d_slant, alpha, elliptical(alpha)));
     let down = Vector::new(
         -(30.0_f64).to_radians().cos(),
@@ -298,18 +346,22 @@ fn equal_elliptical_distances_are_the_circular_round_to_the_bit() {
     // one it is the distance times tan(alpha / 2).
     let mut m = Model::new();
     let (s, edge, top, _) = block(&mut m);
-    let asked = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        2.5,
-        2.5,
-        RoundProfile::Elliptical,
-        T,
-    )
-    .unwrap();
-    let round = ogeom_fillet::fillet_edge(&mut m, &s, &edge, 2.5, T).unwrap();
+    let asked = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: 2.5,
+                on_other: 2.5,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
+    let round = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], 2.5)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert_eq!(
         volume(&m, &asked.shape).to_bits(),
         volume(&m, &round.shape).to_bits()
@@ -320,17 +372,18 @@ fn equal_elliptical_distances_are_the_circular_round_to_the_bit() {
     let (s, edge, top, slant, _) = slanted(&mut m);
     let alpha = (150.0_f64).to_radians();
     let radius = 2.0 * alpha.sin() / (1.0 + alpha.cos());
-    let asked = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &edge,
-        &slant,
-        2.0,
-        2.0,
-        RoundProfile::Elliptical,
-        T,
-    )
-    .unwrap();
+    let asked = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: slant.clone(),
+                on_face: 2.0,
+                on_other: 2.0,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     // The elliptical call reads the radius from the faces' legs, which may
     // stand an ulp off the closed form: the same solid to the bit at one of
     // the closed form's nearest floats.
@@ -341,7 +394,10 @@ fn equal_elliptical_distances_are_the_circular_round_to_the_bit() {
     let same = [radius.next_down(), radius, radius.next_up()]
         .into_iter()
         .any(|r| {
-            let round = ogeom_fillet::fillet_edge(&mut m, &s, &edge, r, T).unwrap();
+            let round = ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], r)
+                .build(&mut m, &s, T)
+                .unwrap();
             (
                 volume(&m, &round.shape).to_bits(),
                 vertex_bits(&m, &round.shape),
@@ -358,18 +414,22 @@ fn the_conic_band_of_the_circle_s_own_weight_is_the_circular_round() {
     let rho = FRAC_1_SQRT_2 / (1.0 + FRAC_1_SQRT_2);
     let mut m = Model::new();
     let (s, edge, top, _) = block(&mut m);
-    let conic = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        2.5,
-        2.5,
-        RoundProfile::Conic(rho),
-        T,
-    )
-    .unwrap();
-    let round = ogeom_fillet::fillet_edge(&mut m, &s, &edge, 2.5, T).unwrap();
+    let conic = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: 2.5,
+                on_other: 2.5,
+                profile: RoundProfile::Conic(rho),
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
+    let round = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], 2.5)
+        .build(&mut m, &s, T)
+        .unwrap();
     let (vc, vr) = (volume(&m, &conic.shape), volume(&m, &round.shape));
     assert!(
         (vc - vr).abs() <= 1e-9 * vr,
@@ -414,14 +474,30 @@ fn a_concave_edge_fills_with_its_conic_segment_and_nothing_past_the_faces() {
         let mut m = Model::new();
         let (s, edge, floor, wall) = l_bracket(&mut m);
         let (d_floor, d_wall) = (3.0, 1.5);
-        let a = ogeom_fillet::fillet_edge_distances(
-            &mut m, &s, &edge, &floor, d_floor, d_wall, profile, T,
-        )
-        .unwrap();
-        let b = ogeom_fillet::fillet_edge_distances(
-            &mut m, &s, &edge, &wall, d_wall, d_floor, profile, T,
-        )
-        .unwrap();
+        let a = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: floor.clone(),
+                    on_face: d_floor,
+                    on_other: d_wall,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
+        let b = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: wall.clone(),
+                    on_face: d_wall,
+                    on_other: d_floor,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
         let w = match profile {
             RoundProfile::Elliptical => elliptical(FRAC_PI_2),
             RoundProfile::Conic(rho) => conic(rho),
@@ -460,7 +536,26 @@ fn a_concave_edge_fills_with_its_conic_segment_and_nothing_past_the_faces() {
 fn what_is_not_built_is_refused_by_name() {
     let mut m = Model::new();
     let (s, edge, top, front) = block(&mut m);
-    let e = ogeom_fillet::fillet_edge_distances;
+    let e = |m: &mut Model,
+             s: &Shape,
+             edge: &Shape,
+             face: &Shape,
+             on_face: f64,
+             on_other: f64,
+             profile: RoundProfile,
+             tol: Tolerances| {
+        ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                BlendSection::RoundDistances {
+                    face: face.clone(),
+                    on_face,
+                    on_other,
+                    profile,
+                },
+            )
+            .build(m, s, tol)
+    };
     let refused = |r: ogeom_core::OgeomResult<ogeom_algo::Built>, words: &str| {
         let message = r.expect_err("refused").to_string();
         assert!(message.contains(words), "{message}");
@@ -542,7 +637,7 @@ fn what_is_not_built_is_refused_by_name() {
 fn blend_edges_takes_an_asymmetric_round_beside_others_and_refuses_a_mixed_pair_beside_a_concave_sharp_edge()
  {
     let profile = RoundProfile::Conic(0.4);
-    let asked = |face: &Shape| Blend::RoundDistances {
+    let asked = |face: &Shape| BlendSection::RoundDistances {
         face: face.clone(),
         on_face: 3.0,
         on_other: 1.5,
@@ -552,16 +647,23 @@ fn blend_edges_takes_an_asymmetric_round_beside_others_and_refuses_a_mixed_pair_
     // Alone: the single-edge call.
     let mut m = Model::new();
     let (s, edge, top, _) = block(&mut m);
-    let alone = ogeom_fillet::blend_edges(
-        &mut m,
-        &s,
-        &[(edge.clone(), asked(&top))],
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
-    let single =
-        ogeom_fillet::fillet_edge_distances(&mut m, &s, &edge, &top, 3.0, 1.5, profile, T).unwrap();
+    let alone = ogeom_fillet::BlendRequest::new()
+        .edge(edge.clone(), asked(&top))
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
+        .unwrap();
+    let single = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: 3.0,
+                on_other: 1.5,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     assert_eq!(
         volume(&m, &alone.shape).to_bits(),
         volume(&m, &single.shape).to_bits()
@@ -571,17 +673,12 @@ fn blend_edges_takes_an_asymmetric_round_beside_others_and_refuses_a_mixed_pair_
     let mut m = Model::new();
     let (s, edge, top, _) = block(&mut m);
     let back = edge_where(&m, &s, |p| (p.y - 20.0).abs() < 1e-9 && p.z.abs() < 1e-9);
-    let both = ogeom_fillet::blend_edges(
-        &mut m,
-        &s,
-        &[
-            (back.clone(), Blend::Round(2.0)),
-            (edge.clone(), asked(&top)),
-        ],
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
+    let both = ogeom_fillet::BlendRequest::new()
+        .edge(back.clone(), BlendSection::Round(2.0))
+        .edge(edge.clone(), asked(&top))
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
+        .unwrap();
     let exact = 4000.0
         - 20.0 * (4.0 - core::f64::consts::PI)
         - 20.0 * corner_area(3.0, 1.5, FRAC_PI_2, conic(0.4));
@@ -616,14 +713,20 @@ fn blend_edges_takes_an_asymmetric_round_beside_others_and_refuses_a_mixed_pair_
     for request in [
         [
             (front.clone(), asked(&step_top)),
-            (back.clone(), Blend::Round(1.0)),
+            (back.clone(), BlendSection::Round(1.0)),
         ],
         [
-            (front.clone(), Blend::Round(1.0)),
+            (front.clone(), BlendSection::Round(1.0)),
             (back.clone(), asked(&step_top)),
         ],
     ] {
-        let message = ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T)
+        let message = request
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
             .expect_err("refused")
             .to_string();
         assert!(message.contains("both cut or both fill"), "{message}");
@@ -644,38 +747,28 @@ fn equal_elliptical_distances_in_blend_edges_round_a_corner_with_other_rounds() 
     let mut m = Model::new();
     let (s, _, top, _) = block(&mut m);
     let [a, b, c] = corner_edges(&m, &s);
-    let asked = ogeom_fillet::blend_edges(
-        &mut m,
-        &s,
-        &[
-            (
-                a.clone(),
-                Blend::RoundDistances {
-                    face: top,
-                    on_face: 2.0,
-                    on_other: 2.0,
-                    profile: RoundProfile::Elliptical,
-                },
-            ),
-            (b.clone(), Blend::Round(2.0)),
-            (c.clone(), Blend::Round(2.0)),
-        ],
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
-    let rounds = ogeom_fillet::blend_edges(
-        &mut m,
-        &s,
-        &[
-            (a, Blend::Round(2.0)),
-            (b, Blend::Round(2.0)),
-            (c, Blend::Round(2.0)),
-        ],
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
+    let asked = ogeom_fillet::BlendRequest::new()
+        .edge(
+            a.clone(),
+            BlendSection::RoundDistances {
+                face: top,
+                on_face: 2.0,
+                on_other: 2.0,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .edge(b.clone(), BlendSection::Round(2.0))
+        .edge(c.clone(), BlendSection::Round(2.0))
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
+        .unwrap();
+    let rounds = ogeom_fillet::BlendRequest::new()
+        .edge(a, BlendSection::Round(2.0))
+        .edge(b, BlendSection::Round(2.0))
+        .edge(c, BlendSection::Round(2.0))
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert_eq!(
         volume(&m, &asked.shape).to_bits(),
         volume(&m, &rounds.shape).to_bits()
@@ -788,10 +881,18 @@ fn an_asymmetric_round_runs_out_along_its_wall_onto_a_ramp() {
             let want = area * length + area * centroid[0] / slope;
             let mut volumes = Vec::new();
             for (face, a, b) in [(&wall, d_wall, d_floor), (&floor, d_floor, d_wall)] {
-                let r = ogeom_fillet::fillet_edge_distances(
-                    &mut m, &prism, &edge, face, a, b, profile, T,
-                )
-                .unwrap();
+                let r = ogeom_fillet::BlendRequest::new()
+                    .edge(
+                        edge.clone(),
+                        ogeom_fillet::BlendSection::RoundDistances {
+                            face: face.clone(),
+                            on_face: a,
+                            on_other: b,
+                            profile,
+                        },
+                    )
+                    .build(&mut m, &prism, T)
+                    .unwrap();
                 let diagnosis = ogeom_algo::check(&m, &r.shape, T).unwrap();
                 assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
                 let removed = before - volume(&m, &r.shape);
@@ -840,10 +941,18 @@ fn an_asymmetric_round_running_up_under_a_roof_stops_on_it() {
             let want = area * slope.mul_add(-centroid[0], height);
             let mut volumes = Vec::new();
             for (face, a, b) in [(&end, d_end, d_side), (&side, d_side, d_end)] {
-                let r = ogeom_fillet::fillet_edge_distances(
-                    &mut m, &prism, &edge, face, a, b, profile, T,
-                )
-                .unwrap();
+                let r = ogeom_fillet::BlendRequest::new()
+                    .edge(
+                        edge.clone(),
+                        ogeom_fillet::BlendSection::RoundDistances {
+                            face: face.clone(),
+                            on_face: a,
+                            on_other: b,
+                            profile,
+                        },
+                    )
+                    .build(&mut m, &prism, T)
+                    .unwrap();
                 let diagnosis = ogeom_algo::check(&m, &r.shape, T).unwrap();
                 assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
                 let removed = before - volume(&m, &r.shape);
@@ -958,10 +1067,30 @@ fn rim_both_ways(
     axis: (f64, f64),
     rings: [(f64, f64); 2],
 ) {
-    let a =
-        ogeom_fillet::fillet_edge_distances(m, s, edge, cap, d_cap, d_wall, profile, T).unwrap();
-    let b =
-        ogeom_fillet::fillet_edge_distances(m, s, edge, wall, d_wall, d_cap, profile, T).unwrap();
+    let a = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: cap.clone(),
+                on_face: d_cap,
+                on_other: d_wall,
+                profile,
+            },
+        )
+        .build(m, s, T)
+        .unwrap();
+    let b = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: wall.clone(),
+                on_face: d_wall,
+                on_other: d_cap,
+                profile,
+            },
+        )
+        .build(m, s, T)
+        .unwrap();
     let va = rim_holds(m, &a.shape, exact, axis, rings);
     let vb = rim_holds(m, &b.shape, exact, axis, rings);
     assert_eq!(va.to_bits(), vb.to_bits(), "naming the other face first");
@@ -1131,18 +1260,22 @@ fn equal_elliptical_distances_on_a_rim_are_its_torus_round() {
         .shape;
     let rim = ring_edge(&m, &drum, (0.0, 0.0, 4.0), 5.0);
     let cap = face_at(&m, &drum, Point::new(0.0, 0.0, 4.0));
-    let asked = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &drum,
-        &rim,
-        &cap,
-        1.2,
-        1.2,
-        RoundProfile::Elliptical,
-        T,
-    )
-    .unwrap();
-    let round = ogeom_fillet::fillet_edge(&mut m, &drum, &rim, 1.2, T).unwrap();
+    let asked = ogeom_fillet::BlendRequest::new()
+        .edge(
+            rim.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: cap.clone(),
+                on_face: 1.2,
+                on_other: 1.2,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .build(&mut m, &drum, T)
+        .unwrap();
+    let round = ogeom_fillet::BlendRequest::new()
+        .round([rim.clone()], 1.2)
+        .build(&mut m, &drum, T)
+        .unwrap();
     assert_eq!(
         volume(&m, &asked.shape).to_bits(),
         volume(&m, &round.shape).to_bits()
@@ -1160,21 +1293,25 @@ fn equal_elliptical_distances_on_a_rim_are_its_torus_round() {
     let down = down / down.magnitude();
     let alpha = (-down.x).acos();
     let radius = 1.0 * alpha.sin() / (1.0 + alpha.cos());
-    let asked = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &cone,
-        &rim,
-        &wall,
-        1.0,
-        1.0,
-        RoundProfile::Elliptical,
-        T,
-    )
-    .unwrap();
+    let asked = ogeom_fillet::BlendRequest::new()
+        .edge(
+            rim.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: wall.clone(),
+                on_face: 1.0,
+                on_other: 1.0,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .build(&mut m, &cone, T)
+        .unwrap();
     // That radius is tan(alpha / 2) rounded, and the call's own reading of
     // the angle may round its last bit otherwise: the same round within
     // rounding.
-    let round = ogeom_fillet::fillet_edge(&mut m, &cone, &rim, radius, T).unwrap();
+    let round = ogeom_fillet::BlendRequest::new()
+        .round([rim.clone()], radius)
+        .build(&mut m, &cone, T)
+        .unwrap();
     let (va, vr) = (volume(&m, &asked.shape), volume(&m, &round.shape));
     assert!(
         (va - vr).abs() <= 1e-12 * vr,
@@ -1205,18 +1342,22 @@ fn the_revolved_conic_of_the_circle_s_own_weight_is_the_torus_round() {
         .shape;
     let rim = ring_edge(&m, &drum, (0.0, 0.0, 4.0), 5.0);
     let cap = face_at(&m, &drum, Point::new(0.0, 0.0, 4.0));
-    let conic = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &drum,
-        &rim,
-        &cap,
-        1.2,
-        1.2,
-        RoundProfile::Conic(rho),
-        T,
-    )
-    .unwrap();
-    let round = ogeom_fillet::fillet_edge(&mut m, &drum, &rim, 1.2, T).unwrap();
+    let conic = ogeom_fillet::BlendRequest::new()
+        .edge(
+            rim.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: cap.clone(),
+                on_face: 1.2,
+                on_other: 1.2,
+                profile: RoundProfile::Conic(rho),
+            },
+        )
+        .build(&mut m, &drum, T)
+        .unwrap();
+    let round = ogeom_fillet::BlendRequest::new()
+        .round([rim.clone()], 1.2)
+        .build(&mut m, &drum, T)
+        .unwrap();
     let (vc, vr) = (volume(&m, &conic.shape), volume(&m, &round.shape));
     assert!(
         (vc - vr).abs() <= 1e-9 * vr,
@@ -1233,7 +1374,26 @@ fn what_a_rim_does_not_build_is_refused_by_name() {
     let rim = ring_edge(&m, &drum, (0.0, 0.0, 4.0), 5.0);
     let cap = face_at(&m, &drum, Point::new(0.0, 0.0, 4.0));
     let bottom = face_at(&m, &drum, Point::new(0.0, 0.0, 0.0));
-    let e = ogeom_fillet::fillet_edge_distances;
+    let e = |m: &mut Model,
+             s: &Shape,
+             edge: &Shape,
+             face: &Shape,
+             on_face: f64,
+             on_other: f64,
+             profile: RoundProfile,
+             tol: Tolerances| {
+        ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                BlendSection::RoundDistances {
+                    face: face.clone(),
+                    on_face,
+                    on_other,
+                    profile,
+                },
+            )
+            .build(m, s, tol)
+    };
     let refused = |r: ogeom_core::OgeomResult<ogeom_algo::Built>, words: &str| {
         let message = r.expect_err("refused").to_string();
         assert!(message.contains(words), "{message}");
@@ -1296,25 +1456,20 @@ fn blend_edges_takes_an_asymmetric_rim_beside_a_round_rim() {
     let top = ring_edge(&m, &drum, (0.0, 0.0, height), radius);
     let bottom = ring_edge(&m, &drum, (0.0, 0.0, 0.0), radius);
     let cap = face_at(&m, &drum, Point::new(0.0, 0.0, height));
-    let built = ogeom_fillet::blend_edges(
-        &mut m,
-        &drum,
-        &[
-            (bottom, Blend::Round(r)),
-            (
-                top,
-                Blend::RoundDistances {
-                    face: cap,
-                    on_face: d_cap,
-                    on_other: d_wall,
-                    profile,
-                },
-            ),
-        ],
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(bottom, BlendSection::Round(r))
+        .edge(
+            top,
+            BlendSection::RoundDistances {
+                face: cap,
+                on_face: d_cap,
+                on_other: d_wall,
+                profile,
+            },
+        )
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &drum, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let (area, c) = square_corner(d_cap, d_wall, weight_of(profile));
@@ -1391,14 +1546,30 @@ fn distances_varying_linearly_take_the_integral_of_their_corners() {
     for profile in PROFILES {
         let mut m = Model::new();
         let (s, edge, top, front) = block(&mut m);
-        let x = ogeom_fillet::fillet_edge_distances_variable(
-            &mut m, &s, &edge, &top, &top_law, &front_law, profile, T,
-        )
-        .unwrap();
-        let y = ogeom_fillet::fillet_edge_distances_variable(
-            &mut m, &s, &edge, &front, &front_law, &top_law, profile, T,
-        )
-        .unwrap();
+        let x = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::DistanceLaws {
+                    face: top.clone(),
+                    on_face: top_law.clone(),
+                    on_other: front_law.clone(),
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
+        let y = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::DistanceLaws {
+                    face: front.clone(),
+                    on_face: front_law.clone(),
+                    on_other: top_law.clone(),
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
         let unit = corner_area(1.0, 1.0, FRAC_PI_2, weight_of(profile));
         let integral = a * c + (a * e + b * c) / 2.0 + b * e / 3.0;
         let exact = 4000.0 - 20.0 * unit * integral;
@@ -1460,10 +1631,18 @@ fn distances_varying_linearly_fill_a_concave_edge_with_the_integral() {
     for profile in PROFILES {
         let mut m = Model::new();
         let (s, edge, floor, _) = l_bracket(&mut m);
-        let r = ogeom_fillet::fillet_edge_distances_variable(
-            &mut m, &s, &edge, &floor, &floor_law, &wall_law, profile, T,
-        )
-        .unwrap();
+        let r = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::DistanceLaws {
+                    face: floor.clone(),
+                    on_face: floor_law.clone(),
+                    on_other: wall_law.clone(),
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&m, &r.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let unit = corner_area(1.0, 1.0, FRAC_PI_2, weight_of(profile));
@@ -1504,17 +1683,18 @@ fn a_law_of_points_passes_its_contact_through_each_point() {
     };
     let mut m = Model::new();
     let (s, edge, top, _) = block(&mut m);
-    let r = ogeom_fillet::fillet_edge_distances_variable(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        &top_law,
-        &front_law,
-        RoundProfile::Elliptical,
-        T,
-    )
-    .unwrap();
+    let r = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::DistanceLaws {
+                face: top.clone(),
+                on_face: top_law.clone(),
+                on_other: front_law.clone(),
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &r.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let found = rails(&m, &r.shape, X, 20.0);
@@ -1544,31 +1724,33 @@ fn level_laws_are_the_constant_asymmetric_round() {
     use ogeom_fillet::RadiusLaw;
     let mut m = Model::new();
     let (s, edge, top, front) = block(&mut m);
-    let level = ogeom_fillet::fillet_edge_distances_variable(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        &RadiusLaw::Linear {
-            start: 3.0,
-            end: 3.0,
-        },
-        &RadiusLaw::Points(vec![(0.5, 1.5)]),
-        RoundProfile::Conic(0.4),
-        T,
-    )
-    .unwrap();
-    let constant = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        3.0,
-        1.5,
-        RoundProfile::Conic(0.4),
-        T,
-    )
-    .unwrap();
+    let level = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::DistanceLaws {
+                face: top.clone(),
+                on_face: RadiusLaw::Linear {
+                    start: 3.0,
+                    end: 3.0,
+                },
+                on_other: RadiusLaw::Points(vec![(0.5, 1.5)]),
+                profile: RoundProfile::Conic(0.4),
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
+    let constant = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: 3.0,
+                on_other: 1.5,
+                profile: RoundProfile::Conic(0.4),
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     assert_eq!(
         volume(&m, &level.shape).to_bits(),
         volume(&m, &constant.shape).to_bits()
@@ -1583,19 +1765,20 @@ fn level_laws_are_the_constant_asymmetric_round() {
         end: 2.0,
     };
     refused(
-        ogeom_fillet::fillet_edge_distances_variable(
-            &mut m,
-            &s,
-            &edge,
-            &front,
-            &RadiusLaw::Linear {
-                start: 1.0,
-                end: 12.0,
-            },
-            &up,
-            RoundProfile::Elliptical,
-            T,
-        ),
+        ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::DistanceLaws {
+                    face: front.clone(),
+                    on_face: RadiusLaw::Linear {
+                        start: 1.0,
+                        end: 12.0,
+                    },
+                    on_other: up.clone(),
+                    profile: RoundProfile::Elliptical,
+                },
+            )
+            .build(&mut m, &s, T),
         "past that face's side",
     );
 }
@@ -1681,17 +1864,18 @@ fn distances_varying_past_an_end_not_square_run_on_level_to_it() {
         let exact = block - taken;
         let mut volumes = Vec::new();
         for (face, a, b) in [(&top, &on_top, &on_front), (&front, &on_front, &on_top)] {
-            let built = ogeom_fillet::fillet_edge_distances_variable(
-                &mut m,
-                &s,
-                &edge,
-                face,
-                a,
-                b,
-                RoundProfile::Conic(rho),
-                T,
-            )
-            .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    edge.clone(),
+                    ogeom_fillet::BlendSection::DistanceLaws {
+                        face: face.clone(),
+                        on_face: a.clone(),
+                        on_other: b.clone(),
+                        profile: RoundProfile::Conic(rho),
+                    },
+                )
+                .build(&mut m, &s, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{lean}: {:?}", diagnosis.problems);
             let v = volume(&m, &built.shape);
@@ -1742,12 +1926,30 @@ fn a_rim_arc_takes_its_conic_corner_over_its_own_turn() {
         );
         let (area, c) = square_corner(d_cap, d_wall, weight_of(profile));
         let exact = PI * radius * radius * height / 2.0 - sweep * (radius - c[0]) * area;
-        let a =
-            ogeom_fillet::fillet_edge_distances(&mut m, &s, &arc, &cap, d_cap, d_wall, profile, T)
-                .unwrap();
-        let b =
-            ogeom_fillet::fillet_edge_distances(&mut m, &s, &arc, &wall, d_wall, d_cap, profile, T)
-                .unwrap();
+        let a = ogeom_fillet::BlendRequest::new()
+            .edge(
+                arc.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: cap.clone(),
+                    on_face: d_cap,
+                    on_other: d_wall,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
+        let b = ogeom_fillet::BlendRequest::new()
+            .edge(
+                arc.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: wall.clone(),
+                    on_face: d_wall,
+                    on_other: d_cap,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
         let va = rim_holds(
             &m,
             &a.shape,
@@ -1792,7 +1994,9 @@ fn a_tangent_loop_of_asymmetric_rounds_closes_round_a_pad() {
             })
             .collect();
         assert_eq!(uprights.len(), 4);
-        let pad = ogeom_fillet::fillet_edges(&mut m, &block, &uprights, corner, T)
+        let pad = ogeom_fillet::BlendRequest::new()
+            .round(uprights.iter().cloned(), corner)
+            .build(&mut m, &block, T)
             .unwrap()
             .shape;
         let before = volume(&m, &pad);
@@ -1803,12 +2007,12 @@ fn a_tangent_loop_of_asymmetric_rounds_closes_round_a_pad() {
             8,
             "the top loop of four sides and four arcs"
         );
-        let request: Vec<(Shape, Blend)> = loop_edges
+        let request: Vec<(Shape, BlendSection)> = loop_edges
             .iter()
             .map(|e| {
                 (
                     e.clone(),
-                    Blend::RoundDistances {
+                    BlendSection::RoundDistances {
                         face: top.clone(),
                         on_face: d_top,
                         on_other: d_side,
@@ -1817,8 +2021,14 @@ fn a_tangent_loop_of_asymmetric_rounds_closes_round_a_pad() {
                 )
             })
             .collect();
-        let built =
-            ogeom_fillet::blend_edges(&mut m, &pad, &request, ChamferCorner::Point, T).unwrap();
+        let built = request
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &pad, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(
             diagnosis.is_valid(),
@@ -1877,7 +2087,9 @@ fn a_tangent_loop_of_asymmetric_rounds_fills_round_a_pocket_s_floor() {
             })
             .collect();
         assert_eq!(uprights.len(), 4, "the pocket's upright corners");
-        let rounded = ogeom_fillet::fillet_edges(&mut m, &pocket, &uprights, corner, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(uprights.iter().cloned(), corner)
+            .build(&mut m, &pocket, T)
             .unwrap()
             .shape;
         let before = volume(&m, &rounded);
@@ -1888,12 +2100,12 @@ fn a_tangent_loop_of_asymmetric_rounds_fills_round_a_pocket_s_floor() {
             8,
             "the floor loop of four sides and four arcs"
         );
-        let request: Vec<(Shape, Blend)> = loop_edges
+        let request: Vec<(Shape, BlendSection)> = loop_edges
             .iter()
             .map(|e| {
                 (
                     e.clone(),
-                    Blend::RoundDistances {
+                    BlendSection::RoundDistances {
                         face: floor.clone(),
                         on_face: d_floor,
                         on_other: d_wall,
@@ -1902,8 +2114,14 @@ fn a_tangent_loop_of_asymmetric_rounds_fills_round_a_pocket_s_floor() {
                 )
             })
             .collect();
-        let built =
-            ogeom_fillet::blend_edges(&mut m, &rounded, &request, ChamferCorner::Point, T).unwrap();
+        let built = request
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &rounded, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(
             diagnosis.is_valid(),
@@ -1937,18 +2155,20 @@ fn asymmetric_rounds_meeting_other_than_as_a_tangent_chain_are_refused() {
             (pa.x - pb.x).abs() < 1e-9 && (pa.y - pb.y).abs() < 1e-9
         })
         .collect();
-    let pad = ogeom_fillet::fillet_edges(&mut m, &block, &uprights, 3.0, T)
+    let pad = ogeom_fillet::BlendRequest::new()
+        .round(uprights.iter().cloned(), 3.0)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let top = face_at(&m, &pad, Point::new(10.0, 6.0, 4.0));
-    let request: Vec<(Shape, Blend)> = explore_unique(&m, &top, ShapeType::Edge)
+    let request: Vec<(Shape, BlendSection)> = explore_unique(&m, &top, ShapeType::Edge)
         .unwrap()
         .into_iter()
         .enumerate()
         .map(|(k, e)| {
             (
                 e,
-                Blend::RoundDistances {
+                BlendSection::RoundDistances {
                     face: top.clone(),
                     on_face: if k == 0 { 1.2 } else { 1.0 },
                     on_other: 0.6,
@@ -1957,7 +2177,13 @@ fn asymmetric_rounds_meeting_other_than_as_a_tangent_chain_are_refused() {
             )
         })
         .collect();
-    let message = ogeom_fillet::blend_edges(&mut m, &pad, &request, ChamferCorner::Point, T)
+    let message = request
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &pad, T)
         .expect_err("refused")
         .to_string();
     assert!(
@@ -2117,10 +2343,18 @@ fn an_open_spline_crease_takes_its_conic_corner_along_its_length() {
         let expected = before - area * length;
         let mut volumes = Vec::new();
         for (face, a, b) in [(&top, d_top, d_wall), (&wall, d_wall, d_top)] {
-            let built = ogeom_fillet::fillet_edge_distances(
-                &mut m, &solid, &crease, face, a, b, profile, T,
-            )
-            .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    crease.clone(),
+                    ogeom_fillet::BlendSection::RoundDistances {
+                        face: face.clone(),
+                        on_face: a,
+                        on_other: b,
+                        profile,
+                    },
+                )
+                .build(&mut m, &solid, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(
                 diagnosis.is_valid(),
@@ -2212,14 +2446,30 @@ fn a_bore_s_rim_on_a_drum_takes_a_marched_conic_band() {
         let mut m = Model::new();
         let (s, rim, drum, bore) = holed_drum(&mut m);
         let before = volume(&m, &s);
-        let a = ogeom_fillet::fillet_edge_distances(
-            &mut m, &s, &rim, &drum, d_drum, d_bore, profile, T,
-        )
-        .unwrap();
-        let b = ogeom_fillet::fillet_edge_distances(
-            &mut m, &s, &rim, &bore, d_bore, d_drum, profile, T,
-        )
-        .unwrap();
+        let a = ogeom_fillet::BlendRequest::new()
+            .edge(
+                rim.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: drum.clone(),
+                    on_face: d_drum,
+                    on_other: d_bore,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
+        let b = ogeom_fillet::BlendRequest::new()
+            .edge(
+                rim.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: bore.clone(),
+                    on_face: d_bore,
+                    on_other: d_drum,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&m, &a.shape, T).unwrap();
         assert!(
             diagnosis.is_valid(),
@@ -2234,8 +2484,10 @@ fn a_bore_s_rim_on_a_drum_takes_a_marched_conic_band() {
             on_face: d_drum,
             on_other: d_bore,
         };
-        let bevel =
-            ogeom_fillet::chamfer_edges_with(&mut m, &s, &[(rim.clone(), spec)], T).unwrap();
+        let bevel = ogeom_fillet::BlendRequest::new()
+            .edge(rim.clone(), spec)
+            .build(&mut m, &s, T)
+            .unwrap();
         let vc = volume(&m, &bevel.shape);
         assert!(
             vc < va && va < before,
@@ -2312,7 +2564,7 @@ fn patch_tangency(m: &Model, s: &Shape) -> f64 {
 /// widest band alone over its edge short of the corner.
 #[test]
 fn asymmetric_rounds_close_a_box_corner_with_rounds_and_bevels() {
-    let asym = |face: &Shape, a: f64, b: f64| Blend::RoundDistances {
+    let asym = |face: &Shape, a: f64, b: f64| BlendSection::RoundDistances {
         face: face.clone(),
         on_face: a,
         on_other: b,
@@ -2321,7 +2573,8 @@ fn asymmetric_rounds_close_a_box_corner_with_rounds_and_bevels() {
     let w = conic(0.45);
     // Each request: the blends of x, y and z, given twice, naming the
     // other face the second time; and each band's section area.
-    type Ask = fn(&[Shape; 3], bool, &dyn Fn(&Shape, f64, f64) -> Blend) -> [Blend; 3];
+    type Ask =
+        fn(&[Shape; 3], bool, &dyn Fn(&Shape, f64, f64) -> BlendSection) -> [BlendSection; 3];
     let cases: [(&str, Ask, [f64; 3]); 3] = [
         (
             "three asymmetric rounds",
@@ -2353,13 +2606,13 @@ fn asymmetric_rounds_close_a_box_corner_with_rounds_and_bevels() {
                     [
                         asym(&f[1], 1.0, 2.0),
                         asym(&f[0], 1.5, 1.0),
-                        Blend::Round(1.0),
+                        BlendSection::Round(1.0),
                     ]
                 } else {
                     [
                         asym(&f[0], 2.0, 1.0),
                         asym(&f[2], 1.0, 1.5),
-                        Blend::Round(1.0),
+                        BlendSection::Round(1.0),
                     ]
                 }
             },
@@ -2379,8 +2632,8 @@ fn asymmetric_rounds_close_a_box_corner_with_rounds_and_bevels() {
                 };
                 [
                     x,
-                    Blend::Round(1.2),
-                    Blend::Chamfer(ogeom_fillet::Chamfer::Symmetric(1.0)),
+                    BlendSection::Round(1.2),
+                    BlendSection::Chamfer(ogeom_fillet::Chamfer::Symmetric(1.0)),
                 ]
             },
             [
@@ -2397,12 +2650,19 @@ fn asymmetric_rounds_close_a_box_corner_with_rounds_and_bevels() {
             let mut m = Model::new();
             let (s, edges, faces) = box_corner(&mut m);
             let blends = ask(&faces, swap, &asym);
-            let mut request: Vec<(Shape, Blend)> = edges.iter().cloned().zip(blends).collect();
+            let mut request: Vec<(Shape, BlendSection)> =
+                edges.iter().cloned().zip(blends).collect();
             if reversed {
                 request.reverse();
             }
-            let built =
-                ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T).unwrap();
+            let built = request
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Point)
+                .build(&mut m, &s, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{name}: {:?}", diagnosis.problems);
             let tangency = patch_tangency(&m, &built.shape);
@@ -2458,21 +2718,28 @@ fn an_asymmetric_round_at_a_corner_that_is_not_convex_closes_on_one_patch() {
         let mut request = vec![
             (
                 edge,
-                Blend::RoundDistances {
+                BlendSection::RoundDistances {
                     face: floor,
                     on_face: 1.5,
                     on_other: 1.0,
                     profile: RoundProfile::Elliptical,
                 },
             ),
-            (plate, Blend::Round(1.0)),
-            (upright, Blend::Round(1.0)),
+            (plate, BlendSection::Round(1.0)),
+            (upright, BlendSection::Round(1.0)),
         ];
         if flip {
             request.reverse();
         }
         let (built, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T).unwrap()
+            request
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Point)
+                .build(&mut m, &s, T)
+                .unwrap()
         });
         assert_eq!(work.face_pairs, 0, "built with no boolean");
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
@@ -2501,35 +2768,46 @@ fn the_largest_pair_is_where_the_first_contact_leaves_its_face() {
     let mut m = Model::new();
     let (s, edge, top, _) = block(&mut m);
     let (on_top, on_front) = (4.0, 1.0);
-    let largest =
-        ogeom_fillet::largest_fillet_distances(&m, &s, &edge, &top, on_top, on_front, 100.0, T)
-            .unwrap()
-            .expect("a pair fits");
+    let largest = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: on_top,
+                on_other: on_front,
+                profile: ogeom_fillet::RoundProfile::Elliptical,
+            },
+        )
+        .largest(&m, &s, ogeom_fillet::Vary::Scale, 100.0, T)
+        .unwrap()
+        .expect("a pair fits");
     assert!(
         (largest - 20.0 / on_top).abs() <= 1e-6,
         "the box edge's largest scale {largest}"
     );
-    let built = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        largest * on_top,
-        largest * on_front,
-        profile,
-        T,
-    );
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: largest * on_top,
+                on_other: largest * on_front,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T);
     assert!(built.is_ok(), "{:?}", built.err());
-    let past = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        largest * on_top * 1.01,
-        largest * on_front * 1.01,
-        profile,
-        T,
-    );
+    let past = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: largest * on_top * 1.01,
+                on_other: largest * on_front * 1.01,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T);
     assert!(past.is_err(), "a scale past the largest is not refused");
 
     let mut m = Model::new();
@@ -2539,25 +2817,34 @@ fn the_largest_pair_is_where_the_first_contact_leaves_its_face() {
     let rim = ring_edge(&m, &drum, (0.0, 0.0, 4.0), 5.0);
     let cap = face_at(&m, &drum, Point::new(0.0, 0.0, 4.0));
     for ((on_cap, on_wall), want) in [((1.0, 2.0), 2.0), ((2.0, 0.5), 2.5)] {
-        let largest = ogeom_fillet::largest_fillet_distances(
-            &m, &drum, &rim, &cap, on_cap, on_wall, 100.0, T,
-        )
-        .unwrap()
-        .expect("a pair fits");
+        let largest = ogeom_fillet::BlendRequest::new()
+            .edge(
+                rim.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: cap.clone(),
+                    on_face: on_cap,
+                    on_other: on_wall,
+                    profile: ogeom_fillet::RoundProfile::Elliptical,
+                },
+            )
+            .largest(&m, &drum, ogeom_fillet::Vary::Scale, 100.0, T)
+            .unwrap()
+            .expect("a pair fits");
         assert!(
             (largest - want).abs() <= 1e-6,
             "the rim's largest scale {largest}, not {want}"
         );
-        let built = ogeom_fillet::fillet_edge_distances(
-            &mut m,
-            &drum,
-            &rim,
-            &cap,
-            largest * on_cap,
-            largest * on_wall,
-            profile,
-            T,
-        );
+        let built = ogeom_fillet::BlendRequest::new()
+            .edge(
+                rim.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: cap.clone(),
+                    on_face: largest * on_cap,
+                    on_other: largest * on_wall,
+                    profile,
+                },
+            )
+            .build(&mut m, &drum, T);
         assert!(built.is_ok(), "{:?}", built.err());
     }
 }
@@ -2570,15 +2857,18 @@ fn the_largest_pair_is_where_the_first_contact_leaves_its_face() {
 fn an_asymmetric_round_beside_a_disjoint_round_or_bevel_keeps_its_history() {
     let profile = RoundProfile::Conic(0.4);
     for (other, area) in [
-        (Blend::Round(2.0), 4.0 - core::f64::consts::PI),
-        (Blend::Chamfer(ogeom_fillet::Chamfer::Symmetric(2.0)), 2.0),
+        (BlendSection::Round(2.0), 4.0 - core::f64::consts::PI),
+        (
+            BlendSection::Chamfer(ogeom_fillet::Chamfer::Symmetric(2.0)),
+            2.0,
+        ),
     ] {
         let mut volumes = Vec::new();
         for reverse in [false, true] {
             let mut m = Model::new();
             let (s, edge, top, _) = block(&mut m);
             let back = edge_where(&m, &s, |p| (p.y - 20.0).abs() < 1e-9 && p.z.abs() < 1e-9);
-            let asked = Blend::RoundDistances {
+            let asked = BlendSection::RoundDistances {
                 face: top,
                 on_face: 3.0,
                 on_other: 1.5,
@@ -2588,8 +2878,14 @@ fn an_asymmetric_round_beside_a_disjoint_round_or_bevel_keeps_its_history() {
             if reverse {
                 request.reverse();
             }
-            let both =
-                ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T).unwrap();
+            let both = request
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Point)
+                .build(&mut m, &s, T)
+                .unwrap();
             let exact = 4000.0 - 20.0 * area - 20.0 * corner_area(3.0, 1.5, FRAC_PI_2, conic(0.4));
             let diagnosis = ogeom_algo::check(&m, &both.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -2620,28 +2916,41 @@ fn a_box_corner_of_mixed_blends_keeps_each_edge_s_history() {
     let mut request = vec![
         (
             edges[0].clone(),
-            Blend::RoundDistances {
+            BlendSection::RoundDistances {
                 face: faces[0].clone(),
                 on_face: 2.0,
                 on_other: 1.0,
                 profile: RoundProfile::Conic(0.45),
             },
         ),
-        (edges[1].clone(), Blend::Round(1.2)),
+        (edges[1].clone(), BlendSection::Round(1.2)),
         (
             edges[2].clone(),
-            Blend::Chamfer(ogeom_fillet::Chamfer::Symmetric(1.0)),
+            BlendSection::Chamfer(ogeom_fillet::Chamfer::Symmetric(1.0)),
         ),
     ];
-    let built = ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T).unwrap();
+    let built = request
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
+        .unwrap();
     for edge in &edges {
         assert!(built.history.is_deleted(edge));
         assert!(!built.history.generated(edge).is_empty());
     }
     let corner_only = volume(&m, &built.shape);
-    request.push((back.clone(), Blend::Round(2.0)));
-    let with_back =
-        ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T).unwrap();
+    request.push((back.clone(), BlendSection::Round(2.0)));
+    let with_back = request
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &with_back.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     for edge in edges.iter().chain([&back]) {
@@ -2666,26 +2975,21 @@ fn a_mixed_request_with_a_distance_of_nothing_is_refused_by_name() {
     let cap = face_at(&m, &drum, Point::new(0.0, 0.0, 4.0));
     for distance in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         for on_cap in [false, true] {
-            let why = ogeom_fillet::blend_edges(
-                &mut m,
-                &drum,
-                &[
-                    (bottom.clone(), Blend::Round(1.0)),
-                    (
-                        top.clone(),
-                        Blend::RoundDistances {
-                            face: cap.clone(),
-                            on_face: if on_cap { distance } else { 1.5 },
-                            on_other: if on_cap { 0.8 } else { distance },
-                            profile: RoundProfile::Conic(0.45),
-                        },
-                    ),
-                ],
-                ChamferCorner::Point,
-                T,
-            )
-            .unwrap_err()
-            .to_string();
+            let why = ogeom_fillet::BlendRequest::new()
+                .edge(bottom.clone(), BlendSection::Round(1.0))
+                .edge(
+                    top.clone(),
+                    BlendSection::RoundDistances {
+                        face: cap.clone(),
+                        on_face: if on_cap { distance } else { 1.5 },
+                        on_other: if on_cap { 0.8 } else { distance },
+                        profile: RoundProfile::Conic(0.45),
+                    },
+                )
+                .chamfer_corner(ChamferCorner::Point)
+                .build(&mut m, &drum, T)
+                .unwrap_err()
+                .to_string();
             assert!(
                 why.contains("round set back") && why.contains("rounds nothing"),
                 "{why}"
@@ -2759,8 +3063,30 @@ fn ruled_both_ways(
     profile: RoundProfile,
     exact: f64,
 ) {
-    let one = ogeom_fillet::fillet_edge_distances(m, s, edge, first, a, b, profile, T).unwrap();
-    let two = ogeom_fillet::fillet_edge_distances(m, s, edge, second, b, a, profile, T).unwrap();
+    let one = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: first.clone(),
+                on_face: a,
+                on_other: b,
+                profile,
+            },
+        )
+        .build(m, s, T)
+        .unwrap();
+    let two = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: second.clone(),
+                on_face: b,
+                on_other: a,
+                profile,
+            },
+        )
+        .build(m, s, T)
+        .unwrap();
     for built in [&one, &two] {
         let diagnosis = ogeom_algo::check(m, &built.shape, T).unwrap();
         assert!(
@@ -2866,37 +3192,48 @@ fn the_largest_pair_on_a_ruling_or_a_spline_crease_is_where_a_leg_leaves_its_fac
         (&mut m, &s, &side, &flat, (1.0, 0.5), 10.0),
         (&mut slab_m, &slab_s, &crease, &top, (0.4, 0.7), 2.0 / 0.7),
     ] {
-        let largest =
-            ogeom_fillet::largest_fillet_distances(m, s, edge, face, on_face, on_other, 100.0, T)
-                .unwrap()
-                .expect("a pair fits");
+        let largest = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: face.clone(),
+                    on_face,
+                    on_other,
+                    profile: ogeom_fillet::RoundProfile::Elliptical,
+                },
+            )
+            .largest(m, s, ogeom_fillet::Vary::Scale, 100.0, T)
+            .unwrap()
+            .expect("a pair fits");
         assert!(
             (largest - want).abs() <= 1e-4,
             "the largest scale {largest}, not {want}"
         );
-        let built = ogeom_fillet::fillet_edge_distances(
-            m,
-            s,
-            edge,
-            face,
-            largest * on_face,
-            largest * on_other,
-            profile,
-            T,
-        )
-        .unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: face.clone(),
+                    on_face: largest * on_face,
+                    on_other: largest * on_other,
+                    profile,
+                },
+            )
+            .build(m, s, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(m, &built.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-        let past = ogeom_fillet::fillet_edge_distances(
-            m,
-            s,
-            edge,
-            face,
-            largest * on_face * 1.01,
-            largest * on_other * 1.01,
-            profile,
-            T,
-        );
+        let past = ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: face.clone(),
+                    on_face: largest * on_face * 1.01,
+                    on_other: largest * on_other * 1.01,
+                    profile,
+                },
+            )
+            .build(m, s, T);
         assert!(past.is_err(), "a scale past the largest is not refused");
     }
 }
@@ -2958,17 +3295,18 @@ fn a_convex_ruling_builds_until_its_section_reaches_the_drum() {
     let profile = RoundProfile::Elliptical;
     for scale in [1.0, 1.5, 1.68, 1.69, meets * (1.0 - 2e-4)] {
         let (mut m, s, side, flat, _) = half_drum();
-        let built = ogeom_fillet::fillet_edge_distances(
-            &mut m,
-            &s,
-            &side,
-            &flat,
-            0.1 * scale,
-            scale,
-            profile,
-            T,
-        )
-        .unwrap_or_else(|e| panic!("scale {scale}: {e}"));
+        let built = ogeom_fillet::BlendRequest::new()
+            .edge(
+                side.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: flat.clone(),
+                    on_face: 0.1 * scale,
+                    on_other: scale,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap_or_else(|e| panic!("scale {scale}: {e}"));
         let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(
             diagnosis.is_valid(),
@@ -2991,18 +3329,19 @@ fn a_convex_ruling_builds_until_its_section_reaches_the_drum() {
     }
     for scale in [meets * 1.001, 1.8, 1.9085, 3.0, 5.0, 7.8] {
         let (mut m, s, side, flat, _) = half_drum();
-        let message = ogeom_fillet::fillet_edge_distances(
-            &mut m,
-            &s,
-            &side,
-            &flat,
-            0.1 * scale,
-            scale,
-            profile,
-            T,
-        )
-        .expect_err("refused")
-        .to_string();
+        let message = ogeom_fillet::BlendRequest::new()
+            .edge(
+                side.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: flat.clone(),
+                    on_face: 0.1 * scale,
+                    on_other: scale,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .expect_err("refused")
+            .to_string();
         assert!(
             message.contains("crosses the drum"),
             "scale {scale}: {message}"
@@ -3019,7 +3358,17 @@ fn a_convex_ruling_builds_until_its_section_reaches_the_drum() {
 fn the_largest_pair_on_a_convex_ruling_stops_where_its_section_reaches_the_drum() {
     let want = ruling_section_meets_drum();
     let (mut m, s, side, flat, _) = half_drum();
-    let largest = ogeom_fillet::largest_fillet_distances(&m, &s, &side, &flat, 0.1, 1.0, 100.0, T)
+    let largest = ogeom_fillet::BlendRequest::new()
+        .edge(
+            side.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: flat.clone(),
+                on_face: 0.1,
+                on_other: 1.0,
+                profile: ogeom_fillet::RoundProfile::Elliptical,
+            },
+        )
+        .largest(&m, &s, ogeom_fillet::Vary::Scale, 100.0, T)
         .unwrap()
         .expect("a pair fits");
     assert!(
@@ -3027,29 +3376,31 @@ fn the_largest_pair_on_a_convex_ruling_stops_where_its_section_reaches_the_drum(
         "the largest scale {largest}, not {want}"
     );
     let profile = RoundProfile::Elliptical;
-    let built = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &side,
-        &flat,
-        0.1 * largest,
-        largest,
-        profile,
-        T,
-    )
-    .unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(
+            side.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: flat.clone(),
+                on_face: 0.1 * largest,
+                on_other: largest,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-    let past = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &side,
-        &flat,
-        0.1 * largest * 1.01,
-        largest * 1.01,
-        profile,
-        T,
-    );
+    let past = ogeom_fillet::BlendRequest::new()
+        .edge(
+            side.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: flat.clone(),
+                on_face: 0.1 * largest * 1.01,
+                on_other: largest * 1.01,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T);
     assert!(past.is_err(), "a scale past the largest is not refused");
 }
 
@@ -3289,12 +3640,19 @@ fn integrate(top: f64, f: impl Fn(f64) -> f64) -> f64 {
 
 /// Builds `request` on `s` in its order and reversed: each valid, every
 /// edge generating its band, the same solid either way; its volume.
-fn either_order(m: &mut Model, s: &Shape, request: &[(Shape, Blend)]) -> f64 {
+fn either_order(m: &mut Model, s: &Shape, request: &[(Shape, BlendSection)]) -> f64 {
     let mut volumes = Vec::new();
     let mut reversed = request.to_vec();
     reversed.reverse();
     for asked in [request.to_vec(), reversed] {
-        let built = ogeom_fillet::blend_edges(m, s, &asked, ChamferCorner::Point, T).unwrap();
+        let built = asked
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(m, s, T)
+            .unwrap();
         let found = ogeom_algo::check(m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         for (e, _) in &asked {
@@ -3320,7 +3678,7 @@ fn either_order(m: &mut Model, s: &Shape, request: &[(Shape, Blend)]) -> f64 {
 #[test]
 fn bands_where_the_third_edge_is_left_sharp_meet_by_intersection() {
     let w = conic(0.4);
-    let asym = |face: &Shape, a: f64, b: f64| Blend::RoundDistances {
+    let asym = |face: &Shape, a: f64, b: f64| BlendSection::RoundDistances {
         face: face.clone(),
         on_face: a,
         on_other: b,
@@ -3341,7 +3699,7 @@ fn bands_where_the_third_edge_is_left_sharp_meet_by_intersection() {
     let v = either_order(
         &mut m,
         &s,
-        &[(x, asym(&top, a_top, b_front)), (z, Blend::Round(r))],
+        &[(x, asym(&top, a_top, b_front)), (z, BlendSection::Round(r))],
     );
     assert!((v - exact).abs() <= 1e-7, "volume {v} against {exact}");
 
@@ -3424,7 +3782,7 @@ fn d_shape(m: &mut Model) -> (Shape, Shape, Shape, [Shape; 3]) {
 fn an_asymmetric_round_of_a_rim_s_arc_beside_an_edge_left_sharp_meets_the_other_band_by_intersection()
  {
     let w = conic(0.4);
-    let asym = |face: &Shape, a: f64, b: f64| Blend::RoundDistances {
+    let asym = |face: &Shape, a: f64, b: f64| BlendSection::RoundDistances {
         face: face.clone(),
         on_face: a,
         on_other: b,
@@ -3484,24 +3842,19 @@ fn an_asymmetric_round_of_a_rim_s_arc_beside_an_edge_left_sharp_meets_the_other_
         &d,
         &[
             (arc.clone(), asym(&top, cap, rim_wall)),
-            (straight.clone(), Blend::Round(0.8)),
+            (straight.clone(), BlendSection::Round(0.8)),
         ],
     );
     assert!(
         (v - exact).abs() <= 1e-7,
         "round: volume {v} against {exact}"
     );
-    let again = ogeom_fillet::blend_edges(
-        &mut m,
-        &d,
-        &[
-            (arc.clone(), asym(&wall, rim_wall, cap)),
-            (straight.clone(), Blend::Round(0.8)),
-        ],
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
+    let again = ogeom_fillet::BlendRequest::new()
+        .edge(arc.clone(), asym(&wall, rim_wall, cap))
+        .edge(straight.clone(), BlendSection::Round(0.8))
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &d, T)
+        .unwrap();
     assert_eq!(
         volume(&m, &again.shape).to_bits(),
         v.to_bits(),
@@ -3523,8 +3876,14 @@ fn an_asymmetric_round_of_a_rim_s_arc_beside_an_edge_left_sharp_meets_the_other_
         "asymmetric: volume {v} against {exact}"
     );
 
-    let refused = |m: &mut Model, request: &[(Shape, Blend)], words: &str| {
-        let message = ogeom_fillet::blend_edges(m, &d, request, ChamferCorner::Point, T)
+    let refused = |m: &mut Model, request: &[(Shape, BlendSection)], words: &str| {
+        let message = request
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(m, &d, T)
             .expect_err("refused")
             .to_string();
         assert!(message.contains(words), "{message}");
@@ -3536,7 +3895,7 @@ fn an_asymmetric_round_of_a_rim_s_arc_beside_an_edge_left_sharp_meets_the_other_
         &mut m,
         &d,
         &[
-            (arc.clone(), Blend::Round(0.8)),
+            (arc.clone(), BlendSection::Round(0.8)),
             (straight.clone(), asym(&top, 0.9, 0.5)),
         ],
     );
@@ -3596,14 +3955,14 @@ fn fills_where_the_third_edge_is_left_sharp_meet_by_intersection() {
     let request = [
         (
             ex,
-            Blend::RoundDistances {
+            BlendSection::RoundDistances {
                 face: floor,
                 on_face: a_floor,
                 on_other: b_wall,
                 profile: RoundProfile::Conic(0.4),
             },
         ),
-        (ey, Blend::Round(r)),
+        (ey, BlendSection::Round(r)),
     ];
     let both = integrate(r, |u| {
         let k = conic_depth(r, r, FRAC_1_SQRT_2, u);
@@ -3629,7 +3988,7 @@ fn fills_where_the_third_edge_is_left_sharp_meet_by_intersection() {
 #[test]
 fn asymmetric_rounds_close_concave_and_mixed_corners_on_one_patch() {
     let w = conic(0.4);
-    let asym = |face: &Shape, a: f64, b: f64| Blend::RoundDistances {
+    let asym = |face: &Shape, a: f64, b: f64| BlendSection::RoundDistances {
         face: face.clone(),
         on_face: a,
         on_other: b,
@@ -3639,9 +3998,16 @@ fn asymmetric_rounds_close_concave_and_mixed_corners_on_one_patch() {
     let ring = corner_area(1.5, 1.0, FRAC_PI_2, w);
     let side = 1.5_f64;
     let cube = side.powi(3);
-    let checks = |m: &mut Model, s: &Shape, request: &[(Shape, Blend)]| -> f64 {
+    let checks = |m: &mut Model, s: &Shape, request: &[(Shape, BlendSection)]| -> f64 {
         let v = either_order(m, s, request);
-        let built = ogeom_fillet::blend_edges(m, s, request, ChamferCorner::Point, T).unwrap();
+        let built = request
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(m, s, T)
+            .unwrap();
         let tangency = patch_tangency(m, &built.shape);
         assert!(tangency <= 2e-4, "the patch meets a band at {tangency} rad");
         v
@@ -3656,8 +4022,8 @@ fn asymmetric_rounds_close_concave_and_mixed_corners_on_one_patch() {
         &s,
         &[
             (ex.clone(), asym(&floor, 1.5, 1.0)),
-            (ey.clone(), Blend::Round(1.0)),
-            (ez.clone(), Blend::Round(1.0)),
+            (ey.clone(), BlendSection::Round(1.0)),
+            (ez.clone(), BlendSection::Round(1.0)),
         ],
     );
     let near = v - 3500.0 - (ring * 8.5 + spandrel * 8.5 + spandrel * 3.5);
@@ -3685,7 +4051,14 @@ fn asymmetric_rounds_close_concave_and_mixed_corners_on_one_patch() {
         three[1].clone(),
         (ez.clone(), asym(&wall_y, 0.8, 1.2)),
     ];
-    let again = ogeom_fillet::blend_edges(&mut m, &s, &swapped, ChamferCorner::Point, T).unwrap();
+    let again = swapped
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert_eq!(
         volume(&m, &again.shape).to_bits(),
         v.to_bits(),
@@ -3705,8 +4078,8 @@ fn asymmetric_rounds_close_concave_and_mixed_corners_on_one_patch() {
         &s,
         &[
             (ez, asym(&wall_x, 1.5, 1.0)),
-            (tx, Blend::Round(1.0)),
-            (ty, Blend::Round(1.0)),
+            (tx, BlendSection::Round(1.0)),
+            (ty, BlendSection::Round(1.0)),
         ],
     );
     let near = v - 3500.0 - (ring * 3.5 - 2.0 * spandrel * 8.5);
@@ -3752,10 +4125,18 @@ fn distances_varying_round_a_rim_take_the_integral_of_their_corners() {
         let exact = PI * radius * radius * height - taken;
         let mut volumes = Vec::new();
         for (face, a, b) in [(&cap, &on_cap, &on_wall), (&wall, &on_wall, &on_cap)] {
-            let built = ogeom_fillet::fillet_edge_distances_variable(
-                &mut m, &drum, &rim, face, a, b, profile, T,
-            )
-            .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    rim.clone(),
+                    ogeom_fillet::BlendSection::DistanceLaws {
+                        face: face.clone(),
+                        on_face: a.clone(),
+                        on_other: b.clone(),
+                        profile,
+                    },
+                )
+                .build(&mut m, &drum, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(
                 diagnosis.is_valid(),
@@ -3875,10 +4256,18 @@ fn distances_varying_along_a_spline_crease_take_the_integral_of_their_corners() 
         let exact = before - taken;
         let mut volumes = Vec::new();
         for (face, a, b) in [(&flat, &flat_law, &wall_law), (&wall, &wall_law, &flat_law)] {
-            let built = ogeom_fillet::fillet_edge_distances_variable(
-                &mut m, &solid, &crease, face, a, b, profile, T,
-            )
-            .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    crease.clone(),
+                    ogeom_fillet::BlendSection::DistanceLaws {
+                        face: face.clone(),
+                        on_face: a.clone(),
+                        on_other: b.clone(),
+                        profile,
+                    },
+                )
+                .build(&mut m, &solid, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(
                 diagnosis.is_valid(),
@@ -3989,9 +4378,18 @@ fn a_concave_edge_ending_at_a_face_not_square_fills_up_to_its_plane() {
         let exact = solid + area * (length - k * c[0]);
         let mut bits = Vec::new();
         for (face, a, b) in [(&top, 1.5, 1.0), (&wall, 1.0, 1.5)] {
-            let built =
-                ogeom_fillet::fillet_edge_distances(&mut m, &s, &edge, face, a, b, profile, T)
-                    .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    edge.clone(),
+                    ogeom_fillet::BlendSection::RoundDistances {
+                        face: face.clone(),
+                        on_face: a,
+                        on_other: b,
+                        profile,
+                    },
+                )
+                .build(&mut m, &s, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{lean}: {:?}", diagnosis.problems);
             let v = volume(&m, &built.shape);
@@ -4035,10 +4433,18 @@ fn a_concave_edge_ending_at_a_face_not_square_fills_up_to_its_plane() {
         let exact = solid + added;
         let mut bits = Vec::new();
         for (face, a, b) in [(&top, &on_top, &on_wall), (&wall, &on_wall, &on_top)] {
-            let built = ogeom_fillet::fillet_edge_distances_variable(
-                &mut m, &s, &edge, face, a, b, profile, T,
-            )
-            .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    edge.clone(),
+                    ogeom_fillet::BlendSection::DistanceLaws {
+                        face: face.clone(),
+                        on_face: a.clone(),
+                        on_other: b.clone(),
+                        profile,
+                    },
+                )
+                .build(&mut m, &s, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{lean}: {:?}", diagnosis.problems);
             let v = volume(&m, &built.shape);
@@ -4185,9 +4591,18 @@ fn a_concave_edge_ending_at_a_drum_fills_up_to_the_drum() {
         let exact = solid + integrate(1.5, |u| conic_depth(1.5, 1.0, w, u) * reach(5.0 - u));
         let mut bits = Vec::new();
         for (face, a, b) in [(&top, 1.5, 1.0), (&wall, 1.0, 1.5)] {
-            let built =
-                ogeom_fillet::fillet_edge_distances(&mut m, &s, &edge, face, a, b, profile, T)
-                    .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    edge.clone(),
+                    ogeom_fillet::BlendSection::RoundDistances {
+                        face: face.clone(),
+                        on_face: a,
+                        on_other: b,
+                        profile,
+                    },
+                )
+                .build(&mut m, &s, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{out}: {:?}", diagnosis.problems);
             let v = volume(&m, &built.shape);
@@ -4239,10 +4654,18 @@ fn a_concave_edge_ending_at_a_drum_fills_up_to_the_drum() {
         let exact = solid + integrate_between(0.0, 1.0, along) + integrate_between(1.0, 2.0, along);
         let mut bits = Vec::new();
         for (face, a, b) in [(&top, &on_top, &on_wall), (&wall, &on_wall, &on_top)] {
-            let built = ogeom_fillet::fillet_edge_distances_variable(
-                &mut m, &s, &edge, face, a, b, profile, T,
-            )
-            .unwrap();
+            let built = ogeom_fillet::BlendRequest::new()
+                .edge(
+                    edge.clone(),
+                    ogeom_fillet::BlendSection::DistanceLaws {
+                        face: face.clone(),
+                        on_face: a.clone(),
+                        on_other: b.clone(),
+                        profile,
+                    },
+                )
+                .build(&mut m, &s, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{out}: {:?}", diagnosis.problems);
             let v = volume(&m, &built.shape);
@@ -4290,20 +4713,33 @@ fn a_concave_edge_ending_at_a_drum_fills_up_to_the_drum() {
             "{message}"
         );
     };
-    refused(ogeom_fillet::fillet_edge_distances(
-        &mut m, &s, &edge, &top, 1.5, 1.0, profile, T,
-    ));
+    refused(
+        ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::RoundDistances {
+                    face: top.clone(),
+                    on_face: 1.5,
+                    on_other: 1.0,
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T),
+    );
     let law = |start, end| RadiusLaw::Linear { start, end };
-    refused(ogeom_fillet::fillet_edge_distances_variable(
-        &mut m,
-        &s,
-        &edge,
-        &top,
-        &law(1.0, 2.0),
-        &law(0.5, 1.5),
-        profile,
-        T,
-    ));
+    refused(
+        ogeom_fillet::BlendRequest::new()
+            .edge(
+                edge.clone(),
+                ogeom_fillet::BlendSection::DistanceLaws {
+                    face: top.clone(),
+                    on_face: law(1.0, 2.0).clone(),
+                    on_other: law(0.5, 1.5).clone(),
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T),
+    );
 
     let (mut m, boss, ..) = half_drum();
     let plate = ogeom_algo::make_box(
@@ -4323,18 +4759,19 @@ fn a_concave_edge_ending_at_a_drum_fills_up_to_the_drum() {
     let s = ogeom_bool::fuse(&mut m, &plate, &boss, T).unwrap().shape;
     let foot = edge_where(&m, &s, |p| p.x.abs() < 1e-9 && p.z.abs() < 1e-9);
     let floor = face_at(&m, &s, Point::new(-5.0, 0.0, 0.0));
-    let message = ogeom_fillet::fillet_edge_distances_variable(
-        &mut m,
-        &s,
-        &foot,
-        &floor,
-        &law(1.0, 1.5),
-        &law(0.5, 1.0),
-        profile,
-        T,
-    )
-    .expect_err("refused")
-    .to_string();
+    let message = ogeom_fillet::BlendRequest::new()
+        .edge(
+            foot.clone(),
+            ogeom_fillet::BlendSection::DistanceLaws {
+                face: floor.clone(),
+                on_face: law(1.0, 1.5).clone(),
+                on_other: law(0.5, 1.0).clone(),
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .expect_err("refused")
+        .to_string();
     assert!(
         message.contains("does not span the fill's end"),
         "{message}"
@@ -4428,7 +4865,7 @@ fn outside_bracket_and_fill(m: &Model, shape: &Shape, fill: [f64; 2], w: f64) ->
 #[ignore = "heavy: nine corner patches and a fine mesh of each"]
 fn a_convex_and_a_concave_band_beside_an_edge_left_sharp_close_on_one_patch() {
     let w = conic(0.4);
-    let asym = |face: &Shape, a: f64, b: f64| Blend::RoundDistances {
+    let asym = |face: &Shape, a: f64, b: f64| BlendSection::RoundDistances {
         face: face.clone(),
         on_face: a,
         on_other: b,
@@ -4448,8 +4885,8 @@ fn a_convex_and_a_concave_band_beside_an_edge_left_sharp_close_on_one_patch() {
     /// the fill's legs (along the floor, up the wall) and its weight, and
     /// the widest leg.
     struct Case {
-        convex: [Blend; 2],
-        concave: [Blend; 2],
+        convex: [BlendSection; 2],
+        concave: [BlendSection; 2],
         taken: f64,
         filled: f64,
         fill: ([f64; 2], f64),
@@ -4458,14 +4895,14 @@ fn a_convex_and_a_concave_band_beside_an_edge_left_sharp_close_on_one_patch() {
     let cases = [
         Case {
             convex: [asym(&floor, 2.0, 1.0), asym(&front, 1.0, 2.0)],
-            concave: [Blend::Round(1.5), Blend::Round(1.5)],
+            concave: [BlendSection::Round(1.5), BlendSection::Round(1.5)],
             taken: corner_area(2.0, 1.0, FRAC_PI_2, w),
             filled: round(1.5),
             fill: ([1.5, 1.5], elliptical(FRAC_PI_2)),
             widest: 2.0,
         },
         Case {
-            convex: [Blend::Round(1.5), Blend::Round(1.5)],
+            convex: [BlendSection::Round(1.5), BlendSection::Round(1.5)],
             concave: [asym(&floor, 2.0, 1.0), asym(&wall, 1.0, 2.0)],
             taken: round(1.5),
             filled: corner_area(2.0, 1.0, FRAC_PI_2, w),
@@ -4496,14 +4933,27 @@ fn a_convex_and_a_concave_band_beside_an_edge_left_sharp_close_on_one_patch() {
             (front_edge.clone(), convex_other),
             (crease.clone(), concave_other),
         ];
-        let again = ogeom_fillet::blend_edges(&mut m, &s, &other, ChamferCorner::Point, T).unwrap();
+        let again = other
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
+            .unwrap();
         assert_eq!(
             volume(&m, &again.shape).to_bits(),
             v.to_bits(),
             "case {k}: naming the other faces"
         );
-        let built =
-            ogeom_fillet::blend_edges(&mut m, &s, &request, ChamferCorner::Point, T).unwrap();
+        let built = request
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
+            .unwrap();
         let tangency = tangent_but_at_the_sharp_edge(&m, &built.shape);
         assert!(
             tangency <= 2e-4,
@@ -4524,8 +4974,8 @@ fn a_convex_and_a_concave_band_beside_an_edge_left_sharp_close_on_one_patch() {
 }
 
 /// The blend a bevel names on `face`: `a` along it, `b` along the other.
-fn bevel(face: &Shape, a: f64, b: f64) -> Blend {
-    Blend::Chamfer(ogeom_fillet::Chamfer::Distances {
+fn bevel(face: &Shape, a: f64, b: f64) -> BlendSection {
+    BlendSection::Chamfer(ogeom_fillet::Chamfer::Distances {
         face: face.clone(),
         on_face: a,
         on_other: b,
@@ -4557,7 +5007,7 @@ fn a_bevel_and_an_asymmetric_round_beside_an_edge_left_sharp_meet_by_intersectio
     let exact =
         4000.0 - 20.0 * corner_area(a_top, b_front, FRAC_PI_2, w) - 20.0 * 0.5 * a_left * b_top
             + both;
-    let round = Blend::RoundDistances {
+    let round = BlendSection::RoundDistances {
         face: top.clone(),
         on_face: a_top,
         on_other: b_front,
@@ -4584,7 +5034,7 @@ fn a_bevel_and_an_asymmetric_fill_beside_an_edge_left_sharp_meet_by_intersection
     let exact =
         3500.0 + 10.0 * corner_area(a_floor, b_wall, FRAC_PI_2, w) + 10.0 * 0.5 * c_floor * d_wall
             - both;
-    let fill = Blend::RoundDistances {
+    let fill = BlendSection::RoundDistances {
         face: floor.clone(),
         on_face: a_floor,
         on_other: b_wall,
@@ -4615,7 +5065,7 @@ fn a_bevel_and_an_asymmetric_fill_beside_an_edge_left_sharp_meet_by_intersection
 fn an_asymmetric_round_and_a_bevel_of_the_other_sense_beside_an_edge_left_sharp_take_the_bevel_first()
  {
     let w = conic(0.4);
-    let asym = |face: &Shape, a: f64, b: f64| Blend::RoundDistances {
+    let asym = |face: &Shape, a: f64, b: f64| BlendSection::RoundDistances {
         face: face.clone(),
         on_face: a,
         on_other: b,
@@ -4661,7 +5111,14 @@ fn an_asymmetric_round_and_a_bevel_of_the_other_sense_beside_an_edge_left_sharp_
             (v - exact).abs() <= 1e-7,
             "case {k}: volume {v} against {exact}"
         );
-        let again = ogeom_fillet::blend_edges(&mut m, &s, &other, ChamferCorner::Point, T).unwrap();
+        let again = other
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
+            .unwrap();
         assert_eq!(
             volume(&m, &again.shape).to_bits(),
             v.to_bits(),
@@ -4679,7 +5136,9 @@ fn rounded_corner_chain(m: &mut Model) -> (Shape, [Shape; 3], Shape, f64) {
         .unwrap()
         .shape;
     let upright = edge_where(m, &block, |p| (p.x - 20.0).abs() < 1e-9 && p.y.abs() < 1e-9);
-    let s = ogeom_fillet::fillet_edge(m, &block, &upright, 3.0, T)
+    let s = ogeom_fillet::BlendRequest::new()
+        .round([upright.clone()], 3.0)
+        .build(m, &block, T)
         .unwrap()
         .shape;
     let top = face_at(m, &s, Point::new(10.0, 6.0, 4.0));
@@ -4938,10 +5397,18 @@ fn distances_varying_along_a_tangent_chain_take_the_integral_of_their_corners() 
         });
         let taken = straight(0.0, 17.0) + turned + straight(17.0 + arc, 9.0);
         let exact = before - taken;
-        let built = ogeom_fillet::fillet_edges_distances_variable(
-            &mut m, &s, &chain, &top, &on_top, &on_wall, profile, T,
-        )
-        .unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .chain(
+                chain.iter().cloned(),
+                ogeom_fillet::BlendSection::DistanceLaws {
+                    face: top.clone(),
+                    on_face: on_top.clone(),
+                    on_other: on_wall.clone(),
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(
             diagnosis.is_valid(),
@@ -5003,11 +5470,19 @@ fn distances_varying_along_a_tangent_chain_take_the_integral_of_their_corners() 
         // Naming the walls: each straight edge's wall and the drum are
         // different faces, so the chain names the top only.
         let front = face_at(&m, &s, Point::new(10.0, 0.0, 2.0));
-        let refused = ogeom_fillet::fillet_edges_distances_variable(
-            &mut m, &s, &chain, &front, &on_wall, &on_top, profile, T,
-        )
-        .expect_err("refused")
-        .to_string();
+        let refused = ogeom_fillet::BlendRequest::new()
+            .chain(
+                chain.iter().cloned(),
+                ogeom_fillet::BlendSection::DistanceLaws {
+                    face: front.clone(),
+                    on_face: on_wall.clone(),
+                    on_other: on_top.clone(),
+                    profile,
+                },
+            )
+            .build(&mut m, &s, T)
+            .expect_err("refused")
+            .to_string();
         assert!(refused.contains("beside every edge"), "{refused}");
     }
 }
@@ -5050,7 +5525,13 @@ fn a_radius_law_along_a_tangent_chain_meets_at_its_junctions_as_its_sections_do(
         start: 0.6,
         end: 1.2,
     };
-    let built = ogeom_fillet::fillet_edges_variable(&mut m, &s, &chain, &law, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chain(
+            chain.iter().cloned(),
+            ogeom_fillet::BlendSection::RoundLaw(law.clone()),
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let v = volume(&m, &built.shape);
@@ -5096,38 +5577,49 @@ fn the_largest_pair_on_a_concave_ruling_stops_where_the_shoulder_reaches_a_conta
         }
     }
     let want = 0.5 * (lo + hi);
-    let largest =
-        ogeom_fillet::largest_fillet_distances(&m, &s, &crease, &side, on_side, on_drum, 100.0, T)
-            .unwrap()
-            .expect("a pair fits");
+    let largest = ogeom_fillet::BlendRequest::new()
+        .edge(
+            crease.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: side.clone(),
+                on_face: on_side,
+                on_other: on_drum,
+                profile: ogeom_fillet::RoundProfile::Elliptical,
+            },
+        )
+        .largest(&m, &s, ogeom_fillet::Vary::Scale, 100.0, T)
+        .unwrap()
+        .expect("a pair fits");
     assert!(
         (largest - want).abs() <= 1e-4 * want,
         "the largest scale {largest}, not {want}"
     );
     let profile = RoundProfile::Elliptical;
-    let built = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &crease,
-        &side,
-        largest * on_side,
-        largest * on_drum,
-        profile,
-        T,
-    )
-    .unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(
+            crease.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: side.clone(),
+                on_face: largest * on_side,
+                on_other: largest * on_drum,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-    let past = ogeom_fillet::fillet_edge_distances(
-        &mut m,
-        &s,
-        &crease,
-        &side,
-        largest * on_side * 1.01,
-        largest * on_drum * 1.01,
-        profile,
-        T,
-    );
+    let past = ogeom_fillet::BlendRequest::new()
+        .edge(
+            crease.clone(),
+            ogeom_fillet::BlendSection::RoundDistances {
+                face: side.clone(),
+                on_face: largest * on_side * 1.01,
+                on_other: largest * on_drum * 1.01,
+                profile,
+            },
+        )
+        .build(&mut m, &s, T);
     assert!(past.is_err(), "a scale past the largest is not refused");
 }
 

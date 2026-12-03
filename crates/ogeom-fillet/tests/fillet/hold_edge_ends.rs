@@ -3,16 +3,12 @@
 //! trims it there; and the ends that stay with trim through, where the
 //! balls past the end face cannot stand or the boolean does not resolve
 //! the cut.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Overflow, fillet_edges, fillet_edges_overflow};
+use ogeom_fillet::{BlendRequest, Overflow};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
@@ -311,7 +307,10 @@ fn hold_edge_runs_the_round_on_past_a_leaning_end_on_a_drum() {
         let s = drum(&mut m, (k0, k1));
         let edge = front_edge(&m, &s);
         let before = volume(&m, &s);
-        let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+        let built = BlendRequest::new()
+            .round(edge.iter().cloned(), R)
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {
@@ -354,15 +353,27 @@ fn a_leaning_end_on_a_drum_follows_the_options() {
     let s = drum(&mut m, leans);
     let edge = front_edge(&m, &s);
     let before = volume(&m, &s);
-    let held = fillet_edges(&mut m, &s, &edge, R, T).unwrap().shape;
+    let held = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap()
+        .shape;
     let held = before - volume(&m, &held);
     let mut end_off = Overflow::default();
     end_off.hold_edge_at_end = false;
-    let same = fillet_edges_overflow(&mut m, &s, &edge, R, end_off, T).unwrap();
+    let same = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(end_off)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!((before - volume(&m, &same.shape) - held).abs() < 1e-9);
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let through = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap();
+    let through = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &through.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     for shell in explore_unique(&m, &through.shape, ShapeType::Shell).unwrap() {
@@ -383,7 +394,11 @@ fn a_leaning_end_on_a_drum_follows_the_options() {
         "cut away {got} against the reference {fine} (within {bound})"
     );
     off.trim_through = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("hold edge is off"), "{err}");
 }
 
@@ -475,8 +490,15 @@ fn as_with_hold_edge_off(m: &mut Model, s: &Shape) {
     let edge = front_edge(m, s);
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let on = fillet_edges(m, s, &edge, R, T).map(|b| volume(m, &b.shape));
-    let without = fillet_edges_overflow(m, s, &edge, R, off, T).map(|b| volume(m, &b.shape));
+    let on = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(m, s, T)
+        .map(|b| volume(m, &b.shape));
+    let without = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(m, s, T)
+        .map(|b| volume(m, &b.shape));
     eprintln!("on {on:?}, off {without:?}");
     match (on, without) {
         (Ok(a), Ok(b)) => assert!((a - b).abs() < 1e-9, "{a} against {b}"),
@@ -485,7 +507,10 @@ fn as_with_hold_edge_off(m: &mut Model, s: &Shape) {
     }
     let mut neither = Overflow::default();
     neither.trim_through = false;
-    let refused = fillet_edges_overflow(m, s, &edge, R, neither, T);
+    let refused = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(neither)
+        .build(m, s, T);
     assert!(refused.is_err(), "with trim through off");
 }
 
@@ -528,12 +553,24 @@ fn a_vertex_piece_cut_by_the_end_face_follows_the_options() {
     end_off.hold_edge_at_end = false;
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let a = fillet_edges_overflow(&mut m, &s, &edge, R, end_off, T).unwrap_err();
-    let b = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let a = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(end_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
+    let b = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert_eq!(a.to_string(), b.to_string());
     assert!(a.to_string().contains("sets back"), "{a}");
     end_off.trim_through = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, end_off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(end_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("hold edge at the end is off"),
         "{err}"

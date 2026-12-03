@@ -1,10 +1,6 @@
 //! Removing a set of faces, the wound closed from the
 //! neighbours' own geometry, measured against the solids the features were
 //! cut from, not against plausibility.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::walks;
@@ -165,7 +161,9 @@ fn removing_a_chamfer_restores_the_sharp_box() {
         .unwrap()
         .shape;
     let edge = edge_near(&model, &block, Point::new(10.0, 0.0, 10.0));
-    let chamfered = ogeom::fillet::chamfer_edge(&mut model, &block, &edge, 3.0, T)
+    let chamfered = ogeom::fillet::BlendRequest::new()
+        .chamfer([edge.clone()], 3.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let before = volume(&model, &chamfered);
@@ -205,7 +203,9 @@ fn removing_a_fillet_restores_the_sharp_box() {
         .unwrap()
         .shape;
     let edge = edge_near(&model, &block, Point::new(10.0, 0.0, 10.0));
-    let filleted = ogeom::fillet::fillet_edge(&mut model, &block, &edge, 3.0, T)
+    let filleted = ogeom::fillet::BlendRequest::new()
+        .round([edge.clone()], 3.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
 
@@ -329,7 +329,9 @@ fn two_separate_fillets_remove_in_one_call() {
     let mut solid = block;
     for target in [Point::new(10.0, 5.0, 10.0), Point::new(0.0, 5.0, 0.0)] {
         let edge = edge_near(&model, &solid, target);
-        solid = ogeom::fillet::fillet_edge(&mut model, &solid, &edge, 2.0, T)
+        solid = ogeom::fillet::BlendRequest::new()
+            .round([edge.clone()], 2.0)
+            .build(&mut model, &solid, T)
             .unwrap()
             .shape;
     }
@@ -360,7 +362,7 @@ fn two_separate_fillets_remove_in_one_call() {
     );
 }
 
-/// Two blends meeting at a box corner (`fillet_edges` on two top edges,
+/// Two blends meeting at a box corner (one request of rounds on two top edges,
 /// the later band trimmed against the earlier) removed in one call: each
 /// band recovers its own crease from its side planes, the two creases meet
 /// where one pierces the other's side, that corner is one vertex for both,
@@ -373,7 +375,9 @@ fn two_meeting_fillets_remove_in_one_call() {
         .shape;
     let a = edge_near(&model, &block, Point::new(10.0, 20.0, 10.0));
     let b = edge_near(&model, &block, Point::new(20.0, 10.0, 10.0));
-    let met = ogeom::fillet::fillet_edges(&mut model, &block, &[a, b], 2.0, T)
+    let met = ogeom::fillet::BlendRequest::new()
+        .round([a.clone(), b.clone()], 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let bands: Vec<Shape> = explore_unique(&model, &met, ShapeType::Face)
@@ -414,11 +418,15 @@ fn two_fillets_one_at_a_time_remove_in_one_call() {
         .unwrap()
         .shape;
     let a = edge_near(&model, &block, Point::new(10.0, 20.0, 10.0));
-    let first = ogeom::fillet::fillet_edge(&mut model, &block, &a, 2.0, T)
+    let first = ogeom::fillet::BlendRequest::new()
+        .round([a.clone()], 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let b = edge_near(&model, &first, Point::new(20.0, 10.0, 10.0));
-    let later = ogeom::fillet::fillet_edge(&mut model, &first, &b, 2.0, T)
+    let later = ogeom::fillet::BlendRequest::new()
+        .round([b.clone()], 2.0)
+        .build(&mut model, &first, T)
         .unwrap()
         .shape;
     let faces = explore_unique(&model, &later, ShapeType::Face).unwrap();
@@ -458,11 +466,15 @@ fn two_chamfers_meeting_at_a_corner_remove_in_one_call() {
         .unwrap()
         .shape;
     let a = edge_near(&model, &block, Point::new(10.0, 20.0, 10.0));
-    let first = ogeom::fillet::chamfer_edge(&mut model, &block, &a, 2.0, T)
+    let first = ogeom::fillet::BlendRequest::new()
+        .chamfer([a.clone()], 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let b = edge_near(&model, &first, Point::new(20.0, 10.0, 10.0));
-    let both = ogeom::fillet::chamfer_edge(&mut model, &first, &b, 2.0, T)
+    let both = ogeom::fillet::BlendRequest::new()
+        .chamfer([b.clone()], 2.0)
+        .build(&mut model, &first, T)
         .unwrap()
         .shape;
     // The second bevel runs to the first's plane and the two mitre along
@@ -594,9 +606,13 @@ fn a_rim_blend_removes_and_its_rim_comes_back() {
 
         let rim = edge_near(&model, &sharp, rim_at);
         let made = if bevel {
-            ogeom::fillet::chamfer_edge(&mut model, &sharp, &rim, r, T)
+            ogeom::fillet::BlendRequest::new()
+                .chamfer([rim.clone()], r)
+                .build(&mut model, &sharp, T)
         } else {
-            ogeom::fillet::fillet_edge(&mut model, &sharp, &rim, r, T)
+            ogeom::fillet::BlendRequest::new()
+                .round([rim.clone()], r)
+                .build(&mut model, &sharp, T)
         };
         let blended = made
             .unwrap_or_else(|e| panic!("{case} bevel {bevel}: {e}"))
@@ -737,7 +753,9 @@ fn a_tangent_chain_of_blends_removes_in_one_call() {
     let before = volume(&model, &solid);
     let rim = edges_at_height(&model, &solid, height);
     assert_eq!(rim.len(), 4, "the stadium's top rim has four edges");
-    let blended = ogeom::fillet::fillet_edges(&mut model, &solid, &rim, 1.0, T)
+    let blended = ogeom::fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
         .unwrap()
         .shape;
     let bands = faces_where(&model, &blended, |s| match s {
@@ -776,7 +794,9 @@ fn a_loop_of_four_fillets_removes_in_one_call() {
         .shape;
     let rim = edges_at_height(&model, &block, 10.0);
     assert_eq!(rim.len(), 4);
-    let blended = ogeom::fillet::fillet_edges(&mut model, &block, &rim, 2.0, T)
+    let blended = ogeom::fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let bands = faces_where(&model, &blended, |s| {

@@ -4,16 +4,12 @@
 //! jumps between them. The reference is the definition: the
 //! ball touches the front and rests on the nearest point of the top's
 //! region.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Overflow, fillet_edges, fillet_edges_overflow};
+use ogeom_fillet::{BlendRequest, Overflow};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
@@ -537,7 +533,10 @@ fn hold_edge_rolls_the_ball_round_the_vertex_where_a_held_edge_ends_case(heavy: 
     let mut m = Model::new();
     let (s, edge) = kinked(&mut m);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     holds(
         heavy,
         &m,
@@ -598,7 +597,10 @@ fn hold_edge_holds_a_vertex_piece_cut_by_the_end_face_case(heavy: bool) {
     let mut m = Model::new();
     let (s, edge) = kinked_along(&mut m, END_KINK);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let [p0, k, p1] = END_KINK;
     let on = p0.0 + (p0.1 - R) * (k.0 - p0.0) / (p0.1 - k.1);
     let (dx, dy) = (k.0 - p0.0, k.1 - p0.1);
@@ -651,12 +653,24 @@ fn a_vertex_seat_at_the_end_follows_hold_edge_at_end() {
     end_off.hold_edge_at_end = false;
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let a = fillet_edges_overflow(&mut m, &s, &edge, R, end_off, T).unwrap_err();
-    let b = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let a = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(end_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
+    let b = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert_eq!(a.to_string(), b.to_string());
     assert!(a.to_string().contains("sets back"), "{a}");
     end_off.trim_through = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, end_off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(end_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("hold edge at the end is off"),
         "{err}"
@@ -767,7 +781,10 @@ fn turns_case(heavy: bool, turn: [(f64, f64); 3], radius: f64) {
     let mut m = Model::new();
     let (s, edge) = turning_on(&mut m, turn, radius);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let [onto, arc_from, arc_to] = turn_changes(turn, radius);
     eprintln!("seat changes {onto} {arc_from} {arc_to}");
     let mid = |a: f64, b: f64| 0.5 * (a + b);
@@ -1008,7 +1025,10 @@ fn hold_edge_rests_the_ball_on_two_cliff_edges_case(heavy: bool) {
     let mut m = Model::new();
     let (s, edge) = turning_on(&mut m, WIDEN, WIDEN_SMALL);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let (c, [t0, t1], _) = rounded(WIDEN, WIDEN_SMALL);
     let (l0, l1) = ([WIDEN[0], t0], [t1, WIDEN[2]]);
     let on = onto(l0);
@@ -1099,13 +1119,21 @@ fn a_ball_on_two_cliff_edges_with_hold_edge_off_goes_to_trim_through() {
     let (s, edge) = turning_on(&mut m, WIDEN, WIDEN_SMALL);
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("builds no round of this kind"),
         "{err}"
     );
     off.trim_through = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("hold edge is off"), "{err}");
 }
 
@@ -1121,15 +1149,27 @@ fn a_chain_that_turns_at_the_end_follows_hold_edge_at_end() {
     end_off.hold_edge_at_end = false;
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let a = fillet_edges_overflow(&mut m, &s, &edge, R, end_off, T).unwrap_err();
-    let b = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let a = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(end_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
+    let b = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert_eq!(a.to_string(), b.to_string());
     assert!(
         a.to_string().contains("builds no round of this kind"),
         "{a}"
     );
     end_off.trim_through = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, end_off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(end_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("hold edge at the end is off"),
         "{err}"
@@ -1164,7 +1204,10 @@ fn hold_edge_holds_two_runs_on_one_band_case(heavy: bool) {
     let mut m = Model::new();
     let (s, edge) = two_pockets(&mut m);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     holds(
         heavy,
         &m,
@@ -1251,7 +1294,11 @@ fn hold_edge_rests_the_ball_on_a_square_pocket_s_sides_case(heavy: bool) {
     let before = volume(&m, &s);
     let mut held = Overflow::default();
     held.trim_through = false;
-    let built = fillet_edges_overflow(&mut m, &s, &edge, R, held, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(held)
+        .build(&mut m, &s, T)
+        .unwrap();
     let [p0, p1, p2, p3] = SQUARE;
     let (left, front, right) = ([p3, p0], [p0, p1], [p1, p2]);
     let (x0, f0, f1) = jump_between(left, front, (10.0, 15.0));
@@ -1333,7 +1380,10 @@ fn hold_edge_rests_the_ball_on_a_pocket_s_corners_case(heavy: bool) {
     let mut m = Model::new();
     let (s, edge) = slanted_pocket(&mut m);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let [p0, p1, p2, p3] = SLANTED;
     let (left, front, right) = ([p3, p0], [p0, p1], [p1, p2]);
     let (on, off) = (onto(left), onto(right));
@@ -1390,10 +1440,17 @@ fn a_pocket_s_corners_with_hold_edge_off_go_to_trim_through() {
     let mut m = Model::new();
     let (s, edge) = slanted_pocket(&mut m);
     let before = volume(&m, &s);
-    let held = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let held = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let mut off = Overflow::default();
     off.hold_edge = false;
-    let trimmed = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap();
+    let trimmed = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap();
     let (a, b) = (
         before - volume(&m, &held.shape),
         before - volume(&m, &trimmed.shape),
@@ -1401,7 +1458,11 @@ fn a_pocket_s_corners_with_hold_edge_off_go_to_trim_through() {
     eprintln!("held cuts {a}, trimmed through {b}");
     assert!(b > a + 1.0, "trim through cuts {b}, hold edge {a}");
     off.trim_through = false;
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("hold edge is off"), "{err}");
 }
 
@@ -1460,7 +1521,10 @@ fn hold_edge_holds_a_chain_of_edges_along_one_line_case(heavy: bool) {
     let chain = edges_where(&m, &s, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
     assert_eq!(chain.len(), 3, "the front top edge in three");
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &chain, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(chain.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     for e in &chain {
@@ -1535,7 +1599,10 @@ fn hold_edge_holds_a_band_ending_on_oblique_end_faces_case(heavy: bool) {
     let edge = edges_where(&m, &s, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
     assert_eq!(edge.len(), 1, "the front top edge");
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {
@@ -1627,7 +1694,11 @@ fn hold_edge_holds_a_canal_ending_on_an_oblique_end_face_case(canal: Canal, heav
     let before = volume(&m, &s);
     let mut held = Overflow::default();
     held.trim_through = false;
-    let built = fillet_edges_overflow(&mut m, &s, &edge, R, held, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(held)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {

@@ -6,9 +6,10 @@ use ogeom_algo::Built;
 use ogeom_core::{OgeomError, OgeomResult, Tolerances, ogeom_bail, ogeom_err};
 use ogeom_topo::{Model, Shape, ShapeType};
 
-/// [`chamfer_edges_cornered`](crate::chamfer_edges_cornered), a bevel
-/// reaching geometry other than its own two faces handled as `overflow`
-/// says.
+/// Bevels with their corners closed as `corner` says, a bevel reaching
+/// geometry other than its own two faces handled as `overflow` says: the
+/// construction of a [`BlendRequest`](crate::BlendRequest) of bevels alone
+/// under a point corner or overflow options.
 ///
 /// A flat bevel takes two of the behaviours of [`Overflow`], tried in this
 /// order:
@@ -39,7 +40,7 @@ use ogeom_topo::{Model, Shape, ShapeType};
 /// switches.
 ///
 /// With [`Overflow::default`] this is
-/// [`chamfer_edges_cornered`](crate::chamfer_edges_cornered). A behaviour
+/// [`bevels_overflow`]. A behaviour
 /// switched off passes the request to the next. With `trim_through` off, a
 /// result where a bevel changes a face other than its own edge's and those
 /// at its ends (whichever other edge of the request is seated on it), or
@@ -53,31 +54,10 @@ use ogeom_topo::{Model, Shape, ShapeType};
 ///
 /// # Errors
 ///
-/// As [`chamfer_edges_cornered`](crate::chamfer_edges_cornered), and
+/// As [`cornered_as_today`](crate::chamfer_corner::cornered_as_today), and
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, where a bevel reaches other geometry and no behaviour that is on
 /// builds it.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, spec)` per spec, then `.chamfer_corner(c).overflow(o).build(..)`"
-)]
-pub fn chamfer_edges_overflow(
-    model: &mut Model,
-    solid: &Shape,
-    specs: &[(Shape, Chamfer)],
-    corner: ChamferCorner,
-    overflow: Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::bevels(specs)
-        .chamfer_corner(corner)
-        .overflow(overflow)
-        .build(model, solid, tol)
-}
-
-/// [`chamfer_edges_overflow`]'s construction, which a
-/// [`BlendRequest`](crate::BlendRequest) of bevels alone builds under a
-/// point corner or overflow options.
 pub(crate) fn bevels_overflow(
     model: &mut Model,
     solid: &Shape,

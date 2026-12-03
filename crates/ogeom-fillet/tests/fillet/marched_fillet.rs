@@ -1,9 +1,5 @@
 //! The marched blend carried to topology: fillets on seats no closed form
 //! speaks.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -76,7 +72,10 @@ fn a_fillet_on_a_spline_edge_rides_the_marched_blend() {
         .expect("the joined part has its elliptical seat");
 
     let radius = 1.0;
-    let result = ogeom_fillet::fillet_edge(&mut model, &joined.shape, &edge, radius, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(&mut model, &joined.shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(result.history.is_deleted(&edge));
@@ -167,7 +166,10 @@ fn the_seam_of_a_branch_cylinder_gains_a_marched_fillet() {
         .expect("the joined part has its fitted seam");
 
     let radius = 1.5;
-    let result = ogeom_fillet::fillet_edge(&mut model, &joined.shape, &edge, radius, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(&mut model, &joined.shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(result.history.is_deleted(&edge));
@@ -331,7 +333,10 @@ fn two_equal_drums_blend_pinched_at_their_tangent_poles() {
     let (joined, seam) = equal_drums(&mut model, false);
     let edge = seam[0].clone();
     let radius = 1.0;
-    let result = ogeom_fillet::fillet_edge(&mut model, &joined, &edge, radius, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(&mut model, &joined, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(result.history.is_deleted(&edge));
@@ -364,7 +369,10 @@ fn the_common_of_two_equal_drums_rounds_pinched_at_its_poles() {
     let (joined, seam) = equal_drums(&mut model, true);
     let radius = 1.0;
     for edge in &seam {
-        let result = ogeom_fillet::fillet_edge(&mut model, &joined, edge, radius, T).unwrap();
+        let result = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], radius)
+            .build(&mut model, &joined, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let removed = mesh_volume(&model, &joined) - mesh_volume(&model, &result.shape);
@@ -390,10 +398,16 @@ fn pinched_bands_add_up_across_the_seam() {
     let base = mesh_volume(&model, &joined);
     let mut each = 0.0;
     for edge in &seam {
-        let one = ogeom_fillet::fillet_edge(&mut model, &joined, edge, 1.0, T).unwrap();
+        let one = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], 1.0)
+            .build(&mut model, &joined, T)
+            .unwrap();
         each += mesh_volume(&model, &one.shape) - base;
     }
-    let all = ogeom_fillet::fillet_edges(&mut model, &joined, &seam, 1.0, T).unwrap();
+    let all = ogeom_fillet::BlendRequest::new()
+        .round(seam.iter().cloned(), 1.0)
+        .build(&mut model, &joined, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &all.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let together = mesh_volume(&model, &all.shape) - base;
@@ -454,7 +468,10 @@ fn fillet_converted(
     }
     let edge = converted_edge_near(model, &converted, near, curved);
     let before = volume(model, &converted, 1e-3);
-    let result = ogeom_fillet::fillet_edge(model, &converted, &edge, radius, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(model, &converted, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(result.history.is_deleted(&edge));
@@ -619,7 +636,9 @@ fn a_tee_s_junction_loop_rounds_from_any_arc() {
     let mut volumes = Vec::new();
     for arc in &arcs {
         let mut model = model.clone();
-        let rounded = ogeom_fillet::fillet_edge(&mut model, &joined, arc, 0.1, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([arc.clone()], 0.1)
+            .build(&mut model, &joined, T)
             .unwrap()
             .shape;
         let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();
@@ -645,12 +664,17 @@ fn a_tee_s_junction_loop_rounds_as_a_chain_of_its_arcs() {
     let (mut model, joined, arcs) = tee();
     let one = {
         let mut model = model.clone();
-        let rounded = ogeom_fillet::fillet_edge(&mut model, &joined, &arcs[0], 0.1, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([arcs[0].clone()], 0.1)
+            .build(&mut model, &joined, T)
             .unwrap()
             .shape;
         volume(&model, &rounded, 1e-3)
     };
-    let chain = ogeom_fillet::fillet_edges(&mut model, &joined, &arcs, 0.1, T).unwrap();
+    let chain = ogeom_fillet::BlendRequest::new()
+        .round(arcs.iter().cloned(), 0.1)
+        .build(&mut model, &joined, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &chain.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let v = volume(&model, &chain.shape, 1e-3);
@@ -830,7 +854,9 @@ fn a_round_turning_shallowly_into_a_boss_s_rim_meets_the_rim_s_round_flush() {
         } else {
             [along_spline, along_arc]
         };
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &solid, &named, radius, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(named.iter().cloned(), radius)
+            .build(&mut model, &solid, T)
             .unwrap_or_else(|e| panic!("reversed {reversed}: {e}"))
             .shape;
         let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();
@@ -873,7 +899,9 @@ fn rounds_of_a_rib_into_a_boss_either_side_of_a_shallow_turn_are_valid_in_both_o
             } else {
                 [along_spline, along_arc]
             };
-            let rounded = ogeom_fillet::fillet_edges(&mut model, &solid, &named, radius, T)
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round(named.iter().cloned(), radius)
+                .build(&mut model, &solid, T)
                 .unwrap_or_else(|e| panic!("{degrees} degrees, reversed {reversed}: {e}"))
                 .shape;
             let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();
@@ -918,7 +946,9 @@ fn a_round_into_a_boss_turning_back_behind_its_wall_stops_at_the_crease_s_end() 
     let mut model = ogeom_topo::Model::new();
     let (solid, along_spline, _, spline) = rib_into_a_boss(&mut model, -1.3_f64.to_radians());
     let before = volume(&model, &solid, 1e-4);
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &solid, &[along_spline], radius, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([along_spline.clone()], radius)
+        .build(&mut model, &solid, T)
         .unwrap()
         .shape;
     let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();
@@ -1282,7 +1312,9 @@ fn rounds_of_a_rib_into_a_boss_take_the_union_of_each_alone() {
         let mut unions = Vec::new();
         for (named, want, what) in asked {
             let mut model = model.clone();
-            let rounded = ogeom_fillet::fillet_edges(&mut model, &solid, &named, radius, T)
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round(named.iter().cloned(), radius)
+                .build(&mut model, &solid, T)
                 .unwrap_or_else(|e| panic!("{degrees} degrees, {what}: {e}"))
                 .shape;
             let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();

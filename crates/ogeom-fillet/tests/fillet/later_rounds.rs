@@ -2,10 +2,6 @@
 //! "a later round reaching an earlier band at its end"): rounds asked one
 //! call after another, the later band running on past its end and trimmed
 //! by the earlier band's surface.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -66,7 +62,9 @@ fn a_later_round_runs_on_into_the_earlier_band_at_a_box_corner() {
         let mut solid = block.clone();
         for at in order {
             let edge = edge_near(&m, &solid, at);
-            solid = ogeom_fillet::fillet_edge(&mut m, &solid, &edge, r, T)
+            solid = ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], r)
+                .build(&mut m, &solid, T)
                 .unwrap()
                 .shape;
         }
@@ -78,7 +76,9 @@ fn a_later_round_runs_on_into_the_earlier_band_at_a_box_corner() {
             "{order:?}: {got} against {exact}"
         );
         let both = [edge_near(&m, &block, front), edge_near(&m, &block, left)];
-        let together = ogeom_fillet::fillet_edges(&mut m, &block, &both, r, T)
+        let together = ogeom_fillet::BlendRequest::new()
+            .round(both.iter().cloned(), r)
+            .build(&mut m, &block, T)
             .unwrap()
             .shape;
         let one_call = volume(&m, &together);

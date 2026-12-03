@@ -1,14 +1,11 @@
 //! A chamfer on a crease no closed form seats: where a tilted plane meets
 //! a cylinder in an ellipse, against the volume its section sweeps along
 //! the crease.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::chamfer_edges;
+
+use ogeom_fillet::BlendRequest;
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -179,7 +176,10 @@ fn a_tilted_cap_s_edge_on_a_cylinder_chamfers_to_its_swept_section() {
         })
         .expect("the cap's edge on the wall");
     let before = vol(&m, &s);
-    let built = chamfer_edges(&mut m, &s, std::slice::from_ref(&crease_edge), d, T).unwrap();
+    let built = BlendRequest::new()
+        .chamfer(std::slice::from_ref(&crease_edge).iter().cloned(), d)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(built.history.is_deleted(&crease_edge));

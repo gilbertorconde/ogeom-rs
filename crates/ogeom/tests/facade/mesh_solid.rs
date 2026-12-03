@@ -1,9 +1,5 @@
 //! A triangle mesh becomes a B-rep solid: planar faces from its coplanar
 //! regions, topology from its own connectivity, windings made to agree.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::cpu_time;
@@ -558,14 +554,18 @@ fn primitives_and_fillets_come_back_on_their_surfaces() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let one = ogeom::fillet::fillet_edges(&mut model, &block, &edges[..1], 3.0, T)
+    let one = ogeom::fillet::BlendRequest::new()
+        .round(edges[..1].iter().cloned(), 3.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (20.0, 20.0, 10.0), T)
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     for (shape, expected) in [
@@ -760,7 +760,9 @@ fn a_rounded_block_drawn_in_strips_keeps_its_fillets() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let path = format!(
@@ -785,7 +787,9 @@ fn a_coarse_mesh_keeps_its_fillets() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let drilled = drilled_block(&mut model);
@@ -803,7 +807,9 @@ fn a_coarse_mesh_keeps_its_fillets() {
             )
         })
         .unwrap();
-    let eased = ogeom::fillet::fillet_edges(&mut model, &drilled, &[rim], 1.0, T)
+    let eased = ogeom::fillet::BlendRequest::new()
+        .round([rim.clone()], 1.0)
+        .build(&mut model, &drilled, T)
         .unwrap()
         .shape;
     for deflection in [
@@ -831,7 +837,9 @@ fn a_coarse_rounded_block_comes_back_whatever_its_triangle_order() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let coarse = Deflection {
@@ -1340,7 +1348,9 @@ fn fillets_and_corner_balls_meet_their_neighbours_tangentially() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let drilled = drilled_block(&mut model);
@@ -1358,7 +1368,9 @@ fn fillets_and_corner_balls_meet_their_neighbours_tangentially() {
             )
         })
         .unwrap();
-    let eased = ogeom::fillet::fillet_edges(&mut model, &drilled, &[rim], 1.0, T)
+    let eased = ogeom::fillet::BlendRequest::new()
+        .round([rim.clone()], 1.0)
+        .build(&mut model, &drilled, T)
         .unwrap()
         .shape;
     let (mut balls, mut tubes) = (0, 0);
@@ -1646,7 +1658,9 @@ fn facets_left_between_fillets_join_them() {
         .into_iter()
         .filter(|e| edge_ends(&model, e).is_some_and(|(a, b)| (a.z - b.z).abs() > 4.0))
         .collect();
-    let plate = ogeom::fillet::fillet_edges(&mut model, &block, &upright, 8.0, T)
+    let plate = ogeom::fillet::BlendRequest::new()
+        .round(upright.iter().cloned(), 8.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let rim: Vec<Shape> = explore_unique(&model, &plate, ShapeType::Edge)
@@ -1654,7 +1668,9 @@ fn facets_left_between_fillets_join_them() {
         .into_iter()
         .filter(|e| edge_ends(&model, e).is_some_and(|(a, b)| a.z.abs() < 1e-9 && b.z.abs() < 1e-9))
         .collect();
-    let filleted = ogeom::fillet::fillet_edges(&mut model, &plate, &rim, 0.5, T)
+    let filleted = ogeom::fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 0.5)
+        .build(&mut model, &plate, T)
         .unwrap()
         .shape;
     let mesh =
@@ -1706,7 +1722,9 @@ fn a_filleted_plate_s_tangent_seams_end_at_their_corners() {
         .into_iter()
         .filter(|e| edge_ends(&model, e).is_some_and(|(a, b)| (a.z - b.z).abs() > 1.0))
         .collect();
-    let plate = ogeom::fillet::fillet_edges(&mut model, &block, &upright, 8.0, T)
+    let plate = ogeom::fillet::BlendRequest::new()
+        .round(upright.iter().cloned(), 8.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let rim: Vec<Shape> = explore_unique(&model, &plate, ShapeType::Edge)
@@ -1714,7 +1732,9 @@ fn a_filleted_plate_s_tangent_seams_end_at_their_corners() {
         .into_iter()
         .filter(|e| edge_ends(&model, e).is_some_and(|(a, b)| a.z.abs() < 1e-9 && b.z.abs() < 1e-9))
         .collect();
-    let filleted = ogeom::fillet::fillet_edges(&mut model, &plate, &rim, 0.5, T)
+    let filleted = ogeom::fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 0.5)
+        .build(&mut model, &plate, T)
         .unwrap()
         .shape;
     let deflection = Deflection {
@@ -1772,7 +1792,9 @@ fn rough_rounded_box_of(size: (f64, f64, f64), radius: f64) -> Triangulation {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, radius, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), radius)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let mut mesh = meshed(&model, &rounded);
@@ -2416,11 +2438,15 @@ fn stepped_part(model: &mut Model) -> Shape {
         .unwrap()
         .shape;
     let upright = edges_where(model, &block, |lo, hi| hi.z - lo.z > 4.0);
-    let block = ogeom::fillet::fillet_edges(model, &block, &upright, 4.0, T)
+    let block = ogeom::fillet::BlendRequest::new()
+        .round(upright.iter().cloned(), 4.0)
+        .build(model, &block, T)
         .unwrap()
         .shape;
     let rim = edges_where(model, &block, |lo, hi| hi.z < 1e-9 && lo.z > -1e-9);
-    let block = ogeom::fillet::chamfer_edges(model, &block, &rim, 0.5, T)
+    let block = ogeom::fillet::BlendRequest::new()
+        .chamfer(rim.iter().cloned(), 0.5)
+        .build(model, &block, T)
         .unwrap()
         .shape;
     let top = cap_at(model, &block, 5.0, 100.0);
@@ -2441,7 +2467,9 @@ fn stepped_part(model: &mut Model) -> Shape {
     let inner = edges_where(model, &raised, |lo, hi| {
         hi.z - lo.z > 2.0 && (lo.x - 2.0).abs() < 1e-6 && (hi.x - 2.0).abs() < 1e-6
     });
-    let raised = ogeom::fillet::fillet_edges(model, &raised, &inner, 0.5, T)
+    let raised = ogeom::fillet::BlendRequest::new()
+        .round(inner.iter().cloned(), 0.5)
+        .build(model, &raised, T)
         .unwrap()
         .shape;
     ogeom::boolean::fuse(model, &block, &raised, T)
@@ -2472,7 +2500,9 @@ fn a_fine_conversion_of_a_rounded_block_tessellates_closed() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let mut mesh = meshed(&model, &rounded);
@@ -2511,7 +2541,9 @@ fn a_distance_below_the_mesh_s_scatter_is_raised_and_said_so() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let mut mesh = meshed(&model, &rounded);
@@ -2762,7 +2794,9 @@ fn an_ascii_file_s_rounding_is_allowed_its_vertices() {
         .unwrap()
         .shape;
     let upright = edges_where(&model, &block, |lo, hi| hi.z - lo.z > 5.0);
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &upright, 3.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(upright.iter().cloned(), 3.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let mesh = ogeom::mesh::triangulate(&model, &rounded, Deflection::with_chord(0.01).unwrap(), T)
@@ -2847,7 +2881,9 @@ fn a_rounded_rim_leaves_the_flat_top_its_facets() {
         .unwrap()
         .shape;
     let rim = edges_where(&model, &disc, |lo, _| lo.z > 0.4 - 1e-6);
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &disc, &rim, 0.2, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 0.2)
+        .build(&mut model, &disc, T)
         .unwrap()
         .shape;
     let mut mesh =
@@ -2893,11 +2929,15 @@ fn a_round_does_not_take_a_flat_face_s_facets() {
         .unwrap()
         .shape;
     let upright = edges_where(&model, &block, |lo, hi| hi.z - lo.z > 4.0);
-    let plate = ogeom::fillet::fillet_edges(&mut model, &block, &upright, 8.0, T)
+    let plate = ogeom::fillet::BlendRequest::new()
+        .round(upright.iter().cloned(), 8.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let rim = edges_where(&model, &plate, |lo, hi| hi.z < 1e-9 && lo.z > -1e-9);
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &plate, &rim, 0.5, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 0.5)
+        .build(&mut model, &plate, T)
         .unwrap()
         .shape;
     let exact = volume_properties(&model, &rounded, Deflection::with_chord(0.001).unwrap(), T)
@@ -3044,7 +3084,9 @@ fn rounded_disc(model: &mut Model) -> Shape {
         .unwrap()
         .shape;
     let top = edges_where(model, &disc, |lo, _| lo.z > 0.8 - 1e-6);
-    ogeom::fillet::fillet_edges(model, &disc, &top, 0.3, T)
+    ogeom::fillet::BlendRequest::new()
+        .round(top.iter().cloned(), 0.3)
+        .build(model, &disc, T)
         .unwrap()
         .shape
 }
@@ -3098,7 +3140,9 @@ fn narrow_round(model: &mut Model) -> Shape {
     let edge = edges_where(model, &block, |lo, hi| {
         lo.x > 20.0 - 1e-6 && lo.z > 5.0 - 1e-6 && hi.y - lo.y > 9.0
     });
-    ogeom::fillet::fillet_edges(model, &block, &edge, 0.5, T)
+    ogeom::fillet::BlendRequest::new()
+        .round(edge.iter().cloned(), 0.5)
+        .build(model, &block, T)
         .unwrap()
         .shape
 }
@@ -3115,7 +3159,9 @@ fn a_verbatim_conversion_refines_to_its_surfaces() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let mesh = ogeom::mesh::triangulate(&model, &rounded, Deflection::with_chord(0.05).unwrap(), T)
@@ -4270,7 +4316,9 @@ fn converted_parts() -> Vec<(&'static str, Model, Shape)> {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let stepped = stepped_part(&mut model);
@@ -4399,7 +4447,9 @@ fn a_face_moved_clear_of_its_tangent_fillets_is_refused() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let (mut back, conv) = converted(&meshed(&model, &rounded));

@@ -1,9 +1,5 @@
 //! Fillet chains holding closed edges: both rims of a drum, and a rim the
 //! solid keeps as two halves.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_algo::{make_box, make_cylinder, volume_properties};
@@ -62,7 +58,9 @@ fn both_rims_of_a_drum_round_in_one_chain() {
         .map(|(e, _)| e)
         .collect();
     assert_eq!(rims.len(), 2);
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &drum, &rims, 1.0, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(rims.iter().cloned(), 1.0)
+        .build(&mut model, &drum, T)
         .unwrap()
         .shape;
     assert!(ogeom_algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -90,11 +88,15 @@ fn a_rim_in_two_halves_rounds_as_one_loop() {
         .map(|(e, _)| e)
         .collect();
     assert_eq!(rim.len(), 2, "the rim is two halves");
-    let both = ogeom_fillet::fillet_edges(&mut model, &holed, &rim, 1.0, T)
+    let both = ogeom_fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), 1.0)
+        .build(&mut model, &holed, T)
         .unwrap()
         .shape;
     assert!(ogeom_algo::check(&model, &both, T).unwrap().is_valid());
-    let one = ogeom_fillet::fillet_edges(&mut model, &holed, &rim[..1], 1.0, T)
+    let one = ogeom_fillet::BlendRequest::new()
+        .round(rim[..1].iter().cloned(), 1.0)
+        .build(&mut model, &holed, T)
         .unwrap()
         .shape;
     let (a, b) = (volume(&model, &both), volume(&model, &one));
@@ -186,10 +188,11 @@ fn the_loop_of_two_crossed_bores_rounds_to_its_share() {
     let mut per_square = Vec::new();
     for r in [0.4, 0.2] {
         let mut copy = model.clone();
-        let rounded =
-            ogeom_fillet::fillet_edges(&mut copy, &part, std::slice::from_ref(&piece), r, T)
-                .unwrap()
-                .shape;
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(std::slice::from_ref(&piece).iter().cloned(), r)
+            .build(&mut copy, &part, T)
+            .unwrap()
+            .shape;
         let diagnosis = ogeom_algo::check(&copy, &rounded, T).unwrap();
         assert!(diagnosis.is_valid(), "r {r}: {:?}", diagnosis.problems);
         per_square.push((before - volume(&copy, &rounded)) / (r * r));

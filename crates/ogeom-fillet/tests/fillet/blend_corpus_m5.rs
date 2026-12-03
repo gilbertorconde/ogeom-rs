@@ -11,10 +11,6 @@
 //! its classes route through the engine (ADR 0001, §11); without it each
 //! returns at once. The round side's cases are a shelf beside a taller
 //! cylinder and a stadium boss's foot; the chamfer side adds its own.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, reason = "test constructions")]
 
 use ogeom_core::Tolerances;
@@ -106,7 +102,10 @@ fn off(model: &Model, shape: &Shape, p: Point) -> f64 {
 /// no boolean and the solid is valid.
 fn rounded_by_engine(model: &mut Model, solid: &Shape, edges: &[Shape], radius: f64) -> Shape {
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::fillet_edges(model, solid, edges, radius, T).unwrap()
+        ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), radius)
+            .build(model, solid, T)
+            .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "built with no boolean");
     assert_eq!(work.seated_cuts, 0, "nothing trimmed");
@@ -327,11 +326,23 @@ fn chamfered(
     solid: &Shape,
     specs: &[(Shape, ogeom_fillet::Chamfer)],
 ) -> ogeom_algo::Built {
-    let built = ogeom_fillet::chamfer_edges_with(model, solid, specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(model, solid, T)
+        .unwrap();
     let check = ogeom_algo::check(model, &built.shape, T).unwrap();
     assert!(check.is_valid(), "{:?}", check.problems);
     let back: Vec<_> = specs.iter().rev().cloned().collect();
-    let again = ogeom_fillet::chamfer_edges_with(model, solid, &back, T).unwrap();
+    let again = back
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(model, solid, T)
+        .unwrap();
     assert!(
         (volume(model, &built.shape) - volume(model, &again.shape)).abs() < 1e-9,
         "the order changes the solid"

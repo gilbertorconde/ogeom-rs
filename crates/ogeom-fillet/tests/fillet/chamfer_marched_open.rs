@@ -1,13 +1,9 @@
 //! Chamfers on an open crease only the marching machinery seats: a
 //! spline's top edge along its wall, between two end walls.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_geom::{Curve, Curve3d as _, LineCurve};
 use ogeom_math::{Axis, Direction, KnotVector, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -168,8 +164,10 @@ fn chamfered(spec: impl Fn(&Shape, &Shape) -> Chamfer, on_top: f64, on_wall: f64
     let mut m = Model::new();
     let (solid, crease, top, wall) = slab(&mut m);
     let before = vol(&m, &solid);
-    let built =
-        chamfer_edges_with(&mut m, &solid, &[(crease.clone(), spec(&top, &wall))], T).unwrap();
+    let built = BlendRequest::new()
+        .edge(crease.clone(), spec(&top, &wall))
+        .build(&mut m, &solid, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(built.history.is_deleted(&crease));
@@ -325,7 +323,13 @@ fn halves_chamfered(spec: impl Fn(&Shape) -> Chamfer, on_top: f64, on_wall: f64)
     };
     let before = vol(&m, &solid);
     let specs: Vec<(Shape, Chamfer)> = creases.iter().map(|e| (e.clone(), spec(&top))).collect();
-    let built = chamfer_edges_with(&mut m, &solid, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &solid, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     for e in &creases {
@@ -400,7 +404,13 @@ fn an_open_crease_and_a_straight_edge_mitre_at_their_corner_in_either_order() {
             .iter()
             .map(|&i| (edges[i].clone(), Chamfer::Symmetric(0.5)))
             .collect();
-        let built = chamfer_edges_with(&mut m, &solid, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &solid, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         volumes.push(vol(&m, &built.shape));
@@ -444,12 +454,10 @@ fn a_spline_crease_s_bevel_past_its_wall_s_foot_is_refused_by_name() {
             (lo.y - 2.0).abs() < 1e-6 && (hi.y - 2.0).abs() < 1e-6 && hi.z - lo.z > 0.5
         })
         .unwrap();
-    let Err(refused) = ogeom_fillet::chamfer_edges_checked(
-        &mut m.clone(),
-        &solid,
-        &[(crease.clone(), Chamfer::Symmetric(2.5))],
-        T,
-    ) else {
+    let Err(refused) = ogeom_fillet::BlendRequest::new()
+        .edge(crease.clone(), Chamfer::Symmetric(2.5))
+        .build_checked(&mut m.clone(), &solid, T)
+    else {
         panic!("a bevel past the wall's foot built");
     };
     assert!(
@@ -457,8 +465,9 @@ fn a_spline_crease_s_bevel_past_its_wall_s_foot_is_refused_by_name() {
         "{}",
         refused.error
     );
-    if let Err(e) =
-        ogeom_fillet::chamfer_edges_checked(&mut m, &solid, &[(crease, Chamfer::Symmetric(1.5))], T)
+    if let Err(e) = ogeom_fillet::BlendRequest::new()
+        .edge(crease, Chamfer::Symmetric(1.5))
+        .build_checked(&mut m, &solid, T)
     {
         assert!(
             !e.error.to_string().contains("below the floor"),

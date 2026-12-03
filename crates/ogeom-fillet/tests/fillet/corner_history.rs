@@ -1,8 +1,4 @@
 //! Corner history identifies the new patch by the source vertex.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, reason = "test constructions")]
 use ogeom_core::Tolerances;
 use ogeom_geom::SurfaceGeometry;
@@ -65,11 +61,17 @@ fn a_vertex_generates_its_corner_faces_through_composed_history() {
                     .is_some_and(|(a, b)| a.is_same(vertex) || b.is_same(vertex))
             })
             .collect();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 1.0, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .build(&mut model, &solid, T)
+            .unwrap();
         assert_patch(&model, &rounded, vertex, centre);
     }
     let edges = explore_unique(&model, &solid, ShapeType::Edge).unwrap();
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 1.0, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     for vertex in &vertices {
         let point = model
             .node(vertex)

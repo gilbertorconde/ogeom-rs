@@ -6,10 +6,6 @@
 //! a number that comes out right at one chord and differently at another
 //! was read off a mesh, and a part whose faces are a cylinder and two
 //! planes should not have to be meshed to be weighed.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::cpu_time;
@@ -136,7 +132,9 @@ fn a_rim_blend_leaves_a_solid_that_is_still_weighed_exactly() {
             })
         })
         .expect("the drum has its top rim");
-    let blended = ogeom::fillet::fillet_edge(&mut model, &drum, &rim, 1.0, T)
+    let blended = ogeom::fillet::BlendRequest::new()
+        .round([rim.clone()], 1.0)
+        .build(&mut model, &drum, T)
         .unwrap()
         .shape;
     let mass = weigh(&model, &blended, true);

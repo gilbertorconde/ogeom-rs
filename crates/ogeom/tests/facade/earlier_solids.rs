@@ -1,10 +1,6 @@
 //! An operation run on a boolean's result leaves the boolean's operands as
 //! they were, though the result holds the faces the boolean set aside as
 //! the operand's own nodes.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::core::FastSet;
@@ -208,7 +204,10 @@ fn filleting_the_result_leaves_the_operand_and_the_result() {
     leaves_the_block(|model, _, drilled| {
         let far = edge_where(model, drilled, |p| p.x == 20.0 && p.y == 20.0);
         let before = snapshot(model, drilled);
-        let rounded = ogeom::fillet::fillet_edges(model, drilled, &[far], 2.0, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round([far.clone()], 2.0)
+            .build(model, drilled, T)
+            .unwrap();
         assert_eq!(
             snapshot(model, drilled),
             before,
@@ -238,7 +237,10 @@ fn filleting_an_edge_beside_a_rebuilt_face_leaves_the_operand_and_the_result() {
         // drills through.
         let far = edge_where(model, drilled, |p| p.x == 20.0 && p.z == 10.0);
         let before = snapshot(model, drilled);
-        let rounded = ogeom::fillet::fillet_edges(model, drilled, &[far], 2.0, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round([far.clone()], 2.0)
+            .build(model, drilled, T)
+            .unwrap();
         assert_eq!(
             snapshot(model, drilled),
             before,
@@ -253,7 +255,10 @@ fn chamfering_and_rounding_a_corner_of_the_result_leave_the_operand_and_the_resu
     leaves_the_block(|model, _, drilled| {
         let before = snapshot(model, drilled);
         let far = edge_where(model, drilled, |p| p.x == 20.0 && p.y == 20.0);
-        let bevelled = ogeom::fillet::chamfer_edge(model, drilled, &far, 1.0, T).unwrap();
+        let bevelled = ogeom::fillet::BlendRequest::new()
+            .chamfer([far.clone()], 1.0)
+            .build(model, drilled, T)
+            .unwrap();
         let corner: Vec<Shape> = [
             |p: Point| p.x == 20.0 && p.y == 20.0,
             |p: Point| p.x == 20.0 && p.z == 10.0,
@@ -262,7 +267,10 @@ fn chamfering_and_rounding_a_corner_of_the_result_leave_the_operand_and_the_resu
         .into_iter()
         .map(|keep| edge_where(model, drilled, keep))
         .collect();
-        let rounded = ogeom::fillet::fillet_edges(model, drilled, &corner, 1.0, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(corner.iter().cloned(), 1.0)
+            .build(model, drilled, T)
+            .unwrap();
         assert_eq!(
             snapshot(model, drilled),
             before,

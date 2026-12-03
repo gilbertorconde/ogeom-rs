@@ -2,16 +2,12 @@
 //! where the held edge is neither a line nor a circle (an ellipse, a
 //! B-spline). The reference is the definition: the ball touches the front
 //! and rests on the nearest point of the top's region.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Overflow, fillet_edges, fillet_edges_overflow};
+use ogeom_fillet::{BlendRequest, Overflow};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
@@ -716,7 +712,10 @@ fn the_ball_runs_onto_a_drum_case(heavy: bool) -> f64 {
     let s = drum(&mut m, true);
     let edge = front_edge(&m, &s);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     let reference = Reference {
         top: Top::Pocket,
         front: Front::Drum,
@@ -795,7 +794,10 @@ fn a_spline_held_edge_case(heavy: bool) -> f64 {
 fn general_case(heavy: bool, m: &mut Model, s: &Shape, top: Top) -> f64 {
     let edge = front_edge(m, s);
     let before = volume(m, s);
-    let built = fillet_edges(m, s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(m, s, T)
+        .unwrap();
     let reference = Reference {
         top,
         front: Front::Plane,
@@ -851,9 +853,17 @@ fn hold_edge_off_trims_through_as_before() {
     let s = drum(&mut m, true);
     let edge = front_edge(&m, &s);
     let before = volume(&m, &s);
-    let held = fillet_edges(&mut m, &s, &edge, R, T).unwrap().shape;
+    let held = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap()
+        .shape;
     let held = before - volume(&m, &held);
-    let trimmed = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap();
+    let trimmed = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!(ogeom_algo::check(&m, &trimmed.shape, T).unwrap().is_valid());
     let notch = before - volume(&m, &trimmed.shape);
     eprintln!("held {held:.6}, trimmed through {notch:.6}");
@@ -869,16 +879,28 @@ fn hold_edge_off_trims_through_as_before() {
         })
     });
     assert!(!left, "trim through keeps the rim in front of the pocket");
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, neither, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(neither)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("hold edge is off"), "{err}");
 
     for make in [elliptic, splined] {
         let mut m = Model::new();
         let s = make(&mut m);
         let edge = front_edge(&m, &s);
-        let err = fillet_edges_overflow(&mut m, &s, &edge, R, off, T).unwrap_err();
+        let err = BlendRequest::new()
+            .round(edge.iter().cloned(), R)
+            .overflow(off)
+            .build(&mut m, &s, T)
+            .unwrap_err();
         assert!(err.to_string().contains("sets back"), "{err}");
-        let err = fillet_edges_overflow(&mut m, &s, &edge, R, neither, T).unwrap_err();
+        let err = BlendRequest::new()
+            .round(edge.iter().cloned(), R)
+            .overflow(neither)
+            .build(&mut m, &s, T)
+            .unwrap_err();
         assert!(err.to_string().contains("hold edge is off"), "{err}");
     }
 }

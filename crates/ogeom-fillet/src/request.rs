@@ -10,13 +10,10 @@ use ogeom_algo::Built;
 use ogeom_core::{OgeomError, OgeomResult, Tolerances, ogeom_err};
 use ogeom_topo::{Model, Shape};
 
-#[allow(
-    deprecated,
-    reason = "the old calls' sizings and blends that the request lowers to"
-)]
+use crate::limit::{BlendSizing, DistanceLawSize, LawSize};
 use crate::{
-    Blend, BlendLimit, BlendRefusal, BlendSizing, Chamfer, ChamferCorner, DistanceLawSize,
-    FilletCorner, LawSize, LawStation, Overflow, RadiusLaw, RoundProfile, Setbacks,
+    BlendLimit, BlendRefusal, Chamfer, ChamferCorner, FilletCorner, LawStation, Overflow,
+    RadiusLaw, RoundProfile, Setbacks,
 };
 
 /// Every edge blend of one operation, read as one set (ADR 0001, section 3).
@@ -97,27 +94,6 @@ impl From<Chamfer> for BlendSection {
     }
 }
 
-#[allow(deprecated, reason = "converts Blend while it is deprecated")]
-impl From<Blend> for BlendSection {
-    fn from(blend: Blend) -> Self {
-        match blend {
-            Blend::Round(radius) => Self::Round(radius),
-            Blend::Chamfer(chamfer) => Self::Chamfer(chamfer),
-            Blend::RoundDistances {
-                face,
-                on_face,
-                on_other,
-                profile,
-            } => Self::RoundDistances {
-                face,
-                on_face,
-                on_other,
-                profile,
-            },
-        }
-    }
-}
-
 /// Which size a largest-size reading of a [`BlendRequest`] varies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -145,10 +121,6 @@ struct Entry {
 }
 
 /// A request read as the call that builds it, with that call's arguments.
-#[allow(
-    deprecated,
-    reason = "mixed blends lower to blend_edges_overflow's own pairs"
-)]
 enum Lowered<'a> {
     /// Rounds of one radius.
     Rounds { edges: Vec<Shape>, radius: f64 },
@@ -165,7 +137,7 @@ enum Lowered<'a> {
         profile: RoundProfile,
     },
     /// Constant sections of more than one kind.
-    Mixed(Vec<(Shape, Blend)>),
+    Mixed(Vec<(Shape, BlendSection)>),
     /// One chain under a round law.
     RoundLaw {
         chain: &'a [Shape],
@@ -227,9 +199,9 @@ impl BlendRequest {
         self.chain([edge], section)
     }
 
-    /// A chain under one section. A law runs along the whole chain, as
-    /// [`fillet_edges_variable`](crate::fillet_edges_variable) takes it. A
-    /// constant section on a chain is that section on each edge.
+    /// A chain under one section. A law runs along the whole chain, its
+    /// parameter 0 at the chain's start and 1 at its end. A constant
+    /// section on a chain is that section on each edge.
     pub fn chain(
         mut self,
         chain: impl IntoIterator<Item = Shape>,
@@ -257,8 +229,10 @@ impl BlendRequest {
     }
 
     /// A vertex closed as a setback corner with these distances (ADR 0001,
-    /// section 13, question 2), as
-    /// [`fillet_edges_cornered`](crate::fillet_edges_cornered) closes it.
+    /// section 13, question 2): each round meeting there stops its setback
+    /// short of the vertex, and one patch closes the corner between the
+    /// ends, as [`round_vertex_setback`](crate::round_vertex_setback)
+    /// builds it.
     pub fn setback(mut self, vertex: Shape, setbacks: Setbacks) -> Self {
         self.setbacks.push((vertex, setbacks));
         self
@@ -275,30 +249,30 @@ impl BlendRequest {
     ///
     /// | Request | Built as |
     /// |---|---|
-    /// | rounds of one radius | [`fillet_edges_overflow`](crate::fillet_edges_overflow); [`fillet_edges_corner_overflow`](crate::fillet_edges_corner_overflow) when rolling; [`fillet_edges_cornered`](crate::fillet_edges_cornered) with setbacks |
-    /// | rounds of several radii | [`fillet_edges_with`](crate::fillet_edges_with); [`blend_edges_overflow`](crate::blend_edges_overflow) under other options |
-    /// | bevels alone | [`chamfer_edges_with`](crate::chamfer_edges_with) at the defaults; otherwise [`chamfer_edges_overflow`](crate::chamfer_edges_overflow) |
-    /// | one round of two distances | [`fillet_edge_distances_overflow`](crate::fillet_edge_distances_overflow) |
-    /// | constant sections of several kinds | [`blend_edges_overflow`](crate::blend_edges_overflow) |
-    /// | one chain of a round law | [`fillet_edges_variable_overflow`](crate::fillet_edges_variable_overflow) |
-    /// | one chain of distance laws | [`fillet_edges_distances_variable`](crate::fillet_edges_distances_variable) |
+    /// | rounds of one radius | rolling-ball rounds, each corner closed as [`round_corner`](Self::round_corner) says and each [`setback`](Self::setback) vertex as a setback corner; under overflow options, each overflow handled as [`Overflow`] says |
+    /// | rounds of several radii | each edge at its own radius, the corners where radii differ closed by the engine |
+    /// | bevels alone | each bevel at its own [`Chamfer`], corners closed as [`chamfer_corner`](Self::chamfer_corner) says |
+    /// | one round of two distances | an elliptical or conic round, [`RoundProfile`], set back each distance on its face |
+    /// | constant sections of several kinds | each edge under its own section, rounds and bevels meeting at shared corners |
+    /// | one chain of a round law | a round whose radius follows the law along the whole chain |
+    /// | one chain of distance laws | a round whose two distances follow their laws along the chain |
     ///
     /// A request with no edges is read by the kind of its first builder
-    /// call (rounds where there is none) and takes that call's refusal.
+    /// call (rounds where there is none) and is refused as that kind with
+    /// no edge.
     ///
     /// # Errors
     ///
-    /// The call's own refusals; and
+    /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
+    /// where no edge is given, a size is not positive or an edge is asked
+    /// twice, and the build's own refusals where the geometry takes no
+    /// such blend; and
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction),
     /// by name, for a combination no call builds: a law with other blends
     /// or under rolling corners, setback corners with anything but rounds
     /// of one radius under the default overflow, rolling corners with
     /// anything but rounds of one radius, distance laws under overflow
     /// options.
-    #[allow(
-        deprecated,
-        reason = "builds through the calls kept verbatim and blend_edges_overflow"
-    )]
     pub fn build(&self, model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Built> {
         let lowered = self.lower()?;
         let what = lowered.what();
@@ -326,7 +300,7 @@ impl BlendRequest {
                                 .into(),
                         ));
                     }
-                    return crate::fillet_edges_cornered(
+                    return crate::setback::rounds_cornered(
                         model,
                         solid,
                         &edges,
@@ -351,13 +325,13 @@ impl BlendRequest {
             }
             Lowered::RoundsWith(rounds) => {
                 if defaults {
-                    crate::fillet_edges_with(model, solid, &rounds, tol)
+                    crate::fillet::rounds_with(model, solid, &rounds, tol)
                 } else {
-                    let pairs: Vec<(Shape, Blend)> = rounds
+                    let pairs: Vec<(Shape, BlendSection)> = rounds
                         .into_iter()
-                        .map(|(edge, radius)| (edge, Blend::Round(radius)))
+                        .map(|(edge, radius)| (edge, BlendSection::Round(radius)))
                         .collect();
-                    crate::blend_edges_overflow(
+                    crate::blend::mixed(
                         model,
                         solid,
                         &pairs,
@@ -398,7 +372,7 @@ impl BlendRequest {
                 self.overflow,
                 tol,
             ),
-            Lowered::Mixed(pairs) => crate::blend_edges_overflow(
+            Lowered::Mixed(pairs) => crate::blend::mixed(
                 model,
                 solid,
                 &pairs,
@@ -430,22 +404,17 @@ impl BlendRequest {
 
     /// [`build`](Self::build), its refusal naming every refused edge, read
     /// in request order, so that the request without them builds (ADR 0001,
-    /// amendment "checked blends under overflow"): as
-    /// [`fillet_edges_corner_overflow_checked`](crate::fillet_edges_corner_overflow_checked)
-    /// for rounds of one radius, and
-    /// [`chamfer_edges_overflow_checked`](crate::chamfer_edges_overflow_checked)
-    /// for bevels alone, under the request's corner and overflow.
+    /// amendment "checked blends under overflow"), for rounds of one radius
+    /// and for bevels alone, under the request's corner and overflow.
     ///
     /// [`BlendRefusal::culprits`] names, beside that removal set, the edges
     /// the refusal's error describes, in request order: for an overlap, the
-    /// two edges whose bands overlap. These are the edges
-    /// [`fillet_edges_corner_checked`](crate::fillet_edges_corner_checked)
-    /// and [`chamfer_edges_checked`](crate::chamfer_edges_checked) named,
-    /// sorted; [`BlendRefusal`] reads them per refusal kind.
+    /// two edges whose bands overlap. [`BlendRefusal`] reads them per
+    /// refusal kind.
     ///
     /// # Errors
     ///
-    /// The checked call's refusal; and, naming no edge, an
+    /// The checked build's refusal; and, naming no edge, an
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
     /// by name for any other request, or one with setback corners at
     /// vertices.
@@ -488,15 +457,16 @@ impl BlendRequest {
     }
 
     /// [`build`](Self::build) of the largest subset that builds, with each
-    /// refused edge's refusal: as
-    /// [`fillet_edges_partial`](crate::fillet_edges_partial) for rounds of
-    /// one radius and
-    /// [`chamfer_edges_partial`](crate::chamfer_edges_partial) for bevels
-    /// alone, at the default options.
+    /// refused edge's refusal, for rounds of one radius and for bevels
+    /// alone, at the default options. The edges are taken in request order:
+    /// an edge joins the built set when it builds together with the edges
+    /// accepted so far, and is otherwise left sharp and reported, naming it
+    /// and the accepted edges it collides with. The [`Built`] is the build
+    /// on exactly the accepted edges.
     ///
     /// # Errors
     ///
-    /// The partial call's own; and
+    /// The build's own where no subset builds; and
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
     /// by name for any other request, or one with an option other than its
     /// default.
@@ -542,9 +512,40 @@ impl BlendRequest {
     }
 
     /// The largest size up to `up_to` at which the request builds, varying
-    /// what `vary` names, with how it was confirmed: the reading of
-    /// [`blend_limit`](crate::blend_limit), every size in the request's own
-    /// measure (under [`Vary::Scale`], the factor).
+    /// what `vary` names, with how it was confirmed. Every size is in the
+    /// request's own measure: under [`Vary::Scale`] the factor on every
+    /// length as asked, angles held (a round asked at radius 1 reads its
+    /// radius, a bevel asked at distance 1 its distance, and a bevel of two
+    /// distances the scale on both), and under a law station that
+    /// station's value.
+    ///
+    /// The seat is read first, without building, as [`seat`](Self::seat)
+    /// reads it alone; then the request is built on a copy of the model,
+    /// first at the
+    /// seat reading (at `up_to` where the seat cannot be read) and a
+    /// [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) past it, then doubling or halving the size until
+    /// one builds and one is refused, and bisecting between the largest size
+    /// that built and the smallest refused until they stand within
+    /// [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) of each other.
+    /// [`LIMIT_SAMPLES`](crate::LIMIT_SAMPLES) sizes evenly
+    /// below the result, and as many spread geometrically from the refusal to
+    /// `up_to`, are then probed: a refusal below moves the answer down to the
+    /// boundary under it, a build above is reported as
+    /// [`BlendLimit::builds_again`]. At most
+    /// [`LIMIT_PROBES`](crate::LIMIT_PROBES) builds are
+    /// probed.
+    ///
+    /// A reading where the seat brackets the limit costs `2 + 2 ·`
+    /// [`LIMIT_SAMPLES`](crate::LIMIT_SAMPLES) builds of the request; one bisected from a factor of
+    /// two costs about 14 more.
+    ///
+    /// Under a law the size is one value of the law, or the
+    /// scale of all of them, and each probe builds the request under the whole law
+    /// so set, over the whole chain. The seat is read at both ends of the edge
+    /// and every sixteenth between: the largest size at which the law's
+    /// measure at each station stays within that station's contact's reach.
+    /// On a chain of several edges it is the constant round's seat held at
+    /// every sixteenth of the chain.
     ///
     /// # Errors
     ///
@@ -590,7 +591,9 @@ impl BlendRequest {
     }
 
     /// The seat reading [`limit`](Self::limit) starts from, without
-    /// building: [`blend_seat`](crate::blend_seat).
+    /// building: the size where a contact of the blend first leaves its
+    /// face, at most `up_to`, in the request's own measure. `None` where no
+    /// size above the confusion distance stays seated.
     ///
     /// # Errors
     ///
@@ -614,7 +617,6 @@ impl BlendRequest {
     /// The request read as the [`BlendSizing`] its reading takes, and the
     /// request's measure in that sizing's: the sizing reads `unit` where the
     /// request is at a factor of one.
-    #[allow(deprecated, reason = "a reading takes the BlendSizing it lowers to")]
     fn reading<R>(
         &self,
         vary: Vary,
@@ -789,17 +791,6 @@ impl BlendRequest {
         }
     }
 
-    /// A request of `specs`' bevels in their order. With no bevels it is
-    /// still a request of bevels, refused by their call's own text.
-    pub(crate) fn bevels(specs: &[(Shape, Chamfer)]) -> Self {
-        if specs.is_empty() {
-            return Self::new().chamfer(std::iter::empty(), 1.0);
-        }
-        specs.iter().fold(Self::new(), |request, (edge, spec)| {
-            request.edge(edge.clone(), spec.clone())
-        })
-    }
-
     /// The request as the call that builds it. A request with no edges
     /// takes the kind of its first builder call, rounds where there is
     /// none, so the call refuses it by its own text.
@@ -873,10 +864,7 @@ impl BlendRequest {
             return lowered_alone(asked[0], vec![edge.clone()]);
         }
         Ok(Lowered::Mixed(
-            pairs
-                .into_iter()
-                .filter_map(|(e, s)| constant(s).map(|b| (e, b)))
-                .collect(),
+            pairs.into_iter().map(|(e, s)| (e, s.clone())).collect(),
         ))
     }
 }
@@ -886,27 +874,6 @@ const fn is_law(section: &BlendSection) -> bool {
         section,
         BlendSection::RoundLaw(_) | BlendSection::DistanceLaws { .. }
     )
-}
-
-/// A constant section as [`blend_edges`](crate::blend_edges) takes it.
-#[allow(deprecated, reason = "blend_edges_overflow takes its blends as Blend")]
-fn constant(section: &BlendSection) -> Option<Blend> {
-    Some(match section {
-        BlendSection::Round(r) => Blend::Round(*r),
-        BlendSection::Chamfer(c) => Blend::Chamfer(c.clone()),
-        BlendSection::RoundDistances {
-            face,
-            on_face,
-            on_other,
-            profile,
-        } => Blend::RoundDistances {
-            face: face.clone(),
-            on_face: *on_face,
-            on_other: *on_other,
-            profile: *profile,
-        },
-        BlendSection::RoundLaw(_) | BlendSection::DistanceLaws { .. } => return None,
-    })
 }
 
 /// `entry` alone in its request, its edges `edges` where its section is

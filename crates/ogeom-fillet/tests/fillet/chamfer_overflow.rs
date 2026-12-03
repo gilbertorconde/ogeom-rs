@@ -1,21 +1,14 @@
-//! Overflow handling for chamfers (`chamfer_edges_overflow`): a bevel
+//! Overflow handling for chamfers: a bevel
 //! reaching geometry other than its own two faces. Blend into round runs a
 //! boss's foot bevel on over the straight rounds it reaches; trim through is
 //! the construction the chamfer built before the option set; with both off
 //! the request is refused by name. Hold edge does not apply to a bevel.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{PI, TAU};
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    BlendRequest, Chamfer, ChamferCorner, Overflow, chamfer_edges, chamfer_edges_overflow,
-    fillet_edges,
-};
+use ogeom_fillet::{BlendRequest, Chamfer, ChamferCorner, Overflow};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
@@ -93,7 +86,11 @@ fn bossed(m: &mut Model, boss_y: f64) -> (Shape, Vec<Shape>, Shape) {
     let top = edges_where(m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(m, &block, &top, EDGE_ROUND, T).unwrap().shape;
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), EDGE_ROUND)
+        .build(m, &block, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cylinder(m, at(20.0, boss_y, BLOCK.2), BOSS, BOSS_HIGH, T)
         .unwrap()
         .shape;
@@ -326,7 +323,13 @@ fn a_boss_s_foot_bevel_blends_into_the_edge_round_it_reaches() {
                 (e.clone(), spec)
             })
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{out}/{rise}: {:?}", found.problems);
         for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {
@@ -382,7 +385,15 @@ fn blend_into_round_off_trims_through_as_before_and_both_off_refuse() {
     let corner = ChamferCorner::Facet;
     let mut blend_off = Overflow::default();
     blend_off.blend_into_round = false;
-    let trimmed = chamfer_edges_overflow(&mut m, &s, &specs, corner, blend_off, T).unwrap();
+    let trimmed = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(blend_off)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!(ogeom_algo::check(&m, &trimmed.shape, T).unwrap().is_valid());
     let want = TAU * 7.0 * 4.5;
     let got = volume(&m, &trimmed.shape) - before;
@@ -413,17 +424,36 @@ fn blend_into_round_off_trims_through_as_before_and_both_off_refuse() {
         "the ledge"
     );
 
-    let err = chamfer_edges_overflow(&mut m, &s, &specs, corner, Overflow::none(), T).unwrap_err();
+    let err = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(Overflow::none())
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("blend into round"), "{err}");
 
-    let blended = chamfer_edges(&mut m, &s, &foot, 3.0, T).unwrap();
+    let blended = BlendRequest::new()
+        .chamfer(foot.iter().cloned(), 3.0)
+        .build(&mut m, &s, T)
+        .unwrap();
     let mut hold_off = Overflow::default();
     hold_off.hold_edge = false;
     hold_off.hold_edge_at_end = false;
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
     for options in [hold_off, trim_off] {
-        let other = chamfer_edges_overflow(&mut m, &s, &specs, corner, options, T).unwrap();
+        let other = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .overflow(options)
+            .build(&mut m, &s, T)
+            .unwrap();
         assert_eq!(
             faces(&m, &other.shape).len(),
             faces(&m, &blended.shape).len()
@@ -450,7 +480,7 @@ fn a_notch_trims_through_and_trim_through_off_refuses_it() {
         .find(|f| ogeom_algo::face_normal(&m, f, T).unwrap().1.z > 0.5)
         .unwrap();
     let edge = edges_where(&m, &s, |p| p.y.abs() < 1e-9 && (p.z - 2.0).abs() < 1e-9);
-    let specs = vec![(
+    let specs = [(
         edge[0].clone(),
         Chamfer::Distances {
             face: top,
@@ -460,11 +490,26 @@ fn a_notch_trims_through_and_trim_through_off_refuses_it() {
     )];
     let corner = ChamferCorner::Facet;
     let want = 200.0 - 10.0 * 4.0 / 3.0;
-    let default =
-        chamfer_edges_overflow(&mut m, &s, &specs, corner, Overflow::default(), T).unwrap();
+    let default = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(Overflow::default())
+        .build(&mut m, &s, T)
+        .unwrap();
     let mut blend_off = Overflow::default();
     blend_off.blend_into_round = false;
-    let trimmed = chamfer_edges_overflow(&mut m, &s, &specs, corner, blend_off, T).unwrap();
+    let trimmed = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(blend_off)
+        .build(&mut m, &s, T)
+        .unwrap();
     for built in [&default, &trimmed] {
         assert!((volume(&m, &built.shape) - want).abs() <= 1e-9 * want);
     }
@@ -481,7 +526,15 @@ fn a_notch_trims_through_and_trim_through_off_refuses_it() {
 
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
-    let err = chamfer_edges_overflow(&mut m, &s, &specs, corner, trim_off, T).unwrap_err();
+    let err = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(trim_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("trim through is off"),
         "refused by name: {err}"
@@ -502,15 +555,15 @@ fn foot_bevel_builds(d: f64, past: bool) {
         .iter()
         .map(|e| (e.clone(), Chamfer::Symmetric(d)))
         .collect();
-    let built = chamfer_edges_overflow(
-        &mut m,
-        &s,
-        &specs,
-        ChamferCorner::Facet,
-        Overflow::default(),
-        T,
-    )
-    .unwrap_or_else(|e| panic!("{d}: {e}"));
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .overflow(Overflow::default())
+        .build(&mut m, &s, T)
+        .unwrap_or_else(|e| panic!("{d}: {e}"));
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{d}: {:?}", found.problems);
     for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {
@@ -567,8 +620,8 @@ fn a_foot_bevel_builds_at_every_tenth_past_the_tangent_line() {
 /// radius 7 about the boss's axis, touches the tangent line `y = 5` 7 from
 /// the axis. The floor and the edge round would be left wedges closing to
 /// nothing there, and neither blend into round nor trim through builds
-/// them: refused by a name that says so, through `chamfer_edges_overflow`
-/// with blend into round on or off and through `chamfer_edges`. Just past
+/// them: refused by a name that says so, with blend into round on or off
+/// and at the default options. Just past
 /// the line, where the leg crosses it at under a hundredth of a radian
 /// (`d - 1` below about `3.5e-4`), the bevel either builds, valid and
 /// matching the reference, or is refused by the same name; a build there
@@ -588,11 +641,21 @@ fn a_foot_bevel_grazing_the_tangent_line_is_refused_by_name() {
     let mut blend_off = Overflow::default();
     blend_off.blend_into_round = false;
     for options in [Overflow::default(), blend_off] {
-        let err = chamfer_edges_overflow(&mut m, &s, &specs, ChamferCorner::Facet, options, T)
+        let err = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(options)
+            .build(&mut m, &s, T)
             .unwrap_err();
         assert!(named(&err), "{err}");
     }
-    let err = chamfer_edges(&mut m, &s, &foot, 1.0, T).unwrap_err();
+    let err = BlendRequest::new()
+        .chamfer(foot.iter().cloned(), 1.0)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(named(&err), "{err}");
 
     for past in [1e-6, 1e-5, 1e-4] {
@@ -603,14 +666,15 @@ fn a_foot_bevel_grazing_the_tangent_line_is_refused_by_name() {
             .iter()
             .map(|e| (e.clone(), Chamfer::Symmetric(d)))
             .collect();
-        match chamfer_edges_overflow(
-            &mut m,
-            &s,
-            &specs,
-            ChamferCorner::Facet,
-            Overflow::default(),
-            T,
-        ) {
+        match specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(Overflow::default())
+            .build(&mut m, &s, T)
+        {
             Ok(_) => foot_bevel_builds(d, false),
             Err(e) => assert!(named(&e), "{d}: {e}"),
         }
@@ -655,10 +719,24 @@ fn trim_through_off_holds_per_blend_when_another_edge_owns_the_face() {
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
     for corner in [ChamferCorner::Point, ChamferCorner::Facet] {
-        let built = chamfer_edges_overflow(&mut m, &s, &specs, corner, Overflow::default(), T)
+        let built = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .overflow(Overflow::default())
+            .build(&mut m, &s, T)
             .unwrap_or_else(|e| panic!("{corner:?}: trim through builds it: {e}"));
         assert!(volume(&m, &built.shape) < 200.0 - 10.0 * 4.0 / 3.0 + 1e-9);
-        let err = chamfer_edges_overflow(&mut m, &s, &specs, corner, trim_off, T)
+        let err = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .overflow(trim_off)
+            .build(&mut m, &s, T)
             .map(|_| ())
             .unwrap_err();
         assert!(
@@ -679,7 +757,11 @@ fn bossed_between_rounds(m: &mut Model) -> (Shape, Vec<Shape>) {
         (p.y.abs() < 1e-9 || (p.y - 22.0).abs() < 1e-9) && (p.z - 15.0).abs() < 1e-9
     });
     assert_eq!(top.len(), 2);
-    let rounded = fillet_edges(m, &block, &top, EDGE_ROUND, T).unwrap().shape;
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), EDGE_ROUND)
+        .build(m, &block, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cylinder(m, at(20.0, 11.0, 15.0), BOSS, BOSS_HIGH, T)
         .unwrap()
         .shape;
@@ -711,7 +793,14 @@ fn trim_through_off_refuses_a_foot_ledge_over_an_edge_round() {
     trim_off.trim_through = false;
     for corner in [ChamferCorner::Point, ChamferCorner::Facet] {
         for options in [trim_off, Overflow::none()] {
-            let err = chamfer_edges_overflow(&mut m, &s, &specs, corner, options, T)
+            let err = specs
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(corner)
+                .overflow(options)
+                .build(&mut m, &s, T)
                 .map(|_| ())
                 .unwrap_err();
             assert!(named(&err), "{corner:?}: {err}");
@@ -722,17 +811,17 @@ fn trim_through_off_refuses_a_foot_ledge_over_an_edge_round() {
     let (s, foot, _) = bossed(&mut m, 12.0);
     assert!(foot.len() > 1, "the rim's arcs");
     for arc in &foot {
-        let specs = vec![(arc.clone(), Chamfer::Symmetric(3.0))];
-        let err = chamfer_edges_overflow(
-            &mut m,
-            &s,
-            &specs,
-            ChamferCorner::Facet,
-            Overflow::none(),
-            T,
-        )
-        .map(|_| ())
-        .unwrap_err();
+        let specs = [(arc.clone(), Chamfer::Symmetric(3.0))];
+        let err = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(Overflow::none())
+            .build(&mut m, &s, T)
+            .map(|_| ())
+            .unwrap_err();
         assert!(
             named(&err) || err.to_string().contains("blend into round"),
             "{err}"
@@ -1031,7 +1120,9 @@ fn two_rounds() -> Part {
     let top = edges_where(&m, &block, |p| {
         (p.y.abs() < 1e-9 || p.x.abs() < 1e-9) && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(&mut m, &block, &top, EDGE_ROUND, T)
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), EDGE_ROUND)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let boss = ogeom_algo::make_cylinder(&mut m, at(12.0, 12.0, BLOCK.2), BOSS, BOSS_HIGH, T)
@@ -1079,7 +1170,11 @@ fn concave_round() -> Part {
     let valley = edges_where(&m, &s, |p| {
         (p.y - 8.0).abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9
     });
-    let s = fillet_edges(&mut m, &s, &valley, 6.0, T).unwrap().shape;
+    let s = BlendRequest::new()
+        .round(valley.iter().cloned(), 6.0)
+        .build(&mut m, &s, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 21.0, 10.0), BOSS, BOSS_HIGH, T)
         .unwrap()
         .shape;
@@ -1133,7 +1228,9 @@ fn cut_boss_at(c: f64) -> Part {
     let top = edges_where(&m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(&mut m, &block, &top, EDGE_ROUND, T)
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), EDGE_ROUND)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 12.0, BLOCK.2), BOSS, BOSS_HIGH, T)
@@ -1358,7 +1455,9 @@ fn cone_boss(top: f64, half: bool) -> Part {
     let edge = edges_where(&m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(&mut m, &block, &edge, EDGE_ROUND, T)
+    let rounded = BlendRequest::new()
+        .round(edge.iter().cloned(), EDGE_ROUND)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let mut boss = ogeom_algo::make_cone(&mut m, at(20.0, 12.0, BLOCK.2), BOSS, top, BOSS_HIGH, T)
@@ -1405,7 +1504,11 @@ fn cone_on_concave_round() -> Part {
     let valley = edges_where(&m, &s, |p| {
         (p.y - 8.0).abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9
     });
-    let s = fillet_edges(&mut m, &s, &valley, 6.0, T).unwrap().shape;
+    let s = BlendRequest::new()
+        .round(valley.iter().cloned(), 6.0)
+        .build(&mut m, &s, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cone(&mut m, at(20.0, 21.0, 10.0), BOSS, 4.0, BOSS_HIGH, T)
         .unwrap()
         .shape;
@@ -1547,7 +1650,9 @@ fn an_undercut_bevel_overhanging_its_leg_on_the_floor_is_not_blended() {
     let edge = edges_where(&m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(&mut m, &block, &edge, EDGE_ROUND, T)
+    let rounded = BlendRequest::new()
+        .round(edge.iter().cloned(), EDGE_ROUND)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let boss = ogeom_algo::make_cone(&mut m, at(20.0, 11.5, BLOCK.2), BOSS, 13.5, BOSS_HIGH, T)
@@ -1592,7 +1697,9 @@ fn a_foot_bevel_whose_arcs_meet_at_a_rounded_corner_is_not_blended() {
         ((p.y.abs() < 1e-9 || p.x.abs() < 1e-9) && (p.z - BLOCK.2).abs() < 1e-9)
             || (p.x.abs() < 1e-9 && p.y.abs() < 1e-9)
     });
-    let rounded = fillet_edges(&mut m, &block, &edges, EDGE_ROUND, T)
+    let rounded = BlendRequest::new()
+        .round(edges.iter().cloned(), EDGE_ROUND)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let boss = ogeom_algo::make_cylinder(&mut m, at(9.5, 10.0, BLOCK.2), 4.0, BOSS_HIGH, T)
@@ -1624,7 +1731,9 @@ fn a_foot_bevel_reaching_a_round_not_tangent_to_the_floor_is_not_blended() {
     let top = edges_where(&m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(&mut m, &block, &top, EDGE_ROUND, T)
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), EDGE_ROUND)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let mill = ogeom_algo::make_box(&mut m, at(-1.0, -1.0, 14.0), (42.0, 32.0, 5.0), T)
@@ -1643,8 +1752,22 @@ fn a_foot_bevel_reaching_a_round_not_tangent_to_the_floor_is_not_blended() {
     let corner = ChamferCorner::Facet;
     let mut off = Overflow::default();
     off.blend_into_round = false;
-    let default = chamfer_edges_overflow(&mut m, &s, &specs, corner, Overflow::default(), T);
-    let trimmed = chamfer_edges_overflow(&mut m, &s, &specs, corner, off, T);
+    let default = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(Overflow::default())
+        .build(&mut m, &s, T);
+    let trimmed = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(off)
+        .build(&mut m, &s, T);
     match (default, trimmed) {
         (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
         (Ok(a), Ok(b)) => {

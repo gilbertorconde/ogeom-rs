@@ -1,112 +1,57 @@
 //! Rounds and bevels in one request, closed as one corner where they meet.
 
-use crate::{Chamfer, ChamferCorner, Overflow, RoundProfile};
+use crate::{BlendSection, Chamfer, ChamferCorner, Overflow, RoundProfile};
 use ogeom_algo::Built;
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_topo::{Model, Shape};
 
-/// How [`blend_edges`] blends one edge.
-#[derive(Debug, Clone)]
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendSection`, which `Blend` converts to"
-)]
-pub enum Blend {
-    /// A round of this radius, as [`fillet_edges_with`](crate::fillet_edges_with).
-    Round(f64),
-    /// A bevel, as [`chamfer_edges_with`](crate::chamfer_edges_with).
-    Chamfer(Chamfer),
-    /// A round meeting `face` `on_face` from the edge and the edge's other
-    /// face `on_other` from it, its section `profile`, as
-    /// [`fillet_edge_distances`](crate::fillet_edge_distances).
-    RoundDistances {
-        /// The face the first distance runs along.
-        face: Shape,
-        /// The distance along `face`.
-        on_face: f64,
-        /// The distance along the edge's other face.
-        on_other: f64,
-        /// The section between the two contacts.
-        profile: RoundProfile,
-    },
-}
-
-/// Round and bevel the edges of `solid` as `edges` says, in one request.
+/// Round and bevel the edges of `solid` as `edges` says, in one request:
+/// the construction of a [`BlendRequest`](crate::BlendRequest) of constant
+/// sections of several kinds.
 ///
-/// A request of rounds alone is
-/// [`fillet_edges_with`](crate::fillet_edges_with), and one of bevels
-/// alone [`chamfer_edges_cornered`](crate::chamfer_edges_cornered) with
+/// A request of rounds alone is [`rounds_with`](crate::fillet::rounds_with),
+/// and one of bevels alone
+/// [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow) with
 /// `corner`, exactly. Where both are asked, the bevels are cut first and
 /// the rounds then, each kind in the order of its edges' nodes, so the
 /// order of the request does not matter; at a vertex where only one kind
-/// meets, that is what the kind's own call builds.
+/// meets, that is what the kind's own construction builds.
 ///
 /// Where a round meets a bevel at a vertex, the rounds meet what the
-/// bevels left there, as the rounds' own call on the bevelled solid does:
-/// two features, as mainstream applications take them (ADR 0001, section
-/// 13, question 3).
+/// bevels left there, as the rounds' own construction on the bevelled
+/// solid does: two features, as mainstream applications take them (ADR
+/// 0001, section 13, question 3).
 ///
 /// Where a blend reaches geometry other than its own two faces, the
-/// behaviours of [`Overflow`] are tried in its order, every one on:
-/// [`blend_edges_overflow`] chooses among them.
-///
-/// # Errors
-///
-/// As the rounds' and the bevels' own calls, and
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
-/// an edge is asked twice, or a round's edge does not come through the
-/// bevels as one edge.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, blend)` per pair, then `.chamfer_corner(c).build(..)`"
-)]
-pub fn blend_edges(
-    model: &mut Model,
-    solid: &Shape,
-    edges: &[(Shape, Blend)],
-    corner: ChamferCorner,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    blend_edges_overflow(model, solid, edges, corner, Overflow::default(), tol)
-}
-
-/// [`blend_edges`], a blend reaching geometry other than its own two faces
-/// handled as `overflow` says.
-///
-/// With [`Overflow::default`] this is [`blend_edges`]. The behaviours that
-/// apply:
+/// behaviours of `overflow` that apply are:
 ///
 /// - `blend_into_round`, for a request of rounds alone of one radius
 ///   (circular rounds, and two equal distances of the elliptical profile,
-///   which are the circular round): the boss's foot of
-///   [`fillet_edges_overflow`](crate::fillet_edges_overflow), bent into
-///   the round it reaches. For bevels alone, the foot bevel of
-///   [`chamfer_edges_overflow`](crate::chamfer_edges_overflow); in a
-///   request mixing bevels and rounds, the bevels take it as there.
-/// - `trim_through`: the construction [`blend_edges`] built before this
-///   option set. With it off, a result changing any face other than the
-///   edges' own and those at their ends is refused by name.
+///   which are the circular round): the boss's foot of the rounds of one
+///   radius, bent into the round it reaches. For bevels alone, the foot
+///   bevel of the bevels' own construction; in a request mixing bevels and
+///   rounds, the bevels take it as there.
+/// - `trim_through`: this construction with no option set. With it off, a
+///   result changing any face other than the edges' own and those at their
+///   ends is refused by name.
 ///
-/// Hold edge and the narrow passages are not built for this call, and
-/// neither is blend into round for two different distances or a conic
-/// profile: switching them on changes nothing and switching them off
-/// refuses nothing. A request blend into round would take while it and
-/// trim through are both off is refused by name.
+/// Hold edge and the narrow passages are not built here, and neither is
+/// blend into round for two different distances or a conic profile:
+/// switching them on changes nothing and switching them off refuses
+/// nothing. A request blend into round would take while it and trim
+/// through are both off is refused by name.
 ///
 /// # Errors
 ///
-/// As [`blend_edges`], and
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
-/// name, where a blend reaches other geometry and no behaviour that is on
-/// builds it.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, blend)` per pair, then `.chamfer_corner(c).overflow(o).build(..)`"
-)]
-pub fn blend_edges_overflow(
+/// As the rounds' and the bevels' own constructions, and
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
+/// an edge is asked twice, a section is a law, a round's edge does not come
+/// through the bevels as one edge, or, by name, a blend reaches other
+/// geometry and no behaviour that is on builds it.
+pub(crate) fn mixed(
     model: &mut Model,
     solid: &Shape,
-    edges: &[(Shape, Blend)],
+    edges: &[(Shape, BlendSection)],
     corner: ChamferCorner,
     overflow: Overflow,
     tol: Tolerances,
@@ -114,19 +59,34 @@ pub fn blend_edges_overflow(
     let mut rounds: Vec<(Shape, f64)> = Vec::new();
     let mut bevels: Vec<(Shape, Chamfer)> = Vec::new();
     let mut asymmetric: Vec<crate::asym::Asymmetric> = Vec::new();
+    // Each edge at its largest leg, which trim through measures its reach by.
+    let mut sized: Vec<(Shape, f64)> = Vec::with_capacity(edges.len());
     for (k, (edge, blend)) in edges.iter().enumerate() {
         if edges[..k].iter().any(|(e, _)| e.is_same(edge)) {
             ogeom_bail!(Construction, "an edge is asked to be blended twice");
         }
         match blend {
-            Blend::Round(r) => rounds.push((edge.clone(), *r)),
-            Blend::Chamfer(c) => bevels.push((edge.clone(), c.clone())),
-            Blend::RoundDistances {
+            BlendSection::Round(r) => {
+                sized.push((edge.clone(), *r));
+                rounds.push((edge.clone(), *r));
+            }
+            BlendSection::Chamfer(c) => {
+                sized.push((edge.clone(), crate::chamfer_overflow::longer_leg(c)));
+                bevels.push((edge.clone(), c.clone()));
+            }
+            BlendSection::RoundLaw(_) | BlendSection::DistanceLaws { .. } => {
+                ogeom_bail!(
+                    Construction,
+                    "a law with other blends in one request is not built"
+                );
+            }
+            BlendSection::RoundDistances {
                 face,
                 on_face,
                 on_other,
                 profile,
             } => {
+                sized.push((edge.clone(), on_face.max(*on_other)));
                 // Equal distances, elliptical: the circular round, which
                 // meets the request's other rounds and bevels as one.
                 if *profile == RoundProfile::Elliptical && on_face == on_other {
@@ -161,19 +121,6 @@ pub fn blend_edges_overflow(
             model, solid, &bevels, corner, overflow, tol,
         );
     }
-    let sized: Vec<(Shape, f64)> = edges
-        .iter()
-        .map(|(e, blend)| {
-            let size = match blend {
-                Blend::Round(r) => *r,
-                Blend::Chamfer(c) => crate::chamfer_overflow::longer_leg(c),
-                Blend::RoundDistances {
-                    on_face, on_other, ..
-                } => on_face.max(*on_other),
-            };
-            (e.clone(), size)
-        })
-        .collect();
     let built = blended_as_today(
         model,
         solid,
@@ -187,8 +134,8 @@ pub fn blend_edges_overflow(
     crate::fillet::trimmed_through(model, solid, &sized, built, overflow, tol)
 }
 
-/// [`blend_edges`]' construction of the parsed request, its bevels taking
-/// `overflow` as [`chamfer_edges_overflow`](crate::chamfer_edges_overflow)
+/// [`mixed`]'s construction of the parsed request, its bevels taking
+/// `overflow` as [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow)
 /// does.
 #[allow(
     clippy::too_many_arguments,
@@ -323,7 +270,7 @@ fn bevels_apart_first(
     }))
 }
 
-/// [`blend_edges`] of the rounds and bevels of one radius each.
+/// [`mixed`] of the rounds and bevels of one radius each.
 fn blend_symmetric(
     model: &mut Model,
     solid: &Shape,
@@ -339,7 +286,7 @@ fn blend_symmetric(
         );
     }
     if bevels.is_empty() {
-        return crate::fillet_edges_with(model, solid, &rounds, tol);
+        return crate::fillet::rounds_with(model, solid, &rounds, tol);
     }
     rounds.sort_by_key(|(e, _)| e.node());
     bevels.sort_by_key(|(e, _)| e.node());
@@ -358,7 +305,7 @@ fn blend_symmetric(
         };
         traced.push((one.clone(), *r));
     }
-    let rounded = crate::fillet_edges_with(model, &beveled.shape, &traced, tol)?;
+    let rounded = crate::fillet::rounds_with(model, &beveled.shape, &traced, tol)?;
     Ok(Built {
         shape: rounded.shape.clone(),
         history: beveled.history.then(&rounded.history),

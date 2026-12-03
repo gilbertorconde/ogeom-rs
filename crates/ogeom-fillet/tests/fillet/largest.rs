@@ -1,17 +1,10 @@
 //! The largest radius a round, and distance a chamfer, builds at, read
 //! from the seat and confirmed by the build: every answer builds, and 5 %
 //! past it is refused.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    Chamfer, chamfer_edges_with, fillet_edges, largest_chamfer_distance, largest_fillet_radius,
-    largest_fillet_radius_all,
-};
+use ogeom_fillet::{BlendRequest, Chamfer, Vary};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -52,13 +45,18 @@ fn plate(m: &mut Model) -> Shape {
 /// refused, each on a fresh copy of the model.
 fn builds_at_and_refused_past(m: &Model, solid: &Shape, edges: &[Shape], r: f64) {
     let mut at = m.clone();
-    let built = fillet_edges(&mut at, solid, edges, r, T)
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), r)
+        .build(&mut at, solid, T)
         .unwrap_or_else(|e| panic!("rounding at the largest radius {r}: {e}"));
     let diagnosis = ogeom_algo::check(&at, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let mut past = m.clone();
     assert!(
-        fillet_edges(&mut past, solid, edges, 1.05 * r, T).is_err(),
+        BlendRequest::new()
+            .round(edges.iter().cloned(), 1.05 * r)
+            .build(&mut past, solid, T)
+            .is_err(),
         "rounding 5 % past the largest radius {r} builds"
     );
 }
@@ -68,7 +66,9 @@ fn a_plate_s_edge_rounds_at_most_its_thickness() {
     let mut m = Model::new();
     let plate = plate(&mut m);
     let edge = edge_near(&m, &plate, [10.0, 0.0, 2.0]);
-    let r = largest_fillet_radius(&m, &plate, &edge, 10.0, T)
+    let r = BlendRequest::new()
+        .round([edge.clone()], 1.0)
+        .largest(&m, &plate, Vary::Scale, 10.0, T)
         .unwrap()
         .unwrap();
     assert!((2.0 - 1e-6..=2.0).contains(&r), "largest radius {r}");
@@ -87,7 +87,9 @@ fn a_plate_s_edge_chamfers_past_its_thickness_as_a_notch() {
     let plate = plate(&mut m);
     let edge = edge_near(&m, &plate, [10.0, 0.0, 2.0]);
     let side = |r: f64| vec![(edge.clone(), Chamfer::Symmetric(r))];
-    let d = largest_chamfer_distance(&m, &plate, &edge, &Chamfer::Symmetric(0.5), 30.0, T)
+    let d = BlendRequest::new()
+        .edge(edge.clone(), Chamfer::Symmetric(1.0))
+        .largest(&m, &plate, Vary::Scale, 30.0, T)
         .unwrap()
         .unwrap();
     assert!(
@@ -95,12 +97,31 @@ fn a_plate_s_edge_chamfers_past_its_thickness_as_a_notch() {
         "largest distance {d}"
     );
     let mut at = m.clone();
-    let built = chamfer_edges_with(&mut at, &plate, &side(d), T).unwrap();
+    let built = side(d)
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut at, &plate, T)
+        .unwrap();
     assert!(ogeom_algo::check(&at, &built.shape, T).unwrap().is_valid());
     let mut past = m.clone();
-    assert!(chamfer_edges_with(&mut past, &plate, &side(1.05 * d), T).is_err());
+    assert!(
+        side(1.05 * d)
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| r
+                .edge(e.clone(), s.clone()))
+            .build(&mut past, &plate, T)
+            .is_err()
+    );
     let mut past = m.clone();
-    let notched = chamfer_edges_with(&mut past, &plate, &side(2.1), T).unwrap();
+    let notched = side(2.1)
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut past, &plate, T)
+        .unwrap();
     assert!(
         ogeom_algo::check(&past, &notched.shape, T)
             .unwrap()
@@ -133,7 +154,9 @@ fn a_chamfer_s_distances_scale_until_the_bevel_passes_the_far_bottom_edge() {
         on_face: 3.0,
         on_other: 1.0,
     };
-    let s = largest_chamfer_distance(&m, &plate, &edge, &spec, 10.0, T)
+    let s = BlendRequest::new()
+        .edge(edge, spec)
+        .largest(&m, &plate, Vary::Scale, 10.0, T)
         .unwrap()
         .unwrap();
     let exact = 20.0 / 3.0 + 2.0;
@@ -150,7 +173,9 @@ fn a_plate_rounds_all_round_at_most_half_its_thickness() {
     let mut m = Model::new();
     let plate = plate(&mut m);
     let all = explore_unique(&m, &plate, ShapeType::Edge).unwrap();
-    let r = largest_fillet_radius_all(&m, &plate, &all, 10.0, T)
+    let r = BlendRequest::new()
+        .round(all.iter().cloned(), 1.0)
+        .largest(&m, &plate, Vary::Scale, 10.0, T)
         .unwrap()
         .unwrap();
     assert!((1.0 - 1e-6..=1.0).contains(&r), "largest radius {r}");
@@ -189,7 +214,9 @@ fn a_prism_built_plate_rounds_all_round_at_most_half_its_thickness() {
         .unwrap()
         .shape;
     let all = explore_unique(&m, &plate, ShapeType::Edge).unwrap();
-    let r = largest_fillet_radius_all(&m, &plate, &all, 10.0, T)
+    let r = BlendRequest::new()
+        .round(all.iter().cloned(), 1.0)
+        .largest(&m, &plate, Vary::Scale, 10.0, T)
         .unwrap()
         .unwrap();
     assert!((1.0 - 1e-6..=1.0).contains(&r), "largest radius {r}");
@@ -206,7 +233,9 @@ fn a_cone_rim_rounds_at_most_where_its_wall_ends() {
         .unwrap()
         .shape;
     let rim = edge_near(&m, &cone, [5.0, 0.0, 2.0]);
-    let r = largest_fillet_radius(&m, &cone, &rim, 10.0, T)
+    let r = BlendRequest::new()
+        .round([rim.clone()], 1.0)
+        .largest(&m, &cone, Vary::Scale, 10.0, T)
         .unwrap()
         .unwrap();
     let exact = 5.0_f64.sqrt() / ((1.0 / 5.0_f64.sqrt()).acos() / 2.0).tan();
@@ -239,14 +268,19 @@ fn a_bore_rim_on_a_drum_rounds_at_most_where_its_wall_ends() {
         .shape;
     let bored = ogeom_bool::cut(&mut m, &drum, &tool, T).unwrap().shape;
     let rim = edge_near(&m, &bored, [0.0, 3.0, 91.0_f64.sqrt()]);
-    let r = largest_fillet_radius(&m, &bored, &rim, 10.0, T)
+    let r = BlendRequest::new()
+        .round([rim.clone()], 1.0)
+        .largest(&m, &bored, Vary::Scale, 10.0, T)
         .unwrap()
         .unwrap();
     // The wall stands between 0.54 and 1 deep, and the faces turn by more
     // than a right angle.
     assert!(r > 0.3 && r < 0.54, "largest radius {r}");
     let mut at = m.clone();
-    let built = fillet_edges(&mut at, &bored, &[rim], r, T).unwrap();
+    let built = BlendRequest::new()
+        .round([rim.clone()], r)
+        .build(&mut at, &bored, T)
+        .unwrap();
     assert!(ogeom_algo::check(&at, &built.shape, T).unwrap().is_valid());
 }
 
@@ -256,7 +290,10 @@ fn a_radius_up_to_less_than_the_seat_takes_answers_up_to() {
     let plate = plate(&mut m);
     let edge = edge_near(&m, &plate, [10.0, 0.0, 2.0]);
     assert_eq!(
-        largest_fillet_radius(&m, &plate, &edge, 0.5, T).unwrap(),
+        BlendRequest::new()
+            .round([edge.clone()], 1.0)
+            .largest(&m, &plate, Vary::Scale, 0.5, T)
+            .unwrap(),
         Some(0.5)
     );
 }

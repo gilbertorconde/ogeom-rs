@@ -531,105 +531,12 @@ pub(crate) fn station_reaches(
     })
 }
 
-/// The largest radius up to `up_to` at which [`fillet_edges`](crate::fillet_edges)
-/// on `edge` of `solid` alone builds: every radius probed below it builds
-/// and a radius [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) above it is
-/// refused, whatever refuses it. None where no radius above the confusion
-/// distance builds.
-///
-/// [`largest_fillet_radius_all`] on the one edge; see there for how it is
-/// read and what it costs.
-///
-/// # Errors
-///
-/// As [`largest_fillet_radius_all`].
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round([edge], 1.0).largest(.., Vary::Scale, ..)`"
-)]
-#[allow(deprecated, reason = "the one-edge reading is the many-edge one")]
-pub fn largest_fillet_radius(
-    model: &Model,
-    solid: &Shape,
-    edge: &Shape,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    largest_fillet_radius_all(model, solid, std::slice::from_ref(edge), up_to, tol)
-}
-
-/// The largest radius up to `up_to` at which [`fillet_edges`](crate::fillet_edges)
-/// on `edges` of `solid` builds: every radius probed below it builds and a
-/// radius [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) above it is refused,
-/// whatever refuses it (a contact leaving its face, two bands overlapping,
-/// a corner that does not close, a result failing its check). None where no
-/// radius above the confusion distance builds.
-///
-/// The seat is read first, without building: where each ball's contacts
-/// first leave their faces and where two bands first come within each
-/// other's setback. That reading only starts the search: the answer is
-/// [`blend_limit`](crate::blend_limit)'s, confirmed by building the
-/// request on a copy of the model at sizes bracketing it, and where the
-/// radii that build are not one interval it is where they first break
-/// ([`BlendLimit::builds_again`](crate::BlendLimit::builds_again) reports
-/// the break). The cost is a few builds of the request where the seat
-/// reading is the limit, at most [`LIMIT_PROBES`](crate::LIMIT_PROBES).
-///
-/// # Errors
-///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
-/// `up_to` is not a usable length or `edges` is empty.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, 1.0).largest(.., Vary::Scale, ..)`"
-)]
-pub fn largest_fillet_radius_all(
-    model: &Model,
-    solid: &Shape,
-    edges: &[Shape],
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    crate::BlendRequest::new()
-        .round(edges.iter().cloned(), 1.0)
-        .largest(model, solid, crate::Vary::Scale, up_to, tol)
-}
-
-/// [`largest_fillet_radius_all`] for the request
-/// [`fillet_edges_overflow`](crate::fillet_edges_overflow) builds: a round
-/// reaching other geometry handled as `overflow` says. Each probe builds
-/// under those options, so every radius probed below the answer builds
-/// with them and one [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) above it
-/// is refused. With [`Overflow::default`](crate::Overflow::default) this
-/// is [`largest_fillet_radius_all`].
-///
-/// # Errors
-///
-/// As [`largest_fillet_radius_all`].
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, 1.0).overflow(o).largest(.., Vary::Scale, ..)`"
-)]
-pub fn largest_fillet_radius_overflow(
-    model: &Model,
-    solid: &Shape,
-    edges: &[Shape],
-    up_to: f64,
-    overflow: crate::Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    crate::BlendRequest::new()
-        .round(edges.iter().cloned(), 1.0)
-        .overflow(overflow)
-        .largest(model, solid, crate::Vary::Scale, up_to, tol)
-}
-
 /// The largest radius up to `up_to` at which the bands of `edges` all sit
 /// with their contacts on their faces at every station the request check
 /// reads, and no band's contact comes within another's setback of its edge
 /// across a face they share, the overlap
-/// [`fillet_edges`](crate::fillet_edges) refuses: the seat reading
-/// [`largest_fillet_radius_all`] starts from. Edges meeting at a vertex are
+/// [`rounds`](crate::fillet::rounds) refuses: the seat reading
+/// a largest-radius reading of rounds starts from. Edges meeting at a vertex are
 /// corner mates, whose bands meet there by design, and are not held apart;
 /// vertices and faces are told apart by placement as well as node, as that
 /// refusal tells them. None where no radius above the confusion distance

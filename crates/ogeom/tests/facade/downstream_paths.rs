@@ -3,10 +3,6 @@
 //! Each line must keep resolving. One that stops is a breaking change for
 //! that application: keep the path with a re-export, or record the move.
 
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(unused_imports)]
 use ogeom::VERSION as _;
 use ogeom::algo::Built as _;
@@ -159,8 +155,9 @@ use ogeom::doc::MeasureKind as _;
 use ogeom::doc::Pmi as _;
 use ogeom::doc::ProductId as _;
 use ogeom::doc::ProductKind as _;
-use ogeom::fillet::Blend as _;
 use ogeom::fillet::BlendRefusal as _;
+use ogeom::fillet::BlendRequest as _;
+use ogeom::fillet::BlendSection as _;
 use ogeom::fillet::Chamfer as _;
 use ogeom::fillet::ChamferCorner::Facet as _;
 use ogeom::fillet::ChamferCorner::Point as _;
@@ -172,22 +169,11 @@ use ogeom::fillet::RadiusLaw::Points as _;
 use ogeom::fillet::RoundProfile as _;
 use ogeom::fillet::RoundProfile::Conic as _;
 use ogeom::fillet::RoundProfile::Elliptical as _;
+use ogeom::fillet::Vary as _;
 use ogeom::fillet::analyse_blend as _;
-use ogeom::fillet::blend_edges as _;
 use ogeom::fillet::blend_faces as _;
-use ogeom::fillet::chamfer_edges_checked as _;
-use ogeom::fillet::chamfer_edges_cornered as _;
-use ogeom::fillet::chamfer_edges_with as _;
-use ogeom::fillet::fillet_edge_distances as _;
-use ogeom::fillet::fillet_edges as _;
-use ogeom::fillet::fillet_edges_corner as _;
-use ogeom::fillet::fillet_edges_corner_checked as _;
-use ogeom::fillet::fillet_edges_variable as _;
 use ogeom::fillet::fillet_faces as _;
 use ogeom::fillet::fillet_sheet_edges as _;
-use ogeom::fillet::largest_chamfer_distance as _;
-use ogeom::fillet::largest_fillet_distances as _;
-use ogeom::fillet::largest_fillet_radius_all as _;
 use ogeom::fillet::make_blend_surface as _;
 use ogeom::geom::BSpline2d as _;
 use ogeom::geom::BSplineCurve as _;

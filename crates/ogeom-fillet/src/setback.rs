@@ -1,7 +1,7 @@
 //! Setback corners: the bands meeting at a vertex stopped a chosen
 //! distance along their edges, and one N-sided patch over the opening.
 //!
-//! The bands are rounded as [`fillet_edges`](crate::fillet_edges) rounds
+//! The bands are rounded as [`rounds`](crate::fillet::rounds) rounds
 //! them, meeting in the ball's own corner. A cell is then cut from the
 //! corner: the polyhedron bounded by the planes through the vertex and,
 //! for each edge, the plane square to it at its setback. What is left of
@@ -42,8 +42,8 @@ pub struct Setbacks {
 /// meeting each band end and each face at `setbacks.continuity`, fitted
 /// to the bands' own fit target. A setback equal to the ball's own (the
 /// distance along the edge to the foot of the ball's centre, the radius at
-/// a square corner) on every edge is [`fillet_edges`](crate::fillet_edges)'
-/// corner.
+/// a square corner) on every edge is the corner a
+/// [`BlendRequest`](crate::BlendRequest) of rounds closes without setbacks.
 ///
 /// What `solid` shares with other shapes is copied before it is worked on
 /// ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
@@ -116,7 +116,7 @@ struct SetbackCorner {
 }
 
 impl SetbackCorner {
-    /// Whether every setback is the ball's own, the corner `fillet_edges`
+    /// Whether every setback is the ball's own, the corner the rounds of one radius
     /// closes.
     fn is_the_balls(&self, tol: Tolerances) -> bool {
         self.setback
@@ -236,9 +236,11 @@ fn setback_own(
     })
 }
 
-/// Round `edges` of `solid` at `radius`, as [`fillet_edges`](crate::fillet_edges)
+/// Round `edges` of `solid` at `radius`, as [`rounds`](crate::fillet::rounds)
 /// does, with each vertex of `corners` closed as a setback corner, as
-/// [`round_vertex_setback`] closes it.
+/// [`round_vertex_setback`] closes it: the construction of a
+/// [`BlendRequest`](crate::BlendRequest) of rounds of one radius with
+/// setback corners at vertices.
 ///
 /// Every corner is read off the solid before its edges are rounded, the
 /// edges are rounded once, and each corner is then cut back to its
@@ -253,15 +255,11 @@ fn setback_own(
 /// # Errors
 ///
 /// As [`round_vertex_setback`] for each corner and
-/// [`fillet_edges`](crate::fillet_edges) for the edges;
+/// [`rounds`](crate::fillet::rounds) for the edges;
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
 /// where a vertex is named twice, an edge meeting a named vertex is not in
 /// `edges`, or the setbacks at both ends of an edge meet.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r)`, one `.setback(v, s)` per corner, then `.build(..)`"
-)]
-pub fn fillet_edges_cornered(
+pub(crate) fn rounds_cornered(
     model: &mut Model,
     solid: &Shape,
     edges: &[Shape],
@@ -298,7 +296,7 @@ pub fn fillet_edges_cornered(
                     }
                 }
             }
-            fillet_edges_cornered(model, part, &edges, radius, &corners, tol)
+            rounds_cornered(model, part, &edges, radius, &corners, tol)
         },
     )? {
         return Ok(built);
@@ -332,7 +330,7 @@ pub fn fillet_edges_cornered(
     })
 }
 
-/// [`fillet_edges_cornered`] on a shape every node below which is its own.
+/// [`rounds_cornered`] on a shape every node below which is its own.
 fn cornered_own(
     model: &mut Model,
     solid: &Shape,

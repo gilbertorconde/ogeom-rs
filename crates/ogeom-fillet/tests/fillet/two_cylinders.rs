@@ -1,10 +1,6 @@
 //! Concave rounds between two walls along their rulings: three
 //! cylinders fused side by side, the two concave seams on one side rounded,
 //! each strip the exact cylinder whose axis stands a radius off both walls.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -105,7 +101,10 @@ fn concave_rounds_between_fused_cylinders_are_exact_cylinders() {
                 seams.reverse();
             }
             let (built, work) = ogeom_bool::work::counted(|| {
-                ogeom_fillet::fillet_edges(&mut model, &solid, &seams, radius, T).unwrap()
+                ogeom_fillet::BlendRequest::new()
+                    .round(seams.iter().cloned(), radius)
+                    .build(&mut model, &solid, T)
+                    .unwrap()
             });
             assert_eq!(work.face_pairs, 0, "built with no boolean");
             let check = ogeom_algo::check(&model, &built.shape, T).unwrap();

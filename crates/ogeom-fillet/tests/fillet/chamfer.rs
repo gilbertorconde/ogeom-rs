@@ -1,8 +1,4 @@
 //! The chamfer: a wedge subtracted through the boolean.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -40,7 +36,10 @@ fn a_chamfered_box_edge_loses_exactly_the_wedge() {
         .expect("the box has that edge");
 
     let distance = 0.5;
-    let result = ogeom_fillet::chamfer_edge(&mut model, &block.shape, &edge, distance, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .chamfer([edge.clone()], distance)
+        .build(&mut model, &block.shape, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -123,9 +122,17 @@ fn a_cylinder_rim_chamfers_to_a_cone_with_the_distance_angle_form() {
         })
         .expect("the drum has its wall");
     let (distance, angle) = (1.0, core::f64::consts::FRAC_PI_4);
-    let result =
-        ogeom_fillet::chamfer_edge_angle(&mut model, &drum.shape, &edge, &wall, distance, angle, T)
-            .unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::Chamfer::Angle {
+                face: wall.clone(),
+                distance,
+                angle,
+            },
+        )
+        .build(&mut model, &drum.shape, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -174,8 +181,10 @@ fn a_cylinder_rim_chamfers_to_a_cone_with_the_distance_angle_form() {
     let mut second = ogeom_topo::Model::new();
     let again = ogeom_algo::make_cylinder(&mut second, Frame::WORLD, radius, height, T).unwrap();
     let rim = rim_edge(&second, &again.shape, height, radius);
-    let symmetric =
-        ogeom_fillet::chamfer_edge(&mut second, &again.shape, &rim, distance, T).unwrap();
+    let symmetric = ogeom_fillet::BlendRequest::new()
+        .chamfer([rim.clone()], distance)
+        .build(&mut second, &again.shape, T)
+        .unwrap();
     let symmetric_volume = ogeom_algo::volume_properties(&second, &symmetric.shape, fine, T)
         .unwrap()
         .mass;
@@ -219,7 +228,10 @@ fn a_boss_base_chamfer_adds_the_bevel_ring() {
         .expect("the joined part has the boss base circle");
 
     let d = 0.3;
-    let result = ogeom_fillet::chamfer_edge(&mut model, &joined.shape, &edge, d, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .chamfer([edge.clone()], d)
+        .build(&mut model, &joined.shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
 
@@ -249,7 +261,10 @@ fn a_rim_chamfer_that_swallows_the_axis_is_refused() {
     let drum = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, 1.0, 2.0, T).unwrap();
     let edge = rim_edge(&model, &drum.shape, 2.0, 1.0);
     assert!(
-        ogeom_fillet::chamfer_edge(&mut model, &drum.shape, &edge, 1.5, T).is_err(),
+        ogeom_fillet::BlendRequest::new()
+            .chamfer([edge.clone()], 1.5)
+            .build(&mut model, &drum.shape, T)
+            .is_err(),
         "a cap leg past the axis has nothing to stand on"
     );
 }
@@ -286,7 +301,9 @@ fn a_chamfer_far_from_the_origin_loses_exactly_the_wedge() {
             })
             .expect("the box has that edge");
         let distance = 0.1;
-        let result = ogeom_fillet::chamfer_edge(&mut model, &block.shape, &edge, distance, T)
+        let result = ogeom_fillet::BlendRequest::new()
+            .chamfer([edge.clone()], distance)
+            .build(&mut model, &block.shape, T)
             .unwrap_or_else(|e| panic!("o {o:e}: {e}"));
         let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "o {o:e}: {:?}", diagnosis.problems);
@@ -371,8 +388,12 @@ fn a_chamfer_named_on_a_prism_s_far_end_face_is_refused() {
             },
         )]
     };
-    let Err(ogeom_core::OgeomError::Construction(why)) =
-        ogeom_fillet::chamfer_edges_with(&mut model, &plate, &spec(&bottom), T)
+    let Err(ogeom_core::OgeomError::Construction(why)) = spec(&bottom)
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut model, &plate, T)
     else {
         panic!("a chamfer named along a face away from its edge was built");
     };
@@ -381,7 +402,13 @@ fn a_chamfer_named_on_a_prism_s_far_end_face_is_refused() {
             .contains("the named face does not meet the edge being chamfered"),
         "{why}"
     );
-    let built = ogeom_fillet::chamfer_edges_with(&mut model, &plate, &spec(&top), T).unwrap();
+    let built = spec(&top)
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut model, &plate, T)
+        .unwrap();
     let fine = ogeom_mesh::Deflection {
         chord: 1e-3,
         ..ogeom_mesh::Deflection::default()
@@ -467,7 +494,13 @@ fn bevels_crossing_on_a_thin_wall_cut_both_wedges() {
                 (edge, ogeom_fillet::Chamfer::Symmetric(1.9))
             })
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut model, &part, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut model, &part, T)
+            .unwrap();
         faces_sound(&model, &built.shape);
         let lost = 800.0
             - ogeom_algo::volume_properties(&model, &built.shape, fine, T)
@@ -505,7 +538,13 @@ fn rim_bevels_crossing_on_a_thin_drum_wall_cut_both_rings() {
         .map(|e| (e, ogeom_fillet::Chamfer::Symmetric(1.5)))
         .collect();
     assert_eq!(specs.len(), 2);
-    let built = ogeom_fillet::chamfer_edges_with(&mut model, &drum, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut model, &drum, T)
+        .unwrap();
     faces_sound(&model, &built.shape);
     let lost = PI * 25.0 * 2.0
         - ogeom_algo::volume_properties(&model, &built.shape, fine, T)

@@ -3,16 +3,12 @@
 //! sharp edge of one of them. The edge is kept: the ball there touches the
 //! other face and rests on the edge, sweeping a canal surface that meets
 //! the band G1 where the contact crosses the edge.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Overflow, fillet_edges, fillet_edges_overflow};
+use ogeom_fillet::{BlendRequest, Overflow};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
@@ -433,7 +429,10 @@ fn hold_edge_keeps_a_pocket_rim_the_ball_would_roll_over() {
     let mut m = Model::new();
     let (s, edge) = pocketed(&mut m);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     holds(
         &m,
         before,
@@ -456,7 +455,10 @@ fn hold_edge_at_the_end_keeps_a_cliff_edge_the_band_s_end_runs_over() {
     let mut m = Model::new();
     let (s, edge) = cliffed(&mut m);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edge, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     holds(
         &m,
         before,
@@ -495,8 +497,11 @@ fn holds_near(m: &Model, s: &Shape, cliff: Cliff, y: f64) -> bool {
 fn hold_edge_off_falls_to_trim_through_or_is_refused() {
     let mut m = Model::new();
     let (s, edge) = pocketed(&mut m);
-    let off =
-        fillet_edges_overflow(&mut m, &s, &edge, R, with(|o| o.hold_edge = false), T).unwrap();
+    let off = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(with(|o| o.hold_edge = false))
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!(ogeom_algo::check(&m, &off.shape, T).unwrap().is_valid());
     assert!(
         !holds_near(&m, &off.shape, RIM, 3.0),
@@ -506,7 +511,11 @@ fn hold_edge_off_falls_to_trim_through_or_is_refused() {
         o.hold_edge_at_end = false;
         o.trim_through = false;
     });
-    let kept = fillet_edges_overflow(&mut m, &s, &edge, R, both, T).unwrap();
+    let kept = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(both)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!(
         holds_near(&m, &kept.shape, RIM, 3.0),
         "hold edge keeps the rim"
@@ -516,9 +525,17 @@ fn hold_edge_off_falls_to_trim_through_or_is_refused() {
         o.hold_edge = false;
         o.trim_through = false;
     });
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, both, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(both)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("hold edge is off"), "{err}");
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, Overflow::none(), T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(Overflow::none())
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("hold edge is off"), "{err}");
 }
 
@@ -530,17 +547,16 @@ fn hold_edge_off_falls_to_trim_through_or_is_refused() {
 fn hold_edge_at_end_off_falls_to_trim_through_or_is_refused() {
     let mut m = Model::new();
     let (s, edge) = cliffed(&mut m);
-    let end_off = fillet_edges_overflow(
-        &mut m,
-        &s,
-        &edge,
-        R,
-        with(|o| o.hold_edge_at_end = false),
-        T,
-    )
-    .unwrap();
-    let off =
-        fillet_edges_overflow(&mut m, &s, &edge, R, with(|o| o.hold_edge = false), T).unwrap();
+    let end_off = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(with(|o| o.hold_edge_at_end = false))
+        .build(&mut m, &s, T)
+        .unwrap();
+    let off = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(with(|o| o.hold_edge = false))
+        .build(&mut m, &s, T)
+        .unwrap();
     for trimmed in [&end_off, &off] {
         assert!(ogeom_algo::check(&m, &trimmed.shape, T).unwrap().is_valid());
         assert!(
@@ -554,13 +570,20 @@ fn hold_edge_at_end_off_falls_to_trim_through_or_is_refused() {
         o.hold_edge_at_end = false;
         o.trim_through = false;
     });
-    let err = fillet_edges_overflow(&mut m, &s, &edge, R, both, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(both)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("hold edge at the end is off"),
         "{err}"
     );
-    let trim_off =
-        fillet_edges_overflow(&mut m, &s, &edge, R, with(|o| o.trim_through = false), T).unwrap();
+    let trim_off = BlendRequest::new()
+        .round(edge.iter().cloned(), R)
+        .overflow(with(|o| o.trim_through = false))
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!(
         holds_near(&m, &trim_off.shape, SLOPE, 3.0),
         "hold edge at the end keeps the cliff edge"

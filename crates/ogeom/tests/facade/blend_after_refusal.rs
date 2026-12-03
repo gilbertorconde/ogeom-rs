@@ -2,18 +2,11 @@
 //! left, beside the given solid answers as on a model holding only that
 //! solid, read back from its native text: the same volume, or the same
 //! refusal, never a panic.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::Built;
 use ogeom::core::{OgeomResult, Tolerances};
-use ogeom::fillet::{
-    Chamfer, ChamferCorner, FilletCorner, Overflow, chamfer_edges_overflow, fillet_edges,
-    fillet_edges_corner, fillet_edges_overflow,
-};
+use ogeom::fillet::{BlendRequest, Chamfer, ChamferCorner, FilletCorner, Overflow};
 use ogeom::geom::Curve3d as _;
 use ogeom::math::{Direction, Frame, Point};
 use ogeom::mesh::Deflection;
@@ -133,23 +126,37 @@ fn assert_same(got: &Answer, want: &Answer, what: &str) {
 type Call = fn(&mut Model, &Shape, &[Shape]) -> OgeomResult<Built>;
 
 fn overflow_default(m: &mut Model, s: &Shape, e: &[Shape]) -> OgeomResult<Built> {
-    fillet_edges_overflow(m, s, e, 1.0, Overflow::default(), T)
+    BlendRequest::new()
+        .round(e.iter().cloned(), 1.0)
+        .overflow(Overflow::default())
+        .build(m, s, T)
 }
 
 fn overflow_no_trim(m: &mut Model, s: &Shape, e: &[Shape]) -> OgeomResult<Built> {
-    fillet_edges_overflow(m, s, e, 1.0, no_trim(), T)
+    BlendRequest::new()
+        .round(e.iter().cloned(), 1.0)
+        .overflow(no_trim())
+        .build(m, s, T)
 }
 
 fn plain(m: &mut Model, s: &Shape, e: &[Shape]) -> OgeomResult<Built> {
-    fillet_edges(m, s, e, 1.0, T)
+    BlendRequest::new()
+        .round(e.iter().cloned(), 1.0)
+        .build(m, s, T)
 }
 
 fn setback(m: &mut Model, s: &Shape, e: &[Shape]) -> OgeomResult<Built> {
-    fillet_edges_corner(m, s, e, 1.0, FilletCorner::Setback, T)
+    BlendRequest::new()
+        .round(e.iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Setback)
+        .build(m, s, T)
 }
 
 fn rolling(m: &mut Model, s: &Shape, e: &[Shape]) -> OgeomResult<Built> {
-    fillet_edges_corner(m, s, e, 1.0, FilletCorner::Rolling, T)
+    BlendRequest::new()
+        .round(e.iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Rolling)
+        .build(m, s, T)
 }
 
 fn chamfer(m: &mut Model, s: &Shape, e: &[Shape]) -> OgeomResult<Built> {
@@ -157,7 +164,14 @@ fn chamfer(m: &mut Model, s: &Shape, e: &[Shape]) -> OgeomResult<Built> {
         .iter()
         .map(|e| (e.clone(), Chamfer::Symmetric(0.5)))
         .collect();
-    chamfer_edges_overflow(m, s, &specs, ChamferCorner::Point, Overflow::default(), T)
+    specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .overflow(Overflow::default())
+        .build(m, s, T)
 }
 
 /// The rim refused whole with trim through off, then one half of it on a
@@ -260,8 +274,8 @@ fn top(m: &Model, s: &Shape, edge: &Shape) -> Shape {
         .unwrap()
 }
 
-/// Each half of the rim rounded alone by `fillet_edge`, and by
-/// `fillet_edge_distances` at equal distances, with no request before it:
+/// Each half of the rim rounded alone at one radius, and at two equal
+/// distances, with no request before it:
 /// as on the solid alone.
 #[test]
 fn each_half_rounded_alone_as_on_the_solid_alone() {
@@ -269,21 +283,24 @@ fn each_half_rounded_alone_as_on_the_solid_alone() {
     let (lone, lone_s) = alone(&m, &s);
     type One = fn(&mut Model, &Shape, &Shape) -> OgeomResult<Built>;
     let calls: [(&str, One); 2] = [
-        ("fillet_edge", |m, s, e| {
-            ogeom::fillet::fillet_edge(m, s, e, 1.0, T)
+        ("one radius", |m, s, e| {
+            ogeom::fillet::BlendRequest::new()
+                .round([e.clone()], 1.0)
+                .build(m, s, T)
         }),
         ("equal distances", |m, s, e| {
             let face = top(m, s, e);
-            ogeom::fillet::fillet_edge_distances(
-                m,
-                s,
-                e,
-                &face,
-                1.0,
-                1.0,
-                ogeom::fillet::RoundProfile::Elliptical,
-                T,
-            )
+            ogeom::fillet::BlendRequest::new()
+                .edge(
+                    e.clone(),
+                    ogeom::fillet::BlendSection::RoundDistances {
+                        face: face.clone(),
+                        on_face: 1.0,
+                        on_other: 1.0,
+                        profile: ogeom::fillet::RoundProfile::Elliptical,
+                    },
+                )
+                .build(m, s, T)
         }),
     ];
     for (what, call) in calls {

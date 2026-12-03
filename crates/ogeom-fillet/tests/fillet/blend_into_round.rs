@@ -3,16 +3,12 @@
 //! or undercut, on one round or across a rounded corner), and a foot
 //! reaching a concave round. Each is measured
 //! against the morphological closing, sampled without the construction.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{BlendRequest, Overflow, fillet_edges, fillet_edges_overflow};
+use ogeom_fillet::{BlendRequest, Overflow};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
@@ -69,7 +65,11 @@ fn rounded_block(m: &mut Model, corner: bool) -> Shape {
     let top = edges_where(m, &block, |p| {
         (p.y.abs() < 1e-9 || (corner && p.x.abs() < 1e-9)) && (p.z - 15.0).abs() < 1e-9
     });
-    fillet_edges(m, &block, &top, 5.0, T).unwrap().shape
+    BlendRequest::new()
+        .round(top.iter().cloned(), 5.0)
+        .build(m, &block, T)
+        .unwrap()
+        .shape
 }
 
 /// A straight round of the floor, seen from above: a point of its tangent
@@ -960,7 +960,11 @@ fn concave() -> Case {
     let valley = edges_where(&m, &s, |p| {
         (p.y - 8.0).abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9
     });
-    let s = fillet_edges(&mut m, &s, &valley, 6.0, T).unwrap().shape;
+    let s = BlendRequest::new()
+        .round(valley.iter().cloned(), 6.0)
+        .build(&mut m, &s, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 21.0, 10.0), 6.0, 15.0, T)
         .unwrap()
         .shape;
@@ -1255,14 +1259,22 @@ fn open_arc_blends(mut case: Case) {
 
     let mut off = Overflow::default();
     off.blend_into_round = false;
-    match fillet_edges_overflow(m, s, foot, FOOT, off, T) {
+    match BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .overflow(off)
+        .build(m, s, T)
+    {
         Ok(next) => assert!(
             (volume(m, &next.shape) - volume(m, &built.shape)).abs() > 1e-6,
             "trim through's own result"
         ),
         Err(err) => assert!(err.to_string().contains("reach"), "by name: {err}"),
     }
-    let err = fillet_edges_overflow(m, s, foot, FOOT, Overflow::none(), T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .overflow(Overflow::none())
+        .build(m, s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("blend into round"), "{err}");
 }
 
@@ -1309,7 +1321,10 @@ fn open_arcs_fill_as_the_closing_within_their_wedge() {
         let mut case = open_arc(part);
         let (m, s, foot) = (&mut case.m, &case.s, &case.foot);
         let before = volume(m, s);
-        let built = fillet_edges(m, s, foot, FOOT, T).unwrap();
+        let built = BlendRequest::new()
+            .round(foot.iter().cloned(), FOOT)
+            .build(m, s, T)
+            .unwrap();
         let wedge = Some((PI, TAU));
         let (coarse, fine) = (
             case.reference.volume_within(32, wedge),
@@ -1333,8 +1348,13 @@ fn open_arcs_fill_as_the_closing_within_their_wedge() {
 fn not_blended(mut m: Model, s: &Shape, arc: &[Shape]) {
     let mut off = Overflow::default();
     off.blend_into_round = false;
-    let default = fillet_edges(&mut m, s, arc, FOOT, T);
-    let trimmed = fillet_edges_overflow(&mut m, s, arc, FOOT, off, T);
+    let default = BlendRequest::new()
+        .round(arc.iter().cloned(), FOOT)
+        .build(&mut m, s, T);
+    let trimmed = BlendRequest::new()
+        .round(arc.iter().cloned(), FOOT)
+        .overflow(off)
+        .build(&mut m, s, T);
     match (default, trimmed) {
         (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
         (Ok(a), Ok(b)) => {
@@ -1477,17 +1497,29 @@ fn corner_block(m: &mut Model, vertical: Option<f64>) -> Shape {
         let edges = edges_where(m, &block, |p| {
             ((p.y.abs() < 1e-9 || p.x.abs() < 1e-9) && (p.z - 15.0).abs() < 1e-9) || upright(p)
         });
-        return fillet_edges(m, &block, &edges, 5.0, T).unwrap().shape;
+        return BlendRequest::new()
+            .round(edges.iter().cloned(), 5.0)
+            .build(m, &block, T)
+            .unwrap()
+            .shape;
     };
     let edge = edges_where(m, &block, upright);
-    let s = fillet_edges(m, &block, &edge, rho, T).unwrap().shape;
+    let s = BlendRequest::new()
+        .round(edge.iter().cloned(), rho)
+        .build(m, &block, T)
+        .unwrap()
+        .shape;
     let top = edges_where(m, &s, |p| {
         (p.z - 15.0).abs() < 1e-9
             && (p.x.abs() < 1e-9
                 || p.y.abs() < 1e-9
                 || ((p.x - rho).hypot(p.y - rho) - rho).abs() < 1e-9)
     });
-    fillet_edges(m, &s, &top, 5.0, T).unwrap().shape
+    BlendRequest::new()
+        .round(top.iter().cloned(), 5.0)
+        .build(m, &s, T)
+        .unwrap()
+        .shape
 }
 
 /// A boss r `r` at `(x, y)` on [`corner_block`], its foot round's contact
@@ -1956,7 +1988,11 @@ fn a_foot_round_on_a_curved_floor_is_not_blended() {
     let rim = edges_where(&m, &drum, |p| {
         p.x.abs() < 1e-9 && (p.y.hypot(p.z) - 20.0).abs() < 1e-9
     });
-    let drum = fillet_edges(&mut m, &drum, &rim, 5.0, T).unwrap().shape;
+    let drum = BlendRequest::new()
+        .round(rim.iter().cloned(), 5.0)
+        .build(&mut m, &drum, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cylinder(&mut m, at(10.0, 0.0, 15.0), 4.0, 15.0, T)
         .unwrap()
         .shape;

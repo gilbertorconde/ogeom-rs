@@ -16,10 +16,6 @@
 //! faces route through the engine (ADR 0001, §11): today's path fails each,
 //! refusing it or answering differently by the request's order, as each
 //! case's documentation records. Without it each returns at once.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
@@ -154,9 +150,21 @@ fn every_order(
     asked: &[(Shape, f64)],
     fill: f64,
 ) -> ogeom_algo::Built {
-    let built = ogeom_fillet::fillet_edges_with(m, original, asked, T).unwrap();
+    let built = asked
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(m, original, T)
+        .unwrap();
     let reversed: Vec<(Shape, f64)> = asked.iter().rev().cloned().collect();
-    let back = ogeom_fillet::fillet_edges_with(m, original, &reversed, T).unwrap();
+    let back = reversed
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(m, original, T)
+        .unwrap();
     assert_eq!(
         bits(m, &built.shape),
         bits(m, &back.shape),
@@ -168,9 +176,15 @@ fn every_order(
 
 /// [`every_order`] for chamfers of one distance.
 fn every_order_chamfered(m: &mut Model, original: &Shape, edges: &[Shape], d: f64) -> Shape {
-    let built = ogeom_fillet::chamfer_edges(m, original, edges, d, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(edges.iter().cloned(), d)
+        .build(m, original, T)
+        .unwrap();
     let reversed: Vec<Shape> = edges.iter().rev().cloned().collect();
-    let back = ogeom_fillet::chamfer_edges(m, original, &reversed, d, T).unwrap();
+    let back = ogeom_fillet::BlendRequest::new()
+        .chamfer(reversed.iter().cloned(), d)
+        .build(m, original, T)
+        .unwrap();
     assert_eq!(
         bits(m, &built.shape),
         bits(m, &back.shape),
@@ -674,7 +688,13 @@ fn a_bossed_plate_s_corners_close_where_no_ball_fits() {
             (e, k)
         })
         .collect();
-    let box_rounded = ogeom_fillet::fillet_edges_with(&mut m, &plate, &plain, T).unwrap();
+    let box_rounded = plain
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(&mut m, &plate, T)
+        .unwrap();
     let want = volume(&m, &box_rounded.shape) + PI * 36.0 * 5.0 - rim_swept(6.0, IN, DOWN, r)
         + rim_swept(6.0, OUT, UP, r);
     let v = volume(&m, &built.shape);

@@ -28,204 +28,12 @@ use ogeom_geom::{ConeSurface, Curve, SurfaceGeometry};
 use ogeom_math::{Cone, Direction, Frame};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
-/// Bevel a straight edge of a solid, cutting `distance` back along each of
-/// its two faces.
-///
-/// The edge must be straight, convex, and shared by exactly two planar faces;
-/// the distances are equal (the symmetric chamfer). The result is the boolean
-/// difference with a wedge whose legs run along the two faces, so the
-/// history reads as a cut: the two faces are modified into their trimmed
-/// pieces, the edge's neighbourhood gains the bevel face.
-///
-/// A seam (an edge between two faces of one shell on one surface facing
-/// one way, as a boolean leaves where it joined two flats) is no edge of
-/// the part's form, and naming one names nothing: the solid comes back as
-/// it is. See [`chamfer_edges_with`].
-///
-/// What `solid` shares with other shapes is copied before it is
-/// worked on ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
-///
-/// # Errors
-///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the edge is
-/// not straight, not convex, not shared by exactly two planar faces of
-/// `solid`, or `distance` is not a usable length.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().chamfer([edge], d).build(..)`, which builds through the bevels of many edges"
-)]
-pub fn chamfer_edge(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    distance: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    ogeom_algo::on_own_nodes(
-        model,
-        solid,
-        std::slice::from_ref(edge),
-        |model, solid, parts| chamfer_edge_own(model, solid, &parts[0], distance, tol),
-    )
-}
-
-/// [`chamfer_edge`] on a shape every node below which is its own.
-fn chamfer_edge_own(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    distance: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    if crate::engine::is_seam(model, solid, edge, tol)? {
-        return Ok(unchanged(solid));
-    }
-    let specs = [(edge.clone(), Chamfer::Symmetric(distance))];
-    if below_a_floor(model, solid, &specs, tol)?.is_some() {
-        return Err(below_a_floor_refused());
-    }
-    if let Some(built) = engine_chamfer(model, solid, &specs, tol)? {
-        return Ok(built);
-    }
-    Err(declined())
-}
-
-/// Bevel a straight edge, cutting `on_face` back along `face` and `on_other`
-/// along the edge's other face.
-///
-/// The asymmetric chamfer: `face` names which side the first distance applies
-/// to, and must be one of the two faces meeting at the edge.
-///
-/// What `solid` shares with other shapes is copied before it is
-/// worked on ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
-///
-/// # Errors
-///
-/// As [`chamfer_edge`], and additionally if `face` is not one of the edge's
-/// two faces.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, Chamfer::Distances { .. }).build(..)`, which builds through the bevels of many edges"
-)]
-pub fn chamfer_edge_distances(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    on_face: f64,
-    on_other: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    ogeom_algo::on_own_nodes(
-        model,
-        solid,
-        &[edge.clone(), face.clone()],
-        |model, solid, parts| {
-            chamfer_edge_distances_own(model, solid, &parts[0], &parts[1], on_face, on_other, tol)
-        },
-    )
-}
-
-/// [`chamfer_edge_distances`] on a shape every node below which is its own.
-fn chamfer_edge_distances_own(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    on_face: f64,
-    on_other: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    let spec = Chamfer::Distances {
-        face: face.clone(),
-        on_face,
-        on_other,
-    };
-    if crate::engine::is_seam(model, solid, edge, tol)? {
-        return Ok(unchanged(solid));
-    }
-    let specs = [(edge.clone(), spec)];
-    if below_a_floor(model, solid, &specs, tol)?.is_some() {
-        return Err(below_a_floor_refused());
-    }
-    if let Some(built) = engine_chamfer(model, solid, &specs, tol)? {
-        return Ok(built);
-    }
-    Err(declined())
-}
-
-/// Bevel a straight edge, cutting `distance` back along `face` and leaving it
-/// at `angle` radians from that face.
-///
-/// The distance-angle chamfer: the second distance is where the bevel,
-/// departing the named face at the given angle, meets the other face. An
-/// angle of `π/4` on a square edge reproduces the symmetric chamfer.
-///
-/// What `solid` shares with other shapes is copied before it is
-/// worked on ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
-///
-/// # Errors
-///
-/// As [`chamfer_edge_distances`], and additionally if the bevel at that angle
-/// never reaches the other face.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, Chamfer::Angle { .. }).build(..)`, which builds through the bevels of many edges"
-)]
-pub fn chamfer_edge_angle(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    distance: f64,
-    angle: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    ogeom_algo::on_own_nodes(
-        model,
-        solid,
-        &[edge.clone(), face.clone()],
-        |model, solid, parts| {
-            chamfer_edge_angle_own(model, solid, &parts[0], &parts[1], distance, angle, tol)
-        },
-    )
-}
-
-/// [`chamfer_edge_angle`] on a shape every node below which is its own.
-fn chamfer_edge_angle_own(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    distance: f64,
-    angle: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    let spec = Chamfer::Angle {
-        face: face.clone(),
-        distance,
-        angle,
-    };
-    if crate::engine::is_seam(model, solid, edge, tol)? {
-        return Ok(unchanged(solid));
-    }
-    let specs = [(edge.clone(), spec)];
-    if below_a_floor(model, solid, &specs, tol)?.is_some() {
-        return Err(below_a_floor_refused());
-    }
-    if let Some(built) = engine_chamfer(model, solid, &specs, tol)? {
-        return Ok(built);
-    }
-    Err(declined())
-}
-
 /// One edge's chamfer, in any of the three spellings.
 #[derive(Debug, Clone)]
 pub enum Chamfer {
-    /// The same distance back along both faces, as [`chamfer_edge`].
+    /// The same distance back along both faces.
     Symmetric(f64),
-    /// `on_face` along `face` and `on_other` along the other face, as
-    /// [`chamfer_edge_distances`].
+    /// `on_face` along `face` and `on_other` along the other face.
     Distances {
         /// The face the first distance runs along.
         face: Shape,
@@ -234,8 +42,7 @@ pub enum Chamfer {
         /// The distance along the edge's other face.
         on_other: f64,
     },
-    /// `distance` along `face`, leaving it at `angle` radians, as
-    /// [`chamfer_edge_angle`].
+    /// `distance` along `face`, leaving it at `angle` radians.
     Angle {
         /// The face the distance runs along.
         face: Shape,
@@ -246,32 +53,9 @@ pub enum Chamfer {
     },
 }
 
-/// Bevel several edges of a solid as one operation, each by `distance`.
-///
-/// As [`chamfer_edges_with`] with the symmetric chamfer on every edge,
-/// so a vertex of three bevels takes the facet, not the mitre.
-///
-/// # Errors
-///
-/// As [`chamfer_edges_with`].
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().chamfer(edges, d).build(..)`"
-)]
-pub fn chamfer_edges(
-    model: &mut Model,
-    solid: &Shape,
-    edges: &[Shape],
-    distance: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .chamfer(edges.iter().cloned(), distance)
-        .build(model, solid, tol)
-}
-
-/// Bevel several edges of a solid as one operation, each with its own
-/// chamfer.
+/// Bevel several edges of a solid as one operation, each with its own chamfer:
+/// the construction of a [`BlendRequest`](crate::BlendRequest) of bevels alone
+/// at the default options.
 ///
 /// The whole request is read on the solid as it stands before the call, so
 /// the result is the same for every order of `specs`. Where two bevels meet
@@ -280,7 +64,7 @@ pub fn chamfer_edges(
 /// or more meet, the vertex is closed by the facet through the points where
 /// their contact lines cross on the faces round it
 /// ([`ChamferCorner::Facet`](crate::ChamferCorner::Facet)); the mitre of
-/// their planes is [`chamfer_edges_cornered`](crate::chamfer_edges_cornered)
+/// their planes is [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow)
 /// with [`ChamferCorner::Point`](crate::ChamferCorner::Point).
 ///
 /// **The default corner is the facet** (ADR 0001, section 13, question 1),
@@ -331,26 +115,11 @@ pub fn chamfer_edges(
 ///
 /// # Errors
 ///
-/// As [`chamfer_edge`], [`chamfer_edge_distances`] and
-/// [`chamfer_edge_angle`] per edge, judged on the solid as it stands before
-/// the call; and [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
-/// if no edges are given.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, spec)` per spec, then `.build(..)`"
-)]
-pub fn chamfer_edges_with(
-    model: &mut Model,
-    solid: &Shape,
-    specs: &[(Shape, Chamfer)],
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::bevels(specs).build(model, solid, tol)
-}
-
-/// [`chamfer_edges_with`]'s construction, which a
-/// [`BlendRequest`](crate::BlendRequest) of bevels alone at the default
-/// options builds.
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// no edges are given, a distance is not a usable length, a spec's `face`
+/// is not one of its edge's two faces, a bevel at its angle never reaches
+/// the other face, or an edge is not a seat the engine bevels; each judged
+/// on the solid as it stands before the call.
 pub(crate) fn bevels(
     model: &mut Model,
     solid: &Shape,
@@ -360,7 +129,7 @@ pub(crate) fn bevels(
     chamfer_edges_blamed(model, solid, specs, tol).map_err(|blamed| blamed.error)
 }
 
-/// [`chamfer_edges_with`], its refusal naming the specs it concerns.
+/// [`bevels`], its refusal naming the specs it concerns.
 ///
 /// The blend engine ([`crate::engine`]) builds the request or it is
 /// refused by name, the whole request blamed.
@@ -1916,62 +1685,17 @@ fn sphere_leg(seat: &SphereSeat, face: &Shape, on_wall: f64, on_cap: f64) -> f64
     }
 }
 
-/// The largest measure up to `up_to` at which [`chamfer_edges_with`] of
-/// `spec`'s spelling on `edge` of `solid` builds: for
-/// [`Chamfer::Symmetric`] the distance, for [`Chamfer::Distances`] the
-/// largest common scale of its two distances, and for [`Chamfer::Angle`]
-/// the distance along its face at its angle; the measure `spec` itself
-/// names is not read. Every measure probed below it builds and a measure
-/// [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) above it is refused,
-/// whatever refuses it. None where no measure above the confusion distance
-/// builds.
-///
-/// The seat is read first, without building a wedge: how far each leg
-/// runs before it leaves its face. On a straight edge between planes a
-/// convex bevel's leg runs at most as far as its face reaches back from
-/// the edge, but past it [`chamfer_edges_with`] rolls the bevel over its
-/// face's far side as a notch (ADR 0001, amendment "M5b"), or refuses it
-/// where that side is a concave edge (amendment "a bevel stops at a
-/// concave floor"); on a rim the cap's leg stops short of the axis. That
-/// reading only starts the search: the answer is
-/// [`blend_limit`](crate::blend_limit)'s, confirmed by building the bevel
-/// on a copy of the model at measures bracketing it, so a notch past the
-/// seat is part of the answer, and a seat the reading does not read (a
-/// marched crease) is searched from `up_to`.
-///
-/// # Errors
-///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
-/// `up_to` or a distance is not a usable length; as [`chamfer_edges_with`]
-/// where the seat or spelling is refused and no measure builds.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, spec).largest(.., Vary::Scale, ..)`, the spec at measure 1.0"
-)]
-pub fn largest_chamfer_distance(
-    model: &Model,
-    solid: &Shape,
-    edge: &Shape,
-    spec: &Chamfer,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    crate::BlendRequest::new()
-        .edge(edge.clone(), crate::limit::scaled(spec, 1.0))
-        .largest(model, solid, crate::Vary::Scale, up_to, tol)
-}
-
-/// The seat reading [`largest_chamfer_distance`] starts from: the largest
+/// The seat reading a bevel's largest-measure reading starts from: the largest
 /// measure up to `up_to` at which the bevel stays seated on its faces, its
 /// contacts short of their faces' far sides, read without building. On a
 /// straight edge between planes it is exact against each face's reach; on
 /// a rim each leg's contact stays on its face at the stations
-/// [`largest_fillet_radius`](crate::largest_fillet_radius) reads, a
+/// [`seat_fillet_radius`](crate::fits::seat_fillet_radius) reads, a
 /// confusion distance short.
 ///
 /// # Errors
 ///
-/// As [`chamfer_edges_with`] where the seat or spelling is refused at any
+/// As [`bevels`] where the seat or spelling is refused at any
 /// measure; [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) on a
 /// seat not read here, or where a contact's walk on a rim depends on the
 /// measure.
@@ -2092,139 +1816,8 @@ fn leg_on(legs: &Legs, face: &Shape) -> f64 {
 /// them is a sliver the engine does not build.
 const SLIVER: f64 = 4.0;
 
-/// The largest measure up to `up_to` at which [`chamfer_edges_with`]
-/// builds every chamfer of `specs` at once: every measure probed below it
-/// builds and a measure [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) above
-/// it is refused, whatever refuses it. The measure is each spec's own, as
-/// [`largest_chamfer_distance`] reads it (the distance, the common scale
-/// of two distances, the distance along the named face at an angle), and
-/// one measure is asked of every spec; the measures `specs` name are not
-/// read. None where no measure above the confusion distance builds.
-///
-/// The seat is read first, without building: each bevel seated on its
-/// faces as [`largest_chamfer_distance`] reads it, and no bevel's contact
-/// within another's leg of its edge across a face they share, the overlap
-/// [`chamfer_edges_with`] refuses where the face's setbacks cross. Edges
-/// meeting at a vertex are corner mates, whose bevels meet there by
-/// design, and are not held apart. That reading only starts the search:
-/// the answer is [`blend_limit`](crate::blend_limit)'s on
-/// [`BlendSizing::Chamfers`](crate::BlendSizing::Chamfers) under
-/// [`ChamferCorner::Facet`](crate::ChamferCorner::Facet), confirmed by
-/// building the request on a copy of the model at measures bracketing it.
-/// Past the seat two convex bevels across a narrow face meet along the
-/// ridge their planes share, and a bevel rolls over its face's far side as
-/// a notch; both are part of the answer where they build.
-///
-/// # Errors
-///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
-/// `specs` is empty or `up_to` or a distance is not a usable length; as
-/// [`chamfer_edges_with`] where the seat or a spelling is refused and no
-/// measure builds.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, spec)` per spec at measure 1.0, then `.largest(.., Vary::Scale, ..)`"
-)]
-#[allow(deprecated, reason = "the default reading is the overflow one")]
-pub fn largest_chamfer_distance_all(
-    model: &Model,
-    solid: &Shape,
-    specs: &[(Shape, Chamfer)],
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    largest_chamfer_distance_all_overflow(
-        model,
-        solid,
-        specs,
-        up_to,
-        crate::ChamferCorner::Facet,
-        crate::Overflow::default(),
-        tol,
-    )
-}
-
-/// [`largest_chamfer_distance_all`] for the request
-/// [`chamfer_edges_overflow`](crate::chamfer_edges_overflow) builds: every
-/// chamfer of `specs` at once, closed as `corner` says, a bevel reaching
-/// other geometry handled as `overflow` says. Each probe builds under
-/// those options, so every measure probed below the answer builds with
-/// them and one [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) above it is
-/// refused. With [`ChamferCorner::Facet`](crate::ChamferCorner::Facet)
-/// and [`Overflow::default`](crate::Overflow::default) this is
-/// [`largest_chamfer_distance_all`].
-///
-/// # Errors
-///
-/// As [`largest_chamfer_distance_all`].
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, spec)` per spec at measure 1.0, then `.chamfer_corner(c).overflow(o).largest(.., Vary::Scale, ..)`"
-)]
-#[allow(
-    deprecated,
-    reason = "reads its own sizing, which no request lowers to for one bevel"
-)]
-pub fn largest_chamfer_distance_all_overflow(
-    model: &Model,
-    solid: &Shape,
-    specs: &[(Shape, Chamfer)],
-    up_to: f64,
-    corner: crate::ChamferCorner,
-    overflow: crate::Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    let sizing = crate::BlendSizing::Chamfers {
-        specs,
-        corner,
-        overflow,
-    };
-    Ok(crate::blend_limit(model, solid, &sizing, up_to, tol)?.size)
-}
-
-/// [`largest_chamfer_distance`] for the request
-/// [`chamfer_edges_overflow`](crate::chamfer_edges_overflow) builds on
-/// `edge` alone, closed as `corner` says, a bevel reaching other geometry
-/// handled as `overflow` says. Each probe builds under those options, so
-/// every measure probed below the answer builds with them and one
-/// [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) above it is refused. With
-/// [`Overflow::default`](crate::Overflow::default) this is
-/// [`largest_chamfer_distance`].
-///
-/// # Errors
-///
-/// As [`largest_chamfer_distance`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "largest_chamfer_distance's own, with chamfer_edges_overflow's options"
-)]
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, spec).chamfer_corner(c).overflow(o).largest(.., Vary::Scale, ..)`, the spec at measure 1.0"
-)]
-#[allow(deprecated, reason = "the one-edge reading is the many-edge one")]
-pub fn largest_chamfer_distance_overflow(
-    model: &Model,
-    solid: &Shape,
-    edge: &Shape,
-    spec: &Chamfer,
-    up_to: f64,
-    corner: crate::ChamferCorner,
-    overflow: crate::Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    largest_chamfer_distance_all_overflow(
-        model,
-        solid,
-        &[(edge.clone(), spec.clone())],
-        up_to,
-        corner,
-        overflow,
-        tol,
-    )
-}
-
-/// The seat reading [`largest_chamfer_distance_all`] starts from: the
+/// The seat reading the largest-measure reading of several bevels starts
+/// from: the
 /// largest measure up to `up_to` at which every bevel of `specs` stays
 /// seated on its faces, as [`seat_chamfer_distance`] reads each, and no
 /// bevel's contact comes within another's leg of its edge across a face
@@ -2232,7 +1825,7 @@ pub fn largest_chamfer_distance_overflow(
 /// node. None where no measure leaving every leg longer than the
 /// confusion distance fits.
 ///
-/// Read at the stations [`largest_fillet_radius`](crate::largest_fillet_radius)
+/// Read at the stations [`seat_fillet_radius`](crate::fits::seat_fillet_radius)
 /// reads. A contact's distance to another edge changes no faster than the
 /// contact walks, and the edge's leg grows linearly, so the measure where
 /// the two first meet is approached from below in steps that cannot pass

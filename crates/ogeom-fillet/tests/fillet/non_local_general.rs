@@ -3,10 +3,6 @@
 //! taken off a copy of the part, the rounds built on the copy as the local
 //! request they are there, and the copy less its rounding cut, the rounding
 //! less the copy fused, on the part as given.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_PI_4, PI};
@@ -54,8 +50,12 @@ fn under(r: f64, u: f64) -> f64 {
 /// Rounded through the engine's one boolean: valid, every edge generating
 /// its strip; the volume.
 fn rounded(m: &mut Model, s: &Shape, edges: &[Shape], r: f64) -> f64 {
-    let (built, work) =
-        ogeom_bool::work::counted(|| ogeom_fillet::fillet_edges(m, s, edges, r, T).unwrap());
+    let (built, work) = ogeom_bool::work::counted(|| {
+        ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), r)
+            .build(m, s, T)
+            .unwrap()
+    });
     assert!(work.face_pairs > 0, "through the booleans");
     let found = ogeom_algo::check(m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
@@ -152,7 +152,10 @@ fn a_cone_s_ruling_rounds_past_a_hole_through_the_general_route() {
     let mut plain = Model::new();
     let s = half(&mut plain);
     let e = ruling(&plain, &s);
-    let built = ogeom_fillet::fillet_edges(&mut plain, &s, &[e], 0.5, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .round([e.clone()], 0.5)
+        .build(&mut plain, &s, T)
+        .unwrap();
     let want = volume(&plain, &built.shape);
 
     let mut m = Model::new();
@@ -206,7 +209,10 @@ fn a_mixed_corner_s_rounds_reaching_a_pillar_go_through_the_general_route() {
     let edges = edges_at(&plain, &p, corner);
     assert_eq!(edges.len(), 3);
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::fillet_edges(&mut plain, &p, &edges, 1.0, T).unwrap()
+        ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .build(&mut plain, &p, T)
+            .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "the corner alone, the engine's own");
     let alone = volume(&plain, &built.shape);

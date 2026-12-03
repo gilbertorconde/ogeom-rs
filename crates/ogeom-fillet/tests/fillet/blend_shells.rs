@@ -2,10 +2,6 @@
 //! measured on the solids it gives: each edge walked once each way, every
 //! pcurve within its edge's stated tolerance, the meshes closed and true to
 //! the exact measures, and the volumes against closed forms.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::{FastMap, Tolerances};
@@ -143,9 +139,13 @@ fn a_straight_round_and_bevel_and_a_drum_rim_round_walk_each_edge_once_each_way(
     ];
     for (name, solid, edge, bevel, removed) in cases {
         let blended = if bevel {
-            ogeom_fillet::chamfer_edge(&mut model, solid, edge, 1.0, T)
+            ogeom_fillet::BlendRequest::new()
+                .chamfer([edge.clone()], 1.0)
+                .build(&mut model, solid, T)
         } else {
-            ogeom_fillet::fillet_edge(&mut model, solid, edge, 1.0, T)
+            ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], 1.0)
+                .build(&mut model, solid, T)
         }
         .unwrap()
         .shape;
@@ -182,7 +182,9 @@ fn straight_rounds_hold_their_pcurves_within_their_edges() {
     let ridge = edge_at(&model, &block, Point::new(5.0, 0.0, 4.0));
     let crease = edge_at(&model, &ell, Point::new(5.0, 3.0, 4.0));
     for (name, solid, edge) in [("convex", &block, &ridge), ("concave", &ell, &crease)] {
-        let blended = ogeom_fillet::fillet_edge(&mut model, solid, edge, 1.0, T)
+        let blended = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], 1.0)
+            .build(&mut model, solid, T)
             .unwrap()
             .shape;
         assert!(ogeom_algo::check(&model, &blended, T).unwrap().is_valid());
@@ -390,7 +392,9 @@ fn rim_arc_rounds_walk_each_edge_once_each_way() {
     ];
     for (name, solid, near, expected) in cases {
         let rim = edge_at(&model, solid, near);
-        let blended = ogeom_fillet::fillet_edge(&mut model, solid, &rim, 1.0, T)
+        let blended = ogeom_fillet::BlendRequest::new()
+            .round([rim.clone()], 1.0)
+            .build(&mut model, solid, T)
             .unwrap()
             .shape;
         assert_eq!(walked_one_way(&model, &blended), 0, "{name}");
@@ -474,7 +478,9 @@ fn pole_leg_blend(turn: f64) -> f64 {
     // The rim on the ball's top, on the bore's side away from the axis.
     let top = (100.0_f64 - 3.5 * 3.5).sqrt();
     let rim = edge_at(&model, &drilled, Point::new(3.5 * c, 3.5 * s, top));
-    let blended = ogeom_fillet::fillet_edge(&mut model, &drilled, &rim, 1.0, T)
+    let blended = ogeom_fillet::BlendRequest::new()
+        .round([rim.clone()], 1.0)
+        .build(&mut model, &drilled, T)
         .unwrap()
         .shape;
     assert!(
@@ -579,7 +585,9 @@ fn a_band_round_crossing_bores_meshes_to_its_volume() {
     let chord = 1e-2;
     let deflection = ogeom_mesh::Deflection::with_chord(chord).unwrap();
     for edge in &meeting {
-        let blended = ogeom_fillet::fillet_edge(&mut model, &bored, edge, 1.0, T)
+        let blended = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], 1.0)
+            .build(&mut model, &bored, T)
             .unwrap()
             .shape;
         let (taken, added) = changes(&mut model, &bored, &blended);
@@ -1088,7 +1096,9 @@ fn marched_rounds_walk_each_edge_once_each_way() {
         }),
     ];
     for (name, solid, edge, radius, oracle) in cases {
-        let blended = ogeom_fillet::fillet_edge(&mut model, solid, edge, radius, T)
+        let blended = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], radius)
+            .build(&mut model, solid, T)
             .unwrap()
             .shape;
         assert_eq!(walked_one_way(&model, &blended), 0, "{name}");
@@ -1136,7 +1146,9 @@ fn a_band_cut_by_an_oblique_end_face_is_valid_and_holds_its_section() {
         .shape;
     let r = 0.5;
     let edge = edge_at(&model, &block, Point::new(5.0, 0.0, 2.0));
-    let blended = ogeom_fillet::fillet_edge(&mut model, &block, &edge, r, T)
+    let blended = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], r)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let diagnosis = ogeom_algo::check(&model, &blended, T).unwrap();

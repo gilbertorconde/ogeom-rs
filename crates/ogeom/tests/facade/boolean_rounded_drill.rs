@@ -4,10 +4,6 @@
 //! corner it crosses fillets and the corner ball together. Oblique tools
 //! through a slanted box rounded on every edge take its volume, Steiner's,
 //! in two shares.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{
@@ -34,7 +30,9 @@ fn holes_beside_a_rounded_corner_cut_and_fill_valid() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let whole = steiner((20.0, 20.0, 10.0), 2.0);
@@ -72,7 +70,9 @@ fn holes_beside_a_rounded_corner_cut_and_fill_valid() {
 fn rounded_box(model: &mut Model, frame: Frame, dims: (f64, f64, f64), r: f64) -> Shape {
     let block = make_box(model, frame, dims, T).unwrap().shape;
     let edges = explore_unique(model, &block, ShapeType::Edge).unwrap();
-    ogeom::fillet::fillet_edges(model, &block, &edges, r, T)
+    ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), r)
+        .build(model, &block, T)
         .unwrap()
         .shape
 }

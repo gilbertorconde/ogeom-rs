@@ -1333,7 +1333,7 @@ radius. A vertex where a curved face meets rounds with the one ball \
 touching its three surfaces, its centre walked to a radius in from each \
 and its compartment bounded by the planes through the centre and each \
 pair of touch points, so each band's end section is the ball's own; \
-`fillet_edges` closes such a corner, and the bands one at a time with \
+a round request closes such a corner, and the bands one at a time with \
 the corner tool after agree with it to rounding when the ruling's band \
 goes first, or when the rim arc's band goes first: the straight band's \
 section through the rim's torus runs tangent to the torus's end meridian \
@@ -1365,12 +1365,12 @@ plane beside the patch and the band meeting the sliver runs a straight \
 end tangent to the sphere's rim: a line and a circle share no stretch, \
 so the tangency splits neither. The \
 curved-seat corner is closed in either order: \
-through `fillet_edges` a marched blend and a straight one meet at their \
+in one round request a marched blend and a straight one meet at their \
 corners, the later's run-out walking on under the earlier band, and the \
 boolean decides once per shared edge piece whether it is dust. A sub-piece \
 of one edge lies in several charts, each with its own snap, so deciding once \
 means a sliver that one chart collapses is collapsed in every chart. Where three or more edges of \
-one `fillet_edges` call meet at a vertex, the corner tool closes it with \
+one round request meet at a vertex, the corner tool closes it with \
 the rolling ball's patch before the bands, which stop flush against it: a \
 box corner's sphere octant, a pyramid apex's sphere or spheres and \
 cylinders; a corner the tool does not speak keeps the bands' caps. \
@@ -1502,7 +1502,7 @@ arc meets that face. It refuses by name where the face it runs off, or, \
 convex, the face across, is not planar with straight sides, where a \
 convex band is cut off by more than that one face, and where those \
 points stand inside another band. A request may give each edge its own \
-radius (fillet_edges_with): two bands of different radii turning at a \
+radius (`BlendSection::Round` per edge): two bands of different radii turning at a \
 vertex take the union of their cuts, a tangent chain steps its radius at \
 a junction, and a corner where three or more bands of different radii \
 meet is refused, since no ball rolls round it and the patch between the \
@@ -1561,13 +1561,17 @@ prism, and a band ending on a convex pipe's sections is marched only \
 just past its crease. Any other such chain is refused by name, naming \
 the vertex (a rib's root short of one of its uprights)."""
 symbols = [
-    "ogeom_fillet::fillet_edge", "ogeom_fillet::fillet_edges",
-    "ogeom_fillet::fillet_edges_with",
-    "ogeom_fillet::fillet_edge_variable",
-    "ogeom_fillet::march_blend", "ogeom_fillet::blend_faces",
-    "ogeom_fillet::MarchedBlend", "ogeom_fillet::round_vertex",
-    "ogeom_fillet::make_blend_surface", "ogeom_fillet::make_blend_curve",
-    "ogeom_fillet::End", "ogeom_fillet::fillet_sheet_edges", "ogeom_fillet::fillet_faces",
+    "ogeom_fillet::BlendRequest",
+    "ogeom_fillet::BlendSection",
+    "ogeom_fillet::march_blend",
+    "ogeom_fillet::blend_faces",
+    "ogeom_fillet::MarchedBlend",
+    "ogeom_fillet::round_vertex",
+    "ogeom_fillet::make_blend_surface",
+    "ogeom_fillet::make_blend_curve",
+    "ogeom_fillet::End",
+    "ogeom_fillet::fillet_sheet_edges",
+    "ogeom_fillet::fillet_faces",
 ]
 tests = [
     "crates/ogeom/tests/facade/blends.rs",
@@ -1656,7 +1660,7 @@ to one convex turn (a pad with one vertical left sharp) is opened at a \
 straight band between two of them, built in two halves meeting flush, \
 so no wedge overlaps itself at the turn; and a chain turning where \
 marched bands meet (a drum's ruling turning into its rim), met in rounds \
-as `fillet_edges` meets it, each piece an earlier round leaves under its \
+as a request of rounds meets it, each piece an earlier round leaves under its \
 own window of the law and run on through the earlier band at the law's \
 radius there. A straight edge between two \
 planes, alone or in a chain joined across tangent junctions or turning \
@@ -1691,7 +1695,7 @@ other straight edge whose faces are not both planes (a drum's ruling \
 inside a chain among them), a law over one arc of a crease that closes through other \
 edges (the whole loop is given instead), and a ball at the law's largest radius that does not fit \
 the faces."""
-symbols = ["ogeom_fillet::fillet_edges_variable", "ogeom_fillet::RadiusLaw"]
+symbols = ["ogeom_fillet::BlendRequest", "ogeom_fillet::BlendSection", "ogeom_fillet::RadiusLaw"]
 tests = ["crates/ogeom-fillet/tests/fillet/variable.rs"]
 
 [[capability]]
@@ -1706,14 +1710,14 @@ from one band's rail end to the next on a conic tangent to both rails, \
 and one patch fills the opening of arcs and conics, fitted G1 to every \
 band end and face within the bands' fit target. A setback equal to the \
 ball's own is the ball corner. On a solid bounded by planes, \
-fillet_edges and fillet_edges_with close a corner of three rounds no one \
+a round request, of one radius or one per edge, closes a corner of three rounds no one \
 ball touches (three radii, or convex and concave meeting, as at an \
 L-bracket's front edges at its re-entrant edge) through the blend engine, \
 the same solid in any order: each strip ends through its faces' setback \
 corners, skew on its cylinder where they stand apart, and one transfinite \
 patch closes the corner tangent to the three strips' ends within the bands' \
 fit target, proved inside the corner's material, concave rounds' fill \
-included. Off the engine's class, fillet_edges_with closes a corner of three \
+included. Off the engine's class, a request of several radii closes a corner of three \
 bands of different radii the same way as round_vertex_setback, each band stopped its own width past \
 the least setback at which its section clears the others, and short of \
 where any other band reaches its section plane. A patch fitted freely \
@@ -1722,7 +1726,7 @@ and fitted again, so the box corner at 1, 3 and 2 closes within the block; \
 where the patch misses the bands' fit target, or no held net keeps it \
 within the planes, it is refused by name. Where a convex and a concave band of one request meet \
 at a vertex of three planar faces and three straight edges, all rounded \
-(an L-bracket's front edges at its re-entrant edge), fillet_edges closes \
+(an L-bracket's front edges at its re-entrant edge), a round request closes \
 it the same way whatever the request's order, the same solid to the bit: \
 each band its own width past the least setback, and on a face reflex at \
 the vertex the face kept on the side of its conic away from it; coplanar \
@@ -1741,7 +1745,7 @@ is cut at its own setback, at a point Q, and the opening runs into Q, \
 where a three-sided patch with its fourth side shrunk to Q, held tangent \
 to both of the sharp edge's faces exactly up to the held trims' \
 projection, turns its normal from one face's to the other's; one patch \
-G1 within the bands' fit target closes the rest. blend_edges closes a \
+G1 within the bands' fit target closes the rest. A mixed request closes a \
 convex corner of one round, one bevel and one edge left sharp so, in any \
 request order, the sharp edge cut as far out as the farther band and the \
 rest meeting the bevel's end and the trims from it in position only. \
@@ -1754,15 +1758,17 @@ its face at G1, so its end arc bends the patch at 1/radius where the face \
 asks none; curvature-continuous band sections come first), a vertex a \
 curved face meets, planes sharing no tangent ball, a curved edge leaving \
 the vertex, and a setback inside the ball's own or past the edge's end. \
-fillet_edges_cornered asks setbacks through fillet_edges' corners: the \
+BlendRequest::setback asks setbacks through a round request's corners: the \
 edges rounded once, each named vertex closed the same way, refused by name \
 where an edge at a named vertex is not rounded or two setbacks along one \
 edge meet. Owed: the patch as a network of quads from the sides' midpoints \
 to a centre, held tangent exactly rather than to the fit."""
 symbols = [
-    "ogeom_fillet::round_vertex_setback", "ogeom_fillet::Setbacks",
+    "ogeom_fillet::BlendRequest",
+    "ogeom_fillet::BlendSection",
+    "ogeom_fillet::round_vertex_setback",
+    "ogeom_fillet::Setbacks",
     "ogeom_fillet::round_vertex_setback_sharp",
-    "ogeom_fillet::fillet_edges_cornered",
 ]
 tests = [
     "crates/ogeom-fillet/tests/fillet/setback.rs",
@@ -1779,11 +1785,10 @@ title = "Chamfering edges: symmetric, two-distance, distance-and-angle"
 crate = "ogeom-fillet"
 verdict = "covered"
 symbols = [
-    "ogeom_fillet::chamfer_edge", "ogeom_fillet::chamfer_edge_distances",
-    "ogeom_fillet::chamfer_edge_angle", "ogeom_fillet::chamfer_edges",
-    "ogeom_fillet::chamfer_edges_with", "ogeom_fillet::Chamfer",
-    "ogeom_fillet::chamfer_edges_cornered", "ogeom_fillet::ChamferCorner",
-    "ogeom_fillet::blend_edges", "ogeom_fillet::Blend",
+    "ogeom_fillet::BlendRequest",
+    "ogeom_fillet::BlendSection",
+    "ogeom_fillet::Chamfer",
+    "ogeom_fillet::ChamferCorner",
     "ogeom_algo::make_faceted_solid",
 ]
 tests = [
@@ -1820,7 +1825,7 @@ exact: each leg runs its distance along its face's section, round the \
 drum's arc, past a quarter turn where the faces' tangents still meet, \
 and the conic is tangent to both there, its ends square caps at end \
 faces square to the edge. A tangent chain of such edges, asked in \
-one blend_edges request naming one face with the same distances (a pad's \
+one mixed request naming one face with the same distances (a pad's \
 top loop, a pocket's floor loop), closes: each band is capped in its end \
 sections, which the bands either side of a junction share. On a straight \
 edge between planes each distance may vary along the edge by a law \
@@ -1833,7 +1838,7 @@ kept on the material's side, as the constant fill is. Round a rim and along any 
 other crease the march seats the distances may vary too, the laws laid \
 along the crease by arc length from the edge's start, closed round a \
 closed edge, and the band marched under them. \
-fillet_edges_distances_variable lays the two laws by arc length along a \
+BlendSection::DistanceLaws on a chain lays the two laws by arc length along a \
 tangent chain of such edges, open or closed, naming one face beside \
 every edge: each straight edge between planes takes its exact band under \
 its stretch of the laws, any other the marched band stopped in its end \
@@ -1856,7 +1861,7 @@ other face with the distances swapped builds the same solid to the bit, \
 and equal distances with the elliptical section are the circular round \
 by the same call. A straight band's ends are the circular round's: square \
 caps at a wall, run out across a face that cuts the corner away past an \
-end, cut off by a face overhanging the corner. In a blend_edges request \
+end, cut off by a face overhanging the corner. In a mixed request \
 it stands beside the request's other rounds and bevels where it meets \
 none of them at a vertex; an asymmetric round of equal distances and the \
 elliptical section meets them as the circular round does. At a corner of \
@@ -1886,7 +1891,7 @@ them, tangent to both but along the sharp edge, which stays sharp up to \
 the vertex. The same pair in a request that also bevels edges sharing \
 no vertex with any round closes so too: the bevels cut first, then the \
 rounds as a request of rounds alone on what the bevels left. \
-largest_fillet_distances answers the largest common scale of \
+BlendRequest::largest under Vary::Scale answers the largest common scale of \
 a pair that builds (fillet.largest-size): its search started from the \
 seat on a straight edge between planes or a rim, and on any other seat \
 from each leg walked along its face's section at stations over the edge, \
@@ -1911,16 +1916,14 @@ three; a contact set back past its face's side or a rim's contact \
 reaching its axis; a ruling's section whose conic crosses a drum it is \
 tangent to between its contacts (a convex ruling whose drum leg turns \
 far past the flat's: on the half drum with legs 0.1 and 1, from scale \
-1.69143), read exactly; largest_fillet_distances stops there too, and \
+1.69143), read exactly; the largest-size reading stops there too, and \
 the build reaches it, a cut's prism running on past an end whose plane \
 bounds the whole solid."""
 symbols = [
-    "ogeom_fillet::fillet_edge_distances",
-    "ogeom_fillet::fillet_edge_distances_variable",
-    "ogeom_fillet::fillet_edges_distances_variable",
-    "ogeom_fillet::largest_fillet_distances",
+    "ogeom_fillet::BlendRequest",
+    "ogeom_fillet::BlendSection",
+    "ogeom_fillet::Vary",
     "ogeom_fillet::RoundProfile",
-    "ogeom_fillet::Blend",
     "ogeom_algo::make_profile_revolution_band",
 ]
 tests = [
@@ -1968,9 +1971,9 @@ id = "fillet.overflow"
 title = "Overflow handling: a round reaching geometry other than its own two faces"
 crate = "ogeom-fillet"
 verdict = "partial"
-restriction = """fillet_edges_overflow takes an Overflow option set whose \
-behaviours are tried in order, all on by default (fillet_edges is the \
-default): blend into round, hold edge (with hold edge at the end), then \
+restriction = """BlendRequest::overflow takes an Overflow option set whose \
+behaviours are tried in order, all on by default (a request without it is \
+the default): blend into round, hold edge (with hold edge at the end), then \
 trim through. Blend into round is built for a boss's foot: the closed rim \
 between a planar floor and a wall about an axis square to it (a cylinder, \
 or a cone leaning by up to 45 degrees, narrowing away from the floor or \
@@ -2135,40 +2138,34 @@ two rounds meet in a G0 crease. A band that would cross a thin wall into air \
 beyond otherwise, other walls lower than the radius, a curved floor, an elliptic corner whose radius of curvature \
 reaches the radius somewhere, or a corner surface other than a circular \
 or elliptic cylinder go on to the engine, which refuses them by name. A passage that the strategies \
-switched on do not take is refused by name. The other round \
-calls take the same set (fillet_edges_corner, fillet_edges_variable, \
-fillet_edge_distances and blend_edges are their defaults). \
-fillet_edges_corner_overflow: a setback corner is fillet_edges_overflow; \
-a rolling corner passes every round to fillet_edges_overflow with the set, \
-and its mixed corners between planes take trim through alone. \
-fillet_edges_variable_overflow: a law holding one radius all along takes \
+switched on do not take is refused by name. Every round request takes \
+the same set (rolling corners, round laws, two distances and mixed \
+requests alike). Under rolling corners: a setback corner builds as the \
+plain rounds do; a rolling corner passes every round to the plain rounds with the \
+set, and its mixed corners between planes take trim through alone. A \
+round law: a law holding one radius all along takes \
 every behaviour as the constant round (its foot blends into the edge round \
 it reaches), trim through being the variable round's construction; a law \
 that varies takes trim through alone, its foot reaching a round refused as \
-before. fillet_edge_distances_overflow and blend_edges_overflow: two \
-equal distances of the elliptical profile, and blend_edges' rounds alone \
-of one radius, take blend into round; blend_edges' bevels take the \
-chamfer's set; everything else takes trim through alone. A behaviour not \
-built for a call changes nothing switched on and refuses nothing switched \
+before. Two distances and mixed requests: two \
+equal distances of the elliptical profile, and a mixed request's rounds \
+alone of one radius, take blend into round; a mixed request's bevels take \
+the chamfer's set; everything else takes trim through alone. A behaviour \
+not built for a request changes nothing switched on and refuses nothing switched \
 off; trim through off refuses by name a result with a blend changing a face it is not seated on or carrying a face past its side. \
-fillet_edges_corner_overflow_checked names the request's edges a refusal \
+BlendRequest::build_checked names the request's edges a refusal \
 leaves out, read in request order with the same corner and options, so \
 that the request without them builds; where two edges are refused only \
 together the later is named. BlendRefusal::culprits names, beside that \
 removal set and in request order, the edges the refusal's error describes \
 (the two whose bands overlap, the edge whose ball does not sit on its \
 faces, or the first edge whose prefix of the request does not build with \
-the earlier edges it meets), as the deprecated checked calls named them."""
+the earlier edges it meets)."""
 symbols = [
+    "ogeom_fillet::BlendRequest",
+    "ogeom_fillet::BlendSection",
     "ogeom_fillet::Overflow",
-    "ogeom_fillet::fillet_edges_overflow",
-    "ogeom_fillet::fillet_edges_corner_overflow_checked",
     "ogeom_fillet::BlendRefusal",
-    "ogeom_fillet::fillet_edges",
-    "ogeom_fillet::fillet_edges_corner_overflow",
-    "ogeom_fillet::fillet_edges_variable_overflow",
-    "ogeom_fillet::fillet_edge_distances_overflow",
-    "ogeom_fillet::blend_edges_overflow",
 ]
 tests = [
     "crates/ogeom-fillet/tests/fillet/overflow.rs",
@@ -2224,7 +2221,6 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/checked_overflow.rs::a_request_that_builds_is_the_unchecked_result",
     "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs",
     "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_thin_plate_s_overlap_names_the_two_edges_whose_bands_overlap",
-    "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::the_culprits_are_what_the_deprecated_checked_call_named",
     "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_ball_off_its_face_names_its_edge_alone",
     "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_rolling_corner_refused_by_the_build_names_the_edges_meeting_there",
     "crates/ogeom-fillet/tests/fillet/refusal_culprits.rs::a_round_refused_by_its_options_names_the_edge_reaching_the_pocket",
@@ -2338,26 +2334,21 @@ id = "fillet.largest-size"
 title = "The largest radius or distance a blend builds at, confirmed by the build, for clamping a size before it is asked"
 crate = "ogeom-fillet"
 verdict = "partial"
-restriction = """largest_fillet_radius, largest_fillet_radius_all, \
-largest_fillet_distances, largest_chamfer_distance and \
-largest_chamfer_distance_all answer the largest size up to a bound at which their blend call builds, \
-with every Overflow behaviour on, and largest_fillet_radius_overflow, \
-largest_chamfer_distance_overflow and \
-largest_chamfer_distance_all_overflow under the options given, whatever refuses the \
-next size up: a contact leaving its face, two bands overlapping, a corner \
+restriction = """BlendRequest::largest answers the largest size up to a \
+bound at which the request builds, rounds of one radius, two distances, \
+one bevel or several of one measure, under the request's corner and \
+Overflow options, whatever refuses the next size up: a contact leaving its face, two bands overlapping, a corner \
 that does not close, a bevel reaching a concave floor, setbacks crossing, \
 an overflow the engine does not build, or a result failing its check. \
 The seat reading (where a contact first leaves its face) starts the \
 search; the request is then built on a copy of the model at sizes \
 bracketing the boundary and bisected to a relative 1e-4, at most 64 \
-builds, so the size builds and one 1e-4 above it is refused. blend_limit \
-answers the same with the options of the call (the rolling corner, the \
+builds, so the size builds and one 1e-4 above it is refused. \
+BlendRequest::limit answers the same (the rolling corner, the \
 asymmetric round's section, the chamfer corner, several bevels at once \
-scaled by one measure, the request's Overflow options: under them \
-fillet_edges_overflow, fillet_edges_corner_overflow with either corner, \
-fillet_edge_distances_overflow and, for a radius law, \
-fillet_edges_variable_overflow; fillet_edge_distances_variable takes no \
-options and is read with every behaviour on) and reports how it was \
+scaled by one measure, and the Overflow options of rounds of one radius \
+under either corner, two distances and a radius law; distance laws take \
+no options and are read with every behaviour on) and reports how it was \
 confirmed: the seat, the refused size, and a size found building again \
 above a refusal, the answer then being where the sizes that build first \
 break. Not proven: that every size below the answer builds, or that none \
@@ -2366,45 +2357,29 @@ above its refusal are probed for that, and a break between them passes \
 unseen. The cost is that of the builds: two builds of the request and \
 the six samples where the seat brackets the limit, about 14 more where \
 it is bisected; no reading is kept from one call to the next. Under a \
-law (fillet_edges_variable, fillet_edge_variable, \
-fillet_edge_distances_variable) the size is one value of the law (its \
+law (BlendSection::RoundLaw or DistanceLaws) the size is one value of the law (its \
 start, its end or a point by index, the rest held) or the scale of the \
-whole law, read the same way: largest_law_radius, largest_law_scale and \
-largest_law_distances, or blend_limit with a law's sizing. Each probe \
-builds the call under the whole law so set, so the chain is checked \
+whole law, read the same way, Vary naming which. Each probe \
+builds the request under the whole law so set, so the chain is checked \
 everywhere the build checks it; on a closed chain a point given at both \
 the start and the end is one point and moves as one. The seat is read \
 at both ends of the edge and every sixteenth between, the law's measure \
 at each held within its contact's reach; on a chain of several edges \
 the constant round's seat is held at every sixteenth. Not read past the \
-build: fillet_edge_distances_variable checks its contacts at the \
+build: distance laws check their contacts at the \
 interior sixteenths only, so a distance freed at an edge's end reads \
 what that check lets build, past the face's side at the end itself. \
-blend_seat answers the seat reading alone for any sizing blend_limit \
-takes, without building: blend_limit's seat, by the same code, with \
-the seat reading's own refusal."""
+BlendRequest::seat answers the seat reading alone for any request \
+BlendRequest::limit reads, without building: limit's seat, by the same \
+code, with the seat reading's own refusal."""
 symbols = [
-    "ogeom_fillet::largest_fillet_radius",
-    "ogeom_fillet::largest_fillet_radius_all",
-    "ogeom_fillet::largest_fillet_distances",
-    "ogeom_fillet::largest_chamfer_distance",
-    "ogeom_fillet::largest_chamfer_distance_all",
-    "ogeom_fillet::largest_fillet_radius_overflow",
-    "ogeom_fillet::largest_chamfer_distance_overflow",
-    "ogeom_fillet::largest_chamfer_distance_all_overflow",
-    "ogeom_fillet::blend_limit",
-    "ogeom_fillet::blend_seat",
+    "ogeom_fillet::BlendRequest",
+    "ogeom_fillet::Vary",
     "ogeom_fillet::BlendLimit",
-    "ogeom_fillet::BlendSizing",
     "ogeom_fillet::LIMIT_TOLERANCE",
     "ogeom_fillet::LIMIT_PROBES",
     "ogeom_fillet::LIMIT_SAMPLES",
-    "ogeom_fillet::largest_law_radius",
-    "ogeom_fillet::largest_law_scale",
-    "ogeom_fillet::largest_law_distances",
     "ogeom_fillet::LawStation",
-    "ogeom_fillet::LawSize",
-    "ogeom_fillet::DistanceLawSize",
 ]
 tests = [
     "crates/ogeom-fillet/tests/fillet/law_limits.rs",
@@ -2424,12 +2399,11 @@ id = "fillet.chamfer-overflow"
 title = "Overflow handling for chamfers: a bevel reaching geometry other than its own two faces"
 crate = "ogeom-fillet"
 verdict = "partial"
-restriction = """chamfer_edges_overflow takes the fillet's Overflow option set, limited to what applies to a flat bevel, tried in order, both on by default (chamfer_edges, chamfer_edges_with and chamfer_edges_cornered are the default): blend into round, then trim through. Hold edge and hold edge at the end are ignored for chamfers: a bevel has no ball to rest on an edge. Blend into round is built for a boss's foot: the closed rim between a planar floor and a wall about an axis square to it (a cylinder, or a cone leaning by up to 45 degrees, narrowing away from the floor or widening as an undercut, the leg on the wall measured along its slant as the chamfer measures it), or an open arc of it whose ends stand on planes parallel to the wall's axis (through it, or beside it leaning from the plane through it at the vertex by at most 60 degrees), every edge of the rim asking the same legs (any spelling), whose leg on the floor crosses straight edges of the floor along which cylindrical rounds, convex or concave, meet the floor tangentially, over arcs apart, and stays on each round. The bevel is the cone between its legs over the floor and, past each tangent line, the straight ruling from the leg on the wall to the leg on the round (where the wall's offset meets it), fitted through its exact sections within a confusion, the pieces meeting G1 along the shared rulings; an open arc's ends on planes through the axis are capped flush in their planes, which hold the end rulings, and past an end on a plane beside the axis the bevel runs on until its section stands wholly past the plane, which trims it; the fill is one tool fused into the solid, built only where nothing else of the solid stands within the box it can take up. A bevel whose arcs meet round a rounded corner, one reaching a round that meets the floor at a crease, and one under an undercut whose ruling would lean in toward the axis by under 0.01 rad (standing square or overhanging its leg on the floor) are not blended; like any other bevel reaching a round, they go on to trim through. Trim through is the engine's own construction (the bevel keeps its plane or cone and the faces it reaches are trimmed or extended, amendment M5b). With trim through off, a result with a blend changing a face it is not seated on (its edge's faces and those at its ends, whichever other edge of the request is seated there), or carrying a face on past its side over nothing, is refused by name, and so is a foot blend into round would take while it is off. A foot bevel whose leg on the floor touches the round's tangent line, or crosses it at under a hundredth of a radian, leaves the floor and the round wedges too sharp at the crossings for the booleans: where neither behaviour builds it, it is refused by that name; the sizes either side build. chamfer_edges_overflow_checked names the specs a refusal leaves out, under either corner, read as the round's checked call reads its edges."""
+restriction = """A bevel request takes the fillet's Overflow option set, limited to what applies to a flat bevel, tried in order, both on by default (a request without BlendRequest::overflow is the default): blend into round, then trim through. Hold edge and hold edge at the end are ignored for chamfers: a bevel has no ball to rest on an edge. Blend into round is built for a boss's foot: the closed rim between a planar floor and a wall about an axis square to it (a cylinder, or a cone leaning by up to 45 degrees, narrowing away from the floor or widening as an undercut, the leg on the wall measured along its slant as the chamfer measures it), or an open arc of it whose ends stand on planes parallel to the wall's axis (through it, or beside it leaning from the plane through it at the vertex by at most 60 degrees), every edge of the rim asking the same legs (any spelling), whose leg on the floor crosses straight edges of the floor along which cylindrical rounds, convex or concave, meet the floor tangentially, over arcs apart, and stays on each round. The bevel is the cone between its legs over the floor and, past each tangent line, the straight ruling from the leg on the wall to the leg on the round (where the wall's offset meets it), fitted through its exact sections within a confusion, the pieces meeting G1 along the shared rulings; an open arc's ends on planes through the axis are capped flush in their planes, which hold the end rulings, and past an end on a plane beside the axis the bevel runs on until its section stands wholly past the plane, which trims it; the fill is one tool fused into the solid, built only where nothing else of the solid stands within the box it can take up. A bevel whose arcs meet round a rounded corner, one reaching a round that meets the floor at a crease, and one under an undercut whose ruling would lean in toward the axis by under 0.01 rad (standing square or overhanging its leg on the floor) are not blended; like any other bevel reaching a round, they go on to trim through. Trim through is the engine's own construction (the bevel keeps its plane or cone and the faces it reaches are trimmed or extended, amendment M5b). With trim through off, a result with a blend changing a face it is not seated on (its edge's faces and those at its ends, whichever other edge of the request is seated there), or carrying a face on past its side over nothing, is refused by name, and so is a foot blend into round would take while it is off. A foot bevel whose leg on the floor touches the round's tangent line, or crosses it at under a hundredth of a radian, leaves the floor and the round wedges too sharp at the crossings for the booleans: where neither behaviour builds it, it is refused by that name; the sizes either side build. BlendRequest::build_checked names the specs a refusal leaves out, under either corner, read as it reads a round request's edges."""
 symbols = [
-    "ogeom_fillet::chamfer_edges_overflow",
-    "ogeom_fillet::chamfer_edges_overflow_checked",
+    "ogeom_fillet::BlendRequest",
+    "ogeom_fillet::BlendSection",
     "ogeom_fillet::Overflow",
-    "ogeom_fillet::chamfer_edges_cornered",
 ]
 tests = [
     "crates/ogeom-fillet/tests/fillet/chamfer_overflow.rs",

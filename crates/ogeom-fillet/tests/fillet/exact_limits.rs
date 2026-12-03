@@ -2,16 +2,12 @@
 //! "largest-size readings confirmed by the build"): for each case the
 //! reading's limit `L` builds valid at `L (1 - tol)` and is refused at
 //! `L (1 + tol)`, `tol` the reading's own [`LIMIT_TOLERANCE`].
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
 use ogeom_fillet::{
-    BlendLimit, BlendSizing, Chamfer, ChamferCorner, FilletCorner, LIMIT_TOLERANCE, RoundProfile,
-    blend_limit,
+    BlendLimit, BlendRequest, BlendSection, Chamfer, ChamferCorner, FilletCorner, LIMIT_TOLERANCE,
+    RoundProfile, Vary,
 };
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Plane, Point, Vector};
@@ -27,43 +23,25 @@ enum Ask {
 }
 
 impl Ask {
-    fn sizing(&self) -> BlendSizing<'_> {
-        match self {
-            Self::Rounds(edges, corner) => BlendSizing::Rounds {
-                edges,
-                corner: *corner,
-            },
-            Self::Distances(edge, face, on_face, on_other) => BlendSizing::RoundDistances {
-                edge,
-                face,
-                on_face: *on_face,
-                on_other: *on_other,
-                profile: RoundProfile::Elliptical,
-            },
-            Self::Chamfer(edge, spec, corner) => BlendSizing::Chamfer {
-                edge,
-                spec,
-                corner: *corner,
-            },
-        }
+    /// The request at a size of one, which a scale reading reads.
+    fn request(&self) -> BlendRequest {
+        self.at(1.0)
     }
 
-    /// The public call at `size`, on a copy of the model.
-    fn build(&self, m: &Model, s: &Shape, size: f64) -> Result<(Model, Shape), String> {
-        let mut m = m.clone();
-        let built = match self {
-            Self::Rounds(edges, corner) => {
-                ogeom_fillet::fillet_edges_corner(&mut m, s, edges, size, *corner, T)
-            }
-            Self::Distances(edge, face, on_face, on_other) => ogeom_fillet::fillet_edge_distances(
-                &mut m,
-                s,
-                edge,
-                face,
-                size * on_face,
-                size * on_other,
-                RoundProfile::Elliptical,
-                T,
+    /// The request at `size`.
+    fn at(&self, size: f64) -> BlendRequest {
+        match self {
+            Self::Rounds(edges, corner) => BlendRequest::new()
+                .round(edges.iter().cloned(), size)
+                .round_corner(*corner),
+            Self::Distances(edge, face, on_face, on_other) => BlendRequest::new().edge(
+                edge.clone(),
+                BlendSection::RoundDistances {
+                    face: face.clone(),
+                    on_face: size * on_face,
+                    on_other: size * on_other,
+                    profile: RoundProfile::Elliptical,
+                },
             ),
             Self::Chamfer(edge, spec, corner) => {
                 let spec = match spec {
@@ -83,13 +61,20 @@ impl Ask {
                         angle: *angle,
                     },
                 };
-                ogeom_fillet::chamfer_edges_cornered(&mut m, s, &[(edge.clone(), spec)], *corner, T)
+                BlendRequest::new()
+                    .edge(edge.clone(), spec)
+                    .chamfer_corner(*corner)
             }
-        };
+        }
+    }
+
+    /// The request at `size`, built on a copy of the model.
+    fn build(&self, m: &Model, s: &Shape, size: f64) -> Result<(Model, Shape), String> {
+        let mut m = m.clone();
+        let built = self.at(size).build(&mut m, s, T);
         built.map(|b| (m, b.shape)).map_err(|e| e.to_string())
     }
 }
-
 struct Case {
     name: &'static str,
     model: Model,
@@ -102,7 +87,10 @@ struct Case {
 /// refused at `L (1 + tol)` (where the bound did not build); the refusal's
 /// words returned.
 fn confirmed(case: &Case) -> (BlendLimit, Option<String>) {
-    let found = blend_limit(&case.model, &case.solid, &case.ask.sizing(), case.up_to, T)
+    let found = case
+        .ask
+        .request()
+        .limit(&case.model, &case.solid, Vary::Scale, case.up_to, T)
         .unwrap_or_else(|e| panic!("{}: {e}", case.name));
     let l = found
         .size
@@ -770,19 +758,13 @@ fn the_chopped_corner_s_edge_alone_rounds_past_the_corner() {
     let alone = edges
         .iter()
         .map(|e| {
-            blend_limit(
-                &corner.model,
-                &corner.solid,
-                &BlendSizing::Rounds {
-                    edges: std::slice::from_ref(e),
-                    corner: FilletCorner::Setback,
-                },
-                10.0,
-                T,
-            )
-            .unwrap()
-            .size
-            .unwrap()
+            BlendRequest::new()
+                .round(std::slice::from_ref(e).iter().cloned(), 1.0)
+                .round_corner(FilletCorner::Setback)
+                .limit(&corner.model, &corner.solid, Vary::Scale, 10.0, T)
+                .unwrap()
+                .size
+                .unwrap()
         })
         .fold(f64::INFINITY, f64::min);
     assert!(

@@ -17,20 +17,20 @@ pub enum ChamferCorner {
     /// Each bevel stops at the plane through the points where two bevels'
     /// contact lines cross on the face they share, and the corner is the
     /// polygon there: a triangle at a corner of three bevels. The
-    /// default: what [`chamfer_edges`](crate::chamfer_edges),
-    /// [`chamfer_edges_with`](crate::chamfer_edges_with) and
-    /// [`chamfer_edges_checked`](crate::chamfer_edges_checked) build. At a
-    /// box's corner of bevels `d` it takes `d³/12` more than
-    /// [`ChamferCorner::Point`].
+    /// default of [`BlendRequest`](crate::BlendRequest). At a box's corner
+    /// of bevels `d` it takes `d³/12` more than [`ChamferCorner::Point`].
     #[default]
     Facet,
 }
 
-/// [`chamfer_edges_with`](crate::chamfer_edges_with), the vertices where
-/// three or more of its bevels meet closed as `corner` says.
+/// Bevels with the vertices where three or more of them meet closed as
+/// `corner` says, by the engine's own construction alone, a bevel reaching
+/// another face trimming through it: the construction
+/// [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow) trims
+/// through with.
 ///
 /// [`ChamferCorner::Facet`] is exactly
-/// [`chamfer_edges_with`](crate::chamfer_edges_with): the blend engine
+/// [`bevels`](crate::chamfer::bevels): the blend engine
 /// closes each such vertex, convex, concave or mixed, with the polygon
 /// through its faces' setback corners, and a vertex of four bevels or more
 /// on planes whose corners leave one plane with the patch through them
@@ -44,40 +44,18 @@ pub enum ChamferCorner {
 /// point their surfaces share, meeting along their sections from there.
 /// The two differ only at a vertex where three or more bevels meet: a
 /// request with no such vertex builds with either exactly what
-/// [`chamfer_edges_with`](crate::chamfer_edges_with) builds.
+/// [`bevels`](crate::chamfer::bevels) builds.
 ///
 /// Where a bevel reaches geometry other than its own two faces, the
 /// behaviours of [`Overflow`](crate::Overflow) that apply to a bevel are
 /// tried in its order, every one on:
-/// [`chamfer_edges_overflow`](crate::chamfer_edges_overflow) chooses among
+/// [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow) chooses among
 /// them.
 ///
 /// # Errors
 ///
-/// As [`chamfer_edges_with`](crate::chamfer_edges_with): a request the
+/// As [`bevels`](crate::chamfer::bevels): a request the
 /// engine does not build is refused by name.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, spec)` per spec, then `.chamfer_corner(c).build(..)`"
-)]
-pub fn chamfer_edges_cornered(
-    model: &mut Model,
-    solid: &Shape,
-    specs: &[(Shape, Chamfer)],
-    corner: ChamferCorner,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::bevels(specs)
-        .chamfer_corner(corner)
-        .build(model, solid, tol)
-}
-
-/// [`chamfer_edges_cornered`] by the engine's own construction alone: a
-/// bevel reaching another face trims through it.
-///
-/// # Errors
-///
-/// As [`chamfer_edges_cornered`].
 pub(crate) fn cornered_as_today(
     model: &mut Model,
     solid: &Shape,

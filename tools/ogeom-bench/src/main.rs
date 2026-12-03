@@ -563,10 +563,6 @@ fn limit_drum_rim() -> Option<Stats> {
 
 /// A fillet no closed form speaks: the elliptical seat of a post leaning
 /// twenty degrees out of a slab, rolled by the marched blend.
-#[allow(
-    deprecated,
-    reason = "the one-edge construction is kept verbatim until it is removed"
-)]
 fn fillet_marched() -> Option<Stats> {
     let mut model = Model::new();
     let slab = ogeom::algo::make_box(&mut model, Frame::WORLD, (20.0, 20.0, 2.0), T)
@@ -611,7 +607,10 @@ fn fillet_marched() -> Option<Stats> {
     Some(sample(
         || model.clone(),
         |mut model| {
-            let rolled = ogeom::fillet::fillet_edge(&mut model, &joined, &seat, 1.0, T).unwrap();
+            let rolled = ogeom::fillet::BlendRequest::new()
+                .round([seat.clone()], 1.0)
+                .build(&mut model, &joined, T)
+                .unwrap();
             std::hint::black_box(&rolled.shape);
         },
     ))
@@ -972,10 +971,6 @@ fn project_spline() -> Option<Stats> {
 
 /// A drum of radius 4 and height 6 with its top rim rolled to radius 1:
 /// two planes, a cylinder and a torus band.
-#[allow(
-    deprecated,
-    reason = "the one-edge construction is kept verbatim until it is removed"
-)]
 fn rimmed_drum(model: &mut Model) -> Option<Shape> {
     let drum = ogeom::algo::make_cylinder(model, Frame::WORLD, 4.0, 6.0, T)
         .ok()?
@@ -990,7 +985,9 @@ fn rimmed_drum(model: &mut Model) -> Option<Shape> {
                 .is_some_and(|low| low.z > 6.0 - 1e-6)
         })?;
     Some(
-        ogeom::fillet::fillet_edge(model, &drum, &rim, 1.0, T)
+        ogeom::fillet::BlendRequest::new()
+            .round([rim.clone()], 1.0)
+            .build(model, &drum, T)
             .ok()?
             .shape,
     )

@@ -1,24 +1,16 @@
 //! Checked blends under overflow options
-//! (`fillet_edges_corner_overflow_checked`, `chamfer_edges_overflow_checked`):
+//! ([`BlendRequest::build_checked`](ogeom_fillet::BlendRequest::build_checked)):
 //! for each option set that refuses a feature, a part holding that feature
 //! and edges well clear of it. The refusal names exactly the feature's
 //! edges, by their indices in the request; the request without them builds
 //! with the same options, and its volume matches the closed form of the
 //! clear edges' blends; the feature's edges alone are refused.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    BlendRefusal, Chamfer, ChamferCorner, FilletCorner, Overflow, chamfer_edges_overflow,
-    chamfer_edges_overflow_checked, fillet_edges, fillet_edges_corner_overflow,
-    fillet_edges_corner_overflow_checked,
-};
+use ogeom_fillet::{BlendRefusal, BlendRequest, Chamfer, ChamferCorner, FilletCorner, Overflow};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -172,12 +164,19 @@ fn holds(m: &mut Model, case: &Case, refusal: &BlendRefusal, build: &Build<'_>) 
 }
 
 fn round_holds(m: &mut Model, case: &Case, r: f64, corner: FilletCorner, overflow: Overflow) {
-    let refusal =
-        fillet_edges_corner_overflow_checked(m, &case.solid, &case.edges, r, corner, overflow, T)
-            .unwrap_err();
+    let refusal = BlendRequest::new()
+        .round(case.edges.iter().cloned(), r)
+        .round_corner(corner)
+        .overflow(overflow)
+        .build_checked(m, &case.solid, T)
+        .unwrap_err();
     let build = |m: &mut Model, set: &[usize]| {
         let picked: Vec<Shape> = set.iter().map(|&i| case.edges[i].clone()).collect();
-        fillet_edges_corner_overflow(m, &case.solid, &picked, r, corner, overflow, T)
+        BlendRequest::new()
+            .round(picked.iter().cloned(), r)
+            .round_corner(corner)
+            .overflow(overflow)
+            .build(m, &case.solid, T)
     };
     holds(m, case, &refusal, &build);
 }
@@ -189,11 +188,25 @@ fn bevel_holds(
     corner: ChamferCorner,
     overflow: Overflow,
 ) {
-    let refusal =
-        chamfer_edges_overflow_checked(m, &case.solid, specs, corner, overflow, T).unwrap_err();
+    let refusal = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(corner)
+        .overflow(overflow)
+        .build_checked(m, &case.solid, T)
+        .unwrap_err();
     let build = |m: &mut Model, set: &[usize]| {
         let picked: Vec<(Shape, Chamfer)> = set.iter().map(|&i| specs[i].clone()).collect();
-        chamfer_edges_overflow(m, &case.solid, &picked, corner, overflow, T)
+        picked
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .overflow(overflow)
+            .build(m, &case.solid, T)
     };
     holds(m, case, &refusal, &build);
 }
@@ -244,7 +257,11 @@ fn boss_on(m: &mut Model, deep: f64, back: bool) -> (Shape, Vec<Shape>, [Shape; 
     let top = edges_where(m, &block, |p| {
         (p.y.abs() < 1e-9 || (back && (p.y - deep).abs() < 1e-9)) && (p.z - 15.0).abs() < 1e-9
     });
-    let rounded = fillet_edges(m, &block, &top, 5.0, T).unwrap().shape;
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), 5.0)
+        .build(m, &block, T)
+        .unwrap()
+        .shape;
     let y = if back { deep / 2.0 } else { 12.0 };
     let boss = ogeom_algo::make_cylinder(m, at(20.0, y, 15.0), 6.0, 15.0, T)
         .unwrap()
@@ -559,9 +576,18 @@ fn a_request_that_builds_is_the_unchecked_result() {
     let edges = foot;
     let trim_off = with(|o| o.trim_through = false);
     let setback = FilletCorner::Setback;
-    let a = fillet_edges_corner_overflow_checked(&mut m, &s, &edges, 3.0, setback, trim_off, T)
+    let a = BlendRequest::new()
+        .round(edges.iter().cloned(), 3.0)
+        .round_corner(setback)
+        .overflow(trim_off)
+        .build_checked(&mut m, &s, T)
         .unwrap();
-    let b = fillet_edges_corner_overflow(&mut m, &s, &edges, 3.0, setback, trim_off, T).unwrap();
+    let b = BlendRequest::new()
+        .round(edges.iter().cloned(), 3.0)
+        .round_corner(setback)
+        .overflow(trim_off)
+        .build(&mut m, &s, T)
+        .unwrap();
     same(&m, &a, &b);
     let specs: Vec<(Shape, Chamfer)> = clear
         .iter()
@@ -569,22 +595,54 @@ fn a_request_that_builds_is_the_unchecked_result() {
         .collect();
     for corner in [ChamferCorner::Point, ChamferCorner::Facet] {
         let none = Overflow::none();
-        let a = chamfer_edges_overflow_checked(&mut m, &s, &specs, corner, none, T).unwrap();
-        let b = chamfer_edges_overflow(&mut m, &s, &specs, corner, none, T).unwrap();
+        let a = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .overflow(none)
+            .build_checked(&mut m, &s, T)
+            .unwrap();
+        let b = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .overflow(none)
+            .build(&mut m, &s, T)
+            .unwrap();
         same(&m, &a, &b);
     }
     // A rolling corner on the planar loft, every option off.
     let (loft, _, edges) = cliffed(&mut m);
     let (rolling, none) = (FilletCorner::Rolling, Overflow::none());
-    let a =
-        fillet_edges_corner_overflow_checked(&mut m, &loft, &edges, 4.0, rolling, none, T).unwrap();
-    let b = fillet_edges_corner_overflow(&mut m, &loft, &edges, 4.0, rolling, none, T).unwrap();
+    let a = BlendRequest::new()
+        .round(edges.iter().cloned(), 4.0)
+        .round_corner(rolling)
+        .overflow(none)
+        .build_checked(&mut m, &loft, T)
+        .unwrap();
+    let b = BlendRequest::new()
+        .round(edges.iter().cloned(), 4.0)
+        .round_corner(rolling)
+        .overflow(none)
+        .build(&mut m, &loft, T)
+        .unwrap();
     same(&m, &a, &b);
 
-    let empty =
-        fillet_edges_corner_overflow_checked(&mut m, &s, &[], 3.0, rolling, none, T).unwrap_err();
+    let empty = BlendRequest::new()
+        .round([], 3.0)
+        .round_corner(rolling)
+        .overflow(none)
+        .build_checked(&mut m, &s, T)
+        .unwrap_err();
     assert!(empty.edges.is_empty());
-    let empty =
-        chamfer_edges_overflow_checked(&mut m, &s, &[], ChamferCorner::Point, none, T).unwrap_err();
+    let empty = BlendRequest::new()
+        .chamfer_corner(ChamferCorner::Point)
+        .overflow(none)
+        .build_checked(&mut m, &s, T)
+        .unwrap_err();
     assert!(empty.edges.is_empty());
 }

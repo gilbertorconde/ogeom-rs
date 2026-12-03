@@ -1,18 +1,12 @@
 //! Rolling corners (`FilletCorner::Rolling`): every vertex where rounds
 //! meet closed by the ball rolling through it, on spheres and tori, never
 //! a patch; and refused by name where the ball's sweep does not close it.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    FilletCorner, Overflow, fillet_edges, fillet_edges_corner, fillet_edges_corner_overflow,
-};
+use ogeom_fillet::{BlendRequest, FilletCorner, Overflow};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
@@ -202,7 +196,11 @@ fn the_stairs_roll_every_corner_on_spheres_and_tori() {
     );
     let edges = edges_of(&m, &solid);
     assert_eq!(edges.len(), 24);
-    let built = fillet_edges_corner(&mut m, &solid, &edges, 1.0, FilletCorner::Rolling, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Rolling)
+        .build(&mut m, &solid, T)
+        .unwrap();
     let rolled = &built.shape;
     assert!(ogeom_algo::check(&m, rolled, T).unwrap().is_valid());
     // Every face a plane, a cylinder, a sphere or a torus: the ten faces,
@@ -232,16 +230,12 @@ fn the_stairs_roll_alike_with_every_overflow_option_off() {
     let mut m = Model::new();
     let solid = stairs(&mut m);
     let edges = edges_of(&m, &solid);
-    let off = fillet_edges_corner_overflow(
-        &mut m,
-        &solid,
-        &edges,
-        1.0,
-        FilletCorner::Rolling,
-        Overflow::none(),
-        T,
-    )
-    .unwrap();
+    let off = BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Rolling)
+        .overflow(Overflow::none())
+        .build(&mut m, &solid, T)
+        .unwrap();
     assert!(ogeom_algo::check(&m, &off.shape, T).unwrap().is_valid());
     assert_eq!(kinds(&m, &off.shape), [10, 24, 12, 4, 0]);
     let exact = stairs_volume(1.0);
@@ -258,8 +252,11 @@ fn the_stairs_roll_alike_in_any_edge_order() {
         let mut m = Model::new();
         let solid = stairs(&mut m);
         let edges = order(edges_of(&m, &solid));
-        let built =
-            fillet_edges_corner(&mut m, &solid, &edges, 1.0, FilletCorner::Rolling, T).unwrap();
+        let built = BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut m, &solid, T)
+            .unwrap();
         signature(&m, &built.shape)
     };
     let forward = build(&|e| e);
@@ -283,8 +280,13 @@ fn a_setback_corner_is_fillet_edges_itself() {
         let solid = stairs(&mut m);
         let edges = edges_of(&m, &solid);
         let built = match corner {
-            Some(c) => fillet_edges_corner(&mut m, &solid, &edges, 1.0, c, T),
-            None => fillet_edges(&mut m, &solid, &edges, 1.0, T),
+            Some(c) => BlendRequest::new()
+                .round(edges.iter().cloned(), 1.0)
+                .round_corner(c)
+                .build(&mut m, &solid, T),
+            None => BlendRequest::new()
+                .round(edges.iter().cloned(), 1.0)
+                .build(&mut m, &solid, T),
         };
         built
             .map(|b| signature(&m, &b.shape))
@@ -295,7 +297,11 @@ fn a_setback_corner_is_fillet_edges_itself() {
 }
 
 fn refusal(m: &mut Model, solid: &Shape, edges: &[Shape]) -> String {
-    match fillet_edges_corner(m, solid, edges, 1.0, FilletCorner::Rolling, T) {
+    match BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Rolling)
+        .build(m, solid, T)
+    {
         Ok(_) => panic!("a rolling corner was built where none closes"),
         Err(e) => e.to_string(),
     }
@@ -436,7 +442,11 @@ fn a_boss_s_foot_rolls_round_its_upright_edges_on_tori() {
     let solid = boss(&mut m);
     let edges = boss_edges(&m, &solid);
     assert_eq!(edges.len(), 8);
-    let built = fillet_edges_corner(&mut m, &solid, &edges, 1.0, FilletCorner::Rolling, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Rolling)
+        .build(&mut m, &solid, T)
+        .unwrap();
     let rolled = &built.shape;
     assert!(ogeom_algo::check(&m, rolled, T).unwrap().is_valid());
     // The eleven faces, a band per edge and a torus per corner of the foot;
@@ -464,8 +474,11 @@ fn a_boss_s_foot_rolls_alike_in_any_edge_order() {
         let mut m = Model::new();
         let solid = boss(&mut m);
         let edges = order(boss_edges(&m, &solid));
-        let built =
-            fillet_edges_corner(&mut m, &solid, &edges, 1.0, FilletCorner::Rolling, T).unwrap();
+        let built = BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut m, &solid, T)
+            .unwrap();
         signature(&m, &built.shape)
     };
     let forward = build(&|e| e);

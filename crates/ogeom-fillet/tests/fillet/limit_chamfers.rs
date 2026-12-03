@@ -1,17 +1,10 @@
 //! The largest measure several bevels take at once, confirmed against the
-//! build ([`BlendSizing::Chamfers`]): at the reading the request builds
+//! build ([`BlendRequest::limit`]): at the reading the request builds
 //! under its corner, and a [`LIMIT_TOLERANCE`] past it it is refused.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    BlendLimit, BlendSizing, Chamfer, ChamferCorner, LIMIT_SAMPLES, LIMIT_TOLERANCE, Overflow,
-    blend_limit, chamfer_edges_cornered, largest_chamfer_distance_all,
-};
+use ogeom_fillet::{BlendLimit, BlendRequest, ChamferCorner, LIMIT_SAMPLES, LIMIT_TOLERANCE, Vary};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -40,16 +33,16 @@ fn edges_where(m: &Model, s: &Shape, on: impl Fn(Point) -> bool) -> Vec<Shape> {
         .collect()
 }
 
-fn symmetric(edges: &[Shape], d: f64) -> Vec<(Shape, Chamfer)> {
-    edges
-        .iter()
-        .map(|e| (e.clone(), Chamfer::Symmetric(d)))
-        .collect()
+/// Symmetric bevels of `d` on `edges`, their corners closed by `corner`.
+fn bevels(edges: &[Shape], d: f64, corner: ChamferCorner) -> BlendRequest {
+    BlendRequest::new()
+        .chamfer(edges.iter().cloned(), d)
+        .chamfer_corner(corner)
 }
 
 fn builds(m: &Model, s: &Shape, edges: &[Shape], d: f64, corner: ChamferCorner) -> bool {
     let mut scratch = m.clone();
-    match chamfer_edges_cornered(&mut scratch, s, &symmetric(edges, d), corner, T) {
+    match bevels(edges, d, corner).build(&mut scratch, s, T) {
         Ok(built) => ogeom_algo::check(&scratch, &built.shape, T)
             .unwrap()
             .is_valid(),
@@ -61,19 +54,9 @@ fn builds(m: &Model, s: &Shape, edges: &[Shape], d: f64, corner: ChamferCorner) 
 /// `corner`, held to its promise: it builds valid and a
 /// [`LIMIT_TOLERANCE`] past it is refused.
 fn confirmed(m: &Model, s: &Shape, edges: &[Shape], corner: ChamferCorner) -> BlendLimit {
-    let specs = symmetric(edges, 1.0);
-    let found = blend_limit(
-        m,
-        s,
-        &BlendSizing::Chamfers {
-            specs: &specs,
-            corner,
-            overflow: Overflow::default(),
-        },
-        100.0,
-        T,
-    )
-    .unwrap();
+    let found = bevels(edges, 1.0, corner)
+        .limit(m, s, Vary::Scale, 100.0, T)
+        .unwrap();
     let size = found.size.unwrap();
     assert!(builds(m, s, edges, size, corner), "{corner:?}: {found:?}");
     assert!(
@@ -84,10 +67,8 @@ fn confirmed(m: &Model, s: &Shape, edges: &[Shape], corner: ChamferCorner) -> Bl
 }
 
 /// Both corners confirmed on `edges`, each read past `past` and within a
-/// thousandth under `about`; [`largest_chamfer_distance_all`] answers the
-/// facet's reading.
+/// thousandth under `about`.
 fn read_past_the_seat(m: &Model, s: &Shape, edges: &[Shape], past: f64, about: f64) {
-    let mut facet = None;
     for corner in CORNERS {
         let found = confirmed(m, s, edges, corner);
         let size = found.size.unwrap();
@@ -96,12 +77,7 @@ fn read_past_the_seat(m: &Model, s: &Shape, edges: &[Shape], past: f64, about: f
             size > past * (1.0 + LIMIT_TOLERANCE) && (about * (1.0 - 1e-3)..=about).contains(&size),
             "{corner:?}: {found:?}"
         );
-        if corner == ChamferCorner::Facet {
-            facet = found.size;
-        }
     }
-    let all = largest_chamfer_distance_all(m, s, &symmetric(edges, 1.0), 100.0, T).unwrap();
-    assert_eq!(all, facet);
 }
 
 /// The four top edges of a 20 x 20 x 10 box: the seat stops at the
@@ -155,10 +131,10 @@ fn every_bevel_of_a_plate_meeting_at_points_stops_at_the_seat() {
 #[test]
 fn no_bevels_have_no_largest_measure() {
     let (m, s) = boxed((20.0, 20.0, 2.0));
-    let sizing = BlendSizing::Chamfers {
-        specs: &[],
-        corner: ChamferCorner::Facet,
-        overflow: Overflow::default(),
-    };
-    assert!(blend_limit(&m, &s, &sizing, 10.0, T).is_err());
+    let none: [Shape; 0] = [];
+    assert!(
+        bevels(&none, 1.0, ChamferCorner::Facet)
+            .limit(&m, &s, Vary::Scale, 10.0, T)
+            .is_err()
+    );
 }

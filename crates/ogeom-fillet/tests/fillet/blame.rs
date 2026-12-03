@@ -1,16 +1,9 @@
 //! Refusals naming the request's edges they concern, and partial builds
 //! leaving the refused edges sharp.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    Chamfer, chamfer_edges_checked, chamfer_edges_partial, chamfer_edges_with, fillet_edges,
-    fillet_edges_checked, fillet_edges_partial,
-};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -59,10 +52,18 @@ fn a_plate_s_overlap_names_an_edge_and_the_one_across_the_wall() {
     let mut m = Model::new();
     let plate = bx(&mut m, [0.0; 3], [20.0, 20.0, 2.0]);
     let all = explore_unique(&m, &plate, ShapeType::Edge).unwrap();
-    let refusal = fillet_edges_checked(&mut m, &plate, &all, 1.5, T).unwrap_err();
-    assert!(refusal.edges.len() >= 2, "{refusal}");
-    let (e, f) = (&all[refusal.edges[0]], &all[refusal.edges[1]]);
-    assert!(horizontal(&m, e) && across_the_wall(&m, e, f), "{refusal}");
+    let refusal = BlendRequest::new()
+        .round(all.iter().cloned(), 1.5)
+        .build_checked(&mut m, &plate, T)
+        .unwrap_err();
+    let [i, j] = refusal.culprits[..] else {
+        panic!("two culprits: {refusal}");
+    };
+    let (e, f) = (&all[i], &all[j]);
+    assert!(
+        horizontal(&m, e) && horizontal(&m, f) && across_the_wall(&m, e, f),
+        "{refusal}"
+    );
     // The same plate chamfered 2.5 is no refusal: each horizontal bevel runs
     // past the 2 mm side and rolls over onto the face beyond as a notch, its
     // plane carrying on (ADR 0001, amendment "M5b"), so the plate is the
@@ -71,7 +72,13 @@ fn a_plate_s_overlap_names_an_edge_and_the_one_across_the_wall() {
         .iter()
         .map(|e| (e.clone(), Chamfer::Symmetric(2.5)))
         .collect();
-    let built = chamfer_edges_checked(&mut m, &plate, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build_checked(&mut m, &plate, T)
+        .unwrap();
     assert!(ogeom_algo::check(&m, &built.shape, T).unwrap().is_valid());
     let (want, faces) = notched_plate(2.5);
     let got = vol(&m, &built.shape);
@@ -201,16 +208,22 @@ fn a_notched_box_s_refusal_names_the_notch_edge() {
     let notch = bx(&mut m, [9.75, -1.0, 8.0], [0.5, 5.0, 5.0]);
     let s = ogeom_bool::cut(&mut m, &b, &notch, T).unwrap().shape;
     let all = explore_unique(&m, &s, ShapeType::Edge).unwrap();
-    let refusal = fillet_edges_checked(&mut m, &s, &all, 1.0, T).unwrap_err();
-    let named = &all[refusal.edges[0]];
-    // The notch's floor edge along y at x = 9.75, z = 8.
-    let [a, b] = ends(&m, named);
-    assert!(
+    let refusal = BlendRequest::new()
+        .round(all.iter().cloned(), 1.0)
+        .build_checked(&mut m, &s, T)
+        .unwrap_err();
+    // The notch's floor edge along y at x = 9.75, z = 8, among the
+    // culprits.
+    let floor = |e: &Shape| {
+        let [a, b] = ends(&m, e);
         (a.x - 9.75).abs() < 1e-9
             && (b.x - 9.75).abs() < 1e-9
             && (a.z - 8.0).abs() < 1e-9
-            && (b.z - 8.0).abs() < 1e-9,
-        "{refusal}: {a:?} {b:?}"
+            && (b.z - 8.0).abs() < 1e-9
+    };
+    assert!(
+        refusal.culprits.iter().any(|&i| floor(&all[i])),
+        "{refusal}"
     );
 }
 
@@ -220,8 +233,14 @@ fn a_request_that_builds_builds_the_same_checked() {
     let plate = bx(&mut m, [0.0; 3], [20.0, 20.0, 2.0]);
     let all = explore_unique(&m, &plate, ShapeType::Edge).unwrap();
     let mut plain = m.clone();
-    let a = fillet_edges(&mut plain, &plate, &all, 0.5, T).unwrap();
-    let b = fillet_edges_checked(&mut m, &plate, &all, 0.5, T).unwrap();
+    let a = BlendRequest::new()
+        .round(all.iter().cloned(), 0.5)
+        .build(&mut plain, &plate, T)
+        .unwrap();
+    let b = BlendRequest::new()
+        .round(all.iter().cloned(), 0.5)
+        .build_checked(&mut m, &plate, T)
+        .unwrap();
     assert!((vol(&plain, &a.shape) - vol(&m, &b.shape)).abs() <= 1e-12);
 }
 
@@ -231,7 +250,10 @@ fn a_plate_rounds_partially_leaving_one_edge_of_each_pair_sharp() {
     let plate = bx(&mut m, [0.0; 3], [20.0, 20.0, 2.0]);
     let all = explore_unique(&m, &plate, ShapeType::Edge).unwrap();
     let source = m.clone();
-    let (built, refused) = fillet_edges_partial(&mut m, &plate, &all, 1.5, T).unwrap();
+    let (built, refused) = BlendRequest::new()
+        .round(all.iter().cloned(), 1.5)
+        .build_partial(&mut m, &plate, T)
+        .unwrap();
     assert!(!refused.is_empty());
     let refused_ix: Vec<usize> = refused.iter().map(|r| r.edges[0]).collect();
     let accepted: Vec<usize> = (0..all.len()).filter(|i| !refused_ix.contains(i)).collect();
@@ -245,10 +267,13 @@ fn a_plate_rounds_partially_leaving_one_edge_of_each_pair_sharp() {
             "{r}: its partner across the wall is not accepted"
         );
     }
-    // The build is fillet_edges on exactly the accepted edges.
+    // The build is the request on exactly the accepted edges.
     let mut again = source.clone();
     let picked: Vec<Shape> = accepted.iter().map(|&i| all[i].clone()).collect();
-    let direct = fillet_edges(&mut again, &plate, &picked, 1.5, T).unwrap();
+    let direct = BlendRequest::new()
+        .round(picked.iter().cloned(), 1.5)
+        .build(&mut again, &plate, T)
+        .unwrap();
     let (v, w) = (vol(&m, &built.shape), vol(&again, &direct.shape));
     assert!((v - w).abs() <= 1e-9 * w, "{v} against {w}");
     assert!(ogeom_algo::check(&m, &built.shape, T).unwrap().is_valid());
@@ -268,10 +293,22 @@ fn a_plate_chamfers_partially_refusing_nothing_where_it_notches() {
         .map(|e| (e.clone(), Chamfer::Symmetric(2.5)))
         .collect();
     let source = m.clone();
-    let (built, refused) = chamfer_edges_partial(&mut m, &plate, &specs, T).unwrap();
+    let (built, refused) = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build_partial(&mut m, &plate, T)
+        .unwrap();
     assert!(refused.is_empty(), "{refused:?}");
     let mut again = source.clone();
-    let direct = chamfer_edges_with(&mut again, &plate, &specs, T).unwrap();
+    let direct = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut again, &plate, T)
+        .unwrap();
     let (v, w) = (vol(&m, &built.shape), vol(&again, &direct.shape));
     assert!((v - w).abs() <= 1e-9 * w, "{v} against {w}");
     let (want, _) = notched_plate(2.5);
@@ -282,7 +319,13 @@ fn a_plate_chamfers_partially_refusing_nothing_where_it_notches() {
     let stray = explore_unique(&m, &other, ShapeType::Edge).unwrap()[0].clone();
     let mut asked = specs.clone();
     asked.push((stray, Chamfer::Symmetric(0.2)));
-    let (built, refused) = chamfer_edges_partial(&mut m, &plate, &asked, T).unwrap();
+    let (built, refused) = asked
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build_partial(&mut m, &plate, T)
+        .unwrap();
     let refused_ix: Vec<usize> = refused.iter().map(|r| r.edges[0]).collect();
     assert_eq!(refused_ix, vec![specs.len()], "only the stray edge");
     let v = vol(&m, &built.shape);

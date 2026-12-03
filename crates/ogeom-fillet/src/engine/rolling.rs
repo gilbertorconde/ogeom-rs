@@ -17,7 +17,7 @@ use super::Request;
 ///
 /// # Errors
 ///
-/// As [`crate::fillet_edges_overflow`] where the rounds at every vertex
+/// As [`crate::fillet::rounds_corner`] where the rounds at every vertex
 /// are of one sense, and by name with trim through off where the mixed
 /// corners' rounds change another face. Elsewhere
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction),
@@ -333,7 +333,7 @@ fn ruled_beside(
 /// sharp, the lone edge is curved and no such rim, a face beside a
 /// straight one is not ruled along it, or a round meeting the lone round
 /// there is reached from another lone band first. As
-/// [`crate::fillet_edges_overflow`] for either pass.
+/// [`crate::fillet::rounds_corner`] for either pass.
 #[allow(
     clippy::too_many_lines,
     reason = "one rule, read and applied end to end"

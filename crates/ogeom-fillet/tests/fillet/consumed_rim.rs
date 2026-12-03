@@ -1,12 +1,9 @@
 //! A rim's round taking a narrow ring beside it off whole.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{chamfer_edges, fillet_edges};
+
+use ogeom_fillet::BlendRequest;
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -56,7 +53,10 @@ fn plain() -> f64 {
     let mut m = Model::new();
     let d = drum(&mut m);
     let rim = circle(&m, &d, 10.0, 10.0);
-    let built = fillet_edges(&mut m, &d, &[rim], 3.0, T).unwrap();
+    let built = BlendRequest::new()
+        .round([rim.clone()], 3.0)
+        .build(&mut m, &d, T)
+        .unwrap();
     vol(&m, &built.shape)
 }
 
@@ -65,7 +65,10 @@ fn plain() -> f64 {
 fn takes_the_ring(m: &mut Model, ringed: &Shape, edge: &Shape, ring_faces: usize) {
     let faces = |m: &Model, s: &Shape| explore_unique(m, s, ShapeType::Face).unwrap().len();
     assert_eq!(faces(m, ringed), 3 + ring_faces);
-    let built = fillet_edges(m, ringed, std::slice::from_ref(edge), 3.0, T).unwrap();
+    let built = BlendRequest::new()
+        .round(std::slice::from_ref(edge).iter().cloned(), 3.0)
+        .build(m, ringed, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     // Cap, wall, floor and the round: the ring is gone.
@@ -79,7 +82,11 @@ fn a_chamfered_rim_rounds_larger_taking_the_chamfer() {
     let mut m = Model::new();
     let d = drum(&mut m);
     let rim = circle(&m, &d, 10.0, 10.0);
-    let chamfered = chamfer_edges(&mut m, &d, &[rim], 0.5, T).unwrap().shape;
+    let chamfered = BlendRequest::new()
+        .chamfer([rim.clone()], 0.5)
+        .build(&mut m, &d, T)
+        .unwrap()
+        .shape;
     // The edge between the cap and the chamfer, and the one between the
     // chamfer and the wall: either rounds the same.
     for (r, z) in [(9.5, 10.0), (10.0, 9.5)] {
@@ -94,7 +101,11 @@ fn a_small_round_rounds_larger_taking_the_small_one() {
     let mut m = Model::new();
     let d = drum(&mut m);
     let rim = circle(&m, &d, 10.0, 10.0);
-    let rounded = fillet_edges(&mut m, &d, &[rim], 0.5, T).unwrap().shape;
+    let rounded = BlendRequest::new()
+        .round([rim.clone()], 0.5)
+        .build(&mut m, &d, T)
+        .unwrap()
+        .shape;
     let edge = circle(&m, &rounded, 9.5, 10.0);
     takes_the_ring(&mut m, &rounded, &edge, 1);
 }
