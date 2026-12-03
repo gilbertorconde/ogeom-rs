@@ -381,54 +381,125 @@ pub fn face_curvature_at(
     if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         ogeom_bail!(Domain, "curvature asked at a point that is not finite");
     }
-    if model.kind_of(face)? != ShapeType::Face {
-        ogeom_bail!(Construction, "expected a face");
-    }
-    let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
-        ogeom_bail!(Construction, "expected a face");
-    };
-    let Some(surface) = model.geometry().surface(data.surface) else {
-        ogeom_bail!(Dangling, "face refers to a surface not in this model");
-    };
-    let placement = face.transform(model.datums())?;
-    let local = placement.inverse()?.apply(p);
+    FaceCurvatureProbe::new(model, face, tol)?.at(p, hint)
+}
 
-    // The grid only seeds a surface with neither a closed form nor spans;
-    // 32 a side tells the near and far sides of a folded surface apart, as
-    // the face classifier finds.
-    let mut foot = ogeom_algo::project_on_surface(surface, local, 32, tol)?;
-    if let Some(hint) = hint
-        && let Ok(near) = ogeom_algo::project_on_surface_from(surface, local, (hint.x, hint.y), tol)
-        && near.distance <= foot.distance + tol.confusion()
-    {
-        foot = near;
+/// A face prepared once for reading its curvature at many points, as
+/// [`face_curvature_at`] reads it at one: a curvature map over a mesh's
+/// vertices, a probe dragged across the face.
+///
+/// The face's trim, its surface and its placement are drawn when the probe
+/// is made, so each [`at`](Self::at) pays for one projection and one
+/// curvature reading.
+#[derive(Debug)]
+pub struct FaceCurvatureProbe<'m> {
+    model: &'m Model,
+    surface: &'m ogeom_geom::SurfaceGeometry,
+    placement: ogeom_math::Transform,
+    inverse: ogeom_math::Transform,
+    flip: bool,
+    reach: f64,
+    trim: ogeom_algo::classify::FaceTrim<'m>,
+    tol: Tolerances,
+}
+
+impl<'m> FaceCurvatureProbe<'m> {
+    /// The probe of `face`, its trim drawn at the tolerances' default
+    /// deflection.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+    /// `face` is not a face;
+    /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if it is
+    /// not in this model, or its trim does not resolve.
+    pub fn new(model: &'m Model, face: &'m Shape, tol: Tolerances) -> OgeomResult<Self> {
+        if model.kind_of(face)? != ShapeType::Face {
+            ogeom_bail!(Construction, "expected a face");
+        }
+        let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+            ogeom_bail!(Construction, "expected a face");
+        };
+        let Some(surface) = model.geometry().surface(data.surface) else {
+            ogeom_bail!(Dangling, "face refers to a surface not in this model");
+        };
+        let placement = face.transform(model.datums())?;
+        let trim = ogeom_algo::classify::FaceTrim::of(
+            model,
+            face,
+            ogeom_mesh::Deflection::for_tolerances(tol),
+            tol,
+        )?;
+        Ok(Self {
+            model,
+            surface,
+            placement,
+            inverse: placement.inverse()?,
+            flip: face.orientation() == Orientation::Reversed,
+            reach: tol.confusion().max(data.tolerance.get()),
+            trim,
+            tol,
+        })
     }
 
-    let trim = ogeom_algo::classify::FaceTrim::of(
-        model,
-        face,
-        ogeom_mesh::Deflection::for_tolerances(tol),
-        tol,
-    )?;
-    let reach = tol.confusion().max(data.tolerance.get());
-    if trim.holds(model, foot.parameters, reach, tol)? == ogeom_algo::Containment::Out {
-        ogeom_bail!(
-            Domain,
-            "the nearest point of the surface, at ({}, {}), lies outside the face",
-            foot.parameters.0,
-            foot.parameters.1
-        );
-    }
+    /// The curvature of the face at the point of its surface nearest `p`,
+    /// as [`face_curvature_at`]`(model, face, p, hint, tol)` reads it.
+    ///
+    /// Where the foot refined from `hint` is within the confusion distance
+    /// of `p` (a point on the surface, such as a vertex of the face's own
+    /// mesh), no global projection is made: none could be nearer by more
+    /// than the confusion distance, so the hint's foot is the one
+    /// [`face_curvature_at`] keeps.
+    ///
+    /// # Errors
+    ///
+    /// As [`face_curvature_at`].
+    pub fn at(&self, p: Point, hint: Option<Point2>) -> OgeomResult<FaceCurvature> {
+        let tol = self.tol;
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            ogeom_bail!(Domain, "curvature asked at a point that is not finite");
+        }
+        let local = self.inverse.apply(p);
 
-    let (u, v) = foot.parameters;
-    let curvature = surface_curvature_or_limit(surface, u, v, tol)?;
-    let flip = face.orientation() == Orientation::Reversed;
-    Ok(FaceCurvature {
-        curvature: placed(&curvature, &placement, flip, tol)?,
-        point: placement.apply(foot.point),
-        uv: Point2::new(u, v),
-        distance: foot.distance * placement.scale_factor(),
-    })
+        let near = hint.and_then(|hint| {
+            ogeom_algo::project_on_surface_from(self.surface, local, (hint.x, hint.y), tol).ok()
+        });
+        let foot = match near {
+            Some(near) if near.distance <= tol.confusion() => near,
+            near => {
+                // The grid only seeds a surface with neither a closed form
+                // nor spans; 32 a side tells the near and far sides of a
+                // folded surface apart, as the face classifier finds.
+                let global = ogeom_algo::project_on_surface(self.surface, local, 32, tol)?;
+                match near {
+                    Some(near) if near.distance <= global.distance + tol.confusion() => near,
+                    _ => global,
+                }
+            }
+        };
+
+        if self
+            .trim
+            .holds(self.model, foot.parameters, self.reach, tol)?
+            == ogeom_algo::Containment::Out
+        {
+            ogeom_bail!(
+                Domain,
+                "the nearest point of the surface, at ({}, {}), lies outside the face",
+                foot.parameters.0,
+                foot.parameters.1
+            );
+        }
+
+        let (u, v) = foot.parameters;
+        let curvature = surface_curvature_or_limit(self.surface, u, v, tol)?;
+        Ok(FaceCurvature {
+            curvature: placed(&curvature, &self.placement, self.flip, tol)?,
+            point: self.placement.apply(foot.point),
+            uv: Point2::new(u, v),
+            distance: foot.distance * self.placement.scale_factor(),
+        })
+    }
 }
 
 /// The surface's curvature at `(u, v)`, or where its parameterization

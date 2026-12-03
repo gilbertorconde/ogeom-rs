@@ -3013,7 +3013,7 @@ symbols = [
     "ogeom_geom::Curve3d", "ogeom_geom::Continuity", "ogeom_geom::Surface",
     "ogeom_geom::SurfaceCurvature", "ogeom_fillet::BlendContact",
     "ogeom_fillet::face_curvature_samples", "ogeom_fillet::face_curvature_at",
-    "ogeom_fillet::FaceCurvature",
+    "ogeom_fillet::FaceCurvature", "ogeom_fillet::FaceCurvatureProbe",
 ]
 tests = [
     "crates/ogeom-math/src/elementary.rs::curvature_of_a_circle_is_the_reciprocal_of_its_radius",
