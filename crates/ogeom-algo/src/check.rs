@@ -188,7 +188,10 @@ pub fn check_kept(
     }
     for solid in of(ShapeType::Solid) {
         let crossings = crate::self_cross::crossings(model, solid, kept.meshes(), tol)?;
-        check_orientation(model, solid, tol, kept, !crossings.is_empty(), &mut found)?;
+        let named = check_orientation(model, solid, tol, kept, !crossings.is_empty(), &mut found)?;
+        if !named {
+            check_encloses(model, solid, tol, kept, &mut found)?;
+        }
         note_crossings(crossings, &mut found);
     }
     // Tolerance containment: a face is no looser than its edges, an edge no
@@ -231,7 +234,8 @@ fn each(
 /// named where the solid's boundary was found `crossed`, where its first
 /// place (the one a single probe asks) reads it facing in, or where the
 /// solid's winding number bears out a place reading it facing in; else the
-/// inward reading is taken for the probe's and nothing is named.
+/// inward reading is taken for the probe's and nothing is named. Whether
+/// any face was named.
 fn check_orientation(
     model: &Model,
     solid: &Shape,
@@ -239,13 +243,13 @@ fn check_orientation(
     kept: &crate::ProbeCache,
     crossed: bool,
     found: &mut Diagnosis,
-) -> OgeomResult<()> {
+) -> OgeomResult<bool> {
     let boundary = match probe_boundary(model, solid, tol) {
         Ok(boundary) => boundary.keeping(kept),
         Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
             return Err(e);
         }
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
     let faces = explore_unique(model, solid, ShapeType::Face)?;
     let read =
@@ -282,12 +286,115 @@ fn check_orientation(
                 )
             }))
         });
+    let mut named = false;
     for (face, read) in faces.iter().zip(read) {
         if let Some(what) = read? {
             found.note(Severity::Broken, face, ShapeType::Face, what);
+            named = true;
         }
     }
+    Ok(named)
+}
+
+/// Report a solid whose closed boundary, counted with each face as it is
+/// oriented, encloses a negative volume or none at all.
+///
+/// The probes of [`check_orientation`] read a face's two sides, and off a
+/// boundary that encloses nothing (two faces folded flat onto each other, a
+/// face on a closed surface whose one ring bounds no band of it) both sides
+/// are outside: no probe settles, and no face is named. The volume says it
+/// whole ([`enclosed_volume`]). Asked only where the probes named no face:
+/// a face they name facing in accounts for the volume's sign.
+///
+/// An inscribed mesh misses the volume by at most its chord times its area,
+/// so a sum below minus that is negative for sure: the boundary is wound
+/// inward, whole or in part. A sum within a confusion-thick layer of the
+/// area from nothing encloses nothing. A sum between those two names
+/// nothing.
+fn check_encloses(
+    model: &Model,
+    solid: &Shape,
+    tol: Tolerances,
+    kept: &crate::ProbeCache,
+    found: &mut Diagnosis,
+) -> OgeomResult<()> {
+    let Some(Enclosed { volume, area }) = enclosed_volume(model, solid, tol, kept)? else {
+        return Ok(());
+    };
+    let what = if volume < -Deflection::default().chord * area {
+        format!(
+            "the boundary, with each face as oriented, encloses a negative \
+             volume ({volume:.6e}): it is wound inward"
+        )
+    } else if volume.abs() <= tol.confusion() * area {
+        format!(
+            "the boundary is closed but encloses no volume ({volume:.3e} \
+             over an area of {area:.6}): its faces fold back onto each other"
+        )
+    } else {
+        return Ok(());
+    };
+    found.note(Severity::Broken, solid, ShapeType::Solid, what);
     Ok(())
+}
+
+/// What a solid's face meshes enclose, as [`enclosed_volume`] sums it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Enclosed {
+    /// The signed volume, positive where the faces point out of it.
+    volume: f64,
+    /// The meshes' area.
+    area: f64,
+}
+
+/// The volume a solid's faces enclose, summed over the meshes the crossing
+/// test draws: each triangle's signed volume on one apex. On a closed
+/// boundary whose faces agree the sum is the volume enclosed, whatever the
+/// apex, short of the exact one by at most the chord times the area.
+///
+/// `None` for a solid with no shell or an open one (reported as open), a
+/// face that will not mesh, or meshes with no area: what the meshes cannot
+/// draw names nothing.
+fn enclosed_volume(
+    model: &Model,
+    solid: &Shape,
+    tol: Tolerances,
+    kept: &crate::ProbeCache,
+) -> OgeomResult<Option<Enclosed>> {
+    let shells = explore_unique(model, solid, ShapeType::Shell)?;
+    if shells.is_empty() {
+        return Ok(None);
+    }
+    for shell in &shells {
+        if !crate::build::is_shell_closed(model, shell)? {
+            return Ok(None);
+        }
+    }
+    let faces = explore(model, solid, Filter::OfType(ShapeType::Face))?;
+    let meshes = ogeom_core::parallel::map_ordered(&faces, |_, face| {
+        ogeom_mesh::triangulate_face_kept(model, face, Deflection::default(), kept.meshes(), tol)
+    });
+    let mut apex: Option<ogeom_math::Point> = None;
+    let (mut volume, mut area) = (0.0, 0.0);
+    for mesh in meshes {
+        let mesh = match mesh {
+            Ok(mesh) => mesh,
+            Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
+                return Err(e);
+            }
+            Err(_) => return Ok(None),
+        };
+        let Some(&first) = mesh.positions.first() else {
+            continue;
+        };
+        let apex = *apex.get_or_insert(first);
+        for triangle in &mesh.triangles {
+            let [a, b, c] = triangle.map(|i| mesh.positions[i as usize]);
+            volume += (a - apex).dot((b - apex).cross(c - apex)) / 6.0;
+            area += (b - a).cross(c - a).magnitude() / 2.0;
+        }
+    }
+    Ok((area > 0.0).then_some(Enclosed { volume, area }))
 }
 
 /// How many places `check` reads each face at: the largest triangle's
@@ -2967,6 +3074,136 @@ mod tests {
             check_self_intersection(&model, &crossed, T).unwrap().len(),
             1
         );
+    }
+
+    /// A drum's bottom disc closed by its wall face rebuilt with the bottom
+    /// rim as its one ring. The ring wraps the wall's closed surface and
+    /// bounds no band of it, so the shell uses every edge twice and the
+    /// faces enclose nothing.
+    fn bottomless_cup(model: &mut Model) -> Shape {
+        let drum = make_cylinder(model, Frame::WORLD, 2.0, 1.5, T)
+            .unwrap()
+            .shape;
+        let faces = explore_unique(model, &drum, ShapeType::Face).unwrap();
+        let wall = faces
+            .iter()
+            .find(|f| explore_unique(model, f, ShapeType::Edge).unwrap().len() == 3)
+            .unwrap()
+            .clone();
+        let disc = faces.iter().find(|f| !f.is_same(&wall)).unwrap().clone();
+        let rim = explore_unique(model, &disc, ShapeType::Edge).unwrap();
+        let ring: Vec<Shape> = explore_unique(model, &wall, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .filter(|e| rim.iter().any(|r| r.is_same(e)))
+            .collect();
+        let wire = model.add_wire(&ring).unwrap();
+        let data = model.node(&wall).unwrap().data().as_face().unwrap().clone();
+        let band = model
+            .add_face(data, &[wire])
+            .unwrap()
+            .oriented(wall.orientation());
+        let shell = model.add_shell(&[disc, band]).unwrap();
+        model.add_solid(&[shell]).unwrap()
+    }
+
+    #[test]
+    fn a_closed_shell_that_encloses_nothing_is_broken() {
+        // A probe off either face finds outside on both sides, so no face
+        // is named; the solid is.
+        let mut model = Model::new();
+        let solid = bottomless_cup(&mut model);
+        // The volume integral reads the faces on their own and measures
+        // nothing.
+        let measured = crate::volume_properties(&model, &solid, Deflection::default(), T)
+            .unwrap()
+            .mass;
+        assert!(measured.abs() < 1e-9, "measured {measured}");
+        let found = check(&model, &solid, T).unwrap();
+        assert!(!found.is_usable(), "got {found}");
+        assert!(
+            found
+                .of(Severity::Broken)
+                .iter()
+                .any(|p| p.kind == ShapeType::Solid && p.what.contains("encloses no volume")),
+            "got {found}"
+        );
+    }
+
+    #[test]
+    fn a_primitive_encloses_its_closed_form_volume_and_turned_over_its_negative() {
+        // The closed forms are independent of any mesh; the sum may miss
+        // them by its chord times its area, and turned over (every face
+        // reversed) it is the same sum negated.
+        use ogeom_math::{Transform, Vector};
+        use std::f64::consts::PI;
+        let mut model = Model::new();
+        let primitives = [
+            (
+                make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T)
+                    .unwrap()
+                    .shape,
+                24.0,
+            ),
+            (
+                make_cylinder(&mut model, Frame::WORLD, 2.0, 5.0, T)
+                    .unwrap()
+                    .shape,
+                PI * 4.0 * 5.0,
+            ),
+            (
+                make_sphere(&mut model, Frame::WORLD, 3.0, T).unwrap().shape,
+                4.0 / 3.0 * PI * 27.0,
+            ),
+            (
+                make_torus(&mut model, Frame::WORLD, 5.0, 2.0, T)
+                    .unwrap()
+                    .shape,
+                2.0 * PI * PI * 5.0 * 4.0,
+            ),
+        ];
+        let chord = Deflection::default().chord;
+        let kept = crate::ProbeCache::new();
+        for (shape, exact) in &primitives {
+            let read = enclosed_volume(&model, shape, T, &kept).unwrap().unwrap();
+            assert!(
+                (read.volume - exact).abs() <= chord * read.area,
+                "read {} against {exact}, area {}",
+                read.volume,
+                read.area
+            );
+            let turned = shape.reversed();
+            let back = enclosed_volume(&model, &turned, T, &kept).unwrap().unwrap();
+            assert!(
+                (back.volume + read.volume).abs() <= 1e-9 * read.volume,
+                "turned over {} against {}",
+                back.volume,
+                read.volume
+            );
+            // `check` names each face of it, and the volume alone names
+            // the solid.
+            let mut found = Diagnosis::default();
+            check_encloses(&model, &turned, T, &kept, &mut found).unwrap();
+            assert!(
+                found
+                    .of(Severity::Broken)
+                    .iter()
+                    .any(|p| p.kind == ShapeType::Solid && p.what.contains("negative volume")),
+                "got {found}"
+            );
+            // A rigid motion moves the meshes and not what they enclose.
+            let motion = Transform::translation(Vector::new(37.3, -11.9, 70.1))
+                * Transform::rotation(ogeom_math::Axis::Z, 0.7)
+                * Transform::rotation(ogeom_math::Axis::X, 0.4);
+            let placed = crate::transformed(&mut model, shape, motion).unwrap().shape;
+            let moved = enclosed_volume(&model, &placed, T, &kept).unwrap().unwrap();
+            assert!(
+                (moved.volume - read.volume).abs() <= 1e-9 * read.volume,
+                "placed {} against {}",
+                moved.volume,
+                read.volume
+            );
+        }
     }
 
     #[test]
