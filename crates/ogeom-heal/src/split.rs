@@ -118,6 +118,10 @@ pub struct SplitOptions {
     /// it at a point, or runs along it (a boundary edge already divides
     /// the face there). A curve asked to lie on the face that does not
     /// still refuses the split.
+    ///
+    /// Projected along a direction, a curve whose bound, swept along the
+    /// direction both ways, misses the surface's bound is known to land
+    /// nowhere and is left out without being projected.
     pub skip_misses: bool,
 }
 
@@ -145,6 +149,13 @@ pub struct PieceOrigin {
     /// An entry of `edges` is a closed curve where its own curves chain
     /// into one path that lands on the surface whole and closes there in
     /// the face's chart. Its region is the part of the chart it encloses.
+    /// A path that runs past the surface's parameter window (over a
+    /// cylinder's rim) and lands whole on the surface carried on past it
+    /// counts as landing whole: a cylinder's, a cone's (up to its apex) or
+    /// an extrusion's height is carried on along its generators, a plane's
+    /// window on across the plane. What lands past the window bounds
+    /// nothing on the face, as a curve run past the edge of a plane face
+    /// bounds nothing on it.
     /// A path closing only round a period of the surface (a circle round a
     /// drum, or round a sphere's pole) or through a pole encloses nothing
     /// in the chart, and is listed for no piece. Curves from several
@@ -246,10 +257,19 @@ fn split(
     let window = chart_bounds(&rings(model, &forward(&target), data.surface, tol)?, tol);
 
     let mut segments: Vec<Segment> = Vec::new();
-    // Each entry's traces before they are brought into the face's window.
+    // Each entry's traces before they are brought into the face's window,
+    // and whether every edge of it landed whole.
     let mut traces: Vec<Vec<Segment>> = vec![Vec::new(); edges.len()];
+    let mut whole_entry: Vec<bool> = vec![true; edges.len()];
     for (source, i) in &sources {
-        let found = segments_of(model, source, &surface, data.surface, projection, tol)?;
+        // A curve no line along the projection carries onto the surface's
+        // bound lands nowhere: it is the miss projecting it would find.
+        if options.skip_misses && !may_land(model, source, &surface, projection, tol)? {
+            whole_entry[*i] = false;
+            continue;
+        }
+        let (found, whole) = segments_of(model, source, &surface, data.surface, projection, tol)?;
+        whole_entry[*i] &= whole;
         if found.is_empty() {
             if options.skip_misses {
                 continue;
@@ -264,6 +284,28 @@ fn split(
         }
     }
     let mut cutters = chain(segments, &surface, tol)?;
+    if origins {
+        // An entry that lands only in part is traced again whole on the
+        // surface carried on past its window, where it has a continuation.
+        for (i, trace) in traces.iter_mut().enumerate() {
+            if whole_entry[i] || trace.is_empty() {
+                continue;
+            }
+            let mut again = Vec::new();
+            for (source, _) in sources.iter().filter(|(_, j)| *j == i) {
+                match continued_trace(model, source, &surface, data.surface, projection, tol)? {
+                    Some(found) => again.extend(found),
+                    None => {
+                        again.clear();
+                        break;
+                    }
+                }
+            }
+            if !again.is_empty() {
+                *trace = again;
+            }
+        }
+    }
 
     let mut targets: Vec<Shape> = vec![target];
     let mut cut_from: FastSet<TShapeId> = FastSet::default();
@@ -703,7 +745,132 @@ impl Cutter {
     }
 }
 
-/// The segments `edge` gives on the surface.
+/// Whether any point of `edge` may land on `surface` along `projection`:
+/// `false` only where the edge's bound, swept along the projection's
+/// direction both ways, misses the surface's bound, so no line through a
+/// point of the edge meets the surface. Projected along the normals, or
+/// where either bound cannot be drawn, it may.
+fn may_land(
+    model: &Model,
+    edge: &Shape,
+    surface: &SurfaceGeometry,
+    projection: Projection,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let Projection::Along(direction) = projection else {
+        return Ok(true);
+    };
+    let Ok(target) = ogeom_algo::surface_bounds(surface, tol) else {
+        return Ok(true);
+    };
+    let curve = ogeom_algo::shape_bounds(model, edge, tol)?;
+    let margin = tol.confusion();
+    let (Some(lo), Some(hi), Some(clo), Some(chi)) = (
+        target.expanded(margin).low(),
+        target.expanded(margin).high(),
+        curve.expanded(margin).low(),
+        curve.expanded(margin).high(),
+    ) else {
+        return Ok(true);
+    };
+    // The offsets `t d` carrying some point of the edge's box into the
+    // surface's are those in the box of differences, `[lo - chi, hi - clo]`
+    // on each axis: some `t` must fall in all three slabs.
+    let d = direction.vector();
+    let (mut first, mut last) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (low, high, along) in [
+        (lo.x - chi.x, hi.x - clo.x, d.x),
+        (lo.y - chi.y, hi.y - clo.y, d.y),
+        (lo.z - chi.z, hi.z - clo.z, d.z),
+    ] {
+        if along == 0.0 {
+            if low > 0.0 || high < 0.0 {
+                return Ok(false);
+            }
+            continue;
+        }
+        let (a, b) = (low / along, high / along);
+        first = first.max(a.min(b));
+        last = last.min(a.max(b));
+    }
+    Ok(first <= last)
+}
+
+/// The surface carried on past its parameter window, where it continues in
+/// closed form along a straight generator: a cylinder's or an extrusion's
+/// height, a cone's up to its apex, a plane's window, each grown by
+/// `reach` either way. `None` for any other surface.
+fn continued(surface: &SurfaceGeometry, reach: f64) -> Option<SurfaceGeometry> {
+    let ((u0, u1), (v0, v1)) = surface.domain();
+    let grown = (v0 - reach, v1 + reach);
+    match surface {
+        SurfaceGeometry::Plane(p) => {
+            ogeom_geom::PlaneSurface::over(p.plane(), (u0 - reach, u1 + reach), grown)
+                .ok()
+                .map(Into::into)
+        }
+        SurfaceGeometry::Cylinder(c) => ogeom_geom::CylinderSurface::new(c.cylinder(), grown)
+            .ok()
+            .map(Into::into),
+        SurfaceGeometry::Cone(c) => {
+            // Past the apex the cone is its other nappe, no continuation of
+            // the face's sheet.
+            let apex = c.apex_height();
+            let (lo, hi) = if apex <= v0 {
+                (grown.0.max(apex), grown.1)
+            } else if apex >= v1 {
+                (grown.0, grown.1.min(apex))
+            } else {
+                return None;
+            };
+            ogeom_geom::ConeSurface::new(c.cone(), (lo, hi))
+                .ok()
+                .map(Into::into)
+        }
+        SurfaceGeometry::Extrusion(e) => {
+            ogeom_geom::ExtrusionSurface::over(e.curve().clone(), e.direction(), grown)
+                .ok()
+                .map(Into::into)
+        }
+        _ => None,
+    }
+}
+
+/// The trace of `edge`, projected whole onto the surface carried on past
+/// its window, where part of it lands beyond the window and the rest lands
+/// within it: the part beyond bounds nothing on the face, as a curve run
+/// past a plane face's edge bounds nothing on it, so the trace closes as
+/// it would on a surface without the window. `None` where the surface has
+/// no such continuation, or the edge does not land on it whole.
+///
+/// The continuation reaches ten times the size of the edge and the surface
+/// together past the window either way.
+fn continued_trace(
+    model: &Model,
+    edge: &Shape,
+    surface: &SurfaceGeometry,
+    surface_id: SurfaceId,
+    projection: Projection,
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<Segment>>> {
+    let Ok(target) = ogeom_algo::surface_bounds(surface, tol) else {
+        return Ok(None);
+    };
+    let size = target
+        .union(&ogeom_algo::shape_bounds(model, edge, tol)?)
+        .diagonal();
+    let Some(wider) = continued(surface, 10.0 * size) else {
+        return Ok(None);
+    };
+    // A curve that will not land on the continuation either is no closed
+    // curve on it: the trace drawn on the surface stands.
+    let Ok((found, whole)) = segments_of(model, edge, &wider, surface_id, projection, tol) else {
+        return Ok(None);
+    };
+    Ok(whole.then_some(found))
+}
+
+/// The segments `edge` gives on the surface, and whether all of it lands.
 fn segments_of(
     model: &Model,
     edge: &Shape,
@@ -711,7 +878,7 @@ fn segments_of(
     surface_id: SurfaceId,
     projection: Projection,
     tol: Tolerances,
-) -> OgeomResult<Vec<Segment>> {
+) -> OgeomResult<(Vec<Segment>, bool)> {
     let data = edge_data(model, edge)?;
     let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d().cloned() else {
         ogeom_bail!(Construction, "an edge to split along has no curve in space");
@@ -768,7 +935,7 @@ fn segments_of(
                         tol,
                     )?);
                 }
-                return Ok(out);
+                return Ok((out, true));
             }
             let (pcurve, fit) = match exact {
                 Some(p) => (p, 0.0),
@@ -783,14 +950,18 @@ fn segments_of(
             out.push(segment(edge, geometry, pcurve, range, fit, surface, tol)?);
         }
         Projection::AlongNormals | Projection::Along(_) => {
-            for (span, seed) in landed_runs(&geometry, range, surface, projection, tol)? {
+            let runs = landed_runs(&geometry, range, surface, projection, tol)?;
+            // A run reaching both ends of the range is the whole edge.
+            let whole = matches!(runs.as_slice(), [(span, _)] if *span == range);
+            for (span, seed) in runs {
                 out.push(projected(
                     edge, &geometry, span, seed, surface, projection, tol,
                 )?);
             }
+            return Ok((out, whole));
         }
     }
-    Ok(out)
+    Ok((out, true))
 }
 
 /// A piece of a curve: the range of its parameter, its trace, and how far
