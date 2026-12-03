@@ -186,7 +186,8 @@ pub(crate) fn run(
                 if contact.face.is_same(&run.beyond) {
                     let q = ogeom_algo::project_on_surface(&beyond_surface, contact.at, 32, tol)?;
                     if !beyond_trim
-                        .holds(model, q.parameters, tol.confusion(), tol)?
+                        .holds_in_space(model, q.parameters, tol.confusion(), tol)?
+                        .0
                         .is_inside_or_on()
                     {
                         ogeom_bail!(
@@ -201,7 +202,8 @@ pub(crate) fn run(
                 let (u, v) = ogeom_algo::project_on_surface(&run.hosts[j].0, contact.at, 32, tol)?
                     .parameters;
                 if !trims[j]
-                    .holds(model, (u, v), tol.confusion(), tol)?
+                    .holds_in_space(model, (u, v), tol.confusion(), tol)?
+                    .0
                     .is_inside_or_on()
                 {
                     ogeom_bail!(

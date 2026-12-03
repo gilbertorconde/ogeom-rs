@@ -59,6 +59,7 @@ mod evolved;
 mod exact_hlr;
 mod face_mesh_cache;
 mod face_meshes;
+mod face_trim_far_half;
 mod far_prism;
 mod features;
 mod filling;

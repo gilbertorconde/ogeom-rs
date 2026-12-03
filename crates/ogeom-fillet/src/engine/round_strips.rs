@@ -1333,7 +1333,8 @@ fn contacts_on_faces(
             let p = contact.point_at(lo + (hi - lo) * (f64::from(i) + 0.5) / 64.0, tol)?;
             let foot = ogeom_algo::project_on_surface(&face.surface, p, 16, tol)?;
             if !trim
-                .holds(model, foot.parameters, tol.confusion() * 10.0, tol)?
+                .holds_in_space(model, foot.parameters, tol.confusion() * 10.0, tol)?
+                .0
                 .is_inside_or_on()
             {
                 return Ok(false);

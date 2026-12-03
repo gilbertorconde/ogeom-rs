@@ -118,7 +118,13 @@ fn face_hit(
         order.reverse();
     }
     for crossing in order {
-        if trim.holds(model, crossing.on_surface, reach, tol)? != Containment::Out {
+        // A crossing found on either of a doubly covered surface's chart
+        // places is the same point of space.
+        if trim
+            .holds_in_space(model, crossing.on_surface, reach, tol)?
+            .0
+            != Containment::Out
+        {
             return Ok(Some(CurveHit {
                 face: face.clone(),
                 point: placement.apply(crossing.point),

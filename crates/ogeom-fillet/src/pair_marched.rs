@@ -1150,7 +1150,10 @@ impl<'m> FaceReader<'m> {
         if foot.distance > self.reach {
             return Ok(true);
         }
-        Ok(self.trim.holds(model, foot.parameters, self.reach, tol)?
+        Ok(self
+            .trim
+            .holds_in_space(model, foot.parameters, self.reach, tol)?
+            .0
             == ogeom_algo::Containment::Out)
     }
 }

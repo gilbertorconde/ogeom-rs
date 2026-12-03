@@ -7447,18 +7447,19 @@ fn a_face_curvature_probe_reads_every_vertex_of_a_turned_ball_as_face_curvature_
     }
 
     // The poles, where the surface's chart collapses, read the limit, with
-    // a hint and without.
+    // a hint and without, approached from the face's side: this face's
+    // normal points into the ball, so it bends +1/r against it.
     for z in [r, -r] {
         let pole = Point::new(0.0, 0.0, z);
         for hint in [None, Some(probed_hint.unwrap())] {
             let c = probe.at(pole, hint).unwrap();
             assert!(
-                (c.curvature.max + 1.0 / r).abs() < 1e-8
-                    && (c.curvature.min + 1.0 / r).abs() < 1e-8,
+                (c.curvature.max - 1.0 / r).abs() < 1e-8
+                    && (c.curvature.min - 1.0 / r).abs() < 1e-8,
                 "{c:?}"
             );
             assert!(
-                (c.curvature.normal.vector().z - z / r).abs() < 1e-9,
+                (c.curvature.normal.vector().z + z / r).abs() < 1e-9,
                 "{c:?}"
             );
             let once = face_curvature_at(&model, &face, pole, hint, T).unwrap();
