@@ -39,7 +39,8 @@ use ogeom_geom::{
 use ogeom_intersect::{IntersectOptions, Marching, SurfaceIntersection};
 use ogeom_math::{Aabb, Point, Point2, Vector, solve};
 use ogeom_topo::{
-    Filter, Location, Model, Orientation, Shape, ShapeType, SurfaceId, explore, explore_unique,
+    Filter, Location, Model, NodeData, Orientation, Shape, ShapeType, SurfaceId, explore,
+    explore_unique,
 };
 
 use crate::march::{BlendStop, MarchedBlend, Sides, march_blend_seeded, seat_section};
@@ -445,16 +446,19 @@ fn seat_along(
     } else {
         spread(n, 128)
     };
+    let readers = [
+        FaceReader::of(model, faces[0], deflection, tol)?,
+        FaceReader::of(model, faces[1], deflection, tol)?,
+    ];
     let mut seat = |model: &Model, i: usize, missed: &mut [Vec<bool>; 2]| -> OgeomResult<()> {
         read[i] = true;
-        for (f, face) in faces.iter().enumerate() {
+        for (f, reader) in readers.iter().enumerate() {
             let p = if f == 0 {
                 blend.touch_first[i]
             } else {
                 blend.touch_second[i]
             };
-            missed[f][i] = ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
-                == ogeom_algo::Containment::Out;
+            missed[f][i] = reader.misses(model, p, tol)?;
         }
         Ok(())
     };
@@ -508,7 +512,8 @@ fn seat_along(
     let period = loop_period(guide, tol);
     let (blend, missed, read) = if near {
         seated_in_gaps(
-            model, faces, &rims, hosts, guide, radius, blend, missed, read, period, deflection, tol,
+            model, &readers, &rims, hosts, guide, radius, blend, missed, read, period, deflection,
+            tol,
         )?
     } else {
         (blend, missed, read)
@@ -712,7 +717,7 @@ fn chord_box(touch: &[Point], i: usize, n: usize, deflection: ogeom_mesh::Deflec
 #[allow(clippy::too_many_arguments, reason = "one seat, all its data")]
 fn seated_in_gaps(
     model: &Model,
-    faces: [&Shape; 2],
+    readers: &[FaceReader<'_>; 2],
     rims: &[Vec<(Point, Point, Aabb)>; 2],
     hosts: &Hosts,
     guide: &Curve,
@@ -735,7 +740,7 @@ fn seated_in_gaps(
     // The station each seat follows, its solve, and its two touch points
     // and centre.
     let mut added: Vec<(usize, [f64; 5], [Point; 3])> = Vec::new();
-    for (f, face) in faces.iter().enumerate() {
+    for (f, reader) in readers.iter().enumerate() {
         let touch = if f == 0 {
             &blend.touch_first
         } else {
@@ -846,9 +851,7 @@ fn seated_in_gaps(
                 if p.distance(a) + p.distance(b) > length.mul_add(3.0, tol.confusion()) {
                     continue;
                 }
-                if ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
-                    != ogeom_algo::Containment::Out
-                {
+                if !reader.misses(model, p, tol)? {
                     continue;
                 }
                 added.push((i, x, seated));
@@ -871,9 +874,7 @@ fn seated_in_gaps(
     let mut seen = read;
     for &(i, x, seated) in added.iter().rev() {
         let at = i + 1;
-        with_station(
-            model, faces, &mut grown, &mut off, at, x, seated, deflection, tol,
-        )?;
+        with_station(model, readers, &mut grown, &mut off, at, x, seated, tol)?;
         seen.insert(at, true);
     }
     Ok((grown, off, seen))
@@ -1009,6 +1010,10 @@ fn opening_off_seams(
     let i = sampled[middle % m];
     let n = blend.len();
     let [first, second] = &hosts.surfaces;
+    let readers = [
+        FaceReader::of(model, faces[0], deflection, tol)?,
+        FaceReader::of(model, faces[1], deflection, tol)?,
+    ];
     let seed = [
         blend.on_first[i].0,
         blend.on_first[i].1,
@@ -1032,9 +1037,7 @@ fn opening_off_seams(
             let mut off = true;
             for f in 0..2 {
                 if missed[f].contains(&true) {
-                    off &=
-                        ogeom_algo::classify_on_face(model, faces[f], seated[f], deflection, tol)?
-                            == ogeom_algo::Containment::Out;
+                    off &= readers[f].misses(model, seated[f], tol)?;
                 }
             }
             if !off {
@@ -1044,17 +1047,7 @@ fn opening_off_seams(
                 continue;
             }
             if entered && clear([seated[0], seated[1]]) {
-                with_station(
-                    model,
-                    faces,
-                    &mut blend,
-                    &mut missed,
-                    at,
-                    x,
-                    seated,
-                    deflection,
-                    tol,
-                )?;
+                with_station(model, &readers, &mut blend, &mut missed, at, x, seated, tol)?;
                 return Ok((blend, missed, at));
             }
             entered = true;
@@ -1098,13 +1091,12 @@ fn seated_at(
 #[allow(clippy::too_many_arguments, reason = "one station, all its data")]
 fn with_station(
     model: &Model,
-    faces: [&Shape; 2],
+    readers: &[FaceReader<'_>; 2],
     blend: &mut MarchedBlend,
     missed: &mut [Vec<bool>; 2],
     at: usize,
     x: [f64; 5],
     [p1, p2, centre]: [Point; 3],
-    deflection: ogeom_mesh::Deflection,
     tol: Tolerances,
 ) -> OgeomResult<()> {
     blend.spine.insert(at, centre);
@@ -1113,13 +1105,54 @@ fn with_station(
     blend.touch_first.insert(at, p1);
     blend.touch_second.insert(at, p2);
     blend.along.insert(at, x[4]);
-    for (f, face) in faces.iter().enumerate() {
+    for (f, reader) in readers.iter().enumerate() {
         let p = if f == 0 { p1 } else { p2 };
-        let out = ogeom_algo::classify_on_face(model, face, p, deflection, tol)?
-            == ogeom_algo::Containment::Out;
-        missed[f].insert(at, out);
+        missed[f].insert(at, reader.misses(model, p, tol)?);
     }
     Ok(())
+}
+
+/// Whether the ball misses a face at a touch point, read as
+/// [`ogeom_algo::classify_on_face`] reads it, with the face's trim drawn
+/// once for every point asked about.
+struct FaceReader<'m> {
+    surface: &'m SurfaceGeometry,
+    inverse: ogeom_math::Transform,
+    reach: f64,
+    trim: ogeom_algo::classify::FaceTrim<'m>,
+}
+
+impl<'m> FaceReader<'m> {
+    fn of(
+        model: &'m Model,
+        face: &'m Shape,
+        deflection: ogeom_mesh::Deflection,
+        tol: Tolerances,
+    ) -> OgeomResult<Self> {
+        let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+            ogeom_bail!(Construction, "expected a face");
+        };
+        let Some(surface) = model.geometry().surface(data.surface) else {
+            ogeom_bail!(Dangling, "face refers to a surface not in this model");
+        };
+        Ok(Self {
+            surface,
+            inverse: face.transform(model.datums())?.inverse()?,
+            reach: tol.confusion().max(data.tolerance.get()),
+            trim: ogeom_algo::classify::FaceTrim::of(model, face, deflection, tol)?,
+        })
+    }
+
+    /// Whether `p` falls off the face: farther than its tolerance from its
+    /// surface, or off its trim.
+    fn misses(&self, model: &Model, p: Point, tol: Tolerances) -> OgeomResult<bool> {
+        let foot = project_on_surface(self.surface, self.inverse.apply(p), 32, tol)?;
+        if foot.distance > self.reach {
+            return Ok(true);
+        }
+        Ok(self.trim.holds(model, foot.parameters, self.reach, tol)?
+            == ogeom_algo::Containment::Out)
+    }
 }
 
 /// A closed march and its misses read round the loop from station `at`
@@ -3364,6 +3397,83 @@ mod tests {
             out.push((stated, held_off, bare_off));
         }
         out
+    }
+
+    /// The reader with each face's trim drawn once answers as the face
+    /// classifier does, point by point: over a placed cylinder and sphere,
+    /// at points on each surface, just off it, a hundredth off, and on,
+    /// just inside and just past each rim.
+    #[test]
+    fn a_face_reader_misses_where_the_face_classifier_reads_out() {
+        use ogeom_math::{Axis, Frame, Transform};
+        let mut model = Model::new();
+        let motion = Transform::translation(Vector::new(37.3, -11.9, 70.1))
+            * Transform::rotation(Axis::Z, 0.7)
+            * Transform::rotation(Axis::X, 0.4);
+        let cylinder = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, 2.0, 3.0, T)
+            .unwrap()
+            .shape;
+        let sphere = ogeom_algo::make_sphere(&mut model, Frame::WORLD, 3.0, T)
+            .unwrap()
+            .shape;
+        let mut points = Vec::new();
+        for k in 0..24 {
+            let a = f64::from(k) * std::f64::consts::TAU / 24.0 + 0.01;
+            for off in [0.0, 1e-6, 1e-2, -1e-2] {
+                let r = 2.0 + off;
+                for z in [
+                    -1e-2,
+                    -1e-6,
+                    0.0,
+                    1e-6,
+                    1e-4,
+                    1.5,
+                    3.0 - 1e-4,
+                    3.0,
+                    3.0 + 1e-6,
+                    3.01,
+                ] {
+                    points.push(Point::new(r * a.cos(), r * a.sin(), z));
+                }
+                for (rho, z) in [(1.0, 3.0), (1.999, 0.0), (2.001, 3.0), (0.5, -1e-6)] {
+                    points.push(Point::new(rho * a.cos(), rho * a.sin(), z + off));
+                }
+                let r = 3.0 + off;
+                for t in [-1.55, -0.8, 0.0, 0.8, 1.56] {
+                    let (s, c) = f64::sin_cos(t);
+                    points.push(Point::new(r * c * a.cos(), r * c * a.sin(), r * s));
+                }
+            }
+        }
+        let deflection = ogeom_mesh::Deflection::default();
+        let (mut out, mut on, mut held) = (0, 0, 0);
+        for solid in [cylinder, sphere] {
+            let placed = ogeom_algo::transformed(&mut model, &solid, motion)
+                .unwrap()
+                .shape;
+            for face in explore(&model, &placed, Filter::OfType(ShapeType::Face)).unwrap() {
+                let reader = FaceReader::of(&model, &face, deflection, T).unwrap();
+                for &q in &points {
+                    let p = motion.apply(q);
+                    let want =
+                        ogeom_algo::classify_on_face(&model, &face, p, deflection, T).unwrap();
+                    match want {
+                        ogeom_algo::Containment::Out => out += 1,
+                        ogeom_algo::Containment::On => on += 1,
+                        ogeom_algo::Containment::In => held += 1,
+                    }
+                    assert_eq!(
+                        reader.misses(&model, p, T).unwrap(),
+                        want == ogeom_algo::Containment::Out,
+                        "at {q:?} the classifier reads {want:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            out > 0 && on > 0 && held > 0,
+            "out {out}, on {on}, in {held}"
+        );
     }
 
     /// Where the patch twists and ripples along a guide traced coarsely,
