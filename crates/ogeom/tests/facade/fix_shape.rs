@@ -1023,9 +1023,10 @@ fn volume_of_solid(model: &Model, solid: &Shape) -> f64 {
 }
 
 /// A sphere whose boundary walks its seam up and down with no edge at
-/// either pole: `check` passes it, since both joints meet at a pole, but
-/// it meshes to nothing and measures no volume. Each pole gets its
-/// degenerate edge back, and the sphere measures its closed form.
+/// either pole: both joints meet at a pole, so its edges and wires pass
+/// `check`, but it meshes to nothing and measures no volume, which `check`
+/// reports on the solid. Each pole gets its degenerate edge back, and the
+/// sphere measures its closed form.
 #[test]
 fn a_sphere_missing_its_pole_edges_gets_them_back() {
     let mut model = Model::new();
@@ -1035,6 +1036,14 @@ fn a_sphere_missing_its_pole_edges_gets_them_back() {
         .shape;
     let stripped = without_degenerate_edges(&mut model, &sphere);
     assert!(volume_of_solid(&model, &stripped).abs() < 1e-9);
+    let found = ogeom::algo::check(&model, &stripped, T).unwrap();
+    assert!(
+        found
+            .problems
+            .iter()
+            .any(|p| p.kind == ShapeType::Solid && p.what.contains("encloses no volume")),
+        "{found}"
+    );
 
     let fixed = ogeom::heal::fix_shape(&mut model, &stripped, T).unwrap();
     assert_eq!(fixed.report.pole_edges_made, 2);
