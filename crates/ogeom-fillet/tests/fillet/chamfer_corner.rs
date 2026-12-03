@@ -1,12 +1,8 @@
 //! A corner of three bevels closed as a point or a facet.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, ChamferCorner, chamfer_edges_cornered, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer, ChamferCorner};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -51,8 +47,8 @@ fn corner(
     (b, specs)
 }
 
-/// The default corner is the facet (ADR 0001, §13): `chamfer_edges_with`
-/// builds what [`ChamferCorner::Facet`] builds, to the bit. The mitre is
+/// The default corner is the facet (ADR 0001, §13): a request with no
+/// corner option builds what [`ChamferCorner::Facet`] builds, to the bit. The mitre is
 /// [`ChamferCorner::Point`], one face fewer: no facet, the three bevels
 /// meeting at the point their planes share.
 #[test]
@@ -60,10 +56,30 @@ fn the_default_corner_is_the_facet_and_the_point_corner_the_mitre() {
     let mut m = Model::new();
     let (b, specs) = corner(&mut m, |_, _, _| Chamfer::Symmetric(2.0));
     let mut plain = m.clone();
-    let a = chamfer_edges_with(&mut plain, &b, &specs, T).unwrap();
+    let a = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut plain, &b, T)
+        .unwrap();
     let mut faceted = m.clone();
-    let f = chamfer_edges_cornered(&mut faceted, &b, &specs, ChamferCorner::Facet, T).unwrap();
-    let p = chamfer_edges_cornered(&mut m, &b, &specs, ChamferCorner::Point, T).unwrap();
+    let f = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut faceted, &b, T)
+        .unwrap();
+    let p = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &b, T)
+        .unwrap();
     assert_eq!(faces(&plain, &a.shape), faces(&faceted, &f.shape));
     assert_eq!(
         vol(&plain, &a.shape).to_bits(),
@@ -81,8 +97,22 @@ fn a_facet_corner_takes_the_mitre_s_tetrahedron_off() {
     let mut m = Model::new();
     let (b, specs) = corner(&mut m, |_, _, _| Chamfer::Symmetric(2.0));
     let mut plain = m.clone();
-    let point = chamfer_edges_cornered(&mut plain, &b, &specs, ChamferCorner::Point, T).unwrap();
-    let facet = chamfer_edges_cornered(&mut m, &b, &specs, ChamferCorner::Facet, T).unwrap();
+    let point = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut plain, &b, T)
+        .unwrap();
+    let facet = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &b, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &facet.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert_eq!(faces(&m, &facet.shape), faces(&plain, &point.shape) + 1);
@@ -120,8 +150,22 @@ fn a_facet_closes_unequal_bevels() {
     let mut m = Model::new();
     let (b, specs) = corner(&mut m, |n, _, _| Chamfer::Symmetric([1.0, 1.5, 2.0][n]));
     let mut plain = m.clone();
-    let point = chamfer_edges_cornered(&mut plain, &b, &specs, ChamferCorner::Point, T).unwrap();
-    let facet = chamfer_edges_cornered(&mut m, &b, &specs, ChamferCorner::Facet, T).unwrap();
+    let point = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut plain, &b, T)
+        .unwrap();
+    let facet = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &b, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &facet.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert_eq!(faces(&m, &facet.shape), faces(&plain, &point.shape) + 1);
@@ -177,8 +221,22 @@ fn a_facet_closes_a_pyramid_s_apex_of_four_bevels_in_a_square() {
     let (p, specs) = pyramid(&mut m, d);
     assert_eq!(specs.len(), 4);
     let mut plain = m.clone();
-    let mitre = chamfer_edges_cornered(&mut plain, &p, &specs, ChamferCorner::Point, T).unwrap();
-    let facet = chamfer_edges_cornered(&mut m, &p, &specs, ChamferCorner::Facet, T).unwrap();
+    let mitre = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut plain, &p, T)
+        .unwrap();
+    let facet = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &p, T)
+        .unwrap();
     assert!(ogeom_algo::check(&m, &facet.shape, T).unwrap().is_usable());
     assert_eq!(faces(&m, &facet.shape), faces(&plain, &mitre.shape) + 1);
 
@@ -267,7 +325,14 @@ fn a_facet_corner_through_five_points_off_one_plane_closes_on_their_patch() {
                 < 1e-9
         })
         .unwrap();
-    let built = chamfer_edges_cornered(&mut m, &p, &specs, ChamferCorner::Facet, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &p, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let patch = built.history.generated(&apex);
@@ -324,28 +389,50 @@ fn every_edge_of_a_box_chamfered_one_loses_94_by_the_point_and_94_and_two_thirds
         );
     };
     let mut n = m.clone();
-    let built = ogeom_fillet::chamfer_edges(&mut n, &b, &edges, d, T).unwrap();
-    took("chamfer_edges", built, &n, facet);
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(edges.iter().cloned(), d)
+        .build(&mut n, &b, T)
+        .unwrap();
+    took("one chamfer", built, &n, facet);
     let mut n = m.clone();
-    let built = chamfer_edges_with(&mut n, &b, &specs, T).unwrap();
-    took("chamfer_edges_with", built, &n, facet);
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut n, &b, T)
+        .unwrap();
+    took("edge by edge", built, &n, facet);
     let mut n = m.clone();
-    let built = ogeom_fillet::chamfer_edges_checked(&mut n, &b, &specs, T).unwrap();
-    took("chamfer_edges_checked", built, &n, facet);
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build_checked(&mut n, &b, T)
+        .unwrap();
+    took("checked", built, &n, facet);
     for (corner, want) in [(ChamferCorner::Facet, facet), (ChamferCorner::Point, point)] {
         let mut n = m.clone();
-        let built = chamfer_edges_cornered(&mut n, &b, &specs, corner, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .build(&mut n, &b, T)
+            .unwrap();
         took(&format!("cornered {corner:?}"), built, &n, want);
         let mut n = m.clone();
-        let built = ogeom_fillet::chamfer_edges_overflow(
-            &mut n,
-            &b,
-            &specs,
-            corner,
-            ogeom_fillet::Overflow::default(),
-            T,
-        )
-        .unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .overflow(ogeom_fillet::Overflow::default())
+            .build(&mut n, &b, T)
+            .unwrap();
         took(&format!("overflow {corner:?}"), built, &n, want);
     }
 }

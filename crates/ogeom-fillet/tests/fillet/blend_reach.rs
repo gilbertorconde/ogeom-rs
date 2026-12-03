@@ -1,15 +1,11 @@
 //! A setback that runs past a face: 12 mm back on a 10 mm face. A fillet is
 //! refused there; a chamfer rolls over the face's far side as a notch, its
 //! plane carrying on into the solid beyond (ADR 0001, amendment "M5b").
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_algo::{make_face, make_polygon, make_prism, volume_properties};
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_geom::PlaneSurface;
 use ogeom_math::{Frame, Plane, Point, Vector};
 use ogeom_mesh::Deflection;
@@ -57,7 +53,9 @@ fn a_chamfer_wider_than_its_face_notches_past_it() {
     ] {
         let mut model = Model::new();
         let (block, edge) = block_and_edge(&mut model);
-        let result = chamfer_edges_with(&mut model, &block, &[(edge, Chamfer::Symmetric(d))], T);
+        let result = BlendRequest::new()
+            .edge(edge, Chamfer::Symmetric(d))
+            .build(&mut model, &block, T);
         match want {
             Some(v) => {
                 let shape = result.unwrap_or_else(|e| panic!("{d}: {e}")).shape;
@@ -78,7 +76,9 @@ fn a_fillet_wider_than_its_face_is_refused() {
     for (r, fits) in [(9.0, true), (10.0, true), (12.0, false)] {
         let mut model = Model::new();
         let (block, edge) = block_and_edge(&mut model);
-        let result = ogeom_fillet::fillet_edges(&mut model, &block, &[edge], r, T);
+        let result = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], r)
+            .build(&mut model, &block, T);
         if fits {
             let shape = result.unwrap_or_else(|e| panic!("{r}: {e}")).shape;
             let got = volume_properties(&model, &shape, Deflection::default(), T)
@@ -115,7 +115,9 @@ fn a_rim_fillet_wider_than_its_cap_is_refused() {
                 b.low().unwrap().z > 10.0 - 1e-3 && b.size().x > 9.0
             })
             .expect("the top rim");
-        let result = ogeom_fillet::fillet_edges(&mut model, &drum, &[rim], r, T);
+        let result = ogeom_fillet::BlendRequest::new()
+            .round([rim.clone()], r)
+            .build(&mut model, &drum, T);
         assert_eq!(result.is_ok(), fits, "radius {r}: {:?}", result.err());
     }
 }
@@ -162,7 +164,9 @@ fn a_concave_fillet_wider_than_its_floor_is_refused() {
             })
             .expect("the inside edge");
         let before = volume_properties(&model, &l, fine(), T).unwrap().mass;
-        let result = ogeom_fillet::fillet_edges(&mut model, &l, &[inner], r, T);
+        let result = ogeom_fillet::BlendRequest::new()
+            .round([inner.clone()], r)
+            .build(&mut model, &l, T);
         assert_eq!(result.is_ok(), fits, "radius {r}: {:?}", result.err());
         if r == 5.0 {
             let rounded = result.unwrap().shape;
@@ -211,7 +215,9 @@ fn a_blend_on_every_edge_of_a_prism_fits() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let blended = ogeom_fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let blended = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     assert!(ogeom_algo::check(&model, &blended, T).unwrap().is_valid());

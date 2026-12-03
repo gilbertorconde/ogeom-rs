@@ -4,16 +4,12 @@
 //! reading's limit `L` builds valid at `L (1 - tol)` and is refused at
 //! `L (1 + tol)`, `tol` the reading's own [`LIMIT_TOLERANCE`], and `L`
 //! stands at the closed form the geometry gives.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
 use ogeom_fillet::{
-    BlendLimit, BlendSizing, DistanceLawSize, FilletCorner, LIMIT_TOLERANCE, LawSize, LawStation,
-    RadiusLaw, RoundProfile, blend_limit,
+    BlendLimit, BlendRequest, BlendSection, FilletCorner, LIMIT_TOLERANCE, LawStation, RadiusLaw,
+    RoundProfile, Vary,
 };
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Plane, Point, Vector};
@@ -23,9 +19,8 @@ const T: Tolerances = Tolerances::millimetres();
 
 /// A request under a law, owned, and its free value.
 enum Ask {
-    Law(Vec<Shape>, RadiusLaw, LawSize),
-    Linear(Shape, f64, f64, LawSize),
-    Distances(Shape, Shape, RadiusLaw, RadiusLaw, DistanceLawSize),
+    Law(Vec<Shape>, RadiusLaw, Vary),
+    Distances(Shape, Shape, RadiusLaw, RadiusLaw, Vary),
 }
 
 /// `law`'s points, a linear law's two ends.
@@ -37,13 +32,13 @@ fn points(law: &RadiusLaw) -> Vec<(f64, f64)> {
 }
 
 /// `law` with point `i` at `v` (both ends where `joined`), or scaled.
-fn with(law: &RadiusLaw, free: Option<LawSize>, v: f64, joined: bool) -> RadiusLaw {
+fn with(law: &RadiusLaw, free: Option<Vary>, v: f64, joined: bool) -> RadiusLaw {
     let mut p = points(law);
     let n = p.len();
     match free {
         None => {}
-        Some(LawSize::Scale) => p.iter_mut().for_each(|q| q.1 *= v),
-        Some(LawSize::At(at)) => {
+        Some(Vary::Scale) => p.iter_mut().for_each(|q| q.1 *= v),
+        Some(Vary::Law(at) | Vary::OnFace(at) | Vary::OnOther(at)) => {
             let i = match at {
                 LawStation::Start => 0,
                 LawStation::End => n - 1,
@@ -55,6 +50,7 @@ fn with(law: &RadiusLaw, free: Option<LawSize>, v: f64, joined: bool) -> RadiusL
                 p[n - 1].1 = v;
             }
         }
+        Some(other) => panic!("not a law's value: {other:?}"),
     }
     match law {
         RadiusLaw::Linear { .. } => RadiusLaw::Linear {
@@ -66,27 +62,27 @@ fn with(law: &RadiusLaw, free: Option<LawSize>, v: f64, joined: bool) -> RadiusL
 }
 
 impl Ask {
-    fn sizing(&self) -> BlendSizing<'_> {
+    /// The request as asked, its free value unmoved.
+    fn request(&self) -> BlendRequest {
         match self {
-            Self::Law(chain, law, size) => BlendSizing::RoundLaw {
-                chain,
-                law,
-                size: *size,
-            },
-            Self::Linear(edge, start, end, size) => BlendSizing::RoundLinear {
-                edge,
-                start: *start,
-                end: *end,
-                size: *size,
-            },
-            Self::Distances(edge, face, on_face, on_other, size) => BlendSizing::DistanceLaws {
-                edge,
-                face,
-                on_face,
-                on_other,
-                profile: RoundProfile::Elliptical,
-                size: *size,
-            },
+            Self::Law(chain, law, _) => BlendRequest::new()
+                .chain(chain.iter().cloned(), BlendSection::RoundLaw(law.clone())),
+            Self::Distances(edge, face, on_face, on_other, _) => BlendRequest::new().edge(
+                edge.clone(),
+                BlendSection::DistanceLaws {
+                    face: face.clone(),
+                    on_face: on_face.clone(),
+                    on_other: on_other.clone(),
+                    profile: RoundProfile::Elliptical,
+                },
+            ),
+        }
+    }
+
+    /// The value the reading frees.
+    fn vary(&self) -> Vary {
+        match self {
+            Self::Law(.., v) | Self::Distances(.., v) => *v,
         }
     }
 
@@ -94,46 +90,29 @@ impl Ask {
     /// law's first and last points are one point of a closed chain.
     fn build(&self, m: &Model, s: &Shape, v: f64, joined: bool) -> Result<(Model, Shape), String> {
         let mut m = m.clone();
-        let built = match self {
-            Self::Law(chain, law, size) => ogeom_fillet::fillet_edges_variable(
-                &mut m,
-                s,
-                chain,
-                &with(law, Some(*size), v, joined),
-                T,
+        let request = match self {
+            Self::Law(chain, law, size) => BlendRequest::new().chain(
+                chain.iter().cloned(),
+                BlendSection::RoundLaw(with(law, Some(*size), v, joined)),
             ),
-            Self::Linear(edge, start, end, size) => {
-                let RadiusLaw::Linear { start, end } = with(
-                    &RadiusLaw::Linear {
-                        start: *start,
-                        end: *end,
-                    },
-                    Some(*size),
-                    v,
-                    false,
-                ) else {
-                    unreachable!()
-                };
-                ogeom_fillet::fillet_edge_variable(&mut m, s, edge, start, end, T)
-            }
             Self::Distances(edge, face, on_face, on_other, size) => {
                 let (a, b) = match size {
-                    DistanceLawSize::OnFace(at) => (Some(LawSize::At(*at)), None),
-                    DistanceLawSize::OnOther(at) => (None, Some(LawSize::At(*at))),
-                    DistanceLawSize::Scale => (Some(LawSize::Scale), Some(LawSize::Scale)),
+                    Vary::OnFace(_) => (Some(*size), None),
+                    Vary::OnOther(_) => (None, Some(*size)),
+                    _ => (Some(*size), Some(*size)),
                 };
-                ogeom_fillet::fillet_edge_distances_variable(
-                    &mut m,
-                    s,
-                    edge,
-                    face,
-                    &with(on_face, a, v, joined),
-                    &with(on_other, b, v, joined),
-                    RoundProfile::Elliptical,
-                    T,
+                BlendRequest::new().edge(
+                    edge.clone(),
+                    BlendSection::DistanceLaws {
+                        face: face.clone(),
+                        on_face: with(on_face, a, v, joined),
+                        on_other: with(on_other, b, v, joined),
+                        profile: RoundProfile::Elliptical,
+                    },
                 )
             }
         };
+        let built = request.build(&mut m, s, T);
         built.map(|b| (m, b.shape)).map_err(|e| e.to_string())
     }
 }
@@ -148,8 +127,10 @@ fn confirmed(
     up_to: f64,
     joined: bool,
 ) -> (BlendLimit, String) {
-    let found =
-        blend_limit(m, s, &ask.sizing(), up_to, T).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let found = ask
+        .request()
+        .limit(m, s, ask.vary(), up_to, T)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
     let l = found
         .size
         .unwrap_or_else(|| panic!("{name}: no size builds: {found:?}"));
@@ -284,17 +265,13 @@ fn a_linear_law_s_end_radius_reaches_the_face_s_width_at_that_end() {
         start: 1.0,
         end: 1.0,
     };
-    let ask = Ask::Law(vec![edge.clone()], law, LawSize::At(LawStation::End));
+    let ask = Ask::Law(vec![edge], law, Vary::Law(LawStation::End));
     let (found, why) = confirmed("wedge law end", &m, &s, &ask, 20.0, false);
     near("wedge law end", found.size.unwrap(), exact);
     assert!(
         found.probes <= 10,
         "the seat brackets it: {found:?} ({why})"
     );
-
-    let ask = Ask::Linear(edge, 1.0, 1.0, LawSize::At(LawStation::End));
-    let (found, _) = confirmed("wedge linear end", &m, &s, &ask, 20.0, false);
-    near("wedge linear end", found.size.unwrap(), exact);
 }
 
 /// A slab's top edge over a cap notched from below in the middle: the cap
@@ -320,7 +297,7 @@ fn an_interior_point_beside_a_narrow_face_reaches_that_face() {
     let ask = Ask::Law(
         vec![edge.clone()],
         law.clone(),
-        LawSize::At(LawStation::Point(1)),
+        Vary::Law(LawStation::Point(1)),
     );
     let (found, _) = confirmed("notched interior point", &m, &s, &ask, 10.0, false);
     near("notched interior point", found.size.unwrap(), 2.0);
@@ -332,13 +309,7 @@ fn an_interior_point_beside_a_narrow_face_reaches_that_face() {
         start: 1.0,
         end: 1.0,
     };
-    let ask = Ask::Distances(
-        edge,
-        cap,
-        law,
-        one,
-        DistanceLawSize::OnFace(LawStation::Point(1)),
-    );
+    let ask = Ask::Distances(edge, cap, law, one, Vary::OnFace(LawStation::Point(1)));
     let (found, _) = confirmed("notched interior distance", &m, &s, &ask, 10.0, false);
     near("notched interior distance", found.size.unwrap(), 2.0);
 }
@@ -356,7 +327,7 @@ fn a_closed_chain_s_law_wraps_round_its_start() {
         .shape;
     let rim = edge_near(&m, &s, [0.0, -10.0, 3.0]);
     let law = RadiusLaw::Points(vec![(0.0, 1.0), (0.5, 1.0), (1.0, 1.0)]);
-    let ask = Ask::Law(vec![rim], law, LawSize::At(LawStation::Start));
+    let ask = Ask::Law(vec![rim], law, Vary::Law(LawStation::Start));
     let (found, _) = confirmed("drum rim wrapped start", &m, &s, &ask, 8.0, true);
     near("drum rim wrapped start", found.size.unwrap(), 3.0);
 }
@@ -374,50 +345,42 @@ fn a_constant_law_scales_to_the_constant_round_s_limit() {
     let edge = edge_near(&m, &s, [10.0, 0.0, 2.0]);
     let top = face_near(&m, &s, [10.0, 10.0, 2.0]);
 
-    let constant = blend_limit(
-        &m,
-        &s,
-        &BlendSizing::Rounds {
-            edges: std::slice::from_ref(&edge),
-            corner: FilletCorner::Setback,
-        },
-        10.0,
-        T,
-    )
-    .unwrap()
-    .size
-    .unwrap();
+    let constant = BlendRequest::new()
+        .round(std::slice::from_ref(&edge).iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Setback)
+        .limit(&m, &s, Vary::Scale, 10.0, T)
+        .unwrap()
+        .size
+        .unwrap();
     let law = RadiusLaw::Linear {
         start: 0.5,
         end: 0.5,
     };
-    let ask = Ask::Law(vec![edge.clone()], law, LawSize::Scale);
+    let ask = Ask::Law(vec![edge.clone()], law, Vary::Scale);
     let (found, _) = confirmed("plate law scale", &m, &s, &ask, 40.0, false);
     near("plate law scale", found.size.unwrap() * 0.5, constant);
     near("plate law scale against 2", constant, 2.0);
 
-    let pair = blend_limit(
-        &m,
-        &s,
-        &BlendSizing::RoundDistances {
-            edge: &edge,
-            face: &top,
-            on_face: 3.0,
-            on_other: 1.0,
-            profile: RoundProfile::Elliptical,
-        },
-        30.0,
-        T,
-    )
-    .unwrap()
-    .size
-    .unwrap();
+    let pair = BlendRequest::new()
+        .edge(
+            edge.clone(),
+            BlendSection::RoundDistances {
+                face: top.clone(),
+                on_face: 3.0,
+                on_other: 1.0,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .limit(&m, &s, Vary::Scale, 30.0, T)
+        .unwrap()
+        .size
+        .unwrap();
     let ask = Ask::Distances(
         edge,
         top,
         RadiusLaw::Points(vec![(0.0, 3.0)]),
         RadiusLaw::Points(vec![(0.0, 1.0)]),
-        DistanceLawSize::Scale,
+        Vary::Scale,
     );
     let (found, _) = confirmed("plate distance laws scale", &m, &s, &ask, 30.0, false);
     near("plate distance laws scale", found.size.unwrap(), pair);
@@ -428,8 +391,18 @@ fn a_constant_law_scales_to_the_constant_round_s_limit() {
 fn a_point_the_law_lacks_is_refused() {
     let (m, s, edge, _) = wedge();
     let law = RadiusLaw::Points(vec![(0.0, 1.0), (1.0, 1.0)]);
-    let err =
-        ogeom_fillet::largest_law_radius(&m, &s, &[edge], &law, LawStation::Point(2), 10.0, T)
-            .unwrap_err();
+    let err = ogeom_fillet::BlendRequest::new()
+        .chain(
+            [edge.clone()],
+            ogeom_fillet::BlendSection::RoundLaw(law.clone()),
+        )
+        .largest(
+            &m,
+            &s,
+            ogeom_fillet::Vary::Law(LawStation::Point(2)),
+            10.0,
+            T,
+        )
+        .unwrap_err();
     assert!(err.to_string().contains("no point 2"), "{err}");
 }

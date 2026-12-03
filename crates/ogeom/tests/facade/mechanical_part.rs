@@ -6,10 +6,6 @@
 //! its floor. Every operation contributes a closed-form volume change, so
 //! the final part's volume is an exact sum: the end-to-end answer is
 //! checked against arithmetic, not against itself.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -85,19 +81,32 @@ fn a_mechanical_part_survives_the_whole_vocabulary() {
 
     // Chamfer one outer corner edge.
     let edge = vertical_edge_at(&model, &tray.shape, 0.0, 0.0);
-    let chamfered = ogeom_fillet::chamfer_edge(&mut model, &tray.shape, &edge, 1.5, T).unwrap();
+    let chamfered = ogeom_fillet::BlendRequest::new()
+        .chamfer([edge.clone()], 1.5)
+        .build(&mut model, &tray.shape, T)
+        .unwrap();
     expected -= 1.5 * 1.5 / 2.0 * 10.0;
 
     // Fillet the next at constant radius.
     let edge = vertical_edge_at(&model, &chamfered.shape, 40.0, 0.0);
-    let filleted = ogeom_fillet::fillet_edge(&mut model, &chamfered.shape, &edge, 1.5, T).unwrap();
+    let filleted = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], 1.5)
+        .build(&mut model, &chamfered.shape, T)
+        .unwrap();
     expected -= 1.5 * 1.5 * (1.0 - pi / 4.0) * 10.0;
 
     // And a third at a radius that runs from 0.8 to 1.8 along the edge.
     let edge = vertical_edge_at(&model, &filleted.shape, 40.0, 30.0);
-    let varied =
-        ogeom_fillet::fillet_edge_variable(&mut model, &filleted.shape, &edge, 0.8, 1.8, T)
-            .unwrap();
+    let varied = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundLaw(ogeom_fillet::RadiusLaw::Linear {
+                start: 0.8,
+                end: 1.8,
+            }),
+        )
+        .build(&mut model, &filleted.shape, T)
+        .unwrap();
     // The law's own integral of r^2 over the unit parameter, times height.
     let integral = (1.8_f64.powi(3) - 0.8_f64.powi(3)) / (3.0 * (1.8 - 0.8));
     expected -= (1.0 - pi / 4.0) * integral * 10.0;

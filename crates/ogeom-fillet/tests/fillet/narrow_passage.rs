@@ -3,16 +3,12 @@
 //! between them is tighter than the radius. Each round keeps its constant
 //! section and runs on through the zone, and the rounds meet each other
 //! where they cross: the fill is the union of the bands' fills.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{BlendRequest, Overflow, fillet_edges, fillet_edges_overflow};
+use ogeom_fillet::{BlendRequest, Overflow};
 use ogeom_geom::{
     CircleCurve, Curve, Curve3d as _, EllipseCurve, LineCurve, PlaneSurface, Surface as _,
     SurfaceGeometry,
@@ -471,7 +467,11 @@ fn a_through_slot_keeps_its_wider_round() {
         let s = slot(&mut m, 10.0);
         let edges = rim(&m, &s);
         let before = volume(&m, &s);
-        let built = fillet_edges_overflow(&mut m, &s, &edges, R, overflow, T).unwrap();
+        let built = BlendRequest::new()
+            .round(edges.iter().cloned(), R)
+            .overflow(overflow)
+            .build(&mut m, &s, T)
+            .unwrap();
         let added = volume(&m, &built.shape) - before;
         let spandrel = R * R - PI * R * R / 4.0;
         assert!((added - 2.0 * spandrel * 20.0).abs() < 1e-6);
@@ -495,7 +495,10 @@ fn a_stadium_pocket_narrower_than_twice_the_radius() {
     let mut m = Model::new();
     let s = stadium(&mut m);
     let edges = rim(&m, &s);
-    let built = fillet_edges(&mut m, &s, &edges, R, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), R)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!(!floor_left(&m, &built.shape), "the floor is taken whole");
 }
 
@@ -547,7 +550,10 @@ fn narrow_off() -> Overflow {
 
 fn refusal(m: &mut Model, s: &Shape, overflow: Overflow) -> String {
     let edges = rim(m, s);
-    fillet_edges_overflow(m, s, &edges, R, overflow, T)
+    BlendRequest::new()
+        .round(edges.iter().cloned(), R)
+        .overflow(overflow)
+        .build(m, s, T)
         .expect_err("refused by name")
         .to_string()
 }
@@ -559,7 +565,10 @@ fn each_strategy_off_passes_a_blend_made_passage_on() {
         let s = slot(&mut m, 6.0);
         let before = volume(&m, &s);
         let edges = rim(&m, &s);
-        let built = fillet_edges(&mut m, &s, &edges, R, T).unwrap();
+        let built = BlendRequest::new()
+            .round(edges.iter().cloned(), R)
+            .build(&mut m, &s, T)
+            .unwrap();
         volume(&m, &built.shape) - before
     };
     let mut blend_off = Overflow::default();
@@ -571,7 +580,11 @@ fn each_strategy_off_passes_a_blend_made_passage_on() {
         let s = slot(&mut m, 6.0);
         let before = volume(&m, &s);
         let edges = rim(&m, &s);
-        let built = fillet_edges_overflow(&mut m, &s, &edges, R, overflow, T).unwrap();
+        let built = BlendRequest::new()
+            .round(edges.iter().cloned(), R)
+            .overflow(overflow)
+            .build(&mut m, &s, T)
+            .unwrap();
         assert!((volume(&m, &built.shape) - before - reference_fill).abs() < 1e-9);
     }
     let mut m = Model::new();
@@ -600,7 +613,11 @@ fn a_kinked_corner_needs_whole_face_or_partial_face() {
     let s = cornered(&mut m, kinked_centre(), 2.0);
     let before = volume(&m, &s);
     let edges = rim(&m, &s);
-    let built = fillet_edges_overflow(&mut m, &s, &edges, R, partial_only, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), R)
+        .overflow(partial_only)
+        .build(&mut m, &s, T)
+        .unwrap();
     let expected = rectangle_fill(20.0, 14.0, 48) - 4.0 * corner_fill(3.0, kinked_centre(), 48);
     assert!((volume(&m, &built.shape) - before - expected).abs() < 1e-5);
     let mut m = Model::new();
@@ -828,7 +845,7 @@ fn a_shallow_slot_narrower_than_its_rounds_reach_is_refused_by_name() {
     assert!(why.contains("a blend of radius 4"), "{why}");
 }
 
-/// `fillet_edges_overflow` on the slot `w` wide, run on its own thread
+/// Rounds under `overflow` on the slot `w` wide, run on its own thread
 /// and given `limit` to answer: the fill it added, or its refusal.
 fn bounded(w: f64, overflow: Overflow, limit: std::time::Duration) -> Result<f64, String> {
     bounded_on(w, overflow, false, limit)
@@ -850,16 +867,20 @@ fn bounded_on(
             edges.truncate(1);
         }
         let before = volume(&m, &s);
-        let answer = fillet_edges_overflow(&mut m, &s, &edges, R, overflow, T).map(|built| {
-            assert!(valid(&m, &built.shape), "the result checks invalid");
-            let (worst, joins) = worst_wall_join(&m, &built.shape);
-            println!("  worst G1 {worst:.1e} rad over {joins} round-to-wall edges");
-            assert!(
-                joins > 0 && worst < 1e-5,
-                "rounds meet their walls at {worst} rad"
-            );
-            volume(&m, &built.shape) - before
-        });
+        let answer = BlendRequest::new()
+            .round(edges.iter().cloned(), R)
+            .overflow(overflow)
+            .build(&mut m, &s, T)
+            .map(|built| {
+                assert!(valid(&m, &built.shape), "the result checks invalid");
+                let (worst, joins) = worst_wall_join(&m, &built.shape);
+                println!("  worst G1 {worst:.1e} rad over {joins} round-to-wall edges");
+                assert!(
+                    joins > 0 && worst < 1e-5,
+                    "rounds meet their walls at {worst} rad"
+                );
+                volume(&m, &built.shape) - before
+            });
         let _ = send.send(answer.map_err(|e| e.to_string()));
     });
     receive
@@ -1248,7 +1269,10 @@ fn a_narrow_pocket_whose_walls_lean_from_the_floor() {
         let edges = rim(&m, &s);
         assert_eq!(edges.len(), 4);
         let before = volume(&m, &s);
-        let built = fillet_edges(&mut m, &s, &edges, R, T).unwrap();
+        let built = BlendRequest::new()
+            .round(edges.iter().cloned(), R)
+            .build(&mut m, &s, T)
+            .unwrap();
         assert!(valid(&m, &built.shape));
         let added = volume(&m, &built.shape) - before;
         println!(
@@ -1264,7 +1288,9 @@ fn a_narrow_pocket_whose_walls_lean_from_the_floor() {
 
 /// The refusal of the default round of `edges`.
 fn refused(m: &mut Model, s: &Shape, edges: &[Shape]) -> String {
-    fillet_edges(m, s, edges, R, T)
+    BlendRequest::new()
+        .round(edges.iter().cloned(), R)
+        .build(m, s, T)
         .expect_err("refused by name")
         .to_string()
 }

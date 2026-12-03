@@ -1152,10 +1152,6 @@ fn bosses(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-#[allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
@@ -1319,7 +1315,9 @@ mod tests {
             .unwrap()
             .shape;
         let edge = edge_near(&model, &block, Point::new(5.0, 0.0, 10.0));
-        let rounded = ogeom_fillet::fillet_edge(&mut model, &block, &edge, 2.0, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], 2.0)
+            .build(&mut model, &block, T)
             .unwrap()
             .shape;
         let features = recognize(&model, &rounded, T).unwrap();
@@ -1342,7 +1340,9 @@ mod tests {
             .unwrap()
             .shape;
         let edge = edge_near(&model, &block, Point::new(5.0, 0.0, 10.0));
-        let bevelled = ogeom_fillet::chamfer_edge(&mut model, &block, &edge, 1.5, T)
+        let bevelled = ogeom_fillet::BlendRequest::new()
+            .chamfer([edge.clone()], 1.5)
+            .build(&mut model, &block, T)
             .unwrap()
             .shape;
         let features = recognize(&model, &bevelled, T).unwrap();

@@ -1,10 +1,6 @@
 //! Walls on both sides of a solid's faces or a sheet: closed-form volumes,
 //! the rim left at each opening, the history to both walls, every wall's
 //! distance from its source face sampled, and the refusals by name.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_algo::Built;
@@ -452,7 +448,9 @@ fn walls_that_cannot_be_built_are_refused() {
     // The cube with its top edges rounded: the top meets the rounds
     // tangentially.
     let top_edges: Vec<Shape> = explore(&model, &top, Filter::OfType(ShapeType::Edge)).unwrap();
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &top_edges, 2.0, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(top_edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let flat = face_in_z(&model, &rounded, 20.0);

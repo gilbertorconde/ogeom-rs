@@ -2,20 +2,13 @@
 //! own two faces. Blend into round bends a boss's foot round into the
 //! straight round it reaches; each behaviour switched off passes the
 //! request to the next, or it is refused by name.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use ogeom_core::Tolerances;
 use ogeom_fillet::{
-    Blend, ChamferCorner, FilletCorner, Overflow, RadiusLaw, RoundProfile, blend_edges,
-    blend_edges_overflow, fillet_edge_distances, fillet_edge_distances_overflow, fillet_edges,
-    fillet_edges_corner, fillet_edges_corner_overflow, fillet_edges_overflow,
-    fillet_edges_variable, fillet_edges_variable_overflow,
+    BlendRequest, BlendSection, ChamferCorner, FilletCorner, Overflow, RadiusLaw, RoundProfile,
 };
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
@@ -69,7 +62,11 @@ fn bossed(m: &mut Model, boss_y: f64) -> (Shape, Vec<Shape>) {
     let top = edges_where(m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - BLOCK.2).abs() < 1e-9
     });
-    let rounded = fillet_edges(m, &block, &top, EDGE_ROUND, T).unwrap().shape;
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), EDGE_ROUND)
+        .build(m, &block, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cylinder(m, at(20.0, boss_y, BLOCK.2), BOSS, BOSS_HIGH, T)
         .unwrap()
         .shape;
@@ -340,7 +337,10 @@ fn a_boss_s_foot_round_blends_into_the_edge_round_it_reaches() {
     let mut m = Model::new();
     let (s, foot) = bossed(&mut m, 12.0);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &foot, FOOT, T).unwrap();
+    let built = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     for shell in explore_unique(&m, &built.shape, ShapeType::Shell).unwrap() {
@@ -377,18 +377,33 @@ fn blend_into_round_off_falls_to_trim_through_or_is_refused() {
     let (s, foot) = bossed(&mut m, 12.0);
     let mut off = Overflow::default();
     off.blend_into_round = false;
-    let err = fillet_edges_overflow(&mut m, &s, &foot, FOOT, off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .overflow(off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("does not reach so far"),
         "trim through's refusal: {err}"
     );
-    let err = fillet_edges_overflow(&mut m, &s, &foot, FOOT, Overflow::none(), T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .overflow(Overflow::none())
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("blend into round"), "{err}");
     // Trim through off alone: blend into round still wins.
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
-    let a = fillet_edges_overflow(&mut m, &s, &foot, FOOT, trim_off, T).unwrap();
-    let b = fillet_edges(&mut m, &s, &foot, FOOT, T).unwrap();
+    let a = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .overflow(trim_off)
+        .build(&mut m, &s, T)
+        .unwrap();
+    let b = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!((volume(&m, &a.shape) - volume(&m, &b.shape)).abs() < 1e-9);
 }
 
@@ -415,12 +430,19 @@ fn trim_through_off_refuses_a_round_reaching_another_face() {
         (p.z - 9.0).abs() < 1e-6 && (p.x.hypot(p.y) - 5.0).abs() < 1e-6
     });
     assert!(
-        fillet_edges(&mut m, &s, &rim, 1.0, T).is_ok(),
+        BlendRequest::new()
+            .round(rim.iter().cloned(), 1.0)
+            .build(&mut m, &s, T)
+            .is_ok(),
         "trimmed through"
     );
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
-    let err = fillet_edges_overflow(&mut m, &s, &rim, 1.0, trim_off, T).unwrap_err();
+    let err = BlendRequest::new()
+        .round(rim.iter().cloned(), 1.0)
+        .overflow(trim_off)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(
         err.to_string().contains("trim through is off"),
         "refused by name: {err}"
@@ -430,7 +452,11 @@ fn trim_through_off_refuses_a_round_reaching_another_face() {
         .unwrap()
         .shape;
     let top = edges_where(&m, &block, |p| p.y.abs() < 1e-9 && (p.z - 6.0).abs() < 1e-9);
-    let local = fillet_edges_overflow(&mut m, &block, &top, 2.0, Overflow::none(), T).unwrap();
+    let local = BlendRequest::new()
+        .round(top.iter().cloned(), 2.0)
+        .overflow(Overflow::none())
+        .build(&mut m, &block, T)
+        .unwrap();
     let want = 480.0 - 10.0 * 4.0 * (1.0 - PI / 4.0);
     assert!((volume(&m, &local.shape) - want).abs() < 1e-9);
 }
@@ -450,7 +476,7 @@ fn measured(
 
 /// Blend into round off, every behaviour off, and trim through off alone,
 /// for one round request: each option off gives the next option's result
-/// or a refusal naming it, as [`fillet_edges_overflow`] does on the foot.
+/// or a refusal naming it, as a round of one radius does on the foot.
 fn options_off_as_setback(m: &mut Model, round: &mut RoundCall<'_>, want: f64) {
     let mut off = Overflow::default();
     off.blend_into_round = false;
@@ -468,57 +494,69 @@ fn options_off_as_setback(m: &mut Model, round: &mut RoundCall<'_>, want: f64) {
 }
 
 /// The foot with a rolling corner: no vertex where rounds meet, so the
-/// round is the setback call's, with its options. The default is
-/// `fillet_edges_corner`'s solid; blend into round off is refused as the
+/// round is the setback corner's, with its options. The default is the
+/// rolling request's solid; blend into round off is refused as the
 /// setback call refuses it.
 #[test]
 fn a_rolling_corner_takes_the_overflow_options() {
     let mut m = Model::new();
     let (s, foot) = bossed(&mut m, 12.0);
-    let setback = fillet_edges(&mut m, &s, &foot, FOOT, T).unwrap();
+    let setback = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .build(&mut m, &s, T)
+        .unwrap();
     let want = volume(&m, &setback.shape);
-    let rolled = fillet_edges_corner(&mut m, &s, &foot, FOOT, FilletCorner::Rolling, T).unwrap();
-    let by_default = fillet_edges_corner_overflow(
-        &mut m,
-        &s,
-        &foot,
-        FOOT,
-        FilletCorner::Rolling,
-        Overflow::default(),
-        T,
-    )
-    .unwrap();
+    let rolled = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .round_corner(FilletCorner::Rolling)
+        .build(&mut m, &s, T)
+        .unwrap();
+    let by_default = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .round_corner(FilletCorner::Rolling)
+        .overflow(Overflow::default())
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!((volume(&m, &rolled.shape) - want).abs() < 1e-9);
     assert!((volume(&m, &by_default.shape) - want).abs() < 1e-9);
     options_off_as_setback(
         &mut m,
-        &mut |m, o| fillet_edges_corner_overflow(m, &s, &foot, FOOT, FilletCorner::Rolling, o, T),
+        &mut |m, o| {
+            BlendRequest::new()
+                .round(foot.iter().cloned(), FOOT)
+                .round_corner(FilletCorner::Rolling)
+                .overflow(o)
+                .build(m, &s, T)
+        },
         want,
     );
 }
 
 /// The foot rounded by a law holding 3 all along (linear and by points),
 /// by two equal distances of the elliptical profile and by a plain round
-/// in `blend_edges`: before the option set each was refused, the variable
+/// in a mixed request: before the option set each was refused, the variable
 /// and the blend calls rounding the foot without blend into round. With
 /// the volume of the foot's solid before, and of the constant round's.
 fn level_feet() -> (Model, Vec<ogeom_algo::Built>, f64, f64) {
     let mut m = Model::new();
     let (s, foot) = bossed(&mut m, 12.0);
     let before = volume(&m, &s);
-    let constant = fillet_edges(&mut m, &s, &foot, FOOT, T).unwrap();
+    let constant = BlendRequest::new()
+        .round(foot.iter().cloned(), FOOT)
+        .build(&mut m, &s, T)
+        .unwrap();
     let want = volume(&m, &constant.shape);
     let floor = ancestors_of(&m, &s, &foot[0], ShapeType::Face)
         .unwrap()
         .into_iter()
         .find(|f| matches!(surface_of(&m, f), SurfaceGeometry::Plane(_)))
         .unwrap();
-    let distances: Vec<(Shape, Blend)> = foot
+    let distances: Vec<(Shape, BlendSection)> = foot
         .iter()
         .map(|e| {
             (
                 e.clone(),
-                Blend::RoundDistances {
+                BlendSection::RoundDistances {
                     face: floor.clone(),
                     on_face: FOOT,
                     on_other: FOOT,
@@ -527,26 +565,42 @@ fn level_feet() -> (Model, Vec<ogeom_algo::Built>, f64, f64) {
             )
         })
         .collect();
-    let rounds: Vec<(Shape, Blend)> = foot
+    let rounds: Vec<(Shape, BlendSection)> = foot
         .iter()
-        .map(|e| (e.clone(), Blend::Round(FOOT)))
+        .map(|e| (e.clone(), BlendSection::Round(FOOT)))
         .collect();
     let level = RadiusLaw::Points(vec![(0.0, FOOT), (0.4, FOOT), (1.0, FOOT)]);
     let built = vec![
-        fillet_edges_variable(
-            &mut m,
-            &s,
-            &foot,
-            &RadiusLaw::Linear {
-                start: FOOT,
-                end: FOOT,
-            },
-            T,
-        )
-        .unwrap(),
-        fillet_edges_variable(&mut m, &s, &foot, &level, T).unwrap(),
-        blend_edges(&mut m, &s, &distances, ChamferCorner::Facet, T).unwrap(),
-        blend_edges(&mut m, &s, &rounds, ChamferCorner::Facet, T).unwrap(),
+        BlendRequest::new()
+            .chain(
+                foot.iter().cloned(),
+                BlendSection::RoundLaw(RadiusLaw::Linear {
+                    start: FOOT,
+                    end: FOOT,
+                }),
+            )
+            .build(&mut m, &s, T)
+            .unwrap(),
+        BlendRequest::new()
+            .chain(foot.iter().cloned(), BlendSection::RoundLaw(level.clone()))
+            .build(&mut m, &s, T)
+            .unwrap(),
+        distances
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .build(&mut m, &s, T)
+            .unwrap(),
+        rounds
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .build(&mut m, &s, T)
+            .unwrap(),
     ];
     (m, built, before, want)
 }
@@ -597,14 +651,23 @@ fn a_level_law_and_equal_distances_fill_as_the_closing() {
 fn variable_and_two_distance_feet_take_the_options_off_as_the_round() {
     let mut m = Model::new();
     let (s, foot) = bossed(&mut m, 12.0);
-    let want = measured(&mut m, |m| fillet_edges(m, &s, &foot, FOOT, T));
+    let want = measured(&mut m, |m| {
+        BlendRequest::new()
+            .round(foot.iter().cloned(), FOOT)
+            .build(m, &s, T)
+    });
     let level = RadiusLaw::Linear {
         start: FOOT,
         end: FOOT,
     };
     options_off_as_setback(
         &mut m,
-        &mut |m, o| fillet_edges_variable_overflow(m, &s, &foot, &level, o, T),
+        &mut |m, o| {
+            BlendRequest::new()
+                .chain(foot.iter().cloned(), BlendSection::RoundLaw(level.clone()))
+                .overflow(o)
+                .build(m, &s, T)
+        },
         want,
     );
     let floor = ancestors_of(&m, &s, &foot[0], ShapeType::Face)
@@ -612,12 +675,12 @@ fn variable_and_two_distance_feet_take_the_options_off_as_the_round() {
         .into_iter()
         .find(|f| matches!(surface_of(&m, f), SurfaceGeometry::Plane(_)))
         .unwrap();
-    let asked = |on_other: f64| -> Vec<(Shape, Blend)> {
+    let asked = |on_other: f64| -> Vec<(Shape, BlendSection)> {
         foot.iter()
             .map(|e| {
                 (
                     e.clone(),
-                    Blend::RoundDistances {
+                    BlendSection::RoundDistances {
                         face: floor.clone(),
                         on_face: FOOT,
                         on_other,
@@ -630,23 +693,46 @@ fn variable_and_two_distance_feet_take_the_options_off_as_the_round() {
     let equal = asked(FOOT);
     options_off_as_setback(
         &mut m,
-        &mut |m, o| blend_edges_overflow(m, &s, &equal, ChamferCorner::Facet, o, T),
+        &mut |m, o| {
+            equal
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Facet)
+                .overflow(o)
+                .build(m, &s, T)
+        },
         want,
     );
 
     let varying = RadiusLaw::Points(vec![(0.0, FOOT), (0.5, 2.5), (1.0, FOOT)]);
     let unequal = asked(2.0);
     for o in [Overflow::default(), Overflow::none()] {
-        let err = fillet_edges_variable_overflow(&mut m, &s, &foot, &varying, o, T).unwrap_err();
+        let err = BlendRequest::new()
+            .chain(
+                foot.iter().cloned(),
+                BlendSection::RoundLaw(varying.clone()),
+            )
+            .overflow(o)
+            .build(&mut m, &s, T)
+            .unwrap_err();
         assert!(err.to_string().contains("does not reach so far"), "{err}");
-        let err =
-            blend_edges_overflow(&mut m, &s, &unequal, ChamferCorner::Facet, o, T).unwrap_err();
+        let err = unequal
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(o)
+            .build(&mut m, &s, T)
+            .unwrap_err();
         assert!(err.to_string().contains("sets back past the side"), "{err}");
     }
 }
 
 /// The plate's rim beside a pocket: a varying law, a level one, a round
-/// of two distances and the same in `blend_edges` all trim through the
+/// of two distances and the same in a mixed request all trim through the
 /// pocket's walls by default, each as its call built it before the option
 /// set, and are refused by name with trim through off.
 #[test]
@@ -676,12 +762,12 @@ fn trim_through_off_refuses_variable_and_two_distance_rounds_reaching_a_face() {
         start: 1.0,
         end: 1.0,
     };
-    let blends: Vec<(Shape, Blend)> = rim
+    let blends: Vec<(Shape, BlendSection)> = rim
         .iter()
         .map(|e| {
             (
                 e.clone(),
-                Blend::RoundDistances {
+                BlendSection::RoundDistances {
                     face: top.clone(),
                     on_face: 1.0,
                     on_other: 0.7,
@@ -693,31 +779,75 @@ fn trim_through_off_refuses_variable_and_two_distance_rounds_reaching_a_face() {
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
     let calls: [&mut RoundCall<'_>; 4] = [
-        &mut |m, o| fillet_edges_variable_overflow(m, &s, &rim, &varying, o, T),
-        &mut |m, o| fillet_edges_variable_overflow(m, &s, &rim, &level, o, T),
         &mut |m, o| {
-            fillet_edge_distances_overflow(
-                m,
-                &s,
-                &rim[0],
-                &top,
-                1.0,
-                0.7,
-                RoundProfile::Elliptical,
-                o,
-                T,
-            )
+            BlendRequest::new()
+                .chain(rim.iter().cloned(), BlendSection::RoundLaw(varying.clone()))
+                .overflow(o)
+                .build(m, &s, T)
         },
-        &mut |m, o| blend_edges_overflow(m, &s, &blends, ChamferCorner::Facet, o, T),
+        &mut |m, o| {
+            BlendRequest::new()
+                .chain(rim.iter().cloned(), BlendSection::RoundLaw(level.clone()))
+                .overflow(o)
+                .build(m, &s, T)
+        },
+        &mut |m, o| {
+            BlendRequest::new()
+                .edge(
+                    rim[0].clone(),
+                    BlendSection::RoundDistances {
+                        face: top.clone(),
+                        on_face: 1.0,
+                        on_other: 0.7,
+                        profile: RoundProfile::Elliptical,
+                    },
+                )
+                .overflow(o)
+                .build(m, &s, T)
+        },
+        &mut |m, o| {
+            blends
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Facet)
+                .overflow(o)
+                .build(m, &s, T)
+        },
     ];
     let before = [
-        measured(&mut m, |m| fillet_edges_variable(m, &s, &rim, &varying, T)),
-        measured(&mut m, |m| fillet_edges_variable(m, &s, &rim, &level, T)),
         measured(&mut m, |m| {
-            fillet_edge_distances(m, &s, &rim[0], &top, 1.0, 0.7, RoundProfile::Elliptical, T)
+            BlendRequest::new()
+                .chain(rim.iter().cloned(), BlendSection::RoundLaw(varying.clone()))
+                .build(m, &s, T)
         }),
         measured(&mut m, |m| {
-            blend_edges(m, &s, &blends, ChamferCorner::Facet, T)
+            BlendRequest::new()
+                .chain(rim.iter().cloned(), BlendSection::RoundLaw(level.clone()))
+                .build(m, &s, T)
+        }),
+        measured(&mut m, |m| {
+            BlendRequest::new()
+                .edge(
+                    rim[0].clone(),
+                    BlendSection::RoundDistances {
+                        face: top.clone(),
+                        on_face: 1.0,
+                        on_other: 0.7,
+                        profile: RoundProfile::Elliptical,
+                    },
+                )
+                .build(m, &s, T)
+        }),
+        measured(&mut m, |m| {
+            blends
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Facet)
+                .build(m, &s, T)
         }),
     ];
     for (call, want) in calls.into_iter().zip(before) {
@@ -730,7 +860,7 @@ fn trim_through_off_refuses_variable_and_two_distance_rounds_reaching_a_face() {
 
 /// A local round of each new call builds the same solid with every
 /// behaviour off as with every one on: a block's top edge, rounded by a
-/// level and a varying law, by two distances, and in `blend_edges`.
+/// level and a varying law, by two distances, and in a mixed request.
 #[test]
 fn local_rounds_build_alike_with_every_option_off() {
     let mut m = Model::new();
@@ -743,37 +873,57 @@ fn local_rounds_build_alike_with_every_option_off() {
         start: 1.0,
         end: 2.0,
     };
-    let blends = vec![(top[0].clone(), Blend::Round(2.0))];
+    let blends = [(top[0].clone(), BlendSection::Round(2.0))];
     let calls: [&mut RoundCall<'_>; 5] = [
-        &mut |m, o| fillet_edges_variable_overflow(m, &block, &top, &law, o, T),
         &mut |m, o| {
-            fillet_edges_variable_overflow(
-                m,
-                &block,
-                &top,
-                &RadiusLaw::Linear {
-                    start: 2.0,
-                    end: 2.0,
-                },
-                o,
-                T,
-            )
+            BlendRequest::new()
+                .chain(top.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+                .overflow(o)
+                .build(m, &block, T)
         },
         &mut |m, o| {
-            fillet_edge_distances_overflow(
-                m,
-                &block,
-                &top[0],
-                &face,
-                2.0,
-                1.0,
-                RoundProfile::Elliptical,
-                o,
-                T,
-            )
+            BlendRequest::new()
+                .chain(
+                    top.iter().cloned(),
+                    BlendSection::RoundLaw(RadiusLaw::Linear {
+                        start: 2.0,
+                        end: 2.0,
+                    }),
+                )
+                .overflow(o)
+                .build(m, &block, T)
         },
-        &mut |m, o| blend_edges_overflow(m, &block, &blends, ChamferCorner::Facet, o, T),
-        &mut |m, o| fillet_edges_corner_overflow(m, &block, &top, 2.0, FilletCorner::Rolling, o, T),
+        &mut |m, o| {
+            BlendRequest::new()
+                .edge(
+                    top[0].clone(),
+                    BlendSection::RoundDistances {
+                        face: face.clone(),
+                        on_face: 2.0,
+                        on_other: 1.0,
+                        profile: RoundProfile::Elliptical,
+                    },
+                )
+                .overflow(o)
+                .build(m, &block, T)
+        },
+        &mut |m, o| {
+            blends
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Facet)
+                .overflow(o)
+                .build(m, &block, T)
+        },
+        &mut |m, o| {
+            BlendRequest::new()
+                .round(top.iter().cloned(), 2.0)
+                .round_corner(FilletCorner::Rolling)
+                .overflow(o)
+                .build(m, &block, T)
+        },
     ];
     for call in calls {
         let on = call(&mut m, Overflow::default()).unwrap();
@@ -817,23 +967,30 @@ fn trim_through_off_holds_per_round_when_another_edge_owns_the_face() {
     let (s, front, floor, back) = grooved(&mut m);
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
-    let reached: Vec<(Shape, Blend)> = core::iter::once((front.clone(), Blend::Round(2.0)))
-        .chain(floor.iter().map(|e| (e.clone(), Blend::Round(0.1))))
-        .collect();
+    let reached: Vec<(Shape, BlendSection)> =
+        core::iter::once((front.clone(), BlendSection::Round(2.0)))
+            .chain(floor.iter().map(|e| (e.clone(), BlendSection::Round(0.1))))
+            .collect();
     assert!(
-        blend_edges_overflow(
-            &mut m,
-            &s,
-            &reached,
-            ChamferCorner::Facet,
-            Overflow::default(),
-            T
-        )
-        .is_ok(),
+        reached
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| r
+                .edge(e.clone(), s.clone()))
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(Overflow::default())
+            .build(&mut m, &s, T)
+            .is_ok(),
         "trimmed through"
     );
     for options in [trim_off, Overflow::none()] {
-        let err = blend_edges_overflow(&mut m, &s, &reached, ChamferCorner::Facet, options, T)
+        let err = reached
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(options)
+            .build(&mut m, &s, T)
             .map(|_| ())
             .unwrap_err();
         assert!(
@@ -841,34 +998,37 @@ fn trim_through_off_holds_per_round_when_another_edge_owns_the_face() {
             "refused by name: {err}"
         );
     }
-    let err = fillet_edges_overflow(&mut m, &s, &[front], 2.0, trim_off, T)
+    let err = BlendRequest::new()
+        .round([front.clone()], 2.0)
+        .overflow(trim_off)
+        .build(&mut m, &s, T)
         .map(|_| ())
         .unwrap_err();
     assert!(err.to_string().contains("trim through is off"), "{err}");
 
-    let local: Vec<(Shape, Blend)> = floor
+    let local: Vec<(Shape, BlendSection)> = floor
         .iter()
-        .map(|e| (e.clone(), Blend::Round(0.1)))
-        .chain(core::iter::once((back, Blend::Round(2.0))))
+        .map(|e| (e.clone(), BlendSection::Round(0.1)))
+        .chain(core::iter::once((back, BlendSection::Round(2.0))))
         .collect();
-    let on = blend_edges_overflow(
-        &mut m,
-        &s,
-        &local,
-        ChamferCorner::Facet,
-        Overflow::default(),
-        T,
-    )
-    .unwrap();
-    let off = blend_edges_overflow(
-        &mut m,
-        &s,
-        &local,
-        ChamferCorner::Facet,
-        Overflow::none(),
-        T,
-    )
-    .unwrap();
+    let on = local
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .overflow(Overflow::default())
+        .build(&mut m, &s, T)
+        .unwrap();
+    let off = local
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .overflow(Overflow::none())
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!((volume(&m, &on.shape) - volume(&m, &off.shape)).abs() < 1e-9);
 }
 
@@ -892,7 +1052,10 @@ fn a_concave_round_capped_by_its_end_faces_builds_with_every_option_off() {
     assert_eq!(inner.len(), 1, "the inner edge");
     let want = volume(&m, &s) + 20.0 * 16.0 * (1.0 - PI / 4.0);
     for options in [Overflow::default(), Overflow::none()] {
-        let built = fillet_edges_overflow(&mut m, &s, &inner, 4.0, options, T)
+        let built = BlendRequest::new()
+            .round(inner.iter().cloned(), 4.0)
+            .overflow(options)
+            .build(&mut m, &s, T)
             .unwrap_or_else(|e| panic!("{options:?}: {e}"));
         let got = volume(&m, &built.shape);
         assert!(
@@ -962,20 +1125,24 @@ fn a_rim_round_with_the_pocket_floor_rounds_builds_to_its_volume() {
             (p.z - 6.0).abs() < 1e-9 && (4.3 - 1e-9..=4.8 + 1e-9).contains(&p.x)
         });
         assert_eq!(floor_edges.len(), 4, "the pocket's floor edges");
-        let blends: Vec<(Shape, Blend)> = rim_edges
+        let blends: Vec<(Shape, BlendSection)> = rim_edges
             .iter()
-            .map(|e| (e.clone(), Blend::Round(1.0)))
-            .chain(floor_edges.iter().map(|e| (e.clone(), Blend::Round(floor))))
+            .map(|e| (e.clone(), BlendSection::Round(1.0)))
+            .chain(
+                floor_edges
+                    .iter()
+                    .map(|e| (e.clone(), BlendSection::Round(floor))),
+            )
             .collect();
-        let built = blend_edges_overflow(
-            &mut m,
-            &s,
-            &blends,
-            ChamferCorner::Facet,
-            Overflow::default(),
-            T,
-        )
-        .unwrap();
+        let built = blends
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(Overflow::default())
+            .build(&mut m, &s, T)
+            .unwrap();
         let fills = 4.0 * 0.5 * floor * floor * fill - 4.0 * corner * floor.powi(3);
         let want = sharp - (rim - taken) + fills;
         let got = volume(&m, &built.shape);

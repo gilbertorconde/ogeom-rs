@@ -50,7 +50,7 @@ const CONTACT_STATIONS: u32 = 16;
 ///   reach, and the blend is a cylinder of `radius` along it.
 /// - A curved face and another face sharing edges of the solid: the corner
 ///   is those edges, and the blend is the edge blend of all of them at
-///   once ([`fillet_edges`](crate::fillet_edges)): a cylinder or torus
+///   once, as a [`BlendRequest`](crate::BlendRequest) of rounds builds it: a cylinder or torus
 ///   where the seat has a closed form, a B-spline band fitted through the
 ///   marched ball otherwise (B-spline, cone, sphere and torus hosts
 ///   included). Where the shared edges stop short of closing round a loop
@@ -110,8 +110,8 @@ const CONTACT_STATIONS: u32 = 16;
 ///   clear of the round;
 /// - for a curved face, if the two are one face or either is not a face
 ///   of the solid;
-/// - for a curved face sharing edges with the other, as
-///   [`fillet_edges`](crate::fillet_edges), and, where the ball touches
+/// - for a curved face sharing edges with the other, as a
+///   [`BlendRequest`](crate::BlendRequest) of rounds refuses, and, where the ball touches
 ///   both faces all the way round a closed seat the shared edges do not
 ///   close, if it reaches into another face of the solid at a station of
 ///   the run;

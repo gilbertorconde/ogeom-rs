@@ -1,13 +1,9 @@
 //! A pad of a closed periodic spline profile: its top edge chamfered and
 //! rounded, against the swept section.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with, fillet_edges};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -177,7 +173,9 @@ fn wrapped_after(spec: impl Fn(&Shape) -> Chamfer) -> (f64, f64) {
     let mut m = Model::new();
     let (solid, rim, top, _) = pad_on(&mut m, wrapped_profile());
     let before = vol(&m, &solid);
-    let built = chamfer_edges_with(&mut m, &solid, &[(rim, spec(&top))], T)
+    let built = BlendRequest::new()
+        .edge(rim, spec(&top))
+        .build(&mut m, &solid, T)
         .unwrap()
         .shape;
     let diagnosis = ogeom_algo::check(&m, &built, T).unwrap();
@@ -211,7 +209,9 @@ fn after(build: impl Fn(&mut Model, &Shape, &Shape, &Shape, &Shape) -> Shape) ->
 #[test]
 fn a_periodic_pad_chamfers_symmetric() {
     let (before, v) = after(|m, s, rim, _, _| {
-        chamfer_edges_with(m, s, &[(rim.clone(), Chamfer::Symmetric(0.5))], T)
+        BlendRequest::new()
+            .edge(rim.clone(), Chamfer::Symmetric(0.5))
+            .build(m, s, T)
             .unwrap()
             .shape
     });
@@ -226,7 +226,9 @@ fn a_periodic_pad_chamfers_by_two_distances() {
             on_face: 0.8,
             on_other: 0.4,
         };
-        chamfer_edges_with(m, s, &[(rim.clone(), spec)], T)
+        BlendRequest::new()
+            .edge(rim.clone(), spec)
+            .build(m, s, T)
             .unwrap()
             .shape
     });
@@ -241,7 +243,9 @@ fn a_periodic_pad_rounds_its_top_edge() {
     let r = 0.5;
     let quarter = 1.0 - core::f64::consts::FRAC_PI_4;
     let (before, v) = after(|m, s, rim, _, _| {
-        fillet_edges(m, s, std::slice::from_ref(rim), r, T)
+        BlendRequest::new()
+            .round(std::slice::from_ref(rim).iter().cloned(), r)
+            .build(m, s, T)
             .unwrap()
             .shape
     });

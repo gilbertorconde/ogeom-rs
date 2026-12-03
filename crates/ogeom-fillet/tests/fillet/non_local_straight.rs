@@ -1,10 +1,6 @@
 //! A straight round along a cylinder's ruling reaching a face it does not
 //! end at, through the blend engine's one boolean (ADR 0001, M5a and M5c):
 //! the strip closed into its tool, capped on its end faces, and cut.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -52,8 +48,10 @@ fn a_flat_drum_s_straight_edge_rounds_past_a_hole_within_its_spandrel() {
                 && (h.z - l.z - 10.0).abs() < 1e-5
         })
         .expect("the straight edge at (3, 4)");
-    let built =
-        ogeom_fillet::fillet_edges(&mut m, &s, std::slice::from_ref(&edge), 2.0, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .round(std::slice::from_ref(&edge).iter().cloned(), 2.0)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let r2 = 2.0_f64.sqrt();

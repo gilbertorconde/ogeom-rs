@@ -1,13 +1,9 @@
 //! Chamfers on the rims where a plane meets a sphere, in all three
 //! spellings, against Pappus.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -150,7 +146,13 @@ fn flat_chamfered(spec: impl Fn(&Shape, &Shape) -> Chamfer) -> f64 {
         .iter()
         .map(|(e, flat, wall)| (e.clone(), spec(flat, wall)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     for (rim, _, _) in &found {
@@ -294,7 +296,13 @@ fn a_pocket_rim_chamfers_to_the_revolved_section() {
         .iter()
         .map(|(e, _, _)| (e.clone(), Chamfer::Symmetric(d)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(rims(&m, &built.shape).is_empty(), "no rim left");
@@ -328,7 +336,13 @@ fn hole_chamfered(spec: &dyn Fn(&Shape, &Shape) -> Chamfer) -> (f64, f64) {
         .iter()
         .map(|(e, flat, wall)| (e.clone(), spec(flat, wall)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     for (rim, _, _) in &found {
@@ -477,7 +491,13 @@ fn a_thin_zone_s_rim_bevels_consume_the_sphere_and_meet_in_a_ridge() {
     }
     let want = vol(&o, &want);
     for asked in [&specs, &back] {
-        let built = chamfer_edges_with(&mut m, &s, asked, T).unwrap();
+        let built = asked
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         for sphere in &spheres {
@@ -584,7 +604,13 @@ fn a_tilted_zone_s_rim_bevels_consume_the_sphere_and_meet_on_their_section() {
     }
     let want = vol(&o, &want);
     for asked in [&specs, &back] {
-        let built = chamfer_edges_with(&mut m, &s, asked, T).unwrap();
+        let built = asked
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         for sphere in &spheres {
@@ -634,7 +660,13 @@ fn a_zone_s_rim_rolls_over_the_sphere_onto_the_far_flat() {
         .iter()
         .map(|(e, _, _)| (e.clone(), Chamfer::Symmetric(d)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let rim = 24.0_f64.sqrt();
@@ -686,7 +718,13 @@ fn a_bored_sphere_s_rim_bevel_runs_into_the_bore() {
         .iter()
         .map(|(e, _, _)| (e.clone(), Chamfer::Symmetric(d)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let rim = 21.0_f64.sqrt();
@@ -725,7 +763,13 @@ fn a_sphere_rim_s_arcs_asked_apart_step_at_their_joints() {
         .zip(&ds)
         .map(|((e, _, _), d)| (e.clone(), Chamfer::Symmetric(*d)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let tau = core::f64::consts::TAU;

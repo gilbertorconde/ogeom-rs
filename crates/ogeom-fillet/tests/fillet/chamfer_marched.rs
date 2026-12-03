@@ -1,13 +1,9 @@
 //! Chamfers on edges only the marching machinery seats: a bore's rim on a
 //! drum.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_geom::Curve3d as _;
 use ogeom_geom::Surface as _;
 use ogeom_math::{Direction, Frame, Point, Vector};
@@ -161,7 +157,13 @@ fn bore_contacts(
         .iter()
         .map(|e| (e.clone(), spec(&drum, &bore)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     for e in &rims {

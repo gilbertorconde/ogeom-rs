@@ -1,12 +1,8 @@
 //! Rounds and bevels in one request, closed as one corner where they meet.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Blend, Chamfer, ChamferCorner, blend_edges};
+use ogeom_fillet::{BlendRequest, BlendSection, Chamfer, ChamferCorner};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -51,15 +47,15 @@ fn corner(m: &mut Model) -> (Shape, [Shape; 3]) {
 
 /// The request on the box corner, `kinds[i]` for the edge along axis `i`:
 /// a bevel `Symmetric(2)`, a round of 2, or none; in `order`.
-fn request(e: &[Shape; 3], kinds: [usize; 3], order: [usize; 3]) -> Vec<(Shape, Blend)> {
+fn request(e: &[Shape; 3], kinds: [usize; 3], order: [usize; 3]) -> Vec<(Shape, BlendSection)> {
     order
         .iter()
         .filter(|&&i| kinds[i] != 2)
         .map(|&i| {
             let blend = if kinds[i] == 0 {
-                Blend::Chamfer(Chamfer::Symmetric(2.0))
+                BlendSection::Chamfer(Chamfer::Symmetric(2.0))
             } else {
-                Blend::Round(2.0)
+                BlendSection::Round(2.0)
             };
             (e[i].clone(), blend)
         })
@@ -91,14 +87,24 @@ fn is_the_bevels_then_the_rounds(kinds: [usize; 3]) {
         .filter(|&i| kinds[i] == 0)
         .map(|i| (se[i].clone(), Chamfer::Symmetric(2.0)))
         .collect();
-    let beveled =
-        ogeom_fillet::chamfer_edges_cornered(&mut s, &sb, &bevels, ChamferCorner::Point, T)
-            .unwrap();
+    let beveled = bevels
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut s, &sb, T)
+        .unwrap();
     let rounds: Vec<(Shape, f64)> = (0..3)
         .filter(|&i| kinds[i] == 1)
         .map(|i| (beveled.history.trace(&se[i])[0].clone(), 2.0))
         .collect();
-    let separate = ogeom_fillet::fillet_edges_with(&mut s, &beveled.shape, &rounds, T)
+    let separate = rounds
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(&mut s, &beveled.shape, T)
         .unwrap_or_else(|e| panic!("{kinds:?}: the rounds on the bevels: {e}"));
     let want = (
         vol(&s, &separate.shape).to_bits(),
@@ -114,14 +120,14 @@ fn is_the_bevels_then_the_rounds(kinds: [usize; 3]) {
     ] {
         let mut m = Model::new();
         let (b, e) = corner(&mut m);
-        let r = blend_edges(
-            &mut m,
-            &b,
-            &request(&e, kinds, order),
-            ChamferCorner::Point,
-            T,
-        )
-        .unwrap_or_else(|why| panic!("{kinds:?} {order:?}: {why}"));
+        let r = request(&e, kinds, order)
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &b, T)
+            .unwrap_or_else(|why| panic!("{kinds:?} {order:?}: {why}"));
         let found = ogeom_algo::check(&m, &r.shape, T).unwrap();
         assert!(
             found.is_valid(),
@@ -167,15 +173,21 @@ fn a_request_of_one_kind_is_that_kind_s_own_call() {
     let (b, e) = corner(&mut m);
     let mut plain = m.clone();
     let rounds: Vec<(Shape, f64)> = e.iter().map(|x| (x.clone(), 2.0)).collect();
-    let own = ogeom_fillet::fillet_edges_with(&mut plain, &b, &rounds, T).unwrap();
-    let blended = blend_edges(
-        &mut m,
-        &b,
-        &request(&e, [1, 1, 1], [0, 1, 2]),
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
+    let own = rounds
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+        })
+        .build(&mut plain, &b, T)
+        .unwrap();
+    let blended = request(&e, [1, 1, 1], [0, 1, 2])
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &b, T)
+        .unwrap();
     assert_eq!(
         vol(&plain, &own.shape).to_bits(),
         vol(&m, &blended.shape).to_bits()
@@ -189,17 +201,22 @@ fn a_request_of_one_kind_is_that_kind_s_own_call() {
         .iter()
         .map(|x| (x.clone(), Chamfer::Symmetric(2.0)))
         .collect();
-    let own =
-        ogeom_fillet::chamfer_edges_cornered(&mut plain, &b, &bevels, ChamferCorner::Facet, T)
-            .unwrap();
-    let blended = blend_edges(
-        &mut m,
-        &b,
-        &request(&e, [0, 0, 0], [0, 1, 2]),
-        ChamferCorner::Facet,
-        T,
-    )
-    .unwrap();
+    let own = bevels
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut plain, &b, T)
+        .unwrap();
+    let blended = request(&e, [0, 0, 0], [0, 1, 2])
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &b, T)
+        .unwrap();
     assert_eq!(
         vol(&plain, &own.shape).to_bits(),
         vol(&m, &blended.shape).to_bits()
@@ -226,27 +243,21 @@ fn a_round_and_a_bevel_that_do_not_meet_are_their_own_calls_in_turn() {
     let (b, e) = corner(&mut m);
     let far = edge_at(&m, &b, Point::new(10.0, 20.0, 10.0));
     let mut plain = m.clone();
-    let beveled = ogeom_fillet::chamfer_edges_with(
-        &mut plain,
-        &b,
-        &[(e[0].clone(), Chamfer::Symmetric(2.0))],
-        T,
-    )
-    .unwrap();
+    let beveled = ogeom_fillet::BlendRequest::new()
+        .edge(e[0].clone(), Chamfer::Symmetric(2.0))
+        .build(&mut plain, &b, T)
+        .unwrap();
     let traced = beveled.history.trace(&far)[0].clone();
-    let own =
-        ogeom_fillet::fillet_edges_with(&mut plain, &beveled.shape, &[(traced, 2.0)], T).unwrap();
-    let blended = blend_edges(
-        &mut m,
-        &b,
-        &[
-            (far.clone(), Blend::Round(2.0)),
-            (e[0].clone(), Blend::Chamfer(Chamfer::Symmetric(2.0))),
-        ],
-        ChamferCorner::Point,
-        T,
-    )
-    .unwrap();
+    let own = ogeom_fillet::BlendRequest::new()
+        .edge(traced, ogeom_fillet::BlendSection::Round(2.0))
+        .build(&mut plain, &beveled.shape, T)
+        .unwrap();
+    let blended = BlendRequest::new()
+        .edge(far.clone(), BlendSection::Round(2.0))
+        .edge(e[0].clone(), BlendSection::Chamfer(Chamfer::Symmetric(2.0)))
+        .chamfer_corner(ChamferCorner::Point)
+        .build(&mut m, &b, T)
+        .unwrap();
     assert_eq!(
         vol(&plain, &own.shape).to_bits(),
         vol(&m, &blended.shape).to_bits()

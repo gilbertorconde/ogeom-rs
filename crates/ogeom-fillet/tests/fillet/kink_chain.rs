@@ -1,17 +1,13 @@
 //! Tangent chains (ADR 0001, amendments "tangent chains stop at a kink"
 //! and "tangent chains through fading creases"): which edges a pick runs
 //! on to, and what a round ending at a kink takes.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
 use ogeom_fillet::{
-    ChainRules, TANGENT_CHAIN_ANGLE, fillet_edges, tangent_chain, tangent_chain_with,
+    BlendRequest, ChainRules, TANGENT_CHAIN_ANGLE, tangent_chain, tangent_chain_with,
 };
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Circle, Direction, Frame, Plane, Point, Vector};
@@ -139,7 +135,9 @@ fn a_rounded_outline_s_side_brings_its_whole_loop() {
         .iter()
         .map(|&(x, y)| edge_near(&m, &block, Point::new(x, y, 5.0)))
         .collect();
-    let rounded = fillet_edges(&mut m, &block, &uprights, 4.0, T)
+    let rounded = BlendRequest::new()
+        .round(uprights.iter().cloned(), 4.0)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let side = edge_near(&m, &rounded, Point::new(15.0, 0.0, 10.0));
@@ -179,7 +177,10 @@ fn a_round_ending_at_a_kink_runs_on_until_the_turned_front_trims_it() {
         let mut m = Model::new();
         let (s, first, _) = kinked(&mut m, kink, far);
         let before = volume(&m, &s);
-        let built = fillet_edges(&mut m, &s, &[first], 1.0, T).unwrap();
+        let built = BlendRequest::new()
+            .round([first.clone()], 1.0)
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{degrees}°, {far}: {:?}", found.problems);
         let reach = ((far - 20.0) * kink.tan()).min(1.0);
@@ -204,7 +205,10 @@ fn a_tangent_pick_at_a_four_degree_kink_rounds_its_first_edge_alone() {
     let chain = tangent_chain(&m, &s, &[first], TANGENT_CHAIN_ANGLE, T).unwrap();
     assert_eq!(chain.len(), 1);
     let before = volume(&m, &s);
-    let built = fillet_edges(&mut m, &s, &chain, 1.0, T).unwrap();
+    let built = BlendRequest::new()
+        .round(chain.iter().cloned(), 1.0)
+        .build(&mut m, &s, T)
+        .unwrap();
     let want = 20.0 * (1.0 - PI / 4.0) + (5.0 / 6.0 - PI / 4.0) / kink.tan();
     assert!((want - 4.977542).abs() < 5e-7, "{want}");
     let got = before - volume(&m, &built.shape);

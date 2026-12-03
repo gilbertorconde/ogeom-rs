@@ -1,9 +1,5 @@
 //! A convex and a concave round meeting at one vertex: the L-bracket's
 //! front edge at its re-entrant edge, (5, 0, 5).
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -106,7 +102,9 @@ fn two_edges_in_either_order(radius: f64) {
         } else {
             vec![front, crease]
         };
-        let rounded = ogeom_fillet::fillet_edges(&mut m, &l, &edges, radius, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), radius)
+            .build(&mut m, &l, T)
             .unwrap_or_else(|e| panic!("flip {flip}: {e}"))
             .shape;
         let diagnosis = ogeom_algo::check(&m, &rounded, T).unwrap();
@@ -200,7 +198,9 @@ fn three_rounds_of_both_kinds_at_a_vertex_close_one_corner_whatever_the_order() 
         let l = bracket(&mut m);
         let edges = corner_edges(&m, &l);
         let asked: Vec<Shape> = order.iter().map(|&k| edges[k].clone()).collect();
-        let rounded = ogeom_fillet::fillet_edges(&mut m, &l, &asked, 2.0, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(asked.iter().cloned(), 2.0)
+            .build(&mut m, &l, T)
             .unwrap_or_else(|e| panic!("{order:?}: {e}"))
             .shape;
         let diagnosis = ogeom_algo::check(&m, &rounded, T).unwrap();
@@ -314,7 +314,9 @@ fn a_signed_corner_as_wide_as_the_wall_closes_in_either_order() {
                 edges.reverse();
             }
             let what = format!("three {three}, flip {flip}");
-            let rounded = ogeom_fillet::fillet_edges(&mut m, &l, &edges, 3.0, T)
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), 3.0)
+                .build(&mut m, &l, T)
                 .unwrap_or_else(|e| panic!("{what}: {e}"))
                 .shape;
             let diagnosis = ogeom_algo::check(&m, &rounded, T).unwrap();
@@ -482,7 +484,9 @@ fn the_signed_corner_s_patch_is_proved_within_what_the_solid_holds_as_a_fine_mes
         if three {
             edges.push(upright);
         }
-        let rounded = ogeom_fillet::fillet_edges(&mut m, &l, &edges, r, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), r)
+            .build(&mut m, &l, T)
             .unwrap()
             .shape;
         let patches: Vec<Shape> = explore_unique(&m, &rounded, ShapeType::Face)

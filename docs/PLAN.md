@@ -272,7 +272,7 @@ They refuse (`curved_face_blends_refuse_by_name` in `tests/facade/blends.rs`,
   local feet inside it sought from samples of the face, as well as its
   edges.
 
-**An edge round whose ball is wider than a face it rounds.** `fillet_edge`
+**An edge round whose ball is wider than a face it rounds.** A round
 refuses where the ball's contact on one of the edge's faces stands past
 that face's far side at every station: the face is narrower than the
 setback all along the edge (a sliver face where two oblique boxes are
@@ -377,7 +377,7 @@ winding loop is the rail, `pole_leg` in `marched/legs.rs` splits it clear of the
 hole and starts the seam there. When it is the edge, the seam leaves from the
 edge's own vertex and can cross the hole. No measured part builds one.
 
-**Variable radius on chains.** `fillet_edges_variable` rounds a straight
+**Variable radius on chains.** `BlendSection::RoundLaw` rounds a straight
 edge between planes under any law, a closed loop of curved edges marched
 with the law's radius per station, and an open curved edge whose ball runs
 out past its ends: the law is held at the end's radius past each end, so
@@ -397,7 +397,7 @@ the law and buy nothing. A loop joined round one convex turn is opened at
 a straight band built in two halves. A marched band whose crease ends on
 a planar face holding its end section stops at the vertex, capped in that
 face's own plane. A chain turning where marched bands meet is met in
-`fillet_edges`' own rounds, each piece under its window of the law. A straight edge between planes rounded alone whose
+a round request's own rounds, each piece under its window of the law. A straight edge between planes rounded alone whose
 contact runs off a face beside it (a strip beside a groove) is read
 station by station at the law's radius as the constant round reads its
 own, cut off in the open and refused in the material; in a chain joined
@@ -440,7 +440,7 @@ block's corner at setback 5 a face trim stays 1.6e-3 rad from tangent at
 patch as N quads from the sides' midpoints to a centre fitted by
 `fit_network` so tangency holds exactly, vertices where a curved face
 meets or the planes share no tangent ball. Setbacks are asked through
-`fillet_edges`' corners with `fillet_edges_cornered`. `fillet_edges_with` closes corners of three
+a round request's corners with `BlendRequest::setback`. A request of several radii closes corners of three
 different radii with the same patch. The patch of a convex corner is held
 within the vertex's planes. Where the freely fitted patch strays past a
 plane, it is held inside it at the points it strayed and fitted again
@@ -475,7 +475,7 @@ the crossing closes such an opening on a convex corner (`sharp.rs`,
 by `fit_network` with its halves of the trims from `Q` held and held across
 the two faces, its normal turning from one face's to the other's along the
 shrunk side, and one `make_filling_n` patch G1 to it, the bands and the
-faces over the rest. `blend_edges` closes a convex corner of one round,
+faces over the rest. A mixed request closes a convex corner of one round,
 one bevel and one edge left sharp the same way (`close_sharp_corner`): the
 sharp edge cut as far out as the farther band, and the rest meeting the
 bevel's end and the trims from it in position only, as #803's corners do.
@@ -492,21 +492,21 @@ fit target. The patches are fitted held inside that region
 first holds no net), and the arcs of the patch at a sharp edge's point
 are kept inside the convex piece about that edge, so the L-bracket's
 corners close inside it, with or without the sharp edge. Owed: the same
-through `fillet_edges`' own corners; signed corners of more than three
+through a round request's own corners; signed corners of more than three
 edges or with a curved face, refused by name.
 
-**Asymmetric rounds: what is left (#877).** `fillet_edge_distances` and
-`Blend::RoundDistances` round a straight edge between two planes, a rim
+**Asymmetric rounds: what is left (#877).** `BlendSection::RoundDistances`
+rounds a straight edge between two planes, a rim
 where a cap meets a coaxial cylinder or cone (whole or an arc of it), and
 any crease the march seats, with a different distance onto each face,
-elliptical or conic; `fillet_edge_distances_variable` lets each distance
-vary along a straight edge; `blend_edges` closes a tangent chain of them and
+elliptical or conic; `BlendSection::DistanceLaws` lets each distance
+vary along a straight edge; a mixed request closes a tangent chain of them and
 a convex corner of three planes where they meet each other, rounds and
 bevels. Refused by name until built: distances varying on a rim, a curved
 crease, along a chain or past an end not square to the edge; creases whose
 sections the march does not seat (a straight edge between a flat and a
 drum); concave and mixed corners, which close on `make_filling_n_region`,
-and a corner with an edge left sharp; and `largest_fillet_distances` on a
+and a corner with an edge left sharp; and the largest-size reading on a
 curved crease.
 
 ### Construction and exchange

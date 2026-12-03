@@ -3,10 +3,6 @@
 //! void refused by name), a compound of solids (each rounded alone), a
 //! solid with placed shapes (rounded baked, its history carried back); and
 //! the shelf's two negatives refused by the engine itself, by name.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::FRAC_PI_4;
@@ -81,7 +77,9 @@ fn a_round_reaching_into_a_void_is_refused_by_name() {
         .iter()
         .map(|e| drilled.history.trace(e)[0].clone())
         .collect();
-    let refusal = ogeom_fillet::fillet_edges(&mut model, &drilled.shape, &edges, 3.0, T)
+    let refusal = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 3.0)
+        .build(&mut model, &drilled.shape, T)
         .expect_err("refused");
     assert!(
         refusal.to_string().contains("a round reaches into a void"),
@@ -115,8 +113,10 @@ fn a_round_whose_ball_would_roll_past_its_rim_s_end_is_refused_by_name() {
     let solid = unified.shape;
     let edges = shelf_edge(&model, &solid);
     assert_eq!(edges.len(), 1);
-    let refusal =
-        ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 3.0, T).expect_err("refused");
+    let refusal = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 3.0)
+        .build(&mut model, &solid, T)
+        .expect_err("refused");
     assert!(
         refusal.to_string().contains("roll past a vertex"),
         "{refusal}"
@@ -145,7 +145,10 @@ fn a_solid_with_a_void_the_round_does_not_reach_keeps_it() {
     assert_eq!(edges.len(), 1);
     let before = volume(&model, &shape);
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::fillet_edges(&mut model, &shape, &edges, 1.0, T).unwrap()
+        ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .build(&mut model, &shape, T)
+            .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "built with no boolean");
     let check = ogeom_algo::check(&model, &built.shape, T).unwrap();
@@ -181,7 +184,10 @@ fn a_compound_s_solids_round_each_alone() {
     }));
     assert_eq!(edges.len(), 2);
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::fillet_edges(&mut model, &both, &edges, 1.0, T).unwrap()
+        ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .build(&mut model, &both, T)
+            .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "built with no boolean");
     let parts = model.children_of(&built.shape).unwrap();
@@ -251,7 +257,10 @@ fn a_prism_s_placed_far_cap_rounds_baked() {
     });
     assert_eq!(edges.len(), 1);
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::fillet_edges(&mut model, &prism, &edges, 1.0, T).unwrap()
+        ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .build(&mut model, &prism, T)
+            .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "built with no boolean");
     let check = ogeom_algo::check(&model, &built.shape, T).unwrap();

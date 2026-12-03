@@ -1,14 +1,10 @@
 //! Chamfers on the rims where a plane square to a torus's axis meets the
 //! torus, in all three spellings, against Pappus.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{PI, TAU};
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -160,7 +156,13 @@ fn lost(spec: impl Fn(&Shape, &Shape) -> Chamfer) -> f64 {
         .iter()
         .map(|(e, flat, tube, _)| (e.clone(), spec(flat, tube)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(rims(&m, &built.shape).is_empty(), "a rim left");
@@ -254,7 +256,13 @@ fn a_torus_rim_s_arcs_asked_apart_step_at_their_joints() {
         .zip(&ds)
         .map(|(e, d)| (e.clone(), Chamfer::Symmetric(*d)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let want: f64 = outer

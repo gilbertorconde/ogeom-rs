@@ -1,10 +1,6 @@
 //! A cone meeting a plane along a ruling, rounded through the engine: the
 //! ball's centre runs on the conic the plane's and the cone's offsets cut,
 //! with no closed form, so the strip is fitted through its exact sections.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -98,7 +94,10 @@ fn a_half_cone_s_rulings_round_on_their_exact_sections() {
             rulings.reverse();
         }
         let (built, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edges(&mut model, &half, &rulings, r, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round(rulings.iter().cloned(), r)
+                .build(&mut model, &half, T)
+                .unwrap()
         });
         assert_eq!(work.face_pairs, 0, "built with no boolean");
         let check = ogeom_algo::check(&model, &built.shape, T).unwrap();

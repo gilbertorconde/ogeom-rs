@@ -1,8 +1,4 @@
 //! The solid offset and the shells cut from it.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -181,7 +177,9 @@ fn filleted_box(model: &mut ogeom_topo::Model) -> ogeom_topo::Shape {
                 })
         })
         .expect("the box has that edge");
-    ogeom_fillet::fillet_edge(model, &block.shape, &edge, 0.5, T)
+    ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], 0.5)
+        .build(model, &block.shape, T)
         .unwrap()
         .shape
 }
@@ -298,7 +296,9 @@ fn a_rim_filleted_cylinder_offsets_with_its_toroidal_band() {
                 })
         })
         .expect("the drum has its top rim");
-    let part = ogeom_fillet::fillet_edge(&mut model, &drum.shape, &rim, blend, T)
+    let part = ogeom_fillet::BlendRequest::new()
+        .round([rim.clone()], blend)
+        .build(&mut model, &drum.shape, T)
         .unwrap()
         .shape;
 
@@ -533,7 +533,9 @@ fn rounded_cube(model: &mut ogeom_topo::Model) -> ogeom_topo::Shape {
         .unwrap()
         .shape;
     let edges = ogeom_topo::explore_unique(model, &block, ShapeType::Edge).unwrap();
-    ogeom_fillet::fillet_edges(model, &block, &edges, 2.0, T)
+    ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(model, &block, T)
         .unwrap()
         .shape
 }

@@ -1,9 +1,5 @@
 //! Rounds whose ball changes walls off the chain's vertex (ADR 0001,
 //! amendment "a ball changing walls off the vertex").
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 /// The free-ball reference for a concave foot loop round a convex wall,
@@ -732,7 +728,7 @@ mod reference {
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{FilletCorner, fillet_edges, fillet_edges_corner};
+use ogeom_fillet::{BlendRequest, FilletCorner};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry, Transformable as _};
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -1009,7 +1005,10 @@ fn a_half_frustum_s_upright_bands_join_their_walls_g1() {
     let mut m = Model::new();
     let s = half_frustum(&mut m);
     let uprights = frustum_uprights(&m, &s);
-    let up = fillet_edges(&mut m, &s, &uprights, 1.0, T).unwrap();
+    let up = BlendRequest::new()
+        .round(uprights.iter().cloned(), 1.0)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &up.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let made: Vec<Shape> = uprights
@@ -1040,14 +1039,20 @@ fn a_half_frustum_s_foot_rounds_through_its_pipe_corners() {
     let mut m = Model::new();
     let s = half_frustum(&mut m);
     let uprights = frustum_uprights(&m, &s);
-    let up = fillet_edges(&mut m, &s, &uprights, 1.0, T).unwrap();
+    let up = BlendRequest::new()
+        .round(uprights.iter().cloned(), 1.0)
+        .build(&mut m, &s, T)
+        .unwrap();
     let before = volume(&m, &up.shape);
     let foot = foot_loop(&m, &up.shape, 4.0, 20.0);
     assert_eq!(foot.len(), 4);
     let mut first: Option<f64> = None;
     for order in [foot.clone(), foot.iter().rev().cloned().collect()] {
         let mut rounded = m.clone();
-        let built = fillet_edges(&mut rounded, &up.shape, &order, 1.0, T).unwrap();
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), 1.0)
+            .build(&mut rounded, &up.shape, T)
+            .unwrap();
         let found = ogeom_algo::check(&rounded, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         let fill = volume(&rounded, &built.shape) - before;
@@ -1077,8 +1082,11 @@ fn a_half_frustum_s_foot_rounds_through_its_pipe_corners() {
     asked.extend(uprights);
     for order in [asked.clone(), asked.iter().rev().cloned().collect()] {
         let mut rolled = m.clone();
-        let built =
-            fillet_edges_corner(&mut rolled, &s, &order, 1.0, FilletCorner::Rolling, T).unwrap();
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), 1.0)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut rolled, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&rolled, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         let got = volume(&rolled, &built.shape);
@@ -1090,7 +1098,9 @@ fn a_half_frustum_s_foot_rounds_through_its_pipe_corners() {
 /// changes walls off its section by a distance reading `by`.
 fn refused_off_vertex(m: &Model, s: &Shape, edges: &[Shape], r: f64, by: &str) {
     for order in [edges.to_vec(), edges.iter().rev().cloned().collect()] {
-        let got = fillet_edges(&mut m.clone(), s, &order, r, T)
+        let got = BlendRequest::new()
+            .round(order.iter().cloned(), r)
+            .build(&mut m.clone(), s, T)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1139,7 +1149,10 @@ fn a_half_frustum_s_top_loop_rounds_through_its_pipe_corners() {
     let mut m = Model::new();
     let s = half_frustum(&mut m);
     let uprights = frustum_uprights(&m, &s);
-    let up = fillet_edges(&mut m, &s, &uprights, 1.0, T).unwrap();
+    let up = BlendRequest::new()
+        .round(uprights.iter().cloned(), 1.0)
+        .build(&mut m, &s, T)
+        .unwrap();
     let before = volume(&m, &up.shape);
     let top = foot_loop(&m, &up.shape, 10.0, 20.0);
     assert_eq!(top.len(), 4);
@@ -1147,8 +1160,11 @@ fn a_half_frustum_s_top_loop_rounds_through_its_pipe_corners() {
     for order in [top.clone(), top.iter().rev().cloned().collect()] {
         for corner in [FilletCorner::Setback, FilletCorner::Rolling] {
             let mut rounded = m.clone();
-            let built =
-                fillet_edges_corner(&mut rounded, &up.shape, &order, 0.5, corner, T).unwrap();
+            let built = BlendRequest::new()
+                .round(order.iter().cloned(), 0.5)
+                .round_corner(corner)
+                .build(&mut rounded, &up.shape, T)
+                .unwrap();
             let found = ogeom_algo::check(&rounded, &built.shape, T).unwrap();
             assert!(found.is_valid(), "{:?}", found.problems);
             let taken = before - volume(&rounded, &built.shape);
@@ -1242,7 +1258,10 @@ fn half_cylinder_with_rounded_ends(m: &mut Model) -> (Shape, Shape, Vec<Shape>) 
         })
         .collect();
     assert_eq!(arcs.len(), 4);
-    let up = fillet_edges(m, &s, &arcs, 1.0, T).unwrap();
+    let up = BlendRequest::new()
+        .round(arcs.iter().cloned(), 1.0)
+        .build(m, &s, T)
+        .unwrap();
     let foot = foot_loop(m, &up.shape, 6.0, 20.0);
     assert_eq!(foot.len(), 8);
     (s, up.shape, foot)
@@ -1265,7 +1284,10 @@ fn a_half_cylinder_s_foot_rounds_through_its_pipe_corners() {
     let mut first: Option<f64> = None;
     for order in [foot.clone(), foot.iter().rev().cloned().collect()] {
         let mut rounded = m.clone();
-        let built = fillet_edges(&mut rounded, &up, &order, 1.0, T).unwrap();
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), 1.0)
+            .build(&mut rounded, &up, T)
+            .unwrap();
         let found = ogeom_algo::check(&rounded, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         let fill = volume(&rounded, &built.shape) - before;
@@ -1297,7 +1319,10 @@ fn a_half_cylinder_on_a_plate_rolls_in_one_request() {
     let mut m = Model::new();
     let (s, up, foot) = half_cylinder_with_rounded_ends(&mut m);
     let mut two = m.clone();
-    let built = fillet_edges(&mut two, &up, &foot, 1.0, T).unwrap();
+    let built = BlendRequest::new()
+        .round(foot.iter().cloned(), 1.0)
+        .build(&mut two, &up, T)
+        .unwrap();
     let want = volume(&two, &built.shape);
     let asked: Vec<Shape> = explore_unique(&m, &s, ShapeType::Edge)
         .unwrap()
@@ -1314,8 +1339,11 @@ fn a_half_cylinder_on_a_plate_rolls_in_one_request() {
     assert_eq!(asked.len(), 8);
     for order in [asked.clone(), asked.iter().rev().cloned().collect()] {
         let mut rolled = m.clone();
-        let built =
-            fillet_edges_corner(&mut rolled, &s, &order, 1.0, FilletCorner::Rolling, T).unwrap();
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), 1.0)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut rolled, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&rolled, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         let got = volume(&rolled, &built.shape);
@@ -1363,11 +1391,15 @@ fn rib_under_drum(m: &mut Model) -> Shape {
 /// bands' feet and the two arcs of its top.
 fn rib_with_rounded_top(m: &mut Model) -> (Shape, Shape, Vec<Shape>) {
     let s = rib_under_drum(m);
-    let tops = vec![
+    let tops = [
         edge_near(m, &s, Point::new(18.0, 11.0, 8.0)),
         edge_near(m, &s, Point::new(18.0, 9.0, 8.0)),
     ];
-    let up = fillet_edges(m, &s, &tops, 0.5, T).unwrap().shape;
+    let up = BlendRequest::new()
+        .round(tops.iter().cloned(), 0.5)
+        .build(m, &s, T)
+        .unwrap()
+        .shape;
     let chain: Vec<Shape> = explore_unique(m, &up, ShapeType::Edge)
         .unwrap()
         .into_iter()
@@ -1514,7 +1546,10 @@ fn a_rib_under_a_drum_s_top_rounds_through_its_pipe_corners() {
         let mut first: Option<f64> = None;
         for order in [chain.clone(), chain.iter().rev().cloned().collect()] {
             let mut rounded = m.clone();
-            let built = fillet_edges(&mut rounded, &up, &order, r, T).unwrap();
+            let built = BlendRequest::new()
+                .round(order.iter().cloned(), r)
+                .build(&mut rounded, &up, T)
+                .unwrap();
             let found = ogeom_algo::check(&rounded, &built.shape, T).unwrap();
             assert!(found.is_valid(), "{:?}", found.problems);
             // Below z = 5 the uprights' fill is their plane section, down
@@ -1572,7 +1607,10 @@ fn a_rib_under_a_drum_s_top_rolls_in_one_request() {
     let mut m = Model::new();
     let (s, up, chain) = rib_with_rounded_top(&mut m);
     let mut two = m.clone();
-    let built = fillet_edges(&mut two, &up, &chain, 0.5, T).unwrap();
+    let built = BlendRequest::new()
+        .round(chain.iter().cloned(), 0.5)
+        .build(&mut two, &up, T)
+        .unwrap();
     let want = volume(&two, &built.shape);
     let x = 24.0_f64.sqrt() + 10.0;
     let asked: Vec<Shape> = [
@@ -1588,8 +1626,11 @@ fn a_rib_under_a_drum_s_top_rolls_in_one_request() {
     .collect();
     for order in [asked.clone(), asked.iter().rev().cloned().collect()] {
         let mut rolled = m.clone();
-        let built =
-            fillet_edges_corner(&mut rolled, &s, &order, 0.5, FilletCorner::Rolling, T).unwrap();
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), 0.5)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut rolled, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&rolled, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         let got = volume(&rolled, &built.shape);

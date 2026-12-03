@@ -2,10 +2,6 @@
 //! every face shrunk to its setback corners, every bevelled edge a quad,
 //! every vertex of three bevels a facet. Checked against closed forms that
 //! do not share the construction, and against every order of the request.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -234,14 +230,14 @@ fn every_edge_of_a_prismatic_part_chamfers_exactly_in_any_order() {
                 let order = shuffled(specs.len(), seed);
                 let specs: Vec<(Shape, Chamfer)> =
                     order.iter().map(|i| specs[*i].clone()).collect();
-                let built = ogeom_fillet::chamfer_edges_cornered(
-                    &mut m,
-                    &s,
-                    &specs,
-                    ChamferCorner::Facet,
-                    T,
-                )
-                .unwrap_or_else(|err| panic!("{name}, d {d}: {err}"));
+                let built = specs
+                    .iter()
+                    .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                        r.edge(e.clone(), s.clone())
+                    })
+                    .chamfer_corner(ChamferCorner::Facet)
+                    .build(&mut m, &s, T)
+                    .unwrap_or_else(|err| panic!("{name}, d {d}: {err}"));
                 let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
                 assert!(found.is_valid(), "{name}, d {d}: {:?}", found.problems);
                 assert!(!folded(&m, &built.shape), "folded");
@@ -277,8 +273,14 @@ fn the_stepped_bracket_bevels_every_edge_and_closes_every_vertex_with_a_facet() 
     let edges = explore_unique(&m, &s, ShapeType::Edge).unwrap();
     let vertices = explore_unique(&m, &s, ShapeType::Vertex).unwrap();
     let specs = all_edges(&m, &s, 2.0);
-    let built =
-        ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &specs, ChamferCorner::Facet, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &s, T)
+        .unwrap();
     for e in &edges {
         assert_eq!(
             built.history.generated(e).len(),
@@ -326,14 +328,11 @@ fn a_concave_bevel_alone_ends_flush_with_the_side_faces() {
         })
         .unwrap();
     let d = 2.0;
-    let built = ogeom_fillet::chamfer_edges_cornered(
-        &mut m,
-        &s,
-        &[(inside, Chamfer::Symmetric(d))],
-        ChamferCorner::Facet,
-        T,
-    )
-    .unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(inside, Chamfer::Symmetric(d))
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -410,14 +409,14 @@ fn partial_requests_chamfer_to_the_sections_closed_forms() {
                     .into_iter()
                     .map(|e| (e, Chamfer::Symmetric(d)))
                     .collect();
-                let built = ogeom_fillet::chamfer_edges_cornered(
-                    &mut m,
-                    &s,
-                    &specs,
-                    ChamferCorner::Facet,
-                    T,
-                )
-                .unwrap_or_else(|err| panic!("{name}, {case}: {err}"));
+                let built = specs
+                    .iter()
+                    .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                        r.edge(e.clone(), s.clone())
+                    })
+                    .chamfer_corner(ChamferCorner::Facet)
+                    .build(&mut m, &s, T)
+                    .unwrap_or_else(|err| panic!("{name}, {case}: {err}"));
                 let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
                 assert!(found.is_valid(), "{name}, {case}: {:?}", found.problems);
                 assert!(!folded(&m, &built.shape), "folded");
@@ -457,15 +456,25 @@ fn on_a_box_the_setback_chamfer_agrees_with_the_wedge_chamfer_below_three_bevels
                 taken.push((edges[i].clone(), Chamfer::Symmetric(1.5)));
             }
         }
-        let setback =
-            ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &taken, ChamferCorner::Facet, T)
-                .unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        let setback = taken
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .build(&mut m, &s, T)
+            .unwrap_or_else(|err| panic!("seed {seed}: {err}"));
         let found = ogeom_algo::check(&m, &setback.shape, T).unwrap();
         assert!(found.is_valid(), "seed {seed}: {:?}", found.problems);
         assert!(!folded(&m, &setback.shape), "folded");
-        let wedged =
-            ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &taken, ChamferCorner::Point, T)
-                .unwrap_or_else(|err| panic!("seed {seed}, wedges: {err}"));
+        let wedged = taken
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
+            .unwrap_or_else(|err| panic!("seed {seed}, wedges: {err}"));
         let (a, b) = (volume(&m, &setback.shape), volume(&m, &wedged.shape));
         assert!(
             (a - b).abs() <= 1e-6 * b,
@@ -483,7 +492,13 @@ fn a_chamfer_past_what_the_part_holds_is_refused_by_name() {
     let mut m = Model::new();
     let s = prism(&mut m, &profile, length);
     let specs = all_edges(&m, &s, 4.9);
-    let refused = ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &specs, ChamferCorner::Facet, T);
+    let refused = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .build(&mut m, &s, T);
     let Err(why) = refused else {
         panic!("built");
     };
@@ -525,7 +540,13 @@ fn bevels_meeting_at_a_face_s_reflex_corner_mitre_without_a_notch() {
         .map(|e| (e, Chamfer::Symmetric(d)))
         .collect();
     assert_eq!(at_reflex.len(), 2, "the reflex corner's two outline edges");
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &at_reflex, T).unwrap();
+    let built = at_reflex
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -576,7 +597,10 @@ fn the_fused_stepped_bracket_chamfers_as_the_prism_with_its_seams_naming_nothing
         let mut m = Model::new();
         let p = prism(&mut m, &profile, length);
         let prism_edges = explore_unique(&m, &p, ShapeType::Edge).unwrap();
-        let from_prism = ogeom_fillet::chamfer_edges(&mut m, &p, &prism_edges, d, T).unwrap();
+        let from_prism = ogeom_fillet::BlendRequest::new()
+            .chamfer(prism_edges.iter().cloned(), d)
+            .build(&mut m, &p, T)
+            .unwrap();
         let (want_faces, want) = (
             explore_unique(&m, &from_prism.shape, ShapeType::Face)
                 .unwrap()
@@ -600,7 +624,12 @@ fn the_fused_stepped_bracket_chamfers_as_the_prism_with_its_seams_naming_nothing
                 .iter()
                 .map(|i| specs[*i].clone())
                 .collect();
-            let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T)
+            let built = specs
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .build(&mut m, &s, T)
                 .unwrap_or_else(|err| panic!("d {d}, order {seed}: {err}"));
             let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(found.is_valid(), "d {d}: {:?}", found.problems);
@@ -700,14 +729,24 @@ fn a_chamfer_naming_only_seams_leaves_the_solid_as_it_is() {
             explore_unique(m, built, ShapeType::Face).unwrap().len(),
         ) == as_given
     };
-    let alone = ogeom_fillet::chamfer_edge(&mut m, &s, &seams[0], 1.0, T).unwrap();
+    let alone = ogeom_fillet::BlendRequest::new()
+        .chamfer([seams[0].clone()], 1.0)
+        .build(&mut m, &s, T)
+        .unwrap();
     assert!(same(&m, &alone.shape), "a seam alone changed the solid");
     let specs: Vec<(Shape, Chamfer)> = seams
         .iter()
         .map(|e| (e.clone(), Chamfer::Symmetric(1.0)))
         .collect();
     for corner in [ChamferCorner::Facet, ChamferCorner::Point] {
-        let built = ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &specs, corner, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(corner)
+            .build(&mut m, &s, T)
+            .unwrap();
         assert!(
             same(&m, &built.shape),
             "{corner:?}: seams changed the solid"
@@ -749,7 +788,10 @@ fn coplanar_faces_with_the_material_on_opposite_sides_meet_at_a_real_edge() {
         panic!("{} faces on the plane at the line", flat.len());
     };
     assert!(!ogeom_heal::same_domain(&m, top, underside, T).unwrap());
-    let err = ogeom_fillet::chamfer_edge(&mut m, &s, &touching, 1.0, T).unwrap_err();
+    let err = ogeom_fillet::BlendRequest::new()
+        .chamfer([touching.clone()], 1.0)
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(err.to_string().contains("exactly two faces"), "{err}");
 }
 
@@ -917,7 +959,13 @@ fn a_thin_wall_chamfered_on_both_edges_meets_in_a_ridge() {
         // pieces miss this ridge (forced, it takes 0.525 too little), so
         // it must never be routed here (ADR 0001, amendment "M5a").
         let (built, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap()
+            specs
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .build(&mut m, &s, T)
+                .unwrap()
         });
         assert_eq!(work.face_pairs, 0, "built by the rings, not the booleans");
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
@@ -1000,7 +1048,12 @@ fn a_plate_with_a_hole_chamfers_every_edge_exactly_in_any_order() {
                 .iter()
                 .map(|i| specs[*i].clone())
                 .collect();
-            let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T)
+            let built = specs
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .build(&mut m, &s, T)
                 .unwrap_or_else(|err| panic!("d {d}: {err}"));
             let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(found.is_valid(), "d {d}: {:?}", found.problems);
@@ -1050,7 +1103,13 @@ fn a_hole_s_rim_alone_bevels_to_its_closed_form() {
         .map(|e| (e, Chamfer::Symmetric(d)))
         .collect();
     assert_eq!(rim.len(), 4);
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &rim, T).unwrap();
+    let built = rim
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -1110,7 +1169,7 @@ fn box_planes((x, y, z): (f64, f64, f64)) -> Vec<(ogeom_math::Vector, f64)> {
 /// Two bottom edges of a box meeting at a corner beside its sharp upright,
 /// bevelled unequally: the bevels mitre along the line their planes share,
 /// the larger running on over the corner to the side face, with no facet
-/// between them, as `chamfer_edges_with` states. The result is the box cut
+/// between them. The result is the box cut
 /// by both bevels' planes: its volume and its face count, for symmetric
 /// and per-face spellings, either distance the larger.
 #[test]
@@ -1152,7 +1211,13 @@ fn two_unequal_bevels_at_a_convex_corner_mitre_without_a_cap() {
             })
             .collect();
         assert_eq!(specs.len(), 2);
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{front}, {side}: {:?}", found.problems);
         let got = volume(&m, &built.shape);
@@ -1231,7 +1296,12 @@ fn a_plate_bevelled_all_round_past_half_its_thickness_keeps_the_polytope() {
                 .iter()
                 .map(|i| specs[*i].clone())
                 .collect();
-            let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T)
+            let built = specs
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .build(&mut m, &s, T)
                 .unwrap_or_else(|err| panic!("d {d}: {err}"));
             let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(found.is_valid(), "d {d}: {:?}", found.problems);
@@ -1328,7 +1398,13 @@ fn bevels_crossing_on_a_face_at_an_angle_leave_it_the_part_below() {
         .map(|e| (e, Chamfer::Symmetric(d)))
         .collect();
     assert_eq!(specs.len(), 2);
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -1439,7 +1515,13 @@ fn a_frame_bevelled_past_half_its_webs_meets_in_a_mitred_ridge() {
             .iter()
             .map(|i| specs[*i].clone())
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -1513,7 +1595,13 @@ fn an_l_slab_bevelled_past_half_its_legs_turns_its_ridge_at_the_reflex_corner() 
             .iter()
             .map(|i| specs[*i].clone())
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -1655,7 +1743,13 @@ fn chamfered_apex(
         .map(|e| (e, Chamfer::Symmetric(d)))
         .collect();
     assert_eq!(specs.len(), 4);
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -1897,7 +1991,13 @@ fn a_pentagonal_pyramid_s_apex_chamfered_closes_on_one_patch_of_five_sectors() {
             })
             .map(|e| (e, Chamfer::Symmetric(0.5)))
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         volume(&m, &built.shape)
     };
     let oracle = wachspress_apex_volume(&rectangle, Vector::new(0.0, 0.0, 4.0), 0.5, 400);
@@ -1948,7 +2048,13 @@ fn a_pentagonal_pyramid_s_apex_chamfered_closes_on_one_patch_of_five_sectors() {
         .map(|e| (e, Chamfer::Symmetric(d)))
         .collect();
     assert_eq!(specs.len(), 5);
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -2039,7 +2145,12 @@ fn a_swept_prism_with_its_far_cap_placed_chamfers_every_edge_exactly() {
             explore_unique(&m, &s, ShapeType::Vertex).unwrap().len(),
         );
         let specs = all_edges(&m, &s, d);
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T)
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
             .unwrap_or_else(|err| panic!("{name}: {err}"));
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{name}: {:?}", found.problems);
@@ -2083,9 +2194,14 @@ fn a_box_mitred_on_every_edge_keeps_each_corner_s_tetrahedron() {
                 .iter()
                 .map(|i| specs[*i].clone())
                 .collect();
-            let built =
-                ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &specs, ChamferCorner::Point, T)
-                    .unwrap();
+            let built = specs
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ChamferCorner::Point)
+                .build(&mut m, &s, T)
+                .unwrap();
             let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(found.is_valid(), "d {d}: {:?}", found.problems);
             assert!(!folded(&m, &built.shape), "d {d}: folded");
@@ -2132,7 +2248,13 @@ fn a_compound_of_two_solids_chamfers_each_as_alone() {
     let expected_faces = counts(&m, &a) + counts(&m, &b);
     let compound = ogeom_algo::make_compound(&mut m, &[a, b]).unwrap().shape;
     let specs = all_edges(&m, &compound, d);
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &compound, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &compound, T)
+        .unwrap();
     assert_eq!(
         m.kind_of(&built.shape).unwrap(),
         ShapeType::Compound,
@@ -2206,7 +2328,13 @@ fn a_box_with_a_void_chamfers_its_outside_and_keeps_the_void() {
         .into_iter()
         .map(|edge| (edge, Chamfer::Symmetric(d)))
         .collect();
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert_eq!(
@@ -2324,9 +2452,14 @@ fn every_edge_of_a_prismatic_part_mitres_to_its_bevels_shared_points() {
             explore_unique(&m, &s, ShapeType::Edge).unwrap().len(),
         );
         let specs = all_edges(&m, &s, d);
-        let built =
-            ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &specs, ChamferCorner::Point, T)
-                .unwrap_or_else(|err| panic!("{name}: {err}"));
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{name}: {:?}", found.problems);
         assert!(!folded(&m, &built.shape), "{name}: folded");
@@ -2377,7 +2510,13 @@ fn a_void_s_own_edges_chamfer_as_the_void_block_would_alone() {
             .map(|e| (e, Chamfer::Symmetric(d)))
             .collect();
         assert_eq!(specs.len(), if outer_too { 24 } else { 12 });
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{outer_too}: {:?}", found.problems);
         assert_eq!(
@@ -2480,9 +2619,14 @@ fn a_leaning_pyramid_s_apex_mitres_where_its_four_bevels_share_no_point() {
     assert_eq!(specs.len(), 4);
     let back: Vec<(Shape, Chamfer)> = specs.iter().rev().cloned().collect();
     for asked in [&specs, &back] {
-        let built =
-            ogeom_fillet::chamfer_edges_cornered(&mut m, &s, asked, ChamferCorner::Point, T)
-                .unwrap();
+        let built = asked
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -2662,7 +2806,13 @@ fn three_bevels_and_a_sharp_edge_at_the_apex(drilled: bool) {
         })
         .collect();
     assert_eq!(specs.len(), 3);
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -2753,7 +2903,10 @@ fn an_inexact_box_s_top_edges_chamfer_through_the_engine() {
         })
         .collect();
     assert_eq!(top.len(), 4);
-    let built = ogeom_fillet::chamfer_edges(&mut m, &s, &top, d, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(top.iter().cloned(), d)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert_eq!(
@@ -2837,7 +2990,13 @@ fn pieces_of_one_edge_asked_with_different_chamfers_step_between_them() {
         .iter()
         .map(|e| (e.clone(), Chamfer::Symmetric(0.5)))
         .collect();
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &alike, T).unwrap();
+    let built = alike
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let want = 20.0 * 6.0 * 4.0 - 0.5 * 0.5 / 2.0 * 20.0;
@@ -2875,7 +3034,13 @@ fn pieces_of_one_edge_asked_with_different_chamfers_step_between_them() {
         let want = 480.0 - 10.0 * (a_first + a_second);
         let back: Vec<(Shape, Chamfer)> = apart.iter().rev().cloned().collect();
         for asked in [&apart, &back] {
-            let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, asked, T).unwrap();
+            let built = asked
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .build(&mut m, &s, T)
+                .unwrap();
             let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(found.is_valid(), "{:?}", found.problems);
             assert!(!folded(&m, &built.shape), "folded");
@@ -2918,7 +3083,13 @@ fn a_solid_with_an_edge_four_faces_bound_is_refused_by_name() {
         .map(|e| (e, Chamfer::Symmetric(0.1)))
         .collect();
     assert_eq!(far.len(), 1);
-    let refused = ogeom_fillet::chamfer_edges_with(&mut m, &s, &far, T).unwrap_err();
+    let refused = far
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap_err();
     assert!(refused.to_string().contains("degenerate"), "{refused}");
 }
 
@@ -3005,7 +3176,12 @@ fn a_solid_whose_faces_close_twice_round_a_vertex_is_refused_by_name() {
         .map(|e| (e, Chamfer::Symmetric(0.1)))
         .collect();
     assert_eq!(far.len(), 1);
-    let refused = ogeom_fillet::chamfer_edges_with(&mut m, &s, &far, T);
+    let refused = far
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T);
     assert!(
         matches!(&refused, Err(e) if e.to_string().contains("more than once")),
         "{solids} solids: {:?}",
@@ -3025,9 +3201,10 @@ fn a_compound_holding_a_face_is_refused_by_name() {
         .unwrap()
         .shape;
     let edge = explore_unique(&m, &a, ShapeType::Edge).unwrap()[0].clone();
-    let refused =
-        ogeom_fillet::chamfer_edges_with(&mut m, &both, &[(edge, Chamfer::Symmetric(0.2))], T)
-            .unwrap_err();
+    let refused = ogeom_fillet::BlendRequest::new()
+        .edge(edge, Chamfer::Symmetric(0.2))
+        .build(&mut m, &both, T)
+        .unwrap_err();
     assert!(
         refused.to_string().contains("other than solids"),
         "{refused}"
@@ -3142,7 +3319,13 @@ fn a_consumed_face_round_a_hole_that_is_not_convex_loses_its_sides_bands() {
         .sum();
     let want = solid - taken;
     for asked in [&top, &back] {
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, asked, T).unwrap();
+        let built = asked
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -3249,7 +3432,13 @@ fn two_bevels_running_on_in_one_line_leaving_their_fronts_apart_end_on_the_step(
         - vol(&[&box_part, &[past(first)]])
         - vol(&[&wedge_planes, &[past(second)]]);
     for asked in [&front, &back] {
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, asked, T).unwrap();
+        let built = asked
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -3302,7 +3491,13 @@ fn two_bevels_running_on_in_one_line_leaving_their_fronts_apart_end_on_the_step(
         let back: Vec<(Shape, Chamfer)> = asked.iter().rev().cloned().collect();
         for asked in [&asked, &back] {
             let (built, work) = ogeom_bool::work::counted(|| {
-                ogeom_fillet::chamfer_edges_with(&mut m, &s, asked, T).unwrap()
+                asked
+                    .iter()
+                    .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                        r.edge(e.clone(), s.clone())
+                    })
+                    .build(&mut m, &s, T)
+                    .unwrap()
             });
             let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
             assert!(found.is_valid(), "{:?}", found.problems);
@@ -3406,7 +3601,13 @@ fn an_l_slab_s_reflex_corner_beside_a_sharp_edge_ends_its_bevel_on_that_wall() {
             .iter()
             .map(|i| specs[*i].clone())
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -3455,7 +3656,13 @@ fn a_bevel_reaching_under_a_block_on_the_top_goes_through_the_one_boolean() {
         .map(|e| (e, Chamfer::Symmetric(2.0)))
         .collect();
     assert_eq!(front.len(), 1, "the plate's top front edge");
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &front, T).unwrap();
+    let built = front
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -3625,7 +3832,13 @@ fn a_frame_whose_hole_is_not_bevelled_all_round_goes_through_the_one_boolean() {
             .iter()
             .map(|i| specs[*i].clone())
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -3684,7 +3897,13 @@ fn a_frame_with_its_hole_s_uprights_chamfered_goes_through_the_one_boolean() {
             .iter()
             .map(|i| specs[*i].clone())
             .collect();
-        let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         assert!(!folded(&m, &built.shape), "folded");
@@ -3738,7 +3957,10 @@ fn a_bevel_past_its_face_rolls_over_as_a_notch() {
         on_other: 3.0,
     };
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::chamfer_edges_with(&mut m, &s, &[(edge.clone(), spec)], T).unwrap()
+        ogeom_fillet::BlendRequest::new()
+            .edge(edge.clone(), spec)
+            .build(&mut m, &s, T)
+            .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "built by the rings");
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
@@ -3778,9 +4000,10 @@ fn a_bevel_reaching_into_a_void_goes_through_the_one_boolean() {
             l.z > 6.0 - 1e-6 && h.y < 1e-6 && h.x - l.x > 19.0
         })
         .unwrap();
-    let built =
-        ogeom_fillet::chamfer_edges_with(&mut m, &s, &[(edge.clone(), Chamfer::Symmetric(3.0))], T)
-            .unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(edge.clone(), Chamfer::Symmetric(3.0))
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -3816,7 +4039,14 @@ fn a_mitred_bevel_reaching_under_a_block_goes_through_the_one_boolean() {
         .collect();
     assert_eq!(front.len(), 1);
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::chamfer_edges_cornered(&mut m, &s, &front, ChamferCorner::Point, T).unwrap()
+        front
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Point)
+            .build(&mut m, &s, T)
+            .unwrap()
     });
     assert!(work.face_pairs > 0, "built by the booleans");
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
@@ -3882,7 +4112,10 @@ fn a_rolling_bevel_ending_at_a_rising_wall_leaves_the_wall() {
         on_face: 1.0,
         on_other: 3.0,
     };
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &[(edge.clone(), spec)], T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(edge.clone(), spec)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let want = 160.0 + 120.0 - 8.0 * 4.0 / 3.0;
@@ -3906,7 +4139,13 @@ fn a_chamfer_wider_than_the_block_s_front_rolls_over_its_foot_as_a_notch() {
     let s = block(&mut m, (0.0, 0.0, 0.0), (20.0, 20.0, 10.0));
     let (edge, _) = front_top(&m, &s, 10.0, (0.0, 20.0));
     let specs = [(edge, Chamfer::Symmetric(12.0))];
-    let built = ogeom_fillet::chamfer_edges_checked(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build_checked(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let got = 4000.0 - volume(&m, &built.shape);
@@ -3931,8 +4170,11 @@ fn a_bevel_running_down_its_front_past_a_floor_is_refused_by_name() {
         on_face: 1.0,
         on_other: 4.0,
     };
-    let refused = ogeom_fillet::chamfer_edges_checked(&mut m, &s, &[(edge, spec)], T).unwrap_err();
-    assert_eq!(refused.edges, vec![0]);
+    let refused = ogeom_fillet::BlendRequest::new()
+        .edge(edge, spec)
+        .build_checked(&mut m, &s, T)
+        .unwrap_err();
+    assert_eq!(refused.culprits, vec![0]);
     assert!(
         refused.error.to_string().contains("below the floor"),
         "{}",
@@ -3979,11 +4221,18 @@ fn a_chamfer_wider_than_the_wall_under_it_is_refused_naming_its_edge() {
             .map(|e| ((*e).clone(), Chamfer::Symmetric(d)))
             .collect::<Vec<_>>()
     };
-    let refused =
-        ogeom_fillet::chamfer_edges_checked(&mut m.clone(), &s, &specs(1.5), T).unwrap_err();
-    assert_eq!(refused.edges, vec![1], "{}", refused.error);
+    let refused = specs(1.5)
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build_checked(&mut m.clone(), &s, T)
+        .unwrap_err();
+    assert_eq!(refused.culprits, vec![1], "{}", refused.error);
     let before = volume(&m, &s);
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &[(wall, Chamfer::Symmetric(1.0))], T)
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(wall, Chamfer::Symmetric(1.0))
+        .build(&mut m, &s, T)
         .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
@@ -4017,7 +4266,10 @@ fn rolling_bevels_meeting_at_a_reflex_corner_take_the_corner_square() {
         })
         .collect();
     assert_eq!(asked.len(), 2, "the reflex corner's two top edges");
-    let built = ogeom_fillet::chamfer_edges(&mut m, &s, &asked, 1.5, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(asked.iter().cloned(), 1.5)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     assert!(!folded(&m, &built.shape), "folded");
@@ -4139,11 +4391,23 @@ fn three_bevels_one_rolling(ledge: bool, boss: bool) {
         (upright.clone(), Chamfer::Symmetric(1.0)),
     ];
     if ledge {
-        let refused = ogeom_fillet::chamfer_edges_checked(&mut m, &s, &specs, T).unwrap_err();
-        assert_eq!(refused.edges, vec![0], "{}", refused.error);
+        let refused = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build_checked(&mut m, &s, T)
+            .unwrap_err();
+        assert_eq!(refused.culprits, vec![0], "{}", refused.error);
         return;
     }
-    let built = ogeom_fillet::chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     // Unit normals: the polytope's volume reads offsets as distances.
@@ -4281,7 +4545,10 @@ fn concave_rolling_bevels_at_reflex_corners_meet_in_their_corner_pieces() {
         })
         .collect();
     assert_eq!(feet.len(), 4, "the box's four foot edges");
-    let built = ogeom_fillet::chamfer_edges(&mut m, &s, &feet, 1.5, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(feet.iter().cloned(), 1.5)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let want = 400.0 + 40.0 + 36.0;
@@ -4366,21 +4633,28 @@ fn a_rolling_corner_of_two_concave_bevels_and_a_convex_one_closes_as_the_rings_c
     let plain = ribbed_slab(&mut m, false);
     let corner = edges_at_point(&m, &plain, v);
     assert_eq!(corner.len(), 3);
-    let rings = ogeom_fillet::chamfer_edges(&mut m, &plain, &corner, d, T)
+    let rings = ogeom_fillet::BlendRequest::new()
+        .chamfer(corner.iter().cloned(), d)
+        .build(&mut m, &plain, T)
         .unwrap()
         .shape;
     let corner_takes = volume(&m, &plain) - volume(&m, &rings);
     // The lip's edge alone.
     let lipped = ribbed_slab(&mut m, true);
     let lip = lip_edge(&m, &lipped);
-    let alone = ogeom_fillet::chamfer_edges(&mut m, &lipped, std::slice::from_ref(&lip), d, T)
+    let alone = ogeom_fillet::BlendRequest::new()
+        .chamfer(std::slice::from_ref(&lip).iter().cloned(), d)
+        .build(&mut m, &lipped, T)
         .unwrap()
         .shape;
     let lip_takes = volume(&m, &lipped) - volume(&m, &alone);
     // Both, through the rolling route.
     let mut asked = edges_at_point(&m, &lipped, v);
     asked.push(lip);
-    let built = ogeom_fillet::chamfer_edges(&mut m, &lipped, &asked, d, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(asked.iter().cloned(), d)
+        .build(&mut m, &lipped, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let takes = volume(&m, &lipped) - volume(&m, &built.shape);
@@ -4501,7 +4775,10 @@ fn a_corner_of_rolling_bevels_of_both_kinds_keeps_what_the_facet_rule_keeps() {
     let thin = ogeom_bool::fuse(&mut m, &slab, &rib, T).unwrap().shape;
     let asked = edges_at_point(&m, &thin, Point::new(7.0, 3.0, 1.0));
     assert_eq!(asked.len(), 3);
-    let built = ogeom_fillet::chamfer_edges(&mut m, &thin, &asked, 1.5, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(asked.iter().cloned(), 1.5)
+        .build(&mut m, &thin, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     for e in &asked {
@@ -4594,7 +4871,10 @@ fn a_bevel_on_a_face_round_a_slot_beside_a_rolling_bevel_runs_into_its_face() {
             .unwrap()
     };
     let asked = [along(&m, 3.0, 3.0, 7.0), along(&m, -3.0, 12.0, 18.0)];
-    let built = ogeom_fillet::chamfer_edges(&mut m, &s, &asked, 0.5, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .chamfer(asked.iter().cloned(), 0.5)
+        .build(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let want = volume(&m, &s) - 0.5 - 0.63;
@@ -4629,7 +4909,10 @@ fn a_corner_of_rolling_bevels_two_cutting_keeps_what_the_facet_rule_keeps() {
     let asked = edges_at_point(&m, &s, Point::new(7.0, 3.0, 4.0));
     assert_eq!(asked.len(), 3);
     let (built, work) = ogeom_bool::work::counted(|| {
-        ogeom_fillet::chamfer_edges(&mut m, &s, &asked, 0.5, T).unwrap()
+        ogeom_fillet::BlendRequest::new()
+            .chamfer(asked.iter().cloned(), 0.5)
+            .build(&mut m, &s, T)
+            .unwrap()
     });
     assert!(work.face_pairs > 0, "through the union of local tools");
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
@@ -4704,7 +4987,13 @@ fn a_chamfer_wider_than_a_top_that_narrows_or_ends_rolls_over_its_back() {
         let s = slab(&mut m, &outline, 10.0);
         let (edge, _) = front_top(&m, &s, 10.0, (0.0, 20.0));
         let specs = [(edge, Chamfer::Symmetric(6.0))];
-        let built = ogeom_fillet::chamfer_edges_checked(&mut m, &s, &specs, T).unwrap();
+        let built = specs
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .build_checked(&mut m, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(found.is_valid(), "end {end}: {:?}", found.problems);
         // `w = 12 − k x`; deeper than 6 up to x = 6 / k, then the section's
@@ -4737,10 +5026,11 @@ fn a_chamfer_wider_than_a_top_that_ends_at_a_wall_s_foot_is_refused_by_name() {
     let mut m = Model::new();
     let s = part(&mut m);
     let (edge, _) = front_top(&m, &s, 10.0, (0.0, 20.0));
-    let refused =
-        ogeom_fillet::chamfer_edges_checked(&mut m, &s, &[(edge, Chamfer::Symmetric(6.0))], T)
-            .unwrap_err();
-    assert_eq!(refused.edges, vec![0]);
+    let refused = ogeom_fillet::BlendRequest::new()
+        .edge(edge, Chamfer::Symmetric(6.0))
+        .build_checked(&mut m, &s, T)
+        .unwrap_err();
+    assert_eq!(refused.culprits, vec![0]);
     assert!(
         refused.error.to_string().contains("below the floor"),
         "{}",
@@ -4751,9 +5041,10 @@ fn a_chamfer_wider_than_a_top_that_ends_at_a_wall_s_foot_is_refused_by_name() {
     let s = part(&mut m);
     let before = volume(&m, &s);
     let (edge, _) = front_top(&m, &s, 10.0, (0.0, 20.0));
-    let built =
-        ogeom_fillet::chamfer_edges_checked(&mut m, &s, &[(edge, Chamfer::Symmetric(4.0))], T)
-            .unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .edge(edge, Chamfer::Symmetric(4.0))
+        .build_checked(&mut m, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let got = before - volume(&m, &built.shape);

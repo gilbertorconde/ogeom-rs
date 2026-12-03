@@ -94,35 +94,6 @@ fn a_thin_plate_s_overlap_names_the_two_edges_whose_bands_overlap() {
         .unwrap();
 }
 
-/// The same culprits as the deprecated checked call named, which the
-/// request replaces (in request order, where the old call named the edge
-/// refused first).
-#[test]
-#[allow(deprecated, reason = "the call the culprits replace")]
-fn the_culprits_are_what_the_deprecated_checked_call_named() {
-    let mut m = Model::new();
-    let plate = bx(&mut m, [0.0; 3], [20.0, 20.0, 2.0]);
-    let all = explore_unique(&m, &plate, ShapeType::Edge).unwrap();
-    for corner in [
-        ogeom_fillet::FilletCorner::Setback,
-        ogeom_fillet::FilletCorner::Rolling,
-    ] {
-        let new = BlendRequest::new()
-            .round(all.iter().cloned(), 1.5)
-            .round_corner(corner)
-            .build_checked(&mut m.clone(), &plate, T)
-            .unwrap_err();
-        let old =
-            ogeom_fillet::fillet_edges_corner_checked(&mut m.clone(), &plate, &all, 1.5, corner, T)
-                .unwrap_err();
-        let mut named = old.edges.clone();
-        named.sort_unstable();
-        assert_eq!(new.culprits, named, "{corner:?}");
-        assert_eq!(old.culprits, named, "{corner:?}");
-        assert_eq!(new.error.to_string(), old.error.to_string(), "{corner:?}");
-    }
-}
-
 /// A top edge of a plate 2 thick rounded 2.5, after an upright clear of
 /// it: the ball sets back 2.5 down a side 2 tall. The culprit is the top
 /// edge alone, a face of it narrower than the radius.

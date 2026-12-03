@@ -1,8 +1,4 @@
 //! Filleting a tangent chain of edges in one call.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::swept;
@@ -130,7 +126,10 @@ fn a_tangent_chain_of_edges_fillets_in_one_call() {
         .collect();
     assert_eq!(rim.len(), 4, "the stadium's top rim has four edges");
 
-    let result = ogeom_fillet::fillet_edges(&mut model, &solid, &rim, blend, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round(rim.iter().cloned(), blend)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     for edge in &rim {
@@ -216,7 +215,9 @@ fn a_corner_rounds_at_any_radius() {
         .iter()
         .map(|&p| edge_through(&model, &block, p))
         .collect();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &edges, radius, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), radius)
+            .build(&mut model, &block, T)
             .unwrap()
             .shape;
         assert!(ogeom_algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -256,7 +257,9 @@ fn every_edge_of_an_l_bracket_rounds_in_either_order() {
         if reversed {
             edges.reverse();
         }
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &bracket, &edges, 0.1, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 0.1)
+            .build(&mut model, &bracket, T)
             .unwrap_or_else(|e| panic!("reversed {reversed}: {e}"))
             .shape;
         assert!(ogeom_algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -311,7 +314,9 @@ fn a_slab_rounds_fully_at_half_its_thickness() {
             .unwrap()
             .shape;
         let edges = explore_unique(&model, &slab, ShapeType::Edge).unwrap();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &slab, &edges, 0.5, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 0.5)
+            .build(&mut model, &slab, T)
             .unwrap_or_else(|e| panic!("{x} x {y}: {e}"));
         let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{x} x {y}: {:?}", diagnosis.problems);
@@ -347,7 +352,9 @@ fn every_edge_of_a_slanted_box_rounds() {
             .unwrap()
             .shape;
         let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &edges, radius, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), radius)
+            .build(&mut model, &block, T)
             .unwrap_or_else(|e| panic!("{dims:?} at {radius}: {e}"));
         let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{dims:?}: {:?}", diagnosis.problems);
@@ -389,7 +396,9 @@ fn every_edge_of_a_box_whose_sections_run_to_a_line_s_end_rounds() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &edges, radius, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), radius)
+        .build(&mut model, &block, T)
         .unwrap_or_else(|e| panic!("{e}"));
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -445,7 +454,9 @@ fn every_edge_of_a_box_a_hair_off_the_axes_rounds() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &edges, radius, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), radius)
+        .build(&mut model, &block, T)
         .unwrap_or_else(|e| panic!("{e}"));
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -509,7 +520,10 @@ fn rims_that_meet_nothing_round_together() {
         })
         .collect();
     let r = 0.3;
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &bored, &rims, r, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(rims.iter().cloned(), r)
+        .build(&mut model, &bored, T)
+        .unwrap();
     assert!(
         ogeom_algo::check(&model, &rounded.shape, T)
             .unwrap()
@@ -606,7 +620,10 @@ fn a_short_arc_of_a_rim_that_stops_rounds_over_its_own_arc() {
         (vec![long, short], keyhole_removed(radius, r, both)),
     ] {
         let mut model = model.clone();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &keyhole, &named, r, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(named.iter().cloned(), r)
+            .build(&mut model, &keyhole, T)
+            .unwrap();
         assert!(
             ogeom_algo::check(&model, &rounded.shape, T)
                 .unwrap()
@@ -773,9 +790,13 @@ fn blends_at_an_inside_corner_their_edge_runs_past_meet_at_the_vertex() {
                 edges.reverse();
             }
             let blended = if chamfer {
-                ogeom_fillet::chamfer_edges(&mut model, &block, &edges, size, T)
+                ogeom_fillet::BlendRequest::new()
+                    .chamfer(edges.iter().cloned(), size)
+                    .build(&mut model, &block, T)
             } else {
-                ogeom_fillet::fillet_edges(&mut model, &block, &edges, size, T)
+                ogeom_fillet::BlendRequest::new()
+                    .round(edges.iter().cloned(), size)
+                    .build(&mut model, &block, T)
             }
             .unwrap_or_else(|e| panic!("chamfer {chamfer}, reversed {reversed}: {e}"))
             .shape;
@@ -830,9 +851,13 @@ fn blends_at_an_inside_corner_whose_vertex_stands_off_the_wall_meet_at_the_wall(
                 edges.reverse();
             }
             let blended = if chamfer {
-                ogeom_fillet::chamfer_edges(&mut model, &block, &edges, size, T)
+                ogeom_fillet::BlendRequest::new()
+                    .chamfer(edges.iter().cloned(), size)
+                    .build(&mut model, &block, T)
             } else {
-                ogeom_fillet::fillet_edges(&mut model, &block, &edges, size, T)
+                ogeom_fillet::BlendRequest::new()
+                    .round(edges.iter().cloned(), size)
+                    .build(&mut model, &block, T)
             }
             .unwrap_or_else(|e| panic!("chamfer {chamfer}, reversed {reversed}: {e}"))
             .shape;
@@ -940,7 +965,9 @@ fn rounds_across_a_re_entrant_turn_meet_in_the_plane_bisecting_it() {
             if reversed {
                 edges.reverse();
             }
-            let rounded = ogeom_fillet::fillet_edges(&mut model, &prism, &edges, r, T)
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), r)
+                .build(&mut model, &prism, T)
                 .unwrap_or_else(|e| panic!("{degrees} degrees, reversed {reversed}: {e}"))
                 .shape;
             assert!(ogeom_algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -954,7 +981,7 @@ fn rounds_across_a_re_entrant_turn_meet_in_the_plane_bisecting_it() {
     }
 }
 
-/// The volume `fillet_edges` takes off `solid` rounding `edges` at
+/// The volume a request of rounds takes off `solid` rounding `edges` at
 /// `radius`, in the order given and reversed, the result checked.
 fn removed_both_ways(
     model: &ogeom_topo::Model,
@@ -967,7 +994,9 @@ fn removed_both_ways(
     reversed.reverse();
     [edges.to_vec(), reversed].map(|named| {
         let mut model = model.clone();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, solid, &named, radius, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(named.iter().cloned(), radius)
+            .build(&mut model, solid, T)
             .unwrap()
             .shape;
         assert!(ogeom_algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -1300,7 +1329,10 @@ fn rounds_at_a_drafted_inside_corner_meet_along_their_own_intersection() {
         let before = volume(&model, &block, 1e-4);
         for named in [edges.clone(), [edges[1].clone(), edges[0].clone()]] {
             let mut model = model.clone();
-            let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &named, r, T).unwrap();
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round(named.iter().cloned(), r)
+                .build(&mut model, &block, T)
+                .unwrap();
             assert!(
                 ogeom_algo::check(&model, &rounded.shape, T)
                     .unwrap()
@@ -1552,7 +1584,10 @@ fn takes_all_above_both(degrees: f64, leans: [f64; 2], r: f64) {
     let (block, edges) = turned_corner(&mut model, plan, leans);
     for named in [edges.clone(), [edges[1].clone(), edges[0].clone()]] {
         let mut model = model.clone();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &named, r, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(named.iter().cloned(), r)
+            .build(&mut model, &block, T)
+            .unwrap();
         assert!(
             ogeom_algo::check(&model, &rounded.shape, T)
                 .unwrap()
@@ -1671,7 +1706,10 @@ fn a_box_s_top_edges_meet_at_their_corners_each_credited_its_own_band() {
             );
         }
         let mut rounded_model = model.clone();
-        let rounded = ogeom_fillet::fillet_edges(&mut rounded_model, &block, named, r, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(named.iter().cloned(), r)
+            .build(&mut rounded_model, &block, T)
+            .unwrap();
         for edge in named {
             assert_eq!(
                 rounded.history.generated(edge).len(),
@@ -2090,7 +2128,10 @@ fn a_near_closed_notch_s_rolled_corner_takes_what_sampling_finds() {
     for degrees in [170.0_f64, 178.0] {
         let mut model = ogeom_topo::Model::new();
         let (prism, edges) = curved_turn(&mut model, degrees.to_radians());
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &prism, &edges, 0.5, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 0.5)
+            .build(&mut model, &prism, T)
+            .unwrap();
         let within = turn_removed_within(degrees.to_radians(), 0.5, Corner::Rolled, true);
         let sampled = sector_sampled(&model, &prism, &rounded.shape, degrees.to_radians(), 0.5);
         println!(
@@ -2160,7 +2201,10 @@ fn rounds_at_a_curved_crease_turning_nearly_back_on_itself() {
             "{degrees} degrees: {flat} < {} < {hollow}",
             removed[0]
         );
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &prism, &edges, 0.5, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 0.5)
+            .build(&mut model, &prism, T)
+            .unwrap();
         // The rolled corner, the faces both rounds generate, tangent to each
         // band and to the top where it meets them.
         let (a, b) = (
@@ -2696,7 +2740,10 @@ fn removed_near(
 ) -> [f64; 2] {
     [edges.clone(), [edges[1].clone(), edges[0].clone()]].map(|named| {
         let mut model = model.clone();
-        let rounded = ogeom_fillet::fillet_edges(&mut model, solid, &named, r, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(named.iter().cloned(), r)
+            .build(&mut model, solid, T)
+            .unwrap();
         assert!(
             ogeom_algo::check(&model, &rounded.shape, T)
                 .unwrap()
@@ -2941,7 +2988,10 @@ fn a_cone_rim_that_meets_unresolved_is_rounded_fitted() {
     };
     for order in [[1, 0], [0, 1]] {
         let mut model = model.clone();
-        let once = ogeom_fillet::fillet_edge(&mut model, &solid, &edges[order[0]], r, T).unwrap();
+        let once = ogeom_fillet::BlendRequest::new()
+            .round([edges[order[0]].clone()], r)
+            .build(&mut model, &solid, T)
+            .unwrap();
         let first = before - within(&mut model, &once.shape);
         if order[0] == 1 {
             close("the crease alone", first, want(ConeRimCorner::CreaseAlone));
@@ -2952,7 +3002,9 @@ fn a_cone_rim_that_meets_unresolved_is_rounded_fitted() {
             panic!("the later crease is not one edge after the first round");
         };
         let later = later.clone();
-        let rounded = ogeom_fillet::fillet_edge(&mut model, &once.shape, &later, r, T);
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([later.clone()], r)
+            .build(&mut model, &once.shape, T);
         if order[0] == 1 {
             let refused = rounded.expect_err("the rim after the crease touches itself");
             assert!(
@@ -3638,7 +3690,10 @@ fn rims_are_cut_by_trimming_to_the_general_fuse_s_solid() {
         let mut model = ogeom_topo::Model::new();
         let (solid, edges, radius, closed_form) = case(&mut model);
         let (seated, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edges(&mut model, &solid, &edges, radius, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), radius)
+                .build(&mut model, &solid, T)
+                .unwrap()
         });
         assert_eq!(
             work.face_pairs == 0,
@@ -3778,7 +3833,10 @@ fn concave_rims_are_filled_by_trimming_to_the_general_fuse_s_solid() {
         let mut model = ogeom_topo::Model::new();
         let (solid, edges, closed_form) = case(&mut model);
         let (seated, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 1.0, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), 1.0)
+                .build(&mut model, &solid, T)
+                .unwrap()
         });
         assert_eq!(
             work.face_pairs == 0,
@@ -3954,7 +4012,10 @@ fn rims_grouped_with_other_wedges_are_trimmed_before_the_rest_is_cut() {
         let mut model = ogeom_topo::Model::new();
         let (solid, edges, radius, want) = case(&mut model);
         let (seated, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edges(&mut model, &solid, &edges, radius, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), radius)
+                .build(&mut model, &solid, T)
+                .unwrap()
         });
         assert_eq!(
             work.seated_fills + work.seated_cuts,
@@ -4118,7 +4179,10 @@ fn seated_bands_are_cut_by_trimming_to_the_general_fuse_s_solid() {
         let mut model = ogeom_topo::Model::new();
         let (solid, edges, radius, want) = case(&mut model);
         let (seated, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edges(&mut model, &solid, &edges, radius, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), radius)
+                .build(&mut model, &solid, T)
+                .unwrap()
         });
         assert_eq!(work.seated_cuts > 0, trimmed, "{name}: cut by trimming");
         assert!(
@@ -4410,7 +4474,10 @@ fn bands_running_into_a_rounded_corner_are_trimmed_to_the_general_fuse_s_solid()
         let mut model = ogeom_topo::Model::new();
         let (solid, edges, radius, closed_form) = case(&mut model);
         let (seated, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edges(&mut model, &solid, &edges, radius, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), radius)
+                .build(&mut model, &solid, T)
+                .unwrap()
         });
         assert_eq!(work.faces_gathered == 0, trimmed, "{name}: trimmed");
         assert!(
@@ -4756,7 +4823,9 @@ fn rims_pieces_in_a_tangent_chain_are_trimmed_to_the_general_fuse_s_solid() {
     let rounded_block = |model: &mut ogeom_topo::Model, hole: Option<Point>| -> Made {
         let solid = block(model, Point::ORIGIN, (20.0, 20.0, 10.0));
         let edges = upright(model, &solid);
-        let mut solid = ogeom_fillet::fillet_edges(model, &solid, &edges, 3.0, T)
+        let mut solid = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 3.0)
+            .build(model, &solid, T)
             .unwrap()
             .shape;
         let mut want = Some(
@@ -4834,7 +4903,9 @@ fn rims_pieces_in_a_tangent_chain_are_trimmed_to_the_general_fuse_s_solid() {
                 (4.0..16.0).contains(&p.x) && (4.0..16.0).contains(&p.y)
             })
             .collect();
-        let solid = ogeom_fillet::fillet_edges(model, &solid, &edges, 2.0, T)
+        let solid = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 2.0)
+            .build(model, &solid, T)
             .unwrap()
             .shape;
         let edges = at_height(model, &solid, 5.0);
@@ -4863,7 +4934,10 @@ fn rims_pieces_in_a_tangent_chain_are_trimmed_to_the_general_fuse_s_solid() {
         let mut model = ogeom_topo::Model::new();
         let (solid, edges, radius, closed_form) = case(&mut model);
         let (seated, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edges(&mut model, &solid, &edges, radius, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), radius)
+                .build(&mut model, &solid, T)
+                .unwrap()
         });
         assert_eq!(
             work.seated_cuts + work.seated_fills > 0,
@@ -4964,7 +5038,10 @@ fn a_ruling_whose_vertex_stands_off_its_line_rounds_on_its_line() {
         }
         let before = volume(&model, &part, 1e-4);
         let (rounded, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::fillet_edge(&mut model, &part, &ruling, r, T).unwrap()
+            ogeom_fillet::BlendRequest::new()
+                .round([ruling.clone()], r)
+                .build(&mut model, &part, T)
+                .unwrap()
         });
         // The trimmed assembly builds the band with no boolean; handed
         // back, the request is built by booleans.

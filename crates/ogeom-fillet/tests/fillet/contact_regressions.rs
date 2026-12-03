@@ -1,8 +1,4 @@
 //! Exact contacts, carried sections and spherical trim in edge rounds.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 use ogeom_core::Tolerances;
 use ogeom_math::{Direction, Frame, Point};
@@ -67,7 +63,10 @@ fn cylinder_contacts_leave_the_middle_wall_between_both_bands() {
         let ball_y = -((wall + radius).powi(2) - pitch * pitch / 4.0).sqrt();
         let gap = 2.0 * (pitch / (2.0 * (wall + radius))).asin();
         assert!(gap > 0.0);
-        let built = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, radius, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), radius)
+            .build(&mut model, &solid, T)
+            .unwrap();
         let check = ogeom_algo::check(&model, &built.shape, T).unwrap();
         assert!(check.is_valid(), "{:?}", check.problems);
         let found = ogeom_algo::volume_properties(
@@ -169,7 +168,10 @@ fn narrow_cylinder_shelf() {
         })
         .collect();
     assert!(edges.len() >= 2);
-    let result = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 3.0, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 3.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let check = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(check.is_valid(), "{:?}", check.problems);
     // Independent samples of the exact rolling envelope, including both
@@ -243,8 +245,10 @@ fn narrow_cylinder_shelf() {
         .iter()
         .map(|e| drilled.history.trace(e)[0].clone())
         .collect();
-    let refusal =
-        ogeom_fillet::fillet_edges(&mut model, &drilled.shape, &selected, 3.0, T).unwrap_err();
+    let refusal = ogeom_fillet::BlendRequest::new()
+        .round(selected.iter().cloned(), 3.0)
+        .build(&mut model, &drilled.shape, T)
+        .unwrap_err();
     assert!(
         refusal.to_string().contains("a round reaches into a void"),
         "{refusal}"
@@ -303,7 +307,10 @@ fn oblique_corner_mesh() {
             })
             .collect();
         assert_eq!(edges.len(), 3);
-        let result = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 5.0, T).unwrap();
+        let result = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 5.0)
+            .build(&mut model, &solid, T)
+            .unwrap();
         let mesh = ogeom_mesh::triangulate(
             &model,
             &result.shape,

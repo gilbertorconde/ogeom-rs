@@ -1,9 +1,5 @@
 //! Booleans against a solid whose rounded corner closes on a patch with a
 //! point side lying on a plane of the other solid.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -90,7 +86,9 @@ fn booleans_against_a_corner_patch_with_a_point_side_on_a_plane_close() {
         })
         .collect();
     assert_eq!(edges.len(), 3, "the three edges at the corner");
-    let rounded = ogeom_fillet::fillet_edges(&mut m, &l, &edges, 1.0, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut m, &l, T)
         .unwrap()
         .shape;
     let less = ogeom_bool::cut(&mut m, &l, &rounded, T).unwrap().shape;
@@ -193,7 +191,9 @@ fn booleans_against_a_corner_patch_on_a_defeatured_l_close() {
         })
         .collect();
     assert_eq!(edges.len(), 3, "the three edges at the corner");
-    let rounded = ogeom_fillet::fillet_edges(&mut m, &copy, &edges, 1.0, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut m, &copy, T)
         .unwrap()
         .shape;
     let less = ogeom_bool::cut(&mut m, &copy, &rounded, T).unwrap().shape;

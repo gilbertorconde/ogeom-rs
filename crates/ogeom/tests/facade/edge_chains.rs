@@ -1,10 +1,6 @@
 //! Edges treated as one operation: chamfers mitred along a chain, and three
 //! or more fillets closing their shared corner with the rolling ball's
 //! patch.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{make_edge_between, make_face_with_pcurves, make_prism, volume_properties};
@@ -106,7 +102,9 @@ fn a_chamfer_chain_mitres_at_shared_vertices() {
     .iter()
     .map(|at| edge_near(&model, &solid, *at))
     .collect();
-    let bevelled = ogeom::fillet::chamfer_edges(&mut model, &solid, &top, 1.0, T)
+    let bevelled = ogeom::fillet::BlendRequest::new()
+        .chamfer(top.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
         .unwrap()
         .shape;
     assert!(ogeom::algo::check(&model, &bevelled, T).unwrap().is_valid());
@@ -137,7 +135,9 @@ fn chamfer_chains_meet_three_at_a_corner() {
     .iter()
     .map(|at| edge_near(&model, &solid, *at))
     .collect();
-    let bevelled = ogeom::fillet::chamfer_edges(&mut model, &solid, &corner, 1.0, T)
+    let bevelled = ogeom::fillet::BlendRequest::new()
+        .chamfer(corner.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
         .unwrap()
         .shape;
     assert!(ogeom::algo::check(&model, &bevelled, T).unwrap().is_valid());
@@ -150,7 +150,9 @@ fn chamfer_chains_meet_three_at_a_corner() {
 
     let every = explore_unique(&model, &solid, ShapeType::Edge).unwrap();
     assert_eq!(every.len(), 12);
-    let bevelled = ogeom::fillet::chamfer_edges(&mut model, &solid, &every, 1.0, T)
+    let bevelled = ogeom::fillet::BlendRequest::new()
+        .chamfer(every.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
         .unwrap()
         .shape;
     assert!(ogeom::algo::check(&model, &bevelled, T).unwrap().is_valid());
@@ -185,7 +187,9 @@ fn three_fillets_at_a_corner_close_it_with_a_sphere() {
     .iter()
     .map(|at| edge_near(&model, &solid, *at))
     .collect();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &solid, &corner, 2.0, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(corner.iter().cloned(), 2.0)
+        .build(&mut model, &solid, T)
         .unwrap()
         .shape;
     assert!(ogeom::algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -257,7 +261,9 @@ fn fillet_chains_close_an_apex() {
             .iter()
             .map(|b| edge_near(&model, &pyramid, *b + (apex - *b) * 0.5))
             .collect();
-        let rounded = ogeom::fillet::fillet_edges(&mut model, &pyramid, &slopes, 1.5, T)
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(slopes.iter().cloned(), 1.5)
+            .build(&mut model, &pyramid, T)
             .unwrap()
             .shape;
         assert!(ogeom::algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -345,7 +351,9 @@ fn edges_crossing_beside_a_drum_take_what_each_takes_alone() {
             ("upright first", [upright.clone(), bottom.clone()]),
         ] {
             let mut copy = model.clone();
-            let rounded = ogeom::fillet::fillet_edges(&mut copy, &part, &edges, r, T)
+            let rounded = ogeom::fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), r)
+                .build(&mut copy, &part, T)
                 .unwrap()
                 .shape;
             let diagnosis = ogeom::algo::check(&copy, &rounded, T).unwrap();

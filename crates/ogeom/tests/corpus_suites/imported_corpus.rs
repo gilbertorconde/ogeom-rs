@@ -1,9 +1,5 @@
 //! The corpus imported, healed, measured, and operated on: real files in,
 //! real modelling out.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::walks;
@@ -1416,7 +1412,10 @@ fn a_rib_rounds_along_a_wall_swept_from_a_fitted_profile() {
         [end.clone(), straight.clone(), swept.clone()],
     ] {
         let mut model = model.clone();
-        let rounded = ogeom::fillet::fillet_edges(&mut model, rib, &named, radius, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(named.iter().cloned(), radius)
+            .build(&mut model, rib, T)
+            .unwrap();
         let (after, held) = measured(&model, &rounded.shape);
         assert!(
             (before - after - loss).abs() <= loss * 0.02,
@@ -1431,9 +1430,10 @@ fn a_rib_rounds_along_a_wall_swept_from_a_fitted_profile() {
     // Alone, the swept wall's round runs out past both its ends over its
     // neighbours' sharp corners: it takes its own section and some more.
     let mut alone = model.clone();
-    let rounded =
-        ogeom::fillet::fillet_edges(&mut alone, rib, std::slice::from_ref(&swept), radius, T)
-            .unwrap();
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(std::slice::from_ref(&swept).iter().cloned(), radius)
+        .build(&mut alone, rib, T)
+        .unwrap();
     let (after, _) = measured(&alone, &rounded.shape);
     let own = square_round_loss(&model, std::slice::from_ref(&swept), radius);
     assert!(
@@ -1479,7 +1479,10 @@ fn rounds_meeting_at_a_vertex_their_edge_overruns_are_capped_there() {
         [across.clone(), down.clone()],
     ] {
         let mut model = model.clone();
-        let rounded = ogeom::fillet::fillet_edges(&mut model, part, &named, 1.0, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(named.iter().cloned(), 1.0)
+            .build(&mut model, part, T)
+            .unwrap();
         let (after, held) = measured(&model, &rounded.shape);
         assert!(
             (before - after - loss).abs() <= loss * 1e-3,
@@ -1526,7 +1529,10 @@ fn rounds_meeting_at_a_vertex_off_one_edges_wall_are_capped_at_the_wall() {
         [across.clone(), down.clone()],
     ] {
         let mut model = model.clone();
-        let rounded = ogeom::fillet::fillet_edges(&mut model, part, &named, 1.0, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(named.iter().cloned(), 1.0)
+            .build(&mut model, part, T)
+            .unwrap();
         let (after, held) = measured(&model, &rounded.shape);
         assert!(
             (before - after - loss).abs() <= loss * 1e-3,
@@ -1569,15 +1575,13 @@ fn a_round_runs_out_along_its_wall_onto_a_ramp_past_its_end() {
     let (before, bounds) = measured(&model, part);
     let loss = square_round_loss(&model, std::slice::from_ref(&edge), radius)
         + radius.powi(3) * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) / slope;
-    // Rounded alone and as a request of one edge: the same rounding.
-    for alone in [true, false] {
-        let by = if alone { "fillet_edge" } else { "fillet_edges" };
-        let rounded = if alone {
-            ogeom::fillet::fillet_edge(&mut model, part, &edge, radius, T)
-        } else {
-            ogeom::fillet::fillet_edges(&mut model, part, std::slice::from_ref(&edge), radius, T)
-        }
-        .unwrap();
+    // Rounded as a request of one edge.
+    {
+        let by = "a request of one edge";
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round([edge.clone()], radius)
+            .build(&mut model, part, T)
+            .unwrap();
         let diagnosis = ogeom::algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{by}: {:?}", diagnosis.problems);
         let (after, held) = measured(&model, &rounded.shape);
@@ -1734,7 +1738,10 @@ fn a_rib_s_creases_meeting_at_shallow_turns_take_their_sections_and_their_corner
         [end.clone(), straight.clone(), swept.clone()],
     ] {
         let mut model = model.clone();
-        let rounded = ogeom::fillet::fillet_edges(&mut model, rib, &named, radius, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(named.iter().cloned(), radius)
+            .build(&mut model, rib, T)
+            .unwrap();
         let (after, held) = measured(&model, &rounded.shape);
         assert!(
             (before - after - want).abs() <= want * 1e-4,
@@ -1816,7 +1823,10 @@ fn a_rib_s_chain_rounds_on_along_its_tangent_continuations() {
     let (before, bounds) = measured(&model, rib);
     let took = |named: &[ogeom::topo::Shape]| {
         let mut model = model.clone();
-        let rounded = ogeom::fillet::fillet_edges(&mut model, rib, named, radius, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(named.iter().cloned(), radius)
+            .build(&mut model, rib, T)
+            .unwrap();
         let (after, held) = measured(&model, &rounded.shape);
         assert!((held.diagonal() - bounds.diagonal()).abs() <= 1e-6);
         before - after
@@ -1895,7 +1905,10 @@ fn a_rib_s_lower_spline_crease_rounds_alone_and_with_its_chain() {
     let (before, bounds) = measured(&model, rib);
     let took = |named: &[ogeom::topo::Shape]| {
         let mut model = model.clone();
-        let rounded = ogeom::fillet::fillet_edges(&mut model, rib, named, radius, T).unwrap();
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(named.iter().cloned(), radius)
+            .build(&mut model, rib, T)
+            .unwrap();
         let (after, held) = measured(&model, &rounded.shape);
         assert!(held.diagonal() - bounds.diagonal() <= 1e-6);
         before - after
@@ -2174,7 +2187,9 @@ fn a_pocket_turned_by_its_placement_rounds_as_it_does_square() {
         let before = ogeom::algo::volume_properties(&model, &solid, fine, T)
             .unwrap()
             .mass;
-        let rounded = ogeom::fillet::fillet_edges(&mut model, &solid, &edges, 0.5, T)
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 0.5)
+            .build(&mut model, &solid, T)
             .unwrap()
             .shape;
         assert!(ogeom::algo::check(&model, &rounded, T).unwrap().is_valid());
@@ -2495,7 +2510,10 @@ fn kidney_floor() -> (
 #[test]
 fn a_kidney_pocket_floor_loop_rounds_to_its_volume() {
     let (mut model, solid, edges) = kidney_floor();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &solid, &edges, 1.0, T).unwrap();
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let diagnosis = ogeom::algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{diagnosis}");
     let fine = ogeom::mesh::Deflection {
@@ -2530,7 +2548,10 @@ fn a_kidney_pocket_floor_loop_rounds_to_its_volume() {
 fn a_kidney_pocket_floor_loop_rounds_in_time() {
     let (mut model, solid, edges) = kidney_floor();
     let started = ogeom::core::clock::Instant::now();
-    ogeom::fillet::fillet_edges(&mut model, &solid, &edges, 1.0, T).unwrap();
+    ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let took = started.elapsed();
     eprintln!("kidney loop rounded in {took:?}");
     assert!(took < std::time::Duration::from_secs(13), "took {took:?}");

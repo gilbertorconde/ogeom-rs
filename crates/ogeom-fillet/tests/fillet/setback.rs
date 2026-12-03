@@ -1,15 +1,9 @@
 //! Setback corners: the bands at a vertex stopped a chosen distance along
 //! their edges, and one patch over the opening between them.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    Setbacks, analyse_blend, fillet_edges, fillet_edges_cornered, round_vertex_setback,
-};
+use ogeom_fillet::{BlendRequest, Setbacks, analyse_blend, round_vertex_setback};
 use ogeom_geom::{Continuity, Curve3d as _};
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -98,7 +92,11 @@ fn a_setback_of_the_radius_is_the_ball_s_corner() {
     let setback = round_vertex_setback(&mut m, &b, &v, 2.0, &even(2.0, Continuity::G1), T)
         .unwrap()
         .shape;
-    let ball = fillet_edges(&mut m, &b, &edges, 2.0, T).unwrap().shape;
+    let ball = BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut m, &b, T)
+        .unwrap()
+        .shape;
     valid(&m, &setback);
     let (a, c) = (volume(&m, &setback), volume(&m, &ball));
     assert!((a - c).abs() < 1e-12, "{a} against {c}");
@@ -144,7 +142,11 @@ fn a_setback_corner_stops_each_band_at_its_setback_tangent_to_the_patch() {
     }
     // The setback corner takes off more than the ball's corner does.
     let (mut m2, b, v, edges) = block();
-    let ball = fillet_edges(&mut m2, &b, &edges, 2.0, T).unwrap().shape;
+    let ball = BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut m2, &b, T)
+        .unwrap()
+        .shape;
     let _ = v;
     assert!(volume(&m, &rounded) < volume(&m2, &ball));
 }
@@ -436,13 +438,24 @@ fn two_corners() -> (Model, Shape, Vec<Shape>, [Shape; 2]) {
 #[test]
 fn two_setback_corners_on_one_edge_each_take_off_what_it_does_alone() {
     let (mut m, b, edges, [v0, v1]) = two_corners();
-    let ball = fillet_edges(&mut m, &b, &edges, 2.0, T).unwrap().shape;
+    let ball = BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut m, &b, T)
+        .unwrap()
+        .shape;
     let cornered = |m: &mut Model, at: &[&Shape]| {
         let corners: Vec<(Shape, Setbacks)> = at
             .iter()
             .map(|v| ((*v).clone(), even(5.0, Continuity::G1)))
             .collect();
-        fillet_edges_cornered(m, &b, &edges, 2.0, &corners, T).unwrap()
+        corners
+            .iter()
+            .fold(
+                BlendRequest::new().round(edges.iter().cloned(), 2.0),
+                |r, (v, k)| r.setback(v.clone(), k.clone()),
+            )
+            .build(m, &b, T)
+            .unwrap()
     };
     let first = cornered(&mut m, &[&v0]).shape;
     let second = cornered(&mut m, &[&v1]).shape;
@@ -489,20 +502,18 @@ fn two_setback_corners_on_one_edge_each_take_off_what_it_does_alone() {
 #[test]
 fn setback_corners_at_the_radius_are_the_balls_corners() {
     let (mut m, b, edges, [v0, v1]) = two_corners();
-    let ball = fillet_edges(&mut m, &b, &edges, 2.0, T).unwrap().shape;
-    let cornered = fillet_edges_cornered(
-        &mut m,
-        &b,
-        &edges,
-        2.0,
-        &[
-            (v0, even(2.0, Continuity::G1)),
-            (v1, even(2.0, Continuity::G1)),
-        ],
-        T,
-    )
-    .unwrap()
-    .shape;
+    let ball = BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut m, &b, T)
+        .unwrap()
+        .shape;
+    let cornered = BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .setback(v0, even(2.0, Continuity::G1))
+        .setback(v1, even(2.0, Continuity::G1))
+        .build(&mut m, &b, T)
+        .unwrap()
+        .shape;
     valid(&m, &cornered);
     let (a, c) = (volume(&m, &cornered), volume(&m, &ball));
     assert!((a - c).abs() < 1e-12, "{a} against {c}");
@@ -514,18 +525,12 @@ fn setback_corners_meeting_along_an_edge_or_missing_an_edge_are_refused_by_name(
     // (0, 0, 10) and (0, 0, 0) share the vertical edge, 10 long.
     let top = vertex_at(&m, &b, [0.0, 0.0, 10.0]);
     let bottom = vertex_at(&m, &b, [0.0, 0.0, 0.0]);
-    let err = fillet_edges_cornered(
-        &mut m,
-        &b,
-        &edges,
-        2.0,
-        &[
-            (top.clone(), even(5.0, Continuity::G1)),
-            (bottom, even(5.0, Continuity::G1)),
-        ],
-        T,
-    )
-    .unwrap_err();
+    let err = BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .setback(top.clone(), even(5.0, Continuity::G1))
+        .setback(bottom, even(5.0, Continuity::G1))
+        .build(&mut m, &b, T)
+        .unwrap_err();
     assert!(err.to_string().contains("meet"), "{err}");
     // A setback corner rounds every edge at its vertex.
     let (mut m2, b2, v2, _) = block();
@@ -533,28 +538,18 @@ fn setback_corners_meeting_along_an_edge_or_missing_an_edge_are_refused_by_name(
         .iter()
         .map(|p| edge_near(&m2, &b2, *p))
         .collect();
-    let err = fillet_edges_cornered(
-        &mut m2,
-        &b2,
-        &only_two,
-        2.0,
-        &[(v2.clone(), even(5.0, Continuity::G1))],
-        T,
-    )
-    .unwrap_err();
+    let err = BlendRequest::new()
+        .round(only_two.iter().cloned(), 2.0)
+        .setback(v2.clone(), even(5.0, Continuity::G1))
+        .build(&mut m2, &b2, T)
+        .unwrap_err();
     assert!(err.to_string().contains("not among the edges"), "{err}");
-    let err = fillet_edges_cornered(
-        &mut m,
-        &b,
-        &edges,
-        2.0,
-        &[
-            (top.clone(), even(5.0, Continuity::G1)),
-            (top, even(5.0, Continuity::G1)),
-        ],
-        T,
-    )
-    .unwrap_err();
+    let err = BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .setback(top.clone(), even(5.0, Continuity::G1))
+        .setback(top, even(5.0, Continuity::G1))
+        .build(&mut m, &b, T)
+        .unwrap_err();
     assert!(err.to_string().contains("named twice"), "{err}");
 }
 
@@ -707,17 +702,24 @@ fn a_setback_corner_never_stands_outside_its_solid() {
     check("sixty", built, &m, &out);
 }
 
-/// `fillet_edges_cornered` goes through the blend engine (ADR 0001, §13
-/// question 2): the block's corner (0, 0, 10), its three edges rounded 2 and
+/// A request with setback corners goes through the blend engine (ADR 0001,
+/// §13 question 2): the block's corner (0, 0, 10), its three edges rounded 2 and
 /// set back 5, builds with no boolean. Each strip ends square to its edge 5
 /// from the corner: the solid has a vertex at each end's rail, 2 in from the
 /// edge on each of its faces, and the corner generates its patch.
 #[test]
 fn a_setback_corner_rounds_through_the_engine_its_strips_ending_at_the_setbacks() {
     let (mut m, b, v, edges) = block();
-    let corners = vec![(v.clone(), even(5.0, Continuity::G1))];
+    let corners = [(v.clone(), even(5.0, Continuity::G1))];
     let (built, work) = ogeom_bool::work::counted(|| {
-        fillet_edges_cornered(&mut m, &b, &edges, 2.0, &corners, T).unwrap()
+        corners
+            .iter()
+            .fold(
+                BlendRequest::new().round(edges.iter().cloned(), 2.0),
+                |r, (v, k)| r.setback(v.clone(), k.clone()),
+            )
+            .build(&mut m, &b, T)
+            .unwrap()
     });
     assert_eq!(work.face_pairs, 0, "built by the engine, no boolean");
     valid(&m, &built.shape);

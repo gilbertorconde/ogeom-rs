@@ -2,14 +2,10 @@
 //! on (ADR 0001, amendment "a marched band leaning into its end face"):
 //! carried past the vertex and clipped by that face, the band ends on it,
 //! the face keeps all it holds, and the volume is the rolling ball's.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{FilletCorner, fillet_edges, fillet_edges_corner};
+use ogeom_fillet::{BlendRequest, FilletCorner};
 use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry, Transformable as _};
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -270,7 +266,10 @@ fn uprights_leaning_into_the_plate_round_to_the_rolling_ball() {
     let mut first: Option<f64> = None;
     for order in [edges.clone(), edges.iter().rev().cloned().collect()] {
         let mut rounded = m.clone();
-        let built = fillet_edges(&mut rounded, &s, &order, R, T).unwrap();
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), R)
+            .build(&mut rounded, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&rounded, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         let taken = before - volume(&rounded, &built.shape);
@@ -312,7 +311,11 @@ fn uprights_leaning_into_the_plate_round_to_the_rolling_ball() {
         }
     }
     let mut rolled = m.clone();
-    let built = fillet_edges_corner(&mut rolled, &s, &edges, R, FilletCorner::Rolling, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), R)
+        .round_corner(FilletCorner::Rolling)
+        .build(&mut rolled, &s, T)
+        .unwrap();
     let taken = before - volume(&rolled, &built.shape);
     assert!((taken - first.unwrap()).abs() <= 1e-9 * taken);
 }

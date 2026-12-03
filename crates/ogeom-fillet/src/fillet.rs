@@ -22,63 +22,23 @@ use ogeom_geom::{CircleCurve, Curve, CylinderSurface, PlaneSurface};
 use ogeom_math::{Circle, Cylinder, Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType};
 
-/// Round a convex edge of a solid with a constant-radius blend tangent to
-/// both of its faces.
+/// Round one convex edge alone with a constant-radius blend tangent to
+/// both of its faces: the circular round a round of two equal distances
+/// of the elliptical profile is.
 ///
-/// Two seats are recognised, and each has a closed-form envelope: a straight
-/// edge between two planar faces, where the rolling ball traces a cylinder,
-/// and a circular rim where a cylindrical or conical wall meets a
-/// perpendicular planar cap, where it traces a torus. In both, the result is the boolean
-/// difference with a wedge whose curved face is that envelope, so the history
-/// reads as a cut: the faces are modified into their trimmed pieces, and the
-/// edge's neighbourhood gains the blend face.
-///
-/// The blend is the one [`fillet_edges`] builds on this one edge. Where a
-/// face cuts the corner away past an end (a floor giving way to a ramp
-/// under a wall that carries on, or a boss's cylinder past the end of a
-/// straight edge beside it), both run it out onto that face until its whole
-/// section has left the material. Where a
-/// host face narrows along the edge and the ball's contact runs off it
-/// out of the solid, both cut the band off on the face that follows. Where
-/// a convex edge's face is a planar strip narrower than the setback all
-/// along, its far edge convex too and its ends on faces square to the edge
-/// (a chamfer, a narrow top), the ball rolls between the planes either
-/// side of the strip, and where the strip lies wholly in the corner that
-/// ball takes off, the round is that ball's cylinder and the strip goes
-/// with the corner. Where a concave edge's face is such a strip and its
-/// far edge is straight and convex (the seam where two solids are fused
-/// at a slant), the ball touches the other face and rests on that far
-/// edge, and where it does so alone over the whole crease, clear of every
-/// other face, the round is the band fitted through those balls' arcs.
-/// Where it rests there over part of the crease, coming down on a face
-/// either side or rolling round a corner of the strip onto its next edge,
-/// the round is a chain of such bands meeting tangent where the ball
-/// changes what it holds. One thing differs: where the edge ends against a neighbouring blend, this
-/// blend stops flush there instead of running on through it. Three such
-/// flush blends and their vertex are what
-/// [`round_vertex`](crate::round_vertex) closes.
-///
-/// What `solid` shares with other shapes is copied before it is
-/// worked on ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
-///
-/// The blend engine builds the edge, as a request of one, as it takes many
-/// in [`fillet_edges`]; a request it does not build is refused by name.
+/// Two seats have a closed-form envelope: a straight edge between two
+/// planar faces, where the rolling ball traces a cylinder, and a circular
+/// rim where a cylindrical or conical wall meets a perpendicular planar
+/// cap, where it traces a torus. The blend engine builds the edge first,
+/// as a request of one; where it ends against a neighbouring blend it
+/// stops flush there instead of running on through it.
 ///
 /// # Errors
 ///
-/// [`OgeomError::Construction`] if the edge is
-/// neither of the seats above, is concave, or `radius` is not a usable
-/// length, or the ball sets back past the far side of a face into the
-/// material, or past it all along the edge where no strip is taken off and
-/// no far edge holds the ball as above; naming why where the ball rests
-/// on such a far edge but comes onto the face beyond it, rests on far
-/// edges either side at once, or leaves a face or comes within its radius
-/// of another along the crease.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round([edge], r).build(..)`, which builds through the rounds of many edges"
-)]
-pub fn fillet_edge(
+/// [`OgeomError::Construction`] if the edge is neither of the seats above,
+/// is concave, or `radius` is not a usable length, or the ball sets back
+/// past the far side of a face, and by name where the engine refuses it.
+pub(crate) fn round_alone(
     model: &mut Model,
     solid: &Shape,
     edge: &Shape,
@@ -141,8 +101,8 @@ fn refused_as_checked(
 }
 
 /// Which check a request of one edge the engine does not build meets:
-/// [`crate::engine::request_fits`] (a request through [`fillet_edges`]), or the ball on
-/// its two faces alone ([`fillet_edge`]).
+/// [`crate::engine::request_fits`] (a request of rounds of one radius), or
+/// the ball on its two faces alone.
 #[derive(Clone, Copy)]
 enum Check {
     Request,
@@ -301,8 +261,128 @@ fn route(
     })
 }
 
-/// Round a chain of edges in one call, each blend applied in turn and every
-/// later edge resolved through the history the earlier blends wrote.
+/// What a round does where it reaches geometry other than its own two
+/// faces (ADR 0001, amendment "overflow handling"). The behaviours are
+/// tried in the order of the fields, and the first that builds wins; all
+/// are on by default.
+///
+/// - `blend_into_round`: where the round reaches an existing round of the
+///   body, its surface bends to meet that round tangentially, with no step
+///   and no crease. Built for a boss's foot: the closed rim between a
+///   planar floor and a wall about an axis square to it (a cylinder, or a
+///   cone narrowing away from the floor or widening as an undercut), whose
+///   round reaches straight
+///   rounds tangent to the floor, convex or concave, over arcs apart. The
+///   rim may be an open arc whose ends stand on planes parallel to the
+///   axis, leaning from the plane through it by at most 60 degrees, the
+///   rounds it reaches inside it: each end's plane caps or trims the
+///   round.
+///   On a closed rim the arcs may meet where convex rounds of one radius
+///   run on into each other round a corner a torus or a sphere rounds:
+///   the ball rests on each in turn. Round a cylinder's closed rim a
+///   convex round may instead turn down from the floor at a crease: the
+///   ball rests on the crease's line, then on the round if it reaches
+///   that far, and the result keeps an edge along the line.
+/// - `hold_edge`: where the ball would roll over a sharp edge of the body,
+///   the edge is kept and the ball rests on it: it touches the other face
+///   and the round there is the canal surface it sweeps, meeting the band
+///   G1. Where one held edge stops and the next goes on, the ball rests on
+///   the vertex between them. `hold_edge_at_end` applies the same rule
+///   where a stretch held reaches an end of the band. Built for a round of
+///   a straight edge, or a chain of edges along one line, between two
+///   planes or a plane and a cylinder whose axis runs along the edge,
+///   ending on end faces within 60 degrees of square to it, whose contact
+///   runs past curves bounding the plane's faces in its plane; past an end
+///   face the round runs on and the end face trims it. Any other request
+///   goes on to `trim_through`.
+/// - `trim_through`: the round keeps its own surface, and the faces it
+///   reaches are trimmed or extended to meet it.
+///
+/// A behaviour switched off passes the request to the next. Where none
+/// that is on builds a round reaching other geometry, the request is
+/// refused by name.
+///
+/// A **narrow passage** is a concave zone tighter than the radius, which
+/// the ball cannot roll through touching its seats on both sides: two
+/// walls of the floor no farther apart than twice the radius, or a corner
+/// face whose curvature is tighter than the radius. Each round there keeps
+/// its constant section and runs on through the zone, and the rounds meet
+/// each other where they cross. Three strategies, cheapest first, say what
+/// the tight zone may be made of; each takes what the ones before it take:
+///
+/// - `narrow_blend_made`: constant-radius rounds only (the request's own
+///   rounds over a narrow floor, corner faces tangent to both walls);
+/// - `narrow_whole_face`: also one whole corner face no round made (a
+///   cylinder meeting its walls at kinks);
+/// - `narrow_partial_face`: also a zone covering part of a wall's face
+///   (a pocket narrow over part of its length, past a step), the band
+///   split where the zone starts and ends.
+///
+/// Built for a planar floor's rim with planar walls square to it, joined
+/// at sharp corners of any angle, at square corners through a corner face,
+/// or by a half cylinder between facing walls, and open ends flush on end
+/// faces. Facing walls may stand closer than the radius. A passage that
+/// the strategies switched on do not take is refused by name.
+///
+/// A chamfer takes the same options
+/// (a [`BlendRequest`](crate::BlendRequest) of bevels): blend into
+/// round and trim through apply to a flat bevel, and `hold_edge` and
+/// `hold_edge_at_end` are ignored, a bevel having no ball to rest on an
+/// edge. The narrow-passage switches are ignored too: a bevel in a narrow
+/// passage goes to the engine as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Overflow {
+    /// Bend the round into an existing round it reaches.
+    pub blend_into_round: bool,
+    /// Keep a sharp edge the ball would roll over.
+    pub hold_edge: bool,
+    /// Keep a sharp edge where only a band's end runs over it.
+    pub hold_edge_at_end: bool,
+    /// Keep the round's surface and trim or extend what it reaches.
+    pub trim_through: bool,
+    /// Round a narrow passage made of constant-radius rounds only.
+    pub narrow_blend_made: bool,
+    /// Round a narrow passage spanning one whole face.
+    pub narrow_whole_face: bool,
+    /// Round a narrow passage covering part of a face.
+    pub narrow_partial_face: bool,
+}
+
+impl Default for Overflow {
+    fn default() -> Self {
+        Self {
+            blend_into_round: true,
+            hold_edge: true,
+            hold_edge_at_end: true,
+            trim_through: true,
+            narrow_blend_made: true,
+            narrow_whole_face: true,
+            narrow_partial_face: true,
+        }
+    }
+}
+
+impl Overflow {
+    /// Every behaviour off: a round reaching other geometry is refused.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            blend_into_round: false,
+            hold_edge: false,
+            hold_edge_at_end: false,
+            trim_through: false,
+            narrow_blend_made: false,
+            narrow_whole_face: false,
+            narrow_partial_face: false,
+        }
+    }
+}
+
+/// Round a chain of edges at one radius, the construction of a
+/// [`BlendRequest`](crate::BlendRequest) of rounds of one radius: each
+/// blend applied in turn and every later edge resolved through the history
+/// the earlier blends wrote.
 ///
 /// A solid bounded by planes, each face one ring of straight edges, goes
 /// first through the blend engine (docs/adr/0001-blend-architecture.md),
@@ -322,9 +402,9 @@ fn route(
 /// plane with one cross-section, and the boolean's same-domain resolution
 /// melts them: the blends join without a seam face between them. Two
 /// convex edges of the chain that share a face and turn at a vertex meet
-/// there, the way one edge at a time ([`fillet_edge`]) deliberately does
-/// not, since the flush-ended state is what the corner tool
-/// ([`round_vertex`](crate::round_vertex)) is built for. Carried on past
+/// there. Rounds of separate requests stop flush against each other
+/// instead, the state the corner tool ([`round_vertex`](crate::round_vertex))
+/// is built for. Carried on past
 /// the vertex, each band is a straight band of its end section, and two of
 /// one radius cross in the plane through the meeting of their centre lines
 /// that bisects them, where the reflection in that plane carries the one
@@ -392,9 +472,20 @@ fn route(
 /// What `solid` shares with other shapes is copied before it is
 /// worked on ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
 ///
+/// A round reaching geometry other than its own two faces is handled as
+/// `overflow` says. Blend into round is tried first where it is on, then hold edge. A request neither builds
+/// goes on to the engine's own construction, which trims through where a
+/// round reaches another face. With `trim_through` off, a result where a
+/// round changes a face other than its own edge's and those at its ends
+/// (whichever other edge of the request is seated on it), or carries a
+/// face on past its side over nothing, is refused by name, as is a request
+/// that blend into round or hold edge would take while it is off.
+///
 /// # Errors
 ///
-/// As [`fillet_edge`] per edge, and additionally if an earlier blend
+/// [`OgeomError::Construction`] where `edges` is empty, `radius` is not a
+/// usable length, or an edge is not a seat these rounds build or its ball
+/// does not sit on its faces; and additionally if an earlier blend
 /// consumed or split a later edge: a chain whose members interfere is
 /// refused rather than guessed at. Where a convex and a concave edge of the
 /// request meet at a vertex that is not three planar faces and three
@@ -406,7 +497,7 @@ fn route(
 /// along an edge that shares a face or a vertex with another of the
 /// request, since each band's contacts are checked against the others'
 /// and a contact off its face holds none to check. An edge sharing
-/// neither is held to what [`fillet_edge`] holds it to.
+/// neither is held to its own ball on its two faces alone.
 ///
 /// Where two rounds of the request meet tangent at a vertex on one shared
 /// face, their other faces meeting G1 along a seam there, the ball changes
@@ -423,179 +514,8 @@ fn route(
 /// sections, and its neighbours end on those sections; elsewhere the
 /// request is refused by name, naming the vertex.
 ///
-/// Where a round reaches geometry other than its own two faces, the
-/// behaviours of [`Overflow`] are tried in its order, every one on:
-/// [`fillet_edges_overflow`] chooses among them.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).build(..)`"
-)]
-pub fn fillet_edges(
-    model: &mut Model,
-    solid: &Shape,
-    edges: &[Shape],
-    radius: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .round(edges.iter().cloned(), radius)
-        .build(model, solid, tol)
-}
-
-/// What a round does where it reaches geometry other than its own two
-/// faces (ADR 0001, amendment "overflow handling"). The behaviours are
-/// tried in the order of the fields, and the first that builds wins; all
-/// are on by default.
-///
-/// - `blend_into_round`: where the round reaches an existing round of the
-///   body, its surface bends to meet that round tangentially, with no step
-///   and no crease. Built for a boss's foot: the closed rim between a
-///   planar floor and a wall about an axis square to it (a cylinder, or a
-///   cone narrowing away from the floor or widening as an undercut), whose
-///   round reaches straight
-///   rounds tangent to the floor, convex or concave, over arcs apart. The
-///   rim may be an open arc whose ends stand on planes parallel to the
-///   axis, leaning from the plane through it by at most 60 degrees, the
-///   rounds it reaches inside it: each end's plane caps or trims the
-///   round.
-///   On a closed rim the arcs may meet where convex rounds of one radius
-///   run on into each other round a corner a torus or a sphere rounds:
-///   the ball rests on each in turn. Round a cylinder's closed rim a
-///   convex round may instead turn down from the floor at a crease: the
-///   ball rests on the crease's line, then on the round if it reaches
-///   that far, and the result keeps an edge along the line.
-/// - `hold_edge`: where the ball would roll over a sharp edge of the body,
-///   the edge is kept and the ball rests on it: it touches the other face
-///   and the round there is the canal surface it sweeps, meeting the band
-///   G1. Where one held edge stops and the next goes on, the ball rests on
-///   the vertex between them. `hold_edge_at_end` applies the same rule
-///   where a stretch held reaches an end of the band. Built for a round of
-///   a straight edge, or a chain of edges along one line, between two
-///   planes or a plane and a cylinder whose axis runs along the edge,
-///   ending on end faces within 60 degrees of square to it, whose contact
-///   runs past curves bounding the plane's faces in its plane; past an end
-///   face the round runs on and the end face trims it. Any other request
-///   goes on to `trim_through`.
-/// - `trim_through`: the round keeps its own surface, and the faces it
-///   reaches are trimmed or extended to meet it.
-///
-/// A behaviour switched off passes the request to the next. Where none
-/// that is on builds a round reaching other geometry, the request is
-/// refused by name.
-///
-/// A **narrow passage** is a concave zone tighter than the radius, which
-/// the ball cannot roll through touching its seats on both sides: two
-/// walls of the floor no farther apart than twice the radius, or a corner
-/// face whose curvature is tighter than the radius. Each round there keeps
-/// its constant section and runs on through the zone, and the rounds meet
-/// each other where they cross. Three strategies, cheapest first, say what
-/// the tight zone may be made of; each takes what the ones before it take:
-///
-/// - `narrow_blend_made`: constant-radius rounds only (the request's own
-///   rounds over a narrow floor, corner faces tangent to both walls);
-/// - `narrow_whole_face`: also one whole corner face no round made (a
-///   cylinder meeting its walls at kinks);
-/// - `narrow_partial_face`: also a zone covering part of a wall's face
-///   (a pocket narrow over part of its length, past a step), the band
-///   split where the zone starts and ends.
-///
-/// Built for a planar floor's rim with planar walls square to it, joined
-/// at sharp corners of any angle, at square corners through a corner face,
-/// or by a half cylinder between facing walls, and open ends flush on end
-/// faces. Facing walls may stand closer than the radius. A passage that
-/// the strategies switched on do not take is refused by name.
-///
-/// A chamfer takes the same options
-/// ([`chamfer_edges_overflow`](crate::chamfer_edges_overflow)): blend into
-/// round and trim through apply to a flat bevel, and `hold_edge` and
-/// `hold_edge_at_end` are ignored, a bevel having no ball to rest on an
-/// edge. The narrow-passage switches are ignored too: a bevel in a narrow
-/// passage goes to the engine as before.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Overflow {
-    /// Bend the round into an existing round it reaches.
-    pub blend_into_round: bool,
-    /// Keep a sharp edge the ball would roll over.
-    pub hold_edge: bool,
-    /// Keep a sharp edge where only a band's end runs over it.
-    pub hold_edge_at_end: bool,
-    /// Keep the round's surface and trim or extend what it reaches.
-    pub trim_through: bool,
-    /// Round a narrow passage made of constant-radius rounds only.
-    pub narrow_blend_made: bool,
-    /// Round a narrow passage spanning one whole face.
-    pub narrow_whole_face: bool,
-    /// Round a narrow passage covering part of a face.
-    pub narrow_partial_face: bool,
-}
-
-impl Default for Overflow {
-    fn default() -> Self {
-        Self {
-            blend_into_round: true,
-            hold_edge: true,
-            hold_edge_at_end: true,
-            trim_through: true,
-            narrow_blend_made: true,
-            narrow_whole_face: true,
-            narrow_partial_face: true,
-        }
-    }
-}
-
-impl Overflow {
-    /// Every behaviour off: a round reaching other geometry is refused.
-    #[must_use]
-    pub const fn none() -> Self {
-        Self {
-            blend_into_round: false,
-            hold_edge: false,
-            hold_edge_at_end: false,
-            trim_through: false,
-            narrow_blend_made: false,
-            narrow_whole_face: false,
-            narrow_partial_face: false,
-        }
-    }
-}
-
-/// [`fillet_edges`], a round reaching geometry other than its own two
-/// faces handled as `overflow` says.
-///
-/// With [`Overflow::default`] this is [`fillet_edges`]. Blend into round
-/// is tried first where it is on, then hold edge. A request neither builds
-/// goes on to the engine's own construction, which trims through where a
-/// round reaches another face. With `trim_through` off, a result where a
-/// round changes a face other than its own edge's and those at its ends
-/// (whichever other edge of the request is seated on it), or carries a
-/// face on past its side over nothing, is refused by name, as is a request
-/// that blend into round or hold edge would take while it is off.
-///
-/// # Errors
-///
-/// As [`fillet_edges`], and [`OgeomError::Construction`], by name, where a
-/// round reaches other geometry and no behaviour that is on builds it.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).overflow(o).build(..)`"
-)]
-pub fn fillet_edges_overflow(
-    model: &mut Model,
-    solid: &Shape,
-    edges: &[Shape],
-    radius: f64,
-    overflow: Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .round(edges.iter().cloned(), radius)
-        .overflow(overflow)
-        .build(model, solid, tol)
-}
-
-/// [`fillet_edges_overflow`]'s construction, which a [`BlendRequest`](crate::BlendRequest)
-/// of rounds of one radius builds.
+/// And [`OgeomError::Construction`], by name, where a round reaches other
+/// geometry and no behaviour that is on builds it.
 pub(crate) fn rounds(
     model: &mut Model,
     solid: &Shape,
@@ -853,7 +773,8 @@ fn rounded_as_today(
     Err(declined())
 }
 
-/// How [`fillet_edges_corner`] closes a vertex where rounds meet.
+/// How a vertex where the rounds of one [`BlendRequest`](crate::BlendRequest)
+/// meet closes ([`BlendRequest::round_corner`](crate::BlendRequest::round_corner)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FilletCorner {
     /// Today's behaviour: bands set back, one G1 patch between them.
@@ -865,9 +786,11 @@ pub enum FilletCorner {
     Rolling,
 }
 
-/// [`fillet_edges`], each vertex where rounds meet closed as `corner` says.
+/// [`rounds`], each vertex where rounds meet closed as `corner` says: the
+/// construction of a [`BlendRequest`](crate::BlendRequest) of rounds of one
+/// radius under [`FilletCorner::Rolling`].
 ///
-/// [`FilletCorner::Setback`] is [`fillet_edges`] itself.
+/// [`FilletCorner::Setback`] is [`rounds`] itself.
 /// [`FilletCorner::Rolling`] closes every vertex where two or more of the
 /// rounds meet by the ball rolling through it, every new face a plane, a
 /// cylinder, a torus or a sphere, every contact G1:
@@ -881,10 +804,10 @@ pub enum FilletCorner {
 ///   ball sweeps rolling round it, meeting it, that face and each other's
 ///   straight bands along circles;
 /// - two rounds of one sense beside an edge left sharp: the bands meet
-///   along the curve where they cross, as [`fillet_edges`] builds them.
+///   along the curve where they cross, as [`rounds`] builds them.
 ///
 /// Where the rounds meeting at a vertex are all of one sense, on planes or
-/// curved faces, the corner [`fillet_edges`] builds is already the ball's
+/// curved faces, the corner [`rounds`] builds is already the ball's
 /// and is taken: bands running on through a tangent junction with no
 /// corner, the sphere where one ball touches every face (a pyramid's apex
 /// of four rounds too), bands crossing beside an edge left sharp. The
@@ -896,55 +819,16 @@ pub enum FilletCorner {
 /// torus about the band's axis; leaning to it (a half frustum's uprights
 /// on a plate), or with a curved face across (a rib's top under a drum's),
 /// the ball changes walls where its contact crosses the band's rails, and
-/// the round between is the pipe [`fillet_edges`] builds there.
+/// the round between is the pipe [`rounds`] builds there.
 ///
 /// The result does not depend on the order of `edges`.
 ///
-/// # Errors
-///
-/// As [`fillet_edges`] for `Setback`, and for `Rolling` where every vertex
-/// is of one sense. For `Rolling`, [`OgeomError::Construction`], naming
-/// the vertex, where the ball's sweep does not close it: a vertex mixing
-/// convex and concave rounds that joins other than three edges, or that
-/// touches a curved face where the lone round's edge is curved or its
-/// faces are not planes, cylinders along it or cones it is a ruling of;
-/// a convex and a concave round
-/// meeting beside an edge left sharp; and as [`fillet_edges`] where the
-/// rounds rolling round a leaning band's foot are refused. A request
-/// mixing senses that the engine's rounds between planes do not build is
-/// refused, never closed by setbacks instead.
-///
-/// Where a round reaches geometry other than its own two faces, the
-/// behaviours of [`Overflow`] are tried in its order, every one on:
-/// [`fillet_edges_corner_overflow`] chooses among them.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).round_corner(c).build(..)`"
-)]
-pub fn fillet_edges_corner(
-    model: &mut Model,
-    solid: &Shape,
-    edges: &[Shape],
-    radius: f64,
-    corner: FilletCorner,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .round(edges.iter().cloned(), radius)
-        .round_corner(corner)
-        .build(model, solid, tol)
-}
-
-/// [`fillet_edges_corner`], a round reaching geometry other than its own
-/// two faces handled as `overflow` says.
-///
-/// With [`Overflow::default`] this is [`fillet_edges_corner`], and
-/// [`FilletCorner::Setback`] is [`fillet_edges_overflow`]. The corner and
+/// The corner and
 /// the overflow are two settings: the corner says how rounds meeting at a
 /// vertex close it, the overflow what a round does where it reaches other
 /// geometry. For [`FilletCorner::Rolling`], every request whose corners
-/// [`fillet_edges`] builds already (a vertex of one sense, or none) is
-/// [`fillet_edges_overflow`] with `overflow`, each behaviour off passing
+/// [`rounds`] builds already (a vertex of one sense, or none) is
+/// [`rounds`] with `overflow`, each behaviour off passing
 /// to the next as there; at a vertex mixing convex and concave rounds,
 /// each pass of rounds is that call too, and the corner closed between
 /// planes by the ball's sphere or torus is trim through's construction:
@@ -955,31 +839,20 @@ pub fn fillet_edges_corner(
 ///
 /// # Errors
 ///
-/// As [`fillet_edges_corner`], and as [`fillet_edges_overflow`] where a
-/// round reaches other geometry and no behaviour that is on builds it.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().round(edges, r).round_corner(c).overflow(o).build(..)`"
-)]
-pub fn fillet_edges_corner_overflow(
-    model: &mut Model,
-    solid: &Shape,
-    edges: &[Shape],
-    radius: f64,
-    corner: FilletCorner,
-    overflow: Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .round(edges.iter().cloned(), radius)
-        .round_corner(corner)
-        .overflow(overflow)
-        .build(model, solid, tol)
-}
-
-/// [`fillet_edges_corner_overflow`]'s construction, which a
-/// [`BlendRequest`](crate::BlendRequest) of rounds of one radius under
-/// rolling corners builds.
+/// As [`rounds`] for `Setback`, and for `Rolling` where every vertex
+/// is of one sense. For `Rolling`, [`OgeomError::Construction`], naming
+/// the vertex, where the ball's sweep does not close it: a vertex mixing
+/// convex and concave rounds that joins other than three edges, or that
+/// touches a curved face where the lone round's edge is curved or its
+/// faces are not planes, cylinders along it or cones it is a ruling of;
+/// a convex and a concave round
+/// meeting beside an edge left sharp; and as [`rounds`] where the
+/// rounds rolling round a leaning band's foot are refused. A request
+/// mixing senses that the engine's rounds between planes do not build is
+/// refused, never closed by setbacks instead.
+///
+/// And as [`rounds`] where a round reaches other geometry and no behaviour
+/// that is on builds it.
 pub(crate) fn rounds_corner(
     model: &mut Model,
     solid: &Shape,
@@ -1008,14 +881,16 @@ pub(crate) fn rounds_corner(
     }
 }
 
-/// [`fillet_edges`] with a radius per edge.
+/// [`rounds`] with a radius per edge: the construction of a
+/// [`BlendRequest`](crate::BlendRequest) of rounds of several radii at the
+/// default options.
 ///
-/// With every radius the same, exactly [`fillet_edges`] at that radius. A
+/// With every radius the same, the rounds of that one radius. A
 /// solid bounded by planes goes through the blend engine as there, a corner
 /// of three radii closed with its transfinite patch; the rest is rounded as
 /// follows.
 /// Each band is built at its own radius and checked against the others as
-/// [`fillet_edges`] checks them. Two edges of one radius meet as there.
+/// [`rounds`] checks them. Two edges of one radius meet as there.
 /// Two edges of different radii turning at a vertex are rounded in turn,
 /// the later band running on through the earlier and the cut trimming
 /// the two against each other along their own intersection. A tangent
@@ -1024,7 +899,7 @@ pub(crate) fn rounds_corner(
 ///
 /// # Errors
 ///
-/// As [`fillet_edges`], and as [`round_vertex_setback`](crate::round_vertex_setback)
+/// As [`rounds`], and as [`round_vertex_setback`](crate::round_vertex_setback)
 /// where three or more of the edges meeting at a vertex do not share one
 /// radius. No ball rolls round such a corner: each band is stopped one of
 /// its own widths past the least setback at which its section clears every
@@ -1033,11 +908,7 @@ pub(crate) fn rounds_corner(
 /// target, and [`OgeomError::Construction`] where the corner is not a
 /// convex planar one every edge of which the request rounds. An edge asked
 /// twice at two radii is refused likewise.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: one `.edge(e, BlendSection::Round(r))` per edge, then `.build(..)`"
-)]
-pub fn fillet_edges_with(
+pub(crate) fn rounds_with(
     model: &mut Model,
     solid: &Shape,
     edges: &[(Shape, f64)],
@@ -1784,79 +1655,10 @@ fn has_cone_rim(
     Ok(false)
 }
 
-/// Round a straight convex edge with a blend whose radius runs linearly from
-/// `start_radius` at the edge's start to `end_radius` at its end.
-///
-/// For a linear law on a straight edge between planes the rolling ball's
-/// envelope is *exactly* a rational B-spline surface (degree one along the
-/// edge, a rational quadratic arc across it, the control net affine in the
-/// radius), so nothing here is fitted. The tangency lines are straight, the
-/// legs stay planar, and the wedge subtracts through the boolean like its
-/// constant-radius siblings.
-///
-/// What `solid` shares with other shapes is copied before it is
-/// worked on ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
-///
-/// # Errors
-///
-/// As [`fillet_edge`], for the straight planar seat only.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, BlendSection::RoundLaw(RadiusLaw::Linear { start, end })).build(..)`, which builds through the round laws of chains"
-)]
-pub fn fillet_edge_variable(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    start_radius: f64,
-    end_radius: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    if let Some(built) = crate::compound::each_solid(
-        model,
-        solid,
-        std::slice::from_ref(edge),
-        |edge| edge,
-        |model, part, _| fillet_edge_variable(model, part, edge, start_radius, end_radius, tol),
-    )? {
-        return Ok(built);
-    }
-    ogeom_algo::on_own_nodes(
-        model,
-        solid,
-        std::slice::from_ref(edge),
-        |model, solid, parts| {
-            fillet_edge_variable_own(model, solid, &parts[0], start_radius, end_radius, tol)
-        },
-    )
-}
-
-/// A linear law on a straight planar seat, including its level limit.
-fn fillet_edge_variable_own(
-    model: &mut Model,
-    solid: &Shape,
-    edge: &Shape,
-    start_radius: f64,
-    end_radius: f64,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    let law = RadiusLaw::Linear {
-        start: start_radius,
-        end: end_radius,
-    };
-    let forward = edge.oriented(ogeom_topo::Orientation::Forward);
-    if let Some(request) = crate::engine::Request::from_varying(model, &forward, &law)?
-        && let Some(built) = crate::engine::run(model, solid, &request, tol)?
-    {
-        return Ok(built);
-    }
-    let profile = Profile::new(&law, false, tol)?;
-    crate::engine::linear_round(model, solid, edge, &profile, tol)
-}
-
 /// Round a convex or concave edge, or a closed chain of curved edges, with
 /// a blend whose radius follows `law` along `chain`, taken as one
-/// parameter in arc length.
+/// parameter in arc length: the construction of a
+/// [`BlendRequest`](crate::BlendRequest) of one chain under a round law.
 ///
 /// At arc length `s` along the chain the blend's section, in the plane
 /// square to the edge there, is the arc of radius `law(s)` tangent to both
@@ -1868,7 +1670,8 @@ fn fillet_edge_variable_own(
 /// Rounded:
 ///
 /// - a straight edge between two planes, for any law. The linear law is
-///   [`fillet_edge_variable`]'s blend; under [`RadiusLaw::Points`] the
+///   exact rational envelope of a ball whose radius runs linearly; under
+///   [`RadiusLaw::Points`] the
 ///   envelope is again exact: a cubic B-spline along the edge, the
 ///   rational quadratic arc across it, the control net the edge's
 ///   Greville points pushed out by the law's own control radii.
@@ -1906,7 +1709,7 @@ fn fillet_edge_variable_own(
 ///   round to one convex turn (a pad with one vertical left sharp) is
 ///   opened at a straight band between two of them, built in two halves.
 /// - a chain turning where marched bands meet (a drum's ruling turning
-///   into its rim), met in rounds as [`fillet_edges`] meets it: each band
+///   into its rim), met in rounds as [`rounds`] meets it: each band
 ///   a later round builds stands over what the earlier left of its edge,
 ///   under its own window of the law, and runs on through the earlier
 ///   band at the law's radius there.
@@ -1914,10 +1717,28 @@ fn fillet_edge_variable_own(
 ///   at every radius of the law: the exact envelope over the seat between
 ///   the faces either side of the strip.
 ///
-/// A law holding one radius all along is [`fillet_edges`]' round.
+/// A law holding one radius all along is [`rounds`]' round.
 ///
 /// What `solid` shares with other shapes is copied before it is
 /// worked on ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
+///
+/// A round reaching geometry other than its own two faces is handled as
+/// `overflow` says.
+///
+/// A law holding one radius all along is the constant round of that
+/// radius, and takes every behaviour of [`rounds`] in its
+/// order: a narrow passage, blend into round (a boss's foot bending into
+/// the edge round it reaches), hold edge, then trim through, which is the
+/// variable round's own construction here, or, where that refuses, the
+/// constant round's.
+///
+/// A law whose radius changes along the chain takes trim through alone:
+/// its round keeps its own surface where it reaches other geometry, as it
+/// did before this option set. Blend into round, hold edge and the narrow
+/// passages are not built for it, so switching them on changes nothing and
+/// switching them off refuses nothing; with trim through off, a result
+/// where a round changes a face other than its own edge's and those at its
+/// ends, or carries a face on past its side, is refused by name.
 ///
 /// # Errors
 ///
@@ -1936,80 +1757,11 @@ fn fillet_edge_variable_own(
 /// seats), where two bands' end sections at a junction part by more than
 /// a marched band's fit, where a law is given over one arc of a
 /// crease that closes through other edges, or where the ball at the law's
-/// largest radius does not fit the edge's faces; and as [`fillet_edge`]
+/// largest radius does not fit the edge's faces; and as the constant round
 /// for the seat itself.
 ///
-/// Where a round reaches geometry other than its own two faces, the
-/// behaviours of [`Overflow`] are tried in its order, every one on:
-/// [`fillet_edges_variable_overflow`] chooses among them.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().chain(chain, BlendSection::RoundLaw(law)).build(..)`"
-)]
-pub fn fillet_edges_variable(
-    model: &mut Model,
-    solid: &Shape,
-    chain: &[Shape],
-    law: &RadiusLaw,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .chain(
-            chain.iter().cloned(),
-            crate::BlendSection::RoundLaw(law.clone()),
-        )
-        .build(model, solid, tol)
-}
-
-/// [`fillet_edges_variable`], a round reaching geometry other than its
-/// own two faces handled as `overflow` says.
-///
-/// With [`Overflow::default`] this is [`fillet_edges_variable`].
-///
-/// A law holding one radius all along is the constant round of that
-/// radius, and takes every behaviour of [`fillet_edges_overflow`] in its
-/// order: a narrow passage, blend into round (a boss's foot bending into
-/// the edge round it reaches), hold edge, then trim through, which is the
-/// variable round's own construction here, or, where that refuses, the
-/// constant round's.
-///
-/// A law whose radius changes along the chain takes trim through alone:
-/// its round keeps its own surface where it reaches other geometry, as it
-/// did before this option set. Blend into round, hold edge and the narrow
-/// passages are not built for it, so switching them on changes nothing and
-/// switching them off refuses nothing; with trim through off, a result
-/// where a round changes a face other than its own edge's and those at its
-/// ends, or carries a face on past its side, is refused by name.
-///
-/// # Errors
-///
-/// As [`fillet_edges_variable`], and [`OgeomError::Construction`], by
-/// name, where a round reaches other geometry and no behaviour that is on
-/// builds it.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().chain(chain, BlendSection::RoundLaw(law)).overflow(o).build(..)`"
-)]
-pub fn fillet_edges_variable_overflow(
-    model: &mut Model,
-    solid: &Shape,
-    chain: &[Shape],
-    law: &RadiusLaw,
-    overflow: Overflow,
-    tol: Tolerances,
-) -> OgeomResult<Built> {
-    crate::BlendRequest::new()
-        .chain(
-            chain.iter().cloned(),
-            crate::BlendSection::RoundLaw(law.clone()),
-        )
-        .overflow(overflow)
-        .build(model, solid, tol)
-}
-
-/// [`fillet_edges_variable_overflow`]'s construction, which a
-/// [`BlendRequest`](crate::BlendRequest) of one chain under a round law
-/// builds.
+/// And [`OgeomError::Construction`], by name, where a round reaches other
+/// geometry and no behaviour that is on builds it.
 pub(crate) fn law_rounds(
     model: &mut Model,
     solid: &Shape,
@@ -2041,7 +1793,7 @@ pub(crate) fn law_rounds(
     trimmed_through(model, solid, &sized, built, overflow, tol)
 }
 
-/// [`fillet_edges_variable`]'s construction, the round keeping its own
+/// [`law_rounds`]'s construction, the round keeping its own
 /// surface where it reaches other geometry.
 fn varying_as_today(
     model: &mut Model,

@@ -2140,10 +2140,6 @@ fn past_wall(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test code")]
-#[allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 mod tests {
     use super::*;
     use ogeom_algo::Containment;
@@ -2175,7 +2171,9 @@ mod tests {
             .unwrap()
             .shape;
         let front = edge_at(&m, &block, Point::new(10.0, 0.0, 10.0));
-        let banded = crate::fillet_edge(&mut m, &block, &front, 2.0, T)
+        let banded = crate::BlendRequest::new()
+            .round([front.clone()], 2.0)
+            .build(&mut m, &block, T)
             .unwrap()
             .shape;
         let groove = ogeom_algo::make_box(

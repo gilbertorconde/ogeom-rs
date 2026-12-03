@@ -1,8 +1,4 @@
 //! The chamfer's other spellings, and the corner blends of the sketch plane.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -64,16 +60,17 @@ fn an_asymmetric_chamfer_cuts_each_face_its_own_distance() {
     let (edge, top) = top_edge_and_face(&model, &block.shape);
 
     let (d_top, d_side) = (0.5, 0.25);
-    let result = ogeom_fillet::chamfer_edge_distances(
-        &mut model,
-        &block.shape,
-        &edge,
-        &top,
-        d_top,
-        d_side,
-        T,
-    )
-    .unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::Chamfer::Distances {
+                face: top.clone(),
+                on_face: d_top,
+                on_other: d_side,
+            },
+        )
+        .build(&mut model, &block.shape, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -105,16 +102,17 @@ fn a_distance_angle_chamfer_at_forty_five_degrees_is_the_symmetric_one() {
     let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 2.0, 2.0), T).unwrap();
     let (edge, top) = top_edge_and_face(&model, &block.shape);
 
-    let result = ogeom_fillet::chamfer_edge_angle(
-        &mut model,
-        &block.shape,
-        &edge,
-        &top,
-        0.5,
-        core::f64::consts::FRAC_PI_4,
-        T,
-    )
-    .unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::Chamfer::Angle {
+                face: top.clone(),
+                distance: 0.5,
+                angle: core::f64::consts::FRAC_PI_4,
+            },
+        )
+        .build(&mut model, &block.shape, T)
+        .unwrap();
     let props = ogeom_algo::volume_properties(&model, &result.shape, fine(), T).unwrap();
     let exact = 8.0 - 0.5 * 0.5 / 2.0 * 2.0;
     assert!(
@@ -130,15 +128,16 @@ fn a_distance_angle_chamfer_that_never_meets_the_other_face_is_refused() {
     let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 2.0, 2.0), T).unwrap();
     let (edge, top) = top_edge_and_face(&model, &block.shape);
     // Parallel to the reference face: the bevel never reaches the other.
-    let refused = ogeom_fillet::chamfer_edge_angle(
-        &mut model,
-        &block.shape,
-        &edge,
-        &top,
-        0.5,
-        core::f64::consts::PI - 1e-6,
-        T,
-    );
+    let refused = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::Chamfer::Angle {
+                face: top.clone(),
+                distance: 0.5,
+                angle: core::f64::consts::PI - 1e-6,
+            },
+        )
+        .build(&mut model, &block.shape, T);
     assert!(refused.is_err());
 }
 
@@ -419,7 +418,10 @@ fn a_prism_wall_is_a_plane_a_chamfer_can_melt_into() {
                 })
         })
         .expect("the prism has its vertical edge");
-    let result = ogeom_fillet::chamfer_edge(&mut model, &solid, &edge, 0.5, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .chamfer([edge.clone()], 0.5)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let props = ogeom_algo::volume_properties(&model, &result.shape, fine(), T).unwrap();
     let exact = 8.0 - 0.5 * 0.5 / 2.0 * 2.0;
     assert!(

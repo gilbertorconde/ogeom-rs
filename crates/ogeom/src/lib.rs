@@ -130,34 +130,16 @@ pub mod doc {
 
 /// Fillets, chamfers and vertex blends.
 pub mod fillet {
-    #[allow(
-        deprecated,
-        reason = "re-exported for the release they are deprecated in"
-    )]
     pub use ogeom_fillet::{
-        Blend, BlendContact, BlendLimit, BlendRefusal, BlendRequest, BlendSection, BlendSizing,
-        BlendStop, ChainRules, Chamfer, ChamferCorner, DistanceLawSize, End, FaceCurvature,
-        FaceCurvatureProbe, FillBoundary, FillSide, Filled, FilletCorner, LIMIT_PROBES,
-        LIMIT_SAMPLES, LIMIT_TOLERANCE, LawSize, LawStation, MarchedBlend, Overflow, RadiusLaw,
-        RoundProfile, Setbacks, Sides, TANGENT_CHAIN_ANGLE, Vary, analyse, analyse_blend,
-        blend_edges, blend_edges_overflow, blend_faces, blend_limit, blend_seat, bridge, chamfer,
-        chamfer_corner_2d, chamfer_edge, chamfer_edge_angle, chamfer_edge_distances, chamfer_edges,
-        chamfer_edges_checked, chamfer_edges_cornered, chamfer_edges_overflow,
-        chamfer_edges_overflow_checked, chamfer_edges_partial, chamfer_edges_with, corner2d,
-        face_curvature_at, face_curvature_samples, facepair, fillet, fillet_corner_2d, fillet_edge,
-        fillet_edge_distances, fillet_edge_distances_overflow, fillet_edge_distances_variable,
-        fillet_edge_variable, fillet_edges, fillet_edges_checked, fillet_edges_corner,
-        fillet_edges_corner_checked, fillet_edges_corner_overflow,
-        fillet_edges_corner_overflow_checked, fillet_edges_cornered,
-        fillet_edges_distances_variable, fillet_edges_overflow, fillet_edges_partial,
-        fillet_edges_variable, fillet_edges_variable_overflow, fillet_edges_with, fillet_faces,
-        fillet_sheet_edges, largest_chamfer_distance, largest_chamfer_distance_all,
-        largest_chamfer_distance_all_overflow, largest_chamfer_distance_overflow,
-        largest_fillet_distances, largest_fillet_radius, largest_fillet_radius_all,
-        largest_fillet_radius_overflow, largest_law_distances, largest_law_radius,
-        largest_law_scale, make_blend_curve, make_blend_surface, make_filling_n, march,
-        march_blend, march_blend_seeded, march_blend_sided, round_vertex, round_vertex_setback,
-        round_vertex_setback_sharp, sheet, tangent_chain, tangent_chain_with,
+        BlendContact, BlendLimit, BlendRefusal, BlendRequest, BlendSection, BlendStop, ChainRules,
+        Chamfer, ChamferCorner, End, FaceCurvature, FaceCurvatureProbe, FillBoundary, FillSide,
+        Filled, FilletCorner, LIMIT_PROBES, LIMIT_SAMPLES, LIMIT_TOLERANCE, LawStation,
+        MarchedBlend, Overflow, RadiusLaw, RoundProfile, Setbacks, Sides, TANGENT_CHAIN_ANGLE,
+        Vary, analyse, analyse_blend, blend_faces, bridge, chamfer, chamfer_corner_2d, corner2d,
+        face_curvature_at, face_curvature_samples, facepair, fillet, fillet_corner_2d,
+        fillet_faces, fillet_sheet_edges, make_blend_curve, make_blend_surface, make_filling_n,
+        march, march_blend, march_blend_seeded, march_blend_sided, round_vertex,
+        round_vertex_setback, round_vertex_setback_sharp, sheet, tangent_chain, tangent_chain_with,
     };
 }
 

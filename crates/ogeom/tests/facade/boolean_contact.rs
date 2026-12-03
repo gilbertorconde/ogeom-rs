@@ -1,10 +1,6 @@
 //! Contact configurations the boolean resolves rather than refuses: curved
 //! same-domain pairs unify, and contact confined to lines or points is
 //! classified off the contact, so it shares no volume.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::core::Tolerances;
@@ -1023,7 +1019,9 @@ fn a_prism_through_a_chamfered_slot_splits_its_walls_once() {
         })
         .collect();
     assert_eq!(rims.len(), 8);
-    let part = ogeom::fillet::chamfer_edges(&mut model, &plate, &rims, 0.8, T)
+    let part = ogeom::fillet::BlendRequest::new()
+        .chamfer(rims.iter().cloned(), 0.8)
+        .build(&mut model, &plate, T)
         .unwrap()
         .shape;
     let top = explore_unique(&model, &part, ShapeType::Face)
@@ -1180,7 +1178,9 @@ fn a_prism_along_a_faceted_round_combines_at_a_fuzz() {
             b.high().unwrap().z - b.low().unwrap().z > 1.0
         })
         .collect();
-    let rounded = ogeom::fillet::fillet_edges(&mut source, &block, &upright, 0.5, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(upright.iter().cloned(), 0.5)
+        .build(&mut source, &block, T)
         .unwrap()
         .shape;
     let mut mesh =

@@ -1,8 +1,4 @@
 //! The rolling-ball fillet, where the ball's envelope is a cylinder.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::swept;
@@ -46,7 +42,10 @@ fn a_filleted_box_edge_gains_a_tangent_cylinder() {
     let edge = top_edge(&model, &block.shape);
 
     let radius = 0.5;
-    let result = ogeom_fillet::fillet_edge(&mut model, &block.shape, &edge, radius, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(&mut model, &block.shape, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -129,7 +128,10 @@ fn a_cylinder_rim_gains_a_toroidal_blend() {
         })
         .expect("the cylinder has its top rim");
 
-    let result = ogeom_fillet::fillet_edge(&mut model, &drum.shape, &edge, blend, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], blend)
+        .build(&mut model, &drum.shape, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -339,7 +341,10 @@ fn a_cone_rim_rounds_to_its_torus() {
         for (mut model, solid, c, a, b, cuts) in cases {
             let before = measured(&model, &solid);
             let edge = rim_through(&model, &solid, c.0, c.1);
-            let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &edge, r, T).unwrap();
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], r)
+                .build(&mut model, &solid, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
             let after = measured(&model, &rounded.shape);
@@ -407,7 +412,10 @@ fn a_slanted_drum_s_rims_round_the_quarter_tube() {
             })
             .collect();
         assert_eq!(rims.len(), 2);
-        let result = ogeom_fillet::fillet_edge(&mut model, &drum, &rims[rim], blend, T).unwrap();
+        let result = ogeom_fillet::BlendRequest::new()
+            .round([rims[rim].clone()], blend)
+            .build(&mut model, &drum, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let got = ogeom_algo::volume_properties(&model, &result.shape, fine, T)
@@ -435,7 +443,12 @@ fn a_rim_fillet_that_swallows_the_axis_is_refused() {
                 })
         })
         .expect("the cylinder has its top rim");
-    assert!(ogeom_fillet::fillet_edge(&mut model, &drum.shape, &edge, 1.0, T).is_err());
+    assert!(
+        ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], 1.0)
+            .build(&mut model, &drum.shape, T)
+            .is_err()
+    );
 }
 
 #[test]
@@ -445,8 +458,16 @@ fn a_variable_radius_fillet_widens_along_its_edge() {
     let edge = top_edge(&model, &block.shape);
 
     let (r0, r1) = (0.3, 0.6);
-    let result =
-        ogeom_fillet::fillet_edge_variable(&mut model, &block.shape, &edge, r0, r1, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .edge(
+            edge.clone(),
+            ogeom_fillet::BlendSection::RoundLaw(ogeom_fillet::RadiusLaw::Linear {
+                start: r0,
+                end: r1,
+            }),
+        )
+        .build(&mut model, &block.shape, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -532,7 +553,10 @@ fn a_concave_edge_gains_an_additive_fillet() {
         .expect("the L has its re-entrant edge");
 
     let radius = 0.25;
-    let result = ogeom_fillet::fillet_edge(&mut model, &cut.shape, &edge, radius, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(&mut model, &cut.shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
 
@@ -563,11 +587,15 @@ fn a_second_blend_lands_beside_the_first() {
         .unwrap()
         .shape;
     let bevel_edge = edge_with_midpoint(&model, &block, Point::new(20.0, 30.0, 12.0));
-    let bevelled = ogeom_fillet::chamfer_edge(&mut model, &block, &bevel_edge, 1.5, T)
+    let bevelled = ogeom_fillet::BlendRequest::new()
+        .chamfer([bevel_edge.clone()], 1.5)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let round_edge = edge_with_midpoint(&model, &bevelled, Point::new(20.0, 0.0, 12.0));
-    let blended = ogeom_fillet::fillet_edge(&mut model, &bevelled, &round_edge, 2.0, T)
+    let blended = ogeom_fillet::BlendRequest::new()
+        .round([round_edge.clone()], 2.0)
+        .build(&mut model, &bevelled, T)
         .unwrap()
         .shape;
 
@@ -629,7 +657,10 @@ fn a_fillet_the_faces_cannot_hold_is_refused() {
         let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 2.0, 2.0), T).unwrap();
         let edge = top_edge(&model, &block.shape);
         assert!(
-            ogeom_fillet::fillet_edge(&mut model, &block.shape, &edge, radius, T).is_err(),
+            ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], radius)
+                .build(&mut model, &block.shape, T)
+                .is_err(),
             "radius {radius}"
         );
     }
@@ -665,15 +696,13 @@ fn blends_overlapping_across_a_shared_face_are_refused() {
             .expect("the box has that edge")
     };
     let (low, high) = (along_y_at(&model, 0.0), along_y_at(&model, 0.5));
-    let fits = ogeom_fillet::fillet_edges(
-        &mut model,
-        &block.shape,
-        &[low.clone(), high.clone()],
-        0.2,
-        T,
-    );
+    let fits = ogeom_fillet::BlendRequest::new()
+        .round([low.clone(), high.clone()], 0.2)
+        .build(&mut model, &block.shape, T);
     assert!(fits.is_ok());
-    let overlaps = ogeom_fillet::fillet_edges(&mut model, &block.shape, &[low, high], 0.3, T);
+    let overlaps = ogeom_fillet::BlendRequest::new()
+        .round([low.clone(), high.clone()], 0.3)
+        .build(&mut model, &block.shape, T);
     assert!(overlaps.is_err());
 }
 
@@ -709,32 +738,28 @@ fn profile_prism(
 }
 
 /// The volume a fillet of `radius` on the edge of a profile prism through
-/// `middle` took from it, rounded alone by `fillet_edge` and as a request
-/// of one edge by `fillet_edges`: the same edge on the same solid, so the
-/// same rounding.
+/// `middle` took from it, rounded as a request of one edge.
 fn removed_by_round(
     profile: &[(f64, f64)],
     middle: Point,
     radius: f64,
-) -> [(&'static str, f64); 2] {
+) -> [(&'static str, f64); 1] {
     let fine = ogeom_mesh::Deflection {
         chord: 1e-4,
         ..ogeom_mesh::Deflection::default()
     };
-    let round = |alone: bool| {
+    let round = || {
         let mut model = ogeom_topo::Model::new();
         let prism = profile_prism(&mut model, profile, 2.0);
         let before = ogeom_algo::volume_properties(&model, &prism, fine, T)
             .unwrap()
             .mass;
         let edge = edge_with_midpoint(&model, &prism, middle);
-        let rounded = if alone {
-            ogeom_fillet::fillet_edge(&mut model, &prism, &edge, radius, T)
-        } else {
-            ogeom_fillet::fillet_edges(&mut model, &prism, &[edge], radius, T)
-        }
-        .unwrap()
-        .shape;
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([edge], radius)
+            .build(&mut model, &prism, T)
+            .unwrap()
+            .shape;
         let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         before
@@ -742,7 +767,7 @@ fn removed_by_round(
                 .unwrap()
                 .mass
     };
-    [("fillet_edge", round(true)), ("fillet_edges", round(false))]
+    [("a request of one edge", round())]
 }
 
 /// A round on a floor edge whose floor gives way to a ramp at the edge's
@@ -853,7 +878,7 @@ fn a_round_running_up_under_a_roof_stops_on_it() {
 /// F(u) = (u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2. Over a tip rising at
 /// slope k that integrates to r^3 / (6 k), and over the rest of the edge
 /// the section is the whole (1 - pi/4) r^2. The ball fits at some stations
-/// and runs off at others, alone and as a request of one edge alike.
+/// and runs off at others.
 #[test]
 fn a_round_on_a_narrowing_wall_is_cut_off_where_the_wall_ends() {
     let (length, apex, height) = (10.0, 1.0, 1.0);
@@ -924,14 +949,10 @@ fn a_round_running_off_a_narrowing_wall_is_taken_beside_an_edge_apart() {
             .mass;
         let floor = edge_with_midpoint(&model, &prism, Point::new(0.0, length / 2.0, 0.0));
         let top = edge_with_midpoint(&model, &prism, Point::new(-depth / 2.0, apex, height));
-        let rounded = ogeom_fillet::fillet_edges(
-            &mut model,
-            &prism,
-            &[floor.clone(), top.clone()],
-            radius,
-            T,
-        )
-        .unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([floor.clone(), top.clone()], radius)
+            .build(&mut model, &prism, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let removed = before
@@ -1017,9 +1038,10 @@ fn a_round_running_off_a_narrowing_wall_is_checked_against_a_band_on_its_floor()
             .mass;
         let near = edge_with_midpoint(&model, &prism, Point::new(0.0, length / 2.0, 0.0));
         let far = edge_with_midpoint(&model, &prism, Point::new(-depth, length / 2.0, 0.0));
-        let rounded =
-            ogeom_fillet::fillet_edges(&mut model, &prism, &[near.clone(), far.clone()], radius, T)
-                .unwrap_or_else(|e| panic!("radius {radius}: {e}"));
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([near.clone(), far.clone()], radius)
+            .build(&mut model, &prism, T)
+            .unwrap_or_else(|e| panic!("radius {radius}: {e}"));
         let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let removed = before
@@ -1425,7 +1447,10 @@ fn seams_whose_ball_runs_off_a_narrow_face_round_beside_other_edges() {
             // order rather than rounded in the order asked.
             for order in [edges.clone(), edges.iter().rev().cloned().collect()] {
                 let mut own = model.clone();
-                let Err(why) = ogeom_fillet::fillet_edges(&mut own, &part, &order, SMALL, T) else {
+                let Err(why) = ogeom_fillet::BlendRequest::new()
+                    .round(order.iter().cloned(), SMALL)
+                    .build(&mut own, &part, T)
+                else {
                     panic!("case {k}: a mixed corner beside a sharp edge rounded");
                 };
                 assert!(
@@ -1442,9 +1467,10 @@ fn seams_whose_ball_runs_off_a_narrow_face_round_beside_other_edges() {
             let mut alone = 0.0;
             for (index, edge) in edges.iter().enumerate() {
                 let mut own = model.clone();
-                let rounded =
-                    ogeom_fillet::fillet_edges(&mut own, &part, std::slice::from_ref(edge), r, T)
-                        .unwrap_or_else(|e| panic!("case {k}, radius {r}, alone: {e}"));
+                let rounded = ogeom_fillet::BlendRequest::new()
+                    .round(std::slice::from_ref(edge).iter().cloned(), r)
+                    .build(&mut own, &part, T)
+                    .unwrap_or_else(|e| panic!("case {k}, radius {r}, alone: {e}"));
                 let moved = volume(&own, &rounded.shape) - before;
                 if (k == 0 && index != 1) || (k == 1 && index == 2) {
                     // A convex box edge's spandrel has the exact section
@@ -1474,7 +1500,9 @@ fn seams_whose_ball_runs_off_a_narrow_face_round_beside_other_edges() {
                 alone += moved;
             }
             let mut own = model.clone();
-            let rounded = ogeom_fillet::fillet_edges(&mut own, &part, &edges, r, T)
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), r)
+                .build(&mut own, &part, T)
                 .unwrap_or_else(|e| panic!("case {k}, radius {r}: {e}"));
             let diagnosis = ogeom_algo::check(&own, &rounded.shape, T).unwrap();
             assert!(
@@ -1572,8 +1600,9 @@ fn a_seam_cut_off_at_a_side_inside_another_band_is_refused() {
             ),
         ],
     );
-    let Err(ogeom_core::OgeomError::Construction(why)) =
-        ogeom_fillet::fillet_edges(&mut model, &part, &edges, 0.23879960857102378, T)
+    let Err(ogeom_core::OgeomError::Construction(why)) = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 0.23879960857102378)
+        .build(&mut model, &part, T)
     else {
         panic!("a band cut off inside another band's strip was rounded");
     };
@@ -1631,8 +1660,9 @@ fn every_edge_of_a_thin_plate_overlaps_alike_built_as_box_or_prism() {
             let part = plate(&mut model, prism);
             let edges = ogeom_topo::explore_unique(&model, &part, ShapeType::Edge).unwrap();
             assert_eq!(edges.len(), 12);
-            let Err(ogeom_core::OgeomError::Construction(why)) =
-                ogeom_fillet::fillet_edges(&mut model, &part, &edges, radius, T)
+            let Err(ogeom_core::OgeomError::Construction(why)) = ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), radius)
+                .build(&mut model, &part, T)
             else {
                 panic!("a plate built as a prism {prism} rounded at {radius} past its width");
             };
@@ -1645,7 +1675,10 @@ fn every_edge_of_a_thin_plate_overlaps_alike_built_as_box_or_prism() {
         let mut model = ogeom_topo::Model::new();
         let part = plate(&mut model, prism);
         let edges = ogeom_topo::explore_unique(&model, &part, ShapeType::Edge).unwrap();
-        let done = ogeom_fillet::fillet_edges(&mut model, &part, &edges, 0.9, T).unwrap();
+        let done = ogeom_fillet::BlendRequest::new()
+            .round(edges.iter().cloned(), 0.9)
+            .build(&mut model, &part, T)
+            .unwrap();
         rounded.push(volume(&model, &done.shape));
     }
     assert!(
@@ -1817,7 +1850,10 @@ fn two_seams_resting_on_a_step_s_edge_from_either_side_round_as_alone() {
         let mut fills = Vec::new();
         let mut added = Vec::new();
         for edge in [&foot, &seat] {
-            let alone = ogeom_fillet::fillet_edge(&mut model, &part, edge, radius, T).unwrap();
+            let alone = ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], radius)
+                .build(&mut model, &part, T)
+                .unwrap();
             let diagnosis = ogeom_algo::check(&model, &alone.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
             added.push(volume(&model, &alone.shape) - before);
@@ -1838,8 +1874,10 @@ fn two_seams_resting_on_a_step_s_edge_from_either_side_round_as_alone() {
             .unwrap()
             .shape;
         let shared = volume(&model, &common);
-        let rounded =
-            ogeom_fillet::fillet_edges(&mut model, &part, &[foot, seat], radius, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([foot.clone(), seat.clone()], radius)
+            .build(&mut model, &part, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let both = volume(&model, &rounded.shape) - before;
@@ -1861,8 +1899,7 @@ fn two_seams_resting_on_a_step_s_edge_from_either_side_round_as_alone() {
 /// interior angle `a`, whatever the bevel, run along the depth.
 ///
 /// Two profiles: a square bevelled across its corner (a chamfer), and an
-/// oblique apex cut off by a narrow top. Each bevel edge, alone and as a
-/// request of one edge.
+/// oblique apex cut off by a narrow top. Each bevel edge rounded alone.
 #[test]
 fn a_round_wider_than_a_bevel_beside_it_takes_the_bevel_off_whole() {
     use core::f64::consts::PI;
@@ -1933,80 +1970,70 @@ fn a_round_wider_than_a_bevel_beside_it_takes_the_bevel_off_whole() {
                 - radius * radius * (1.0 / (interior / 2.0).tan() - (PI - interior) / 2.0))
                 * depth;
             for &(y, z) in bevel {
-                for alone in [true, false] {
-                    let mut model = ogeom_topo::Model::new();
-                    let prism = profile_prism(&mut model, profile, depth);
-                    let edge = edge_with_midpoint(&model, &prism, Point::new(-depth / 2.0, y, z));
-                    let rounded = if alone {
-                        ogeom_fillet::fillet_edge(&mut model, &prism, &edge, radius, T)
-                    } else {
-                        ogeom_fillet::fillet_edges(
-                            &mut model,
-                            &prism,
-                            std::slice::from_ref(&edge),
-                            radius,
-                            T,
-                        )
-                    }
+                let mut model = ogeom_topo::Model::new();
+                let prism = profile_prism(&mut model, profile, depth);
+                let edge = edge_with_midpoint(&model, &prism, Point::new(-depth / 2.0, y, z));
+                let rounded = ogeom_fillet::BlendRequest::new()
+                    .round([edge.clone()], radius)
+                    .build(&mut model, &prism, T)
                     .unwrap_or_else(|e| panic!("radius {radius} at ({y}, {z}): {e}"));
-                    let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
-                    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-                    let got = ogeom_algo::volume_properties(&model, &rounded.shape, fine, T)
-                        .unwrap()
-                        .mass;
-                    assert!(
-                        (got - want).abs() < 1e-6,
-                        "radius {radius} at ({y}, {z}): {got} against {want}"
-                    );
-                    // The bevel is gone: no face of the result lies on its
-                    // plane.
-                    for face in
-                        explore(&model, &rounded.shape, Filter::OfType(ShapeType::Face)).unwrap()
+                let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
+                assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+                let got = ogeom_algo::volume_properties(&model, &rounded.shape, fine, T)
+                    .unwrap()
+                    .mass;
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "radius {radius} at ({y}, {z}): {got} against {want}"
+                );
+                // The bevel is gone: no face of the result lies on its
+                // plane.
+                for face in
+                    explore(&model, &rounded.shape, Filter::OfType(ShapeType::Face)).unwrap()
+                {
+                    let data = model.node(&face).unwrap().data().as_face().unwrap();
+                    if let ogeom_geom::SurfaceGeometry::Plane(plane) =
+                        model.geometry().surface(data.surface).unwrap()
                     {
-                        let data = model.node(&face).unwrap().data().as_face().unwrap();
-                        if let ogeom_geom::SurfaceGeometry::Plane(plane) =
-                            model.geometry().surface(data.surface).unwrap()
-                        {
-                            let n = plane.plane().normal().vector();
-                            let off = (plane.plane().frame().origin() - Point::new(0.0, y, z))
-                                .dot(bevel_normal);
-                            assert!(
-                                n.cross(bevel_normal).magnitude() > 1e-6 || off.abs() > 1e-6,
-                                "radius {radius} at ({y}, {z}): a face stands on the bevel"
-                            );
-                        }
-                    }
-                    // The round: a cylinder of the radius along the edge,
-                    // its axis the radius off both walls.
-                    let mut cylinders = 0;
-                    for face in rounded.history.generated(&edge) {
-                        let data = model.node(face).unwrap().data().as_face().unwrap();
-                        let ogeom_geom::SurfaceGeometry::Cylinder(cyl) =
-                            model.geometry().surface(data.surface).unwrap()
-                        else {
-                            continue;
-                        };
-                        let placed = face.transform(model.datums()).unwrap();
-                        let axis = cyl.cylinder().axis();
-                        let origin = placed.apply(axis.location);
-                        let direction = placed.apply_vector(axis.direction.vector());
+                        let n = plane.plane().normal().vector();
+                        let off = (plane.plane().frame().origin() - Point::new(0.0, y, z))
+                            .dot(bevel_normal);
                         assert!(
-                            (cyl.cylinder().radius() - radius).abs() < 1e-9
-                                && direction.cross(Vector::X).magnitude() < 1e-9,
-                            "a band of radius {} along {direction:?}",
-                            cyl.cylinder().radius()
+                            n.cross(bevel_normal).magnitude() > 1e-6 || off.abs() > 1e-6,
+                            "radius {radius} at ({y}, {z}): a face stands on the bevel"
                         );
-                        for (on, normal) in planes {
-                            let off = (origin - on).dot(normal).abs();
-                            assert!(
-                                (off - radius).abs() < 1e-9,
-                                "the ball's centre stands {off} off a wall, not {radius}"
-                            );
-                        }
-                        cylinders += 1;
                     }
-                    assert!(cylinders > 0, "radius {radius} at ({y}, {z}): no band");
                 }
+                // The round: a cylinder of the radius along the edge,
+                // its axis the radius off both walls.
+                let mut cylinders = 0;
+                for face in rounded.history.generated(&edge) {
+                    let data = model.node(face).unwrap().data().as_face().unwrap();
+                    let ogeom_geom::SurfaceGeometry::Cylinder(cyl) =
+                        model.geometry().surface(data.surface).unwrap()
+                    else {
+                        continue;
+                    };
+                    let placed = face.transform(model.datums()).unwrap();
+                    let axis = cyl.cylinder().axis();
+                    let origin = placed.apply(axis.location);
+                    let direction = placed.apply_vector(axis.direction.vector());
+                    assert!(
+                        (cyl.cylinder().radius() - radius).abs() < 1e-9
+                            && direction.cross(Vector::X).magnitude() < 1e-9,
+                        "a band of radius {} along {direction:?}",
+                        cyl.cylinder().radius()
+                    );
+                    for (on, normal) in planes {
+                        let off = (origin - on).dot(normal).abs();
+                        assert!(
+                            (off - radius).abs() < 1e-9,
+                            "the ball's centre stands {off} off a wall, not {radius}"
+                        );
+                    }
+                    cylinders += 1;
+                }
+                assert!(cylinders > 0, "radius {radius} at ({y}, {z}): no band");
             }
         }
     }
@@ -2143,30 +2170,26 @@ fn a_round_on_a_chord_runs_out_across_the_drum_at_both_ends() {
             };
         }
         want *= dy;
-        for alone in [true, false] {
-            let mut model = ogeom_topo::Model::new();
-            let (solid, edge) = d_shaped_block(&mut model, (big, k), c, d);
-            let before = ogeom_algo::volume_properties(&model, &solid, fine, T)
-                .unwrap()
-                .mass;
-            let rounded = if alone {
-                ogeom_fillet::fillet_edge(&mut model, &solid, &edge, radius, T)
-            } else {
-                ogeom_fillet::fillet_edges(&mut model, &solid, &[edge], radius, T)
-            }
+        let mut model = ogeom_topo::Model::new();
+        let (solid, edge) = d_shaped_block(&mut model, (big, k), c, d);
+        let before = ogeom_algo::volume_properties(&model, &solid, fine, T)
+            .unwrap()
+            .mass;
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([edge.clone()], radius)
+            .build(&mut model, &solid, T)
             .unwrap()
             .shape;
-            let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();
-            assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-            let removed = before
-                - ogeom_algo::volume_properties(&model, &rounded, fine, T)
-                    .unwrap()
-                    .mass;
-            assert!(
-                (removed - want).abs() < 1e-6,
-                "drum draft {k}, chord draft {d}, alone {alone}: {removed} against {want}"
-            );
-        }
+        let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();
+        assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+        let removed = before
+            - ogeom_algo::volume_properties(&model, &rounded, fine, T)
+                .unwrap()
+                .mass;
+        assert!(
+            (removed - want).abs() < 1e-6,
+            "drum draft {k}, chord draft {d}: {removed} against {want}"
+        );
     }
 }
 
@@ -2177,56 +2200,45 @@ fn a_round_on_a_chord_runs_out_across_the_drum_at_both_ends() {
 /// is trimmed by it, as the mainstream systems build it (ADR 0001,
 /// amendment "M5c, non-local rounds keep their surfaces": a convex round's
 /// radius maintained and the adjacent geometry trimmed): the spandrel runs
-/// on under the boss. Alone and as a request of one edge, valid, the block
+/// on under the boss. Valid, the block
 /// and the boss less the spandrel `(1 - pi/4) r^2` along the block's 10.
 #[test]
 fn a_round_whose_ball_would_touch_the_wall_inside_a_boss_keeps_its_surface() {
     use ogeom_math::Direction;
-    for alone in [true, false] {
-        let mut model = ogeom_topo::Model::new();
-        let block = ogeom_algo::make_box(
-            &mut model,
-            Frame::new(Point::new(-4.0, 0.0, 0.0), Direction::Z, Direction::X, T).unwrap(),
-            (4.0, 10.0, 4.0),
-            T,
-        )
+    let mut model = ogeom_topo::Model::new();
+    let block = ogeom_algo::make_box(
+        &mut model,
+        Frame::new(Point::new(-4.0, 0.0, 0.0), Direction::Z, Direction::X, T).unwrap(),
+        (4.0, 10.0, 4.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let boss = ogeom_algo::make_box(
+        &mut model,
+        Frame::new(Point::new(0.0, 6.0, 0.2), Direction::Z, Direction::X, T).unwrap(),
+        (2.0, 3.0, 2.8),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = ogeom_bool::fuse(&mut model, &block, &boss, T)
         .unwrap()
         .shape;
-        let boss = ogeom_algo::make_box(
-            &mut model,
-            Frame::new(Point::new(0.0, 6.0, 0.2), Direction::Z, Direction::X, T).unwrap(),
-            (2.0, 3.0, 2.8),
-            T,
-        )
-        .unwrap()
-        .shape;
-        let part = ogeom_bool::fuse(&mut model, &block, &boss, T)
+    let edge = edge_with_midpoint(&model, &part, Point::new(0.0, 5.0, 0.0));
+    let built = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], 0.5)
+        .build(&mut model, &part, T)
+        .unwrap();
+    let found = ogeom_algo::check(&model, &built.shape, T).unwrap();
+    assert!(found.is_valid(), "{:?}", found.problems);
+    assert!(!built.history.generated(&edge).is_empty(), "the strip");
+    let want = 160.0 + 2.0 * 3.0 * 2.8 - (1.0 - core::f64::consts::FRAC_PI_4) * 0.25 * 10.0;
+    let got =
+        ogeom_algo::volume_properties(&model, &built.shape, ogeom_mesh::Deflection::default(), T)
             .unwrap()
-            .shape;
-        let edge = edge_with_midpoint(&model, &part, Point::new(0.0, 5.0, 0.0));
-        let built = if alone {
-            ogeom_fillet::fillet_edge(&mut model, &part, &edge, 0.5, T).unwrap()
-        } else {
-            ogeom_fillet::fillet_edges(&mut model, &part, std::slice::from_ref(&edge), 0.5, T)
-                .unwrap()
-        };
-        let found = ogeom_algo::check(&model, &built.shape, T).unwrap();
-        assert!(found.is_valid(), "{:?}", found.problems);
-        assert!(!built.history.generated(&edge).is_empty(), "the strip");
-        let want = 160.0 + 2.0 * 3.0 * 2.8 - (1.0 - core::f64::consts::FRAC_PI_4) * 0.25 * 10.0;
-        let got = ogeom_algo::volume_properties(
-            &model,
-            &built.shape,
-            ogeom_mesh::Deflection::default(),
-            T,
-        )
-        .unwrap()
-        .mass;
-        assert!(
-            (got - want).abs() < 1e-6,
-            "alone {alone}: {got} against {want}"
-        );
-    }
+            .mass;
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
 }
 
 /// A 10 mm cube with all twelve edges rounded at radius 1 is the 8 mm cube
@@ -2240,7 +2252,10 @@ fn a_cube_rounded_on_every_edge_is_the_cube_swept_by_the_ball() {
         .unwrap()
         .shape;
     let edges = ogeom_topo::explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let result = ogeom_fillet::fillet_edges(&mut model, &block, &edges, 1.0, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut model, &block, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -2288,7 +2303,9 @@ fn the_top_loop_of_a_block_with_rounded_verticals_rounds_on_the_turns() {
         })
         .collect();
     assert_eq!(verticals.len(), 4);
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &block, &verticals, wall, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(verticals.iter().cloned(), wall)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let loop_edges: Vec<_> = ogeom_topo::explore_unique(&model, &rounded, ShapeType::Edge)
@@ -2300,7 +2317,10 @@ fn the_top_loop_of_a_block_with_rounded_verticals_rounds_on_the_turns() {
         })
         .collect();
     assert_eq!(loop_edges.len(), 8, "four sides and four quarter turns");
-    let result = ogeom_fillet::fillet_edges(&mut model, &rounded, &loop_edges, top, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round(loop_edges.iter().cloned(), top)
+        .build(&mut model, &rounded, T)
+        .unwrap();
 
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -2380,7 +2400,9 @@ fn a_round_wider_than_a_bevel_takes_it_off_between_slanted_ends() {
                 "the slab holds {before}"
             );
             let edge = edge_with_midpoint(&model, &prism, Point::new(k * y - 5.0, y, z));
-            let rounded = ogeom_fillet::fillet_edge(&mut model, &prism, &edge, radius, T)
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], radius)
+                .build(&mut model, &prism, T)
                 .unwrap_or_else(|e| panic!("radius {radius} at ({y}, {z}): {e}"));
             let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -2471,7 +2493,10 @@ fn a_rim_arc_ending_obliquely_on_a_flat_rounds_on_past_its_ends() {
             }
             exact += sum * dt / 3.0 * step;
         }
-        let rounded = ogeom_fillet::fillet_edge(&mut model, &flat, &rim, r, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([rim.clone()], r)
+            .build(&mut model, &flat, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let removed = given - volume(&model, &rounded.shape);
@@ -2543,7 +2568,9 @@ fn a_round_into_a_corner_of_two_walls_left_sharp_is_cut_by_both() {
             .unwrap()
             .mass;
         let ridge = edge_with_midpoint(&model, &solid, Point::new(5.0, 5.0, 5.0));
-        let rounded = ogeom_fillet::fillet_edges(&mut model, &solid, &[ridge], radius, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([ridge.clone()], radius)
+            .build(&mut model, &solid, T)
             .unwrap()
             .shape;
         let diagnosis = ogeom_algo::check(&model, &rounded, T).unwrap();

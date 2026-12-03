@@ -1,20 +1,14 @@
-//! `BlendRequest` against the calls it routes to: for each row of its
-//! dispatch, the request and the old call, each on its own copy of the same
-//! part, give the same result (faces, area and volume to the bit) or the
-//! same refusal text; and each combination no call builds is refused by
-//! name (docs/design/1265-fillet-request.md).
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
+//! `BlendRequest` through each row of its dispatch: every row builds a
+//! valid solid or refuses as the geometry says, its readings agree with
+//! each other, and each combination no route builds is refused by name
+//! (docs/design/1265-fillet-request.md).
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_algo::Built;
 use ogeom_core::{OgeomResult, Tolerances};
 use ogeom_fillet::{
-    Blend, BlendLimit, BlendRefusal, BlendRequest, BlendSection, BlendSizing, Chamfer,
-    ChamferCorner, DistanceLawSize, FilletCorner, LawSize, LawStation, Overflow, RadiusLaw,
-    RoundProfile, Setbacks, Vary,
+    BlendRefusal, BlendRequest, BlendSection, Chamfer, ChamferCorner, FilletCorner, LawStation,
+    Overflow, RadiusLaw, RoundProfile, Setbacks, Vary,
 };
 use ogeom_geom::{Continuity, Curve3d as _};
 use ogeom_math::{Frame, Point};
@@ -129,92 +123,43 @@ fn front(m: &Model, s: &Shape, e: &Shape) -> Shape {
         .expect("the front face")
 }
 
-fn faces(m: &Model, s: &Shape) -> usize {
-    explore_unique(m, s, ShapeType::Face).unwrap().len()
-}
+type Call<'a, R> = &'a dyn Fn(&mut Model, &Shape) -> R;
 
-fn volume(m: &Model, s: &Shape) -> f64 {
-    ogeom_algo::volume_properties(m, s, ogeom_mesh::Deflection::default(), T)
-        .unwrap()
-        .mass
-}
-
-fn area(m: &Model, s: &Shape) -> f64 {
-    ogeom_algo::surface_properties(m, s, ogeom_mesh::Deflection::default(), T)
-        .unwrap()
-        .mass
-}
-
-/// What a result is, as the comparison reads it: faces, then area and
-/// volume by their bits; or the refusal's text.
-fn read(m: &Model, built: &OgeomResult<Built>) -> Result<(usize, u64, u64), String> {
-    match built {
-        Ok(b) => Ok((
-            faces(m, &b.shape),
-            area(m, &b.shape).to_bits(),
-            volume(m, &b.shape).to_bits(),
-        )),
-        Err(e) => Err(e.to_string()),
+/// `call` on a fresh `part`: it builds a valid solid where `built`, and is
+/// refused otherwise; the refusal's text returned.
+fn builds(part: fn() -> (Model, Shape), built: bool, call: Call<'_, OgeomResult<Built>>) -> String {
+    let (mut m, s) = part();
+    match call(&mut m, &s) {
+        Ok(b) => {
+            assert!(built, "builds where it should be refused");
+            let diagnosis = ogeom_algo::check(&m, &b.shape, T).unwrap();
+            assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+            String::new()
+        }
+        Err(e) => {
+            assert!(!built, "refused: {e}");
+            e.to_string()
+        }
     }
 }
 
-type Call<'a, R> = &'a dyn Fn(&mut Model, &Shape) -> R;
-
-/// `old` and `new` on their own copies of `part`, read alike; `built`
-/// whether the old call is expected to build.
-fn same(
+/// As [`builds`] for the checked reading: a refusal names its culprits.
+fn builds_checked(
     part: fn() -> (Model, Shape),
     built: bool,
-    old: Call<'_, OgeomResult<Built>>,
-    new: Call<'_, OgeomResult<Built>>,
+    call: Call<'_, Result<Built, BlendRefusal>>,
 ) {
-    let (mut a, s) = part();
-    let x = old(&mut a, &s);
-    let (mut b, t) = part();
-    let y = new(&mut b, &t);
-    let (x, y) = (read(&a, &x), read(&b, &y));
-    assert_eq!(x.is_ok(), built, "the old call: {x:?}");
-    assert_eq!(x, y);
-}
-
-/// As [`same`] for the checked reading: the refusal's edges and text.
-fn same_checked(
-    part: fn() -> (Model, Shape),
-    built: bool,
-    old: Call<'_, Result<Built, BlendRefusal>>,
-    new: Call<'_, Result<Built, BlendRefusal>>,
-) {
-    let (mut a, s) = part();
-    let x = old(&mut a, &s);
-    let (mut b, t) = part();
-    let y = new(&mut b, &t);
-    let read_checked = |m: &Model, r: Result<Built, BlendRefusal>| match r {
-        Ok(b) => Ok(read(m, &Ok(b)).unwrap()),
-        Err(refusal) => Err((refusal.edges, refusal.error.to_string())),
-    };
-    let (x, y) = (read_checked(&a, x), read_checked(&b, y));
-    assert_eq!(x.is_ok(), built, "the old call: {x:?}");
-    assert_eq!(x, y);
-}
-
-/// As [`same`] for the partial reading: the result and every refusal.
-fn same_partial(
-    part: fn() -> (Model, Shape),
-    old: Call<'_, OgeomResult<(Built, Vec<BlendRefusal>)>>,
-    new: Call<'_, OgeomResult<(Built, Vec<BlendRefusal>)>>,
-) -> usize {
-    let (mut a, s) = part();
-    let x = old(&mut a, &s).unwrap();
-    let (mut b, t) = part();
-    let y = new(&mut b, &t).unwrap();
-    let refusals = |r: &[BlendRefusal]| -> Vec<(Vec<usize>, String)> {
-        r.iter()
-            .map(|r| (r.edges.clone(), r.error.to_string()))
-            .collect()
-    };
-    assert_eq!(read(&a, &Ok(x.0)), read(&b, &Ok(y.0)));
-    assert_eq!(refusals(&x.1), refusals(&y.1));
-    x.1.len()
+    let (mut m, s) = part();
+    match call(&mut m, &s) {
+        Ok(b) => {
+            assert!(built, "builds where it should be refused");
+            assert!(ogeom_algo::check(&m, &b.shape, T).unwrap().is_valid());
+        }
+        Err(refusal) => {
+            assert!(!built, "refused: {refusal}");
+            assert!(!refusal.culprits.is_empty(), "{refusal}");
+        }
+    }
 }
 
 fn with(f: impl FnOnce(&mut Overflow)) -> Overflow {
@@ -249,250 +194,157 @@ fn even(setback: f64) -> Setbacks {
 // Rounds.
 
 #[test]
-fn rounds_of_one_radius_are_fillet_edges_overflow() {
-    same(
-        block,
-        true,
-        &|m, s| ogeom_fillet::fillet_edges(m, s, &corner(m, s), 2.0, T),
-        &|m, s| BlendRequest::new().round(corner(m, s), 2.0).build(m, s, T),
-    );
+fn rounds_of_one_radius_build_under_their_options() {
+    builds(block, true, &|m, s| {
+        BlendRequest::new().round(corner(m, s), 2.0).build(m, s, T)
+    });
     for (overflow, built) in [(Overflow::default(), true), (no_hold_edge(), false)] {
-        same(
-            pocketed,
-            built,
-            &|m, s| ogeom_fillet::fillet_edges_overflow(m, s, &foot(m, s), 4.0, overflow, T),
-            &|m, s| {
-                BlendRequest::new()
-                    .round(foot(m, s), 4.0)
-                    .overflow(overflow)
-                    .build(m, s, T)
-            },
-        );
+        builds(pocketed, built, &|m, s| {
+            BlendRequest::new()
+                .round(foot(m, s), 4.0)
+                .overflow(overflow)
+                .build(m, s, T)
+        });
     }
 }
 
 #[test]
-fn rolling_rounds_are_fillet_edges_corner_overflow() {
+fn rolling_rounds_build_under_their_options() {
     for overflow in [Overflow::default(), Overflow::none()] {
-        same(
-            block,
-            true,
-            &|m, s| {
-                ogeom_fillet::fillet_edges_corner_overflow(
-                    m,
-                    s,
-                    &corner(m, s),
-                    2.0,
-                    FilletCorner::Rolling,
-                    overflow,
-                    T,
-                )
-            },
-            &|m, s| {
-                BlendRequest::new()
-                    .round(corner(m, s), 2.0)
-                    .round_corner(FilletCorner::Rolling)
-                    .overflow(overflow)
-                    .build(m, s, T)
-            },
-        );
-    }
-}
-
-#[test]
-fn rounds_with_setbacks_are_fillet_edges_cornered() {
-    same(
-        block,
-        true,
-        &|m, s| {
-            let v = corner_vertex(m, s);
-            ogeom_fillet::fillet_edges_cornered(m, s, &corner(m, s), 2.0, &[(v, even(4.0))], T)
-        },
-        &|m, s| {
+        builds(block, true, &|m, s| {
             BlendRequest::new()
                 .round(corner(m, s), 2.0)
-                .setback(corner_vertex(m, s), even(4.0))
+                .round_corner(FilletCorner::Rolling)
+                .overflow(overflow)
                 .build(m, s, T)
-        },
-    );
+        });
+    }
 }
 
 #[test]
-fn rounds_of_several_radii_are_fillet_edges_with_or_blend_edges_overflow() {
+fn rounds_with_setbacks_build() {
+    builds(block, true, &|m, s| {
+        BlendRequest::new()
+            .round(corner(m, s), 2.0)
+            .setback(corner_vertex(m, s), even(4.0))
+            .build(m, s, T)
+    });
+}
+
+#[test]
+fn rounds_of_several_radii_build_under_their_options() {
     let radii = [1.0, 2.0, 1.5];
-    let pairs = |m: &Model, s: &Shape| -> Vec<(Shape, f64)> {
-        corner(m, s).into_iter().zip(radii).collect()
-    };
     let request = |m: &Model, s: &Shape| {
-        pairs(m, s)
+        corner(m, s)
             .into_iter()
+            .zip(radii)
             .fold(BlendRequest::new(), |r, (e, radius)| {
                 r.edge(e, BlendSection::Round(radius))
             })
     };
-    same(
-        block,
-        true,
-        &|m, s| ogeom_fillet::fillet_edges_with(m, s, &pairs(m, s), T),
-        &|m, s| request(m, s).build(m, s, T),
-    );
-    let overflow = Overflow::none();
-    same(
-        block,
-        true,
-        &|m, s| {
-            let blends: Vec<(Shape, Blend)> = pairs(m, s)
-                .into_iter()
-                .map(|(e, r)| (e, Blend::Round(r)))
-                .collect();
-            ogeom_fillet::blend_edges_overflow(m, s, &blends, ChamferCorner::Facet, overflow, T)
-        },
-        &|m, s| request(m, s).overflow(overflow).build(m, s, T),
-    );
+    builds(block, true, &|m, s| request(m, s).build(m, s, T));
+    builds(block, true, &|m, s| {
+        request(m, s).overflow(Overflow::none()).build(m, s, T)
+    });
 }
 
 /// A request's empty calls, a radius that rounds nothing and an edge asked
-/// twice take the old call's refusal word for word.
+/// twice are refused by name.
 #[test]
-fn refusals_are_the_old_calls_own() {
-    same(
-        block,
-        false,
-        &|m, s| ogeom_fillet::fillet_edges(m, s, &[], 2.0, T),
-        &|m, s| BlendRequest::new().build(m, s, T),
-    );
-    same(
-        block,
-        false,
-        &|m, s| ogeom_fillet::fillet_edges(m, s, &[], 2.0, T),
-        &|m, s| BlendRequest::new().round([], 2.0).build(m, s, T),
-    );
-    same(
-        block,
-        false,
-        &|m, s| ogeom_fillet::chamfer_edges(m, s, &[], 1.0, T),
-        &|m, s| BlendRequest::new().chamfer([], 1.0).build(m, s, T),
-    );
-    same(
-        block,
-        false,
-        &|m, s| ogeom_fillet::fillet_edges_variable(m, s, &[], &hump(), T),
-        &|m, s| {
-            BlendRequest::new()
-                .chain([], BlendSection::RoundLaw(hump()))
-                .build(m, s, T)
-        },
-    );
-    same(
-        block,
-        false,
-        &|m, s| ogeom_fillet::fillet_edges(m, s, &corner(m, s), 0.0, T),
-        &|m, s| BlendRequest::new().round(corner(m, s), 0.0).build(m, s, T),
-    );
-    same(
-        block,
-        false,
-        &|m, s| {
-            let e = corner(m, s)[0].clone();
-            ogeom_fillet::chamfer_edges(m, s, &[e.clone(), e], 1.0, T)
-        },
-        &|m, s| {
-            let e = corner(m, s)[0].clone();
-            BlendRequest::new()
-                .chamfer([e.clone(), e], 1.0)
-                .build(m, s, T)
-        },
-    );
+fn empty_and_doubled_requests_are_refused() {
+    let cases: [(Call<'_, OgeomResult<Built>>, &str); 6] = [
+        (
+            &|m, s| BlendRequest::new().build(m, s, T),
+            "construction failed: a chain of no edges rounds nothing",
+        ),
+        (
+            &|m, s| BlendRequest::new().round([], 2.0).build(m, s, T),
+            "construction failed: a chain of no edges rounds nothing",
+        ),
+        (
+            &|m, s| BlendRequest::new().chamfer([], 1.0).build(m, s, T),
+            "construction failed: a chain of no edges bevels nothing",
+        ),
+        (
+            &|m, s| {
+                BlendRequest::new()
+                    .chain([], BlendSection::RoundLaw(hump()))
+                    .build(m, s, T)
+            },
+            "construction failed: a variable radius over no edges rounds nothing",
+        ),
+        (
+            &|m, s| BlendRequest::new().round(corner(m, s), 0.0).build(m, s, T),
+            "construction failed: a fillet of radius 0 rounds nothing",
+        ),
+        (
+            &|m, s| {
+                let e = corner(m, s)[0].clone();
+                BlendRequest::new()
+                    .chamfer([e.clone(), e], 1.0)
+                    .build(m, s, T)
+            },
+            "construction failed: an edge is asked to be chamfered twice",
+        ),
+    ];
+    for (call, text) in cases {
+        assert_eq!(builds(block, false, call), text);
+    }
 }
 
 // Laws and distances.
 
 #[test]
-fn a_round_law_is_fillet_edges_variable_overflow() {
+fn a_round_law_builds_under_its_options() {
     for overflow in [Overflow::default(), Overflow::none()] {
-        same(
-            block,
-            true,
-            &|m, s| {
-                let e = corner(m, s)[2].clone();
-                ogeom_fillet::fillet_edges_variable_overflow(m, s, &[e], &hump(), overflow, T)
-            },
-            &|m, s| {
-                let e = corner(m, s)[2].clone();
-                BlendRequest::new()
-                    .chain([e], BlendSection::RoundLaw(hump()))
-                    .overflow(overflow)
-                    .build(m, s, T)
-            },
-        );
-    }
-}
-
-#[test]
-fn a_round_of_two_distances_is_fillet_edge_distances_overflow() {
-    for profile in [RoundProfile::Elliptical, RoundProfile::Conic(0.6)] {
-        same(
-            block,
-            true,
-            &|m, s| {
-                let e = corner(m, s)[2].clone();
-                let f = front(m, s, &e);
-                ogeom_fillet::fillet_edge_distances(m, s, &e, &f, 1.0, 2.0, profile, T)
-            },
-            &|m, s| {
-                let e = corner(m, s)[2].clone();
-                let face = front(m, s, &e);
-                BlendRequest::new()
-                    .edge(
-                        e,
-                        BlendSection::RoundDistances {
-                            face,
-                            on_face: 1.0,
-                            on_other: 2.0,
-                            profile,
-                        },
-                    )
-                    .build(m, s, T)
-            },
-        );
-    }
-}
-
-#[test]
-fn distance_laws_are_fillet_edges_distances_variable() {
-    same(
-        block,
-        true,
-        &|m, s| {
+        builds(block, true, &|m, s| {
             let e = corner(m, s)[2].clone();
-            let f = front(m, s, &e);
-            ogeom_fillet::fillet_edges_distances_variable(
-                m,
-                s,
-                &[e],
-                &f,
-                &linear(1.0, 2.0),
-                &linear(1.5, 1.0),
-                RoundProfile::Elliptical,
-                T,
-            )
-        },
-        &|m, s| {
+            BlendRequest::new()
+                .chain([e], BlendSection::RoundLaw(hump()))
+                .overflow(overflow)
+                .build(m, s, T)
+        });
+    }
+}
+
+#[test]
+fn a_round_of_two_distances_builds_in_each_profile() {
+    for profile in [RoundProfile::Elliptical, RoundProfile::Conic(0.6)] {
+        builds(block, true, &|m, s| {
             let e = corner(m, s)[2].clone();
             let face = front(m, s, &e);
             BlendRequest::new()
-                .chain(
-                    [e],
-                    BlendSection::DistanceLaws {
+                .edge(
+                    e,
+                    BlendSection::RoundDistances {
                         face,
-                        on_face: linear(1.0, 2.0),
-                        on_other: linear(1.5, 1.0),
-                        profile: RoundProfile::Elliptical,
+                        on_face: 1.0,
+                        on_other: 2.0,
+                        profile,
                     },
                 )
                 .build(m, s, T)
-        },
-    );
+        });
+    }
+}
+
+#[test]
+fn distance_laws_build() {
+    builds(block, true, &|m, s| {
+        let e = corner(m, s)[2].clone();
+        let face = front(m, s, &e);
+        BlendRequest::new()
+            .chain(
+                [e],
+                BlendSection::DistanceLaws {
+                    face,
+                    on_face: linear(1.0, 2.0),
+                    on_other: linear(1.5, 1.0),
+                    profile: RoundProfile::Elliptical,
+                },
+            )
+            .build(m, s, T)
+    });
 }
 
 // Chamfers and mixed requests.
@@ -521,67 +373,43 @@ fn bevels(m: &Model, s: &Shape) -> BlendRequest {
 }
 
 #[test]
-fn bevels_at_the_defaults_are_chamfer_edges_with() {
-    same(
-        block,
-        true,
-        &|m, s| ogeom_fillet::chamfer_edges_with(m, s, &specs(m, s), T),
-        &|m, s| bevels(m, s).build(m, s, T),
-    );
-    same(
-        block,
-        true,
-        &|m, s| ogeom_fillet::chamfer_edges(m, s, &corner(m, s), 1.0, T),
-        &|m, s| {
-            BlendRequest::new()
-                .chamfer(corner(m, s), 1.0)
-                .build(m, s, T)
-        },
-    );
+fn bevels_build_at_the_defaults() {
+    builds(block, true, &|m, s| bevels(m, s).build(m, s, T));
+    builds(block, true, &|m, s| {
+        BlendRequest::new()
+            .chamfer(corner(m, s), 1.0)
+            .build(m, s, T)
+    });
 }
 
 #[test]
-fn bevels_under_other_options_are_chamfer_edges_overflow() {
+fn bevels_build_under_other_options() {
     for (corner_kind, overflow) in [
         (ChamferCorner::Point, Overflow::default()),
         (ChamferCorner::Point, Overflow::none()),
         (ChamferCorner::Facet, Overflow::none()),
     ] {
-        same(
-            block,
-            true,
-            &|m, s| {
-                ogeom_fillet::chamfer_edges_overflow(m, s, &specs(m, s), corner_kind, overflow, T)
-            },
-            &|m, s| {
-                bevels(m, s)
-                    .chamfer_corner(corner_kind)
-                    .overflow(overflow)
-                    .build(m, s, T)
-            },
-        );
-    }
-    same(
-        block,
-        true,
-        &|m, s| ogeom_fillet::chamfer_edges_cornered(m, s, &specs(m, s), ChamferCorner::Point, T),
-        &|m, s| {
+        builds(block, true, &|m, s| {
             bevels(m, s)
-                .chamfer_corner(ChamferCorner::Point)
+                .chamfer_corner(corner_kind)
+                .overflow(overflow)
                 .build(m, s, T)
-        },
-    );
+        });
+    }
 }
 
-fn mixed(m: &Model, s: &Shape) -> Vec<(Shape, Blend)> {
+fn mixed(m: &Model, s: &Shape) -> Vec<(Shape, BlendSection)> {
     let edges = corner(m, s);
     let face = front(m, s, &edges[2]);
     vec![
-        (edges[0].clone(), Blend::Round(2.0)),
-        (edges[1].clone(), Blend::Chamfer(Chamfer::Symmetric(1.5))),
+        (edges[0].clone(), BlendSection::Round(2.0)),
+        (
+            edges[1].clone(),
+            BlendSection::Chamfer(Chamfer::Symmetric(1.5)),
+        ),
         (
             edges[2].clone(),
-            Blend::RoundDistances {
+            BlendSection::RoundDistances {
                 face,
                 on_face: 1.0,
                 on_other: 2.0,
@@ -592,265 +420,156 @@ fn mixed(m: &Model, s: &Shape) -> Vec<(Shape, Blend)> {
 }
 
 #[test]
-fn blends_of_several_kinds_are_blend_edges_overflow() {
+fn blends_of_several_kinds_build() {
     let request = |m: &Model, s: &Shape| {
         mixed(m, s)
             .into_iter()
             .fold(BlendRequest::new(), |r, (e, b)| r.edge(e, b))
     };
     for corner_kind in [ChamferCorner::Facet, ChamferCorner::Point] {
-        same(
-            block,
-            true,
-            &|m, s| ogeom_fillet::blend_edges(m, s, &mixed(m, s), corner_kind, T),
-            &|m, s| request(m, s).chamfer_corner(corner_kind).build(m, s, T),
-        );
+        builds(block, true, &|m, s| {
+            request(m, s).chamfer_corner(corner_kind).build(m, s, T)
+        });
     }
-    let two: fn(&Model, &Shape) -> Vec<(Shape, Blend)> = |m, s| mixed(m, s)[..2].to_vec();
-    same(
-        block,
-        true,
-        &|m, s| {
-            ogeom_fillet::blend_edges_overflow(
-                m,
-                s,
-                &two(m, s),
-                ChamferCorner::Facet,
-                Overflow::none(),
-                T,
-            )
-        },
-        &|m, s| {
-            two(m, s)
-                .into_iter()
-                .fold(BlendRequest::new(), |r, (e, b)| r.edge(e, b))
-                .overflow(Overflow::none())
-                .build(m, s, T)
-        },
-    );
+    builds(block, true, &|m, s| {
+        mixed(m, s)[..2]
+            .iter()
+            .cloned()
+            .fold(BlendRequest::new(), |r, (e, b)| r.edge(e, b))
+            .overflow(Overflow::none())
+            .build(m, s, T)
+    });
 }
 
 // Checked and partial readings.
 
 #[test]
-fn checked_rounds_and_bevels_are_the_in_order_readings() {
+fn checked_rounds_and_bevels_name_their_culprits() {
     for (radius, built) in [(2.0, true), (12.0, false)] {
         for corner_kind in [FilletCorner::Setback, FilletCorner::Rolling] {
-            same_checked(
-                block,
-                built,
-                &|m, s| {
-                    ogeom_fillet::fillet_edges_corner_overflow_checked(
-                        m,
-                        s,
-                        &corner(m, s),
-                        radius,
-                        corner_kind,
-                        Overflow::default(),
-                        T,
-                    )
-                },
-                &|m, s| {
-                    BlendRequest::new()
-                        .round(corner(m, s), radius)
-                        .round_corner(corner_kind)
-                        .build_checked(m, s, T)
-                },
-            );
+            builds_checked(block, built, &|m, s| {
+                BlendRequest::new()
+                    .round(corner(m, s), radius)
+                    .round_corner(corner_kind)
+                    .build_checked(m, s, T)
+            });
         }
     }
     for overflow in [Overflow::default(), no_hold_edge()] {
-        same_checked(
-            pocketed,
-            overflow == Overflow::default(),
-            &|m, s| {
-                ogeom_fillet::fillet_edges_corner_overflow_checked(
-                    m,
-                    s,
-                    &foot(m, s),
-                    4.0,
-                    FilletCorner::Setback,
-                    overflow,
-                    T,
-                )
-            },
-            &|m, s| {
-                BlendRequest::new()
-                    .round(foot(m, s), 4.0)
-                    .overflow(overflow)
-                    .build_checked(m, s, T)
-            },
-        );
+        builds_checked(pocketed, overflow == Overflow::default(), &|m, s| {
+            BlendRequest::new()
+                .round(foot(m, s), 4.0)
+                .overflow(overflow)
+                .build_checked(m, s, T)
+        });
     }
     for (d, built) in [(1.0, true), (12.0, false)] {
-        same_checked(
-            block,
-            built,
-            &|m, s| {
-                let specs: Vec<(Shape, Chamfer)> = corner(m, s)
-                    .into_iter()
-                    .map(|e| (e, Chamfer::Symmetric(d)))
-                    .collect();
-                ogeom_fillet::chamfer_edges_overflow_checked(
-                    m,
-                    s,
-                    &specs,
-                    ChamferCorner::Point,
-                    Overflow::none(),
-                    T,
-                )
-            },
-            &|m, s| {
-                BlendRequest::new()
-                    .chamfer(corner(m, s), d)
-                    .chamfer_corner(ChamferCorner::Point)
-                    .overflow(Overflow::none())
-                    .build_checked(m, s, T)
-            },
-        );
+        builds_checked(block, built, &|m, s| {
+            BlendRequest::new()
+                .chamfer(corner(m, s), d)
+                .chamfer_corner(ChamferCorner::Point)
+                .overflow(Overflow::none())
+                .build_checked(m, s, T)
+        });
     }
 }
 
+/// Rounds on the corner's three edges and the far top edge, in that
+/// order: at 2 all four build; at 12 the three top edges are refused,
+/// their side faces only 10 tall, and the upright, between faces 20 wide,
+/// still builds. The bevels all build.
 #[test]
-fn partial_rounds_and_bevels_are_the_partial_readings() {
-    // Rounds of 6 on the corner's edges and one more on the far top edge:
-    // the upright edge is 10 tall, so the corner refuses.
+fn partial_rounds_and_bevels_build_what_they_can() {
     let edges = |m: &Model, s: &Shape| {
         let mut e = corner(m, s);
         e.push(edge(m, s, [20.0, 10.0, 10.0]));
         e
     };
-    for radius in [2.0, 6.0] {
-        same_partial(
-            block,
-            &|m, s| ogeom_fillet::fillet_edges_partial(m, s, &edges(m, s), radius, T),
-            &|m, s| {
-                BlendRequest::new()
-                    .round(edges(m, s), radius)
-                    .build_partial(m, s, T)
-            },
-        );
+    for (radius, refused) in [(2.0, vec![]), (12.0, vec![0, 1, 3])] {
+        let (mut m, s) = block();
+        let (built, refusals) = BlendRequest::new()
+            .round(edges(&m, &s), radius)
+            .build_partial(&mut m, &s, T)
+            .unwrap();
+        assert!(ogeom_algo::check(&m, &built.shape, T).unwrap().is_valid());
+        let named: Vec<usize> = refusals.iter().map(|r| r.edges[0]).collect();
+        assert_eq!(named, refused, "{radius}: {refusals:?}");
     }
-    same_partial(
-        block,
-        &|m, s| ogeom_fillet::chamfer_edges_partial(m, s, &specs(m, s), T),
-        &|m, s| bevels(m, s).build_partial(m, s, T),
-    );
+    let (mut m, s) = block();
+    let (built, refusals) = bevels(&m, &s).build_partial(&mut m, &s, T).unwrap();
+    assert!(ogeom_algo::check(&m, &built.shape, T).unwrap().is_valid());
+    assert!(refusals.is_empty(), "{refusals:?}");
 }
 
 // Largest-size readings.
 
-fn same_limit(
-    part: fn() -> (Model, Shape),
-    old: &dyn Fn(&Model, &Shape) -> OgeomResult<BlendLimit>,
-    new: &dyn Fn(&Model, &Shape) -> OgeomResult<BlendLimit>,
-) -> f64 {
-    let (a, s) = part();
-    let (b, t) = part();
-    let (x, y) = (old(&a, &s).unwrap(), new(&b, &t).unwrap());
-    assert_eq!(format!("{x:?}"), format!("{y:?}"));
-    x.size.expect("a size builds")
+/// `request`'s readings under `vary` agree: the limit's size is the
+/// largest, at most the bound, and its seat is the seat read alone; the
+/// size returned.
+fn read(m: &Model, s: &Shape, request: &BlendRequest, vary: Vary, up_to: f64) -> f64 {
+    let found = request.limit(m, s, vary, up_to, T).unwrap();
+    let size = found.size.expect("a size builds");
+    assert!(size > 0.0 && size <= up_to, "{found:?}");
+    let largest = request.largest(m, s, vary, up_to, T).unwrap();
+    assert_eq!(largest.map(f64::to_bits), Some(size.to_bits()), "{found:?}");
+    let seat = request.seat(m, s, vary, up_to, T).unwrap();
+    assert_eq!(
+        seat.map(f64::to_bits),
+        found.seat.map(f64::to_bits),
+        "{found:?}"
+    );
+    size
 }
 
 #[test]
-fn round_readings_are_blend_limit_over_their_sizing() {
+fn round_readings_read_their_factor() {
     let up_to = 10.0;
-    let r = same_limit(
-        block,
-        &|m, s| {
-            let edges = corner(m, s);
-            let sizing = BlendSizing::Rounds {
-                edges: &edges,
-                corner: FilletCorner::Setback,
-            };
-            ogeom_fillet::blend_limit(m, s, &sizing, up_to, T)
-        },
-        &|m, s| {
-            BlendRequest::new()
-                .round(corner(m, s), 1.0)
-                .limit(m, s, Vary::Scale, up_to, T)
-        },
-    );
     let (m, s) = block();
-    let old = ogeom_fillet::largest_fillet_radius_all(&m, &s, &corner(&m, &s), up_to, T).unwrap();
-    let new = BlendRequest::new()
-        .round(corner(&m, &s), 1.0)
-        .largest(&m, &s, Vary::Scale, up_to, T)
-        .unwrap();
-    assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
-    assert_eq!(old, Some(r));
+    let r = read(
+        &m,
+        &s,
+        &BlendRequest::new().round(corner(&m, &s), 1.0),
+        Vary::Scale,
+        up_to,
+    );
     // A request at radius 2 reads the factor: the radius halved.
     let half = BlendRequest::new()
         .round(corner(&m, &s), 2.0)
         .largest(&m, &s, Vary::Scale, up_to / 2.0, T)
         .unwrap();
     assert_eq!(half, Some(r / 2.0));
-    let old = ogeom_fillet::blend_seat(
+    let overflow = Overflow::none();
+    read(
         &m,
         &s,
-        &BlendSizing::Rounds {
-            edges: &corner(&m, &s),
-            corner: FilletCorner::Setback,
-        },
+        &BlendRequest::new()
+            .round(corner(&m, &s), 1.0)
+            .overflow(overflow),
+        Vary::Scale,
         up_to,
-        T,
-    )
-    .unwrap();
-    let new = BlendRequest::new()
-        .round(corner(&m, &s), 1.0)
-        .seat(&m, &s, Vary::Scale, up_to, T)
-        .unwrap();
-    assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
-
-    let overflow = Overflow::none();
-    same_limit(
-        block,
-        &|m, s| {
-            let edges = corner(m, s);
-            let sizing = BlendSizing::RoundsOverflow {
-                edges: &edges,
-                overflow,
-            };
-            ogeom_fillet::blend_limit(m, s, &sizing, up_to, T)
-        },
-        &|m, s| {
-            BlendRequest::new()
-                .round(corner(m, s), 1.0)
-                .overflow(overflow)
-                .limit(m, s, Vary::Scale, up_to, T)
-        },
     );
-    same_limit(
-        block,
-        &|m, s| {
-            let edges = corner(m, s);
-            let sizing = BlendSizing::RoundsCornerOverflow {
-                edges: &edges,
-                corner: FilletCorner::Rolling,
-                overflow,
-            };
-            ogeom_fillet::blend_limit(m, s, &sizing, up_to, T)
-        },
-        &|m, s| {
-            BlendRequest::new()
-                .round(corner(m, s), 1.0)
-                .round_corner(FilletCorner::Rolling)
-                .overflow(overflow)
-                .limit(m, s, Vary::Scale, up_to, T)
-        },
+    read(
+        &m,
+        &s,
+        &BlendRequest::new()
+            .round(corner(&m, &s), 1.0)
+            .round_corner(FilletCorner::Rolling)
+            .overflow(overflow),
+        Vary::Scale,
+        up_to,
     );
 }
 
 #[test]
-fn distance_and_bevel_readings_are_blend_limit_over_their_sizing() {
+fn distance_and_bevel_readings_read_their_factor() {
     let up_to = 8.0;
     let (m, s) = block();
     let e = corner(&m, &s)[2].clone();
     let face = front(&m, &s, &e);
-    let old =
-        ogeom_fillet::largest_fillet_distances(&m, &s, &e, &face, 1.0, 2.0, up_to, T).unwrap();
-    let new = BlendRequest::new()
-        .edge(
+    read(
+        &m,
+        &s,
+        &BlendRequest::new().edge(
             e.clone(),
             BlendSection::RoundDistances {
                 face: face.clone(),
@@ -858,12 +577,10 @@ fn distance_and_bevel_readings_are_blend_limit_over_their_sizing() {
                 on_other: 2.0,
                 profile: RoundProfile::Elliptical,
             },
-        )
-        .largest(&m, &s, Vary::Scale, up_to, T)
-        .unwrap();
-    assert!(old.is_some());
-    assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
-
+        ),
+        Vary::Scale,
+        up_to,
+    );
     for spec in [
         Chamfer::Symmetric(1.0),
         Chamfer::Angle {
@@ -877,127 +594,68 @@ fn distance_and_bevel_readings_are_blend_limit_over_their_sizing() {
             on_other: 2.0,
         },
     ] {
-        let old = ogeom_fillet::largest_chamfer_distance(&m, &s, &e, &spec, up_to, T).unwrap();
-        let new = BlendRequest::new()
-            .edge(e.clone(), spec.clone())
-            .largest(&m, &s, Vary::Scale, up_to, T)
-            .unwrap();
-        assert!(old.is_some());
-        assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits), "{spec:?}");
+        read(
+            &m,
+            &s,
+            &BlendRequest::new().edge(e.clone(), spec),
+            Vary::Scale,
+            up_to,
+        );
     }
-    let all: Vec<(Shape, Chamfer)> = corner(&m, &s)
-        .into_iter()
-        .map(|e| (e, Chamfer::Symmetric(1.0)))
-        .collect();
-    let old = ogeom_fillet::largest_chamfer_distance_all(&m, &s, &all, up_to, T).unwrap();
-    let new = BlendRequest::new()
-        .chamfer(corner(&m, &s), 1.0)
-        .largest(&m, &s, Vary::Scale, up_to, T)
-        .unwrap();
-    assert!(old.is_some());
-    assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
-    let old = ogeom_fillet::largest_chamfer_distance_all_overflow(
+    read(
         &m,
         &s,
-        &all,
+        &BlendRequest::new().chamfer(corner(&m, &s), 1.0),
+        Vary::Scale,
         up_to,
-        ChamferCorner::Point,
-        Overflow::none(),
-        T,
-    )
-    .unwrap();
-    let new = BlendRequest::new()
-        .chamfer(corner(&m, &s), 1.0)
-        .chamfer_corner(ChamferCorner::Point)
-        .overflow(Overflow::none())
-        .largest(&m, &s, Vary::Scale, up_to, T)
-        .unwrap();
-    assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
+    );
+    read(
+        &m,
+        &s,
+        &BlendRequest::new()
+            .chamfer(corner(&m, &s), 1.0)
+            .chamfer_corner(ChamferCorner::Point)
+            .overflow(Overflow::none()),
+        Vary::Scale,
+        up_to,
+    );
 }
 
 #[test]
-fn law_readings_are_blend_limit_over_their_sizing() {
+fn law_readings_read_their_station_or_factor() {
     let up_to = 8.0;
     let (m, s) = block();
     let e = corner(&m, &s)[2].clone();
     let face = front(&m, &s, &e);
     let law = || BlendRequest::new().chain([e.clone()], BlendSection::RoundLaw(hump()));
-    let old = ogeom_fillet::largest_law_radius(
+    read(&m, &s, &law(), Vary::Law(LawStation::Point(1)), up_to);
+    read(&m, &s, &law(), Vary::Scale, up_to);
+    read(
         &m,
         &s,
-        std::slice::from_ref(&e),
-        &hump(),
-        LawStation::Point(1),
+        &law().overflow(Overflow::none()),
+        Vary::Scale,
         up_to,
-        T,
-    )
-    .unwrap();
-    let new = law()
-        .largest(&m, &s, Vary::Law(LawStation::Point(1)), up_to, T)
-        .unwrap();
-    assert!(old.is_some());
-    assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
-    let old = ogeom_fillet::largest_law_scale(&m, &s, std::slice::from_ref(&e), &hump(), up_to, T)
-        .unwrap();
-    let new = law().largest(&m, &s, Vary::Scale, up_to, T).unwrap();
-    assert!(old.is_some());
-    assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
-    let law_overflow = hump();
-    let sizing = BlendSizing::RoundLawOverflow {
-        chain: std::slice::from_ref(&e),
-        law: &law_overflow,
-        size: LawSize::Scale,
-        overflow: Overflow::none(),
-    };
-    let old = ogeom_fillet::blend_limit(&m, &s, &sizing, up_to, T).unwrap();
-    let new = law()
-        .overflow(Overflow::none())
-        .limit(&m, &s, Vary::Scale, up_to, T)
-        .unwrap();
-    assert_eq!(format!("{old:?}"), format!("{new:?}"));
-
-    for (size, vary) in [
-        (
-            DistanceLawSize::OnFace(LawStation::Start),
-            Vary::OnFace(LawStation::Start),
-        ),
-        (
-            DistanceLawSize::OnOther(LawStation::End),
-            Vary::OnOther(LawStation::End),
-        ),
-        (DistanceLawSize::Scale, Vary::Scale),
+    );
+    for vary in [
+        Vary::OnFace(LawStation::Start),
+        Vary::OnOther(LawStation::End),
+        Vary::Scale,
     ] {
-        let old = ogeom_fillet::largest_law_distances(
-            &m,
-            &s,
-            &e,
-            &face,
-            &linear(1.0, 2.0),
-            &linear(1.5, 1.0),
-            RoundProfile::Elliptical,
-            size,
-            up_to,
-            T,
-        )
-        .unwrap();
-        let new = BlendRequest::new()
-            .edge(
-                e.clone(),
-                BlendSection::DistanceLaws {
-                    face: face.clone(),
-                    on_face: linear(1.0, 2.0),
-                    on_other: linear(1.5, 1.0),
-                    profile: RoundProfile::Elliptical,
-                },
-            )
-            .largest(&m, &s, vary, up_to, T)
-            .unwrap();
-        assert!(old.is_some());
-        assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits), "{vary:?}");
+        let request = BlendRequest::new().edge(
+            e.clone(),
+            BlendSection::DistanceLaws {
+                face: face.clone(),
+                on_face: linear(1.0, 2.0),
+                on_other: linear(1.5, 1.0),
+                profile: RoundProfile::Elliptical,
+            },
+        );
+        read(&m, &s, &request, vary, up_to);
     }
 }
 
-// Combinations no call builds, each refused by name.
+// Combinations no route builds, each refused by name.
 
 fn refusal(r: OgeomResult<impl core::fmt::Debug>) -> String {
     r.unwrap_err().to_string()
@@ -1269,13 +927,12 @@ fn combinations_no_call_builds_are_refused_by_name() {
     }
 }
 
-/// `Blend` converts to the section it names, and the request's corners
-/// default as the calls without them do.
+/// A chamfer converts to its section, and the request's corners default
+/// as documented.
 #[test]
 fn sections_and_defaults() {
     assert_eq!(ChamferCorner::default(), ChamferCorner::Facet);
     assert_eq!(Vary::default(), Vary::Scale);
-    assert!(matches!(BlendSection::from(Blend::Round(2.0)), BlendSection::Round(r) if r == 2.0));
     assert!(matches!(
         BlendSection::from(Chamfer::Symmetric(1.0)),
         BlendSection::Chamfer(Chamfer::Symmetric(d)) if d == 1.0

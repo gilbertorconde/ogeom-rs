@@ -1,12 +1,9 @@
 //! Rounding the edge beside a narrow bevel on a marched seat.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{chamfer_edges, fillet_edges};
+
+use ogeom_fillet::BlendRequest;
 use ogeom_geom::{Curve, Curve3d as _, LineCurve};
 use ogeom_math::{Axis, Direction, KnotVector, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -196,13 +193,18 @@ fn a_round_beside_a_bevel_seats_on_the_bevel_or_takes_it_off_whole() {
         let mut m = Model::new();
         let (solid, crease, _, _) = slab(&mut m);
         let before = vol(&m, &solid);
-        let bevelled = chamfer_edges(&mut m, &solid, &[crease], 0.5, T)
+        let bevelled = BlendRequest::new()
+            .chamfer([crease.clone()], 0.5)
+            .build(&mut m, &solid, T)
             .unwrap()
             .shape;
         // The top / bevel edge, half a millimetre in from the crease over
         // the spline's middle.
         let edge = edge_near(&m, &bevelled, [5.0, 6.0, -1.0]);
-        let built = fillet_edges(&mut m, &bevelled, &[edge], radius, T).unwrap();
+        let built = BlendRequest::new()
+            .round([edge.clone()], radius)
+            .build(&mut m, &bevelled, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         let expected = if fits {

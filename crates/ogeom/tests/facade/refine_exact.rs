@@ -1,10 +1,6 @@
 //! Refining a solid never turns an exact measurement into an approximate
 //! one: the merged face of coplanar planes is a plane face, measured in
 //! closed form like the faces it replaced.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{make_box, make_cylinder, volume_properties};
@@ -113,7 +109,9 @@ fn filleted_bracket(model: &mut Model) -> Shape {
                 .all(|p| (p.x - 5.0).abs() < 1e-9 && (p.z - 5.0).abs() < 1e-9)
         })
         .expect("the bar has its re-entrant edge");
-    ogeom::fillet::fillet_edge(model, &bar, &corner, 4.0, T)
+    ogeom::fillet::BlendRequest::new()
+        .round([corner.clone()], 4.0)
+        .build(model, &bar, T)
         .unwrap()
         .shape
 }

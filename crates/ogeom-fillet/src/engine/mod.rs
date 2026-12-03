@@ -122,7 +122,7 @@ pub(crate) use overflow::{
     Size as OverflowSize, bevel_size as overflow_bevel_size, blended as overflow_blended,
     grazes as overflow_grazes, reach_found as overflow_reach,
 };
-pub(crate) use planar_tools::{linear_round, varying_distances};
+pub(crate) use planar_tools::varying_distances;
 pub(crate) use request::{Request, Section};
 pub(crate) use rim_runs_on::rounds as rim_runs_on_rounds;
 pub(crate) use rims::{RimSection, assemble as round_rims, assemble_with as round_rims_with};

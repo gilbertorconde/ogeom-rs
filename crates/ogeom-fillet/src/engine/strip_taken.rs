@@ -254,10 +254,6 @@ fn taken(
 
 #[cfg(test)]
 mod tests {
-    #![allow(
-        deprecated,
-        reason = "exercises the edge-blend calls BlendRequest replaces"
-    )]
     #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
     use ogeom_math::{Direction, Frame, Point};
 
@@ -310,7 +306,9 @@ mod tests {
     fn bevelled(m: &mut Model) -> (Shape, Shape, Shape) {
         let plain = holed_drum(m);
         let rim = edge_near(m, &plain, Point::new(0.0, 9.5, 18.0));
-        let bevelled = crate::chamfer::chamfer_edges(m, &plain, &[rim], 0.5, T)
+        let bevelled = crate::BlendRequest::new()
+            .chamfer([rim.clone()], 0.5)
+            .build(m, &plain, T)
             .unwrap()
             .shape;
         let edge = edge_near(m, &bevelled, Point::new(0.0, 9.0, 18.0));
@@ -351,7 +349,9 @@ mod tests {
         let mut m = Model::new();
         let plain = holed_drum(&mut m);
         let rim = edge_near(&m, &plain, Point::new(0.0, 9.5, 18.0));
-        let round = crate::fillet::fillet_edges(&mut m, &plain, &[rim], 2.0, T)
+        let round = crate::BlendRequest::new()
+            .round([rim.clone()], 2.0)
+            .build(&mut m, &plain, T)
             .unwrap()
             .shape;
         let want = volume(&m, &round);

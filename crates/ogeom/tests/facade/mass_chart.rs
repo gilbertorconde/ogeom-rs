@@ -2,10 +2,6 @@
 //! cover: an elliptic wall, a plane bounded by an ellipse or by half of
 //! one. Each is integrated round its own chart boundary, so the answer
 //! does not depend on the deflection passed in.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{
@@ -465,7 +461,9 @@ fn a_rounded_box_drilled_along_a_round_s_edge_measures_exactly() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
-    let part = ogeom::fillet::fillet_edges(&mut model, &block, &edges, 2.0, T)
+    let part = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
     let r = 0.700_445_137_892_257_4;

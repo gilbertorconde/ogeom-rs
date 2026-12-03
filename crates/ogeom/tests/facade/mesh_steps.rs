@@ -2,10 +2,6 @@
 //! split and fitted, then built. Each corrected conversion is measured
 //! against the exact solid its mesh was drawn from, and against what the
 //! automatic conversion builds where it finds the same regions.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{
@@ -277,7 +273,9 @@ fn finding_then_building_is_the_automatic_conversion() {
         .unwrap()
         .shape;
     let edges = explore_unique(&model, &drilled, ShapeType::Edge).unwrap();
-    let rounded = ogeom::fillet::fillet_edges(&mut model, &drilled, &edges[..4], 1.5, T)
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(edges[..4].iter().cloned(), 1.5)
+        .build(&mut model, &drilled, T)
         .map_or(drilled, |r| r.shape);
     let ball = ogeom::algo::make_sphere(&mut model, Frame::WORLD, 7.0, T)
         .unwrap()

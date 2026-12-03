@@ -1,10 +1,6 @@
 //! Rounds of an elliptical or conic section through the blend engine: a
 //! box's edge, each face its own distance, the strip the section swept
 //! along the edge, flush in the end faces.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::FRAC_PI_4;
@@ -76,10 +72,18 @@ fn a_box_edge_s_elliptical_and_conic_rounds_take_their_exact_spandrels() {
                 (top, 2.0, 1.0)
             };
             let (built, work) = ogeom_bool::work::counted(|| {
-                ogeom_fillet::fillet_edge_distances(
-                    &mut m, &s, &edge, &face, on_face, on_other, profile, T,
-                )
-                .unwrap()
+                ogeom_fillet::BlendRequest::new()
+                    .edge(
+                        edge.clone(),
+                        ogeom_fillet::BlendSection::RoundDistances {
+                            face: face.clone(),
+                            on_face,
+                            on_other,
+                            profile,
+                        },
+                    )
+                    .build(&mut m, &s, T)
+                    .unwrap()
             });
             assert_eq!(work.face_pairs, 0, "{profile:?}: built with no boolean");
             let found = ogeom_algo::check(&m, &built.shape, T).unwrap();
@@ -97,7 +101,7 @@ fn a_box_edge_s_elliptical_and_conic_rounds_take_their_exact_spandrels() {
     }
 }
 
-/// The box's corner (20, 0, 6) through `blend_edges`: the top front edge
+/// The box's corner (20, 0, 6) as one mixed request: the top front edge
 /// elliptical (2 in on the top, 1 down the front), the two others round at
 /// 1, closing on one patch. Through the engine with no boolean, valid,
 /// every edge generating its strip, the same solid in either order. Each
@@ -125,9 +129,9 @@ fn an_elliptical_round_meeting_two_rounds_at_a_corner_closes_on_one_patch() {
             })
             .collect();
         assert_eq!(others.len(), 2);
-        let mut asked: Vec<(Shape, ogeom_fillet::Blend)> = vec![(
+        let mut asked: Vec<(Shape, ogeom_fillet::BlendSection)> = vec![(
             edge.clone(),
-            ogeom_fillet::Blend::RoundDistances {
+            ogeom_fillet::BlendSection::RoundDistances {
                 face: top.clone(),
                 on_face: 2.0,
                 on_other: 1.0,
@@ -137,13 +141,19 @@ fn an_elliptical_round_meeting_two_rounds_at_a_corner_closes_on_one_patch() {
         asked.extend(
             others
                 .iter()
-                .map(|e| (e.clone(), ogeom_fillet::Blend::Round(1.0))),
+                .map(|e| (e.clone(), ogeom_fillet::BlendSection::Round(1.0))),
         );
         if flip {
             asked.reverse();
         }
         let (built, work) = ogeom_bool::work::counted(|| {
-            ogeom_fillet::blend_edges(&mut m, &s, &asked, ogeom_fillet::ChamferCorner::Facet, T)
+            asked
+                .iter()
+                .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), s.clone())
+                })
+                .chamfer_corner(ogeom_fillet::ChamferCorner::Facet)
+                .build(&mut m, &s, T)
                 .unwrap()
         });
         assert_eq!(work.face_pairs, 0, "built with no boolean");

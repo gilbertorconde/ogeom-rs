@@ -2,10 +2,6 @@
 //! engine's one boolean (ADR 0001, M5a and M5c): each arc's strip closed
 //! into its tool (the strip, its flap on each face, a cap where the arcs
 //! meet) and cut or fused.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_PI_4, PI};
@@ -106,7 +102,10 @@ fn bossed(m: &mut Model, x0: f64, (z0, z1): (f64, f64)) -> Shape {
 
 /// The rounded part, valid, the rim generating its strip, its volume `want`.
 fn rounds_to(m: &mut Model, s: &Shape, edges: &[Shape], want: f64) {
-    let built = ogeom_fillet::fillet_edges(m, s, edges, 1.0, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(m, s, T)
+        .unwrap();
     let found = ogeom_algo::check(m, &built.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     let got = volume(m, &built.shape);

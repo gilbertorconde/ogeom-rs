@@ -1,10 +1,6 @@
 //! Solids that carry no history are asked what features made them: a block
 //! wearing four of them, a rounded rim, and an imported part where the
 //! honest answer includes a refusal.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -27,7 +23,9 @@ fn a_worked_block_confesses_the_features_that_made_it() {
     // face already carrying holes, or blending twice on one body, is the
     // marching intersector's territory, not recognition's.
     let round_edge = edge_near(&model, &block, Point::new(20.0, 0.0, 12.0));
-    let blended = ogeom_fillet::fillet_edge(&mut model, &block, &round_edge, 2.0, T)
+    let blended = ogeom_fillet::BlendRequest::new()
+        .round([round_edge.clone()], 2.0)
+        .build(&mut model, &block, T)
         .unwrap()
         .shape;
 
@@ -95,7 +93,9 @@ fn a_rim_fillet_is_a_toroidal_fillet() {
     // The rim circle's curve midpoint sits on the far side of the drum;
     // nearest-midpoint selection aims there, not at the seam.
     let rim = edge_near(&model, &post, Point::new(-8.0, 0.0, 12.0));
-    let rounded = ogeom_fillet::fillet_edge(&mut model, &post, &rim, 2.5, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([rim.clone()], 2.5)
+        .build(&mut model, &post, T)
         .unwrap()
         .shape;
     let features = recognize(&model, &rounded, T).unwrap();

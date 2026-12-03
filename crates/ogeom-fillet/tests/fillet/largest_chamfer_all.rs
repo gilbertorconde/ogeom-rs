@@ -3,19 +3,12 @@
 //! the setback, builds at the answer under both corners and is refused just
 //! past it. Where the request builds past its seat, the seat is still the
 //! closed form and the answer is past it.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use std::f64::consts::{FRAC_PI_3, FRAC_PI_4, FRAC_PI_6};
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{
-    BlendSizing, Chamfer, ChamferCorner, LIMIT_TOLERANCE, Overflow, blend_limit,
-    chamfer_edges_cornered, largest_chamfer_distance_all,
-};
+use ogeom_fillet::{BlendRequest, Chamfer, ChamferCorner, LIMIT_TOLERANCE, Vary};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -67,6 +60,18 @@ fn face_near(m: &Model, s: &Shape, p: [f64; 3]) -> Shape {
         .unwrap()
 }
 
+/// One request of every bevel of `specs`.
+fn bevels(specs: &[(Shape, Chamfer)]) -> BlendRequest {
+    specs.iter().fold(BlendRequest::new(), |r, (e, s)| {
+        r.edge(e.clone(), s.clone())
+    })
+}
+
+/// The request a scale reading of `specs` reads: every measure one.
+fn reading(specs: &[(Shape, Chamfer)]) -> BlendRequest {
+    bevels(&at_measure(specs, 1.0))
+}
+
 /// `specs` with every measure set to `measure`, as the reading reads it.
 fn at_measure(specs: &[(Shape, Chamfer)], measure: f64) -> Vec<(Shape, Chamfer)> {
     specs
@@ -106,7 +111,8 @@ fn reads_and_builds(
     scale: f64,
     faces: Option<usize>,
 ) -> f64 {
-    let got = largest_chamfer_distance_all(m, solid, specs, 100.0, T)
+    let got = reading(specs)
+        .largest(m, solid, Vary::Scale, 100.0, T)
         .unwrap()
         .unwrap();
     assert!(
@@ -116,14 +122,10 @@ fn reads_and_builds(
     for measure in [got, oracle - 1e-6 * scale] {
         for corner in CORNERS {
             let mut built_in = m.clone();
-            let built = chamfer_edges_cornered(
-                &mut built_in,
-                solid,
-                &at_measure(specs, measure),
-                corner,
-                T,
-            )
-            .unwrap_or_else(|e| panic!("{corner:?} at {measure}, read {got}: {e}"));
+            let built = bevels(&at_measure(specs, measure))
+                .chamfer_corner(corner)
+                .build(&mut built_in, solid, T)
+                .unwrap_or_else(|e| panic!("{corner:?} at {measure}, read {got}: {e}"));
             let diagnosis = ogeom_algo::check(&built_in, &built.shape, T).unwrap();
             assert!(diagnosis.is_valid(), "{corner:?}: {:?}", diagnosis.problems);
             if let Some(faces) = faces {
@@ -142,7 +144,9 @@ fn refused_at(m: &Model, solid: &Shape, specs: &[(Shape, Chamfer)], measure: f64
     for corner in CORNERS {
         let mut past = m.clone();
         assert!(
-            chamfer_edges_cornered(&mut past, solid, &at_measure(specs, measure), corner, T)
+            bevels(&at_measure(specs, measure))
+                .chamfer_corner(corner)
+                .build(&mut past, solid, T)
                 .is_err(),
             "{corner:?} at {measure}, past the largest measure, builds"
         );
@@ -194,12 +198,9 @@ fn a_narrow_face_s_two_edges_chamfer_past_half_its_width() {
     ];
     for (spec, oracle) in spellings {
         let specs: Vec<_> = edges.iter().map(|e| (e.clone(), spec.clone())).collect();
-        let sizing = BlendSizing::Chamfers {
-            specs: &specs,
-            corner: ChamferCorner::Facet,
-            overflow: Overflow::default(),
-        };
-        let found = blend_limit(&m, &bar, &sizing, 100.0, T).unwrap();
+        let found = reading(&specs)
+            .limit(&m, &bar, Vary::Scale, 100.0, T)
+            .unwrap();
         let seat = found.seat.unwrap();
         assert!(
             (oracle - 1e-6 * 20.0..=oracle).contains(&seat),
@@ -208,45 +209,34 @@ fn a_narrow_face_s_two_edges_chamfer_past_half_its_width() {
         for corner in CORNERS {
             for (measure, faces) in [(seat, 8), (seat * 1.01, 7)] {
                 let mut built_in = m.clone();
-                let built = chamfer_edges_cornered(
-                    &mut built_in,
-                    &bar,
-                    &at_measure(&specs, measure),
-                    corner,
-                    T,
-                )
-                .unwrap();
+                let built = bevels(&at_measure(&specs, measure))
+                    .chamfer_corner(corner)
+                    .build(&mut built_in, &bar, T)
+                    .unwrap();
                 let n = explore_unique(&built_in, &built.shape, ShapeType::Face)
                     .unwrap()
                     .len();
                 assert_eq!(n, faces, "{spec:?} {corner:?} at {measure}");
             }
         }
-        let got = largest_chamfer_distance_all(&m, &bar, &specs, 100.0, T)
+        let got = reading(&specs)
+            .largest(&m, &bar, Vary::Scale, 100.0, T)
             .unwrap()
             .unwrap();
         assert_eq!(Some(got), found.size);
         assert!(got > seat * 1.01, "{spec:?}: {found:?}");
         let mut at = m.clone();
-        let built = chamfer_edges_cornered(
-            &mut at,
-            &bar,
-            &at_measure(&specs, got),
-            ChamferCorner::Facet,
-            T,
-        )
-        .unwrap();
+        let built = bevels(&at_measure(&specs, got))
+            .chamfer_corner(ChamferCorner::Facet)
+            .build(&mut at, &bar, T)
+            .unwrap();
         assert!(ogeom_algo::check(&at, &built.shape, T).unwrap().is_valid());
         let mut past = m.clone();
         assert!(
-            chamfer_edges_cornered(
-                &mut past,
-                &bar,
-                &at_measure(&specs, got * (1.0 + LIMIT_TOLERANCE)),
-                ChamferCorner::Facet,
-                T,
-            )
-            .is_err(),
+            bevels(&at_measure(&specs, got * (1.0 + LIMIT_TOLERANCE)))
+                .chamfer_corner(ChamferCorner::Facet)
+                .build(&mut past, &bar, T)
+                .is_err(),
             "{spec:?}: builds past {found:?}"
         );
     }
@@ -383,5 +373,9 @@ fn three_edges_at_a_corner_chamfer_as_far_as_each_alone() {
 fn no_specs_have_no_largest_measure() {
     let mut m = Model::new();
     let (bar, _, _) = bar(&mut m);
-    assert!(largest_chamfer_distance_all(&m, &bar, &[], 10.0, T).is_err());
+    assert!(
+        BlendRequest::new()
+            .largest(&m, &bar, Vary::Scale, 10.0, T)
+            .is_err()
+    );
 }

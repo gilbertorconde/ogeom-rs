@@ -1,8 +1,4 @@
 //! A boss's foot round transfers from a plate to the plate's straight edge.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, reason = "test constructions")]
 
 use ogeom_core::Tolerances;
@@ -136,7 +132,10 @@ fn a_stadium_foot_round_rolls_on_the_plate_edge() {
         })
         .collect();
     assert_eq!(edges.len(), 4);
-    let built = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 1.0, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     assert!(
         ogeom_algo::check(&model, &built.shape, T)
             .unwrap()

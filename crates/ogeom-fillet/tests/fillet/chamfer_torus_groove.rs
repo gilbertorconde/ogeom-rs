@@ -1,14 +1,10 @@
 //! Chamfers on the rims of a toroidal groove cut into a flat, the material
 //! outside the torus's tube, in all three spellings, against Pappus.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{PI, TAU};
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -143,7 +139,13 @@ fn lost(spec: impl Fn(&Shape) -> Chamfer) -> f64 {
         .iter()
         .map(|(e, flat)| (e.clone(), spec(flat)))
         .collect();
-    let built = chamfer_edges_with(&mut m, &s, &specs, T).unwrap();
+    let built = specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .build(&mut m, &s, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(rims(&m, &built.shape).is_empty(), "a rim left");

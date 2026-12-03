@@ -3,16 +3,12 @@
 //! pocket outlines with arcs, tangent chains, a pyramid's apex, rounds on
 //! rounds and a kidney pocket builds with `Rolling` too, sound, to the
 //! closed form where there is one, and alike in any edge order.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{FilletCorner, fillet_edges, fillet_edges_corner};
+use ogeom_fillet::{BlendRequest, FilletCorner};
 use ogeom_geom::{CircleCurve, Curve, Curve3d as _, LineCurve};
 use ogeom_math::{Circle, Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -209,7 +205,9 @@ enum Want {
 /// orders: each builds, sound, to `want`, and the orders agree.
 fn rolls(name: &str, m: &Model, s: &Shape, edges: &[Shape], r: f64, want: Want) {
     let mut setback = m.clone();
-    let built = fillet_edges(&mut setback, s, edges, r, T)
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), r)
+        .build(&mut setback, s, T)
         .unwrap_or_else(|e| panic!("{name}: Setback refused: {e}"));
     let by_setback = volume(&setback, &built.shape);
     let want = match want {
@@ -220,7 +218,10 @@ fn rolls(name: &str, m: &Model, s: &Shape, edges: &[Shape], r: f64, want: Want) 
     for seed in 0..3 {
         let mut rolled = m.clone();
         let order = shuffled(edges, seed);
-        let built = fillet_edges_corner(&mut rolled, s, &order, r, FilletCorner::Rolling, T)
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), r)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut rolled, s, T)
             .unwrap_or_else(|e| panic!("{name}, order {seed}: Rolling refused: {e}"));
         let found = ogeom_algo::check(&rolled, &built.shape, T).unwrap();
         assert!(
@@ -272,7 +273,10 @@ fn rolls_to(name: &str, m: &Model, s: &Shape, edges: &[Shape], r: f64, want: f64
     for seed in 0..3 {
         let mut rolled = m.clone();
         let order = shuffled(edges, seed);
-        let built = fillet_edges_corner(&mut rolled, s, &order, r, FilletCorner::Rolling, T)
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), r)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut rolled, s, T)
             .unwrap_or_else(|e| panic!("{name}, order {seed}: Rolling refused: {e}"));
         let found = ogeom_algo::check(&rolled, &built.shape, T).unwrap();
         assert!(
@@ -493,7 +497,11 @@ fn uprights_rounded_after_the_top_roll_into_its_rounds() {
     let mut m = Model::new();
     let block = prism(&mut m, &rect(0.0, 0.0, 20.0, 20.0), 0.0, 10.0);
     let top = edges_of_face_at(&m, &block, Point::new(10.0, 10.0, 10.0));
-    let rounded = fillet_edges(&mut m, &block, &top, 2.0, T).unwrap().shape;
+    let rounded = BlendRequest::new()
+        .round(top.iter().cloned(), 2.0)
+        .build(&mut m, &block, T)
+        .unwrap()
+        .shape;
     let uprights: Vec<Shape> = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
         .iter()
         .map(|&(x, y)| edge_near(&m, &rounded, Point::new(x, y, 4.0)))
@@ -576,7 +584,12 @@ fn a_d_boss_s_mixed_foot_corners_roll_round_the_uprights() {
     let mut m = Model::new();
     let s = d_boss(&mut m);
     let edges = d_boss_foot_and_uprights(&m, &s);
-    assert!(fillet_edges(&mut m.clone(), &s, &edges, 1.0, T).is_err());
+    assert!(
+        BlendRequest::new()
+            .round(edges.iter().cloned(), 1.0)
+            .build(&mut m.clone(), &s, T)
+            .is_err()
+    );
     let (area, perimeter) = rounded_d(4.0, 1.0);
     let want = 1600.0 + area * 6.0 + grown(perimeter, 1.0, true);
     rolls_alone("D boss foot", &m, &s, &edges, 1.0, want);
@@ -636,11 +649,14 @@ fn a_d_pocket_s_mixed_rim_corners_roll_round_the_uprights() {
 fn a_mixed_corner_beside_an_edge_left_sharp_on_a_curved_face_is_refused_by_name() {
     let mut m = Model::new();
     let s = d_boss(&mut m);
-    let edges = vec![
+    let edges = [
         edge_near(&m, &s, Point::new(10.0, 10.0, 4.0)),
         edge_near(&m, &s, Point::new(14.0, 10.0, 7.0)),
     ];
-    let why = fillet_edges_corner(&mut m, &s, &edges, 1.0, FilletCorner::Rolling, T)
+    let why = BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .round_corner(FilletCorner::Rolling)
+        .build(&mut m, &s, T)
         .unwrap_err()
         .to_string();
     assert!(
@@ -707,7 +723,9 @@ fn a_round_on_rounds_rolls_round_the_rounded_block() {
         .iter()
         .map(|&(x, y)| edge_near(&m, &block, Point::new(x, y, 5.0)))
         .collect();
-    let rounded = fillet_edges(&mut m, &block, &uprights, 3.0, T)
+    let rounded = BlendRequest::new()
+        .round(uprights.iter().cloned(), 3.0)
+        .build(&mut m, &block, T)
         .unwrap()
         .shape;
     let top = edges_of_face_at(&m, &rounded, Point::new(10.0, 10.0, 10.0));
@@ -798,7 +816,10 @@ fn a_d_pocket_s_floor_line_alone_runs_on_until_the_wall_trims_it() {
     let want = 9000.0 - 12.5 * PI * 5.0 + d_floor_line_fill();
     rolls_to("D pocket floor line", &m, &s, &edges, 1.0, want, false);
     let mut setback = m.clone();
-    let built = fillet_edges(&mut setback, &s, &edges, 1.0, T).unwrap();
+    let built = BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut setback, &s, T)
+        .unwrap();
     assert!(
         ogeom_algo::check(&setback, &built.shape, T)
             .unwrap()
@@ -1366,7 +1387,10 @@ fn a_lone_round_on_an_arc_rolls_as_the_two_calls() {
     .map(|&p| at(p))
     .collect();
     let mut two = m.clone();
-    let ends = fillet_edges(&mut two, &s, &arcs, 1.0, T).unwrap();
+    let ends = BlendRequest::new()
+        .round(arcs.iter().cloned(), 1.0)
+        .build(&mut two, &s, T)
+        .unwrap();
     // The foot after the arcs: the lines' images and the bands' feet.
     let foot: Vec<Shape> = explore_unique(&two, &ends.shape, ShapeType::Edge)
         .unwrap()
@@ -1380,14 +1404,20 @@ fn a_lone_round_on_an_arc_rolls_as_the_two_calls() {
         })
         .collect();
     assert_eq!(foot.len(), 6);
-    let want = fillet_edges(&mut two, &ends.shape, &foot, 1.0, T).unwrap();
+    let want = BlendRequest::new()
+        .round(foot.iter().cloned(), 1.0)
+        .build(&mut two, &ends.shape, T)
+        .unwrap();
     let want = volume(&two, &want.shape);
     let mut asked = arcs.to_vec();
     asked.extend(lines);
     for order in [asked.clone(), asked.iter().rev().cloned().collect()] {
         let mut rolled = m.clone();
-        let built =
-            fillet_edges_corner(&mut rolled, &s, &order, 1.0, FilletCorner::Rolling, T).unwrap();
+        let built = BlendRequest::new()
+            .round(order.iter().cloned(), 1.0)
+            .round_corner(FilletCorner::Rolling)
+            .build(&mut rolled, &s, T)
+            .unwrap();
         let found = ogeom_algo::check(&rolled, &built.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         let got = volume(&rolled, &built.shape);
@@ -1445,8 +1475,11 @@ fn a_mixed_corner_on_a_curved_cap_rolls_round_the_lone_band() {
     .map(|&p| edge_near(&m, &s, p))
     .collect();
     let mut one_model = m.clone();
-    let one =
-        fillet_edges_corner(&mut one_model, &s, &edges, 0.5, FilletCorner::Rolling, T).unwrap();
+    let one = BlendRequest::new()
+        .round(edges.iter().cloned(), 0.5)
+        .round_corner(FilletCorner::Rolling)
+        .build(&mut one_model, &s, T)
+        .unwrap();
     let found = ogeom_algo::check(&one_model, &one.shape, T).unwrap();
     assert!(found.is_valid(), "{:?}", found.problems);
     // The whole root: both top edges, both uprights, both arcs.
@@ -1462,8 +1495,11 @@ fn a_mixed_corner_on_a_curved_cap_rolls_round_the_lone_band() {
     .map(|&p| edge_near(&m, &s, p))
     .collect();
     let mut all_model = m.clone();
-    let whole =
-        fillet_edges_corner(&mut all_model, &s, &all, 0.5, FilletCorner::Rolling, T).unwrap();
+    let whole = BlendRequest::new()
+        .round(all.iter().cloned(), 0.5)
+        .round_corner(FilletCorner::Rolling)
+        .build(&mut all_model, &s, T)
+        .unwrap();
     let near = |model: &Model, solid: &Shape| -> f64 {
         let mut model = model.clone();
         let near_corner = ogeom_algo::make_box(

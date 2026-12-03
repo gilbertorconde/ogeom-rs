@@ -1,9 +1,5 @@
 //! Rounds where a flat wall runs tangent into a curved one, the face
 //! between them narrowing to a cusp at the tangent point.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -162,7 +158,9 @@ fn a_foot_round_on_a_face_narrowing_to_a_cusp_is_cut_off_at_the_face_s_side() {
             if flip {
                 edges.reverse();
             }
-            let rounded = ogeom_fillet::fillet_edges(&mut m, &s, &edges, 1.0, T)
+            let rounded = ogeom_fillet::BlendRequest::new()
+                .round(edges.iter().cloned(), 1.0)
+                .build(&mut m, &s, T)
                 .unwrap_or_else(|e| panic!("whole {whole}, flip {flip}: {e}"))
                 .shape;
             let found = ogeom_algo::check(&m, &rounded, T).unwrap();
@@ -215,7 +213,9 @@ fn a_tangent_chain_through_the_cusp_rounds_either_side_of_it_in_either_order() {
         } else {
             vec![foot, side]
         };
-        let rounded = ogeom_fillet::fillet_edges(&mut m, &s, &asked, r, T)
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round(asked.iter().cloned(), r)
+            .build(&mut m, &s, T)
             .unwrap_or_else(|e| panic!("flip {flip}: {e}"))
             .shape;
         let found = ogeom_algo::check(&m, &rounded, T).unwrap();
@@ -515,7 +515,10 @@ fn printcad_rounded(r: f64, flip: bool, both: bool) -> Result<SolidKey, ogeom_co
     if flip {
         chain.reverse();
     }
-    let rounded = ogeom_fillet::fillet_edges(&mut m, &s, &chain, r, T)?.shape;
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(chain.iter().cloned(), r)
+        .build(&mut m, &s, T)?
+        .shape;
     let inside = |p: Point| -> bool {
         // The patch is fitted, held to the bands' fit target as everywhere
         // else here: where the S closes to nothing at the tangent point it
@@ -606,14 +609,17 @@ fn hub_round(r: f64, flip: bool) -> Result<SolidKey, ogeom_core::OgeomError> {
         .unwrap()
         .shape;
     let s = ogeom_bool::fuse(&mut m, &arm, &hub, T).unwrap().shape;
-    let mut edges = vec![
+    let mut edges = [
         edge_near(&m, &s, Point::new(20.0, 6.0, 5.0)),
         edge_near(&m, &s, Point::new(4.242_640_687, 4.242_640_687, 5.0)),
     ];
     if flip {
         edges.reverse();
     }
-    let rounded = ogeom_fillet::fillet_edges(&mut m, &s, &edges, r, T)?.shape;
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), r)
+        .build(&mut m, &s, T)?
+        .shape;
     let inside = |p: Point| -> bool {
         let e = 1e-6;
         let arm =

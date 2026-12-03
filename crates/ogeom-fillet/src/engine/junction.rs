@@ -1,6 +1,6 @@
 //! Two blends of one request meeting at a vertex where their creases turn.
 //!
-//! Two convex creases of one `fillet_edges` call that share a vertex and a
+//! Two convex creases of one request of rounds that share a vertex and a
 //! host face, and leave the vertex other than tangentially, are two bands
 //! meeting at a corner. Each band carried on past the vertex is the prism
 //! of its end section along its crease's end tangent: a straight band of

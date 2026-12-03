@@ -5,10 +5,6 @@
 //! a box edge's round takes the prism `r^2 (1 - pi/4)` along its length,
 //! a whole rim's the ring Pappus gives, and the seam's piece what its own
 //! round takes.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -80,7 +76,10 @@ fn volume(m: &Model, s: &Shape) -> f64 {
 /// `edges` of `solid` rounded at `radius`: the result checked valid, and
 /// its volume.
 fn rounded(m: &mut Model, solid: &Shape, edges: &[Shape], radius: f64) -> f64 {
-    let built = ogeom_fillet::fillet_edges(m, solid, edges, radius, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), radius)
+        .build(m, solid, T)
+        .unwrap();
     assert!(
         ogeom_algo::check(m, &built.shape, T).unwrap().is_valid(),
         "the rounded block is valid"

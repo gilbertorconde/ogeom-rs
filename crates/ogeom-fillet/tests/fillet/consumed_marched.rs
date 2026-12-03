@@ -2,14 +2,11 @@
 //! whole: the marched counterpart of a rim's round over a chamfer. Where
 //! the bevel is wider than the round's setback on it, the round rolls
 //! between the bevel and the face beside it instead.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{chamfer_edges, fillet_edges};
+
+use ogeom_fillet::BlendRequest;
 use ogeom_geom::{Curve, Curve3d as _, LineCurve};
 use ogeom_math::{Axis, Direction, Frame, KnotVector, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -83,9 +80,16 @@ fn rounded(radius: f64, from: [f64; 3]) -> (f64, f64) {
     let mut m = Model::new();
     let s = holed_drum(&mut m);
     let rim = edge_near(&m, &s, [0.0, 9.5, 18.0]);
-    let plain = fillet_edges(&mut m, &s, std::slice::from_ref(&rim), radius, T).unwrap();
+    let plain = BlendRequest::new()
+        .round(std::slice::from_ref(&rim).iter().cloned(), radius)
+        .build(&mut m, &s, T)
+        .unwrap();
     let plain = vol(&m, &plain.shape);
-    let bevelled = chamfer_edges(&mut m, &s, &[rim], 0.5, T).unwrap().shape;
+    let bevelled = BlendRequest::new()
+        .chamfer([rim.clone()], 0.5)
+        .build(&mut m, &s, T)
+        .unwrap()
+        .shape;
     let edge = edge_near(&m, &bevelled, from);
     let strip = faces_at(&m, &bevelled, &edge)
         .into_iter()
@@ -98,7 +102,10 @@ fn rounded(radius: f64, from: [f64; 3]) -> (f64, f64) {
             )
         })
         .expect("the bevel beside the edge");
-    let built = fillet_edges(&mut m, &bevelled, &[edge], radius, T).unwrap();
+    let built = BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(&mut m, &bevelled, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(
@@ -177,7 +184,11 @@ fn rolled_beside_a_bevel(
     let mut m = Model::new();
     let s = holed_drum(&mut m);
     let rim = edge_near(&m, &s, [0.0, 9.5, 18.0]);
-    let bevelled = chamfer_edges(&mut m, &s, &[rim], width, T).unwrap().shape;
+    let bevelled = BlendRequest::new()
+        .chamfer([rim.clone()], width)
+        .build(&mut m, &s, T)
+        .unwrap()
+        .shape;
     let edge = edge_near(&m, &bevelled, from);
     let strip = faces_at(&m, &bevelled, &edge)
         .into_iter()
@@ -196,7 +207,10 @@ fn rolled_beside_a_bevel(
         .and_then(|d| m.geometry().surface(d.surface))
         .cloned()
         .unwrap();
-    let built = fillet_edges(&mut m, &bevelled, std::slice::from_ref(&edge), radius, T).unwrap();
+    let built = BlendRequest::new()
+        .round(std::slice::from_ref(&edge).iter().cloned(), radius)
+        .build(&mut m, &bevelled, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let faces = explore_unique(&m, &built.shape, ShapeType::Face).unwrap();
@@ -427,7 +441,9 @@ fn slab_rounded(radius: f64, from: [f64; 3]) -> (f64, f64) {
     let mut m = Model::new();
     let (solid, crease, _, _) = slab(&mut m);
     let before = vol(&m, &solid);
-    let bevelled = chamfer_edges(&mut m, &solid, &[crease], 0.5, T)
+    let bevelled = BlendRequest::new()
+        .chamfer([crease.clone()], 0.5)
+        .build(&mut m, &solid, T)
         .unwrap()
         .shape;
     let edge = edge_near(&m, &bevelled, from);
@@ -442,7 +458,10 @@ fn slab_rounded(radius: f64, from: [f64; 3]) -> (f64, f64) {
             )
         })
         .expect("the bevel beside the edge");
-    let built = fillet_edges(&mut m, &bevelled, &[edge], radius, T).unwrap();
+    let built = BlendRequest::new()
+        .round([edge.clone()], radius)
+        .build(&mut m, &bevelled, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(

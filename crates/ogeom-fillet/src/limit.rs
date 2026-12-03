@@ -13,10 +13,7 @@
 //! that was refused, bisected to [`LIMIT_TOLERANCE`].
 
 use crate::law::Profile;
-use crate::{
-    BlendRequest, BlendSection, Chamfer, ChamferCorner, FilletCorner, Overflow, RadiusLaw,
-    RoundProfile, Vary,
-};
+use crate::{Chamfer, ChamferCorner, FilletCorner, Overflow, RadiusLaw, RoundProfile};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_topo::{Model, Shape};
 
@@ -60,16 +57,12 @@ pub struct BlendLimit {
     pub probes: u32,
 }
 
-/// A request whose largest size [`blend_limit`] reads, with the options
+/// A request whose largest size [`limit_of`] reads, with the options
 /// its blend call takes. The size scales what the request names.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
-#[deprecated(
-    since = "0.22.0",
-    note = "use a `BlendRequest`, read with `.limit`, `.largest` or `.seat`"
-)]
-pub enum BlendSizing<'a> {
-    /// [`fillet_edges_corner`](crate::fillet_edges_corner) on `edges`
+pub(crate) enum BlendSizing<'a> {
+    /// [`rounds_corner`](crate::fillet::rounds_corner) on `edges`
     /// closed as `corner` says; the size is the radius. Every behaviour of
     /// [`Overflow`] is on; [`BlendSizing::RoundsCornerOverflow`] chooses
     /// among them.
@@ -79,7 +72,7 @@ pub enum BlendSizing<'a> {
         /// How a vertex where rounds meet is closed.
         corner: FilletCorner,
     },
-    /// [`fillet_edge_distances`](crate::fillet_edge_distances) on `edge`,
+    /// [`distance_round`](crate::asym::distance_round) on `edge`,
     /// meeting `face` `size · on_face` from the edge and the other face
     /// `size · on_other` from it, its section `profile`; the size is the
     /// common scale. Every behaviour of [`Overflow`] is on;
@@ -96,10 +89,9 @@ pub enum BlendSizing<'a> {
         /// The section between the contacts.
         profile: RoundProfile,
     },
-    /// [`chamfer_edges_cornered`](crate::chamfer_edges_cornered) on `edge`
+    /// [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow) on `edge`
     /// alone, closed as `corner` says; the size is the measure
-    /// [`largest_chamfer_distance`](crate::largest_chamfer_distance) reads
-    /// for `spec`'s spelling, the measure `spec` itself names not read.
+    /// [`scaled`] reads for `spec`'s spelling, the measure `spec` itself names not read.
     /// One edge has no vertex where three of its bevels meet, so either
     /// corner builds alike there; the corner is the call's own option.
     /// Every behaviour of [`Overflow`] is on; [`BlendSizing::Chamfers`]
@@ -112,7 +104,7 @@ pub enum BlendSizing<'a> {
         /// How a vertex where three or more bevels meet is closed.
         corner: ChamferCorner,
     },
-    /// [`fillet_edges_overflow`](crate::fillet_edges_overflow) on `edges`,
+    /// [`rounds`](crate::fillet::rounds) on `edges`,
     /// a round reaching geometry other than its own two faces handled as
     /// `overflow` says; the size is the radius. Each vertex where rounds
     /// meet is closed by setbacks, as that call closes it. With
@@ -124,16 +116,15 @@ pub enum BlendSizing<'a> {
         /// What a round reaching other geometry does.
         overflow: Overflow,
     },
-    /// [`chamfer_edges_overflow`](crate::chamfer_edges_overflow) on every
+    /// [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow) on every
     /// bevel of `specs` at once, closed as `corner` says, a bevel reaching
     /// geometry other than its own two faces handled as `overflow` says;
     /// the size is the one measure every spec is scaled to, as
     /// [`BlendSizing::Chamfer`] scales one, the measures `specs` name not
     /// read. With [`Overflow::default`] the call is
-    /// [`chamfer_edges_cornered`](crate::chamfer_edges_cornered), and one
+    /// [`bevels_overflow`](crate::chamfer_overflow::bevels_overflow), and one
     /// spec reads as [`BlendSizing::Chamfer`]. The seat is
-    /// [`largest_chamfer_distance_all`](crate::largest_chamfer_distance_all)'s
-    /// seat reading: each bevel seated on its faces, and no bevel's contact
+    /// [`seat_chamfer_distance_all`](crate::chamfer::seat_chamfer_distance_all): each bevel seated on its faces, and no bevel's contact
     /// within another's leg of its edge across a face they share.
     Chamfers {
         /// The bevels, each scaled by the size.
@@ -143,7 +134,7 @@ pub enum BlendSizing<'a> {
         /// What a bevel reaching other geometry does.
         overflow: Overflow,
     },
-    /// [`fillet_edges_variable`](crate::fillet_edges_variable) on `chain`
+    /// [`law_rounds`](crate::fillet::law_rounds) on `chain`
     /// under `law`; the size is the law's value `size` frees, the rest of
     /// the law held as given. Every behaviour of [`Overflow`] is on;
     /// [`BlendSizing::RoundLawOverflow`] chooses among them.
@@ -155,20 +146,7 @@ pub enum BlendSizing<'a> {
         /// Which value of the law the size is.
         size: LawSize,
     },
-    /// [`fillet_edge_variable`](crate::fillet_edge_variable) on `edge`
-    /// from `start` to `end`, a linear law whose points are its start (0)
-    /// and end (1); the size is the value `size` frees.
-    RoundLinear {
-        /// The edge rounded.
-        edge: &'a Shape,
-        /// The radius at the edge's start.
-        start: f64,
-        /// The radius at its end.
-        end: f64,
-        /// Which value of the law the size is.
-        size: LawSize,
-    },
-    /// [`fillet_edge_distances_variable`](crate::fillet_edge_distances_variable)
+    /// [`distance_law_round`](crate::asym_law::distance_law_round)
     /// on `edge`, meeting `face` at the distances `on_face` gives and the
     /// other face at those `on_other` gives, its section `profile`; the size
     /// is the value `size` frees. That call takes no [`Overflow`], so this
@@ -187,7 +165,7 @@ pub enum BlendSizing<'a> {
         /// Which value of the laws the size is.
         size: DistanceLawSize,
     },
-    /// [`fillet_edges_corner_overflow`](crate::fillet_edges_corner_overflow)
+    /// [`rounds_corner`](crate::fillet::rounds_corner)
     /// on `edges` closed as `corner` says, a round reaching geometry other
     /// than its own two faces handled as `overflow` says; the size is the
     /// radius. The seat is [`BlendSizing::Rounds`]'. With
@@ -201,7 +179,7 @@ pub enum BlendSizing<'a> {
         /// What a round reaching other geometry does.
         overflow: Overflow,
     },
-    /// [`fillet_edge_distances_overflow`](crate::fillet_edge_distances_overflow)
+    /// [`distance_round`](crate::asym::distance_round)
     /// on `edge`, as [`BlendSizing::RoundDistances`] scales its distances,
     /// a round reaching geometry other than its own two faces handled as
     /// `overflow` says. The seat is [`BlendSizing::RoundDistances`]'. With
@@ -220,7 +198,7 @@ pub enum BlendSizing<'a> {
         /// What a round reaching other geometry does.
         overflow: Overflow,
     },
-    /// [`fillet_edges_variable_overflow`](crate::fillet_edges_variable_overflow)
+    /// [`law_rounds`](crate::fillet::law_rounds)
     /// on `chain` under `law`, as [`BlendSizing::RoundLaw`] frees its value,
     /// a round reaching geometry other than its own two faces handled as
     /// `overflow` says. The seat is [`BlendSizing::RoundLaw`]'. With
@@ -253,8 +231,7 @@ pub enum LawStation {
 
 /// Which size of a radius law a reading frees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[deprecated(since = "0.22.0", note = "use `Vary::Law` or `Vary::Scale`")]
-pub enum LawSize {
+pub(crate) enum LawSize {
     /// One value, the rest held as given.
     At(LawStation),
     /// The scale of every radius of the law, as given at a scale of one.
@@ -263,11 +240,7 @@ pub enum LawSize {
 
 /// Which size of a pair of distance laws a reading frees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[deprecated(
-    since = "0.22.0",
-    note = "use `Vary::OnFace`, `Vary::OnOther` or `Vary::Scale`"
-)]
-pub enum DistanceLawSize {
+pub(crate) enum DistanceLawSize {
     /// One value of the law along the named face, the rest held as given.
     OnFace(LawStation),
     /// One value of the law along the other face, the rest held as given.
@@ -278,64 +251,14 @@ pub enum DistanceLawSize {
 
 /// The largest size up to `up_to` at which `sizing`'s blend call builds on
 /// `solid`, with how it was confirmed: the reading behind
-/// [`largest_fillet_radius_all`](crate::largest_fillet_radius_all),
-/// [`largest_fillet_distances`](crate::largest_fillet_distances),
-/// [`largest_chamfer_distance`](crate::largest_chamfer_distance) and
-/// [`largest_chamfer_distance_all`](crate::largest_chamfer_distance_all),
-/// which return its [`BlendLimit::size`], with the options their calls
-/// take.
-///
-/// The seat is read first, without building, as [`blend_seat`] reads it
-/// alone; then the call is asked on a copy of the model, first at the
-/// seat reading (at `up_to` where the seat cannot be read) and a
-/// [`LIMIT_TOLERANCE`] past it, then doubling or halving the size until
-/// one builds and one is refused, and bisecting between the largest size
-/// that built and the smallest refused until they stand within
-/// [`LIMIT_TOLERANCE`] of each other. [`LIMIT_SAMPLES`] sizes evenly
-/// below the result, and as many spread geometrically from the refusal to
-/// `up_to`, are then probed: a refusal below moves the answer down to the
-/// boundary under it, a build above is reported as
-/// [`BlendLimit::builds_again`]. At most [`LIMIT_PROBES`] builds are
-/// probed.
-///
-/// A reading where the seat brackets the limit costs `2 + 2 ·`
-/// [`LIMIT_SAMPLES`] builds of the request; one bisected from a factor of
-/// two costs about 14 more.
-///
-/// Under a law ([`BlendSizing::RoundLaw`],
-/// [`BlendSizing::RoundLawOverflow`], [`BlendSizing::RoundLinear`],
-/// [`BlendSizing::DistanceLaws`]) the size is one value of the law, or the
-/// scale of all of them, and each probe asks the call under the whole law
-/// so set, over the whole chain. The seat is read at both ends of the edge
-/// and every sixteenth between: the largest size at which the law's
-/// measure at each station stays within that station's contact's reach.
-/// On a chain of several edges it is the constant round's seat held at
-/// every sixteenth of the chain.
+/// [`BlendRequest::limit`](crate::BlendRequest::limit), which documents
+/// the search, through the sizing the request lowers to.
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
 /// `up_to`, an edge list or a distance is not usable; where the seat
 /// itself is refused and no size builds, that refusal.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: the request the sizing names, then `.limit(.., vary, ..)`"
-)]
-pub fn blend_limit(
-    model: &Model,
-    solid: &Shape,
-    sizing: &BlendSizing<'_>,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<BlendLimit> {
-    match requested(sizing) {
-        Some((request, vary)) => request.limit(model, solid, vary, up_to, tol),
-        None => limit_of(model, solid, sizing, up_to, tol),
-    }
-}
-
-/// [`blend_limit`]'s reading, which a [`BlendRequest`](crate::BlendRequest)
-/// reads through the sizing it lowers to.
 pub(crate) fn limit_of(
     model: &Model,
     solid: &Shape,
@@ -348,37 +271,19 @@ pub(crate) fn limit_of(
     })
 }
 
-/// The size where a contact of `sizing`'s blend first leaves its face, at
-/// most `up_to`, read from the seats without building: the reading
-/// [`blend_limit`] starts from, its [`BlendLimit::seat`]. None where no
-/// size above the confusion distance stays seated.
+/// The size where a contact of `sizing`'s blend first leaves its face, at most
+/// `up_to`, read from the seats without building: the reading [`limit_of`]
+/// starts from, its [`BlendLimit::seat`], and the reading behind
+/// [`BlendRequest::seat`](crate::BlendRequest::seat). None where no size
+/// above the confusion distance stays seated.
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
-/// `up_to`, an edge list or a distance is not usable, as [`blend_limit`]
+/// `up_to`, an edge list or a distance is not usable, as [`limit_of`]
 /// refuses them; otherwise the seat reading's own refusal, such as
 /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where the seat
 /// is not read from the seat (a marched crease).
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: the request the sizing names, then `.seat(.., vary, ..)`"
-)]
-pub fn blend_seat(
-    model: &Model,
-    solid: &Shape,
-    sizing: &BlendSizing<'_>,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    match requested(sizing) {
-        Some((request, vary)) => request.seat(model, solid, vary, up_to, tol),
-        None => seat_of(model, solid, sizing, up_to, tol),
-    }
-}
-
-/// [`blend_seat`]'s reading, which a [`BlendRequest`](crate::BlendRequest)
-/// reads through the sizing it lowers to.
 pub(crate) fn seat_of(
     model: &Model,
     solid: &Shape,
@@ -389,150 +294,12 @@ pub(crate) fn seat_of(
     read_seat(model, solid, sizing, up_to, tol, |seat, _, _| seat)
 }
 
-/// `sizing` as the request whose reading lowers to it again, at unit
-/// sizes, with what the reading varies. `None` for the two sizings no
-/// request lowers to: [`BlendSizing::RoundLinear`], whose call
-/// [`fillet_edge_variable`](crate::fillet_edge_variable) is its own
-/// construction, and [`BlendSizing::Chamfers`] of one bevel under the
-/// default overflow, which a request reads as [`BlendSizing::Chamfer`].
-fn requested(sizing: &BlendSizing<'_>) -> Option<(BlendRequest, Vary)> {
-    let law = |size: LawSize| match size {
-        LawSize::At(at) => Vary::Law(at),
-        LawSize::Scale => Vary::Scale,
-    };
-    let distances = |edge: &Shape, face: &Shape, on_face, on_other, profile| {
-        BlendRequest::new().edge(
-            edge.clone(),
-            BlendSection::RoundDistances {
-                face: face.clone(),
-                on_face,
-                on_other,
-                profile,
-            },
-        )
-    };
-    Some(match *sizing {
-        BlendSizing::Rounds { edges, corner } => (
-            BlendRequest::new()
-                .round(edges.iter().cloned(), 1.0)
-                .round_corner(corner),
-            Vary::Scale,
-        ),
-        BlendSizing::RoundsOverflow { edges, overflow } => (
-            BlendRequest::new()
-                .round(edges.iter().cloned(), 1.0)
-                .overflow(overflow),
-            Vary::Scale,
-        ),
-        BlendSizing::RoundsCornerOverflow {
-            edges,
-            corner,
-            overflow,
-        } => (
-            BlendRequest::new()
-                .round(edges.iter().cloned(), 1.0)
-                .round_corner(corner)
-                .overflow(overflow),
-            Vary::Scale,
-        ),
-        BlendSizing::RoundDistances {
-            edge,
-            face,
-            on_face,
-            on_other,
-            profile,
-        } => (
-            distances(edge, face, on_face, on_other, profile),
-            Vary::Scale,
-        ),
-        BlendSizing::RoundDistancesOverflow {
-            edge,
-            face,
-            on_face,
-            on_other,
-            profile,
-            overflow,
-        } => (
-            distances(edge, face, on_face, on_other, profile).overflow(overflow),
-            Vary::Scale,
-        ),
-        BlendSizing::Chamfer { edge, spec, corner } => (
-            BlendRequest::new()
-                .edge(edge.clone(), scaled(spec, 1.0))
-                .chamfer_corner(corner),
-            Vary::Scale,
-        ),
-        BlendSizing::Chamfers {
-            specs,
-            corner,
-            overflow,
-        } => {
-            if specs.len() == 1 && overflow == Overflow::default() {
-                return None;
-            }
-            let unit: Vec<(Shape, Chamfer)> = specs
-                .iter()
-                .map(|(edge, spec)| (edge.clone(), scaled(spec, 1.0)))
-                .collect();
-            (
-                BlendRequest::bevels(&unit)
-                    .chamfer_corner(corner)
-                    .overflow(overflow),
-                Vary::Scale,
-            )
-        }
-        BlendSizing::RoundLaw {
-            chain,
-            law: l,
-            size,
-        } => (
-            BlendRequest::new().chain(chain.iter().cloned(), BlendSection::RoundLaw(l.clone())),
-            law(size),
-        ),
-        BlendSizing::RoundLawOverflow {
-            chain,
-            law: l,
-            size,
-            overflow,
-        } => (
-            BlendRequest::new()
-                .chain(chain.iter().cloned(), BlendSection::RoundLaw(l.clone()))
-                .overflow(overflow),
-            law(size),
-        ),
-        BlendSizing::DistanceLaws {
-            edge,
-            face,
-            on_face,
-            on_other,
-            profile,
-            size,
-        } => (
-            BlendRequest::new().edge(
-                edge.clone(),
-                BlendSection::DistanceLaws {
-                    face: face.clone(),
-                    on_face: on_face.clone(),
-                    on_other: on_other.clone(),
-                    profile,
-                },
-            ),
-            match size {
-                DistanceLawSize::OnFace(at) => Vary::OnFace(at),
-                DistanceLawSize::OnOther(at) => Vary::OnOther(at),
-                DistanceLawSize::Scale => Vary::Scale,
-            },
-        ),
-        BlendSizing::RoundLinear { .. } => return None,
-    })
-}
-
 /// The probe [`read_seat`] hands on: whether the request builds at a size.
 type Builds<'b> = &'b mut dyn FnMut(f64) -> bool;
 
 /// `sizing`'s seat reading, the smallest size worth probing and the probe,
-/// handed to `then`: [`blend_limit`] confirms the seat with the probe,
-/// [`blend_seat`] returns it. Nothing is built before `then` asks.
+/// handed to `then`: [`limit_of`] confirms the seat with the probe,
+/// [`seat_of`] returns it. Nothing is built before `then` asks.
 fn read_seat<R>(
     model: &Model,
     solid: &Shape,
@@ -551,7 +318,6 @@ fn read_seat<R>(
     let (seat, floor) = match *sizing {
         BlendSizing::RoundLaw { .. }
         | BlendSizing::RoundLawOverflow { .. }
-        | BlendSizing::RoundLinear { .. }
         | BlendSizing::DistanceLaws { .. } => {
             return law_seat_reading(model, solid, sizing, up_to, tol, then);
         }
@@ -667,109 +433,6 @@ fn settle(
     }
 }
 
-/// The largest value up to `up_to` that the point `at` of `law` can take,
-/// the rest of the law held, at which
-/// [`fillet_edges_variable`](crate::fillet_edges_variable) on `chain` of
-/// `solid` builds: [`blend_limit`] with [`BlendSizing::RoundLaw`]. Every
-/// value probed below it builds and one [`LIMIT_TOLERANCE`] above it is
-/// refused, the law checked over the whole chain by the build itself.
-/// None where no value above the confusion distance builds.
-///
-/// # Errors
-///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
-/// `up_to` is not a usable length, `chain` is empty, `at` names no point
-/// of the law, or the law at `up_to` states no usable radius.
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().chain(chain, BlendSection::RoundLaw(law)).largest(.., Vary::Law(at), ..)`"
-)]
-pub fn largest_law_radius(
-    model: &Model,
-    solid: &Shape,
-    chain: &[Shape],
-    law: &RadiusLaw,
-    at: LawStation,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    BlendRequest::new()
-        .chain(chain.iter().cloned(), BlendSection::RoundLaw(law.clone()))
-        .largest(model, solid, Vary::Law(at), up_to, tol)
-}
-
-/// The largest scale `k` up to `up_to` at which
-/// [`fillet_edges_variable`](crate::fillet_edges_variable) on `chain` of
-/// `solid` under `law` with every radius times `k` builds, as
-/// [`largest_law_radius`] reads a value. A law holding one radius `r`
-/// answers the constant round's largest radius over `r`.
-///
-/// # Errors
-///
-/// As [`largest_law_radius`].
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().chain(chain, BlendSection::RoundLaw(law)).largest(.., Vary::Scale, ..)`"
-)]
-pub fn largest_law_scale(
-    model: &Model,
-    solid: &Shape,
-    chain: &[Shape],
-    law: &RadiusLaw,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    BlendRequest::new()
-        .chain(chain.iter().cloned(), BlendSection::RoundLaw(law.clone()))
-        .largest(model, solid, Vary::Scale, up_to, tol)
-}
-
-/// The largest value up to `up_to` of the distance `size` frees (one
-/// point of either law, or the scale of both) at which
-/// [`fillet_edge_distances_variable`](crate::fillet_edge_distances_variable)
-/// builds with these laws, as [`largest_law_radius`] reads a radius.
-///
-/// # Errors
-///
-/// As [`largest_law_radius`], for a point of either law.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "fillet_edge_distances_variable's own, with the size freed and its bound"
-)]
-#[deprecated(
-    since = "0.22.0",
-    note = "use `BlendRequest`: `BlendRequest::new().edge(edge, BlendSection::DistanceLaws { .. }).largest(.., vary, ..)`"
-)]
-pub fn largest_law_distances(
-    model: &Model,
-    solid: &Shape,
-    edge: &Shape,
-    face: &Shape,
-    on_face: &RadiusLaw,
-    on_other: &RadiusLaw,
-    profile: RoundProfile,
-    size: DistanceLawSize,
-    up_to: f64,
-    tol: Tolerances,
-) -> OgeomResult<Option<f64>> {
-    let vary = match size {
-        DistanceLawSize::OnFace(at) => Vary::OnFace(at),
-        DistanceLawSize::OnOther(at) => Vary::OnOther(at),
-        DistanceLawSize::Scale => Vary::Scale,
-    };
-    BlendRequest::new()
-        .edge(
-            edge.clone(),
-            BlendSection::DistanceLaws {
-                face: face.clone(),
-                on_face: on_face.clone(),
-                on_other: on_other.clone(),
-                profile,
-            },
-        )
-        .largest(model, solid, vary, up_to, tol)
-}
-
 /// Whether `sizing`'s blend call builds at `size`, asked on a copy of the
 /// model as the request asks it.
 fn probe(
@@ -871,14 +534,11 @@ fn probe(
         // Read by `law_seat_reading`, which probes them itself.
         BlendSizing::RoundLaw { .. }
         | BlendSizing::RoundLawOverflow { .. }
-        | BlendSizing::RoundLinear { .. }
         | BlendSizing::DistanceLaws { .. } => false,
     }
 }
 
-/// `spec` at the measure `size`, as
-/// [`largest_chamfer_distance`](crate::largest_chamfer_distance) reads it:
-/// the distance, the scale of both distances, or the distance at the
+/// `spec` at the measure `size`: the distance, the scale of both distances, or the distance at the
 /// angle.
 pub(crate) fn scaled(spec: &Chamfer, size: f64) -> Chamfer {
     match spec {
@@ -1116,32 +776,6 @@ fn law_seat_reading<R>(
             size,
             overflow,
         } => round_law_reading(model, solid, chain, law, size, overflow, up_to, tol, then),
-        BlendSizing::RoundLinear {
-            edge,
-            start,
-            end,
-            size,
-        } => {
-            // One edge, read as an open law even where it closes.
-            let law = RadiusLaw::Linear { start, end };
-            let chain = std::slice::from_ref(edge);
-            let free = Some(match size {
-                LawSize::At(at) => free_point(&law, at)?,
-                LawSize::Scale => Free::Scale,
-            });
-            let at = |v: f64| law_at(&law, free, v, false, tol);
-            Profile::new(&at(up_to), false, tol)?;
-            let laws = [(&law, free)];
-            let seat = round_law_seat(model, solid, chain, false, &laws, &at, up_to, tol);
-            let builds = |v: f64| {
-                let RadiusLaw::Linear { start, end } = at(v) else {
-                    return false;
-                };
-                let mut scratch = model.clone();
-                crate::fillet_edge_variable(&mut scratch, solid, edge, start, end, tol).is_ok()
-            };
-            then(seat, law_floor(&laws, conf), &mut counted(builds))
-        }
         BlendSizing::DistanceLaws {
             edge,
             face,
@@ -1366,7 +1000,7 @@ fn below<F: FnMut(f64) -> bool>(probes: &mut Probes<F>, hi: f64, floor: f64) -> 
 /// The shared confirmation every largest-size reading ends in: the
 /// boundary between sizes that build and sizes refused, by `builds`,
 /// started from the `seat` reading where there is one, sizes at or below
-/// `floor` never asked. See [`blend_limit`] for the search.
+/// `floor` never asked. See [`limit_of`] for the search.
 pub(crate) fn confirm(
     seat: Option<Option<f64>>,
     up_to: f64,
@@ -1518,13 +1152,13 @@ mod tests {
         (m, s, edge, top, front)
     }
 
-    /// `blend_seat` on `sizing`, checked to build nothing and to be
-    /// `blend_limit`'s seat, which is checked to count its builds.
+    /// [`seat_of`] on `sizing`, checked to build nothing and to be
+    /// [`limit_of`]'s seat, which is checked to count its builds.
     fn seat_agrees(m: &Model, s: &Shape, sizing: &BlendSizing<'_>, up_to: f64) -> Option<f64> {
         BUILDS.with(|n| n.set(0));
-        let seat = blend_seat(m, s, sizing, up_to, T).unwrap();
+        let seat = seat_of(m, s, sizing, up_to, T).unwrap();
         assert_eq!(BUILDS.with(Cell::get), 0, "the seat reading built");
-        let limit = blend_limit(m, s, sizing, up_to, T).unwrap();
+        let limit = limit_of(m, s, sizing, up_to, T).unwrap();
         assert_eq!(BUILDS.with(Cell::get), limit.probes);
         assert!(limit.probes > 0);
         assert_eq!(seat, limit.seat);
@@ -1608,7 +1242,7 @@ mod tests {
         for (plain, under) in &pairs {
             let seat = seat_agrees(&m, &s, under, 40.0);
             assert!(seat.is_some());
-            assert_eq!(seat, blend_seat(&m, &s, plain, 40.0, T).unwrap());
+            assert_eq!(seat, seat_of(&m, &s, plain, 40.0, T).unwrap());
         }
     }
 
@@ -1668,18 +1302,6 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_round_s_seat_is_the_limit_s_without_a_build() {
-        let (m, s, edge, ..) = plate();
-        let sizing = BlendSizing::RoundLinear {
-            edge: &edge,
-            start: 1.0,
-            end: 2.0,
-            size: LawSize::At(LawStation::End),
-        };
-        assert!(seat_agrees(&m, &s, &sizing, 40.0).is_some());
-    }
-
-    #[test]
     fn distance_laws_seat_is_the_limit_s_without_a_build() {
         let (m, s, edge, top, _) = plate();
         let on_face = RadiusLaw::Linear {
@@ -1709,8 +1331,8 @@ mod tests {
             edges: &edges,
             corner: FilletCorner::Setback,
         };
-        let seat = blend_seat(&m, &s, &sizing, 0.0, T).unwrap_err();
-        let limit = blend_limit(&m, &s, &sizing, 0.0, T).unwrap_err();
+        let seat = seat_of(&m, &s, &sizing, 0.0, T).unwrap_err();
+        let limit = limit_of(&m, &s, &sizing, 0.0, T).unwrap_err();
         assert_eq!(seat.to_string(), limit.to_string());
     }
 

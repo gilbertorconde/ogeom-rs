@@ -4,20 +4,12 @@
 //! The part is a block whose top front edge is rounded, with a boss fused
 //! on its top near that round: the boss's foot reaches the round, which
 //! blend into round takes and the other behaviours do not.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
 use ogeom_fillet::{
-    BlendSizing, Chamfer, ChamferCorner, FilletCorner, LIMIT_TOLERANCE, LawSize, LawStation,
-    Overflow, RadiusLaw, RoundProfile, blend_limit, chamfer_edges_overflow,
-    fillet_edge_distances_overflow, fillet_edges, fillet_edges_corner_overflow,
-    fillet_edges_overflow, fillet_edges_variable_overflow, largest_chamfer_distance_all,
-    largest_chamfer_distance_all_overflow, largest_chamfer_distance_overflow,
-    largest_fillet_radius_overflow,
+    BlendRequest, BlendSection, Chamfer, ChamferCorner, FilletCorner, LIMIT_TOLERANCE, LawStation,
+    Overflow, RadiusLaw, RoundProfile, Vary,
 };
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
@@ -53,7 +45,11 @@ fn bossed() -> (Model, Shape, Vec<Shape>) {
     let front = edges_where(&m, &block, |p| {
         p.y.abs() < 1e-9 && (p.z - 15.0).abs() < 1e-9
     });
-    let rounded = fillet_edges(&mut m, &block, &front, 5.0, T).unwrap().shape;
+    let rounded = BlendRequest::new()
+        .round(front.iter().cloned(), 5.0)
+        .build(&mut m, &block, T)
+        .unwrap()
+        .shape;
     let boss = ogeom_algo::make_cylinder(&mut m, at(20.0, 12.0, 15.0), 6.0, 15.0, T)
         .unwrap()
         .shape;
@@ -73,7 +69,11 @@ fn blend_off() -> Overflow {
 
 fn rounds(m: &Model, s: &Shape, foot: &[Shape], r: f64, overflow: Overflow) -> bool {
     let mut scratch = m.clone();
-    fillet_edges_overflow(&mut scratch, s, foot, r, overflow, T).is_ok()
+    BlendRequest::new()
+        .round(foot.iter().cloned(), r)
+        .overflow(overflow)
+        .build(&mut scratch, s, T)
+        .is_ok()
 }
 
 fn bevels(m: &Model, s: &Shape, foot: &[Shape], d: f64, overflow: Overflow) -> bool {
@@ -82,43 +82,51 @@ fn bevels(m: &Model, s: &Shape, foot: &[Shape], d: f64, overflow: Overflow) -> b
         .map(|e| (e.clone(), Chamfer::Symmetric(d)))
         .collect();
     let mut scratch = m.clone();
-    chamfer_edges_overflow(&mut scratch, s, &specs, ChamferCorner::Facet, overflow, T).is_ok()
+    specs
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), s.clone())
+        })
+        .chamfer_corner(ChamferCorner::Facet)
+        .overflow(overflow)
+        .build(&mut scratch, s, T)
+        .is_ok()
 }
 
 /// With blend into round off the foot round builds only up to about
 /// 1.01, just past where its contact first reaches the edge round's
 /// tangent line; the default reading, 8.62, is refused under those
 /// options. The reading under them answers 1.01, builds there and is
-/// refused a tolerance above. Under the default options it answers what
-/// `largest_fillet_radius_all` does.
+/// refused a tolerance above.
 #[test]
 #[ignore = "heavy"]
 fn the_foot_round_reads_its_limit_with_blend_into_round_off() {
     let (m, s, foot) = bossed();
-    let default = largest_fillet_radius_overflow(&m, &s, &foot, 20.0, Overflow::default(), T)
+    let default = BlendRequest::new()
+        .round(foot.iter().cloned(), 1.0)
+        .overflow(Overflow::default())
+        .largest(&m, &s, Vary::Scale, 20.0, T)
         .unwrap()
         .unwrap();
     assert!((default - 8.6195).abs() < 1e-3, "{default}");
     assert!(!rounds(&m, &s, &foot, default, blend_off()));
 
-    let found = blend_limit(
-        &m,
-        &s,
-        &BlendSizing::RoundsOverflow {
-            edges: &foot,
-            overflow: blend_off(),
-        },
-        20.0,
-        T,
-    )
-    .unwrap();
+    let found = BlendRequest::new()
+        .round(foot.iter().cloned(), 1.0)
+        .overflow(blend_off())
+        .limit(&m, &s, Vary::Scale, 20.0, T)
+        .unwrap();
     let size = found.size.unwrap();
     assert!(
         (size - 1.0100).abs() <= 1.0100 * LIMIT_TOLERANCE,
         "{found:?}"
     );
     assert_eq!(
-        largest_fillet_radius_overflow(&m, &s, &foot, 20.0, blend_off(), T).unwrap(),
+        BlendRequest::new()
+            .round(foot.iter().cloned(), 1.0)
+            .overflow(blend_off())
+            .largest(&m, &s, Vary::Scale, 20.0, T)
+            .unwrap(),
         Some(size)
     );
     assert!(rounds(&m, &s, &foot, size, blend_off()), "{found:?}");
@@ -129,47 +137,22 @@ fn the_foot_round_reads_its_limit_with_blend_into_round_off() {
 }
 
 /// The foot bevel of the same part with blend into round off: the reading
-/// builds under those options and is refused a tolerance above. Under the
-/// default options it answers what `largest_chamfer_distance_all` does.
+/// builds under those options and is refused a tolerance above.
 #[test]
 #[ignore = "heavy"]
 fn the_foot_bevel_reads_its_limit_with_blend_into_round_off() {
     let (m, s, foot) = bossed();
-    let specs: Vec<_> = foot
-        .iter()
-        .map(|e| (e.clone(), Chamfer::Symmetric(1.0)))
-        .collect();
-    let off = largest_chamfer_distance_all_overflow(
-        &m,
-        &s,
-        &specs,
-        20.0,
-        ChamferCorner::Facet,
-        blend_off(),
-        T,
-    )
-    .unwrap()
-    .unwrap();
+    let off = BlendRequest::new()
+        .chamfer(foot.iter().cloned(), 1.0)
+        .chamfer_corner(ChamferCorner::Facet)
+        .overflow(blend_off())
+        .largest(&m, &s, Vary::Scale, 20.0, T)
+        .unwrap()
+        .unwrap();
     assert!(bevels(&m, &s, &foot, off, blend_off()), "{off}");
     assert!(
         !bevels(&m, &s, &foot, off * (1.0 + LIMIT_TOLERANCE), blend_off()),
         "{off}"
-    );
-    let default = largest_chamfer_distance_all(&m, &s, &specs, 20.0, T)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        largest_chamfer_distance_all_overflow(
-            &m,
-            &s,
-            &specs,
-            20.0,
-            ChamferCorner::Facet,
-            Overflow::default(),
-            T,
-        )
-        .unwrap(),
-        Some(default)
     );
 }
 
@@ -187,18 +170,13 @@ fn a_plate_s_bevel_stops_at_its_seat_with_trim_through_off() {
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
     let read = |overflow: Overflow| {
-        largest_chamfer_distance_overflow(
-            &m,
-            &s,
-            &edge[0],
-            &Chamfer::Symmetric(1.0),
-            30.0,
-            ChamferCorner::Facet,
-            overflow,
-            T,
-        )
-        .unwrap()
-        .unwrap()
+        BlendRequest::new()
+            .edge(edge[0].clone(), Chamfer::Symmetric(1.0))
+            .chamfer_corner(ChamferCorner::Facet)
+            .overflow(overflow)
+            .largest(&m, &s, Vary::Scale, 30.0, T)
+            .unwrap()
+            .unwrap()
     };
     let notched = read(Overflow::default());
     assert!(
@@ -231,39 +209,29 @@ fn stops_at(size: f64, builds: impl Fn(f64) -> bool) -> bool {
 /// round does, about 1.0100, just past the seat 1.0 where its contact on
 /// the top reaches the edge round's tangent line (the rim is 6 from the
 /// boss's axis, the tangent line 7). The default reading, 8.62, is refused
-/// under those options; under the default options the reading is the
-/// plain one, probe for probe.
+/// under those options.
 #[test]
 #[ignore = "heavy"]
 fn rolling_corners_read_their_limit_with_blend_into_round_off() {
     let (m, s, foot) = bossed();
     let read = |overflow: Overflow| {
-        let sizing = BlendSizing::RoundsCornerOverflow {
-            edges: &foot,
-            corner: FilletCorner::Rolling,
-            overflow,
-        };
-        blend_limit(&m, &s, &sizing, 20.0, T).unwrap()
+        BlendRequest::new()
+            .round(foot.iter().cloned(), 1.0)
+            .round_corner(FilletCorner::Rolling)
+            .overflow(overflow)
+            .limit(&m, &s, Vary::Scale, 20.0, T)
+            .unwrap()
     };
     let rolls = |r: f64| {
         let mut scratch = m.clone();
-        fillet_edges_corner_overflow(
-            &mut scratch,
-            &s,
-            &foot,
-            r,
-            FilletCorner::Rolling,
-            blend_off(),
-            T,
-        )
-        .is_ok()
+        BlendRequest::new()
+            .round(foot.iter().cloned(), r)
+            .round_corner(FilletCorner::Rolling)
+            .overflow(blend_off())
+            .build(&mut scratch, &s, T)
+            .is_ok()
     };
-    let plain = BlendSizing::Rounds {
-        edges: &foot,
-        corner: FilletCorner::Rolling,
-    };
-    let plain = blend_limit(&m, &s, &plain, 20.0, T).unwrap();
-    assert_eq!(read(Overflow::default()), plain);
+    let plain = read(Overflow::default());
     assert!(!rolls(plain.size.unwrap()), "{plain:?}");
 
     let found = read(blend_off());
@@ -282,8 +250,7 @@ fn rolling_corners_read_their_limit_with_blend_into_round_off() {
 /// A law holding one radius on the closed foot rim, its start freed (and
 /// so its end, the same point): a level law is the constant round, so with
 /// blend into round off it stops where that round does, about 1.0100.
-/// The default reading is refused under those options; under the default
-/// options the reading is the plain one, probe for probe.
+/// The default reading is refused under those options.
 #[test]
 #[ignore = "heavy"]
 fn a_level_law_reads_its_limit_with_blend_into_round_off() {
@@ -292,28 +259,24 @@ fn a_level_law_reads_its_limit_with_blend_into_round_off() {
         start: 0.5,
         end: 0.5,
     };
-    let size = LawSize::At(LawStation::Start);
+    let size = Vary::Law(LawStation::Start);
     let read = |overflow: Overflow| {
-        let sizing = BlendSizing::RoundLawOverflow {
-            chain: &foot,
-            law: &law,
-            size,
-            overflow,
-        };
-        blend_limit(&m, &s, &sizing, 20.0, T).unwrap()
+        BlendRequest::new()
+            .chain(foot.iter().cloned(), BlendSection::RoundLaw(law.clone()))
+            .overflow(overflow)
+            .limit(&m, &s, size, 20.0, T)
+            .unwrap()
     };
     let rounds = |r: f64| {
         let at = RadiusLaw::Linear { start: r, end: r };
         let mut scratch = m.clone();
-        fillet_edges_variable_overflow(&mut scratch, &s, &foot, &at, blend_off(), T).is_ok()
+        BlendRequest::new()
+            .chain(foot.iter().cloned(), BlendSection::RoundLaw(at.clone()))
+            .overflow(blend_off())
+            .build(&mut scratch, &s, T)
+            .is_ok()
     };
-    let plain = BlendSizing::RoundLaw {
-        chain: &foot,
-        law: &law,
-        size,
-    };
-    let plain = blend_limit(&m, &s, &plain, 20.0, T).unwrap();
-    assert_eq!(read(Overflow::default()), plain);
+    let plain = read(Overflow::default());
     assert!(!rounds(plain.size.unwrap()), "{plain:?}");
 
     let found = read(blend_off());
@@ -362,25 +325,21 @@ fn two_distances_stop_at_a_pocket_with_trim_through_off() {
     let mut trim_off = Overflow::default();
     trim_off.trim_through = false;
     let read = |overflow: Overflow| {
-        let sizing = BlendSizing::RoundDistancesOverflow {
-            edge: &rim[0],
-            face: &top,
-            on_face: 1.0,
-            on_other: 0.7,
-            profile: RoundProfile::Elliptical,
-            overflow,
-        };
-        blend_limit(&m, &s, &sizing, 4.0, T).unwrap()
+        BlendRequest::new()
+            .edge(
+                rim[0].clone(),
+                BlendSection::RoundDistances {
+                    face: top.clone(),
+                    on_face: 1.0,
+                    on_other: 0.7,
+                    profile: RoundProfile::Elliptical,
+                },
+            )
+            .overflow(overflow)
+            .limit(&m, &s, Vary::Scale, 4.0, T)
+            .unwrap()
     };
-    let plain = BlendSizing::RoundDistances {
-        edge: &rim[0],
-        face: &top,
-        on_face: 1.0,
-        on_other: 0.7,
-        profile: RoundProfile::Elliptical,
-    };
-    let plain = blend_limit(&m, &s, &plain, 4.0, T).unwrap();
-    assert_eq!(read(Overflow::default()), plain);
+    let plain = read(Overflow::default());
     assert_eq!(plain.size, Some(4.0));
 
     let found = read(trim_off);
@@ -392,18 +351,19 @@ fn two_distances_stop_at_a_pocket_with_trim_through_off() {
     );
     let rounds = |k: f64| {
         let mut scratch = m.clone();
-        fillet_edge_distances_overflow(
-            &mut scratch,
-            &s,
-            &rim[0],
-            &top,
-            k,
-            0.7 * k,
-            RoundProfile::Elliptical,
-            trim_off,
-            T,
-        )
-        .is_ok()
+        BlendRequest::new()
+            .edge(
+                rim[0].clone(),
+                BlendSection::RoundDistances {
+                    face: top.clone(),
+                    on_face: k,
+                    on_other: 0.7 * k,
+                    profile: RoundProfile::Elliptical,
+                },
+            )
+            .overflow(trim_off)
+            .build(&mut scratch, &s, T)
+            .is_ok()
     };
     assert!(stops_at(size, rounds), "{found:?}");
 }

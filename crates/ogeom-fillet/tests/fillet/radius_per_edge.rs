@@ -1,12 +1,9 @@
 //! A radius per edge in one call.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{fillet_edges, fillet_edges_with};
+
+use ogeom_fillet::{BlendRequest, BlendSection};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -62,9 +59,18 @@ fn one_radius_on_every_edge_is_fillet_edges() {
     let b = bx(&mut m, [20.0, 20.0, 10.0]);
     let all = explore_unique(&m, &b, ShapeType::Edge).unwrap();
     let mut plain = m.clone();
-    let a = fillet_edges(&mut plain, &b, &all, 2.0, T).unwrap();
+    let a = BlendRequest::new()
+        .round(all.iter().cloned(), 2.0)
+        .build(&mut plain, &b, T)
+        .unwrap();
     let with: Vec<(Shape, f64)> = all.iter().map(|e| (e.clone(), 2.0)).collect();
-    let w = fillet_edges_with(&mut m, &b, &with, T).unwrap();
+    let w = with
+        .iter()
+        .fold(BlendRequest::new(), |r, (e, s)| {
+            r.edge(e.clone(), BlendSection::Round(*s))
+        })
+        .build(&mut m, &b, T)
+        .unwrap();
     let faces = |m: &Model, s: &Shape| explore_unique(m, s, ShapeType::Face).unwrap().len();
     assert_eq!(faces(&plain, &a.shape), faces(&m, &w.shape));
     assert_eq!(vol(&plain, &a.shape).to_bits(), vol(&m, &w.shape).to_bits());
@@ -98,7 +104,13 @@ fn two_radii_turning_at_a_vertex_take_the_union_of_their_bands() {
         [(left.clone(), 3.0), (front.clone(), 1.0)],
     ] {
         let mut mm = m.clone();
-        let built = fillet_edges_with(&mut mm, &b, &asked, T).unwrap();
+        let built = asked
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), BlendSection::Round(*s))
+            })
+            .build(&mut mm, &b, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&mm, &built.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
         assert!(built.history.is_deleted(&front) && built.history.is_deleted(&left));
@@ -128,7 +140,13 @@ fn three_radii_at_a_corner_close_with_one_patch_in_any_order() {
     let mut faces = Vec::new();
     for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
         let request: Vec<(Shape, f64)> = order.iter().map(|&i| asked[i].clone()).collect();
-        let rounded = fillet_edges_with(&mut m, &b, &request, T).unwrap();
+        let rounded = request
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), BlendSection::Round(*s))
+            })
+            .build(&mut m, &b, T)
+            .unwrap();
         let found = ogeom_algo::check(&m, &rounded.shape, T).unwrap();
         assert!(found.is_valid(), "{:?}", found.problems);
         // The patch: the face bounded by the three strips' ends, which meet
@@ -152,7 +170,14 @@ fn three_radii_at_a_corner_close_with_one_patch_in_any_order() {
     }
     let mut at = |r: f64| {
         let request: Vec<(Shape, f64)> = edges.iter().cloned().map(|e| (e, r)).collect();
-        let s = fillet_edges_with(&mut m, &b, &request, T).unwrap().shape;
+        let s = request
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), BlendSection::Round(*s))
+            })
+            .build(&mut m, &b, T)
+            .unwrap()
+            .shape;
         vol(&m, &s)
     };
     let (two, three) = (at(2.0), at(3.0));
@@ -179,8 +204,13 @@ fn the_issue_s_three_radii_close_within_the_block_in_any_order() {
     let mut volumes = Vec::new();
     for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]] {
         let request: Vec<(Shape, f64)> = order.iter().map(|&i| asked[i].clone()).collect();
-        let rounded =
-            fillet_edges_with(&mut m, &b, &request, T).unwrap_or_else(|e| panic!("{order:?}: {e}"));
+        let rounded = request
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), BlendSection::Round(*s))
+            })
+            .build(&mut m, &b, T)
+            .unwrap_or_else(|e| panic!("{order:?}: {e}"));
         let found = ogeom_algo::check(&m, &rounded.shape, T).unwrap();
         assert!(found.is_valid(), "{order:?}: {:?}", found.problems);
         let patch = corner_patch(&m, &b, &rounded, [0.0, 0.0, 10.0]);
@@ -223,7 +253,14 @@ fn the_issue_s_three_radii_close_within_the_block_in_any_order() {
     }
     let mut at = |r: f64| {
         let request: Vec<(Shape, f64)> = edges.iter().cloned().map(|e| (e, r)).collect();
-        let s = fillet_edges_with(&mut m, &b, &request, T).unwrap().shape;
+        let s = request
+            .iter()
+            .fold(BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), BlendSection::Round(*s))
+            })
+            .build(&mut m, &b, T)
+            .unwrap()
+            .shape;
         vol(&m, &s)
     };
     let (one, three) = (at(1.0), at(3.0));
@@ -327,7 +364,13 @@ fn a_pyramid_apex_at_alternating_radii_closes_with_one_patch() {
         for order in [[0, 1, 2, 3], [3, 1, 0, 2]] {
             let request: Vec<(Shape, f64)> = order.iter().map(|&i| asked[i].clone()).collect();
             let (rounded, work) = ogeom_bool::work::counted(|| {
-                fillet_edges_with(&mut m, &solid, &request, T).unwrap()
+                request
+                    .iter()
+                    .fold(BlendRequest::new(), |r, (e, s)| {
+                        r.edge(e.clone(), BlendSection::Round(*s))
+                    })
+                    .build(&mut m, &solid, T)
+                    .unwrap()
             });
             assert_eq!(work.face_pairs, 0, "built by the engine's assembly");
             let found = ogeom_algo::check(&m, &rounded.shape, T).unwrap();
@@ -414,7 +457,12 @@ fn a_pyramid_apex_at_alternating_radii_closes_with_one_patch() {
         );
         let mut at = |r: f64| {
             let request: Vec<(Shape, f64)> = at_apex.iter().cloned().map(|e| (e, r)).collect();
-            let s = fillet_edges_with(&mut m, &solid, &request, T)
+            let s = request
+                .iter()
+                .fold(BlendRequest::new(), |r, (e, s)| {
+                    r.edge(e.clone(), BlendSection::Round(*s))
+                })
+                .build(&mut m, &solid, T)
                 .unwrap()
                 .shape;
             vol(&m, &s)

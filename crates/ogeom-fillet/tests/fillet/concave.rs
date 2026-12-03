@@ -1,8 +1,4 @@
 //! The additive blends: concave edges, and the revolved seats in every sign.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use crate::swept;
@@ -68,7 +64,10 @@ fn a_concave_chamfer_fills_the_corner_with_its_bevel() {
     let mut model = ogeom_topo::Model::new();
     let (bracket, edge) = l_bracket(&mut model);
     let d = 0.25;
-    let result = ogeom_fillet::chamfer_edge(&mut model, &bracket, &edge, d, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .chamfer([edge.clone()], d)
+        .build(&mut model, &bracket, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let exact = 6.0 + d * d / 2.0 * 2.0;
@@ -107,7 +106,10 @@ fn a_hole_rim_gains_the_mirrored_toroidal_blend() {
         .expect("the tube has its bore rim");
 
     let r = 0.3;
-    let result = ogeom_fillet::fillet_edge(&mut model, &tube.shape, &edge, r, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], r)
+        .build(&mut model, &tube.shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
 
@@ -195,7 +197,9 @@ fn a_bore_mouth_in_a_plate_rounds_over_however_deep_the_drill() {
             })
             .expect("the plate has its bore mouth");
 
-        let built = ogeom_fillet::fillet_edge(&mut model, &holed.shape, &mouth, r, T)
+        let built = ogeom_fillet::BlendRequest::new()
+            .round([mouth.clone()], r)
+            .build(&mut model, &holed.shape, T)
             .unwrap_or_else(|e| panic!("drill deeper {deeper}: {e}"));
         let diagnosis = ogeom_algo::check(&model, &built.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -256,7 +260,10 @@ fn a_boss_base_gains_an_additive_toroidal_blend() {
         .expect("the joined part has the boss base circle");
 
     let r = 0.3;
-    let result = ogeom_fillet::fillet_edge(&mut model, &joined.shape, &edge, r, T).unwrap();
+    let result = ogeom_fillet::BlendRequest::new()
+        .round([edge.clone()], r)
+        .build(&mut model, &joined.shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
 
@@ -711,98 +718,88 @@ fn fitted_round(
 #[test]
 fn a_round_rolls_on_the_far_edge_of_a_strip_narrower_than_its_setback() {
     let radius = 0.5;
-    for alone in [true, false] {
-        let mut model = ogeom_topo::Model::new();
-        let slant = slanted_seam(&mut model, &SLANT);
-        let before = volume(&model, &slant.shape);
-        let rounded = if alone {
-            ogeom_fillet::fillet_edge(&mut model, &slant.shape, &slant.seam, radius, T)
-        } else {
-            ogeom_fillet::fillet_edges(
-                &mut model,
-                &slant.shape,
-                std::slice::from_ref(&slant.seam),
-                radius,
-                T,
-            )
-        }
+    let mut model = ogeom_topo::Model::new();
+    let slant = slanted_seam(&mut model, &SLANT);
+    let before = volume(&model, &slant.shape);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([slant.seam.clone()], radius)
+        .build(&mut model, &slant.shape, T)
         .unwrap();
-        let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
-        assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-        // The round: the band fitted through the balls' arcs, within the
-        // band's fit target of their envelope, its rails on the plate's top
-        // and on the edge's line.
-        let generated = rounded.history.generated(&slant.seam).to_vec();
-        let (worst, area) = fitted_round(&model, &generated, &|p| {
-            off_rolling_envelope(&slant, radius, p)
-        });
-        let (mut on_top, mut on_edge) = (false, false);
-        for face in &generated {
-            let data = model.node(face).unwrap().data().as_face().unwrap();
-            if !matches!(
-                model.geometry().surface(data.surface).unwrap(),
-                ogeom_geom::SurfaceGeometry::BSpline(_)
-            ) {
-                continue;
-            }
-            for edge in explore(&model, face, Filter::OfType(ShapeType::Edge)).unwrap() {
-                use ogeom_geom::Curve3d as _;
-                let Some(ogeom_topo::EdgeRepr::Curve3d { curve, range, .. }) = model
-                    .node(&edge)
-                    .unwrap()
-                    .data()
-                    .as_edge()
-                    .unwrap()
-                    .curve3d()
-                else {
-                    continue;
-                };
-                let curve = model.geometry().curve(*curve).unwrap();
-                let points: Vec<Point> = (0..=32)
-                    .map(|k| {
-                        curve
-                            .point_at(range.0 + (range.1 - range.0) * f64::from(k) / 32.0, T)
-                            .unwrap()
-                    })
-                    .collect();
-                // A rail set on the top's plane or the edge's line stands on
-                // it to rounding: a nanometre is far below any fit error.
-                let top = points.iter().all(|p| p.z.abs() < 1e-9);
-                let line = points.iter().all(|p| {
-                    let w = *p - Point::ORIGIN;
-                    (w - slant.far * w.dot(slant.far)).magnitude() < 1e-9
-                });
-                // The band's fit target, 2e-4 at unit scale, is what a rail
-                // is held to as well as the band.
-                if top || line {
-                    for p in &points {
-                        assert!(
-                            off_rolling_envelope(&slant, radius, *p).abs() < 2e-4,
-                            "a rail point {p:?} stands off the balls"
-                        );
-                    }
-                }
-                on_top |= top;
-                on_edge |= line;
-            }
+    let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    // The round: the band fitted through the balls' arcs, within the
+    // band's fit target of their envelope, its rails on the plate's top
+    // and on the edge's line.
+    let generated = rounded.history.generated(&slant.seam).to_vec();
+    let (worst, area) = fitted_round(&model, &generated, &|p| {
+        off_rolling_envelope(&slant, radius, p)
+    });
+    let (mut on_top, mut on_edge) = (false, false);
+    for face in &generated {
+        let data = model.node(face).unwrap().data().as_face().unwrap();
+        if !matches!(
+            model.geometry().surface(data.surface).unwrap(),
+            ogeom_geom::SurfaceGeometry::BSpline(_)
+        ) {
+            continue;
         }
-        assert!(worst < 2e-4, "the round stands {worst} off the balls");
-        assert!(
-            on_top && on_edge,
-            "the round's rails: top {on_top}, edge {on_edge}"
-        );
-        let want = rolling_fill(&slant, radius);
-        let got = volume(&model, &rounded.shape) - before;
-        // The band moves the fill by no more than its furthest stand-off
-        // from the envelope over its area; the integral of the sections is
-        // exact to rounding.
-        assert!(
-            (got - want).abs() <= worst * area,
-            "the round added {got} against {want}, off {} with the band within {worst} over \
-             {area}",
-            got - want
-        );
+        for edge in explore(&model, face, Filter::OfType(ShapeType::Edge)).unwrap() {
+            use ogeom_geom::Curve3d as _;
+            let Some(ogeom_topo::EdgeRepr::Curve3d { curve, range, .. }) = model
+                .node(&edge)
+                .unwrap()
+                .data()
+                .as_edge()
+                .unwrap()
+                .curve3d()
+            else {
+                continue;
+            };
+            let curve = model.geometry().curve(*curve).unwrap();
+            let points: Vec<Point> = (0..=32)
+                .map(|k| {
+                    curve
+                        .point_at(range.0 + (range.1 - range.0) * f64::from(k) / 32.0, T)
+                        .unwrap()
+                })
+                .collect();
+            // A rail set on the top's plane or the edge's line stands on
+            // it to rounding: a nanometre is far below any fit error.
+            let top = points.iter().all(|p| p.z.abs() < 1e-9);
+            let line = points.iter().all(|p| {
+                let w = *p - Point::ORIGIN;
+                (w - slant.far * w.dot(slant.far)).magnitude() < 1e-9
+            });
+            // The band's fit target, 2e-4 at unit scale, is what a rail
+            // is held to as well as the band.
+            if top || line {
+                for p in &points {
+                    assert!(
+                        off_rolling_envelope(&slant, radius, *p).abs() < 2e-4,
+                        "a rail point {p:?} stands off the balls"
+                    );
+                }
+            }
+            on_top |= top;
+            on_edge |= line;
+        }
     }
+    assert!(worst < 2e-4, "the round stands {worst} off the balls");
+    assert!(
+        on_top && on_edge,
+        "the round's rails: top {on_top}, edge {on_edge}"
+    );
+    let want = rolling_fill(&slant, radius);
+    let got = volume(&model, &rounded.shape) - before;
+    // The band moves the fill by no more than its furthest stand-off
+    // from the envelope over its area; the integral of the sections is
+    // exact to rounding.
+    assert!(
+        (got - want).abs() <= worst * area,
+        "the round added {got} against {want}, off {} with the band within {worst} over \
+         {area}",
+        got - want
+    );
 }
 
 /// Where the rolling run does not hold, the round is refused by name: the
@@ -817,7 +814,9 @@ fn a_round_rolling_on_a_far_edge_refuses_where_the_ball_leaves_it() {
     };
     let mut model = ogeom_topo::Model::new();
     let slant = slanted_seam(&mut model, &seat);
-    let refusal = ogeom_fillet::fillet_edge(&mut model, &slant.shape, &slant.seam, 0.5, T)
+    let refusal = ogeom_fillet::BlendRequest::new()
+        .round([slant.seam.clone()], 0.5)
+        .build(&mut model, &slant.shape, T)
         .expect_err("refused")
         .to_string();
     assert!(
@@ -890,7 +889,10 @@ fn a_round_resting_on_a_far_edge_reaching_a_post_keeps_its_surface() {
             }
             let before = volume(&model, &slant.shape);
             let (rounded, work) = ogeom_bool::work::counted(|| {
-                ogeom_fillet::fillet_edge(&mut model, &slant.shape, &slant.seam, radius, T).unwrap()
+                ogeom_fillet::BlendRequest::new()
+                    .round([slant.seam.clone()], radius)
+                    .build(&mut model, &slant.shape, T)
+                    .unwrap()
             });
             assert!(work.face_pairs > 0, "through the booleans");
             let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
@@ -943,8 +945,10 @@ fn a_round_rolls_on_a_far_edge_parallel_to_the_face_it_touches() {
         },
     );
     let before = volume(&model, &slant.shape);
-    let rounded =
-        ogeom_fillet::fillet_edge(&mut model, &slant.shape, &slant.seam, radius, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([slant.seam.clone()], radius)
+        .build(&mut model, &slant.shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     // In the section x = 0: the edge at (0, lift), the seam where the side
@@ -1215,7 +1219,10 @@ fn holds_to_runs(
     caps: Option<&[(ogeom_math::Vector, f64)]>,
 ) -> usize {
     let before = volume(model, shape);
-    let rounded = ogeom_fillet::fillet_edge(model, shape, seam, radius, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([seam.clone()], radius)
+        .build(model, shape, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let generated = rounded.history.generated(seam).to_vec();
@@ -1519,7 +1526,10 @@ fn a_round_rolls_on_the_upper_far_edge_of_a_staircase() {
             })
             .expect("the wall's foot on the upper step");
         let before = volume(&model, &solid);
-        let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &foot, radius, T).unwrap();
+        let rounded = ogeom_fillet::BlendRequest::new()
+            .round([foot.clone()], radius)
+            .build(&mut model, &solid, T)
+            .unwrap();
         let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
         assert!(diagnosis.is_valid(), "r {radius}: {:?}", diagnosis.problems);
         // In the section: the seam at (8, 7), the touch on the wall at
@@ -1604,7 +1614,10 @@ fn a_round_rests_on_the_lower_far_edge_of_a_staircase() {
         })
         .expect("the wall's foot on the upper step");
     let before = volume(&model, &solid);
-    let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &foot, radius, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([foot.clone()], radius)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     // The section: the seam (8, 7), the touch (8, cz), the contact (10, 6),
@@ -1696,7 +1709,10 @@ fn a_round_over_a_staircase_comes_down_on_the_floor() {
         })
         .expect("the wall's foot on the upper step");
     let before = volume(&model, &solid);
-    let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &foot, radius, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([foot.clone()], radius)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     // The section: the seam (8, 7), the touch on the wall (8, 11), the
@@ -1802,7 +1818,10 @@ fn a_round_takes_a_flat_in_an_inside_corner_into_its_fill() {
         })
         .expect("the flat's edge on the floor");
     let before = volume(&model, &solid);
-    let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &foot, radius, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([foot.clone()], radius)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let want = (radius * radius * (1.0 - core::f64::consts::PI / 4.0) - a * a / 2.0) * length;
@@ -1879,7 +1898,10 @@ fn a_stepped_round_ends_on_faces_slanted_to_it() {
         })
         .expect("the wall's foot on the upper step");
     let before = volume(&model, &solid);
-    let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &foot, radius, T).unwrap();
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([foot.clone()], radius)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     let (cx, cz) = (14.0, 6.0 + 20.0f64.sqrt());
@@ -2083,7 +2105,9 @@ fn slanted_staircase(cut_all: bool) {
             })
         })
         .expect("the wall's foot on the upper step");
-    let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &foot, radius, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([foot.clone()], radius)
+        .build(&mut model, &solid, T)
         .unwrap_or_else(|e| panic!("{e}"));
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
@@ -2207,7 +2231,9 @@ fn a_round_comes_down_on_the_floor_past_steps_slanted_to_its_seam() {
             })
         })
         .expect("the wall's foot on the upper step");
-    let rounded = ogeom_fillet::fillet_edge(&mut model, &solid, &foot, radius, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round([foot.clone()], radius)
+        .build(&mut model, &solid, T)
         .unwrap_or_else(|e| panic!("{e}"));
     let diagnosis = ogeom_algo::check(&model, &rounded.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);

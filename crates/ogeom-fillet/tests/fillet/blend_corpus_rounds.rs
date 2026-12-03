@@ -12,17 +12,13 @@
 //!   it by more than the fill's wobble.
 //!
 //! Each case is heavy and runs with the ignored tests.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::PI;
 
 use ogeom_algo::HalfSpaces;
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Blend, Chamfer, ChamferCorner};
+use ogeom_fillet::{BlendSection, Chamfer, ChamferCorner};
 use ogeom_math::{Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -397,7 +393,10 @@ fn rounded_every_order(
     let mut v0 = 0.0;
     for order in orders(picked.len()) {
         let asked: Vec<Shape> = order.iter().map(|&i| picked[i].clone()).collect();
-        let built = ogeom_fillet::fillet_edges(m, s, &asked, radius, T).unwrap();
+        let built = ogeom_fillet::BlendRequest::new()
+            .round(asked.iter().cloned(), radius)
+            .build(m, s, T)
+            .unwrap();
         guards(m, s, &built.shape, concave, radius);
         let v = volume(m, &built.shape);
         let key = (v.to_bits(), vertex_bits(m, &built.shape));
@@ -615,22 +614,29 @@ fn rounds_and_bevels_in_one_request_take_the_bevels_first_whatever_the_order() {
         .unwrap()
         .shape;
     let all = explore_unique(&m, &s, ShapeType::Edge).unwrap();
-    let kind = |e: &Shape| -> Blend {
+    let kind = |e: &Shape| -> BlendSection {
         let (p, q) = ogeom_algo::edge_vertices(&m, e).unwrap().unwrap();
         let (p, q) = (point_of(&m, &p), point_of(&m, &q));
         if (p.z - q.z).abs() > 1e-9 {
-            Blend::Round(r)
+            BlendSection::Round(r)
         } else if (p.z - c).abs() < 1e-9 {
-            Blend::Chamfer(Chamfer::Symmetric(d))
+            BlendSection::Chamfer(Chamfer::Symmetric(d))
         } else {
-            Blend::Round(r)
+            BlendSection::Round(r)
         }
     };
-    let request: Vec<(Shape, Blend)> = all.iter().map(|e| (e.clone(), kind(e))).collect();
+    let request: Vec<(Shape, BlendSection)> = all.iter().map(|e| (e.clone(), kind(e))).collect();
     let bevel_volume = 0.5 * d * d * 2.0 * (a + b);
     for order in orders(request.len()) {
-        let asked: Vec<(Shape, Blend)> = order.iter().map(|&i| request[i].clone()).collect();
-        let built = ogeom_fillet::blend_edges(&mut m, &s, &asked, ChamferCorner::Facet, T).unwrap();
+        let asked: Vec<(Shape, BlendSection)> = order.iter().map(|&i| request[i].clone()).collect();
+        let built = asked
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), s.clone())
+            })
+            .chamfer_corner(ChamferCorner::Facet)
+            .build(&mut m, &s, T)
+            .unwrap();
         guards(&m, &s, &built.shape, &[], r);
         let v = volume(&m, &built.shape);
         let rounds_whole = square_corner(r) * (4.0 * c + 2.0 * (a + b));
@@ -685,7 +691,13 @@ fn unequal_radii_at_a_box_s_corners_patch_whatever_the_order() {
     let mut first: Option<(u64, Vec<[u64; 3]>)> = None;
     for order in orders(request.len()) {
         let asked: Vec<(Shape, f64)> = order.iter().map(|&i| request[i].clone()).collect();
-        let built = ogeom_fillet::fillet_edges_with(&mut m, &s, &asked, T).unwrap();
+        let built = asked
+            .iter()
+            .fold(ogeom_fillet::BlendRequest::new(), |r, (e, s)| {
+                r.edge(e.clone(), ogeom_fillet::BlendSection::Round(*s))
+            })
+            .build(&mut m, &s, T)
+            .unwrap();
         guards(&m, &s, &built.shape, &[], 2.0);
         let v = volume(&m, &built.shape);
         assert!(
@@ -723,7 +735,10 @@ fn every_edge_of_a_sixty_edge_comb_rounds_in_under_a_second() {
     let (all, _) = edges(&m, &s, 20.0);
     assert_eq!(all.len(), 60, "the comb's edges");
     let started = ogeom_core::clock::Instant::now();
-    let built = ogeom_fillet::fillet_edges(&mut m, &s, &all, 0.4, T).unwrap();
+    let built = ogeom_fillet::BlendRequest::new()
+        .round(all.iter().cloned(), 0.4)
+        .build(&mut m, &s, T)
+        .unwrap();
     let took = started.elapsed();
     let reaches = concave_edges(&profile, 20.0);
     guards(&m, &s, &built.shape, &reaches, 0.4);

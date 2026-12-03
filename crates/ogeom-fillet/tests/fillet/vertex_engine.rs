@@ -1,9 +1,5 @@
 //! Vertex-only geometry, ancestry and engine ownership.
 #![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
-#![allow(
     clippy::unwrap_used,
     reason = "test constructions and source inspection"
 )]
@@ -177,7 +173,7 @@ fn vertex_entries_do_not_reach_legacy_constructors() {
     ] {
         let body = function(source, name);
         for legacy in [
-            "fillet::fillet_edges(",
+            "fillet::rounds(",
             "close_corner(",
             "close_corner_ends(",
             "close_sharp_corner(",
@@ -266,7 +262,10 @@ fn generated_corner_faces_belong_to_their_own_vertices() {
         assert_eq!(spheres, 1);
     }
     let edges = explore_unique(&model, &solid, ShapeType::Edge).unwrap();
-    let fillet = ogeom_fillet::fillet_edges(&mut model, &solid, &edges, 1.0, T).unwrap();
+    let fillet = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 1.0)
+        .build(&mut model, &solid, T)
+        .unwrap();
     let faces = explore_unique(&model, &fillet.shape, ShapeType::Face).unwrap();
     for vertex in &vertices {
         let patches = fillet

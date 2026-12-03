@@ -1,8 +1,4 @@
 //! A spline cut preserves the exact cap of a rounded prism.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, reason = "test constructions")]
 use ogeom_core::Tolerances;
 use ogeom_geom::{BSplineCurve, Curve, PlaneSurface, SurfaceGeometry, Transformable as _};
@@ -48,7 +44,9 @@ fn a_spline_cut_preserves_the_rounded_prisms_exact_cap() {
         })
         .collect();
     assert_eq!(edges.len(), 3);
-    let rounded = ogeom_fillet::fillet_edges(&mut model, &target, &edges, 5.0, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 5.0)
+        .build(&mut model, &target, T)
         .unwrap()
         .shape;
     let poles = [

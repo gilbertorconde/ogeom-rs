@@ -2,10 +2,6 @@
 //! bore's wall and top after its rim is chamfered, a post's wall and the
 //! block's top after its foot is rounded. Each face's rings must close in
 //! its surface's chart for the face blend's cuts to find them.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -102,7 +98,9 @@ fn a_chamfered_bore_s_wall_and_top_blend_again() {
     let top = face_at(&m, &bored, SurfaceKind::Plane, top_at + x * 3.0);
     let edges = rim(&m, &wall, &top);
     assert!(!edges.is_empty());
-    let chamfered = ogeom_fillet::chamfer_edges(&mut m, &bored, &edges, 0.1, T)
+    let chamfered = ogeom_fillet::BlendRequest::new()
+        .chamfer(edges.iter().cloned(), 0.1)
+        .build(&mut m, &bored, T)
         .unwrap()
         .shape;
     let before = volume(&m, &chamfered);
@@ -161,7 +159,9 @@ fn a_rounded_post_s_foot_blends_again() {
     let top = face_at(&m, &solid, SurfaceKind::Plane, foot_at + x * 4.0);
     let edges = rim(&m, &wall, &top);
     assert!(!edges.is_empty());
-    let rounded = ogeom_fillet::fillet_edges(&mut m, &solid, &edges, 0.1, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 0.1)
+        .build(&mut m, &solid, T)
         .unwrap()
         .shape;
     let before = volume(&m, &rounded);
@@ -290,7 +290,9 @@ fn pocketed_post(d: f64, seam: Direction) -> (Model, Shape, Shape, Shape) {
     let top = face_at(&m, &solid, SurfaceKind::Plane, top_at);
     let edges = rim(&m, &wall, &top);
     assert!(!edges.is_empty());
-    let rounded = ogeom_fillet::fillet_edges(&mut m, &solid, &edges, 0.1, T)
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 0.1)
+        .build(&mut m, &solid, T)
         .unwrap()
         .shape;
     let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, wall_at);

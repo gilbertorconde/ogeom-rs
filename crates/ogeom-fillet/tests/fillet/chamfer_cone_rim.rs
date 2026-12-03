@@ -1,12 +1,8 @@
 //! Chamfers on a cone's rim, in all three spellings, against Pappus.
-#![allow(
-    deprecated,
-    reason = "exercises the edge-blend calls BlendRequest replaces"
-)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_fillet::{Chamfer, chamfer_edges_with};
+use ogeom_fillet::{BlendRequest, Chamfer};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Point};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -71,7 +67,10 @@ fn on_wall(s: f64) -> (f64, f64) {
 fn chamfered(spec: impl Fn(&Shape) -> Chamfer) -> f64 {
     let mut m = Model::new();
     let (cone, rim, cap) = frustum(&mut m);
-    let built = chamfer_edges_with(&mut m, &cone, &[(rim.clone(), spec(&cap))], T).unwrap();
+    let built = BlendRequest::new()
+        .edge(rim.clone(), spec(&cap))
+        .build(&mut m, &cone, T)
+        .unwrap();
     let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
     assert!(built.history.is_deleted(&rim));
