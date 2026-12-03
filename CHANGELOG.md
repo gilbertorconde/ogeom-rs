@@ -11,7 +11,19 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
-## [0.23.0] - 2026-12-03
+## [0.23.1] - 2026-12-03
+
+The first published 0.23 release. Tag `v0.23.0` was pushed, but its release
+check failed on a timing test that held only on an idle machine, so 0.23.0
+never reached crates.io; everything listed under 0.23.0 below ships here.
+This release adds one fix on top: `check` now reports a solid whose boundary
+encloses negative volume or none.
+
+- **Fixed: `check` reports a solid whose closed boundary encloses a negative volume or none at all** (#1477).
+  - A shell can use every edge twice and still bound nothing: two faces folded flat onto each other, or a face on a cylinder bounded by a single rim, which marks out no band of it. A probe off either face then finds outside on both sides, so no face was named and the solid passed `check`, while `volume_properties` refused it as wound inward.
+  - `check` now adds up the signed volume over the face meshes it already draws. A solid is reported `Broken` when that sum is below minus the chord times the area (wound inward) or within one confusion distance times the area of zero (encloses nothing). A sum between those bounds reports nothing, and so does a solid with an open shell or a face that will not mesh.
+
+## [0.23.0] - 2026-12-03 (tagged, not published)
 
 A minor release that breaks the API for callers of the edge-blend calls
 deprecated in 0.22.0. They are removed, along with the `ogeom_algo` re-exports
@@ -16000,7 +16012,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.1...HEAD
+[0.23.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.20.0...v0.21.0
