@@ -25,6 +25,13 @@ use super::*;
 /// differ, or such walls cannot be held to `tolerance` (a strip round a
 /// turn too tight for its fit), the wall is one face round the loop.
 ///
+/// At a sharp corner of the spine the legs either side are mitred: each
+/// leg is skinned on its own up to the corner, run on straight past it by
+/// the prism of its section there, and trimmed by the plane halving the
+/// corner, so the two meet on that plane. A section carried the same way
+/// round on both legs meets itself there; a solid that still fails
+/// `check` is refused, naming the corner.
+///
 /// History: each edge of the first section generates the walls it lies on
 /// and each of its vertices the edges through it; the start cap carries
 /// `SWEEP_BOTTOM` and the end cap `SWEEP_TOP`, both derived from and
@@ -38,8 +45,9 @@ use super::*;
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
 /// there are fewer than two sections, a section is not planar, the
 /// sections have holes and differ in their count or one is a point, the
-/// spine does not cross a section's plane, or the sections stand out of
-/// order along the spine;
+/// spine does not cross a section's plane, the sections stand out of
+/// order along the spine, the spine all but doubles back at a corner, or
+/// the legs at a corner do not mitre into a valid solid;
 /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if the skin
 /// cannot reach `tolerance`.
 pub fn make_pipe_sections(
@@ -250,7 +258,7 @@ pub fn make_pipe_sections(
         for section in sections {
             built.history.generate(section, built.shape.clone());
         }
-        return traced_sections(model, built, sections, tolerance, tol);
+        return traced_sections(model, built, sections, Vec::new(), tolerance, tol);
     }
     // A ring at every station from the first section's to the last's, the
     // two sections either side blended by the length between them.
@@ -339,6 +347,166 @@ pub fn make_pipe_sections(
         state_new_gaps(model, &rings, &built.shape, tol)?;
         Ok(built)
     };
+    // The spine's sharp corners: two stations on one point heading
+    // different ways. Each smooth leg between them is skinned on its own.
+    let corners: Vec<usize> = (0..stations.len().saturating_sub(1))
+        .filter(|&i| {
+            let (a, b) = (&stations[i], &stations[i + 1]);
+            a.at.distance(b.at) <= tol.confusion()
+                && (a.tangent.cross(b.tangent).magnitude() > tol.angular()
+                    || a.tangent.dot(b.tangent) < 0.0)
+        })
+        .collect();
+    if !corners.is_empty() {
+        let near = tol.confusion();
+        // The skin of the leg over stations `lo` to `hi`, where it holds
+        // part of the sections' span.
+        let leg = |model: &mut Model,
+                   by_edge: bool,
+                   lo: usize,
+                   hi: usize|
+         -> OgeomResult<Option<Shape>> {
+            let (from, to) = (first.max(run[lo]), last.min(run[hi]));
+            if to <= from + near {
+                return Ok(None);
+            }
+            let (opens, closes) = (from <= first + near, to >= last - near);
+            let frame_from = if from > run[lo] + near {
+                at_along(from)?
+            } else {
+                frame_at(lo)?
+            };
+            let frame_to = if to < run[hi] - near {
+                at_along(to)?
+            } else {
+                frame_at(hi)?
+            };
+            let mut rings: Vec<Shape> = Vec::new();
+            if !(opens && apex.is_some_and(|(_, at_end)| !at_end)) {
+                rings.push(ring_at(model, from, &frame_from, by_edge)?);
+            }
+            for (i, &along) in run.iter().enumerate().take(hi + 1).skip(lo) {
+                if along > from + near && along < to - near {
+                    rings.push(ring_at(model, along, &frame_at(i)?, by_edge)?);
+                }
+            }
+            if !(closes && apex.is_some_and(|(_, at_end)| at_end)) {
+                rings.push(ring_at(model, to, &frame_to, by_edge)?);
+            }
+            if let Some((point, at_end)) = apex
+                && ((at_end && closes) || (!at_end && opens))
+            {
+                if !at_end {
+                    rings.reverse();
+                }
+                rings.push(model.add_vertex(VertexData::new_in(point, tol)));
+            }
+            let built = loft_skinned_along(model, &rings, None, false, tolerance, tol)?;
+            state_new_gaps(model, &rings, &built.shape, tol)?;
+            Ok(Some(built.shape))
+        };
+        let named = || {
+            corners
+                .iter()
+                .map(|c| format!("{:?}", stations[*c].at))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        // The legs skinned and mitred at each corner, then fused.
+        let mitred = |model: &mut Model, by_edge: bool| -> OgeomResult<(Shape, Vec<Shape>)> {
+            let mut ends = vec![0];
+            for c in &corners {
+                ends.extend([*c, *c + 1]);
+            }
+            ends.push(stations.len() - 1);
+            let mut solids = Vec::with_capacity(corners.len() + 1);
+            for pair in ends.chunks(2) {
+                solids.push(leg(model, by_edge, pair[0], pair[1])?);
+            }
+            for (k, &c) in corners.iter().enumerate() {
+                let (Some(a), Some(b)) = (solids[k].clone(), solids[k + 1].clone()) else {
+                    continue;
+                };
+                let corner = stations[c].at;
+                let d1 = stations[c].tangent / stations[c].tangent.magnitude();
+                let d2 = stations[c + 1].tangent / stations[c + 1].tangent.magnitude();
+                if d1.dot(d2) < DOUBLED_BACK {
+                    ogeom_bail!(
+                        Construction,
+                        "the spine all but doubles back at its corner at {corner:?}; \
+                         no mitre joins the legs there"
+                    );
+                }
+                let halving = (d1 + d2) / (d1 + d2).magnitude();
+                let end_a = corners::end_section(model, &a, corner, d1, tol)?;
+                let start_b = corners::end_section(model, &b, corner, d2, tol)?;
+                let reach_a = corners::mitre_reach(model, &end_a, corner, d1, halving, tol)?;
+                let reach_b = corners::mitre_reach(model, &start_b, corner, d2, halving, tol)?;
+                let on_a = ogeom_algo::make_prism(model, &end_a, d1 * reach_a, tol)?.shape;
+                let on_b = ogeom_algo::make_prism(model, &start_b, -d2 * reach_b, tol)?.shape;
+                let reach = reach_a.max(reach_b)
+                    + corners::bound_reach(model, &end_a, corner, tol)?
+                    + corners::bound_reach(model, &start_b, corner, tol)?;
+                let a = ogeom_bool::fuse(model, &a, &on_a, tol)?.shape;
+                let ahead = corners::half_box(model, corner, halving, reach, tol)?;
+                solids[k] = Some(ogeom_bool::cut(model, &a, &ahead, tol)?.shape);
+                let b = ogeom_bool::fuse(model, &b, &on_b, tol)?.shape;
+                let behind = corners::half_box(model, corner, -halving, reach, tol)?;
+                solids[k + 1] = Some(ogeom_bool::cut(model, &b, &behind, tol)?.shape);
+            }
+            let pieces: Vec<Shape> = solids.into_iter().flatten().collect();
+            let Some(shape) = fuse_in_order(model, pieces, tol)? else {
+                ogeom_bail!(Construction, "the spine has no leg the sections span");
+            };
+            if !ogeom_algo::check(model, &shape, tol)?.is_valid() {
+                ogeom_bail!(
+                    Construction,
+                    "the legs at the spine's sharp corner at {} do not mitre into a valid solid",
+                    named()
+                );
+            }
+            // Edge for edge, a ring halfway along each leg past a corner,
+            // its edges in the first section's order: those legs meet the
+            // one before only through the mitre face, so the tracing
+            // reaches their walls from these.
+            let mut further = Vec::new();
+            if by_edge {
+                for pair in ends.chunks(2).skip(1) {
+                    let (from, to) = (first.max(run[pair[0]]), last.min(run[pair[1]]));
+                    if to > from + near {
+                        let middle = (from + to) / 2.0;
+                        further.push(ring_at(model, middle, &at_along(middle)?, true)?);
+                    }
+                }
+            }
+            Ok((shape, further))
+        };
+        let by_edge = if edge_for_edge {
+            mitred(model, true).ok()
+        } else {
+            None
+        };
+        let (shape, further) = match by_edge {
+            Some(done) => done,
+            None => mitred(model, false)?,
+        };
+        // The legs, their prisms and the boxes trimming them named their
+        // own caps; what of them is left is named afresh below.
+        let named: Vec<_> = explore(model, &shape, Filter::OfType(ShapeType::Face))?
+            .iter()
+            .filter_map(|f| model.identity_of(f))
+            .collect();
+        model.forget_provenance(named);
+        let mut built = Built::new(shape.clone(), History::new());
+        built.history.generate(spine, shape.clone());
+        for section in sections {
+            built.history.generate(section, shape.clone());
+        }
+        return Ok(
+            traced_sections(model, built.clone(), sections, further, tolerance, tol)
+                .unwrap_or(built),
+        );
+    }
     // Edge for edge where those walls can be built; where they cannot (a
     // strip that misses the tolerance round a tight turn), the one wall
     // round the loop.
@@ -355,7 +523,7 @@ pub fn make_pipe_sections(
     for section in sections {
         built.history.generate(section, built.shape.clone());
     }
-    traced_sections(model, built, sections, tolerance, tol)
+    traced_sections(model, built, sections, Vec::new(), tolerance, tol)
 }
 
 /// A multisection pipe's records traced per edge of its first section
@@ -368,6 +536,7 @@ fn traced_sections(
     model: &mut Model,
     built: Built,
     sections: &[Shape],
+    further: Vec<Shape>,
     tolerance: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
@@ -384,11 +553,10 @@ fn traced_sections(
     let Some(ring) = outer(model, first)? else {
         return Ok(built);
     };
+    // The end cap is told by its plane holding the last section's middle,
+    // which no wall's plane holds as it holds the section's corners.
     let far = match outer(model, last)? {
-        Some(end) => ogeom_topo::explore_unique(model, &end, ShapeType::Vertex)?
-            .first()
-            .map(|v| traced::point_of(model, v))
-            .transpose()?,
+        Some(end) => Some(super::about_axis::centre_of(model, &end, tol)?),
         None => None,
     };
     let ends = traced::SweepEnds {
@@ -396,6 +564,7 @@ fn traced_sections(
         far,
         caps: true,
         carried: Vec::new(),
+        further,
     };
     traced::traced(model, built, &ring, first, &ends, tolerance, tol)
 }

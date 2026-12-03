@@ -698,7 +698,7 @@ fn least_turn(at: Point, from: Vector, to: Vector, tol: Tolerances) -> OgeomResu
 
 /// The face of a run's solid on the plane square to `heading` through the
 /// run's end `at`: the section it ends with, as a face of its own.
-fn end_section(
+pub(super) fn end_section(
     model: &mut Model,
     solid: &Shape,
     at: Point,
@@ -891,7 +891,12 @@ fn mitre_shared(
 
 /// The largest distance from `corner` to the section's bounding box: a
 /// bound on how far any of its points stands from the corner.
-fn bound_reach(model: &Model, section: &Shape, corner: Point, tol: Tolerances) -> OgeomResult<f64> {
+pub(super) fn bound_reach(
+    model: &Model,
+    section: &Shape,
+    corner: Point,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
     let bounds = shape_bounds(model, section, tol)?;
     let (Some(lo), Some(hi)) = (bounds.low(), bounds.high()) else {
         ogeom_bail!(Construction, "the section has no extent");
@@ -912,7 +917,7 @@ fn bound_reach(model: &Model, section: &Shape, corner: Point, tol: Tolerances) -
 /// of it to pass the plane through the corner square to `halving`: no
 /// point stands farther from the corner than its bounding box's corners,
 /// and a point that far needs that over `heading . halving` to cross.
-fn mitre_reach(
+pub(super) fn mitre_reach(
     model: &Model,
     section: &Shape,
     corner: Point,
@@ -944,7 +949,7 @@ fn reach_past(
 
 /// The box `reach` across about `corner` on the side `toward` of the plane
 /// through it square to `toward`: what is cut from a run past its mitre.
-fn half_box(
+pub(super) fn half_box(
     model: &mut Model,
     corner: Point,
     toward: Vector,

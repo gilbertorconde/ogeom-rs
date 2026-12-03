@@ -55,6 +55,11 @@ pub(crate) struct SweepEnds {
     /// sweep whose runs meet where no rail runs through (a run on past a
     /// corner fused to the next).
     pub carried: Vec<ogeom_math::Transform>,
+    /// Planar wires standing on the sweep further on, each edge for edge
+    /// with the profile (the same count, in the same order): more first
+    /// walls where the profile changes shape on the way, so no rigid
+    /// motion carries it there (a leg of a lofted pipe past a mitre).
+    pub further: Vec<Shape>,
 }
 
 /// `built` with each profile edge generating the walls it swept and the
@@ -91,6 +96,7 @@ pub(crate) fn traced(
         curves.push(placed_edge_curve(model, edge, tol)?);
     }
     let profile_vertices = explore_unique(model, profile, ShapeType::Vertex)?;
+    let n_edges = profile_edges.len();
     let normal = ends.start.map(|p| p.normal().vector());
     let (named_edges, named_vertices) = {
         let edges = explore_unique(model, given, ShapeType::Edge)?;
@@ -147,6 +153,33 @@ pub(crate) fn traced(
                         }
                     } else if !seeded[fi].contains(&ei) {
                         seeded[fi].push(ei);
+                    }
+                }
+            }
+        }
+    }
+
+    for wire in &ends.further {
+        let edges = explore_unique(model, wire, ShapeType::Edge)?;
+        if edges.len() != n_edges {
+            continue;
+        }
+        let z = ogeom_algo::find_plane(model, wire, tol)?.map(|p| p.normal().vector());
+        for (ei, edge) in edges.iter().enumerate() {
+            let Some((curve, range)) = placed_edge_curve(model, edge, tol)? else {
+                continue;
+            };
+            for share in [0.3, 0.5, 0.7] {
+                let p = curve.point_at(range.0 + (range.1 - range.0) * share, tol)?;
+                for (fi, seeds) in seeded.iter_mut().enumerate() {
+                    let Some(face_normal) = graph.on_face(model, fi, p, tol)? else {
+                        continue;
+                    };
+                    let facing = z.is_some_and(|z| {
+                        face_normal.is_some_and(|m| m.dot(z).abs() > 1.0 - tol.angular())
+                    });
+                    if !facing && !seeds.contains(&ei) {
+                        seeds.push(ei);
                     }
                 }
             }
