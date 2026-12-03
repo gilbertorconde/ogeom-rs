@@ -1683,3 +1683,213 @@ fn a_projected_cut_is_the_same_in_metres_as_in_millimetres() {
         "{m} s in metres against {mm} s in millimetres"
     );
 }
+
+/// A drum of radius 10 and height 20 on the z axis, and its wall.
+fn tall_drum(model: &mut Model) -> (Shape, Shape) {
+    let drum = ogeom_algo::make_cylinder(model, Frame::WORLD, 10.0, 20.0, T)
+        .unwrap()
+        .shape;
+    let wall = faces(model, &drum)
+        .into_iter()
+        .find(|f| {
+            let data = model.node(f).unwrap().data().as_face().unwrap();
+            matches!(
+                model.geometry().surface(data.surface),
+                Some(SurfaceGeometry::Cylinder(_))
+            )
+        })
+        .unwrap();
+    (drum, wall)
+}
+
+/// The rectangle `x` in `[-3, 3]`, `z` from 8 to `top`, in the plane
+/// `y = -15`.
+fn window(model: &mut Model, top: f64) -> Shape {
+    let p = |x: f64, z: f64| Point::new(x, -15.0, z);
+    make_polygon(
+        model,
+        &[p(-3.0, 8.0), p(3.0, 8.0), p(3.0, top), p(-3.0, top)],
+        true,
+        T,
+    )
+    .unwrap()
+    .shape
+}
+
+/// A closed loop dropped along Y onto a drum's wall and running on past
+/// its rim bounds the piece of the wall between its bottom and the rim, as
+/// one wholly on the wall bounds the piece it encloses: what lands past the
+/// surface's height bounds nothing on the face. The piece's area is the
+/// arc `2 asin(3/10)` of radius 10 times its height, measured by
+/// quadrature.
+#[test]
+fn a_loop_run_past_a_drums_rim_bounds_the_piece_below_the_rim() {
+    let arc = 2.0 * (0.3_f64).asin() * 10.0;
+    for (top, height) in [(30.0, 12.0), (12.0, 4.0)] {
+        let mut model = Model::new();
+        let (drum, wall) = tall_drum(&mut model);
+        let outline = window(&mut model, top);
+        let split = split_face_with(
+            &mut model,
+            &drum,
+            &wall,
+            &[outline],
+            Projection::Along(Direction::Y),
+            skipping(),
+            T,
+        )
+        .unwrap();
+        assert_eq!(split.pieces.len(), 2, "up to {top}");
+        let inside: Vec<_> = split.pieces.iter().filter(|o| o.inside_of == [0]).collect();
+        assert_eq!(inside.len(), 1, "up to {top}: {:?}", split.pieces);
+        let piece = &inside[0].piece;
+        let a = area(&model, piece);
+        let want = arc * height;
+        assert!(
+            (a - want).abs() <= want * 1e-5,
+            "up to {top}: {a} against {want}"
+        );
+        assert!(holds(
+            &model,
+            piece,
+            Point::new(0.0, -10.0, 8.0 + height / 2.0)
+        ));
+        let rest = split
+            .pieces
+            .iter()
+            .find(|o| o.inside_of.is_empty())
+            .unwrap();
+        assert!(holds(&model, &rest.piece, Point::new(0.0, 10.0, 10.0)));
+    }
+}
+
+/// The same past the edge of a box's top, a plane: the piece inside the
+/// loop is listed inside it.
+#[test]
+fn a_loop_run_past_a_blocks_edge_bounds_the_piece_inside_the_edge() {
+    let mut model = Model::new();
+    let (block, top) = block_top(&mut model);
+    let p = |x: f64, y: f64| Point::new(x, y, 12.0);
+    let outline = make_polygon(
+        &mut model,
+        &[p(5.0, 3.0), p(15.0, 3.0), p(15.0, 7.0), p(5.0, 7.0)],
+        true,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let split = split_face_with(
+        &mut model,
+        &block,
+        &top,
+        &[outline],
+        Projection::Along(Direction::Z),
+        skipping(),
+        T,
+    )
+    .unwrap();
+    let inside: Vec<_> = split.pieces.iter().filter(|o| o.inside_of == [0]).collect();
+    assert_eq!(inside.len(), 1, "{:?}", split.pieces);
+    let a = area(&model, &inside[0].piece);
+    assert!((a - 20.0).abs() <= 1e-6, "{a}");
+}
+
+/// A 48-gon of radius 2 about `centre` in the plane `y = centre.y`.
+fn ring48(model: &mut Model, centre: Point) -> Shape {
+    let points: Vec<Point> = (0..48)
+        .map(|k| {
+            let (s, c) = (f64::from(k) * TAU / 48.0).sin_cos();
+            Point::new(
+                2.0f64.mul_add(c, centre.x),
+                centre.y,
+                2.0f64.mul_add(s, centre.z),
+            )
+        })
+        .collect();
+    make_polygon(model, &points, true, T).unwrap().shape
+}
+
+/// The drum's wall, an 8 × 6 rectangle and a 48-gon dropped onto it along
+/// Y, a 48-gon beside the drum and one above it.
+fn wall_scene(model: &mut Model) -> (Shape, Shape, Vec<Shape>) {
+    let (drum, wall) = tall_drum(model);
+    let p = |x: f64, z: f64| Point::new(x, -15.0, z);
+    let rectangle = make_polygon(
+        model,
+        &[p(-7.0, 2.0), p(1.0, 2.0), p(1.0, 8.0), p(-7.0, 8.0)],
+        true,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let on = ring48(model, Point::new(4.0, -15.0, 14.0));
+    let beside = ring48(model, Point::new(40.0, -15.0, 10.0));
+    let above = ring48(model, Point::new(0.0, -15.0, 60.0));
+    (drum, wall, vec![rectangle, on, beside, above])
+}
+
+/// Curves beside a drum and above it miss it and are listed so, and the
+/// split is the one the two landing curves make alone: the same pieces,
+/// each the same area and inside the same curve.
+#[test]
+fn curves_beside_and_above_a_drum_miss_and_change_nothing() {
+    let mut model = Model::new();
+    let (drum, wall, curves) = wall_scene(&mut model);
+    let along = Projection::Along(Direction::Y);
+    let all = split_face_with(&mut model, &drum, &wall, &curves, along, skipping(), T).unwrap();
+    assert_eq!(all.missed, [2, 3]);
+    let landing = split_face_with(
+        &mut model,
+        &drum,
+        &wall,
+        &curves[..2],
+        along,
+        SplitOptions::default(),
+        T,
+    )
+    .unwrap();
+    let measured = |split: &ogeom_heal::Split, model: &Model| {
+        let mut out: Vec<(Vec<usize>, f64)> = split
+            .pieces
+            .iter()
+            .map(|o| (o.inside_of.clone(), area(model, &o.piece)))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let (a, b) = (measured(&all, &model), measured(&landing, &model));
+    assert_eq!(a.len(), 3, "{a:?}");
+    for ((ia, aa), (ib, ab)) in a.iter().zip(&b) {
+        assert_eq!(ia, ib);
+        assert!((aa - ab).abs() <= 1e-9 * ab, "{aa} against {ab}");
+    }
+}
+
+/// Skipping the misses costs about what splitting along the landing
+/// curves alone does: a curve whose box, swept along the projection,
+/// misses the surface's box is never projected. The acceptance is 1.2
+/// times; the bound leaves room for a loaded machine.
+#[test]
+#[ignore = "heavy: a timing comparison of repeated splits"]
+fn skipping_curves_that_miss_costs_about_nothing() {
+    let along = Projection::Along(Direction::Y);
+    let (mut with_misses, mut landing_only) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..5 {
+        let mut model = Model::new();
+        let (drum, wall, curves) = wall_scene(&mut model);
+        let started = ogeom_core::clock::Instant::now();
+        split_face_with(&mut model, &drum, &wall, &curves, along, skipping(), T).unwrap();
+        with_misses = with_misses.min(started.elapsed().as_secs_f64());
+
+        let mut model = Model::new();
+        let (drum, wall, curves) = wall_scene(&mut model);
+        let started = ogeom_core::clock::Instant::now();
+        split_face(&mut model, &drum, &wall, &curves[..2], along, T).unwrap();
+        landing_only = landing_only.min(started.elapsed().as_secs_f64());
+    }
+    eprintln!("with misses {with_misses:.4} s, landing only {landing_only:.4} s");
+    assert!(
+        with_misses <= 2.0 * landing_only,
+        "with misses {with_misses} s, landing only {landing_only} s"
+    );
+}
