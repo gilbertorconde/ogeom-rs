@@ -117,6 +117,7 @@ mod refine_exact;
 mod remodel;
 mod retain_reachable;
 mod reversed_holed_face;
+mod revolution_both_sides;
 mod revolution_until;
 mod revolve_on_axis;
 mod saved_views;

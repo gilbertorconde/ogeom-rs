@@ -42,7 +42,8 @@ pub use sweep::{
     SpineLaw, make_evolved, make_helical_sweep, make_loft, make_loft_skinned,
     make_loft_skinned_aligned, make_loft_skinned_closed, make_pipe, make_pipe_sections,
     make_pipe_shell, make_pipe_shell_evolving, make_pipe_shell_law, make_pipe_shell_laws,
-    make_pipe_shell_with, make_pipe_skinned, make_revolution_until, place_on_spine,
+    make_pipe_shell_with, make_pipe_skinned, make_revolution, make_revolution_until,
+    place_on_spine,
 };
 pub use thick::{make_thick_sheet, make_thick_sheet_sided, offset_sheet};
 pub use thread::{ThreadForm, make_thread};

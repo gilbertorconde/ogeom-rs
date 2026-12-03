@@ -44,6 +44,7 @@ mod open_skinned;
 mod pipe_shell;
 mod pipe_skinned;
 mod placement;
+mod revolution;
 mod ruled_loft;
 mod section_samples;
 mod skin;
@@ -81,6 +82,7 @@ use pipe_skinned::{
     walk_curves,
 };
 pub use placement::{PipeContact, PipePlacement, place_on_spine};
+pub use revolution::make_revolution;
 use ruled_loft::loft_plain;
 pub use ruled_loft::make_loft;
 use section_samples::{
