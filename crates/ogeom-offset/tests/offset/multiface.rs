@@ -664,3 +664,74 @@ fn a_tapered_prism_up_to_a_face_takes_faces_apart_and_refuses_faces_sharing_an_e
     .to_string();
     assert!(err.contains("share an edge"), "{err}");
 }
+
+/// A rectangle on the xy plane, x from `x0` to `x1` and y from 0 to 3.
+fn xy_rect(model: &mut Model, x0: f64, x1: f64) -> Shape {
+    let frame = Frame::new(Point::ORIGIN, Direction::Z, Direction::X, T).unwrap();
+    let mut sketch = Sketch::new(model, frame, &[(x0, 0.0), (x1, 0.0), (x1, 3.0), (x0, 3.0)]);
+    sketch.face(model, &[0, 1, 2, 3])
+}
+
+/// `f` integrated over `a..b` by Simpson's rule on `n` (even) panels.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: u32) -> f64 {
+    let h = (b - a) / f64::from(n);
+    let mut sum = f(a) + f(b);
+    for k in 1..n {
+        sum += f(a + h * f64::from(k)) * if k % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * h / 3.0
+}
+
+#[test]
+fn a_revolution_up_to_a_face_turns_faces_on_both_sides_of_the_axis() {
+    // x 2..4 and x -4..-2 on the xy plane, about the y axis, up to the
+    // plane x = -1. A point at radius r on the right starts at x = r and
+    // stops where r cos t = -1, after acos(-1 / r); on the left it starts
+    // at x = -r and stops after acos(1 / r). Each turns less than half a
+    // turn, and their angles never meet. By Pappus over strips of radius:
+    // volume = 3 ∫ r t(r) dr.
+    let axis = Axis {
+        location: Point::ORIGIN,
+        direction: Direction::Y,
+    };
+    let turned = |model: &mut Model, profile: &Shape| {
+        let frame = Frame::new(Point::new(-1.0, 0.0, 0.0), Direction::X, Direction::Y, T).unwrap();
+        let surface: SurfaceGeometry =
+            PlaneSurface::over(Plane::new(frame), (-50.0, 50.0), (-50.0, 50.0))
+                .unwrap()
+                .into();
+        let limit = ogeom_algo::make_natural_face(model, surface).unwrap().shape;
+        ogeom_offset::make_revolution_until(model, profile, axis, &limit, T).unwrap()
+    };
+    let right_want = 3.0 * simpson(|r| r * (-1.0 / r).acos(), 2.0, 4.0, 2000);
+    let left_want = 3.0 * simpson(|r| r * (1.0 / r).acos(), 2.0, 4.0, 2000);
+    let mut model = Model::new();
+    let right = xy_rect(&mut model, 2.0, 4.0);
+    let left = xy_rect(&mut model, -4.0, -2.0);
+    let profile = make_compound(&mut model, &[right.clone(), left.clone()])
+        .unwrap()
+        .shape;
+    let built = turned(&mut model, &profile);
+    check_apart(
+        &mut model,
+        &built,
+        [&right, &left],
+        [right_want, left_want],
+        1e-4,
+        turned,
+        "revolution up to a face, both sides",
+    );
+    let got = volume(&model, &built.shape);
+    let want = right_want + left_want;
+    eprintln!("revolution up to a face, both sides: {got} against {want}");
+    assert!((got - want).abs() <= 1e-4 * want, "{got} against {want}");
+    // Each profile edge still generates the walls it turned.
+    for face in [&right, &left] {
+        for edge in explore_unique(&model, face, ShapeType::Edge).unwrap() {
+            assert!(
+                !walls_of(&model, &built, &edge).is_empty(),
+                "an edge turns no wall"
+            );
+        }
+    }
+}
