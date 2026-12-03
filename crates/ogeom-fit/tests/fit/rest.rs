@@ -409,17 +409,62 @@ fn a_ball_on_a_block_rests_on_the_block_and_on_four_tangent_beds() {
     check_ball_on_block(&resting_faces(&ball_on_block(64), T).unwrap(), 1e-3);
 }
 
-/// Half a million triangles, every point of the ball on the hull, within
-/// the time a scan over them takes several times over. The bound is
-/// generous: the work is near a quarter second on one core in an
-/// optimised build.
+/// A plane-grouping scan over a mesh: each triangle's unit normal,
+/// rounded to a grid, keyed to the area facing that way. It is the cheapest
+/// pass that reads every triangle's plane, so it measures how fast this
+/// build and this machine read the mesh.
+fn plane_grouping_scan(mesh: &Triangulation) -> usize {
+    let mut planes = ogeom_core::FastMap::<[i64; 3], f64>::default();
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+        let n = (b - a).cross(c - a);
+        let area = n.magnitude();
+        if area > 0.0 {
+            #[allow(clippy::cast_possible_truncation, reason = "a grid key")]
+            let key = [n.x, n.y, n.z].map(|v| (v / area * 1e6).round() as i64);
+            *planes.entry(key).or_default() += area / 2.0;
+        }
+    }
+    planes.len()
+}
+
+/// The least of three timings of `f`.
+fn least_of_three(mut f: impl FnMut()) -> f64 {
+    (0..3)
+        .map(|_| {
+            let started = ogeom_core::clock::Instant::now();
+            f();
+            started.elapsed().as_secs_f64()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Half a million triangles, every point of the ball on the hull, within a
+/// few plane-grouping scans over the same mesh. Both are timed in the same
+/// build on the same machine, so the bound holds in an unoptimised test
+/// build and on a loaded runner alike. The rests take 7 to 9 such scans
+/// (best of three, in both the test and the release profile); the bound
+/// leaves room for load without letting a twofold slowdown through.
 #[test]
 #[ignore = "heavy: a timing over half a million triangles"]
-fn a_half_million_triangle_ball_on_a_block_rests_in_well_under_two_seconds() {
+fn a_half_million_triangle_ball_on_a_block_rests_within_a_few_plane_scans() {
     let mesh = ball_on_block(512);
-    let started = ogeom_core::clock::Instant::now();
-    let rests = resting_faces(&mesh, T).unwrap();
-    let took = started.elapsed();
+    let mut rests = Vec::new();
+    let took = least_of_three(|| rests = resting_faces(&mesh, T).unwrap());
     check_ball_on_block(&rests, 1e-4);
-    assert!(took.as_secs_f64() < 2.0, "{took:?}");
+    let mut planes = 0;
+    let scan = least_of_three(|| planes = plane_grouping_scan(&mesh));
+    assert!(planes > 0);
+    eprintln!(
+        "rests {took:.3} s, scan {scan:.3} s, ratio {:.2}",
+        took / scan
+    );
+    assert!(
+        took < RESTS_PER_SCAN * scan,
+        "rests {took} s against a scan of {scan} s"
+    );
 }
+
+/// How many plane-grouping scans the rests of the half-million-triangle
+/// ball may take.
+const RESTS_PER_SCAN: f64 = 14.0;
