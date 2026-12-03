@@ -28,6 +28,7 @@ use ogeom_math::{Circle, Direction, Frame, Plane, Point, Point2, Torus, Transfor
 use ogeom_topo::{EdgeData, EdgeRepr, Filter, Model, Shape, ShapeType, VertexData, explore};
 
 mod about_axis;
+mod both_sides;
 mod corners;
 mod evolved;
 mod evolving;

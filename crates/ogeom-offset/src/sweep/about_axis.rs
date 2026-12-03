@@ -503,11 +503,15 @@ pub fn make_helical_sweep(
 /// turn and does not come back to the profile's side before it ends.
 ///
 /// The profile may be a shell or compound of planar faces in one plane
-/// through the axis, every face on one side of it, as
+/// through the axis, as
 /// [`sweep_each_face`](ogeom_algo::sweep_each_face) takes them: each face
 /// turns up to the limit on its own, faces apart into a compound of
 /// solids, and an edge two faces share sweeps one wall between their
-/// solids, glued into a compsolid.
+/// solids, glued into a compsolid. Faces may lie on both sides of the
+/// axis: each side turns so, and the two sides' solids are kept apart in
+/// a compound. Each point stops within half a turn of where it starts, so
+/// a face on one side never reaches the half-plane the other side starts
+/// in, and the two sides' turns cannot overlap.
 ///
 /// The history records each profile edge as generating the pieces of
 /// its wall the limit keeps; the start cap carries `SWEEP_BOTTOM` derived
@@ -535,6 +539,13 @@ pub fn make_revolution_until(
         model.kind_of(profile)?,
         ShapeType::Shell | ShapeType::Compound
     ) {
+        let turned =
+            super::both_sides::turned_both_sides(model, profile, axis, tol, |model, side| {
+                make_revolution_until(model, side, axis, limit, tol)
+            })?;
+        if let Some(built) = turned {
+            return Ok(built);
+        }
         return ogeom_algo::sweep_each_face(model, profile, Some(axis), tol, |model, face| {
             make_revolution_until(model, face, axis, limit, tol)
         });

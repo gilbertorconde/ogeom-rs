@@ -1,0 +1,1 @@
+- **Changed: `make_revolution_until` takes a profile of several faces on both sides of the axis** (#1466). Each side's faces turn up to the limit as faces on one side do, and the two sides come back as separate solids in a compound: every point stops within half a turn, so neither side reaches the half-plane the other starts in. Faces on both sides were refused before.
