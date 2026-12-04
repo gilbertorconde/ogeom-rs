@@ -593,3 +593,143 @@ fn a_rounded_cone_foot_s_wall_and_top_fillet_as_a_sheet() {
         "a point of the round is {worst:e} off the ball"
     );
 }
+
+/// A drum leaning 3.8 degrees on a block, fused, its wall and the block's
+/// top filleted as a trimmed sheet. The line of contact on the wall goes
+/// round it and crosses the wall's seam a hair from where it starts, so
+/// the cut leaves a sliver of the seam shorter than the parametric
+/// tolerance, too short to mesh. The ball's centre runs where the plane
+/// r above the top meets the cylinder r out from the wall: every point of
+/// the round stands r from that ellipse.
+#[test]
+fn a_leaning_drum_s_wall_and_top_fillet_trimmed_across_a_seam_sliver() {
+    let mut m = Model::new();
+    let g = Frame::new(
+        Point::new(
+            -0.187_277_103_886_190_23,
+            -1.673_314_396_953_928,
+            1.614_551_317_870_629,
+        ),
+        Direction::new(
+            Vector::new(
+                -0.753_718_707_868_245_4,
+                0.608_752_833_942_158_1,
+                0.247_645_102_065_059_35,
+            ),
+            T,
+        )
+        .unwrap(),
+        Direction::new(
+            Vector::new(
+                -0.657_197_161_747_844_5,
+                -0.698_159_435_426_869_3,
+                -0.284_016_360_998_821,
+            ),
+            T,
+        )
+        .unwrap(),
+        T,
+    )
+    .unwrap();
+    let (radius, side, depth, base, rise) = (
+        2.519_768_246_265_065_2,
+        21.118_609_477_590_39,
+        0.467_032_097_362_056_3,
+        2.067_881_731_022_789,
+        3.258_133_921_042_587_5,
+    );
+    let foot_at = (10.858_155_888_089_442, 9.790_168_605_010_406);
+    let axis = Vector::new(
+        -0.710_135_492_112_812_1,
+        0.645_164_630_721_324_7,
+        0.281_904_562_055_867_8,
+    );
+    let e = Vector::new(
+        -0.704_065_041_627_330_1,
+        -0.650_727_241_722_044_2,
+        -0.284_335_143_869_213_27,
+    );
+    let r = 1.291_165_270_963_287_3;
+    let (o, up) = (g.origin(), g.z().vector());
+    let (gx, gy) = (g.x().vector(), g.y().vector());
+    let foot = o + gx * foot_at.0 + gy * foot_at.1 + up * base;
+    let block = ogeom_algo::make_box(&mut m, g, (side, side, base), T)
+        .unwrap()
+        .shape;
+    let sunk = depth / axis.dot(up);
+    let axis_dir = Direction::new(axis, T).unwrap();
+    let drum_frame = Frame::new(
+        foot - axis * sunk,
+        axis_dir,
+        Direction::new(e, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let drum = ogeom_algo::make_cylinder(&mut m, drum_frame, radius, sunk + rise, T)
+        .unwrap()
+        .shape;
+    let solid = ogeom_bool::fuse(&mut m, &block, &drum, T).unwrap().shape;
+    let (ex, fx) = (drum_frame.x().vector(), drum_frame.y().vector());
+    let wall = face_at(
+        &m,
+        &solid,
+        SurfaceKind::Cylinder,
+        foot + axis * (rise * 0.8) + (ex * 2.0_f64.cos() + fx * 2.0_f64.sin()) * radius,
+    );
+    let top = face_at(
+        &m,
+        &solid,
+        SurfaceKind::Plane,
+        o + gx * (side * 0.05) + gy * (side * 0.05) + up * base,
+    );
+    let shell = ogeom_fillet::fillet_faces(&mut m, &wall, &top, r, true, T)
+        .unwrap()
+        .shape;
+    // The spine: at angle t round the axis, r + radius out from it, and
+    // up the axis to the plane r above the top.
+    let q = drum_frame.origin();
+    let spine = |t: f64| {
+        let w = (ex * t.cos() + fx * t.sin()) * (radius + r);
+        let along = (base + r - ((q + w) - o).dot(up)) / axis.dot(up);
+        q + w + axis * along
+    };
+    let off_spine = |p: Point| {
+        let n = 720;
+        let (mut best, mut at) = (f64::INFINITY, 0.0);
+        for k in 0..n {
+            let t = core::f64::consts::TAU * f64::from(k) / f64::from(n);
+            let d = p.distance(spine(t));
+            if d < best {
+                (best, at) = (d, t);
+            }
+        }
+        let (mut lo, mut hi) = (at - 0.01, at + 0.01);
+        for _ in 0..80 {
+            let (a, b) = ((2.0 * lo + hi) / 3.0, (lo + 2.0 * hi) / 3.0);
+            if p.distance(spine(a)) < p.distance(spine(b)) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        p.distance(spine(f64::midpoint(lo, hi)))
+    };
+    let mut worst = 0.0_f64;
+    let mut seen = 0;
+    for face in explore_unique(&m, &shell, ShapeType::Face).unwrap() {
+        if matches!(kind(&m, &face), SurfaceKind::Plane | SurfaceKind::Cylinder) {
+            continue;
+        }
+        let mesh =
+            ogeom_mesh::triangulate_face(&m, &face, ogeom_mesh::Deflection::default(), T).unwrap();
+        for p in mesh.positions {
+            worst = worst.max((off_spine(p) - r).abs());
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "the shell has no round");
+    assert!(
+        worst < 1e-4,
+        "a point of the round is {worst:e} off the ball"
+    );
+}
