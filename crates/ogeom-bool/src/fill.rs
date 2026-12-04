@@ -2671,14 +2671,17 @@ pub(crate) fn fill(
                     }
                 }
             }
-            let mut cuts: Vec<f64> = Vec::new();
+            // Each cut with how far off the true split it may stand: an
+            // edge's end is exact, a pave as honest as the section that laid
+            // it.
+            let mut cuts: Vec<(f64, f64)> = Vec::new();
             for e in &hugged {
-                let mut on_edge: Vec<f64> = vec![e.crange.0, e.crange.1];
+                let mut on_edge: Vec<(f64, f64)> = vec![(e.crange.0, 0.0), (e.crange.1, 0.0)];
                 if let Some(list) = paves.get(&e.node) {
-                    on_edge.extend(list.iter().map(|pave| pave.t));
+                    on_edge.extend(list.iter().map(|pave| (pave.t, pave.honesty)));
                 }
                 let (drawn, _, off) = e.drawn();
-                for t in on_edge {
+                for (t, honesty) in on_edge {
                     let q = drawn.point_at(e.onto_drawn(t), tol)?;
                     let foot = ogeom_algo::project_on_curve(&section.curve, q, 64, tol)?;
                     if foot.distance > width.max(off * 2.0) {
@@ -2694,13 +2697,38 @@ pub(crate) fn fill(
                         }
                     }
                     if f > lo + tol.parametric() && f < hi - tol.parametric() {
-                        cuts.push(f);
+                        cuts.push((f, honesty));
                     }
                 }
             }
-            cuts.push(lo);
-            cuts.push(hi);
-            cuts.sort_by(f64::total_cmp);
+            cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Along an exact piece, a pave the piece's end or another cut
+            // stands within the doubt of is that split: a marched section
+            // crossing the edge a micron off where an exact one ends on it
+            // marks the same point, and a piece between the two is dust one
+            // face keeps and the other drops. A fitted piece's splits are as
+            // loose as its fit, and cuts that far apart are splits of their
+            // own: there only coinciding cuts are one.
+            let exact = section.tolerance == 0.0;
+            let floor = if exact { tol.confusion() * 10.0 } else { 0.0 };
+            let (start, end) = (at(lo)?, at(hi)?);
+            let mut kept: Vec<(f64, Point, f64)> = Vec::with_capacity(cuts.len() + 2);
+            kept.push((lo, start, 0.0));
+            for (c, doubt) in cuts {
+                let doubt = if exact { doubt } else { 0.0 };
+                let q = at(c)?;
+                let held = kept.last().map_or(0.0, |k| k.2);
+                if kept
+                    .last()
+                    .is_some_and(|k| k.1.distance(q) <= floor.max(doubt).max(held))
+                    || q.distance(end) <= floor.max(doubt)
+                {
+                    continue;
+                }
+                kept.push((c, q, doubt));
+            }
+            kept.push((hi, end, 0.0));
+            let mut cuts: Vec<f64> = kept.into_iter().map(|(c, ..)| c).collect();
             cuts.dedup_by(|a, b| (*a - *b).abs() <= tol.parametric());
             // The edge split wherever the piece now ends.
             for e in &hugged {
