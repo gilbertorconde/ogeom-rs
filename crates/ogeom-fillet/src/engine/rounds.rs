@@ -788,7 +788,13 @@ pub(crate) fn assemble(
         rings.push((outer, vec![super::Origin::Face(fi)], Some(face.normal)));
         ring_holes.push(walked);
     }
+    // A sliver of a face, set back to within the sheet's reach, may read
+    // turned over; the sheet merges it. An outline folded over itself is
+    // no sliver, and no solid the sheet closes holds it.
     super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)?;
+    if super::guards::rings_cross(&points, &rings, &ring_holes, tol) {
+        return Ok(None);
+    }
 
     // The sheet's edges: straight segments by their ends, and each strip's
     // end arcs by edge and vertex.

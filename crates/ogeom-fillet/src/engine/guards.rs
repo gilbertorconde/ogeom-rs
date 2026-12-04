@@ -27,6 +27,44 @@ fn newell(points: &[Point], ring: &[usize]) -> Vector {
     n
 }
 
+/// A ring's plane: its normal, two axes in it, and its first point.
+fn ring_frame(points: &[Point], ring: &[usize]) -> (Vector, Vector, Vector, Point) {
+    let n = newell(points, ring);
+    let n = n / n.magnitude();
+    let a = points[ring[0]];
+    let x = (points[ring[1]] - a).cross(n).cross(n);
+    let x = -x / x.magnitude();
+    (n, x, n.cross(x), a)
+}
+
+/// Whether a ring, or one of its holes, crosses itself or another loop of
+/// the same ring, read in the ring's plane: an outline folded over itself,
+/// as where one round's contact line runs across another's.
+pub(crate) fn rings_cross(
+    points: &[Point],
+    rings: &[Ring],
+    holes: &[Vec<Vec<usize>>],
+    tol: Tolerances,
+) -> bool {
+    rings.iter().zip(holes).any(|((ring, _, _), inner)| {
+        let (_, x, y, a) = ring_frame(points, ring);
+        let loops: Vec<Vec<(f64, f64)>> = std::iter::once(ring)
+            .chain(inner)
+            .map(|l| {
+                l.iter()
+                    .map(|i| ((points[*i] - a).dot(x), (points[*i] - a).dot(y)))
+                    .collect()
+            })
+            .collect();
+        loops.iter().any(|l| crosses_itself(l, tol.confusion()))
+            || loops.iter().enumerate().any(|(k, l)| {
+                loops[k + 1..]
+                    .iter()
+                    .any(|m| loops_meet(l, m, tol.confusion()))
+            })
+    })
+}
+
 /// Whether the rings stand inside the setback domain: every vertex ring
 /// planar, no face turned inside out, no ring crossing itself, no two
 /// rings crossing; for rings with holes, `holes` each ring's, every hole on
@@ -79,37 +117,17 @@ pub(crate) fn rings_fit_holed(
             return Ok(false);
         }
     }
+    if rings_cross(points, rings, holes, tol) {
+        return Ok(false);
+    }
     let frames: Vec<(Vector, Vector, Vector, Point)> = rings
         .iter()
-        .map(|(ring, _, _)| {
-            let n = newell(points, ring);
-            let n = n / n.magnitude();
-            let a = points[ring[0]];
-            let x = (points[ring[1]] - a).cross(n).cross(n);
-            let x = -x / x.magnitude();
-            (n, x, n.cross(x), a)
-        })
+        .map(|(ring, _, _)| ring_frame(points, ring))
         .collect();
     let flat = |ri: usize, p: Point| -> (f64, f64) {
         let (_, x, y, a) = frames[ri];
         ((p - a).dot(x), (p - a).dot(y))
     };
-    for (ri, (ring, _, _)) in rings.iter().enumerate() {
-        let loops: Vec<Vec<(f64, f64)>> = std::iter::once(ring)
-            .chain(&holes[ri])
-            .map(|l| l.iter().map(|i| flat(ri, points[*i])).collect())
-            .collect();
-        if loops.iter().any(|l| crosses_itself(l, tol.confusion())) {
-            return Ok(false);
-        }
-        for (x, l) in loops.iter().enumerate() {
-            for m in &loops[x + 1..] {
-                if loops_meet(l, m, tol.confusion()) {
-                    return Ok(false);
-                }
-            }
-        }
-    }
     // A segment of one ring passing through another's inside: within its
     // outer loop and outside its holes.
     for (ri, (ring, _, _)) in rings.iter().enumerate() {

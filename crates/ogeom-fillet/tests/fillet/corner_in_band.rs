@@ -181,3 +181,120 @@ fn a_round_whose_contact_crosses_a_seam_inside_its_band_takes_the_closed_form() 
         "took {taken}, the closed form {want}"
     );
 }
+
+/// Two oblique boxes fused, three of their edges rounded at 0.257, one of
+/// them only 0.224 long. On the second box's bottom the outline set back
+/// by the rounds crosses itself: one round's contact line runs across
+/// another's. The sheet route reads that outline and declines, and the
+/// request is refused by name before a solid is assembled, not by the
+/// final check of a solid with a folded face.
+#[test]
+fn a_face_whose_set_back_outline_crosses_itself_is_refused_by_name() {
+    let mut m = Model::new();
+    let boxed = |m: &mut Model, at: Point, z: Vector, x: Vector, size: (f64, f64, f64)| {
+        let frame = Frame::new(
+            at,
+            Direction::new(z, T).unwrap(),
+            Direction::new(x, T).unwrap(),
+            T,
+        )
+        .unwrap();
+        ogeom_algo::make_box(m, frame, size, T).unwrap().shape
+    };
+    let first = boxed(
+        &mut m,
+        Point::new(
+            -1.797_191_048_037_889_7,
+            0.540_867_367_889_333_2,
+            0.101_637_846_009_747_35,
+        ),
+        Vector::new(
+            -0.670_896_248_963_529_6,
+            -0.501_984_210_255_070_2,
+            0.545_811_392_132_171_6,
+        ),
+        Vector::new(-0.0, 0.736_040_035_848_585_7, 0.676_938_007_226_668_3),
+        (
+            5.675_839_046_228_072,
+            2.805_144_445_176_986,
+            3.894_470_040_926_599,
+        ),
+    );
+    let second = boxed(
+        &mut m,
+        Point::new(
+            -1.214_573_779_480_389_7,
+            -1.958_748_578_580_662_9,
+            0.838_677_597_397_660_3,
+        ),
+        Vector::new(
+            -0.472_692_844_274_908_65,
+            -0.863_940_813_222_371,
+            0.173_688_647_354_871_58,
+        ),
+        Vector::new(
+            -0.881_227_255_009_340_4,
+            0.463_420_346_982_949_1,
+            -0.093_167_091_995_543_92,
+        ),
+        (
+            5.891_657_352_040_442_5,
+            4.108_105_707_492_225,
+            2.438_107_180_098_472,
+        ),
+    );
+    let fused = ogeom_bool::fuse(&mut m, &first, &second, T).unwrap().shape;
+    let edges = [
+        edge_between(
+            &m,
+            &fused,
+            Point::new(
+                -5.801_441_471_817_755,
+                0.453_396_308_523_778_44,
+                0.353_734_443_592_397_7,
+            ),
+            Point::new(
+                -5.933_640_039_330_137,
+                0.276_261_343_146_413_4,
+                0.389_346_064_278_419_45,
+            ),
+        ),
+        edge_between(
+            &m,
+            &fused,
+            Point::new(
+                -6.490_134_697_058_941_5,
+                4.037_520_526_984_119,
+                4.684_276_575_909_186,
+            ),
+            Point::new(
+                -3.877_349_354_900_443,
+                5.992_482_994_840_689,
+                2.558_630_461_254_004,
+            ),
+        ),
+        edge_between(
+            &m,
+            &fused,
+            Point::new(
+                -6.406_462_815_274_589,
+                0.771_565_315_806_562_5,
+                0.289_769_014_873_885_6,
+            ),
+            Point::new(
+                -7.558_938_632_882_413,
+                -1.334_814_984_091_013_3,
+                0.713_240_553_091_389_5,
+            ),
+        ),
+    ];
+    let refused = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 0.256_863_823_263_071_7)
+        .build(&mut m, &fused, T)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("builds no round of this kind"),
+        "refused otherwise: {refused}"
+    );
+}
