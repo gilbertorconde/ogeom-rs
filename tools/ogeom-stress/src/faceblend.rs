@@ -39,8 +39,11 @@
 //! built the right shape where one does. A shape built where no ball rolls
 //! is `wrong`, as is one off its envelope or its volume. Refusing a corner a
 //! ball does roll in is an honest `refused`, and its note says so. A
-//! marched run whose contact leaves a face over part of it may end in caps,
-//! which nothing here describes: there only `check` judges the result.
+//! marched run whose contact leaves a face over part of it, or into whose
+//! balls another face comes over part of it, may end in caps, which nothing
+//! here describes: there only `check` judges the result. So it does where
+//! whether a ball rolls is undecided, as either answer is taken there, and
+//! a round the kernel built may be capped.
 //! `fillet_faces` returns no solid, so its rounds are judged on the
 //! envelope alone.
 //!
@@ -147,11 +150,13 @@ enum Rolls {
     Yes,
     No(String),
     /// Not decided within the bounds' budget, or at a margin inside
-    /// [`TOUCH`]: either answer is taken.
+    /// [`TOUCH`]: either answer is taken, and what is built is judged as
+    /// a capped run's is.
     Unsure(String),
-    /// A contact leaves a face over part of a marched run: the round may
-    /// stop there in a cap, which no closed form here describes, so only
-    /// what `check` says of it is judged.
+    /// A contact leaves a face, or another face comes inside the balls,
+    /// over part of a marched run: the round may stop there in a cap, which
+    /// no closed form here describes, so only what `check` says of it is
+    /// judged.
     Capped(String),
 }
 
@@ -929,6 +934,11 @@ impl<'a> Lunes<'a> {
 /// by its planes the point is within twice the radius of the centre, so the
 /// gap moves with `t` at most the centre's speed and twice the radius times
 /// the planes' turn.
+///
+/// The run is read in stretches: a stretch the patch comes inside a ball
+/// over is blocked, and no box of it is halved further. Blocked over every
+/// stretch, no ball rolls; over some, the round may run on the others and
+/// stop in caps.
 fn patch_inside(patch: Patch, lunes: &Lunes, r: f64) -> Rolls {
     let (lu, lv) = patch.lipschitz();
     let lt = 2.0f64.mul_add(r * lunes.turn, lunes.spine.speed);
@@ -936,7 +946,7 @@ fn patch_inside(patch: Patch, lunes: &Lunes, r: f64) -> Rolls {
         return Rolls::Unsure("the contacts' directions meet along the run".into());
     }
     let mut stack: Vec<[f64; 6]> = Vec::new();
-    let (nu, nt) = (4, 96);
+    let (nu, nt) = (4, 96_u32);
     for i in 0..nu {
         for j in 0..nu {
             for k in 0..nt {
@@ -954,27 +964,51 @@ fn patch_inside(patch: Patch, lunes: &Lunes, r: f64) -> Rolls {
             }
         }
     }
+    // The deepest point found inside a ball over each stretch of the run,
+    // and a point found inside one by all but a touch anywhere.
+    let mut inside: Vec<Option<(f64, Point)>> = vec![None; nt as usize];
+    let mut touched: Option<Point> = None;
+    let stretch = |t: f64| {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a stretch index under the stretch count"
+        )]
+        let k = (t / TAU * f64::from(nt))
+            .floor()
+            .clamp(0.0, f64::from(nt - 1)) as usize;
+        k
+    };
     let mut budget = 3_000_000_u32;
     while let Some([u0, u1, v0, v1, t0, t1]) = stack.pop() {
-        budget -= 1;
-        if budget == 0 {
-            return Rolls::Unsure("a face's distance to the balls was not bounded".into());
-        }
         let (u, v, t) = (
             f64::midpoint(u0, u1),
             f64::midpoint(v0, v1),
             f64::midpoint(t0, t1),
         );
+        let k = stretch(t);
+        if inside[k].is_some() {
+            continue;
+        }
+        budget -= 1;
         let q = patch.at(u, v);
         let gap = lunes.gap(q, t, r);
+        if budget == 0 {
+            return Rolls::Unsure("a face's distance to the balls was not bounded".into());
+        }
         if gap < -TOUCH {
-            return Rolls::No(format!(
-                "another face stands {:.3e} inside a ball at ({:.6}, {:.6}, {:.6})",
-                -gap, q.x, q.y, q.z
-            ));
+            inside[k] = Some((-gap, q));
+            continue;
         }
         let (su, sv, st) = (lu * (u1 - u0), lv * (v1 - v0), lt * (t1 - t0));
-        if gap - (su + sv + st) / 2.0 >= -TOUCH {
+        let bound = (su + sv + st) / 2.0;
+        if gap - bound >= -TOUCH {
+            continue;
+        }
+        // A point inside by all but a touch, its box too small to tell
+        // which: no halving decides it, and either answer is taken.
+        if bound <= TOUCH * 1e-6 {
+            touched.get_or_insert(q);
             continue;
         }
         if su >= sv && su >= st {
@@ -988,7 +1022,30 @@ fn patch_inside(patch: Patch, lunes: &Lunes, r: f64) -> Rolls {
             stack.push([u0, u1, v0, v1, t, t1]);
         }
     }
-    Rolls::Yes
+    let blocked = inside.iter().flatten().count();
+    let Some((depth, q)) = inside
+        .iter()
+        .flatten()
+        .copied()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    else {
+        return touched.map_or(Rolls::Yes, |q| {
+            Rolls::Unsure(format!(
+                "another face touches a ball at ({:.6}, {:.6}, {:.6})",
+                q.x, q.y, q.z
+            ))
+        });
+    };
+    let why = format!(
+        "another face stands {depth:.3e} inside a ball at ({:.6}, {:.6}, {:.6}), over {blocked} \
+         of the run's {nt} stretches",
+        q.x, q.y, q.z
+    );
+    if blocked == inside.len() {
+        Rolls::No(why)
+    } else {
+        Rolls::Capped(why)
+    }
 }
 
 /// A face's reach in space: how far a contact stands inside it.
@@ -1613,7 +1670,7 @@ fn run_case(family: &str, rng: &mut Rng, described: &mut String) -> Verdict {
         if let Some(first) = sheet_problem(&diagnosis) {
             return Verdict::of(Outcome::Invalid, format!("{what}: invalid: {first}"));
         }
-        if let Rolls::Capped(_) = rolls {
+        if let Rolls::Capped(_) | Rolls::Unsure(_) = rolls {
             return Verdict::ok();
         }
         return match judge_faces(&scene.model, &built.shape, &balls, (sides, r), true, &what) {
@@ -1630,7 +1687,7 @@ fn run_case(family: &str, rng: &mut Rng, described: &mut String) -> Verdict {
             return v;
         }
     };
-    if let Rolls::Capped(_) = rolls {
+    if let Rolls::Capped(_) | Rolls::Unsure(_) = rolls {
         return Verdict::ok().read_from(&[("result", &m)]);
     }
     let doubt = match judge_faces(&scene.model, &shape, &balls, (sides, r), false, &what) {
@@ -3921,5 +3978,68 @@ mod tests {
         let got = m.corner_volume(&spine, [-1.0, -1.0], r).unwrap();
         let want = TAU * (radius - k * r) * (1.0 - PI / 4.0) * r * r;
         assert!((got - want).abs() < want * 1e-9, "{got} against {want}");
+    }
+
+    /// A face coming inside the balls over part of an upright drum's foot
+    /// leaves the round room on the rest, where it may stop in caps; one
+    /// inside them all the way round blocks it, and one clear of them lets
+    /// it be. A ball of radius 2 on a drum of radius 6 has its centre at
+    /// radius 8, height 2 above the foot, so (7, 0, 1) above it is inside
+    /// the lune of the ball at azimuth 0 and outside those of balls a
+    /// quarter turn away.
+    #[test]
+    fn a_face_inside_the_balls_over_part_of_the_run_caps_it() {
+        let (radius, r) = (6.0, 2.0);
+        let foot = Point::new(0.0, 0.0, 0.0);
+        let axis = Vector::new(0.0, 0.0, 1.0);
+        let (e, f) = (Vector::new(1.0, 0.0, 0.0), Vector::new(0.0, 1.0, 0.0));
+        let big = radius + r;
+        let spine = Spine {
+            at: Box::new(move |t: f64| foot + axis * r + (e * t.cos() + f * t.sin()) * big),
+            speed: big,
+        };
+        let supports = [
+            Surf::Cylinder {
+                at: foot,
+                axis,
+                radius,
+                inside: true,
+            },
+            Surf::Plane {
+                at: foot,
+                out: axis,
+            },
+        ];
+        let lunes = Lunes::new(&spine, supports, [1.0, 1.0], r);
+        let tab = Patch::Quad {
+            at: Point::new(6.9, -0.1, 0.9),
+            u: Vector::new(0.2, 0.0, 0.0),
+            v: Vector::new(0.0, 0.2, 0.0),
+        };
+        let got = patch_inside(tab, &lunes, r);
+        assert!(
+            matches!(got, Rolls::Capped(_)),
+            "a tab at one azimuth caps the run: {got:?}"
+        );
+        let ring = Patch::Disk {
+            centre: Point::new(0.0, 0.0, 1.0),
+            e1: e,
+            e2: f,
+            radius: 7.0,
+        };
+        let got = patch_inside(ring, &lunes, r);
+        assert!(
+            matches!(got, Rolls::No(_)),
+            "a disk reaching into every ball blocks it: {got:?}"
+        );
+        let far = Patch::Quad {
+            at: Point::new(20.0, 20.0, 20.0),
+            u: Vector::new(1.0, 0.0, 0.0),
+            v: Vector::new(0.0, 1.0, 0.0),
+        };
+        assert!(
+            matches!(patch_inside(far, &lunes, r), Rolls::Yes),
+            "a face clear of the balls lets the round be"
+        );
     }
 }
