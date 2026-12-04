@@ -495,10 +495,17 @@ pub(crate) fn general_fuse_as(
                     )?,
                 }
             };
-            let mut line = Vec::with_capacity(count + 1);
-            for i in 0..=count {
+            // Off a plane the chords' sag is read from the curve itself, at
+            // each chord's middle: two sections leaving a node along one
+            // tangent are told apart only where they stand further apart
+            // than their chords stray, and on a curved face that is the only
+            // measure of how far they stray.
+            let curved = !sag.is_finite();
+            let steps = if curved { count * 2 } else { count };
+            let mut line = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
                 #[allow(clippy::cast_precision_loss)]
-                let t = sub.0 + (sub.1 - sub.0) * i as f64 / count as f64;
+                let t = sub.0 + (sub.1 - sub.0) * i as f64 / steps as f64;
                 let tf = if section.closed { fold(t, domain) } else { t };
                 line.push(pcurve.point_at(tf, tol)?);
             }
@@ -506,6 +513,22 @@ pub(crate) fn general_fuse_as(
             // period. Unwrap it pointwise, then bring the whole strand
             // into the chart with one shift.
             unwrap_polyline(&mut line, &face.surface, tol);
+            let sag = if curved {
+                let strays = line
+                    .windows(3)
+                    .step_by(2)
+                    .map(|w| {
+                        let (chord, off) = (w[2] - w[0], w[1] - w[0]);
+                        let along = chord.dot(off) / chord.dot(chord).max(f64::MIN_POSITIVE);
+                        let foot = w[0] + chord * along.clamp(0.0, 1.0);
+                        foot.distance(w[1])
+                    })
+                    .fold(0.0_f64, f64::max);
+                line = line.into_iter().step_by(2).collect();
+                strays * 2.0
+            } else {
+                sag
+            };
             let trim = section_trim.get_or_insert_with(|| {
                 arrange::Trim::new(
                     strands
