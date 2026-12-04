@@ -137,6 +137,81 @@ pub struct FaceTrim<'m> {
     surface: &'m ogeom_geom::SurfaceGeometry,
     rings: Rings,
     deflection: Deflection,
+    /// Where the trim is one ring lying along the sides of its chart box
+    /// (a ball's or a whole drum side's window), that box.
+    window: Option<ChartWindow>,
+}
+
+/// A trim whose only ring lies along the four sides of its chart box,
+/// each of its points and each of its segments within `slack` of a side,
+/// with the box's middle inside it.
+#[derive(Debug, Clone, Copy)]
+struct ChartWindow {
+    low: Point2,
+    high: Point2,
+    slack: f64,
+}
+
+impl ChartWindow {
+    /// The window of `rings`, where they are one ring along their box's
+    /// sides to a billionth of the box's reach from the origin.
+    fn of(rings: &[Vec<Point2>]) -> Option<Self> {
+        let [ring] = rings else {
+            return None;
+        };
+        if ring.len() < 4 {
+            return None;
+        }
+        let (mut low, mut high) = (ring[0], ring[0]);
+        for q in ring {
+            low = Point2::new(low.x.min(q.x), low.y.min(q.y));
+            high = Point2::new(high.x.max(q.x), high.y.max(q.y));
+        }
+        let reach = low
+            .x
+            .abs()
+            .max(low.y.abs())
+            .max(high.x.abs())
+            .max(high.y.abs());
+        let slack = 1e-9 * (1.0 + reach);
+        if !(reach.is_finite() && high.x - low.x > 4.0 * slack && high.y - low.y > 4.0 * slack) {
+            return None;
+        }
+        // Each segment along one side: both its ends within the slack of
+        // that side, so every point of it is too.
+        let sides = |q: Point2| {
+            [
+                (q.x - low.x).abs() <= slack,
+                (q.x - high.x).abs() <= slack,
+                (q.y - low.y).abs() <= slack,
+                (q.y - high.y).abs() <= slack,
+            ]
+        };
+        let along = (0..ring.len()).all(|i| {
+            let (a, b) = (sides(ring[i]), sides(ring[(i + 1) % ring.len()]));
+            (0..4).any(|k| a[k] && b[k])
+        });
+        let middle = Point2::new(f64::midpoint(low.x, high.x), f64::midpoint(low.y, high.y));
+        (along && inside_boundary(rings, middle)).then_some(Self { low, high, slack })
+    }
+
+    /// Whether the chart point `p`, carried into the box's period, is
+    /// inside the trim and farther than `band` from its ring, as the
+    /// rings would say.
+    ///
+    /// Every point of the ring lies within the slack of a side, so a point
+    /// farther than the slack inside every side is joined to the box's
+    /// middle by a segment that meets no ring: inside as the middle is.
+    /// Its distance to the ring, in the band's scaled chart, is at least
+    /// its distance in from the nearest side less the slack, scaled; held
+    /// clear of the band's reach by a margin for rounding, so a point the
+    /// ring's own segments would put on the band's edge is left to them.
+    fn clearly_inside(&self, p: Point2, band: ChartBand) -> bool {
+        let du = (p.x - self.low.x).min(self.high.x - p.x) - self.slack;
+        let dv = (p.y - self.low.y).min(self.high.y - p.y) - self.slack;
+        let clear = band.reach.mul_add(1.0 + 1e-9, 1e-300);
+        du > 0.0 && dv > 0.0 && du * band.su > clear && dv * band.sv > clear
+    }
 }
 
 impl core::fmt::Debug for FaceTrim<'_> {
@@ -168,11 +243,16 @@ impl<'m> FaceTrim<'m> {
             ogeom_bail!(Dangling, "face refers to a surface not in this model");
         };
         let rings = Rings::of(model, face, surface, deflection, tol)?;
+        let window = match &rings {
+            Rings::All(all) => ChartWindow::of(all),
+            Rings::Open { .. } => None,
+        };
         Ok(Self {
             face,
             surface,
             rings,
             deflection,
+            window,
         })
     }
 
@@ -197,6 +277,9 @@ impl<'m> FaceTrim<'m> {
         reach: f64,
         tol: Tolerances,
     ) -> OgeomResult<Containment> {
+        if self.inside_window(at, reach, tol).is_some() {
+            return Ok(Containment::In);
+        }
         let folded = self.rings.fold(self.surface, Point2::new(at.0, at.1));
         self.holds_folded(model, folded, reach, tol)
     }
@@ -223,6 +306,10 @@ impl<'m> FaceTrim<'m> {
         reach: f64,
         tol: Tolerances,
     ) -> OgeomResult<(Containment, (f64, f64))> {
+        // In at the first place is the answer whatever the twin says.
+        if let Some(inside) = self.inside_window(at, reach, tol) {
+            return Ok((Containment::In, (inside.x, inside.y)));
+        }
         let folded = self.rings.fold(self.surface, Point2::new(at.0, at.1));
         let first = self.holds_folded(model, folded, reach, tol)?;
         if first == Containment::In {
@@ -246,6 +333,31 @@ impl<'m> FaceTrim<'m> {
         } else {
             (first, (folded.x, folded.y))
         })
+    }
+
+    /// The chart point `at` carried into the trim's chart box, where the
+    /// trim is that box's sides and the point stands inside the ring and
+    /// clear of its band: `In`, answered from the box alone.
+    ///
+    /// The box is the rings' extent, so the point folds there as
+    /// [`fold_toward_rings`] folds it, and inside the ring it stays: the
+    /// same chart place, which [`holds_folded`](Self::holds_folded) would
+    /// find `In`. `None` sends the point to the full test.
+    fn inside_window(&self, at: (f64, f64), reach: f64, tol: Tolerances) -> Option<Point2> {
+        let window = self.window.as_ref()?;
+        let folded = fold_into_extent(
+            self.surface,
+            Point2::new(at.0, at.1),
+            window.low,
+            window.high,
+        );
+        let band = parametric_band(
+            self.surface,
+            (folded.x, folded.y),
+            reach + self.deflection.chord,
+            tol,
+        );
+        window.clearly_inside(folded, band).then_some(folded)
     }
 
     /// Where the chart point `at`, already carried into the rings' period,
@@ -2256,16 +2368,14 @@ fn segment_distance_2d(p: Point2, a: Point2, b: Point2) -> f64 {
     p.distance(a + d * t)
 }
 
-/// Fold a chart point toward the rings' own window, one period at a time.
-///
-/// Projection and intersection answer parameters in a surface's principal
-/// range, but a face's trim may live in any window of a periodic chart: a
-/// band anchored where its rings happened to start. The trim tests compare
-/// against the rings, so the point folds to them, not the other way round.
-pub(crate) fn fold_toward_rings(
+/// The first step of [`fold_toward_rings`]: `at` carried a period at a
+/// time along each periodic parameter toward the rings' extent, from
+/// `low` to `high`.
+fn fold_into_extent(
     surface: &ogeom_geom::SurfaceGeometry,
-    rings: &[Vec<Point2>],
     mut at: Point2,
+    low: Point2,
+    high: Point2,
 ) -> Point2 {
     use ogeom_geom::Surface as _;
     // Whatever repeats: the canonical surfaces' angles, a whole turn of a
@@ -2289,30 +2399,43 @@ pub(crate) fn fold_toward_rings(
         }
         x
     };
-    if let Some(period) = u_period {
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for ring in rings {
-            for q in ring {
-                lo = lo.min(q.x);
-                hi = hi.max(q.x);
-            }
-        }
-        if lo.is_finite() {
-            at.x = fold(at.x, lo, hi, period);
-        }
+    if let Some(period) = u_period
+        && low.x.is_finite()
+    {
+        at.x = fold(at.x, low.x, high.x, period);
     }
-    if let Some(period) = v_period {
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for ring in rings {
-            for q in ring {
-                lo = lo.min(q.y);
-                hi = hi.max(q.y);
-            }
-        }
-        if lo.is_finite() {
-            at.y = fold(at.y, lo, hi, period);
-        }
+    if let Some(period) = v_period
+        && low.y.is_finite()
+    {
+        at.y = fold(at.y, low.y, high.y, period);
     }
+    at
+}
+
+/// Fold a chart point toward the rings' own window, one period at a time.
+///
+/// Projection and intersection answer parameters in a surface's principal
+/// range, but a face's trim may live in any window of a periodic chart: a
+/// band anchored where its rings happened to start. The trim tests compare
+/// against the rings, so the point folds to them, not the other way round.
+pub(crate) fn fold_toward_rings(
+    surface: &ogeom_geom::SurfaceGeometry,
+    rings: &[Vec<Point2>],
+    at: Point2,
+) -> Point2 {
+    use ogeom_geom::Surface as _;
+    let (mut low, mut high) = (
+        Point2::new(f64::INFINITY, f64::INFINITY),
+        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for q in rings.iter().flatten() {
+        low = Point2::new(low.x.min(q.x), low.y.min(q.y));
+        high = Point2::new(high.x.max(q.x), high.y.max(q.y));
+    }
+    let at = fold_into_extent(surface, at, low, high);
+    let ((ua, ub), (va, vb)) = surface.domain();
+    let u_period = (surface.is_periodic_u() && ub > ua).then_some(ub - ua);
+    let v_period = (surface.is_periodic_v() && vb > va).then_some(vb - va);
     // The window alone cannot say which side of a seam a point is on when
     // the seam runs diagonally round (a band opened along the widest gap
     // its mesh left): both a point and its copy a period over lie within
@@ -2322,18 +2445,6 @@ pub(crate) fn fold_toward_rings(
     // candidate, and one of them lies on the strip. The one inside is the
     // face's, the nearest first.
     if !inside_boundary(rings, at) {
-        let (low, high) = rings.iter().flatten().fold(
-            (
-                Point2::new(f64::INFINITY, f64::INFINITY),
-                Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-            ),
-            |(lo, hi), q| {
-                (
-                    Point2::new(lo.x.min(q.x), lo.y.min(q.y)),
-                    Point2::new(hi.x.max(q.x), hi.y.max(q.y)),
-                )
-            },
-        );
         // The whole periods that carry `x` into [lo, hi], and one further
         // either way, nearest first; none where the extent is not finite.
         let turns = |x: f64, lo: f64, hi: f64, period: f64| -> Vec<f64> {
@@ -3331,5 +3442,111 @@ mod tests {
             ..Deflection::default()
         };
         assert!(classify_in_solid(&model, &built.shape, Point::ORIGIN, bad, T).is_err());
+    }
+
+    /// A trim that is its chart box's sides answers every point as its rings
+    /// do, and in space at the same chart place: on a turned ball (one ring,
+    /// the chart window), a drum's side and a sphere's, against the same trim
+    /// with the box left out, over a grid across three periods each way, a
+    /// band of chart points hugging each side at the band's edge, and reaches
+    /// from nothing to a tenth.
+    #[test]
+    fn a_trim_that_is_its_chart_box_answers_as_its_rings_do() {
+        use ogeom_geom::{CircleCurve, Curve};
+        use ogeom_math::{Axis, Circle, Direction};
+        let mut model = Model::new();
+        let frame = Frame::new(Point::ORIGIN, -Direction::Y, Direction::X, T).unwrap();
+        let arc = Curve::Circle(CircleCurve::new(Circle::new(frame, 4.0, T).unwrap()));
+        let half = core::f64::consts::FRAC_PI_2;
+        let edge = crate::make_edge(&mut model, arc, (-half, half), T)
+            .unwrap()
+            .shape;
+        let axis = Axis {
+            location: Point::ORIGIN,
+            direction: Direction::Z,
+        };
+        let ball = crate::make_revolution(&mut model, &edge, axis, core::f64::consts::TAU, T)
+            .unwrap()
+            .shape;
+        let drum = crate::make_cylinder(&mut model, Frame::WORLD, 3.0, 5.0, T)
+            .unwrap()
+            .shape;
+        let sphere = crate::make_sphere(&mut model, Frame::WORLD, 2.0, T)
+            .unwrap()
+            .shape;
+        let mut faces = ogeom_topo::explore_unique(&model, &ball, ShapeType::Face).unwrap();
+        faces.extend(
+            ogeom_topo::explore_unique(&model, &drum, ShapeType::Face)
+                .unwrap()
+                .into_iter()
+                .filter(|f| {
+                    matches!(
+                        model.node(f).map(|n| n.data()),
+                        Some(NodeData::Face(d)) if matches!(
+                            model.geometry().surface(d.surface),
+                            Some(ogeom_geom::SurfaceGeometry::Cylinder(_))
+                        )
+                    )
+                }),
+        );
+        faces.extend(ogeom_topo::explore_unique(&model, &sphere, ShapeType::Face).unwrap());
+        let mut windows = 0;
+        let mut quick = 0_usize;
+        for face in &faces {
+            for chord in [0.1, 1e-3] {
+                let deflection = Deflection {
+                    chord,
+                    ..Deflection::default()
+                };
+                let trim = FaceTrim::of(&model, face, deflection, T).unwrap();
+                let Some(window) = trim.window else {
+                    continue;
+                };
+                windows += 1;
+                let full = FaceTrim {
+                    window: None,
+                    ..FaceTrim::of(&model, face, deflection, T).unwrap()
+                };
+                let (lo, hi) = (window.low, window.high);
+                let (w, h) = (hi.x - lo.x, hi.y - lo.y);
+                let mut points = Vec::new();
+                for i in 0..=90 {
+                    for j in 0..=90 {
+                        points.push((
+                            lo.x - w + 3.0 * w * f64::from(i) / 90.0,
+                            lo.y - h + 3.0 * h * f64::from(j) / 90.0,
+                        ));
+                    }
+                }
+                // Hugging each side, from well in to a hair out, where the
+                // band's edge falls.
+                for k in 0..=400 {
+                    let t = f64::from(k) / 400.0;
+                    for d in [1e-1, 3e-2, 1e-2, 3e-3, 1e-3, 1e-4, 1e-6, 0.0, -1e-6] {
+                        points.push((lo.x + d, lo.y + h * t));
+                        points.push((hi.x - d, lo.y + h * t));
+                        points.push((lo.x + w * t, lo.y + d));
+                        points.push((lo.x + w * t, hi.y - d));
+                    }
+                }
+                for reach in [0.0, 1e-7, 1e-3, 0.1] {
+                    for &at in &points {
+                        let fast = trim.holds(&model, at, reach, T).unwrap();
+                        let slow = full.holds(&model, at, reach, T).unwrap();
+                        assert_eq!(fast, slow, "{at:?} reach {reach}");
+                        let fast = trim.holds_in_space(&model, at, reach, T).unwrap();
+                        let slow = full.holds_in_space(&model, at, reach, T).unwrap();
+                        assert_eq!(fast, slow, "{at:?} reach {reach} in space");
+                        let folded =
+                            fold_into_extent(trim.surface, Point2::new(at.0, at.1), lo, hi);
+                        let band =
+                            parametric_band(trim.surface, at, reach + trim.deflection.chord, T);
+                        quick += usize::from(window.clearly_inside(folded, band));
+                    }
+                }
+            }
+        }
+        assert!(windows >= 4, "{windows} trims are their chart box");
+        assert!(quick > 10_000, "{quick} answered from the box");
     }
 }
