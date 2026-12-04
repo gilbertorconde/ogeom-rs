@@ -3049,6 +3049,18 @@ fn cut_along_rail(
              pieces covering it once"
         );
     }
+    // Each piece closed up before it is read: the sliver a cut across a seam
+    // leaves can be shorter than the parametric tolerance, too short to
+    // mesh. A piece that cannot be closed up is read as cut.
+    let mut closed: Vec<OgeomResult<(Shape, Vec<Shape>)>> = pieces
+        .iter()
+        .map(|piece| closed_up(model, piece, cut.clone(), tol))
+        .collect();
+    let read: Vec<Shape> = pieces
+        .iter()
+        .zip(&closed)
+        .map(|(piece, c)| c.as_ref().map_or_else(|_| piece.clone(), |c| c.0.clone()))
+        .collect();
     for scale in [1e-3, 1e-2, 5e-2] {
         let eps = a.magnitude() * scale;
         let deflection = ogeom_mesh::Deflection {
@@ -3057,17 +3069,18 @@ fn cut_along_rail(
         };
         let probe = project_on_surface(surface, at + away * eps, 32, tol)?.point;
         let mut holding = Vec::new();
-        for piece in &pieces {
+        for (k, piece) in read.iter().enumerate() {
             if ogeom_algo::classify_on_face(model, piece, probe, deflection, tol)?
                 == ogeom_algo::Containment::In
             {
-                holding.push(piece.clone());
+                holding.push(k);
             }
         }
-        let [piece] = holding.as_slice() else {
+        let [k] = holding.as_slice() else {
             continue;
         };
-        return closed_up(model, piece, cut, tol);
+        let k = *k;
+        return closed.swap_remove(k);
     }
     ogeom_bail!(
         Construction,
