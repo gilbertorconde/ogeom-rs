@@ -922,7 +922,7 @@ fn sampled<const D: usize, P>(
     };
     // The best fit so far, its error, and whether it was read densely.
     let mut best: Option<(KnotVector, Vec<[f64; D]>, f64, bool)> = None;
-    loop {
+    'refine: loop {
         let mut data = ts.iter().map(|t| at(*t)).collect::<OgeomResult<Vec<_>>>()?;
         if closed {
             data[ts.len() - 1] = data[0];
@@ -932,7 +932,7 @@ fn sampled<const D: usize, P>(
         // decides where to refine.
         let mut split: Vec<bool> = Vec::new();
         for interpolate in [false, true] {
-            let (knots, mut controls) = fit_family::<D>(
+            let solved = fit_family::<D>(
                 std::slice::from_ref(&data),
                 &ts,
                 degree,
@@ -941,7 +941,16 @@ fn sampled<const D: usize, P>(
                 interpolate,
                 &[],
                 false,
-            )?;
+            );
+            // Samples split down to a few parameter ulps apart (a trace
+            // leaving its end along a square root, its speed unbounded there)
+            // can leave the refined system singular. The rounds before were
+            // solved, and the best of them stands, its error as measured.
+            let (knots, mut controls) = match solved {
+                Ok(solved) => solved,
+                Err(_) if best.is_some() => break 'refine,
+                Err(e) => return Err(e),
+            };
             let Some(control) = controls.pop() else {
                 ogeom_bail!(NotDone, "the curve fit solved nothing");
             };
