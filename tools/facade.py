@@ -35,6 +35,7 @@ INTERNAL: set[str] = {
     # The upgrade's steps the healing and the many-operand union call.
     "ogeom_algo::merge_edges_at",
     "ogeom_algo::measure_edge",
+    "ogeom_algo::carrier_chart_map",
     # The core's steps the mesh conversion and the fitting reach from above.
     "ogeom_algo::check_wire",
     "ogeom_algo::edge_spanned_past",

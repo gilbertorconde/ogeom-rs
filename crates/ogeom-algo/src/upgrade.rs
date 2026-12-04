@@ -1398,6 +1398,22 @@ pub fn reduce_tolerances(model: &mut Model, shape: &Shape, tol: Tolerances) -> O
     Ok(shrunk)
 }
 
+/// The map taking `from`'s chart onto `to`'s where two surfaces stored
+/// unplaced are one cylinder, cone, sphere, torus or extrusion: `(flip,
+/// shift)`, a chart point `(u, v)` of `from` being `to`'s
+/// `(±u + shift.x, ±v + shift.y)`, each sign negative where its flip is
+/// set. Read off the frames exactly and measured over `window`, a box of
+/// `from`'s chart; `None` for any other pair.
+#[must_use]
+pub fn carrier_chart_map(
+    from: (SurfaceId, &SurfaceGeometry),
+    to: (SurfaceId, &SurfaceGeometry),
+    window: (Point2, Point2),
+    tol: Tolerances,
+) -> Option<((bool, bool), ogeom_math::Vector2)> {
+    curved::bare_chart_map(from, to, window, tol)
+}
+
 /// How far an edge's pcurves stand from its curve, or `None` where it has
 /// no curve or no pcurve to measure. Each lifted point is held to the
 /// curve's point at the same parameter where `paced` or where the edge

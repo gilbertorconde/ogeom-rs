@@ -124,7 +124,11 @@ pub struct SplitOptions {
     /// nowhere and is left out without being projected. Laid on the face,
     /// a curve carrying its own trace on the face's surface whose bound in
     /// the chart stands clear of the face's, every period's copy of it,
-    /// is known to miss and is left out without being traced.
+    /// is known to miss and is left out without being traced. A trace on
+    /// another cylinder, cone, sphere, torus or extrusion that is the
+    /// face's surface with its chart turned, run backwards or shifted (the
+    /// other half of a drum extruded from two arcs) is carried into the
+    /// face's chart first.
     pub skip_misses: bool,
 }
 
@@ -826,10 +830,14 @@ fn may_land(
 
 /// Whether `edge`'s own trace in the face's chart stands clear of the
 /// face's chart bound `window` and of every copy of it a period away: the
-/// pcurve it carries, over its whole range, on the face's surface `own`,
+/// pcurve it carries, over its whole range, on the face's surface `own`;
 /// or on `also` (the surface the face was copied from) where that surface
-/// places the trace's and the window's corners where the face's does.
-/// `false` where the edge carries no such trace.
+/// places the trace's and the window's corners where the face's does; or
+/// on another surface that is one cylinder, cone, sphere, torus or
+/// extrusion with `own`, its chart turned, run backwards or shifted
+/// ([`ogeom_algo::carrier_chart_map`]), carried into `own`'s chart by that
+/// map where every sample lifts there onto the edge's curve. `false` where
+/// the edge carries no such trace.
 ///
 /// The trace's bound is its samples' grown by the longest step between
 /// them, which a trace not doubling back within a step stays inside; the
@@ -847,15 +855,39 @@ fn chart_clear(
     if !(edge.location().is_identity() && data.same_parameter()) {
         return Ok(false);
     }
-    let Some(EdgeRepr::Curve3d { range, .. }) = data.curve3d() else {
+    let Some(EdgeRepr::Curve3d {
+        curve: curve3d,
+        range,
+        ..
+    }) = data.curve3d()
+    else {
         return Ok(false);
     };
-    let (on_own, found) = match data.pcurve_for(own.0, edge.location()) {
-        Some(found) => (true, found),
-        None => match also.and_then(|(id, _)| data.pcurve_for(id, edge.location())) {
-            Some(found) => (false, found),
-            None => return Ok(false),
-        },
+    // Where the trace was found: on `own`, on `also`, or on another
+    // surface that may be a twin of `own` with its chart turned.
+    enum Laid {
+        Own,
+        Also,
+        Twin(SurfaceId),
+    }
+    let found = data
+        .pcurve_for(own.0, edge.location())
+        .map(|f| (Laid::Own, f))
+        .or_else(|| {
+            also.and_then(|(id, _)| data.pcurve_for(id, edge.location()))
+                .map(|f| (Laid::Also, f))
+        })
+        .or_else(|| {
+            data.parametric_surfaces().into_iter().find_map(|id| {
+                if id == own.0 || also.is_some_and(|(a, _)| a == id) {
+                    return None;
+                }
+                data.pcurve_for(id, edge.location())
+                    .map(|f| (Laid::Twin(id), f))
+            })
+        });
+    let Some((laid, found)) = found else {
+        return Ok(false);
     };
     let EdgeRepr::PCurve {
         curve, range: r, ..
@@ -869,22 +901,58 @@ fn chart_clear(
     let Some(trace) = model.geometry().pcurve(*curve) else {
         return Ok(false);
     };
+    let at = |k: u32| (range.1 - range.0).mul_add(f64::from(k) / f64::from(STEPS), range.0);
     let mut points = Vec::with_capacity(STEPS as usize + 1);
     for k in 0..=STEPS {
-        let t = (range.1 - range.0).mul_add(f64::from(k) / f64::from(STEPS), range.0);
-        points.push(trace.point_at(t, tol)?);
+        points.push(trace.point_at(at(k), tol)?);
     }
     let step = points
         .windows(2)
         .map(|w| w[0].distance(w[1]))
         .fold(0.0, f64::max);
-    let (mut lo, mut hi) = (points[0], points[0]);
-    for p in &points {
-        lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
-        hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
-    }
+    let bound = |points: &[Point2]| {
+        let (mut lo, mut hi) = (points[0], points[0]);
+        for p in points {
+            lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
+        }
+        (lo, hi)
+    };
+    let (mut lo, mut hi) = bound(&points);
     let surface = own.1;
-    if !on_own {
+    if let Laid::Twin(id) = laid {
+        // The map runs each parameter one way or the other and shifts it,
+        // so the trace's steps keep their lengths in `own`'s chart. Each
+        // sample carried over must lift onto the edge's curve: the twin
+        // may be stored where its face is placed, not where the edge is.
+        let (Some(twin), Some(curve)) = (
+            model.geometry().surface(id),
+            model.geometry().curve(*curve3d),
+        ) else {
+            return Ok(false);
+        };
+        let Some(((flip_u, flip_v), shift)) =
+            ogeom_algo::carrier_chart_map((id, twin), own, (lo, hi), tol)
+        else {
+            return Ok(false);
+        };
+        for (k, p) in (0..=STEPS).zip(points.iter_mut()) {
+            *p = Point2::new(
+                if flip_u { -p.x } else { p.x } + shift.x,
+                if flip_v { -p.y } else { p.y } + shift.y,
+            );
+            let (Ok(on_curve), Ok(lifted)) =
+                (curve.point_at(at(k), tol), surface.point_at(p.x, p.y, tol))
+            else {
+                return Ok(false);
+            };
+            if on_curve.distance(lifted) > tol.confusion() {
+                return Ok(false);
+            }
+        }
+        (lo, hi) = bound(&points);
+    }
+    if let Laid::Also = laid {
         let Some((_, other)) = also else {
             return Ok(false);
         };
