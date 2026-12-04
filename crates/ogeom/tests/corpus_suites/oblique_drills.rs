@@ -3,8 +3,9 @@
 //! bores lie all but tangent inside the drill's wall. Each cut and common
 //! is valid, the two add up to the part, and the common matches the
 //! drill's share of the part's mesh as read. So does a drill lying in a
-//! thin plate's underside between the rounds at its ends, and one whose
-//! wall passes through a part's vertex tangent to a face there.
+//! thin plate's underside between the rounds at its ends, one whose wall
+//! passes through a part's vertex tangent to a face there, and one whose
+//! wall passes through the apex of a drill point's cone.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::core::Tolerances;
@@ -344,6 +345,56 @@ fn a_drill_whose_wall_passes_through_a_vertex_tangent_to_a_face_cuts() {
         Point::new(-493.005_376_318_797_3, 97.751_937_914_456_14, 5.0),
         Direction::new(Vector::new(1.0, 0.0, 0.0), T).unwrap(),
         Direction::new(Vector::new(0.0, 0.0, 1.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let drill = ogeom::algo::make_cylinder(model, frame, radius, length, T)
+        .unwrap()
+        .shape;
+    let cut = ogeom::boolean::cut(model, &part, &drill, T).unwrap().shape;
+    let common = ogeom::boolean::common(model, &part, &drill, T)
+        .unwrap()
+        .shape;
+    let rest = ogeom::boolean::cut(model, &drill, &part, T).unwrap().shape;
+    for result in [&cut, &common, &rest] {
+        assert!(ogeom::algo::check(model, result, T).unwrap().is_valid());
+    }
+    let (a, b, c) = (
+        volume(model, &cut),
+        volume(model, &common),
+        volume(model, &rest),
+    );
+    let bore = core::f64::consts::PI * radius * radius * length;
+    assert!(
+        (a + b - whole).abs() < whole * 1e-6,
+        "{a} + {b} against {whole}"
+    );
+    assert!(
+        (c + b - bore).abs() < bore * 1e-6,
+        "{c} + {b} against the drill's {bore}"
+    );
+}
+
+/// A drill along a part whose wall holds the axis of a blind hole's drill
+/// point, so it passes through the point's apex, tangent there to a plane
+/// through the axis. The section with the point's cone turns a corner at
+/// the apex, from one generator to another. Cut, common and the drill less
+/// the part are valid, and add up to the part and to the drill.
+#[test]
+fn a_drill_whose_wall_holds_a_drill_point_s_axis_cuts() {
+    let mut import = ogeom::io::read_step(&corpus("nist_ctc_01_asme1_rd.stp"), T).unwrap();
+    let solid = import.solids[0].clone();
+    let model = import.document.model_mut();
+    let part = ogeom::heal::reanchor_periodic_rings(model, &solid, T)
+        .unwrap()
+        .0
+        .shape;
+    let whole = volume(model, &part);
+    let (radius, length) = (79.970_759_277_877_26, 783.993_540_257_043_4);
+    let frame = Frame::new(
+        Point::new(30.0, -465.988_163_938_246_1, 54.970_759_277_877_264),
+        Direction::new(Vector::new(0.0, 1.0, 0.0), T).unwrap(),
+        Direction::new(Vector::new(0.0, 0.0, -1.0), T).unwrap(),
         T,
     )
     .unwrap();

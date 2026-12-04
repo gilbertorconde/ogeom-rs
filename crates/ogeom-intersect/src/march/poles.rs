@@ -41,6 +41,19 @@ pub fn chart_poles(surface: &SurfaceGeometry, tol: Tolerances) -> Vec<(usize, f6
     out
 }
 
+/// A cone's apex where its chart runs through it, as [`chart_poles`] lists
+/// a pole: the height that holds it and the point. The line of that height
+/// collapses to the apex as a pole's does, but with a nappe either side, so
+/// it is no bound of the chart and [`chart_poles`] does not list it.
+pub(super) fn interior_apex(surface: &SurfaceGeometry) -> Option<(usize, f64, Point)> {
+    let SurfaceGeometry::Cone(cone) = surface else {
+        return None;
+    };
+    let (_, (lo, hi)) = surface.domain();
+    let apex = cone.apex_height();
+    (lo < apex && apex < hi).then(|| (1, apex, cone.cone().apex()))
+}
+
 /// A surface's state at one of its chart's poles, on the curve leaving the
 /// pole along `leaving`: the pole's bound, and the free parameter whose
 /// line leaves the pole that way.
@@ -51,10 +64,14 @@ pub fn chart_poles(surface: &SurfaceGeometry, tol: Tolerances) -> Vec<(usize, f6
 /// the limit along it: the line of the free parameter whose derivative
 /// across the bound, turned into the domain, points along the curve. It is
 /// scanned over the free parameter's span and refined by golden section.
+///
+/// At a cone's apex inside its chart, the side to turn into is the nappe
+/// the curve lies on, the side of the apex `near` stands.
 fn pole_parameter(
     surface: &SurfaceGeometry,
     (k, bound): (usize, f64),
     leaving: Vector,
+    near: (f64, f64),
     tol: Tolerances,
 ) -> Option<(f64, f64)> {
     const SCAN: u32 = 72;
@@ -64,7 +81,13 @@ fn pole_parameter(
     } else {
         ((va, vb), (ua, ub))
     };
-    let inward = if (bound - hi).abs() <= (bound - lo).abs() {
+    let inward = if lo < bound && bound < hi {
+        if (if k == 0 { near.0 } else { near.1 }) < bound {
+            -1.0
+        } else {
+            1.0
+        }
+    } else if (bound - hi).abs() <= (bound - lo).abs() {
         -1.0
     } else {
         1.0
@@ -180,12 +203,17 @@ pub fn cut_at_poles(
         .flat_map(|(surface, first)| {
             chart_poles(surface, tol)
                 .into_iter()
+                .chain(interior_apex(surface))
                 .map(move |(k, bound, point)| (first, (k, bound), point))
         })
         .collect();
     if poles.is_empty() {
         return vec![branch];
     }
+    let apex = |first: usize, point: Point| {
+        interior_apex(if first == 0 { a } else { b })
+            .is_some_and(|(_, _, p)| p.distance(point) <= tol.confusion())
+    };
     let closed = branch.closed();
     let reach = reach.max(tol.confusion());
     let state = |i: usize| {
@@ -259,7 +287,13 @@ pub fn cut_at_poles(
                 .iter()
                 .find(|(f, _, p)| *f == first && p.distance(point) <= tol.confusion());
             let (u, v) = match own {
-                Some(&(_, bound, _)) => pole_parameter(surface, bound, leaving, tol)?,
+                Some(&(_, bound, _)) => pole_parameter(
+                    surface,
+                    bound,
+                    leaving,
+                    (guess[first], guess[first + 1]),
+                    tol,
+                )?,
                 None => {
                     ogeom_geom::project_on_surface_from(
                         surface,
@@ -442,7 +476,15 @@ pub fn cut_at_poles(
             }
             let point = run[end].0;
             let guess = run[inner].1;
-            let Some(tangent) = direction_at(point, guess) else {
+            // A section through a cone's apex turns there: no tangent plane
+            // holds the apex, and the piece leaves along the chord to its
+            // next sample, which lies along the generator it leaves on.
+            let tangent = if apex(0, point) || apex(2, point) {
+                (run[inner].0 - point).normalized(tol).ok()
+            } else {
+                direction_at(point, guess)
+            };
+            let Some(tangent) = tangent else {
                 return vec![branch];
             };
             let leaving = if tangent.dot(run[inner].0 - point) >= 0.0 {

@@ -380,7 +380,11 @@ fn lone_touches(
     b: &SurfaceGeometry,
     tol: Tolerances,
 ) -> Vec<Contact> {
-    let pair = SurfacePair { a, b };
+    let pair = SurfacePair {
+        a,
+        b,
+        nappes: [None; 2],
+    };
     let ends: Vec<(Point, [f64; 4])> = branches
         .iter()
         .filter(|branch| !branch.closed() && !branch.points.is_empty())
@@ -450,7 +454,11 @@ fn cut_at_edge_touches(
     b: &SurfaceGeometry,
     tol: Tolerances,
 ) -> Vec<Traced> {
-    let pair = SurfacePair { a, b };
+    let pair = SurfacePair {
+        a,
+        b,
+        nappes: [None; 2],
+    };
     let closed = branch.closed();
     let n = branch.points.len();
     if n < 3 {
