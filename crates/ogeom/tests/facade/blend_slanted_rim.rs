@@ -1,7 +1,8 @@
-//! Rounds along the rim of a drum cut by a slanted plane. The round's
-//! boolean meets the rim edge where a section leaves it at a shallow
-//! angle, over a stretch shorter than the reach of that angle, which
-//! closes onto the one point where the rim pierces the face across.
+//! Rounds along the rim of a drum cut by a slanted plane, and along the
+//! foot of a leaning drum, where the round's boolean meets an edge at a
+//! shallow angle: a section leaving the rim over a stretch shorter than
+//! the reach of that angle, which closes onto the one point where the rim
+//! pierces the face across, and a seat running beside a wall's split.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{PointDistance, make_box, make_cylinder, make_edge, volume_properties};
@@ -260,5 +261,195 @@ fn a_rim_round_on_a_steeply_slanted_drum_takes_its_section_along_the_rim() {
     assert!(
         taken > least && taken < most,
         "took {taken} of {sharp_volume}, against between {least} and {most}"
+    );
+}
+
+/// A drum of radius 2.95 cut by a plane tilted 6.5 degrees, its wall split
+/// 0.2018 below the rim, blended at 0.2277 between the wall below the
+/// split and the cap. The ball touches the wall between 0.2033 and 0.2547
+/// below the rim, so its contact runs just under the split for a stretch.
+/// There the round's fitted surface, tangent to the wall along its seat,
+/// bulges past the wall by a ten-thousandth and crosses it, a few
+/// thousandths off the seat; that crossing is the seat itself, and kept as
+/// a section of its own it left the round's pieces unsewn.
+///
+/// The round takes at most the corner's section at the sharpest angle the
+/// faces meet at along the whole rim, and at least the section at the
+/// bluntest along a circle the round's width inside the drum's.
+#[test]
+#[ignore = "heavy"]
+fn a_blend_whose_seat_runs_just_under_a_wall_split_takes_its_section() {
+    let mut model = Model::new();
+    let g = Frame::new(
+        Point::new(1.751926634907102, 1.2454364858456337, 1.5119683780145987),
+        Direction::new(
+            Vector::new(-0.6814302162327517, 0.42720720398699635, 0.5942616134890408),
+            T,
+        )
+        .unwrap(),
+        Direction::new(
+            Vector::new(
+                -0.7318830920338202,
+                -0.3977573748562509,
+                -0.5532957711228946,
+            ),
+            T,
+        )
+        .unwrap(),
+        T,
+    )
+    .unwrap();
+    let (radius, tilt, height): (f64, f64, f64) =
+        (2.9455303618840034, 0.1139591010454023, 7.447117243627305);
+    let n = Vector::new(-0.5940146227319196, 0.4763822599735384, 0.6482334227445845);
+    let p = Point::new(-1.7301726280469572, 3.4284595668527755, 4.548637250392998);
+    let ux = Vector::new(
+        1.8085449192538477e-17,
+        0.8058052138280937,
+        -0.5921806796641211,
+    );
+    let size = 23.229238691163317;
+    let drum = make_cylinder(&mut model, g, radius, height, T)
+        .unwrap()
+        .shape;
+    let uy = n.cross(ux);
+    let lid = Frame::new(
+        p - ux * (size / 2.0) - uy * (size / 2.0),
+        Direction::new(n, T).unwrap(),
+        Direction::new(ux, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let lid = make_box(&mut model, lid, (size, size, size), T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom::boolean::cut(&mut model, &drum, &lid, T)
+        .unwrap()
+        .shape;
+    let chord = Deflection::with_chord(2e-4).unwrap();
+    let sharp_volume = volume_properties(&model, &sharp, chord, T).unwrap().mass;
+    let wall_point = Point::new(2.3083341641274533, -0.22813002494508638, 4.050700642843538);
+    let wall = face_at(&model, &sharp, wall_point);
+    let split = split_by_plane(&mut model, &sharp, &wall, p - n * 0.20176661299539217, n);
+    let wall = face_at(&model, &split, wall_point);
+    let cap = face_at(&model, &split, p);
+    let r = 0.2276562887854328;
+    let blended = ogeom::fillet::blend_faces(&mut model, &split, &wall, &cap, r, T)
+        .expect("a ball rolls round the whole rim below the split");
+    assert!(
+        ogeom::algo::check(&model, &blended.shape, T)
+            .unwrap()
+            .is_valid()
+    );
+    let volume = volume_properties(&model, &blended.shape, chord, T)
+        .unwrap()
+        .mass;
+    let taken = sharp_volume - volume;
+    let right = std::f64::consts::FRAC_PI_2;
+    let most = corner_section(r, right - tilt) * std::f64::consts::TAU * radius / tilt.cos();
+    let least = corner_section(r, right + tilt) * std::f64::consts::TAU * (radius - r);
+    assert!(
+        taken > least && taken < most,
+        "took {taken} of {sharp_volume}, against between {least} and {most}"
+    );
+}
+
+/// A drum of radius 2.95 leaning 23.2 degrees, sunk into a block, its wall
+/// split 0.356 above the block's top, blended at 0.587 between the wall
+/// above the split and the top. The ball's seat on the wall dips below the
+/// split for a stretch, never more than five ten-thousandths, and meets it
+/// again: the wall between the two is a lens thinner than the band the
+/// boolean reads coincidence within, beside the seat, where the round
+/// leaves the wall tangentially and holds nothing beyond it.
+///
+/// The round fills the corner between the wall and the top, whose faces
+/// meet across the air at between a right angle less the lean and a right
+/// angle plus it. It adds at least the bluntest corner's section round the
+/// drum, and at most the sharpest's round the crease's ellipse widened by
+/// the round's reach across the top.
+#[test]
+#[ignore = "heavy"]
+fn a_blend_whose_seat_dips_under_a_wall_split_fills_its_section() {
+    let mut model = Model::new();
+    let g = Frame::new(
+        Point::new(1.44122297267967, 0.41681078986268894, -0.6588444133766647),
+        Direction::new(
+            Vector::new(0.035520983696246865, 0.5831296356021347, 0.8116021733582116),
+            T,
+        )
+        .unwrap(),
+        Direction::new(
+            Vector::new(
+                -0.9993689307344166,
+                0.020726418084460543,
+                0.02884711209353863,
+            ),
+            T,
+        )
+        .unwrap(),
+        T,
+    )
+    .unwrap();
+    let (side, base) = (23.706634814988035, 4.026247721892493);
+    let (radius, lean) = (2.951105802498006, 0.4053747740872019);
+    let (sunk, rise) = (1.5929050149300694, 5.180172125867482);
+    let foot = Point::new(-10.905207158747775, -7.061946692500477, 10.215806345905525);
+    let axis = Vector::new(-0.3588028057475259, 0.5812000587021584, 0.7303882791723255);
+    let e = Vector::new(
+        -0.9334133846199675,
+        -0.2234124935415033,
+        -0.28076023782199744,
+    );
+    let block = make_box(&mut model, g, (side, side, base), T)
+        .unwrap()
+        .shape;
+    let drum = Frame::new(
+        foot - axis * sunk,
+        Direction::new(axis, T).unwrap(),
+        Direction::new(e, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let drum = make_cylinder(&mut model, drum, radius, sunk + rise, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom::boolean::fuse(&mut model, &block, &drum, T)
+        .unwrap()
+        .shape;
+    let chord = Deflection::with_chord(2e-4).unwrap();
+    let sharp_volume = volume_properties(&model, &sharp, chord, T).unwrap().mass;
+    let wall_point = Point::new(-11.245816628284818, -6.478766355313993, 15.258304598104667);
+    let top_point = Point::new(0.39965553804777, 1.826577537817431, 3.334698923658247);
+    let up = g.z().vector();
+    let wall = face_at(&model, &sharp, wall_point);
+    let split = split_by_plane(
+        &mut model,
+        &sharp,
+        &wall,
+        foot + up * 0.35575563307643426,
+        up,
+    );
+    let wall = face_at(&model, &split, wall_point);
+    let top = face_at(&model, &split, top_point);
+    let r = 0.5866985210126209;
+    let blended = ogeom::fillet::blend_faces(&mut model, &split, &wall, &top, r, T)
+        .expect("a ball rolls round the whole foot above the split");
+    assert!(
+        ogeom::algo::check(&model, &blended.shape, T)
+            .unwrap()
+            .is_valid()
+    );
+    let volume = volume_properties(&model, &blended.shape, chord, T)
+        .unwrap()
+        .mass;
+    let added = volume - sharp_volume;
+    let right = std::f64::consts::FRAC_PI_2;
+    let reach = r / ((right - lean) / 2.0).tan();
+    let most =
+        corner_section(r, right - lean) * std::f64::consts::TAU * (radius / lean.cos() + reach);
+    let least = corner_section(r, right + lean) * std::f64::consts::TAU * radius;
+    assert!(
+        added > least && added < most,
+        "added {added} to {sharp_volume}, against between {least} and {most}"
     );
 }

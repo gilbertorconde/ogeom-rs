@@ -997,7 +997,8 @@ pub(crate) enum Thin {
     Disagree,
 }
 
-/// A thin planar piece read by the other solid's edges it is bounded by.
+/// A thin piece of a plane or a cylinder read by the other solid's edges it
+/// is bounded by.
 ///
 /// A piece whose area is at most the classification band times half its
 /// perimeter is on average narrower than the band, and no probe of it can
@@ -1009,12 +1010,15 @@ pub(crate) enum Thin {
 /// material on the left of its own rings about its outward normal. Beyond
 /// `g` the other solid's wedge at `E` answers: past a convex edge (where
 /// `h` turns away behind `g`) the plane beyond `g` is outside it, past a
-/// concave one inside. Neither answer depends on how thin the piece is.
+/// concave one inside. Where `h` leaves `g` tangentially, running back
+/// from `E` the way `g` does (a round's seat on the wall it is tangent
+/// to), the two close a cusp and nothing beyond `g` is inside. Neither
+/// answer depends on how thin the piece is.
 ///
 /// Only contact strands speak: a piece a section bounds is left to its
-/// probes, as is one beside an edge whose two faces run on tangentially,
-/// one it lies on `g`'s side of (a coincidence, which the partner reads),
-/// or one whose faces are not both gathered.
+/// probes, as is one beside an edge whose two faces run on tangentially
+/// away from each other, one it lies on `g`'s side of (a coincidence,
+/// which the partner reads), or one whose faces are not both gathered.
 pub(crate) fn thin_by_strands(
     face: &GFace,
     rings: &[Vec<Traversal<Tag>>],
@@ -1023,11 +1027,21 @@ pub(crate) fn thin_by_strands(
     theirs: &GSolid,
     tol: Tolerances,
 ) -> OgeomResult<Thin> {
-    if !matches!(face.surface, SurfaceGeometry::Plane(_)) {
-        return Ok(Thin::Wide);
-    }
-    // A plane's chart is its own frame, so lengths and areas in it are
-    // the plane's.
+    // A plane's chart is its own frame, so lengths and areas in it are the
+    // plane's. A cylinder's stretches area by one factor everywhere, the
+    // radius, and its lengths are measured on the rings lifted onto it.
+    let plane = match face.surface {
+        SurfaceGeometry::Plane(_) => true,
+        SurfaceGeometry::Cylinder(_) => false,
+        _ => return Ok(Thin::Wide),
+    };
+    let stretch = match outlines.first().and_then(|ring| ring.first()) {
+        Some(q) if !plane => {
+            let (du, dv) = face.surface.d1_at(q.x, q.y, tol)?;
+            du.cross(dv).magnitude()
+        }
+        _ => 1.0,
+    };
     let (mut area, mut perimeter) = (0.0, 0.0);
     for (k, ring) in outlines.iter().enumerate() {
         let n = ring.len();
@@ -1035,9 +1049,15 @@ pub(crate) fn thin_by_strands(
         for i in 0..n {
             let (a, b) = (ring[i], ring[(i + 1) % n]);
             twice += a.x * b.y - b.x * a.y;
-            perimeter += (b - a).magnitude();
+            perimeter += if plane {
+                (b - a).magnitude()
+            } else {
+                face.surface
+                    .point_at(a.x, a.y, tol)?
+                    .distance(face.surface.point_at(b.x, b.y, tol)?)
+            };
         }
-        area += if k == 0 { twice.abs() } else { -twice.abs() } / 2.0;
+        area += stretch * if k == 0 { twice.abs() } else { -twice.abs() } / 2.0;
     }
     if area > tol.confusion() * 1e4 * perimeter / 2.0 {
         return Ok(Thin::Wide);
@@ -1123,6 +1143,21 @@ pub(crate) fn beyond_edge(
     let ((into_g, normal_g), into_h) = match (along_this(into_a), along_this(into_b)) {
         (true, false) => ((into_a, normal_a), into_b),
         (false, true) => ((into_b, normal_b), into_a),
+        // Both faces run back from the edge along this one, the same way:
+        // a cusp. `g` is the one whose normal is this face's, up to its
+        // sense.
+        (true, true) if into_a.dot(into_b) > 0.0 => {
+            let on_this = |normal: ogeom_math::Vector| normal.cross(chart).magnitude();
+            let into_g = if on_this(normal_a) <= on_this(normal_b) {
+                into_a
+            } else {
+                into_b
+            };
+            if into_g.dot(left) > 0.0 {
+                return Ok(None);
+            }
+            return Ok(Some(PieceState::Out));
+        }
         _ => return Ok(None),
     };
     if into_g.dot(left) > 0.0 {
