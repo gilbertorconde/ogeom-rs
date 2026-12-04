@@ -135,7 +135,8 @@ const CONTACT_STATIONS: u32 = 16;
 ///
 /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where whether
 /// another face comes inside the ball between two stations cannot be told
-/// within the halvings allowed.
+/// within the halvings allowed, or where a curved face's round comes out
+/// as a boundary that encloses no volume.
 pub fn blend_faces(
     model: &mut Model,
     solid: &Shape,
@@ -148,7 +149,8 @@ pub fn blend_faces(
         ogeom_bail!(Construction, "a blend of radius {radius} rounds nothing");
     }
     if !(is_planar(model, a)? && is_planar(model, b)?) {
-        return curved_blend(model, solid, a, b, radius, tol);
+        let built = curved_blend(model, solid, a, b, radius, tol)?;
+        return bounding_material(model, built, tol);
     }
     let (plane_a, normal_a) = planar_face_of(model, a, tol)?;
     let (plane_b, normal_b) = planar_face_of(model, b, tol)?;
@@ -295,6 +297,25 @@ pub fn blend_faces(
         convex,
     };
     seated_fillet(model, solid, &seat, radius, None, &[], tol)
+}
+
+/// `built` where it encloses a volume, and a refusal where it does not.
+///
+/// The round's boolean meets the faces' edges where its seat runs tangent
+/// to them, and where it cannot sew a piece there it may keep a shell that
+/// closes yet bounds nothing (a wall piece collapsed onto the base it
+/// stands on, wound inward). That is no round of the solid.
+fn bounding_material(model: &Model, built: Built, tol: Tolerances) -> OgeomResult<Built> {
+    match ogeom_algo::volume_properties(model, &built.shape, ogeom_mesh::Deflection::default(), tol)
+    {
+        Ok(mass) if mass.mass > 0.0 => Ok(built),
+        Ok(_) | Err(ogeom_core::OgeomError::Construction(_)) => ogeom_bail!(
+            NotDone,
+            "the round's boolean kept a boundary that encloses no volume; the \
+             configuration is beyond what the blend currently resolves"
+        ),
+        Err(e) => Err(e),
+    }
 }
 
 /// Why a ball touching both faces rounds nothing: it reaches into another

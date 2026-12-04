@@ -1470,11 +1470,12 @@ pub(crate) fn fill(
                             // fitted section stays within reach of the edge
                             // for its reach over the sine of that angle past
                             // the piercing, while the face across the edge
-                            // meets the edge at the piercing itself. An end
-                            // moves only within its own half of the stretch:
-                            // on a stretch shorter than that reach both ends
-                            // find the same piercing, and moving the far end
-                            // there too would close the stretch to nothing.
+                            // meets the edge at the piercing itself. Both
+                            // ends are read from the stretch as placed. On a
+                            // stretch shorter than that reach both find the
+                            // one piercing: the section meets the edge there
+                            // only, at a point, shares no length with it, and
+                            // the stretch, closed to nothing, is dropped.
                             let placed = window;
                             for (k, end) in ends.iter().enumerate() {
                                 if end.is_some() {
@@ -1491,9 +1492,6 @@ pub(crate) fn fill(
                                 else {
                                     continue;
                                 };
-                                if (f - placed[k]).abs() >= (f - placed[1 - k]).abs() {
-                                    continue;
-                                }
                                 ogeom_core::diag!(
                                     Channel::Wire,
                                     "PAVE s{si}: side {side} edge {} stretch end {:.6} moves to where the edge pierces the face across, {f:.6}",
