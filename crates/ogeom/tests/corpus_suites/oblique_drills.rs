@@ -3,7 +3,8 @@
 //! bores lie all but tangent inside the drill's wall. Each cut and common
 //! is valid, the two add up to the part, and the common matches the
 //! drill's share of the part's mesh as read. So does a drill lying in a
-//! thin plate's underside between the rounds at its ends.
+//! thin plate's underside between the rounds at its ends, and one whose
+//! wall passes through a part's vertex tangent to a face there.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::core::Tolerances;
@@ -320,4 +321,55 @@ fn a_drill_lying_in_a_plate_s_underside_between_its_rounds_cuts() {
             "seam toward {x:?}: common {b} against {inside} measured on the mesh as read"
         );
     }
+}
+
+/// A drill along a part's length whose wall passes through a vertex of the
+/// part, tangent there to the plane of a face, so its section with a face
+/// meeting that one leaves its end along a square root: the trace's speed is
+/// unbounded there and refining its samples toward that end leaves the fit
+/// of its curve on the face singular. Cut, common and the drill less the
+/// part are valid, and add up to the part and to the drill.
+#[test]
+fn a_drill_whose_wall_passes_through_a_vertex_tangent_to_a_face_cuts() {
+    let mut import = ogeom::io::read_step(&corpus("nist_ctc_01_asme1_rd.stp"), T).unwrap();
+    let solid = import.solids[0].clone();
+    let model = import.document.model_mut();
+    let part = ogeom::heal::reanchor_periodic_rings(model, &solid, T)
+        .unwrap()
+        .0
+        .shape;
+    let whole = volume(model, &part);
+    let (radius, length) = (40.016_910_995_493_525, 986.010_752_637_594_6);
+    let frame = Frame::new(
+        Point::new(-493.005_376_318_797_3, 97.751_937_914_456_14, 5.0),
+        Direction::new(Vector::new(1.0, 0.0, 0.0), T).unwrap(),
+        Direction::new(Vector::new(0.0, 0.0, 1.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let drill = ogeom::algo::make_cylinder(model, frame, radius, length, T)
+        .unwrap()
+        .shape;
+    let cut = ogeom::boolean::cut(model, &part, &drill, T).unwrap().shape;
+    let common = ogeom::boolean::common(model, &part, &drill, T)
+        .unwrap()
+        .shape;
+    let rest = ogeom::boolean::cut(model, &drill, &part, T).unwrap().shape;
+    for result in [&cut, &common, &rest] {
+        assert!(ogeom::algo::check(model, result, T).unwrap().is_valid());
+    }
+    let (a, b, c) = (
+        volume(model, &cut),
+        volume(model, &common),
+        volume(model, &rest),
+    );
+    let bore = core::f64::consts::PI * radius * radius * length;
+    assert!(
+        (a + b - whole).abs() < whole * 1e-6,
+        "{a} + {b} against {whole}"
+    );
+    assert!(
+        (c + b - bore).abs() < bore * 1e-6,
+        "{c} + {b} against the drill's {bore}"
+    );
 }
