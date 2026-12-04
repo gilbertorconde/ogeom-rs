@@ -1,2 +1,0 @@
-- **Fixed: a face blend on a slanted rim no longer returns a solid that encloses nothing** (#1476).
-  - A `blend_faces` round on a drum cut by a slanted plane, its wall split just below the rim, returned a solid of two faces that bounds no volume, which `volume_properties` refused as wound inward. Its boolean had kept a lower wall piece collapsed onto the drum's base and lost the rest. A round of a curved face that comes out enclosing no volume is now refused by name ("the round's boolean kept a boundary that encloses no volume").
