@@ -1980,6 +1980,8 @@ pub(crate) fn fill(
             let mut bridges: Vec<(f64, f64, [Vec<usize>; 2])> = Vec::new();
             let mut kept_stops: Vec<f64> = Vec::new();
             let mut reseamed: Option<SectionRec> = None;
+            // Asked once, at the first piece inside both faces.
+            let mut lens: Option<Option<(EdgeKey, f64)>> = None;
             for (lo, hi) in candidates {
                 if hi - lo <= tol.parametric() {
                     continue;
@@ -2152,6 +2154,27 @@ pub(crate) fn fill(
                     Channel::Wire,
                     "PAVE s{si}: candidate ({lo:.6}, {hi:.6}) hugs {hugs:?}"
                 );
+                if held[0] && held[1] && !hugs[0] && !hugs[1] && !section.closed {
+                    if lens.is_none() {
+                        lens = Some(if section.tolerance > 0.0 {
+                            lens_within_edge(
+                                section,
+                                [&ga.faces[section.face_a], &gb.faces[section.face_b]],
+                                tol,
+                            )?
+                        } else {
+                            None
+                        });
+                    }
+                    if let Some(Some((node, standoff))) = lens {
+                        ogeom_core::diag!(
+                            Channel::Wire,
+                            "PAVE s{si}: candidate ({lo:.6}, {hi:.6}) on a section leaving edge {} and returning to it, its face {standoff:.2e} off the other across the lens: dropped",
+                            node.index()
+                        );
+                        continue;
+                    }
+                }
                 // Inside both faces the piece is a section of both. Hugging
                 // one face's own edge while that face's trim reads it out
                 // (by a hair, on the edge), it is still the other face's
@@ -3828,6 +3851,73 @@ pub(crate) fn coincide_as_stated(fa: &GFace, fb: &GFace, as_stated: bool, tol: T
         }
     }
     evidence >= EVIDENCE
+}
+
+/// The edge an open fitted section leaves and comes back to,
+/// where across the whole lens between the two the edge's face stands off
+/// the other face's surface by no more than the edge's own tolerance, and
+/// that standoff. A face meeting another tangentially along one of its
+/// own edges (a round's seat on the wall it is tangent to) crosses the
+/// other's surface wherever its fit bulges past it, a section a few
+/// thousandths off the edge for a stretch. The lens it cuts off is thinner
+/// than the edge is drawn: the faces meet along the edge itself, and the
+/// piece kept as a section splits each face into a sliver that no piece of
+/// the other closes against.
+fn lens_within_edge(
+    section: &SectionRec,
+    faces: [&GFace; 2],
+    tol: Tolerances,
+) -> OgeomResult<Option<(EdgeKey, f64)>> {
+    let (lo, hi) = section.curve.domain();
+    let ends = [
+        section.curve.point_at(lo, tol)?,
+        section.curve.point_at(hi, tol)?,
+    ];
+    let width = honest(section.tolerance, tol).max(tol.confusion() * 10.0);
+    for side in 0..2 {
+        let (own, across) = (faces[side], faces[1 - side]);
+        for e in &own.edges {
+            let (drawn, drange, _) = e.drawn();
+            let mut on_edge = true;
+            for end in ends {
+                if !e.bound.expanded(width).contains(end)
+                    || hug_distance(drawn, drange, end, tol)? > width
+                {
+                    on_edge = false;
+                    break;
+                }
+            }
+            if !on_edge {
+                continue;
+            }
+            // Asked across the lens at a few stations along the section: a
+            // point between the section and its foot on the edge, carried
+            // onto this face's surface, against the other face's surface.
+            let mut standoff = 0.0_f64;
+            let mut apart = 0.0_f64;
+            for k in 1..8 {
+                let t = lo + (hi - lo) * f64::from(k) / 8.0;
+                let at = section.curve.point_at(t, tol)?;
+                let foot = ogeom_algo::project_on_curve(drawn, at, 64, tol)?;
+                apart = apart.max(foot.distance);
+                for w in [0.25, 0.5, 0.75] {
+                    let between = at + (foot.point - at) * w;
+                    let on_own = ogeom_algo::project_on_surface(&own.surface, between, 24, tol)?;
+                    let off =
+                        ogeom_algo::project_on_surface(&across.surface, on_own.point, 24, tol)?;
+                    standoff = standoff.max(off.distance);
+                }
+                if standoff > e.tolerance {
+                    break;
+                }
+            }
+            // A section on the edge itself is a hug, asked elsewhere.
+            if standoff <= e.tolerance && apart > width {
+                return Ok(Some((e.node, standoff)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// How far off a partner's surface a probe of `face` may stand and still
