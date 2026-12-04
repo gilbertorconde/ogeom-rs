@@ -7,6 +7,7 @@ mod support;
 
 mod branch_points;
 mod bspline_boundary_pcurve;
+mod cone_apex;
 mod hard;
 mod instruments;
 mod plane_cone;

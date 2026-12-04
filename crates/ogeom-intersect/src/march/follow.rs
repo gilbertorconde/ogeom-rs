@@ -119,6 +119,20 @@ pub(crate) fn reversed(mut traced: Traced) -> Traced {
 pub(super) struct SurfacePair<'s> {
     pub(super) a: &'s SurfaceGeometry,
     pub(super) b: &'s SurfaceGeometry,
+    /// For a cone whose chart runs through its apex, the apex's height and
+    /// the side of it the walk started on: the far nappe is outside the
+    /// walk, which reaches it only through the apex.
+    pub(super) nappes: [Option<(f64, f64)>; 2],
+}
+
+impl SurfacePair<'_> {
+    /// Whether `x` stands on a cone's far nappe from the walk's start.
+    fn past_an_apex(&self, x: &[f64]) -> bool {
+        self.nappes
+            .iter()
+            .zip([1, 3])
+            .any(|(nappe, k)| nappe.is_some_and(|(apex, side)| (x[k] - apex) * side < 0.0))
+    }
 }
 
 impl crate::walk::Condition for SurfacePair<'_> {
@@ -173,7 +187,9 @@ impl crate::walk::Condition for SurfacePair<'_> {
     }
 
     fn outside(&self, x: &[f64], tol: Tolerances) -> bool {
-        outside(self.a, (x[0], x[1]), tol) || outside(self.b, (x[2], x[3]), tol)
+        outside(self.a, (x[0], x[1]), tol)
+            || outside(self.b, (x[2], x[3]), tol)
+            || self.past_an_apex(x)
     }
 
     fn near_edge(&self, x: &[f64]) -> bool {
@@ -232,13 +248,25 @@ pub(super) fn walk(
     options: Marching,
     tol: Tolerances,
 ) -> OgeomResult<Traced> {
-    let pair = SurfacePair { a, b };
     let start = [from.on_a.0, from.on_a.1, from.on_b.0, from.on_b.1];
+    let nappe = |surface: &SurfaceGeometry, v: f64| {
+        let (_, apex, _) = super::poles::interior_apex(surface)?;
+        (v != apex).then(|| (apex, (v - apex).signum()))
+    };
+    let pair = SurfacePair {
+        a,
+        b,
+        nappes: [nappe(a, start[1]), nappe(b, start[3])],
+    };
     let (mut walked, past) = crate::walk::walk_one_way_past(&pair, &start, sense, options, tol)?;
-    if walked.stopped == Stopped::LeftTheDomain
-        && !past.is_some_and(|past| end_at_touch(&pair, &mut walked, &past, tol))
-    {
-        land_on_edge(&pair, &mut walked, tol);
+    if walked.stopped == Stopped::LeftTheDomain {
+        match past {
+            Some(past) if pair.past_an_apex(&past.0) => {
+                land_on_apex(&pair, &mut walked, options, tol);
+            }
+            Some(past) if end_at_touch(&pair, &mut walked, &past, tol) => {}
+            _ => land_on_edge(&pair, &mut walked, tol),
+        }
     }
     Ok(Traced {
         on_a: walked.states.iter().map(|x| (x[0], x[1])).collect(),
@@ -246,6 +274,51 @@ pub(super) fn walk(
         points: walked.points,
         stopped: walked.stopped,
     })
+}
+
+/// End on a cone's apex a walk that stepped past it onto the far nappe.
+///
+/// Every curve on the cone from one nappe to the other passes through the
+/// apex, and a section through it turns a corner there, from one generator
+/// to another: stepping on along the other, the walk would turn back and
+/// bounce about the apex to the end of its budget. The section is cut at
+/// the apex (see [`super::cut_at_poles`]), so the walk ends there, the cone
+/// read at the apex's height, the other surface at the apex's foot, where
+/// the apex lies on it within the chord.
+fn land_on_apex(
+    pair: &SurfacePair<'_>,
+    walked: &mut crate::walk::Walked,
+    options: Marching,
+    tol: Tolerances,
+) {
+    let n = walked.points.len();
+    let Some(last) = walked.states.last().cloned() else {
+        return;
+    };
+    for (cone, other, first) in [(pair.a, pair.b, 0_usize), (pair.b, pair.a, 2)] {
+        let Some((_, height, apex)) = super::poles::interior_apex(cone) else {
+            continue;
+        };
+        if walked.points[n - 1].distance(apex) <= tol.confusion() {
+            return;
+        }
+        let o = 2 - first;
+        let Ok(foot) =
+            ogeom_geom::project_on_surface_from(other, apex, (last[o], last[o + 1]), tol)
+        else {
+            continue;
+        };
+        if foot.distance > options.chord.max(tol.confusion()) {
+            continue;
+        }
+        let mut state = last;
+        state[first + 1] = height;
+        state[o] = foot.parameters.0;
+        state[o + 1] = foot.parameters.1;
+        walked.states.push(state);
+        walked.points.push(apex);
+        return;
+    }
 }
 
 /// End a walk that left a surface's domain on the edge it left through.
