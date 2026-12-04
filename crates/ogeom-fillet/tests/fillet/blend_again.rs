@@ -488,3 +488,108 @@ fn a_round_between_separate_faces_caps_at_a_gap_between_read_stations() {
     // A gap several read stations wide, opened in its middle.
     left_out(0.05);
 }
+
+/// A cone fused on a block on a leaning frame, its foot rounded small; then
+/// the cone's wall and the block's top filleted as a sheet with a ball that
+/// swallows the round. The line of contact on the wall closes a full turn
+/// on a vertex a hair from where the cut ended it, so the edges moved onto
+/// that vertex must still meet it. Every point of the round is a ball's
+/// radius from the circle its centre runs on, in closed form: a height of
+/// the top plus the radius, and out from the wall by the radius.
+#[test]
+fn a_rounded_cone_foot_s_wall_and_top_fillet_as_a_sheet() {
+    let z = Vector::new(
+        0.271_109_633_654_859_6,
+        0.767_297_471_633_051_8,
+        -0.581_166_203_908_188_1,
+    );
+    let x = Vector::new(
+        -0.962_548_474_903_746_3,
+        0.216_115_595_071_239_12,
+        -0.163_690_204_433_485_95,
+    );
+    let o = Point::new(
+        0.381_692_980_580_586_2,
+        1.960_288_011_331_727,
+        0.852_621_420_625_979_5,
+    );
+    let (r0, r1, tall) = (
+        1.065_535_734_055_943,
+        0.662_745_599_771_242_6,
+        3.391_540_027_319_704_7,
+    );
+    let (w, d, base) = (
+        11.416_256_302_762_216,
+        11.478_295_904_503_957,
+        2.814_611_085_108_559_5,
+    );
+    let (rho, r) = (0.117_110_365_842_749_68, 0.429_675_197_905_101_95);
+    let mut m = Model::new();
+    let z = Direction::new(z, T).unwrap();
+    let x = Direction::new(x, T).unwrap();
+    let frame = Frame::new(o, z, x, T).unwrap();
+    let (zv, xv, yv) = (z.vector(), x.vector(), frame.y().vector());
+    let block_frame = Frame::new(o - xv * (w / 2.0) - yv * (d / 2.0), z, x, T).unwrap();
+    let block = ogeom_algo::make_box(&mut m, block_frame, (w, d, base), T)
+        .unwrap()
+        .shape;
+    let below = 0.3 * base;
+    let flare = (r0 - r1) / tall;
+    let foot = Frame::new(o + zv * (base - below), z, x, T).unwrap();
+    let cone = ogeom_algo::make_cone(&mut m, foot, r0 + flare * below, r1, tall + below, T)
+        .unwrap()
+        .shape;
+    let solid = ogeom_bool::fuse(&mut m, &block, &cone, T).unwrap().shape;
+    let mid = (r0 + r1) / 2.0;
+    // Off the seam, which the cone's chart starts on its frame's x.
+    let aside = xv * 2.0_f64.cos() + yv * 2.0_f64.sin();
+    let wall_at = |m: &Model, s: &Shape| {
+        face_at(
+            m,
+            s,
+            SurfaceKind::Cone,
+            o + zv * (base + tall / 2.0) + aside * mid,
+        )
+    };
+    let top_at = |m: &Model, s: &Shape| {
+        face_at(
+            m,
+            s,
+            SurfaceKind::Plane,
+            o + zv * base + aside * ((r0 + w / 2.0) / 2.0),
+        )
+    };
+    let (wall, top) = (wall_at(&m, &solid), top_at(&m, &solid));
+    let edges = rim(&m, &wall, &top);
+    assert!(!edges.is_empty());
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), rho)
+        .build(&mut m, &solid, T)
+        .unwrap()
+        .shape;
+    let (wall, top) = (wall_at(&m, &rounded), top_at(&m, &rounded));
+    let round = ogeom_fillet::fillet_faces(&mut m, &wall, &top, r, false, T)
+        .unwrap()
+        .shape;
+    // The ball's centre in the section: above the top by r, and r out from
+    // the wall's line through (r0, base) along (r1 - r0, tall).
+    let slant = (r0 - r1).hypot(tall);
+    let centre = (r0 + r * (slant - (r0 - r1)) / tall, base + r);
+    let mut worst = 0.0_f64;
+    let mut seen = 0;
+    for face in explore_unique(&m, &round, ShapeType::Face).unwrap() {
+        let mesh =
+            ogeom_mesh::triangulate_face(&m, &face, ogeom_mesh::Deflection::default(), T).unwrap();
+        for p in mesh.positions {
+            let h = (p - o).dot(zv);
+            let out = ((p - o) - zv * h).magnitude();
+            worst = worst.max(((out - centre.0).hypot(h - centre.1) - r).abs());
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "the round has no faces");
+    assert!(
+        worst < 1e-6,
+        "a point of the round is {worst:e} off the ball"
+    );
+}
