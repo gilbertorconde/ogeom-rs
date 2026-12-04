@@ -3883,6 +3883,7 @@ fn closed_up(
         }],
     )];
     let old_end = |v: &Shape| ends.iter().any(|e| e.is_same(v));
+    let mut moving = Vec::new();
     for other in explore_unique(model, piece, ShapeType::Edge)? {
         let forward = other.oriented(Orientation::Forward);
         if forward.is_same(edge) {
@@ -3900,9 +3901,25 @@ fn closed_up(
         if !a_moves && !b_moves {
             continue;
         }
+        moving.push((forward, a, b, a_moves));
+    }
+    // A moved edge keeps its curve, whose end lies within the old vertex's
+    // reach but may miss the new vertex by as much as the two vertices are
+    // apart; the new vertex is widened to take every such end in.
+    let fresh_at = vertex_point(model, &fresh)?;
+    let mut gap = 0.0_f64;
+    for (forward, _, _, a_moves) in &moving {
+        let (curve, range) = edge_curve(model, forward, tol)?;
+        let t = if *a_moves { range.0 } else { range.1 };
+        gap = gap.max(curve.point_at(t, tol)?.distance(fresh_at));
+    }
+    if gap > tol.confusion() {
+        model.widen(&fresh, Tolerance::new_in(gap, tol)?)?;
+    }
+    for (forward, a, b, a_moves) in moving {
         let (_, range) = edge_curve(model, &forward, tol)?;
         let from = if a_moves { fresh.clone() } else { a };
-        let to = if b_moves { fresh.clone() } else { b };
+        let to = if a_moves { b } else { fresh.clone() };
         let moved = piece_of(model, &forward, surface_id, range, &from, &to, tol)?;
         swap.push((forward, vec![moved]));
     }
