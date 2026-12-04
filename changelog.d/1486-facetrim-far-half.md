@@ -1,5 +1,0 @@
-- **Fixed: a face's trim no longer holds the far half of a surface that covers its points twice** (#1486).
-  - A half circle turned a whole turn about the axis through its centre is one face on a surface whose chart is periodic both ways, and the point at `(u, v)` is also at `(u + pi, pi - v)` with the opposite normal. `FaceTrim::holds` answered `In` on the far half, which the face does not cover.
-  - `FaceTrim::holds` now answers for the chart point itself, in any period copy. The new `FaceTrim::holds_in_space` asks about the point of space, tries both chart places, and returns the one the face covers.
-  - `face_curvature_at` and `FaceCurvatureProbe::at` read the face's own side everywhere. On the turned ball's 313 mesh vertices every reading now takes the face's normal, with or without a hint. Before, 193 of them (98 without a hint) took the opposite normal. At a pole the limit is now approached from the face's side.
-  - Curve hits, the blend seat and contact checks that project a point onto a face ask through `holds_in_space`, so their answers are unchanged.

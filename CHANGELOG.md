@@ -11,6 +11,60 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-04
+
+A patch release with no API break. A face's trim no longer answers In on
+the half of a doubly covering surface it does not cover, and a face blend
+on a slanted rim no longer returns a solid that encloses nothing. Rounds on
+pipe-and-branch creases build again at their earlier speed, and blends
+between separate curved faces are back to theirs. Sweeps take more
+multi-face profiles: helical sweeps checked pair by pair, and revolutions
+on both sides of the axis. Multisection pipes record history through holes
+and tangent joints, and read back with a mitred corner. Tangent chains tell
+apart vertices a sweep reused. `split_face_with` skips missing curves
+quickly on more surfaces. One default changes: `make_rib` now keeps the web
+on every side the solid closes.
+
+- **Fixed: rounds on a pipe-and-branch crease and on a steeply slanted rim build again instead of refusing after minutes** (#1503).
+  - Where a boolean's section leaves an edge at a shallow angle, both ends of the stretch it shares with the edge move to where the edge pierces the face across. On a stretch shorter than the reach of that angle, both ends land on the one piercing: the section meets the edge there only, and the stretch is dropped. The fix for #1476 had kept such a stretch instead, which left the round's pieces unsewn, and the blend engine refused only after trying each of its fallbacks. Five rounds of this kind build again (`blend_faces` on a pipe with a branch at a shallow angle, the input rounds of such creases, and a rim round on a drum cut 30 degrees off square), in 2.4 to 23 s where they refused after 29 to 400 s. #1476's slanted rim now refuses by name, as above, and the refusal of the same family's slanted/51 case takes 8.1 s again instead of 4.2 s.
+
+- **Fixed: `split_face_with` skips curves laid past a face on a turned twin of their surface quickly** (#1494).
+  - With `skip_misses` and `Projection::OnFace`, the early out from #1473 only read a curve's pcurve on the face's own surface or on the surface it was copied from. A drum extruded from two arcs on two circles stands on two cylinders that are one surface with charts half a turn apart. A sheet's curves carry pcurves on one half's cylinder only, so on the other half every curve that missed was traced in full.
+  - A pcurve on a cylinder, cone, sphere, torus or extrusion that is the face's surface with its chart turned, run backwards or shifted is now carried into the face's chart by that exact map. Every sample is checked to lift onto the edge's curve, then the same clearance test applies. Splitting the back half with two squares that miss now costs 0.98x the split along the two landing squares alone, down from 1.33x. The pieces are the same.
+
+- **Fixed: a face's trim no longer holds the far half of a surface that covers its points twice** (#1486).
+  - A half circle turned a whole turn about the axis through its centre is one face on a surface whose chart is periodic both ways, and the point at `(u, v)` is also at `(u + pi, pi - v)` with the opposite normal. `FaceTrim::holds` answered `In` on the far half, which the face does not cover.
+  - `FaceTrim::holds` now answers for the chart point itself, in any period copy. The new `FaceTrim::holds_in_space` asks about the point of space, tries both chart places, and returns the one the face covers.
+  - `face_curvature_at` and `FaceCurvatureProbe::at` read the face's own side everywhere. On the turned ball's 313 mesh vertices every reading now takes the face's normal, with or without a hint. Before, 193 of them (98 without a hint) took the opposite normal. At a pole the limit is now approached from the face's side.
+  - Curve hits, the blend seat and contact checks that project a point onto a face ask through `holds_in_space`, so their answers are unchanged.
+
+- **Fixed: blends between separate curved faces are back to their earlier speed** (#1478).
+  - Since #1433 the seat of a blend between separate faces reads every station along a stretch a face's boundary comes near. Each read placed the point against the face's trim and drew the trim again each time, which made curved cases 2x to 11x slower.
+  - Each face's trim is now drawn once per seat and every read is placed against it. The same stations are read and each gets the same answer, so the narrow-gap rounds from #1419 and #1433 are unchanged.
+
+- **Fixed: a face blend on a slanted rim no longer returns a solid that encloses nothing** (#1476).
+  - A `blend_faces` round on a drum cut by a slanted plane, its wall split just below the rim, returned a solid of two faces that bounds no volume, which `volume_properties` refused as wound inward. Its boolean had kept a lower wall piece collapsed onto the drum's base and lost the rest. A round of a curved face that comes out enclosing no volume is now refused by name ("the round's boolean kept a boundary that encloses no volume").
+
+- **Faster: `split_face_with` skips curves laid on the surface past the face quickly** (#1473). With `skip_misses` and `Projection::OnFace`, a curve carrying its own trace in the face's chart (the pcurve `SurfaceSheet::chart_edges` hangs on every edge it makes) whose bound stands clear of the face's chart bound, and of every period's copy of it, is listed as missed without being traced. Results are unchanged; a curve that encloses the face or lands on it in another period's copy is still traced.
+
+- **Added: `FaceCurvatureProbe::with_reach`** (#1472). The probe skips the global projection where the foot refined from the hint is within the confusion distance of the point. Mesh vertices rounded to `f32` stand farther off than that, so each paid a global projection as well. Telling the probe that the points lie on the face within a reach keeps any hint foot within that reach. Readings change only where the surface comes back within the reach somewhere other than near the hint's foot. Without `with_reach`, answers are unchanged.
+
+- **Fixed: a pipe through sections round a sharp corner of its spine now reads back from its native text** (#1467). The mitre face, where the legs' sections differ, kept a name whose provenance entry had been dropped, so `write` left that entity out and `read_into` refused the whole file. The face is now named afresh, derived from the first section, with the new role `sweep::roles::SWEEP_MITRE`.
+
+- **Changed: `make_revolution_until` takes a profile of several faces on both sides of the axis** (#1466). Each side's faces turn up to the limit as faces on one side do, and the two sides come back as separate solids in a compound: every point stops within half a turn, so neither side reaches the half-plane the other starts in. Faces on both sides were refused before.
+
+- **Changed: `make_helical_sweep` on a profile of several faces checks each pair of faces, not the profile's whole extent** (#1465). A profile spanning the pitch or more along the axis was refused even where its faces stand at different radii and never meet each other's turns. The sweep now refuses only where a face meets another one or more whole turns on (naming both faces), or meets its own turn as before.
+
+- **Changed: `make_rib` and `make_rib_with_web` keep the web on every side the solid closes** (#1459). Where the solid stopped the growth both ways (a rib between two plates, in the plane or along the normal), only the smaller web was kept; both are now kept and fused into one web reaching each plate. A way whose growth runs out past the solid is still dropped, so a rib the solid closes on one side only is unchanged.
+
+- **Changed: `make_revolution` takes a profile of several faces on both sides of the axis** (#1456). Each side's faces turn as a one-sided profile does; where the two sides' solids overlap (mirror images turned a full revolution, or bands of radius meeting over a common angle) every solid is fused into their union, and where they do not the two sides stay separate solids in a compound. Each profile edge generates the walls it turns that survive the union, so a wall both sides make is generated by the edges of both. `ogeom::algo::make_revolution` is now this function, from the sweeps crate (`ogeom_offset::make_revolution`); the one-sided form stays in the core crate.
+
+- **Fixed: `make_pipe_sections` keeps a wall per section edge down a spine whose edges meet tangent** (#1454). A tangent joint between two spine edges (a line into an arc, an arc into a line) was a station of each edge, so two rings stood on one place and the skin through them lost its order across the rings: a tapering section was refused at 1e-3 or fell back to one wall. The joint now carries one ring.
+
+- **Fixed: `make_pipe_sections` records history for sections with holes** (#1453). Each edge of the first section's outer loop generates the wall it sweeps and each edge of its `k`th hole the bore wall it sweeps, both with role `SWEEP_SIDE`; the start and end caps carry `SWEEP_BOTTOM` and `SWEEP_TOP`, derived from and generated by the first section, as for an unholed pipe. A hole whose walls fall back to one face has that face generated by every edge of the hole.
+
+- **Fixed: `tangent_chain_with` no longer joins a swept prism's top loop to its bottom loop** (#1447). The walk told vertices apart by node alone, so one vertex node placed twice, as a prism's top reuses its bottom's nodes moved up, read as one vertex: a top edge's chain took both loops, and with `through_cusps` a top side ran on into the parallel side below it. Vertices are now compared by node and location together. Ends at one vertex still meet however far apart their curves' end points stand.
+
 ## [0.23.1] - 2026-12-03
 
 The first published 0.23 release. Tag `v0.23.0` was pushed, but its release
@@ -16012,7 +16066,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.2...HEAD
+[0.23.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.21.0...v0.22.0
