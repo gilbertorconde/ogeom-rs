@@ -84,10 +84,10 @@ that does build.
   ball is refused at once ("the ball nearly fits the round already on
   this crease; change that round's radius instead"), because it touches
   the two faces only where the old round took them away. The old round's
-  radius is read from samples of it, and a fitted band's samples scatter
-  a little about the radius it was built at, so a ball counts as larger
-  only when it beats the mean read by more than that scatter. A ball
-  within it is refused the same way.
+  radius is read along its lines of contact with the two faces, which
+  scatter a little about the radius it was built at, so a ball counts as
+  larger only when it beats the mean read by more than that scatter. A
+  ball within it is refused the same way.
 - **`march_blend`** is the underlying marcher. It traces the contact circle
   and reports why it stopped (`BlendStop`). Use it to blend up to an
   obstruction on purpose.
