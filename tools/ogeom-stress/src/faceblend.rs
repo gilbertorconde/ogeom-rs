@@ -2426,14 +2426,17 @@ fn rod(rng: &mut Rng) -> Result<Scene, Verdict> {
             "rod wall",
         )
     };
-    let top_at = |model: &Model, solid: &Shape| {
+    // The top is probed halfway from where it starts, the crease or an old
+    // round's contact, to the block's edge.
+    let top_at = |model: &Model, solid: &Shape, from: f64| {
         find_face(
             model,
             solid,
-            place(&frame, (xv + width / 2.0) / 2.0, 0.0, length / 2.0),
+            place(&frame, (from + width / 2.0) / 2.0, 0.0, length / 2.0),
             "top",
         )
     };
+    let mut top_from = xv;
     let mut lo = [0.0, 0.0];
     let mut others = vec![Piece::Seg(
         P2::new(width / 2.0, 0.0),
@@ -2443,7 +2446,11 @@ fn rod(rng: &mut Rng) -> Result<Scene, Verdict> {
     let mut what = String::new();
     if rng.chance(0.5) {
         let rho = radius * rng.range(0.03, 0.5);
-        let edges = shared_edges(&model, &wall_at(&model, &solid)?, &top_at(&model, &solid)?);
+        let edges = shared_edges(
+            &model,
+            &wall_at(&model, &solid)?,
+            &top_at(&model, &solid, top_from)?,
+        );
         solid = built(
             "round",
             ogeom::fillet::BlendRequest::new()
@@ -2457,11 +2464,12 @@ fn rod(rng: &mut Rng) -> Result<Scene, Verdict> {
                 (wrap((t[0].y - yc).atan2(t[0].x) - theta_v)) * radius,
                 t[1].x - xv,
             ];
+            top_from = t[1].x;
             others.push(arc);
         }
         what = format!(", crease rounded {rho}");
     }
-    let faces = [wall_at(&model, &solid)?, top_at(&model, &solid)?];
+    let faces = [wall_at(&model, &solid)?, top_at(&model, &solid, top_from)?];
     let mut carriers = others.clone();
     carriers.push(Piece::Seg(P2::new(-width / 2.0, 0.0), v));
     carriers.push(Piece::Seg(
