@@ -234,3 +234,66 @@ fn a_ball_a_hair_narrower_than_a_rim_round_is_refused_by_name() {
         "{refused}"
     );
 }
+
+/// A pipe of radius 1.46 fused at a slant and off centre into one of
+/// radius 3.73, the closed crease between their walls rounded 0.0926;
+/// then the two walls blended with a ball 0.03% narrower. The crease
+/// round is a fitted band, so the radii read from samples of it scatter
+/// about the radius it was built at by more than the two radii differ.
+/// The ball is narrower than the round as asked for, so it touches the
+/// walls only where the round took them away: no ball of it rolls there,
+/// and the blend must refuse rather than build anything.
+#[test]
+#[ignore = "heavy"]
+fn a_ball_within_a_fitted_round_s_scatter_is_refused_by_name() {
+    let (r1, r2, rho) = (3.7323, 1.4619, 0.092_597_820_795_542_19);
+    let r = 0.092_571_279_384_322_84;
+    let (slant, off) = (12.472_f64.to_radians(), -0.2012);
+    let mut m = Model::new();
+    let reach = r1 + r2 + 4.0;
+    let big_frame = Frame::new(
+        Point::new(-reach, 0.0, 0.0),
+        Direction::X,
+        Direction::new(Vector::new(0.0, 0.0, -1.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let big = ogeom_algo::make_cylinder(&mut m, big_frame, r1, 2.0 * reach, T)
+        .unwrap()
+        .shape;
+    let (sin, cos) = slant.sin_cos();
+    let axis = Vector::new(sin, 0.0, cos);
+    let start = Point::new(0.0, off, 0.0);
+    let tall = r1 + 2.0 * r2 + 3.0;
+    let small_frame = Frame::new(
+        start,
+        Direction::new(axis, T).unwrap(),
+        Direction::new(Vector::new(-cos, 0.0, sin), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let small = ogeom_algo::make_cylinder(&mut m, small_frame, r2, tall, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::fuse(&mut m, &big, &small, T).unwrap().shape;
+    let on_big = Point::new(reach * 0.8, r1, 0.0);
+    let on_small = start + axis * (tall * 0.85) + Vector::new(0.0, r2, 0.0);
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, on_big);
+    let branch = face_at(&m, &sharp, SurfaceKind::Cylinder, on_small);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &branch), rho)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, on_big);
+    let branch = face_at(&m, &rounded, SurfaceKind::Cylinder, on_small);
+
+    let refused = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &branch, r, T)
+        .map(|built| built.shape)
+        .unwrap_err();
+
+    assert!(
+        refused.to_string().contains("nearly fits the round"),
+        "{refused}"
+    );
+}

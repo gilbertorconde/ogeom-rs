@@ -1,0 +1,3 @@
+- **Fixed: `blend_faces` refuses a ball a hair narrower than a fitted round on the crease** (#1536).
+  - The radius of the round already between the two faces is read from samples of it. A fitted band's samples scatter about the radius it was built at, and their mean could read below a ball that is in fact narrower, so the round was rebuilt where no ball of that radius rolls.
+  - A ball now counts as larger only past the mean by the samples' spread. One within it is refused by name, as a narrower ball is.

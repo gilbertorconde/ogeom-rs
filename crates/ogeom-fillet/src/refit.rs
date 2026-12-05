@@ -14,7 +14,10 @@
 //! corner is rounded at the new radius; where the old round cannot be
 //! removed, the blend goes on as it would without this. A smaller ball
 //! touches the two faces' surfaces only where the old round took them
-//! away, and is refused.
+//! away, and is refused. The round's radius is read from samples of it,
+//! which scatter where it is a fitted band, so a ball is taken as the
+//! larger only past the mean read by the samples' spread; one within it
+//! cannot be told from the old round and is refused as a smaller one is.
 
 use ogeom_algo::Built;
 use ogeom_core::{OgeomResult, Tolerances};
@@ -35,6 +38,10 @@ pub(crate) struct OldRound {
     pub(crate) faces: Vec<Shape>,
     /// Its radius, the mean of its sampled balls'.
     pub(crate) radius: f64,
+    /// How far apart its sampled balls' radii lie: a fitted band rides its
+    /// faces only within [`RIDE`], so its balls' radii scatter about the
+    /// one it was built at.
+    pub(crate) spread: f64,
     /// The largest turn of its arc at a sample, in radians.
     pub(crate) turn: f64,
     /// The area of its faces.
@@ -55,6 +62,13 @@ impl OldRound {
     pub(crate) fn unsettled(&self, radius: f64) -> bool {
         let depth = self.lune_depth(radius);
         self.area > 2.0 * depth * depth * crate::between::HUG_STOP
+    }
+
+    /// Whether a ball of `radius` may be no larger than this round: its
+    /// radius lies below the mean read, give or take the samples' spread.
+    /// Only a ball past that is known to be the larger.
+    pub(crate) fn not_larger(&self, radius: f64) -> bool {
+        radius < self.radius + self.spread
     }
 }
 
@@ -107,6 +121,7 @@ pub(crate) fn old_round(
         }
     }
     let (mut sum, mut count, mut turn) = (0.0, 0_u32, 0.0_f64);
+    let (mut least, mut most) = (f64::INFINITY, 0.0_f64);
     for face in &faces {
         let samples = crate::analyse::face_curvature_samples(model, face, DENSITY, tol)?;
         if samples.is_empty() {
@@ -150,6 +165,8 @@ pub(crate) fn old_round(
             }
             sum += t;
             count += 1;
+            least = least.min(t);
+            most = most.max(t);
         }
     }
     let old = sum / f64::from(count);
@@ -164,6 +181,7 @@ pub(crate) fn old_round(
     Ok(Some(OldRound {
         faces,
         radius: old,
+        spread: most - least,
         turn,
         area,
     }))
