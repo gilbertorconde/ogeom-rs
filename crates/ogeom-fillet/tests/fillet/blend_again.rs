@@ -733,3 +733,101 @@ fn a_leaning_drum_s_wall_and_top_fillet_trimmed_across_a_seam_sliver() {
         "a point of the round is {worst:e} off the ball"
     );
 }
+
+/// A pipe of radius 2.7818 and a branch of radius 1.4547 leaning 2.672
+/// degrees off square and standing 0.4897 off the pipe's axis, on a leaning
+/// frame, fused, the crease between them rounded at 0.16647, then the two
+/// walls blended at 0.17778. The larger ball's band takes in the round
+/// whole: the round's tangent lines lie a hundredth inside the ball's
+/// contact lines on both walls, within the boolean's loose width of them.
+/// The round taken in, the blend is the blend of the sharp crease, the same
+/// solid to within the volume reading's own error.
+#[test]
+#[ignore = "heavy"]
+fn a_tee_s_rounded_crease_blended_at_a_larger_radius_is_the_sharp_crease_s_blend() {
+    let g = Frame::new(
+        Point::new(
+            1.346_356_997_276_307_9,
+            0.855_535_922_076_257_7,
+            0.986_940_215_279_930_5,
+        ),
+        Direction::new(
+            Vector::new(
+                -0.262_582_944_709_024_6,
+                0.002_825_713_901_085_548_7,
+                -0.964_905_286_797_044_6,
+            ),
+            T,
+        )
+        .unwrap(),
+        Direction::new(
+            Vector::new(0.0, -0.999_995_712_005_542_6, -0.002_928_475_802_863_284_4),
+            T,
+        )
+        .unwrap(),
+        T,
+    )
+    .unwrap();
+    let (gx, gy, gz) = (g.x().vector(), g.y().vector(), g.z().vector());
+    let (r1, r2) = (2.781_845_564_179_982_4, 1.454_727_423_566_646_7);
+    let (sin, cos) = 0.046_638_944_455_853_06_f64.sin_cos();
+    let off = -0.489_671_731_171_362_37;
+    let reach = 8.236_572_987_746_63;
+    let tall = 8.555_988_979_121_233;
+    let mut m = Model::new();
+    let pipe_frame = Frame::new(
+        g.origin() - gx * reach,
+        g.x(),
+        Direction::new(-gz, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let pipe = ogeom_algo::make_cylinder(&mut m, pipe_frame, r1, 2.0 * reach, T)
+        .unwrap()
+        .shape;
+    let axis = gx * sin + gz * cos;
+    let start = g.origin() + gy * off;
+    let branch_frame = Frame::new(
+        start,
+        Direction::new(axis, T).unwrap(),
+        Direction::new(-(gx * cos - gz * sin), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let branch = ogeom_algo::make_cylinder(&mut m, branch_frame, r2, tall, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::fuse(&mut m, &pipe, &branch, T).unwrap().shape;
+    let on_pipe = g.origin() + gx * (reach * 0.8) + gy * r1;
+    let on_branch = start + axis * (tall * 0.85) + gy * r2;
+    let walls = |m: &Model, solid: &Shape| {
+        [
+            face_at(m, solid, SurfaceKind::Cylinder, on_pipe),
+            face_at(m, solid, SurfaceKind::Cylinder, on_branch),
+        ]
+    };
+    let [a, b] = walls(&m, &sharp);
+    let crease = rim(&m, &a, &b);
+    assert!(!crease.is_empty());
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(crease.iter().cloned(), 0.166_470_055_782_793_3)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let radius = 0.177_780_428_960_553_07;
+    let [a, b] = walls(&m, &rounded);
+    let again = ogeom_fillet::blend_faces(&mut m, &rounded, &a, &b, radius, T).unwrap();
+    assert!(ogeom_algo::check(&m, &again.shape, T).unwrap().is_valid());
+    let [a, b] = walls(&m, &sharp);
+    let once = ogeom_fillet::blend_faces(&mut m, &sharp, &a, &b, radius, T).unwrap();
+    let chord = ogeom_mesh::Deflection::with_chord(1e-4).unwrap();
+    let measure = |s: &Shape| ogeom_algo::volume_properties(&m, s, chord, T).unwrap().mass;
+    let (again, once) = (measure(&again.shape), measure(&once.shape));
+    // The fill the larger ball adds past the round's is a few thousandths
+    // of a cubic millimetre; a blend that kept the round, or lost a strip
+    // of a wall, misses by that.
+    assert!(
+        (again - once).abs() < 1e-7 * once,
+        "{again} blended again against {once} from the sharp crease"
+    );
+}
