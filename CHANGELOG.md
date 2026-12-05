@@ -11,6 +11,38 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.23.4] - 2026-12-05
+
+A patch release with no API break. Drills that a stress sweep found refusing
+now cut the part: through a round's tangent edge, along a bore rim's vertex,
+into a pocket's corner round and across a slot's corner. `blend_faces` again
+refuses by name a ball a hair narrower than a fitted round already on the
+crease, where 0.23.3 rebuilt the round wrongly.
+
+- **Fixed: `blend_faces` refuses a ball a hair narrower than a fitted round on the crease** (#1536).
+  - The radius of the round already between the two faces is read from samples of it. A fitted band's samples scatter about the radius it was built at, and their mean could read below a ball that is in fact narrower, so the round was rebuilt where no ball of that radius rolls.
+  - A ball now counts as larger only past the mean by the samples' spread. One within it is refused by name, as a narrower ball is.
+
+- **Fixed: a drill whose end cap crosses a round beside the round's tangent edge is cut by the part** (#1517).
+  - A line leaning out of a circle's or an ellipse's plane was met where it pierces that plane, and the gap between the two was read there. That overstates how close they pass: a round's tangent edge standing a micron off the round's drum passed the cap's section with the round a micron away, but was read as missing it by a micron and a tenth, past the edge's own tolerance. The boolean found no crossing there, dropped the round, and the cut refused.
+  - The closed-form line and conic intersection now reads each near miss where the two pass closest, the line's point the foot of the conic's.
+
+- **Fixed: a drill whose seam line passes through a bore rim's vertex is cut by the part** (#1517).
+  - On a periodic face the seam is drawn twice, once at each side of the chart. Where a chain of sections reached the seam at a vertex and went on from the seam's other copy to end inside the face, the arrangement pruned the dangling half on one copy but kept the half on the other, held there only by the two seam strands. That half split the face into two pieces of one side, and the edge between them took a third face.
+  - Once a section at a seam node's twin has been pruned, a section ending at that node where only the seam holds it is kept only while sections still meet the node and its twin twice between them. A section that merely ends on the seam, where another face runs along it, and sections crossing the seam keep their pieces as before.
+
+- **Fixed: a small drum crossing a large drum's wall is found whichever surface comes first** (#1517).
+  - The marcher seeds a section where the two surfaces' samplings cross, and solves onto both surfaces from the crossing's cells. Marched over a long drill's whole length, the drill's cells span millimetres and sag by tenths of a millimetre, so a section with a round of half a millimetre lies inside one of them. With the drill first, every solve from the cells' own parameters failed and the section was reported missing; with the round first, a few happened to succeed. A drill dipping into a shallow pocket lost its section with a round in the pocket's corner, and the drill less the part refused.
+  - A crossing whose solve fails from the cells now solves once more from where the guess stands on each surface.
+
+- **Fixed: a drill whose wall runs all but along a bore's rim from the rim's vertex is cut, taken in common and cut by the part** (#1517).
+  - Where a fitted section runs along a face's edge, that face reads the stretch as its edge and the face across takes the section as a hugging piece. Where an exact section of the edge's other face runs along the same line within 1e-4, the face across keeps the exact one instead. That exact piece still split its own face as a section, leaving a crescent there (1.1e-5 wide and 0.157 long in the case found) that the other two faces had closed to a line, and the kept pieces did not close.
+  - The piece that speaks for a hugging piece now hugs the same edge on its own face, when that face holds the edge and the piece runs within twice the fitted section's stated tolerance of the edge at five points along it. All three faces then read the crescent as one line. A sliver wider than the fitted section's doubt is real and keeps its split, as before.
+
+- **Fixed: a drill across a slot's corner keeps the sliver of its wall cut there** (#1517).
+  - On a cylinder's chart a radian runs the whole radius, so two ends a fraction of a millimetre apart in space can stand within one weld in the chart. A section piece whose own ends stood so had its weld held below its chart length only when that length was within the weld; a piece bowing a hair longer than the weld was not held, its two ends welded into one, and the sliver it bounded on the drill's wall was lost.
+  - A piece whose ends stand within the weld while it is longer now holds the weld below the span between its ends.
+
 ## [0.23.3] - 2026-12-05
 
 A patch release with no API break. It fixes what a stress sweep of 20 new
@@ -16116,7 +16148,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.3...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...HEAD
+[0.23.4]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.3...v0.23.4
 [0.23.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.2...v0.23.3
 [0.23.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.0...v0.23.1
