@@ -112,7 +112,7 @@ impl<T> Piece<'_, T> {
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a boundary
 /// strand dangles, or the graph yields no piece at all.
-pub(crate) fn assemble<'s, T: Clone>(
+pub(crate) fn assemble<'s, T: Clone + PartialEq>(
     strands: &'s [Strand<T>],
     places: &[usize],
     snap: f64,
@@ -340,7 +340,7 @@ struct Walk<'s, T> {
 /// # Errors
 ///
 /// As [`assemble`].
-fn walk<'s, T>(
+fn walk<'s, T: PartialEq>(
     strands: &'s [Strand<T>],
     snap: f64,
     holes: &[&[Point2]],
@@ -505,6 +505,18 @@ fn walk<'s, T>(
     // than two strands, and its going may leave its neighbours so, which
     // the queue takes up in turn. What goes is what peeling round after
     // round would take, and the survivors keep their order.
+    //
+    // A periodic face's seam is drawn twice, one copy at each side of the
+    // chart, as two boundary strands with one tag, and a node on one copy
+    // stands for the same point as its twin on the other. A chain of
+    // sections can reach the seam on one copy and go on from the other,
+    // and when the part beyond the seam dangles and goes, the part on this
+    // side is still held by the two seam strands. So once a section at a
+    // node's twin has gone, a section ending at that node, where only the
+    // seam holds it, is held only while sections still meet the node and
+    // its twin twice between them. A section that merely ends on the seam,
+    // where another face runs along it, has lost nothing at its twin and
+    // stays.
     {
         let mut degree = vec![0_usize; nodes.len()];
         let mut at_node: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
@@ -514,6 +526,49 @@ fn walk<'s, T>(
             at_node[*u].push(k);
             at_node[*v].push(k);
         }
+        // The seam's copies, pushed one after the other with one tag, and
+        // each node's twin across the seam. A node given two twins (where
+        // two seams meet) is left as it is.
+        let mut copy = vec![false; ends.len()];
+        let mut twin: Vec<Option<usize>> = vec![None; nodes.len()];
+        let mut clash = vec![false; nodes.len()];
+        for k in 1..ends.len() {
+            let (a, b) = (live[k - 1], live[k]);
+            if !(a.boundary && b.boundary && from[k] == from[k - 1] + 1 && a.tag == b.tag) {
+                continue;
+            }
+            copy[k - 1] = true;
+            copy[k] = true;
+            for (p, q) in [(ends[k - 1].0, ends[k].0), (ends[k - 1].1, ends[k].1)] {
+                if p == q {
+                    continue;
+                }
+                for (x, y) in [(p, q), (q, p)] {
+                    match twin[x] {
+                        Some(z) if z != y => clash[x] = true,
+                        _ => twin[x] = Some(y),
+                    }
+                }
+            }
+        }
+        let mut sections = vec![0_usize; nodes.len()];
+        let mut seam_only = vec![true; nodes.len()];
+        for (k, (u, v)) in ends.iter().enumerate() {
+            for n in [*u, *v] {
+                if live[k].boundary {
+                    seam_only[n] &= copy[k];
+                } else {
+                    sections[n] += 1;
+                }
+            }
+        }
+        let mut lost = vec![false; nodes.len()];
+        let loose = |n: usize, degree: &[usize], sections: &[usize], lost: &[bool]| -> bool {
+            let cut_off = twin[n]
+                .filter(|t| seam_only[n] && !clash[n] && lost[*t])
+                .is_some_and(|t| sections[n] + sections[t] < 2);
+            degree[n] < 2 || cut_off
+        };
         let mut gone = vec![false; ends.len()];
         let mut queue: std::collections::VecDeque<usize> =
             (0..nodes.len()).filter(|n| degree[*n] < 2).collect();
@@ -523,10 +578,15 @@ fn walk<'s, T>(
                     continue;
                 }
                 let (u, v) = ends[k];
-                if degree[u] >= 2 && degree[v] >= 2 {
+                let strand = live[k];
+                let held = if strand.boundary {
+                    degree[u] >= 2 && degree[v] >= 2
+                } else {
+                    !loose(u, &degree, &sections, &lost) && !loose(v, &degree, &sections, &lost)
+                };
+                if held {
                     continue;
                 }
-                let strand = live[k];
                 if strand.boundary {
                     ogeom_core::diag!(
                         Channel::Arrange,
@@ -545,8 +605,13 @@ fn walk<'s, T>(
                 gone[k] = true;
                 for end in [u, v] {
                     degree[end] -= 1;
-                    if degree[end] < 2 {
+                    sections[end] -= 1;
+                    lost[end] = true;
+                    if loose(end, &degree, &sections, &lost) {
                         queue.push_back(end);
+                    }
+                    if let Some(t) = twin[end] {
+                        queue.push_back(t);
                     }
                 }
             }
@@ -910,7 +975,7 @@ pub(crate) struct Lone<T> {
 /// The hole side of the one ring `strands` close, `places` their places
 /// among their face's strands; `None` where they do not close exactly one
 /// ring, every strand taking part, with a hole side.
-pub(crate) fn lone_ring<T: Clone>(
+pub(crate) fn lone_ring<T: Clone + PartialEq>(
     strands: &[Strand<T>],
     places: &[usize],
     snap: f64,
@@ -1713,7 +1778,10 @@ mod tests {
     use super::*;
 
     /// Every strand walked together, in its own place.
-    fn assemble<T: Clone>(strands: &[Strand<T>], snap: f64) -> OgeomResult<Vec<Piece<'_, T>>> {
+    fn assemble<T: Clone + PartialEq>(
+        strands: &[Strand<T>],
+        snap: f64,
+    ) -> OgeomResult<Vec<Piece<'_, T>>> {
         let places: Vec<usize> = (0..strands.len()).collect();
         super::assemble(strands, &places, snap, &[])
     }
@@ -2063,6 +2131,52 @@ mod tests {
         let pieces = assemble(&strands, 1e-7).unwrap();
         assert_eq!(pieces.len(), 1);
         assert!(pieces[0].rings[0].iter().all(|t| t.tag != 9));
+    }
+
+    /// A 2 by 2 chart of a periodic face whose seam is drawn at `x = 0`
+    /// and `x = 2`, each copy cut at `y = 1`, the copies of each part
+    /// pushed one after the other with one tag, and the bottom edge cut at
+    /// `x = 0.5` and `x = 1.5`.
+    fn seam_square() -> Vec<Strand<usize>> {
+        let boundary = |from: Point2, to: Point2, tag: usize| Strand {
+            polyline: vec![from, to],
+            tag,
+            boundary: true,
+            sag: f64::INFINITY,
+        };
+        let p = Point2::new;
+        vec![
+            boundary(p(0.0, 0.0), p(0.5, 0.0), 0),
+            boundary(p(0.5, 0.0), p(1.5, 0.0), 4),
+            boundary(p(1.5, 0.0), p(2.0, 0.0), 5),
+            boundary(p(2.0, 0.0), p(2.0, 1.0), 1),
+            boundary(p(0.0, 0.0), p(0.0, 1.0), 1),
+            boundary(p(2.0, 1.0), p(2.0, 2.0), 2),
+            boundary(p(0.0, 1.0), p(0.0, 2.0), 2),
+            boundary(p(2.0, 2.0), p(0.0, 2.0), 3),
+        ]
+    }
+
+    #[test]
+    fn a_section_dangling_beyond_the_seam_is_pruned_on_both_copies() {
+        // One chain from the bottom edge to a point inside the face,
+        // crossing the seam at y = 1: the part on the far copy dangles,
+        // so the part on the near copy goes with it.
+        let mut strands = seam_square();
+        strands.push(strand(Point2::new(1.5, 0.0), Point2::new(2.0, 1.0), 9));
+        strands.push(strand(Point2::new(0.0, 1.0), Point2::new(0.5, 1.5), 10));
+        let pieces = assemble(&strands, 1e-7).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert!(pieces[0].rings[0].iter().all(|t| t.tag < 9));
+    }
+
+    #[test]
+    fn a_section_crossing_the_seam_is_kept_on_both_copies() {
+        let mut strands = seam_square();
+        strands.push(strand(Point2::new(1.5, 0.0), Point2::new(2.0, 1.0), 9));
+        strands.push(strand(Point2::new(0.0, 1.0), Point2::new(0.5, 0.0), 10));
+        let pieces = assemble(&strands, 1e-7).unwrap();
+        assert_eq!(pieces.len(), 3);
     }
 
     #[test]
