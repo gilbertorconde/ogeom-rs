@@ -216,6 +216,55 @@ fn drills_along_a_round_s_tangent_line_into_the_corners_cut() {
     }
 }
 
+/// The same rounded box drilled along x by a drill whose highest line, its
+/// seam, runs along the tangent line of the round over the back face. At
+/// each end of that round the ball's arc along the drill touches the seam
+/// at the start of the arc's circle, where a crossing found a full turn on
+/// still ends the arc. The common is the rounded box's chord along x
+/// integrated over the drill's disc, as above.
+#[test]
+fn a_drill_seamed_along_a_round_s_tangent_line_cuts() {
+    let mut model = Model::new();
+    let block = make_box(&mut model, Frame::WORLD, (20.0, 14.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let edges = explore_unique(&model, &block, ShapeType::Edge).unwrap();
+    let part = ogeom::fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), 2.0)
+        .build(&mut model, &block, T)
+        .unwrap()
+        .shape;
+    let radius = 3.188_020_563_915_961;
+    let common = drill(
+        &mut model,
+        &part,
+        Point::new(-18.638_187_957_598_905, 14.0, 8.0 - radius),
+        (Vector::new(1.0, 0.0, 0.0), Vector::new(0.0, 0.0, 1.0)),
+        radius,
+        41.276_375_915_197_81,
+    );
+    // Across the disc, a runs along y and b along z. The drill's axis lies
+    // in the back face's plane, where the chord drops from 16 to nothing:
+    // the half disc inside is integrated as half the whole disc folded onto
+    // it, so the rule meets no jump.
+    let expected = 0.5
+        * across_disc(radius, |a, b| {
+            let (y, z) = (14.0 - a.abs(), 8.0 - radius + b);
+            let dy = (2.0 - y).max(y - 12.0).max(0.0);
+            let dz = (2.0 - z).max(z - 8.0).max(0.0);
+            let d2 = dy * dy + dz * dz;
+            if d2 >= 4.0 {
+                0.0
+            } else {
+                16.0 + 2.0 * (4.0 - d2).sqrt()
+            }
+        });
+    assert!(
+        (common - expected).abs() < expected * 1e-6,
+        "common {common} against {expected} integrated"
+    );
+}
+
 /// The same rounded box drilled along y by a drill whose circle on the
 /// front face passes through the point where the top round's tangent line
 /// ends at the corner, the corner ball touching the front face's plane

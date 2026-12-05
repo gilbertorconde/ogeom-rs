@@ -1,0 +1,3 @@
+- **Fixed: a drill whose seam runs along a rounded box's tangent line refuses with "the kept pieces did not close into a shell"** (#1538).
+  - Where a corner ball's arc touches the drill along that line, the arc becomes a contact strand on the drill, and its end must split the drill's seam. The arc lies on a circle, and its crossing with the seam can come back a full turn past the arc's range (at 2π for an arc starting at 0). That crossing was read as past the arc and dropped, so the seam was never split there, the contact's strand dangled, and the drill's face stayed whole.
+  - A crossing on a contact along a periodic curve is now brought onto the turn the contact covers before its end is judged.

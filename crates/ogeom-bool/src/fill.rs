@@ -3041,6 +3041,13 @@ pub(crate) fn fill(
                 {
                     continue;
                 }
+                // A contact on a circle can be met a turn off its range (at
+                // the full turn for a contact starting at the circle's
+                // origin), and is met at its end all the same.
+                let crossing = &ogeom_intersect::Crossing {
+                    on_a: onto_range(crossing.on_a, &contact.curve, contact.crange, tol),
+                    ..*crossing
+                };
                 // A contact ending on a target edge needs no split of its
                 // own there, but the edge does: the contact's strand ends
                 // on it, and an edge left whole leaves the strand dangling.
