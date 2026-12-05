@@ -90,7 +90,9 @@ pub(super) fn seeded(
             };
             crossed[i / 2] = true;
             let start = [cell_a.at.0, cell_a.at.1, cell_b.at.0, cell_b.at.1];
-            let Some(contact) = correct(a, b, start, guess, None, options.chord, tol) else {
+            let Some(contact) = correct(a, b, start, guess, None, options.chord, tol)
+                .or_else(|| from_feet(a, b, (cell_a, cell_b), guess, options.chord, tol))
+            else {
                 continue;
             };
             // A contact held on a chart's bound slides along it by its
@@ -183,6 +185,58 @@ pub(super) fn seeded(
         lying,
     })
 }
+
+/// A crossing of two cells corrected from where its guess stands on each
+/// surface, for a pair the cells' own parameters do not bring onto the
+/// section.
+///
+/// The guess lies on the cells' flat triangles, as far off each surface as
+/// its cell sags, and a cell's parameters stand anywhere in it: on a wide
+/// window over a large drum a cell sags by tenths of a millimetre and spans
+/// millimetres, and a small loop through a fine cell of the other surface
+/// lies wholly inside one such cell, far from where the solve starts. The
+/// feet of the guess on the two surfaces stand within the sags of the
+/// section, and the solve from them finds it.
+///
+/// Only a clear crossing is kept, the sine of the angle between the
+/// surfaces' normals there a quarter or more. Beside a tangency the cells' own solve is the
+/// judge: there the feet can land the solve on the touch itself, or on an
+/// arm the branching already reaches from it.
+fn from_feet(
+    a: &SurfaceGeometry,
+    b: &SurfaceGeometry,
+    (cell_a, cell_b): (&Cell, &Cell),
+    guess: Point,
+    within: f64,
+    tol: Tolerances,
+) -> Option<Contact> {
+    let on_a = ogeom_geom::project_on_surface_from(a, guess, cell_a.at, tol).ok()?;
+    let on_b = ogeom_geom::project_on_surface_from(b, guess, cell_b.at, tol).ok()?;
+    let start = [
+        on_a.parameters.0,
+        on_a.parameters.1,
+        on_b.parameters.0,
+        on_b.parameters.1,
+    ];
+    let contact = correct(
+        a,
+        b,
+        start,
+        on_a.point.midpoint(on_b.point),
+        None,
+        within,
+        tol,
+    )?;
+    let normals = (
+        normal_at(a, contact.on_a, tol)?,
+        normal_at(b, contact.on_b, tol)?,
+    );
+    (normals.0.cross(normals.1).magnitude() >= CLEAR).then_some(contact)
+}
+
+/// The sine of the angle between two surfaces' normals at a crossing that
+/// [`from_feet`] keeps.
+const CLEAR: f64 = 0.25;
 
 /// How many times a cell's sag the surface is allowed to bow from the
 /// cell when deciding whether two cells could touch: the sag is measured

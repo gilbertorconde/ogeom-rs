@@ -2406,3 +2406,111 @@ fn a_drum_pressed_into_a_cone_along_a_ruling_crosses_it_only_measurably() {
         }
     }
 }
+
+/// A drum of 80 walked over its whole turn and a long run, against a drum
+/// of half a millimetre standing across it just inside its wall, each
+/// held to the windows a boolean marches them over. The large drum's cells
+/// sag by tenths of a millimetre and span millimetres, so the small loop
+/// lies inside one of them and every crossing of the two samplings is
+/// guessed on that cell's flat triangle, well inside the large drum. Both
+/// orders find the section, and find the same one.
+#[test]
+fn a_small_drum_across_a_large_one_s_wall_is_found_in_either_order() {
+    let large: SurfaceGeometry = CylinderSurface::new(
+        Cylinder::new(
+            Frame::new(
+                Point::new(0.0, 0.0, -264.95),
+                Direction::new(Vector::Z, T).unwrap(),
+                Direction::new(Vector::Y, T).unwrap(),
+                T,
+            )
+            .unwrap(),
+            80.185,
+            T,
+        )
+        .unwrap(),
+        (0.0, 423.46),
+    )
+    .unwrap()
+    .into();
+    let small: SurfaceGeometry = CylinderSurface::new(
+        Cylinder::new(
+            Frame::new(
+                Point::new(3.7565, 79.55, 0.0),
+                Direction::new(Vector::Y, T).unwrap(),
+                Direction::new(Vector::Z, T).unwrap(),
+                T,
+            )
+            .unwrap(),
+            0.54,
+            T,
+        )
+        .unwrap(),
+        (0.0, 0.635),
+    )
+    .unwrap()
+    .into();
+    let turn = core::f64::consts::TAU;
+    let windows = (
+        ((-turn / 4.0, turn * 1.25), (-105.865, 529.325)),
+        ((3.285, turn + 0.6), (-0.159, 0.794)),
+    );
+    let options = IntersectOptions {
+        tolerance: 5e-7,
+        marching: Marching {
+            chord: 5e-7,
+            ..Marching::default()
+        },
+    };
+    let ends = |met: SurfaceIntersection| -> Vec<Point> {
+        let SurfaceIntersection::Along(sections) = met else {
+            panic!("the drums cross, got {met:?}");
+        };
+        let mut ends = Vec::new();
+        for section in &sections {
+            let (lo, hi) = section.curve.domain();
+            for i in 0..=8 {
+                let p = section
+                    .curve
+                    .point_at(lo + (hi - lo) * f64::from(i) / 8.0, T)
+                    .unwrap();
+                let off_large = p.x.hypot(p.y) - 80.185;
+                let off_small = (p.x - 3.7565).hypot(p.z) - 0.54;
+                let near = section.tolerance + T.confusion();
+                assert!(
+                    off_large.abs() <= near && off_small.abs() <= near,
+                    "{p:?} is off the large drum by {off_large:e} or the small by {off_small:e}"
+                );
+            }
+            ends.extend([lo, hi].map(|t| section.curve.point_at(t, T).unwrap()));
+        }
+        ends
+    };
+    let large_first = ends(
+        intersect_surfaces_within(
+            &large,
+            &small,
+            (Some(windows.0), Some(windows.1)),
+            options,
+            T,
+        )
+        .unwrap(),
+    );
+    let small_first = ends(
+        intersect_surfaces_within(
+            &small,
+            &large,
+            (Some(windows.1), Some(windows.0)),
+            options,
+            T,
+        )
+        .unwrap(),
+    );
+    assert_eq!(large_first.len(), small_first.len());
+    for p in &large_first {
+        assert!(
+            small_first.iter().any(|q| q.distance(*p) <= 1e-6),
+            "{p:?} ends the large drum's section only"
+        );
+    }
+}

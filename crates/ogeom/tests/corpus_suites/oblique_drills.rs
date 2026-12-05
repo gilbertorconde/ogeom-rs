@@ -432,6 +432,62 @@ fn a_drill_whose_wall_passes_through_a_vertex_tangent_to_a_face_cuts() {
     );
 }
 
+/// A drill tangent along its seam to the face a shallow pocket opens in,
+/// whose wall dips into the pocket and crosses a round of half a millimetre
+/// in one of its corners. Marched over the drill's whole length, the
+/// drill's samples are millimetres wide and sag by tenths of a millimetre,
+/// so the round's section with it lies inside one of them. Cut, common and
+/// the drill less the part are valid, and add up to the part and to the
+/// drill.
+#[test]
+fn a_drill_dipping_into_a_pocket_meets_a_small_round_in_its_corner() {
+    let mut import = ogeom::io::read_step(&corpus("nist_ctc_03_asme1_rc.stp"), T).unwrap();
+    let solid = import.solids[0].clone();
+    let model = import.document.model_mut();
+    let part = ogeom::heal::reanchor_periodic_rings(model, &solid, T)
+        .unwrap()
+        .0
+        .shape;
+    let whole = volume(model, &part);
+    let (radius, length) = (80.184_965_491_162_83, 423.455_464_859_076_3);
+    let frame = Frame::new(
+        Point::new(
+            -224.549_999_999_999_93,
+            354.459_834_508_837_1,
+            -201.285_125_345_752_85,
+        ),
+        Direction::new(Vector::new(0.0, 0.0, 1.0), T).unwrap(),
+        Direction::new(Vector::new(0.0, 1.0, 0.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let drill = ogeom::algo::make_cylinder(model, frame, radius, length, T)
+        .unwrap()
+        .shape;
+    let cut = ogeom::boolean::cut(model, &part, &drill, T).unwrap().shape;
+    let common = ogeom::boolean::common(model, &part, &drill, T)
+        .unwrap()
+        .shape;
+    let rest = ogeom::boolean::cut(model, &drill, &part, T).unwrap().shape;
+    for result in [&cut, &common, &rest] {
+        assert!(ogeom::algo::check(model, result, T).unwrap().is_valid());
+    }
+    let (a, b, c) = (
+        volume(model, &cut),
+        volume(model, &common),
+        volume(model, &rest),
+    );
+    let bore = core::f64::consts::PI * radius * radius * length;
+    assert!(
+        (a + b - whole).abs() < whole * 1e-6,
+        "{a} + {b} against {whole}"
+    );
+    assert!(
+        (c + b - bore).abs() < bore * 1e-6,
+        "{c} + {b} against the drill's {bore}"
+    );
+}
+
 /// A drill along a part whose wall holds the axis of a blind hole's drill
 /// point, so it passes through the point's apex, tangent there to a plane
 /// through the axis. The section with the point's cone turns a corner at
