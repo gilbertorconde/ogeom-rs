@@ -43,6 +43,7 @@ mod curved;
 mod cusp_sides;
 mod defeatured;
 mod fallback;
+pub(crate) use fallback::remembering;
 mod far_edge;
 mod fits;
 pub(crate) mod flat_faces;

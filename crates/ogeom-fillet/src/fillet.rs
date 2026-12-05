@@ -1217,6 +1217,16 @@ fn rounds_by_engine_unplaced(
     edges: &[(Shape, f64)],
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
+    crate::engine::remembering(|| rounds_by_engine_unplaced_routes(model, solid, edges, tol))
+}
+
+/// The routes [`rounds_by_engine_unplaced`] tries, in turn.
+fn rounds_by_engine_unplaced_routes(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
     if let Some(built) = rounds_by_engine_routes(model, solid, edges, tol)? {
         return Ok(Some(built));
     }
