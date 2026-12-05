@@ -232,6 +232,12 @@ fn line_conic_3d(
         }
         let point = origin + along * t;
         let s = conic_parameter(conic, point, tol)?;
+        let (s, t, point) = if lean.abs() > tol.angular() {
+            nearest_on_line((centre, u, v), (origin, along), (s, t), (lo, hi), tol)
+                .unwrap_or((s, t, point))
+        } else {
+            (s, t, point)
+        };
         let s = c_lo + (s - c_lo).rem_euclid(tau);
         if s > c_hi + tol.parametric() {
             continue;
@@ -259,6 +265,59 @@ fn line_conic_3d(
         crossings,
         overlaps: Vec::new(),
     })
+}
+
+/// The pair of points where a conic and a line leaning out of its plane
+/// pass closest, from the conic's parameter `s` near them: the conic's
+/// parameter, the line's, and the line's point.
+///
+/// Where the line pierces the conic's plane is not where the two pass
+/// closest: read there, the miss takes in the line's run along the conic
+/// as well as its distance from it. A line along a cylinder's axis a
+/// micron off its drum passes the cylinder's section with an oblique plane
+/// a micron away, and misses it by more where it pierces that plane.
+///
+/// Newton's method on half the squared distance from the conic's point to
+/// the line, `|r|^2 / 2` with `r` the part of `P(s) - o` square to the
+/// line, read from `o`, the line's point at `t`, so that nothing
+/// cancels; the line's point is then the foot of the conic's. `None`
+/// where it does not settle on a pair as near inside the line's range.
+fn nearest_on_line(
+    (centre, u, v): (Point, ogeom_math::Vector, ogeom_math::Vector),
+    (origin, along): (Point, ogeom_math::Vector),
+    (s, t): (f64, f64),
+    line_range: (f64, f64),
+    tol: Tolerances,
+) -> Option<(f64, f64, Point)> {
+    let near = origin + along * t;
+    let at = |s: f64| centre + u * s.cos() + v * s.sin();
+    let square = |w: ogeom_math::Vector| w - along * w.dot(along);
+    let start = square(at(s) - near).magnitude();
+    let mut s1 = s;
+    for _ in 0..16 {
+        let (sin, cos) = s1.sin_cos();
+        let r = square(at(s1) - near);
+        let d1 = v * cos - u * sin;
+        let d2 = -(u * cos + v * sin);
+        let bend = square(d1).dot(square(d1)) + r.dot(d2);
+        if bend <= 0.0 {
+            return None;
+        }
+        let step = (r.dot(d1) / bend).clamp(-0.1, 0.1);
+        s1 -= step;
+        if step.abs() <= tol.parametric() * 1e-3 {
+            break;
+        }
+    }
+    let end = square(at(s1) - near).magnitude();
+    if !end.is_finite() || end > start {
+        return None;
+    }
+    let t1 = t + (at(s1) - near).dot(along);
+    if t1 < line_range.0 - tol.parametric() || t1 > line_range.1 + tol.parametric() {
+        return None;
+    }
+    Some((s1, t1, origin + along * t1))
 }
 
 /// Where a point lies along a circle or ellipse, by projection.

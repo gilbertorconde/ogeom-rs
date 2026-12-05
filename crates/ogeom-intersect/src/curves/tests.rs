@@ -766,6 +766,53 @@ fn lines_meet_circles_and_ellipses_in_closed_form() {
     );
 }
 
+/// A line beside a cylinder, along its axis and a micron off its drum,
+/// passes the cylinder's section with an oblique plane a micron away. The
+/// plane leans so that where the line pierces it, it stands three microns
+/// from the section, and a crossing read there would be missed at a gap
+/// of two. Either order of the pair finds the one crossing, at the micron,
+/// with its two points that micron apart square to the line.
+#[test]
+fn a_line_leaning_out_of_a_conic_s_plane_meets_it_where_they_pass_closest() {
+    use ogeom_geom::EllipseCurve;
+    use ogeom_math::{Direction, Ellipse, Vector};
+    // The cylinder x^2 + z^2 = 4 about y, cut by the plane through the
+    // y axis' normal (3, -1, 0): the ellipse (2 cos s, 6 cos s, 2 sin s).
+    let frame = Frame::new(
+        Point::ORIGIN,
+        Direction::new(Vector::new(3.0, -1.0, 0.0), T).unwrap(),
+        Direction::new(Vector::new(1.0, 3.0, 0.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let ellipse: Curve =
+        EllipseCurve::new(Ellipse::new(frame, 2.0 * 10.0_f64.sqrt(), 2.0, T).unwrap()).into();
+    let off = 1e-6;
+    let line: Curve = LineCurve::segment(
+        Point::new(2.0 + off, 0.0, 0.0),
+        Point::new(2.0 + off, 12.0, 0.0),
+        T,
+    )
+    .unwrap()
+    .into();
+    let options = CurveCurveOptions {
+        gap: 2e-6,
+        ..CurveCurveOptions::default()
+    };
+    for (a, b, line_first) in [(&ellipse, &line, false), (&line, &ellipse, true)] {
+        let found = intersect_curves(a, b, options, T).unwrap();
+        assert_eq!(found.crossings.len(), 1, "{found:?}");
+        let hit = found.crossings[0];
+        assert!((hit.gap - off).abs() < 1e-12, "gap {}", hit.gap);
+        let p = a.point_at(hit.on_a, T).unwrap();
+        let q = b.point_at(hit.on_b, T).unwrap();
+        let (on_line, on_ellipse) = if line_first { (p, q) } else { (q, p) };
+        assert!((on_line.y - 6.0).abs() < 1e-9, "{on_line:?}");
+        assert!((on_ellipse.y - 6.0).abs() < 1e-9, "{on_ellipse:?}");
+        assert!((p.distance(q) - off).abs() < 1e-12);
+    }
+}
+
 /// A line in a circle's plane whose chord through it lies a few tenths
 /// of a micron deep, past the gap, crosses it twice at a few hundredths
 /// of a degree: at the roots `7 +- sqrt(depth (2 r - depth))` along the
