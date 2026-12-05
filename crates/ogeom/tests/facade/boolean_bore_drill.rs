@@ -1,10 +1,12 @@
 //! Drills through parts that already have bores, placed where three faces
 //! meet at one point: a drill with its axis in a cube's face, its wall
-//! crossing that face where the rim of a bore through the face does, and an
+//! crossing that face where the rim of a bore through the face does, an
 //! oblique drill whose wall touches a plate's bore rim at the rim's vertex,
-//! tangent to it. Each cut, common and drill less the part is valid, the cut
-//! and the common add up to the part, and the drill less the part and the
-//! common add up to the drill's closed-form volume.
+//! tangent to it, and an oblique drill whose wall runs all but along a
+//! cube's bore rim from the rim's vertex. Each cut, common and drill less
+//! the part is valid, the cut and the common add up to the part, and the
+//! drill less the part and the common add up to the drill's closed-form
+//! volume.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{check, make_box, make_cylinder, volume_properties};
@@ -164,5 +166,69 @@ fn an_oblique_drill_touching_a_plate_s_bore_rim_at_its_vertex_cuts() {
         ),
         3.827_261_427_126_462_7,
         13.703_255_833_870_955,
+    );
+}
+
+/// The cross-bored cube's volume: the cube less both bores, plus the part
+/// of the bores they share. At height `z` the two bores' shared section is
+/// a rectangle, `2 sqrt(16 - (z - 10)^2)` across y by `2 sqrt(9 - (z -
+/// 12)^2)` across x, for `z` from 9 to 14, integrated by the midpoint rule.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a step count well inside f64's integers"
+)]
+fn cross_bored_cube_volume() -> f64 {
+    let (low, high, steps) = (9.0_f64, 14.0_f64, 400_000_usize);
+    let step = (high - low) / steps as f64;
+    let shared: f64 = (0..steps)
+        .map(|i| {
+            let z = low + (i as f64 + 0.5) * step;
+            let across_y = (16.0 - (z - 10.0).powi(2)).max(0.0).sqrt();
+            let across_x = (9.0 - (z - 12.0).powi(2)).max(0.0).sqrt();
+            4.0 * across_y * across_x * step
+        })
+        .sum();
+    let pi = core::f64::consts::PI;
+    20.0_f64.powi(3) - pi * 16.0 * 20.0 - pi * 9.0 * 20.0 + shared
+}
+
+/// The drill's wall passes through the vertex `(10, 20, 9)` of the y bore's
+/// rim on the face `y = 20`, all but tangent to the rim there. Its section
+/// with the face runs outside the rim by at most 1.1e-5 between two points
+/// 0.157 apart, and its marched section with the bore runs along the rim
+/// there, so the face, the bore and the drill meet along a crescent thinner
+/// than the bore's section can tell from the rim.
+#[test]
+fn an_oblique_drill_along_a_cube_s_bore_rim_from_its_vertex_cuts() {
+    let mut model = Model::new();
+    let part = cross_bored_cube(&mut model);
+    let whole = cross_bored_cube_volume();
+    let measured = volume(&model, &part);
+    assert!(
+        (measured - whole).abs() < whole * 1e-6,
+        "the cross-bored cube measures {measured} against {whole}"
+    );
+    drill(
+        &mut model,
+        (&part, whole),
+        Point::new(
+            16.429_625_575_615_887,
+            14.022_377_892_596_488,
+            22.113_915_030_707_243,
+        ),
+        (
+            Vector::new(
+                -0.420_441_300_204_772_16,
+                0.585_532_123_449_598,
+                -0.693_095_408_649_289_3,
+            ),
+            Vector::new(
+                -0.543_005_591_006_341_8,
+                0.449_605_515_095_300_4,
+                0.709_224_794_357_715,
+            ),
+        ),
+        3.896_703_572_262_32,
+        30.585_128_399_538_267,
     );
 }

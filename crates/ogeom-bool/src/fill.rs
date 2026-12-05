@@ -2803,6 +2803,7 @@ pub(crate) fn fill(
     {
         let width = tol.confusion() * 1e3;
         let mut drop: Vec<usize> = Vec::new();
+        let mut taken: Vec<(usize, usize, EdgeKey)> = Vec::new();
         let hugged_onto: Vec<usize> = pieces
             .iter()
             .enumerate()
@@ -2880,9 +2881,67 @@ pub(crate) fn fill(
                 );
                 drop.push(loser);
                 if loser == x {
+                    // The yielding piece ran along an edge of the face on
+                    // its other side, so that face reads the stretch as its
+                    // edge. The piece speaking for it splits a face of that
+                    // edge too, and kept as a section there it cuts a sliver
+                    // from that face which the other two faces have closed
+                    // to a line. Where it runs along that edge within what
+                    // the yielding section's own trace can tell apart (twice
+                    // its stated tolerance), the sliver is that trace's
+                    // noise, and it hugs the edge as well. A wider sliver is
+                    // real: an exact section bulging past an edge by more
+                    // than a fitted section's doubt keeps its split.
+                    let apart = (sx.tolerance * 2.0).min(width);
+                    if let Some((key, _, _)) = px.hug_key
+                        && apart > 0.0
+                    {
+                        let side = usize::from(target_from_a);
+                        let face = if side == 0 {
+                            &ga.faces[sy.face_a]
+                        } else {
+                            &gb.faces[sy.face_b]
+                        };
+                        if let Some(e) = face.edges.iter().find(|e| e.node == key) {
+                            let (lo, hi) = py.range;
+                            let domain = sy.curve.domain();
+                            let mut along = true;
+                            for i in 0..=4 {
+                                let t = lo + (hi - lo) * f64::from(i) / 4.0;
+                                let at = sy.curve.point_at(at_param(t, domain, sy.closed), tol)?;
+                                if distance_to_edge_curve(&e.curve, e.crange, at, tol)? > apart {
+                                    along = false;
+                                    break;
+                                }
+                            }
+                            if along {
+                                taken.push((y, side, key));
+                            }
+                        }
+                    }
                     break;
                 }
             }
+        }
+        for (y, side, key) in taken {
+            let piece = &mut pieces[y];
+            if piece.hugs[0] || piece.hugs[1] {
+                continue;
+            }
+            let section = &sections[piece.section];
+            ogeom_core::diag!(
+                Channel::Wire,
+                "PAVE s{}: ({:.6}, {:.6}) hugs the edge the piece it speaks for hugged",
+                piece.section,
+                piece.range.0,
+                piece.range.1
+            );
+            piece.hugs[side] = true;
+            piece.hug_key = Some(if side == 0 {
+                (key, false, section.face_b)
+            } else {
+                (key, true, section.face_a)
+            });
         }
         let mut index = 0_usize;
         pieces.retain(|_| {
