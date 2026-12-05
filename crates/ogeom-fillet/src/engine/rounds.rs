@@ -681,6 +681,22 @@ pub(crate) fn assemble(
     // setback corner, or at a ridge's faces either side the two balls'
     // feet, the one of the ball the arriving edge's strip ends on first.
     let passes = |fi: usize, prev: Id, v: Id| -> Option<Vec<usize>> {
+        if let Some(&(third, _)) = flush.get(&v)
+            && third == fi
+        {
+            // The strip's end takes the face's corner: from the arriving
+            // side's contact to the leaving side's. Where a contact runs
+            // past its side's far end, the end crosses the outline.
+            let arriving = seats.get(&(prev.min(v), prev.max(v)))?;
+            let leaving = seats_at(&keys, seats, v)
+                .into_iter()
+                .find(|s| s.edge != arriving.edge && s.faces.contains(&fi))?;
+            let other = |s: &Seat| s.faces.iter().copied().find(|f| *f != fi);
+            return Some(vec![
+                *at.get(&(other(arriving)?, v))?,
+                *at.get(&(other(leaving)?, v))?,
+            ]);
+        }
         if let Some(elbow) = elbows.get(&v)
             && elbow.cap == fi
         {
@@ -781,6 +797,12 @@ pub(crate) fn assemble(
                     return Ok(None);
                 };
                 ring.extend(pts);
+            }
+            // A contact landing on the next corner meets it in one point,
+            // no side of its own.
+            ring.dedup();
+            while ring.len() > 1 && ring.first() == ring.last() {
+                ring.pop();
             }
             walked.push(ring);
         }
