@@ -304,3 +304,113 @@ fn every_rim_of_a_holed_plate_fillets_in_about_linear_time() {
         (small, large) = (again(0), again(2));
     }
 }
+
+/// The vertices of an edge, placed.
+fn ends(model: &Model, edge: &Shape) -> Vec<Point> {
+    explore_unique(model, edge, ShapeType::Vertex)
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let data = model.node(v).unwrap().data().as_vertex().unwrap();
+            v.transform(model.datums()).unwrap().apply(data.point)
+        })
+        .collect()
+}
+
+/// Two oblique boxes fused, and a round of radius 0.25 on a concave edge
+/// of the fused solid where a face of one box meets a face of the other.
+/// Built in turn, the round and an earlier one of one radius on all but
+/// one axis stand within the section's chord of each other over a sheet;
+/// the section walks that sheet to its point budget and must not fit what
+/// it walked there. The same edge rounded at 0.11 takes the same route
+/// and meets no sheet: the round at 0.25 costs at most five hundred times
+/// that one, where fitting the sheet's walks costs over a thousand times
+/// as much.
+#[test]
+#[ignore = "heavy"]
+fn a_round_meeting_a_sheet_of_near_coincident_rounds_costs_what_one_beside_it_does() {
+    let mut model = Model::new();
+    // The axes as drawn, before they are made unit: the sheet comes and
+    // goes with the last bit of the boxes' placement.
+    let frame = |at: (f64, f64, f64), z: (f64, f64, f64), x: (f64, f64, f64)| {
+        Frame::new(
+            Point::new(at.0, at.1, at.2),
+            Direction::new(ogeom_math::Vector::new(z.0, z.1, z.2), T).unwrap(),
+            Direction::new(ogeom_math::Vector::new(x.0, x.1, x.2), T).unwrap(),
+            T,
+        )
+        .unwrap()
+    };
+    let a = ogeom_algo::make_box(
+        &mut model,
+        frame(
+            (-1.180119436738071, 1.7349885064909083, -0.44339536681301484),
+            (
+                -0.37487168522972847,
+                0.8545550496926613,
+                0.22470516091228365,
+            ),
+            (
+                -0.9205783316360664,
+                -0.3777180060872107,
+                -0.0993209101833975,
+            ),
+        ),
+        (2.386021356234318, 2.030566456882727, 2.4278202324241294),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let b = ogeom_algo::make_box(
+        &mut model,
+        frame(
+            (-1.515630945265225, 1.2785237124212987, 0.02603336323721228),
+            (-0.9960321422840859, 0.9341019464537574, 0.18027464731849685),
+            (
+                -0.6906963475357429,
+                -0.7100426350804474,
+                -0.1370328860850528,
+            ),
+        ),
+        (4.309326120049329, 2.9503371998362615, 3.004820832258768),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let fused = ogeom_bool::fuse(&mut model, &a, &b, T).unwrap().shape;
+    let edges = explore_unique(&model, &fused, ShapeType::Edge).unwrap();
+    let find = |ends_at: [(f64, f64, f64); 2]| {
+        edges
+            .iter()
+            .find(|e| {
+                let at = ends(&model, e);
+                ends_at
+                    .iter()
+                    .all(|&(x, y, z)| at.iter().any(|q| q.distance(Point::new(x, y, z)) < 1e-6))
+            })
+            .expect("the edge")
+            .clone()
+    };
+    let edge = find([
+        (
+            -4.290_905_173_546_801,
+            2.401_516_963_422_283_3,
+            1.831_460_826_758_178_2,
+        ),
+        (
+            -4.260_442_153_725_903,
+            2.728_430_216_240_100_4,
+            0.305_854_409_123_095_14,
+        ),
+    ]);
+    let (reference, beside, _) = fillet(&mut model, &fused, core::slice::from_ref(&edge), 0.11);
+    let (took, removed, _) = fillet(&mut model, &fused, &[edge], 0.25);
+    assert!(
+        removed < 0.0 && beside < 0.0,
+        "a round in a concave edge adds material: {removed} at 0.25, {beside} at 0.11"
+    );
+    assert!(
+        took < reference * 500,
+        "the round meeting the sheet took {took:?} against {reference:?} for the one beside it"
+    );
+}

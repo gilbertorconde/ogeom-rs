@@ -127,6 +127,15 @@ pub(super) fn marched(
         }
     }
     for contact in &contacts {
+        // A walk that ran out of its point budget folding back on itself
+        // wandered a sheet where the two surfaces stay within the chord of
+        // each other (two rounds of one radius on all but one axis), not a
+        // contact curve: fitted, it states a curve that is not there, off
+        // the trace by the sheet's size. It was kept above only so the
+        // fragments on it are not walked again.
+        if contact.stopped == crate::march::Stopped::RanOut && covers_an_area(&contact.points) {
+            continue;
+        }
         let fitted = approximate_branch(a, b, contact, options.tolerance, tol)?;
         out.push(SectionCurve {
             curve: fitted.curve.into(),
@@ -381,6 +390,59 @@ fn walk_contact(
     Ok(trace_tangential(a, b, seed, marching, tol)
         .ok()
         .filter(|traced| traced.points.len() >= 4))
+}
+
+/// Whether a walk comes back within a step of where it has been, far
+/// behind it along its own length, at most of its points. An open curve
+/// does so only where it crosses itself or turns a loop no wider than a
+/// step, at a few points; a walk that does so at most of them has gone
+/// over an area: a sheet where two surfaces stay within the chord of each
+/// other, which a walk would cover to its point budget.
+fn covers_an_area(points: &[Point]) -> bool {
+    let step = points
+        .windows(2)
+        .map(|w| w[0].distance(w[1]))
+        .fold(0.0_f64, f64::max);
+    if step <= 0.0 {
+        return false;
+    }
+    let mut along = Vec::with_capacity(points.len());
+    let mut run = 0.0;
+    for (i, p) in points.iter().enumerate() {
+        if i > 0 {
+            run += points[i - 1].distance(*p);
+        }
+        along.push(run);
+    }
+    let cell = |p: &Point| {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a model coordinate over a step is far inside i64"
+        )]
+        let at = |x: f64| (x / step).floor() as i64;
+        (at(p.x), at(p.y), at(p.z))
+    };
+    let mut seen: ogeom_core::FastMap<(i64, i64, i64), Vec<usize>> = ogeom_core::FastMap::default();
+    let mut back = 0_usize;
+    for (i, p) in points.iter().enumerate() {
+        let (x, y, z) = cell(p);
+        let came_back = (-1..=1).any(|dx| {
+            (-1..=1).any(|dy| {
+                (-1..=1).any(|dz| {
+                    seen.get(&(x + dx, y + dy, z + dz)).is_some_and(|earlier| {
+                        earlier.iter().any(|&j| {
+                            along[i] - along[j] > 4.0 * step && points[j].distance(*p) <= step
+                        })
+                    })
+                })
+            })
+        });
+        if came_back {
+            back += 1;
+        }
+        seen.entry((x, y, z)).or_default().push(i);
+    }
+    back * 2 > points.len()
 }
 
 /// Whether `point` lies on a contact of `already`: traced points sit a
