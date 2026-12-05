@@ -83,6 +83,7 @@ mod polyhedral_chamfer;
 mod radius_per_edge;
 mod refit_round;
 mod refusal_culprits;
+mod refused_once;
 mod rim_arc_sharp_vertex;
 mod rim_bounds;
 mod rolling_corner;

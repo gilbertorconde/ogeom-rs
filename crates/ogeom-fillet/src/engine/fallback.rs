@@ -649,12 +649,33 @@ pub(crate) fn apply(
     let mut built = Built::from_nothing(solid.clone());
     for sense in [Sense::Fuse, Sense::Cut] {
         for tool in tools.iter().filter(|t| t.sense == sense) {
+            let key = if refused_before_on() {
+                Some(operands_key(model, &built.shape, &tool.solid, sense, tol)?)
+            } else {
+                None
+            };
+            if let Some(key) = &key
+                && refused_before(key)
+            {
+                ogeom_core::diag!(
+                    ogeom_core::diag::Channel::Fillet,
+                    "a tool's boolean this request already refused on the same operands is not asked again"
+                );
+                return Ok(None);
+            }
             let step = match sense {
                 Sense::Fuse => ogeom_bool::fuse(model, &built.shape, &tool.solid, tol),
                 Sense::Cut => ogeom_bool::cut(model, &built.shape, &tool.solid, tol),
             };
-            let Ok(step) = step else {
-                return Ok(None);
+            let step = match step {
+                Ok(step) => step,
+                Err(ogeom_core::OgeomError::Cancelled) => return Ok(None),
+                Err(_) => {
+                    if let Some(key) = key {
+                        remember_refused(key);
+                    }
+                    return Ok(None);
+                }
             };
             built = Built {
                 shape: step.shape.clone(),
@@ -1720,4 +1741,91 @@ mod tests {
         let want = 400.0 + 20.0 * 2.0 * 8.0 + 12.0 + fill * 20.0 - shared;
         rounds_to(&mut m, &s, &edge, r, want);
     }
+}
+
+thread_local! {
+    /// The operands of the tool booleans a request has seen refused, while
+    /// one is open ([`remembering`]).
+    static REFUSED: std::cell::RefCell<Option<Vec<Vec<u64>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `run` with the tool booleans it asks remembered where they refuse: a
+/// route asking again for one on the same operands (a closed crease's
+/// round built over the loop by two routes, each marching the same band)
+/// is answered by the first refusal instead of the boolean's whole run of
+/// retries again. Nested calls share the outermost memory.
+pub(crate) fn remembering<T>(run: impl FnOnce() -> T) -> T {
+    struct Forget;
+    impl Drop for Forget {
+        fn drop(&mut self) {
+            REFUSED.with(|r| *r.borrow_mut() = None);
+        }
+    }
+    if REFUSED.with(|r| r.borrow().is_some()) {
+        return run();
+    }
+    REFUSED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let _forget = Forget;
+    run()
+}
+
+fn refused_before_on() -> bool {
+    REFUSED.with(|r| r.borrow().is_some())
+}
+
+fn refused_before(key: &[u64]) -> bool {
+    REFUSED.with(|r| {
+        r.borrow()
+            .as_ref()
+            .is_some_and(|seen| seen.iter().any(|k| k == key))
+    })
+}
+
+fn remember_refused(key: Vec<u64>) {
+    REFUSED.with(|r| {
+        if let Some(seen) = r.borrow_mut().as_mut() {
+            seen.push(key);
+        }
+    });
+}
+
+/// The boolean's operands as numbers, exactly: the sense, and for each
+/// operand its face, edge and vertex counts, its vertices' points and three
+/// points along each edge's curve, every coordinate by its bits. Two
+/// operands alike in all of these are the same solid built the same way.
+fn operands_key(
+    model: &Model,
+    solid: &Shape,
+    tool: &Shape,
+    sense: Sense,
+    tol: Tolerances,
+) -> OgeomResult<Vec<u64>> {
+    let mut key = vec![u64::from(matches!(sense, Sense::Cut))];
+    for shape in [solid, tool] {
+        let faces = explore_unique(model, shape, ShapeType::Face)?;
+        let edges = explore_unique(model, shape, ShapeType::Edge)?;
+        let vertices = explore_unique(model, shape, ShapeType::Vertex)?;
+        key.extend([faces.len(), edges.len(), vertices.len()].map(|n| n as u64));
+        let mut push = |p: Point| key.extend([p.x, p.y, p.z].map(f64::to_bits));
+        for v in &vertices {
+            let Some(data) = model.node(v).and_then(|n| n.data().as_vertex()) else {
+                continue;
+            };
+            push(v.transform(model.datums())?.apply(data.point));
+        }
+        for e in &edges {
+            let Ok((curve, (lo, hi))) = crate::support::edge_curve(model, e, tol) else {
+                continue;
+            };
+            for w in [0.25, 0.5, 0.75] {
+                push(ogeom_geom::Curve3d::point_at(
+                    &curve,
+                    lo + (hi - lo) * w,
+                    tol,
+                )?);
+            }
+        }
+    }
+    Ok(key)
 }
