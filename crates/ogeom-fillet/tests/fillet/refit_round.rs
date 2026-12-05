@@ -1,0 +1,236 @@
+//! A face blend whose ball nearly fits the round already between the two
+//! faces: the round is built again at the new radius, and the solid is the
+//! one a round of that radius on the sharp corner gives. It takes about
+//! what rounding the sharp corner takes, measured in the same run.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+
+use crate::cpu_time::cpu_time;
+use core::f64::consts::{FRAC_PI_4, PI, TAU};
+use ogeom_core::Tolerances;
+use ogeom_geom::SurfaceKind;
+use ogeom_math::{Direction, Frame, Point, Vector};
+use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
+
+const T: Tolerances = Tolerances::millimetres();
+
+/// A frame at `(x, y, z)` with its axis along a leaning direction, so no
+/// chart is the one a world-aligned solid gets.
+fn leaning(x: f64, y: f64, z: f64) -> Frame {
+    let axis = Direction::new(Vector::new(0.300_882, -0.814_548, -0.495_965), T).unwrap();
+    let across = Direction::new(axis.vector().cross(Vector::new(0.3, 0.5, 0.7)), T).unwrap();
+    Frame::new(Point::new(x, y, z), axis, across, T).unwrap()
+}
+
+fn kind(m: &Model, face: &Shape) -> SurfaceKind {
+    use ogeom_geom::Surface as _;
+    let data = m.node(face).unwrap().data().as_face().unwrap();
+    m.geometry().surface(data.surface).unwrap().kind()
+}
+
+fn volume(m: &Model, s: &Shape) -> f64 {
+    let fine = ogeom_mesh::Deflection {
+        chord: 1e-5,
+        ..ogeom_mesh::Deflection::default()
+    };
+    ogeom_algo::volume_properties(m, s, fine, T).unwrap().mass
+}
+
+/// The face of `want` holding the point `at`, a point of its surface.
+fn face_at(m: &Model, solid: &Shape, want: SurfaceKind, at: Point) -> Shape {
+    let found: Vec<Shape> = explore_unique(m, solid, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| kind(m, f) == want)
+        .filter(|f| {
+            ogeom_algo::classify_on_face(m, f, at, ogeom_mesh::Deflection::default(), T).unwrap()
+                == ogeom_algo::Containment::In
+        })
+        .collect();
+    let [face] = found.as_slice() else {
+        panic!("{} faces of {want:?} at {at:?}", found.len());
+    };
+    face.clone()
+}
+
+/// The edges `a` and `b` share.
+fn shared(m: &Model, a: &Shape, b: &Shape) -> Vec<Shape> {
+    let of_b = explore_unique(m, b, ShapeType::Edge).unwrap();
+    explore_unique(m, a, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .filter(|e| of_b.iter().any(|x| x.is_same(e)))
+        .collect()
+}
+
+/// The spandrel a round of `r` takes off or fills in a square corner,
+/// `(1 - pi/4) r^2`, and how far its centroid stands out from each face,
+/// `r (10 - 3 pi) / (12 - 3 pi)`.
+fn spandrel(r: f64) -> (f64, f64) {
+    (
+        (1.0 - FRAC_PI_4) * r * r,
+        r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI),
+    )
+}
+
+/// A post of radius 2 fused on a block 12 by 8 by 1, its foot rounded
+/// 0.3; then the post's wall and the block's top blended at a radius a
+/// thousandth above it. The solid is the sharp one with the spandrel of
+/// the new radius turned about the axis (Pappus), not the old round's.
+#[test]
+fn a_ball_a_hair_wider_than_a_post_s_foot_round_fills_it_again() {
+    let (rho, r) = (0.3, 0.3003);
+    let mut m = Model::new();
+    let base = leaning(-2.4, 1.9, 2.5);
+    let axis = base.z().vector();
+    let o = base.origin();
+    let (x, y) = (base.x().vector(), base.y().vector());
+    let block_frame = Frame::new(o - x * 6.0 - y * 4.0, base.z(), base.x(), T).unwrap();
+    let block = ogeom_algo::make_box(&mut m, block_frame, (12.0, 8.0, 1.0), T)
+        .unwrap()
+        .shape;
+    let post_frame = Frame::new(o + axis * 0.5, base.z(), base.x(), T).unwrap();
+    let post = ogeom_algo::make_cylinder(&mut m, post_frame, 2.0, 3.5, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::fuse(&mut m, &block, &post, T).unwrap().shape;
+    let sharp_volume = volume(&m, &sharp);
+    let foot = o + axis;
+    let side = (x * 0.6 + y * 0.8) * 2.0;
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, foot + axis + side);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, foot + x * 4.0);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &top), rho)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let (_, reference) = cpu_time(|| {
+        ogeom_fillet::BlendRequest::new()
+            .round(shared(&m, &wall, &top), r)
+            .build(&mut m, &sharp, T)
+            .unwrap()
+    });
+    let wall = face_at(
+        &m,
+        &rounded,
+        SurfaceKind::Cylinder,
+        foot + axis * 2.0 + side,
+    );
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, foot + x * 4.0);
+
+    let (blended, took) =
+        cpu_time(|| ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T).unwrap());
+    assert!(
+        took < reference * 20,
+        "{took:?} against rounding the sharp foot's {reference:?}"
+    );
+
+    assert!(ogeom_algo::check(&m, &blended.shape, T).unwrap().is_valid());
+    let (area, out) = spandrel(r);
+    let want = sharp_volume + area * TAU * (2.0 + out);
+    let (old_area, old_out) = spandrel(rho);
+    let old = sharp_volume + old_area * TAU * (2.0 + old_out);
+    let got = volume(&m, &blended.shape);
+    // The two radii's solids differ by about 1.4e-3.
+    assert!(
+        (got - want).abs() < 1e-4,
+        "{got} against {want} (the old round's {old})"
+    );
+}
+
+/// A block 10 by 10 by 3 bored through with radius 1.5, the bore's top
+/// rim rounded 0.4; then the bore's wall and the top blended at a radius a
+/// thousandth above it. The solid is the sharp one less the spandrel of
+/// the new radius turned about the axis (Pappus).
+#[test]
+fn a_ball_a_hair_wider_than_a_bore_s_rim_round_takes_it_off_again() {
+    let (rho, r) = (0.4, 0.4004);
+    let mut m = Model::new();
+    let base = leaning(0.7, 1.4, -2.6);
+    let axis = base.z().vector();
+    let o = base.origin();
+    let (x, y) = (base.x().vector(), base.y().vector());
+    let block_frame = Frame::new(o - x * 5.0 - y * 5.0, base.z(), base.x(), T).unwrap();
+    let block = ogeom_algo::make_box(&mut m, block_frame, (10.0, 10.0, 3.0), T)
+        .unwrap()
+        .shape;
+    let bore_frame = Frame::new(o - axis, base.z(), base.x(), T).unwrap();
+    let bore = ogeom_algo::make_cylinder(&mut m, bore_frame, 1.5, 5.0, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::cut(&mut m, &block, &bore, T).unwrap().shape;
+    let sharp_volume = volume(&m, &sharp);
+    let lip = o + axis * 3.0;
+    let side = (x * 0.6 + y * 0.8) * 1.5;
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, lip - axis + side);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, lip + x * 4.0);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &top), rho)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let (_, reference) = cpu_time(|| {
+        ogeom_fillet::BlendRequest::new()
+            .round(shared(&m, &wall, &top), r)
+            .build(&mut m, &sharp, T)
+            .unwrap()
+    });
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, lip - axis * 2.0 + side);
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, lip + x * 4.0);
+
+    let (blended, took) =
+        cpu_time(|| ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T).unwrap());
+    assert!(
+        took < reference * 20,
+        "{took:?} against rounding the sharp rim's {reference:?}"
+    );
+
+    assert!(ogeom_algo::check(&m, &blended.shape, T).unwrap().is_valid());
+    let (area, out) = spandrel(r);
+    let want = sharp_volume - area * TAU * (1.5 + out);
+    let (old_area, old_out) = spandrel(rho);
+    let old = sharp_volume - old_area * TAU * (1.5 + old_out);
+    let got = volume(&m, &blended.shape);
+    assert!(
+        (got - want).abs() < 1e-4,
+        "{got} against {want} (the old round's {old})"
+    );
+}
+
+/// The same bore's rim round asked of a ball a thousandth narrower: the
+/// smaller ball touches the wall and the top only where the round took
+/// them away, and the blend says so by name.
+#[test]
+fn a_ball_a_hair_narrower_than_a_rim_round_is_refused_by_name() {
+    let mut m = Model::new();
+    let base = leaning(0.7, 1.4, -2.6);
+    let axis = base.z().vector();
+    let o = base.origin();
+    let (x, y) = (base.x().vector(), base.y().vector());
+    let block_frame = Frame::new(o - x * 5.0 - y * 5.0, base.z(), base.x(), T).unwrap();
+    let block = ogeom_algo::make_box(&mut m, block_frame, (10.0, 10.0, 3.0), T)
+        .unwrap()
+        .shape;
+    let bore_frame = Frame::new(o - axis, base.z(), base.x(), T).unwrap();
+    let bore = ogeom_algo::make_cylinder(&mut m, bore_frame, 1.5, 5.0, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::cut(&mut m, &block, &bore, T).unwrap().shape;
+    let lip = o + axis * 3.0;
+    let side = (x * 0.6 + y * 0.8) * 1.5;
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, lip - axis + side);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, lip + x * 4.0);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &top), 0.4)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, lip - axis * 2.0 + side);
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, lip + x * 4.0);
+
+    let refused = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, 0.3996, T).unwrap_err();
+
+    assert!(
+        refused.to_string().contains("nearly fits the round"),
+        "{refused}"
+    );
+}
