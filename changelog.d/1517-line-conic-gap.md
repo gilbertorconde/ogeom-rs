@@ -1,3 +1,0 @@
-- **Fixed: a drill whose end cap crosses a round beside the round's tangent edge is cut by the part** (#1517).
-  - A line leaning out of a circle's or an ellipse's plane was met where it pierces that plane, and the gap between the two was read there. That overstates how close they pass: a round's tangent edge standing a micron off the round's drum passed the cap's section with the round a micron away, but was read as missing it by a micron and a tenth, past the edge's own tolerance. The boolean found no crossing there, dropped the round, and the cut refused.
-  - The closed-form line and conic intersection now reads each near miss where the two pass closest, the line's point the foot of the conic's.
