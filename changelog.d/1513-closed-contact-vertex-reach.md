@@ -1,2 +1,0 @@
-- **Fixed: `fillet_faces` no longer refuses a closed line of contact whose new vertex sits a hair off the cut's ends** (#1513).
-  - A line of contact that closes a full turn on its face is restated as one closed edge on a new vertex where the ball touches. The face's other edges at the old ends were moved onto that vertex with their own curves, whose ends could miss it by just over the confusion distance, and the edge builder refused with "curve at ... is ... from the vertex it should meet". The new vertex's tolerance now takes in every moved edge's end.

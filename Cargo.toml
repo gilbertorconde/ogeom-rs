@@ -31,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.23.2"
+version = "0.23.3"
 edition = "2024"
 rust-version = "1.90"
 license = "LGPL-2.1-only"
@@ -60,23 +60,23 @@ expect_used = "warn"
 
 [workspace.dependencies]
 # --- internal ---
-ogeom-core = { path = "crates/ogeom-core", version = "0.23.2" }
-ogeom-math = { path = "crates/ogeom-math", version = "0.23.2" }
-ogeom-geom = { path = "crates/ogeom-geom", version = "0.23.2" }
-ogeom-topo = { path = "crates/ogeom-topo", version = "0.23.2" }
-ogeom-algo = { path = "crates/ogeom-algo", version = "0.23.2" }
-ogeom-fit = { path = "crates/ogeom-fit", version = "0.23.2" }
-ogeom-mesh = { path = "crates/ogeom-mesh", version = "0.23.2" }
-ogeom-intersect = { path = "crates/ogeom-intersect", version = "0.23.2" }
-ogeom-bool = { path = "crates/ogeom-bool", version = "0.23.2" }
-ogeom-recon = { path = "crates/ogeom-recon", version = "0.23.2" }
-ogeom-heal = { path = "crates/ogeom-heal", version = "0.23.2" }
-ogeom-fillet = { path = "crates/ogeom-fillet", version = "0.23.2" }
-ogeom-offset = { path = "crates/ogeom-offset", version = "0.23.2" }
+ogeom-core = { path = "crates/ogeom-core", version = "0.23.3" }
+ogeom-math = { path = "crates/ogeom-math", version = "0.23.3" }
+ogeom-geom = { path = "crates/ogeom-geom", version = "0.23.3" }
+ogeom-topo = { path = "crates/ogeom-topo", version = "0.23.3" }
+ogeom-algo = { path = "crates/ogeom-algo", version = "0.23.3" }
+ogeom-fit = { path = "crates/ogeom-fit", version = "0.23.3" }
+ogeom-mesh = { path = "crates/ogeom-mesh", version = "0.23.3" }
+ogeom-intersect = { path = "crates/ogeom-intersect", version = "0.23.3" }
+ogeom-bool = { path = "crates/ogeom-bool", version = "0.23.3" }
+ogeom-recon = { path = "crates/ogeom-recon", version = "0.23.3" }
+ogeom-heal = { path = "crates/ogeom-heal", version = "0.23.3" }
+ogeom-fillet = { path = "crates/ogeom-fillet", version = "0.23.3" }
+ogeom-offset = { path = "crates/ogeom-offset", version = "0.23.3" }
 # Members ask for `iges-csg` (IGES boolean trees, through the booleans) by name.
-ogeom-io = { path = "crates/ogeom-io", version = "0.23.2", default-features = false }
-ogeom-hlr = { path = "crates/ogeom-hlr", version = "0.23.2" }
-ogeom-doc = { path = "crates/ogeom-doc", version = "0.23.2" }
+ogeom-io = { path = "crates/ogeom-io", version = "0.23.3", default-features = false }
+ogeom-hlr = { path = "crates/ogeom-hlr", version = "0.23.3" }
+ogeom-doc = { path = "crates/ogeom-doc", version = "0.23.3" }
 
 # --- arithmetic substrate ---
 # Generic over RealField so extended-precision / interval scalars can be swapped
