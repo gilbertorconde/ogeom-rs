@@ -1,2 +1,0 @@
-- **Fixed: a trimmed `fillet_faces` round all the way round a face no longer refuses on a seam sliver too short to mesh** (#1512).
-  - Cutting a face along a line of contact that goes round it leaves a sliver of the face's seam where the cut crosses it beside where it started. The pieces were read for which one the round leaves before that sliver was dropped, and a sliver shorter than the parametric tolerance made the mesher refuse with "range [...] is empty". Each piece is now closed up first and read after.

@@ -1,2 +1,0 @@
-- **Fixed: rounds between planes whose set-back face outline crosses itself are refused by name** (#1514).
-  - The sheet route read each face's outline set back by the rounds for crossings, but went on to assemble the solid whatever the reading said. A face whose outline one round's contact line crossed was built folded, and only the final check refused it ("its boundary crosses itself"). The route now declines there, as its other assembly already did, and such a request is refused as one the blend engine does not round.

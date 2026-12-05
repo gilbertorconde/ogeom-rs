@@ -11,6 +11,56 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-05
+
+A patch release with no API break. It fixes what a stress sweep of 20 new
+seeds found. Drills through bores, cone apexes and fitted sections now build
+where they used to refuse. Face blends build where a round's seat runs beside
+a split in a face, and they no longer refuse on seam slivers or on a vertex a
+hair off its cut. A round that nearly fits the round already on its crease is
+rebuilt at the new radius, or refused at once by name. Refusals that used to
+run for minutes now take about half the time. `FaceCurvatureProbe` answers
+most points straight from the trim's chart box and gains `on_face`.
+
+- **Fixed: rounds between planes whose set-back face outline crosses itself are refused by name** (#1514).
+  - The sheet route read each face's outline set back by the rounds for crossings, but went on to assemble the solid whatever the reading said. A face whose outline one round's contact line crossed was built folded, and only the final check refused it ("its boundary crosses itself"). The route now declines there, as its other assembly already did, and such a request is refused as one the blend engine does not round.
+
+- **Fixed: `fillet_faces` no longer refuses a closed line of contact whose new vertex sits a hair off the cut's ends** (#1513).
+  - A line of contact that closes a full turn on its face is restated as one closed edge on a new vertex where the ball touches. The face's other edges at the old ends were moved onto that vertex with their own curves, whose ends could miss it by just over the confusion distance, and the edge builder refused with "curve at ... is ... from the vertex it should meet". The new vertex's tolerance now takes in every moved edge's end.
+
+- **Fixed: a trimmed `fillet_faces` round all the way round a face no longer refuses on a seam sliver too short to mesh** (#1512).
+  - Cutting a face along a line of contact that goes round it leaves a sliver of the face's seam where the cut crosses it beside where it started. The pieces were read for which one the round leaves before that sliver was dropped, and a sliver shorter than the parametric tolerance made the mesher refuse with "range [...] is empty". Each piece is now closed up first and read after.
+
+- **Fixed: `blend_faces` builds rounds whose seat runs beside a split in one of the faces** (#1510).
+  - A round's fitted surface is tangent to the wall along its seat and may bulge past the wall by a fraction of the seat edge's tolerance, crossing it a few thousandths off the seat. The boolean kept that crossing as a section of its own, which cut a sliver from the wall and the round that nothing closed against, and the round refused after seconds of retries. A section that leaves one face's edge and comes back to it, with that face within the edge's tolerance of the other across the whole lens between them, is now read as the edge itself and dropped.
+  - Where the seat dipped under a wall's split by less than the band the boolean reads coincidence within, the lens of wall between the two read as covered by the round's tool and was dropped. A thin piece of a cylinder is now read by the edges bounding it as a planar one already was, and beyond an edge whose two faces close a cusp nothing of the other solid stands.
+
+- **Fixed: a marched section through a cone's apex ends there instead of running out of points** (#1509).
+  - A cylinder whose wall holds a cone's axis passes through the cone's apex, and the section turns a corner there, from one generator to another. Where the cone's chart runs through its apex to the other nappe, the march bounced across the apex until its point budget ran out, and `intersect_surfaces` refused with "a marched section ran out of its point budget". A drill whose wall holds a blind hole's axis refused to cut the part for that reason.
+  - A section walk now treats a cone's far nappe as outside, as it treats leaving the chart: a step onto it ends the walk on the apex, where the apex lies on the other surface within the chord. Sections are cut at a cone's apex inside its chart as they are at a chart's pole, and each piece's image there is read on the generator it leaves along.
+
+- **Fixed: a sampled curve fit keeps its best round when refining leaves the system singular** (#1508).
+  - `fit_curve_sampled` and `fit_curve_2d_sampled` refine their samples where the fit misses. A trace leaving its end along a square root (its speed unbounded there) drew samples a few parameter ulps apart, and the refined round's system could not be solved. The whole fit was refused, though earlier rounds had solved. The best earlier round now stands, with its error as measured. A failure on the first round is still refused.
+  - A drill whose wall passes through a part's vertex, tangent there to a face, now cuts the part from the drill (the drill less the part), where it refused with "the family fit solved no round at all".
+
+- **Fixed: drills crossing a bore where three faces meet at one point build instead of refusing with "the kept pieces did not close into a shell"** (#1507).
+  - A section lying along an edge is cut wherever other sections cross that edge. A marched section crossing a micron off where an exact one ends is now read as the same point, within the marched section's own doubt, so no sliver piece is left between the two cuts. This applies along an exact section only; a fitted section's cuts merge only where they coincide, as before. This builds a drill whose axis lies in a face and whose wall crosses that face where a bore's rim does.
+  - Two sections leaving a point along one tangent on a curved face (a drill whose wall touches a bore's rim at the rim's vertex) are now ordered round that point by where they part further out, as they already were on a plane. Their order on the small circle about the point is decided by the chords' noise.
+
+- **Changed: a round the blend engine refuses after more than one route tried it is refused in about half the time** (#1505).
+  - Rounding a closed crease, the marched route and the closed-crease route march the same band and apply the same tool, and its boolean ran its whole run of retries twice before the request was refused by name. Within one request a tool boolean already refused on the same operands (the same solid and tool, point for point) is no longer asked again. Pipe-and-branch creases the engine does not round are refused in 13 s to 73 s instead of 25 s to 139 s, by the same name.
+
+- **Changed: `blend_faces` rebuilds a round whose ball nearly fits the round already between the faces** (#1504, #1511).
+  - Before anything else, `blend_faces` looks for an older round between the two faces and reads its radius from balls seated on it. Where the lune between that round and the new ball is too thin for the ball's own read of the round (the round's area needs more cells of the lune's depth than that read gives up at), a larger ball removes the old round, closes the corner and rounds it at the new radius; where the old round cannot be removed, the blend goes on as before. A smaller ball is refused at once by name: "the ball nearly fits the round already on this crease; change that round's radius instead".
+  - The search for another face inside a marched ball's lunes now samples the arcs once it has read a sixteenth of its budget. A point of the face found inside a lune there is the answer. Where the face hugs the arcs so closely that telling it needs more than four times the budget, it stops with the same "cannot be told" refusal it gave at the budget.
+  - Of 24 stress cases that took 3 s to 6 min to refuse, 11 now build (three of them refused before as an unrecognised contact region) and the rest refuse sooner.
+
+- **Changed: `FaceCurvatureProbe::at` answers most feet from the trim's chart box, and `on_face` skips the refusal** (#1496).
+  - `FaceTrim::holds` and `FaceTrim::holds_in_space` answer a chart point well inside a trim that is its chart box's four sides (a ball's or a whole drum side's window) from the box alone. The point folds into the box as the full test folds it, and is answered `In`, at that chart place, only where it stands inside the ring and clear of its band by a margin; `holds_in_space` then has no twin place to ask, as `In` at the first place already answers. Every other point takes the full test, so every answer is as before.
+  - The probe no longer tests whether the surface degenerates before reading its curvature. The curvature reading refuses exactly those points, so the readings are the same.
+  - New `FaceCurvatureProbe::on_face`: the caller vouches every point lies on the face (a vertex of the face's own mesh), so no foot is refused as outside it. The foot is still read at the chart place the face covers, where the surface covers it twice. Readings are otherwise exactly those of the probe without it.
+  - On a turned ball meshed at 3 degrees with 5,901 `f32` vertices, read from the last foot, against the plain loop of a projection plus a curvature reading: 1.17x to 1.23x before, 1.07x to 1.11x now, with or without `on_face` (the pole vertices, on the trim's boundary, still take the full test). Readings at 96,960 points and 320,000 trim answers are bit-identical to before.
+
 ## [0.23.2] - 2026-12-04
 
 A patch release with no API break. A face's trim no longer answers In on
@@ -16066,7 +16116,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.2...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.3...HEAD
+[0.23.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.2...v0.23.3
 [0.23.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.22.0...v0.23.0

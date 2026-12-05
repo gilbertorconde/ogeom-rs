@@ -1,3 +1,0 @@
-- **Fixed: a sampled curve fit keeps its best round when refining leaves the system singular** (#1508).
-  - `fit_curve_sampled` and `fit_curve_2d_sampled` refine their samples where the fit misses. A trace leaving its end along a square root (its speed unbounded there) drew samples a few parameter ulps apart, and the refined round's system could not be solved. The whole fit was refused, though earlier rounds had solved. The best earlier round now stands, with its error as measured. A failure on the first round is still refused.
-  - A drill whose wall passes through a part's vertex, tangent there to a face, now cuts the part from the drill (the drill less the part), where it refused with "the family fit solved no round at all".
