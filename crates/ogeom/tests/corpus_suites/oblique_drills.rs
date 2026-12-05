@@ -325,6 +325,62 @@ fn a_drill_lying_in_a_plate_s_underside_between_its_rounds_cuts() {
     }
 }
 
+/// A drill along a part's length whose wall crosses a slot's corner where a
+/// wall meets two small rounds. Its sections with the two rounds and the wall
+/// bound a sliver of its wall a millimetre and a half long and a hundredth of
+/// a millimetre wide, whose ends stand within one weld in the drill's chart,
+/// where a radian runs the drill's whole radius, while three quarters of a
+/// millimetre apart in space. Cut, common and the drill less the part are
+/// valid, and add up to the part and to the drill.
+#[test]
+fn a_drill_across_a_slot_corner_keeps_the_sliver_its_wall_cuts_there() {
+    let mut import = ogeom::io::read_step(&corpus("nist_ctc_01_asme1_rd.stp"), T).unwrap();
+    let solid = import.solids[0].clone();
+    let model = import.document.model_mut();
+    let part = ogeom::heal::reanchor_periodic_rings(model, &solid, T)
+        .unwrap()
+        .0
+        .shape;
+    let whole = volume(model, &part);
+    let (radius, length) = (92.465_642_111_940_95, 1_457.144_204_476_073_4);
+    let frame = Frame::new(
+        Point::new(
+            -964.138_828_157_276_1,
+            92.459_756_679_189_16,
+            13.380_417_578_907_366,
+        ),
+        Direction::new(Vector::new(1.0, 0.0, 0.0), T).unwrap(),
+        Direction::new(Vector::new(0.0, -1.0, 0.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let drill = ogeom::algo::make_cylinder(model, frame, radius, length, T)
+        .unwrap()
+        .shape;
+    let cut = ogeom::boolean::cut(model, &part, &drill, T).unwrap().shape;
+    let common = ogeom::boolean::common(model, &part, &drill, T)
+        .unwrap()
+        .shape;
+    let rest = ogeom::boolean::cut(model, &drill, &part, T).unwrap().shape;
+    for result in [&cut, &common, &rest] {
+        assert!(ogeom::algo::check(model, result, T).unwrap().is_valid());
+    }
+    let (a, b, c) = (
+        volume(model, &cut),
+        volume(model, &common),
+        volume(model, &rest),
+    );
+    let bore = core::f64::consts::PI * radius * radius * length;
+    assert!(
+        (a + b - whole).abs() < whole * 1e-6,
+        "{a} + {b} against {whole}"
+    );
+    assert!(
+        (c + b - bore).abs() < bore * 1e-6,
+        "{c} + {b} against the drill's {bore}"
+    );
+}
+
 /// A drill along a part's length whose wall passes through a vertex of the
 /// part, tangent there to the plane of a face, so its section with a face
 /// meeting that one leaves its end along a square root: the trace's speed is

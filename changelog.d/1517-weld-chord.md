@@ -1,0 +1,3 @@
+- **Fixed: a drill across a slot's corner keeps the sliver of its wall cut there** (#1517).
+  - On a cylinder's chart a radian runs the whole radius, so two ends a fraction of a millimetre apart in space can stand within one weld in the chart. A section piece whose own ends stood so had its weld held below its chart length only when that length was within the weld; a piece bowing a hair longer than the weld was not held, its two ends welded into one, and the sliver it bounded on the drill's wall was lost.
+  - A piece whose ends stand within the weld while it is longer now holds the weld below the span between its ends.

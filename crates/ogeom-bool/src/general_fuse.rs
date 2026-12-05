@@ -1003,7 +1003,9 @@ pub(crate) fn general_fuse_as(
         // in the chart yet long in space. A strand longer in space than its
         // own doubt is no dust, so no weld near it reaches as far as its
         // chart length, or it collapses and takes its neighbours' ends with
-        // it.
+        // it. A weld joins ends across the chart in a straight line, so a
+        // strand that bows a little longer than the weld while its ends stand
+        // within it is held apart by the span between its ends instead.
         let own_doubt = |si: usize| -> f64 {
             let at_ends = ends
                 .iter()
@@ -1019,8 +1021,19 @@ pub(crate) fn general_fuse_as(
         let kept: Vec<(Point2, Point2, f64)> = strands
             .iter()
             .enumerate()
-            .filter(|(_, st)| st.polyline.len() >= 2 && chart_length(&st.polyline) <= loosest)
+            .filter(|(_, st)| st.polyline.len() >= 2)
             .filter_map(|(si, st)| {
+                let length = chart_length(&st.polyline);
+                let span = st.polyline[0].distance(st.polyline[st.polyline.len() - 1]);
+                // A loop closing in the chart is welded shut at the snap, as
+                // it should be: only ends standing apart are held apart.
+                let held = if length <= loosest {
+                    length
+                } else if span > face_snap && span <= loosest {
+                    span
+                } else {
+                    return None;
+                };
                 let points: Vec<Point> = st
                     .polyline
                     .iter()
@@ -1031,7 +1044,7 @@ pub(crate) fn general_fuse_as(
                     (
                         st.polyline[0],
                         st.polyline[st.polyline.len() - 1],
-                        chart_length(&st.polyline) / 2.0,
+                        held / 2.0,
                     )
                 })
             })
