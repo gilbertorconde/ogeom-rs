@@ -1133,12 +1133,18 @@ pub(crate) fn general_fuse_as(
                                 }))
                 })
         };
+        // Two boundary edges' ends whose reach a short strand beside them
+        // has narrowed to the face's snap still meet within their vertex:
+        // the narrowing keeps that strand's own two ends apart, not the
+        // vertex's.
+        let edge_end = |k: usize| strands[ends[k].0].boundary;
         for i in 0..ends.len() {
-            if reach[i] <= face_snap {
-                continue;
-            }
+            let wide = reach[i] > face_snap;
             for j in 0..ends.len() {
-                if j != i && (ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j)) {
+                if j == i || !wide && (j < i || !edge_end(i) || !edge_end(j)) {
+                    continue;
+                }
+                if wide && ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j) {
                     let (ri, rj) = (root(&mut class, i), root(&mut class, j));
                     if ri != rj {
                         class[ri.max(rj)] = ri.min(rj);

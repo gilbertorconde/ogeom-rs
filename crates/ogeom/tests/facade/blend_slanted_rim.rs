@@ -453,3 +453,116 @@ fn a_blend_whose_seat_dips_under_a_wall_split_fills_its_section() {
         "added {added} to {sharp_volume}, against between {least} and {most}"
     );
 }
+
+/// A drum of radius 3.54 cut 30 degrees aslant, its rim rounded at 0.317,
+/// then blended between its wall and its cap at 1.643. A convex round of
+/// the larger ball along the same crease takes everything the smaller
+/// took and more, so the blend over the rounded rim is the blend of the
+/// sharp drum: the same volume. Over the rounded rim, the wall's top edge
+/// is the old round's closed contact, two edges stopping either side of a
+/// vertex that holds both ends, and the new round's boundary crosses it
+/// within a millimetre of that vertex.
+#[test]
+#[ignore = "heavy"]
+fn a_blend_over_a_smaller_rim_round_is_the_blend_of_the_sharp_rim() {
+    let mut model = Model::new();
+    let g = Frame::new(
+        Point::new(
+            1.725_622_558_915_966_4,
+            -2.253_295_697_558_13,
+            1.698_118_310_522_256,
+        ),
+        Direction::new(
+            Vector::new(
+                0.666_478_073_590_951_6,
+                -0.506_945_533_719_807,
+                0.546_638_091_669_464_9,
+            ),
+            T,
+        )
+        .unwrap(),
+        Direction::new(
+            Vector::new(
+                -2.968_885_366_799_571_3e-17,
+                0.733_226_063_846_191_7,
+                0.679_984_955_198_731_1,
+            ),
+            T,
+        )
+        .unwrap(),
+        T,
+    )
+    .unwrap();
+    let (radius, height) = (3.538_168_862_377_567_3, 11.275_502_305_516_113);
+    let n = Vector::new(
+        0.238_916_853_216_742_77,
+        -0.490_177_222_444_025_84,
+        0.838_239_242_606_828_5,
+    );
+    let ux = Vector::new(
+        -9.248_074_938_414_117e-18,
+        0.863_238_607_957_757_9,
+        0.504_796_103_125_957_6,
+    );
+    let p = Point::new(
+        6.545_544_711_383_487,
+        -5.919_489_837_907_628,
+        5.651_366_214_424_485,
+    );
+    let size = 29.428_177_755_026_383;
+    let drum = make_cylinder(&mut model, g, radius, height, T)
+        .unwrap()
+        .shape;
+    let uy = n.cross(ux);
+    let lid = Frame::new(
+        p - ux * (size / 2.0) - uy * (size / 2.0),
+        Direction::new(n, T).unwrap(),
+        Direction::new(ux, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let lid = make_box(&mut model, lid, (size, size, size), T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom::boolean::cut(&mut model, &drum, &lid, T)
+        .unwrap()
+        .shape;
+    let wall_point = Point::new(
+        -0.339_675_919_010_319_57,
+        -5.044_409_731_097_671,
+        2.542_430_780_850_732,
+    );
+    let (rho, r) = (0.316_869_858_829_337_55, 1.643_036_823_305_950_2);
+    let wall = face_at(&model, &sharp, wall_point);
+    let cap = face_at(&model, &sharp, p);
+    let rim: Vec<Shape> = {
+        let of_cap = explore_unique(&model, &cap, ShapeType::Edge).unwrap();
+        explore_unique(&model, &wall, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .filter(|e| of_cap.iter().any(|c| c.node() == e.node()))
+            .collect()
+    };
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round(rim, rho)
+        .build(&mut model, &sharp, T)
+        .unwrap()
+        .shape;
+
+    let chord = Deflection::with_chord(2e-4).unwrap();
+    let mut blended_volume = |solid: &Shape| {
+        let wall = face_at(&model, solid, wall_point);
+        let cap = face_at(&model, solid, p);
+        let blended = ogeom::fillet::blend_faces(&mut model, solid, &wall, &cap, r, T)
+            .unwrap()
+            .shape;
+        assert!(ogeom::algo::check(&model, &blended, T).unwrap().is_valid());
+        volume_properties(&model, &blended, chord, T).unwrap().mass
+    };
+    let from_sharp = blended_volume(&sharp);
+    let from_rounded = blended_volume(&rounded);
+    assert!(
+        (from_rounded - from_sharp).abs() < 1e-7 * from_sharp,
+        "over the rounded rim {from_rounded}, over the sharp {from_sharp}"
+    );
+}
