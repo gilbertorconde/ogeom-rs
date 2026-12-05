@@ -98,13 +98,16 @@ const CONTACT_STATIONS: u32 = 16;
 /// fits, so closely that the ball's read of it cannot tell the two apart,
 /// is that round at a new radius: a larger ball removes it, closes the
 /// corner and rounds that, and the call goes on as above where it cannot
-/// be removed.
+/// be removed. The ball is taken as the larger only where its radius
+/// exceeds the round's by more than the scatter of the radii read from
+/// samples of the round.
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, if the radius is not a usable length, if the ball nearly fits an
-/// older round between the faces and is smaller than it, and:
+/// older round between the faces and is not known to be larger than it,
+/// and:
 ///
 /// - for two planes, if they are parallel or the faces do not both reach
 ///   the meeting line, or the ball touching both touches a face's plane
@@ -169,14 +172,16 @@ pub fn blend_faces(
     if let Some(old) = old
         && old.unsettled(radius)
     {
-        if radius < old.radius {
+        if old.not_larger(radius) {
             // The smaller ball touches the two surfaces only where the old
-            // round took them away.
+            // round took them away, and one within the read's scatter may
+            // be the smaller.
             ogeom_bail!(
                 Construction,
                 "the ball nearly fits the round already on this crease; change that round's \
-                 radius instead (it has radius {}, and stands inside the ball)",
-                old.radius
+                 radius instead (it has radius {} within {:.1e}, and may stand inside the ball)",
+                old.radius,
+                old.spread
             );
         }
         ogeom_core::diag!(
