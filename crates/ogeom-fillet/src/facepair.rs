@@ -94,10 +94,17 @@ const CONTACT_STATIONS: u32 = 16;
 ///   tenth of a degree. An older, smaller round between
 ///   the faces that every ball clears goes with the corner.
 ///
+/// An older round between the two faces whose radius the ball nearly
+/// fits, so closely that the ball's read of it cannot tell the two apart,
+/// is that round at a new radius: a larger ball removes it, closes the
+/// corner and rounds that, and the call goes on as above where it cannot
+/// be removed.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
-/// name, if the radius is not a usable length, and:
+/// name, if the radius is not a usable length, if the ball nearly fits an
+/// older round between the faces and is smaller than it, and:
 ///
 /// - for two planes, if they are parallel or the faces do not both reach
 ///   the meeting line, or the ball touching both touches a face's plane
@@ -147,6 +154,48 @@ pub fn blend_faces(
 ) -> OgeomResult<Built> {
     if !radius.is_finite() || radius <= tol.confusion() {
         ogeom_bail!(Construction, "a blend of radius {radius} rounds nothing");
+    }
+    let old = match crate::refit::old_round(model, solid, [a, b], tol) {
+        Ok(old) => old,
+        Err(
+            ogeom_core::OgeomError::Construction(_)
+            | ogeom_core::OgeomError::NotDone(_)
+            | ogeom_core::OgeomError::Domain(_),
+        ) => None,
+        Err(e) => return Err(e),
+    };
+    // A ball that nearly fits the round already between the faces is that
+    // round at a new radius, where the old one can be taken off.
+    if let Some(old) = old
+        && old.unsettled(radius)
+    {
+        if radius < old.radius {
+            // The smaller ball touches the two surfaces only where the old
+            // round took them away.
+            ogeom_bail!(
+                Construction,
+                "the ball nearly fits the round already on this crease; change that round's \
+                 radius instead (it has radius {}, and stands inside the ball)",
+                old.radius
+            );
+        }
+        ogeom_core::diag!(
+            ogeom_core::diag::Channel::Fillet,
+            "the ball of radius {radius} nearly fits the round of radius {} between the faces: \
+             the lune between them is {:.3e} deep",
+            old.radius,
+            old.lune_depth(radius)
+        );
+        if let Some(built) = crate::refit::rebuilt(
+            model,
+            solid,
+            [a, b],
+            &old,
+            |model, solid, [a, b]| blend_faces(model, solid, a, b, radius, tol),
+            tol,
+        )? {
+            return Ok(built);
+        }
     }
     if !(is_planar(model, a)? && is_planar(model, b)?) {
         let built = curved_blend(model, solid, a, b, radius, tol)?;
@@ -388,7 +437,7 @@ pub(crate) fn meet(
 }
 
 /// Whether a face lies on a plane.
-fn is_planar(model: &Model, face: &Shape) -> OgeomResult<bool> {
+pub(crate) fn is_planar(model: &Model, face: &Shape) -> OgeomResult<bool> {
     let Some(node) = model.node(face) else {
         ogeom_bail!(Dangling, "face is not in this model");
     };

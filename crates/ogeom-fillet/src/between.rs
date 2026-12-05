@@ -28,6 +28,22 @@ const HALVINGS: u32 = 24;
 /// face clear of them or find a point of it inside one.
 const LUNE_CELLS: usize = 1 << 16;
 
+/// How many cells a lune search reads before it asks whether the face
+/// hugs the arcs so closely that the whole budget cannot settle it.
+const HUG_CHECK_AT: usize = LUNE_CELLS / 16;
+
+/// How many cells a hugging face must be shown to need for the search to
+/// stop early: [`LUNE_CELLS`] four times over, the margin for the face's
+/// gap between the arc samples it is read at.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the budget is a small power of two, exact in a float"
+)]
+pub(crate) const HUG_STOP: f64 = 4.0 * LUNE_CELLS as f64;
+
+/// How many points of each station's arc a hugging face is read at.
+const ARC_SAMPLES: u32 = 4;
+
 /// A search of a face of the model, read by its distances, for a point
 /// inside the lune of a ball of a run, tried first at a point it may
 /// already hold.
@@ -271,6 +287,16 @@ pub(crate) struct TurningLunes<'a> {
     pub(crate) section: &'a dyn Fn(f64) -> OgeomResult<[Point; 3]>,
 }
 
+/// What samples of a run's arcs tell a lune search of a face.
+enum Hug {
+    /// At least this many cells are read before the face is told.
+    Needs(f64),
+    /// A point of the face inside a lune, found at a sample.
+    Holds(Point),
+    /// A section the samples need cannot be read.
+    Unread,
+}
+
 /// One station's section, as the lunes read it.
 #[derive(Clone, Copy)]
 struct Section {
@@ -348,11 +374,17 @@ impl TurningLunes<'_> {
     /// two, found by regula falsi, more than the confusion inside its
     /// sector.
     ///
+    /// A face hugging the arcs, an older round of nearly the radius, needs
+    /// cells as small as its gap from them. Once [`HUG_CHECK_AT`] cells are
+    /// read, samples of the arcs are asked: a point of the face inside a
+    /// lune found there is returned, and where the cells still needed
+    /// exceed [`HUG_STOP`] the search stops as it would at the budget.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where the
-    /// cells read reach [`LUNE_CELLS`] with neither found, and whatever
-    /// seating a section reports.
+    /// cells read reach [`LUNE_CELLS`] with neither found, or are shown to
+    /// as above, and whatever seating a section reports.
     pub(crate) fn face_inside(
         &self,
         measure: &PointDistance,
@@ -396,6 +428,20 @@ impl TurningLunes<'_> {
             read += 1;
             if read > LUNE_CELLS {
                 return Err(cannot());
+            }
+            if read == HUG_CHECK_AT {
+                match self.cells_to_clear(&mut section, measure, tol)? {
+                    Hug::Holds(q) => return Ok(Some(q)),
+                    Hug::Needs(need) if need > HUG_STOP => {
+                        ogeom_core::diag!(
+                            ogeom_core::diag::Channel::Fillet,
+                            "a face hugs the ball's arcs: telling it needs some {need:.3e} \
+                             cells of the lunes"
+                        );
+                        return Err(cannot());
+                    }
+                    Hug::Needs(_) | Hug::Unread => {}
+                }
             }
             let tm = f64::midpoint(t0, t1);
             let (Some(s0), Some(sm), Some(s1)) = (section(t0)?, section(tm)?, section(t1)?) else {
@@ -447,6 +493,59 @@ impl TurningLunes<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// What [`ARC_SAMPLES`] points of each interval's middle arc tell
+    /// [`TurningLunes::face_inside`] of the face `measure` reads: a point
+    /// of the face inside a lune where the face's nearest point to a
+    /// sample is one, else how many cells the search reads at least.
+    ///
+    /// A cell reaching the arc is dropped only where its middle point
+    /// stands farther from the face than its bounds. The arc point in the
+    /// cell's middle direction stands half the radius's stretch from the
+    /// middle point, so the face's distance `g` from that arc point, on
+    /// either side of the arc, must exceed the outer radius times the
+    /// cell's half turn and the centre's travel over it. A cell dropped as
+    /// lying within the confusion of the sector's boundary, or as within
+    /// the confusion itself, is smaller still. Such cells cover the arc in
+    /// pieces at most `2 g` across it and `g` along the centre's path, so
+    /// a search that finds no point inside reads at least the arc's extent
+    /// over `2 g²` of them, `g` at least the confusion.
+    fn cells_to_clear(
+        &self,
+        section: &mut impl FnMut(f64) -> OgeomResult<Option<Section>>,
+        measure: &PointDistance,
+        tol: Tolerances,
+    ) -> OgeomResult<Hug> {
+        let conf = tol.confusion();
+        let radius = self.radius;
+        let mut need = 0.0;
+        for pair in self.stations.windows(2) {
+            let (Some(s0), Some(sm), Some(s1)) = (
+                section(pair[0])?,
+                section(f64::midpoint(pair[0], pair[1]))?,
+                section(pair[1])?,
+            ) else {
+                return Ok(Hug::Unread);
+            };
+            let path = s0.centre.distance(s1.centre);
+            let turn = sm.to[0].dot(sm.to[1]).clamp(-1.0, 1.0).acos();
+            let across = radius * turn / f64::from(ARC_SAMPLES);
+            for k in 0..ARC_SAMPLES {
+                let alpha = (f64::from(k) + 0.5) / f64::from(ARC_SAMPLES);
+                let Some(direction) = sm.direction(alpha) else {
+                    return Ok(Hug::Unread);
+                };
+                let (g, q) = measure.nearest(sm.centre + direction * radius, tol)?;
+                if q.distance(sm.centre) < radius - conf
+                    && let Some(q) = self.held(section, q, (pair[0], pair[1]), tol)?
+                {
+                    return Ok(Hug::Holds(q));
+                }
+                need += across * path / (2.0 * g.max(conf).powi(2));
+            }
+        }
+        Ok(Hug::Needs(need))
     }
 
     /// `q` where it lies on the plane of some station's section between
@@ -560,12 +659,107 @@ fn face_slack(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<f64> 
 }
 
 #[cfg(test)]
+#[path = "../tests/support/cpu_time.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod cpu_time;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
     use ogeom_math::{Direction, Frame};
 
     const T: Tolerances = Tolerances::millimetres();
+
+    /// The side face of a cylinder about the z axis of `radius`, from
+    /// z = -1 to z = 5.
+    fn cylinder_side(model: &mut Model, radius: f64) -> Shape {
+        let frame = Frame::new(Point::new(0.0, 0.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+        let solid = ogeom_algo::make_cylinder(model, frame, radius, 6.0, T)
+            .unwrap()
+            .shape;
+        explore_unique(model, &solid, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .find(|f| {
+                PointDistance::of(model, f, T)
+                    .unwrap()
+                    .nearest(Point::new(radius, 0.0, 2.0), T)
+                    .unwrap()
+                    .0
+                    < 1e-9
+            })
+            .unwrap()
+    }
+
+    /// A unit ball rolled up the z axis from z = 0 to z = 4, its lune the
+    /// quarter between +x and +y, asked of the side of a cylinder about
+    /// the axis of `radius`.
+    fn lune_search(radius: f64) -> OgeomResult<Option<Point>> {
+        let mut model = Model::new();
+        let face = cylinder_side(&mut model, radius);
+        let measure = PointDistance::of(&model, &face, T)?;
+        let stations: Vec<f64> = (0..=8).map(|k| f64::from(k) * 0.5).collect();
+        let section = |t: f64| -> OgeomResult<[Point; 3]> {
+            Ok([
+                Point::new(0.0, 0.0, t),
+                Point::new(1.0, 0.0, t),
+                Point::new(0.0, 1.0, t),
+            ])
+        };
+        let lunes = TurningLunes {
+            radius: 1.0,
+            stations: &stations,
+            section: &section,
+        };
+        lunes.face_inside(&measure, T)
+    }
+
+    /// A cylinder 1e-4 outside the arcs comes into no lune, and telling so
+    /// needs cells 1e-4 across over arcs a quarter turn long and 4 high:
+    /// some 3e8 of them, far past the budget, so the search cannot tell.
+    /// It says so in a fraction of the time the budget's own distance
+    /// queries take, measured on the same face in the same run.
+    #[test]
+    fn a_face_hugging_the_arcs_is_given_up_on_early() {
+        let (found, took) = super::cpu_time::cpu_time(|| lune_search(1.0 + 1e-4));
+        assert!(
+            matches!(found, Err(ogeom_core::OgeomError::NotDone(_))),
+            "{found:?}"
+        );
+        let mut model = Model::new();
+        let face = cylinder_side(&mut model, 1.0 + 1e-4);
+        let measure = PointDistance::of(&model, &face, T).unwrap();
+        let (_, budget) = super::cpu_time::cpu_time(|| {
+            // 256 by 256 points over the arcs: the budget's count.
+            for i in 0..256_u32 {
+                for j in 0..256_u32 {
+                    let angle = core::f64::consts::FRAC_PI_2 * f64::from(i) / 256.0;
+                    let z = 4.0 * f64::from(j) / 256.0;
+                    let at = Point::new(angle.cos(), angle.sin(), z);
+                    std::hint::black_box(measure.nearest(at, T).unwrap());
+                }
+            }
+        });
+        assert!(
+            took * 3 < budget,
+            "the search took {took:?}, the budget's queries {budget:?}"
+        );
+    }
+
+    /// Cylinders 0.1 outside the arcs and 1e-4 inside them, inside the
+    /// lunes, are told as they stand: the first, whose search runs past the
+    /// sampling of the arcs, clear of every lune, the second found inside
+    /// one.
+    #[test]
+    fn a_face_near_the_arcs_is_still_told() {
+        let clear = lune_search(1.1);
+        assert!(matches!(clear, Ok(None)), "{clear:?}");
+        let found = lune_search(1.0 - 1e-4).unwrap().unwrap();
+        let rho = found.x.hypot(found.y);
+        assert!((rho - (1.0 - 1e-4)).abs() < 1e-6, "{found:?}");
+        assert!(found.x > 0.0 && found.y > 0.0 && (0.0..=4.0).contains(&found.z));
+    }
 
     /// A unit ball rolled up the corner of a box of side 10 between its
     /// faces x = 0 and y = 0, from z = 2 to z = 8, stands a unit from the

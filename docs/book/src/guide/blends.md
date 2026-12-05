@@ -69,6 +69,21 @@ that does build.
   the face's boundary crosses the ball's line of contact between two
   steps, the ball is seated again inside the crossing, and if it is off
   the face there the round is capped at the gap. A gap is never bridged.
+- **A ball that nearly fits an existing round.** Before anything else,
+  `blend_faces` looks for an older round between the two faces: faces
+  that share an edge with both, each touched at every sample by a ball
+  that also touches both faces on them. Two balls of radii `r` and `ρ`
+  touching the same faces leave a lune between their arcs at most
+  `|r - ρ| (1 / cos(θ / 2) - 1)` deep, `θ` the arc's turn. When the old
+  round's area needs more cells of that depth than the ball's own read of
+  another face gives up at, the two rounds cannot be told apart. A larger
+  ball then rebuilds the round: the old round's faces are removed, the
+  corner is closed from its neighbours' surfaces, and it is rounded at
+  `r`, as re-applying a round at a new radius does. Where the old round
+  cannot be removed, the blend goes on as it otherwise would. A smaller
+  ball is refused at once ("the ball nearly fits the round already on
+  this crease; change that round's radius instead"), because it touches
+  the two faces only where the old round took them away.
 - **`march_blend`** is the underlying marcher. It traces the contact circle
   and reports why it stopped (`BlendStop`). Use it to blend up to an
   obstruction on purpose.
