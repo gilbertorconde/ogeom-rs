@@ -1905,7 +1905,7 @@ pub(crate) fn same_chart(a: &SurfaceGeometry, b: &SurfaceGeometry, tol: Toleranc
 }
 
 /// What a face's arrangement strand stands for.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Tag {
     /// A sub-range of boundary edge `edge` (index into the face's edges).
     Boundary { edge: usize, range: (f64, f64) },

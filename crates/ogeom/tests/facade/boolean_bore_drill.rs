@@ -130,6 +130,51 @@ fn a_drill_with_its_axis_in_a_face_across_a_bore_s_end_cuts() {
     );
 }
 
+/// The drill's seam line passes through the vertex `(10, 20, 9)` of the y
+/// bore's rim, and its wall runs all but along the rim from there, so the
+/// sections along the rim reach the seam's vertex on both copies of the
+/// seam. The cut and the drill less the part are valid and add up to the
+/// part less the drill's volume.
+#[test]
+fn a_drill_whose_seam_meets_a_cube_s_bore_rim_at_its_vertex_cuts() {
+    let mut model = Model::new();
+    let part = cross_bored_cube(&mut model);
+    let whole = volume(&model, &part);
+    let (radius, length) = (3.896_703_572_262_32, 30.585_128_399_538_267);
+    let tool = cylinder(
+        &mut model,
+        Point::new(
+            16.429_625_575_615_887,
+            14.022_377_892_596_488,
+            22.113_915_030_707_243,
+        ),
+        Vector::new(
+            -0.420_441_300_204_772_16,
+            0.585_532_123_449_598,
+            -0.693_095_408_649_289_3,
+        ),
+        Vector::new(0.0, -0.763_893_230_849_079_2, -0.645_342_646_865_179_2),
+        radius,
+        length,
+    );
+    let mut volumes = Vec::new();
+    for (name, made) in [
+        ("cut", ogeom::boolean::cut(&mut model, &part, &tool, T)),
+        ("rest", ogeom::boolean::cut(&mut model, &tool, &part, T)),
+    ] {
+        let made = made.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let diagnosis = check(&model, &made.shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{name}: {diagnosis}");
+        volumes.push(volume(&model, &made.shape));
+    }
+    let (cut, rest) = (volumes[0], volumes[1]);
+    let bore = core::f64::consts::PI * radius * radius * length;
+    assert!(
+        (rest + whole - cut - bore).abs() < bore * 1e-6,
+        "rest {rest} + part {whole} - cut {cut} against the drill's {bore}"
+    );
+}
+
 /// The drill's wall passes through the vertex of the plate's lower bore rim
 /// tangent to the rim, so its sections with the plate's face and with the
 /// bore leave that vertex along one tangent, a thin lens of the drill's wall
