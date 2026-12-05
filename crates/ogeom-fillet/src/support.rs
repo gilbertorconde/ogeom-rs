@@ -1705,15 +1705,112 @@ pub(crate) fn apply_wedge_solid(
         }
         return Ok(ogeom_algo::Built::new(solid.clone(), history));
     }
-    let mut result = if additive {
-        ogeom_bool::fuse(model, solid, &wedge, tol)?
-    } else {
-        ogeom_bool::cut(model, solid, &wedge, tol)?
+    let apply = |model: &mut Model, solid: &Shape| {
+        if additive {
+            ogeom_bool::fuse(model, solid, &wedge, tol)
+        } else {
+            ogeom_bool::cut(model, solid, &wedge, tol)
+        }
+    };
+    let mut result = match apply(model, solid) {
+        Err(refused @ ogeom_core::OgeomError::NotDone(_)) => {
+            // A face the wedge holds whole (an older, smaller round in the
+            // corner a larger one fills or takes off) changes nothing the
+            // wedge does not cover: the solid without it, its neighbours
+            // closed over the wound inside the wedge too, meets the wedge
+            // in the same solid. Its own edges along the wedge's faces lie
+            // within the boolean's loose width of the wedge's, a band the
+            // boolean cannot always resolve; without it there is none.
+            let Some(bare) = without_held_faces(model, solid, &wedge, tol)? else {
+                return Err(refused);
+            };
+            let next = apply(model, &bare.shape)?;
+            let history = bare.history.then(&next.history);
+            ogeom_algo::Built::new(next.shape, history)
+        }
+        made => made?,
     };
     if let Some(edge) = edge {
         result.history.delete(edge);
     }
     Ok(result)
+}
+
+/// `solid` without the faces `wedge` holds whole, where its neighbours close
+/// over the wound within `wedge`. `None` where `wedge` holds no face whole,
+/// the faces do not come off, or the closure reaches outside the wedge.
+fn without_held_faces(
+    model: &mut Model,
+    solid: &Shape,
+    wedge: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_algo::Built>> {
+    use ogeom_algo::Containment;
+    let reach = ogeom_algo::shape_bounds(model, wedge, tol)?;
+    let near = ogeom_algo::PointDistance::of(model, wedge, tol)?;
+    let slack = tol.confusion() * 1e3;
+    let mut held = Vec::new();
+    for face in ogeom_topo::explore_unique(model, solid, ShapeType::Face)? {
+        if !ogeom_algo::shape_bounds(model, &face, tol)?.intersects(&reach) {
+            continue;
+        }
+        // Points across the face: its mesh's vertices, on its surface. A
+        // face along one of the wedge's own faces reads On there; one the
+        // wedge holds reads In inside its edges, On along them and nowhere
+        // Out.
+        let mesh =
+            ogeom_mesh::triangulate_face(model, &face, ogeom_mesh::Deflection::default(), tol)?;
+        let step = (mesh.positions.len() / 32).max(1);
+        let mut inside = false;
+        let mut whole = true;
+        for &probe in mesh.positions.iter().step_by(step) {
+            match ogeom_algo::classify_in_solid_exact(model, wedge, probe, tol)? {
+                Containment::In => inside = true,
+                Containment::On => {}
+                // A fitted edge of the face stands off the wedge's face it
+                // lies along by its fit, a few microns: on that face still.
+                Containment::Out if near.nearest(probe, tol)?.0 <= slack => {}
+                Containment::Out => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if inside && whole {
+            held.push(face);
+        }
+    }
+    if held.is_empty() {
+        return Ok(None);
+    }
+    let Ok(bare) = ogeom_bool::remove_faces(model, solid, &held, tol) else {
+        return Ok(None);
+    };
+    // The wound closes where the neighbours' surfaces meet again: each
+    // point of the solid's new boundary that the solid's own did not hold
+    // lies within the wedge, or the solid without the faces differs from it
+    // outside the wedge too. The removal copies the solid, so its edges
+    // are told from the solid's by where they lie, not by identity.
+    let was = ogeom_algo::PointDistance::of(model, solid, tol)?;
+    for e in ogeom_topo::explore_unique(model, &bare.shape, ShapeType::Edge)? {
+        // A degenerate edge (a pole's) has no curve and adds no point.
+        let Ok((curve, range)) = edge_curve(model, &e, tol) else {
+            continue;
+        };
+        for k in 1..4 {
+            let t = (range.1 - range.0).mul_add(f64::from(k) / 4.0, range.0);
+            let at = curve.point_at(t, tol)?;
+            if was.nearest(at, tol)?.0 <= slack {
+                continue;
+            }
+            if ogeom_algo::classify_in_solid_exact(model, wedge, at, tol)? == Containment::Out
+                && near.nearest(at, tol)?.0 > slack
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(bare))
 }
 
 /// A planar face over explicit corners, with `outward` as its plane normal.
