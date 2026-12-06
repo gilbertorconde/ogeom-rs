@@ -1,3 +1,0 @@
-- **Faster: rounds on fused oblique boxes that took minutes** (#1542).
-  - A new round can stand within the section's chord of an earlier round of the same radius over a whole area. Tracing that pair, the section walked the area as tangential contacts until each ran out of points, and then fitted every walk as a curve. The fits took most of the time and stated curves far off the trace.
-  - A contact walk that runs out of points while coming back over most of its own path has covered an area, not a curve, and is no longer fitted. Other walks that run out are handled as before. The slowest such round in the sweep went from 99 s to 31 s.
