@@ -7852,6 +7852,113 @@ fn a_face_curvature_probe_on_a_whole_window_trim_costs_a_projection_and_a_curvat
     );
 }
 
+/// A curvature map over a sphere's face through the probe told its
+/// points lie on the face: the ball of radius 4 on a leaning frame, meshed
+/// at a chord of 0.02 and three degrees, its vertices rounded to `f32`,
+/// each read from the last foot with the reach that rounding leaves. The
+/// face's trim is its chart box, so most points are placed from the box
+/// alone. Every reading is the one the probe held to the trim gives,
+/// exactly, and the probe on the face costs no more than 1.3 times the
+/// plain loop it replaces (projecting from the last foot and reading the
+/// surface's curvature): best of seven interleaved, on this thread's
+/// processor clock. It measures 1.063 to 1.069 optimised and 1.094 in
+/// the test profile; asking the trim's band at every point measures
+/// 1.15. The bound guards against a path about twice the loop's cost
+/// coming back, not against drift of a few percent, which a shared
+/// runner's clock does not resolve.
+#[test]
+#[ignore = "heavy: a timing comparison over thousands of points"]
+fn a_face_curvature_probe_on_a_sphere_s_face_reads_as_the_trim_does_at_a_projection_s_cost() {
+    use ogeom::fillet::FaceCurvatureProbe;
+    use ogeom::geom::Surface as _;
+    let mut model = Model::new();
+    let frame = Frame::new(
+        Point::new(1.2, -0.7, 2.3),
+        Direction::new(Vector::new(0.300_882, -0.814_548, -0.495_965), T).unwrap(),
+        Direction::new(Vector::new(0.8, 0.1, 0.32), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let ball = ogeom::algo::make_sphere(&mut model, frame, 4.0, T)
+        .unwrap()
+        .shape;
+    let face = explore_unique(&model, &ball, ShapeType::Face).unwrap()[0].clone();
+    let surface = surface_of(&model, &face);
+    let fine = ogeom::mesh::Deflection {
+        chord: 0.02,
+        angular: 3.0_f64.to_radians(),
+        ..ogeom::mesh::Deflection::default()
+    };
+    let mesh = ogeom::mesh::triangulate_face(&model, &face, fine, T).unwrap();
+    #[allow(clippy::cast_possible_truncation, reason = "the rounding under test")]
+    let round = |x: f64| f64::from(x as f32);
+    let points: Vec<Point> = mesh
+        .positions
+        .iter()
+        .map(|p| Point::new(round(p.x), round(p.y), round(p.z)))
+        .collect();
+    assert!(points.len() > 10_000, "{}", points.len());
+    let reach = 8.0 * f64::from(f32::EPSILON);
+    let held = FaceCurvatureProbe::new(&model, &face, T)
+        .unwrap()
+        .with_reach(reach);
+    let on_face = FaceCurvatureProbe::new(&model, &face, T)
+        .unwrap()
+        .with_reach(reach)
+        .on_face();
+
+    let plain = || {
+        let mut read = 0_usize;
+        let mut last: Option<(f64, f64)> = None;
+        for &p in &points {
+            let foot = last
+                .and_then(|g| ogeom::algo::project_on_surface_from(&surface, p, g, T).ok())
+                .filter(|f| f.distance <= reach)
+                .or_else(|| ogeom::algo::project_on_surface(&surface, p, 32, T).ok());
+            if let Some(f) = foot {
+                last = Some(f.parameters);
+                read += usize::from(core::hint::black_box(
+                    surface
+                        .curvature_at(f.parameters.0, f.parameters.1, T)
+                        .is_ok(),
+                ));
+            }
+        }
+        read
+    };
+    let probed = |probe: &FaceCurvatureProbe<'_>| {
+        let mut out = Vec::with_capacity(points.len());
+        let mut hint = None;
+        for &p in &points {
+            let c = probe.at(p, hint).unwrap();
+            hint = Some(c.uv);
+            out.push(c);
+        }
+        out
+    };
+    let (mut best_plain, mut best_probe) = (f64::INFINITY, f64::INFINITY);
+    let mut readings = Vec::new();
+    for _ in 0..7 {
+        let (_, took) = crate::cpu_time::cpu_time(plain);
+        best_plain = best_plain.min(took.as_secs_f64());
+        let (read, took) = crate::cpu_time::cpu_time(|| probed(&on_face));
+        best_probe = best_probe.min(took.as_secs_f64());
+        readings = read;
+    }
+    eprintln!(
+        "{} f32 points: plain loop {:.2} ms, probe on the face {:.2} ms, ratio {:.3}",
+        points.len(),
+        best_plain * 1e3,
+        best_probe * 1e3,
+        best_probe / best_plain
+    );
+    assert_eq!(readings, probed(&held));
+    assert!(
+        best_probe <= 1.3 * best_plain,
+        "probe {best_probe} s, plain loop {best_plain} s"
+    );
+}
+
 /// Told its points lie on the face, the probe reads every point the probe
 /// held to the trim reads, the same reading exactly, and reads a point
 /// whose foot is off the face where the other refuses it: on half a turned

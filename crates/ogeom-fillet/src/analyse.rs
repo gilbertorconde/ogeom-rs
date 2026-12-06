@@ -527,9 +527,20 @@ impl<'m> FaceCurvatureProbe<'m> {
         // face covers is read, so a face reads one side everywhere. A probe
         // told its points lie on the face still takes that place, and only
         // skips the refusal.
-        let (held, (u, v)) =
-            self.trim
-                .holds_in_space(self.model, foot.parameters, self.reach, tol)?;
+        // Told the point lies on the face, the probe refuses nothing, and
+        // where the trim's box alone gives the place the trim would answer
+        // with, In or On, the surface is not read for which.
+        let boxed = if self.on_face {
+            self.trim.place_in_box(foot.parameters)
+        } else {
+            None
+        };
+        let (held, (u, v)) = match boxed {
+            Some(place) => (ogeom_algo::Containment::In, place),
+            None => self
+                .trim
+                .holds_in_space(self.model, foot.parameters, self.reach, tol)?,
+        };
         if !self.on_face && held == ogeom_algo::Containment::Out {
             ogeom_bail!(
                 Domain,

@@ -140,6 +140,8 @@ pub struct FaceTrim<'m> {
     /// Where the trim is one ring lying along the sides of its chart box
     /// (a ball's or a whole drum side's window), that box.
     window: Option<ChartWindow>,
+    /// The surface's periods, read once for the folds into the box.
+    periods: Periods,
 }
 
 /// A trim whose only ring lies along the four sides of its chart box,
@@ -195,15 +197,25 @@ impl ChartWindow {
         (along && inside_boundary(rings, middle)).then_some(Self { low, high, slack })
     }
 
+    /// Whether the chart point `p`, carried into the box's period, stands
+    /// farther than the slack inside every side of the box.
+    ///
+    /// Every point of the ring lies within the slack of a side, so such a
+    /// point is joined to the box's middle by a segment that meets no ring:
+    /// inside the trim, as the middle is.
+    fn clear_of_sides(&self, p: Point2) -> bool {
+        let du = (p.x - self.low.x).min(self.high.x - p.x) - self.slack;
+        let dv = (p.y - self.low.y).min(self.high.y - p.y) - self.slack;
+        du > 0.0 && dv > 0.0
+    }
+
     /// Whether the chart point `p`, carried into the box's period, is
     /// inside the trim and farther than `band` from its ring, as the
     /// rings would say.
     ///
-    /// Every point of the ring lies within the slack of a side, so a point
-    /// farther than the slack inside every side is joined to the box's
-    /// middle by a segment that meets no ring: inside as the middle is.
-    /// Its distance to the ring, in the band's scaled chart, is at least
-    /// its distance in from the nearest side less the slack, scaled; held
+    /// Inside as [`clear_of_sides`](Self::clear_of_sides) has it. Its
+    /// distance to the ring, in the band's scaled chart, is at least its
+    /// distance in from the nearest side less the slack, scaled; held
     /// clear of the band's reach by a margin for rounding, so a point the
     /// ring's own segments would put on the band's edge is left to them.
     fn clearly_inside(&self, p: Point2, band: ChartBand) -> bool {
@@ -253,6 +265,7 @@ impl<'m> FaceTrim<'m> {
             rings,
             deflection,
             window,
+            periods: Periods::of(surface),
         })
     }
 
@@ -335,6 +348,31 @@ impl<'m> FaceTrim<'m> {
         })
     }
 
+    /// The chart place [`holds_in_space`](Self::holds_in_space) answers
+    /// with for the chart point `at`, found from the trim's chart box
+    /// alone, without reading the surface.
+    ///
+    /// `Some` where the trim is that box's sides, the surface passes
+    /// through no point of space at two chart places, and `at`, carried
+    /// into the box, stands inside it farther than the box's slack from
+    /// every side. Such a point is inside the ring, as the box's middle is,
+    /// so `holds_in_space` finds it `In` or `On` at that place and has no
+    /// second place to ask: the place is the answer either way, and only
+    /// which of the two the point is needs the surface's tangents there.
+    #[must_use]
+    pub fn place_in_box(&self, at: (f64, f64)) -> Option<(f64, f64)> {
+        let window = self.window.as_ref()?;
+        if matches!(self.surface, ogeom_geom::SurfaceGeometry::Revolution(_)) {
+            return None;
+        }
+        let folded = self
+            .periods
+            .fold(Point2::new(at.0, at.1), window.low, window.high);
+        window
+            .clear_of_sides(folded)
+            .then_some((folded.x, folded.y))
+    }
+
     /// The chart point `at` carried into the trim's chart box, where the
     /// trim is that box's sides and the point stands inside the ring and
     /// clear of its band: `In`, answered from the box alone.
@@ -345,12 +383,9 @@ impl<'m> FaceTrim<'m> {
     /// find `In`. `None` sends the point to the full test.
     fn inside_window(&self, at: (f64, f64), reach: f64, tol: Tolerances) -> Option<Point2> {
         let window = self.window.as_ref()?;
-        let folded = fold_into_extent(
-            self.surface,
-            Point2::new(at.0, at.1),
-            window.low,
-            window.high,
-        );
+        let folded = self
+            .periods
+            .fold(Point2::new(at.0, at.1), window.low, window.high);
         let band = parametric_band(
             self.surface,
             (folded.x, folded.y),
@@ -2373,43 +2408,61 @@ fn segment_distance_2d(p: Point2, a: Point2, b: Point2) -> f64 {
 /// `low` to `high`.
 fn fold_into_extent(
     surface: &ogeom_geom::SurfaceGeometry,
-    mut at: Point2,
+    at: Point2,
     low: Point2,
     high: Point2,
 ) -> Point2 {
-    use ogeom_geom::Surface as _;
-    // Whatever repeats: the canonical surfaces' angles, a whole turn of a
-    // revolution, a periodic patch.
-    let ((ua, ub), (va, vb)) = surface.domain();
-    let u_period = (surface.is_periodic_u() && ub > ua).then_some(ub - ua);
-    let v_period = (surface.is_periodic_v() && vb > va).then_some(vb - va);
-    let fold = |x: f64, lo: f64, hi: f64, period: f64| -> f64 {
-        let mut x = x;
-        while x < lo && x + period <= hi + period {
-            x += period;
-            if x >= lo {
-                break;
-            }
+    Periods::of(surface).fold(at, low, high)
+}
+
+/// What repeats in a surface's chart: the canonical surfaces' angles, a
+/// whole turn of a revolution, a periodic patch.
+#[derive(Debug, Clone, Copy)]
+struct Periods {
+    u: Option<f64>,
+    v: Option<f64>,
+}
+
+impl Periods {
+    fn of(surface: &ogeom_geom::SurfaceGeometry) -> Self {
+        use ogeom_geom::Surface as _;
+        let ((ua, ub), (va, vb)) = surface.domain();
+        Self {
+            u: (surface.is_periodic_u() && ub > ua).then_some(ub - ua),
+            v: (surface.is_periodic_v() && vb > va).then_some(vb - va),
         }
-        while x > hi && x - period >= lo - period {
-            x -= period;
-            if x <= hi {
-                break;
+    }
+
+    /// [`fold_into_extent`] on a surface with these periods.
+    fn fold(self, mut at: Point2, low: Point2, high: Point2) -> Point2 {
+        let fold = |x: f64, lo: f64, hi: f64, period: f64| -> f64 {
+            let mut x = x;
+            while x < lo && x + period <= hi + period {
+                x += period;
+                if x >= lo {
+                    break;
+                }
             }
+            while x > hi && x - period >= lo - period {
+                x -= period;
+                if x <= hi {
+                    break;
+                }
+            }
+            x
+        };
+        if let Some(period) = self.u
+            && low.x.is_finite()
+        {
+            at.x = fold(at.x, low.x, high.x, period);
         }
-        x
-    };
-    if let Some(period) = u_period
-        && low.x.is_finite()
-    {
-        at.x = fold(at.x, low.x, high.x, period);
+        if let Some(period) = self.v
+            && low.y.is_finite()
+        {
+            at.y = fold(at.y, low.y, high.y, period);
+        }
+        at
     }
-    if let Some(period) = v_period
-        && low.y.is_finite()
-    {
-        at.y = fold(at.y, low.y, high.y, period);
-    }
-    at
 }
 
 /// Fold a chart point toward the rings' own window, one period at a time.
