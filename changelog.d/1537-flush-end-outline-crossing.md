@@ -1,3 +1,0 @@
-- **Fixed: a round ending flush in a face, its end reaching into another round's band there, builds a folded face** (#1537).
-  - The sheet route read that face's outline with the round's end as a single corner, so it missed where the end's contact ran past the next round's contact line. The solid was assembled with the face's outline crossing itself, and only the final check refused it.
-  - The outline now runs through the end's two contacts. Where they cross, the route declines and the request is refused by name, as for two rounds whose contact lines cross on a face.

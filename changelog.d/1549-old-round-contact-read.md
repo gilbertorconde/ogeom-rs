@@ -1,3 +1,0 @@
-- **Fixed: `blend_faces` refuses a ball a hair wider than a fitted round already on the crease** (#1549).
-  - The old round's radius was read from samples of its own surface. A fitted band rides its faces only within a tenth of a degree, so those reads scatter by up to several times 1e-4. A ball that was truly larger but within that scatter was refused with "the ball nearly fits the round already on this crease".
-  - The radius is now read along the round's lines of contact with the two faces: at each point, the radius of the ball that touches the face there and also touches the other face. Those reads agree with the built radius to a few millionths. A ball past their mean by their scatter rebuilds the round, and a narrower one is still refused.

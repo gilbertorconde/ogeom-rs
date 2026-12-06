@@ -11,6 +11,42 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.23.5] - 2026-12-06
+
+A patch release with no API break. Rounds and blends that a stress sweep found refusing now build: over a crease already rounded at a nearby radius, over a slanted drum's rim, along a drill seam on a rounded box, and three of the four pipe-and-branch tee crease rounds. Some slow rounds on fused oblique boxes and the face curvature probe are faster.
+
+- **Fixed: `blend_faces` refuses a ball a hair wider than a fitted round already on the crease** (#1549).
+  - The old round's radius was read from samples of its own surface. A fitted band rides its faces only within a tenth of a degree, so those reads scatter by up to several times 1e-4. A ball that was truly larger but within that scatter was refused with "the ball nearly fits the round already on this crease".
+  - The radius is now read along the round's lines of contact with the two faces: at each point, the radius of the ball that touches the face there and also touches the other face. Those reads agree with the built radius to a few millionths. A ball past their mean by their scatter rebuilds the round, and a narrower one is still refused. A wider ball whose old round cannot be taken off is refused at once by name, not after a search.
+
+- **Faster: rounds on fused oblique boxes that took minutes** (#1542).
+  - A new round can stand within the section's chord of an earlier round of the same radius over a whole area. Tracing that pair, the section walked the area as tangential contacts until each ran out of points, and then fitted every walk as a curve. The fits took most of the time and stated curves far off the trace.
+  - A contact walk that runs out of points while coming back over most of its own path has covered an area, not a curve, and is no longer fitted. Other walks that run out are handled as before. The slowest such round in the sweep went from 99 s to 31 s.
+
+- **Fixed: `blend_faces` over a crease already rounded at a slightly smaller radius refuses with "the kept pieces did not close into a shell"** (#1540).
+  - The new ball's wedge takes in the old round whole, but the old round's tangent lines run a hundredth or so inside the new contact lines on both walls. That is within the boolean's loose width, and the band between them was kept on one side and dropped on the other.
+  - Where the wedge's boolean comes back not done, the faces the wedge holds whole are now taken off first, their neighbours closed over the wound, and the wedge applied to that. This is taken only where every new edge of the closure lies within the wedge, so the result is the same solid. A pipe and branch tee rounded at 0.1665 and blended again at 0.1778 now builds, the same solid as the blend of the sharp crease.
+
+- **Fixed: a boolean on a face whose boundary edges stop either side of a vertex refuses with "a face boundary strand dangles" where another boundary crosses one of them just past the vertex** (#1539).
+  - Two edge ends within one vertex's radius are that vertex, and the boolean welds them in each face's chart. But where a strand short in the chart stood beside them (a crossing a millimetre along an edge on a wide drum, a fraction of a degree of its turn), their reach was narrowed to the face's snap and the vertex was never read. The ends stayed apart and the face's boundary did not close. `blend_faces` over a slanted drum's rounded rim refused this way.
+  - Two boundary edges' ends within one vertex are now welded whatever their reach. The narrowing still keeps the short strand's own ends apart.
+
+- **Fixed: a drill whose seam runs along a rounded box's tangent line refuses with "the kept pieces did not close into a shell"** (#1538).
+  - Where a corner ball's arc touches the drill along that line, the arc becomes a contact strand on the drill, and its end must split the drill's seam. The arc lies on a circle, and its crossing with the seam can come back a full turn past the arc's range (at 2π for an arc starting at 0). That crossing was read as past the arc and dropped, so the seam was never split there, the contact's strand dangled, and the drill's face stayed whole.
+  - A crossing on a contact along a periodic curve is now brought onto the turn the contact covers before its end is judged.
+
+- **Fixed: a round ending flush in a face, its end reaching into another round's band there, builds a folded face** (#1537).
+  - The sheet route read that face's outline with the round's end as a single corner, so it missed where the end's contact ran past the next round's contact line. The solid was assembled with the face's outline crossing itself, and only the final check refused it.
+  - The outline now runs through the end's two contacts. Where they cross, the route declines and the request is refused by name, as for two rounds whose contact lines cross on a face.
+
+- **Faster: `FaceCurvatureProbe::at` told its points lie on the face** (#1516).
+  - Where a face's trim is its chart box and the surface covers no point twice, a point inside the box and clear of its sides now takes its chart place from the box alone. The trim's band, which needed the surface's tangents at every point, is no longer read there. Readings are unchanged bit for bit.
+  - Over a sphere's mesh vertices, the probe went from 1.12 to about 1.07 times a plain projection-and-curvature loop.
+
+- **Fixed: some rounds of a pipe-and-branch tee's closed crease are refused after minutes with "the blend engine builds no round of this kind"** (#1505).
+  - The round's band is tangent to each wall along its contact, and next to the vertex where the band's seam meets the contact it crosses the wall within the contact's tolerance. The boolean kept the crossing as a section a few thousandths off the contact. That split off a sliver on each face which nothing closed against, and the boolean gave up after its retries.
+  - A section that leaves the contact and comes back to it across such a thin lens was already dropped. It is now also dropped where one of its ends lies on the stretch where the seam grazes the wall up to the contact's vertex. Three of the four tee crease rounds the sweep refused now build. Two of those sweep cases went from refused after 75 s and 150 s to built in 13 s and 6 s.
+
 ## [0.23.4] - 2026-12-05
 
 A patch release with no API break. Drills that a stress sweep found refusing
@@ -16149,6 +16185,7 @@ Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
 [Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...HEAD
+[0.23.5]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...v0.23.5
 [0.23.4]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.3...v0.23.4
 [0.23.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.2...v0.23.3
 [0.23.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.1...v0.23.2
