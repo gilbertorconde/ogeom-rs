@@ -1,0 +1,3 @@
+- **Faster: `FaceCurvatureProbe::at` told its points lie on the face** (#1516).
+  - Where a face's trim is its chart box and the surface covers no point twice, a point inside the box and clear of its sides now takes its chart place from the box alone. The trim's band, which needed the surface's tangents at every point, is no longer read there. Readings are unchanged bit for bit.
+  - Over a sphere's mesh vertices, the probe went from 1.12 to about 1.07 times a plain projection-and-curvature loop.
