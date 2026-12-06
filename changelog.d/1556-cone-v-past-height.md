@@ -1,0 +1,3 @@
+- **Fixed: booleans refuse with a cone's v parameter a millionth past its height** (#1556).
+  - A section that ends on a cone's rim has its image in the cone's chart fitted through samples. At the end, that image could land about 1e-6 past the cone's height, inside the section's own tolerance but outside the cone's domain. Rebuilding the face then refused with `domain error: v parameter ... outside [0, h]`.
+  - An image end that lies past a bounded edge of the chart, by no more than the piece's tolerance in space, now ends on that edge. An end further out is refused as before.
