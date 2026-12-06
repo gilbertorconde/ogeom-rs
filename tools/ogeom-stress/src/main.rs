@@ -27,7 +27,9 @@
 //! `ogeom-stress` runs every scenario and prints the tally. `--check
 //! <baseline.json>` fails when a scenario has fewer `ok` or more bad cases
 //! than the baseline records, and `--write <path>` records one. `--case
-//! drill/box/17` replays one case and prints what happened.
+//! drill/box/17` replays one case and prints what happened. `--scenario
+//! fillet,faceblend` runs only those scenarios, and `--tsv <path>` writes
+//! each case's outcome, time and message as a table.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -2149,7 +2151,7 @@ fn main() {
         .into_iter()
         .filter(|c| {
             only.as_deref()
-                .is_none_or(|s| c.key.starts_with(&format!("{s}/")))
+                .is_none_or(|list| list.split(',').any(|s| c.key.starts_with(&format!("{s}/"))))
         })
         .filter(|c| {
             part.as_deref()
@@ -2166,6 +2168,21 @@ fn main() {
         for r in &ran {
             println!("  {} {:.2}s {}", r.key, r.seconds, r.verdict.outcome.name());
         }
+    }
+    if let Some(path) = value("--tsv") {
+        // One row per case, its note on one line, for scripts that sort
+        // the refusals by message (tools/blend-scorecard.py).
+        let mut text = String::from("key\toutcome\tseconds\tnote\n");
+        for r in &ran {
+            let note = r.verdict.note.replace(['\t', '\n', '\r'], " ");
+            text.push_str(&format!(
+                "{}\t{}\t{:.3}\t{note}\n",
+                r.key,
+                r.verdict.outcome.name(),
+                r.seconds
+            ));
+        }
+        std::fs::write(&path, text).expect("writing the case table");
     }
     println!(
         "\n{} cases in {:.1}s",
