@@ -1292,6 +1292,12 @@ fn rounds_by_engine_unplaced_routes(
     {
         return Ok(Some(built));
     }
+    // Arcs of one closed crease asked together: one round over the loop,
+    // the march's band from the first arc, before a band is marched for
+    // each arc.
+    if let Some(built) = crate::engine::crease_loop_rounds(model, solid, &once, tol)? {
+        return Ok(Some(built));
+    }
     if let Some(built) = crate::engine::marched_rounds(model, solid, &once, false, tol)? {
         return Ok(Some(built));
     }
@@ -1316,11 +1322,6 @@ fn rounds_by_engine_unplaced_routes(
         && has_cone_rim(model, solid, &edges, tol)?
         && let Some(built) = crate::engine::marched_rounds(model, solid, &once, true, tol)?
     {
-        return Ok(Some(built));
-    }
-    // Arcs of one closed crease asked together: one round over the loop,
-    // the march's band from the first arc.
-    if let Some(built) = crate::engine::crease_loop_rounds(model, solid, &once, tol)? {
         return Ok(Some(built));
     }
     // A contour on a planar host beside swept or circular walls that no
