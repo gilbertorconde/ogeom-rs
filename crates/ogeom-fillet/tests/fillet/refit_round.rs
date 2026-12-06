@@ -343,3 +343,93 @@ fn a_ball_a_hair_wider_than_a_fitted_crease_round_builds_it_again() {
         "{got} against {want} (the old round's {old})"
     );
 }
+
+/// A drum leaning 23 degrees on a block, its foot (a closed ellipse on the
+/// top) rounded 0.098; then the wall and the top blended with a ball
+/// 6.7e-6 wider. The ball is the larger past the scatter of the round's
+/// contact reads, but the round cannot be taken off whole. A ball this
+/// close to the round touches the faces in a lune too thin for its own
+/// read of the round to settle, so the blend cannot go on as if the round
+/// were any other face: it refuses by name.
+#[test]
+#[ignore = "heavy"]
+fn a_ball_a_hair_wider_than_a_round_that_cannot_come_off_is_refused_by_name() {
+    let v = |x, y, z| Vector::new(x, y, z);
+    let p = |x, y, z| Point::new(x, y, z);
+    let origin = p(
+        1.383_044_803_030_261_8,
+        -0.596_682_951_898_663_4,
+        0.709_714_817_906_063_7,
+    );
+    let x = v(
+        6.867_903_616_702_869e-18,
+        -0.291_579_202_780_852_36,
+        -0.956_546_689_140_515_9,
+    );
+    let up = v(
+        0.190_352_608_469_247_62,
+        0.939_056_984_759_375_5,
+        -0.286_247_906_234_410_04,
+    );
+    let axis = v(
+        -0.197_131_404_085_387_8,
+        0.957_029_412_955_243,
+        -0.212_682_656_231_924_28,
+    );
+    let e = v(
+        -0.980_377_075_172_264_4,
+        -0.192_436_723_281_938_67,
+        0.042_765_617_137_918_17,
+    );
+    let foot = p(
+        -7.124_791_706_199_946,
+        1.429_829_565_759_555_4,
+        -11.250_285_574_234_223,
+    );
+    let (radius, sunk, rise) = (
+        2.367_064_569_081_222,
+        1.318_960_473_336_889_6,
+        4.221_668_964_491_451,
+    );
+    let (side, base) = (20.202_387_414_487_333, 3.707_046_933_260_268_2);
+    let rho = 0.097_972_023_097_619_11;
+    let r = 0.097_978_685_020_533_99;
+    let wall_point = p(
+        -6.824_853_590_410_456,
+        5.318_531_229_160_605,
+        -9.909_605_136_829_974,
+    );
+    let top_point = p(
+        1.097_040_724_526_576_3,
+        2.773_839_266_915_084,
+        -1.373_710_460_615_259_7,
+    );
+    let dir = |w: Vector| Direction::new(w, T).unwrap();
+
+    let mut m = Model::new();
+    let block_frame = Frame::new(origin, dir(up), dir(x), T).unwrap();
+    let block = ogeom_algo::make_box(&mut m, block_frame, (side, side, base), T)
+        .unwrap()
+        .shape;
+    let drum_frame = Frame::new(foot - axis * sunk, dir(axis), dir(e), T).unwrap();
+    let drum = ogeom_algo::make_cylinder(&mut m, drum_frame, radius, sunk + rise, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::fuse(&mut m, &block, &drum, T).unwrap().shape;
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, wall_point);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, top_point);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &top), rho)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, wall_point);
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, top_point);
+
+    let refused = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T).unwrap_err();
+
+    assert!(
+        refused.to_string().contains("nearly fits the round"),
+        "{refused}"
+    );
+}

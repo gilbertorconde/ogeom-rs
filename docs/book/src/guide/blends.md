@@ -80,7 +80,9 @@ that does build.
   ball then rebuilds the round: the old round's faces are removed, the
   corner is closed from its neighbours' surfaces, and it is rounded at
   `r`, as re-applying a round at a new radius does. Where the old round
-  cannot be removed, the blend goes on as it otherwise would. A smaller
+  cannot be removed, or the bare corner does not round, the ball is
+  refused by the same name, since the blend cannot tell the old round
+  from its own arcs. A smaller
   ball is refused at once ("the ball nearly fits the round already on
   this crease; change that round's radius instead"), because it touches
   the two faces only where the old round took them away. The old round's
