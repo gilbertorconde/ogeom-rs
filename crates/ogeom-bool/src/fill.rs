@@ -2160,6 +2160,8 @@ pub(crate) fn fill(
                             lens_within_edge(
                                 section,
                                 [&ga.faces[section.face_a], &gb.faces[section.face_b]],
+                                [section.face_a, section.face_b],
+                                &contacts,
                                 tol,
                             )?
                         } else {
@@ -3929,9 +3931,18 @@ pub(crate) fn coincide_as_stated(fa: &GFace, fb: &GFace, as_stated: bool, tol: T
 /// than the edge is drawn: the faces meet along the edge itself, and the
 /// piece kept as a section splits each face into a sliver that no piece of
 /// the other closes against.
+///
+/// An end may also lie on a stretch where another edge of the face grazes
+/// the other face (`contacts`, the faces being `indices` in their
+/// arguments' lists) and that stretch runs on to the edge: beside the
+/// vertex where a round's seam meets its contact, the band crosses the
+/// wall within the contact's tolerance, and the section leaves from the
+/// seam a little short of the contact.
 fn lens_within_edge(
     section: &SectionRec,
     faces: [&GFace; 2],
+    indices: [usize; 2],
+    contacts: &[ContactRec],
     tol: Tolerances,
 ) -> OgeomResult<Option<(EdgeKey, f64)>> {
     let (lo, hi) = section.curve.domain();
@@ -3940,15 +3951,44 @@ fn lens_within_edge(
         section.curve.point_at(hi, tol)?,
     ];
     let width = honest(section.tolerance, tol).max(tol.confusion() * 10.0);
+    let near = |curve: &Curve, range: (f64, f64), bound: &ogeom_math::Aabb, at: Point| {
+        if bound.expanded(width).contains(at) {
+            hug_distance(curve, range, at, tol).map(|d| d <= width)
+        } else {
+            Ok(false)
+        }
+    };
     for side in 0..2 {
         let (own, across) = (faces[side], faces[1 - side]);
+        // Another edge of this face carried onto the other face where it
+        // grazes it: the faces meet along that stretch too.
+        let grazing: Vec<&ContactRec> = contacts
+            .iter()
+            .filter(|c| c.target_from_a == (side == 1) && c.target_face == indices[1 - side])
+            .filter(|c| own.edges.iter().any(|e| e.node == c.node))
+            .collect();
         for e in &own.edges {
             let (drawn, drange, _) = e.drawn();
             let mut on_edge = true;
             for end in ends {
-                if !e.bound.expanded(width).contains(end)
-                    || hug_distance(drawn, drange, end, tol)? > width
-                {
+                if near(drawn, drange, &e.bound, end)? {
+                    continue;
+                }
+                // An end on a stretch where another of the face's edges
+                // grazes the other face, that stretch running on to the
+                // edge: the lens is closed along the stretch.
+                let mut reached = false;
+                for c in grazing.iter().filter(|c| c.node != e.node) {
+                    if !near(&c.curve, c.crange, &c.bound, end)? {
+                        continue;
+                    }
+                    for t in [c.crange.0, c.crange.1] {
+                        if near(drawn, drange, &e.bound, c.curve.point_at(t, tol)?)? {
+                            reached = true;
+                        }
+                    }
+                }
+                if !reached {
                     on_edge = false;
                     break;
                 }
