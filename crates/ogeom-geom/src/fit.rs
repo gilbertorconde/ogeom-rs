@@ -3702,7 +3702,7 @@ impl NormalMatrix {
             }
             Self::Dense(m) => {
                 let largest = m.diagonal().iter().fold(0.0_f64, |a, d| a.max(d.abs()));
-                let factor = m.clone().cholesky()?;
+                let factor = sparse_cholesky(m)?;
                 let floor = largest * SINGULAR;
                 if factor.l_dirty().diagonal().iter().any(|d| d * d <= floor) {
                     return None;
@@ -3725,6 +3725,66 @@ impl NormalMatrix {
 /// How far below the largest diagonal entry a Cholesky pivot may fall
 /// before the normal matrix counts as singular.
 const SINGULAR: f64 = 1e-12;
+
+/// `dense.clone().cholesky()`, bit for bit, at the cost of the factor's
+/// nonzero entries rather than the size cubed.
+///
+/// A loop's normal matrix is a band plus the eliminated column's coupling
+/// of the first unknown to the last few, and its factor fills in only a
+/// border of rows at the end. The dense factorization runs a left-looking
+/// sweep: column `j` takes away `L[j,k] L[i,k]` from each entry `(i, j)`,
+/// `k` in ascending order, then divides by the root of its pivot. This one
+/// runs the same sweep in the same order and leaves out each product with
+/// a factor exactly zero, which changes no sum it would have entered: a
+/// zero added to a finite value leaves it as it was. Where a value is not
+/// finite, before or after, a zero times it is not zero, and the dense
+/// factorization answers instead. `None` where the dense one gives `None`:
+/// at a pivot that is zero, negative or not a number.
+fn sparse_cholesky(
+    dense: &nalgebra::DMatrix<f64>,
+) -> Option<nalgebra::Cholesky<f64, nalgebra::Dyn>> {
+    let fallback = || dense.clone().cholesky();
+    if dense.iter().any(|v| !v.is_finite()) {
+        return fallback();
+    }
+    let mut matrix = dense.clone();
+    let n = matrix.nrows();
+    // below[k]: the rows i > k with L[i,k] nonzero, ascending; left[i]:
+    // the columns k < i with L[i,k] nonzero, ascending.
+    let mut below: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut left: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for j in 0..n {
+        for &k in &left[j] {
+            let a = matrix[(j, k)];
+            let rows = &below[k];
+            for &i in &rows[rows.partition_point(|&i| i < j)..] {
+                let x = matrix[(i, k)];
+                matrix[(i, j)] -= a * x;
+            }
+        }
+        let pivot = matrix[(j, j)];
+        if pivot.is_nan() || pivot <= 0.0 {
+            return None;
+        }
+        let root = pivot.sqrt();
+        if !root.is_finite() {
+            return fallback();
+        }
+        matrix[(j, j)] = root;
+        for i in (j + 1)..n {
+            matrix[(i, j)] /= root;
+            let entry = matrix[(i, j)];
+            if !entry.is_finite() {
+                return fallback();
+            }
+            if entry != 0.0 {
+                below[j].push(i);
+                left[i].push(j);
+            }
+        }
+    }
+    Some(nalgebra::Cholesky::pack_dirty(matrix))
+}
 
 /// The Cholesky factor of a banded symmetric matrix given by its lower
 /// band, in the same storage; `None` at a non-positive pivot.
@@ -4297,6 +4357,133 @@ mod grid_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    /// The sparse factorization of a loop's normal matrix is the dense one
+    /// to the bit, and so is every solve made with it: on normal matrices
+    /// of closed fits of every degree and size up to a few hundred
+    /// unknowns, on random sparse positive definite matrices whose factor
+    /// fills in anywhere, and on singular ones, which both refuse.
+    #[test]
+    fn the_sparse_factor_of_a_normal_matrix_is_the_dense_one_bit_for_bit() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            #[allow(clippy::cast_precision_loss, reason = "53 random bits")]
+            let u = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            u
+        };
+        let same = |m: &nalgebra::DMatrix<f64>, rhs: &nalgebra::DVector<f64>| {
+            let dense = m.clone().cholesky();
+            let sparse = sparse_cholesky(m);
+            match (dense, sparse) {
+                (None, None) => {}
+                (Some(d), Some(s)) => {
+                    let (dl, sl) = (d.l(), s.l());
+                    assert!(
+                        dl.iter()
+                            .zip(sl.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "the factors differ"
+                    );
+                    let (dx, sx) = (d.solve(rhs), s.solve(rhs));
+                    assert!(
+                        dx.iter()
+                            .zip(sx.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "the solutions differ"
+                    );
+                }
+                (d, s) => panic!(
+                    "dense refuses: {}, sparse refuses: {}",
+                    d.is_none(),
+                    s.is_none()
+                ),
+            }
+        };
+        // Closed fits: the normal matrix least_squares builds for a loop.
+        let mut loops = 0;
+        for degree in 1..=5 {
+            for count in [degree + 4, 12, 40, 150, 400] {
+                let parameters: Vec<f64> = (0..=count * 3)
+                    .map(|i| {
+                        #[allow(clippy::cast_precision_loss, reason = "small counts")]
+                        let t = i as f64 / (count * 3) as f64;
+                        t
+                    })
+                    .collect();
+                let mut inner: Vec<f64> = (1..count).map(|_| unit()).collect();
+                inner.sort_by(f64::total_cmp);
+                let mut knots = vec![0.0; degree + 1];
+                knots.extend(inner);
+                knots.extend(vec![1.0; degree + 1]);
+                let Ok(knots) = KnotVector::new(knots, degree) else {
+                    continue;
+                };
+                let n = knots.control_point_count();
+                if n < 5 {
+                    continue;
+                }
+                let t = knots.knots();
+                let r = (t[n + degree - 1] - t[n - 1]) / (t[degree + 1] - t[1]);
+                let (e, unknown) = (n - 2, n - 3);
+                let mut m = nalgebra::DMatrix::<f64>::zeros(unknown, unknown);
+                for &u in &parameters {
+                    let span = knots.span_unchecked(u);
+                    let mut row: Vec<(usize, f64)> = knots
+                        .basis(span, u)
+                        .iter()
+                        .enumerate()
+                        .map(|(j, b)| (span - degree + j, *b))
+                        .collect();
+                    if let Some(at) = row.iter().position(|(i, _)| *i == e) {
+                        let (_, b_e) = row.remove(at);
+                        row.push((1, -r * b_e));
+                    }
+                    for &(i, bi) in &row {
+                        for &(j, bj) in &row {
+                            if (1..=unknown).contains(&i) && (1..=unknown).contains(&j) {
+                                m[(i - 1, j - 1)] += bi * bj;
+                            }
+                        }
+                    }
+                }
+                let rhs = nalgebra::DVector::from_fn(unknown, |_, _| unit() - 0.5);
+                same(&m, &rhs);
+                loops += 1;
+            }
+        }
+        assert!(loops >= 20, "only {loops} loops were built");
+        // Random sparse positive definite matrices: G Gᵀ plus a diagonal,
+        // G with a few entries per row anywhere.
+        for size in [1, 2, 7, 30, 120] {
+            for _ in 0..4 {
+                let mut g = nalgebra::DMatrix::<f64>::zeros(size, size);
+                for i in 0..size {
+                    for _ in 0..3 {
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            clippy::cast_precision_loss,
+                            reason = "an index drawn below the size"
+                        )]
+                        let j = ((unit() * size as f64) as usize).min(size - 1);
+                        g[(i, j)] = unit() - 0.5;
+                    }
+                }
+                let m = &g * g.transpose() + nalgebra::DMatrix::<f64>::identity(size, size) * 1e-3;
+                let rhs = nalgebra::DVector::from_fn(size, |_, _| unit() - 0.5);
+                same(&m, &rhs);
+            }
+        }
+        // Singular: a zero row and column, and a negative pivot.
+        let mut m = nalgebra::DMatrix::<f64>::identity(6, 6);
+        m[(3, 3)] = 0.0;
+        same(&m, &nalgebra::DVector::from_element(6, 1.0));
+        m[(3, 3)] = -1.0;
+        same(&m, &nalgebra::DVector::from_element(6, 1.0));
+    }
 
     #[test]
     fn a_v_closed_grid_fits_a_ring_with_a_smooth_join() {
