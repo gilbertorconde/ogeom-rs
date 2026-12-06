@@ -12,7 +12,9 @@
 //! is built so: the old round's faces are removed, the corner they took
 //! off or filled is closed from its neighbours' own surfaces, and the
 //! corner is rounded at the new radius; where the old round cannot be
-//! removed, the blend goes on as it would without this. A smaller ball
+//! removed or the bare corner does not round, the ball is refused: the
+//! blend cannot go on with the old round as any other face of the solid,
+//! since the read of it is the one that cannot settle. A smaller ball
 //! touches the two faces' surfaces only where the old round took them
 //! away, and is refused. Whether the ball is the larger is read from the
 //! round's lines of contact: at a point of one, the ball that touches the
@@ -300,7 +302,7 @@ fn read_at(
 
 /// The round of `a` and `b` built over the older round between them: its
 /// faces removed, the corner closed, and the closed corner rounded by
-/// `round`. `None` where the old round cannot be removed (its removal
+/// `round`. Why not, where the old round cannot be removed (its removal
 /// would leave a face nothing to stand on, or its lines of contact do not
 /// close back onto the corner) or the bare corner does not round; the
 /// solid is then as it was.
@@ -315,15 +317,8 @@ pub(crate) fn rebuilt(
     old: &OldRound,
     round: impl FnOnce(&mut Model, &Shape, [&Shape; 2]) -> OgeomResult<Built>,
     tol: Tolerances,
-) -> OgeomResult<Option<Built>> {
-    let not_rebuilt = |why: String| {
-        ogeom_core::diag!(
-            ogeom_core::diag::Channel::Fillet,
-            "the round of radius {} is not built again: {why}",
-            old.radius
-        );
-        Ok(None)
-    };
+) -> OgeomResult<Result<Built, String>> {
+    let not_rebuilt = |why: String| Ok(Err(why));
     let bare = match ogeom_bool::remove_faces(model, solid, &old.faces, tol) {
         Ok(bare) => bare,
         Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
@@ -339,7 +334,7 @@ pub(crate) fn rebuilt(
         return not_rebuilt("the faces do not come back whole".into());
     };
     match round(model, &bare.shape, [&a2, &b2]) {
-        Ok(built) => Ok(Some(Built::new(
+        Ok(built) => Ok(Ok(Built::new(
             built.shape,
             bare.history.then(&built.history),
         ))),

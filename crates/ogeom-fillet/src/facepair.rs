@@ -97,18 +97,18 @@ const CONTACT_STATIONS: u32 = 16;
 /// An older round between the two faces whose radius the ball nearly
 /// fits, so closely that the ball's read of it cannot tell the two apart,
 /// is that round at a new radius: a larger ball removes it, closes the
-/// corner and rounds that, and the call goes on as above where it cannot
-/// be removed. The ball is taken as the larger only where its radius
-/// exceeds the round's by more than the scatter of the radii read along
-/// the round's lines of contact (along its own surface, where those give
-/// none).
+/// corner and rounds that, and is refused where it cannot be removed or
+/// the bare corner does not round. The ball is taken as the larger only
+/// where its radius exceeds the round's by more than the scatter of the
+/// radii read along the round's lines of contact (along its own surface,
+/// where those give none).
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, if the radius is not a usable length, if the ball nearly fits an
-/// older round between the faces and is not known to be larger than it,
-/// and:
+/// older round between the faces and is not known to be larger than it or
+/// the round cannot be built again at its radius, and:
 ///
 /// - for two planes, if they are parallel or the faces do not both reach
 ///   the meeting line, or the ball touching both touches a face's plane
@@ -192,7 +192,7 @@ pub fn blend_faces(
             old.radius,
             old.lune_depth(radius)
         );
-        if let Some(built) = crate::refit::rebuilt(
+        match crate::refit::rebuilt(
             model,
             solid,
             [a, b],
@@ -200,7 +200,16 @@ pub fn blend_faces(
             |model, solid, [a, b]| blend_faces(model, solid, a, b, radius, tol),
             tol,
         )? {
-            return Ok(built);
+            Ok(built) => return Ok(built),
+            // The lune is too thin for the ball's read of the old round to
+            // settle, so the blend cannot go on with the round as just
+            // another face of the solid.
+            Err(why) => ogeom_bail!(
+                Construction,
+                "the ball nearly fits the round already on this crease; change that round's \
+                 radius instead (the ball is the larger, but that round is not built again: \
+                 {why})"
+            ),
         }
     }
     if !(is_planar(model, a)? && is_planar(model, b)?) {

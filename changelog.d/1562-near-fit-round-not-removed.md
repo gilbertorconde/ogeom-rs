@@ -1,0 +1,3 @@
+- **Fixed: `blend_faces` searches for over a minute past a round it nearly fits but cannot rebuild** (#1562).
+  - A ball a hair wider than the round already on a crease rebuilds that round at its radius. Where the round could not be taken off, or the bare corner did not round, the blend went on with the old round as any other face, ran its whole search on a lune a few millionths thick, and refused with a vague reason.
+  - It is now refused at once by name ("the ball nearly fits the round already on this crease"), with why the round is not built again. The lune is too thin for the blend's own read of the round to settle; that is the test that sent the ball to the rebuild.
