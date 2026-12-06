@@ -811,13 +811,32 @@ pub(crate) fn build_sub_edge(
                     .unwrap_or(node);
                 let vertex = if k == 0 { &v0 } else { &v1 };
                 let radius = model.tolerance_of(vertex)?.map_or(0.0, |r| r.get());
-                if node.distance(end) > param_snap(&face.surface, tol)
-                    && !on_collapsed_row(&face.surface, node, radius, tol)
-                    && face.surface.point_at(node.x, node.y, tol)?.distance(at)
-                        < face.surface.point_at(end.x, end.y, tol)?.distance(at)
+                if node.distance(end) <= param_snap(&face.surface, tol)
+                    || on_collapsed_row(&face.surface, node, radius, tol)
                 {
-                    onto[k] = Some(node);
+                    continue;
                 }
+                // A section ending on a bounded edge of the chart (a cone's
+                // rim) can have its end's image, fitted through samples, a
+                // hair past that edge, off the face's domain. Within the
+                // piece's slop it ends on the edge instead, unless the node
+                // does better.
+                let (lifted, held) = match face.surface.point_at(end.x, end.y, tol) {
+                    Ok(lifted) => (lifted, None),
+                    Err(refused) => {
+                        let Some(held) = held_in_domain(&face.surface, end, loose, tol)? else {
+                            return Err(refused);
+                        };
+                        (face.surface.point_at(held.x, held.y, tol)?, Some(held))
+                    }
+                };
+                onto[k] = if face.surface.point_at(node.x, node.y, tol)?.distance(at)
+                    < lifted.distance(at)
+                {
+                    Some(node)
+                } else {
+                    held
+                };
             }
             let shifted = if onto.iter().any(Option::is_some) {
                 pcurve_onto_ends(&shifted, (f0, f1), &face.surface, onto, tol)?
@@ -853,6 +872,37 @@ pub(crate) fn build_sub_edge(
             Ok(built)
         }
     }
+}
+
+/// `p` clamped into `surface`'s domain along each direction that neither
+/// repeats nor closes, where it stands outside it by no more than `slop` in
+/// space; `None` where it is inside, or further out than that.
+fn held_in_domain(
+    surface: &SurfaceGeometry,
+    p: Point2,
+    slop: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<Point2>> {
+    let ((ua, ub), (va, vb)) = surface.domain();
+    let bounded = |periodic: bool, closed: bool| !periodic && !closed;
+    let held = Point2::new(
+        if bounded(surface.is_periodic_u(), surface.is_closed_u(tol)) {
+            p.x.clamp(ua, ub)
+        } else {
+            p.x
+        },
+        if bounded(surface.is_periodic_v(), surface.is_closed_v(tol)) {
+            p.y.clamp(va, vb)
+        } else {
+            p.y
+        },
+    );
+    if held == p {
+        return Ok(None);
+    }
+    let (du, dv) = surface.d1_at(held.x, held.y, tol)?;
+    let moved = (du * (p.x - held.x) + dv * (p.y - held.y)).magnitude();
+    Ok((moved <= slop).then_some(held))
 }
 
 /// The point of `surface`'s chart nearest `end` that lifts to the foot of

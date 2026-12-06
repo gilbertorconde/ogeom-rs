@@ -680,3 +680,150 @@ fn a_fused_ball_face_whose_pole_a_plane_passes_beside_is_cut() {
     let apart = 4.0 / 3.0 * pi * radius.powi(3) + pi * h / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
     fused_then_cut(&mut model, (ball, cone, block), apart);
 }
+
+/// A drum crossing a cone's top rim, fused. The section reaches the rim,
+/// and the image of its end in the cone's chart, fitted through the
+/// section's samples, lands a millionth past the cone's height: inside the
+/// section's own tolerance, outside the cone's domain. The fuse is built,
+/// valid, and with the common of the two adds up to the drum and the cone.
+#[test]
+fn a_section_whose_image_ends_a_hair_past_a_cone_s_height_is_fused() {
+    let mut model = Model::new();
+    let drum = ogeom_algo::make_cylinder(
+        &mut model,
+        frame(
+            [1.516_733_507_224_357, -0.5, -1.967_477_335_219_322_9],
+            [
+                -0.331_590_466_308_961_3,
+                0.748_549_579_496_267_1,
+                0.574_213_627_223_324_6,
+            ],
+            [0.0, 0.608_648_895_900_519_3, -0.793_439_677_303_245_8],
+        ),
+        1.577_646_475_051_722,
+        4.656_089_240_285_717,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let (r0, r1, h) = (3.414_964_100_998_193_7, 1.690_968_715_156_751_4, 6.5);
+    let cone = ogeom_algo::make_cone(
+        &mut model,
+        frame(
+            [1.216_191_337_580_058_4, 2.126_371_844_347_609_4, -1.5],
+            [
+                0.186_892_797_280_011_18,
+                0.976_381_066_793_311_4,
+                0.108_402_466_449_836_62,
+            ],
+            [0.0, 0.110_346_741_327_543_45, -0.993_893_151_540_140_4],
+        ),
+        r0,
+        r1,
+        h,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let fused = ogeom_bool::fuse(&mut model, &drum, &cone, T).unwrap().shape;
+    let overlap = ogeom_bool::common(&mut model, &drum, &cone, T)
+        .unwrap()
+        .shape;
+    for (name, shape) in [("fused", &fused), ("overlap", &overlap)] {
+        let diagnosis = ogeom_algo::check(&model, shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{name}: {diagnosis}");
+    }
+    let pi = core::f64::consts::PI;
+    let parts = pi * 1.577_646_475_051_722_f64.powi(2) * 4.656_089_240_285_717
+        + pi * h * (r0 * r0 + r0 * r1 + r1 * r1) / 3.0;
+    let (whole, shared) = (volume(&model, &fused), volume(&model, &overlap));
+    assert!(
+        (whole + shared - parts).abs() <= parts * 1e-6,
+        "fuse {whole} + common {shared} against {parts}"
+    );
+}
+
+/// A torus fused with a cone, then cut by a second cone whose wall crosses
+/// the first cone's top rim: there too the image of a section's end in the
+/// cone's chart lands a millionth past its height. The cut is built, valid,
+/// and with the common adds up to the fused solid.
+#[test]
+fn a_fused_cone_cut_where_a_section_s_image_ends_past_its_height_is_cut() {
+    let mut model = Model::new();
+    let ring = ogeom_algo::make_torus(
+        &mut model,
+        frame(
+            [2.695_607_996_206_82, 0.5, -0.799_089_379_870_808_5],
+            [
+                0.013_807_113_301_680_825,
+                0.485_112_817_622_229_35,
+                0.874_342_563_187_276_2,
+            ],
+            [
+                -0.999_904_677_267_925_6,
+                0.006_698_646_170_261_896_5,
+                0.012_073_297_694_130_103,
+            ],
+        ),
+        2.443_941_970_257_638,
+        0.739_654_196_716_108_1,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let cone = ogeom_algo::make_cone(
+        &mut model,
+        frame(
+            [-1.0, 1.588_792_506_461_295_8, 2.0],
+            [
+                -0.809_789_134_338_355_5,
+                0.105_753_528_418_989_58,
+                0.577_111_558_206_054_3,
+            ],
+            [
+                -0.586_721_022_213_740_7,
+                -0.145_960_429_779_723_57,
+                -0.796_526_204_861_448_2,
+            ],
+        ),
+        2.0,
+        1.312_724_864_218_934,
+        4.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let tool = ogeom_algo::make_cone(
+        &mut model,
+        frame(
+            [2.0, -1.0, 0.0],
+            [
+                -0.791_696_283_941_459_4,
+                0.401_433_082_994_715_4,
+                0.460_508_929_197_515_07,
+            ],
+            [0.0, 0.753_802_112_509_331_7, -0.657_101_495_338_786_3],
+        ),
+        4.0,
+        2.310_513_877_654_337,
+        3.967_411_664_821_348,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let fused = ogeom_bool::fuse(&mut model, &ring, &cone, T).unwrap().shape;
+    let cut = ogeom_bool::cut(&mut model, &fused, &tool, T).unwrap().shape;
+    let common = ogeom_bool::common(&mut model, &fused, &tool, T)
+        .unwrap()
+        .shape;
+    for (name, shape) in [("cut", &cut), ("common", &common)] {
+        let diagnosis = ogeom_algo::check(&model, shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{name}: {diagnosis}");
+    }
+    let whole = volume(&model, &fused);
+    let (kept, shared) = (volume(&model, &cut), volume(&model, &common));
+    assert!(
+        (kept + shared - whole).abs() <= whole * 1e-6,
+        "cut {kept} + common {shared} against {whole}"
+    );
+}
