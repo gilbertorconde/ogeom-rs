@@ -14,10 +14,14 @@
 //! corner is rounded at the new radius; where the old round cannot be
 //! removed, the blend goes on as it would without this. A smaller ball
 //! touches the two faces' surfaces only where the old round took them
-//! away, and is refused. The round's radius is read from samples of it,
-//! which scatter where it is a fitted band, so a ball is taken as the
-//! larger only past the mean read by the samples' spread; one within it
-//! cannot be told from the old round and is refused as a smaller one is.
+//! away, and is refused. Whether the ball is the larger is read from the
+//! round's lines of contact: at a point of one, the ball that touches the
+//! face there and the other face has the round's radius, within how far
+//! the line stands off where the round's ball touched. A fitted band's
+//! own surface rides its faces less closely, and is read only where the
+//! lines give no radius. A ball is taken as the larger only past the
+//! mean read by the reads' scatter; one within it cannot be told from the
+//! old round and is refused as a smaller one is.
 
 use ogeom_algo::Built;
 use ogeom_core::{OgeomResult, Tolerances};
@@ -42,6 +46,10 @@ pub(crate) struct OldRound {
     /// faces only within [`RIDE`], so its balls' radii scatter about the
     /// one it was built at.
     pub(crate) spread: f64,
+    /// The radius read from its lines of contact (see [`contact_read`]),
+    /// and the standard deviation of the reads: `None` where they give
+    /// none.
+    pub(crate) contact: Option<(f64, f64)>,
     /// The largest turn of its arc at a sample, in radians.
     pub(crate) turn: f64,
     /// The area of its faces.
@@ -65,10 +73,18 @@ impl OldRound {
     }
 
     /// Whether a ball of `radius` may be no larger than this round: its
-    /// radius lies below the mean read, give or take the samples' spread.
+    /// radius lies below the radius read, give or take the read's scatter.
     /// Only a ball past that is known to be the larger.
     pub(crate) fn not_larger(&self, radius: f64) -> bool {
-        radius < self.radius + self.spread
+        let (read, within) = self.known();
+        radius < read + within
+    }
+
+    /// The round's radius as closely as it is read, and within how much:
+    /// from its lines of contact where they give one, else from samples
+    /// of its own surface.
+    pub(crate) fn known(&self) -> (f64, f64) {
+        self.contact.unwrap_or((self.radius, self.spread))
     }
 }
 
@@ -170,6 +186,7 @@ pub(crate) fn old_round(
         }
     }
     let old = sum / f64::from(count);
+    let contact = contact_read(model, &faces, [&edges_a, &edges_b], &probes, old, tol)?;
     let mut area = 0.0;
     for face in &faces {
         let coarse = ogeom_mesh::Deflection {
@@ -182,9 +199,103 @@ pub(crate) fn old_round(
         faces,
         radius: old,
         spread: most - least,
+        contact,
         turn,
         area,
     }))
+}
+
+/// Points read along each line of contact, between its ends.
+const CONTACT_READS: u32 = 16;
+
+/// The radius of a round's ball read from its lines of contact with `a`
+/// and `b` (its edges shared with each), as the mean of the reads and
+/// their standard deviation. At a point of a line on one face the ball
+/// touches that face, so its centre stands off the face along the face's
+/// normal by the radius, and touches the other face too: the radius is
+/// the root of how far that centre is from the other face less the radius.
+/// Each read is off by how far the line stands off where the round's ball
+/// touched, along the face, and those standoffs average out over a line;
+/// a fitted band's surface stands off its ball further, by its ride.
+/// `None` where fewer than half the points give a read near `guess`.
+fn contact_read(
+    model: &Model,
+    faces: &[Shape],
+    edges: [&[Shape]; 2],
+    probes: &[crate::analyse::FaceCurvatureProbe<'_>; 2],
+    guess: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, f64)>> {
+    let mut reads = Vec::new();
+    let mut tried = 0_u32;
+    for face in faces {
+        for edge in explore_unique(model, face, ShapeType::Edge)? {
+            for (k, on) in edges.iter().enumerate() {
+                if !on.iter().any(|e| e.is_same(&edge)) {
+                    continue;
+                }
+                let (curve, (lo, hi)) = crate::support::edge_curve(model, &edge, tol)?;
+                for i in 1..CONTACT_READS {
+                    tried += 1;
+                    let t = lo + (hi - lo) * f64::from(i) / f64::from(CONTACT_READS);
+                    let on = ogeom_geom::Curve3d::point_at(&curve, t, tol)?;
+                    if let Some(read) = read_at(probes, k, on, guess, tol) {
+                        reads.push(read);
+                    }
+                }
+            }
+        }
+    }
+    if reads.is_empty() || reads.len() * 2 < tried as usize {
+        return Ok(None);
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a count of reads")]
+    let n = reads.len() as f64;
+    let mean = reads.iter().sum::<f64>() / n;
+    let deviation = (reads.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / n).sqrt();
+    Ok(Some((mean, deviation.max(tol.confusion()))))
+}
+
+/// The radius of the ball touching face `k` at its point nearest `on` and
+/// the other face, near `guess`: `None` where the faces give no foot or
+/// the root is not found within a tenth of `guess`.
+fn read_at(
+    probes: &[crate::analyse::FaceCurvatureProbe<'_>; 2],
+    k: usize,
+    on: Point,
+    guess: f64,
+    tol: Tolerances,
+) -> Option<f64> {
+    let foot = probes[k].at(on, None).ok()?;
+    let normal = foot.curvature.normal.vector();
+    let gap = |radius: f64, toward: Vector| -> Option<f64> {
+        probes[1 - k]
+            .at(foot.point + toward * radius, None)
+            .ok()
+            .map(|other| other.distance - radius)
+    };
+    // The ball stands on the side of the face where a ball of about the
+    // round's radius touches the other face.
+    let toward = match (gap(guess, normal), gap(guess, -normal)) {
+        (Some(out), Some(back)) if out.abs() <= back.abs() => normal,
+        (Some(_), Some(_)) => -normal,
+        _ => return None,
+    };
+    let (mut r0, mut r1) = (guess, guess * (1.0 + 1e-3));
+    let (mut g0, mut g1) = (gap(r0, toward)?, gap(r1, toward)?);
+    for _ in 0..30 {
+        if g1.abs() <= tol.confusion() * 1e-2 {
+            return ((r1 - guess).abs() <= guess * 0.1).then_some(r1);
+        }
+        if g1 == g0 {
+            return None;
+        }
+        let next = r1 - g1 * (r1 - r0) / (g1 - g0);
+        (r0, g0) = (r1, g1);
+        r1 = next;
+        g1 = gap(r1, toward)?;
+    }
+    None
 }
 
 /// The round of `a` and `b` built over the older round between them: its
