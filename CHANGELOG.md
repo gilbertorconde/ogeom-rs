@@ -11,6 +11,65 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.23.6] - 2026-12-07
+
+A patch release with no API break; `SheetMethod` is `non_exhaustive`, so its new variant is additive. A sheet can now be laid along a surface of revolution's parallels, so text wrapped round a cone stays level. Splitting a face along many closed curves runs in near-linear time: fourteen letter outlines take 0.12 s, not 25 s. Rounds over several arcs of one closed crease, and some rounds over a crease already rounded at a nearby radius, now build. Several slow blends and band booleans are faster, with the same results.
+
+- **Faster: `split_face_with` along many closed curves** (#1578).
+  - Each curve was tested against every boundary span of every face it might cut. The faces it had already cut had all the earlier curves on their boundary, so the work grew with the square of the number of curves. Fourteen concave 40-gons, half of them holding a 12-gon, dropped onto a box's top took 25 s.
+  - A span of a curve is now tested only against boundary spans whose boxes meet its own. A crossing lies on both spans, so a pair whose boxes are apart has none. On a plane, a boundary edge whose box stands farther from the curve than it may reach is no longer measured. Each face's outline and each edge's samples are read once, not again for every curve.
+  - The pieces are the same to the bit, and that split now takes 0.12 s.
+
+- **Added: `SheetMethod::Parallels`, a sheet laid along a surface of revolution's parallels and meridians** (#1574).
+  - A `Geodesic` sheet on a cone is its development, so a straight line on the sheet is a geodesic: a line of text laid round a cone drifts towards the wide end on both sides of where it starts.
+  - The new method lands the sheet point `(x, y)` a length `y` along the meridian through the origin, then `x / r0` round the axis, `r0` the origin's distance from it. A line of constant `y` runs along a parallel and one of constant `x` along a meridian. Lengths along the origin's parallel and every meridian are kept; another parallel stretches by `r / r0`. The map is exact, so `flattening_error` is 0. On a cylinder it equals `Geodesic`.
+  - It works on cylinders, cones, spheres, tori, revolved curves, and trimmed or offset surfaces of those. `chart_point`, `chart_curve`, `chart_edges` and the inverse `sheet_point` work as for the other methods.
+  - `x_direction` only picks which way along the parallel `+x` runs: its part along the parallel is taken, and it is refused along the meridian. A surface not of revolution, an origin on the axis, and a sheet point past where the meridian meets the axis (a sphere's pole, a cone's apex) are refused by name.
+
+- **Fixed: rounds over several arcs of one closed crease, such as a drum's rim split by its seam or two arcs where two bores cross** (#1561).
+  - The march of any one arc of a closed crease runs the whole loop. A request naming several arcs of it built one such band per arc and cut each into the part in turn. Every band after the first stood within its fit of the first, so the boolean left slivers with nothing inside them, retried at every setting, and refused. The engine then rounded the loop another way, or refused it by name.
+  - Arcs on one closed crease are now one band, marched from the first arc, before any route marches a band per arc. The arcs need not close the loop themselves: one arc asked alone already rounds the whole loop.
+  - In paired runs, the two builds at once on two cores, a tilted drum's rim round went from 40 s to 15 s, and two arcs of a bore crossing, refused by name after 104 s, now round in 3 s. Over seeds 1 to 20 of the blend scorecard, six such cross-bores cases now build, no other case changes outcome, and the cases over 30 s went from 37 to 18.
+
+- **Faster: booleans that retry, such as a round's band applied to a part** (#1561).
+  - Where a boolean refuses, it runs again with other settings, some at the same tolerances as before. Each attempt computed every section between the two solids' surfaces from scratch, and marching a section against a long blend band takes seconds.
+  - A boolean's attempts now share the sections they compute, keyed by everything a section depends on (the two surfaces, their windows, the march's options and the tolerances) written out to the bit. A retry at new tolerances still computes its own. Results are unchanged.
+  - In paired runs, the cross-bores fillet that refuses by name went from 203 s to 149 s, and `blend_faces` over slanted drum rims from 96 s to 79 s and 72 s to 56 s.
+
+- **Faster: `blend_faces` on leaning drums and pipe-and-branch creases** (#1560).
+  - Before a round between two faces is built, every other face of the solid is checked against the rolling ball at each station of its run. That took a point-to-face distance at every station, and on a B-spline face each one projected from 64 seed points, asking for each whether it lies inside the face. On the slow cases this check took 74 to 81% of the time.
+  - A face's distance changes no faster than the ball's centre moves. So a station whose clearance, read from the last station measured less the distance between their centres, already clears the ball is not measured. Every station the check decides on is decided the same way, and over seeds 1 to 20 of the stress tool's blend scenarios, an exact measurement at every station so skipped (448290 of them) agreed it was clear.
+  - A face's distance now asks which of its seed points lie inside the face once, not at every point it measures. The answers are the same to the bit.
+  - In paired runs, the two builds at once on one core's two threads, a leaning drum's round went from 22.5 s to 7.5 s, 19.1 s to 5.9 s and 30.8 s to 11.2 s, and a pipe-and-branch round from 32.0 s to 17.3 s, with the same outcomes.
+
+- **Faster: rounds whose band boolean marches closed sections, such as a slanted drum's rim** (#1560).
+  - A closed section is fitted by least squares with its join held smooth. That join ties the first unknown to the last few, so the system was solved as a dense matrix, at a cost of the unknowns cubed. On a long band this solve took most of a round's time.
+  - The solve now follows the matrix's band and the few rows its join fills in. It runs the same arithmetic in the same order and skips only products with a zero factor, so every fitted curve is the same to the bit.
+  - In paired runs, the two builds at once on two cores, `blend_faces` over slanted drum rims went from 582 s to 59 s, 662 s to 105 s, 509 s to 167 s and 269 s to 79 s, with the same outcomes.
+
+- **Fixed: booleans refuse with a cone's v parameter a millionth past its height** (#1556).
+  - A section that ends on a cone's rim has its image in the cone's chart fitted through samples. At the end, that image could land about 1e-6 past the cone's height, inside the section's own tolerance but outside the cone's domain. Rebuilding the face then refused with `domain error: v parameter ... outside [0, h]`.
+  - An image end that lies past a bounded edge of the chart, by no more than the piece's tolerance in space, now ends on that edge. An end further out is refused as before.
+
+- **Faster: band booleans whose band edge runs tangent to a face** (#1505).
+  - Where a section of two surfaces runs along a tangency, the boolean solves for the point where they touch from many of its samples. Each solve's damped line search measures many trial points and steps onto few, and it measured the Jacobian, five more surface evaluations, at every trial point.
+  - The touch solve now measures the Jacobian only at the points it steps onto. It is the same iteration on the same values, so every touch it finds is the same to the bit.
+
+- **Fixed: removing a round whose corner stands a hair off one of the curves it closes on, such as a leaning drum's foot round** (#902).
+  - Removing a round extends the faces beside it to the corner they meet at. The corner is found on each curve within a thousand confusion distances of it, but the new edge along a curve was built from the corner vertex at its own tolerance. Where the corner stood 1.7e-7 off a seam against a vertex tolerance of 1e-7, the edge was refused and the round stayed.
+  - The corner vertex is now widened to cover the gap measured to each curve it is built on.
+  - A ball a hair wider than such a round, which removes the round and rounds the bare corner, now builds where it was refused by name.
+
+- **Fixed: `blend_faces` refusing a ball wider than an older round between the two faces, such as a leaning drum's foot rounded again a little wider** (#902).
+  - A ball wider than the old round rolls over it as over any other face. Where the ball is only a little wider, its lines of contact run close along the round's, and the band's boolean could fail to close: the case was refused without a name after about 160 s.
+  - Where rolling over the round refuses, the round is now removed, the corner closed, and the bare corner rounded instead, as a ball a hair wider already was. Where the ball rolls supported all the way, the closing of a corner by a ball contains its closing by any smaller ball, so the two agree. Rounds that built before are unchanged.
+  - Over seeds 1 to 20 of the blend scorecard, the leaning drum case and a rim round refused by name now build, and no case leaves ok.
+
+- **Fixed: `fillet_faces` with a ball close to the radius of an older round on the crease, such as a pipe-and-branch tee or a leaning drum rounded again** (#902).
+  - The faces are cut back to the closed line the ball touches each on. With the ball's radius within about a thousandth of the old round's, that line runs within tolerance of the edge the round left, over most or all of its length, and never clearly crosses the face. Cutting the face along it found nothing to cut, and the round was refused without a name.
+  - Where that cut fails, the run of the face's boundary that lies on the line or behind it, within the ball's radius, is now replaced by the line itself, and an edge the line crosses is cut back at the crossing. The face kept is checked, and the area it loses must match the strip measured between the line and the boundary it replaces.
+  - Over seeds 1 to 20 of the blend scorecard, the seven such rounds refused without a name, and one refused by name, now build; no case leaves ok.
+
 ## [0.23.5] - 2026-12-06
 
 A patch release with no API break. Rounds and blends that a stress sweep found refusing now build: over a crease already rounded at a nearby radius, over a slanted drum's rim, along a drill seam on a rounded box, and three of the four pipe-and-branch tee crease rounds. Some slow rounds on fused oblique boxes and the face curvature probe are faster.
@@ -16184,7 +16243,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.6...HEAD
+[0.23.6]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.5...v0.23.6
 [0.23.5]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...v0.23.5
 [0.23.4]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.3...v0.23.4
 [0.23.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.2...v0.23.3

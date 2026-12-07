@@ -1,4 +1,0 @@
-- **Faster: booleans that retry, such as a round's band applied to a part** (#1561).
-  - Where a boolean refuses, it runs again with other settings, some at the same tolerances as before. Each attempt computed every section between the two solids' surfaces from scratch, and marching a section against a long blend band takes seconds.
-  - A boolean's attempts now share the sections they compute, keyed by everything a section depends on (the two surfaces, their windows, the march's options and the tolerances) written out to the bit. A retry at new tolerances still computes its own. Results are unchanged.
-  - In paired runs, the cross-bores fillet that refuses by name went from 203 s to 149 s, and `blend_faces` over slanted drum rims from 96 s to 79 s and 72 s to 56 s.
