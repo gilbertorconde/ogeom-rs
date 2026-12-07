@@ -831,3 +831,230 @@ fn a_tee_s_rounded_crease_blended_at_a_larger_radius_is_the_sharp_crease_s_blend
         "{again} blended again against {once} from the sharp crease"
     );
 }
+
+/// A pipe and a branch fused on the frame `(origin, z, x)`, the crease
+/// between them rounded at `rho`, as the stress tool builds its tees: the
+/// pipe of radius `r1` along `x`, the branch of radius `r2` leaning `slant`
+/// off `z` toward `x` and standing `off` along `y`. Back come the model,
+/// the pipe's wall and the branch's, and the line the centre of a ball of
+/// radius `r` rolling in the bare crease runs along, at angle `t` round
+/// the branch.
+#[allow(clippy::too_many_arguments, reason = "the tee's own measures")]
+fn rounded_tee(
+    (origin, z, x): (Point, Vector, Vector),
+    (r1, r2): (f64, f64),
+    slant: f64,
+    off: f64,
+    (reach, tall): (f64, f64),
+    rho: f64,
+    r: f64,
+) -> (Model, Shape, Shape, impl Fn(f64) -> Point) {
+    let g = Frame::new(
+        origin,
+        Direction::new(z, T).unwrap(),
+        Direction::new(x, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let (gx, gy, gz) = (g.x().vector(), g.y().vector(), g.z().vector());
+    let mut m = Model::new();
+    let pipe_frame = Frame::new(
+        origin - gx * reach,
+        g.x(),
+        Direction::new(-gz, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let pipe = ogeom_algo::make_cylinder(&mut m, pipe_frame, r1, 2.0 * reach, T)
+        .unwrap()
+        .shape;
+    let (sb, cb) = slant.sin_cos();
+    let axis = gx * sb + gz * cb;
+    let start = origin + gy * off;
+    let branch_frame = Frame::new(
+        start,
+        Direction::new(axis, T).unwrap(),
+        Direction::new(-(gx * cb - gz * sb), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let branch = ogeom_algo::make_cylinder(&mut m, branch_frame, r2, tall, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::fuse(&mut m, &pipe, &branch, T).unwrap().shape;
+    let on_pipe = origin + gx * (reach * 0.8) + gy * r1;
+    let on_branch = start + axis * (tall * 0.85) + gy * r2;
+    let a = face_at(&m, &sharp, SurfaceKind::Cylinder, on_pipe);
+    let b = face_at(&m, &sharp, SurfaceKind::Cylinder, on_branch);
+    let crease = rim(&m, &a, &b);
+    assert!(!crease.is_empty());
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(crease, rho)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let a = face_at(&m, &rounded, SurfaceKind::Cylinder, on_pipe);
+    let b = face_at(&m, &rounded, SurfaceKind::Cylinder, on_branch);
+    // The centre stands r out from both walls: r1 + r from the pipe's
+    // axis and r2 + r from the branch's.
+    let (b1, b2) = (r1 + r, r2 + r);
+    let spine = move |t: f64| {
+        let y = off + b2 * t.sin();
+        let zz = (b1 * b1 - y * y).max(0.0).sqrt();
+        let w = (zz + b2 * t.cos() * sb) / cb;
+        origin + gx * (w * sb + b2 * t.cos() * cb) + gy * y + gz * zz
+    };
+    (m, a, b, spine)
+}
+
+/// The two walls of a tee whose crease is rounded at `rho`, filleted as a
+/// sheet at `r`, a hair from `rho`, and trimmed: each wall's line of
+/// contact runs along the edge the old round left on it, within their
+/// tolerances over all or part of its length. The trimmed walls keep all
+/// of themselves but a strip no wider than the two lines stand apart, and
+/// every point of the round stands `r` from the ball's centre line.
+fn tee_trimmed_along_its_old_round(
+    frame: (Point, Vector, Vector),
+    radii: (f64, f64),
+    slant: f64,
+    off: f64,
+    lengths: (f64, f64),
+    rho: f64,
+    r: f64,
+) {
+    let (mut m, a, b, spine) = rounded_tee(frame, radii, slant, off, lengths, rho, r);
+    let area = |m: &Model, f: &Shape| {
+        ogeom_algo::surface_properties(m, f, ogeom_mesh::Deflection::default(), T)
+            .unwrap()
+            .mass
+    };
+    let before = [area(&m, &a), area(&m, &b)];
+    let built = ogeom_fillet::fillet_faces(&mut m, &a, &b, r, true, T).unwrap();
+    // The sheet is open along the walls' far rims alone, the pipe's two
+    // ends and the branch's top, each in two halves: the round shares an
+    // edge with each wall all the way round.
+    let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
+    let [problem] = diagnosis.problems.as_slice() else {
+        panic!("{diagnosis:?}");
+    };
+    assert!(
+        problem
+            .what
+            .starts_with("6 edge(s) used an odd number of times"),
+        "{diagnosis:?}"
+    );
+    let faces = explore_unique(&m, &built.shape, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 3);
+    for (wall, before) in [&a, &b].into_iter().zip(before) {
+        let kept = built.history.modified(wall);
+        let [kept] = kept else {
+            panic!("a wall is kept as {} faces", kept.len());
+        };
+        let after = area(&m, kept);
+        // The strip between the lines is at most a few thousandths wide
+        // and runs once round the branch.
+        assert!(
+            after <= before + 1e-4 && after >= before - 0.05,
+            "a wall of area {before} is trimmed to {after}"
+        );
+    }
+    let off_spine = |p: Point| {
+        let n = 2000;
+        let (mut best, mut at) = (f64::INFINITY, 0.0);
+        for k in 0..n {
+            let t = core::f64::consts::TAU * f64::from(k) / f64::from(n);
+            let d = p.distance(spine(t));
+            if d < best {
+                (best, at) = (d, t);
+            }
+        }
+        let (mut lo, mut hi) = (at - 0.01, at + 0.01);
+        for _ in 0..80 {
+            let (x, y) = ((2.0 * lo + hi) / 3.0, (lo + 2.0 * hi) / 3.0);
+            if p.distance(spine(x)) < p.distance(spine(y)) {
+                hi = y;
+            } else {
+                lo = x;
+            }
+        }
+        p.distance(spine(f64::midpoint(lo, hi)))
+    };
+    let mut worst = 0.0_f64;
+    let mut seen = 0;
+    for face in faces {
+        if kind(&m, &face) == SurfaceKind::Cylinder {
+            continue;
+        }
+        let mesh =
+            ogeom_mesh::triangulate_face(&m, &face, ogeom_mesh::Deflection::default(), T).unwrap();
+        for p in mesh.positions {
+            worst = worst.max((off_spine(p) - r).abs());
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "the shell has no round");
+    assert!(
+        worst < 1e-3,
+        "a point of the round is {worst:e} off the ball"
+    );
+}
+
+/// The ball is 2e-5 larger than the old round, and its line of contact on
+/// each wall crosses the old round's edge back and forth, never further
+/// from it than the two edges' tolerances.
+#[test]
+fn a_tee_s_walls_fillet_trimmed_along_the_line_its_old_round_left() {
+    tee_trimmed_along_its_old_round(
+        (
+            Point::new(
+                1.164_101_012_067_651_4,
+                -2.189_281_898_894_834_4,
+                2.616_720_200_475_863_4,
+            ),
+            Vector::new(
+                -0.959_556_683_271_309_2,
+                -0.262_423_890_894_987_63,
+                -0.101_905_216_141_766_06,
+            ),
+            Vector::new(0.105_606_437_273_790_61, 0.0, -0.994_408_004_999_123_6),
+        ),
+        (2.159_730_367_074_567_3, 0.706_517_305_654_841_3),
+        0.238_587_521_510_206_12,
+        -0.144_105_037_626_120_34,
+        (6.866_247_672_729_409, 7.269_227_934_596_042),
+        0.153_396_955_132_493_46,
+        0.153_400_498_212_451_89,
+    );
+}
+
+/// The ball is a thousandth larger than the old round: its line of contact
+/// on the pipe stands clear inside the wall over half its length and
+/// within the edges' tolerances of the old round's edge elsewhere.
+#[test]
+fn a_tee_s_walls_fillet_trimmed_partly_clear_of_its_old_round() {
+    tee_trimmed_along_its_old_round(
+        (
+            Point::new(
+                1.691_330_159_468_98,
+                1.166_608_905_226_761_2,
+                -2.648_704_549_926_313,
+            ),
+            Vector::new(
+                -0.448_733_607_213_788_85,
+                0.851_110_913_676_824_6,
+                0.272_485_526_913_085_6,
+            ),
+            Vector::new(
+                -0.893_665_569_302_578_1,
+                -0.427_365_765_843_792_54,
+                -0.136_822_338_921_126_55,
+            ),
+        ),
+        (3.864_224_308_988_407_4, 1.656_473_501_175_104),
+        0.345_671_413_076_184_15,
+        -0.918_855_088_761_466_5,
+        (9.520_697_810_163_512, 9.196_604_868_999_913),
+        0.230_154_253_242_849_44,
+        0.230_457_721_438_511_54,
+    );
+}

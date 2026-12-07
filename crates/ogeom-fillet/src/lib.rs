@@ -26,6 +26,7 @@ mod engine;
 pub mod facepair;
 pub mod fillet;
 mod fits;
+mod hugged;
 mod law;
 mod limit;
 pub mod march;

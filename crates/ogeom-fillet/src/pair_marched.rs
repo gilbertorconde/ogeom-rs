@@ -2954,7 +2954,52 @@ fn column(u: f64, (v0, v1): (f64, f64)) -> OgeomResult<PlanarCurve> {
 /// and the piece away from the round: back come the piece and the edges
 /// the cut left along the rail, in order round it from the rail's own
 /// vertex.
+///
+/// A rail that runs along the face's own boundary within the two edges'
+/// tolerances, over all or part of its length, leaves the split nothing
+/// it can cut, or pieces it cannot tell apart. The face cut back to it is
+/// then the face with that stretch of its boundary replaced by the rail.
 fn cut_along_rail(
+    model: &mut Model,
+    face: &Shape,
+    f: usize,
+    rail: &Shape,
+    hosts: &Hosts,
+    marched: &Marched,
+    tol: Tolerances,
+) -> OgeomResult<(Shape, Vec<Shape>)> {
+    let why = match split_along_rail(model, face, f, rail, hosts, marched, tol) {
+        Err(OgeomError::Construction(why)) => why,
+        other => return other,
+    };
+    let blend = &marched.blend;
+    let (touch, other) = if f == 0 {
+        (&blend.touch_first, &blend.touch_second)
+    } else {
+        (&blend.touch_second, &blend.touch_first)
+    };
+    let mut contact = crate::hugged::Contact {
+        touch: Vec::with_capacity(blend.len()),
+        away: Vec::with_capacity(blend.len()),
+        radius: 0.0,
+    };
+    for i in 0..blend.len() {
+        let (a, b) = (touch[i] - blend.spine[i], other[i] - blend.spine[i]);
+        let Ok(away) = (-(b - a * (a.dot(b) / a.dot(a)))).normalized(tol) else {
+            continue;
+        };
+        contact.radius = contact.radius.max(a.magnitude());
+        contact.touch.push(touch[i]);
+        contact.away.push(away);
+    }
+    match crate::hugged::trimmed_along_boundary(model, face, rail, &contact, tol)? {
+        Some(trimmed) => Ok(trimmed),
+        None => Err(OgeomError::Construction(why)),
+    }
+}
+
+/// [`cut_along_rail`] by splitting the face along the rail.
+fn split_along_rail(
     model: &mut Model,
     face: &Shape,
     f: usize,
