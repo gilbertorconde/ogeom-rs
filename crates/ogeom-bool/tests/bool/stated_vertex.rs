@@ -146,11 +146,20 @@ fn a_loose_vertex_keeps_its_radius_through_booleans_far_from_it() {
         let (w, off) = vertex_near(&model, solid, corner);
         let tolerance = tolerance_of(&model, &w);
         assert!(off <= radius, "cut {i}: the corner moved {off:.3e}");
+        // A boolean widens a stated vertex by one confusion, as it does one
+        // its curves meet exactly: one per cut so far, and half a confusion
+        // for the rounding of the sums. Grown as a merged ball, the corner
+        // stands thousands of confusions wider.
+        #[allow(clippy::cast_precision_loss, reason = "a cut count")]
+        let grown = radius + (i as f64 + 1.5) * T.confusion();
         assert!(
-            tolerance <= radius + 1e-6,
+            tolerance <= grown,
             "cut {i}: the corner grew to {tolerance:.4e} from {radius:.0e}"
         );
         let (got, want) = (volume(&model, solid), volume(&model, clean));
+        // The two solids are meshed apart, at the default deflection: they
+        // differ by 2e-8 of the volume. A slot lost moves it by about a
+        // hundredth.
         assert!(
             (got - want).abs() <= 1e-6 * want,
             "cut {i}: {got} for {want}"

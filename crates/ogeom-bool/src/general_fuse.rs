@@ -184,9 +184,9 @@ pub(crate) fn general_fuse_as(
     }
     let mut near_kept = Vec::new();
     // One junction for each vertex, at the vertex, however many edges end
-    // on it: seeded at each curve's end, a vertex the curves stop either
-    // side of stood as several balls, and merging them grew a ball wider
-    // than the vertex states.
+    // on it. A vertex the curves stop either side of is one point: a
+    // junction per curve end would stand it as several overlapping balls,
+    // whose merge reaches wider than the vertex states.
     let mut seeded: ogeom_core::FastSet<EdgeKey> = ogeom_core::FastSet::default();
     for face in ga.faces.iter().chain(gb.faces.iter()) {
         // An input vertex that owns a span (the corner an earlier boolean

@@ -64,9 +64,9 @@ impl Rebuild<'_> {
             j.at.distance(p) <= j.reach + slack
         };
         // Of the junctions holding the point, one it stands inside without
-        // the slack, then the one whose centre is nearest: the first found
-        // was whichever the bins listed first, and a wide merged ball took
-        // ends a vertex beside it owns.
+        // the slack, then the one whose centre is nearest, whatever order
+        // the bins list them in: a wide merged ball does not take the ends
+        // a vertex beside it owns.
         let nearest = |x: &usize, y: &usize| {
             let depth = |s: &usize| {
                 let j = &self.junctions[*s].0;

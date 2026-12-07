@@ -48,6 +48,7 @@ fn two_stated_vertices_are_never_merged_into_one_junction() {
     let once = merge_junctions(junctions);
     assert_eq!(once.len(), 2, "{once:?}");
     for j in &once {
+        // The wider vertex's radius, to the rounding of a sum.
         assert!(j.reach <= 1.231e-2 + 1e-15, "{j:?}");
         let (at, vertex) = if j.vertex == Some(va) {
             (a, va)
@@ -93,6 +94,7 @@ fn a_crossing_beyond_a_vertex_s_radius_is_welded_between_the_two() {
     let merged = merge_junctions(junctions);
     assert_eq!(merged.len(), 1, "{merged:?}");
     let j = merged[0];
+    // Centre and reach are sums of the inputs: rounding only.
     assert!(j.at.distance(a.midpoint(crossing)) < 1e-12, "{j:?}");
     assert!((j.reach - 0.044).abs() < 1e-12, "{j:?}");
     assert_eq!(j.vertex, None);
