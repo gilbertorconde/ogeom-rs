@@ -1,0 +1,4 @@
+- **Fixed: removing a round whose corner stands a hair off one of the curves it closes on, such as a leaning drum's foot round** (#902).
+  - Removing a round extends the faces beside it to the corner they meet at. The corner is found on each curve within a thousand confusion distances of it, but the new edge along a curve was built from the corner vertex at its own tolerance. Where the corner stood 1.7e-7 off a seam against a vertex tolerance of 1e-7, the edge was refused and the round stayed.
+  - The corner vertex is now widened to cover the gap measured to each curve it is built on.
+  - A ball a hair wider than such a round, which removes the round and rounds the bare corner, now builds where it was refused by name.

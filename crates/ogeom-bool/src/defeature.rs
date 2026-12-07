@@ -1822,6 +1822,16 @@ fn extend_to_corner(
         }
         other => other,
     };
+    // The corner was found on this curve within a thousand confusion
+    // distances of it (`corner_on_edge`), and stands there on the other
+    // curves it was made from: it holds this one at the gap measured.
+    let gap = geometry.point_at(t_corner, tol)?.distance(corner_point);
+    if gap > tol.confusion() {
+        model.widen(
+            corner,
+            ogeom_core::Tolerance::new_in(gap + tol.confusion(), tol)?,
+        )?;
+    }
     let built = make_edge_between(model, geometry, new_range, &vertices.0, &vertices.1, tol)?;
     extended.insert(edge.node(), built.shape.clone());
     Ok(built.shape)
