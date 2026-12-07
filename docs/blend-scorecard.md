@@ -82,3 +82,42 @@ confusion ten and a hundred times wider each march slower than the first
 attempt (three times the walk, twenty times the touch solves), and a
 pipe-and-branch band boolean that builds at once still spends 10 to 40 s
 marching its sections.
+
+### With arcs of one closed crease rounded as one band, seeds 1 to 20
+
+Run against main at the same time, each on six cores of its own: main
+first, then this change.
+
+| family | cases | ok | named, no fit | named, gap | unnamed | wrong or invalid | p50 s | p95 s | max s | over 5 s | over 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| blend | 1200 | 1138 | 0 | 62 | 0 | 0 | 0.02 | 0.46 | 11.0 | 1 | 0 |
+| fillet | 2800 | 2790 | 0 | 10 | 0 | 0 | 0.04 | 2.88 | 28.4 | 85 | 0 |
+| round | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.02 | 0.11 | 0.2 | 0 | 0 |
+| rounded | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.18 | 0.90 | 2.4 | 0 | 0 |
+| faceblend | 2400 | 2292 | 24 | 76 | 8 | 0 | 0.10 | 12.01 | 218.3 | 239 | 37 |
+| all | 8800 | 8620 | 24 | 148 | 8 | 0 | 0.06 | 2.51 | 218.3 | 325 | 37 |
+
+| family | cases | ok | named, no fit | named, gap | unnamed | wrong or invalid | p50 s | p95 s | max s | over 5 s | over 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| blend | 1200 | 1138 | 0 | 62 | 0 | 0 | 0.02 | 0.47 | 11.1 | 1 | 0 |
+| fillet | 2800 | 2796 | 0 | 4 | 0 | 0 | 0.04 | 2.76 | 28.9 | 79 | 0 |
+| round | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.02 | 0.13 | 0.3 | 0 | 0 |
+| rounded | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.20 | 0.93 | 2.4 | 0 | 0 |
+| faceblend | 2400 | 2292 | 24 | 76 | 8 | 0 | 0.11 | 3.64 | 225.5 | 102 | 18 |
+| all | 8800 | 8626 | 24 | 142 | 8 | 0 | 0.06 | 2.01 | 225.5 | 182 | 18 |
+
+No case that built on main changes outcome. Six `fillet/cross-bores`
+cases that main refused by name ("builds no round of this kind") now
+build: they ask two or three arcs of one closed crease where the bores
+cross. The cases' total time went from 7784 s to 5365 s, `faceblend` p95
+from 12.0 s to 3.6 s, and the cases over 30 s from 37 to 18.
+
+The round of a slanted drum's rim was the slow part: the wall's seam splits
+the rim in two arcs, and a band per arc, each running the whole rim, left
+the boolean slivers it never resolved. What is left over 30 s is mostly
+`blend_faces` itself on leaning drums and pipe-and-branch creases: it asks
+whether another face reaches into the rolling balls by projecting points
+onto B-spline faces, station by station, which takes 70 to 80% of those
+cases. The boolean's retries at a widened confusion cost about 270 s over
+all 8800 cases. They are not removed: 108 of them build a result that is
+kept.
