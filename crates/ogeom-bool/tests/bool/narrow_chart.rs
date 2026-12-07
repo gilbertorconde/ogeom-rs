@@ -18,6 +18,8 @@ fn face_through(model: &Model, solid: &Shape, at: Point) -> (Shape, ogeom_topo::
             let id = model.node(&f)?.data().as_face()?.surface;
             let surface = model.geometry().surface(id)?;
             let near = ogeom_algo::project_on_surface(surface, at, 16, T).ok()?;
+            // The face the point lies on, to the rounding of its
+            // construction, far below the cylinder's 1e-2 radius.
             (near.distance <= 1e-9).then_some((f, id))
         })
         .expect("a face through the point")
@@ -47,6 +49,7 @@ fn two_ends_at_one_vertex_a_narrow_chart_holds_apart_are_welded() {
                 .unwrap()
                 .unwrap();
             let mid = c.point_at(0.5 * (a + b), T).unwrap();
+            // The edge through this point, to rounding (see above).
             mid.distance(Point::new(-0.01, 0.0, 1.0)) <= 1e-9
         })
         .expect("the circle round the top");
@@ -61,6 +64,7 @@ fn two_ends_at_one_vertex_a_narrow_chart_holds_apart_are_welded() {
         old.point_at(range.0, T).unwrap(),
         old.point_at(range.1, T).unwrap(),
     );
+    // The pcurve end at the corner, to the rounding of its construction.
     let at_corner = |c: Point2| surface.point_at(c.x, c.y, T).unwrap().distance(corner) <= 1e-9;
     let short = |from: Point2, to: Point2| {
         let d = from.distance(to);

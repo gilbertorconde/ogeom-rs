@@ -49,6 +49,8 @@ fn vertex_at(model: &Model, solid: &Shape, at: Point) -> Shape {
             model
                 .node(v)
                 .and_then(|n| n.data().as_vertex())
+                // The vertex built at `at`, to the rounding of its
+                // construction.
                 .is_some_and(|d| d.point.distance(at) <= 1e-9)
         })
         .expect("the apex is a vertex")
@@ -56,7 +58,7 @@ fn vertex_at(model: &Model, solid: &Shape, at: Point) -> Shape {
 
 #[test]
 fn a_pole_s_piece_between_two_ends_its_weld_reaches_keeps_them_apart() {
-    // The apex vertex is loose (an imported file's), so the cone face's
+    // The apex vertex is loose, so the cone face's
     // chart welds ends within its radius: the two generators' ends at the
     // apex stand a twentieth of a radian apart on the pole's line, well
     // within it, and the pole's piece joins them. Welded together, the second

@@ -36,6 +36,7 @@ fn stubs_at_a_loose_corner_of_a_plane_weld_as_boundary() {
             model
                 .node(v)
                 .and_then(|n| n.data().as_vertex())
+                // The box's corner, placed exactly by its construction.
                 .is_some_and(|d| d.point.distance(corner) <= 1e-12)
         })
         .unwrap();
@@ -53,6 +54,7 @@ fn stubs_at_a_loose_corner_of_a_plane_weld_as_boundary() {
                     model
                         .node(w)
                         .and_then(|n| n.data().as_vertex())
+                        // A vertex of the top face, at z = 1 exactly.
                         .is_some_and(|d| (d.point.z - 1.0).abs() <= 1e-12)
                 })
         })
