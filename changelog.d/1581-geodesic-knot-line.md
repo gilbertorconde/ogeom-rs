@@ -1,0 +1,3 @@
+- **Fixed: a geodesic sheet stops mid-face on a smooth spline with "the chart degenerates"** (#1581).
+  - A step cut to end on a knot line started the next one on that line, and the spline was read there on the side the geodesic was leaving. Its second derivatives jump across the line, so the step's error grew with its own length and no step was short enough. A geodesic reading within the crossing slack of a knot line now reads the surface on the side it heads into. On the ruled spline between two coaxial circles, the geodesic sheet now lands where the frustum's own development does.
+  - Where steps still cannot meet the accuracy, the refusal says so instead of calling the chart degenerate. A pole is still refused by name.

@@ -1209,14 +1209,19 @@ impl SurfaceSheet {
                 ogeom_bail!(
                     Construction,
                     "the geodesic to the sheet point {p:?} cannot be followed past \
-                     chart position ({}, {}): the chart degenerates there",
+                     chart position ({}, {}): its steps shrink below the confusion \
+                     distance without meeting the accuracy asked",
                     state[0],
                     state[1]
                 );
             }
-            let whole = self.rk4(&state, h, p)?;
-            let first = self.rk4(&state, h / 2.0, p)?;
-            let both = self.rk4(&first, h / 2.0, p)?;
+            let near = Near {
+                lines: &lines,
+                slack,
+            };
+            let whole = self.rk4(&state, h, p, &near)?;
+            let first = self.rk4(&state, h / 2.0, p, &near)?;
+            let both = self.rk4(&first, h / 2.0, p, &near)?;
             // Across a knot line of a spline the surface's derivatives jump,
             // the steps lose their order and the doubling no longer
             // estimates their error: a step crossing one is cut to end on
@@ -1273,11 +1278,11 @@ impl SurfaceSheet {
     }
 
     /// One classical Runge-Kutta step of length `h`.
-    fn rk4(&self, y: &[f64; 6], h: f64, p: Point2) -> OgeomResult<[f64; 6]> {
-        let k1 = self.slope(y, p)?;
-        let k2 = self.slope(&ahead(y, &k1, h / 2.0), p)?;
-        let k3 = self.slope(&ahead(y, &k2, h / 2.0), p)?;
-        let k4 = self.slope(&ahead(y, &k3, h), p)?;
+    fn rk4(&self, y: &[f64; 6], h: f64, p: Point2, near: &Near<'_>) -> OgeomResult<[f64; 6]> {
+        let k1 = self.slope(y, p, near)?;
+        let k2 = self.slope(&ahead(y, &k1, h / 2.0), p, near)?;
+        let k3 = self.slope(&ahead(y, &k2, h / 2.0), p, near)?;
+        let k4 = self.slope(&ahead(y, &k3, h), p, near)?;
         let mut out = *y;
         for k in 0..6 {
             out[k] += h / 6.0 * (k1[k] + 2.0 * (k2[k] + k3[k]) + k4[k]);
@@ -1287,8 +1292,10 @@ impl SurfaceSheet {
 
     /// The geodesic and Jacobi equations at the state
     /// `(u, v, u', v', J, J')`: the chart acceleration that keeps the
-    /// curve's acceleration along the normal, and `J'' = -K J`.
-    fn slope(&self, y: &[f64; 6], p: Point2) -> OgeomResult<[f64; 6]> {
+    /// curve's acceleration along the normal, and `J'' = -K J`. Within
+    /// `near.slack` along the surface of a knot line, the surface is read
+    /// on the side the geodesic heads into (see [`KnotLines::ahead`]).
+    fn slope(&self, y: &[f64; 6], p: Point2, near: &Near<'_>) -> OgeomResult<[f64; 6]> {
         let tol = self.tol;
         let (u, v) = (y[0], y[1]);
         let ((ua, ub), (va, vb)) = self.surface.domain();
@@ -1322,7 +1329,18 @@ impl SurfaceSheet {
                  position ({u}, {v})"
             );
         }
-        let jet = self.surface.jet_at(u, v, tol)?;
+        let mut jet = self.surface.jet_at(u, v, tol)?;
+        let read = near.lines.ahead(
+            [u, v],
+            [y[2], y[3]],
+            [
+                near.slack / jet.du.magnitude(),
+                near.slack / jet.dv.magnitude(),
+            ],
+        );
+        if read != [u, v] {
+            jet = self.surface.jet_at(read[0], read[1], tol)?;
+        }
         let (e, f, g) = (jet.du.dot(jet.du), jet.du.dot(jet.dv), jet.dv.dot(jet.dv));
         let det = e.mul_add(g, -f * f);
         let area = jet.du.cross(jet.dv);
@@ -1353,7 +1371,49 @@ impl SurfaceSheet {
 /// derivatives may jump: values of `u`, then of `v`.
 struct KnotLines([Vec<f64>; 2]);
 
+/// What a geodesic step reads near the knot lines: the lines, and how
+/// near one along the surface a step may end and count as ending on it.
+struct Near<'a> {
+    lines: &'a KnotLines,
+    slack: f64,
+}
+
 impl KnotLines {
+    /// Where to read the surface for a geodesic at chart position `at`
+    /// moving at chart velocity `heading`: `at` itself, except that a
+    /// coordinate within `band` of one of its knot lines is read just past
+    /// that line on the side it heads into.
+    ///
+    /// A spline is evaluated on one side of a knot, and its second
+    /// derivatives jump there, so a step starting on the line (as one cut
+    /// to end on it does) and read on the side it leaves would integrate
+    /// that side's curvature into the span it enters: an error growing
+    /// with the step's length, which no step short enough meets.
+    /// `band` is the step-ending slack, in chart terms, so the reading
+    /// moves no farther than the crossing itself is allowed to err.
+    fn ahead(&self, at: [f64; 2], heading: [f64; 2], band: [f64; 2]) -> [f64; 2] {
+        let mut read = at;
+        for axis in 0..2 {
+            if heading[axis] == 0.0 || !band[axis].is_finite() {
+                continue;
+            }
+            let near = self.0[axis]
+                .iter()
+                .find(|line| (at[axis] - **line).abs() <= band[axis]);
+            if let Some(&line) = near {
+                // A few units in the last place past the line, which is
+                // enough for the evaluation to pick the span ahead.
+                let past = line.abs().max(1.0) * 4.0 * f64::EPSILON;
+                read[axis] = if heading[axis] > 0.0 {
+                    read[axis].max(line + past)
+                } else {
+                    read[axis].min(line - past)
+                };
+            }
+        }
+        read
+    }
+
     /// The least fraction of the chart step from `a` to `b`, taken
     /// straight, at which it crosses a knot line, every period of a
     /// periodic parameter included; `None` where it crosses none.

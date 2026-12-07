@@ -8,15 +8,15 @@ use core::f64::consts::{PI, TAU};
 
 use ogeom::algo::{
     Containment, SheetMethod, SheetPlacement, SurfaceSheet, check, classify_on_face, make_cone,
-    make_cylinder, make_sphere, make_torus, surface_properties, volume_properties,
+    make_cylinder, make_edge, make_sphere, make_torus, surface_properties, volume_properties,
 };
 use ogeom::boolean::fuse;
 use ogeom::core::Tolerances;
-use ogeom::geom::{Circle2d, Curve2d as _, Line2d, PlanarCurve, Surface as _};
+use ogeom::geom::{Circle2d, CircleCurve, Curve2d as _, Line2d, PlanarCurve, Surface as _};
 use ogeom::heal::{Projection, split_face};
 use ogeom::math::{Circle2, Direction, Frame, Point, Point2, Vector};
 use ogeom::mesh::Deflection;
-use ogeom::offset::make_thick_sheet;
+use ogeom::offset::{make_ruled, make_thick_sheet};
 use ogeom::topo::{Model, Shape, ShapeType, explore_unique};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -1182,5 +1182,62 @@ fn a_sheet_line_past_a_spline_s_collapsed_side_is_refused_at_the_pole() {
                 "({x}, {y}) {name}: {refusal}"
             );
         }
+    }
+}
+
+#[test]
+fn a_geodesic_on_a_ruled_spline_frustum_follows_it_across_a_knot_line() {
+    // The ruled sheet between two coaxial circles, radius 12 at z = 0 and 6
+    // at z = 20: a rational spline patch whose rows are the circles'
+    // rational forms, its quarter-turn knots knot lines down the frustum.
+    // Laid geodesically just past the knot line at a quarter turn short of
+    // a whole one, a curve heading back across it is carried, and lands
+    // where the frustum's own development puts it: the patch is that
+    // frustum, point for point.
+    let mut model = Model::new();
+    let rim = |model: &mut Model, radius: f64, z: f64| {
+        let frame = Frame::new(Point::new(0.0, 0.0, z), Direction::Z, Direction::X, T).unwrap();
+        let circle = ogeom::math::Circle::new(frame, radius, T).unwrap();
+        make_edge(model, CircleCurve::new(circle).into(), (0.0, TAU), T)
+            .unwrap()
+            .shape
+    };
+    let (low, high) = (rim(&mut model, 12.0, 0.0), rim(&mut model, 6.0, 20.0));
+    let ruled = make_ruled(&mut model, &low, &high, T).unwrap().shape;
+    let patch = faces(&model, &ruled)[0].clone();
+    let cone = make_cone(&mut model, Frame::WORLD, 12.0, 6.0, 20.0, T)
+        .unwrap()
+        .shape;
+    let side = faces(&model, &cone)
+        .into_iter()
+        .find(|f| area(&model, f) > 1000.0)
+        .unwrap();
+    // On the frustum at z = 9.93, a few hundredths of a radian short of
+    // facing -y.
+    let z = 9.93;
+    let radius = 6.0f64.mul_add(-z / 20.0, 12.0);
+    let turn = 0.099f64.atan2(-9.02);
+    let at = Point::new(radius * turn.sin(), radius * turn.cos(), z);
+    let on_patch = sheet_on(&model, &patch, at, 3.6);
+    assert!(
+        matches!(on_patch.surface(), ogeom::geom::SurfaceGeometry::BSpline(_)),
+        "the ruled sheet is the spline patch"
+    );
+    let on_cone = sheet_on(&model, &side, at, 3.6);
+    let end = Point2::new(-2.826, -1.047);
+    let curve: PlanarCurve = Line2d::segment(Point2::ORIGIN, end, T).unwrap().into();
+    let range = curve.domain();
+    let edges = on_patch
+        .chart_edges(&mut model, &curve, range, FIT)
+        .unwrap();
+    assert!(!edges.is_empty());
+    let lift = |sheet: &SurfaceSheet, s: Point2| {
+        let uv = sheet.chart_point(s).unwrap();
+        sheet.surface().point_at(uv.x, uv.y, T).unwrap()
+    };
+    for k in 0..=16 {
+        let s = Point2::new(end.x * f64::from(k) / 16.0, end.y * f64::from(k) / 16.0);
+        let gap = lift(&on_patch, s).distance(lift(&on_cone, s));
+        assert!(gap <= 1e-6, "{s:?}: {gap}");
     }
 }
