@@ -173,6 +173,20 @@ pub(super) fn touching_point(
     on_b: (f64, f64),
     tol: Tolerances,
 ) -> Option<Touch> {
+    settled_touch(a, b, on_a, on_b, tol).and_then(Result::ok)
+}
+
+/// The solve of [`touching_point`]: `None` where it does not settle, and
+/// where it settles on a pair of points with parallel normals standing
+/// farther apart than the confusion distance, the point on the first
+/// surface.
+pub(super) fn settled_touch(
+    a: &SurfaceGeometry,
+    b: &SurfaceGeometry,
+    on_a: (f64, f64),
+    on_b: (f64, f64),
+    tol: Tolerances,
+) -> Option<Result<Touch, Point>> {
     let eval = |x: &[f64]| -> Option<[f64; 5]> {
         let (ua, va) = clamp(a, x[0], x[1]);
         let (ub, vb) = clamp(b, x[2], x[3]);
@@ -209,27 +223,37 @@ pub(super) fn touching_point(
             -STEP
         }
     };
-    let system = |x: &[f64; 5]| {
-        let failed = || ([f64::INFINITY; 5], [[0.0; 5]; 5]);
+    let held = |x: &[f64; 5]| {
         let mut at = *x;
         (at[0], at[1]) = clamp(a, x[0], x[1]);
         (at[2], at[3]) = clamp(b, x[2], x[3]);
-        let Some(here) = eval(&at) else {
-            return failed();
+        at
+    };
+    // The residual last measured, which the solve asks the Jacobian of
+    // next where it takes the step onto it.
+    let last: core::cell::Cell<Option<([f64; 5], [f64; 5])>> = core::cell::Cell::new(None);
+    let residual_at = |x: &[f64; 5]| {
+        let here = eval(&held(x));
+        last.set(here.map(|here| (*x, here)));
+        here.unwrap_or([f64::INFINITY; 5])
+    };
+    let jacobian_at = |x: &[f64; 5]| {
+        let at = held(x);
+        let here = match last.get() {
+            Some((measured, here)) if measured == *x => here,
+            _ => eval(&at)?,
         };
         let mut jacobian = [[0.0; 5]; 5];
         for k in 0..5 {
             let step = if k < 4 { step_from(k, at[k]) } else { STEP };
             let mut moved = at;
             moved[k] += step;
-            let Some(there) = eval(&moved) else {
-                return failed();
-            };
+            let there = eval(&moved)?;
             for (row, (t, h)) in jacobian.iter_mut().zip(there.iter().zip(here.iter())) {
                 row[k] = (t - h) / step;
             }
         }
-        (here, jacobian)
+        Some(jacobian)
     };
     let criteria = solve::Criteria {
         residual: tol.confusion() * TOUCH_RESIDUAL,
@@ -237,16 +261,19 @@ pub(super) fn touching_point(
         max_iterations: 50,
     };
     let start = [on_a.0, on_a.1, on_b.0, on_b.1, 0.0];
-    let (x, norm, _, _) = solve::newton_system_fixed(system, start, criteria).ok()?;
-    if norm > tol.confusion() || x[4].abs() > tol.confusion() {
+    let (x, norm, _, _) =
+        solve::newton_system_fixed_lazy(residual_at, jacobian_at, start, criteria).ok()?;
+    if norm > tol.confusion() {
         return None;
     }
     let (on_a, on_b) = (clamp(a, x[0], x[1]), clamp(b, x[2], x[3]));
     let point = a.point_at(on_a.0, on_a.1, tol).ok()?;
-    if b.point_at(on_b.0, on_b.1, tol).ok()?.distance(point) > tol.confusion() {
-        return None;
+    if x[4].abs() > tol.confusion()
+        || b.point_at(on_b.0, on_b.1, tol).ok()?.distance(point) > tol.confusion()
+    {
+        return Some(Err(point));
     }
-    Some(Touch {
+    Some(Ok(Touch {
         point,
         on_a,
         on_b,
@@ -257,7 +284,7 @@ pub(super) fn touching_point(
         around: 0.0,
         spread: 0.0,
         snap: 0.0,
-    })
+    }))
 }
 
 /// A rectangle of a surface's chart, sampled on a 3 × 3 grid: where the

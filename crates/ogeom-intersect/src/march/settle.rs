@@ -549,18 +549,31 @@ pub(super) fn find_touches(
     let sines: Vec<f64> = (0..n)
         .map(|i| crossing_sine(a, b, branch.on_a[i], branch.on_b[i], tol))
         .collect();
-    for i in 0..n {
-        let low = sines[i] < BRANCH_POINT_SINE
-            && (i == 0 || sines[i] <= sines[i - 1])
-            && (i + 1 == n || sines[i] <= sines[i + 1]);
-        if !low
+    let low: Vec<usize> = (0..n)
+        .filter(|&i| {
+            sines[i] < BRANCH_POINT_SINE
+                && (i == 0 || sines[i] <= sines[i - 1])
+                && (i + 1 == n || sines[i] <= sines[i + 1])
+        })
+        .collect();
+    let mut settled: Vec<Option<Settled>> = vec![None; n];
+    let skipped = if transversal {
+        vec![false; n]
+    } else {
+        one_tangent_curve(branch, &low, &mut settled, (a, b), near, tol)
+    };
+    for &i in &low {
+        if skipped[i]
             || touches
                 .iter()
                 .any(|t| t.point.distance(branch.points[i]) <= near)
         {
             continue;
         }
-        let Some(mut touch) = touching_point(a, b, branch.on_a[i], branch.on_b[i], tol) else {
+        let found = settled[i]
+            .take()
+            .unwrap_or_else(|| settled_touch(a, b, branch.on_a[i], branch.on_b[i], tol));
+        let Some(Ok(mut touch)) = found else {
             continue;
         };
         // A touch whose section passes it without crossing there is none.
@@ -594,4 +607,69 @@ pub(super) fn find_touches(
         }
     }
     solved
+}
+
+/// What a solve for a touch from a sample settles on: see
+/// [`settled_touch`].
+pub(super) type Settled = Option<Result<Touch, Point>>;
+
+/// The low-angle samples of a branch with no transversal stretch whose
+/// solves need not be run, each solve run to tell so kept in `settled`.
+///
+/// Such a branch is tangential contact along one curve: its sine stays
+/// within the march's noise of zero, and every other sample is a least
+/// one. The solves from all of them settle on the few points where the
+/// normals are parallel, wherever along the curve they start. A solve
+/// that settles where the section does not cross, or where the surfaces
+/// stand apart, gives no touch the branch keeps. So where the solves
+/// from two samples settle on one such point, within the chord, the
+/// samples between them are taken to settle there too; elsewhere the
+/// stretch between them is halved, down to neighbouring samples. A solve
+/// that settles on a crossing agrees with no other, so a stretch is
+/// passed over only between two solves that both settle on one point the
+/// branch does not keep.
+pub(super) fn one_tangent_curve(
+    branch: &Traced,
+    low: &[usize],
+    settled: &mut [Option<Settled>],
+    (a, b): (&SurfaceGeometry, &SurfaceGeometry),
+    near: f64,
+    tol: Tolerances,
+) -> Vec<bool> {
+    let reach = near * 60.0;
+    let mut skipped = vec![false; branch.points.len()];
+    let mut passed_at = |i: usize| -> Option<Point> {
+        let found = *settled[i]
+            .get_or_insert_with(|| settled_touch(a, b, branch.on_a[i], branch.on_b[i], tol));
+        match found? {
+            Err(apart) => Some(apart),
+            Ok(touch) => {
+                let form = touch_arms(a, b, touch.on_a, touch.on_b, tol);
+                let crossing = form.is_some_and(|form| {
+                    crosses(&touch, form, near, tol) && apart(form.0, reach, near)
+                });
+                (!crossing).then_some(touch.point)
+            }
+        }
+    };
+    let mut spans = vec![(0, low.len().saturating_sub(1))];
+    while let Some((l, r)) = spans.pop() {
+        if r <= l + 1 {
+            continue;
+        }
+        let one = match (passed_at(low[l]), passed_at(low[r])) {
+            (Some(p), Some(q)) => p.distance(q) <= near,
+            _ => false,
+        };
+        if one {
+            for &i in &low[l + 1..r] {
+                skipped[i] = true;
+            }
+            continue;
+        }
+        let m = l + (r - l) / 2;
+        spans.push((m, r));
+        spans.push((l, m));
+    }
+    skipped
 }

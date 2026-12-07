@@ -1,3 +1,4 @@
+use super::settle::{Settled, one_tangent_curve};
 use super::split::split_at_touches_as_traced;
 use super::*;
 use ogeom_geom::{CylinderSurface, PlaneSurface, SphereSurface};
@@ -1031,4 +1032,176 @@ fn crowded_touches_cut_as_traced_keep_a_short_arm_as_a_crossing() {
             );
         }
     }
+}
+
+/// A branch of `a` against `b` along `x` from `-half` to `half` at
+/// `y = 0` on `a`, in 400 steps, as the march traces a near tangency: each
+/// sample a hair off the line, by 1e-4 and 2e-4 in turn, so the sine of
+/// the normals' angle zigzags and every other sample is a least one.
+fn zigzag_branch(a: &SurfaceGeometry, b: &SurfaceGeometry, half: f64) -> Traced {
+    let on = |surface: &SurfaceGeometry, p: Point| {
+        ogeom_geom::project_on_surface(surface, p, 32, T)
+            .unwrap()
+            .parameters
+    };
+    let mut branch = Traced {
+        points: Vec::new(),
+        on_a: Vec::new(),
+        on_b: Vec::new(),
+        stopped: Stopped::LeftTheDomain,
+    };
+    for k in 0..=400_u32 {
+        let x = half * (f64::from(k) / 200.0 - 1.0);
+        let y = 1e-4 * f64::from(1 + k % 2);
+        let p = Point::new(x, y, 1.0 - (1.0 - y * y).sqrt());
+        let on_a = on(a, p);
+        branch.points.push(a.point_at(on_a.0, on_a.1, T).unwrap());
+        branch.on_a.push(on_a);
+        branch.on_b.push(on(b, p));
+    }
+    branch
+}
+
+/// The touches a branch keeps where every one of its least-angle samples
+/// is solved, as each would be with no tangent curve read: the points of
+/// the crossings solved, in order.
+fn crossings_solved_from_every_sample(
+    branch: &Traced,
+    a: &SurfaceGeometry,
+    b: &SurfaceGeometry,
+    near: f64,
+) -> Vec<Point> {
+    let n = branch.points.len();
+    let sine = |i: usize| crossing_sine(a, b, branch.on_a[i], branch.on_b[i], T);
+    let mut found: Vec<Point> = Vec::new();
+    for i in 0..n {
+        let low = sine(i) < BRANCH_POINT_SINE
+            && (i == 0 || sine(i) <= sine(i - 1))
+            && (i + 1 == n || sine(i) <= sine(i + 1));
+        if !low {
+            continue;
+        }
+        let Some(touch) = touching_point(a, b, branch.on_a[i], branch.on_b[i], T) else {
+            continue;
+        };
+        let crossing = touch_arms(a, b, touch.on_a, touch.on_b, T)
+            .is_some_and(|form| crosses(&touch, form, near, T) && apart(form.0, near * 60.0, near));
+        if crossing && !found.iter().any(|p| p.distance(touch.point) <= near) {
+            found.push(touch.point);
+        }
+    }
+    found
+}
+
+/// The least-angle samples of a branch, the seeds a touch is solved from.
+fn least_angle_samples(branch: &Traced, a: &SurfaceGeometry, b: &SurfaceGeometry) -> Vec<usize> {
+    let n = branch.points.len();
+    let sine = |i: usize| crossing_sine(a, b, branch.on_a[i], branch.on_b[i], T);
+    (0..n)
+        .filter(|&i| {
+            sine(i) < BRANCH_POINT_SINE
+                && (i == 0 || sine(i) <= sine(i - 1))
+                && (i + 1 == n || sine(i) <= sine(i + 1))
+        })
+        .collect()
+}
+
+/// A unit cylinder about the x axis resting on one of radius 1e4 about
+/// the y axis meets it at the origin only, their gap there `y²/2 + x²/2e4`,
+/// within the confusion distance along 0.04 of the x axis either way. A
+/// branch traced along that stretch, zigzagging, has some two hundred
+/// least-angle samples, and every solve from them settles on the touch at
+/// the origin, where the section does not cross. The first and last
+/// settle on it, so the rest are not solved, and the branch keeps no touch,
+/// as with every sample solved.
+#[test]
+fn a_branch_along_one_tangency_is_solved_from_its_ends() {
+    let a = cylinder(
+        Point::new(0.0, 0.0, 1.0),
+        Vector::new(1.0, 0.0, 0.0),
+        1.0,
+        (-1.0, 1.0),
+    );
+    let b = cylinder(
+        Point::new(0.0, 0.0, -1e4),
+        Vector::new(0.0, 1.0, 0.0),
+        1e4,
+        (-1.0, 1.0),
+    );
+    let branch = zigzag_branch(&a, &b, 0.04);
+    let near = 1e-6;
+    let low = least_angle_samples(&branch, &a, &b);
+    assert!(low.len() > 150, "{} least-angle samples", low.len());
+    assert!(crossings_solved_from_every_sample(&branch, &a, &b, near).is_empty());
+
+    let mut settled: Vec<Option<Settled>> = vec![None; branch.points.len()];
+    let skipped = one_tangent_curve(&branch, &low, &mut settled, (&a, &b), near, T);
+    let solved = settled.iter().filter(|s| s.is_some()).count();
+    assert_eq!(solved, 2, "{solved} samples solved");
+    assert_eq!(skipped.iter().filter(|s| **s).count(), low.len() - 2);
+
+    let options = Marching {
+        chord: near,
+        ..Marching::default()
+    };
+    let mut touches = Vec::new();
+    let ends = find_touches(&branch, &mut touches, (&a, &b), options, T);
+    assert!(
+        touches.is_empty() && ends == [None, None],
+        "{touches:?} {ends:?}"
+    );
+}
+
+/// Two unit cylinders about the x and y axes, both a unit above the
+/// origin, meet along two curves crossing at the origin, the cylinders'
+/// gap there `y²/2 - x²/2`. A branch along x within 4e-4 of the crossing,
+/// zigzagging, has some two hundred least-angle samples. A solve that
+/// settles on the crossing agrees with no other, so no sample whose solve
+/// would settle there is passed over, and the crossing is kept as with
+/// every sample solved.
+#[test]
+fn a_branch_through_a_crossing_keeps_it_and_passes_over_no_seed_of_it() {
+    let a = cylinder(
+        Point::new(0.0, 0.0, 1.0),
+        Vector::new(1.0, 0.0, 0.0),
+        1.0,
+        (-1.0, 1.0),
+    );
+    let b = cylinder(
+        Point::new(0.0, 0.0, 1.0),
+        Vector::new(0.0, 1.0, 0.0),
+        1.0,
+        (-1.0, 1.0),
+    );
+    let branch = zigzag_branch(&a, &b, 4e-4);
+    let near = 1e-6;
+    let low = least_angle_samples(&branch, &a, &b);
+    let every = crossings_solved_from_every_sample(&branch, &a, &b, near);
+    assert_eq!(every.len(), 1, "{every:?}");
+
+    let mut settled: Vec<Option<Settled>> = vec![None; branch.points.len()];
+    let skipped = one_tangent_curve(&branch, &low, &mut settled, (&a, &b), near, T);
+    assert!(low.len() > 150, "{} least-angle samples", low.len());
+    // No sample passed over settles on the crossing.
+    for i in (0..branch.points.len()).filter(|&i| skipped[i]) {
+        let Some(touch) = touching_point(&a, &b, branch.on_a[i], branch.on_b[i], T) else {
+            continue;
+        };
+        let crossing = touch_arms(&a, &b, touch.on_a, touch.on_b, T)
+            .is_some_and(|form| crosses(&touch, form, near, T) && apart(form.0, near * 60.0, near));
+        assert!(!crossing, "sample {i} passed over settles on {touch:?}");
+    }
+
+    let options = Marching {
+        chord: near,
+        ..Marching::default()
+    };
+    let mut touches = Vec::new();
+    find_touches(&branch, &mut touches, (&a, &b), options, T);
+    assert_eq!(touches.len(), 1, "{touches:?}");
+    assert!(touches[0].point.distance(every[0]) <= near, "{touches:?}");
+    assert!(
+        touches[0].point.distance(Point::ORIGIN) <= 1e-6,
+        "{touches:?}"
+    );
 }

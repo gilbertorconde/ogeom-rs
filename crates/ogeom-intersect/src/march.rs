@@ -95,8 +95,8 @@ use split::{
 };
 use stitch::{interior_is_transversal, stitch_stalled};
 use touches::{
-    Touch, apart, beside, blur_of, crosses, same_touch, subdivided_touches, touch_arms,
-    touching_point,
+    Touch, apart, beside, blur_of, crosses, same_touch, settled_touch, subdivided_touches,
+    touch_arms, touching_point,
 };
 
 /// How hard to look, and how closely to follow.
