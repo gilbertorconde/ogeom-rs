@@ -97,6 +97,7 @@ mod signed_corner_beside_bevel;
 mod swallowtail;
 mod switch_over;
 mod tangent_chain;
+mod tangent_seat;
 mod tee_crease;
 mod two_cylinders;
 mod variable;

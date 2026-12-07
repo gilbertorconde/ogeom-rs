@@ -11,7 +11,7 @@
 //! `k^2 = (1 / rho)^2 + (sin^2 t / r)^2`, `cos t = d / rho`, pointing
 //! between the two contacts: the sweep folds where
 //! `(r / rho)^2 + (1 - d^2 / rho^2)^2 >= 1`.
-//! With `R = 0.6`, `r = 1.4`: folds for `d < 1.0696` (`r k` = 1.0259 at
+//! With `R = 0.6`, `r = 1.4`: folds for `d < 1.0693` (`r k` = 1.0259 at
 //! `d = 1`, 1.1225 at `d = 0.7`), regular beyond (0.9485 at `d = 1.2`).
 #![allow(
     clippy::unwrap_used,

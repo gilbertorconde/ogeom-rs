@@ -4532,6 +4532,115 @@ mod grid_tests {
 #[allow(clippy::unwrap_used)]
 mod tests {
 
+    /// A line running on tangent into a quarter circle of radius 1, by arc
+    /// length `s` from the joint at the origin: the trace's curvature jumps
+    /// from 0 to 1 there.
+    fn line_into_arc(s: f64) -> Point {
+        if s <= 0.0 {
+            Point::new(s, 0.0, 0.0)
+        } else {
+            Point::new(s.sin(), 1.0 - s.cos(), 0.0)
+        }
+    }
+
+    /// Stations every `1 / 8` along the line and the arc, the joint one of
+    /// them, and its place.
+    fn stations_across_the_joint() -> (Vec<f64>, Vec<Point>, usize) {
+        let params: Vec<f64> = (-8..=12).map(|k| f64::from(k) / 8.0).collect();
+        let points = params.iter().map(|&s| line_into_arc(s)).collect();
+        (params, points, 8)
+    }
+
+    /// The farthest the curve stands from the trace midway between its
+    /// stations.
+    fn midway_off(curve: &crate::BSplineCurve, params: &[f64]) -> f64 {
+        use crate::traits::Curve3d as _;
+        let tol = Tolerances::millimetres();
+        params
+            .windows(2)
+            .map(|w| {
+                let s = 0.5 * (w[0] + w[1]);
+                curve.point_at(s, tol).unwrap().distance(line_into_arc(s))
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Broken at the joint at the degree, the spline passes every station
+    /// and follows each side of the joint on its own: midway between the
+    /// stations it stands from the trace a small part of what the spline
+    /// smooth across the joint does, which sags about it.
+    #[test]
+    fn a_fit_broken_where_the_curvature_jumps_follows_each_side() {
+        let tol = Tolerances::millimetres();
+        let (params, points, joint) = stations_across_the_joint();
+        let broken =
+            fit_points_through_joints(&params, &points, 3, &[joint], 3, 1e-9, tol).unwrap();
+        let smooth = fit_points_at(&params, &points, 3, 1e-9, tol).unwrap();
+        // Both are square interpolations: rounding only at the stations.
+        assert!(broken.error <= 1e-12 && smooth.error <= 1e-12);
+        // Measured, 6.3e-6 against 3.6e-4: a tenth leaves room on either
+        // side and still tells the two apart.
+        let (apart, across) = (
+            midway_off(&broken.curve, &params),
+            midway_off(&smooth.curve, &params),
+        );
+        assert!(apart * 10.0 < across, "{apart} broken, {across} smooth");
+    }
+
+    /// At one less than the degree the break is C1: the tangent runs on
+    /// through it.
+    #[test]
+    fn a_fit_broken_at_one_less_than_its_degree_keeps_its_tangent() {
+        use crate::traits::Curve3d as _;
+        let tol = Tolerances::millimetres();
+        let (params, points, joint) = stations_across_the_joint();
+        let fit = fit_points_through_joints(&params, &points, 3, &[joint], 2, 1e-9, tol).unwrap();
+        let before = fit.curve.d1_at(-1e-9, tol).unwrap();
+        let after = fit.curve.d1_at(1e-9, tol).unwrap();
+        let c0 = fit_points_through_joints(&params, &points, 3, &[joint], 3, 1e-9, tol).unwrap();
+        let (b0, a0) = (
+            c0.curve.d1_at(-1e-9, tol).unwrap(),
+            c0.curve.d1_at(1e-9, tol).unwrap(),
+        );
+        // Across 2e-9 of parameter the tangent moves by the second
+        // derivative's few units times that: 1e-9, where the C0 break
+        // turns it by 3.5e-4.
+        let (c1, c0) = ((after - before).magnitude(), (a0 - b0).magnitude());
+        assert!(c1 <= 1e-7, "the C1 break turns its tangent by {c1}");
+        assert!(c0 >= 1e-5, "the C0 break turns its tangent by only {c0}");
+    }
+
+    /// A grid broken across its rows is the broken curve fit of each
+    /// column: the trace raised along z, fitted as a surface, stands where
+    /// the curve fit of the trace stands, raised the same.
+    #[test]
+    fn a_grid_broken_across_its_rows_is_its_broken_columns() {
+        use crate::traits::{Curve3d as _, Surface as _};
+        let tol = Tolerances::millimetres();
+        let (params, points, joint) = stations_across_the_joint();
+        let heights: Vec<f64> = (0..=4).map(|k| f64::from(k) / 4.0).collect();
+        let rows: Vec<Vec<Point>> = points
+            .iter()
+            .map(|p| heights.iter().map(|&z| Point::new(p.x, p.y, z)).collect())
+            .collect();
+        let surface =
+            fit_surface_grid_through_joints(&heights, &params, &rows, 3, &[joint], 3, 1e-9, tol)
+                .unwrap();
+        let curve = fit_points_through_joints(&params, &points, 3, &[joint], 3, 1e-9, tol).unwrap();
+        let mut worst = 0.0_f64;
+        for w in params.windows(2) {
+            let s = 0.5 * (w[0] + w[1]);
+            for &z in &[0.125, 0.6] {
+                let on = curve.curve.point_at(s, tol).unwrap();
+                let want = Point::new(on.x, on.y, z);
+                worst = worst.max(surface.curve.point_at(z, s, tol).unwrap().distance(want));
+            }
+        }
+        // The same solves on the same knots: rounding only.
+        assert!(surface.error <= 1e-12, "{}", surface.error);
+        assert!(worst <= 1e-12, "{worst}");
+    }
+
     /// The sparse factorization of a loop's normal matrix is the dense one
     /// to the bit, and so is every solve made with it: on normal matrices
     /// of closed fits of every degree and size up to a few hundred
