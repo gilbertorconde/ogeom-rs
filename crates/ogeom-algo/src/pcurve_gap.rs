@@ -483,20 +483,27 @@ pub fn state_pcurve_gaps_of(
     edges: &[Shape],
     tol: Tolerances,
 ) -> OgeomResult<()> {
+    // Each edge is measured on its own from the model as it stands, and
+    // only widened once all are measured, so the measures run side by side
+    // and the widenings follow in the edges' order.
+    let measured = {
+        let model = &*model;
+        ogeom_core::parallel::map_ordered(edges, |_, edge| -> OgeomResult<Option<f64>> {
+            let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+                return Ok(None);
+            };
+            let stated = data.tolerance.get();
+            Ok(edge_pcurve_gap(model, edge, tol)?.filter(|gap| *gap > stated))
+        })
+    };
     let mut wider = Vec::new();
-    for edge in edges {
-        let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
-            continue;
-        };
-        let stated = data.tolerance.get();
-        if let Some(gap) = edge_pcurve_gap(model, edge, tol)?
-            && gap > stated
-        {
-            wider.push((edge.clone(), gap));
+    for (edge, gap) in edges.iter().zip(measured) {
+        if let Some(gap) = gap? {
+            wider.push((edge, gap));
         }
     }
     for (edge, gap) in wider {
-        model.widen(&edge, Tolerance::new_in(gap * (1.0 + MARGIN), tol)?)?;
+        model.widen(edge, Tolerance::new_in(gap * (1.0 + MARGIN), tol)?)?;
     }
     Ok(())
 }

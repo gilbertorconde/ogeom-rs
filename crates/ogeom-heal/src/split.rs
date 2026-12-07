@@ -1484,10 +1484,18 @@ fn unfold(
             let x = if axis == 0 { p.x } else { p.y };
             ((x - low) / period + 1e-9).floor()
         };
+        // Whether a chart point stands on the line between copies `n - 1`
+        // and `n`, within the slack `copy` gives: a point that close below
+        // the line counts as past it.
+        let on_line = |p: Point2, n: f64| -> bool {
+            let x = if axis == 0 { p.x } else { p.y };
+            (x - (low + n * period)).abs() <= 2e-9 * period
+        };
         let mut next = Vec::new();
         for part in parts {
             const N: usize = 128;
             let mut cuts = vec![0.0];
+            let mut lines = vec![0.0];
             let mut last = copy(part.chart(0.0, tol)?);
             for i in 1..=N {
                 #[expect(clippy::cast_precision_loss, reason = "a sample index")]
@@ -1505,19 +1513,39 @@ fn unfold(
                         }
                     }
                     cuts.push(0.5 * (a + b));
+                    lines.push(last.max(here));
                     last = here;
                 }
             }
             cuts.push(1.0);
+            lines.push(0.0);
             // A crossing within the confusion distance of a neighbouring
             // one, or of an end (a closed curve starting on a seam the
             // window's edge stands a hair off), cuts no piece: the part
-            // beside it takes the sliver.
+            // beside it takes the sliver. So does a crossing next to an end
+            // that stands on the crossed line: the end is the crossing, and
+            // the slack `copy` gives would otherwise leave a sliver running
+            // along the line.
+            let along_line = |a: f64, b: f64, n: f64| -> OgeomResult<bool> {
+                for k in 0..=8 {
+                    let f = a + (b - a) * f64::from(k) / 8.0;
+                    if !on_line(part.chart(f, tol)?, n) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
             let mut kept = vec![0.0];
-            for &c in &cuts[1..] {
+            for (i, &c) in cuts.iter().enumerate().skip(1) {
                 let from = kept[kept.len() - 1];
-                let sliver = c - from <= 1e-6
-                    && part.point(from, tol)?.distance(part.point(c, tol)?) <= tol.confusion();
+                let at_end = if c >= 1.0 {
+                    i >= 2 && from == cuts[i - 1] && along_line(from, 1.0, lines[i - 1])?
+                } else {
+                    i == 1 && along_line(0.0, c, lines[i])?
+                };
+                let sliver = at_end
+                    || (c - from <= 1e-6
+                        && part.point(from, tol)?.distance(part.point(c, tol)?) <= tol.confusion());
                 if !sliver {
                     kept.push(c);
                 } else if c >= 1.0 {

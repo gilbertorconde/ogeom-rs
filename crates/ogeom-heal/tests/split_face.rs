@@ -1023,6 +1023,73 @@ fn a_closed_curve_across_a_cylinders_seam_splits_it() {
     );
 }
 
+/// A diamond whose top and bottom corners stand on a cylinder's seam,
+/// projected onto it: the seam is crossed exactly at those corners, so the
+/// path is cut there and nowhere a hair off them. No edge of the result is
+/// a sliver, the region inside the diamond is one face across the seam,
+/// and the solid stays sound.
+#[test]
+fn a_diamond_with_its_corners_on_a_cylinders_seam_leaves_no_sliver() {
+    let mut model = Model::new();
+    let cylinder = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, 15.0, 30.0, T)
+        .unwrap()
+        .shape;
+    let diamond = make_polygon(
+        &mut model,
+        &[
+            Point::new(25.0, 0.0, 9.0),
+            Point::new(25.0, 1.0, 15.0),
+            Point::new(25.0, 0.0, 21.0),
+            Point::new(25.0, -1.0, 15.0),
+        ],
+        true,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let side = faces(&model, &cylinder)
+        .into_iter()
+        .find(|f| {
+            let data = model.node(f).unwrap().data().as_face().unwrap();
+            matches!(
+                model.geometry().surface(data.surface),
+                Some(SurfaceGeometry::Cylinder(_))
+            )
+        })
+        .unwrap();
+    let split = split_face(
+        &mut model,
+        &cylinder,
+        &side,
+        &[diamond],
+        Projection::Along(Direction::X),
+        T,
+    )
+    .unwrap()
+    .shape;
+    assert!(ogeom_algo::check(&model, &split, T).unwrap().is_valid());
+    for edge in explore_unique(&model, &split, ShapeType::Edge).unwrap() {
+        let data = model.node(&edge).unwrap().data().as_edge().unwrap();
+        let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+            continue;
+        };
+        let curve = model.geometry().curve(*curve).unwrap();
+        let length = ogeom_algo::curve_length(curve, *range, T).unwrap();
+        assert!(length > 1e-3, "an edge {length:e} long");
+    }
+    let sides = faces(&model, &split)
+        .iter()
+        .filter(|f| {
+            let data = model.node(f).unwrap().data().as_face().unwrap();
+            matches!(
+                model.geometry().surface(data.surface),
+                Some(SurfaceGeometry::Cylinder(_))
+            )
+        })
+        .count();
+    assert_eq!(sides, 2, "the wall inside and outside the diamond");
+}
+
 /// A cylinder whose side is two half faces, the arcs (10,0)→(0,10)→(−10,0)
 /// and back padded 20 along z.
 fn halved_cylinder(model: &mut Model) -> Shape {
