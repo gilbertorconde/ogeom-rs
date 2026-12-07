@@ -1,0 +1,4 @@
+- **Faster: `split_face_with` along many closed curves** (#1578).
+  - Each curve was tested against every boundary span of every face it might cut. The faces it had already cut had all the earlier curves on their boundary, so the work grew with the square of the number of curves. Fourteen concave 40-gons, half of them holding a 12-gon, dropped onto a box's top took 25 s.
+  - A span of a curve is now tested only against boundary spans whose boxes meet its own. A crossing lies on both spans, so a pair whose boxes are apart has none. On a plane, a boundary edge whose box stands farther from the curve than it may reach is no longer measured. Each face's outline and each edge's samples are read once, not again for every curve.
+  - The pieces are the same to the bit, and that split now takes 0.12 s.
