@@ -1032,3 +1032,50 @@ fn crowded_touches_cut_as_traced_keep_a_short_arm_as_a_crossing() {
         }
     }
 }
+
+/// Two unit cylinders about the x and y axes, both a unit above the
+/// origin, touch at the origin, where they cross. Solves for the touch
+/// started from points of the first cylinder round it, out to 0.05 away,
+/// each settle on the origin with the two crossing arms there.
+#[test]
+fn a_touch_is_solved_onto_the_crossing_it_starts_beside() {
+    let a = cylinder(
+        Point::new(0.0, 0.0, 1.0),
+        Vector::new(1.0, 0.0, 0.0),
+        1.0,
+        (-1.0, 1.0),
+    );
+    let b = cylinder(
+        Point::new(0.0, 0.0, 1.0),
+        Vector::new(0.0, 1.0, 0.0),
+        1.0,
+        (-1.0, 1.0),
+    );
+    let on = |surface: &SurfaceGeometry, p: Point| {
+        ogeom_geom::project_on_surface(surface, p, 32, T)
+            .unwrap()
+            .parameters
+    };
+    let at = |x: f64, y: f64| Point::new(x, y, 1.0 - (1.0 - y * y).sqrt());
+    for (x, y) in [
+        (0.05, 0.0),
+        (-0.03, 0.02),
+        (0.01, -0.04),
+        (0.0, 0.05),
+        (0.02, 0.02),
+    ] {
+        let p = at(x, y);
+        let touch = touching_point(&a, &b, on(&a, p), on(&b, p), T).unwrap();
+        assert!(
+            touch.point.distance(Point::ORIGIN) <= 1e-9,
+            "from ({x}, {y}): {touch:?}"
+        );
+        let (arms, ..) = touch_arms(&a, &b, touch.on_a, touch.on_b, T).unwrap();
+        for arm in arms {
+            assert!(
+                (arm.x.abs() - arm.y.abs()).abs() < 1e-6,
+                "from ({x}, {y}): {arms:?}"
+            );
+        }
+    }
+}
