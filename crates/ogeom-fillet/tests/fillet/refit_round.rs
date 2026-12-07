@@ -547,3 +547,31 @@ fn a_leaning_drum_s_foot_round_comes_off_whole() {
         "{got} against the sharp solid's {want} (the rounded one's {old})"
     );
 }
+
+/// The leaning drum's foot rounded 1.077, then the wall and the top
+/// blended with a ball 1.8% wider. The ball takes the round in whole, and
+/// the solid is the one blending the sharp foot at that radius gives.
+#[test]
+#[ignore = "heavy"]
+fn a_ball_wider_than_a_leaning_drum_s_foot_round_blends_the_sharp_foot() {
+    let r = 1.096_940_144_046_717_2;
+    let (mut m, sharp, rounded, wall_point, top_point) = leaning_drum(1.077_038_941_158_511);
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, wall_point);
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, top_point);
+
+    let again = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T).unwrap();
+
+    assert!(ogeom_algo::check(&m, &again.shape, T).unwrap().is_valid());
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, wall_point);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, top_point);
+    let once = ogeom_fillet::blend_faces(&mut m, &sharp, &wall, &top, r, T).unwrap();
+    let (again, once, old) = (
+        volume(&m, &again.shape),
+        volume(&m, &once.shape),
+        volume(&m, &rounded),
+    );
+    assert!(
+        (again - once).abs() < 1e-7 * once,
+        "{again} blended again against {once} from the sharp foot (the rounded solid's {old})"
+    );
+}

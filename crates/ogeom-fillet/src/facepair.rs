@@ -103,6 +103,12 @@ const CONTACT_STATIONS: u32 = 16;
 /// radii read along the round's lines of contact (along its own surface,
 /// where those give none).
 ///
+/// A ball known larger than an older round, however much larger, rolls
+/// over it as over any other face of the solid. Where that refuses, the
+/// round is removed and the bare corner rounded instead, as for a ball a
+/// hair wider: where the ball rolls supported all the way, the closing by
+/// it contains the closing by the smaller round, so the two agree.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
@@ -170,7 +176,7 @@ pub fn blend_faces(
     };
     // A ball that nearly fits the round already between the faces is that
     // round at a new radius, where the old one can be taken off.
-    if let Some(old) = old
+    if let Some(old) = &old
         && old.unsettled(radius)
     {
         if old.not_larger(radius) {
@@ -196,7 +202,7 @@ pub fn blend_faces(
             model,
             solid,
             [a, b],
-            &old,
+            old,
             |model, solid, [a, b]| blend_faces(model, solid, a, b, radius, tol),
             tol,
         )? {
@@ -212,6 +218,52 @@ pub fn blend_faces(
             ),
         }
     }
+    // A ball known larger than the round rolls over it as over any other
+    // face of the solid. Where that refuses, the round is taken off, the
+    // corner closed, and the bare corner rounded: the closing by the ball
+    // contains the closing by any smaller one, so where the ball rolls
+    // supported all the way the bare corner rounds to the same solid.
+    let Some(old) = old.filter(|old| !old.not_larger(radius)) else {
+        return rolled_over(model, solid, a, b, radius, tol);
+    };
+    let refused = match rolled_over(model, solid, a, b, radius, tol) {
+        Ok(built) => return Ok(built),
+        Err(e @ (ogeom_core::OgeomError::Construction(_) | ogeom_core::OgeomError::NotDone(_))) => {
+            e
+        }
+        Err(e) => return Err(e),
+    };
+    match crate::refit::rebuilt(
+        model,
+        solid,
+        [a, b],
+        &old,
+        |model, solid, [a, b]| blend_faces(model, solid, a, b, radius, tol),
+        tol,
+    )? {
+        Ok(built) => Ok(built),
+        Err(why) => {
+            ogeom_core::diag!(
+                ogeom_core::diag::Channel::Fillet,
+                "the ball of radius {radius} rolling over the round of radius {} between the \
+                 faces refuses, and that round is not built again ({why})",
+                old.radius
+            );
+            Err(refused)
+        }
+    }
+}
+
+/// [`blend_faces`] with the ball rolled over every other face of the solid,
+/// an older round between the two faces among them.
+fn rolled_over(
+    model: &mut Model,
+    solid: &Shape,
+    a: &Shape,
+    b: &Shape,
+    radius: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
     if !(is_planar(model, a)? && is_planar(model, b)?) {
         let built = curved_blend(model, solid, a, b, radius, tol)?;
         return bounding_material(model, built, tol);
