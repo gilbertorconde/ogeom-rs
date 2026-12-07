@@ -73,6 +73,7 @@ use smallvec::SmallVec;
 mod junction;
 mod ring;
 mod sector;
+mod slab;
 
 /// Samples taken along an edge of the solid to say whether it lies along an
 /// edge of the wedge.
@@ -199,6 +200,11 @@ pub(crate) fn seated_cut(
     let mark = model.note_widened();
     let cut = if ringed {
         ring::ring_cut(model, a, b, fill, b, tol)
+    } else if fill {
+        match slab::slab_fill(model, a, b, tol) {
+            Ok(None) => trimmed_cut(model, a, b, fill, tol),
+            done => done,
+        }
     } else {
         trimmed_cut(model, a, b, fill, tol)
     };
