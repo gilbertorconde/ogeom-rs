@@ -3,14 +3,16 @@
 seeds, each case sorted by outcome and timed.
 
     python3 tools/blend-scorecard.py run [--seeds 1-20] [--lanes 8]
-        [--first-core 4] [--bin target/release/ogeom-stress] [--out DIR]
+        [--first-core 4] [--core-step 1] [--bin target/release/ogeom-stress]
+        [--out DIR]
     python3 tools/blend-scorecard.py summary DIR
 
 `run` builds nothing: build the release binary first with
 `cargo build --release -p ogeom-stress`. It runs one seed per lane, each
-lane a single thread pinned to its own core (taskset), writes each seed's
-case table to DIR/seedN.tsv and prints the summary. `summary` prints it
-again from the tables.
+lane a single thread pinned to its own core (taskset), lane k on core
+first-core + k * core-step, writes each seed's case table to
+DIR/seedN.tsv and prints the summary. `summary` prints it again from the
+tables.
 
 A refusal is sorted by its message:
 - named, no fit: the request has no answer (the ball does not fit or
@@ -126,7 +128,7 @@ def run(args):
     def lane(k):
         for seed in seeds[k :: args.lanes]:
             cmd = [
-                "taskset", "-c", str(args.first_core + k), args.bin,
+                "taskset", "-c", str(args.first_core + k * args.core_step), args.bin,
                 "--seed", str(seed), "--threads", "1",
                 "--scenario", ",".join(SCENARIOS),
                 "--tsv", os.path.join(args.out, f"seed{seed}.tsv"),
@@ -147,6 +149,7 @@ def main():
     r.add_argument("--seeds", default="1-20")
     r.add_argument("--lanes", type=int, default=8)
     r.add_argument("--first-core", type=int, default=4)
+    r.add_argument("--core-step", type=int, default=1)
     r.add_argument("--bin", default="target/release/ogeom-stress")
     r.add_argument("--out", default="blend-scorecard")
     s = sub.add_parser("summary")

@@ -91,13 +91,8 @@ fn ring(
     (make_wire(model, &edges, T).unwrap().shape, charted)
 }
 
-/// The sheet with a hole round the taller dome: the surface's nearest
-/// point to a point above the middle is on that dome, outside the face,
-/// and the face's own nearest point is on the lower dome, inside it,
-/// nearer than any point of its edges. The distance read is that point's,
-/// against the least distance over a fine grid of the face.
-#[test]
-fn a_face_s_nearest_point_inside_its_trim_beats_its_edges() {
+/// The sheet with a hole round the taller dome, as one face.
+fn holed_domes() -> (Model, Shape) {
     let surface = domes();
     let mut model = Model::new();
     let (outer, mut charted) = ring(&mut model, &surface, (0.0, 1.0), (0.0, 1.0));
@@ -125,6 +120,18 @@ fn a_face_s_nearest_point_inside_its_trim_beats_its_edges() {
         )
         .unwrap();
     }
+    (model, face)
+}
+
+/// The sheet with a hole round the taller dome: the surface's nearest
+/// point to a point above the middle is on that dome, outside the face,
+/// and the face's own nearest point is on the lower dome, inside it,
+/// nearer than any point of its edges. The distance read is that point's,
+/// against the least distance over a fine grid of the face.
+#[test]
+fn a_face_s_nearest_point_inside_its_trim_beats_its_edges() {
+    let (model, face) = holed_domes();
+    let surface = domes();
     let p = Point::new(2.0, 1.0, 4.0);
     let in_hole = |u: f64, v: f64| (0.1..=0.4).contains(&u) && (0.25..=0.75).contains(&v);
     // The least distance over the whole sheet, over the face, and over the
@@ -168,4 +175,27 @@ fn a_face_s_nearest_point_inside_its_trim_beats_its_edges() {
         got <= on_face + 1e-9 && got >= on_face - 1e-4,
         "read {got} against the face's {on_face}"
     );
+}
+
+/// One measurement of the holed sheet, asked points round it in turn,
+/// answers each exactly as a measurement made for that point alone: what
+/// it keeps of the face between points does not depend on them.
+#[test]
+fn a_face_measured_many_times_answers_each_point_alike() {
+    let (model, face) = holed_domes();
+    let measure = PointDistance::of(&model, &face, T).unwrap();
+    for i in 0..6 {
+        for j in 0..3 {
+            let p = Point::new(
+                f64::from(i).mul_add(0.8, -0.2),
+                f64::from(j).mul_add(1.0, 0.0),
+                3.0 + f64::from(j),
+            );
+            let fresh = PointDistance::of(&model, &face, T)
+                .unwrap()
+                .nearest(p, T)
+                .unwrap();
+            assert_eq!(measure.nearest(p, T).unwrap(), fresh, "from {p:?}");
+        }
+    }
 }

@@ -20,6 +20,12 @@ python3 tools/blend-scorecard.py run --seeds 1-20 --lanes 8 --first-core 4 \
 python3 tools/blend-scorecard.py summary <dir>
 ```
 
+To compare two builds, run both at once. On a processor whose cores
+differ (some share a core with a second thread, some run slower), give
+them alternate cores with `--core-step 2`, one from `--first-core 0` and
+the other from `--first-core 1`, so each lane's seeds run on the same kind
+of core in both.
+
 Each seed runs the scenarios `blend`, `fillet`, `round`, `rounded` and
 `faceblend` (`ogeom-stress --seed N --threads 1 --scenario ... --tsv ...`),
 one thread pinned to one core, eight seeds at once. A time is one case's
@@ -121,3 +127,45 @@ onto B-spline faces, station by station, which takes 70 to 80% of those
 cases. The boolean's retries at a widened confusion cost about 270 s over
 all 8800 cases. They are not removed: 108 of them build a result that is
 kept.
+
+### With the ball's clearance read from the last measured station, seeds 1 to 20
+
+Run against main at the same time, eight lanes each on alternate cores:
+main first, then this change.
+
+| family | cases | ok | named, no fit | named, gap | unnamed | wrong or invalid | p50 s | p95 s | max s | over 5 s | over 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| blend | 1200 | 1138 | 0 | 62 | 0 | 0 | 0.02 | 0.46 | 12.5 | 1 | 0 |
+| fillet | 2800 | 2796 | 0 | 4 | 0 | 0 | 0.04 | 2.87 | 31.2 | 79 | 1 |
+| round | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.02 | 0.12 | 0.3 | 0 | 0 |
+| rounded | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.20 | 0.93 | 2.4 | 0 | 0 |
+| faceblend | 2400 | 2292 | 24 | 76 | 8 | 0 | 0.10 | 3.51 | 200.2 | 98 | 16 |
+| all | 8800 | 8626 | 24 | 142 | 8 | 0 | 0.06 | 1.92 | 200.2 | 178 | 17 |
+
+| family | cases | ok | named, no fit | named, gap | unnamed | wrong or invalid | p50 s | p95 s | max s | over 5 s | over 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| blend | 1200 | 1138 | 0 | 62 | 0 | 0 | 0.03 | 0.47 | 12.0 | 1 | 0 |
+| fillet | 2800 | 2796 | 0 | 4 | 0 | 0 | 0.04 | 3.13 | 31.5 | 86 | 1 |
+| round | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.02 | 0.15 | 0.3 | 0 | 0 |
+| rounded | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.21 | 0.96 | 2.4 | 0 | 0 |
+| faceblend | 2400 | 2292 | 24 | 76 | 8 | 0 | 0.11 | 3.46 | 165.2 | 86 | 6 |
+| all | 8800 | 8626 | 24 | 142 | 8 | 0 | 0.07 | 2.10 | 165.2 | 173 | 7 |
+
+No case changes outcome. The cases' total time went from 5167 s to
+4267 s, the slowest case from 200 s to 165 s, and the `faceblend` cases
+over 30 s from 16 to 6. The small rises in the other families do not hold
+up: the twelve cases that lost most here took the same time on both
+builds, to within 2%, when run in pairs with the cores swapped.
+
+`blend_faces` asks whether another face of the solid reaches into the
+rolling ball at each station of the round. A face's distance changes no
+faster than the ball's centre moves, so a station whose clearance from the
+last one measured, less the distance between their centres, already
+clears the ball is not measured again. Where a face does stand close, a
+measurement was spending half its time asking which of its 64 fixed seed
+points lie inside the face; it now asks that once per face. What is left
+over 30 s: a leaning drum's boolean that does not close (165 s, refused),
+two leaning and tee rounds whose own faces stand close to the ball all
+along, and slanted drums and tees whose band boolean seeds thousands of
+touch solves along a band edge tangent to a face.
+

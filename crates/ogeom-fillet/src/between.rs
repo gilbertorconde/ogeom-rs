@@ -181,14 +181,29 @@ pub(crate) fn face_inside_balls(
             continue;
         }
 
-        // The clearance from the ball: the face's bound where that clears
+        // The clearance from the ball: a bound below it where that clears
         // any interval, else the face's own distance and its nearest point.
+        // A face's distance changes by no more than the point it is read
+        // from moves, so the last centre measured, less its distance from
+        // this one, bounds it as the face's box does. A bound past
+        // `reach_past` clears every interval it ends, as the distance it
+        // stands below does, and is never the smaller end of an interval
+        // that is halved, so every interval is decided as the distances
+        // would decide it.
+        let measured: core::cell::Cell<Option<(Point, f64)>> = core::cell::Cell::new(None);
         let clearance = |c: Point| -> OgeomResult<(f64, Option<Point>)> {
             let far = bounds.distance_to(c) - radius;
             if far > reach_past {
                 return Ok((far, None));
             }
+            if let Some((at, d)) = measured.get() {
+                let far = d - at.distance(c) - radius;
+                if far > reach_past {
+                    return Ok((far, None));
+                }
+            }
             let (d, q) = measure.nearest(c, tol)?;
+            measured.set(Some((c, d)));
             Ok((d - radius, Some(q)))
         };
         let inside = |(gap, at): (f64, Option<Point>)| (gap < -conf).then_some(at).flatten();
@@ -808,5 +823,96 @@ mod tests {
                 "stations {stations:?}: {found:?}"
             );
         }
+    }
+
+    /// A solid cylinder of radius 3 about the z axis from z = -1 to z = 5,
+    /// its two flat ends, and its side.
+    fn drum(model: &mut Model) -> (Shape, [Shape; 2], Shape) {
+        let frame = Frame::new(Point::new(0.0, 0.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+        let solid = ogeom_algo::make_cylinder(model, frame, 3.0, 6.0, T)
+            .unwrap()
+            .shape;
+        let (side, ends): (Vec<Shape>, Vec<Shape>) = explore_unique(model, &solid, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .partition(|f| {
+                PointDistance::of(model, f, T)
+                    .unwrap()
+                    .nearest(Point::new(3.0, 0.0, 2.0), T)
+                    .unwrap()
+                    .0
+                    < 1e-9
+            });
+        (solid, [ends[0].clone(), ends[1].clone()], side[0].clone())
+    }
+
+    /// A unit ball rolled across a drum of radius 3 at mid height, its
+    /// centre from the axis to 2.5 off it, comes inside the side once the
+    /// centre passes 2 off the axis. The first station inside, in the run's
+    /// order, is the one named, at its own nearest point of the side, as
+    /// a measurement at every station names it: stations far from the side
+    /// are passed over, never one the side comes inside.
+    #[test]
+    fn a_face_closing_in_is_named_at_the_first_station_inside() {
+        let mut model = Model::new();
+        let (solid, ends, side) = drum(&mut model);
+        let measure = PointDistance::of(&model, &side, T).unwrap();
+        let centre = |t: f64| Ok(Point::new(2.5 * t, 0.0, 2.0));
+        let forward: Vec<f64> = (0..=400).map(|k| f64::from(k) / 400.0).collect();
+        let backward: Vec<f64> = forward.iter().rev().copied().collect();
+        for stations in [forward, backward] {
+            let named = stations
+                .iter()
+                .find_map(|&t| {
+                    let (d, q) = measure.nearest(centre(t).unwrap(), T).unwrap();
+                    (d - 1.0 < -T.confusion()).then_some(q)
+                })
+                .unwrap();
+            let rolling = Rolling {
+                radius: 1.0,
+                stations,
+                centre: &centre,
+                lines: Vec::new(),
+                ends: Vec::new(),
+                lunes: None,
+            };
+            let found = face_inside_balls(&mut model, &solid, [&ends[0], &ends[1]], &rolling, T);
+            assert_eq!(found.unwrap(), Some(named));
+        }
+    }
+
+    /// A unit ball rolled up the drum's axis over 2000 stations stands 2
+    /// clear of its side all the way. Telling so takes less than a tenth
+    /// of the time the side's distance from each station takes, measured
+    /// on the same face in the same run: a station farther from the side
+    /// than the last one measured has moved is not measured again.
+    #[test]
+    fn a_run_far_from_a_face_measures_it_seldom() {
+        let mut model = Model::new();
+        let (solid, ends, side) = drum(&mut model);
+        let centre = |t: f64| Ok(Point::new(0.0, 0.0, t));
+        let stations: Vec<f64> = (0..=2000).map(|k| 1.0 + f64::from(k) / 1000.0).collect();
+        let rolling = Rolling {
+            radius: 1.0,
+            stations: stations.clone(),
+            centre: &centre,
+            lines: Vec::new(),
+            ends: Vec::new(),
+            lunes: None,
+        };
+        let (found, took) = super::cpu_time::cpu_time(|| {
+            face_inside_balls(&mut model, &solid, [&ends[0], &ends[1]], &rolling, T)
+        });
+        assert!(matches!(found, Ok(None)), "{found:?}");
+        let measure = PointDistance::of(&model, &side, T).unwrap();
+        let (_, every) = super::cpu_time::cpu_time(|| {
+            for &t in &stations {
+                std::hint::black_box(measure.nearest(centre(t).unwrap(), T).unwrap());
+            }
+        });
+        assert!(
+            took * 10 < every,
+            "the run took {took:?}, a distance at every station {every:?}"
+        );
     }
 }
