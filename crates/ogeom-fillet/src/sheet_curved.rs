@@ -892,6 +892,22 @@ fn occurrence_image(
     }
 }
 
+/// The chart point where a face walking the occurrence `edge` leaves it
+/// (`at_end`) or comes onto it; `None` where it has no image on `surface`.
+pub(crate) fn occurrence_end(
+    model: &Model,
+    edge: &Shape,
+    surface: SurfaceId,
+    at_end: bool,
+) -> OgeomResult<Option<Point2>> {
+    let Ok((image, range)) = occurrence_image(model, edge, surface) else {
+        return Ok(None);
+    };
+    let reversed = edge.orientation() == Orientation::Reversed;
+    let t = if at_end != reversed { range.1 } else { range.0 };
+    Ok(Some(image.point_at(t, model.tolerances())?))
+}
+
 /// Mark an edge's descriptions as sharing one parameter.
 pub(crate) fn same_parameter(model: &mut Model, edge: &Shape) {
     if let Some(NodeData::Edge(data)) = model.node_mut(edge).map(|n| n.data_mut()) {
@@ -968,6 +984,27 @@ fn attach_image(
     near: Option<Point2>,
     tol: Tolerances,
 ) -> OgeomResult<()> {
+    let (_, range) = edge_curve(model, edge, tol)?;
+    attach_image_at(
+        model,
+        edge,
+        surface_id,
+        surface,
+        near.map(|p| (p, range.0)),
+        tol,
+    )
+}
+
+/// [`attach_image`], the image put on the branch of a periodic chart
+/// nearest `near.0` at the curve's parameter `near.1`.
+pub(crate) fn attach_image_at(
+    model: &mut Model,
+    edge: &Shape,
+    surface_id: SurfaceId,
+    surface: &SurfaceGeometry,
+    near: Option<(Point2, f64)>,
+    tol: Tolerances,
+) -> OgeomResult<()> {
     let (curve, range) = edge_curve(model, edge, tol)?;
     let mut image =
         if let Some(exact) = ogeom_intersect::exact_pcurve_over(&curve, range, surface, tol) {
@@ -995,9 +1032,9 @@ fn attach_image(
             }
             fitted
         };
-    if let Some(target) = near {
+    if let Some((target, at)) = near {
         let ((ua, ub), (va, vb)) = surface.domain();
-        let start = image.point_at(range.0, tol)?;
+        let start = image.point_at(at, tol)?;
         let shift = |periodic: bool, span: f64, d: f64| {
             if periodic && span > 0.0 {
                 (d / span).round() * span
