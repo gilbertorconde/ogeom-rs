@@ -3,12 +3,14 @@
 //! measured against their closed forms.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom::algo::{check, make_edge, make_polygon, project_on_surface, volume_properties};
+use ogeom::algo::{
+    Built, check, make_edge, make_polygon, make_wire, project_on_surface, volume_properties,
+};
 use ogeom::core::Tolerances;
 use ogeom::geom::{CircleCurve, Curve, Curve3d as _, LineCurve, SurfaceGeometry};
 use ogeom::math::{Circle, Direction, Frame, Point, Vector};
 use ogeom::mesh::Deflection;
-use ogeom::offset::make_loft_solid;
+use ogeom::offset::{make_loft_skinned, make_loft_solid};
 use ogeom::topo::{Model, NodeData, Shape, ShapeType, explore_unique};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -504,4 +506,179 @@ fn a_solid_loft_refuses_an_open_section_and_a_wavy_end_by_name() {
     .shape;
     let err = make_loft_solid(&mut model, &[bottom, wavy], &[], true, T).unwrap_err();
     assert!(err.to_string().contains("not planar"), "{err}");
+}
+
+/// The circle of [`circle`] as a one-edge wire.
+fn circle_wire(model: &mut Model, radius: f64, z: f64, start: Vector) -> Shape {
+    let edge = circle(model, radius, z, start);
+    make_wire(model, &[edge], T).unwrap().shape
+}
+
+/// The frustum `pi h (R^2 + R r + r^2) / 3`.
+fn frustum_volume(big: f64, small: f64, h: f64) -> f64 {
+    PI * h * big.mul_add(big, big.mul_add(small, small * small)) / 3.0
+}
+
+/// What `built`'s history says each section's edge generated: the kinds
+/// of the shapes, and the surface of each face among them.
+fn traced(model: &Model, built: &Built, sections: &[Shape]) -> Vec<Vec<String>> {
+    sections
+        .iter()
+        .map(|section| {
+            let edge = explore_unique(model, section, ShapeType::Edge).unwrap()[0].clone();
+            built
+                .history
+                .generated(&edge)
+                .iter()
+                .map(|out| match model.node(out).map(|n| n.data()) {
+                    Some(NodeData::Face(data)) => {
+                        format!("{:?}", model.geometry().surface(data.surface).unwrap())
+                    }
+                    _ => format!("{:?}", model.kind_of(out).unwrap()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Two coaxial circles, radius 12 at `z = 0` and 6 at `z = 20`, lofted
+/// ruled: the wall is the exact cone, and the solid is the one the
+/// skinned loft builds through the same circles, surface for surface and
+/// record for record, with the frustum's volume.
+#[test]
+fn a_ruled_solid_between_coaxial_circles_is_the_skinned_frustum() {
+    let x = Vector::new(1.0, 0.0, 0.0);
+    let build = |skinned: bool| {
+        let mut model = Model::new();
+        let sections = [
+            circle_wire(&mut model, 12.0, 0.0, x),
+            circle_wire(&mut model, 6.0, 20.0, x),
+        ];
+        let built = if skinned {
+            make_loft_skinned(&mut model, &sections, 1e-6, T).unwrap()
+        } else {
+            make_loft_solid(&mut model, &sections, &[], true, T).unwrap()
+        };
+        let found = check(&model, &built.shape, T).unwrap();
+        assert!(found.is_valid(), "{found}");
+        let walls = surfaces(&model, &built.shape);
+        let records = traced(&model, &built, &sections);
+        (walls, records, volume(&model, &built.shape))
+    };
+    let (ruled, ruled_records, measured) = build(false);
+    assert!(
+        ruled.iter().any(|s| matches!(s, SurfaceGeometry::Cone(_))),
+        "{ruled:?}"
+    );
+    assert!(
+        !ruled
+            .iter()
+            .any(|s| matches!(s, SurfaceGeometry::BSpline(_))),
+        "{ruled:?}"
+    );
+    let (skinned, skinned_records, _) = build(true);
+    assert_eq!(ruled, skinned);
+    assert_eq!(ruled_records, skinned_records);
+    let expected = frustum_volume(12.0, 6.0, 20.0);
+    assert!(
+        (measured - expected).abs() < expected * 1e-9,
+        "{measured} against {expected}"
+    );
+}
+
+/// Circles of one radius lofted ruled, given as bare closed edges: the
+/// wall is the cylinder.
+#[test]
+fn a_ruled_solid_between_equal_coaxial_circles_is_the_cylinder() {
+    let x = Vector::new(1.0, 0.0, 0.0);
+    let mut model = Model::new();
+    let sections = [
+        circle(&mut model, 5.0, 0.0, x),
+        circle(&mut model, 5.0, 8.0, x),
+    ];
+    let solid = make_loft_solid(&mut model, &sections, &[], true, T)
+        .unwrap()
+        .shape;
+    let found = check(&model, &solid, T).unwrap();
+    assert!(found.is_valid(), "{found}");
+    let walls = surfaces(&model, &solid);
+    assert_eq!(
+        walls
+            .iter()
+            .filter(|s| matches!(s, SurfaceGeometry::Cylinder(_)))
+            .count(),
+        1,
+        "{walls:?}"
+    );
+    let expected = PI * 25.0 * 8.0;
+    let measured = volume(&model, &solid);
+    assert!(
+        (measured - expected).abs() < expected * 1e-9,
+        "{measured} against {expected}"
+    );
+}
+
+/// A stepped stack, ruled: radius 12 from `z = 0` to 10, in to radius 6
+/// on the plane `z = 10`, and up to `z = 20`. The walls are two cylinders
+/// and the planar annulus between them, and the volume the two drums'.
+#[test]
+fn a_ruled_solid_through_a_step_in_one_plane_has_an_annulus() {
+    let x = Vector::new(1.0, 0.0, 0.0);
+    let mut model = Model::new();
+    let sections = [
+        circle(&mut model, 12.0, 0.0, x),
+        circle(&mut model, 12.0, 10.0, x),
+        circle(&mut model, 6.0, 10.0, x),
+        circle(&mut model, 6.0, 20.0, x),
+    ];
+    let solid = make_loft_solid(&mut model, &sections, &[], true, T)
+        .unwrap()
+        .shape;
+    let found = check(&model, &solid, T).unwrap();
+    assert!(found.is_valid(), "{found}");
+    let walls = surfaces(&model, &solid);
+    let count = |pick: fn(&SurfaceGeometry) -> bool| walls.iter().filter(|s| pick(s)).count();
+    assert_eq!(
+        count(|s| matches!(s, SurfaceGeometry::Cylinder(_))),
+        2,
+        "{walls:?}"
+    );
+    assert_eq!(
+        count(|s| matches!(s, SurfaceGeometry::Plane(_))),
+        3,
+        "{walls:?}"
+    );
+    assert_eq!(walls.len(), 5, "{walls:?}");
+    let expected = PI * (144.0 + 36.0) * 10.0;
+    let measured = volume(&model, &solid);
+    assert!(
+        (measured - expected).abs() < expected * 1e-9,
+        "{measured} against {expected}"
+    );
+}
+
+/// Coaxial circles started a quarter turn apart: each ruling joins points
+/// a quarter turn apart, so the wall is the twisted ruled surface, not the
+/// cone, and stays the ruled B-spline.
+#[test]
+fn a_ruled_solid_between_circles_started_apart_keeps_its_twisted_wall() {
+    let mut model = Model::new();
+    let sections = [
+        circle(&mut model, 12.0, 0.0, Vector::new(1.0, 0.0, 0.0)),
+        circle(&mut model, 6.0, 20.0, Vector::new(0.0, 1.0, 0.0)),
+    ];
+    let solid = make_loft_solid(&mut model, &sections, &[], true, T)
+        .unwrap()
+        .shape;
+    let walls = surfaces(&model, &solid);
+    assert!(
+        walls
+            .iter()
+            .any(|s| matches!(s, SurfaceGeometry::BSpline(_))),
+        "{walls:?}"
+    );
+    assert!(
+        !walls.iter().any(|s| matches!(s, SurfaceGeometry::Cone(_))),
+        "{walls:?}"
+    );
 }
