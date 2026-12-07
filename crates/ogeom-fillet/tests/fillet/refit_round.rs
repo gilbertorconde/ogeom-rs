@@ -347,13 +347,13 @@ fn a_ball_a_hair_wider_than_a_fitted_crease_round_builds_it_again() {
 /// A drum leaning 23 degrees on a block, its foot (a closed ellipse on the
 /// top) rounded 0.098; then the wall and the top blended with a ball
 /// 6.7e-6 wider. The ball is the larger past the scatter of the round's
-/// contact reads, but the round cannot be taken off whole. A ball this
-/// close to the round touches the faces in a lune too thin for its own
-/// read of the round to settle, so the blend cannot go on as if the round
-/// were any other face: it refuses by name.
+/// contact reads, in a lune too thin for its own read of the round to
+/// settle: the round is taken off, the wall's seam line carried down to a
+/// corner found on the closed crease a hair off the line, and the solid is
+/// the one rounding the sharp foot at the new radius gives.
 #[test]
 #[ignore = "heavy"]
-fn a_ball_a_hair_wider_than_a_round_that_cannot_come_off_is_refused_by_name() {
+fn a_ball_a_hair_wider_than_a_leaning_drum_s_foot_round_builds_it_again() {
     let v = |x, y, z| Vector::new(x, y, z);
     let p = |x, y, z| Point::new(x, y, z);
     let origin = p(
@@ -426,10 +426,124 @@ fn a_ball_a_hair_wider_than_a_round_that_cannot_come_off_is_refused_by_name() {
     let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, wall_point);
     let top = face_at(&m, &rounded, SurfaceKind::Plane, top_point);
 
-    let refused = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T).unwrap_err();
+    let blended = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T).unwrap();
 
+    assert!(ogeom_algo::check(&m, &blended.shape, T).unwrap().is_valid());
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, wall_point);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, top_point);
+    let direct = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &top), r)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let (got, want, old) = (
+        volume(&m, &blended.shape),
+        volume(&m, &direct),
+        volume(&m, &rounded),
+    );
+    // The two radii's solids differ by about 5e-6.
     assert!(
-        refused.to_string().contains("nearly fits the round"),
-        "{refused}"
+        (got - want).abs() < 2e-7,
+        "{got} against {want} (the old round's {old})"
+    );
+}
+
+/// A drum of radius 3.604 leaning 23.4 degrees on a block, fused, its foot
+/// (a closed curve on the top, read as two arcs) rounded at `rho`: the
+/// model, the sharp solid, the rounded one, and a point on the wall and
+/// one on the top.
+fn leaning_drum(rho: f64) -> (Model, Shape, Shape, Point, Point) {
+    let v = |x, y, z| Vector::new(x, y, z);
+    let p = |x, y, z| Point::new(x, y, z);
+    let dir = |w: Vector| Direction::new(w, T).unwrap();
+    let origin = p(
+        1.051_442_602_316_362_8,
+        -0.301_014_806_904_690_96,
+        1.106_383_650_635_352,
+    );
+    let up = v(
+        -0.098_229_508_683_347_54,
+        -0.341_361_617_422_653_4,
+        -0.934_785_114_223_808_2,
+    );
+    let x = v(0.0, -0.939_327_903_727_986_8, 0.343_020_537_691_238);
+    let axis = v(
+        0.135_474_166_737_582_95,
+        -0.627_782_965_524_827_5,
+        -0.766_508_511_592_409_4,
+    );
+    let e = v(0.0, -0.773_640_799_753_542_6, 0.633_624_425_789_204_5);
+    let foot = p(
+        -13.302_492_814_316_31,
+        -14.037_729_633_606_368,
+        3.602_836_592_768_325_5,
+    );
+    let (radius, depth, rise) = (
+        3.604_080_524_886_801_3,
+        1.733_353_760_162_913_4,
+        3.262_741_550_731_886,
+    );
+    let (side, base) = (27.624_483_149_320_81, 3.765_520_166_298_824);
+    let sunk = depth / axis.dot(up);
+    let mut m = Model::new();
+    let block_frame = Frame::new(origin, dir(up), dir(x), T).unwrap();
+    let block = ogeom_algo::make_box(&mut m, block_frame, (side, side, base), T)
+        .unwrap()
+        .shape;
+    let drum_frame = Frame::new(foot - axis * sunk, dir(axis), dir(e), T).unwrap();
+    let drum = ogeom_algo::make_cylinder(&mut m, drum_frame, radius, sunk + rise, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::fuse(&mut m, &block, &drum, T).unwrap().shape;
+    let f = axis.cross(e);
+    let wall_point = foot + axis * (rise * 0.8) + (e * 2.0_f64.cos() + f * 2.0_f64.sin()) * radius;
+    let y = up.cross(x);
+    let top_point = origin + x * (side * 0.05) + y * (side * 0.05) + up * base;
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, wall_point);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, top_point);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &top), rho)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    (m, sharp, rounded, wall_point, top_point)
+}
+
+/// The leaning drum's foot rounded 1.077, then the round's faces taken
+/// off: the corner closes from the wall's and the top's own surfaces, and
+/// the solid is the sharp one again. The wall's seam line, carried down to
+/// where the closed corner crosses it, ends on a corner vertex found on
+/// the crease a hair off the line.
+#[test]
+#[ignore = "heavy"]
+fn a_leaning_drum_s_foot_round_comes_off_whole() {
+    let (mut m, sharp, rounded, wall_point, top_point) = leaning_drum(1.077_038_941_158_511);
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, wall_point);
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, top_point);
+    let of_wall = shared(&m, &wall, &wall);
+    let round: Vec<Shape> = explore_unique(&m, &rounded, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| !f.is_same(&wall) && !f.is_same(&top))
+        .filter(|f| !shared(&m, f, &top).is_empty())
+        .filter(|f| {
+            let edges = explore_unique(&m, f, ShapeType::Edge).unwrap();
+            edges.iter().any(|e| of_wall.iter().any(|w| w.is_same(e)))
+        })
+        .collect();
+    assert!(!round.is_empty());
+
+    let bare = ogeom_bool::remove_faces(&mut m, &rounded, &round, T).unwrap();
+
+    assert!(ogeom_algo::check(&m, &bare.shape, T).unwrap().is_valid());
+    let (got, want, old) = (
+        volume(&m, &bare.shape),
+        volume(&m, &sharp),
+        volume(&m, &rounded),
+    );
+    // The round fills about 6.5 cubic units of the corner.
+    assert!(
+        (got - want).abs() < 1e-6 * want,
+        "{got} against the sharp solid's {want} (the rounded one's {old})"
     );
 }
