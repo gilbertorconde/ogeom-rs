@@ -10,6 +10,8 @@
 //! it lands with respect to the sheet point, and Gauss-Newton steps on the
 //! sheet point close the gap in space. A flattened sheet then takes the
 //! geodesic polar position back through its polynomial by Newton steps.
+//! A sheet laid along parallels reads the angle about the axis and the
+//! length along the meridian back directly.
 //!
 //! Where several sheet points land on the point (a cylinder or a cone
 //! unrolled past a whole turn), the one nearest the origin is taken: in
@@ -45,11 +47,14 @@ impl SurfaceSheet {
     /// the sheet point is found to the accuracy the geodesics are
     /// integrated to, a thousandth of the confusion distance in space. A
     /// flattened sheet takes the geodesic polar position back through its
-    /// flattening.
+    /// flattening. A sheet laid along parallels reads back the angle about
+    /// the axis and the length along the meridian, in closed form or by
+    /// the meridian's integrated length.
     ///
     /// Where several sheet points land on `p`, as on a cylinder or a cone
     /// whose sheet reaches round a whole turn, the one nearest the origin
-    /// is returned. On a surface reached by shooting it is the one the
+    /// is returned; along parallels, the angle nearest the origin's and
+    /// the shortest way along a closed meridian. On a surface reached by shooting it is the one the
     /// iteration reaches from the chart's straight step, the nearest where
     /// the geodesics from the origin do not wrap round the surface within
     /// the reach.
@@ -106,6 +111,10 @@ impl SurfaceSheet {
             },
             Chart::Sphere { centre, radius, .. } => self.sphere_back(uv, centre, radius, p)?,
             Chart::Integrated => match self.shot_back(uv, p)? {
+                Some(q) => q,
+                None => return Ok(None),
+            },
+            Chart::Parallels(par) => match self.parallels_back(&par, uv, p)? {
                 Some(q) => q,
                 None => return Ok(None),
             },

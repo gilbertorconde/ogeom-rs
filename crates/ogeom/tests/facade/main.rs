@@ -128,6 +128,7 @@ mod section_face;
 mod sheet_fillets;
 mod sheet_inverse;
 mod sheet_offset;
+mod sheet_parallels;
 mod sheet_wrap;
 mod sphere_exchange;
 mod sphere_pole_trim;
