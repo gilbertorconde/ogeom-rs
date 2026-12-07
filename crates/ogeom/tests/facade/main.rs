@@ -134,6 +134,7 @@ mod sphere_exchange;
 mod sphere_pole_trim;
 mod spline_measure;
 mod split_face_drum;
+mod split_face_scale;
 mod step_callouts;
 mod step_conformance;
 mod step_extrusions;
