@@ -32,7 +32,8 @@ fn two_ends_at_one_vertex_a_narrow_chart_holds_apart_are_welded() {
     // stops 3e-6 short of the seam in the chart, 3e-8 in space: within
     // the vertex, as a file's pcurves stop either side of a vertex within
     // its radius, yet past the chart's weld. Welded only in the chart, the
-    // circle hung off the seam and every boolean on the wall was refused.
+    // circle would hang off the seam and every boolean on the wall would
+    // be refused.
     let mut model = Model::new();
     let pin = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, 0.01, 1.0, T)
         .unwrap()

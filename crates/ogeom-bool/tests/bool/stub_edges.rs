@@ -22,8 +22,8 @@ fn stubs_at_a_loose_corner_of_a_plane_weld_as_boundary() {
     // along the top's two sides.
     // The plane does not collapse along those edges: they are stubs of
     // boundary, not poles, and weld as boundary does. Read as poles, whose
-    // ends are never welded and kept apart, their pieces hung and every
-    // boolean on the top was refused.
+    // ends are never welded and kept apart, their pieces would hang and
+    // every boolean on the top would be refused.
     let mut model = Model::new();
     let solid = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 2.0, 1.0), T)
         .unwrap()

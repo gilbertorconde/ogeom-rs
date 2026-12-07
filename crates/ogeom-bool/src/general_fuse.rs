@@ -551,40 +551,26 @@ pub(crate) fn general_fuse_as(
             });
         }
         // A degenerate edge is a pole only where the surface collapses
-        // along its line: the row's whole width in the chart lifts within
-        // the pole vertex's radius, as a joint is read a pole. A file also leaves an
-        // edge without a curve where a run of edges falls within one loose
-        // vertex, on a surface that is regular there: a stub, a short stretch
-        // of boundary like any other, whose ends weld as theirs do and which
-        // is dust where they land on one node.
+        // along its line (see `degenerate_edge_is_stub`). A file also
+        // leaves an edge without a curve where a run of edges falls within
+        // one loose vertex, on a surface that is regular there: a stub, a
+        // short stretch of boundary like any other, whose ends weld as
+        // theirs do and which is dust where they land on one node.
         let stub: Vec<bool> = {
             use ogeom_geom::Curve2d as _;
-            let ((u0, u1), (v0, v1)) = face.surface.domain();
             let mut stub = Vec::with_capacity(face.poles.len());
             for pole in &face.poles {
                 let (a, b) = (
                     pole.pcurve.point_at(pole.prange.0, tol)?,
                     pole.pcurve.point_at(pole.prange.1, tol)?,
                 );
-                let along_u = (b.x - a.x).abs() >= (b.y - a.y).abs();
-                let width = if along_u {
-                    (u1 - u0).abs()
-                } else {
-                    (v1 - v0).abs()
-                };
-                let mut regular = false;
-                for s in [0.0, 0.5, 1.0] {
-                    let q = Point2::new(a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s);
-                    if let Ok((du, dv)) = face.surface.d1_at(q.x, q.y, tol) {
-                        let rate = if along_u {
-                            du.magnitude()
-                        } else {
-                            dv.magnitude()
-                        };
-                        regular |= width.is_finite() && rate * width > pole.radius;
-                    }
-                }
-                stub.push(regular);
+                stub.push(degenerate_edge_is_stub(
+                    &face.surface,
+                    (a, b),
+                    pole.point,
+                    pole.radius,
+                    tol,
+                ));
             }
             stub
         };
@@ -2372,5 +2358,44 @@ pub(crate) fn general_fuse_as(
         pieces,
         coincident,
         junctions,
+    })
+}
+
+/// Whether a degenerate edge, running from `ends.0` to `ends.1` in
+/// `surface`'s chart, is a stub on a surface regular there rather than a
+/// pole the surface collapses to.
+///
+/// A pole collapses the chart's whole row through the edge to one point:
+/// every point of the row stands within the pole vertex's `radius` of
+/// `pole`, as a joint is read a pole. The row is sampled across the whole
+/// domain at seventeen evenly spaced points, and any one standing farther
+/// from the pole makes the edge a stub. A spline's pole, its row of control
+/// points spread within the radius rather than at one point, is a pole:
+/// its row moves along the chart, but stands within the radius. A row
+/// unbounded in the chart collapses nowhere: a stub.
+pub(crate) fn degenerate_edge_is_stub(
+    surface: &SurfaceGeometry,
+    ends: (Point2, Point2),
+    pole: Point,
+    radius: f64,
+    tol: Tolerances,
+) -> bool {
+    let ((u0, u1), (v0, v1)) = surface.domain();
+    let (a, b) = ends;
+    let along_u = (b.x - a.x).abs() >= (b.y - a.y).abs();
+    let ((lo, hi), at) = if along_u {
+        ((u0, u1), a.y.midpoint(b.y))
+    } else {
+        ((v0, v1), a.x.midpoint(b.x))
+    };
+    if !(lo.is_finite() && hi.is_finite()) {
+        return true;
+    }
+    (0..=16).any(|k| {
+        let t = lo + (hi - lo) * (f64::from(k) / 16.0);
+        let (u, v) = if along_u { (t, at) } else { (at, t) };
+        surface
+            .point_at(u, v, tol)
+            .is_ok_and(|q| q.distance(pole) > radius)
     })
 }

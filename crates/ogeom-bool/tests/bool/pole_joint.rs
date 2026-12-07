@@ -61,10 +61,10 @@ fn a_pole_s_piece_between_two_ends_its_weld_reaches_keeps_them_apart() {
     // The apex vertex is loose, so the cone face's
     // chart welds ends within its radius: the two generators' ends at the
     // apex stand a twentieth of a radian apart on the pole's line, well
-    // within it, and the pole's piece joins them. Welded together, the second
-    // generator met the first past the pole and the pole's piece hung
-    // from one end: the face's boundary did not close, and every boolean
-    // touching the solid was refused.
+    // within it, and the pole's piece joins them. Welded together, the
+    // second generator would meet the first past the pole and the pole's
+    // piece hang from one end: the face's boundary would not close, and
+    // every boolean touching the solid would be refused.
     let mut model = Model::new();
     let wedge = cone_wedge(&mut model, 0.05);
     let apex = vertex_at(&model, &wedge, Point::new(0.0, 0.0, 1.0));
@@ -94,4 +94,18 @@ fn a_pole_s_piece_between_two_ends_its_weld_reaches_keeps_them_apart() {
         })
         .count();
     assert!(on_cone >= 1, "the cone face survives the fuse");
+    let found = ogeom_algo::check(&model, &joined.shape, T).unwrap();
+    assert!(found.is_valid(), "{:?}", found.problems);
+    // The block, 2.8, and the wedge, 0.05 / 6, less where they overlap:
+    // over each turn θ of the wedge, the cone from radius 0.5 / cos θ out,
+    // under the block's top at 0.2 up to radius 0.8 and under the cone
+    // beyond, 0.064 − 0.025 / cos² θ + 0.052 / 3.
+    let overlap = 0.05 * (0.064 + 0.052 / 3.0) - 0.025 * 0.05_f64.tan();
+    let want = 2.8 + 0.05 / 6.0 - overlap;
+    let got =
+        ogeom_algo::volume_properties(&model, &joined.shape, ogeom_mesh::Deflection::default(), T)
+            .unwrap()
+            .mass;
+    // Integrated over the exact surfaces: rounding only (1e-15 measured).
+    assert!((got - want).abs() <= 1e-12 * want, "{got} for {want}");
 }
