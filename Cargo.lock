@@ -532,6 +532,7 @@ dependencies = [
  "ogeom-math",
  "ogeom-mesh",
  "ogeom-topo",
+ "rustix",
  "spade",
 ]
 
