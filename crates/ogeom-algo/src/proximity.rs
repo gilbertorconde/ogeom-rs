@@ -84,6 +84,10 @@ pub(crate) struct Prepared {
     placement: Transform,
     /// The parameter rectangle `world` is restricted to, when it is.
     span: Option<((f64, f64), (f64, f64))>,
+    /// The samples of `world`'s rectangle [`feet_inside`] seeds from that
+    /// lie inside the trim, in its order: they do not depend on the point
+    /// measured, so they are read once.
+    seeds: std::sync::OnceLock<Vec<(f64, f64)>>,
 }
 
 /// The minimum distance between two shapes' boundaries.
@@ -195,21 +199,45 @@ fn feet_inside(face: &Prepared, p: Point, tol: Tolerances) -> OgeomResult<Vec<(f
     if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) {
         return Ok(Vec::new());
     }
-    let mut found = Vec::new();
-    for i in 0..LOCAL_SEEDS {
-        for j in 0..LOCAL_SEEDS {
+    let samples = (0..LOCAL_SEEDS).flat_map(|i| {
+        (0..LOCAL_SEEDS).map(move |j| {
             let at = |k: u32, lo: f64, hi: f64| {
                 lo + (hi - lo) * (f64::from(k) + 0.5) / f64::from(LOCAL_SEEDS)
             };
-            let (u, v) = (at(i, u0, u1), at(j, v0, v1));
-            if !inside_trim(face, face.world.point_at(u, v, tol)?, tol)? {
-                continue;
-            }
-            let foot = ogeom_geom::project_on_surface_from(&face.world, p, (u, v), tol)?;
-            if inside_trim(face, foot.point, tol)? {
-                found.push((foot.distance, foot.point));
+            (at(i, u0, u1), at(j, v0, v1))
+        })
+    });
+    // A sample the trim cannot be read at fails the measurement as it
+    // first comes to it, so the seeds are only kept once all are read.
+    let inside = |(u, v): (f64, f64)| inside_trim(face, face.world.point_at(u, v, tol)?, tol);
+    let mut found = Vec::new();
+    let mut foot_from = |(u, v): (f64, f64)| -> OgeomResult<()> {
+        let foot = ogeom_geom::project_on_surface_from(&face.world, p, (u, v), tol)?;
+        if inside_trim(face, foot.point, tol)? {
+            found.push((foot.distance, foot.point));
+        }
+        Ok(())
+    };
+    if face.seeds.get().is_none() {
+        let mut seeds = Vec::new();
+        for at in samples.clone() {
+            match inside(at) {
+                Ok(true) => seeds.push(at),
+                Ok(false) => {}
+                Err(_) => {
+                    for at in samples {
+                        if inside(at)? {
+                            foot_from(at)?;
+                        }
+                    }
+                    return Ok(found);
+                }
             }
         }
+        let _ = face.seeds.set(seeds);
+    }
+    for &at in face.seeds.get().into_iter().flatten() {
+        foot_from(at)?;
     }
     Ok(found)
 }
@@ -889,6 +917,7 @@ fn elements(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<El
                 rings,
                 placement,
                 span,
+                seeds: std::sync::OnceLock::new(),
             }),
         ));
     }
