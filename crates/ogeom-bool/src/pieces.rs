@@ -1699,6 +1699,24 @@ pub(crate) fn settled(
     tol: Tolerances,
     mut attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
 ) -> OgeomResult<Built> {
+    // The attempts ask many of the same sections; a boolean nested in one
+    // shares the outermost's.
+    struct Forget(bool);
+    impl Drop for Forget {
+        fn drop(&mut self) {
+            if self.0 {
+                MET_BEFORE.with(|seen| seen.borrow_mut().take());
+            }
+        }
+    }
+    let _forget = Forget(MET_BEFORE.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let outermost = seen.is_none();
+        if outermost {
+            *seen = Some(std::sync::Arc::default());
+        }
+        outermost
+    }));
     RIM_CROSSED.set(false);
     ALONG_APART.set(0.0);
     let refusal = match attempt(model, tol) {

@@ -3,6 +3,52 @@
 
 use super::*;
 
+/// A section between two surfaces, asked once and answered to every face
+/// pair that asks it again.
+pub(crate) type Met =
+    std::sync::Arc<std::sync::OnceLock<OgeomResult<ogeom_intersect::SurfaceIntersection>>>;
+
+/// The sections the attempts of one boolean have asked, by everything a
+/// section is a function of: the two surfaces, their windows, the march's
+/// options and the tolerances. A retry at the tolerances of an earlier
+/// attempt marches none of its sections again.
+///
+/// Keyed by those inputs written out in full, every number in the form
+/// that reads back to its own bits, so only a question asked to the bit
+/// again shares an answer: the sign of a zero counts, which an equality
+/// of numbers would pass over.
+#[derive(Default)]
+pub(crate) struct MetBefore(std::sync::Mutex<ogeom_core::FastMap<String, Met>>);
+
+impl MetBefore {
+    fn entry(
+        &self,
+        surfaces: (&SurfaceGeometry, &SurfaceGeometry),
+        windows: (
+            Option<ogeom_intersect::ParameterWindow>,
+            Option<ogeom_intersect::ParameterWindow>,
+        ),
+        options: ogeom_intersect::IntersectOptions,
+        tol: Tolerances,
+    ) -> Met {
+        let key = format!("{:?}", (surfaces, windows, options, tol));
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+}
+
+thread_local! {
+    /// The sections asked since the outermost [`settled`] on this thread
+    /// began, shared by its attempts; `None` outside one. Read once per
+    /// fill on the calling thread.
+    pub(crate) static MET_BEFORE: std::cell::RefCell<Option<std::sync::Arc<MetBefore>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The sections between two gathered solids, with the paves they put on
 /// boundary edges.
 #[allow(clippy::type_complexity)]
@@ -81,9 +127,9 @@ pub(crate) fn fill(
     // its whole stored domain, and a pair of surfaces is intersected once
     // for every pair of faces standing on them at the same chord.
     let (carriers_a, carriers_b) = (carrier_windows(ga, tol), carrier_windows(gb, tol));
-    type Met = std::sync::Arc<std::sync::OnceLock<OgeomResult<SurfaceIntersection>>>;
     let met_once: std::sync::Mutex<ogeom_core::FastMap<(usize, usize, u64), Met>> =
         std::sync::Mutex::default();
+    let met_before = MET_BEFORE.with(|seen| seen.borrow().clone());
     let found = ogeom_core::parallel::map_ordered(
         &pairs,
         |_, &(ia, ib)| -> OgeomResult<PairFound> {
@@ -150,12 +196,20 @@ pub(crate) fn fill(
                     SurfaceIntersection::Along(found)
                 }
             } else {
-                let once = met_once
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry((carrier_a, carrier_b, chord.to_bits()))
-                    .or_default()
-                    .clone();
+                let once = match &met_before {
+                    Some(seen) => seen.entry(
+                        (&fa.surface, &fb.surface),
+                        (window_a, window_b),
+                        options,
+                        tol,
+                    ),
+                    None => met_once
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry((carrier_a, carrier_b, chord.to_bits()))
+                        .or_default()
+                        .clone(),
+                };
                 let met = once
                     .get_or_init(|| {
                         intersect_surfaces_within(
@@ -4125,4 +4179,62 @@ fn pierced_where_leaving(
         f += period * ((t - f) / period).round();
     }
     Ok(Some(f))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod met_before_tests {
+    use super::*;
+    use ogeom_geom::PlaneSurface;
+    use ogeom_math::Plane;
+
+    /// A section asked again with the same inputs to the bit shares the
+    /// first answer; one whose surface differs only in the sign of a zero,
+    /// whose window or whose tolerances differ, is asked afresh.
+    #[test]
+    fn a_section_is_shared_only_where_every_input_is_the_same_to_the_bit() {
+        let tol = Tolerances::millimetres();
+        let plane = |u0: f64| {
+            SurfaceGeometry::Plane(PlaneSurface::over(Plane::XY, (u0, 1.0), (0.0, 1.0)).unwrap())
+        };
+        let options = ogeom_intersect::IntersectOptions {
+            tolerance: 1e-7,
+            marching: ogeom_intersect::Marching::default(),
+        };
+        let window = Some(((0.0, 1.0), (0.0, 1.0)));
+        let seen = MetBefore::default();
+        let (a, b) = (plane(0.0), plane(0.5));
+        let first = seen.entry((&a, &b), (window, None), options, tol);
+        let again = seen.entry((&plane(0.0), &plane(0.5)), (window, None), options, tol);
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        let signed = plane(-0.0);
+        assert_eq!(signed, a, "the two planes compare equal as numbers");
+        let other = [
+            seen.entry((&signed, &b), (window, None), options, tol),
+            seen.entry(
+                (&a, &b),
+                (Some(((0.0, 1.0), (0.0, 0.5))), None),
+                options,
+                tol,
+            ),
+            seen.entry(
+                (&a, &b),
+                (window, None),
+                options,
+                tol.read_at(tol.scale() / 10.0).unwrap(),
+            ),
+            seen.entry(
+                (&a, &b),
+                (window, None),
+                ogeom_intersect::IntersectOptions {
+                    tolerance: 2e-7,
+                    ..options
+                },
+                tol,
+            ),
+        ];
+        for met in &other {
+            assert!(!std::sync::Arc::ptr_eq(&first, met));
+        }
+    }
 }
