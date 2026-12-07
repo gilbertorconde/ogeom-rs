@@ -220,7 +220,7 @@ pub(crate) fn general_fuse_as(
                         at,
                         reach: radius,
                         onto_vertex: false,
-                        vertex,
+                        vertex: vertex.map(|key| crate::pieces::StatedVertex { key, radius }),
                         found: radius,
                     });
                 }
