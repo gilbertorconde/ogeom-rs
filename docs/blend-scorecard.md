@@ -169,3 +169,41 @@ two leaning and tee rounds whose own faces stand close to the ball all
 along, and slanted drums and tees whose band boolean seeds thousands of
 touch solves along a band edge tangent to a face.
 
+### With a touch solve's Jacobian measured only where it steps, seeds 1 to 20
+
+Run against main at the same time, eight lanes each on alternate cores:
+main first, then this change.
+
+| family | cases | ok | named, no fit | named, gap | unnamed | wrong or invalid | p50 s | p95 s | max s | over 5 s | over 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| blend | 1200 | 1138 | 0 | 62 | 0 | 0 | 0.03 | 0.49 | 12.2 | 1 | 0 |
+| fillet | 2800 | 2796 | 0 | 4 | 0 | 0 | 0.04 | 3.12 | 32.7 | 93 | 1 |
+| round | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.02 | 0.14 | 0.3 | 0 | 0 |
+| rounded | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.21 | 0.96 | 2.5 | 0 | 0 |
+| faceblend | 2400 | 2292 | 24 | 76 | 8 | 0 | 0.10 | 3.31 | 165.6 | 80 | 6 |
+| all | 8800 | 8626 | 24 | 142 | 8 | 0 | 0.07 | 2.08 | 165.6 | 174 | 7 |
+
+| family | cases | ok | named, no fit | named, gap | unnamed | wrong or invalid | p50 s | p95 s | max s | over 5 s | over 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| blend | 1200 | 1138 | 0 | 62 | 0 | 0 | 0.03 | 0.48 | 12.3 | 1 | 0 |
+| fillet | 2800 | 2796 | 0 | 4 | 0 | 0 | 0.04 | 3.10 | 29.7 | 87 | 0 |
+| round | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.02 | 0.14 | 0.3 | 0 | 0 |
+| rounded | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.21 | 0.95 | 2.5 | 0 | 0 |
+| faceblend | 2400 | 2292 | 24 | 76 | 8 | 0 | 0.11 | 3.33 | 144.4 | 84 | 5 |
+| all | 8800 | 8626 | 24 | 142 | 8 | 0 | 0.07 | 2.06 | 144.4 | 172 | 5 |
+
+No case changes outcome. The cases' total time went from 4230 s to
+4122 s, the slowest case from 166 s to 144 s, and the cases over 30 s from
+7 to 5. In pairs on one core's two threads, a slanted drum's round went
+from 30.9 s to 23.0 s and a pipe-and-branch round from 118.4 s to 101.2 s.
+
+Where a band edge runs tangent to a face, the band boolean solves for a
+touch from hundreds of samples along it. Each solve's line search measures
+many trial points and steps onto few, and it measured the Jacobian, five
+more evaluations of both surfaces, at every one. It now measures it only
+where it steps. The iteration is the same, so every touch is the same to
+the bit. What is left over 30 s: the leaning drum's boolean that does not
+close (144 s, refused), leaning and tee rounds whose own faces stand close
+to the ball all along, and a pipe-and-branch crease round. Along a tangent
+band edge the solves themselves are still many: each sample's solve lands
+on the same rejected point.

@@ -209,27 +209,40 @@ pub(super) fn touching_point(
             -STEP
         }
     };
-    let system = |x: &[f64; 5]| {
-        let failed = || ([f64::INFINITY; 5], [[0.0; 5]; 5]);
+    let held = |x: &[f64; 5]| {
         let mut at = *x;
         (at[0], at[1]) = clamp(a, x[0], x[1]);
         (at[2], at[3]) = clamp(b, x[2], x[3]);
-        let Some(here) = eval(&at) else {
-            return failed();
+        at
+    };
+    // The damped search measures many trial points and steps onto few, and
+    // a Jacobian costs five more evaluations than the residual, so it is
+    // measured only at the points stepped onto, from the residual measured
+    // there last. A point where any of the six evaluations fails is one
+    // no step is taken onto, as when they were measured together.
+    let last: core::cell::Cell<Option<([f64; 5], [f64; 5])>> = core::cell::Cell::new(None);
+    let residual_at = |x: &[f64; 5]| {
+        let here = eval(&held(x));
+        last.set(here.map(|here| (*x, here)));
+        here.unwrap_or([f64::INFINITY; 5])
+    };
+    let jacobian_at = |x: &[f64; 5]| {
+        let at = held(x);
+        let here = match last.get() {
+            Some((measured, here)) if measured == *x => here,
+            _ => eval(&at)?,
         };
         let mut jacobian = [[0.0; 5]; 5];
         for k in 0..5 {
             let step = if k < 4 { step_from(k, at[k]) } else { STEP };
             let mut moved = at;
             moved[k] += step;
-            let Some(there) = eval(&moved) else {
-                return failed();
-            };
+            let there = eval(&moved)?;
             for (row, (t, h)) in jacobian.iter_mut().zip(there.iter().zip(here.iter())) {
                 row[k] = (t - h) / step;
             }
         }
-        (here, jacobian)
+        Some(jacobian)
     };
     let criteria = solve::Criteria {
         residual: tol.confusion() * TOUCH_RESIDUAL,
@@ -237,7 +250,8 @@ pub(super) fn touching_point(
         max_iterations: 50,
     };
     let start = [on_a.0, on_a.1, on_b.0, on_b.1, 0.0];
-    let (x, norm, _, _) = solve::newton_system_fixed(system, start, criteria).ok()?;
+    let (x, norm, _, _) =
+        solve::newton_system_fixed_lazy(residual_at, jacobian_at, start, criteria).ok()?;
     if norm > tol.confusion() || x[4].abs() > tol.confusion() {
         return None;
     }
