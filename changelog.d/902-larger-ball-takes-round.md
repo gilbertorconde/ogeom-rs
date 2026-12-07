@@ -1,0 +1,4 @@
+- **Fixed: `blend_faces` refusing a ball wider than an older round between the two faces, such as a leaning drum's foot rounded again a little wider** (#902).
+  - A ball wider than the old round rolls over it as over any other face. Where the ball is only a little wider, its lines of contact run close along the round's, and the band's boolean could fail to close: the case was refused without a name after about 160 s.
+  - Where rolling over the round refuses, the round is now removed, the corner closed, and the bare corner rounded instead, as a ball a hair wider already was. Where the ball rolls supported all the way, the closing of a corner by a ball contains its closing by any smaller ball, so the two agree. Rounds that built before are unchanged.
+  - Over seeds 1 to 20 of the blend scorecard, the leaning drum case and a rim round refused by name now build, and no case leaves ok.
