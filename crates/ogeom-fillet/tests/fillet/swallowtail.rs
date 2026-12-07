@@ -47,6 +47,10 @@ fn pin_near_an_edge(model: &mut Model, d: f64) -> (Shape, Vec<Shape>) {
                 .is_some_and(|(a, b)| {
                     [a, b].iter().all(|v| {
                         let p = model.node(v).unwrap().data().as_vertex().unwrap().point;
+                        // The foot circle's vertices: on the plate's top
+                        // exactly, and on the pin's radius to the fit of the
+                        // fuse's section. The plate's own corners stand far
+                        // off that circle.
                         p.z.abs() < 1e-9 && (p.x.hypot(p.y) - 0.6).abs() < 1e-6
                     })
                 })
@@ -57,8 +61,6 @@ fn pin_near_an_edge(model: &mut Model, d: f64) -> (Shape, Vec<Shape>) {
 
 /// Folded, mildly (`r k` = 1.026 at `d = 1`), plainly, and just inside the
 /// fold (`r k` = 1.0005 at `d = 1.068`): refused by name.
-/// Before the guard `d = 1.0` and `d = 0.9` came out "valid" with the fold
-/// in, `d = 0.95` and `d = 0.7` refused in other words.
 #[test]
 fn a_rolling_ball_whose_sweep_folds_is_refused_by_name() {
     for d in [0.7, 0.9, 0.95, 1.0, 1.05, 1.068] {
@@ -76,7 +78,7 @@ fn a_rolling_ball_whose_sweep_folds_is_refused_by_name() {
 }
 
 /// The same pin a little farther from the edge: the centre turns no
-/// tighter than the radius, and the round is built as before.
+/// tighter than the radius, and the round is built.
 #[test]
 fn a_rolling_ball_turning_no_tighter_than_its_radius_is_built() {
     for d in [1.1, 1.2] {
