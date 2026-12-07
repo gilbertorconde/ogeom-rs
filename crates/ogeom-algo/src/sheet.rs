@@ -22,6 +22,11 @@
 //! seam unwrapped; a carried curve's chart curve is continued along the
 //! curve itself instead, so one going round a pole of the chart winds a
 //! whole period, as a parallel does.
+//!
+//! [`SheetMethod::Parallels`] lays the sheet another way, on a surface of
+//! revolution: its `x` along the parallels and its `y` along the
+//! meridians, the map read in closed form or along the meridian's
+//! integrated length (see the `parallels` module).
 
 use core::f64::consts::PI;
 
@@ -37,6 +42,9 @@ use crate::Built;
 use crate::build::{attach_pcurve, make_edge};
 
 mod inverse;
+mod parallels;
+
+use parallels::{Meridian, Parallels};
 
 /// How the flat sheet is carried away from its origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,6 +105,30 @@ pub enum SheetMethod {
         /// How far the length ratio may stand from one, as a fraction.
         stretch: f64,
     },
+    /// On a surface of revolution (plane excepted): the sheet point
+    /// `(x, y)` lands where going `y` along the meridian through the
+    /// origin (towards `+y`), then turning `x / r0` about the axis, ends;
+    /// `r0` is the origin's distance from the axis. Lengths along the
+    /// origin's parallel and along every meridian are kept; another
+    /// parallel stretches by `r / r0`, `r` its distance from the axis, and
+    /// an area with it. A line of constant `y` runs along a parallel, one
+    /// of constant `x` along a meridian. On a cylinder it is the
+    /// development, as `Geodesic` is.
+    ///
+    /// Laid on a cylinder, a cone, a sphere, a torus, a revolved curve, and
+    /// a trimmed or offset surface of one of those. Only which way
+    /// [`SheetPlacement::x_direction`] points along the origin's parallel
+    /// is read: its part along the parallel is taken, as its part in the
+    /// tangent plane is for the other methods, so it may lean off the
+    /// parallel, and it is refused where that part vanishes, along the
+    /// meridian. The map is exact: [`SurfaceSheet::flattening_error`] is
+    /// zero.
+    ///
+    /// Refused (an error naming the surface) on a surface that is not one
+    /// of revolution, and at an origin on the axis. A sheet point is
+    /// refused where the meridian from the origin reaches the axis before
+    /// it (a sphere's pole, a cone's apex).
+    Parallels,
 }
 
 /// How a flat sheet is laid on a face.
@@ -105,7 +137,8 @@ pub struct SheetPlacement {
     /// The point of the face the sheet's origin lands on.
     pub at: Point,
     /// The direction the sheet's `+x` runs along at `at`, its part in the
-    /// tangent plane taken.
+    /// tangent plane taken; for [`SheetMethod::Parallels`], only which way
+    /// it points along the parallel.
     pub x_direction: Direction,
     /// How the sheet is carried away from `at`.
     pub method: SheetMethod,
@@ -168,6 +201,8 @@ enum Chart {
     },
     /// Geodesics integrated in the surface's chart.
     Integrated,
+    /// Laid along a surface of revolution's parallels and meridians.
+    Parallels(Parallels),
 }
 
 impl SurfaceSheet {
@@ -182,7 +217,10 @@ impl SurfaceSheet {
     /// where `face` is not a face, `at` stands off its surface by more
     /// than the face's tolerance, `x_direction` is along the normal there,
     /// `at` is a pole of the surface's chart, `reach` is not a positive
-    /// length, or a sphere's sheet reaches its origin's antipode.
+    /// length, or a sphere's sheet reaches its origin's antipode. For
+    /// [`SheetMethod::Parallels`], also where the surface is not one of
+    /// revolution, `at` lies on its axis, or `x_direction` runs along the
+    /// meridian there.
     pub fn new(
         model: &Model,
         face: &Shape,
@@ -222,6 +260,27 @@ impl SurfaceSheet {
         }
         let origin = Point2::new(found.parameters.0, found.parameters.1);
         let (su, sv) = surface.d1_at(origin.x, origin.y, tol)?;
+        let meridian = if placement.method == SheetMethod::Parallels {
+            let Some(meridian) = Meridian::of(&surface) else {
+                ogeom_bail!(
+                    Construction,
+                    "a sheet is laid along parallels on a surface of revolution; a {:?} \
+                     surface is not one",
+                    surface.kind()
+                );
+            };
+            if su.magnitude() <= tol.confusion() {
+                ogeom_bail!(
+                    Construction,
+                    "the sheet's origin {:?} lies on the surface's axis, where no parallel \
+                     runs",
+                    placement.at
+                );
+            }
+            Some(meridian)
+        } else {
+            None
+        };
         if surface.is_degenerate_at(origin.x, origin.y, tol)? {
             ogeom_bail!(
                 Construction,
@@ -241,12 +300,32 @@ impl SurfaceSheet {
                 "the sheet's x direction runs along the face's normal at its origin"
             );
         };
-        let x = x.vector();
+        let mut x = x.vector();
+        if meridian.is_some() {
+            // Only the way along the parallel is read.
+            let parallel = su * (1.0 / su.magnitude());
+            let part = x.dot(parallel);
+            if part.abs() <= tol.angular() {
+                ogeom_bail!(
+                    Construction,
+                    "the sheet's x direction runs along the meridian at its origin, so it \
+                     picks neither way along the parallel"
+                );
+            }
+            x = parallel * part.signum();
+        }
         let y = normal.cross(x);
-        let chart = match &surface {
-            SurfaceGeometry::Plane(_) => Chart::Plane,
-            SurfaceGeometry::Cylinder(_) => Chart::Cylinder,
-            SurfaceGeometry::Cone(c) => {
+        let parallels = meridian.map(|meridian| Parallels {
+            r0: su.magnitude(),
+            sx: x.dot(su).signum(),
+            sy: y.dot(sv).signum(),
+            meridian,
+        });
+        let chart = match (&surface, parallels) {
+            (_, Some(parallels)) => Chart::Parallels(parallels),
+            (SurfaceGeometry::Plane(_), None) => Chart::Plane,
+            (SurfaceGeometry::Cylinder(_), None) => Chart::Cylinder,
+            (SurfaceGeometry::Cone(c), None) => {
                 let cone = c.cone();
                 let (sin, cos) = cone.half_angle().sin_cos();
                 Chart::Cone {
@@ -255,7 +334,7 @@ impl SurfaceSheet {
                     reference: cone.reference_radius(),
                 }
             }
-            SurfaceGeometry::Sphere(s) => {
+            (SurfaceGeometry::Sphere(s), None) => {
                 let sphere = s.sphere();
                 if reach >= PI * sphere.radius() {
                     ogeom_bail!(
@@ -291,7 +370,7 @@ impl SurfaceSheet {
             seen: core::cell::Cell::new([1.0; 4]),
         };
         let (resolution, rigid) = match placement.method {
-            SheetMethod::Geodesic => (None, None),
+            SheetMethod::Geodesic | SheetMethod::Parallels => (None, None),
             SheetMethod::LeastDistortion { resolution } => (Some(resolution), None),
             SheetMethod::AsRigidAsPossible {
                 resolution,
@@ -401,7 +480,8 @@ impl SurfaceSheet {
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
     /// where the point lies past the sheet's reach, lands on a pole of the
     /// chart, runs off a bounded surface's domain, or where the geodesics
-    /// from the origin cross before reaching it.
+    /// from the origin cross before reaching it; along parallels, where
+    /// the meridian from the origin reaches the axis before it.
     pub fn chart_point(&self, p: Point2) -> OgeomResult<Point2> {
         self.landed(p, self.tol.confusion() * 1e-3)
     }
@@ -440,7 +520,7 @@ impl SurfaceSheet {
             ogeom_bail!(Construction, "a curve is carried over an increasing range");
         }
         if let PlanarCurve::Line(_) = curve
-            && matches!(self.chart, Chart::Plane | Chart::Cylinder)
+            && self.is_affine()
         {
             // The chart is affine on the sheet: a line's image is the line
             // through its ends' images, at the same parameter.
@@ -455,6 +535,20 @@ impl SurfaceSheet {
         let half = tolerance / 2.0;
         let land = |t: f64| self.landed(curve.point_at(t, tol)?, half);
         self.fitted_chart(&land, range, half)
+    }
+
+    /// Whether the chart is affine on the sheet: a plane, or a cylinder
+    /// laid by its development or along its parallels.
+    fn is_affine(&self) -> bool {
+        matches!(
+            self.chart,
+            Chart::Plane
+                | Chart::Cylinder
+                | Chart::Parallels(Parallels {
+                    meridian: Meridian::Cylinder,
+                    ..
+                })
+        )
     }
 
     /// The chart curve over `range` through the chart positions `land`
@@ -898,7 +992,9 @@ impl SurfaceSheet {
     }
 
     /// The chart position a geodesic polar position lands on, to
-    /// `accuracy` in space, and its across-ray stretch.
+    /// `accuracy` in space, and its across-ray stretch; on a sheet laid
+    /// along parallels, the position the sheet point lands on and the
+    /// stretch along its parallel.
     fn geodesic(&self, p: Point2, accuracy: f64) -> OgeomResult<(Point2, f64)> {
         let r = p.x.hypot(p.y);
         if !r.is_finite() || r > self.geodesic_reach + self.tol.confusion() {
@@ -922,6 +1018,7 @@ impl SurfaceSheet {
                 radius,
             } => self.on_sphere(along, r, &frame, centre, radius, p)?,
             Chart::Integrated => self.integrated(along, r, accuracy, p)?,
+            Chart::Parallels(par) => self.along_parallels(&par, p, accuracy)?,
         };
         if stretch.is_nan() || stretch <= 0.0 {
             ogeom_bail!(
