@@ -1788,8 +1788,13 @@ faces a fusion left there count as one. With a convex edge of such a \
 vertex left sharp (the L-bracket's upright front edge), the opening runs \
 into a point Q on that edge as round_vertex_setback_sharp's does, the \
 trim on a face reflex at the vertex a cubic swinging round it; both \
-orders give the same solid to the bit. Refused by name there: a concave \
-edge left sharp, a band whose setback reaches its edge's far end, a \
+orders give the same solid to the bit. With a concave edge left sharp \
+(a block's foot beside its rounded vertical edge and rounded other foot), \
+one patch closes the corner between the two strips' ends: the convex \
+round's rail ends on the sharp edge, the concave round's on the sharp \
+edge's line carried past the vertex, and the patch's third side runs \
+along that line; both orders give the same solid to the bit. Refused by \
+name there: a band whose setback reaches its edge's far end, a \
 cell (twice the widest band behind the vertex) reaching through the \
 solid's far side, and a patch that no net holds within what the solid \
 and its concave rounds hold near the vertex (out of each concave round's \

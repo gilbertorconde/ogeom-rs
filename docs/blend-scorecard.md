@@ -207,3 +207,22 @@ close (144 s, refused), leaning and tee rounds whose own faces stand close
 to the ball all along, and a pipe-and-branch crease round. Along a tangent
 band edge the solves themselves are still many: each sample's solve lands
 on the same rejected point.
+
+### With a signed corner closed beside a concave edge left sharp, seeds 1 to 20
+
+| family | cases | ok | named, no fit | named, gap | unnamed | wrong or invalid | p50 s | p95 s | max s | over 5 s | over 30 s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| blend | 1200 | 1150 | 0 | 50 | 0 | 0 | 0.03 | 0.79 | 14.6 | 6 | 0 |
+| fillet | 2800 | 2796 | 0 | 4 | 0 | 0 | 0.04 | 3.36 | 28.6 | 94 | 0 |
+| round | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.02 | 0.16 | 0.3 | 0 | 0 |
+| rounded | 1200 | 1200 | 0 | 0 | 0 | 0 | 0.22 | 1.45 | 19.1 | 10 | 0 |
+| faceblend | 2400 | 2336 | 24 | 40 | 0 | 0 | 0.10 | 3.78 | 75.6 | 90 | 3 |
+| all | 8800 | 8682 | 24 | 94 | 0 | 0 | 0.07 | 2.30 | 75.6 | 200 | 3 |
+
+Against main at 068f60ef, run beside it on the alternate cores: 12
+`blend/boxes` cases go from a named gap to ok and no case changes for the
+worse. They round a convex and a concave edge at a vertex whose third edge,
+left sharp, is concave (#1625). Of that class 14 stay named gaps: 3 whose
+corner patch misses the fit target, and 11 the planar engine declines
+before the corner (a face set back past one of its sides on boxes leaning
+far from square), now named by what does not fit.

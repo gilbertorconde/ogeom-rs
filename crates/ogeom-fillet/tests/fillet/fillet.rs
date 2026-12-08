@@ -1441,24 +1441,22 @@ fn seams_whose_ball_runs_off_a_narrow_face_round_beside_other_edges() {
         let before = volume(&model, &part);
         if k == 2 {
             // Two of its edges, a convex one and a concave one, meet at a
-            // vertex whose third edge, left sharp, is concave: the patch at
-            // a sharp edge's point is a cone turning outward across a
-            // convex edge, so the request is refused by name in either
-            // order rather than rounded in the order asked.
+            // vertex whose third edge, left sharp, is concave: one patch
+            // closes the corner between the two strips' ends (ADR 0001,
+            // amendment "a signed corner beside a concave edge left sharp"),
+            // valid and the same solid in either order.
+            let mut got: Vec<u64> = Vec::new();
             for order in [edges.clone(), edges.iter().rev().cloned().collect()] {
                 let mut own = model.clone();
-                let Err(why) = ogeom_fillet::BlendRequest::new()
+                let rounded = ogeom_fillet::BlendRequest::new()
                     .round(order.iter().cloned(), SMALL)
                     .build(&mut own, &part, T)
-                else {
-                    panic!("case {k}: a mixed corner beside a sharp edge rounded");
-                };
-                assert!(
-                    why.to_string()
-                        .contains("an edge the request leaves sharp is convex"),
-                    "case {k}: {why}"
-                );
+                    .unwrap_or_else(|e| panic!("case {k}: {e}"));
+                let diagnosis = ogeom_algo::check(&own, &rounded.shape, T).unwrap();
+                assert!(diagnosis.is_valid(), "case {k}: {:?}", diagnosis.problems);
+                got.push(volume(&own, &rounded.shape).to_bits());
             }
+            assert_eq!(got[0], got[1], "case {k}: the two orders differ");
             continue;
         }
         // What the request moves past what its edges move alone, over the
