@@ -19,5 +19,6 @@ mod shape;
 mod sweep;
 mod sweep_history;
 mod thick_both_sides;
+mod thick_cone;
 mod thick_sheet;
 mod wire2d;

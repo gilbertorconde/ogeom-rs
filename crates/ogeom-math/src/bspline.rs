@@ -716,6 +716,127 @@ pub fn elevate_degree<P: Blend>(
     Ok((KnotVector::new(new_knots, p + 1)?, points))
 }
 
+/// The product of two Bézier pieces over one interval, in the Bernstein
+/// basis of the summed degree: `c[k] = sum over i + j = k of
+/// C(m, i) C(n, j) / C(m + n, k) a[i] b[j]`. Exact, as the product of two
+/// polynomials is.
+#[must_use]
+pub fn bezier_product<P: Blend>(a: &[f64], b: &[P]) -> Vec<P> {
+    let (m, n) = (a.len().saturating_sub(1), b.len().saturating_sub(1));
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_precision_loss, reason = "binomials of small degrees")]
+    let choose = |n: usize, k: usize| binomial_coefficient(n, k) as f64;
+    (0..=m + n)
+        .map(|k| {
+            let whole = choose(m + n, k);
+            (k.saturating_sub(n)..=m.min(k)).fold(P::zero(), |acc, i| {
+                acc.add(b[k - i].scale(a[i] * choose(m, i) * choose(n, k - i) / whole))
+            })
+        })
+        .collect()
+}
+
+/// The product of a scalar spline and another over one domain, exactly: of
+/// the summed degree, each interior knot as smooth as the rougher factor
+/// is there.
+///
+/// Both are cut into Bézier pieces at every knot of either, each pair of
+/// pieces multiplied by [`bezier_product`], and the pieces joined. Each
+/// knot is then taken back out as many times as the product is smooth
+/// there, which is exact because the product is that smooth.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// the domains differ; as [`to_bezier_segments`] otherwise.
+pub fn product<P: Blend>(
+    a: &Spline<f64>,
+    b: &Spline<P>,
+    tol: Tolerances,
+) -> OgeomResult<Spline<P>> {
+    check_shape(&a.0, &a.1)?;
+    check_shape(&b.0, &b.1)?;
+    let (start, end) = a.0.domain();
+    if b.0.domain() != (start, end) {
+        ogeom_bail!(
+            Construction,
+            "a product needs both factors over one domain, got {:?} and {:?}",
+            a.0.domain(),
+            b.0.domain()
+        );
+    }
+    let inside = |knots: &KnotVector| -> Vec<(f64, usize)> {
+        knots
+            .distinct()
+            .into_iter()
+            .filter(|(v, _)| *v > start && *v < end)
+            .collect()
+    };
+    let (da, db) = (a.0.degree(), b.0.degree());
+    let degree = da + db;
+    // Each break, and how smooth the product is there: as smooth as the
+    // rougher factor, a factor without the knot being a polynomial there.
+    let mut breaks: Vec<(f64, usize)> = Vec::new();
+    for (value, mult) in inside(&a.0) {
+        breaks.push((value, da - mult.min(da)));
+    }
+    for (value, mult) in inside(&b.0) {
+        let smooth = db - mult.min(db);
+        match breaks.iter_mut().find(|(v, _)| *v == value) {
+            Some(entry) => entry.1 = entry.1.min(smooth),
+            None => breaks.push((value, smooth)),
+        }
+    }
+    breaks.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let at: Vec<f64> = breaks.iter().map(|(value, _)| *value).collect();
+    let pieces_a = cut_at(a, &at, tol)?;
+    let pieces_b = cut_at(b, &at, tol)?;
+    if pieces_a.len() != pieces_b.len() {
+        ogeom_bail!(Construction, "the factors did not cut into the same pieces");
+    }
+    let mut knots: Vec<f64> = vec![start; degree + 1];
+    let mut points: Vec<P> = Vec::with_capacity(pieces_a.len() * degree + 1);
+    for (index, ((range, pa), (_, pb))) in pieces_a.iter().zip(&pieces_b).enumerate() {
+        let piece = bezier_product(pa, pb);
+        if index == 0 {
+            points.extend_from_slice(&piece);
+        } else {
+            // The pieces meet: the product is continuous where both are.
+            if let Some(last) = points.last_mut() {
+                *last = last.lerp(piece[0], 0.5);
+            }
+            points.extend_from_slice(&piece[1..]);
+        }
+        if index + 1 < pieces_a.len() {
+            knots.extend(core::iter::repeat_n(range.1, degree));
+        }
+    }
+    knots.extend(core::iter::repeat_n(end, degree + 1));
+    for (value, smooth) in breaks {
+        for _ in 0..smooth.min(degree - 1) {
+            (knots, points) = remove_knot_once(&knots, &points, degree, value);
+        }
+    }
+    Ok((KnotVector::new(knots, degree)?, points))
+}
+
+/// A spline's Bézier pieces, cut at every knot it has and at each of `at`.
+fn cut_at<P: Blend>(
+    spline: &Spline<P>,
+    at: &[f64],
+    tol: Tolerances,
+) -> OgeomResult<Vec<BezierSegment<P>>> {
+    let (mut knots, mut control) = spline.clone();
+    for value in at {
+        if knots.multiplicity_of(*value) == 0 {
+            (knots, control) = insert_knot(&knots, &control, *value, 1, tol)?;
+        }
+    }
+    to_bezier_segments(&knots, &control, tol)
+}
+
 /// One occurrence of the interior knot `u` taken out of a degree-`p` spline
 /// the knot is exactly removable from: the inverse of inserting it, solved
 /// from both ends of the points it touches and met in the middle.
@@ -873,6 +994,67 @@ mod join_tests {
                 "at {u}: {before:?} became {after:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod product_tests {
+    use super::*;
+    use crate::Vector;
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// A product is the pointwise product, of the summed degree, and as
+    /// smooth at each knot as the rougher factor: a knot of one factor
+    /// only, a knot both share, and a double knot of one.
+    #[test]
+    fn a_product_is_the_pointwise_product_and_keeps_the_smoothness() {
+        let scalar: Spline<f64> = (
+            KnotVector::new(vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0], 3).unwrap(),
+            vec![1.0, -2.0, 0.5, 3.0, -1.0, 2.0],
+        );
+        let vector: Spline<Vector> = (
+            KnotVector::new(vec![0.0, 0.0, 0.0, 0.6, 0.8, 0.8, 1.0, 1.0, 1.0], 2).unwrap(),
+            (0..6)
+                .map(|i| {
+                    let i = f64::from(i);
+                    Vector::new(i, 1.0 - i * i * 0.3, (i * 1.7).sin())
+                })
+                .collect(),
+        );
+        let (knots, control) = product(&scalar, &vector, T).unwrap();
+        assert_eq!(knots.degree(), 5);
+        // C2 against C1 at 0.6 is C1, multiplicity 4; C1 alone at 0.3 is
+        // C2, 3 for the cubic; the double knot at 0.8 is C0, 5.
+        assert_eq!(
+            knots.distinct(),
+            vec![(0.0, 6), (0.3, 3), (0.6, 4), (0.8, 5), (1.0, 6)]
+        );
+        for k in 0..=200 {
+            let t = f64::from(k) / 200.0;
+            let want = evaluate(&vector.0, &vector.1, t, T)
+                .unwrap()
+                .scale(evaluate(&scalar.0, &scalar.1, t, T).unwrap());
+            let got = evaluate(&knots, &control, t, T).unwrap();
+            assert!(
+                (got - want).magnitude() < 1e-12,
+                "at {t}: {got:?} against {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn factors_over_different_domains_are_refused() {
+        let a: Spline<f64> = (
+            KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap(),
+            vec![1.0, 2.0],
+        );
+        let b: Spline<f64> = (
+            KnotVector::new(vec![0.0, 0.0, 2.0, 2.0], 1).unwrap(),
+            vec![1.0, 2.0],
+        );
+        assert!(product(&a, &b, T).is_err());
     }
 }
 
