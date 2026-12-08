@@ -148,6 +148,7 @@ mod step_unseamed_faces;
 mod surface_lofts;
 mod sweep_orientation;
 mod sweep_profile_pcurves;
+mod thick_sheet_self_check;
 mod thickness_own_faces;
 mod thread_groove;
 mod tight_bounds;
