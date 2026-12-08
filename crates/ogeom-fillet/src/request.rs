@@ -274,6 +274,13 @@ impl BlendRequest {
     /// anything but rounds of one radius, distance laws under overflow
     /// options.
     pub fn build(&self, model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Built> {
+        // The routes a build tries run many booleans on the one solid, and
+        // a route tried after another asks many of its sections again.
+        ogeom_bool::sharing_sections(|| self.build_each(model, solid, tol))
+    }
+
+    /// [`build`](Self::build), each boolean asking its own sections.
+    fn build_each(&self, model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Built> {
         let lowered = self.lower()?;
         let what = lowered.what();
         let rolling = self.round_corner == FilletCorner::Rolling;
@@ -419,6 +426,17 @@ impl BlendRequest {
     /// by name for any other request, or one with setback corners at
     /// vertices.
     pub fn build_checked(
+        &self,
+        model: &mut Model,
+        solid: &Shape,
+        tol: Tolerances,
+    ) -> Result<Built, BlendRefusal> {
+        ogeom_bool::sharing_sections(|| self.build_checked_each(model, solid, tol))
+    }
+
+    /// [`build_checked`](Self::build_checked), each boolean asking its own
+    /// sections.
+    fn build_checked_each(
         &self,
         model: &mut Model,
         solid: &Shape,

@@ -47,6 +47,55 @@ thread_local! {
     /// fill on the calling thread.
     pub(crate) static MET_BEFORE: std::cell::RefCell<Option<std::sync::Arc<MetBefore>>> =
         const { std::cell::RefCell::new(None) };
+
+    /// The sections asked inside the outermost [`sharing_sections`] on
+    /// this thread, which every outermost [`settled`] inside it starts
+    /// from; `None` outside one.
+    static SHARED: std::cell::RefCell<Option<std::sync::Arc<MetBefore>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the booleans it runs on this thread sharing the sections
+/// they ask between surfaces, as the attempts of one boolean do: a later
+/// boolean asking a section an earlier one asked, to the bit, takes its
+/// answer instead of marching it again. A sharing nested in another is the
+/// outer one.
+///
+/// The answers are those the booleans would have computed. A section is
+/// stored under everything it is a function of, the two surfaces, their
+/// windows, the march's options and the tolerances, written out so that
+/// only a question asked to the bit again finds it, and the intersector
+/// keeps nothing between calls that could make a second answer differ from
+/// the first. What the stored sections cost is memory: they are held until
+/// `f` returns.
+pub fn sharing_sections<T>(f: impl FnOnce() -> T) -> T {
+    struct Forget;
+    impl Drop for Forget {
+        fn drop(&mut self) {
+            SHARED.with(|shared| shared.borrow_mut().take());
+        }
+    }
+    let outermost = SHARED.with(|shared| {
+        let mut shared = shared.borrow_mut();
+        let outermost = shared.is_none();
+        if outermost {
+            *shared = Some(std::sync::Arc::default());
+        }
+        outermost
+    });
+    if !outermost {
+        return f();
+    }
+    let _forget = Forget;
+    f()
+}
+
+/// The sections an outermost [`settled`] starts from: those of the
+/// enclosing [`sharing_sections`], or none.
+pub(crate) fn met_before_settling() -> std::sync::Arc<MetBefore> {
+    SHARED
+        .with(|shared| shared.borrow().clone())
+        .unwrap_or_default()
 }
 
 /// The sections between two gathered solids, with the paves they put on
@@ -94,6 +143,8 @@ pub(crate) fn fill(
         rim_crossed: bool,
         #[cfg(feature = "test-hooks")]
         marched: usize,
+        #[cfg(feature = "test-hooks")]
+        solved: usize,
     }
     let at_rims = AT_RIMS.get();
     let as_stated = AS_STATED.get();
@@ -212,6 +263,10 @@ pub(crate) fn fill(
                 };
                 let met = once
                     .get_or_init(|| {
+                        #[cfg(feature = "test-hooks")]
+                        {
+                            out.solved += 1;
+                        }
                         intersect_surfaces_within(
                             &fa.surface,
                             &fb.surface,
@@ -912,7 +967,10 @@ pub(crate) fn fill(
             RIM_CROSSED.set(true);
         }
         #[cfg(feature = "test-hooks")]
-        work::add(|w| w.marched_pairs += pair.marched);
+        work::add(|w| {
+            w.marched_pairs += pair.marched;
+            w.sections_solved += pair.solved;
+        });
     }
     for section in &mut sections {
         if let Some(rebased) = seamed_at_a_stop(
