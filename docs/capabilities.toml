@@ -3481,8 +3481,14 @@ form is left out and named in `write_iges_reported`'s warnings. The reader
 reads such entities back into the document's construction, a composite of
 several pieces and a surface trimmed by a boundary of its own excepted; a
 line reads back over its own length from its start, and a surface other
-than a plane or a B-spline over its patch's parameters."""
-symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_iges", "ogeom_io::write_iges_reported", "ogeom_io::IgesExport", "ogeom_io::IgesImport", "ogeom_io::IgesReport"]
+than a plane or a B-spline over its patch's parameters. The writer writes
+each part's colour as a colour definition (314) its entities point to, a
+layer named `level N` as that level (several through a definition-levels
+property, 406 form 1) and any other layer as a group (402 form 7), all
+of which the reader reads back; `write_iges_with` can write solids as
+their trimmed faces (144) instead of manifold solids, for readers without
+the B-rep entities."""
+symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_iges", "ogeom_io::write_iges_reported", "ogeom_io::write_iges_with", "ogeom_io::IgesOptions", "ogeom_io::IgesExport", "ogeom_io::IgesImport", "ogeom_io::IgesReport"]
 tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
     "crates/ogeom-io/tests/io/iges_construction.rs",
     "crates/ogeom-io/tests/io/sheet_export.rs",

@@ -299,7 +299,13 @@ form is left out and named in `write_iges_reported`'s warnings. The reader
 reads such entities back into the document's construction, a composite of
 several pieces and a surface trimmed by a boundary of its own excepted; a
 line reads back over its own length from its start, and a surface other
-than a plane or a B-spline over its patch's parameters.
+than a plane or a B-spline over its patch's parameters. The writer writes
+each part's colour as a colour definition (314) its entities point to, a
+layer named `level N` as that level (several through a definition-levels
+property, 406 form 1) and any other layer as a group (402 form 7), all
+of which the reader reads back; `write_iges_with` can write solids as
+their trimmed faces (144) instead of manifold solids, for readers without
+the B-rep entities.
 - **io.mesh-formats**: The mesh exchange formats: STL, OBJ, PLY, glTF/GLB, 3MF, with welding on import · `covered`
 - **io.native-format**: The native shape interchange format, versioned, with location and triangulation sets · `covered`
 - **io.obj-materials**: OBJ colours: material libraries' diffuse colours, PNG and JPEG textures sampled at each corner, per-vertex colours · `covered`
@@ -374,4 +380,4 @@ than a plane or a B-spline over its patch's parameters.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 5231d7e75c4d8088 -->
+<!-- ledger-checksum: f804d24a8e2b9f7f -->
