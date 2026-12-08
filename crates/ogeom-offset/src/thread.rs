@@ -68,6 +68,7 @@ pub struct ThreadForm {
     /// flanks, each tangent to the floor and to its flank; zero leaves the
     /// corners sharp. Where the two arcs take the whole floor they are one
     /// arc, tangent to both flanks, its lowest point `depth` below the face.
+    /// A rounded root is cut on a cylindrical face only.
     pub root_radius: f64,
     /// A left-hand thread: its grooves wind anticlockwise as they advance,
     /// seen looking along the advance; a right-hand thread's wind
@@ -487,7 +488,8 @@ fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Pie
 ///
 /// # Errors
 ///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a
+/// rounded root is asked on a conical face; if the
 /// form does not close one pitch ([`ThreadForm`]) or holds a value out of
 /// range; if `face` is not a cylindrical or conical face of `solid`; if the
 /// thread is longer than the face, the run-out not shorter than the thread,
@@ -517,6 +519,14 @@ pub fn make_thread(
         );
     }
     let (axis, axis_radius, axis_slope) = support_of(model, face, tol)?;
+    // On a cone the section is read square to the axis and sheared along
+    // the generator, which would turn a root arc into an ellipse.
+    if form.root_radius > 0.0 && axis_slope != 0.0 {
+        ogeom_bail!(
+            Construction,
+            "a rounded root is cut on a cylindrical face; this one is conical"
+        );
+    }
     let (low, high) = extent_along(model, face, axis, tol)?;
     let span = high - low;
     let length = form.length.unwrap_or(span);

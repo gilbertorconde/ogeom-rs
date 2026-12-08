@@ -1072,4 +1072,23 @@ fn root_arcs_wider_than_the_floor_are_refused_by_name() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("wider than its"), "{refused}");
+
+    // A rounded root on a cone is refused rather than built sheared.
+    let frustum = make_cone(&mut model, Frame::WORLD, 8.0, 7.5, 12.0, T)
+        .unwrap()
+        .shape;
+    let side = conical_face(&model, &frustum);
+    let rounded = ThreadForm {
+        root: 1.5 / 6.0,
+        root_radius: 0.05,
+        crest: 1.5 - 1.5 / 6.0 - ThreadForm::metric(1.5).depth * 2.0 * FRAC_PI_6.tan(),
+        ..ThreadForm::metric(1.5)
+    };
+    let refused = make_thread(&mut model, &frustum, &side, &rounded, T)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("rounded root is cut on a cylindrical face"),
+        "{refused}"
+    );
 }
