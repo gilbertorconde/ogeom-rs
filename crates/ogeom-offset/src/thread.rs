@@ -1,4 +1,4 @@
-//! Screw threads cut into a cylindrical face.
+//! Screw threads cut into a cylindrical or conical face.
 //!
 //! A thread is a groove, the space between two teeth, swept along a helix
 //! and cut from the solid. The groove's section lies in a plane through the
@@ -13,6 +13,11 @@
 //! material lies inside it (a shaft) takes an external thread, cut in
 //! towards the axis; one whose material lies outside it (a bore) takes an
 //! internal thread, cut out away from it.
+//!
+//! On a cone (a tapered pipe thread) the section is the same, its floor
+//! and land running parallel to the cone and its depth and widths read
+//! square to the axis, as the pipe-thread standards state them; the groove
+//! runs a conical helix that keeps it on the cone turn after turn.
 
 use core::f64::consts::TAU;
 
@@ -195,8 +200,11 @@ impl ThreadForm {
     }
 }
 
-/// The axis and radius of a cylindrical face, placed.
-fn cylinder_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<(Axis, f64)> {
+/// The axis of a cylindrical or conical face, placed, and its radius as
+/// a function of the distance along that axis from its location: the
+/// radius there and the radius's growth per unit along the axis (naught on
+/// a cylinder).
+fn support_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<(Axis, f64, f64)> {
     let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
         ogeom_bail!(Construction, "a thread is cut on a face");
     };
@@ -204,20 +212,29 @@ fn cylinder_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<(Axi
         ogeom_bail!(Dangling, "face refers to a surface not in this model");
     };
     let mut at = surface;
-    let cylinder = loop {
+    let (frame, radius, slope) = loop {
         match at {
-            SurfaceGeometry::Cylinder(c) => break c.cylinder(),
+            SurfaceGeometry::Cylinder(c) => {
+                let c = c.cylinder();
+                break (c.frame(), c.radius(), 0.0);
+            }
+            SurfaceGeometry::Cone(c) => {
+                let c = c.cone();
+                break (c.frame(), c.reference_radius(), c.half_angle().tan());
+            }
             SurfaceGeometry::Trimmed(t) => at = t.basis(),
-            _ => ogeom_bail!(Construction, "a thread is cut on a cylindrical face"),
+            _ => ogeom_bail!(
+                Construction,
+                "a thread is cut on a cylindrical or conical face"
+            ),
         }
     };
     let placement = face.transform(model.datums())?;
-    let frame = cylinder.frame();
     let axis = Axis {
         location: placement.apply(frame.origin()),
         direction: placement.apply_direction(frame.z(), tol)?,
     };
-    Ok((axis, cylinder.radius() * placement.scale_factor().abs()))
+    Ok((axis, radius * placement.scale_factor().abs(), slope))
 }
 
 /// Points in the plane through the axis that holds the thread's section,
@@ -228,14 +245,18 @@ struct Section {
     start: Point,
     along: Vector,
     out: Vector,
+    /// The face's radius at `start`.
     radius: f64,
+    /// How fast the face's radius grows along `along`: naught on a
+    /// cylinder, the taper on a cone.
+    slope: f64,
     /// `1` where the air is outside the face (a shaft), `-1` inside it.
     air: f64,
 }
 
 impl Section {
     fn point(&self, t: f64, s: f64) -> Point {
-        self.start + self.along * s + self.out * (self.radius + self.air * t)
+        self.start + self.along * s + self.out * (self.radius + self.slope * s + self.air * t)
     }
 
     /// The planar face bounded by the polygon through `corners`.
@@ -254,7 +275,8 @@ impl Section {
     }
 }
 
-/// Cut a thread of `form` on `face`, a cylindrical face of `solid`.
+/// Cut a thread of `form` on `face`, a cylindrical or conical face of
+/// `solid`.
 ///
 /// The side is read from the face's orientation: material inside the face
 /// (a shaft) takes an external thread, cut in towards the axis, and
@@ -267,6 +289,12 @@ impl Section {
 /// inside the face the groove ends square across the axis, or over the
 /// run-out on a cone that takes its depth linearly to nothing at the
 /// thread's end.
+///
+/// On a conical face the thread is tapered: the groove's floor runs
+/// parallel to the cone, `depth` below it measured square to the axis,
+/// along a conical helix whose radius grows by the cone's taper times the
+/// lead each turn. The run-out and the chamfer are read from the cone as
+/// from a cylinder, square to the axis.
 ///
 /// Where the solid stops at the face's end, the groove runs out of the
 /// material there. Where it carries on past the end (a shoulder), the
@@ -282,10 +310,11 @@ impl Section {
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
 /// form does not close one pitch ([`ThreadForm`]) or holds a value out of
-/// range; if `face` is not a cylindrical face of `solid`; if the thread is
-/// longer than the face, the run-out not shorter than the thread, or an
-/// external groove reaches the axis; if a chamfer is asked at an end the
-/// solid carries on past; and as the sweep and the booleans report.
+/// range; if `face` is not a cylindrical or conical face of `solid`; if the
+/// thread is longer than the face, the run-out not shorter than the thread,
+/// or an external groove reaches the axis where the face is narrowest; if
+/// a chamfer is asked at an end the solid carries on past; and as the
+/// sweep and the booleans report.
 #[allow(clippy::too_many_lines)]
 pub fn make_thread(
     model: &mut Model,
@@ -308,7 +337,7 @@ pub fn make_thread(
             "the face to thread is not a face of the solid"
         );
     }
-    let (axis, radius) = cylinder_of(model, face, tol)?;
+    let (axis, axis_radius, axis_slope) = support_of(model, face, tol)?;
     let (low, high) = extent_along(model, face, axis, tol)?;
     let span = high - low;
     let length = form.length.unwrap_or(span);
@@ -335,23 +364,33 @@ pub fn make_thread(
     };
     let air = if normal.dot(radial) > 0.0 { 1.0 } else { -1.0 };
     let depth = form.depth;
-    if air > 0.0 && depth >= radial.magnitude() - tol.confusion() {
-        ogeom_bail!(
-            Construction,
-            "a groove {depth} deep reaches the axis of a shaft {radius} in radius"
-        );
-    }
 
     let (along, s0) = if form.from_far_end {
         (-d, high)
     } else {
         (d, low)
     };
+    let slope = if form.from_far_end {
+        -axis_slope
+    } else {
+        axis_slope
+    };
+    let radius = axis_slope.mul_add(s0, axis_radius);
+    // The face is narrowest at one end of the thread: a shaft's groove
+    // must stop short of the axis there.
+    let narrowest = radius.min(slope.mul_add(length, radius));
+    if air > 0.0 && depth >= narrowest - tol.confusion() {
+        ogeom_bail!(
+            Construction,
+            "a groove {depth} deep reaches the axis of a shaft {narrowest} in radius"
+        );
+    }
     let section = Section {
         start: axis.location + d * s0,
         along,
         out: radial / radial.magnitude(),
         radius,
+        slope,
         air,
     };
     let pitch = form.pitch;
@@ -365,7 +404,7 @@ pub fn make_thread(
         e = e.min(form.crest / (4.0 * tan));
     }
     if air < 0.0 {
-        e = e.min(radius / 4.0);
+        e = e.min(narrowest / 4.0);
     }
     // A probe a short way past each end, halfway down the groove: whether
     // the solid stops at that end.
@@ -462,7 +501,7 @@ pub fn make_thread(
             lead,
             turns,
             form.left_handed,
-            0.0,
+            slope * lead,
             tol,
         )?
         .shape;
