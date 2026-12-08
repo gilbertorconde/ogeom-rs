@@ -27,8 +27,8 @@ use ogeom_algo::{
     make_edge_between, make_face, make_polygon, make_revolution, make_vertex, make_wire,
 };
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
-use ogeom_geom::{CircleCurve, Curve, LineCurve, PlaneSurface, SurfaceGeometry};
-use ogeom_math::{Axis, Circle, Direction, Frame, Plane, Point, Vector};
+use ogeom_geom::{BSplineCurve, CircleCurve, Curve, LineCurve, PlaneSurface, SurfaceGeometry};
+use ogeom_math::{Axis, Circle, Direction, Frame, KnotVector, Plane, Point, Vector, Weighted};
 use ogeom_topo::{Model, SameKey, Shape, ShapeType, explore_unique};
 
 use crate::sweep::make_helical_sweep;
@@ -68,7 +68,9 @@ pub struct ThreadForm {
     /// flanks, each tangent to the floor and to its flank; zero leaves the
     /// corners sharp. Where the two arcs take the whole floor they are one
     /// arc, tangent to both flanks, its lowest point `depth` below the face.
-    /// A rounded root is cut on a cylindrical face only.
+    /// On a cone the arc is drawn as the rest of the section is, its
+    /// heights square to the axis, so the shear along the cone turns it
+    /// into an elliptical arc, still tangent to the floor and the flanks.
     pub root_radius: f64,
     /// A left-hand thread: its grooves wind anticlockwise as they advance,
     /// seen looking along the advance; a right-hand thread's wind
@@ -339,18 +341,25 @@ impl Section {
     /// where the one before it ends (the last's end being the first's
     /// start): segments, and arcs about a centre turning through less than
     /// a half turn.
+    ///
+    /// The pieces are drawn in `(t, s)`, which a cone's taper shears: there
+    /// an arc is the shear's image of the circle, an elliptical arc, built
+    /// exactly as the rational quadratic whose control points are the
+    /// sheared images of the circle's own. A shear keeps where curves touch,
+    /// so the arc stays tangent to whatever the circle was tangent to.
     fn rounded_face(
         &self,
         model: &mut Model,
         pieces: &[Piece],
         tol: Tolerances,
     ) -> OgeomResult<Shape> {
-        let ends: Vec<Point> = pieces
+        let named: Vec<(f64, f64)> = pieces
             .iter()
             .map(|p| match *p {
-                Piece::Line((t, s)) | Piece::Arc { to: (t, s), .. } => self.point(t, s),
+                Piece::Line(at) | Piece::Arc { to: at, .. } => at,
             })
             .collect();
+        let ends: Vec<Point> = named.iter().map(|&(t, s)| self.point(t, s)).collect();
         let vertices: Vec<Shape> = ends.iter().map(|&p| make_vertex(model, p).shape).collect();
         let normal = self.out.cross(self.along);
         let mut edges = Vec::with_capacity(pieces.len());
@@ -361,6 +370,10 @@ impl Section {
                 Piece::Line(_) => (
                     LineCurve::segment(from, to, tol)?.into(),
                     (0.0, from.distance(to)),
+                ),
+                Piece::Arc { centre, .. } if self.slope != 0.0 => (
+                    self.sheared_arc(centre, named[k], named[i], tol)?,
+                    (0.0, 1.0),
                 ),
                 Piece::Arc { centre: (t, s), .. } => {
                     let c = self.point(t, s);
@@ -382,6 +395,39 @@ impl Section {
         }
         let wire = make_wire(model, &edges, tol)?.shape;
         self.bounded(model, wire, tol)
+    }
+
+    /// The arc about `centre` from `from` to `to`, all in `(t, s)` and
+    /// turning through less than a half turn, as the shear carries it: the
+    /// rational quadratic through the arc's ends whose middle control point
+    /// is where the tangents at its ends meet, weighted by the cosine of
+    /// half the turn, each control point carried by the shear.
+    fn sheared_arc(
+        &self,
+        centre: (f64, f64),
+        from: (f64, f64),
+        to: (f64, f64),
+        tol: Tolerances,
+    ) -> OgeomResult<Curve> {
+        let (a, b) = (
+            (from.0 - centre.0, from.1 - centre.1),
+            (to.0 - centre.0, to.1 - centre.1),
+        );
+        let r = a.0.hypot(a.1);
+        let half = (a.0.mul_add(b.1, -a.1 * b.0))
+            .abs()
+            .atan2(a.0.mul_add(b.0, a.1 * b.1))
+            / 2.0;
+        let (mt, ms) = (a.0 + b.0, a.1 + b.1);
+        let reach = r / half.cos() / mt.hypot(ms);
+        let corner = (centre.0 + mt * reach, centre.1 + ms * reach);
+        let control = vec![
+            Weighted::new(self.point(from.0, from.1), 1.0, tol)?,
+            Weighted::new(self.point(corner.0, corner.1), half.cos(), tol)?,
+            Weighted::new(self.point(to.0, to.1), 1.0, tol)?,
+        ];
+        let knots = KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2)?;
+        Ok(BSplineCurve::rational(knots, control)?.into())
     }
 
     /// The face `wire` bounds in the section's plane.
@@ -488,8 +534,7 @@ fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Pie
 ///
 /// # Errors
 ///
-/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a
-/// rounded root is asked on a conical face; if the
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
 /// form does not close one pitch ([`ThreadForm`]) or holds a value out of
 /// range; if `face` is not a cylindrical or conical face of `solid`; if the
 /// thread is longer than the face, the run-out not shorter than the thread,
@@ -519,14 +564,6 @@ pub fn make_thread(
         );
     }
     let (axis, axis_radius, axis_slope) = support_of(model, face, tol)?;
-    // On a cone the section is read square to the axis and sheared along
-    // the generator, which would turn a root arc into an ellipse.
-    if form.root_radius > 0.0 && axis_slope != 0.0 {
-        ogeom_bail!(
-            Construction,
-            "a rounded root is cut on a cylindrical face; this one is conical"
-        );
-    }
     let (low, high) = extent_along(model, face, axis, tol)?;
     let span = high - low;
     let length = form.length.unwrap_or(span);
