@@ -1,16 +1,19 @@
-//! Slabs thickened from pieces of a drum's wall, the pieces cut along
-//! curves wrapped onto it, and fused back on to the drum or sunk into it
-//! and cut away, are fused or cut by taking out the faces they cover,
-//! without the general fuse, to the solid and history the general fuse
-//! gives. Slabs on a cone's wall take the general fuse.
+//! Slabs thickened from pieces of a drum's or a cone's wall, the pieces cut
+//! along curves wrapped onto it, and fused back on to the solid or sunk
+//! into it and cut away, are fused or cut by taking out the faces they
+//! cover, without the general fuse, to the solid and history the general
+//! fuse gives.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom::algo::{SheetMethod, SheetPlacement, SurfaceSheet, copied, make_cone, make_cylinder};
-use ogeom::geom::{Line2d, PlanarCurve, SurfaceGeometry};
+use ogeom::algo::{
+    Reshape, SheetMethod, SheetPlacement, SurfaceSheet, copied, make_cone, make_cylinder,
+    make_face, make_face_with_pcurves, make_polygon, make_revolution,
+};
+use ogeom::geom::{ConeSurface, Line2d, PlanarCurve, PlaneSurface, SurfaceGeometry};
 use ogeom::heal::{Projection, SplitOptions, split_face_with};
-use ogeom::math::{Direction, Frame, Point, Point2, Vector};
+use ogeom::math::{Axis, Direction, Frame, Plane, Point, Point2, Vector};
 use ogeom::offset::make_thick_sheet;
-use ogeom::topo::{Model, NodeData, Shape, ShapeType, explore_unique};
+use ogeom::topo::{Model, NodeData, Orientation, Shape, ShapeType, explore_unique};
 
 use super::boolean_seated_slab::{T, Union, assert_same, seated_and_general};
 
@@ -84,12 +87,30 @@ fn wrapped_slabs(
             }
         })
         .unwrap();
+    let at = (Point::new(0.0, -20.0, 20.0), Direction::X);
+    slabs_on(model, &solid, &face, at, centres, thickness)
+}
+
+/// `face` of `solid` split along a 16-gon of radius 2.5 round each of
+/// `centres` (the first holding a hexagon) laid on a sheet along the
+/// face's parallels from `at`, its `x` along `x` and its `y` across the
+/// parallels; and the pieces inside the polygons (outside the hexagon)
+/// thickened by `thickness` from their copies, out of the solid where it
+/// is above zero and into it below. The split solid and the slabs.
+fn slabs_on(
+    model: &mut Model,
+    solid: &Shape,
+    face: &Shape,
+    (at, x): (Point, Direction),
+    centres: &[(f64, f64)],
+    thickness: f64,
+) -> (Shape, Shape) {
     let sheet = SurfaceSheet::new(
         model,
-        &face,
+        face,
         &SheetPlacement {
-            at: Point::new(0.0, -20.0, 20.0),
-            x_direction: Direction::X,
+            at,
+            x_direction: x,
             method: SheetMethod::Parallels,
         },
         30.0,
@@ -121,8 +142,8 @@ fn wrapped_slabs(
     }
     let split = split_face_with(
         model,
-        &solid,
-        &face,
+        solid,
+        face,
         &wires,
         Projection::OnFace,
         SplitOptions { skip_misses: true },
@@ -135,7 +156,11 @@ fn wrapped_slabs(
             piece.inside_of.contains(o) && !h.is_some_and(|h| piece.inside_of.contains(&h))
         });
         if covered {
-            let sheet = copied(model, &piece.piece).unwrap().shape;
+            // Faced the way the face is in the solid.
+            let mut sheet = copied(model, &piece.piece).unwrap().shape;
+            if face.orientation() == Orientation::Reversed {
+                sheet = sheet.reversed();
+            }
             slabs.push(
                 make_thick_sheet(model, &sheet, thickness, false, T)
                     .unwrap()
@@ -187,11 +212,24 @@ fn slabs_on_pieces_of_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
     assert_same(&seated, &general);
 }
 
-/// A slab whose piece reaches within 1e-7 of the drum's rim, a slab sunk
-/// past a tube's bore, and a slab on a cone's wall are left to the general
-/// boolean.
+/// Two slabs on a cone's wall, one holding a hole down to the cone, fuse
+/// standing on it and cut sunk into it without the general fuse gathering
+/// a face, to the volume, validity and history the general boolean gives.
 #[test]
-fn slabs_at_a_rim_past_a_bore_or_on_a_cone_take_the_general_boolean() {
+fn slabs_on_pieces_of_a_cone_s_wall_fuse_and_cut_as_the_general_boolean_does() {
+    let pair = [(-4.0, 0.0), (4.0, 0.0)];
+    let (seated, general, work) = both_ways(Wall::Cone, &pair, 1.0);
+    assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+    let (seated, general, work) = both_ways(Wall::Cone, &pair, -1.0);
+    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+}
+
+/// A slab whose piece reaches within 1e-7 of the drum's or the cone's rim,
+/// and a slab sunk past a tube's bore, are left to the general boolean.
+#[test]
+fn slabs_at_a_rim_or_past_a_bore_take_the_general_boolean() {
     let (_, _, work) = both_ways(
         Wall::Drum {
             bore: None,
@@ -210,15 +248,21 @@ fn slabs_at_a_rim_past_a_bore_or_on_a_cone_take_the_general_boolean() {
         -1.0,
     );
     assert_eq!(work.seated_cuts, 0);
-    let (_, _, work) = both_ways(Wall::Cone, &[(0.0, 0.0)], 1.0);
-    assert_eq!(work.seated_fills, 0);
+    // Up the cone's wall the sheet runs along its slant, half of it
+    // `sqrt(40^2 + 10^2) / 2` from the sheet's middle to the rim.
+    let rim = 1700.0f64.sqrt() / 2.0;
+    for thickness in [1.0, -1.0] {
+        let (_, _, work) = both_ways(Wall::Cone, &[(0.0, rim - 2.5 - 1e-7)], thickness);
+        assert_eq!(work.seated_fills + work.seated_cuts, 0, "{thickness}");
+    }
 }
 
-/// Fourteen slabs on a drum of radius 20, in two rows of seven, fuse and
-/// cut without the general fuse, to the solid and history it gives.
+/// Fourteen slabs on a drum of radius 20, and on a cone from radius 25 to
+/// 15, in two rows of seven, fuse and cut without the general fuse, to the
+/// solid and history it gives.
 #[test]
-#[ignore = "heavy: runs the general fuse and cut on fourteen slabs, about 5 s"]
-fn fourteen_slabs_on_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
+#[ignore = "heavy: runs the general fuse and cut on fourteen slabs twice, about 12 s"]
+fn fourteen_slabs_on_a_drum_s_or_a_cone_s_wall_fuse_and_cut_as_the_general_boolean_does() {
     let centres: Vec<(f64, f64)> = (0..7)
         .flat_map(|i| [-3.0, 3.0].map(|y| (6.0f64.mul_add(f64::from(i), -18.0), y)))
         .collect();
@@ -226,12 +270,14 @@ fn fourteen_slabs_on_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
         bore: None,
         seam: 0.0,
     };
-    let (seated, general, work) = both_ways(drum, &centres, 1.0);
-    assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
-    assert_same(&seated, &general);
-    let (seated, general, work) = both_ways(drum, &centres, -1.0);
-    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
-    assert_same(&seated, &general);
+    for wall in [drum, Wall::Cone] {
+        let (seated, general, work) = both_ways(wall, &centres, 1.0);
+        assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
+        assert_same(&seated, &general);
+        let (seated, general, work) = both_ways(wall, &centres, -1.0);
+        assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+        assert_same(&seated, &general);
+    }
 }
 
 /// Two slabs on a drum's wall whose boxes overlap at a corner no edge of
@@ -285,4 +331,99 @@ fn slabs_beside_each_other_and_the_seam_on_a_drum_fuse_and_cut_as_the_general_bo
         );
         assert_same(&seated, &general);
     }
+}
+
+/// Three quarters of a ring about `z`, from `x` round toward `y`, whose bore narrows to a waist of radius 1 between two
+/// faces on the nappes of one cone, apex at the origin and half angle 75
+/// degrees, the upper from radius 1 to 10 and the lower from 15 to 1, the
+/// lower face built on the upper face's surface past its apex; with a top
+/// at radius 10 to 40 and an outer cone down to radius 15. The ring and its
+/// upper and lower faces.
+fn waisted_ring(model: &mut Model) -> (Shape, Shape, Shape) {
+    let t = 75.0_f64.to_radians().tan().recip();
+    let profile = [
+        (1.0, t),
+        (10.0, 10.0 * t),
+        (40.0, 10.0 * t),
+        (15.0, -15.0 * t),
+        (1.0, -t),
+    ]
+    .map(|(r, z)| Point::new(r, 0.0, z));
+    let wire = make_polygon(model, &profile, true, T).unwrap().shape;
+    let frame = Frame::new(Point::ORIGIN, Direction::Y, Direction::X, T).unwrap();
+    let plane = PlaneSurface::new(Plane::new(frame)).into();
+    let face = make_face(model, plane, &[wire], T).unwrap().shape;
+    let axis = Axis::new(Point::ORIGIN, Direction::Z);
+    let ring = make_revolution(model, &face, axis, 1.5 * core::f64::consts::PI, T)
+        .unwrap()
+        .shape;
+    let cone_of = |model: &Model, face: &Shape| {
+        let Some(NodeData::Face(d)) = model.node(face).map(|n| n.data()) else {
+            return None;
+        };
+        match model.geometry().surface(d.surface) {
+            Some(SurfaceGeometry::Cone(c)) => Some(c.cone()),
+            _ => None,
+        }
+    };
+    let faces = explore_unique(model, &ring, ShapeType::Face).unwrap();
+    let pick = |model: &Model, test: &dyn Fn(f64, f64) -> bool| {
+        faces
+            .iter()
+            .find(|f| cone_of(model, f).is_some_and(|c| test(c.reference_radius(), c.half_angle())))
+            .unwrap()
+            .clone()
+    };
+    let upper = pick(model, &|r0, _| r0 == 1.0);
+    let lower = pick(model, &|_, half| half < 0.0);
+    let cone = cone_of(model, &upper).unwrap();
+    let surface = SurfaceGeometry::Cone(ConeSurface::new(cone, (-20.0, 20.0)).unwrap());
+    let forward = if lower.orientation() == Orientation::Reversed {
+        lower.reversed()
+    } else {
+        lower.clone()
+    };
+    let mut wires = Vec::new();
+    for wire in model.children_of(&forward).unwrap() {
+        wires.push(model.children_of(&wire).unwrap());
+    }
+    let rebuilt = make_face_with_pcurves(model, surface, &wires, T)
+        .unwrap()
+        .shape;
+    let mut reshape = Reshape::new();
+    reshape.replace(&lower, rebuilt.clone());
+    let ring = reshape.apply(model, &ring).unwrap().shape;
+    let lower = explore_unique(model, &ring, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.is_same(&rebuilt))
+        .unwrap();
+    let upper = explore_unique(model, &ring, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.is_same(&upper))
+        .unwrap();
+    (ring, upper, lower)
+}
+
+/// A slab sunk 4 into the upper face of [`waisted_ring`], 6 from the axis
+/// half way round, reaches through its lower face, which lies on the same surface past its apex where the
+/// height over the upper face is not zero; the cut takes the general
+/// boolean, to the solid it gives.
+#[test]
+fn a_slab_sunk_through_a_face_on_the_cone_s_other_nappe_takes_the_general_boolean() {
+    let mut model = Model::new();
+    let (ring, upper, _) = waisted_ring(&mut model);
+    let at = Point::new(-6.0, 0.0, 6.0 / 75.0_f64.to_radians().tan());
+    let (solid, tool) = slabs_on(
+        &mut model,
+        &ring,
+        &upper,
+        (at, Direction::Y),
+        &[(0.0, 0.0)],
+        -4.0,
+    );
+    let (seated, general, work) = seated_and_general(model, &solid, &tool, false);
+    assert_same(&seated, &general);
+    assert_eq!(work.seated_cuts, 0);
 }
