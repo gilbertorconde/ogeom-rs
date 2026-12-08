@@ -1061,6 +1061,7 @@ pub(crate) fn fill(
         Vec<SectionPiece>,
         Vec<Junction>,
         Option<SectionRec>,
+        f64,
     );
     let mut hug_junctions: Vec<Junction> = Vec::new();
     // Each section's box, for skipping pairs of sections too far apart to
@@ -1077,6 +1078,16 @@ pub(crate) fn fill(
     // Read here, on the caller's thread: the sections are paved on worker
     // threads, which do not share it.
     let at_stated = AT_STATED.get();
+    // The radius within which the rebuild reuses one vertex for another:
+    // three times the widest stated tolerance, counting the width a hug may
+    // still add to each section below. A crossing kept apart from a vertex
+    // must lie past it, or the two fold into one and leave a sliver edge.
+    let merge_floor = contacts
+        .iter()
+        .map(|c| c.tolerance)
+        .chain(sections.iter().map(|s| hug_widest(s, tol)))
+        .fold(0.0_f64, |acc, t| acc.max(honest(t, tol) * 3.0))
+        .max(tol.confusion() * 1e2);
     let paved: Vec<OgeomResult<SectionWork>> = ogeom_core::parallel::map_ordered(
         &sections,
         |si, section: &SectionRec| {
@@ -1084,6 +1095,9 @@ pub(crate) fn fill(
             let mut paves: Vec<(EdgeKey, Pave)> = Vec::new();
             let mut pieces: Vec<SectionPiece> = Vec::new();
             let mut junctions: Vec<Junction> = Vec::new();
+            // How far a kept piece admitted by a hug stands off the edge it
+            // hugs: the section states at least that.
+            let mut stated = 0.0_f64;
             // A fitted section meets an edge within its own budget, not within
             // rounding.
             let reach = tol.confusion().max(section.tolerance * 2.0);
@@ -1265,8 +1279,63 @@ pub(crate) fn fill(
                             (reach + honest(section.tolerance, tol)).max(tol.confusion() * 1e2)
                         };
                         let mut at_end: Option<(f64, Point)> = None;
+                        // A touch reaches its vertex only along a stretch
+                        // where the two curves stay within the gap. Where
+                        // the edge pierces the face across inside that
+                        // stretch and clear of the vertex, the section
+                        // crosses the edge there as well as at the vertex:
+                        // a wall through a corner of the part runs beside
+                        // the corner's edge for a few microns and crosses
+                        // it again. That crossing is its own.
+                        // The corner's own radius counts in the weld, as it
+                        // does for an exact pair, and the crossing stays apart
+                        // only past both vertices' widest final tolerances
+                        // and the rebuild's reuse radius.
+                        let corner = e.tolerance.max(e.ends_tolerance);
+                        let apart_weld = weld.max(reach + corner);
+                        let clear = corner.max(hug_widest(section, tol)) + merge_floor;
+                        let mut apart: Option<Option<(f64, f64, Point)>> = None;
                         for end in [e.crange.0, e.crange.1] {
                             let vertex = e.curve.point_at(end, tol)?;
+                            // Only for the vertex the reach would snap the
+                            // crossing onto, and only where the piercing is
+                            // that crossing: each stands within the weld of
+                            // the true one, so within twice it of each other.
+                            let gap = vertex.distance(crossing.point);
+                            let near_corner = crossing.reach > 0.0
+                                && gap <= weld + crossing.reach
+                                && gap > apart_weld.max(clear);
+                            let pierce = if near_corner {
+                                // A piercing that cannot be found keeps the
+                                // snap onto the vertex.
+                                *apart.get_or_insert_with(|| {
+                                    pierced_apart(
+                                        section,
+                                        (drawn, drange),
+                                        &across.surface,
+                                        crossing.point,
+                                        apart_weld,
+                                        weld + crossing.reach,
+                                        tol,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some((pierce_a, pierce_b, pierced)) = pierce
+                                && pierced.distance(crossing.point) <= 2.0 * apart_weld
+                                && pierced.distance(vertex) > clear + apart_weld
+                            {
+                                on_a = pierce_a;
+                                if section.closed {
+                                    let period = domain.1 - domain.0;
+                                    on_a += period * ((crossing.on_a - on_a) / period).round();
+                                }
+                                on_b = onto_range(e.onto_curve(pierce_b), &e.curve, e.crange, tol);
+                                continue;
+                            }
                             if vertex.distance(crossing.point) <= weld + crossing.reach {
                                 at_end = Some((end, vertex));
                                 let snapped =
@@ -2373,6 +2442,38 @@ pub(crate) fn fill(
                     continue;
                 }
                 kept_stops.extend([lo, hi]);
+                // A piece admitted by a hug is the hugged edge's split of the
+                // other face, and the hugging face keeps that edge where the
+                // other keeps the piece: the two are sewn as one, so the
+                // piece states how far it stands off the edge. A wall
+                // passing a corner of the part runs beside the corner's
+                // edge within the hug width, nanometres off it.
+                if hug_key.is_some() && hugs[0] != hugs[1] {
+                    let hugging = usize::from(hugs[1]);
+                    let own = if hugging == 0 {
+                        &ga.faces[section.face_a]
+                    } else {
+                        &gb.faces[section.face_b]
+                    };
+                    // A seam of the hugging face is no corner of the part
+                    // (a sphere's meridian passing a pole), and a stand-off
+                    // past the section's own weld is a real gap the sew
+                    // must not close.
+                    let off = off_hugged(
+                        section,
+                        (lo, hi),
+                        hugged[hugging]
+                            .iter()
+                            .map(|&ei| &own.edges[ei])
+                            .filter(|e| {
+                                e.walked.is_some() && e.other_side.is_none() && e.seam.is_none()
+                            }),
+                        tol,
+                    )?;
+                    if off <= hug_weld(section, tol) {
+                        stated = stated.max(off);
+                    }
+                }
                 // Keep the paves that end a kept interval: those are where edges
                 // genuinely split.
                 let speaker = |on_section: f64| {
@@ -2735,12 +2836,16 @@ pub(crate) fn fill(
                     }
                 }
             }
-            Ok((paves, pieces, junctions, reseamed))
+            Ok((paves, pieces, junctions, reseamed, stated))
         },
     );
     let mut reseams: Vec<(usize, SectionRec)> = Vec::new();
+    let mut stated: Vec<(usize, f64)> = Vec::new();
     for (si, work) in paved.into_iter().enumerate() {
-        let (found, made, hugged, reseamed) = work?;
+        let (found, made, hugged, reseamed, off) = work?;
+        if off > sections[si].tolerance {
+            stated.push((si, off));
+        }
         hug_junctions.extend(hugged);
         for (node, at) in found {
             paves.entry(node).or_default().push(at);
@@ -2760,6 +2865,13 @@ pub(crate) fn fill(
             piece.range = (start, start + (piece.range.1 - piece.range.0));
         }
         sections[si] = section;
+    }
+    // The width is the section's, not the piece's: the sew pairs every piece
+    // of a section with its edges within the section's stated tolerance.
+    // It never passes `hug_widest`, which the vertices kept apart above
+    // already allow for.
+    for (si, off) in stated {
+        sections[si].tolerance = sections[si].tolerance.max(off * 1.25 + tol.confusion());
     }
     share_hugs(&mut pieces, &sections, [ga, gb], tol)?;
     // A piece running along a face's own edge and that edge are one curve,
@@ -4178,6 +4290,90 @@ fn shared_stretch(contact: &ContactRec, ends: [Point; 2], tol: Tolerances) -> Og
         return Ok(0.0);
     }
     Ok(curve.point_at(lo, tol)?.distance(curve.point_at(hi, tol)?))
+}
+
+/// The weld within which a hug's stand-off is the section's slop rather
+/// than a real gap: the section's reach and honesty, at least the floor.
+fn hug_weld(section: &SectionRec, tol: Tolerances) -> f64 {
+    let reach = tol.confusion().max(section.tolerance * 2.0);
+    (reach + honest(section.tolerance, tol)).max(tol.confusion() * 1e2)
+}
+
+/// The widest tolerance `section` may state once a hug widens it: a
+/// stand-off of at most `hug_weld`, read at seventeen points, carries a
+/// quarter more. A stand-off bulging off the edge like a parabola of width
+/// `w` (as a fraction of the piece) and height `F` peaks at most half a
+/// reading's spacing from a reading, which then misses it by
+/// `F / (256 w²)`: a quarter covers any bulge a seventh of the piece wide
+/// or wider.
+fn hug_widest(section: &SectionRec, tol: Tolerances) -> f64 {
+    section
+        .tolerance
+        .max(hug_weld(section, tol) * 1.25 + tol.confusion())
+}
+
+/// The farthest `section` stands over `range` from the nearest of `edges`,
+/// read at seventeen points along it.
+fn off_hugged<'e>(
+    section: &SectionRec,
+    (lo, hi): (f64, f64),
+    edges: impl Iterator<Item = &'e BoundaryEdge> + Clone,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    let domain = section.curve.domain();
+    let mut off = 0.0_f64;
+    for k in 0..=16 {
+        let t = lo + (hi - lo) * f64::from(k) / 16.0;
+        let at = section
+            .curve
+            .point_at(at_param(t, domain, section.closed), tol)?;
+        let mut nearest = f64::INFINITY;
+        for e in edges.clone() {
+            let (drawn, drange, _) = e.drawn();
+            nearest = nearest.min(hug_distance(drawn, drange, at, tol)?);
+        }
+        if nearest.is_finite() {
+            off = off.max(nearest);
+        }
+    }
+    Ok(off)
+}
+
+/// The point nearest `near`, within `within` of it, where the edge's curve
+/// (over its range) pierces `across`, the other surface the section lies
+/// on: the section's parameter there, the edge curve's, and the point.
+/// `None` where no piercing lies that close, or none lies within `weld` of
+/// the section.
+fn pierced_apart(
+    section: &SectionRec,
+    (edge, range): (&Curve, (f64, f64)),
+    across: &SurfaceGeometry,
+    near: Point,
+    weld: f64,
+    within: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, f64, Point)>> {
+    let met = ogeom_intersect::intersect_curve_surface(
+        edge,
+        across,
+        ogeom_intersect::CurveSurfaceOptions::for_tolerances(tol),
+        tol,
+    )?;
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    let Some(pierced) = met
+        .crossings
+        .iter()
+        .filter(|p| p.on_curve >= lo - tol.parametric() && p.on_curve <= hi + tol.parametric())
+        .filter(|p| p.point.distance(near) <= within)
+        .min_by(|x, y| x.point.distance(near).total_cmp(&y.point.distance(near)))
+    else {
+        return Ok(None);
+    };
+    let onto = ogeom_algo::project_on_curve(&section.curve, pierced.point, 64, tol)?;
+    if onto.distance > weld {
+        return Ok(None);
+    }
+    Ok(Some((onto.parameter, pierced.on_curve, pierced.point)))
 }
 
 /// Where `section`, running along an edge up to its parameter `t`, leaves
