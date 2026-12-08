@@ -2524,6 +2524,7 @@ tests = [
     "crates/ogeom-offset/tests/offset/thick_sheet.rs",
     "crates/ogeom-offset/tests/offset/thick_both_sides.rs",
     "crates/ogeom/tests/facade/sheet_offset.rs", "crates/ogeom/tests/facade/offset_solid.rs",
+    "crates/ogeom-offset/tests/offset/shell_past_rounds.rs",
 ]
 
 [[capability]]
