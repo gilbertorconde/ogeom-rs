@@ -22,6 +22,7 @@ pub mod sheet;
 pub mod sweep;
 pub mod thick;
 pub mod thread;
+pub mod unfold;
 pub mod wire2d;
 
 pub use draft::{DraftOptions, apply_draft, apply_draft_with};
@@ -50,4 +51,5 @@ pub use sweep::{
 };
 pub use thick::{make_thick_sheet, make_thick_sheet_sided, offset_sheet};
 pub use thread::{ThreadForm, make_thread};
+pub use unfold::{Unfolded, UnfoldedBend, unfold_sheet};
 pub use wire2d::{Join, offset_wire};
