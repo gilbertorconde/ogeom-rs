@@ -157,6 +157,49 @@ pub fn offset_shape(
     right_side_out(model, built, tol)
 }
 
+/// [`offset_shape`] with a choice of how the moved faces meet across an
+/// edge.
+///
+/// [`Join::Intersection`] is [`offset_shape`]: the moved faces run on to
+/// their meeting and corners stay sharp. [`Join::Arc`] gives the rounded
+/// parallel body, every point within `offset.abs()` of the solid (grown)
+/// or every point of it at least that far inside (shrunk): each edge
+/// convex on the side the faces move toward is rounded by a cylinder of
+/// that radius about the old edge (the exact round of its curve), and a
+/// ball closes each corner where several meet. Edges concave on that side,
+/// and edges where the faces meet tangentially, are the same under either
+/// join.
+///
+/// History: as [`offset_shape`]'s, then each rounded edge generates its
+/// round.
+///
+/// # Errors
+///
+/// As [`offset_shape`], and for [`Join::Arc`] if the rounding fails.
+pub fn offset_shape_with(
+    model: &mut Model,
+    solid: &Shape,
+    offset: f64,
+    join: Join,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let moved = offset_shape(model, solid, offset, tol)?;
+    if join != Join::Arc {
+        return Ok(moved);
+    }
+    let edges = growing_edges(model, &moved.shape, &[], offset > 0.0, tol)?;
+    if edges.is_empty() {
+        return Ok(moved);
+    }
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges, offset.abs())
+        .build(model, &moved.shape, tol)?;
+    Ok(Built::new(
+        rounded.shape,
+        moved.history.then(&rounded.history),
+    ))
+}
+
 /// The offset solid, unless the offset ran its faces through each other.
 ///
 /// Driven inward past half the solid's thickness, opposite faces cross and
@@ -2619,6 +2662,23 @@ fn growing_edges(
         let mut n1 = placed.normal_at(u, v, tol)?.vector();
         if f1.orientation() == Orientation::Reversed {
             n1 = -n1;
+        }
+        // Faces meeting tangentially need no round: the moved faces still
+        // meet there without a gap.
+        if let Some(NodeData::Face(other)) = model.node(f2).map(ogeom_topo::TShape::data)
+            && let Some(surface) = model.geometry().surface(other.surface)
+        {
+            let placed = surface
+                .clone()
+                .transformed(&f2.transform(model.datums())?, tol)?;
+            let (u, v) = ogeom_algo::project_on_surface(&placed, p, 16, tol)?.parameters;
+            let mut n2 = placed.normal_at(u, v, tol)?.vector();
+            if f2.orientation() == Orientation::Reversed {
+                n2 = -n2;
+            }
+            if n1.angle(n2, tol)? <= ogeom_fillet::TANGENT_CHAIN_ANGLE {
+                continue;
+            }
         }
         // Which side of the first face's plane the other face lies: its
         // mesh point standing furthest off that plane says.
