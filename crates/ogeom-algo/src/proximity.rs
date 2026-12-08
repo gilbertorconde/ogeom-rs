@@ -84,9 +84,9 @@ pub(crate) struct Prepared {
     placement: Transform,
     /// The parameter rectangle `world` is restricted to, when it is.
     span: Option<((f64, f64), (f64, f64))>,
-    /// The samples of `world`'s rectangle [`feet_inside`] seeds from that
-    /// lie inside the trim, in its order: they do not depend on the point
-    /// measured, so they are read once.
+    /// The samples of `world`'s rectangle [`nearest_foot_inside`] seeds
+    /// from that lie inside the trim, in its order: they do not depend on
+    /// the point measured, so they are read once.
     seeds: std::sync::OnceLock<Vec<(f64, f64)>>,
 }
 
@@ -150,25 +150,26 @@ impl PointDistance {
     /// has no vertex, edge or face foot to measure to.
     pub fn nearest(&self, p: Point, tol: Tolerances) -> OgeomResult<(f64, Point)> {
         let mut best: Option<(f64, Point)> = None;
-        let mut keep = |d: f64, q: Point| {
+        let keep = |best: &mut Option<(f64, Point)>, d: f64, q: Point| {
             if d.is_finite() && best.is_none_or(|(held, _)| d < held) {
-                best = Some((d, q));
+                *best = Some((d, q));
             }
         };
         for element in &self.0 {
             match element {
-                Element::Vertex(_, q) => keep(p.distance(*q), *q),
+                Element::Vertex(_, q) => keep(&mut best, p.distance(*q), *q),
                 Element::Edge(_, curve) => {
                     let foot = project_on_curve(curve, p, 64, tol)?;
-                    keep(foot.distance, foot.point);
+                    keep(&mut best, foot.distance, foot.point);
                 }
                 Element::Face(_, face) => {
                     let foot = project_on_surface(&face.world, p, 32, tol)?;
                     if inside_trim(face, foot.point, tol)? {
-                        keep(foot.distance, foot.point);
+                        keep(&mut best, foot.distance, foot.point);
                     } else if !matches!(face.local, SurfaceGeometry::Plane(_)) {
-                        for (d, q) in feet_inside(face, p, tol)? {
-                            keep(d, q);
+                        let held = best.map_or(f64::INFINITY, |(d, _)| d);
+                        if let Some((d, q)) = nearest_foot_inside(face, p, held, tol)? {
+                            keep(&mut best, d, q);
                         }
                     }
                 }
@@ -184,20 +185,30 @@ impl PointDistance {
 /// feet inside its trim are sought from.
 const LOCAL_SEEDS: u32 = 8;
 
-/// The local nearest points of `face`'s curved surface to `p` that land
-/// inside its trim, each with its distance: the surface's nearest point
-/// overall may stand outside the trim while a nearer point of the face
-/// than its edges stands inside it, at another local minimum (a second
-/// dip of a free-form sheet), or at another point of a set of nearest
-/// points (a centre on a cylinder's axis). Each is sought from the samples
-/// of the face's rectangle that lie inside the trim. A plane's distance
-/// has one minimum and no other: its edges hold the face's nearest point
-/// wherever its foot stands outside.
-fn feet_inside(face: &Prepared, p: Point, tol: Tolerances) -> OgeomResult<Vec<(f64, Point)>> {
+/// The nearest of the local nearest points of `face`'s curved surface to
+/// `p` that land inside its trim and stand nearer than `held`, with its
+/// distance: the surface's nearest point overall may stand outside the
+/// trim while a nearer point of the face than its edges stands inside it,
+/// at another local minimum (a second dip of a free-form sheet), or at
+/// another point of a set of nearest points (a centre on a cylinder's
+/// axis). Each is sought from the samples of the face's rectangle that lie
+/// inside the trim. A plane's distance has one minimum and no other: its
+/// edges hold the face's nearest point wherever its foot stands outside.
+///
+/// Of feet at one distance, the one sought from the earlier sample is
+/// returned. The trim is read only at feet nearer than `held` and than
+/// every foot found inside it before them in order of distance, the only
+/// ones that can be returned.
+fn nearest_foot_inside(
+    face: &Prepared,
+    p: Point,
+    held: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, Point)>> {
     use ogeom_geom::Surface as _;
     let ((u0, u1), (v0, v1)) = face.world.domain();
     if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let samples = (0..LOCAL_SEEDS).flat_map(|i| {
         (0..LOCAL_SEEDS).map(move |j| {
@@ -210,36 +221,48 @@ fn feet_inside(face: &Prepared, p: Point, tol: Tolerances) -> OgeomResult<Vec<(f
     // A sample the trim cannot be read at fails the measurement as it
     // first comes to it, so the seeds are only kept once all are read.
     let inside = |(u, v): (f64, f64)| inside_trim(face, face.world.point_at(u, v, tol)?, tol);
-    let mut found = Vec::new();
+    let mut feet = Vec::new();
     let mut foot_from = |(u, v): (f64, f64)| -> OgeomResult<()> {
         let foot = ogeom_geom::project_on_surface_from(&face.world, p, (u, v), tol)?;
-        if inside_trim(face, foot.point, tol)? {
-            found.push((foot.distance, foot.point));
+        if foot.distance < held {
+            feet.push((foot.distance, foot.point));
         }
         Ok(())
     };
     if face.seeds.get().is_none() {
         let mut seeds = Vec::new();
+        let mut unread = false;
         for at in samples.clone() {
             match inside(at) {
                 Ok(true) => seeds.push(at),
                 Ok(false) => {}
                 Err(_) => {
-                    for at in samples {
-                        if inside(at)? {
-                            foot_from(at)?;
-                        }
-                    }
-                    return Ok(found);
+                    unread = true;
+                    break;
                 }
             }
         }
-        let _ = face.seeds.set(seeds);
+        if unread {
+            for at in samples {
+                if inside(at)? {
+                    foot_from(at)?;
+                }
+            }
+        } else {
+            let _ = face.seeds.set(seeds);
+        }
     }
     for &at in face.seeds.get().into_iter().flatten() {
         foot_from(at)?;
     }
-    Ok(found)
+    // A stable sort keeps feet at one distance in the order sought.
+    feet.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (d, q) in feet {
+        if inside_trim(face, q, tol)? {
+            return Ok(Some((d, q)));
+        }
+    }
+    Ok(None)
 }
 
 /// The elements of a shape (its vertices, edges and faces, placed) for
@@ -967,6 +990,11 @@ fn ring_span(
     let (lo_v, hi_v) = window(v, margin_v, (va, vb), surface.is_periodic_v());
     (lo_u < hi_u && lo_v < hi_v).then_some(((lo_u, hi_u), (lo_v, hi_v)))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "proximity/feet_tests.rs"]
+mod feet_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
