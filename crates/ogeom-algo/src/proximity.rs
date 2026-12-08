@@ -179,6 +179,28 @@ impl PointDistance {
             ogeom_core::ogeom_err!(Construction, "a shape with no elements has no distance")
         })
     }
+
+    /// The placed surface of the face at `index` among [`Self::elements`].
+    pub(crate) fn face_surface(&self, index: usize) -> Option<&SurfaceGeometry> {
+        match self.0.get(index) {
+            Some(Element::Face(_, face)) => Some(&face.world),
+            _ => None,
+        }
+    }
+
+    /// Whether `point`, on the surface of the face at `index`, lies inside
+    /// that face's trim.
+    pub(crate) fn inside_face(
+        &self,
+        index: usize,
+        point: Point,
+        tol: Tolerances,
+    ) -> OgeomResult<bool> {
+        match self.0.get(index) {
+            Some(Element::Face(_, face)) => inside_trim(face, point, tol),
+            _ => Ok(false),
+        }
+    }
 }
 
 /// How many rows and columns of a face's parameter rectangle the local

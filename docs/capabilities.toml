@@ -901,15 +901,18 @@ tests = ["crates/ogeom-algo/tests/algo/curve_hit.rs"]
 
 [[capability]]
 id = "algo.shape-distance"
-title = "Distance, proximity and overlap between whole shapes, and self-intersection"
+title = "Distance, deviation (largest and Hausdorff distance), proximity and overlap between whole shapes, and self-intersection"
 crate = "ogeom-algo"
 verdict = "covered"
 symbols = [
     "ogeom_algo::distance_between_shapes", "ogeom_algo::ShapeDistance",
     "ogeom_algo::ClosestPair", "ogeom_algo::check_self_intersection",
+    "ogeom_algo::deviation_between_shapes", "ogeom_algo::ShapeDeviation",
+    "ogeom_algo::DirectedDeviation",
 ]
 tests = [
     "crates/ogeom-algo/src/proximity.rs",
+    "crates/ogeom-algo/tests/algo/deviation.rs",
     "crates/ogeom/tests/facade/analysis.rs::crossing_sheets_confess_and_a_box_does_not",
 ]
 

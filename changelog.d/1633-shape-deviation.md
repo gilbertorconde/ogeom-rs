@@ -1,0 +1,3 @@
+- **Added: the largest distance and the Hausdorff distance between shapes** (#1633).
+  - `deviation_between_shapes(model, a, b, precision, tol)` returns each directed largest distance (from a point of one boundary to the other's) with its point, its foot and the bound left on it, and the Hausdorff distance.
+  - Distances are measured exactly at each point. The search splits the faces' (or edges') cells by an upper bound on each cell until the largest distance is known to within the precision, or `DEVIATION_EVALUATIONS` points have been measured.
