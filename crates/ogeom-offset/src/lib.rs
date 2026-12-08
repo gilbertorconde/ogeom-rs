@@ -24,7 +24,7 @@ pub mod thick;
 pub mod thread;
 pub mod wire2d;
 
-pub use draft::apply_draft;
+pub use draft::{DraftOptions, apply_draft, apply_draft_with};
 pub use feature::{Feature, feature_prism, feature_revol, feature_rib, feature_slot};
 pub use fill::{FillBoundary, FillSide, Filled, make_filling, make_filling_n};
 pub use loft::make_loft_solid;

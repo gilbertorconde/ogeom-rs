@@ -140,6 +140,7 @@ pub mod fillet {
         fillet_faces, fillet_sheet_edges, make_blend_curve, make_blend_surface, make_filling_n,
         march, march_blend, march_blend_seeded, march_blend_sided, round_vertex,
         round_vertex_setback, round_vertex_setback_sharp, sheet, tangent_chain, tangent_chain_with,
+        tangent_faces, tangent_faces_with,
     };
 }
 
@@ -253,19 +254,20 @@ pub mod mesh {
 /// Offsets, shells, sweeps, lofts and drafts.
 pub mod offset {
     pub use ogeom_offset::{
-        Cap, Feature, FillBoundary, FillSide, Filled, Join, MiddlePath, PipeContact, PipeCorners,
-        PipeEvolution, PipeLaw, PipeLaws, PipePlacement, Projected, Rib, SpineFunction, SpineLaw,
-        ThreadForm, Walls, apply_draft, draft, feature, feature_prism, feature_revol, feature_rib,
-        feature_slot, fill, loft, make_evolved, make_filling, make_filling_n, make_helical_sweep,
-        make_loft, make_loft_skinned, make_loft_skinned_aligned, make_loft_skinned_closed,
-        make_loft_solid, make_loft_surface, make_pipe, make_pipe_sections, make_pipe_shell,
-        make_pipe_shell_evolving, make_pipe_shell_law, make_pipe_shell_laws, make_pipe_shell_with,
-        make_pipe_skinned, make_prism_until, make_prism_until_tapered, make_revolution_until,
-        make_rib, make_rib_with_web, make_ruled, make_sweep_surface, make_sweep_two_rails,
-        make_thick_sheet, make_thick_sheet_sided, make_thick_solid, make_thick_solid_sided,
-        make_thick_solid_with, make_thread, middle, middle_path, move_faces, normal_projection,
-        offset_faces, offset_shape, offset_sheet, offset_wire, open_chain, place_on_spine, project,
-        shape, sheet, sweep, thick, thicken_open_wire, thread, wire2d,
+        Cap, DraftOptions, Feature, FillBoundary, FillSide, Filled, Join, MiddlePath, PipeContact,
+        PipeCorners, PipeEvolution, PipeLaw, PipeLaws, PipePlacement, Projected, Rib,
+        SpineFunction, SpineLaw, ThreadForm, Walls, apply_draft, apply_draft_with, draft, feature,
+        feature_prism, feature_revol, feature_rib, feature_slot, fill, loft, make_evolved,
+        make_filling, make_filling_n, make_helical_sweep, make_loft, make_loft_skinned,
+        make_loft_skinned_aligned, make_loft_skinned_closed, make_loft_solid, make_loft_surface,
+        make_pipe, make_pipe_sections, make_pipe_shell, make_pipe_shell_evolving,
+        make_pipe_shell_law, make_pipe_shell_laws, make_pipe_shell_with, make_pipe_skinned,
+        make_prism_until, make_prism_until_tapered, make_revolution_until, make_rib,
+        make_rib_with_web, make_ruled, make_sweep_surface, make_sweep_two_rails, make_thick_sheet,
+        make_thick_sheet_sided, make_thick_solid, make_thick_solid_sided, make_thick_solid_with,
+        make_thread, middle, middle_path, move_faces, normal_projection, offset_faces,
+        offset_shape, offset_sheet, offset_wire, open_chain, place_on_spine, project, shape, sheet,
+        sweep, thick, thicken_open_wire, thread, wire2d,
     };
 }
 
