@@ -11,6 +11,7 @@
 )]
 
 pub mod divide;
+pub mod features;
 pub mod fix;
 pub mod fix_shape;
 pub mod free_bounds;
@@ -36,6 +37,7 @@ pub use canonical::{CanonicalReport, Simplified, canonical_simplify, recognize_s
 pub use divide::{
     IsoLine, divide_by_angle, divide_by_area, divide_by_continuity, divide_face, to_bezier,
 };
+pub use features::{FoundFeature, find_chamfers, find_holes, find_rounds};
 pub use fix::{FixedTrims, ReanchoredBoundaries, fix_face_pcurves, reanchor_boundaries};
 pub use fix_shape::{FixReport, Fixed, fix_shape};
 pub use free_bounds::{FreeBounds, free_bounds};
