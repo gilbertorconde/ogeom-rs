@@ -2,9 +2,10 @@
 //!
 //! A thread is a groove, the space between two teeth, swept along a helix
 //! and cut from the solid. The groove's section lies in a plane through the
-//! axis: a trapezoid whose flanks lean by the flank angle from the plane
-//! square to the axis, with a flat at its floor (the root) and a flat land
-//! left on the face between neighbouring turns (the crest). Along the
+//! axis: a trapezoid whose flanks lean by their flank angles from the plane
+//! square to the axis, with a flat at its floor (the root), rounded into
+//! the flanks by tangent arcs where asked, and a flat land left on the face
+//! between neighbouring turns (the crest). Along the
 //! axis the cut is held to the thread's length by a turned clip shape,
 //! which also carries the run-out, the stretch over which the groove's
 //! depth falls to nothing.
@@ -22,12 +23,12 @@
 use core::f64::consts::TAU;
 
 use ogeom_algo::{
-    Built, Containment, History, classify_in_solid_exact, extent_along, face_normal, make_face,
-    make_polygon, make_revolution,
+    Built, Containment, History, classify_in_solid_exact, extent_along, face_normal,
+    make_edge_between, make_face, make_polygon, make_revolution, make_vertex, make_wire,
 };
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
-use ogeom_geom::{PlaneSurface, SurfaceGeometry};
-use ogeom_math::{Axis, Direction, Frame, Plane, Point, Vector};
+use ogeom_geom::{CircleCurve, Curve, LineCurve, PlaneSurface, SurfaceGeometry};
+use ogeom_math::{Axis, Circle, Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, SameKey, Shape, ShapeType, explore_unique};
 
 use crate::sweep::make_helical_sweep;
@@ -38,22 +39,36 @@ use crate::sweep::make_helical_sweep;
 /// The section is read in a plane through the axis. `crest` is the flat
 /// land left on the face between neighbouring grooves and `root` the flat
 /// at the groove's floor, `depth` below the face; the flanks join them,
-/// each leaning `flank_angle` from the plane square to the axis. The four
-/// close one pitch: `crest + root + 2 depth tan(flank_angle) = pitch`.
+/// the one on the side of the thread's start leaning `flank_angle` from the
+/// plane square to the axis and the other `far_flank_angle` (the same lean
+/// when `None`). They close one pitch:
+/// `crest + root + depth (tan(flank_angle) + tan(far_flank_angle)) = pitch`.
+/// A `root_radius` rounds the floor into each flank with a tangent arc; the
+/// widths stay those of the sharp section.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreadForm {
     /// The distance along the axis between neighbouring turns.
     pub pitch: f64,
     /// How far the groove's floor stands below the face, radially.
     pub depth: f64,
-    /// Each flank's lean from the plane square to the axis, in radians:
-    /// half the included thread angle.
+    /// The lean from the plane square to the axis, in radians, of the
+    /// flank on the side of the thread's start: for a symmetric form, half
+    /// the included thread angle.
     pub flank_angle: f64,
+    /// The lean of the flank on the side of the thread's far end; `None`
+    /// for the same lean as `flank_angle`. A buttress form leans one flank
+    /// a few degrees and the other far more.
+    pub far_flank_angle: Option<f64>,
     /// The width along the axis of the land left on the face between two
     /// grooves.
     pub crest: f64,
-    /// The width along the axis of the groove's floor.
+    /// The width along the axis of the groove's floor, before any rounding.
     pub root: f64,
+    /// The radius of the arcs that round the groove's floor into its
+    /// flanks, each tangent to the floor and to its flank; zero leaves the
+    /// corners sharp. Where the two arcs take the whole floor they are one
+    /// arc, tangent to both flanks, its lowest point `depth` below the face.
+    pub root_radius: f64,
     /// A left-hand thread: its grooves wind anticlockwise as they advance,
     /// seen looking along the advance; a right-hand thread's wind
     /// clockwise.
@@ -88,8 +103,10 @@ impl ThreadForm {
             pitch,
             depth: h * 5.0 / 8.0,
             flank_angle: core::f64::consts::FRAC_PI_6,
+            far_flank_angle: None,
             crest: pitch / 8.0,
             root: pitch / 4.0,
+            root_radius: 0.0,
             left_handed: false,
             starts: 1,
             length: None,
@@ -112,22 +129,35 @@ impl ThreadForm {
         }
     }
 
-    /// This form cut `depth` deep, its pitch, flank angle and root kept and
+    /// This form cut `depth` deep, its pitch, flank angles and root kept and
     /// its crest what is left of the pitch: the form for a bore drilled to
     /// a given size, or a thread truncated at its crest.
     #[must_use]
     pub fn with_depth(self, depth: f64) -> Self {
         Self {
             depth,
-            crest: self.pitch - self.root - 2.0 * depth * self.flank_angle.tan(),
+            crest: self.pitch - self.root - depth * self.spread(),
             ..self
         }
     }
 
-    /// Half the groove's width along the axis at `t` above the face
-    /// (negative below it, towards the floor).
-    fn half_width(&self, t: f64) -> f64 {
-        self.root / 2.0 + (t + self.depth) * self.flank_angle.tan()
+    /// The lean of the flank on the side of the thread's far end.
+    fn far_flank(&self) -> f64 {
+        self.far_flank_angle.unwrap_or(self.flank_angle)
+    }
+
+    /// How much wider the groove grows per unit of height: the two flanks'
+    /// tangents.
+    fn spread(&self) -> f64 {
+        self.flank_angle.tan() + self.far_flank().tan()
+    }
+
+    /// How far along the floor each root arc reaches from its corner, the
+    /// near flank's and the far one's: `r tan(pi/4 - a/2)` for a flank
+    /// leaning `a`, the arc turning through the right angle less `a`.
+    fn root_reach(&self) -> (f64, f64) {
+        let reach = |a: f64| self.root_radius * a.cos() / (1.0 + a.sin());
+        (reach(self.flank_angle), reach(self.far_flank()))
     }
 
     fn validate(&self, tol: Tolerances) -> OgeomResult<()> {
@@ -136,8 +166,10 @@ impl ThreadForm {
             self.pitch,
             self.depth,
             self.flank_angle,
+            self.far_flank(),
             self.crest,
             self.root,
+            self.root_radius,
             self.run_out,
         ]
         .iter()
@@ -156,12 +188,13 @@ impl ThreadForm {
                 self.depth
             );
         }
-        if !(0.0..core::f64::consts::FRAC_PI_2).contains(&self.flank_angle) {
-            ogeom_bail!(
-                Construction,
-                "a flank leans from 0 up to a right angle; {} does not",
-                self.flank_angle
-            );
+        for angle in [self.flank_angle, self.far_flank()] {
+            if !(0.0..core::f64::consts::FRAC_PI_2).contains(&angle) {
+                ogeom_bail!(
+                    Construction,
+                    "a flank leans from 0 up to a right angle; {angle} does not"
+                );
+            }
         }
         if self.crest <= eps || self.root < 0.0 {
             ogeom_bail!(
@@ -172,7 +205,7 @@ impl ThreadForm {
                 self.root
             );
         }
-        let closed = self.crest + self.root + 2.0 * self.depth * self.flank_angle.tan();
+        let closed = self.crest + self.root + self.depth * self.spread();
         if (closed - self.pitch).abs() > eps {
             ogeom_bail!(
                 Construction,
@@ -180,6 +213,36 @@ impl ThreadForm {
                  not its pitch {}",
                 self.pitch
             );
+        }
+        if self.root_radius < 0.0 {
+            ogeom_bail!(
+                Construction,
+                "a root radius of {} is not a length",
+                self.root_radius
+            );
+        }
+        if self.root_radius > 0.0 {
+            let (near, far) = self.root_reach();
+            if near + far > self.root + eps {
+                ogeom_bail!(
+                    Construction,
+                    "root arcs of radius {} reach {} along the floor, wider than its {}",
+                    self.root_radius,
+                    near + far,
+                    self.root
+                );
+            }
+            // Each arc meets its flank `reach cos(a)` above the floor, which
+            // must stay below the face.
+            let up = (near * self.flank_angle.cos()).max(far * self.far_flank().cos());
+            if up >= self.depth - eps {
+                ogeom_bail!(
+                    Construction,
+                    "root arcs of radius {} rise past the face of a groove {} deep",
+                    self.root_radius,
+                    self.depth
+                );
+            }
         }
         if self.starts == 0 {
             ogeom_bail!(Construction, "a thread has at least one start");
@@ -268,11 +331,127 @@ impl Section {
     ) -> OgeomResult<Shape> {
         let points: Vec<Point> = corners.iter().map(|&(t, s)| self.point(t, s)).collect();
         let wire = make_polygon(model, &points, true, tol)?.shape;
+        self.bounded(model, wire, tol)
+    }
+
+    /// The planar face bounded by the closed run of `pieces`, each from
+    /// where the one before it ends (the last's end being the first's
+    /// start): segments, and arcs about a centre turning through less than
+    /// a half turn.
+    fn rounded_face(
+        &self,
+        model: &mut Model,
+        pieces: &[Piece],
+        tol: Tolerances,
+    ) -> OgeomResult<Shape> {
+        let ends: Vec<Point> = pieces
+            .iter()
+            .map(|p| match *p {
+                Piece::Line((t, s)) | Piece::Arc { to: (t, s), .. } => self.point(t, s),
+            })
+            .collect();
+        let vertices: Vec<Shape> = ends.iter().map(|&p| make_vertex(model, p).shape).collect();
+        let normal = self.out.cross(self.along);
+        let mut edges = Vec::with_capacity(pieces.len());
+        for (i, piece) in pieces.iter().enumerate() {
+            let k = (i + pieces.len() - 1) % pieces.len();
+            let (from, to) = (ends[k], ends[i]);
+            let (curve, range): (Curve, (f64, f64)) = match *piece {
+                Piece::Line(_) => (
+                    LineCurve::segment(from, to, tol)?.into(),
+                    (0.0, from.distance(to)),
+                ),
+                Piece::Arc { centre: (t, s), .. } => {
+                    let c = self.point(t, s);
+                    let (a, b) = (from - c, to - c);
+                    let x = Direction::new(a, tol)?;
+                    let z = if a.cross(b).dot(normal) >= 0.0 {
+                        Direction::new(normal, tol)?
+                    } else {
+                        Direction::new(-normal, tol)?
+                    };
+                    let y = z.vector().cross(x.vector());
+                    let turn = b.dot(y).atan2(b.dot(x.vector()));
+                    let circle = Circle::new(Frame::new(c, z, x, tol)?, a.magnitude(), tol)?;
+                    (CircleCurve::new(circle).into(), (0.0, turn))
+                }
+            };
+            let edge = make_edge_between(model, curve, range, &vertices[k], &vertices[i], tol)?;
+            edges.push(edge.shape);
+        }
+        let wire = make_wire(model, &edges, tol)?.shape;
+        self.bounded(model, wire, tol)
+    }
+
+    /// The face `wire` bounds in the section's plane.
+    fn bounded(&self, model: &mut Model, wire: Shape, tol: Tolerances) -> OgeomResult<Shape> {
         let normal = Direction::new(self.out.cross(self.along), tol)?;
         let x = Direction::new(self.along, tol)?;
         let plane = Plane::new(Frame::new(self.start, normal, x, tol)?);
         Ok(make_face(model, PlaneSurface::new(plane).into(), &[wire], tol)?.shape)
     }
+}
+
+/// One piece of a section's boundary, named by where it ends, in the
+/// section's `(t, s)`.
+#[derive(Clone, Copy)]
+enum Piece {
+    /// A segment.
+    Line((f64, f64)),
+    /// An arc about `centre`, turning through less than a half turn.
+    Arc { centre: (f64, f64), to: (f64, f64) },
+}
+
+/// The groove's section for the start at `s`: its floor from `s` to
+/// `s + root` at `depth` below the face, its flanks up to `e` above it,
+/// and the floor rounded into the flanks where the form asks.
+fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Piece> {
+    let depth = form.depth;
+    let (a, b) = (form.flank_angle, form.far_flank());
+    let top_near = (e, s - (depth + e) * a.tan());
+    let top_far = (e, s + form.root + (depth + e) * b.tan());
+    if form.root_radius <= 0.0 {
+        let mut pieces = vec![Piece::Line(top_near), Piece::Line(top_far)];
+        pieces.push(Piece::Line((-depth, s + form.root)));
+        if form.root > tol.confusion() {
+            pieces.push(Piece::Line((-depth, s)));
+        }
+        return pieces;
+    }
+    let r = form.root_radius;
+    let (near, far) = form.root_reach();
+    // Each arc's centre stands `r` above the floor over where it touches
+    // the floor, and it meets its flank `reach` up the flank from the
+    // corner.
+    let near_centre = (r - depth, s + near);
+    let far_centre = (r - depth, s + form.root - far);
+    let on_near_flank = (near.mul_add(a.cos(), -depth), s - near * a.sin());
+    let on_far_flank = (far.mul_add(b.cos(), -depth), s + form.root + far * b.sin());
+    let mut pieces = vec![
+        Piece::Line(top_near),
+        Piece::Line(top_far),
+        Piece::Line(on_far_flank),
+    ];
+    if form.root - near - far > tol.confusion() {
+        pieces.push(Piece::Arc {
+            centre: far_centre,
+            to: (-depth, far_centre.1),
+        });
+        pieces.push(Piece::Line((-depth, near_centre.1)));
+        pieces.push(Piece::Arc {
+            centre: near_centre,
+            to: on_near_flank,
+        });
+    } else {
+        // The two arcs take the whole floor: one arc about their shared
+        // centre, which stands where both reach meet.
+        let centre = (r - depth, f64::midpoint(near_centre.1, far_centre.1));
+        pieces.push(Piece::Arc {
+            centre,
+            to: on_near_flank,
+        });
+    }
+    pieces
 }
 
 /// Cut a thread of `form` on `face`, a cylindrical or conical face of
@@ -395,13 +574,13 @@ pub fn make_thread(
     };
     let pitch = form.pitch;
     let lead = pitch * f64::from(form.starts);
-    let tan = form.flank_angle.tan();
+    let spread = form.spread();
     // The groove's section reaches `e` past the face into the air, so that
     // none of the tool's edges lies on the face; it stays narrower than a
     // pitch there, so one turn clears the next.
     let mut e = depth;
-    if tan > 0.0 {
-        e = e.min(form.crest / (4.0 * tan));
+    if spread > 0.0 {
+        e = e.min(form.crest / (2.0 * spread));
     }
     if air < 0.0 {
         e = e.min(narrowest / 4.0);
@@ -478,18 +657,13 @@ pub fn make_thread(
 
     // The groove's section, a trapezoid (a triangle with no root) from the
     // floor up past the face, swept a lead beyond the clip each way.
-    let (w0, w1) = (form.root / 2.0, form.half_width(e));
     let s_lo = s_start - lead - pitch;
     let s_hi = length + margin + lead + pitch;
     let turns = (s_hi - s_lo) / lead;
     for k in 0..form.starts {
         let s = s_lo + pitch * f64::from(k);
-        let corners: Vec<(f64, f64)> = if w0 > tol.confusion() {
-            vec![(-depth, s - w0), (e, s - w1), (e, s + w1), (-depth, s + w0)]
-        } else {
-            vec![(-depth, s), (e, s - w1), (e, s + w1)]
-        };
-        let profile = section.face(model, &corners, tol)?;
+        let pieces = groove_section(form, s - form.root / 2.0, e, tol);
+        let profile = section.rounded_face(model, &pieces, tol)?;
         let screw = Axis {
             location: section.start,
             direction: Direction::new(along, tol)?,

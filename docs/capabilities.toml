@@ -2904,9 +2904,10 @@ verdict = "partial"
 restriction = """Threads are cut on cylindrical and conical faces; on a \
 cone (a tapered pipe thread) the groove runs a conical helix, its floor \
 parallel to the cone and its depth and widths read square to the axis. \
-Other faces are refused by name. The section is a symmetric \
-trapezoid (crest, root, depth and one flank angle closing one pitch), so \
-rounded roots and buttress forms are not built. A thread longer than its \
+Other faces are refused by name. The section is a trapezoid whose \
+two flanks may lean differently (a buttress form), its floor optionally \
+rounded into the flanks by tangent arcs (a rounded root); the crest is \
+left flat, a rounded crest not built. A thread longer than its \
 face is refused rather than run on into the neighbouring faces."""
 symbols = [
     "ogeom_offset::make_thread", "ogeom_offset::ThreadForm",
@@ -2921,6 +2922,8 @@ tests = [
     "crates/ogeom/tests/facade/make_thread.rs::a_thread_against_a_shoulder_ends_in_its_plane",
     "crates/ogeom/tests/facade/make_thread.rs::a_tapered_thread_over_a_frustum_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_tapered_internal_thread_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_buttress_thread_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_root_thread_measures_its_closed_form_and_is_smooth",
 ]
 
 [[capability]]
