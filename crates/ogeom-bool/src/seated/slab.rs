@@ -1,5 +1,5 @@
-//! A union with slabs that sit on planar or cylindrical faces of the
-//! solid, or a cut by slabs sunk into it from them, made by taking out the
+//! A union with slabs that sit on planar, cylindrical or conical faces of
+//! the solid, or a cut by slabs sunk into it from them, made by taking out the
 //! faces they cover rather than by the general fuse.
 //!
 //! A slab is a solid swept from a face along that face's normal: a base
@@ -17,11 +17,14 @@
 //! here. With `n` the outward normal of `F`, `g` the height over `F`'s
 //! surface along it (over a plane, the height above it; over a cylinder,
 //! the distance from its axis less its radius, counted away from the axis
-//! where `F` faces away from it), and `s` the side the slab lies on (`+1`
-//! standing, `-1` sunk):
+//! where `F` faces away from it; over a cone of half angle `a`, the
+//! distance from the cone's line in the half plane through the axis, read
+//! as [`level`] states), and `s` the side the slab lies on (`+1` standing,
+//! `-1` sunk):
 //!
 //! - The far face lies on the surface at `g = s h` facing `s n`: a parallel
-//!   plane, or a cylinder about the same axis. `h` is past the reach the
+//!   plane, a cylinder about the same axis, or a cone about the same axis
+//!   leaning the same way, its face on the nappe away from the apex. `h` is past the reach the
 //!   boolean welds. Every other face but the base is a wall of four edges:
 //!   an edge of the base, an edge of the far face, and two straight risers
 //!   from a vertex `p` of the base to the point `s h n(p)` from it. Over a
@@ -32,12 +35,16 @@
 //!   scaling about the axis that carries the cylinder to the far one: a net
 //!   fitted to points on the base's edge and the same points moved along
 //!   `n` keeps that relation, a fit being linear in its points and keeping
-//!   a point that stands still. Each wall is then its first row swept along
+//!   a point that stands still. Over a cone it is a net of two rows, linear
+//!   across with the weights of each column equal, one row a curve on the
+//!   cone and the other that curve moved by `s h n`, which [`cone_swept`]
+//!   proves from polynomial identities on the rows' Bezier coefficients
+//!   within the confusion distance. Each wall is then its first row swept along
 //!   `n` to the far surface: a plane through `n` meets two parallel planes
 //!   in two lines, a cylinder about `n` in two arcs, the net over a plane
-//!   is a curve moved along `n`, and the net over a cylinder holds, at each
-//!   parameter along it, the segment from its first row's point away from
-//!   the axis. The first row is the base's edge within the tolerance the
+//!   is a curve moved along `n`, and the net over a cylinder or a cone
+//!   holds, at each parameter along it, the segment from its first row's
+//!   point along the normal there. The first row is the base's edge within the tolerance the
 //!   edge states, so the slab is the region between `g = 0` and `g = s h`
 //!   over `F`, every description within the tolerance it states.
 //! - Every face of the solid but `F` stands clear of the slab past the
@@ -45,25 +52,38 @@
 //!   off that surface may share no vertex with `F`, and stands clear by its
 //!   box, or lies beyond the slab across `g`: over a plane, its box on the
 //!   other side of the plane from the slab; over a cylinder, on a cylinder
-//!   about the same axis whose radius is past the slab's. `g` changes no
-//!   more than a point moves, so either way it is farther than the reach.
+//!   about the same axis whose radius is past the slab's; over a cone, on
+//!   the far nappe of a cone about the same axis leaning the same way whose
+//!   level is past the slab's. `g` changes no more than a point moves, so
+//!   either way it is farther than the reach.
 //!   A face on the surface meets the region only where it meets `F` within
 //!   the surface, which two faces of a solid do only along their shared
 //!   boundary; each of its edges `F` does not share stands clear by its
 //!   box, so it comes within reach of the region nowhere else. Over a
-//!   cylinder that box is farther by a factor: from a point of the face
-//!   within reach `r` of the region to the foot on the cylinder of the
-//!   region's point nearest it is at most `r` times the root of the radius
-//!   over the slab's inner radius, and a path along the cylinder between
-//!   them at most a quarter turn's arc over its chord longer.
+//!   cylinder or a cone that box is farther by a factor: from a point `q`
+//!   of the face within reach `r` of a point `p` of the region to the foot
+//!   `p'` of `p` is at most `r` times the root of `F`'s greatest radius over
+//!   the slab's inner radius. Turned about the axis into the half plane of
+//!   `p`, `q` lies on the surface's line there, onto which `p'` is `p`'s
+//!   nearest point, so no farther from `p'` than from `p` in that plane; the
+//!   part of the distance across the half planes grows with the product of
+//!   the two radii, by `rho(p') / rho(p)`. A path along the surface between
+//!   `p'` and `q` is at most a quarter turn's arc over its chord longer: on
+//!   a cone, the surface unrolled flat, the straight line between them
+//!   turns by the sine of the half angle times their angle apart, at most
+//!   half a turn, and its length over the chord is at most that of a
+//!   circle's arc.
+//!   Only a face on the same cone, its axis, reference circle and lean equal
+//!   to the bit, is read on a cone's surface; one on another cone near it is
+//!   read off it.
 //! - Slabs stand apart from each other past that reach, each on a face of
 //!   its own: by their boxes, or, for two on one surface, by their walls'
 //!   boxes, two such slabs coming nearest each other on their walls.
 //!
-//! The boxes are sound. Over a cylinder an edge lying on it is boxed from
-//! its pcurve's chart window lifted to the cylinder, the base and the far
-//! face from their edges' pcurves (each coordinate is linear along the
-//! axis at each angle, so it is greatest and least on the face's
+//! The boxes are sound. Over a cylinder or a cone an edge lying on it is
+//! boxed from its pcurve's chart window lifted to the surface, the base
+//! and the far face from their edges' pcurves (each coordinate is linear
+//! along the axis at each angle, so it is greatest and least on the face's
 //! boundary), and a wall by its net's control points, which hold it.
 //!
 //! The region's inside then meets no face of the solid. Beside `F` the
@@ -94,13 +114,16 @@ use ogeom_geom::{Curve2d as _, Curve3d as _, PlanarCurve, SurfaceGeometry};
 use ogeom_math::{Aabb, Point, Vector};
 use ogeom_topo::{EdgeRepr, Model, NodeData, Orientation, Shape, ShapeType, TShapeId};
 
-use super::{Copies, Lies, Solid, curve_of, cylinder_lies, lumps, plane_of, read_solid, vertex_at};
+use super::{
+    Copies, Lies, Solid, cone_lies, curve_of, cylinder_lies, lumps, plane_of, read_solid, vertex_at,
+};
 
 /// A slab read on a face of the solid: the slab, the face it stands on or
 /// is sunk from and the surface that face lies on, its base, its far face
 /// and depth, the least distance from the axis its region reaches on a
-/// cylinder (infinite on a plane), and each edge and vertex of the base
-/// with the one of the face it copies.
+/// cylinder or a cone (infinite on a plane) and the greatest its host face
+/// reaches, and each edge and vertex of the base with the one of the face
+/// it copies.
 struct Slab {
     lump: Shape,
     host: usize,
@@ -109,6 +132,7 @@ struct Slab {
     far: Shape,
     depth: f64,
     inner: f64,
+    outer: f64,
     edges: Vec<(Shape, Shape)>,
     vertices: Vec<(Shape, Shape)>,
 }
@@ -763,13 +787,13 @@ fn surface_of<'m>(model: &'m Model, face: &Shape) -> Option<&'m SurfaceGeometry>
     model.geometry().surface(data.surface)
 }
 
-/// The surface `face` lies on where it is a plane or a cylinder at no
-/// placement, facing the way the face does.
+/// The surface `face` lies on where it is a plane, a cylinder or a cone at
+/// no placement, facing the way the face does.
 fn lies_of(model: &Model, face: &Shape) -> Option<Lies> {
     if let Some((_, origin, outward)) = plane_of(model, face) {
         return Some(Lies::Plane { origin, outward });
     }
-    cylinder_lies(model, face)
+    cylinder_lies(model, face).or_else(|| cone_lies(model, face))
 }
 
 /// The part of `v` square to the unit `axis`.
@@ -777,8 +801,10 @@ fn square_to(v: Vector, axis: Vector) -> Vector {
     v - axis * v.dot(axis)
 }
 
-/// The outward normal of `lies` at the foot of `p`: a plane's own, or a
-/// cylinder's radial direction through `p`; `None` on a cylinder's axis.
+/// The outward normal of `lies` at the foot of `p`: a plane's own, a
+/// cylinder's radial direction through `p`, or a cone's normal in the half
+/// plane through its axis and `p`, which is the same along every line of
+/// that half plane square to the cone; `None` on the axis.
 fn normal_at(lies: Lies, p: Point) -> Option<Vector> {
     match lies {
         Lies::Plane { outward, .. } => Some(outward),
@@ -792,15 +818,35 @@ fn normal_at(lies: Lies, p: Point) -> Option<Vector> {
             let length = out.magnitude();
             (length > 0.0).then(|| out * (sense / length))
         }
+        Lies::Cone {
+            origin,
+            axis,
+            half,
+            sense,
+            ..
+        } => {
+            let out = square_to(p - origin, axis);
+            let length = out.magnitude();
+            let (sin, cos) = half.sin_cos();
+            (length > 0.0).then(|| (out * (cos / length) - axis * sin) * sense)
+        }
     }
 }
 
 /// Where `other` lies parallel to `lies` (a plane parallel to a plane
-/// within the confusion distance, or a cylinder about the same axis as a
-/// cylinder, its direction within the angular tolerance and a point of it
-/// within the confusion distance), the height of `other`'s surface over
-/// `lies`'s along its outward normal, and `+1` where it faces the way
-/// `lies` does, `-1` against it.
+/// within the confusion distance, a cylinder about the same axis as a
+/// cylinder, or a cone about the same axis as a cone leaning the same way,
+/// its direction and its lean within the angular tolerance and a point of
+/// its axis within the confusion distance), the height of `other`'s
+/// surface over `lies`'s along its outward normal, and `+1` where it faces
+/// the way `lies` does, `-1` against it.
+///
+/// Over a cone of half angle `a`, in each half plane through its axis, the
+/// height of a point at distance `rho` from the axis and `z` along it is
+/// `(rho - r0) cos(a) - z sin(a)` times the facing: its distance from the
+/// cone's line in that half plane, on the side its normal points to. Its
+/// level sets are the cones about the axis leaning by `a`, and it changes
+/// no more than a point moves.
 fn level(lies: Lies, other: Lies, tol: Tolerances) -> Option<(f64, f64)> {
     let eta = tol.confusion();
     match (lies, other) {
@@ -828,6 +874,33 @@ fn level(lies: Lies, other: Lies, tol: Tolerances) -> Option<(f64, f64)> {
         ) => (along.cross(axis).magnitude() <= tol.angular()
             && square_to(at - origin, axis).magnitude() <= eta)
             .then_some((sense * (own - radius), facing * sense)),
+        (
+            Lies::Cone {
+                origin,
+                axis,
+                radius,
+                half,
+                sense,
+            },
+            Lies::Cone {
+                origin: at,
+                axis: along,
+                radius: own,
+                half: lean,
+                sense: facing,
+            },
+        ) => {
+            // The other cone's line in each half plane, read along this
+            // axis: its axis may run the other way, turning its lean.
+            let turn = along.dot(axis).signum();
+            let shift = (at - origin).dot(axis);
+            let parallel = along.cross(axis).magnitude() <= tol.angular()
+                && square_to(at - origin, axis).magnitude() <= eta
+                && (turn * lean - half).abs() <= tol.angular();
+            // Where the other cone's line meets this frame's level.
+            let rho = own - turn * lean.tan() * shift;
+            parallel.then_some((sense * (rho - radius) * half.cos(), facing * sense))
+        }
         _ => None,
     }
 }
@@ -875,6 +948,25 @@ fn drift(lies: Lies, other: Lies, face_box: &Aabb) -> f64 {
                 + square_to(at - origin, axis).magnitude()
                 + along.cross(axis).magnitude() * far(at)
         }
+        // A cone stands off another wherever their axes or leans part, so
+        // only the same cone, its axis, reference circle and lean equal to
+        // the bit, is read as one surface.
+        (
+            Lies::Cone {
+                origin,
+                axis,
+                radius,
+                half,
+                ..
+            },
+            Lies::Cone {
+                origin: at,
+                axis: along,
+                radius: own,
+                half: lean,
+                ..
+            },
+        ) if origin == at && axis == along && radius == own && half == lean => 0.0,
         _ => f64::INFINITY,
     }
 }
@@ -951,12 +1043,29 @@ fn read_slab(
         return Ok(None);
     }
     // A sunk slab's far face on a cylinder facing away from the axis lies
-    // inside it, and stands off the axis.
-    let inner = match lies {
-        Lies::Plane { .. } => f64::INFINITY,
-        Lies::Cylinder { radius, sense, .. } => radius.min(radius + sense * side * h),
+    // inside it, and stands off the axis. Over a cone the region's points
+    // stand off the axis by their foot's radius, moved by `side h` along
+    // the normal, whose part away from the axis is `cos(a)` times the
+    // facing; the foot's radius is linear along the axis, so least and
+    // greatest at the ends of the host's chart window.
+    let (inner, outer) = match lies {
+        Lies::Plane { .. } => (f64::INFINITY, f64::INFINITY),
+        Lies::Cylinder { radius, sense, .. } => (radius.min(radius + sense * side * h), radius),
+        Lies::Cone { half, sense, .. } => {
+            let Some((least, most)) = cone_radii(model, &solid.faces[host], tol) else {
+                return Ok(None);
+            };
+            (least + (sense * side * h).min(0.0) * half.cos(), most)
+        }
     };
     if inner <= eta {
+        return Ok(None);
+    }
+    // A far face on a cone lies on its nappe away from the slab's apex,
+    // where the height over the host is its level.
+    if matches!(lies, Lies::Cone { .. })
+        && cone_radii(model, &own.faces[t], tol).is_none_or(|(least, _)| least <= eta)
+    {
         return Ok(None);
     }
     let far_edges: FastSet<TShapeId> = own.loops[t]
@@ -993,7 +1102,7 @@ fn read_slab(
         if (low, high, risers) != (1, 1, 2) {
             return Ok(None);
         }
-        if !swept(surface_of(model, &own.faces[j]), lies, side * h, eta) {
+        if !swept(surface_of(model, &own.faces[j]), lies, side * h, tol) {
             return Ok(None);
         }
     }
@@ -1007,6 +1116,7 @@ fn read_slab(
         far: own.faces[t].clone(),
         depth: h,
         inner,
+        outer,
         edges,
         vertices,
     }))
@@ -1136,8 +1246,13 @@ fn is_riser(
 /// moved points at the same parameters keeps, as a fit is linear in the
 /// points it is fitted to and keeps a point that stands still. The net's
 /// points then each lie on the line from the axis through its point of the
-/// first row, square to the axis.
-fn swept(surface: Option<&SurfaceGeometry>, lies: Lies, rise: f64, eta: f64) -> bool {
+/// first row, square to the axis. Over a cone, it is a net as
+/// [`cone_swept`] reads it.
+fn swept(surface: Option<&SurfaceGeometry>, lies: Lies, rise: f64, tol: Tolerances) -> bool {
+    let eta = tol.confusion();
+    if let (Some(SurfaceGeometry::BSpline(net)), Lies::Cone { .. }) = (surface, lies) {
+        return cone_swept(net, lies, rise, tol);
+    }
     let moved = |p: Point| -> (Point, bool) {
         match lies {
             Lies::Plane { origin, outward } => {
@@ -1153,6 +1268,7 @@ fn swept(surface: Option<&SurfaceGeometry>, lies: Lies, rise: f64, eta: f64) -> 
                 let out = square_to(p - origin, axis);
                 (p + out * (ratio - 1.0), true)
             }
+            Lies::Cone { .. } => (p, false),
         }
     };
     match (surface, lies) {
@@ -1214,6 +1330,172 @@ fn swept(surface: Option<&SurfaceGeometry>, lies: Lies, rise: f64, eta: f64) -> 
     }
 }
 
+/// The relative rounding a coefficient [`cone_swept`] forms may take: far
+/// over the few dozen roundings, each within the unit roundoff of the
+/// coefficient's size, that cutting a row into Bezier segments, forming its
+/// products and adding them take.
+const ROUNDING: f64 = 1e-12;
+
+/// Whether `net` is swept along the normal of the cone `lies` by `rise`:
+/// a net of two rows linear across, the two control points of each column
+/// of equal weight, one row `P` holding a curve on the cone and the other
+/// `Q` it moved by `rise` along the cone's outward normal at each of its
+/// points, both within `eta` (the confusion distance) once taken together.
+///
+/// The net's point at `(t, w)` is then `P(t) + w (Q(t) - P(t))`, the
+/// columns' weights being equal. With `W` the rows' weight, `A` a row's
+/// homogeneous point less the cone's origin times `W`, `Z` its part along
+/// the axis `z` and `A'` its part square to it, `D` the second row's
+/// homogeneous point less the first's, `R = r0 W + tan(a) Z` (the radius at
+/// that height times `W`), and `k` the rise times the facing, the checks
+/// are the polynomials
+///
+/// - `E1 = |A'|^2 - R^2`,
+/// - `E2 = R D' - k cos(a) W A'`,
+/// - `E3 = D.z + k sin(a) W`,
+///
+/// each read on its Bernstein coefficients over every Bezier segment of the
+/// rows, which bound it, the basis being positive and summing to one. With
+/// `W >= w` and `R >= r` there, `r > 0`, `rho` the distance of `P(t)` from
+/// the axis and `rho - radius = E1 / (W^2 (rho + radius))`, `P(t)` stands
+/// off the cone by at most `d1 = e1 / (w r)`; and since the cone's natural
+/// normal at a point is `cos(a) e - sin(a) z` with `e` its direction from
+/// the axis, `Q(t) - P(t) - k n` is at most `d2 = sqrt(3) e2 / (w r) + |k|
+/// d1 W_max / r + e3 / w`. The foot of `P(t)` on the cone lies in the half
+/// plane through the axis and `P(t)` where `d1 < r / W_max`, with the same
+/// normal, so each point of the net lies within `d1 + d2` of the segment
+/// from that foot along `k n`, which the check holds within `eta`.
+fn cone_swept(net: &ogeom_geom::BSplineSurface, lies: Lies, rise: f64, tol: Tolerances) -> bool {
+    let Lies::Cone {
+        origin,
+        axis,
+        radius,
+        half,
+        sense,
+    } = lies
+    else {
+        return false;
+    };
+    let grid = net.grid();
+    let (knots, count, pick): (_, usize, &dyn Fn(usize, usize) -> Option<_>) =
+        if net.v_knots().degree() == 1 && grid.v_count() == 2 {
+            (net.u_knots(), grid.u_count(), &|i, row| grid.get(i, row))
+        } else if net.u_knots().degree() == 1 && grid.u_count() == 2 {
+            (net.v_knots(), grid.v_count(), &|i, row| grid.get(row, i))
+        } else {
+            return false;
+        };
+    let k = sense * rise;
+    let (sin, cos) = half.sin_cos();
+    let slope = half.tan();
+    let reads = |on: usize| -> Option<(Vec<f64>, Vec<Vector>, Vec<Vector>)> {
+        let (mut weights, mut points, mut moves) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..count {
+            let (p, q) = (pick(i, on)?, pick(i, 1 - on)?);
+            if p.weight != q.weight || p.weight <= 0.0 {
+                return None;
+            }
+            let w = p.weight;
+            weights.push(w);
+            points.push((p.scaled - Point::ORIGIN) - (origin - Point::ORIGIN) * w);
+            moves.push(q.scaled - p.scaled);
+        }
+        Some((weights, points, moves))
+    };
+    [0, 1].into_iter().any(|on| {
+        reads(on).is_some_and(|(weights, points, moves)| {
+            cone_bounds(
+                knots,
+                (&weights, &points, &moves),
+                axis,
+                (radius, slope, sin, cos, k),
+                tol,
+            )
+            .is_some_and(|(d1, d2, least)| d1 < least && d1 + d2 <= tol.confusion())
+        })
+    })
+}
+
+/// The bounds `(d1, d2, r / W_max)` [`cone_swept`] reads from the rows'
+/// weights, homogeneous points less the origin and moves; `None` where a
+/// row does not cut into segments or `W` or `R` is not positive.
+#[allow(clippy::type_complexity, reason = "the rows and the cone read")]
+fn cone_bounds(
+    knots: &ogeom_math::KnotVector,
+    (weights, points, moves): (&[f64], &[Vector], &[Vector]),
+    axis: Vector,
+    (radius, slope, sin, cos, k): (f64, f64, f64, f64, f64),
+    tol: Tolerances,
+) -> Option<(f64, f64, f64)> {
+    use ogeom_math::bspline::{bezier_product, to_bezier_segments};
+    let cut_w = to_bezier_segments(knots, weights, tol).ok()?;
+    let cut_a = to_bezier_segments(knots, points, tol).ok()?;
+    let cut_d = to_bezier_segments(knots, moves, tol).ok()?;
+    let largest = |f: &[f64]| f.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    // A product's coefficients and the rounding they may carry.
+    let times = |f: &[f64], g: &[f64]| (bezier_product(f, g), ROUNDING * largest(f) * largest(g));
+    let (mut least_w, mut most_w, mut least_r) = (f64::INFINITY, 0.0_f64, f64::INFINITY);
+    let (mut e1, mut e2, mut e3) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for ((w, a), d) in cut_w.iter().zip(&cut_a).zip(&cut_d) {
+        let (w, a, d) = (&w.1, &a.1, &d.1);
+        let along = |v: &[Vector]| -> Vec<f64> { v.iter().map(|x| x.dot(axis)).collect() };
+        let square = |v: &[Vector], c: usize| -> Vec<f64> {
+            v.iter()
+                .map(|x| (*x - axis * x.dot(axis)).to_array()[c])
+                .collect()
+        };
+        let (z, dz) = (along(a), along(d));
+        let r: Vec<f64> = w
+            .iter()
+            .zip(&z)
+            .map(|(w, z)| radius.mul_add(*w, slope * z))
+            .collect();
+        for (w, r) in w.iter().zip(&r) {
+            if !(*w > 0.0 && *r > 0.0) {
+                return None;
+            }
+            least_w = least_w.min(*w);
+            most_w = most_w.max(*w);
+            least_r = least_r.min(*r);
+        }
+        let (rr, slack_r) = times(&r, &r);
+        let mut first: Vec<f64> = rr.iter().map(|x| -x).collect();
+        let mut slack1 = slack_r;
+        for c in 0..3 {
+            let (ac, dc) = (square(a, c), square(d, c));
+            let (aa, slack_a) = times(&ac, &ac);
+            for (f, x) in first.iter_mut().zip(&aa) {
+                *f += x;
+            }
+            slack1 += slack_a;
+            let (rd, slack_rd) = times(&r, &dc);
+            let (wa, slack_wa) = times(w, &ac);
+            let slack = slack_rd + (k * cos).abs() * slack_wa;
+            let worst = rd
+                .iter()
+                .zip(&wa)
+                .map(|(x, y)| (x - k * cos * y).abs())
+                .fold(0.0_f64, f64::max);
+            e2 = e2.max(worst + slack);
+        }
+        e1 = e1.max(largest(&first) + slack1);
+        let slack3 = ROUNDING * (largest(&dz) + (k * sin).abs() * largest(w));
+        let worst3 = dz
+            .iter()
+            .zip(w)
+            .map(|(x, w)| (k * sin).mul_add(*w, *x).abs())
+            .fold(0.0_f64, f64::max);
+        e3 = e3.max(worst3 + slack3);
+    }
+    if !(least_w.is_finite() && least_r.is_finite()) {
+        return None;
+    }
+    let d1 = e1 / (least_w * least_r);
+    let d2 =
+        3.0_f64.sqrt() * e2 / (least_w * least_r) + k.abs() * d1 * most_w / least_r + e3 / least_w;
+    Some((d1, d2, least_r / most_w))
+}
+
 /// Whether every face of the solid but `slab`'s own stands clear of the
 /// slab, which lies on side `side` of that face, as the module states,
 /// `reach` past both their tolerances.
@@ -1229,18 +1511,18 @@ fn clear(
     let lies = slab.lies;
     // How far a face on the host's surface may come along it toward the
     // slab for every point of it `reach` from the slab: on a plane, as far;
-    // on a cylinder, a path along it from the foot of a point of the slab
-    // to a point within `reach` of it, the longer by the ratio of the
-    // radius to the slab's inner radius, under its root, and by at most a
-    // quarter turn's arc over its chord.
+    // on a cylinder or a cone, a path along it from the foot of a point of
+    // the slab to a point within `reach` of it, the longer by the ratio of
+    // the greatest radius of the host face to the slab's inner radius,
+    // under its root, and by at most a quarter turn's arc over its chord.
     let spread = match lies {
         Lies::Plane { .. } => 1.0,
-        Lies::Cylinder { radius, .. } => {
+        Lies::Cylinder { .. } | Lies::Cone { .. } => {
             let inner = slab.inner - reach;
             if inner <= 0.0 {
                 return Ok(false);
             }
-            core::f64::consts::FRAC_PI_2 * (radius / inner).sqrt()
+            core::f64::consts::FRAC_PI_2 * (slab.outer / inner).max(1.0).sqrt()
         }
     };
     let host_vertices: FastSet<TShapeId> = slab.vertices.iter().map(|(_, v)| v.node()).collect();
@@ -1301,8 +1583,11 @@ fn clear(
 /// its box `face_box` farther than `reach` on the side the slab is not on,
 /// the height over a plane being linear and so greatest over a box at a
 /// corner; for a cylinder, `face` on a cylinder about the same axis whose
-/// radius stands farther than `reach` from every radius the slab reaches.
-/// Each measure moves no more than a point does.
+/// radius stands farther than `reach` from every radius the slab reaches;
+/// for a cone, `face` on the nappe away from the apex of a cone about the
+/// same axis leaning the same way, its level farther than `reach` from
+/// every level the slab reaches. Each measure moves no more than a point
+/// does.
 fn beyond(
     model: &Model,
     face: &Shape,
@@ -1322,9 +1607,14 @@ fn beyond(
                 .fold(f64::NEG_INFINITY, f64::max);
             toward < -reach
         }
-        Lies::Cylinder { .. } => lies_of(model, face)
-            .and_then(|other| level(lies, other, tol))
-            .is_some_and(|(at, _)| at < rise.min(0.0) - reach || at > rise.max(0.0) + reach),
+        Lies::Cylinder { .. } | Lies::Cone { .. } => {
+            let nappe = !matches!(lies, Lies::Cone { .. })
+                || cone_radii(model, face, tol).is_some_and(|(least, _)| least > 0.0);
+            nappe
+                && lies_of(model, face)
+                    .and_then(|other| level(lies, other, tol))
+                    .is_some_and(|(at, _)| at < rise.min(0.0) - reach || at > rise.max(0.0) + reach)
+        }
     }
 }
 
@@ -1344,8 +1634,9 @@ fn beyond(
 /// Otherwise, were the foot of `p` inside `F1`, `p` would lie inside `R1`,
 /// where moving it toward `q` brings it nearer, or on its base or far face,
 /// a level set of `g` near it. There `q` lies on the normal through `p` of
-/// that level set: square to a plane, or on a cylinder the line from the
-/// axis through `p`. Along it the foot stays that of `p`, inside `F1`, but
+/// that level set: square to a plane, on a cylinder the line from the axis
+/// through `p`, or on a cone the line square to it in the half plane
+/// through its axis and `p`. Along it the foot stays that of `p`, inside `F1`, but
 /// past the axis, where `q` is farther than `p` stands from the axis. So
 /// the regions stand at least as far apart as their walls, or than the
 /// least distance either stands from the axis. Each wall lies in its box
@@ -1459,13 +1750,13 @@ fn span_boxes(net: &ogeom_geom::BSplineSurface) -> Option<Vec<Aabb>> {
     Some(boxes)
 }
 
-/// A box holding the slab: its own conservative box, and on a cylinder
-/// the box of its faces' chart boxes and its walls' nets, widened by
+/// A box holding the slab: its own conservative box, and on a cylinder or a
+/// cone the box of its faces' chart boxes and its walls' nets, widened by
 /// `stated`. A solid lies within the box of its faces; a face on a
-/// cylinder within the box of its edges' pcurves lifted to it, every
-/// coordinate in space being linear along the axis at each angle, so that
-/// over each line of the face along the axis it is greatest and least at
-/// the face's boundary; and a net within the hull of its control points.
+/// cylinder or a cone within the box of its edges' pcurves lifted to it,
+/// every coordinate in space being linear along the axis at each angle, so
+/// that over each line of the face along the axis it is greatest and least
+/// at the face's boundary; and a net within the hull of its control points.
 fn slab_bounds(model: &Model, slab: &Slab, stated: f64, tol: Tolerances) -> OgeomResult<Aabb> {
     let own = ogeom_algo::shape_bounds(model, &slab.lump, tol)?;
     if matches!(slab.lies, Lies::Plane { .. }) {
@@ -1474,7 +1765,9 @@ fn slab_bounds(model: &Model, slab: &Slab, stated: f64, tol: Tolerances) -> Ogeo
     let mut bound = Aabb::EMPTY;
     for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
         let found = match surface_of(model, &face) {
-            Some(SurfaceGeometry::Cylinder(_)) => cylinder_face_bounds(model, &face, tol),
+            Some(SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_)) => {
+                face_bounds(model, &face, tol)
+            }
             Some(SurfaceGeometry::BSpline(net)) => net_bounds(net),
             _ => None,
         };
@@ -1488,34 +1781,72 @@ fn slab_bounds(model: &Model, slab: &Slab, stated: f64, tol: Tolerances) -> Ogeo
 }
 
 /// A box holding an edge: its conservative box, and where its curve is a
-/// pcurve on a cylinder, the box of that pcurve's chart window lifted to
-/// it, widened by the edge's tolerance.
+/// pcurve on a cylinder or a cone, the box of that pcurve's chart window
+/// lifted to it, widened by the edge's tolerance.
 fn edge_bounds(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Aabb> {
     let own = ogeom_algo::shape_bounds(model, edge, tol)?;
     let Some((ogeom_geom::Curve::OnSurface(on), range, widened)) = curve_of(model, edge) else {
         return Ok(own);
     };
-    let SurfaceGeometry::Cylinder(cylinder) = on.surface() else {
-        return Ok(own);
-    };
-    let cylinder = cylinder.cylinder();
     let Some(window) = chart_window(on.pcurve(), range, tol) else {
         return Ok(own);
     };
-    let radius = cylinder.radius();
-    Ok(own.intersection(&sector_bounds(&cylinder, (radius, radius), window).expanded(widened)))
+    let Some(lifted) = window_bounds(on.surface(), window) else {
+        return Ok(own);
+    };
+    Ok(own.intersection(&lifted.expanded(widened)))
 }
 
-/// The box of a face on a cylinder at no placement from its edges' pcurves
+/// The box of the chart window `window` of a cylinder or a cone lifted to
+/// it; `None` on another surface. The radius is linear along the axis, so
+/// the window lies between the radii at its ends.
+fn window_bounds(surface: &SurfaceGeometry, window: ((f64, f64), (f64, f64))) -> Option<Aabb> {
+    match surface {
+        SurfaceGeometry::Cylinder(cylinder) => {
+            let cylinder = cylinder.cylinder();
+            let radius = cylinder.radius();
+            Some(sector_bounds(&cylinder.frame(), (radius, radius), window))
+        }
+        SurfaceGeometry::Cone(cone) => {
+            let cone = cone.cone();
+            let (v0, v1) = window.1;
+            Some(sector_bounds(
+                &cone.frame(),
+                (cone.radius_at(v0), cone.radius_at(v1)),
+                window,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The box of a face on a cylinder or a cone at no placement from its
+/// edges' pcurves on its surface; `None` where an edge has none there, or
+/// is a seam.
+fn face_bounds(model: &Model, face: &Shape, tol: Tolerances) -> Option<Aabb> {
+    window_bounds(surface_of(model, face)?, face_window(model, face, tol)?)
+}
+
+/// The least and greatest radius a face on a cone at no placement reaches,
+/// read at the ends of its chart window; `None` off a cone or where the
+/// window is not read.
+fn cone_radii(model: &Model, face: &Shape, tol: Tolerances) -> Option<(f64, f64)> {
+    let Some(SurfaceGeometry::Cone(cone)) = surface_of(model, face) else {
+        return None;
+    };
+    let cone = cone.cone();
+    let (_, (v0, v1)) = face_window(model, face, tol)?;
+    let (a, b) = (cone.radius_at(v0), cone.radius_at(v1));
+    Some((a.min(b), a.max(b)))
+}
+
+/// The chart window a face at no placement covers, from its edges' pcurves
 /// on its surface; `None` where an edge has none there, or is a seam.
-fn cylinder_face_bounds(model: &Model, face: &Shape, tol: Tolerances) -> Option<Aabb> {
+fn face_window(model: &Model, face: &Shape, tol: Tolerances) -> Option<((f64, f64), (f64, f64))> {
     let NodeData::Face(data) = model.node(face)?.data() else {
         return None;
     };
-    let Some(SurfaceGeometry::Cylinder(surface)) = surface_of(model, face) else {
-        return None;
-    };
-    let cylinder = surface.cylinder();
+    surface_of(model, face)?;
     let mut window: Option<((f64, f64), (f64, f64))> = None;
     for wire in model.node(face)?.children() {
         for edge in model.node(wire)?.children() {
@@ -1543,8 +1874,7 @@ fn cylinder_face_bounds(model: &Model, face: &Shape, tol: Tolerances) -> Option<
             });
         }
     }
-    let radius = cylinder.radius();
-    Some(sector_bounds(&cylinder, (radius, radius), window?))
+    window
 }
 
 /// The box of a B-spline net's control points, which hold it in their hull
@@ -1605,14 +1935,14 @@ fn chart_window(
     window.0.0.is_finite().then_some(window)
 }
 
-/// The box of the part of the space about `cylinder`'s axis between the
+/// The box of the part of the space about `frame`'s `z` axis between the
 /// radii `radii`, at the angles and heights of the chart window `window`:
 /// over each angle the coordinates are linear in the radius, and over each
 /// radius they are greatest and least at the window's ends or where the
 /// angle crosses an axis of the frame, so the box of those points is the
 /// part's in the frame, and that box carried into space holds it.
 fn sector_bounds(
-    cylinder: &ogeom_math::Cylinder,
+    frame: &ogeom_math::Frame,
     radii: (f64, f64),
     ((u0, u1), (v0, v1)): ((f64, f64), (f64, f64)),
 ) -> Aabb {
@@ -1627,7 +1957,6 @@ fn sector_bounds(
             k += 1.0;
         }
     }
-    let frame = cylinder.frame();
     let (x, y, z) = (frame.x().vector(), frame.y().vector(), frame.z().vector());
     let (mut low, mut high) = (
         (f64::INFINITY, f64::INFINITY),
@@ -1650,4 +1979,129 @@ fn sector_bounds(
         }
     }
     Aabb::of_points(&corners)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test code")]
+mod tests {
+    use ogeom_core::Tolerances;
+    use ogeom_geom::BSplineSurface;
+    use ogeom_math::{ControlGrid, KnotVector, Point, Vector, Weighted};
+
+    use super::{Lies, cone_swept};
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// The half angle of a cone narrowing by 10 over 40.
+    fn half() -> f64 {
+        (-10.0f64 / 40.0).atan()
+    }
+
+    /// A cone about `z` through the origin of radius 25 there, narrowing by
+    /// 10 over 40, facing `sense`.
+    fn cone(sense: f64) -> Lies {
+        Lies::Cone {
+            origin: Point::ORIGIN,
+            axis: Vector::Z,
+            radius: 25.0,
+            half: half(),
+            sense,
+        }
+    }
+
+    /// The cone's radius at height 10.
+    const R: f64 = 22.5;
+
+    /// A net of two rows: a quarter of the cone's parallel at height 10 as
+    /// a rational quadratic, each control point moved by `off`, and each
+    /// control point of it carried by `far`, the first row first unless
+    /// `swapped`.
+    fn net(off: Vector, far: impl Fn(usize, Point) -> Point, swapped: bool) -> BSplineSurface {
+        let near = [
+            (Point::new(R, 0.0, 10.0), 1.0),
+            (Point::new(R, R, 10.0), core::f64::consts::FRAC_1_SQRT_2),
+            (Point::new(0.0, R, 10.0), 1.0),
+        ];
+        let mut points = Vec::new();
+        for (i, (p, w)) in near.into_iter().enumerate() {
+            let q = far(i, p) + off;
+            let p = p + off;
+            let (a, b) = if swapped { (q, p) } else { (p, q) };
+            points.push(Weighted::new(a, w, T).unwrap());
+            points.push(Weighted::new(b, w, T).unwrap());
+        }
+        BSplineSurface::rational(
+            KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+            KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap(),
+            ControlGrid::new(points, 3, 2).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// A control point of the parallel moved by `k` along the cone's
+    /// natural normal `cos(a) e - sin(a) z`: the parallel scaled about the
+    /// axis to the radius `k cos(a)` out, and moved `k sin(a)` down it.
+    fn along_normal(k: f64) -> impl Fn(usize, Point) -> Point {
+        move |_, p| {
+            let ratio = k.mul_add(half().cos(), R) / R;
+            Point::new(p.x * ratio, p.y * ratio, k.mul_add(-half().sin(), p.z))
+        }
+    }
+
+    #[test]
+    fn a_net_holding_a_curve_on_a_cone_and_its_normal_move_reads_as_swept() {
+        let still = Vector::ZERO;
+        for swapped in [false, true] {
+            assert!(cone_swept(
+                &net(still, along_normal(1.5), swapped),
+                cone(1.0),
+                1.5,
+                T
+            ));
+        }
+        assert!(cone_swept(
+            &net(still, along_normal(-1.5), false),
+            cone(-1.0),
+            1.5,
+            T
+        ));
+        assert!(cone_swept(
+            &net(still, along_normal(-1.5), false),
+            cone(1.0),
+            -1.5,
+            T
+        ));
+    }
+
+    #[test]
+    fn a_net_off_the_cone_s_normal_sweep_does_not_read_as_swept() {
+        let still = Vector::ZERO;
+        let swept = |net: &BSplineSurface| cone_swept(net, cone(1.0), 1.5, T);
+        // The rise, or the facing, the net does not hold.
+        assert!(!cone_swept(
+            &net(still, along_normal(1.5), false),
+            cone(1.0),
+            1.4,
+            T
+        ));
+        assert!(!cone_swept(
+            &net(still, along_normal(1.5), false),
+            cone(-1.0),
+            1.5,
+            T
+        ));
+        // The second row moved by the normal at the arc's middle throughout.
+        let side = R * core::f64::consts::FRAC_1_SQRT_2;
+        let middle = Point::new(side, side, 10.0);
+        let moved = along_normal(1.5)(1, middle) - middle;
+        assert!(!swept(&net(still, |_, p| p + moved, false)));
+        // One control point of the second row moved by 1e-6.
+        let nudge = Vector::new(0.0, 0.0, 1e-6);
+        let nudged = |i: usize, p: Point| {
+            along_normal(1.5)(i, p) + if i == 1 { nudge } else { Vector::ZERO }
+        };
+        assert!(!swept(&net(still, nudged, false)));
+        // Both rows lifted 1e-6 up the axis, off the cone.
+        assert!(!swept(&net(nudge, along_normal(1.5), false)));
+    }
 }

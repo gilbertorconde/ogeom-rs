@@ -1,8 +1,8 @@
-//! Slabs thickened from pieces of a drum's wall, the pieces cut along
-//! curves wrapped onto it, and fused back on to the drum or sunk into it
-//! and cut away, are fused or cut by taking out the faces they cover,
-//! without the general fuse, to the solid and history the general fuse
-//! gives. Slabs on a cone's wall take the general fuse.
+//! Slabs thickened from pieces of a drum's or a cone's wall, the pieces cut
+//! along curves wrapped onto it, and fused back on to the solid or sunk
+//! into it and cut away, are fused or cut by taking out the faces they
+//! cover, without the general fuse, to the solid and history the general
+//! fuse gives.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{SheetMethod, SheetPlacement, SurfaceSheet, copied, make_cone, make_cylinder};
@@ -187,11 +187,24 @@ fn slabs_on_pieces_of_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
     assert_same(&seated, &general);
 }
 
-/// A slab whose piece reaches within 1e-7 of the drum's rim, a slab sunk
-/// past a tube's bore, and a slab on a cone's wall are left to the general
-/// boolean.
+/// Two slabs on a cone's wall, one holding a hole down to the cone, fuse
+/// standing on it and cut sunk into it without the general fuse gathering
+/// a face, to the volume, validity and history the general boolean gives.
 #[test]
-fn slabs_at_a_rim_past_a_bore_or_on_a_cone_take_the_general_boolean() {
+fn slabs_on_pieces_of_a_cone_s_wall_fuse_and_cut_as_the_general_boolean_does() {
+    let pair = [(-4.0, 0.0), (4.0, 0.0)];
+    let (seated, general, work) = both_ways(Wall::Cone, &pair, 1.0);
+    assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+    let (seated, general, work) = both_ways(Wall::Cone, &pair, -1.0);
+    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+}
+
+/// A slab whose piece reaches within 1e-7 of the drum's or the cone's rim,
+/// and a slab sunk past a tube's bore, are left to the general boolean.
+#[test]
+fn slabs_at_a_rim_or_past_a_bore_take_the_general_boolean() {
     let (_, _, work) = both_ways(
         Wall::Drum {
             bore: None,
@@ -210,15 +223,21 @@ fn slabs_at_a_rim_past_a_bore_or_on_a_cone_take_the_general_boolean() {
         -1.0,
     );
     assert_eq!(work.seated_cuts, 0);
-    let (_, _, work) = both_ways(Wall::Cone, &[(0.0, 0.0)], 1.0);
-    assert_eq!(work.seated_fills, 0);
+    // Up the cone's wall the sheet runs along its slant, half of it
+    // `sqrt(40^2 + 10^2) / 2` from the sheet's middle to the rim.
+    let rim = 1700.0f64.sqrt() / 2.0;
+    for thickness in [1.0, -1.0] {
+        let (_, _, work) = both_ways(Wall::Cone, &[(0.0, rim - 2.5 - 1e-7)], thickness);
+        assert_eq!(work.seated_fills + work.seated_cuts, 0, "{thickness}");
+    }
 }
 
-/// Fourteen slabs on a drum of radius 20, in two rows of seven, fuse and
-/// cut without the general fuse, to the solid and history it gives.
+/// Fourteen slabs on a drum of radius 20, and on a cone from radius 25 to
+/// 15, in two rows of seven, fuse and cut without the general fuse, to the
+/// solid and history it gives.
 #[test]
-#[ignore = "heavy: runs the general fuse and cut on fourteen slabs, about 5 s"]
-fn fourteen_slabs_on_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
+#[ignore = "heavy: runs the general fuse and cut on fourteen slabs twice, about 12 s"]
+fn fourteen_slabs_on_a_drum_s_or_a_cone_s_wall_fuse_and_cut_as_the_general_boolean_does() {
     let centres: Vec<(f64, f64)> = (0..7)
         .flat_map(|i| [-3.0, 3.0].map(|y| (6.0f64.mul_add(f64::from(i), -18.0), y)))
         .collect();
@@ -226,12 +245,14 @@ fn fourteen_slabs_on_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
         bore: None,
         seam: 0.0,
     };
-    let (seated, general, work) = both_ways(drum, &centres, 1.0);
-    assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
-    assert_same(&seated, &general);
-    let (seated, general, work) = both_ways(drum, &centres, -1.0);
-    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
-    assert_same(&seated, &general);
+    for wall in [drum, Wall::Cone] {
+        let (seated, general, work) = both_ways(wall, &centres, 1.0);
+        assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
+        assert_same(&seated, &general);
+        let (seated, general, work) = both_ways(wall, &centres, -1.0);
+        assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+        assert_same(&seated, &general);
+    }
 }
 
 /// Two slabs on a drum's wall whose boxes overlap at a corner no edge of
