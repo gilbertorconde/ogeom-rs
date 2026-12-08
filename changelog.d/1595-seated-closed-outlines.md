@@ -1,0 +1,5 @@
+- **Faster: `fuse_seated` and `cut_seated` with text holding an "o", or set close on a cylinder** (#1595).
+  - A slab on a face whose outline is one closed edge (an "o", a clamped spline closing on its own start) went through the general boolean. That edge is now cut at its middle, as the general boolean cuts it, on the face round the piece and on the slab's wall alike.
+  - Slabs whose boxes overlap (neighbouring letters a fraction of a millimetre apart) went through the general boolean too. Two slabs on one surface are now kept apart by their walls' boxes, a box per span of each wall.
+  - A face with a corner at a vertex wider than ten confusions is now recorded as modified, as the general boolean records it.
+  - Three words embossed or debossed on a box's top or on a cylinder now take 0.14 to 0.18 s rather than 5 to 7 s, with the general boolean's result and history.

@@ -1289,34 +1289,57 @@ pub(super) fn halved(
                 return Ok(None);
             }
             let edge = walked.edge.oriented(Orientation::Forward);
-            let Some((curve, range, own)) = curve_of(model, &edge) else {
-                return Ok(None);
-            };
             let Some((start, _)) = ogeom_algo::edge_vertices(model, &edge)? else {
                 return Ok(None);
             };
             let start = copies.vertex(model, &start)?;
-            let middle = f64::midpoint(range.0, range.1);
-            let mid = vertex_on(model, &curve, middle, own, tol)?;
-            let Some(cut) = cut_ring(
-                model,
-                &edge,
-                &[range.0, middle, range.1],
-                &[start, mid],
-                &|r| {
-                    matches!(
-                        r,
-                        EdgeRepr::Curve3d { .. } | EdgeRepr::PCurve { .. } | EdgeRepr::Seam { .. }
-                    )
-                },
-            )?
-            else {
+            let Some(cut) = halve(model, &edge, start, tol)? else {
                 return Ok(None);
             };
             halves.insert(id, cut);
         }
     }
     Ok(Some(halves))
+}
+
+/// The closed edge `edge`, forward, cut at the middle of its range as the
+/// general fuse cuts one holding a single vertex: its two halves, from
+/// `start` (the vertex the result holds for its own) to a new vertex at
+/// the middle and back, with its curve and its images on surfaces. Like
+/// the general fuse's pieces, a half claims no same parameter: the claim
+/// was read of the whole edge at its own samples.
+pub(super) fn halve(
+    model: &mut Model,
+    edge: &Shape,
+    start: Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<Shape>>> {
+    let Some((curve, range, own)) = curve_of(model, edge) else {
+        return Ok(None);
+    };
+    let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()).cloned() else {
+        return Ok(None);
+    };
+    let middle = f64::midpoint(range.0, range.1);
+    let mid = vertex_on(model, &curve, middle, own, tol)?;
+    let keep = |r: &EdgeRepr| {
+        matches!(
+            r,
+            EdgeRepr::Curve3d { .. } | EdgeRepr::PCurve { .. } | EdgeRepr::Seam { .. }
+        )
+    };
+    let mut out = Vec::with_capacity(2);
+    for (over, ends) in [
+        ((range.0, middle), [start.clone(), mid.clone()]),
+        ((middle, range.1), [mid, start]),
+    ] {
+        let Some(mut part) = piece(&data, range, over, &keep) else {
+            return Ok(None);
+        };
+        part.assert_same_parameter(false);
+        out.push(model.add_edge(part, &ends)?);
+    }
+    Ok(Some(out))
 }
 
 /// A ring's contacts in pieces and its meridian, on the vertices the result

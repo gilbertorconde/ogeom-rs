@@ -57,7 +57,8 @@
 //!   over the slab's inner radius, and a path along the cylinder between
 //!   them at most a quarter turn's arc over its chord longer.
 //! - Slabs stand apart from each other past that reach, each on a face of
-//!   its own.
+//!   its own: by their boxes, or, for two on one surface, by their walls'
+//!   boxes, two such slabs coming nearest each other on their walls.
 //!
 //! The boxes are sound. Over a cylinder an edge lying on it is boxed from
 //! its pcurve's chart window lifted to the cylinder, the base and the far
@@ -79,12 +80,15 @@
 //! other face copied (a cut's slab faces turned, and recorded as
 //! modified), each edge of `F` copied once with the images of the base's
 //! edge on its wall, and each closed edge of a face made again cut at its
-//! middle as the general fuse cuts one holding a single vertex, its faces
-//! recorded as modified, so the two record the same history.
+//! middle as the general fuse cuts one holding a single vertex (an edge of
+//! `F` once it holds the wall's images, its halves on both faces), its
+//! faces recorded as modified. A face with a corner at a junction the
+//! general fuse makes at a wide vertex is recorded as modified too, so the
+//! two record the same history.
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{FastMap, FastSet, OgeomResult, Tolerance, Tolerances};
-use ogeom_geom::{Curve2d as _, PlanarCurve, SurfaceGeometry};
+use ogeom_geom::{Curve2d as _, Curve3d as _, PlanarCurve, SurfaceGeometry};
 use ogeom_math::{Aabb, Point, Vector};
 use ogeom_topo::{EdgeRepr, Model, NodeData, Orientation, Shape, ShapeType, TShapeId};
 
@@ -92,8 +96,9 @@ use super::{Copies, Lies, Solid, curve_of, cylinder_lies, lumps, plane_of, read_
 
 /// A slab read on a face of the solid: the slab, the face it stands on or
 /// is sunk from and the surface that face lies on, its base, its far face
-/// and depth, and each edge and vertex of the base with the one of the face
-/// it copies.
+/// and depth, the least distance from the axis its region reaches on a
+/// cylinder (infinite on a plane), and each edge and vertex of the base
+/// with the one of the face it copies.
 struct Slab {
     lump: Shape,
     host: usize,
@@ -101,6 +106,7 @@ struct Slab {
     base: Shape,
     far: Shape,
     depth: f64,
+    inner: f64,
     edges: Vec<(Shape, Shape)>,
     vertices: Vec<(Shape, Shape)>,
 }
@@ -139,9 +145,22 @@ pub(super) fn slab_cut(
         boxes.push((slab_bounds(model, &slab, stated, tol)?, stated));
         slabs.push(slab);
     }
+    let mut walls: Vec<Option<Vec<Aabb>>> = vec![None; slabs.len()];
     for i in 0..boxes.len() {
         for j in i + 1..boxes.len() {
-            if boxes[i].0.distance_to_box(&boxes[j].0) <= weld + boxes[i].1 + boxes[j].1 {
+            let within = weld + boxes[i].1 + boxes[j].1;
+            if boxes[i].0.distance_to_box(&boxes[j].0) <= within
+                && !walls_apart(
+                    model,
+                    &solid,
+                    &slabs,
+                    &mut walls,
+                    (boxes[i].1, boxes[j].1),
+                    (i, j),
+                    within,
+                    tol,
+                )?
+            {
                 return Ok(None);
             }
         }
@@ -197,24 +216,19 @@ pub(super) fn slab_cut(
     }
     // Every closed edge of a face made again, cut at its middle as the
     // general fuse cuts one holding a single vertex. A slab's face of the
-    // solid holds none, its edges being copied whole.
-    for slab in &slabs {
-        for (_, held) in &slab.edges {
-            let Some((first, last)) = ogeom_algo::edge_vertices(model, held)? else {
-                return Ok(None);
-            };
-            if first.node() == last.node() {
-                return Ok(None);
-            }
-        }
-    }
+    // solid has its edges cut below, once each holds its base's images on
+    // the walls.
+    let held_edges: FastSet<TShapeId> = slabs
+        .iter()
+        .flat_map(|s| s.edges.iter().map(|(_, held)| held.node()))
+        .collect();
     let aside: Vec<bool> = solid
         .faces
         .iter()
         .map(|f| aside_a.contains(&f.node()))
         .collect();
-    let Some(halves) =
-        super::ring::halved(model, &solid, &aside, &FastSet::default(), &mut copies, tol)?
+    let Some(mut halves) =
+        super::ring::halved(model, &solid, &aside, &held_edges, &mut copies, tol)?
     else {
         return Ok(None);
     };
@@ -268,8 +282,52 @@ pub(super) fn slab_cut(
             let tolerance = data.tolerance;
             let copy = model.add_edge(data, &ends)?;
             model.widen(&copy, tolerance)?;
-            copies.edges.insert(held.node(), copy);
             standing.insert(own.node(), held.clone());
+            // A closed edge is cut as the general fuse cuts the one edge the
+            // face and the base's merge into, its halves on the walls too.
+            let Some((first, last)) = ogeom_algo::edge_vertices(model, held)? else {
+                return Ok(None);
+            };
+            if first.node() == last.node() {
+                let start = copies.vertex(model, &first)?;
+                let Some(parts) = super::ring::halve(model, &copy, start, tol)? else {
+                    return Ok(None);
+                };
+                halves.insert(own.node(), parts.clone());
+                halves.insert(held.node(), parts);
+            } else {
+                copies.edges.insert(held.node(), copy);
+            }
+        }
+        // Every other closed edge of a slab's face made again, cut as the
+        // solid's are; `None` where a face set aside keeps it whole.
+        for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
+            if face.node() == slab.base.node() || aside_b.contains(&face.node()) {
+                continue;
+            }
+            for wire in model.children_of(&face)? {
+                for edge in model.children_of(&wire)? {
+                    let id = edge.node();
+                    if halves.contains_key(&id) || standing.contains_key(&id) {
+                        continue;
+                    }
+                    let edge = edge.oriented(Orientation::Forward);
+                    let Some((first, last)) = ogeom_algo::edge_vertices(model, &edge)? else {
+                        return Ok(None);
+                    };
+                    if first.node() != last.node() {
+                        continue;
+                    }
+                    if copies.kept.contains(&id) {
+                        return Ok(None);
+                    }
+                    let start = copies.vertex(model, &first)?;
+                    let Some(parts) = super::ring::halve(model, &edge, start, tol)? else {
+                        return Ok(None);
+                    };
+                    halves.insert(id, parts);
+                }
+            }
         }
     }
     let gone: FastSet<TShapeId> = slabs
@@ -287,6 +345,20 @@ pub(super) fn slab_cut(
             every.push((face, sunk));
         }
     }
+    let aside_any = |f: &Shape| aside_a.contains(&f.node()) || aside_b.contains(&f.node());
+    let gathered: Vec<Shape> = every
+        .iter()
+        .filter(|(f, _)| !aside_any(f))
+        .map(|(f, _)| f.clone())
+        .collect();
+    let set_aside: Vec<Shape> = every
+        .iter()
+        .filter(|(f, _)| aside_any(f))
+        .map(|(f, _)| f.clone())
+        .collect();
+    let Some(junctions) = Junctions::of(model, &gathered, &set_aside, tol)? else {
+        return Ok(None);
+    };
     for (face, turned) in &every {
         if gone.contains(&face.node()) {
             history.delete(face);
@@ -332,9 +404,13 @@ pub(super) fn slab_cut(
             face.orientation()
         };
         let image = model.add_face(data, &wires)?.oriented(orientation);
-        // The general fuse records a face it turns, or whose closed edge it
-        // cuts, as modified, and one it keeps whole facing its way as copied.
-        if *turned || halved {
+        // The general fuse records a face it turns, whose closed edge it
+        // cuts, or with a corner at a junction, as modified, and one it keeps
+        // whole facing its way as copied.
+        let Some(at_junction) = junctions.holds(model, face, tol)? else {
+            return Ok(None);
+        };
+        if *turned || halved || at_junction {
             history.modify(face, image.clone());
         } else {
             history.copy(face, image.clone());
@@ -346,6 +422,122 @@ pub(super) fn slab_cut(
     history.modify(a, result.clone());
     history.modify(b, result.clone());
     Ok(Some(Built::new(result, history)))
+}
+
+/// The junctions the general fuse makes at the vertices of the faces it
+/// gathers: each end of each edge of such a face, as far as its vertex's
+/// tolerance reaches past the confusion distance, where that is more than
+/// ten confusions and no vertex the gathered faces share with faces set
+/// aside stands within it; merged as the general fuse merges them. The
+/// general fuse records a face whose corner stands at one as modified even
+/// where it keeps the face whole.
+struct Junctions {
+    list: Vec<crate::pieces::Junction>,
+    bins: crate::bins::Bins,
+}
+
+impl Junctions {
+    /// Those of `gathered`, beside the faces `aside`; `None` where an edge
+    /// or a vertex stands at a placement.
+    fn of(
+        model: &Model,
+        gathered: &[Shape],
+        aside: &[Shape],
+        tol: Tolerances,
+    ) -> OgeomResult<Option<Self>> {
+        let eta = tol.confusion();
+        let mut held: FastSet<TShapeId> = FastSet::default();
+        for face in gathered {
+            for edge in ogeom_topo::explore_unique(model, face, ShapeType::Edge)? {
+                held.insert(edge.node());
+            }
+        }
+        let mut kept: Vec<Point> = Vec::new();
+        for face in aside {
+            for edge in ogeom_topo::explore_unique(model, face, ShapeType::Edge)? {
+                if held.contains(&edge.node()) {
+                    for vertex in model.children_of(&edge)? {
+                        let Some((at, _)) = vertex_at(model, &vertex) else {
+                            return Ok(None);
+                        };
+                        kept.push(at);
+                    }
+                }
+            }
+        }
+        let mut list = Vec::new();
+        for face in gathered {
+            for wire in model.children_of(face)? {
+                for edge in model.children_of(&wire)? {
+                    let Some((curve, range, _)) =
+                        curve_of(model, &edge.oriented(Orientation::Forward))
+                    else {
+                        return Ok(None);
+                    };
+                    let (a, b) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
+                    let mut ends = [(a, eta), (b, eta)];
+                    for vertex in model.children_of(&edge)? {
+                        let Some((at, own)) = vertex_at(model, &vertex) else {
+                            return Ok(None);
+                        };
+                        let k = usize::from(at.distance(b) < at.distance(a));
+                        ends[k].1 = ends[k].1.max(own);
+                    }
+                    for (at, radius) in ends {
+                        if radius > eta * 10.0 && !kept.iter().any(|p| p.distance(at) <= radius) {
+                            list.push(crate::pieces::Junction {
+                                at,
+                                reach: radius,
+                                onto_vertex: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let list = crate::pieces::merge_junctions(list);
+        let mut bins = crate::bins::Bins::new(eta * 1e2);
+        for (index, j) in list.iter().enumerate() {
+            bins.insert(j.at, index);
+        }
+        Ok(Some(Self { list, bins }))
+    }
+
+    /// Whether a corner of `face` stands at a junction as the general fuse
+    /// reads one, within the junction's reach and a floor of its own
+    /// between a hundred confusions and three times the widest tolerance it
+    /// takes as honest: `Some(true)` within the least floor, `Some(false)`
+    /// past the greatest, `None` between, or where a vertex stands at a
+    /// placement.
+    fn holds(&self, model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<bool>> {
+        if self.list.is_empty() {
+            return Ok(Some(false));
+        }
+        let least = tol.confusion() * 1e2;
+        let most = least.max(3.0 * crate::sections::honest(f64::INFINITY, tol));
+        let widest = self.list.iter().map(|j| j.reach).fold(0.0_f64, f64::max);
+        let mut near = Vec::new();
+        let mut doubt = false;
+        for vertex in ogeom_topo::explore_unique(model, face, ShapeType::Vertex)? {
+            let Some((at, _)) = vertex_at(model, &vertex) else {
+                return Ok(None);
+            };
+            let candidates: Vec<usize> = if self.bins.near_into(at, widest + most, &mut near) {
+                near.clone()
+            } else {
+                (0..self.list.len()).collect()
+            };
+            for i in candidates {
+                let j = &self.list[i];
+                let apart = j.at.distance(at);
+                if apart <= j.reach + least {
+                    return Ok(Some(true));
+                }
+                doubt |= apart <= j.reach + most;
+            }
+        }
+        Ok((!doubt).then_some(false))
+    }
 }
 
 /// An edge as the result holds it, forward, its vertices taken for the
@@ -595,9 +787,11 @@ fn read_slab(
     }
     // A sunk slab's far face on a cylinder facing away from the axis lies
     // inside it, and stands off the axis.
-    if let Lies::Cylinder { radius, sense, .. } = lies
-        && radius + sense * side * h <= eta
-    {
+    let inner = match lies {
+        Lies::Plane { .. } => f64::INFINITY,
+        Lies::Cylinder { radius, sense, .. } => radius.min(radius + sense * side * h),
+    };
+    if inner <= eta {
         return Ok(None);
     }
     let far_edges: FastSet<TShapeId> = own.loops[t]
@@ -647,6 +841,7 @@ fn read_slab(
         base,
         far: own.faces[t].clone(),
         depth: h,
+        inner,
         edges,
         vertices,
     }))
@@ -875,8 +1070,8 @@ fn clear(
     // quarter turn's arc over its chord.
     let spread = match lies {
         Lies::Plane { .. } => 1.0,
-        Lies::Cylinder { radius, sense, .. } => {
-            let inner = radius.min(radius + sense * side * slab.depth) - reach;
+        Lies::Cylinder { radius, .. } => {
+            let inner = slab.inner - reach;
             if inner <= 0.0 {
                 return Ok(false);
             }
@@ -966,6 +1161,137 @@ fn beyond(
             .and_then(|other| level(lies, other, tol))
             .is_some_and(|(at, _)| at < rise.min(0.0) - reach || at > rise.max(0.0) + reach),
     }
+}
+
+/// Whether slabs `pair.0` and `pair.1`, whose boxes come within `within`
+/// of each other, still stand farther apart than it, read from their
+/// walls' boxes (each slab's read once into `walls`). Made only where both
+/// stand on one surface; `false` otherwise.
+///
+/// With `pi` the foot on that surface and `g` the height over it, each
+/// slab, taken as the description its checks read, is the region `R` of
+/// the points whose foot lies in its face `F` of the solid and whose `g`
+/// lies between `0` and its far face's. Two faces of a solid meet only on
+/// their boundaries, so a point whose foot is inside one `F` has it in no
+/// other. Let `p` in `R1` and `q` in `R2` be nearest each other, the
+/// regions being closed and bounded. Where they meet, they meet at a point
+/// whose foot lies on both faces' boundaries, so on both slabs' walls.
+/// Otherwise, were the foot of `p` inside `F1`, `p` would lie inside `R1`,
+/// where moving it toward `q` brings it nearer, or on its base or far face,
+/// a level set of `g` near it. There `q` lies on the normal through `p` of
+/// that level set: square to a plane, or on a cylinder the line from the
+/// axis through `p`. Along it the foot stays that of `p`, inside `F1`, but
+/// past the axis, where `q` is farther than `p` stands from the axis. So
+/// the regions stand at least as far apart as their walls, or than the
+/// least distance either stands from the axis. Each wall lies in its box
+/// and every description within the confusion distance and the tolerance
+/// it states of the region, so walls' boxes and both distances from the
+/// axis past `within` and three times both slabs' slack keep the slabs
+/// farther apart than `within`.
+#[allow(clippy::too_many_arguments, reason = "the pair and what is read of it")]
+fn walls_apart(
+    model: &Model,
+    solid: &Solid,
+    slabs: &[Slab],
+    walls: &mut [Option<Vec<Aabb>>],
+    stated: (f64, f64),
+    pair: (usize, usize),
+    within: f64,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let (one, other) = (&slabs[pair.0], &slabs[pair.1]);
+    let (Some(a), Some(b)) = (
+        surface_of(model, &solid.faces[one.host]),
+        surface_of(model, &solid.faces[other.host]),
+    ) else {
+        return Ok(false);
+    };
+    if a != b {
+        return Ok(false);
+    }
+    let reach = within + 3.0 * (stated.0 + stated.1 + 2.0 * tol.confusion());
+    if one.inner.min(other.inner) <= reach {
+        return Ok(false);
+    }
+    for k in [pair.0, pair.1] {
+        if walls[k].is_none() {
+            walls[k] = Some(wall_boxes(model, &slabs[k], tol)?);
+        }
+    }
+    let (Some(near), Some(far)) = (&walls[pair.0], &walls[pair.1]) else {
+        return Ok(false);
+    };
+    Ok(near
+        .iter()
+        .all(|w| far.iter().all(|v| w.distance_to_box(v) > reach)))
+}
+
+/// Boxes holding the walls of `slab` between them: each wall's
+/// conservative box, and for a net, that box cut to each of the net's
+/// spans, widened by the face's tolerance.
+fn wall_boxes(model: &Model, slab: &Slab, tol: Tolerances) -> OgeomResult<Vec<Aabb>> {
+    let mut boxes = Vec::new();
+    for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
+        if face.node() == slab.base.node() || face.node() == slab.far.node() {
+            continue;
+        }
+        let own = ogeom_algo::shape_bounds(model, &face, tol)?;
+        let widened = model.tolerance_of(&face)?.map_or(0.0, |t| t.get());
+        match surface_of(model, &face).and_then(|s| match s {
+            SurfaceGeometry::BSpline(net) => span_boxes(net),
+            _ => None,
+        }) {
+            Some(spans) => boxes.extend(
+                spans
+                    .iter()
+                    .map(|span| own.intersection(&span.expanded(widened)))
+                    .filter(|b| b.low().is_some()),
+            ),
+            None => boxes.push(own),
+        }
+    }
+    Ok(boxes)
+}
+
+/// The boxes of a B-spline net's spans: over each knot span of each
+/// direction, the box of the degree plus one rows of control points the
+/// net there is a weighted mean of, which holds it there where every
+/// weight is positive. The spans together cover the net's domain. `None`
+/// where a weight is not positive or the knots do not fit the grid.
+fn span_boxes(net: &ogeom_geom::BSplineSurface) -> Option<Vec<Aabb>> {
+    let grid = net.grid();
+    let spans = |knots: &ogeom_math::KnotVector, count: usize| -> Option<Vec<usize>> {
+        let k = knots.knots();
+        if count != knots.control_point_count() || k.len() != count + knots.degree() + 1 {
+            return None;
+        }
+        let found: Vec<usize> = (knots.degree()..count)
+            .filter(|&i| k[i] < k[i + 1])
+            .collect();
+        (!found.is_empty()).then_some(found)
+    };
+    let (us, vs) = (
+        spans(net.u_knots(), grid.u_count())?,
+        spans(net.v_knots(), grid.v_count())?,
+    );
+    let (pu, pv) = (net.u_knots().degree(), net.v_knots().degree());
+    let mut boxes = Vec::with_capacity(us.len() * vs.len());
+    for &i in &us {
+        for &j in &vs {
+            let mut points = Vec::with_capacity((pu + 1) * (pv + 1));
+            for a in i - pu..=i {
+                for b in j - pv..=j {
+                    let p = grid.get(a, b)?;
+                    if p.weight <= 0.0 {
+                        return None;
+                    }
+                    points.push(p.point());
+                }
+            }
+            boxes.push(Aabb::of_points(&points));
+        }
+    }
+    Some(boxes)
 }
 
 /// A box holding the slab: its own conservative box, and on a cylinder

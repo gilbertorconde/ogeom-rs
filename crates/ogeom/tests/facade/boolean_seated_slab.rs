@@ -4,10 +4,11 @@
 //! general fuse gives.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom::algo::{History, copied, make_box, make_polygon, shape_bounds};
-use ogeom::core::Tolerances;
+use ogeom::algo::{History, copied, make_box, make_edge, make_polygon, make_wire, shape_bounds};
+use ogeom::core::{Tolerance, Tolerances};
+use ogeom::geom::{BSplineCurve, Curve, Curve3d as _};
 use ogeom::heal::{Projection, SplitOptions, split_face_with};
-use ogeom::math::{Direction, Frame, Point, Vector};
+use ogeom::math::{Direction, Frame, KnotVector, Point, Vector};
 use ogeom::offset::make_thick_sheet;
 use ogeom::topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -111,6 +112,88 @@ fn slabs_on_a_box(
             );
         }
     }
+    let tool = model.add_compound(&slabs).unwrap();
+    (split.built.shape, tool)
+}
+
+/// A box with its top split along an "o", its outline one closed edge, a
+/// clamped cubic whose first and last control points are one, round a
+/// hexagon; and along two concave 16-gons on a diagonal whose boxes
+/// overlap at a corner no edge of either reaches, the pieces standing 1.6
+/// apart. The pieces inside (the o outside its hexagon) are thickened by
+/// `thickness` from their copies, out of the box where it is above zero
+/// and into it below, the second 16-gon's corners first widened to
+/// `widened` where it is above zero. The box and the slabs.
+fn letters_on_a_box(model: &mut Model, thickness: f64, widened: f64) -> (Shape, Shape) {
+    let solid = make_box(model, Frame::WORLD, (30.0, 20.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let top = explore_unique(model, &solid, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| shape_bounds(model, f, T).unwrap().low().unwrap().z > 9.9)
+        .unwrap();
+    let mut ring: Vec<Point> = (0..16)
+        .map(|i| {
+            let a = core::f64::consts::TAU * f64::from(i) / 16.0;
+            Point::new(
+                2.6f64.mul_add(a.cos(), 6.0),
+                2.6f64.mul_add(a.sin(), 10.0),
+                25.0,
+            )
+        })
+        .collect();
+    ring.push(ring[0]);
+    let knots = KnotVector::clamped_uniform(3, ring.len()).unwrap();
+    let spline = BSplineCurve::new(knots, ring, T).unwrap();
+    let range = spline.domain();
+    let edge = make_edge(model, Curve::BSpline(spline), range, T)
+        .unwrap()
+        .shape;
+    let mut wires = vec![make_wire(model, &[edge], T).unwrap().shape];
+    for (cx, cy, r, n, wobble) in [
+        (6.0, 10.0, 0.8, 6, false),
+        (16.0, 7.0, 2.5, 16, true),
+        (20.7, 11.7, 2.5, 16, true),
+    ] {
+        wires.push(
+            make_polygon(model, &blob(cx, cy, r, n, wobble), true, T)
+                .unwrap()
+                .shape,
+        );
+    }
+    let down = Direction::new(Vector::new(0.0, 0.0, -1.0), T).unwrap();
+    let split = split_face_with(
+        model,
+        &solid,
+        &top,
+        &wires,
+        Projection::Along(down),
+        SplitOptions { skip_misses: true },
+        T,
+    )
+    .unwrap();
+    let mut slabs = Vec::new();
+    for piece in &split.pieces {
+        let inside = |k: usize| piece.inside_of.contains(&k);
+        if !(inside(0) && !inside(1) || inside(2) || inside(3)) {
+            continue;
+        }
+        if inside(3) && widened > 0.0 {
+            for vertex in explore_unique(model, &piece.piece, ShapeType::Vertex).unwrap() {
+                model
+                    .widen(&vertex, Tolerance::new_in(widened, T).unwrap())
+                    .unwrap();
+            }
+        }
+        let sheet = copied(model, &piece.piece).unwrap().shape;
+        slabs.push(
+            make_thick_sheet(model, &sheet, thickness, false, T)
+                .unwrap()
+                .shape,
+        );
+    }
+    assert_eq!(slabs.len(), 3);
     let tool = model.add_compound(&slabs).unwrap();
     (split.built.shape, tool)
 }
@@ -251,4 +334,28 @@ fn slabs_into_a_pocket_or_touching_another_face_take_the_general_cut() {
     assert_eq!(work.seated_cuts, 0);
     let (_, _, work) = both_ways(&[(6.0, 18.5)], -1.0, 0.0, false);
     assert_eq!(work.seated_cuts, 0);
+}
+
+/// Slabs on an "o", its outline one closed edge, and on two pieces whose
+/// boxes overlap, fuse standing on a box's top and cut sunk into it without
+/// the general fuse gathering a face, to the volume, validity and history
+/// the general boolean gives: the closed edge cut at its middle on the face
+/// round the o, the o's wall and the o's far face; and with one piece's
+/// corners widened past ten confusions, every face at them recorded as
+/// modified.
+#[test]
+fn slabs_on_a_closed_outline_and_on_overlapping_boxes_fuse_and_cut_as_the_general_boolean_does() {
+    for widened in [0.0, 1e-5] {
+        for thickness in [1.0, -1.0] {
+            let mut model = Model::new();
+            let (a, b) = letters_on_a_box(&mut model, thickness, widened);
+            let (seated, general, work) = seated_and_general(model, &a, &b, thickness > 0.0);
+            assert_eq!(
+                (work.seated_fills + work.seated_cuts, work.faces_gathered),
+                (1, 0),
+                "{widened} {thickness}"
+            );
+            assert_same(&seated, &general);
+        }
+    }
 }

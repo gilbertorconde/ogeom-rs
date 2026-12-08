@@ -8,7 +8,7 @@
 use ogeom::algo::{SheetMethod, SheetPlacement, SurfaceSheet, copied, make_cone, make_cylinder};
 use ogeom::geom::{Line2d, PlanarCurve, SurfaceGeometry};
 use ogeom::heal::{Projection, SplitOptions, split_face_with};
-use ogeom::math::{Direction, Frame, Point, Point2};
+use ogeom::math::{Direction, Frame, Point, Point2, Vector};
 use ogeom::offset::make_thick_sheet;
 use ogeom::topo::{Model, NodeData, Shape, ShapeType, explore_unique};
 
@@ -29,10 +29,11 @@ fn blob(cx: f64, cy: f64, r: f64, hexagon: bool) -> Vec<Point2> {
 }
 
 /// The wall slabs stand on: a drum of radius 20, with a bore of radius
-/// `bore` through it where one is given, or a cone from radius 25 to 15.
+/// `bore` through it where one is given, its seam turned by `seam` radians
+/// about its axis from `x`, or a cone from radius 25 to 15.
 #[derive(Clone, Copy)]
 enum Wall {
-    Drum { bore: Option<f64> },
+    Drum { bore: Option<f64>, seam: f64 },
     Cone,
 }
 
@@ -50,10 +51,10 @@ fn wrapped_slabs(
     thickness: f64,
 ) -> (Shape, Shape) {
     let mut solid = match wall {
-        Wall::Drum { .. } => {
-            make_cylinder(model, Frame::WORLD, 20.0, 40.0, T)
-                .unwrap()
-                .shape
+        Wall::Drum { seam, .. } => {
+            let x = Direction::new(Vector::new(seam.cos(), seam.sin(), 0.0), T).unwrap();
+            let frame = Frame::new(Point::ORIGIN, Direction::Z, x, T).unwrap();
+            make_cylinder(model, frame, 20.0, 40.0, T).unwrap().shape
         }
         Wall::Cone => {
             make_cone(model, Frame::WORLD, 25.0, 15.0, 40.0, T)
@@ -61,7 +62,10 @@ fn wrapped_slabs(
                 .shape
         }
     };
-    if let Wall::Drum { bore: Some(bore) } = wall {
+    if let Wall::Drum {
+        bore: Some(bore), ..
+    } = wall
+    {
         let at = Frame::new(Point::new(0.0, 0.0, -1.0), Direction::Z, Direction::X, T).unwrap();
         let hole = make_cylinder(model, at, bore, 42.0, T).unwrap().shape;
         solid = ogeom::boolean::cut(model, &solid, &hole, T).unwrap().shape;
@@ -163,7 +167,10 @@ fn both_ways(
 /// clear of them.
 #[test]
 fn slabs_on_pieces_of_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
-    let drum = Wall::Drum { bore: None };
+    let drum = Wall::Drum {
+        bore: None,
+        seam: 0.0,
+    };
     let pair = [(-4.0, 0.0), (4.0, 0.0)];
     let (seated, general, work) = both_ways(drum, &pair, 1.0);
     assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
@@ -171,7 +178,10 @@ fn slabs_on_pieces_of_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
     let (seated, general, work) = both_ways(drum, &pair, -1.0);
     assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
     assert_same(&seated, &general);
-    let tube = Wall::Drum { bore: Some(18.0) };
+    let tube = Wall::Drum {
+        bore: Some(18.0),
+        seam: 0.0,
+    };
     let (seated, general, work) = both_ways(tube, &[(-14.0, 0.0), (14.0, 0.0)], -1.0);
     assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
     assert_same(&seated, &general);
@@ -182,9 +192,23 @@ fn slabs_on_pieces_of_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
 /// boolean.
 #[test]
 fn slabs_at_a_rim_past_a_bore_or_on_a_cone_take_the_general_boolean() {
-    let (_, _, work) = both_ways(Wall::Drum { bore: None }, &[(0.0, 17.5 - 1e-7)], 1.0);
+    let (_, _, work) = both_ways(
+        Wall::Drum {
+            bore: None,
+            seam: 0.0,
+        },
+        &[(0.0, 17.5 - 1e-7)],
+        1.0,
+    );
     assert_eq!(work.seated_fills, 0);
-    let (_, _, work) = both_ways(Wall::Drum { bore: Some(19.2) }, &[(0.0, 0.0)], -1.0);
+    let (_, _, work) = both_ways(
+        Wall::Drum {
+            bore: Some(19.2),
+            seam: 0.0,
+        },
+        &[(0.0, 0.0)],
+        -1.0,
+    );
     assert_eq!(work.seated_cuts, 0);
     let (_, _, work) = both_ways(Wall::Cone, &[(0.0, 0.0)], 1.0);
     assert_eq!(work.seated_fills, 0);
@@ -198,11 +222,67 @@ fn fourteen_slabs_on_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
     let centres: Vec<(f64, f64)> = (0..7)
         .flat_map(|i| [-3.0, 3.0].map(|y| (6.0f64.mul_add(f64::from(i), -18.0), y)))
         .collect();
-    let drum = Wall::Drum { bore: None };
+    let drum = Wall::Drum {
+        bore: None,
+        seam: 0.0,
+    };
     let (seated, general, work) = both_ways(drum, &centres, 1.0);
     assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
     assert_same(&seated, &general);
     let (seated, general, work) = both_ways(drum, &centres, -1.0);
     assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
     assert_same(&seated, &general);
+}
+
+/// Two slabs on a drum's wall whose boxes overlap at a corner no edge of
+/// either reaches, the pieces standing 1.6 apart on a diagonal, and the
+/// drum's seam turned to pass 0.5 from the first piece's tip, fuse standing
+/// on it and cut sunk into it without the general fuse gathering a face,
+/// to the volume, validity and history the general boolean gives.
+#[test]
+fn slabs_beside_each_other_and_the_seam_on_a_drum_fuse_and_cut_as_the_general_boolean_does() {
+    // The sheet's `x` runs round the wall with the angle from -90 degrees,
+    // so the seam stands at the sheet's `x = -3`, 0.5 past the first
+    // piece's tip at `x = -2.5`.
+    let seam = -core::f64::consts::FRAC_PI_2 - 3.0 / 20.0;
+    let drum = Wall::Drum { bore: None, seam };
+    let pair = [(0.0, 0.0), (4.7, 4.7)];
+    let mut model = Model::new();
+    let (a, b) = wrapped_slabs(&mut model, drum, &pair, 1.0);
+    let lumps = explore_unique(&model, &b, ShapeType::Solid).unwrap();
+    let boxes: Vec<_> = lumps
+        .iter()
+        .map(|l| ogeom::algo::shape_bounds(&model, l, T).unwrap())
+        .collect();
+    assert!(boxes[0].intersects(&boxes[1]));
+    let seam_near = explore_unique(&model, &a, ShapeType::Edge)
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            model
+                .node(e)
+                .unwrap()
+                .data()
+                .as_edge()
+                .unwrap()
+                .representations
+                .iter()
+                .any(|r| matches!(r, ogeom::topo::EdgeRepr::Seam { .. }))
+        })
+        .map(|e| {
+            ogeom::algo::shape_bounds(&model, e, T)
+                .unwrap()
+                .distance_to_box(&boxes[0])
+        })
+        .fold(f64::INFINITY, f64::min);
+    assert!(seam_near < 1.0, "{seam_near}");
+    for thickness in [1.0, -1.0] {
+        let (seated, general, work) = both_ways(drum, &pair, thickness);
+        assert_eq!(
+            (work.seated_fills + work.seated_cuts, work.faces_gathered),
+            (1, 0),
+            "{thickness}"
+        );
+        assert_same(&seated, &general);
+    }
 }
