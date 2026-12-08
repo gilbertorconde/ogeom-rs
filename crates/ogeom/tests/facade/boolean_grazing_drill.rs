@@ -1206,3 +1206,82 @@ fn a_drill_seamed_on_its_top_line_lowered_ten_microns_under_a_plate_top_cuts() {
     let mut model = model;
     plate_top_drill(&mut model, &part, Vector::new(0.0, 0.0, 1.0), -1e-5);
 }
+
+/// An oblique drill whose wall passes within a nanometre of the shaved
+/// cube's vertex where its base, its face on y = 10 and its drum meet, and
+/// crosses the drum's vertical edge again six micrometres up, bulging six
+/// micrometres into the drum between. The part, the 10 cube within the
+/// drum of radius 6 about its axis, is the square's share of the disc
+/// times the height: the disc less the four segments past the sides, which
+/// stay apart since the corners stand 5 sqrt 2 out. Cut, common and drill
+/// less the part are valid and add up, and the common is the part's length
+/// along each axis ray integrated over the drill's disc: the ray's span in
+/// the three slabs of the cube and in the drum, all convex.
+#[test]
+fn an_oblique_drill_grazing_a_shaved_cube_s_corner_vertex_cuts() {
+    let mut model = Model::new();
+    let block = make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let at = Frame::new(Point::new(5.0, 5.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let drum = make_cylinder(&mut model, at, 6.0, 12.0, T).unwrap().shape;
+    let part = ogeom::boolean::common(&mut model, &block, &drum, T)
+        .unwrap()
+        .shape;
+    let segment = 36.0 * (5.0_f64 / 6.0).acos() - 5.0 * 11.0_f64.sqrt();
+    let by_hand = (36.0 * core::f64::consts::PI - 4.0 * segment) * 10.0;
+    let whole = volume(&model, &part);
+    assert!(
+        (whole - by_hand).abs() < by_hand * 1e-6,
+        "part {whole} against {by_hand} by hand"
+    );
+    let start = Point::new(
+        2.368_364_068_834_995_6,
+        -1.404_159_733_227_249_5,
+        2.140_675_890_974_280_5,
+    );
+    let axis = Vector::new(
+        0.018_007_073_945_657_696,
+        0.982_675_407_899_081_9,
+        -0.184_458_092_796_950_77,
+    );
+    let across = Vector::new(0.0, -0.184_488_005_774_601_12, -0.982_834_765_220_131_5);
+    let (radius, length) = (0.893_819_882_346_964_6, 23.178_235_329_403_02);
+    let common = drill(&mut model, &part, start, (axis, across), radius, length);
+    let (z, x) = (axis / axis.magnitude(), across / across.magnitude());
+    let y = z.cross(x);
+    let expected = across_disc(radius, |a, b| {
+        let q = start + x * a + y * b;
+        let (mut lo, mut hi) = (0.0_f64, length);
+        for (p, d) in [(q.x, z.x), (q.y, z.y), (q.z, z.z)] {
+            if d.abs() < 1e-15 {
+                if !(0.0..=10.0).contains(&p) {
+                    return 0.0;
+                }
+                continue;
+            }
+            let (t0, t1) = ((0.0 - p) / d, (10.0 - p) / d);
+            lo = lo.max(t0.min(t1));
+            hi = hi.min(t0.max(t1));
+        }
+        // |(q - c) + t d| = 6 in the plane square to the drum's axis.
+        let (px, py, dx, dy) = (q.x - 5.0, q.y - 5.0, z.x, z.y);
+        let (qa, qb, qc) = (
+            dx * dx + dy * dy,
+            px * dx + py * dy,
+            px * px + py * py - 36.0,
+        );
+        let disc = qb * qb - qa * qc;
+        if disc <= 0.0 {
+            return 0.0;
+        }
+        let root = disc.sqrt();
+        lo = lo.max((-qb - root) / qa);
+        hi = hi.min((-qb + root) / qa);
+        (hi - lo).max(0.0)
+    });
+    assert!(
+        (common - expected).abs() < expected * 1e-6,
+        "common {common} against {expected} integrated"
+    );
+}
