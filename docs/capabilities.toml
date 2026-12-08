@@ -2940,7 +2940,7 @@ cone (a tapered pipe thread) the groove runs a conical helix, its floor \
 parallel to the cone and its depth and widths read square to the axis. \
 Other faces are refused by name. The section is a trapezoid whose \
 two flanks may lean differently (a buttress form), its floor optionally \
-rounded into the flanks by tangent arcs (a rounded root); the crest is \
+rounded into the flanks by tangent arcs (a rounded root, on a cylinder only); the crest is \
 left flat, a rounded crest not built. A thread longer than its \
 face is refused rather than run on into the neighbouring faces."""
 symbols = [
