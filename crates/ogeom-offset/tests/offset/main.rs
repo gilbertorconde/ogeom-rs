@@ -3,6 +3,7 @@
 
 mod between_samples;
 mod draft;
+mod draft_tangent;
 mod filling_n;
 mod frames_match_pipe;
 mod middle;

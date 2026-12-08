@@ -72,4 +72,7 @@ pub use request::{BlendRequest, BlendSection, Vary};
 pub use setback::{Setbacks, round_vertex_setback};
 pub use sharp::round_vertex_setback_sharp;
 pub use sheet::{fillet_faces, fillet_sheet_edges};
-pub use tangent_chain::{ChainRules, TANGENT_CHAIN_ANGLE, tangent_chain, tangent_chain_with};
+pub use tangent_chain::{
+    ChainRules, TANGENT_CHAIN_ANGLE, tangent_chain, tangent_chain_with, tangent_faces,
+    tangent_faces_with,
+};
