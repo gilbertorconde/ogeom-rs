@@ -475,6 +475,53 @@ fn level(lies: Lies, other: Lies, tol: Tolerances) -> Option<(f64, f64)> {
     }
 }
 
+/// How far a face on `other`, held within `face_box`, may stand from
+/// `lies` where `level` reads the two as one surface. Each of the face's
+/// points lies within the box, so no farther from `other`'s origin than the
+/// box's farthest corner. Over that distance the two surfaces part by no
+/// more than the sine of the angle between their normals or axes times it,
+/// on top of their gap at that origin. Infinite for an empty box.
+fn drift(lies: Lies, other: Lies, face_box: &Aabb) -> f64 {
+    let far = |at: Point| {
+        face_box
+            .corners()
+            .into_iter()
+            .map(|c| (c - at).magnitude())
+            .fold(None, |most: Option<f64>, d| {
+                Some(most.map_or(d, |m| m.max(d)))
+            })
+            .unwrap_or(f64::INFINITY)
+    };
+    match (lies, other) {
+        (
+            Lies::Plane { origin, outward },
+            Lies::Plane {
+                origin: at,
+                outward: facing,
+            },
+        ) => outward.dot(at - origin).abs() + facing.cross(outward).magnitude() * far(at),
+        (
+            Lies::Cylinder {
+                origin,
+                axis,
+                radius,
+                ..
+            },
+            Lies::Cylinder {
+                origin: at,
+                axis: along,
+                radius: own,
+                ..
+            },
+        ) => {
+            (own - radius).abs()
+                + square_to(at - origin, axis).magnitude()
+                + along.cross(axis).magnitude() * far(at)
+        }
+        _ => f64::INFINITY,
+    }
+}
+
 /// The slab `lump` reads as on side `side` of a face of the solid, as the
 /// module states; `None` where it is not one.
 fn read_slab(
@@ -844,16 +891,22 @@ fn clear(
         }
         let face = solid.faces[i].clone();
         let (face_box, stated) = solid.face_box(model, i, tol)?;
-        let on_surface = lies_of(model, &face)
-            .and_then(|other| level(lies, other, tol))
-            .is_some_and(|(at, _)| at.abs() <= tol.confusion());
-        if on_surface {
+        let on_surface = lies_of(model, &face).and_then(|other| {
+            level(lies, other, tol)
+                .is_some_and(|(at, _)| at.abs() <= tol.confusion())
+                .then(|| drift(lies, other, &face_box))
+        });
+        if let Some(drift) = on_surface {
+            // `G` stands within `drift` of the host's surface: a point of it
+            // within `reach` of the slab has its foot on that surface within
+            // `reach + drift`, and a point of its boundary stands within
+            // `drift` of that boundary's foot.
             for walked in solid.loops[i].iter().flatten() {
                 if host_edges.contains(&walked.edge.node()) {
                     continue;
                 }
                 let edge_box = edge_bounds(model, &walked.edge, tol)?;
-                if edge_box.distance_to_box(&bounds) <= spread * (reach + stated) {
+                if edge_box.distance_to_box(&bounds) <= spread * (reach + stated + drift) + drift {
                     return Ok(false);
                 }
             }
