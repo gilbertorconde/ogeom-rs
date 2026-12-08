@@ -1,0 +1,3 @@
+- **Added: `write_3mf` writes textures** (#1611).
+  - `Object::texture` takes a PNG image, how it tiles along each axis and each triangle's corner coordinates; the package gets the image part, the model part's relationship to it and a texture group, which the reader samples back texel for texel.
+  - `Object` gains a public field, so a struct literal that names every field needs it; `..Object::new(&mesh)` keeps working.

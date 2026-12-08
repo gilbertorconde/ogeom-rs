@@ -3562,18 +3562,22 @@ the configuration parts under `Metadata/`, by triangle range or by
 component; a role kept in any other form is not seen, and the volume reads
 as a part. A volume's triangles stay in its object's mesh, the volumes
 saying which they are. Writing gives each object colour a base material
-and each object with triangle colours a colour group; an object's role
+and each object with triangle colours a colour group, and writes a
+texture as its PNG part, the model part's relationship to it and a
+texture group of each triangle's corner coordinates, tiled as asked (an
+object carries triangle colours or a texture, not both); an object's role
 and its volumes (runs of its triangles, in order, covering them all) go to
 the configuration part `Metadata/model.config` by triangle range, which
 the reader reads back; a tool keeping volumes under a part of another name
-does not see them. Textures are not written."""
+does not see them."""
 symbols = [
     "ogeom_io::ThreeMfObject", "ogeom_io::ObjectRole", "ogeom_io::ThreeMfVolume",
-    "ogeom_io::write_3mf",
+    "ogeom_io::write_3mf", "ogeom_io::ThreeMfTexture", "ogeom_io::TileStyle",
 ]
 tests = [
     "crates/ogeom-io/src/threemf.rs::object_colours_round_trip_as_base_materials",
     "crates/ogeom-io/src/threemf.rs::triangle_colours_round_trip_as_a_colour_group",
+    "crates/ogeom-io/src/threemf.rs::a_texture_round_trips_texel_by_texel",
     "crates/ogeom-io/src/threemf.rs::a_modifier_volume_reports_its_role_by_triangle_range",
     "crates/ogeom-io/src/threemf.rs::component_and_object_roles_read_by_name",
     "crates/ogeom-io/src/threemf.rs::colour_groups_and_textures_read_as_mesh_colours",
