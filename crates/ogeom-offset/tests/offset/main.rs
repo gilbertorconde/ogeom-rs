@@ -23,4 +23,5 @@ mod thick_both_sides;
 mod thick_cone;
 mod thick_sheet;
 mod unfold;
+mod vanishing;
 mod wire2d;
