@@ -47,7 +47,8 @@ pub(crate) mod xml;
 
 pub use cloud::{PointCloud, Scalar, XyzColumn, read_pts, read_xyz, write_xyz};
 pub use iges::{
-    IgesExport, IgesImport, IgesReport, read_iges, read_iges_file, write_iges, write_iges_reported,
+    IgesExport, IgesImport, IgesOptions, IgesReport, read_iges, read_iges_file, write_iges,
+    write_iges_reported, write_iges_with,
 };
 pub use mesh_formats::{
     ExportMesh, ImportedMesh, MeshColours, ObjImport, PlyImport, read_glb, read_gltf, read_obj,

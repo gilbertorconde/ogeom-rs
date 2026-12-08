@@ -645,3 +645,91 @@ fn a_long_part_name_round_trips_through_its_name_property() {
         );
     }
 }
+
+/// The bodies' directory entries of type `kind` in a deck: each entity
+/// takes two directory records, both opening with its type.
+fn entities_of(deck: &str, kind: i64) -> usize {
+    deck.lines()
+        .filter(|l| l.len() == 80 && l.as_bytes()[72] == b'D')
+        .filter(|l| l[..8].trim().parse::<i64>().ok() == Some(kind))
+        .count()
+        / 2
+}
+
+/// Two boxes, each its own colour; the first on level 3, the second on
+/// levels 3 and 7 and on a named layer. Written and read back, each box has
+/// its colour to the hundredth of a percent the deck spells it in, and its
+/// layers by name.
+#[test]
+fn coloured_boxes_on_layers_round_trip_their_colours_and_layers() {
+    let mut model = Model::new();
+    let a = ogeom::algo::make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let at = Frame::new(Point::new(20.0, 0.0, 0.0), Direction::Z, Direction::X, T).unwrap();
+    let b = ogeom::algo::make_box(&mut model, at, (5.0, 5.0, 5.0), T)
+        .unwrap()
+        .shape;
+    let mut document = ogeom::doc::Document::over(model);
+    document.add_part("first", a.clone());
+    document.add_part("second", b.clone());
+    let teal = ogeom::doc::Colour::rgb(0.2, 0.4, 0.6);
+    let amber = ogeom::doc::Colour::rgb(1.0, 0.5, 0.0);
+    document.set_colour(&a, teal);
+    document.set_colour(&b, amber);
+    let three = document.add_layer("level 3".to_owned());
+    let seven = document.add_layer("level 7".to_owned());
+    let lid = document.add_layer("LID".to_owned());
+    document.place_on_layer(&a, three);
+    for layer in [three, seven, lid] {
+        document.place_on_layer(&b, layer);
+    }
+    let deck = ogeom::io::write_iges(&document, T).unwrap();
+    assert_eq!(
+        entities_of(&deck, 314),
+        2,
+        "one colour definition per colour"
+    );
+    let import = ogeom::io::read_iges(&deck, T).unwrap();
+    assert_eq!(import.solids.len(), 2);
+    let read = &import.document;
+    // The solids come back in the order they went out.
+    for (solid, colour, layers) in [
+        (&import.solids[0], teal, vec!["level 3"]),
+        (&import.solids[1], amber, vec!["LID", "level 3", "level 7"]),
+    ] {
+        let got = read.colour_of(solid).expect("a colour");
+        for (g, w) in [(got.r, colour.r), (got.g, colour.g), (got.b, colour.b)] {
+            assert!((g - w).abs() <= 1e-4, "{got:?} against {colour:?}");
+        }
+        let mut names: Vec<String> = read
+            .layers_of(solid)
+            .iter()
+            .map(|id| read.layer(*id).unwrap().name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, layers);
+    }
+}
+
+/// Faces mode: a box goes out as six trimmed surfaces and no solid, and
+/// comes back, sewn, as the box.
+#[test]
+fn a_box_written_as_faces_reads_back_as_the_box() {
+    let mut model = Model::new();
+    let solid = ogeom::algo::make_box(&mut model, Frame::WORLD, (20.0, 12.0, 8.0), T)
+        .unwrap()
+        .shape;
+    let mut document = ogeom::doc::Document::over(model);
+    document.add_part("part", solid);
+    let options = ogeom::io::IgesOptions::default().with_solids_as_faces(true);
+    let deck = ogeom::io::write_iges_with(&document, options, T)
+        .unwrap()
+        .text;
+    assert_eq!(entities_of(&deck, 144), 6);
+    assert_eq!(entities_of(&deck, 186), 0);
+    let import = ogeom::io::read_iges(&deck, T).unwrap();
+    assert_eq!(import.solids.len(), 1, "the faces sew into the box");
+    let recovered = volume(import.document.model(), &import.solids[0]);
+    assert!((recovered - 1920.0).abs() < 1e-9, "{recovered}");
+}
