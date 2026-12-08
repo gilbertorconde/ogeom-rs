@@ -579,7 +579,11 @@ reanchor_boundaries moves a boundary onto the surface it bounds with the \
 displacement recorded in widened tolerances, both measured on community \
 assemblies with boundaries millimetres off. fix_small_faces collapses \
 a spot face to a point and a strip face to one long side, rebuilding its \
-neighbours so the shell stays closed; remove_small_solids drops debris \
+neighbours so the shell stays closed; fix_small_edges collapses each \
+edge shorter than a caller's length into one vertex, the vertex kept \
+widened to own the rest up to a caller's maximum tolerance, no geometry \
+moved, an edge needing more or leaving a wire of fewer than three edges \
+left and reported; remove_small_solids drops debris \
 solids under a volume; solids_from_shells makes solids of closed shells, \
 outer boundaries told from voids by which shell holds which vertex. self_union (in ogeom-bool, opt-in) \
 resolves a solid whose boundary passes through itself into the union of the material it encloses: \
@@ -589,7 +593,8 @@ refused. A STEP grid of patches reads as one spline \
 surface. Healing here is measured by the imported corpus rather than \
 claimed in general."""
 symbols = [
-    "ogeom_heal::fix_shape", "ogeom_heal::free_bounds", "ogeom_heal::fix_small_faces", "ogeom_heal::remove_small_solids",
+    "ogeom_heal::fix_shape", "ogeom_heal::free_bounds", "ogeom_heal::fix_small_faces",
+    "ogeom_heal::fix_small_edges", "ogeom_heal::SmallEdges", "ogeom_heal::remove_small_solids",
     "ogeom_heal::reanchor_periodic_rings", "ogeom_algo::sew",
     "ogeom_algo::restore_containment",
     "ogeom_algo::check", "ogeom_algo::chart_crossings", "ogeom_algo::out_and_back", "ogeom_algo::self_crossings", "ogeom_bool::self_union",

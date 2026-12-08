@@ -2528,3 +2528,132 @@ fn each_placed_copy_of_a_face_loses_its_hole_of_nothing_where_it_stands() {
         assert_eq!(walks, &[4]);
     }
 }
+
+/// A square face whose corner at (10, 10) is cut back `bevel` along both
+/// sides: a sliver edge `bevel * sqrt(2)` long between two long ones.
+fn bevelled_square(model: &mut Model, bevel: f64) -> Shape {
+    let corners = [
+        Point::new(0.0, 0.0, 0.0),
+        Point::new(10.0, 0.0, 0.0),
+        Point::new(10.0, 10.0 - bevel, 0.0),
+        Point::new(10.0 - bevel, 10.0, 0.0),
+        Point::new(0.0, 10.0, 0.0),
+    ];
+    let wire = make_polygon(model, &corners, true, T).unwrap().shape;
+    let edges =
+        ogeom::topo::explore(model, &wire, ogeom::topo::Filter::OfType(ShapeType::Edge)).unwrap();
+    let plane = PlaneSurface::new(Plane::through(Point::ORIGIN, Direction::Z));
+    ogeom::algo::make_face_with_pcurves(model, plane.into(), &[edges], T)
+        .unwrap()
+        .shape
+}
+
+/// The sliver edge goes: the face is a square of four edges again, the
+/// vertex kept widened to reach the sliver's far end, and the area is the
+/// bevelled square's, the sides not moved.
+#[test]
+fn a_sliver_edge_shorter_than_the_length_collapses_into_its_corner() {
+    let mut model = Model::new();
+    let bevel = 1e-2;
+    let face = bevelled_square(&mut model, bevel);
+    let fixed = ogeom::heal::fix_small_edges(&mut model, &face, 0.05, 0.05, T).unwrap();
+    assert_eq!((fixed.collapsed, fixed.left.len()), (1, 0));
+    let shape = &fixed.built.shape;
+    assert_eq!(
+        explore_unique(&model, shape, ShapeType::Edge)
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        explore_unique(&model, shape, ShapeType::Vertex)
+            .unwrap()
+            .len(),
+        4
+    );
+    let diagnosis = check(&model, shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    // The vertex kept owns the sliver's length, and no more than its own
+    // tolerance besides.
+    let widest = explore_unique(&model, shape, ShapeType::Vertex)
+        .unwrap()
+        .iter()
+        .map(|v| model.tolerance_of(v).unwrap().unwrap().get())
+        .fold(0.0, f64::max);
+    let sliver = bevel * 2.0_f64.sqrt();
+    assert!(widest >= sliver && widest <= sliver + 1e-6, "{widest}");
+    // The two sides end where they ended, so the face covers the bevelled
+    // square, short the corner triangle, to within the gap's own sliver.
+    let area = surface_properties(&model, shape, Deflection::default(), T)
+        .unwrap()
+        .mass;
+    let exact = 100.0 - bevel * bevel / 2.0;
+    assert!(
+        (area - exact).abs() <= bevel * bevel,
+        "{area} against {exact}"
+    );
+}
+
+/// The collapse would need the vertex to own more than the maximum
+/// tolerance: nothing changes, and the sliver is reported.
+#[test]
+fn a_sliver_needing_more_than_the_maximum_tolerance_stays() {
+    let mut model = Model::new();
+    let face = bevelled_square(&mut model, 1e-2);
+    let fixed = ogeom::heal::fix_small_edges(&mut model, &face, 0.05, 0.005, T).unwrap();
+    assert_eq!((fixed.collapsed, fixed.left.len()), (0, 1));
+    assert_eq!(
+        explore_unique(&model, &fixed.built.shape, ShapeType::Edge)
+            .unwrap()
+            .len(),
+        5
+    );
+}
+
+/// A triangle's short side is no sliver between two others: collapsing it
+/// would leave a face of two edges, a small face's business, and it stays.
+#[test]
+fn a_short_side_of_a_triangle_stays() {
+    let mut model = Model::new();
+    let corners = [
+        Point::new(0.0, 0.0, 0.0),
+        Point::new(10.0, 0.0, 0.0),
+        Point::new(10.0, 0.01, 0.0),
+    ];
+    let wire = make_polygon(&mut model, &corners, true, T).unwrap().shape;
+    let face = make_face(
+        &mut model,
+        PlaneSurface::new(Plane::through(Point::ORIGIN, Direction::Z)).into(),
+        &[wire],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let fixed = ogeom::heal::fix_small_edges(&mut model, &face, 0.05, 0.05, T).unwrap();
+    assert_eq!((fixed.collapsed, fixed.left.len()), (0, 1));
+}
+
+/// A bevelled prism: the sliver edges top and bottom bound the bevel's
+/// strip face as well as the caps. The first collapses, which leaves the
+/// strip three edges; the second would leave it two and stays. The solid
+/// checks valid and keeps its volume, no face having moved.
+#[test]
+fn sliver_edges_of_a_solid_collapse_while_their_faces_keep_three_edges() {
+    let mut model = Model::new();
+    let bevel = 1e-2;
+    let profile = bevelled_square(&mut model, bevel);
+    let solid = ogeom::algo::make_prism(&mut model, &profile, ogeom::math::Vector::Z * 10.0, T)
+        .unwrap()
+        .shape;
+    let fixed = ogeom::heal::fix_small_edges(&mut model, &solid, 0.05, 0.05, T).unwrap();
+    assert_eq!((fixed.collapsed, fixed.left.len()), (1, 1));
+    let shape = &fixed.built.shape;
+    let diagnosis = check(&model, shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    let exact = 10.0 * (100.0 - bevel * bevel / 2.0);
+    let v = volume_of(&model, shape);
+    assert!(
+        (v - exact).abs() <= 10.0 * bevel * bevel,
+        "{v} against {exact}"
+    );
+}

@@ -23,6 +23,7 @@ pub mod remodel;
 pub mod same_parameter;
 pub mod seam;
 pub mod small;
+pub mod small_edges;
 mod small_wires;
 pub mod solid;
 pub mod split;
@@ -48,6 +49,7 @@ pub use reshape::Reshape;
 pub use same_parameter::{SameParameterReport, repair_same_parameter};
 pub use seam::seam_periodic_faces;
 pub use small::{SmallFaces, fix_small_faces, remove_small_solids};
+pub use small_edges::{SmallEdges, fix_small_edges};
 pub use solid::solids_from_shells;
 pub use split::{PieceOrigin, Projection, Split, SplitOptions, split_face, split_face_with};
 pub use upgrade::{
