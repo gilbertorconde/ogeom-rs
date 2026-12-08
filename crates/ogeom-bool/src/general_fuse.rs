@@ -89,6 +89,53 @@ pub(crate) fn general_fuse_as(
     aside: Option<&[aside::Aside; 2]>,
     tol: Tolerances,
 ) -> OgeomResult<GeneralFused> {
+    let (fused, kept_apart) = fused_as(model, a, b, operands, aside, true, tol)?;
+    if !folds_apart(&fused, &kept_apart, tol) {
+        return Ok(fused);
+    }
+    ogeom_core::diag!(
+        Channel::Wire,
+        "a junction folds a crossing kept apart into its corner: filled again with the crossing snapped"
+    );
+    Ok(fused_as(model, a, b, operands, aside, false, tol)?.0)
+}
+
+/// Whether a junction of `fused` reaches a crossing the fill kept apart
+/// from a corner vertex. The rebuild folds every end within a junction's
+/// reach and its weld into the junction's vertex, then reuses a vertex
+/// within its own tolerance and the weld once more: a crossing that close
+/// would land on the corner's vertex, closing the edge between on itself.
+fn folds_apart(fused: &GeneralFused, kept_apart: &[Point], tol: Tolerances) -> bool {
+    if kept_apart.is_empty() {
+        return false;
+    }
+    // The rebuild's weld, worked out as the rebuild works it out.
+    let weld = fused
+        .contacts
+        .iter()
+        .map(|c| c.tolerance)
+        .chain(fused.sections.iter().map(|s| s.tolerance))
+        .fold(0.0_f64, |acc, t| acc.max(honest(t, tol) * 3.0))
+        .max(tol.confusion() * 1e2);
+    kept_apart.iter().any(|kept| {
+        fused
+            .junctions
+            .iter()
+            .any(|j| j.at.distance(*kept) <= j.reach + 3.0 * weld)
+    })
+}
+
+/// [`general_fuse_as`], filled with `apart` (see [`fill`]), and the
+/// crossings the fill kept apart.
+fn fused_as(
+    model: &Model,
+    a: &Shape,
+    b: &Shape,
+    operands: Operands,
+    aside: Option<&[aside::Aside; 2]>,
+    apart: bool,
+    tol: Tolerances,
+) -> OgeomResult<(GeneralFused, Vec<Point>)> {
     // Read here, on the caller's thread: the pieces are classified on
     // worker threads, which do not share it.
     let settle = SETTLE_FROM_BOTH_SIDES.get();
@@ -133,7 +180,8 @@ pub(crate) fn general_fuse_as(
         same_a,
         same_b,
         hugs,
-    ) = fill(&ga, &gb, false, neighbours.as_deref(), tol)?;
+        kept_apart,
+    ) = fill(&ga, &gb, false, apart, neighbours.as_deref(), tol)?;
     if operands == Operands::SheetBySheet && same_a.iter().any(|partners| !partners.is_empty()) {
         ogeom_bail!(
             NotDone,
@@ -308,7 +356,7 @@ pub(crate) fn general_fuse_as(
         // A pair only the unfiltered fill tries may refuse (a march beside a
         // pole the filter never sends it), which says nothing of the
         // filter. The audit says so and compares nothing.
-        match fill(&ga, &gb, true, neighbours.as_deref(), tol) {
+        match fill(&ga, &gb, true, apart, neighbours.as_deref(), tol) {
             Ok((audit_sections, audit_pieces, ..)) => audit_fill_equivalence(
                 (&sections, &section_pieces),
                 (&audit_sections, &audit_pieces),
@@ -2251,14 +2299,17 @@ pub(crate) fn general_fuse_as(
     // reach, weld the ends of one band to two vertices with a hairline
     // between them.
     let junctions = merge_junctions(junctions);
-    Ok(GeneralFused {
-        a: ga,
-        b: gb,
-        sections,
-        contacts,
-        tangents,
-        pieces,
-        coincident,
-        junctions,
-    })
+    Ok((
+        GeneralFused {
+            a: ga,
+            b: gb,
+            sections,
+            contacts,
+            tangents,
+            pieces,
+            coincident,
+            junctions,
+        },
+        kept_apart,
+    ))
 }

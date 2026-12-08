@@ -16,7 +16,7 @@
     reason = "grid indices"
 )]
 
-use ogeom::algo::{check, make_box, make_cone, make_cylinder, volume_properties};
+use ogeom::algo::{check, edge_vertices, make_box, make_cone, make_cylinder, volume_properties};
 use ogeom::core::{Tolerance, Tolerances};
 use ogeom::math::{Direction, Frame, Point, Vector};
 use ogeom::mesh::Deflection;
@@ -1205,4 +1205,190 @@ fn a_drill_seamed_on_its_top_line_lowered_ten_microns_under_a_plate_top_cuts() {
     let (model, part) = corpus_part("nist_ctc_03_asme1_rc.stp");
     let mut model = model;
     plate_top_drill(&mut model, &part, Vector::new(0.0, 0.0, 1.0), -1e-5);
+}
+
+/// An oblique drill whose wall passes within a nanometre of the shaved
+/// cube's vertex where its base, its face on y = 10 and its drum meet, and
+/// crosses the drum's vertical edge again six micrometres up, bulging six
+/// micrometres into the drum between. The part, the 10 cube within the
+/// drum of radius 6 about its axis, is the square's share of the disc
+/// times the height: the disc less the four segments past the sides, which
+/// stay apart since the corners stand 5 sqrt 2 out. Cut, common and drill
+/// less the part are valid and add up, and the common is the part's length
+/// along each axis ray integrated over the drill's disc: the ray's span in
+/// the three slabs of the cube and in the drum, all convex.
+#[test]
+fn an_oblique_drill_grazing_a_shaved_cube_s_corner_vertex_cuts() {
+    let mut model = Model::new();
+    let block = make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let at = Frame::new(Point::new(5.0, 5.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let drum = make_cylinder(&mut model, at, 6.0, 12.0, T).unwrap().shape;
+    let part = ogeom::boolean::common(&mut model, &block, &drum, T)
+        .unwrap()
+        .shape;
+    let segment = 36.0 * (5.0_f64 / 6.0).acos() - 5.0 * 11.0_f64.sqrt();
+    let by_hand = (36.0 * core::f64::consts::PI - 4.0 * segment) * 10.0;
+    let whole = volume(&model, &part);
+    assert!(
+        (whole - by_hand).abs() < by_hand * 1e-6,
+        "part {whole} against {by_hand} by hand"
+    );
+    let start = Point::new(
+        2.368_364_068_834_995_6,
+        -1.404_159_733_227_249_5,
+        2.140_675_890_974_280_5,
+    );
+    let axis = Vector::new(
+        0.018_007_073_945_657_696,
+        0.982_675_407_899_081_9,
+        -0.184_458_092_796_950_77,
+    );
+    let across = Vector::new(0.0, -0.184_488_005_774_601_12, -0.982_834_765_220_131_5);
+    let (radius, length) = (0.893_819_882_346_964_6, 23.178_235_329_403_02);
+    let common = drill(&mut model, &part, start, (axis, across), radius, length);
+    let (z, x) = (axis / axis.magnitude(), across / across.magnitude());
+    let y = z.cross(x);
+    let expected = across_disc(radius, |a, b| {
+        let q = start + x * a + y * b;
+        let (mut lo, mut hi) = (0.0_f64, length);
+        for (p, d) in [(q.x, z.x), (q.y, z.y), (q.z, z.z)] {
+            if d.abs() < 1e-15 {
+                if !(0.0..=10.0).contains(&p) {
+                    return 0.0;
+                }
+                continue;
+            }
+            let (t0, t1) = ((0.0 - p) / d, (10.0 - p) / d);
+            lo = lo.max(t0.min(t1));
+            hi = hi.min(t0.max(t1));
+        }
+        // |(q - c) + t d| = 6 in the plane square to the drum's axis.
+        let (px, py, dx, dy) = (q.x - 5.0, q.y - 5.0, z.x, z.y);
+        let (qa, qb, qc) = (
+            dx * dx + dy * dy,
+            px * dx + py * dy,
+            px * px + py * py - 36.0,
+        );
+        let disc = qb * qb - qa * qc;
+        if disc <= 0.0 {
+            return 0.0;
+        }
+        let root = disc.sqrt();
+        lo = lo.max((-qb - root) / qa);
+        hi = hi.min((-qb + root) / qa);
+        (hi - lo).max(0.0)
+    });
+    assert!(
+        (common - expected).abs() < expected * 1e-6,
+        "common {common} against {expected} integrated"
+    );
+    // The wall crosses the corner's edge 6 microns from the corner: the cut
+    // keeps that crossing as its own vertex, an edge apart from the corner
+    // and clear of both vertices' tolerances.
+    let frame = Frame::new(
+        start,
+        Direction::new(axis, T).unwrap(),
+        Direction::new(across, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let tool = make_cylinder(&mut model, frame, radius, length, T)
+        .unwrap()
+        .shape;
+    let cut = ogeom::boolean::cut(&mut model, &part, &tool, T)
+        .unwrap()
+        .shape;
+    assert!(
+        short_edges_clear(&model, &cut) > 0,
+        "no edge between the corner and the crossing"
+    );
+}
+
+/// How many edges of `shape` are shorter than a hundredth, asserting each
+/// runs between two vertices further apart than either's tolerance.
+fn short_edges_clear(model: &Model, shape: &Shape) -> usize {
+    let mut short = 0;
+    for edge in explore_unique(model, shape, ShapeType::Edge).unwrap() {
+        let Some((v0, v1)) = edge_vertices(model, &edge).unwrap() else {
+            continue;
+        };
+        let read = |v: &Shape| {
+            let data = model.node(v).unwrap().data();
+            let tolerance = data.tolerance().unwrap().get();
+            (data.as_vertex().unwrap().point, tolerance)
+        };
+        let ((p0, t0), (p1, t1)) = (read(&v0), read(&v1));
+        if p0.distance(p1) > 1e-2 {
+            continue;
+        }
+        short += 1;
+        assert!(
+            v0 != v1 && p0.distance(p1) > t0.max(t1),
+            "an edge {} long, its vertices {t0} and {t1}",
+            p0.distance(p1)
+        );
+    }
+    short
+}
+
+/// The oblique drill above, through a shaved cube whose grazed corner owns
+/// a tolerance of 1 and of 2.5 thousandths: the corner is then a junction
+/// of that reach, short of the 6 thousandths to the crossing. The cut
+/// keeps the crossing apart all the same, on an edge clear of both
+/// vertices' tolerances, and the results are valid and add up.
+#[test]
+fn an_oblique_drill_grazing_a_tolerant_corner_keeps_clear_of_its_reach() {
+    for reach in [1e-3, 2.5e-3] {
+        let mut model = Model::new();
+        let block = make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+            .unwrap()
+            .shape;
+        let at = Frame::new(Point::new(5.0, 5.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+        let drum = make_cylinder(&mut model, at, 6.0, 12.0, T).unwrap().shape;
+        let part = ogeom::boolean::common(&mut model, &block, &drum, T)
+            .unwrap()
+            .shape;
+        let corner = Point::new(5.0 - 11.0_f64.sqrt(), 10.0, 0.0);
+        let vertex = explore_unique(&model, &part, ShapeType::Vertex)
+            .unwrap()
+            .into_iter()
+            .find(|v| {
+                let at = model.node(v).unwrap().data().as_vertex().unwrap().point;
+                at.distance(corner) < 1e-9
+            })
+            .expect("the grazed corner");
+        model
+            .widen(&vertex, Tolerance::new(reach).unwrap())
+            .unwrap();
+        let start = Point::new(
+            2.368_364_068_834_995_6,
+            -1.404_159_733_227_249_5,
+            2.140_675_890_974_280_5,
+        );
+        let axis = Vector::new(
+            0.018_007_073_945_657_696,
+            0.982_675_407_899_081_9,
+            -0.184_458_092_796_950_77,
+        );
+        let across = Vector::new(0.0, -0.184_488_005_774_601_12, -0.982_834_765_220_131_5);
+        let (radius, length) = (0.893_819_882_346_964_6, 23.178_235_329_403_02);
+        drill(&mut model, &part, start, (axis, across), radius, length);
+        let frame = Frame::new(
+            start,
+            Direction::new(axis, T).unwrap(),
+            Direction::new(across, T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let tool = make_cylinder(&mut model, frame, radius, length, T)
+            .unwrap()
+            .shape;
+        let cut = ogeom::boolean::cut(&mut model, &part, &tool, T)
+            .unwrap()
+            .shape;
+        let short = short_edges_clear(&model, &cut);
+        assert!(short > 0, "corner owning {reach}: no edge to the crossing");
+    }
 }
