@@ -85,14 +85,31 @@ impl Occurrence {
         let mut ends = [(a, tol.confusion()), (b, tol.confusion())];
         let mut at_vertex = [a, b];
         let mut vertex_nodes = [None, None];
+        let mut stated = Vec::with_capacity(2);
         for v in &vertices {
             if let Some(d) = model.node(v).and_then(|n| n.data().as_vertex()) {
                 let at = v.transform(model.datums())?.apply(d.point);
-                let k = usize::from(at.distance(b) < at.distance(a));
-                ends[k].1 = ends[k].1.max(d.tolerance.get());
-                at_vertex[k] = at;
-                vertex_nodes[k] = Some(EdgeKey::of(v));
+                stated.push((at, d.tolerance.get(), EdgeKey::of(v)));
             }
+        }
+        // Each vertex to the end it stands nearest; two vertices to the two
+        // ends, as they lie together nearest: on an edge shorter than its
+        // vertices' gap from its curve's ends, both may stand nearest one.
+        // A closed edge's one vertex, named twice, is its first end's.
+        let mut side: Vec<usize> = stated
+            .iter()
+            .map(|(at, ..)| usize::from(at.distance(b) < at.distance(a)))
+            .collect();
+        if let [(p, _, kp), (q, _, kq)] = stated[..]
+            && kp != kq
+        {
+            let crossed = p.distance(b) + q.distance(a) < p.distance(a) + q.distance(b);
+            side = vec![usize::from(crossed), usize::from(!crossed)];
+        }
+        for (&(at, radius, key), &k) in stated.iter().zip(&side) {
+            ends[k].1 = ends[k].1.max(radius);
+            at_vertex[k] = at;
+            vertex_nodes[k] = Some(key);
         }
         let mut previous: Option<Point> = None;
         let (mut points, mut mids) = (ogeom_math::Aabb::EMPTY, ogeom_math::Aabb::EMPTY);
@@ -2951,4 +2968,42 @@ pub(crate) fn chart_polyline(
         out.push(pcurve.point_at(t, tol)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+    use super::*;
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// An edge a micron long whose two vertices, each of radius 1e-3,
+    /// stand 0.4 microns before its start and 0.4 after it: both stand
+    /// nearer its start than its end. Each is still one end's vertex, the
+    /// first the start's, the second the end's, and each end states its
+    /// vertex's radius.
+    #[test]
+    fn a_tiny_edge_s_two_vertices_are_its_two_ends() {
+        let mut model = Model::new();
+        let (a, b) = (Point::new(0.0, 0.0, 0.0), Point::new(1e-3, 0.0, 0.0));
+        let curve = Curve::Line(ogeom_geom::LineCurve::segment(a, b, T).unwrap());
+        let range = ogeom_geom::Curve3d::domain(&curve);
+        let vertex = |model: &mut Model, x: f64| {
+            let mut data = ogeom_topo::VertexData::new_in(Point::new(x, 0.0, 0.0), T);
+            data.widen(ogeom_core::Tolerance::new(1e-3).unwrap());
+            model.add_vertex(data)
+        };
+        let (from, to) = (vertex(&mut model, -4e-4), vertex(&mut model, 4e-4));
+        let edge = ogeom_algo::make_edge_between(&mut model, curve.clone(), range, &from, &to, T)
+            .unwrap()
+            .shape;
+        let occurrence = Occurrence::of(&model, &edge, curve, range, T).unwrap();
+        assert_eq!(
+            occurrence.vertex_nodes,
+            [Some(EdgeKey::of(&from)), Some(EdgeKey::of(&to))]
+        );
+        assert_eq!(occurrence.vertices[0], Point::new(-4e-4, 0.0, 0.0));
+        assert_eq!(occurrence.vertices[1], Point::new(4e-4, 0.0, 0.0));
+        assert_eq!(occurrence.ends.map(|e| e.1), [1e-3; 2]);
+    }
 }

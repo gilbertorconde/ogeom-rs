@@ -68,26 +68,16 @@ fn slotted(model: &mut Model, solid: &Shape) -> Vec<Shape> {
     each
 }
 
-#[test]
-fn a_loose_vertex_keeps_its_radius_through_booleans_far_from_it() {
-    // A 10 mm cube whose corner (10, 10, 10) is a vertex of radius 5e-3,
-    // the three edges on it stopping 1e-3, 2e-3 and 3e-3 short of it, each
-    // within its radius, as a file's curves stop round a loose vertex. Two
-    // slots are cut in turn across the top, through the two sides at the
-    // corner, both well clear of it, so no face at the corner is set
-    // aside. The corner states its radius and where it stands; each
-    // boolean must keep both, not take the curves' ends for three
-    // junctions merged into a ball about their centroid, wider than the
-    // vertex and a little wider again on every boolean.
-    let mut model = Model::new();
-    let cube = ogeom_algo::make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+/// A 10 mm cube whose corner (10, 10, 10) is a vertex of `radius`, the
+/// three edges on it stopping `shorts` short of it, each edge as loose.
+fn loose_corner(model: &mut Model, shorts: [f64; 3], radius: f64) -> (Shape, Point) {
+    let cube = ogeom_algo::make_box(model, Frame::WORLD, (10.0, 10.0, 10.0), T)
         .unwrap()
         .shape;
     let corner = Point::new(10.0, 10.0, 10.0);
-    let (v, _) = vertex_near(&model, &cube, corner);
-    let radius = 5e-3;
+    let (v, _) = vertex_near(model, &cube, corner);
     model.widen(&v, Tolerance::new(radius).unwrap()).unwrap();
-    let edges: Vec<Shape> = explore_unique(&model, &cube, ShapeType::Edge)
+    let edges: Vec<Shape> = explore_unique(model, &cube, ShapeType::Edge)
         .unwrap()
         .into_iter()
         .filter(|e| {
@@ -100,8 +90,7 @@ fn a_loose_vertex_keeps_its_radius_through_booleans_far_from_it() {
         .collect();
     assert_eq!(edges.len(), 3);
     for (k, e) in edges.iter().enumerate() {
-        #[allow(clippy::cast_precision_loss)]
-        let short = 1e-3 * (k + 1) as f64;
+        let short = shorts[k];
         let NodeData::Edge(data) = model.node(e).unwrap().data().clone() else {
             panic!("an edge");
         };
@@ -126,6 +115,24 @@ fn a_loose_vertex_keeps_its_radius_through_booleans_far_from_it() {
         }
         model.widen(e, Tolerance::new(radius).unwrap()).unwrap();
     }
+
+    (cube, corner)
+}
+
+#[test]
+fn a_loose_vertex_keeps_its_radius_through_booleans_far_from_it() {
+    // A 10 mm cube whose corner (10, 10, 10) is a vertex of radius 5e-3,
+    // the three edges on it stopping 1e-3, 2e-3 and 3e-3 short of it, each
+    // within its radius, as a file's curves stop round a loose vertex. Two
+    // slots are cut in turn across the top, through the two sides at the
+    // corner, both well clear of it, so no face at the corner is set
+    // aside. The corner states its radius and where it stands; each
+    // boolean must keep both, not take the curves' ends for three
+    // junctions merged into a ball about their centroid, wider than the
+    // vertex and a little wider again on every boolean.
+    let mut model = Model::new();
+    let radius = 5e-3;
+    let (cube, corner) = loose_corner(&mut model, [1e-3, 2e-3, 3e-3], radius);
 
     let pristine = ogeom_algo::make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
         .unwrap()
@@ -165,4 +172,105 @@ fn a_loose_vertex_keeps_its_radius_through_booleans_far_from_it() {
             "cut {i}: {got} for {want}"
         );
     }
+}
+
+#[test]
+fn two_operands_corners_whose_balls_overlap_but_hold_neither_stay_two() {
+    // A 10 mm cube, and the same cube raised by `dz`, every vertex of both
+    // of radius 1e-5. Raised 1.5e-5, each corner's twin stands within
+    // the sum of the two radii but beyond either: two tolerant points are
+    // one where one holds the other, so the corners are two, as they are
+    // raised 1.5e-3. Each boolean builds what it builds there: the same
+    // vertices, and the volume of the slab or the boxes exactly. Welded
+    // into one, the top and bottom corners would leave the cut nothing.
+    let mut model = Model::new();
+    let raised = |model: &mut Model, dz: f64| {
+        let at = Point::new(0.0, 0.0, dz);
+        let frame = Frame::new(at, Direction::Z, Direction::X, T).unwrap();
+        let solid = ogeom_algo::make_box(model, frame, (10.0, 10.0, 10.0), T)
+            .unwrap()
+            .shape;
+        for v in explore_unique(model, &solid, ShapeType::Vertex).unwrap() {
+            model.widen(&v, Tolerance::new(1e-5).unwrap()).unwrap();
+        }
+        solid
+    };
+    let vertices =
+        |model: &Model, s: &Shape| explore_unique(model, s, ShapeType::Vertex).unwrap().len();
+    let volume = |model: &Model, s: &Shape| {
+        ogeom_algo::volume_properties(model, s, ogeom_mesh::Deflection::default(), T)
+            .unwrap()
+            .mass
+    };
+    for dz in [1.5e-5, 1.5e-3] {
+        let a = raised(&mut model, 0.0);
+        let b = raised(&mut model, dz);
+        let built = [
+            (
+                "fuse",
+                ogeom_bool::fuse(&mut model, &a, &b, T),
+                1000.0 + 100.0 * dz,
+                16,
+            ),
+            ("cut", ogeom_bool::cut(&mut model, &a, &b, T), 100.0 * dz, 8),
+            (
+                "common",
+                ogeom_bool::common(&mut model, &a, &b, T),
+                1000.0 - 100.0 * dz,
+                8,
+            ),
+        ];
+        for (op, result, want, corners) in built {
+            let solid = result.unwrap_or_else(|e| panic!("{op}, {dz:e}: {e}")).shape;
+            let found = ogeom_algo::check(&model, &solid, T).unwrap();
+            assert!(found.is_valid(), "{op}, {dz:e}: {:?}", found.problems);
+            assert_eq!(vertices(&model, &solid), corners, "{op}, {dz:e}");
+            // Boxes mesh exactly: the volume is a sum of products, to its
+            // rounding.
+            let got = volume(&model, &solid);
+            assert!((got - want).abs() <= 1e-9, "{op}, {dz:e}: {got} for {want}");
+        }
+    }
+}
+
+#[test]
+fn a_curve_end_beyond_its_vertex_s_radius_is_still_welded_to_it() {
+    // The cube's corner states 5e-3, but one of its edges stops 8e-3 short
+    // of it, as a file understating a vertex's radius leaves it: the input
+    // is not valid, its edge's pcurve parting from its curve there. The
+    // end beyond the radius is still one point with the corner. Each slot
+    // cut far from the corner is built, with the cube's vertices and
+    // edges, every problem the input's own, and the second cut leaves the
+    // corner as wide as the first did, within a confusion. Seeded at the
+    // vertex alone, that end would be in no junction, a vertex of its own
+    // with a gap to the corner.
+    let mut model = Model::new();
+    let (cube, corner) = loose_corner(&mut model, [1e-3, 2e-3, 8e-3], 5e-3);
+    let mut widths = Vec::new();
+    let pristine = ogeom_algo::make_box(&mut model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let count = |model: &Model, s: &Shape, kind| explore_unique(model, s, kind).unwrap().len();
+    for (i, (solid, clean)) in slotted(&mut model, &cube)
+        .iter()
+        .zip(&slotted(&mut model, &pristine))
+        .enumerate()
+    {
+        for kind in [ShapeType::Vertex, ShapeType::Edge] {
+            assert_eq!(
+                count(&model, solid, kind),
+                count(&model, clean, kind),
+                "cut {i}"
+            );
+        }
+        let found = ogeom_algo::check(&model, solid, T).unwrap();
+        for p in &found.problems {
+            assert!(
+                p.what.contains("has a pcurve that leaves its curve"),
+                "cut {i}: {p:?}"
+            );
+        }
+        widths.push(tolerance_of(&model, &vertex_near(&model, solid, corner).0));
+    }
+    assert!(widths[1] <= widths[0] + T.confusion() * 1.5, "{widths:?}");
 }

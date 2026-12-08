@@ -186,7 +186,9 @@ pub(crate) fn general_fuse_as(
     // One junction for each vertex, at the vertex, however many edges end
     // on it. A vertex the curves stop either side of is one point: a
     // junction per curve end would stand it as several overlapping balls,
-    // whose merge reaches wider than the vertex states.
+    // whose merge reaches wider than the vertex states. A curve end beyond
+    // the vertex's radius (a file understating it) is not within the
+    // vertex's ball: it stands as a junction of its own, as wide.
     let mut seeded: ogeom_core::FastSet<EdgeKey> = ogeom_core::FastSet::default();
     for face in ga.faces.iter().chain(gb.faces.iter()) {
         // An input vertex that owns a span (the corner an earlier boolean
@@ -196,33 +198,38 @@ pub(crate) fn general_fuse_as(
         // ends stand as three vertices with hairlines between them.
         for e in &face.edges {
             for k in 0..2 {
-                let (radius, vertex) = (e.ends[k].1, e.vertex_nodes[k]);
-                let at = e.vertices[k];
-                if vertex.is_some_and(|v| !seeded.insert(v)) {
-                    continue;
-                }
-                let mut kept = || {
-                    !kept_points.is_empty()
-                        && if kept_bins.near_into(at, radius, &mut near_kept) {
-                            near_kept
-                                .iter()
-                                .any(|&i| kept_points[i].distance(at) <= radius)
-                        } else {
-                            kept_points.iter().any(|p| p.distance(at) <= radius)
-                        }
-                };
-                if radius > tol.confusion() * 10.0 && !kept() {
-                    ogeom_core::diag!(
-                        Channel::Wire,
-                        "JUNCTION from vertex at {at:?} radius {radius:.3e}"
-                    );
-                    junctions.push(Junction {
-                        at,
-                        reach: radius,
-                        onto_vertex: false,
-                        vertex: vertex.map(|key| crate::pieces::StatedVertex { key, radius }),
-                        found: radius,
-                    });
+                let (end, radius, node) = (e.ends[k].0, e.ends[k].1, e.vertex_nodes[k]);
+                let first = node.is_none_or(|v| seeded.insert(v));
+                let beyond = node.is_some() && end.distance(e.vertices[k]) > radius;
+                let seeds = [Some((e.vertices[k], node)), beyond.then_some((end, None))];
+                for (at, vertex) in seeds.into_iter().flatten() {
+                    if vertex.is_some() && !first {
+                        continue;
+                    }
+                    let mut kept = || {
+                        !kept_points.is_empty()
+                            && if kept_bins.near_into(at, radius, &mut near_kept) {
+                                near_kept
+                                    .iter()
+                                    .any(|&i| kept_points[i].distance(at) <= radius)
+                            } else {
+                                kept_points.iter().any(|p| p.distance(at) <= radius)
+                            }
+                    };
+                    if radius > tol.confusion() * 10.0 && !kept() {
+                        ogeom_core::diag!(
+                            Channel::Wire,
+                            "JUNCTION from vertex at {at:?} radius {radius:.3e}"
+                        );
+                        junctions.push(Junction {
+                            at,
+                            reach: radius,
+                            onto_vertex: false,
+                            vertex: vertex
+                                .map(|key| crate::pieces::StatedVertex::new(key, at, radius)),
+                            found: radius,
+                        });
+                    }
                 }
             }
         }
