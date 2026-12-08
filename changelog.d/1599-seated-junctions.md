@@ -1,0 +1,3 @@
+- **Fixed: the seated slab path reads the general fuse's vertex junctions from the edges it gathers** (#1599).
+  - Each edge of a face is read once, a seam too, and the wires of holes left out of the arrangement and a face's slits are left out, as the general fuse gathers them.
+  - A face is recorded as modified or copied only where a merged junction's spread cannot change the answer, and a face that would be copied with a corner near a slab corner on an edge tolerant past a hundred confusions is left to the general boolean, where a junction from the paves could stand.

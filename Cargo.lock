@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-algo"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "nalgebra",
@@ -440,20 +440,21 @@ dependencies = [
  "ogeom-mesh",
  "ogeom-topo",
  "proptest",
+ "rustix",
  "smallvec",
  "spade",
 ]
 
 [[package]]
 name = "ogeom-bench"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "ogeom",
 ]
 
 [[package]]
 name = "ogeom-bool"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -469,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-cli"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "ogeom",
  "ogeom-view",
@@ -477,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-core"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "foldhash",
@@ -491,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-doc"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -504,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-fillet"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -523,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-fit"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "nalgebra",
  "ogeom-algo",
@@ -532,12 +533,13 @@ dependencies = [
  "ogeom-math",
  "ogeom-mesh",
  "ogeom-topo",
+ "rustix",
  "spade",
 ]
 
 [[package]]
 name = "ogeom-geom"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "nalgebra",
@@ -549,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-heal"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "nalgebra",
@@ -566,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-hlr"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -582,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-intersect"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "nalgebra",
@@ -595,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-io"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -613,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-math"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "nalgebra",
@@ -624,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-mesh"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -638,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-offset"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -656,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-recon"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "nalgebra",
  "ogeom-algo",
@@ -673,14 +675,14 @@ dependencies = [
 
 [[package]]
 name = "ogeom-stress"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "ogeom",
 ]
 
 [[package]]
 name = "ogeom-topo"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-core",
@@ -692,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-view"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "approx",
  "ogeom-algo",
@@ -704,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "ogeom-wasm"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "ogeom",
  "rayon",
@@ -955,9 +957,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

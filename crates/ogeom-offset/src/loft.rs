@@ -17,7 +17,7 @@ use ogeom_geom::{PlaneSurface, SurfaceGeometry};
 use ogeom_math::Plane;
 use ogeom_topo::{Filter, Location, Model, NodeData, Shape, ShapeType, TShapeId, explore};
 
-use crate::sheet::make_loft_surface;
+use crate::sheet::{LoftEnds, make_loft_surface, make_loft_surface_with_ends};
 
 /// Loft a solid through closed sections, in order, its ends capped by the
 /// first and last sections' planes.
@@ -35,6 +35,17 @@ use crate::sheet::make_loft_surface;
 /// exact: its walls are the degree-one surfaces between the square's sides
 /// and the quarter arcs they pair with, and its caps the two sections'
 /// planes. Aligning the sections' starts is the caller's authorship.
+///
+/// A ruled loft through coaxial circles whose walls are surfaces of
+/// revolution is built as one: each wall is the exact cone between circles
+/// of different radii, cylinder between equal ones or planar annulus
+/// between two in one plane (never the first or last pair), the solid
+/// [`make_loft_skinned`](crate::make_loft_skinned) gives the same circles
+/// when there are two, and the revolution of the meridian through their
+/// rims, seamed where the first circle starts its own frame, when there
+/// are more. Each wall is checked against the ruled surface first: circles
+/// started at different angles or wound against each other twist it off
+/// the cone, and keep the ruled B-spline.
 ///
 /// The history records each section edge as generating the walls it lies
 /// on and each section vertex the edges through it; the start cap carries
@@ -67,8 +78,58 @@ pub fn make_loft_solid(
             );
         }
     }
+    if ruled
+        && guides.is_empty()
+        && let Some(mut built) = crate::sweep::ruled_circles_loft(model, sections, tol)?
+    {
+        for section in sections {
+            built.history.generate(section, built.shape.clone());
+        }
+        return crate::sweep::traced_loft(model, built, sections, tol.confusion(), tol);
+    }
     let sheet = make_loft_surface(model, sections, false, guides, ruled, tol)?.shape;
-    let mut faces = explore(model, &sheet, Filter::OfType(ShapeType::Face))?;
+    capped(model, &sheet, sections, guides, tol)
+}
+
+/// [`make_loft_solid`] smooth and unguided, the skin meeting its end
+/// sections as `ends` asks ([`make_loft_surface_with_ends`]), capped by the
+/// end sections' planes. With both ends free this is [`make_loft_solid`].
+///
+/// # Errors
+///
+/// As [`make_loft_solid`] and [`make_loft_surface_with_ends`].
+pub fn make_loft_solid_with_ends(
+    model: &mut Model,
+    sections: &[Shape],
+    ends: LoftEnds,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if ends == LoftEnds::default() {
+        return make_loft_solid(model, sections, &[], false, tol);
+    }
+    for (k, section) in sections.iter().enumerate() {
+        if !is_closed_section(model, section, tol)? {
+            ogeom_bail!(
+                Construction,
+                "a solid loft runs through closed sections; section {k} is not a closed edge or \
+                 wire"
+            );
+        }
+    }
+    let sheet = make_loft_surface_with_ends(model, sections, ends, tol)?.shape;
+    capped(model, &sheet, sections, &[], tol)
+}
+
+/// The loft sheet through `sections` closed into a solid by caps on its
+/// two end sections' planes, with the loft's history.
+fn capped(
+    model: &mut Model,
+    sheet: &Shape,
+    sections: &[Shape],
+    guides: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let mut faces = explore(model, sheet, Filter::OfType(ShapeType::Face))?;
     let ends = free_loops(model, &faces)?;
     if ends.len() != 2 {
         ogeom_bail!(

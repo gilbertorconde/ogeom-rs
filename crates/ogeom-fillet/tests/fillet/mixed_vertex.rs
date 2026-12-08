@@ -539,3 +539,173 @@ fn the_signed_corner_s_patch_is_proved_within_what_the_solid_holds_as_a_fine_mes
         }
     }
 }
+
+/// A block 6 x 6 x 10 standing on a plate 20 x 20 x 5, its corner at
+/// (13, 13, 5).
+fn block_on_plate(m: &mut Model) -> Shape {
+    let plate = ogeom_algo::make_box(m, Frame::WORLD, (20.0, 20.0, 5.0), T)
+        .unwrap()
+        .shape;
+    let at = Frame::new(Point::new(7.0, 7.0, 5.0), Direction::Z, Direction::X, T).unwrap();
+    let block = ogeom_algo::make_box(m, at, (6.0, 6.0, 10.0), T)
+        .unwrap()
+        .shape;
+    ogeom_bool::fuse(m, &plate, &block, T).unwrap().shape
+}
+
+/// The block's vertical edge at (13, 13) rounded `rv` (convex) and its
+/// foot along y = 13 rounded `rf` (concave), the foot along x = 13 (concave)
+/// left sharp, at each radius pair and in both orders (ADR 0001, amendment
+/// "a signed corner beside a concave edge left sharp"). The solid is the
+/// same to the bit either way and valid. Near the corner every point of its
+/// boundary lies within the plate, the block and the foot round's fill, and
+/// outside what the rounds leave standing for certain: the plate below its
+/// top, and the block short of the vertical round's reach. The fitted
+/// faces are tangent to their neighbours but along the sharp foot. Away
+/// from the corner each round is the straight prism of its section, so
+/// the volume moved is the two prisms' within what the corner cell
+/// between the two rounds' reach can hold.
+#[test]
+fn a_convex_and_a_concave_round_beside_a_concave_edge_left_sharp_close_one_corner() {
+    use core::f64::consts::FRAC_PI_4;
+    for (rv, rf) in [(1.0, 1.0), (1.5, 1.0), (1.0, 1.5)] {
+        let mut first: Option<(Vec<[u64; 3]>, u64)> = None;
+        for flip in [false, true] {
+            let mut m = Model::new();
+            let s = block_on_plate(&mut m);
+            let before = volume(&m, &s);
+            let vertical = edge_near(&m, &s, Point::new(13.0, 13.0, 10.0));
+            let foot = edge_near(&m, &s, Point::new(10.0, 13.0, 5.0));
+            let request = if flip {
+                ogeom_fillet::BlendRequest::new()
+                    .round([foot], rf)
+                    .round([vertical], rv)
+            } else {
+                ogeom_fillet::BlendRequest::new()
+                    .round([vertical], rv)
+                    .round([foot], rf)
+            };
+            let rounded = request
+                .build(&mut m, &s, T)
+                .unwrap_or_else(|e| panic!("{rv} {rf} flip {flip}: {e}"))
+                .shape;
+            let diagnosis = ogeom_algo::check(&m, &rounded, T).unwrap();
+            assert!(
+                diagnosis.is_valid(),
+                "{rv} {rf} flip {flip}: {:?}",
+                diagnosis.problems
+            );
+            let (out, deep) = against_block_on_plate(&m, &rounded, rv, rf);
+            assert!(
+                out <= 2e-4 && deep <= 2e-4,
+                "{rv} {rf} flip {flip}: {out} outside the solid and the fill, {deep} into \
+                 what stays"
+            );
+            let mut worst = 0.0_f64;
+            for f in explore_unique(&m, &rounded, ShapeType::Face).unwrap() {
+                let d = m.node(&f).unwrap().data().as_face().unwrap();
+                if matches!(
+                    m.geometry().surface(d.surface),
+                    Some(ogeom_geom::SurfaceGeometry::BSpline(_))
+                ) {
+                    worst = worst.max(tangent_but_along(&m, &rounded, &f, |p| {
+                        (p.x - 13.0).abs() < 1e-6 && (p.z - 5.0).abs() < 1e-6
+                    }));
+                }
+            }
+            assert!(
+                worst < 2e-4,
+                "{rv} {rf} flip {flip}: tangent within {worst} rad"
+            );
+            let moved = volume(&m, &rounded) - before;
+            // The vertical round's spandrel along the block's 10 of height,
+            // the foot round's along its 6; the corner cell, the vertical
+            // round's reach across by the foot round's and its height, may
+            // keep the vertical round's spandrel below the foot round's
+            // height, or lose the block and the fill there.
+            let spandrel = 1.0 - FRAC_PI_4;
+            let prisms = spandrel * (6.0 * rf * rf - 10.0 * rv * rv);
+            let (lo, hi) = (
+                prisms - FRAC_PI_4 * rv * rv * rf - spandrel * rf * rf * rv,
+                prisms + spandrel * rv * rv * rf,
+            );
+            assert!(
+                (lo..=hi).contains(&moved),
+                "{rv} {rf} flip {flip}: moved {moved} outside [{lo}, {hi}]"
+            );
+            let got = (corners_of(&m, &rounded), volume(&m, &rounded).to_bits());
+            match &first {
+                None => first = Some(got),
+                Some(want) => assert!(*want == got, "{rv} {rf}: flip {flip} lands elsewhere"),
+            }
+        }
+    }
+}
+
+/// The largest angle `patch` meets a neighbour at, sampled along each edge
+/// they share, but along an edge lying where `sharp` holds.
+fn tangent_but_along(
+    m: &Model,
+    shape: &Shape,
+    patch: &Shape,
+    sharp: impl Fn(Point) -> bool,
+) -> f64 {
+    let mut worst = 0.0_f64;
+    for c in ogeom_fillet::analyse_blend(m, shape, patch, 17, T).unwrap() {
+        let on_sharp = ogeom_algo::placed_edge_curve(m, &c.edge, T)
+            .unwrap()
+            .is_some_and(|(curve, (lo, hi))| {
+                [lo, f64::midpoint(lo, hi), hi]
+                    .iter()
+                    .all(|t| sharp(curve.point_at(*t, T).unwrap()))
+            });
+        if !on_sharp {
+            worst = worst.max(c.tangency_error);
+        }
+    }
+    worst
+}
+
+/// How far any point of `shape`'s mesh within 6 of the block's corner
+/// (13, 13, 5) stands outside the plate, the block and the fill of the foot
+/// round of radius `rf` (between the block's side y = 13, the plate's top
+/// and the round's ball), and how far it stands into what the rounds leave
+/// for certain: the plate below its top, and the block farther than `rv`
+/// from both of its sides at the corner.
+fn against_block_on_plate(m: &Model, shape: &Shape, rv: f64, rf: f64) -> (f64, f64) {
+    let deflection = ogeom_mesh::Deflection {
+        chord: 1e-3,
+        ..ogeom_mesh::Deflection::default()
+    };
+    // Positive outside the box, by how far; negative inside it.
+    let in_box = |p: Point, lo: [f64; 3], hi: [f64; 3]| {
+        let q = [p.x, p.y, p.z];
+        (0..3)
+            .map(|i| (lo[i] - q[i]).max(q[i] - hi[i]))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let (mut out, mut deep) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for f in explore_unique(m, shape, ShapeType::Face).unwrap() {
+        for p in ogeom_mesh::triangulate_face(m, &f, deflection, T)
+            .unwrap()
+            .positions
+        {
+            if p.distance(Point::new(13.0, 13.0, 5.0)) > 6.0 {
+                continue;
+            }
+            let plate = in_box(p, [0.0, 0.0, 0.0], [20.0, 20.0, 5.0]);
+            let block = in_box(p, [7.0, 7.0, 5.0], [13.0, 13.0, 15.0]);
+            let fill = in_box(p, [7.0, 13.0, 5.0], [13.0, 13.0 + rf, 5.0 + rf])
+                .max(rf - (p.y - 13.0 - rf).hypot(p.z - 5.0 - rf));
+            out = out.max(plate.min(block).min(fill));
+            let below = in_box(p, [0.0, 0.0, 0.0], [20.0, 20.0, 5.0 - 1e-9]);
+            let core = in_box(p, [7.0, 7.0, 5.0], [13.0 - rv, 13.0, 15.0]).min(in_box(
+                p,
+                [7.0, 7.0, 5.0],
+                [13.0, 13.0 - rv, 15.0],
+            ));
+            deep = deep.max(-below.min(core));
+        }
+    }
+    (out, deep)
+}

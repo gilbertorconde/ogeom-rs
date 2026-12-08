@@ -1,0 +1,3 @@
+- **Added: start and end conditions on the smooth loft** (#1604).
+  - `make_loft_surface_with_ends` and `make_loft_solid_with_ends` take `LoftEnds`: at the first and the last section the skin may leave or arrive square to the section's plane (`LoftEnd::Normal`) or along a vector (`LoftEnd::Direction`), with a magnitude relative to the loft's length. Each column of the skin is interpolated with that end derivative, so the sections stay exact and the derivative across them is the asked vector at every point of the end section.
+  - A direction lying in its section's plane, a non-planar section held square, and a magnitude that is not positive are refused by name.

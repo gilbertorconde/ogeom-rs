@@ -1,3 +1,0 @@
-- **Faster: band booleans whose band edge runs tangent to a face** (#1505).
-  - Where a section of two surfaces runs along a tangency, the boolean solves for the point where they touch from many of its samples. Each solve's damped line search measures many trial points and steps onto few, and it measured the Jacobian, five more surface evaluations, at every trial point.
-  - The touch solve now measures the Jacobian only at the points it steps onto. It is the same iteration on the same values, so every touch it finds is the same to the bit.

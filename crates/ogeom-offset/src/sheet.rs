@@ -47,7 +47,10 @@ use ogeom_topo::{Location, Model, Orientation, Shape, ShapeType};
 
 use crate::sweep::{PipeLaw, SpineStation, law_normals, spine_curve_of, station_frame};
 
+mod ends;
 mod guided;
+
+pub use ends::{LoftEnd, LoftEnds, make_loft_surface_with_ends};
 
 /// Knots closer than this, on the unit domain every section is restated
 /// over, are one knot.
@@ -155,36 +158,8 @@ pub fn make_loft_surface(
             sections.len()
         );
     }
-    let mut read: Vec<Section> = Vec::with_capacity(sections.len());
-    for shape in sections {
-        read.push(read_section(model, shape, "loft section", tol)?);
-    }
-    let closed_u = read[0].closed;
-    for (k, s) in read.iter().enumerate() {
-        if s.closed != closed_u {
-            ogeom_bail!(
-                Construction,
-                "loft sections are all closed or all open; section {k} is {} and section 0 \
-                 is not",
-                if s.closed { "closed" } else { "open" }
-            );
-        }
-    }
-    if read.iter().any(|s| s.edges.len() != read[0].edges.len()) {
-        matched_by_length(&mut read, tol)?;
-    }
+    let mut read = matched_sections(model, sections, ruled, tol)?;
     let count = read[0].edges.len();
-    // One degree and one knot vector per edge the sections pair up.
-    for e in 0..count {
-        let curves: Vec<BSplineCurve> = read.iter().map(|s| s.edges[e].curve.clone()).collect();
-        let mut matched = made_compatible(&curves, tol)?;
-        if !ruled {
-            matched = matched.iter().map(smooth_joint).collect();
-        }
-        for (s, c) in read.iter_mut().zip(matched) {
-            s.edges[e].curve = c;
-        }
-    }
     let n = read.len();
     let mut chords = Vec::with_capacity(n);
     for k in 0..n - 1 {
@@ -199,24 +174,7 @@ pub fn make_loft_surface(
         if closed {
             spans.push((n - 1, 0));
         }
-        let mut surfaces = Vec::with_capacity(count);
-        for e in 0..count {
-            let mut per_span = Vec::with_capacity(spans.len());
-            for &(lo, hi) in &spans {
-                let rows = vec![
-                    read[lo].edges[e].curve.control_points().to_vec(),
-                    read[hi].edges[e].curve.control_points().to_vec(),
-                ];
-                let v_knots = KnotVector::clamped_uniform(1, 2)?;
-                per_span.push(surface_of(
-                    read[lo].edges[e].curve.knots(),
-                    v_knots,
-                    &rows,
-                    tol,
-                )?);
-            }
-            surfaces.push(per_span);
-        }
+        let surfaces = ruled_net(&read, &spans, tol)?;
         (spans, surfaces, false)
     } else if closed {
         let mut surfaces = Vec::with_capacity(count);
@@ -263,6 +221,90 @@ pub fn make_loft_surface(
         history.generate(section, shape.clone());
     }
     Ok(Built { shape, history })
+}
+
+/// The ruled surfaces an open, unguided [`make_loft_surface`] through
+/// `sections` builds: for each section edge (after matching by length), one
+/// per span between neighbouring sections.
+pub(crate) fn ruled_spans(
+    model: &Model,
+    sections: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Vec<Vec<BSplineSurface>>> {
+    let read = matched_sections(model, sections, true, tol)?;
+    let spans: Vec<(usize, usize)> = (0..read.len() - 1).map(|k| (k, k + 1)).collect();
+    ruled_net(&read, &spans, tol)
+}
+
+/// The sections read, all closed or all open, matched by length to one
+/// edge count, and each edge the sections pair up made compatible across
+/// them (and smoothed at its joints unless `ruled`).
+fn matched_sections(
+    model: &Model,
+    sections: &[Shape],
+    ruled: bool,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Section>> {
+    let mut read: Vec<Section> = Vec::with_capacity(sections.len());
+    for shape in sections {
+        read.push(read_section(model, shape, "loft section", tol)?);
+    }
+    let closed_u = read[0].closed;
+    for (k, s) in read.iter().enumerate() {
+        if s.closed != closed_u {
+            ogeom_bail!(
+                Construction,
+                "loft sections are all closed or all open; section {k} is {} and section 0 \
+                 is not",
+                if s.closed { "closed" } else { "open" }
+            );
+        }
+    }
+    if read.iter().any(|s| s.edges.len() != read[0].edges.len()) {
+        matched_by_length(&mut read, tol)?;
+    }
+    let count = read[0].edges.len();
+    // One degree and one knot vector per edge the sections pair up.
+    for e in 0..count {
+        let curves: Vec<BSplineCurve> = read.iter().map(|s| s.edges[e].curve.clone()).collect();
+        let mut matched = made_compatible(&curves, tol)?;
+        if !ruled {
+            matched = matched.iter().map(smooth_joint).collect();
+        }
+        for (s, c) in read.iter_mut().zip(matched) {
+            s.edges[e].curve = c;
+        }
+    }
+    Ok(read)
+}
+
+/// The ruled surfaces between the sections of each span, one list per
+/// section edge: degree one across, through the two rows' control points.
+fn ruled_net(
+    read: &[Section],
+    spans: &[(usize, usize)],
+    tol: Tolerances,
+) -> OgeomResult<Vec<Vec<BSplineSurface>>> {
+    let count = read[0].edges.len();
+    let mut surfaces = Vec::with_capacity(count);
+    for e in 0..count {
+        let mut per_span = Vec::with_capacity(spans.len());
+        for &(lo, hi) in spans {
+            let rows = vec![
+                read[lo].edges[e].curve.control_points().to_vec(),
+                read[hi].edges[e].curve.control_points().to_vec(),
+            ];
+            let v_knots = KnotVector::clamped_uniform(1, 2)?;
+            per_span.push(surface_of(
+                read[lo].edges[e].curve.knots(),
+                v_knots,
+                &rows,
+                tol,
+            )?);
+        }
+        surfaces.push(per_span);
+    }
+    Ok(surfaces)
 }
 
 /// Sweep a profile along a spine into a sheet.

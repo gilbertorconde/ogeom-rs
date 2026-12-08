@@ -1,0 +1,4 @@
+- **Added: threads with asymmetric flanks and rounded roots** (#1610).
+  - `ThreadForm::far_flank_angle` leans the flank on the far side unlike the near one, for buttress forms.
+  - `ThreadForm::root_radius` rounds the groove's floor into each flank with a tangent arc; where the two arcs take the whole floor they are one arc, as a Whitworth root.
+  - `ThreadForm` gains two public fields, so a struct literal that names every field needs them; `..ThreadForm::metric(pitch)` keeps working.

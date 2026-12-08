@@ -134,12 +134,13 @@ pub mod fillet {
         BlendContact, BlendLimit, BlendRefusal, BlendRequest, BlendSection, BlendStop, ChainRules,
         Chamfer, ChamferCorner, End, FaceCurvature, FaceCurvatureProbe, FillBoundary, FillSide,
         Filled, FilletCorner, LIMIT_PROBES, LIMIT_SAMPLES, LIMIT_TOLERANCE, LawStation,
-        MarchedBlend, Overflow, RadiusLaw, RoundProfile, Setbacks, Sides, TANGENT_CHAIN_ANGLE,
-        Vary, analyse, analyse_blend, blend_faces, bridge, chamfer, chamfer_corner_2d, corner2d,
-        face_curvature_at, face_curvature_samples, facepair, fillet, fillet_corner_2d,
-        fillet_faces, fillet_sheet_edges, make_blend_curve, make_blend_surface, make_filling_n,
-        march, march_blend, march_blend_seeded, march_blend_sided, round_vertex,
+        MarchedBlend, Overflow, ProbeCounts, RadiusLaw, RoundProfile, Setbacks, Sides,
+        TANGENT_CHAIN_ANGLE, Vary, analyse, analyse_blend, blend_faces, bridge, chamfer,
+        chamfer_corner_2d, corner2d, face_curvature_at, face_curvature_samples, facepair, fillet,
+        fillet_corner_2d, fillet_faces, fillet_sheet_edges, make_blend_curve, make_blend_surface,
+        make_filling_n, march, march_blend, march_blend_seeded, march_blend_sided, round_vertex,
         round_vertex_setback, round_vertex_setback_sharp, sheet, tangent_chain, tangent_chain_with,
+        tangent_faces, tangent_faces_with,
     };
 }
 
@@ -160,15 +161,16 @@ pub mod geom {
 /// Healing, simplification and upgrading of imported shapes.
 pub mod heal {
     pub use ogeom_heal::{
-        CanonicalReport, FixReport, Fixed, FixedTrims, FreeBounds, IsoLine, PieceOrigin,
-        Projection, ReanchoredBoundaries, Reshape, SameParameterReport, Simplified, SmallFaces,
-        Split, SplitOptions, UnifyOptions, canonical, canonical_simplify, divide, divide_by_angle,
-        divide_by_area, divide_by_continuity, divide_face, fix, fix_face_pcurves, fix_shape,
+        CanonicalReport, FixReport, Fixed, FixedTrims, FoundFeature, FreeBounds, IsoLine,
+        PieceOrigin, Projection, ReanchoredBoundaries, Reshape, SameParameterReport, Simplified,
+        SmallEdges, SmallFaces, Split, SplitOptions, UnifyOptions, canonical, canonical_simplify,
+        divide, divide_by_angle, divide_by_area, divide_by_continuity, divide_face, features,
+        find_chamfers, find_holes, find_rounds, fix, fix_face_pcurves, fix_shape, fix_small_edges,
         fix_small_faces, free_bounds, join_seam_columns, merge_edges, reanchor,
         reanchor_boundaries, reanchor_periodic_rings, recognize_surface, reduce_tolerances,
         remodel, remove_small_solids, repair_same_parameter, reshape, restrict_degree, same_domain,
-        same_parameter, seam, seam_periodic_faces, small, solid, solids_from_shells, split,
-        split_face, split_face_with, swept_to_elementary, to_bezier, unify_same_domain,
+        same_parameter, seam, seam_periodic_faces, small, small_edges, solid, solids_from_shells,
+        split, split_face, split_face_with, swept_to_elementary, to_bezier, unify_same_domain,
         unify_same_domain_around, unify_same_domain_with, upgrade,
     };
 }
@@ -200,14 +202,15 @@ pub mod intersect {
 /// File formats: STEP, IGES, mesh formats, DXF and the native format.
 pub mod io {
     pub use ogeom_io::{
-        Encoding, ExportMesh, IgesExport, IgesImport, IgesReport, ImportedMesh, MeshColours,
-        ObjImport, ObjectRole, ObjectType, PlyImport, PointCloud, Scalar, StepImport, StepReport,
-        StlMesh, ThreeMfImport, ThreeMfObject, ThreeMfVolume, UntrimmedFace, WarningSummary,
-        XyzColumn, brep, cloud, dxf, iges, json, mesh_formats, native, read, read_3mf, read_glb,
-        read_gltf, read_iges, read_iges_file, read_obj, read_obj_file, read_obj_with_materials,
-        read_ply, read_ply_bytes, read_pts, read_step, read_vrml, read_with_quantum, read_xyz,
-        step, stl, threemf, vrml, write, write_3mf, write_glb, write_iges, write_iges_reported,
-        write_obj, write_ply, write_ply_binary, write_step, write_xyz,
+        Encoding, ExportMesh, IgesExport, IgesImport, IgesOptions, IgesReport, ImportedMesh,
+        MeshColours, ObjImport, ObjectRole, ObjectType, PlyImport, PointCloud, Scalar, StepImport,
+        StepReport, StlMesh, ThreeMfImport, ThreeMfObject, ThreeMfTexture, ThreeMfVolume,
+        TileStyle, UntrimmedFace, WarningSummary, XyzColumn, brep, cloud, dxf, iges, json,
+        mesh_formats, native, read, read_3mf, read_glb, read_gltf, read_iges, read_iges_file,
+        read_obj, read_obj_file, read_obj_with_materials, read_ply, read_ply_bytes, read_pts,
+        read_step, read_vrml, read_with_quantum, read_xyz, step, stl, threemf, vrml, write,
+        write_3mf, write_glb, write_iges, write_iges_reported, write_iges_with, write_obj,
+        write_ply, write_ply_binary, write_step, write_xyz,
     };
 }
 
@@ -253,19 +256,21 @@ pub mod mesh {
 /// Offsets, shells, sweeps, lofts and drafts.
 pub mod offset {
     pub use ogeom_offset::{
-        Cap, Feature, FillBoundary, FillSide, Filled, Join, MiddlePath, PipeContact, PipeCorners,
-        PipeEvolution, PipeLaw, PipeLaws, PipePlacement, Projected, Rib, SpineFunction, SpineLaw,
-        ThreadForm, Walls, apply_draft, draft, feature, feature_prism, feature_revol, feature_rib,
-        feature_slot, fill, loft, make_evolved, make_filling, make_filling_n, make_helical_sweep,
-        make_loft, make_loft_skinned, make_loft_skinned_aligned, make_loft_skinned_closed,
-        make_loft_solid, make_loft_surface, make_pipe, make_pipe_sections, make_pipe_shell,
-        make_pipe_shell_evolving, make_pipe_shell_law, make_pipe_shell_laws, make_pipe_shell_with,
-        make_pipe_skinned, make_prism_until, make_prism_until_tapered, make_revolution_until,
-        make_rib, make_rib_with_web, make_ruled, make_sweep_surface, make_sweep_two_rails,
-        make_thick_sheet, make_thick_sheet_sided, make_thick_solid, make_thick_solid_sided,
-        make_thick_solid_with, make_thread, middle, middle_path, move_faces, normal_projection,
-        offset_faces, offset_shape, offset_sheet, offset_wire, open_chain, place_on_spine, project,
-        shape, sheet, sweep, thick, thicken_open_wire, thread, wire2d,
+        Cap, DraftOptions, Feature, FillBoundary, FillSide, Filled, Join, LoftEnd, LoftEnds,
+        MiddlePath, PipeContact, PipeCorners, PipeEvolution, PipeLaw, PipeLaws, PipePlacement,
+        Projected, Rib, SpineFunction, SpineLaw, ThreadForm, Walls, apply_draft, apply_draft_with,
+        draft, feature, feature_prism, feature_revol, feature_rib, feature_slot, fill, loft,
+        make_evolved, make_filling, make_filling_n, make_helical_sweep, make_loft,
+        make_loft_skinned, make_loft_skinned_aligned, make_loft_skinned_closed, make_loft_solid,
+        make_loft_solid_with_ends, make_loft_surface, make_loft_surface_with_ends, make_pipe,
+        make_pipe_sections, make_pipe_shell, make_pipe_shell_evolving, make_pipe_shell_law,
+        make_pipe_shell_laws, make_pipe_shell_with, make_pipe_skinned, make_prism_until,
+        make_prism_until_tapered, make_revolution_until, make_rib, make_rib_with_web, make_ruled,
+        make_sweep_surface, make_sweep_two_rails, make_thick_sheet, make_thick_sheet_sided,
+        make_thick_solid, make_thick_solid_sided, make_thick_solid_with, make_thread, middle,
+        middle_path, move_faces, normal_projection, offset_faces, offset_shape, offset_sheet,
+        offset_wire, open_chain, place_on_spine, project, shape, sheet, sweep, thick,
+        thicken_open_wire, thread, wire2d,
     };
 }
 

@@ -248,7 +248,7 @@ pub fn apply_draft(
         ));
     }
 
-    rebuilt(
+    let drafted = rebuilt(
         model,
         solid,
         &|_| 0.0,
@@ -259,7 +259,110 @@ pub fn apply_draft(
                 .map(|(_, surface)| surface.clone())
         },
         tol,
-    )
+    );
+    match drafted {
+        Ok(built) => Ok(built),
+        Err(error) => {
+            // A face left undrafted beside a drafted face it meets tangent
+            // no longer meets it on the edge they shared; say that, rather
+            // than how the rebuild then failed.
+            let chain = ogeom_fillet::tangent_faces(
+                model,
+                solid,
+                faces,
+                ogeom_fillet::TANGENT_CHAIN_ANGLE,
+                tol,
+            )?;
+            let left = chain
+                .iter()
+                .filter(|f| !faces.iter().any(|g| g.node() == f.node()))
+                .count();
+            if left > 0 {
+                ogeom_bail!(
+                    Construction,
+                    "{left} face(s) meeting a drafted face tangent are not drafted with it; \
+                     draft the whole tangent chain (apply_draft_with propagates the selection)"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+/// How [`apply_draft_with`] reads its selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct DraftOptions {
+    /// Carry the selection along edges where faces meet tangent
+    /// ([`ogeom_fillet::tangent_faces`] within
+    /// [`ogeom_fillet::TANGENT_CHAIN_ANGLE`]), so the rounds between
+    /// drafted walls turn with them. Faces square to the pull are never
+    /// taken on, since a draft has no line to turn them about.
+    pub tangent_propagation: bool,
+}
+
+impl Default for DraftOptions {
+    /// Tangent propagation on.
+    fn default() -> Self {
+        Self {
+            tangent_propagation: true,
+        }
+    }
+}
+
+impl DraftOptions {
+    /// These options with tangent propagation set to `on`.
+    #[must_use]
+    pub const fn with_tangent_propagation(self, on: bool) -> Self {
+        Self {
+            tangent_propagation: on,
+        }
+    }
+}
+
+/// [`apply_draft`] under `options`: with tangent propagation (the default),
+/// every face reached from `faces` across tangent edges is drafted too,
+/// but for planar faces square to the pull, which stop the propagation.
+///
+/// # Errors
+///
+/// As [`apply_draft`], over the propagated selection.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "apply_draft's arguments and its options"
+)]
+pub fn apply_draft_with(
+    model: &mut Model,
+    solid: &Shape,
+    faces: &[Shape],
+    neutral: Plane,
+    pull: Direction,
+    angle: f64,
+    options: DraftOptions,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if !options.tangent_propagation {
+        return apply_draft(model, solid, faces, neutral, pull, angle, tol);
+    }
+    let square = |face: &Shape| -> bool {
+        let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+            return false;
+        };
+        matches!(
+            model.geometry().surface(data.surface),
+            Some(SurfaceGeometry::Plane(p))
+                if p.plane().normal().vector().cross(pull.vector()).magnitude() <= tol.angular()
+        )
+    };
+    let chosen = ogeom_fillet::tangent_faces_with(
+        model,
+        solid,
+        faces,
+        ogeom_fillet::TANGENT_CHAIN_ANGLE,
+        &|f| !square(f),
+        tol,
+    )?;
+    apply_draft(model, solid, &chosen, neutral, pull, angle, tol)
 }
 
 /// One millimetre in model units: the margin a drafted window grows by

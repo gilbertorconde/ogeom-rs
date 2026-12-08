@@ -712,6 +712,180 @@ pub fn fit_points_at(
     fit_points_at_inner(parameters, points, degree, tolerance, false, tol)
 }
 
+/// The knots of a spline through `parameters` broken at the parameters
+/// whose places `joints` names (increasing, inside): each piece between two
+/// breaks on the knots the spline through its own parameters alone stands
+/// on (each interior knot the average of `degree` consecutive parameters,
+/// [`interpolating_knots`]), each break a knot of `multiplicity`. At the
+/// degree the pieces join C0 and the spline through every parameter is
+/// square; each multiplicity less leaves one parameter more than control
+/// points per break, which least squares spreads.
+fn joined_knots(
+    degree: usize,
+    parameters: &[f64],
+    joints: &[usize],
+    multiplicity: usize,
+) -> OgeomResult<KnotVector> {
+    let n = parameters.len();
+    let ends: Vec<usize> = std::iter::once(0)
+        .chain(joints.iter().copied())
+        .chain(std::iter::once(n - 1))
+        .collect();
+    if ends.windows(2).any(|w| w[1] < w[0] + degree + 1) {
+        ogeom_bail!(
+            Construction,
+            "each piece of a broken fit needs {} parameters at least",
+            degree + 2
+        );
+    }
+    let mut knots = vec![parameters[0]; degree + 1];
+    for (k, w) in ends.windows(2).enumerate() {
+        for j in w[0] + 1..=w[1] - degree {
+            #[allow(clippy::cast_precision_loss, reason = "a small count")]
+            let mean = parameters[j..j + degree].iter().sum::<f64>() / degree as f64;
+            knots.push(mean);
+        }
+        if k + 2 < ends.len() {
+            knots.extend(std::iter::repeat_n(
+                parameters[w[1]],
+                multiplicity.clamp(1, degree),
+            ));
+        }
+    }
+    knots.extend(std::iter::repeat_n(parameters[n - 1], degree + 1));
+    KnotVector::new(knots, degree)
+}
+
+/// Fit space points at *fixed* parameters through every one of them, the
+/// spline broken at the points `joints` names (their places, increasing,
+/// strictly inside) by a knot of `multiplicity`: where the trace turns its
+/// curvature at once (a path passing from a cylinder onto a tangent
+/// torus), a spline smooth across the turn sags off the trace between the
+/// points about it however close they stand, and one broken there follows
+/// each side on its own. Between two breaks the knots are those of the
+/// spline through that piece's points alone. At `degree` the pieces join
+/// C0 and the spline passes every point; a multiplicity of `degree - 1`
+/// joins them C1, one control point fewer per break, and the error is
+/// that of least squares at the points. The error is measured at the
+/// points only, and `met` says whether it is within `tolerance`.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// the parameters do not strictly increase, one per point, or a piece
+/// holds fewer than `degree + 2` points.
+pub fn fit_points_through_joints(
+    parameters: &[f64],
+    points: &[Point],
+    degree: usize,
+    joints: &[usize],
+    multiplicity: usize,
+    tolerance: f64,
+    tol: Tolerances,
+) -> OgeomResult<Fitted<BSplineCurve>> {
+    if parameters.len() != points.len() || parameters.windows(2).any(|w| w[1] <= w[0]) {
+        ogeom_bail!(
+            Construction,
+            "fixed parameters must strictly increase, one per point"
+        );
+    }
+    if degree == 0 {
+        ogeom_bail!(Construction, "a fit needs a degree of at least one");
+    }
+    let data: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let knots = joined_knots(degree, parameters, joints, multiplicity)?;
+    let control = least_squares::<3>(&knots, &data, parameters, false)?;
+    let error = residuals::<3>(&knots, &control, &data, parameters)
+        .iter()
+        .fold(0.0_f64, |acc, e| acc.max(e.1));
+    Ok(Fitted {
+        curve: build_curve_3(knots, control, tol)?,
+        error,
+        met: error <= tolerance,
+    })
+}
+
+/// Fit a rectangular grid at *fixed* parameters through every point, as
+/// [`fit_points_through_joints`] across the rows: each row through its
+/// points on the knots of the spline through the `u` parameters, then the
+/// columns of control points broken at the rows `v_joints` names. The
+/// error is the surface against every point at its parameters, and `met`
+/// whether it is within `tolerance`.
+///
+/// `rows[j][i]` runs `i` along `u` and `j` along `v`.
+///
+/// # Errors
+///
+/// As [`fit_points_through_joints`] each way.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the grid, its parameters, the joints and the fit's bounds"
+)]
+pub fn fit_surface_grid_through_joints(
+    u_params: &[f64],
+    v_params: &[f64],
+    rows: &[Vec<Point>],
+    degree: usize,
+    v_joints: &[usize],
+    multiplicity: usize,
+    tolerance: f64,
+    tol: Tolerances,
+) -> OgeomResult<Fitted<crate::BSplineSurface>> {
+    use crate::traits::Surface as _;
+    if rows.len() != v_params.len()
+        || u_params.len() < 2
+        || rows.iter().any(|r| r.len() != u_params.len())
+    {
+        ogeom_bail!(
+            Construction,
+            "a surface fit needs a rectangular grid, one parameter per row and per column"
+        );
+    }
+    if u_params.windows(2).any(|w| w[1] <= w[0]) || v_params.windows(2).any(|w| w[1] <= w[0]) {
+        ogeom_bail!(Construction, "fixed parameters must strictly increase");
+    }
+    let u_degree = degree.min(u_params.len() - 1).max(1);
+    let u_knots = interpolating_knots(u_degree, u_params)?;
+    let row_controls: Vec<Vec<[f64; 3]>> = rows
+        .iter()
+        .map(|r| {
+            let raw: Vec<[f64; 3]> = r.iter().map(|p| [p.x, p.y, p.z]).collect();
+            least_squares::<3>(&u_knots, &raw, u_params, false)
+        })
+        .collect::<OgeomResult<_>>()?;
+    let v_knots = joined_knots(degree, v_params, v_joints, multiplicity)?;
+    let k = u_knots.control_point_count();
+    let mut columns = Vec::with_capacity(k);
+    for i in 0..k {
+        let column: Vec<[f64; 3]> = row_controls.iter().map(|r| r[i]).collect();
+        columns.push(least_squares::<3>(&v_knots, &column, v_params, false)?);
+    }
+    let l = v_knots.control_point_count();
+    let mut net: Vec<Point> = Vec::with_capacity(k * l);
+    for column in &columns {
+        for c in column {
+            net.push(Point::new(c[0], c[1], c[2]));
+        }
+    }
+    let grid = ogeom_math::ControlGrid::new(net, k, l)?;
+    let surface = crate::BSplineSurface::new(u_knots, v_knots, &grid, tol)?;
+    let mut worst = 0.0_f64;
+    for (j, row) in rows.iter().enumerate() {
+        for (i, p) in row.iter().enumerate() {
+            worst = worst.max(
+                surface
+                    .point_at(u_params[i], v_params[j], tol)?
+                    .distance(*p),
+            );
+        }
+    }
+    Ok(Fitted {
+        curve: surface,
+        error: worst,
+        met: worst <= tolerance,
+    })
+}
+
 /// As [`fit_points_at`], with the loop's join made C1: the points close,
 /// the last the first again.
 ///
@@ -4357,6 +4531,115 @@ mod grid_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    /// A line running on tangent into a quarter circle of radius 1, by arc
+    /// length `s` from the joint at the origin: the trace's curvature jumps
+    /// from 0 to 1 there.
+    fn line_into_arc(s: f64) -> Point {
+        if s <= 0.0 {
+            Point::new(s, 0.0, 0.0)
+        } else {
+            Point::new(s.sin(), 1.0 - s.cos(), 0.0)
+        }
+    }
+
+    /// Stations every `1 / 8` along the line and the arc, the joint one of
+    /// them, and its place.
+    fn stations_across_the_joint() -> (Vec<f64>, Vec<Point>, usize) {
+        let params: Vec<f64> = (-8..=12).map(|k| f64::from(k) / 8.0).collect();
+        let points = params.iter().map(|&s| line_into_arc(s)).collect();
+        (params, points, 8)
+    }
+
+    /// The farthest the curve stands from the trace midway between its
+    /// stations.
+    fn midway_off(curve: &crate::BSplineCurve, params: &[f64]) -> f64 {
+        use crate::traits::Curve3d as _;
+        let tol = Tolerances::millimetres();
+        params
+            .windows(2)
+            .map(|w| {
+                let s = 0.5 * (w[0] + w[1]);
+                curve.point_at(s, tol).unwrap().distance(line_into_arc(s))
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Broken at the joint at the degree, the spline passes every station
+    /// and follows each side of the joint on its own: midway between the
+    /// stations it stands from the trace a small part of what the spline
+    /// smooth across the joint does, which sags about it.
+    #[test]
+    fn a_fit_broken_where_the_curvature_jumps_follows_each_side() {
+        let tol = Tolerances::millimetres();
+        let (params, points, joint) = stations_across_the_joint();
+        let broken =
+            fit_points_through_joints(&params, &points, 3, &[joint], 3, 1e-9, tol).unwrap();
+        let smooth = fit_points_at(&params, &points, 3, 1e-9, tol).unwrap();
+        // Both are square interpolations: rounding only at the stations.
+        assert!(broken.error <= 1e-12 && smooth.error <= 1e-12);
+        // Measured, 6.3e-6 against 3.6e-4: a tenth leaves room on either
+        // side and still tells the two apart.
+        let (apart, across) = (
+            midway_off(&broken.curve, &params),
+            midway_off(&smooth.curve, &params),
+        );
+        assert!(apart * 10.0 < across, "{apart} broken, {across} smooth");
+    }
+
+    /// At one less than the degree the break is C1: the tangent runs on
+    /// through it.
+    #[test]
+    fn a_fit_broken_at_one_less_than_its_degree_keeps_its_tangent() {
+        use crate::traits::Curve3d as _;
+        let tol = Tolerances::millimetres();
+        let (params, points, joint) = stations_across_the_joint();
+        let fit = fit_points_through_joints(&params, &points, 3, &[joint], 2, 1e-9, tol).unwrap();
+        let before = fit.curve.d1_at(-1e-9, tol).unwrap();
+        let after = fit.curve.d1_at(1e-9, tol).unwrap();
+        let c0 = fit_points_through_joints(&params, &points, 3, &[joint], 3, 1e-9, tol).unwrap();
+        let (b0, a0) = (
+            c0.curve.d1_at(-1e-9, tol).unwrap(),
+            c0.curve.d1_at(1e-9, tol).unwrap(),
+        );
+        // Across 2e-9 of parameter the tangent moves by the second
+        // derivative's few units times that: 1e-9, where the C0 break
+        // turns it by 3.5e-4.
+        let (c1, c0) = ((after - before).magnitude(), (a0 - b0).magnitude());
+        assert!(c1 <= 1e-7, "the C1 break turns its tangent by {c1}");
+        assert!(c0 >= 1e-5, "the C0 break turns its tangent by only {c0}");
+    }
+
+    /// A grid broken across its rows is the broken curve fit of each
+    /// column: the trace raised along z, fitted as a surface, stands where
+    /// the curve fit of the trace stands, raised the same.
+    #[test]
+    fn a_grid_broken_across_its_rows_is_its_broken_columns() {
+        use crate::traits::{Curve3d as _, Surface as _};
+        let tol = Tolerances::millimetres();
+        let (params, points, joint) = stations_across_the_joint();
+        let heights: Vec<f64> = (0..=4).map(|k| f64::from(k) / 4.0).collect();
+        let rows: Vec<Vec<Point>> = points
+            .iter()
+            .map(|p| heights.iter().map(|&z| Point::new(p.x, p.y, z)).collect())
+            .collect();
+        let surface =
+            fit_surface_grid_through_joints(&heights, &params, &rows, 3, &[joint], 3, 1e-9, tol)
+                .unwrap();
+        let curve = fit_points_through_joints(&params, &points, 3, &[joint], 3, 1e-9, tol).unwrap();
+        let mut worst = 0.0_f64;
+        for w in params.windows(2) {
+            let s = 0.5 * (w[0] + w[1]);
+            for &z in &[0.125, 0.6] {
+                let on = curve.curve.point_at(s, tol).unwrap();
+                let want = Point::new(on.x, on.y, z);
+                worst = worst.max(surface.curve.point_at(z, s, tol).unwrap().distance(want));
+            }
+        }
+        // The same solves on the same knots: rounding only.
+        assert!(surface.error <= 1e-12, "{}", surface.error);
+        assert!(worst <= 1e-12, "{worst}");
+    }
 
     /// The sparse factorization of a loop's normal matrix is the dense one
     /// to the bit, and so is every solve made with it: on normal matrices

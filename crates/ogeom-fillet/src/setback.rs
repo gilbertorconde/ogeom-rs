@@ -676,8 +676,8 @@ type Kinded = (Shape, f64, bool);
 /// An edge of such a vertex the request leaves sharp is read as a band of
 /// no width: the opening between the bands' ends crosses it, and is closed
 /// through a point on it where a patch turns its normal from one of its
-/// faces to the other's ([`crate::engine::point_corner::close_through_q`]). Such an edge
-/// is to be convex.
+/// faces to the other's ([`crate::engine::point_corner::close_through_q`]), convex or
+/// concave alike.
 pub(crate) fn signed_corners(
     model: &Model,
     solid: &Shape,
@@ -1015,7 +1015,6 @@ fn signed_corner(
             ring_edges.push(next);
         }
     }
-    let normal: Vec<Vector> = ring_faces.iter().map(|&f| flats[f].normal).collect();
     // Into a face square to an edge: the side a point just off the edge's
     // middle lies inside the face on.
     let into = |fi: usize, k: usize| -> OgeomResult<Vector> {
@@ -1035,21 +1034,10 @@ fn signed_corner(
             )),
         }
     };
-    let mut legs = Vec::with_capacity(3);
     for i in 0..3 {
         let k = ring_edges[i];
-        let before = ring_faces[(i + 2) % 3];
-        let after = ring_faces[i];
-        legs.push([into(before, k)?, into(after, k)?]);
-    }
-    let sharp = sharp_edge.and_then(|k| ring_edges.iter().position(|&e| e == k));
-    // A sharp edge's patch is a cone at its point, which turns outward
-    // across a convex edge: the face after it leans in from the face
-    // before's outward side.
-    if let Some(i) = sharp
-        && legs[i][1].dot(normal[(i + 2) % 3]) >= 0.0
-    {
-        return Err(signed_refusal("an edge the request leaves sharp is convex"));
+        into(ring_faces[(i + 2) % 3], k)?;
+        into(ring_faces[i], k)?;
     }
     Ok(())
 }

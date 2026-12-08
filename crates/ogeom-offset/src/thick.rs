@@ -32,9 +32,13 @@
 //! itself and one side) and closes the gap along every free edge with the
 //! ruled face between the edge and its offset: a plane along a straight
 //! edge of a constant normal, a cylinder along a circle whose normal runs
-//! along its axis, and otherwise a B-spline fitted to the rulings on the
-//! edge's own parameter, its deviation recorded the same way. The pieces
-//! share their edges by construction, so the shell closes without sewing.
+//! along its axis, on a cone face the exact sweep of a curve on the cone
+//! along the cone's normal (a rational patch, linear across, whose rulings
+//! are the cone's normals by construction; the curve is drawn through the
+//! edge's chart curve, and how far it stands from the edge is recorded),
+//! and otherwise a B-spline fitted to the rulings on the edge's own
+//! parameter, its deviation recorded the same way. The pieces share their
+//! edges by construction, so the shell closes without sewing.
 //!
 //! A thickened sheet joins its faces across a crease with a mitre, as a
 //! solid's walls meet when it is hollowed: in each layer the two faces'
@@ -145,11 +149,14 @@ pub fn offset_sheet(
 /// mitre: each layer's faces are cut back or run on to where their moved
 /// surfaces cross, and the borders ending at the crease with them. Each
 /// side face is the ruled face between a free edge's two images: a plane
-/// or a cylinder where the rulings make one on the edge's own parameter,
-/// and otherwise a B-spline fitted to the rulings to the same bound (the
-/// thickness standing for the distance), its deviation recorded the same
-/// way; along a border ending at a crease it is the flat face between the
-/// images.
+/// or a cylinder where the rulings make one on the edge's own parameter;
+/// on a cone face, a rational B-spline that is exactly the sweep along the
+/// cone's normal of a curve on the cone drawn through the edge's chart
+/// curve, its rulings the cone's normals, the curve's distance from the
+/// edge recorded as the face's deviation; and otherwise a B-spline fitted
+/// to the rulings to the same bound (the thickness standing for the
+/// distance), its deviation recorded the same way. Along a border ending
+/// at a crease it is the flat face between the images.
 ///
 /// # Errors
 ///
@@ -2291,6 +2298,52 @@ fn side_face(
         }
         _ => {}
     }
+    if chart.is_none()
+        && let SurfaceGeometry::Cone(cone) = &face.surface
+    {
+        let chart_at = |t: f64| -> OgeomResult<Point2> {
+            seat_on(sheet, edge, used, (curve.point_at(t, tol)?, t, range), tol)
+        };
+        let mut best: Option<(SurfaceGeometry, f64)> = None;
+        let mut spans: u32 = 4;
+        while spans <= 1024 {
+            let Some(wall) = cone_wall(
+                &cone.cone(),
+                face.sign,
+                range,
+                (lo, hi),
+                spans,
+                &chart_at,
+                tol,
+            )?
+            else {
+                break;
+            };
+            // The wall is the exact sweep of its own lower row, so it parts
+            // from the edge's sweep as that row parts from the edge: most
+            // between the nodes it was drawn through, and at the ends of
+            // the rulings.
+            let mut worst = measure(&wall, 0.0, 1.0)?;
+            for k in 0..spans {
+                let t = t0 + (t1 - t0) * (f64::from(k) + 0.5) / f64::from(spans);
+                for s in [0.0, height] {
+                    worst = worst.max(wall.point_at(t, s, tol)?.distance(ruled(t, s)?));
+                }
+            }
+            if best.as_ref().is_none_or(|(_, b)| worst < *b) {
+                best = Some((wall, worst));
+            }
+            if worst <= target {
+                break;
+            }
+            spans *= 2;
+        }
+        if let Some((wall, reached)) = best
+            && reached <= bound
+        {
+            chart = Some((wall, 0.0, 1.0, reached));
+        }
+    }
     let (surface, v0, sense, deviation) = match chart {
         Some(found) => found,
         None => {
@@ -2447,6 +2500,168 @@ fn side_face(
     } else {
         bare.reversed()
     })
+}
+
+/// The side face over a free edge of a cone face, built as the exact sweep
+/// of a curve on the cone along the cone's normal, or `None` where the
+/// construction does not apply (the edge runs to the apex, or a weight
+/// comes out not positive).
+///
+/// The cone at angle `u` and height `v` is
+/// `O + r(v) (cos u x + sin u y) + v z`, with `r(v) = r0 + v tan(a)`, and
+/// its unit normal there is
+/// `cos(a) (cos u x + sin u y) - sin(a) z` (against it where the frame is
+/// left-handed), the sheet's that times `sign`.
+/// The edge's chart curve `(u(t), v(t))` is drawn through `spans + 1`
+/// even steps of `t` as a quadratic spline `(p(t), q(t), w(t))` standing
+/// for `(cos(u/2), sin(u/2), v)`, so the patch is of degree 6 along the
+/// edge and as smooth as the spline. Then with
+/// `W = p^2 + q^2`, `c = p^2 - q^2` and `s = 2 p q`, `c / W` and `s / W`
+/// are the cosine and sine of `2 atan2(q, p)` whatever `p` and `q` are, so
+/// the rational curve with homogeneous coordinates
+/// `(O W + r(w) (c x + s y) + w W z, W)` lies on the cone, at angle
+/// `2 atan2(q, p)` and height `w`. Its normal there, times `W`, is
+/// `cos(a) (c x + s y) - sin(a) W z`: polynomial too, and with no weight
+/// of its own. So the patch whose rows hold the curve moved `lo` and `hi`
+/// along that normal, both with the weights `W`, is linear across with
+/// equal weights in each pair: its ruling at `t` is the segment from the
+/// curve's point at `t` along the normal there, at the pace the height
+/// runs. Every product is taken in closed form on the B-spline
+/// coefficients, so the patch is the sweep to rounding, wherever the curve
+/// stands from the edge; how far it stands is what the caller measures.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "the factors of a closed form"
+)]
+fn cone_wall(
+    cone: &ogeom_math::Cone,
+    sign: f64,
+    (t0, t1): (f64, f64),
+    (lo, hi): (f64, f64),
+    spans: u32,
+    chart_at: &dyn Fn(f64) -> OgeomResult<Point2>,
+    tol: Tolerances,
+) -> OgeomResult<Option<SurfaceGeometry>> {
+    use ogeom_math::bspline::{Spline, elevate_degree, product};
+    let ts: Vec<f64> = (0..=spans)
+        .map(|k| t0 + (t1 - t0) * f64::from(k) / f64::from(spans))
+        .collect();
+    let mut halves: Vec<Point> = Vec::with_capacity(ts.len());
+    let mut previous: Option<f64> = None;
+    for t in &ts {
+        let uv = chart_at(*t)?;
+        // The angle carried on without jumps: each step the short way round.
+        let u = match previous {
+            Some(p) => {
+                p + (uv.x - p + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                    - std::f64::consts::PI
+            }
+            None => uv.x,
+        };
+        previous = Some(u);
+        let (q, p) = (0.5 * u).sin_cos();
+        halves.push(Point::new(p, q, uv.y));
+    }
+    let drawn = ogeom_geom::fit::interpolate_at(&halves, &ts, 2, tol)?;
+    let knots = drawn.knots().clone();
+    let coordinate = |pick: fn(Point) -> f64| -> Spline<f64> {
+        (
+            knots.clone(),
+            drawn
+                .control_points()
+                .iter()
+                .map(|c| pick(c.point()))
+                .collect(),
+        )
+    };
+    let (p, q, w) = (
+        coordinate(|c| c.x),
+        coordinate(|c| c.y),
+        coordinate(|c| c.z),
+    );
+    let slope = cone.half_angle().tan();
+    let radius: Spline<f64> = (
+        knots.clone(),
+        w.1.iter()
+            .map(|v| slope.mul_add(*v, cone.reference_radius()))
+            .collect(),
+    );
+    if radius.1.iter().any(|r| *r <= tol.confusion()) {
+        return Ok(None);
+    }
+    let pp = product(&p, &p, tol)?;
+    let qq = product(&q, &q, tol)?;
+    let pq = product(&p, &q, tol)?;
+    let combined = |f: &dyn Fn(f64, f64) -> f64, a: &Spline<f64>, b: &Spline<f64>| {
+        (
+            a.0.clone(),
+            a.1.iter()
+                .zip(&b.1)
+                .map(|(x, y)| f(*x, *y))
+                .collect::<Vec<f64>>(),
+        )
+    };
+    let weight = combined(&|x, y| x + y, &pp, &qq);
+    let cosine = combined(&|x, y| x - y, &pp, &qq);
+    let sine: Spline<f64> = (pq.0.clone(), pq.1.iter().map(|x| 2.0 * x).collect());
+    let x_part = product(&radius, &cosine, tol)?;
+    let y_part = product(&radius, &sine, tol)?;
+    let z_part = product(&w, &weight, tol)?;
+    let target = x_part.0.degree();
+    let raised = |spline: &Spline<f64>| -> OgeomResult<Spline<f64>> {
+        let mut out = spline.clone();
+        while out.0.degree() < target {
+            out = elevate_degree(&out.0, &out.1, tol)?;
+        }
+        Ok(out)
+    };
+    let (weight, cosine, sine) = (raised(&weight)?, raised(&cosine)?, raised(&sine)?);
+    let space = &x_part.0;
+    if [&y_part.0, &z_part.0, &weight.0, &cosine.0, &sine.0]
+        .iter()
+        .any(|k| k.knots() != space.knots())
+    {
+        return Ok(None);
+    }
+    if weight.1.iter().any(|w| *w <= tol.confusion()) {
+        return Ok(None);
+    }
+    let frame = cone.frame();
+    let (o, x, y, z) = (
+        frame.origin(),
+        frame.x().vector(),
+        frame.y().vector(),
+        frame.z().vector(),
+    );
+    // A left-handed frame turns the chart's normal, `du x dv`, against the
+    // one above.
+    let turned = if frame.handedness() == ogeom_math::Handedness::Left {
+        -sign
+    } else {
+        sign
+    };
+    let (along, up) = (
+        turned * cone.half_angle().cos(),
+        -turned * cone.half_angle().sin(),
+    );
+    let mut grid: Vec<ogeom_math::Weighted<Point>> = Vec::with_capacity(2 * weight.1.len());
+    for i in 0..weight.1.len() {
+        let w = weight.1[i];
+        for g in [lo, hi] {
+            let homogeneous = x * g.mul_add(along * cosine.1[i], x_part.1[i])
+                + y * g.mul_add(along * sine.1[i], y_part.1[i])
+                + z * g.mul_add(up * w, z_part.1[i]);
+            grid.push(ogeom_math::Weighted::new(o + homogeneous / w, w, tol)?);
+        }
+    }
+    let across = ogeom_math::KnotVector::new(vec![0.0, 0.0, hi - lo, hi - lo], 1)?;
+    let count = weight.1.len();
+    let patch = ogeom_geom::BSplineSurface::rational(
+        space.clone(),
+        across,
+        ogeom_math::ControlGrid::new(grid, count, 2)?,
+    )?;
+    Ok(Some(patch.into()))
 }
 
 /// Every edge of `built` that `given` does not hold widened to what its

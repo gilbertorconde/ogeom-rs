@@ -45,19 +45,236 @@ pub struct Object<'a> {
     /// since the format gives every object with coloured triangles a
     /// default.
     pub colours: Option<Vec<[f64; 4]>>,
+    /// What the object is for: written, where it is not
+    /// [`ObjectRole::Model`], to the package's configuration part, where
+    /// [`read_3mf`] reads it back.
+    pub role: ObjectRole,
+    /// The volumes the mesh is made of, each a run of its triangles and
+    /// what it is for, in order and together covering every triangle:
+    /// written to the configuration part by triangle range. Empty for an
+    /// object that is one volume.
+    pub volumes: Vec<ThreeMfVolume>,
+    /// An image the triangles are textured from, with each triangle's
+    /// corners' coordinates in it: written as a texture part and a texture
+    /// group of the materials extension. An object carries either this or
+    /// [`Object::colours`], not both.
+    pub texture: Option<ThreeMfTexture<'a>>,
 }
 
 impl<'a> Object<'a> {
-    /// An object of `mesh`, with no name and no colour.
+    /// An object of `mesh`, with no name, no colour, a part of one volume.
     #[must_use]
-    pub fn new(mesh: &'a Triangulation) -> Self {
+    pub const fn new(mesh: &'a Triangulation) -> Self {
         Self {
             mesh,
             name: None,
             colour: None,
             colours: None,
+            role: ObjectRole::Model,
+            volumes: Vec::new(),
+            texture: None,
         }
     }
+}
+
+/// The value a configuration part gives a role, in the vocabulary
+/// [`ObjectRole`] lists.
+fn role_value(role: &ObjectRole) -> &str {
+    match role {
+        ObjectRole::Model => "ModelPart",
+        ObjectRole::Modifier => "ParameterModifier",
+        ObjectRole::SupportBlocker => "SupportBlocker",
+        ObjectRole::SupportEnforcer => "SupportEnforcer",
+        ObjectRole::NegativeVolume => "NegativeVolume",
+        ObjectRole::Other(role) => role,
+    }
+}
+
+/// The configuration part that states objects' roles and volumes, or
+/// `None` where every object is a part of one volume. Each object is
+/// listed by its id with its name and role, and each volume by its first
+/// and last triangle, with its name and role.
+fn configuration(objects: &[Object<'_>]) -> OgeomResult<Option<String>> {
+    if objects
+        .iter()
+        .all(|o| o.role == ObjectRole::Model && o.volumes.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut text = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    for (i, object) in objects.iter().enumerate() {
+        if object.mesh.triangles.is_empty()
+            || (object.role == ObjectRole::Model && object.volumes.is_empty())
+        {
+            continue;
+        }
+        let count = object.mesh.triangles.len();
+        let mut next = 0;
+        for volume in &object.volumes {
+            if volume.triangles.start != next || volume.triangles.end <= volume.triangles.start {
+                ogeom_bail!(
+                    Dimension,
+                    "object {}'s volumes are runs of its triangles in order, each starting where \
+                     the last ended; one runs over {:?} where {next} was next",
+                    i + 1,
+                    volume.triangles
+                );
+            }
+            next = volume.triangles.end;
+        }
+        if !object.volumes.is_empty() && next != count {
+            ogeom_bail!(
+                Dimension,
+                "object {}'s volumes cover {next} of its {count} triangles",
+                i + 1
+            );
+        }
+        let _ = writeln!(text, "  <object id=\"{}\">", i + 1);
+        if let Some(name) = &object.name {
+            let _ = writeln!(
+                text,
+                "    <metadata type=\"object\" key=\"name\" value=\"{}\"/>",
+                escaped(name)
+            );
+        }
+        if object.role != ObjectRole::Model {
+            let _ = writeln!(
+                text,
+                "    <metadata type=\"object\" key=\"volume_type\" value=\"{}\"/>",
+                escaped(role_value(&object.role))
+            );
+        }
+        for volume in &object.volumes {
+            let _ = writeln!(
+                text,
+                "    <volume firstid=\"{}\" lastid=\"{}\">",
+                volume.triangles.start,
+                volume.triangles.end - 1
+            );
+            if let Some(name) = &volume.name {
+                let _ = writeln!(
+                    text,
+                    "      <metadata type=\"volume\" key=\"name\" value=\"{}\"/>",
+                    escaped(name)
+                );
+            }
+            let _ = writeln!(
+                text,
+                "      <metadata type=\"volume\" key=\"volume_type\" value=\"{}\"/>\n    </volume>",
+                escaped(role_value(&volume.role))
+            );
+        }
+        text.push_str("  </object>\n");
+    }
+    text.push_str("</config>\n");
+    Ok(Some(text))
+}
+
+/// How a texture reads outside `[0, 1]` along one of its axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TileStyle {
+    /// The image repeats.
+    #[default]
+    Wrap,
+    /// The image repeats, every other copy mirrored.
+    Mirror,
+    /// The edge texel carries on.
+    Clamp,
+}
+
+impl TileStyle {
+    const fn value(self) -> &'static str {
+        match self {
+            Self::Wrap => "wrap",
+            Self::Mirror => "mirror",
+            Self::Clamp => "clamp",
+        }
+    }
+}
+
+/// A texture for [`Object::texture`]: a PNG image, how it tiles, and each
+/// triangle's corner coordinates in it.
+#[derive(Debug, Clone)]
+pub struct ThreeMfTexture<'a> {
+    /// The image, a PNG file's bytes, written to the package as they are.
+    pub png: &'a [u8],
+    /// How the image tiles along `u` and along `v`.
+    pub tile: [TileStyle; 2],
+    /// One `[u, v]` per corner of each triangle of [`Object::mesh`], in the
+    /// triangle's corner order: `u` runs across the image from its left
+    /// edge and `v` up it from its bottom edge, each over `[0, 1]`.
+    pub coordinates: Vec<[[f64; 2]; 3]>,
+}
+
+impl<'a> ThreeMfTexture<'a> {
+    /// The PNG `png`, tiling in both directions, with `coordinates` one
+    /// per triangle corner.
+    #[must_use]
+    pub const fn new(png: &'a [u8], coordinates: Vec<[[f64; 2]; 3]>) -> Self {
+        Self {
+            png,
+            tile: [TileStyle::Wrap; 2],
+            coordinates,
+        }
+    }
+}
+
+/// The first eight bytes of every PNG file.
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// An object's texture as the package writes it: its `texture2d` id, its
+/// group's id, the distinct coordinates and each triangle's three indices
+/// into them.
+struct Textured {
+    texture: usize,
+    group: usize,
+    coordinates: Vec<[f64; 2]>,
+    triangles: Vec<[usize; 3]>,
+}
+
+/// Distinct texture coordinates, and each triangle's three indices into
+/// them.
+type Coordinates = (Vec<[f64; 2]>, Vec<[usize; 3]>);
+
+/// `texture`'s coordinates for a mesh of `count` triangles, each distinct
+/// pair once, and the triangles' indices into them.
+fn texture_coordinates(
+    texture: &ThreeMfTexture<'_>,
+    count: usize,
+    object: usize,
+) -> OgeomResult<Coordinates> {
+    if !texture.png.starts_with(&PNG_SIGNATURE) {
+        ogeom_bail!(Domain, "object {object}'s texture is not a PNG image");
+    }
+    if texture.coordinates.len() != count {
+        ogeom_bail!(
+            Dimension,
+            "object {object} has texture coordinates for {} triangles of {count}",
+            texture.coordinates.len()
+        );
+    }
+    let mut distinct: Vec<[f64; 2]> = Vec::new();
+    let mut index: FastMap<[u64; 2], usize> = FastMap::default();
+    let mut triangles = Vec::with_capacity(count);
+    for corners in &texture.coordinates {
+        let mut named = [0; 3];
+        for (slot, uv) in named.iter_mut().zip(corners) {
+            if !uv.iter().all(|c| c.is_finite()) {
+                ogeom_bail!(
+                    Domain,
+                    "object {object} has a texture coordinate {uv:?} that is not finite"
+                );
+            }
+            // Negative zero is zero.
+            let uv = uv.map(|c| c + 0.0);
+            *slot = *index.entry(uv.map(f64::to_bits)).or_insert_with(|| {
+                distinct.push(uv);
+                distinct.len() - 1
+            });
+        }
+        triangles.push(named);
+    }
+    Ok((distinct, triangles))
 }
 
 /// A colour as the format writes it: `#RRGGBB`, or `#RRGGBBAA` when it is
@@ -118,17 +335,36 @@ impl Palette {
 /// format's own default unit and this kernel's. Objects without colours
 /// are written with no material at all.
 ///
+/// An object's role and volumes, where it has them, go to a configuration
+/// part, `Metadata/model.config`: each object by its id, with its name and
+/// role, and each volume by its first and last triangle, with its name and
+/// role, the role a `volume_type` in the vocabulary [`ObjectRole`] lists.
+/// A tool that keeps volumes in a configuration part of another name
+/// reads none of this.
+///
 /// # Errors
 ///
-/// An object whose [`Object::colours`] are not one per triangle, or a
-/// colour with a component that is not a number.
+/// An object whose [`Object::colours`] are not one per triangle, whose
+/// [`Object::volumes`] are not runs of its triangles in order covering all
+/// of them, or a colour with a component that is not a number; an object
+/// with both colours per triangle and a texture; a texture that is not a
+/// PNG, whose coordinates are not three per triangle, or one of whose
+/// coordinates is not finite.
 pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
-    let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+    let textured_any = objects.iter().any(|o| o.texture.is_some());
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
-</Types>
-"#;
+{}</Types>
+"#,
+        if textured_any {
+            "  <Default Extension=\"png\" ContentType=\"image/png\"/>\n"
+        } else {
+            ""
+        }
+    );
     let relationships = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
@@ -141,7 +377,30 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
     let mut next_group = base_id + 1;
     let mut bases = Palette::default();
     let mut painted = Vec::with_capacity(objects.len());
+    let mut textured: Vec<Option<Textured>> = Vec::with_capacity(objects.len());
     for (i, object) in objects.iter().enumerate() {
+        if object.colours.is_some() && object.texture.is_some() {
+            ogeom_bail!(
+                Construction,
+                "object {} carries both colours per triangle and a texture; a triangle \
+                 names one property group",
+                i + 1
+            );
+        }
+        let texture = match &object.texture {
+            Some(texture) if !object.mesh.triangles.is_empty() => {
+                let (coordinates, triangles) =
+                    texture_coordinates(texture, object.mesh.triangles.len(), i + 1)?;
+                next_group += 2;
+                Some(Textured {
+                    texture: next_group - 2,
+                    group: next_group - 1,
+                    coordinates,
+                    triangles,
+                })
+            }
+            _ => None,
+        };
         let colour = object.colour.map(hex_colour).transpose()?;
         let triangles = match &object.colours {
             None => None,
@@ -160,14 +419,19 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
         };
         if object.mesh.triangles.is_empty() {
             painted.push(None);
+            textured.push(None);
             continue;
         }
         let mut group = Palette::default();
-        let (default, own) = match (colour, &triangles) {
-            (Some(colour), _) => (Some((base_id, bases.index_of(&colour))), colour),
-            (None, Some(t)) => (Some((next_group, group.index_of(&t[0]))), t[0].clone()),
-            (None, None) => (None, String::new()),
+        let (default, own) = match (colour, &triangles, &texture) {
+            (Some(colour), _, _) => (Some((base_id, bases.index_of(&colour))), colour),
+            (None, Some(t), _) => (Some((next_group, group.index_of(&t[0]))), t[0].clone()),
+            // The format gives an object whose triangles name a group a
+            // default property: the texture's first coordinate.
+            (None, None, Some(t)) => (Some((t.group, t.triangles[0][0])), String::new()),
+            (None, None, None) => (None, String::new()),
         };
+        textured.push(texture);
         let triangles = triangles.map_or_else(Vec::new, |t| {
             t.iter()
                 .map(|c| (*c != own).then(|| group.index_of(c)))
@@ -183,7 +447,7 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
             triangles,
         }));
     }
-    let grouped = painted.iter().flatten().any(|p| p.group.is_some());
+    let grouped = painted.iter().flatten().any(|p| p.group.is_some()) || textured_any;
 
     let mut model = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" \
@@ -205,11 +469,35 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
         model.push_str("    </basematerials>\n");
     }
     let mut items = String::new();
-    for (i, (object, painted)) in objects.iter().zip(&painted).enumerate() {
+    let mut images: Vec<(String, &[u8])> = Vec::new();
+    for (i, ((object, painted), textured)) in
+        objects.iter().zip(&painted).zip(&textured).enumerate()
+    {
         let Some(painted) = painted else {
             continue;
         };
         let id = i + 1;
+        if let (Some(t), Some(texture)) = (textured, &object.texture) {
+            let path = format!("3D/Textures/texture{}.png", t.texture);
+            let _ = writeln!(
+                model,
+                "    <m:texture2d id=\"{}\" path=\"/{path}\" contenttype=\"image/png\" \
+                 tilestyleu=\"{}\" tilestylev=\"{}\"/>",
+                t.texture,
+                texture.tile[0].value(),
+                texture.tile[1].value()
+            );
+            let _ = writeln!(
+                model,
+                "    <m:texture2dgroup id=\"{}\" texid=\"{}\">",
+                t.group, t.texture
+            );
+            for [u, v] in &t.coordinates {
+                let _ = writeln!(model, "      <m:tex2coord u=\"{u}\" v=\"{v}\"/>");
+            }
+            model.push_str("    </m:texture2dgroup>\n");
+            images.push((path, texture.png));
+        }
         if let Some((group_id, colours)) = &painted.group {
             let _ = writeln!(model, "    <m:colorgroup id=\"{group_id}\">");
             for colour in colours {
@@ -243,6 +531,14 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
             {
                 let _ = write!(model, " pid=\"{group_id}\" p1=\"{p1}\"");
             }
+            if let Some(tex) = textured {
+                let [p1, p2, p3] = tex.triangles[t];
+                let _ = write!(
+                    model,
+                    " pid=\"{}\" p1=\"{p1}\" p2=\"{p2}\" p3=\"{p3}\"",
+                    tex.group
+                );
+            }
             model.push_str("/>\n");
         }
         model.push_str("        </triangles>\n      </mesh>\n    </object>\n");
@@ -252,12 +548,56 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
     model.push_str(&items);
     model.push_str("  </build>\n</model>\n");
 
-    Ok(archive(&[
+    let config = configuration(objects)?;
+    let content_types = if config.is_some() {
+        content_types.replace(
+            "</Types>",
+            "  <Default Extension=\"config\" ContentType=\"text/xml\"/>\n</Types>",
+        )
+    } else {
+        content_types
+    };
+    // Each texture part is the model part's to name, in its own
+    // relationships.
+    let mut model_relationships = String::new();
+    if !images.is_empty() {
+        model_relationships.push_str(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships \
+             xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
+        );
+        for (k, (path, _)) in images.iter().enumerate() {
+            let _ = writeln!(
+                model_relationships,
+                "  <Relationship Target=\"/{path}\" Id=\"tex{k}\" \
+                 Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dtexture\"/>"
+            );
+        }
+        model_relationships.push_str("</Relationships>\n");
+    }
+    let mut entries: Vec<(&str, &[u8])> = vec![
         ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", relationships.as_bytes()),
         ("3D/3dmodel.model", model.as_bytes()),
-    ]))
+    ];
+    if let Some(config) = &config {
+        entries.push((CONFIGURATION, config.as_bytes()));
+    }
+    if !images.is_empty() {
+        entries.push((
+            "3D/_rels/3dmodel.model.rels",
+            model_relationships.as_bytes(),
+        ));
+    }
+    for (path, png) in &images {
+        entries.push((path, png));
+    }
+    Ok(archive(&entries))
 }
+
+/// Where [`write_3mf`] puts the configuration of objects' roles and
+/// volumes: a part under `Metadata/` named `*.config`, as [`read_3mf`]
+/// looks for one.
+const CONFIGURATION: &str = "Metadata/model.config";
 
 /// The XML text escapes, which are the five the specification names.
 fn escaped(text: &str) -> String {
@@ -849,8 +1189,12 @@ const UNDERSTOOD: [&str; 2] = [PRODUCTION, MATERIAL];
 /// groups and base materials, and from textures (PNG or JPEG parts of the
 /// package) sampled by the nearest texel at each corner's coordinates,
 /// tiled as the texture's `tilestyleu` and `tilestylev` say (`none` read as
-/// `clamp`). Composite materials and multi-properties are passed over with
-/// a warning, and so is a texture that cannot be decoded.
+/// `clamp`). A composite material reads as its base materials' display
+/// colours mixed by its values, normalised by their sum; multi-properties
+/// read their topmost layer that is a colour group, base materials, a
+/// composite or a texture, the layers beneath not blended in. A group with
+/// no colour to read is passed over with a warning, and so is a texture
+/// that cannot be decoded.
 ///
 /// The roles of objects and volumes (modifiers, support blockers and
 /// enforcers, negative volumes) are read from the metadata of the package
@@ -985,7 +1329,8 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
         }
         if flat.skipped_properties {
             warnings.push(format!(
-                "{label} carries composite materials or multiple properties; they are not read"
+                "{label} carries properties with no colour this reader reads (multiple properties \
+                 with no colour layer, or a group that does not hold together); they are not read"
             ));
         }
         if flat.undecoded {
@@ -1182,7 +1527,9 @@ enum Group {
         texture: u32,
         coords: Vec<(f64, f64)>,
     },
-    /// A group this reader does not read: composites, multi-properties.
+    /// A group this reader does not read: multi-properties with no colour
+    /// layer, a group that does not hold together, and the rest of the
+    /// materials extension.
     Unread,
 }
 
@@ -1252,6 +1599,11 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
     let mut stack: Vec<(bool, String)> = Vec::new();
     let mut current: Option<(u32, ObjectDef)> = None;
     let mut group: Option<(u32, Group)> = None;
+    // The colours an open composite group mixes, and the layer an open
+    // multi-properties group reads its colour from.
+    let mut mixed: Option<Vec<[f64; 4]>> = None;
+    let mut layer: Option<usize> = None;
+    let mut layers: Vec<u32> = Vec::new();
     while let Some(event) = reader.next()? {
         let start = match event {
             xml::Event::End => {
@@ -1262,7 +1614,11 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                                 part.objects.insert(id, def);
                             }
                         }
-                        (_, "basematerials" | "colorgroup" | "texture2dgroup") => {
+                        (
+                            _,
+                            "basematerials" | "colorgroup" | "texture2dgroup"
+                            | "compositematerials" | "multiproperties",
+                        ) => {
                             if let Some((id, g)) = group.take() {
                                 part.groups.insert(id, g);
                             }
@@ -1439,8 +1795,117 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                     }
                 }
             }
+            // A composite mixes base materials by its values: its colour is
+            // their display colours weighted by the values, as written.
+            (MATERIAL, "compositematerials", _) => {
+                let id: u32 = required(&start, "id")?;
+                let indices: Option<Vec<usize>> = start
+                    .get("matindices")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(|t| t.parse().ok())
+                    .collect();
+                let bases = start
+                    .get("matid")
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    .and_then(|m| match part.groups.get(&m) {
+                        Some(Group::Colours(c)) => Some(c),
+                        _ => None,
+                    });
+                mixed = bases.zip(indices).and_then(|(bases, indices)| {
+                    indices.iter().map(|&i| bases.get(i).copied()).collect()
+                });
+                group = Some((
+                    id,
+                    if mixed.is_some() {
+                        Group::Colours(Vec::new())
+                    } else {
+                        Group::Unread
+                    },
+                ));
+            }
+            (MATERIAL, "composite", _) => {
+                if let (Some((_, g @ Group::Colours(_))), Some(bases)) =
+                    (group.as_mut(), mixed.as_ref())
+                {
+                    let values: Option<Vec<f64>> = start
+                        .get("values")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(|t| t.parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0))
+                        .collect();
+                    let total: f64 = values.iter().flatten().sum();
+                    match values {
+                        Some(values) if values.len() == bases.len() && total > 0.0 => {
+                            let mut colour = [0.0; 4];
+                            for (v, base) in values.iter().zip(bases) {
+                                for (c, b) in colour.iter_mut().zip(base) {
+                                    *c += v / total * b;
+                                }
+                            }
+                            if let Group::Colours(colours) = g {
+                                colours.push(colour);
+                            }
+                        }
+                        _ => *g = Group::Unread,
+                    }
+                }
+            }
+            // Multi-properties stack layers of properties, each drawn over
+            // the ones before; the colour is the topmost layer that is a
+            // colour or a texture, read as that layer reads it, the layers
+            // beneath not blended in.
+            (MATERIAL, "multiproperties", _) => {
+                let id: u32 = required(&start, "id")?;
+                layers = start
+                    .get("pids")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .filter_map(|t| t.parse().ok())
+                    .collect();
+                layer = layers.iter().rposition(|pid| {
+                    matches!(
+                        part.groups.get(pid),
+                        Some(Group::Colours(_) | Group::Texture { .. })
+                    )
+                });
+                let read = layer.and_then(|l| match part.groups.get(&layers[l]) {
+                    Some(Group::Colours(_)) => Some(Group::Colours(Vec::new())),
+                    Some(Group::Texture { texture, .. }) => Some(Group::Texture {
+                        texture: *texture,
+                        coords: Vec::new(),
+                    }),
+                    _ => None,
+                });
+                group = Some((id, read.unwrap_or(Group::Unread)));
+            }
+            (MATERIAL, "multi", _) => {
+                if let (Some((_, g)), Some(l)) = (group.as_mut(), layer) {
+                    // A layer the indices leave out reads its first entry.
+                    let index = start
+                        .get("pindices")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(l)
+                        .map_or(Some(0), |t| t.parse::<usize>().ok());
+                    let source = part.groups.get(&layers[l]);
+                    match (&mut *g, source, index) {
+                        (Group::Colours(out), Some(Group::Colours(from)), Some(i))
+                            if i < from.len() =>
+                        {
+                            out.push(from[i]);
+                        }
+                        (
+                            Group::Texture { coords: out, .. },
+                            Some(Group::Texture { coords: from, .. }),
+                            Some(i),
+                        ) if i < from.len() => out.push(from[i]),
+                        _ => *g = Group::Unread,
+                    }
+                }
+            }
             (MATERIAL, _, _) => {
-                // Textures, composites and multi-properties: their ids are
+                // Anything else of the materials extension: its ids are
                 // known, so a triangle naming one is reported, not failed.
                 if let Some(id) = number::<u32>(&start, "id")? {
                     part.groups.insert(id, Group::Unread);
@@ -2269,6 +2734,136 @@ mod tests {
         );
     }
 
+    /// A composite of two base materials reads as their mix by its values,
+    /// normalised by their sum: a quarter red and three quarters blue.
+    #[test]
+    fn a_composite_reads_as_its_bases_mixed_by_its_values() {
+        let resources = format!(
+            r##"<basematerials id="1"><base name="r" displaycolor="#FF0000"/><base name="b" displaycolor="#0000FF"/></basematerials>
+<m:compositematerials id="2" matid="1" matindices="0 1"><m:composite values="1 3"/><m:composite values="1 0"/></m:compositematerials>
+<object id="3" type="model">{}</object>"##,
+            cube(0.0, |t| format!(r#"pid="2" p1="{}""#, t % 2)),
+        );
+        let model = model(&resources, r#"<item objectid="3"/>"#);
+        let import = read_3mf(&package(&[("3D/3dmodel.model", model.as_bytes())]), T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        let Some(MeshColours::PerTriangle(faces)) = &import.objects[0].colours else {
+            panic!("{:?}", import.objects[0].colours);
+        };
+        assert_eq!(faces[0], [0.25, 0.0, 0.75, 1.0]);
+        assert_eq!(faces[1], [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// Multi-properties read the topmost layer that is a colour: a colour
+    /// group drawn over a base material gives the group's colours.
+    #[test]
+    fn multi_properties_read_their_top_colour_layer() {
+        let resources = format!(
+            r##"<basematerials id="1"><base name="grey" displaycolor="#808080"/></basematerials>
+<m:colorgroup id="2"><m:color color="#00FF00"/><m:color color="#FF0000"/></m:colorgroup>
+<m:multiproperties id="3" pids="1 2" blendmethods="multiply"><m:multi pindices="0 1"/><m:multi pindices="0"/></m:multiproperties>
+<object id="4" type="model">{}</object>"##,
+            cube(0.0, |t| format!(r#"pid="3" p1="{}""#, t % 2)),
+        );
+        let model = model(&resources, r#"<item objectid="4"/>"#);
+        let import = read_3mf(&package(&[("3D/3dmodel.model", model.as_bytes())]), T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        let Some(MeshColours::PerTriangle(faces)) = &import.objects[0].colours else {
+            panic!("{:?}", import.objects[0].colours);
+        };
+        // The first multi names the group's second colour; the second
+        // leaves the group's index out, which reads its first.
+        assert_eq!(faces[0], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(faces[1], [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    /// Two cubes in one mesh, the second a modifier, beside a support
+    /// blocker: written, the configuration part carries each volume's
+    /// triangles, name and role, and each object's role, and reading the
+    /// package gives them back.
+    #[test]
+    fn volumes_and_roles_round_trip_through_the_configuration_part() {
+        let mut mesh = cube_mesh(0.0);
+        let second = cube_mesh(5.0);
+        let base = u32::try_from(mesh.positions.len()).unwrap();
+        mesh.positions.extend_from_slice(&second.positions);
+        mesh.triangles
+            .extend(second.triangles.iter().map(|t| t.map(|v| v + base)));
+        let blocker = cube_mesh(10.0);
+        let volumes = vec![
+            ThreeMfVolume {
+                name: Some("body".into()),
+                role: ObjectRole::Model,
+                triangles: 0..12,
+            },
+            ThreeMfVolume {
+                name: Some("denser".into()),
+                role: ObjectRole::Modifier,
+                triangles: 12..24,
+            },
+        ];
+        let objects = [
+            Object {
+                name: Some("bracket".into()),
+                volumes: volumes.clone(),
+                ..Object::new(&mesh)
+            },
+            Object {
+                name: Some("no support".into()),
+                role: ObjectRole::SupportBlocker,
+                ..Object::new(&blocker)
+            },
+        ];
+        let bytes = write_3mf(&objects).unwrap();
+        let import = read_3mf(&bytes, T).unwrap();
+        assert_eq!(import.objects[0].volumes, volumes);
+        assert_eq!(import.objects[0].role, ObjectRole::Model);
+        assert_eq!(import.objects[1].role, ObjectRole::SupportBlocker);
+        assert_eq!(
+            import.objects[1].volumes[0].role,
+            ObjectRole::SupportBlocker
+        );
+        // Parts of one volume write no configuration at all.
+        let plain = write_3mf(&[Object::new(&blocker)]).unwrap();
+        assert!(
+            read_package(&plain)
+                .unwrap()
+                .iter()
+                .all(|(n, _)| !n.ends_with(".config"))
+        );
+    }
+
+    #[test]
+    fn volumes_that_leave_triangles_out_are_refused() {
+        let mesh = cube_mesh(0.0);
+        let gap = [Object {
+            volumes: vec![ThreeMfVolume {
+                name: None,
+                role: ObjectRole::Modifier,
+                triangles: 0..6,
+            }],
+            ..Object::new(&mesh)
+        }];
+        let refused = write_3mf(&gap).unwrap_err().to_string();
+        assert!(refused.contains("cover 6 of its 12 triangles"), "{refused}");
+        let out_of_order = [Object {
+            volumes: vec![
+                ThreeMfVolume {
+                    name: None,
+                    role: ObjectRole::Model,
+                    triangles: 6..12,
+                },
+                ThreeMfVolume {
+                    name: None,
+                    role: ObjectRole::Modifier,
+                    triangles: 0..6,
+                },
+            ],
+            ..Object::new(&mesh)
+        }];
+        assert!(write_3mf(&out_of_order).is_err());
+    }
+
     /// One stored entry of `data`, named by `copies` central directory
     /// records that all point at its one local record.
     fn overlapping(data: &[u8], copies: u16) -> Vec<u8> {
@@ -2725,6 +3320,115 @@ mod tests {
             let got = read.at(&back.mesh, t, 0).unwrap();
             assert!(close(got, *want), "triangle {t}: {got:?} for {want:?}");
         }
+    }
+
+    /// A textured cube reads back, corner by corner, the texel each
+    /// corner's coordinates name in the image: column `floor(2 u)`, and
+    /// row `floor(2 v)` counted up from the bottom, the PNG's rows running
+    /// down from the top.
+    #[test]
+    fn a_texture_round_trips_texel_by_texel() {
+        let mesh = cube_mesh(0.0);
+        // Top row red and green, bottom row blue and white.
+        let texels = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ];
+        let png = crate::image::encode_png(2, 2, &texels);
+        let centres = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+        let coordinates: Vec<[[f64; 2]; 3]> = (0..12)
+            .map(|t| {
+                [
+                    centres[t % 4],
+                    centres[(t + 1) % 4],
+                    centres[(t / 4 + 2) % 4],
+                ]
+            })
+            .collect();
+        let texture = ThreeMfTexture {
+            tile: [TileStyle::Clamp, TileStyle::Mirror],
+            ..ThreeMfTexture::new(&png, coordinates.clone())
+        };
+        let objects = [Object {
+            name: Some("textured".to_owned()),
+            texture: Some(texture),
+            ..Object::new(&mesh)
+        }];
+        let bytes = write_3mf(&objects).unwrap();
+        let text = model_text(&bytes);
+        assert!(
+            text.contains(r#"tilestyleu="clamp" tilestylev="mirror""#),
+            "{text}"
+        );
+        // Four distinct coordinates, written once each.
+        assert_eq!(text.matches("<m:tex2coord ").count(), 4, "{text}");
+        let parts = read_package(&bytes).unwrap();
+        let stored = parts
+            .iter()
+            .find(|(n, _)| n.starts_with("3D/Textures/"))
+            .unwrap();
+        assert_eq!(stored.1, png, "the image goes in as it is");
+        assert!(
+            parts
+                .iter()
+                .any(|(n, _)| n == "3D/_rels/3dmodel.model.rels")
+        );
+
+        let import = read_3mf(&bytes, T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        let back = &import.objects[0];
+        let read = back.colours.as_ref().unwrap();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "0 or 1"
+        )]
+        let texel = |[u, v]: [f64; 2]| {
+            let (column, up) = ((2.0 * u) as usize, (2.0 * v) as usize);
+            texels[(1 - up) * 2 + column].map(|c| f64::from(c) / 255.0)
+        };
+        for (t, corners) in coordinates.iter().enumerate() {
+            for (k, &uv) in corners.iter().enumerate() {
+                let got = read.at(&back.mesh, t, k).unwrap();
+                assert_eq!(got, texel(uv), "triangle {t} corner {k} at {uv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_texture_that_cannot_be_written_is_refused_by_name() {
+        let mesh = cube_mesh(0.0);
+        let png = crate::image::encode_png(1, 1, &[[0, 0, 0, 255]]);
+        let corners = vec![[[0.5, 0.5]; 3]; 12];
+        let refused = |object: Object<'_>| write_3mf(&[object]).unwrap_err().to_string();
+        let message = refused(Object {
+            texture: Some(ThreeMfTexture::new(b"GIF89a", corners.clone())),
+            ..Object::new(&mesh)
+        });
+        assert!(message.contains("not a PNG"), "{message}");
+        let message = refused(Object {
+            texture: Some(ThreeMfTexture::new(&png, corners[..11].to_vec())),
+            ..Object::new(&mesh)
+        });
+        assert!(message.contains("for 11 triangles of 12"), "{message}");
+        let message = refused(Object {
+            colours: Some(vec![[1.0; 4]; 12]),
+            texture: Some(ThreeMfTexture::new(&png, corners.clone())),
+            ..Object::new(&mesh)
+        });
+        assert!(
+            message.contains("both colours per triangle and a texture"),
+            "{message}"
+        );
+        let mut nan = corners;
+        nan[3][1] = [f64::NAN, 0.0];
+        let message = refused(Object {
+            texture: Some(ThreeMfTexture::new(&png, nan)),
+            ..Object::new(&mesh)
+        });
+        assert!(message.contains("not finite"), "{message}");
     }
 
     /// Coloured and uncoloured objects side by side, one with triangle

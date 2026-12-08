@@ -1,0 +1,4 @@
+- **Changed: `make_thick_sheet` builds the side walls of a cone face as the exact sweep along the cone's normal** (#1593).
+  - A wall over a curved free edge of a cone face was a cubic B-spline fitted to the rulings, which on a cone matched the normal sweep only at its samples.
+  - It is now a rational B-spline, linear across, built in closed form from a curve drawn on the cone through the edge's chart curve: every ruling is the cone's normal segment at the curve's point, to rounding. The curve's distance from the edge is recorded in the wall's tolerance, as the fit's was.
+  - Walls on other faces are built as before. Thickened cone pieces keep their volumes and pass `check`; the walls are of degree 6 along the edge.

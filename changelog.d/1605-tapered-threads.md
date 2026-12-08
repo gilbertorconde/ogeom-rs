@@ -1,0 +1,3 @@
+- **Added: tapered threads on conical faces** (#1605).
+  - `make_thread` cuts a thread on a conical face as well as a cylindrical one: a tapered pipe thread, external or internal, either hand, multi-start, with run-out and chamfer as on a cylinder. The groove runs a conical helix that keeps it on the cone, its floor parallel to the cone and its depth and widths read square to the axis, as the pipe-thread standards state them.
+  - A thread on any other face is refused naming both accepted kinds; a shaft's groove is checked against the axis where the face is narrowest.

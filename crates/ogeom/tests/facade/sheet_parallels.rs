@@ -2,23 +2,24 @@
 //! meridians, measured against closed forms: a frustum's parallels and
 //! meridians, a sphere's equator, a torus's tube circles, a cylinder's
 //! development, and a revolved straight profile against the cone it
-//! sweeps.
+//! sweeps, and the cone a ruled loft between coaxial circles builds.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use ogeom::algo::{
     SheetMethod, SheetPlacement, SurfaceSheet, check, curve_length, make_box, make_cone,
-    make_cylinder, make_natural_face, make_sphere, make_torus, surface_properties,
+    make_cylinder, make_edge, make_natural_face, make_sphere, make_torus, surface_properties,
 };
 use ogeom::core::Tolerances;
 use ogeom::geom::{
-    BSplineCurve, Curve, Curve2d as _, Curve3d as _, Line2d, PlanarCurve, RevolutionSurface,
-    Surface as _,
+    BSplineCurve, CircleCurve, Curve, Curve2d as _, Curve3d as _, Line2d, PlanarCurve,
+    RevolutionSurface, Surface as _,
 };
 use ogeom::heal::{Projection, split_face};
 use ogeom::math::{Axis, Direction, Frame, KnotVector, Point, Point2, Vector};
 use ogeom::mesh::Deflection;
+use ogeom::offset::make_loft_solid;
 use ogeom::topo::{EdgeRepr, Model, Shape, ShapeType, explore_unique};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -642,4 +643,58 @@ fn a_line_across_a_frustums_seam_stays_on_its_parallel() {
         (back - Point2::new(-11.0, 0.5)).magnitude() <= ROUND_TRIP,
         "{back:?}"
     );
+}
+
+/// The ruled loft between the frustum's two circles is the frustum, its
+/// side the cone, so text laid along its parallels runs as on the
+/// frustum's: a line along `x` stays on the origin's parallel, and a
+/// curve out to a sheet point below and beside the origin is followed.
+/// An `x` direction leaning off the parallel lays the same sheet.
+#[test]
+fn text_lies_along_the_parallels_of_a_ruled_loft_between_coaxial_circles() {
+    let mut model = Model::new();
+    let rim = |model: &mut Model, radius: f64, z: f64| {
+        let frame = Frame::new(Point::new(0.0, 0.0, z), Direction::Z, Direction::X, T).unwrap();
+        let circle = ogeom::math::Circle::new(frame, radius, T).unwrap();
+        make_edge(model, CircleCurve::new(circle).into(), (0.0, TAU), T)
+            .unwrap()
+            .shape
+    };
+    let sections = [rim(&mut model, 12.0, 0.0), rim(&mut model, 6.0, 20.0)];
+    let solid = make_loft_solid(&mut model, &sections, &[], true, T)
+        .unwrap()
+        .shape;
+    let side = wall(&model, &solid, 0.9);
+    let sheet = parallels(&model, &side, ON_FRUSTUM, 3.6);
+    let line = segment((-3.0, 0.0), (3.0, 0.0));
+    let edges = sheet
+        .chart_edges(&mut model, &line, line.domain(), FIT)
+        .unwrap();
+    for p in along(&model, &edges) {
+        assert!((p.z - 10.0).abs() <= 1e-6, "{p:?}");
+        assert!((p.x.hypot(p.y) - 9.0).abs() <= 1e-6, "{p:?}");
+    }
+    let reach = Point2::new(-2.826, -1.047);
+    let curve = segment((0.0, 0.0), (reach.x, reach.y));
+    let edges = sheet
+        .chart_edges(&mut model, &curve, curve.domain(), FIT)
+        .unwrap();
+    let end = *along(&model, &edges).last().unwrap();
+    assert!(end.distance(lift(&sheet, reach)) <= 1e-6, "{end:?}");
+    // 1.047 down the meridian, where the frustum widens.
+    let r = 1.047f64.mul_add(frustum_sin(), 9.0);
+    assert!((end.x.hypot(end.y) - r).abs() <= 1e-9, "{end:?}");
+    let leaning = SurfaceSheet::new(
+        &model,
+        &side,
+        &placed(
+            ON_FRUSTUM,
+            Direction::new(Vector::new(1.0, 0.0, 0.003), T).unwrap(),
+            SheetMethod::Parallels,
+        ),
+        3.6,
+        T,
+    )
+    .unwrap();
+    assert!(lift(&leaning, reach).distance(lift(&sheet, reach)) <= 1e-12);
 }

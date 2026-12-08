@@ -25,6 +25,8 @@
 //! a piece of the face's own seam parts are joined again into one face,
 //! whose boundary jumps a period where it crosses the seam.
 
+use std::rc::Rc;
+
 use ogeom_core::{FastMap, FastSet};
 
 use ogeom_algo::{Built, edge_vertices, project_on_surface, project_on_surface_from};
@@ -35,7 +37,7 @@ use ogeom_geom::{
 };
 use ogeom_math::{Direction, Point, Point2, Transform2, Vector2};
 use ogeom_topo::{
-    EdgeData, EdgeRepr, Location, Model, NodeData, Shape, ShapeType, SurfaceId, TShapeId,
+    EdgeData, EdgeRepr, Location, Model, NodeData, PCurveId, Shape, ShapeType, SurfaceId, TShapeId,
     VertexData, explore_unique,
 };
 
@@ -340,6 +342,11 @@ fn split(
     }
 
     let mut targets: Vec<Shape> = vec![target];
+    // Each face's chart, read once: the cuts below only add nodes and
+    // geometry and widen tolerances, never editing a node's children, an
+    // edge's traces or a curve, so a face node has one chart.
+    let mut charts: FastMap<(TShapeId, Location), Chart> = FastMap::default();
+    let mut traversals = Traversals::default();
     let mut cut_from: FastSet<TShapeId> = FastSet::default();
     let mut pending: Vec<usize> = (0..cutters.len()).collect();
     loop {
@@ -350,7 +357,12 @@ fn split(
                 let mut found = None;
                 let mut dangling = false;
                 for face in &targets {
-                    match next_stretch(model, face, &cutters[k], &surface, tol)? {
+                    let key = (face.node(), face.location().clone());
+                    if !charts.contains_key(&key) {
+                        let chart = chart_of(model, face, &mut traversals, tol)?;
+                        charts.insert(key.clone(), chart);
+                    }
+                    match next_stretch(model, &charts[&key], &cutters[k], &surface, tol)? {
                         Found::Nothing => {}
                         Found::Dangling => dangling = true,
                         Found::Rebase(t) => {
@@ -371,7 +383,8 @@ fn split(
                     }
                     Some(Next::Cut(face, stretch)) => (face, *stretch),
                 };
-                let made = cut(model, &face, &cutters[k], &stretch, tol)?;
+                let chart = &charts[&(face.node(), face.location().clone())];
+                let made = cut(model, &face, chart, &cutters[k], &stretch, tol)?;
                 let mut step = made.reshape.apply(model, &current.shape)?;
                 for (source, edge) in &made.edges {
                     step.history.generate(source, edge.clone());
@@ -544,7 +557,7 @@ fn origins_of(
     let (su, sv) = (shifts(pu), shifts(pv));
     let mut out: Vec<PieceOrigin> = Vec::new();
     for (piece, standing) in pieces.iter().zip(joined) {
-        let chart = chart_of(model, piece, tol)?;
+        let chart = chart_of(model, piece, &mut Traversals::default(), tol)?;
         let Some(at) = interior_point(&chart.outlines) else {
             ogeom_bail!(Construction, "a piece of the split face encloses no area");
         };
@@ -693,7 +706,24 @@ struct Cutter {
     own: FastSet<TShapeId>,
     /// The parameter spans already cut.
     consumed: Vec<(f64, f64)>,
+    /// The path's samples, read once: they depend on the path alone.
+    track: std::cell::OnceCell<Track>,
 }
+
+/// A path sampled for its meetings with a boundary.
+struct Track {
+    /// The parameter and chart point of each sample.
+    points: Vec<(f64, Point2)>,
+    /// Each span between samples as [`ChartBox::of_segment`] draws it.
+    spans: Vec<ChartBox>,
+    /// The union of each run of [`TRACK_RUN`] spans.
+    runs: Vec<ChartBox>,
+    /// The union of them all.
+    whole: ChartBox,
+}
+
+/// Samples a path takes along each of its segments, and spans to a run.
+const TRACK_RUN: usize = 128;
 
 impl Cutter {
     #[expect(clippy::cast_precision_loss, reason = "a segment count")]
@@ -735,6 +765,40 @@ impl Cutter {
         Ok(s.pcurve.d1_at(s.local(f), tol)? * rate)
     }
 
+    /// The path's samples for [`meetings`]. A pair of spans whose boxes
+    /// are apart does not cross (see [`segments_cross`]), nor does any
+    /// pair under two unions apart, so the unions let those pairs be
+    /// passed over without changing what is found or its order.
+    fn track(&self, tol: Tolerances) -> OgeomResult<&Track> {
+        if let Some(track) = self.track.get() {
+            return Ok(track);
+        }
+        let (lo, hi) = self.range();
+        let samples = TRACK_RUN * self.path.len();
+        let points: Vec<(f64, Point2)> = (0..=samples)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "a sample index")]
+                let t = (hi - lo).mul_add(i as f64 / samples as f64, lo);
+                Ok((t, self.chart(t, tol)?))
+            })
+            .collect::<OgeomResult<_>>()?;
+        let spans: Vec<ChartBox> = points
+            .windows(2)
+            .map(|w| ChartBox::of_segment(w[0].1, w[1].1))
+            .collect();
+        let runs: Vec<ChartBox> = spans
+            .chunks(TRACK_RUN)
+            .map(|run| run.iter().copied().fold(ChartBox::EMPTY, ChartBox::union))
+            .collect();
+        let whole = runs.iter().copied().fold(ChartBox::EMPTY, ChartBox::union);
+        Ok(self.track.get_or_init(|| Track {
+            points,
+            spans,
+            runs,
+            whole,
+        }))
+    }
+
     fn tolerance(&self) -> f64 {
         self.path.iter().map(|s| s.tolerance).fold(0.0, f64::max)
     }
@@ -773,6 +837,7 @@ impl Cutter {
             closed: false,
             own: FastSet::default(),
             consumed: Vec::new(),
+            track: std::cell::OnceCell::new(),
         })
     }
 }
@@ -1419,10 +1484,18 @@ fn unfold(
             let x = if axis == 0 { p.x } else { p.y };
             ((x - low) / period + 1e-9).floor()
         };
+        // Whether a chart point stands on the line between copies `n - 1`
+        // and `n`, within the slack `copy` gives: a point that close below
+        // the line counts as past it.
+        let on_line = |p: Point2, n: f64| -> bool {
+            let x = if axis == 0 { p.x } else { p.y };
+            (x - (low + n * period)).abs() <= 2e-9 * period
+        };
         let mut next = Vec::new();
         for part in parts {
             const N: usize = 128;
             let mut cuts = vec![0.0];
+            let mut lines = vec![0.0];
             let mut last = copy(part.chart(0.0, tol)?);
             for i in 1..=N {
                 #[expect(clippy::cast_precision_loss, reason = "a sample index")]
@@ -1440,19 +1513,39 @@ fn unfold(
                         }
                     }
                     cuts.push(0.5 * (a + b));
+                    lines.push(last.max(here));
                     last = here;
                 }
             }
             cuts.push(1.0);
+            lines.push(0.0);
             // A crossing within the confusion distance of a neighbouring
             // one, or of an end (a closed curve starting on a seam the
             // window's edge stands a hair off), cuts no piece: the part
-            // beside it takes the sliver.
+            // beside it takes the sliver. So does a crossing next to an end
+            // that stands on the crossed line: the end is the crossing, and
+            // the slack `copy` gives would otherwise leave a sliver running
+            // along the line.
+            let along_line = |a: f64, b: f64, n: f64| -> OgeomResult<bool> {
+                for k in 0..=8 {
+                    let f = a + (b - a) * f64::from(k) / 8.0;
+                    if !on_line(part.chart(f, tol)?, n) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
             let mut kept = vec![0.0];
-            for &c in &cuts[1..] {
+            for (i, &c) in cuts.iter().enumerate().skip(1) {
                 let from = kept[kept.len() - 1];
-                let sliver = c - from <= 1e-6
-                    && part.point(from, tol)?.distance(part.point(c, tol)?) <= tol.confusion();
+                let at_end = if c >= 1.0 {
+                    i >= 2 && from == cuts[i - 1] && along_line(from, 1.0, lines[i - 1])?
+                } else {
+                    i == 1 && along_line(0.0, c, lines[i])?
+                };
+                let sliver = at_end
+                    || (c - from <= 1e-6
+                        && part.point(from, tol)?.distance(part.point(c, tol)?) <= tol.confusion());
                 if !sliver {
                     kept.push(c);
                 } else if c >= 1.0 {
@@ -1543,6 +1636,7 @@ fn chain_across(
             closed,
             own: FastSet::default(),
             consumed: Vec::new(),
+            track: std::cell::OnceCell::new(),
         });
     }
     Ok(out)
@@ -1837,45 +1931,143 @@ enum Found {
 struct Chart {
     rings: Vec<Vec<Occurrence>>,
     outlines: Vec<Vec<Point2>>,
+    /// Each traversal as read, in the order of `rings` flattened.
+    traversals: Vec<Rc<Traversal>>,
     /// Chart resolution.
     eps: f64,
 }
 
-fn chart_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Chart> {
+/// A boundary traversal as a chart reads it.
+struct Traversal {
+    /// Its polyline of [`LINE_SPANS`] spans.
+    line: Vec<Point2>,
+    /// The union of its spans' [`ChartBox::of_segment`] boxes.
+    bounds: ChartBox,
+    /// Its [`Occurrence::hull`].
+    hull: Option<(Point2, Point2)>,
+}
+
+/// Traversals read so far, by [`Occurrence::key`]. While a split runs the
+/// model only gains curves and never edits one, so a key names one curve.
+type Traversals = FastMap<(PCurveId, u64, u64, bool), Rc<Traversal>>;
+
+/// Spans of the polyline a boundary traversal is read through. Even, so
+/// its every other point is one `chart_bounds` reads.
+const LINE_SPANS: usize = 64;
+const _: () = assert!(LINE_SPANS == 64, "`chart_bounds` and `cut` read its points");
+
+fn chart_of(
+    model: &Model,
+    face: &Shape,
+    memo: &mut Traversals,
+    tol: Tolerances,
+) -> OgeomResult<Chart> {
     let face_fwd = forward(face);
     let data = face_data(model, &face_fwd)?;
     let rings = rings(model, &face_fwd, data.surface, tol)?;
-    let bounds = chart_bounds(&rings, tol);
-    let span = (bounds.0.1 - bounds.0.0).max(bounds.1.1 - bounds.1.0);
-    let outlines = rings
-        .iter()
-        .map(|ring| -> OgeomResult<Vec<Point2>> {
-            let mut out = Vec::new();
-            for o in ring {
-                let mut line = o.polyline(64, tol)?;
-                line.pop();
-                out.extend(line);
+    // `chart_bounds` of the rings: the points it reads, a 32nd of the way
+    // apart, are every other point of the polylines.
+    let mut bounds = (
+        (f64::INFINITY, f64::NEG_INFINITY),
+        (f64::INFINITY, f64::NEG_INFINITY),
+    );
+    let mut traversals = Vec::new();
+    let mut outlines = Vec::with_capacity(rings.len());
+    for ring in &rings {
+        let mut out = Vec::new();
+        for o in ring {
+            let traversal = match memo.get(&o.key()) {
+                Some(held) => held.clone(),
+                None => {
+                    let line = o.polyline(LINE_SPANS, tol)?;
+                    let read = Rc::new(Traversal {
+                        bounds: line
+                            .windows(2)
+                            .map(|w| ChartBox::of_segment(w[0], w[1]))
+                            .fold(ChartBox::EMPTY, ChartBox::union),
+                        hull: o.hull(tol),
+                        line,
+                    });
+                    memo.insert(o.key(), read.clone());
+                    read
+                }
+            };
+            for p in traversal.line.iter().step_by(2) {
+                bounds.0 = (bounds.0.0.min(p.x), bounds.0.1.max(p.x));
+                bounds.1 = (bounds.1.0.min(p.y), bounds.1.1.max(p.y));
             }
-            Ok(out)
-        })
-        .collect::<OgeomResult<_>>()?;
+            out.extend_from_slice(&traversal.line[..traversal.line.len() - 1]);
+            traversals.push(traversal);
+        }
+        outlines.push(out);
+    }
+    let span = (bounds.0.1 - bounds.0.0).max(bounds.1.1 - bounds.1.0);
     Ok(Chart {
         rings,
         outlines,
+        traversals,
         eps: span * 1e-9 + tol.parametric(),
     })
 }
 
-/// The next stretch of `cutter` to cut in `face`, if any.
+/// An axis-aligned box in the chart.
+#[derive(Debug, Clone, Copy)]
+struct ChartBox {
+    lo: Point2,
+    hi: Point2,
+}
+
+impl ChartBox {
+    const EMPTY: Self = Self {
+        lo: Point2::new(f64::INFINITY, f64::INFINITY),
+        hi: Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    };
+
+    /// A box holding every point [`segments_cross`] can report on the
+    /// segment from `a` to `b`: the segment's own box widened by twice the
+    /// slack it allows past each end, and by a few roundings of the
+    /// coordinates.
+    fn of_segment(a: Point2, b: Point2) -> Self {
+        let widen = |p: f64, q: f64| {
+            (q - p)
+                .abs()
+                .mul_add(2.0 * CROSS_SLACK, 4.0 * f64::EPSILON * p.abs().max(q.abs()))
+        };
+        let (wx, wy) = (widen(a.x, b.x), widen(a.y, b.y));
+        Self {
+            lo: Point2::new(a.x.min(b.x) - wx, a.y.min(b.y) - wy),
+            hi: Point2::new(a.x.max(b.x) + wx, a.y.max(b.y) + wy),
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: Point2::new(self.lo.x.min(other.lo.x), self.lo.y.min(other.lo.y)),
+            hi: Point2::new(self.hi.x.max(other.hi.x), self.hi.y.max(other.hi.y)),
+        }
+    }
+
+    /// Whether the two boxes share a point. A box inside a union meets
+    /// another only where the union meets it too: the comparisons hold
+    /// through `min` and `max`, which round nothing.
+    fn meets(self, other: Self) -> bool {
+        self.lo.x <= other.hi.x
+            && other.lo.x <= self.hi.x
+            && self.lo.y <= other.hi.y
+            && other.lo.y <= self.hi.y
+    }
+}
+
+/// The next stretch of `cutter` to cut in the face whose chart is
+/// `chart`, if any.
 fn next_stretch(
     model: &Model,
-    face: &Shape,
+    chart: &Chart,
     cutter: &Cutter,
     surface: &SurfaceGeometry,
     tol: Tolerances,
 ) -> OgeomResult<Found> {
-    let chart = chart_of(model, face, tol)?;
-    let meetings = meetings(model, &chart, cutter, surface, tol)?;
+    let meetings = meetings(model, chart, cutter, surface, tol)?;
     let t_eps = cutter.resolution(tol);
     let (lo, hi) = cutter.range();
 
@@ -1886,12 +2078,15 @@ fn next_stretch(
         let mid = 0.5 * (a + b);
         let at = cutter.chart(mid, tol)?;
         let p = cutter.point(mid, tol)?;
-        for o in chart.rings.iter().flatten() {
+        for (k, o) in chart.rings.iter().flatten().enumerate() {
             if cutter.own.contains(&o.edge.node()) {
                 continue;
             }
-            let (_, near) = nearest_on(o, at, tol)?;
             let reach = boundary_reach(model, o, cutter, tol)?;
+            if clear_by_chart(surface, chart.traversals[k].hull, at, p, reach, tol) {
+                continue;
+            }
+            let (_, near) = nearest_on(o, at, tol)?;
             if surface.point_at(near.x, near.y, tol)?.distance(p) <= reach {
                 return Ok(false);
             }
@@ -1949,6 +2144,39 @@ fn next_stretch(
     Ok(Found::Nothing)
 }
 
+/// Whether every point of a boundary traversal whose chart points lie in
+/// `hull` stands farther than `reach` from `p`, read from the chart alone,
+/// `at` being the chart point of `p`'s path there.
+///
+/// Only on a plane: its chart is an isometry, so a chart point `q` stands
+/// at least `|q - at| - |S(at) - p|` from `p`, and at least the box's
+/// distance from `at` less that. The margin covers the rounding of those
+/// sums many times over. `false` where there is no hull or no plane, so
+/// the caller measures the traversal itself.
+fn clear_by_chart(
+    surface: &SurfaceGeometry,
+    hull: Option<(Point2, Point2)>,
+    at: Point2,
+    p: Point,
+    reach: f64,
+    tol: Tolerances,
+) -> bool {
+    let (SurfaceGeometry::Plane(_), Some((lo, hi))) = (surface, hull) else {
+        return false;
+    };
+    let Ok(on) = surface.point_at(at.x, at.y, tol) else {
+        return false;
+    };
+    let dx = (lo.x - at.x).max(at.x - hi.x).max(0.0);
+    let dy = (lo.y - at.y).max(at.y - hi.y).max(0.0);
+    let scale = [
+        at.x, at.y, lo.x, lo.y, hi.x, hi.y, p.x, p.y, p.z, on.x, on.y, on.z,
+    ]
+    .iter()
+    .fold(1.0, |m: f64, v| m.max(v.abs()));
+    dx.hypot(dy) > reach + on.distance(p) + 1e-9 * scale
+}
+
 /// How near a path must come to a boundary edge to be on it.
 fn boundary_reach(
     model: &Model,
@@ -1956,7 +2184,13 @@ fn boundary_reach(
     cutter: &Cutter,
     tol: Tolerances,
 ) -> OgeomResult<f64> {
-    Ok(edge_data(model, &o.edge)?.tolerance.get() + cutter.tolerance() + tol.confusion())
+    // Read in place: `edge_data` clones the whole record.
+    let held = match model.node(&o.edge).map(|n| n.data().as_edge()) {
+        Some(Some(edge)) => edge.tolerance.get(),
+        Some(None) => ogeom_bail!(Construction, "expected an edge"),
+        None => ogeom_bail!(Dangling, "edge is not in this model"),
+    };
+    Ok(held + cutter.tolerance() + tol.confusion())
 }
 
 /// The fraction along `o` nearest the chart point `p`, and its point.
@@ -1998,35 +2232,43 @@ fn meetings(
     surface: &SurfaceGeometry,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Meeting>> {
-    const ALONG: usize = 128;
-    const ACROSS: usize = 64;
     let (lo, hi) = cutter.range();
-    let samples = ALONG * cutter.path.len();
-    let track: Vec<(f64, Point2)> = (0..=samples)
-        .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "a sample index")]
-            let t = (hi - lo).mul_add(i as f64 / samples as f64, lo);
-            Ok((t, cutter.chart(t, tol)?))
-        })
-        .collect::<OgeomResult<_>>()?;
+    let track = cutter.track(tol)?;
+    let (points, spans, runs, whole) = (&track.points, &track.spans, &track.runs, track.whole);
     let mut found: Vec<Meeting> = Vec::new();
-    for o in chart.rings.iter().flatten() {
+    for (k, o) in chart.rings.iter().flatten().enumerate() {
         if cutter.own.contains(&o.edge.node()) {
             continue;
         }
-        let line = o.polyline(ACROSS, tol)?;
+        let line: &[Point2] = if chart.traversals[k].bounds.meets(whole) {
+            &chart.traversals[k].line
+        } else {
+            &[]
+        };
         for j in 1..line.len() {
-            for i in 1..track.len() {
-                let Some((x, y)) =
-                    segments_cross((track[i - 1].1, track[i].1), (line[j - 1], line[j]))
-                else {
+            let span = ChartBox::of_segment(line[j - 1], line[j]);
+            if !span.meets(whole) {
+                continue;
+            }
+            for (r, run) in runs.iter().enumerate() {
+                if !run.meets(span) {
                     continue;
-                };
-                let t = (track[i].0 - track[i - 1].0).mul_add(x, track[i - 1].0);
-                #[expect(clippy::cast_precision_loss, reason = "a sample index")]
-                let s = ((j - 1) as f64 + y) / ACROSS as f64;
-                if let Some((t, s)) = polish(cutter, o, t, s, chart.eps, tol)? {
-                    found.push(meeting(model, o, cutter, t, s, tol)?);
+                }
+                for i in r * TRACK_RUN + 1..=((r + 1) * TRACK_RUN).min(spans.len()) {
+                    if !spans[i - 1].meets(span) {
+                        continue;
+                    }
+                    let Some((x, y)) =
+                        segments_cross((points[i - 1].1, points[i].1), (line[j - 1], line[j]))
+                    else {
+                        continue;
+                    };
+                    let t = (points[i].0 - points[i - 1].0).mul_add(x, points[i - 1].0);
+                    #[expect(clippy::cast_precision_loss, reason = "a sample index")]
+                    let s = ((j - 1) as f64 + y) / LINE_SPANS as f64;
+                    if let Some((t, s)) = polish(cutter, o, t, s, chart.eps, tol)? {
+                        found.push(meeting(model, o, cutter, t, s, tol)?);
+                    }
                 }
             }
         }
@@ -2035,8 +2277,11 @@ fn meetings(
             let reach = boundary_reach(model, o, cutter, tol)?;
             for t in [lo, hi] {
                 let at = cutter.chart(t, tol)?;
-                let (s, near) = nearest_on(o, at, tol)?;
                 let p = cutter.point(t, tol)?;
+                if clear_by_chart(surface, chart.traversals[k].hull, at, p, reach, tol) {
+                    continue;
+                }
+                let (s, near) = nearest_on(o, at, tol)?;
                 if surface.point_at(near.x, near.y, tol)?.distance(p) <= reach {
                     found.push(meeting(model, o, cutter, t, s, tol)?);
                 }
@@ -2189,9 +2434,21 @@ fn meeting(
     })
 }
 
+/// How far past its ends, as a fraction of its length, a segment is taken
+/// to reach by [`segments_cross`].
+const CROSS_SLACK: f64 = 1e-9;
+
 /// Where two chart segments cross, as fractions along each, their ends
 /// included.
+///
+/// A crossing lies on both segments, so segments whose
+/// [`ChartBox::of_segment`] boxes are apart have none. That is tested
+/// first: near parallel segments far apart along one line have a cross
+/// product of rounding noise, and the fractions read from it are noise too.
 fn segments_cross(a: (Point2, Point2), b: (Point2, Point2)) -> Option<(f64, f64)> {
+    if !ChartBox::of_segment(a.0, a.1).meets(ChartBox::of_segment(b.0, b.1)) {
+        return None;
+    }
     let da = a.1 - a.0;
     let db = b.1 - b.0;
     let cross = da.x.mul_add(db.y, -(da.y * db.x));
@@ -2201,7 +2458,7 @@ fn segments_cross(a: (Point2, Point2), b: (Point2, Point2)) -> Option<(f64, f64)
     let w = b.0 - a.0;
     let x = w.x.mul_add(db.y, -(w.y * db.x)) / cross;
     let y = w.x.mul_add(da.y, -(w.y * da.x)) / cross;
-    let slack = 1e-9;
+    let slack = CROSS_SLACK;
     ((-slack..=1.0 + slack).contains(&x) && (-slack..=1.0 + slack).contains(&y))
         .then_some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
 }
@@ -2463,13 +2720,13 @@ struct Item {
 fn cut(
     model: &mut Model,
     face: &Shape,
+    chart: &Chart,
     cutter: &Cutter,
     planned: &Planned,
     tol: Tolerances,
 ) -> OgeomResult<Made> {
     let face_fwd = forward(face);
     let data = face_data(model, &face_fwd)?;
-    let chart = chart_of(model, face, tol)?;
     let mut reshape = Reshape::new();
     let mut splits: Vec<(TShapeId, Vec<Shape>)> = Vec::new();
 
@@ -2532,9 +2789,11 @@ fn cut(
 
     // The rings as directed pieces.
     let mut items: Vec<Vec<Item>> = Vec::new();
+    let mut read = chart.traversals.iter();
     for ring in &chart.rings {
         let mut out = Vec::new();
         for o in ring {
+            let traversal = read.next();
             let edge = forward(&o.edge);
             let parts = pieces_of
                 .iter()
@@ -2550,9 +2809,14 @@ fn cut(
                 parts
             };
             for (piece, a, b) in ordered {
-                let polyline: Vec<Point2> = (0..=16)
-                    .map(|i| o.at((b - a).mul_add(f64::from(i) / 16.0, a), tol))
-                    .collect::<OgeomResult<_>>()?;
+                // A whole traversal's points, a 16th apart, are every
+                // fourth point of its line: `1.0.mul_add(f, 0.0)` is `f`.
+                let polyline: Vec<Point2> = match traversal {
+                    Some(t) if a == 0.0 && b == 1.0 => t.line.iter().step_by(4).copied().collect(),
+                    _ => (0..=16)
+                        .map(|i| o.at((b - a).mul_add(f64::from(i) / 16.0, a), tol))
+                        .collect::<OgeomResult<_>>()?,
+                };
                 let Some((from, _)) = edge_vertices(model, &piece)? else {
                     ogeom_bail!(Construction, "a boundary piece has no vertices");
                 };

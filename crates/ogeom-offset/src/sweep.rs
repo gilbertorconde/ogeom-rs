@@ -85,6 +85,7 @@ pub use placement::{PipeContact, PipePlacement, place_on_spine};
 pub use revolution::make_revolution;
 use ruled_loft::loft_plain;
 pub use ruled_loft::make_loft;
+pub(crate) use ruled_loft::ruled_circles_loft;
 use section_samples::{
     carried_section, chords_within, dense_wire, matched_loop, sample_wire, section_loop, whole_ring,
 };
@@ -94,7 +95,9 @@ use skin::{
     skinned_strip, skinned_wall, state_new_gaps, wound_alike,
 };
 pub(crate) use skinned_loft::traced_loft;
-use skinned_loft::{SectionMotion, loft_skinned_along, loft_to_point};
+use skinned_loft::{
+    CoaxialStack, SectionMotion, coaxial_stack, loft_skinned_along, loft_to_point, revolved_stack,
+};
 pub use skinned_loft::{make_loft_skinned, make_loft_skinned_aligned, make_loft_skinned_closed};
 
 /// Sweep a circular profile of `radius` along a spine edge or wire.

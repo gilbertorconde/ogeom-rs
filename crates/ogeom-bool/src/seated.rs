@@ -2,7 +2,8 @@
 //! trimming the faces they sit on rather than by the general fuse. This
 //! module trims straight bands, straight bands cut back where they run
 //! into a blend of the solid as [`junction`] reads them, and pieces of rims
-//! as [`sector`] reads them; [`ring`] trims whole rims.
+//! as [`sector`] reads them; [`ring`] trims whole rims. [`slab`] takes out
+//! the planar and cylindrical faces that slabs stand on or are sunk from.
 //!
 //! A straight blend's wedge is bounded by planar seats (its legs along the
 //! two faces it rounds, its caps) and by the blend, a strip of a cylinder
@@ -73,6 +74,7 @@ use smallvec::SmallVec;
 mod junction;
 mod ring;
 mod sector;
+mod slab;
 
 /// Samples taken along an edge of the solid to say whether it lies along an
 /// edge of the wedge.
@@ -200,7 +202,10 @@ pub(crate) fn seated_cut(
     let cut = if ringed {
         ring::ring_cut(model, a, b, fill, b, tol)
     } else {
-        trimmed_cut(model, a, b, fill, tol)
+        match slab::slab_cut(model, a, b, !fill, tol) {
+            Ok(None) => trimmed_cut(model, a, b, fill, tol),
+            done => done,
+        }
     };
     match cut {
         Ok(Some(built)) => {
@@ -1236,9 +1241,13 @@ fn plane_of(model: &Model, face: &Shape) -> Option<(SurfaceId, Point, Vector)> {
 }
 
 /// The surface a seat lies on: a plane, by a point of it and its outward
-/// normal, or a cylinder, by a point of its axis, the axis's unit
-/// direction, its radius, and `+1` where the seat faces away from the axis,
-/// `-1` toward it.
+/// normal; a cylinder, by a point of its axis, the axis's unit direction,
+/// its radius, and `+1` where the seat faces away from the axis, `-1`
+/// toward it; or a cone, by the point of its axis its radius is read from,
+/// the axis's unit direction, the radius there, its half angle (negative
+/// where it narrows along the axis), and `+1` where the seat faces along
+/// the cone's normal leaning away from the axis,
+/// `cos(half) (out from the axis) - sin(half) axis`, `-1` against it.
 #[derive(Clone, Copy)]
 enum Lies {
     Plane {
@@ -1249,6 +1258,13 @@ enum Lies {
         origin: Point,
         axis: Vector,
         radius: f64,
+        sense: f64,
+    },
+    Cone {
+        origin: Point,
+        axis: Vector,
+        radius: f64,
+        half: f64,
         sense: f64,
     },
 }
@@ -1270,6 +1286,19 @@ impl Lies {
                 origin,
                 axis,
                 radius,
+                sense: -sense,
+            },
+            Lies::Cone {
+                origin,
+                axis,
+                radius,
+                half,
+                sense,
+            } => Lies::Cone {
+                origin,
+                axis,
+                radius,
+                half,
                 sense: -sense,
             },
         }
@@ -1416,6 +1445,22 @@ fn cylinder_lies(model: &Model, face: &Shape) -> Option<Lies> {
         origin: frame.origin(),
         axis: frame.z().vector(),
         radius: cylinder.radius(),
+        sense: ring::facing(face, &frame),
+    })
+}
+
+/// The surface a face on a cone at no placement lies on, as a seat's.
+fn cone_lies(model: &Model, face: &Shape) -> Option<Lies> {
+    let Some((_, SurfaceGeometry::Cone(c))) = ring::surface_of(model, face) else {
+        return None;
+    };
+    let cone = c.cone();
+    let frame = cone.frame();
+    Some(Lies::Cone {
+        origin: frame.origin(),
+        axis: frame.z().vector(),
+        radius: cone.reference_radius(),
+        half: cone.half_angle(),
         sense: ring::facing(face, &frame),
     })
 }
@@ -1612,7 +1657,7 @@ fn plan_wedge(
         .iter()
         .filter_map(|f| match f.2 {
             Lies::Plane { origin, outward } => Some((origin, outward)),
-            Lies::Cylinder { .. } => None,
+            Lies::Cylinder { .. } | Lies::Cone { .. } => None,
         })
         .collect();
     let at: Vec<Point> = points.values().map(|(p, _)| *p).collect();
@@ -2262,6 +2307,7 @@ fn lies_on(model: &Model, face: &Shape, lies: Lies, reach: f64, tol: Tolerances)
                 && (cylinder.radius() - radius).abs() <= reach
                 && ring::facing(face, &frame) == sense
         }
+        Lies::Cone { .. } => false,
     }
 }
 

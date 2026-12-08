@@ -1,7 +1,7 @@
-//! A thread cut on a cylindrical face, and a face's exact extent along an
-//! axis. Each measure is held to a closed form: the volume a groove of
-//! constant section takes (its section's first moment about the axis, times
-//! a turn, per pitch of length), the pitch between crossings of one flank
+//! A thread cut on a cylindrical or conical face, and a face's exact
+//! extent along an axis. Each measure is held to a closed form: the
+//! volume a groove of constant section takes (its section's first moment
+//! about the axis, times a turn, per pitch of length), the pitch between crossings of one flank
 //! along a generator, the flank's lean, the radii of the groove's floor and
 //! of the crest, and the hand.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
@@ -13,7 +13,7 @@ use ogeom::algo::{
     tight_bounds, transformed, volume_properties,
 };
 use ogeom::core::Tolerances;
-use ogeom::geom::SurfaceGeometry;
+use ogeom::geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom::math::{Axis, Direction, Frame, Point, Transform, Vector};
 use ogeom::mesh::Deflection;
 use ogeom::offset::{ThreadForm, make_thread};
@@ -30,6 +30,17 @@ const VOLUME: f64 = 1e-6;
 /// the sweep's fitting tolerance of a hundredth of a micrometre; the radii
 /// measured on them have come within 3e-7 of the form.
 const FITTED: f64 = 1e-6;
+
+/// A rounded root's wall bends far more tightly than a flank, and is held
+/// only to the sweep's stated fit, a hundred times the confusion: its
+/// floor has come within 3e-6 of the form.
+const ROUNDED: f64 = 1e-5;
+
+/// The angle by which two fitted walls' normals may part along an edge
+/// where the exact walls are tangent: each wall is fitted through its own
+/// screw images, its slope across the edge not held, and they have come
+/// within 4.4e-4 of each other.
+const SMOOTH: f64 = 1e-3;
 
 fn volume(model: &Model, shape: &Shape) -> f64 {
     volume_properties(model, shape, Deflection::with_chord(1e-3).unwrap(), T)
@@ -65,12 +76,14 @@ fn on_cylinder(model: &Model, face: &Shape, radius: f64) -> bool {
     )
 }
 
-/// `int_0^h u^k (a + sigma u)(root + 2 u tan) du` for k = 0 and 1: the
+/// `int_0^h u^k (a + sigma u)(root + u (tan a + tan b)) du` for k = 0 and
+/// 1, the flanks leaning `a` and `b`: the
 /// groove's width along the axis times the radius, over the height `u`
 /// above its floor at radius `a`, `sigma` the way the radius grows with
 /// `u`.
 fn moments(form: &ThreadForm, a: f64, sigma: f64) -> (f64, f64) {
-    let (h, w, t2) = (form.depth, form.root, 2.0 * form.flank_angle.tan());
+    let far = form.far_flank_angle.unwrap_or(form.flank_angle);
+    let (h, w, t2) = (form.depth, form.root, form.flank_angle.tan() + far.tan());
     let g0 = a * w * h + (a * t2 + sigma * w) * h * h / 2.0 + sigma * t2 * h.powi(3) / 3.0;
     let g1 =
         a * w * h * h / 2.0 + (a * t2 + sigma * w) * h.powi(3) / 3.0 + sigma * t2 * h.powi(4) / 4.0;
@@ -737,4 +750,345 @@ fn a_slanted_cut_cylinder_extends_to_its_ellipse() {
     // average: the cut is the one asked for.
     let kept = volume(&model, &cut);
     assert!((kept - PI * 4.0 * 6.0).abs() < 1e-6, "{kept}");
+}
+
+/// The conical face of `shape`.
+fn conical_face(model: &Model, shape: &Shape) -> Shape {
+    explore_unique(model, shape, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            let data = model.node(f).unwrap().data().as_face().unwrap();
+            let mut surface = model.geometry().surface(data.surface).unwrap();
+            while let SurfaceGeometry::Trimmed(t) = surface {
+                surface = t.basis();
+            }
+            matches!(surface, SurfaceGeometry::Cone(_))
+        })
+        .expect("a conical face")
+}
+
+/// A 1:16 taper on the diameter, as the pipe-thread standards cut: the
+/// radius changes by 1/32 per unit along the axis.
+const TAPER: f64 = 1.0 / 32.0;
+
+/// A tapered external thread over a whole frustum. The groove's section
+/// keeps to the cone, so at each height it takes the cylinder's measure
+/// at the cone's radius there: `2 pi / pitch` times the section's first
+/// moment about the axis, which is linear in that radius. Over the length
+/// the removed volume is the length times the measure at the mid-height
+/// radius.
+#[test]
+#[ignore = "heavy"]
+fn a_tapered_thread_over_a_frustum_measures_its_closed_form() {
+    let mut model = Model::new();
+    let (r0, h) = (8.0, 12.0);
+    let r1 = r0 - TAPER * h;
+    let frustum = make_cone(&mut model, Frame::WORLD, r0, r1, h, T)
+        .unwrap()
+        .shape;
+    let side = conical_face(&model, &frustum);
+    let form = ThreadForm::metric(1.5);
+    let threaded = make_thread(&mut model, &frustum, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let whole = PI * h / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
+    let want = removed(&form, f64::midpoint(r0, r1), h, true);
+    let got = whole - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    // The groove's floor follows the cone: a quarter and three quarters up,
+    // the material starts `depth` in from the cone's radius there, square to
+    // the axis, on the generator where a groove's floor crosses.
+    for z in [h / 4.0, 3.0 * h / 4.0] {
+        let cone = r0 - TAPER * z;
+        let floor = cone - form.depth;
+        let deepest = (0..60)
+            .map(|k| {
+                let zk = z + form.pitch * f64::from(k) / 60.0;
+                bisect(floor - 0.2, cone + 0.1, |rho| {
+                    !inside(&model, &threaded, at(rho, 0.0, zk))
+                })
+            })
+            .fold(f64::INFINITY, f64::min);
+        // Within a pitch the floor moves by the taper times a pitch.
+        assert!(
+            (deepest - floor).abs() < TAPER * form.pitch + FITTED,
+            "at {z}: floor at {deepest}, cone's floor at {floor}"
+        );
+    }
+}
+
+/// A tapered internal thread in a plate's tapered bore: valid, the closed
+/// form's volume, and the plate's outline untouched.
+#[test]
+#[ignore = "heavy"]
+fn a_tapered_internal_thread_measures_its_closed_form() {
+    let mut model = Model::new();
+    let plate = make_box(
+        &mut model,
+        Frame::new(Point::new(-12.0, -12.0, 0.0), Direction::Z, Direction::X, T).unwrap(),
+        (24.0, 24.0, 10.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    // The tool runs a millimetre past each face of the plate: its radius
+    // is 6 where it enters the plate at z = 0 and 6 - 10/32 where it leaves.
+    let (r0, h) = (6.0, 10.0);
+    let tool = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, -1.0), Direction::Z),
+        r0 + TAPER,
+        r0 - TAPER * (h + 1.0),
+        h + 2.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let bored = ogeom::boolean::cut(&mut model, &plate, &tool, T)
+        .unwrap()
+        .shape;
+    let bore = conical_face(&model, &bored);
+    let form = ThreadForm::metric_internal(1.5).with_depth(0.7);
+    let threaded = make_thread(&mut model, &bored, &bore, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let r1 = r0 - TAPER * h;
+    let whole = 24.0 * 24.0 * h - PI * h / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
+    let want = removed(&form, f64::midpoint(r0, r1), h, false);
+    let got = whole - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    let bound = tight_bounds(&model, &threaded, T).unwrap();
+    let (lo, hi) = (bound.low().unwrap(), bound.high().unwrap());
+    assert!(
+        (lo - Point::new(-12.0, -12.0, 0.0)).magnitude() < 1e-9
+            && (hi - Point::new(12.0, 12.0, 10.0)).magnitude() < 1e-9,
+        "{lo:?} {hi:?}"
+    );
+}
+
+#[test]
+fn a_thread_on_a_sphere_is_refused_by_name() {
+    let mut model = Model::new();
+    let ball = ogeom::algo::make_sphere(&mut model, Frame::WORLD, 5.0, T)
+        .unwrap()
+        .shape;
+    let face = explore_unique(&model, &ball, ShapeType::Face).unwrap()[0].clone();
+    let refused = make_thread(&mut model, &ball, &face, &ThreadForm::metric(1.0), T)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("cylindrical or conical face"), "{refused}");
+}
+
+/// The first moment about the axis, `int rho dA`, of what an arc of radius
+/// `r` rounding a floor corner leaves of the groove's sharp section: the
+/// corner's kite (the corner, the two tangent points and the arc's centre)
+/// less the arc's sector, the flank leaning `lean`, the floor at radius
+/// `a` and the radius growing by `sigma` per unit of height above it.
+/// Each triangle's moment is its area times the radius at its centroid;
+/// the sector's centroid stands `4 r sin(phi / 2) / (3 phi)` from the
+/// centre along the kite's diagonal, `phi` the sector's angle.
+fn root_sliver(r: f64, lean: f64, a: f64, sigma: f64) -> f64 {
+    let phi = core::f64::consts::FRAC_PI_2 - lean;
+    // The tangent points' distance from the corner.
+    let d = r * (phi / 2.0).tan();
+    let rho = |u: f64| sigma.mul_add(u, a);
+    let triangles = d * r / 2.0 * (rho(r / 3.0) + rho((r + d * lean.cos()) / 3.0));
+    let reach = 4.0 * r * (phi / 2.0).sin() / (3.0 * phi);
+    let sector = r * r * phi / 2.0 * rho(r - r / r.hypot(d) * reach);
+    triangles - sector
+}
+
+/// A buttress form, its flank on the start's side leaning 3 degrees and
+/// the far one 45, over a whole shaft: valid, and the volume the section's
+/// first moment gives.
+#[test]
+fn a_buttress_thread_measures_its_closed_form() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let (pitch, depth, crest) = (1.5, 0.8, 0.35);
+    let (near, far) = (3.0_f64.to_radians(), 45.0_f64.to_radians());
+    let form = ThreadForm {
+        depth,
+        flank_angle: near,
+        far_flank_angle: Some(far),
+        crest,
+        root: pitch - crest - depth * (near.tan() + far.tan()),
+        ..ThreadForm::metric(pitch)
+    };
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let want = removed(&form, 4.0, 6.0, true);
+    let got = PI * 16.0 * 6.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    // Along a generator the near flank rises 3 degrees from square to the
+    // axis and the far one 45: halfway down, the groove is as wide as the
+    // sharp section says.
+    let rho = 4.0 - depth / 2.0;
+    let is_in = |z: f64| inside(&model, &threaded, at(rho, 0.3, z));
+    let rises = entries(&model, &threaded, rho, 0.3, 1.0, 4.0);
+    assert!(rises.len() >= 2, "{rises:?}");
+    let falls = bisect(rises[0] - pitch + 1e-3, rises[0] - 1e-3, |z| !is_in(z));
+    let width = form.root + depth / 2.0 * (near.tan() + far.tan());
+    assert!(
+        (rises[0] - falls - width).abs() < FITTED,
+        "a groove {} wide halfway down, against {width}",
+        rises[0] - falls
+    );
+}
+
+/// The normal of `face`'s surface at its point nearest `p`.
+fn normal_near(model: &Model, face: &Shape, p: Point) -> Vector {
+    let data = model.node(face).unwrap().data().as_face().unwrap();
+    let surface = model.geometry().surface(data.surface).unwrap();
+    let foot = ogeom::geom::project_on_surface(surface, p, 16, T).unwrap();
+    assert!(foot.distance < ROUNDED, "{p:?} is {} off", foot.distance);
+    let (u, v) = foot.parameters;
+    surface.normal_at(u, v, T).unwrap().vector()
+}
+
+/// A 55 degree form whose floor is one arc of radius `0.137329 p` tangent
+/// to both flanks, as a Whitworth root: valid, the volume the sharp
+/// section's moment less the two corners the arc rounds off, and every
+/// edge between two of the groove's walls smooth.
+#[test]
+fn a_rounded_root_thread_measures_its_closed_form_and_is_smooth() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let pitch = 1.5;
+    let lean = 27.5_f64.to_radians();
+    // The fundamental triangle's height, a sixth of it cut off at each end.
+    let h = pitch / (2.0 * lean.tan());
+    let radius = h / 6.0 * lean.sin() / (1.0 - lean.sin());
+    assert!((radius / pitch - 0.137_329).abs() < 1e-6);
+    let form = ThreadForm {
+        depth: 2.0 * h / 3.0,
+        flank_angle: lean,
+        crest: pitch / 6.0,
+        root: pitch / 6.0,
+        root_radius: radius,
+        ..ThreadForm::metric(pitch)
+    };
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let floor = 4.0 - form.depth;
+    let sliver = root_sliver(radius, lean, floor, 1.0);
+    let want = removed(&form, 4.0, 6.0, true) - TAU / pitch * 6.0 * 2.0 * sliver;
+    let got = PI * 16.0 * 6.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    // The floor is the arc's lowest point, `depth` below the face.
+    let rises = entries(&model, &threaded, 4.0 - form.depth / 2.0, 0.3, 1.0, 4.0);
+    let middle = rises[0] - form.depth / 2.0 * lean.tan() - form.root / 2.0;
+    let found = bisect(floor - 0.05, floor + 0.05, |rho| {
+        inside(&model, &threaded, at(rho, 0.3, middle))
+    });
+    assert!((found - floor).abs() < ROUNDED, "the floor at {found}");
+
+    // Each edge two walls share, flank to arc, is smooth: the section is
+    // tangent there exactly, and the walls' normals agree along it within
+    // what their fit keeps of that, against the 62.5 degree crease a sharp
+    // floor corner leaves.
+    let walls = walls(&model, &threaded);
+    let mut shared = 0;
+    for (i, a) in walls.iter().enumerate() {
+        let a_edges = explore_unique(&model, a, ShapeType::Edge).unwrap();
+        for b in &walls[i + 1..] {
+            for edge in explore_unique(&model, b, ShapeType::Edge).unwrap() {
+                if !a_edges.iter().any(|e| e.is_same(&edge)) {
+                    continue;
+                }
+                shared += 1;
+                for p in along(&model, &edge, 6) {
+                    let (na, nb) = (normal_near(&model, a, p), normal_near(&model, b, p));
+                    assert!(
+                        na.cross(nb).magnitude() < SMOOTH,
+                        "a crease of {} at {p:?}",
+                        na.cross(nb).magnitude()
+                    );
+                }
+            }
+        }
+    }
+    assert!(shared >= 2, "{shared} edges between walls");
+}
+
+/// Points along an edge's curve over its range.
+fn along(model: &Model, edge: &Shape, steps: u32) -> Vec<Point> {
+    let ogeom::topo::NodeData::Edge(data) = model.node(edge).unwrap().data() else {
+        panic!("not an edge");
+    };
+    let Some(ogeom::topo::EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+        panic!("no curve");
+    };
+    let curve = model.geometry().curve(*curve).unwrap();
+    (0..=steps)
+        .map(|k| {
+            let t = range.0 + (range.1 - range.0) * f64::from(k) / f64::from(steps);
+            curve.point_at(t, T).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn root_arcs_wider_than_the_floor_are_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let form = ThreadForm {
+        root_radius: 0.5,
+        ..ThreadForm::metric(1.25)
+    };
+    let refused = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("wider than its"), "{refused}");
+
+    // A rounded root on a cone is refused rather than built sheared.
+    let frustum = make_cone(&mut model, Frame::WORLD, 8.0, 7.5, 12.0, T)
+        .unwrap()
+        .shape;
+    let side = conical_face(&model, &frustum);
+    let rounded = ThreadForm {
+        root: 1.5 / 6.0,
+        root_radius: 0.05,
+        crest: 1.5 - 1.5 / 6.0 - ThreadForm::metric(1.5).depth * 2.0 * FRAC_PI_6.tan(),
+        ..ThreadForm::metric(1.5)
+    };
+    let refused = make_thread(&mut model, &frustum, &side, &rounded, T)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("rounded root is cut on a cylindrical face"),
+        "{refused}"
+    );
 }

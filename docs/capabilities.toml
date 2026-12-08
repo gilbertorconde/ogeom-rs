@@ -278,6 +278,30 @@ symbols = ["ogeom_bool::remove_faces"]
 tests = ["crates/ogeom/tests/facade/defeature.rs"]
 
 [[capability]]
+id = "heal.feature-recognition"
+title = "Rounds, chamfers, holes and bosses found by size, as face sets for defeaturing"
+crate = "ogeom-heal"
+verdict = "partial"
+restriction = """Read-only finders over a solid's exact surfaces. A round is
+a cylinder, torus or sphere face, radius (a torus's tube) at most the bound,
+meeting two or more faces tangent, rounds meeting each other tangent one
+feature. A chamfer is a plane or cone face meeting two faces obliquely along
+its rails, its width between them at most the bound. A hole or boss is the
+ring of coaxial cylinder and cone faces held by one face's inner loop, its
+diameter at most the bound, with the faces only its walls bound (a floor, a
+boss's top). Rounds and chamfers on spline surfaces (a variable blend, a
+fitted import) are not recognised, nor holes whose walls are splines."""
+symbols = [
+    "ogeom_heal::find_rounds", "ogeom_heal::find_chamfers", "ogeom_heal::find_holes",
+    "ogeom_heal::FoundFeature",
+]
+tests = [
+    "crates/ogeom/tests/facade/feature_recognition.rs::rounds_and_a_hole_are_found_by_size_and_removed",
+    "crates/ogeom/tests/facade/feature_recognition.rs::a_chamfer_is_found_by_its_width_and_removed",
+    "crates/ogeom/tests/facade/feature_recognition.rs::a_blind_hole_brings_its_floor_and_a_thin_plate_has_no_chamfer",
+]
+
+[[capability]]
 id = "algo.point-projection"
 title = "Projecting a point onto a curve or a surface, nearest first, all minima found"
 crate = "ogeom-algo"
@@ -555,7 +579,11 @@ reanchor_boundaries moves a boundary onto the surface it bounds with the \
 displacement recorded in widened tolerances, both measured on community \
 assemblies with boundaries millimetres off. fix_small_faces collapses \
 a spot face to a point and a strip face to one long side, rebuilding its \
-neighbours so the shell stays closed; remove_small_solids drops debris \
+neighbours so the shell stays closed; fix_small_edges collapses each \
+edge shorter than a caller's length into one vertex, the vertex kept \
+widened to own the rest up to a caller's maximum tolerance, no geometry \
+moved, an edge needing more or leaving a wire of fewer than three edges \
+left and reported; remove_small_solids drops debris \
 solids under a volume; solids_from_shells makes solids of closed shells, \
 outer boundaries told from voids by which shell holds which vertex. self_union (in ogeom-bool, opt-in) \
 resolves a solid whose boundary passes through itself into the union of the material it encloses: \
@@ -565,7 +593,8 @@ refused. A STEP grid of patches reads as one spline \
 surface. Healing here is measured by the imported corpus rather than \
 claimed in general."""
 symbols = [
-    "ogeom_heal::fix_shape", "ogeom_heal::free_bounds", "ogeom_heal::fix_small_faces", "ogeom_heal::remove_small_solids",
+    "ogeom_heal::fix_shape", "ogeom_heal::free_bounds", "ogeom_heal::fix_small_faces",
+    "ogeom_heal::fix_small_edges", "ogeom_heal::SmallEdges", "ogeom_heal::remove_small_solids",
     "ogeom_heal::reanchor_periodic_rings", "ogeom_algo::sew",
     "ogeom_algo::restore_containment",
     "ogeom_algo::check", "ogeom_algo::chart_crossings", "ogeom_algo::out_and_back", "ogeom_algo::self_crossings", "ogeom_bool::self_union",
@@ -1759,8 +1788,13 @@ faces a fusion left there count as one. With a convex edge of such a \
 vertex left sharp (the L-bracket's upright front edge), the opening runs \
 into a point Q on that edge as round_vertex_setback_sharp's does, the \
 trim on a face reflex at the vertex a cubic swinging round it; both \
-orders give the same solid to the bit. Refused by name there: a concave \
-edge left sharp, a band whose setback reaches its edge's far end, a \
+orders give the same solid to the bit. With a concave edge left sharp \
+(a block's foot beside its rounded vertical edge and rounded other foot), \
+one patch closes the corner between the two strips' ends: the convex \
+round's rail ends on the sharp edge, the concave round's on the sharp \
+edge's line carried past the vertex, and the patch's third side runs \
+along that line; both orders give the same solid to the bit. Refused by \
+name there: a band whose setback reaches its edge's far end, a \
 cell (twice the widest band behind the vertex) reaching through the \
 solid's far side, and a patch that no net holds within what the solid \
 and its concave rounds hold near the vertex (out of each concave round's \
@@ -2756,7 +2790,14 @@ id = "offset.loft"
 title = "Lofting through sections, ruled or smoothed"
 crate = "ogeom-offset"
 verdict = "partial"
-restriction = """The ruled loft takes two closed wire sections (coaxial \
+restriction = """`make_loft_surface_with_ends` and \
+`make_loft_solid_with_ends` give the smooth unguided loft end conditions: \
+the skin leaves its first section, or arrives at its last, square to the \
+section's plane or along a given vector, with a magnitude, every column \
+of the skin interpolated with that derivative so the sections stay \
+exact; a direction in its section's plane is refused by name. Closed and \
+guided lofts take no end conditions. \
+The ruled loft takes two closed wire sections (coaxial \
 parallel circles, or polygons of the same corner count whose ruled walls \
 come out planar) or a section and a point: a cone on a circle's own axis, \
 an exact pyramid over any straight loop. The skinned loft takes N closed \
@@ -2768,7 +2809,11 @@ polygon sections may be turned against each other. `make_loft_solid` \
 closes the loft sheet into a solid through N closed sections with planar \
 ends, ruled or smooth: sections of different edge counts, lines, arcs and \
 splines mixed, are split to match by arc length, every piece exact, so a \
-ruled square to circle is exact; with guide curves the walls are the \
+ruled square to circle is exact; ruled through coaxial circles whose \
+ruled walls are surfaces of revolution, its walls are those exactly \
+(cones, cylinders, a planar annulus between two circles in one plane), \
+the solid the skinned loft gives two such circles; with guide curves the \
+walls are the \
 guided Gordon sheet, capped by the end sections' planes, holding every \
 section exactly and every guide to ten confusions. Guided sections of \
 several edges share one edge count and a guide runs through every corner \
@@ -2786,6 +2831,8 @@ symbols = [
     "ogeom_offset::make_ruled", "ogeom_offset::make_loft_surface",
     "ogeom_offset::make_sweep_surface", "ogeom_offset::make_sweep_two_rails",
     "ogeom_offset::make_loft_solid",
+    "ogeom_offset::make_loft_surface_with_ends", "ogeom_offset::make_loft_solid_with_ends",
+    "ogeom_offset::LoftEnd", "ogeom_offset::LoftEnds",
 ]
 tests = [
     "crates/ogeom/tests/facade/surface_lofts.rs",
@@ -2793,6 +2840,7 @@ tests = [
     "crates/ogeom/tests/facade/mechanical_part.rs",
     "crates/ogeom/tests/facade/loft.rs",
     "crates/ogeom/tests/facade/loft_solid.rs",
+    "crates/ogeom/tests/facade/loft_ends.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
 ]
 
@@ -2814,7 +2862,12 @@ id = "offset.draft"
 title = "Drafting faces about a neutral plane for mould release"
 crate = "ogeom-offset"
 verdict = "partial"
-restriction = """Planar faces turn about their neutral line, walls of \
+restriction = """`apply_draft_with` carries the selection along tangent \
+edges by default (`tangent_faces`), so a wall drafts with the rounds \
+between it and its neighbours, the walk stopped by planar faces square to \
+the pull; `apply_draft` drafts the faces given, and a face left undrafted \
+beside a drafted face it meets tangent is refused by name. \
+Planar faces turn about their neutral line, walls of \
 revolution (cylinders and cones) turn about their neutral circle into \
 exact cones, and extruded walls (a spline profile swept straight) turn \
 ruling by ruling about their neutral crossing's own tangent and re-fit, \
@@ -2834,9 +2887,14 @@ a face the neutral plane crosses in two runs: a region beside both would \
 turn about two hinges, and the face would split where the two turned \
 supports meet, which a draft (the same faces on turned supports) does \
 not do."""
-symbols = ["ogeom_offset::apply_draft"]
+symbols = [
+    "ogeom_offset::apply_draft", "ogeom_offset::apply_draft_with", "ogeom_offset::DraftOptions",
+    "ogeom_fillet::tangent_faces", "ogeom_fillet::tangent_faces_with",
+]
 tests = [
     "crates/ogeom/tests/facade/features.rs::four_walls_drafted_about_the_base_make_a_frustum",
+    "crates/ogeom-offset/tests/offset/draft_tangent.rs",
+    "crates/ogeom-fillet/tests/fillet/chain.rs::a_wall_of_a_rounded_box_reaches_its_walls_and_rounds_and_nothing_else",
     "crates/ogeom-offset/tests/offset/draft.rs",
     "crates/ogeom-offset/tests/offset/draft.rs::walls_below_an_oblique_neutral_turn_about_their_surfaces_crossing",
 ]
@@ -2874,13 +2932,16 @@ tests = [
 
 [[capability]]
 id = "offset.thread"
-title = "Screw threads cut on a cylindrical face: external or internal, either hand, multi-start, run-out and lead-in chamfer"
+title = "Screw threads cut on a cylindrical or conical face: external or internal, tapered, either hand, multi-start, run-out and lead-in chamfer"
 crate = "ogeom-offset"
 verdict = "partial"
-restriction = """Threads are cut on cylindrical faces only; a tapered \
-(pipe) thread on a cone is refused. The section is a symmetric \
-trapezoid (crest, root, depth and one flank angle closing one pitch), so \
-rounded roots and buttress forms are not built. A thread longer than its \
+restriction = """Threads are cut on cylindrical and conical faces; on a \
+cone (a tapered pipe thread) the groove runs a conical helix, its floor \
+parallel to the cone and its depth and widths read square to the axis. \
+Other faces are refused by name. The section is a trapezoid whose \
+two flanks may lean differently (a buttress form), its floor optionally \
+rounded into the flanks by tangent arcs (a rounded root, on a cylinder only); the crest is \
+left flat, a rounded crest not built. A thread longer than its \
 face is refused rather than run on into the neighbouring faces."""
 symbols = [
     "ogeom_offset::make_thread", "ogeom_offset::ThreadForm",
@@ -2893,6 +2954,10 @@ tests = [
     "crates/ogeom/tests/facade/make_thread.rs::a_two_start_left_hand_thread_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_chamfered_thread_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_thread_against_a_shoulder_ends_in_its_plane",
+    "crates/ogeom/tests/facade/make_thread.rs::a_tapered_thread_over_a_frustum_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_tapered_internal_thread_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_buttress_thread_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_root_thread_measures_its_closed_form_and_is_smooth",
 ]
 
 [[capability]]
@@ -3015,7 +3080,7 @@ symbols = [
     "ogeom_geom::Curve3d", "ogeom_geom::Continuity", "ogeom_geom::Surface",
     "ogeom_geom::SurfaceCurvature", "ogeom_fillet::BlendContact",
     "ogeom_fillet::face_curvature_samples", "ogeom_fillet::face_curvature_at",
-    "ogeom_fillet::FaceCurvature", "ogeom_fillet::FaceCurvatureProbe",
+    "ogeom_fillet::FaceCurvature", "ogeom_fillet::FaceCurvatureProbe", "ogeom_fillet::ProbeCounts",
 ]
 tests = [
     "crates/ogeom-math/src/elementary.rs::curvature_of_a_circle_is_the_reciprocal_of_its_radius",
@@ -3421,8 +3486,14 @@ form is left out and named in `write_iges_reported`'s warnings. The reader
 reads such entities back into the document's construction, a composite of
 several pieces and a surface trimmed by a boundary of its own excepted; a
 line reads back over its own length from its start, and a surface other
-than a plane or a B-spline over its patch's parameters."""
-symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_iges", "ogeom_io::write_iges_reported", "ogeom_io::IgesExport", "ogeom_io::IgesImport", "ogeom_io::IgesReport"]
+than a plane or a B-spline over its patch's parameters. The writer writes
+each part's colour as a colour definition (314) its entities point to, a
+layer named `level N` as that level (several through a definition-levels
+property, 406 form 1) and any other layer as a group (402 form 7), all
+of which the reader reads back; `write_iges_with` can write solids as
+their trimmed faces (144) instead of manifold solids, for readers without
+the B-rep entities."""
+symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_iges", "ogeom_io::write_iges_reported", "ogeom_io::write_iges_with", "ogeom_io::IgesOptions", "ogeom_io::IgesExport", "ogeom_io::IgesImport", "ogeom_io::IgesReport"]
 tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
     "crates/ogeom-io/tests/io/iges_construction.rs",
     "crates/ogeom-io/tests/io/sheet_export.rs",
@@ -3518,31 +3589,41 @@ tests = [
 
 [[capability]]
 id = "io.3mf-colours-and-roles"
-title = "3MF colours from colour groups, base materials and textures, and the roles of objects and volumes; object and triangle colours written"
+title = "3MF colours from colour groups, base materials, composites, multi-properties and textures, and the roles of objects and volumes; colours, roles and volumes written"
 crate = "ogeom-io"
 verdict = "partial"
 restriction = """Colour groups, base materials and texture groups read at
 each triangle's corners, textures (PNG or JPEG parts) sampled by the
 nearest texel and tiled as the texture says, `none` read as `clamp`.
-Composite materials and multi-properties are passed over with a warning.
+A composite reads as its base materials' colours mixed by its values, normalised by their sum; multi-properties read their topmost colour or texture layer, the layers beneath not blended in; a group with no colour to read is passed over with a warning.
 Roles (part, modifier, support blocker, support enforcer, negative volume,
 or another as written) are read by name from objects' metadata and from
 the configuration parts under `Metadata/`, by triangle range or by
 component; a role kept in any other form is not seen, and the volume reads
 as a part. A volume's triangles stay in its object's mesh, the volumes
 saying which they are. Writing gives each object colour a base material
-and each object with triangle colours a colour group; textures and roles
-are not written."""
+and each object with triangle colours a colour group, and writes a
+texture as its PNG part, the model part's relationship to it and a
+texture group of each triangle's corner coordinates, tiled as asked (an
+object carries triangle colours or a texture, not both); an object's role
+and its volumes (runs of its triangles, in order, covering them all) go to
+the configuration part `Metadata/model.config` by triangle range, which
+the reader reads back; a tool keeping volumes under a part of another name
+does not see them."""
 symbols = [
     "ogeom_io::ThreeMfObject", "ogeom_io::ObjectRole", "ogeom_io::ThreeMfVolume",
-    "ogeom_io::write_3mf",
+    "ogeom_io::write_3mf", "ogeom_io::ThreeMfTexture", "ogeom_io::TileStyle",
 ]
 tests = [
     "crates/ogeom-io/src/threemf.rs::object_colours_round_trip_as_base_materials",
     "crates/ogeom-io/src/threemf.rs::triangle_colours_round_trip_as_a_colour_group",
+    "crates/ogeom-io/src/threemf.rs::a_texture_round_trips_texel_by_texel",
     "crates/ogeom-io/src/threemf.rs::a_modifier_volume_reports_its_role_by_triangle_range",
     "crates/ogeom-io/src/threemf.rs::component_and_object_roles_read_by_name",
     "crates/ogeom-io/src/threemf.rs::colour_groups_and_textures_read_as_mesh_colours",
+    "crates/ogeom-io/src/threemf.rs::a_composite_reads_as_its_bases_mixed_by_its_values",
+    "crates/ogeom-io/src/threemf.rs::multi_properties_read_their_top_colour_layer",
+    "crates/ogeom-io/src/threemf.rs::volumes_and_roles_round_trip_through_the_configuration_part",
     "crates/ogeom-io/src/threemf.rs::hostile_packages_never_panic",
     "crates/ogeom/tests/corpus_suites/exchange.rs::per_triangle_colours_and_supports_are_read_with_a_warning",
 ]

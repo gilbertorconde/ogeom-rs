@@ -1,0 +1,561 @@
+//! Features found by their size: the rounds, chamfers and holes a caller
+//! simplifying a part for meshing or analysis wants gone, as face sets
+//! for the boolean crate's `remove_faces` to take.
+//!
+//! Each finder reads the solid and changes nothing. A feature is found
+//! from its faces' exact surfaces and how they meet their neighbours:
+//!
+//! - a round is a cylinder, torus or sphere face, its radius (a torus's
+//!   tube) at most the bound, that meets two or more other faces tangent;
+//!   rounds meeting each other tangent are one feature;
+//! - a chamfer is a plane or cone face that meets two other faces along
+//!   its rails at an angle between tangent and square, its width between
+//!   them at most the bound;
+//! - a hole or a boss is the ring of coaxial cylinder and cone faces that
+//!   one face holds as an inner loop, its diameter at most the bound, with
+//!   any face that only those walls bound (a floor, or a boss's top).
+
+use ogeom_core::{FastMap, OgeomResult, Tolerances, ogeom_bail};
+use ogeom_geom::{Curve, Curve3d as _, Surface as _, SurfaceGeometry, Transformable as _};
+use ogeom_math::{Axis, Point, Vector};
+use ogeom_topo::{
+    EdgeRepr, Filter, Model, NodeData, Orientation, SameKey, Shape, ShapeType, explore,
+};
+
+/// A feature found on a solid: its faces, as the solid holds them, and
+/// its size.
+#[derive(Debug, Clone)]
+pub struct FoundFeature {
+    /// The feature's faces, in the order the solid lists them.
+    pub faces: Vec<Shape>,
+    /// A round's largest radius, a chamfer's width, or a hole's or boss's
+    /// largest diameter.
+    pub size: f64,
+}
+
+/// How far apart, in radians, two faces' normals may stand along an edge
+/// that still meets them tangent: a tenth of a degree, far above what an
+/// exact tangent junction parts by and far below any modelled crease.
+const TANGENT: f64 = core::f64::consts::PI / 1800.0;
+
+/// Interior samples read along an edge.
+const SAMPLES: u32 = 7;
+
+/// The rounds of `solid` whose radius is at most `max_radius`, each a
+/// tangent chain of round faces.
+///
+/// A round face is a cylinder, a torus or a sphere face that meets at
+/// least two other faces tangent along an edge; its radius is the
+/// cylinder's or sphere's, or the torus's tube. Round faces meeting each
+/// other tangent are one round. A hole's wall meets its rims square, and
+/// is no round.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `max_radius` is not a positive length or `solid` holds no face.
+pub fn find_rounds(
+    model: &Model,
+    solid: &Shape,
+    max_radius: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<FoundFeature>> {
+    bound(max_radius, "round radius")?;
+    let faces = Faces::of(model, solid, tol)?;
+    let mut round: Vec<Option<f64>> = Vec::with_capacity(faces.len());
+    for k in 0..faces.len() {
+        let radius = match faces.basis(k) {
+            Some(SurfaceGeometry::Cylinder(c)) => Some(c.cylinder().radius()),
+            Some(SurfaceGeometry::Sphere(s)) => Some(s.sphere().radius()),
+            Some(SurfaceGeometry::Torus(t)) => Some(t.torus().minor_radius()),
+            _ => None,
+        };
+        let held = match radius {
+            Some(r) if r <= max_radius + tol.confusion() => {
+                let mut tangent = Vec::new();
+                for (edge, other) in faces.across(k) {
+                    if !tangent.contains(&other) && faces.meet(edge, k, other)? == Meeting::Tangent
+                    {
+                        tangent.push(other);
+                    }
+                }
+                (tangent.len() >= 2).then_some(r)
+            }
+            _ => None,
+        };
+        round.push(held);
+    }
+    let mut found = Vec::new();
+    let mut taken = vec![false; faces.len()];
+    for seed in 0..faces.len() {
+        if taken[seed] || round[seed].is_none() {
+            continue;
+        }
+        taken[seed] = true;
+        let mut chain = vec![seed];
+        let mut next = 0;
+        while next < chain.len() {
+            let k = chain[next];
+            next += 1;
+            for (edge, other) in faces.across(k) {
+                if taken[other] || round[other].is_none() {
+                    continue;
+                }
+                if faces.meet(edge, k, other)? == Meeting::Tangent {
+                    taken[other] = true;
+                    chain.push(other);
+                }
+            }
+        }
+        chain.sort_unstable();
+        let size = chain.iter().filter_map(|&k| round[k]).fold(0.0, f64::max);
+        found.push(faces.feature(&chain, size));
+    }
+    Ok(found)
+}
+
+/// The chamfers of `solid` no wider than `max_width`.
+///
+/// A chamfer face is a plane or a cone face with two rails: edges along
+/// which it meets another face at an angle between tangent and square,
+/// leaning out from both. Its width is the farthest a point of one rail
+/// stands from the other. Every other edge of the face (its ends) may meet
+/// its neighbour at any angle. A thin wall's side meets both its
+/// neighbours square, and is no chamfer.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `max_width` is not a positive length or `solid` holds no face.
+pub fn find_chamfers(
+    model: &Model,
+    solid: &Shape,
+    max_width: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<FoundFeature>> {
+    bound(max_width, "chamfer width")?;
+    let faces = Faces::of(model, solid, tol)?;
+    let mut found = Vec::new();
+    for k in 0..faces.len() {
+        if !matches!(
+            faces.basis(k),
+            Some(SurfaceGeometry::Plane(_) | SurfaceGeometry::Cone(_))
+        ) {
+            continue;
+        }
+        let mut rails = Vec::new();
+        for (edge, other) in faces.across(k) {
+            if faces.meet(edge, k, other)? == Meeting::Oblique {
+                rails.push(edge);
+            }
+        }
+        let [a, b] = rails[..] else {
+            continue;
+        };
+        let width = faces.gap(a, b)?.max(faces.gap(b, a)?);
+        if width <= max_width + tol.confusion() {
+            found.push(faces.feature(&[k], width));
+        }
+    }
+    Ok(found)
+}
+
+/// The holes and bosses of `solid` no wider than `max_diameter`.
+///
+/// A hole or a boss starts at an inner loop of a face, every face across
+/// whose edges is a cylinder or a cone about one axis. Its walls are
+/// those faces and every such face about the same axis reached from them,
+/// its radius never more than half the bound; with them come the faces
+/// that only the walls bound, a blind hole's floor or a boss's top. A
+/// through hole is found once, from either end.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `max_diameter` is not a positive length or `solid` holds no face.
+pub fn find_holes(
+    model: &Model,
+    solid: &Shape,
+    max_diameter: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<FoundFeature>> {
+    bound(max_diameter, "hole diameter")?;
+    let faces = Faces::of(model, solid, tol)?;
+    let mut found: Vec<FoundFeature> = Vec::new();
+    let mut claimed = vec![false; faces.len()];
+    for k in 0..faces.len() {
+        for wire in model.children_of(&faces.unique[k])?.iter().skip(1) {
+            let mut ring = Vec::new();
+            for edge in explore(model, wire, Filter::OfType(ShapeType::Edge))? {
+                if let Some(other) = faces.other(&edge, k)
+                    && !ring.contains(&other)
+                {
+                    ring.push(other);
+                }
+            }
+            let Some(axis) = ring.first().and_then(|&w| faces.axis(w)) else {
+                continue;
+            };
+            if ring
+                .iter()
+                .any(|&w| claimed[w] || !faces.about(w, axis, tol))
+            {
+                continue;
+            }
+            // The walls: the ring, and every face about the axis reached
+            // from it other than the face holding the loop.
+            let mut walls = ring;
+            let mut next = 0;
+            while next < walls.len() {
+                let w = walls[next];
+                next += 1;
+                for (_, other) in faces.across(w) {
+                    if other != k && !walls.contains(&other) && faces.about(other, axis, tol) {
+                        walls.push(other);
+                    }
+                }
+            }
+            let mut radius: f64 = 0.0;
+            for &w in &walls {
+                radius = radius.max(faces.reach(w, axis)?);
+            }
+            if 2.0 * radius > max_diameter + tol.confusion() {
+                continue;
+            }
+            // The faces only the walls bound.
+            let mut members = walls.clone();
+            for &w in &walls {
+                for (_, other) in faces.across(w) {
+                    if other == k || members.contains(&other) {
+                        continue;
+                    }
+                    if faces
+                        .across(other)
+                        .all(|(_, o)| o == other || walls.contains(&o))
+                    {
+                        members.push(other);
+                    }
+                }
+            }
+            for &m in &members {
+                claimed[m] = true;
+            }
+            members.sort_unstable();
+            found.push(faces.feature(&members, 2.0 * radius));
+        }
+    }
+    Ok(found)
+}
+
+fn bound(value: f64, what: &str) -> OgeomResult<()> {
+    if !(value.is_finite() && value > 0.0) {
+        ogeom_bail!(Construction, "a {what} bound of {value} is not a length");
+    }
+    Ok(())
+}
+
+/// How two faces meet along an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meeting {
+    /// Their normals agree all along.
+    Tangent,
+    /// They lean towards each other at less than a right angle somewhere
+    /// and are never tangent nor square: the outward normals' dot product
+    /// stays inside `(0, 1)`.
+    Oblique,
+    /// Any other way: square, reflex, or changing along the edge.
+    Other,
+}
+
+/// A solid's faces, each once, with the edges each holds and the faces
+/// across them.
+struct Faces<'m> {
+    model: &'m Model,
+    tol: Tolerances,
+    /// Each face once, as the solid holds it.
+    unique: Vec<Shape>,
+    /// Each face's surface, placed in the world.
+    surfaces: Vec<Option<SurfaceGeometry>>,
+    /// The edges of each face, each once, with the face across: `None`
+    /// where the edge is the face's own seam or held by more than two.
+    edges: Vec<Vec<(Shape, Option<usize>)>>,
+}
+
+impl<'m> Faces<'m> {
+    fn of(model: &'m Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Self> {
+        let mut index: FastMap<SameKey, usize> = FastMap::default();
+        let mut unique = Vec::new();
+        for face in explore(model, solid, Filter::OfType(ShapeType::Face))? {
+            index.entry(SameKey(face.clone())).or_insert_with(|| {
+                unique.push(face);
+                unique.len() - 1
+            });
+        }
+        if unique.is_empty() {
+            ogeom_bail!(Construction, "the shape to search holds no face");
+        }
+        let mut holders: FastMap<SameKey, Vec<usize>> = FastMap::default();
+        let mut own: Vec<Vec<Shape>> = Vec::with_capacity(unique.len());
+        for (k, face) in unique.iter().enumerate() {
+            let mut edges: Vec<Shape> = Vec::new();
+            for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
+                let held = holders.entry(SameKey(edge.clone())).or_default();
+                if !held.contains(&k) {
+                    held.push(k);
+                }
+                if !edges.iter().any(|e| e.is_same(&edge)) {
+                    edges.push(edge);
+                }
+            }
+            own.push(edges);
+        }
+        let edges = own
+            .into_iter()
+            .enumerate()
+            .map(|(k, list)| {
+                list.into_iter()
+                    .map(|e| {
+                        let across = match holders.get(&SameKey(e.clone())).map(Vec::as_slice) {
+                            Some(&[a, b]) => Some(if a == k { b } else { a }),
+                            _ => None,
+                        };
+                        (e, across)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut surfaces = Vec::with_capacity(unique.len());
+        for face in &unique {
+            surfaces.push(placed_surface(model, face, tol)?);
+        }
+        Ok(Self {
+            model,
+            tol,
+            unique,
+            surfaces,
+            edges,
+        })
+    }
+
+    const fn len(&self) -> usize {
+        self.unique.len()
+    }
+
+    /// Face `k`'s surface with any trim taken off.
+    fn basis(&self, k: usize) -> Option<&SurfaceGeometry> {
+        let mut at = self.surfaces[k].as_ref()?;
+        while let SurfaceGeometry::Trimmed(t) = at {
+            at = t.basis();
+        }
+        Some(at)
+    }
+
+    /// Face `k`'s edges with another face across, and that face.
+    fn across(&self, k: usize) -> impl Iterator<Item = (&Shape, usize)> {
+        self.edges[k]
+            .iter()
+            .filter_map(move |(e, o)| o.filter(|&o| o != k).map(|o| (e, o)))
+    }
+
+    /// The face across `edge` from face `k`.
+    fn other(&self, edge: &Shape, k: usize) -> Option<usize> {
+        self.edges[k]
+            .iter()
+            .find(|(e, _)| e.is_same(edge))
+            .and_then(|(_, o)| *o)
+            .filter(|&o| o != k)
+    }
+
+    /// Face `k`'s outward normal at its surface's point nearest `p`.
+    fn outward(&self, k: usize, p: Point) -> OgeomResult<Option<Vector>> {
+        let Some(surface) = self.surfaces[k].as_ref() else {
+            return Ok(None);
+        };
+        let foot = ogeom_geom::project_on_surface(surface, p, 24, self.tol)?;
+        if foot.distance > self.tol.confusion() * 1e3 {
+            return Ok(None);
+        }
+        let (u, v) = foot.parameters;
+        let Ok(n) = surface.normal_at(u, v, self.tol) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            if self.unique[k].orientation() == Orientation::Reversed {
+                -n.vector()
+            } else {
+                n.vector()
+            },
+        ))
+    }
+
+    /// How faces `a` and `b` meet along `edge`, read at interior samples.
+    fn meet(&self, edge: &Shape, a: usize, b: usize) -> OgeomResult<Meeting> {
+        let Some((curve, (s, t))) = placed_curve(self.model, edge, self.tol)? else {
+            return Ok(Meeting::Other);
+        };
+        let tangent = TANGENT.cos();
+        let (mut all_tangent, mut all_oblique, mut read) = (true, true, false);
+        for step in 1..=SAMPLES {
+            let p = curve.point_at(
+                s + (t - s) * f64::from(step) / f64::from(SAMPLES + 1),
+                self.tol,
+            )?;
+            let (Some(n), Some(m)) = (self.outward(a, p)?, self.outward(b, p)?) else {
+                continue;
+            };
+            read = true;
+            let dot = n.dot(m);
+            all_tangent &= dot >= tangent;
+            all_oblique &= dot > TANGENT.sin() && dot < tangent;
+        }
+        Ok(match (read, all_tangent, all_oblique) {
+            (true, true, _) => Meeting::Tangent,
+            (true, _, true) => Meeting::Oblique,
+            _ => Meeting::Other,
+        })
+    }
+
+    /// The farthest a sample of edge `a` stands from edge `b`'s curve.
+    fn gap(&self, a: &Shape, b: &Shape) -> OgeomResult<f64> {
+        let (Some((ca, (s, t))), Some((cb, range))) = (
+            placed_curve(self.model, a, self.tol)?,
+            placed_curve(self.model, b, self.tol)?,
+        ) else {
+            return Ok(f64::INFINITY);
+        };
+        let mut widest: f64 = 0.0;
+        for step in 0..=SAMPLES + 1 {
+            let p = ca.point_at(
+                s + (t - s) * f64::from(step) / f64::from(SAMPLES + 1),
+                self.tol,
+            )?;
+            widest = widest.max(distance_to_curve(&cb, range, p, self.tol)?);
+        }
+        Ok(widest)
+    }
+
+    /// The axis of face `k`'s cylinder or cone.
+    fn axis(&self, k: usize) -> Option<Axis> {
+        match self.basis(k)? {
+            SurfaceGeometry::Cylinder(c) => Some(c.cylinder().axis()),
+            SurfaceGeometry::Cone(c) => Some(c.cone().axis()),
+            _ => None,
+        }
+    }
+
+    /// Whether face `k` is a cylinder or cone about `axis`.
+    fn about(&self, k: usize, axis: Axis, tol: Tolerances) -> bool {
+        self.axis(k).is_some_and(|own| {
+            let (d, e) = (own.direction.vector(), axis.direction.vector());
+            d.cross(e).magnitude() <= tol.angular()
+                && off_axis(own.location, axis) <= tol.confusion() * 1e2
+        })
+    }
+
+    /// The farthest face `k`'s edges reach from `axis`.
+    fn reach(&self, k: usize, axis: Axis) -> OgeomResult<f64> {
+        let mut far: f64 = 0.0;
+        for (edge, _) in &self.edges[k] {
+            let Some((curve, (s, t))) = placed_curve(self.model, edge, self.tol)? else {
+                continue;
+            };
+            for step in 0..=SAMPLES + 1 {
+                let p = curve.point_at(
+                    s + (t - s) * f64::from(step) / f64::from(SAMPLES + 1),
+                    self.tol,
+                )?;
+                far = far.max(off_axis(p, axis));
+            }
+        }
+        Ok(far)
+    }
+
+    fn feature(&self, members: &[usize], size: f64) -> FoundFeature {
+        FoundFeature {
+            faces: members.iter().map(|&k| self.unique[k].clone()).collect(),
+            size,
+        }
+    }
+}
+
+/// How far `p` stands from `axis`.
+fn off_axis(p: Point, axis: Axis) -> f64 {
+    let r = p - axis.location;
+    let d = axis.direction.vector();
+    (r - d * r.dot(d)).magnitude()
+}
+
+/// `face`'s surface, placed in the world.
+fn placed_surface(
+    model: &Model,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<SurfaceGeometry>> {
+    let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+        return Ok(None);
+    };
+    let Some(stored) = model.geometry().surface(data.surface) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        stored.transformed(&face.transform(model.datums())?, tol)?,
+    ))
+}
+
+/// `edge`'s curve placed in the world, and its range; `None` for an edge
+/// with no curve.
+fn placed_curve(
+    model: &Model,
+    edge: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<(Curve, (f64, f64))>> {
+    let Some(NodeData::Edge(data)) = model.node(edge).map(|n| n.data()) else {
+        return Ok(None);
+    };
+    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+        return Ok(None);
+    };
+    let Some(geometry) = model.geometry().curve(*curve) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        geometry
+            .clone()
+            .transformed(&edge.transform(model.datums())?, tol)?,
+        *range,
+    )))
+}
+
+/// How far `p` stands from `curve` over `range`: the nearest of a coarse
+/// sampling, refined by golden-section search in the samples' best
+/// bracket. The curves read here are lines and circular arcs, on which
+/// the distance has one minimum per bracket.
+fn distance_to_curve(
+    curve: &Curve,
+    range: (f64, f64),
+    p: Point,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    const COARSE: u32 = 32;
+    let at = |u: f64| -> OgeomResult<f64> { Ok(curve.point_at(u, tol)?.distance(p)) };
+    let step = (range.1 - range.0) / f64::from(COARSE);
+    let (mut best, mut best_d) = (range.0, at(range.0)?);
+    for i in 1..=COARSE {
+        let u = step.mul_add(f64::from(i), range.0);
+        let d = at(u)?;
+        if d < best_d {
+            (best, best_d) = (u, d);
+        }
+    }
+    let (mut lo, mut hi) = ((best - step).max(range.0), (best + step).min(range.1));
+    let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
+    while hi - lo > tol.parametric() {
+        let (x1, x2) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
+        if at(x1)? < at(x2)? {
+            hi = x2;
+        } else {
+            lo = x1;
+        }
+    }
+    Ok(best_d.min(at(f64::midpoint(lo, hi))?))
+}

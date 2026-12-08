@@ -284,6 +284,135 @@ impl Fading {
     }
 }
 
+/// `faces` and every face of `solid` reached from them across edges along
+/// which the two faces meet tangent, within `angle`: the faces a selection
+/// carries along when it propagates over smooth edges, as a draft or a face
+/// offset does.
+///
+/// Two faces meet tangent along an edge when their outward normals agree
+/// within `angle` at every sample along it (seven inside the edge; its
+/// ends, where a face may have no normal, are not read). Faces meeting
+/// only at a vertex are not reached, nor across an edge held by one face
+/// twice (a seam) or by more than two. The seeds come first, in their
+/// order, then the faces reached, nearest first; each face once, as the
+/// solid's own occurrence.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `angle` is not in `[0, π/2)`, or a face of `faces` is not one of
+/// `solid`'s.
+pub fn tangent_faces(
+    model: &Model,
+    solid: &Shape,
+    faces: &[Shape],
+    angle: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Shape>> {
+    tangent_faces_with(model, solid, faces, angle, &|_| true, tol)
+}
+
+/// [`tangent_faces`] crossing only into faces `reach` accepts: a face it
+/// refuses is neither reached nor walked through. The seeds are kept
+/// whatever `reach` says of them.
+///
+/// # Errors
+///
+/// As [`tangent_faces`].
+pub fn tangent_faces_with(
+    model: &Model,
+    solid: &Shape,
+    faces: &[Shape],
+    angle: f64,
+    reach: &dyn Fn(&Shape) -> bool,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Shape>> {
+    if !(0.0..core::f64::consts::FRAC_PI_2).contains(&angle) {
+        ogeom_bail!(
+            Construction,
+            "a tangent chain's angle of {angle} rad is not in [0, π/2)"
+        );
+    }
+    let cos = angle.cos();
+    let own = explore_unique(model, solid, ShapeType::Face)?;
+    let mut occurrence: FastMap<SameKey, Shape> = FastMap::default();
+    for face in explore(model, solid, Filter::OfType(ShapeType::Face))? {
+        occurrence.entry(SameKey(face.clone())).or_insert(face);
+    }
+    // The faces holding each edge, each face once per edge.
+    let mut holders: FastMap<SameKey, Vec<usize>> = FastMap::default();
+    let mut edges_of: Vec<Vec<Shape>> = Vec::with_capacity(own.len());
+    for (k, face) in own.iter().enumerate() {
+        let edges = explore_unique(model, face, ShapeType::Edge)?;
+        for edge in &edges {
+            let held = holders.entry(SameKey(edge.clone())).or_default();
+            if !held.contains(&k) {
+                held.push(k);
+            }
+        }
+        edges_of.push(edges);
+    }
+    let index = |face: &Shape| own.iter().position(|f| f.is_same(face));
+    let mut chosen: Vec<usize> = Vec::new();
+    for face in faces {
+        let Some(k) = index(face) else {
+            ogeom_bail!(
+                Construction,
+                "a face of the tangent chain's seeds is not one of the solid's"
+            );
+        };
+        if !chosen.contains(&k) {
+            chosen.push(k);
+        }
+    }
+    let outward_of = |k: usize, p: Point| -> OgeomResult<Option<Vector>> {
+        let face = occurrence.get(&SameKey(own[k].clone())).unwrap_or(&own[k]);
+        outward(model, face, p, tol)
+    };
+    let tangent_along = |edge: &Shape, a: usize, b: usize| -> OgeomResult<bool> {
+        let Ok((curve, (s, t))) = crate::support::edge_curve(model, edge, tol) else {
+            return Ok(false);
+        };
+        let mut read = false;
+        for step in 1..8 {
+            let p = curve.point_at(s + (t - s) * f64::from(step) / 8.0, tol)?;
+            let (Some(n), Some(m)) = (outward_of(a, p)?, outward_of(b, p)?) else {
+                continue;
+            };
+            if n.dot(m) < cos {
+                return Ok(false);
+            }
+            read = true;
+        }
+        Ok(read)
+    };
+    let mut next = 0;
+    while next < chosen.len() {
+        let a = chosen[next];
+        next += 1;
+        for edge in &edges_of[a] {
+            let held = holders
+                .get(&SameKey(edge.clone()))
+                .map_or(&[][..], Vec::as_slice);
+            let [x, y] = held else { continue };
+            let b = if *x == a { *y } else { *x };
+            if chosen.contains(&b) || !reach(&own[b]) || !tangent_along(edge, a, b)? {
+                continue;
+            }
+            chosen.push(b);
+        }
+    }
+    Ok(chosen
+        .into_iter()
+        .map(|k| {
+            occurrence
+                .get(&SameKey(own[k].clone()))
+                .cloned()
+                .unwrap_or_else(|| own[k].clone())
+        })
+        .collect())
+}
+
 /// The faces of `solid` holding each edge of `all`, a face listed once per
 /// time it appears in the solid.
 fn faces_of_edges(model: &Model, solid: &Shape, all: &[Shape]) -> OgeomResult<Vec<Vec<Shape>>> {
