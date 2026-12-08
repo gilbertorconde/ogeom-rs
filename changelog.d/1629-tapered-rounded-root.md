@@ -1,0 +1,4 @@
+- **Added: a rounded thread root on a conical (tapered) face** (#1629).
+  - `make_thread` refused `ThreadForm::root_radius > 0` on a cone. It now cuts it, so tapered pipe threads with rounded roots can be built.
+  - On a cone the section's heights are read square to the axis and sheared along the taper, so each root arc is built as the exact sheared conic: a rational quadratic elliptical arc, tangent to the floor and to both flanks.
+  - A Whitworth-form thread on a 1:16 taper removes the closed-form volume to 1e-6, and the edges between its root and flanks are smooth.
