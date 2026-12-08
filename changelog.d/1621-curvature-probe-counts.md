@@ -1,0 +1,3 @@
+- **Added: `FaceCurvatureProbe::counts`** (#1621).
+  - It reports how many readings a probe has made, and how many needed a global projection or a full test of the face's trim.
+  - The two curvature-probe cost tests assert their property by those counts instead of by a processor-time ratio, which load on the machine moved past its bound.

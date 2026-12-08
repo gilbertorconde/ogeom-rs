@@ -410,6 +410,27 @@ pub struct FaceCurvatureProbe<'m> {
     /// no foot is refused by the trim.
     on_face: bool,
     tol: Tolerances,
+    /// What the readings so far have cost: see [`ProbeCounts`].
+    readings: core::sync::atomic::AtomicUsize,
+    global_projections: core::sync::atomic::AtomicUsize,
+    trim_tests: core::sync::atomic::AtomicUsize,
+}
+
+/// What a [`FaceCurvatureProbe`]'s readings have cost so far, counted by
+/// the work each needed past one projection from its hint and one
+/// curvature reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ProbeCounts {
+    /// Readings made, refused ones included.
+    pub readings: usize,
+    /// Readings that projected the point onto the whole surface: no hint
+    /// was given, or the hint's foot was farther from the point than the
+    /// probe's reach.
+    pub global_projections: usize,
+    /// Readings that tested the foot against the face's trim in full,
+    /// rather than placing it from the trim's box alone.
+    pub trim_tests: usize,
 }
 
 impl<'m> FaceCurvatureProbe<'m> {
@@ -450,7 +471,22 @@ impl<'m> FaceCurvatureProbe<'m> {
             trim,
             on_face: false,
             tol,
+            readings: core::sync::atomic::AtomicUsize::new(0),
+            global_projections: core::sync::atomic::AtomicUsize::new(0),
+            trim_tests: core::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// What this probe's readings have cost so far: how many it made, and
+    /// how many needed a global projection or a full test of the trim.
+    #[must_use]
+    pub fn counts(&self) -> ProbeCounts {
+        use core::sync::atomic::Ordering::Relaxed;
+        ProbeCounts {
+            readings: self.readings.load(Relaxed),
+            global_projections: self.global_projections.load(Relaxed),
+            trim_tests: self.trim_tests.load(Relaxed),
+        }
     }
 
     /// The probe, told that every point asked lies on the face within
@@ -499,7 +535,9 @@ impl<'m> FaceCurvatureProbe<'m> {
     ///
     /// As [`face_curvature_at`].
     pub fn at(&self, p: Point, hint: Option<Point2>) -> OgeomResult<FaceCurvature> {
+        use core::sync::atomic::Ordering::Relaxed;
         let tol = self.tol;
+        self.readings.fetch_add(1, Relaxed);
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             ogeom_bail!(Domain, "curvature asked at a point that is not finite");
         }
@@ -514,6 +552,7 @@ impl<'m> FaceCurvatureProbe<'m> {
                 // The grid only seeds a surface with neither a closed form
                 // nor spans; 32 a side tells the near and far sides of a
                 // folded surface apart, as the face classifier finds.
+                self.global_projections.fetch_add(1, Relaxed);
                 let global = ogeom_algo::project_on_surface(self.surface, local, 32, tol)?;
                 match near {
                     Some(near) if near.distance <= global.distance + tol.confusion() => near,
@@ -537,9 +576,11 @@ impl<'m> FaceCurvatureProbe<'m> {
         };
         let (held, (u, v)) = match boxed {
             Some(place) => (ogeom_algo::Containment::In, place),
-            None => self
-                .trim
-                .holds_in_space(self.model, foot.parameters, self.reach, tol)?,
+            None => {
+                self.trim_tests.fetch_add(1, Relaxed);
+                self.trim
+                    .holds_in_space(self.model, foot.parameters, self.reach, tol)?
+            }
         };
         if !self.on_face && held == ogeom_algo::Containment::Out {
             ogeom_bail!(
