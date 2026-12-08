@@ -45,19 +45,123 @@ pub struct Object<'a> {
     /// since the format gives every object with coloured triangles a
     /// default.
     pub colours: Option<Vec<[f64; 4]>>,
+    /// What the object is for: written, where it is not
+    /// [`ObjectRole::Model`], to the package's configuration part, where
+    /// [`read_3mf`] reads it back.
+    pub role: ObjectRole,
+    /// The volumes the mesh is made of, each a run of its triangles and
+    /// what it is for, in order and together covering every triangle:
+    /// written to the configuration part by triangle range. Empty for an
+    /// object that is one volume.
+    pub volumes: Vec<ThreeMfVolume>,
 }
 
 impl<'a> Object<'a> {
-    /// An object of `mesh`, with no name and no colour.
+    /// An object of `mesh`, with no name, no colour, a part of one volume.
     #[must_use]
-    pub fn new(mesh: &'a Triangulation) -> Self {
+    pub const fn new(mesh: &'a Triangulation) -> Self {
         Self {
             mesh,
             name: None,
             colour: None,
             colours: None,
+            role: ObjectRole::Model,
+            volumes: Vec::new(),
         }
     }
+}
+
+/// The value a configuration part gives a role, in the vocabulary
+/// [`ObjectRole`] lists.
+fn role_value(role: &ObjectRole) -> &str {
+    match role {
+        ObjectRole::Model => "ModelPart",
+        ObjectRole::Modifier => "ParameterModifier",
+        ObjectRole::SupportBlocker => "SupportBlocker",
+        ObjectRole::SupportEnforcer => "SupportEnforcer",
+        ObjectRole::NegativeVolume => "NegativeVolume",
+        ObjectRole::Other(role) => role,
+    }
+}
+
+/// The configuration part that states objects' roles and volumes, or
+/// `None` where every object is a part of one volume. Each object is
+/// listed by its id with its name and role, and each volume by its first
+/// and last triangle, with its name and role.
+fn configuration(objects: &[Object<'_>]) -> OgeomResult<Option<String>> {
+    if objects
+        .iter()
+        .all(|o| o.role == ObjectRole::Model && o.volumes.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut text = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    for (i, object) in objects.iter().enumerate() {
+        if object.mesh.triangles.is_empty()
+            || (object.role == ObjectRole::Model && object.volumes.is_empty())
+        {
+            continue;
+        }
+        let count = object.mesh.triangles.len();
+        let mut next = 0;
+        for volume in &object.volumes {
+            if volume.triangles.start != next || volume.triangles.end <= volume.triangles.start {
+                ogeom_bail!(
+                    Dimension,
+                    "object {}'s volumes are runs of its triangles in order, each starting where \
+                     the last ended; one runs over {:?} where {next} was next",
+                    i + 1,
+                    volume.triangles
+                );
+            }
+            next = volume.triangles.end;
+        }
+        if !object.volumes.is_empty() && next != count {
+            ogeom_bail!(
+                Dimension,
+                "object {}'s volumes cover {next} of its {count} triangles",
+                i + 1
+            );
+        }
+        let _ = writeln!(text, "  <object id=\"{}\">", i + 1);
+        if let Some(name) = &object.name {
+            let _ = writeln!(
+                text,
+                "    <metadata type=\"object\" key=\"name\" value=\"{}\"/>",
+                escaped(name)
+            );
+        }
+        if object.role != ObjectRole::Model {
+            let _ = writeln!(
+                text,
+                "    <metadata type=\"object\" key=\"volume_type\" value=\"{}\"/>",
+                escaped(role_value(&object.role))
+            );
+        }
+        for volume in &object.volumes {
+            let _ = writeln!(
+                text,
+                "    <volume firstid=\"{}\" lastid=\"{}\">",
+                volume.triangles.start,
+                volume.triangles.end - 1
+            );
+            if let Some(name) = &volume.name {
+                let _ = writeln!(
+                    text,
+                    "      <metadata type=\"volume\" key=\"name\" value=\"{}\"/>",
+                    escaped(name)
+                );
+            }
+            let _ = writeln!(
+                text,
+                "      <metadata type=\"volume\" key=\"volume_type\" value=\"{}\"/>\n    </volume>",
+                escaped(role_value(&volume.role))
+            );
+        }
+        text.push_str("  </object>\n");
+    }
+    text.push_str("</config>\n");
+    Ok(Some(text))
 }
 
 /// A colour as the format writes it: `#RRGGBB`, or `#RRGGBBAA` when it is
@@ -118,10 +222,18 @@ impl Palette {
 /// format's own default unit and this kernel's. Objects without colours
 /// are written with no material at all.
 ///
+/// An object's role and volumes, where it has them, go to a configuration
+/// part, `Metadata/model.config`: each object by its id, with its name and
+/// role, and each volume by its first and last triangle, with its name and
+/// role, the role a `volume_type` in the vocabulary [`ObjectRole`] lists.
+/// A tool that keeps volumes in a configuration part of another name
+/// reads none of this.
+///
 /// # Errors
 ///
-/// An object whose [`Object::colours`] are not one per triangle, or a
-/// colour with a component that is not a number.
+/// An object whose [`Object::colours`] are not one per triangle, whose
+/// [`Object::volumes`] are not runs of its triangles in order covering all
+/// of them, or a colour with a component that is not a number.
 pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
     let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -252,12 +364,30 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
     model.push_str(&items);
     model.push_str("  </build>\n</model>\n");
 
-    Ok(archive(&[
+    let config = configuration(objects)?;
+    let content_types = if config.is_some() {
+        content_types.replace(
+            "</Types>",
+            "  <Default Extension=\"config\" ContentType=\"text/xml\"/>\n</Types>",
+        )
+    } else {
+        content_types.to_owned()
+    };
+    let mut entries: Vec<(&str, &[u8])> = vec![
         ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", relationships.as_bytes()),
         ("3D/3dmodel.model", model.as_bytes()),
-    ]))
+    ];
+    if let Some(config) = &config {
+        entries.push((CONFIGURATION, config.as_bytes()));
+    }
+    Ok(archive(&entries))
 }
+
+/// Where [`write_3mf`] puts the configuration of objects' roles and
+/// volumes: a part under `Metadata/` named `*.config`, as [`read_3mf`]
+/// looks for one.
+const CONFIGURATION: &str = "Metadata/model.config";
 
 /// The XML text escapes, which are the five the specification names.
 fn escaped(text: &str) -> String {
@@ -849,8 +979,12 @@ const UNDERSTOOD: [&str; 2] = [PRODUCTION, MATERIAL];
 /// groups and base materials, and from textures (PNG or JPEG parts of the
 /// package) sampled by the nearest texel at each corner's coordinates,
 /// tiled as the texture's `tilestyleu` and `tilestylev` say (`none` read as
-/// `clamp`). Composite materials and multi-properties are passed over with
-/// a warning, and so is a texture that cannot be decoded.
+/// `clamp`). A composite material reads as its base materials' display
+/// colours mixed by its values, normalised by their sum; multi-properties
+/// read their topmost layer that is a colour group, base materials, a
+/// composite or a texture, the layers beneath not blended in. A group with
+/// no colour to read is passed over with a warning, and so is a texture
+/// that cannot be decoded.
 ///
 /// The roles of objects and volumes (modifiers, support blockers and
 /// enforcers, negative volumes) are read from the metadata of the package
@@ -985,7 +1119,8 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
         }
         if flat.skipped_properties {
             warnings.push(format!(
-                "{label} carries composite materials or multiple properties; they are not read"
+                "{label} carries properties with no colour this reader reads (multiple properties \
+                 with no colour layer, or a group that does not hold together); they are not read"
             ));
         }
         if flat.undecoded {
@@ -1182,7 +1317,9 @@ enum Group {
         texture: u32,
         coords: Vec<(f64, f64)>,
     },
-    /// A group this reader does not read: composites, multi-properties.
+    /// A group this reader does not read: multi-properties with no colour
+    /// layer, a group that does not hold together, and the rest of the
+    /// materials extension.
     Unread,
 }
 
@@ -1252,6 +1389,11 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
     let mut stack: Vec<(bool, String)> = Vec::new();
     let mut current: Option<(u32, ObjectDef)> = None;
     let mut group: Option<(u32, Group)> = None;
+    // The colours an open composite group mixes, and the layer an open
+    // multi-properties group reads its colour from.
+    let mut mixed: Option<Vec<[f64; 4]>> = None;
+    let mut layer: Option<usize> = None;
+    let mut layers: Vec<u32> = Vec::new();
     while let Some(event) = reader.next()? {
         let start = match event {
             xml::Event::End => {
@@ -1262,7 +1404,11 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                                 part.objects.insert(id, def);
                             }
                         }
-                        (_, "basematerials" | "colorgroup" | "texture2dgroup") => {
+                        (
+                            _,
+                            "basematerials" | "colorgroup" | "texture2dgroup"
+                            | "compositematerials" | "multiproperties",
+                        ) => {
                             if let Some((id, g)) = group.take() {
                                 part.groups.insert(id, g);
                             }
@@ -1439,8 +1585,117 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                     }
                 }
             }
+            // A composite mixes base materials by its values: its colour is
+            // their display colours weighted by the values, as written.
+            (MATERIAL, "compositematerials", _) => {
+                let id: u32 = required(&start, "id")?;
+                let indices: Option<Vec<usize>> = start
+                    .get("matindices")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(|t| t.parse().ok())
+                    .collect();
+                let bases = start
+                    .get("matid")
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    .and_then(|m| match part.groups.get(&m) {
+                        Some(Group::Colours(c)) => Some(c),
+                        _ => None,
+                    });
+                mixed = bases.zip(indices).and_then(|(bases, indices)| {
+                    indices.iter().map(|&i| bases.get(i).copied()).collect()
+                });
+                group = Some((
+                    id,
+                    if mixed.is_some() {
+                        Group::Colours(Vec::new())
+                    } else {
+                        Group::Unread
+                    },
+                ));
+            }
+            (MATERIAL, "composite", _) => {
+                if let (Some((_, g @ Group::Colours(_))), Some(bases)) =
+                    (group.as_mut(), mixed.as_ref())
+                {
+                    let values: Option<Vec<f64>> = start
+                        .get("values")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(|t| t.parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0))
+                        .collect();
+                    let total: f64 = values.iter().flatten().sum();
+                    match values {
+                        Some(values) if values.len() == bases.len() && total > 0.0 => {
+                            let mut colour = [0.0; 4];
+                            for (v, base) in values.iter().zip(bases) {
+                                for (c, b) in colour.iter_mut().zip(base) {
+                                    *c += v / total * b;
+                                }
+                            }
+                            if let Group::Colours(colours) = g {
+                                colours.push(colour);
+                            }
+                        }
+                        _ => *g = Group::Unread,
+                    }
+                }
+            }
+            // Multi-properties stack layers of properties, each drawn over
+            // the ones before; the colour is the topmost layer that is a
+            // colour or a texture, read as that layer reads it, the layers
+            // beneath not blended in.
+            (MATERIAL, "multiproperties", _) => {
+                let id: u32 = required(&start, "id")?;
+                layers = start
+                    .get("pids")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .filter_map(|t| t.parse().ok())
+                    .collect();
+                layer = layers.iter().rposition(|pid| {
+                    matches!(
+                        part.groups.get(pid),
+                        Some(Group::Colours(_) | Group::Texture { .. })
+                    )
+                });
+                let read = layer.and_then(|l| match part.groups.get(&layers[l]) {
+                    Some(Group::Colours(_)) => Some(Group::Colours(Vec::new())),
+                    Some(Group::Texture { texture, .. }) => Some(Group::Texture {
+                        texture: *texture,
+                        coords: Vec::new(),
+                    }),
+                    _ => None,
+                });
+                group = Some((id, read.unwrap_or(Group::Unread)));
+            }
+            (MATERIAL, "multi", _) => {
+                if let (Some((_, g)), Some(l)) = (group.as_mut(), layer) {
+                    // A layer the indices leave out reads its first entry.
+                    let index = start
+                        .get("pindices")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(l)
+                        .map_or(Some(0), |t| t.parse::<usize>().ok());
+                    let source = part.groups.get(&layers[l]);
+                    match (&mut *g, source, index) {
+                        (Group::Colours(out), Some(Group::Colours(from)), Some(i))
+                            if i < from.len() =>
+                        {
+                            out.push(from[i]);
+                        }
+                        (
+                            Group::Texture { coords: out, .. },
+                            Some(Group::Texture { coords: from, .. }),
+                            Some(i),
+                        ) if i < from.len() => out.push(from[i]),
+                        _ => *g = Group::Unread,
+                    }
+                }
+            }
             (MATERIAL, _, _) => {
-                // Textures, composites and multi-properties: their ids are
+                // Anything else of the materials extension: its ids are
                 // known, so a triangle naming one is reported, not failed.
                 if let Some(id) = number::<u32>(&start, "id")? {
                     part.groups.insert(id, Group::Unread);
@@ -2267,6 +2522,136 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("no texture part"))
         );
+    }
+
+    /// A composite of two base materials reads as their mix by its values,
+    /// normalised by their sum: a quarter red and three quarters blue.
+    #[test]
+    fn a_composite_reads_as_its_bases_mixed_by_its_values() {
+        let resources = format!(
+            r##"<basematerials id="1"><base name="r" displaycolor="#FF0000"/><base name="b" displaycolor="#0000FF"/></basematerials>
+<m:compositematerials id="2" matid="1" matindices="0 1"><m:composite values="1 3"/><m:composite values="1 0"/></m:compositematerials>
+<object id="3" type="model">{}</object>"##,
+            cube(0.0, |t| format!(r#"pid="2" p1="{}""#, t % 2)),
+        );
+        let model = model(&resources, r#"<item objectid="3"/>"#);
+        let import = read_3mf(&package(&[("3D/3dmodel.model", model.as_bytes())]), T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        let Some(MeshColours::PerTriangle(faces)) = &import.objects[0].colours else {
+            panic!("{:?}", import.objects[0].colours);
+        };
+        assert_eq!(faces[0], [0.25, 0.0, 0.75, 1.0]);
+        assert_eq!(faces[1], [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// Multi-properties read the topmost layer that is a colour: a colour
+    /// group drawn over a base material gives the group's colours.
+    #[test]
+    fn multi_properties_read_their_top_colour_layer() {
+        let resources = format!(
+            r##"<basematerials id="1"><base name="grey" displaycolor="#808080"/></basematerials>
+<m:colorgroup id="2"><m:color color="#00FF00"/><m:color color="#FF0000"/></m:colorgroup>
+<m:multiproperties id="3" pids="1 2" blendmethods="multiply"><m:multi pindices="0 1"/><m:multi pindices="0"/></m:multiproperties>
+<object id="4" type="model">{}</object>"##,
+            cube(0.0, |t| format!(r#"pid="3" p1="{}""#, t % 2)),
+        );
+        let model = model(&resources, r#"<item objectid="4"/>"#);
+        let import = read_3mf(&package(&[("3D/3dmodel.model", model.as_bytes())]), T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        let Some(MeshColours::PerTriangle(faces)) = &import.objects[0].colours else {
+            panic!("{:?}", import.objects[0].colours);
+        };
+        // The first multi names the group's second colour; the second
+        // leaves the group's index out, which reads its first.
+        assert_eq!(faces[0], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(faces[1], [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    /// Two cubes in one mesh, the second a modifier, beside a support
+    /// blocker: written, the configuration part carries each volume's
+    /// triangles, name and role, and each object's role, and reading the
+    /// package gives them back.
+    #[test]
+    fn volumes_and_roles_round_trip_through_the_configuration_part() {
+        let mut mesh = cube_mesh(0.0);
+        let second = cube_mesh(5.0);
+        let base = u32::try_from(mesh.positions.len()).unwrap();
+        mesh.positions.extend_from_slice(&second.positions);
+        mesh.triangles
+            .extend(second.triangles.iter().map(|t| t.map(|v| v + base)));
+        let blocker = cube_mesh(10.0);
+        let volumes = vec![
+            ThreeMfVolume {
+                name: Some("body".into()),
+                role: ObjectRole::Model,
+                triangles: 0..12,
+            },
+            ThreeMfVolume {
+                name: Some("denser".into()),
+                role: ObjectRole::Modifier,
+                triangles: 12..24,
+            },
+        ];
+        let objects = [
+            Object {
+                name: Some("bracket".into()),
+                volumes: volumes.clone(),
+                ..Object::new(&mesh)
+            },
+            Object {
+                name: Some("no support".into()),
+                role: ObjectRole::SupportBlocker,
+                ..Object::new(&blocker)
+            },
+        ];
+        let bytes = write_3mf(&objects).unwrap();
+        let import = read_3mf(&bytes, T).unwrap();
+        assert_eq!(import.objects[0].volumes, volumes);
+        assert_eq!(import.objects[0].role, ObjectRole::Model);
+        assert_eq!(import.objects[1].role, ObjectRole::SupportBlocker);
+        assert_eq!(
+            import.objects[1].volumes[0].role,
+            ObjectRole::SupportBlocker
+        );
+        // Parts of one volume write no configuration at all.
+        let plain = write_3mf(&[Object::new(&blocker)]).unwrap();
+        assert!(
+            read_package(&plain)
+                .unwrap()
+                .iter()
+                .all(|(n, _)| !n.ends_with(".config"))
+        );
+    }
+
+    #[test]
+    fn volumes_that_leave_triangles_out_are_refused() {
+        let mesh = cube_mesh(0.0);
+        let gap = [Object {
+            volumes: vec![ThreeMfVolume {
+                name: None,
+                role: ObjectRole::Modifier,
+                triangles: 0..6,
+            }],
+            ..Object::new(&mesh)
+        }];
+        let refused = write_3mf(&gap).unwrap_err().to_string();
+        assert!(refused.contains("cover 6 of its 12 triangles"), "{refused}");
+        let out_of_order = [Object {
+            volumes: vec![
+                ThreeMfVolume {
+                    name: None,
+                    role: ObjectRole::Model,
+                    triangles: 6..12,
+                },
+                ThreeMfVolume {
+                    name: None,
+                    role: ObjectRole::Modifier,
+                    triangles: 0..6,
+                },
+            ],
+            ..Object::new(&mesh)
+        }];
+        assert!(write_3mf(&out_of_order).is_err());
     }
 
     /// One stored entry of `data`, named by `copies` central directory
