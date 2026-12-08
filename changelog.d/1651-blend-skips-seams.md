@@ -1,0 +1,3 @@
+- **Fixed: rounding every edge of a fused part refused on the fuse's seams** (#1651).
+  - An L bracket fused from two boxes keeps split faces where the boxes share a plane, and "round all edges" refused with "the edge's faces are tangent; there is no corner".
+  - `BlendRequest` now skips an edge between two faces of one shell on one surface facing one way: it has no corner. A request of nothing but such edges hands the solid back unchanged. Edges of a chain under a law are kept, since the law reads the chain whole.
