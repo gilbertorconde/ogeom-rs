@@ -50,7 +50,7 @@ mod tangent_chain;
 mod turned_pole;
 
 pub use analyse::{
-    BlendContact, FaceCurvature, FaceCurvatureProbe, analyse_blend, face_curvature_at,
+    BlendContact, FaceCurvature, FaceCurvatureProbe, ProbeCounts, analyse_blend, face_curvature_at,
     face_curvature_samples,
 };
 pub use asym::RoundProfile;
