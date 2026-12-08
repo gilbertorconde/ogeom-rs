@@ -64,6 +64,7 @@ mod face_mesh_cache;
 mod face_meshes;
 mod face_trim_far_half;
 mod far_prism;
+mod feature_recognition;
 mod features;
 mod filling;
 mod fix_shape;

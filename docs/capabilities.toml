@@ -278,6 +278,30 @@ symbols = ["ogeom_bool::remove_faces"]
 tests = ["crates/ogeom/tests/facade/defeature.rs"]
 
 [[capability]]
+id = "heal.feature-recognition"
+title = "Rounds, chamfers, holes and bosses found by size, as face sets for defeaturing"
+crate = "ogeom-heal"
+verdict = "partial"
+restriction = """Read-only finders over a solid's exact surfaces. A round is
+a cylinder, torus or sphere face, radius (a torus's tube) at most the bound,
+meeting two or more faces tangent, rounds meeting each other tangent one
+feature. A chamfer is a plane or cone face meeting two faces obliquely along
+its rails, its width between them at most the bound. A hole or boss is the
+ring of coaxial cylinder and cone faces held by one face's inner loop, its
+diameter at most the bound, with the faces only its walls bound (a floor, a
+boss's top). Rounds and chamfers on spline surfaces (a variable blend, a
+fitted import) are not recognised, nor holes whose walls are splines."""
+symbols = [
+    "ogeom_heal::find_rounds", "ogeom_heal::find_chamfers", "ogeom_heal::find_holes",
+    "ogeom_heal::FoundFeature",
+]
+tests = [
+    "crates/ogeom/tests/facade/feature_recognition.rs::rounds_and_a_hole_are_found_by_size_and_removed",
+    "crates/ogeom/tests/facade/feature_recognition.rs::a_chamfer_is_found_by_its_width_and_removed",
+    "crates/ogeom/tests/facade/feature_recognition.rs::a_blind_hole_brings_its_floor_and_a_thin_plate_has_no_chamfer",
+]
+
+[[capability]]
 id = "algo.point-projection"
 title = "Projecting a point onto a curve or a surface, nearest first, all minima found"
 crate = "ogeom-algo"
