@@ -9,6 +9,7 @@ use ogeom::algo::{
     Reshape, SheetMethod, SheetPlacement, SurfaceSheet, copied, make_cone, make_cylinder,
     make_face, make_face_with_pcurves, make_polygon, make_revolution,
 };
+use ogeom::core::Tolerance;
 use ogeom::geom::{ConeSurface, Line2d, PlanarCurve, PlaneSurface, SurfaceGeometry};
 use ogeom::heal::{Projection, SplitOptions, split_face_with};
 use ogeom::math::{Axis, Direction, Frame, Plane, Point, Point2, Vector};
@@ -41,16 +42,14 @@ enum Wall {
 }
 
 /// A solid 40 tall about `z` whose wall `wall` says, the wall split along
-/// a 16-gon of radius 2.5 round each of `centres` (the first holding a
-/// hexagon) laid on a sheet along the wall's parallels from
+/// `outlines` laid on a sheet along the wall's parallels from
 /// `(0, -20, 20)`, its `x` round the wall and its `y` up it; and the
-/// pieces inside the polygons (outside the hexagon) thickened by
-/// `thickness` from their copies, out of the solid where it is above zero
-/// and into it below. The solid and the slabs.
+/// pieces inside the outlines thickened by `thickness`, as [`slabs_on`]
+/// makes them. The solid and the slabs.
 fn wrapped_slabs(
     model: &mut Model,
     wall: Wall,
-    centres: &[(f64, f64)],
+    outlines: &[(Vec<Point2>, Option<Vec<Point2>>)],
     thickness: f64,
 ) -> (Shape, Shape) {
     let mut solid = match wall {
@@ -88,21 +87,36 @@ fn wrapped_slabs(
         })
         .unwrap();
     let at = (Point::new(0.0, -20.0, 20.0), Direction::X);
-    slabs_on(model, &solid, &face, at, centres, thickness)
+    slabs_on(model, &solid, &face, at, outlines, thickness)
 }
 
-/// `face` of `solid` split along a 16-gon of radius 2.5 round each of
-/// `centres` (the first holding a hexagon) laid on a sheet along the
-/// face's parallels from `at`, its `x` along `x` and its `y` across the
-/// parallels; and the pieces inside the polygons (outside the hexagon)
-/// thickened by `thickness` from their copies, out of the solid where it
-/// is above zero and into it below. The split solid and the slabs.
+/// A 16-gon of radius 2.5 round each of `centres`, the first holding a
+/// hexagon of radius 0.8.
+fn blobs(centres: &[(f64, f64)]) -> Vec<(Vec<Point2>, Option<Vec<Point2>>)> {
+    centres
+        .iter()
+        .enumerate()
+        .map(|(k, &(cx, cy))| {
+            (
+                blob(cx, cy, 2.5, false),
+                (k == 0).then(|| blob(cx, cy, 0.8, true)),
+            )
+        })
+        .collect()
+}
+
+/// `face` of `solid` split along each of `outlines` (a polygon and the
+/// polygon of a hole in it) laid on a sheet along the face's parallels
+/// from `at`, its `x` along `x` and its `y` across the parallels; and the
+/// pieces inside the polygons (outside their holes) thickened by
+/// `thickness` from their copies, out of the solid where it is above zero
+/// and into it below. The split solid and the slabs.
 fn slabs_on(
     model: &mut Model,
     solid: &Shape,
     face: &Shape,
     (at, x): (Point, Direction),
-    centres: &[(f64, f64)],
+    outlines: &[(Vec<Point2>, Option<Vec<Point2>>)],
     thickness: f64,
 ) -> (Shape, Shape) {
     let sheet = SurfaceSheet::new(
@@ -131,11 +145,11 @@ fn slabs_on(
         model.add_compound(&edges).unwrap()
     };
     let (mut wires, mut groups) = (Vec::new(), Vec::new());
-    for (k, &(cx, cy)) in centres.iter().enumerate() {
+    for (outline, hole) in outlines {
         let outer = wires.len();
-        wires.push(ring(model, &blob(cx, cy, 2.5, false)));
-        let hole = (k == 0).then(|| {
-            wires.push(ring(model, &blob(cx, cy, 0.8, true)));
+        wires.push(ring(model, outline));
+        let hole = hole.as_ref().map(|hole| {
+            wires.push(ring(model, hole));
             wires.len() - 1
         });
         groups.push((outer, hole));
@@ -180,7 +194,7 @@ fn both_ways(
     thickness: f64,
 ) -> (Union, Union, ogeom_bool::work::Work) {
     let mut model = Model::new();
-    let (a, b) = wrapped_slabs(&mut model, wall, centres, thickness);
+    let (a, b) = wrapped_slabs(&mut model, wall, &blobs(centres), thickness);
     seated_and_general(model, &a, &b, thickness > 0.0)
 }
 
@@ -223,6 +237,76 @@ fn slabs_on_pieces_of_a_cone_s_wall_fuse_and_cut_as_the_general_boolean_does() {
     assert_same(&seated, &general);
     let (seated, general, work) = both_ways(Wall::Cone, &pair, -1.0);
     assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+}
+
+/// Two bars 16 long and 0.8 wide on a cone's wall, rising 1 along their
+/// length and 0.1 apart across it, fuse standing on it and cut sunk into
+/// it without the general fuse gathering a face, to the volume, validity
+/// and history the general boolean gives: each bar's walls stand within
+/// the box of the other's long wall, and each bar's outline within the
+/// box of the other bar.
+#[test]
+fn bars_beside_each_other_on_a_cone_s_wall_fuse_and_cut_as_the_general_boolean_does() {
+    let bar = |low: f64| {
+        let corners = [
+            (-8.0, low),
+            (8.0, low + 1.0),
+            (8.0, low + 1.8),
+            (-8.0, low + 0.8),
+        ];
+        (corners.map(|(x, y)| Point2::new(x, y)).to_vec(), None)
+    };
+    let bars = [bar(-0.85), bar(0.05)];
+    for thickness in [1.0, -1.0] {
+        let mut model = Model::new();
+        let (a, b) = wrapped_slabs(&mut model, Wall::Cone, &bars, thickness);
+        let (seated, general, work) = seated_and_general(model, &a, &b, thickness > 0.0);
+        assert_eq!(
+            (work.seated_fills + work.seated_cuts, work.faces_gathered),
+            (1, 0),
+            "{thickness}"
+        );
+        assert_same(&seated, &general);
+    }
+}
+
+/// Two squares of half diagonal 0.7 on a cone's wall, standing on their
+/// corners tip to tip 0.0245 apart along a parallel 10 round from the
+/// sheet's middle, where their boxes overlap, their outlines on the solid stated at
+/// 1e-2, fuse by the general boolean: the slabs stand farther apart than
+/// the clearance a face on the wall asks of its edges, but not by that
+/// tolerance more, so each outline as stated may reach the other slab.
+#[test]
+fn slabs_beside_an_outline_stated_wide_on_a_cone_s_wall_take_the_general_boolean() {
+    let (half, gap) = (0.7, 0.0245);
+    let square = |cx: f64| {
+        let corners = [(cx - half, 0.0), (cx, -half), (cx + half, 0.0), (cx, half)];
+        (corners.map(|(x, y)| Point2::new(x, y)).to_vec(), None)
+    };
+    let squares = [
+        square(10.0 - half - gap / 2.0),
+        square(10.0 + half + gap / 2.0),
+    ];
+    let mut model = Model::new();
+    let (solid, tool) = wrapped_slabs(&mut model, Wall::Cone, &squares, 1.0);
+    let wide = Tolerance::new(1e-2).unwrap();
+    for face in explore_unique(&model, &solid, ShapeType::Face).unwrap() {
+        let Some(NodeData::Face(d)) = model.node(&face).map(|n| n.data()) else {
+            continue;
+        };
+        let on_cone = matches!(
+            model.geometry().surface(d.surface),
+            Some(SurfaceGeometry::Cone(_))
+        );
+        if on_cone && model.children_of(&face).unwrap().len() == 1 {
+            for edge in explore_unique(&model, &face, ShapeType::Edge).unwrap() {
+                model.widen(&edge, wide).unwrap();
+            }
+        }
+    }
+    let (seated, general, work) = seated_and_general(model, &solid, &tool, true);
+    assert_eq!(work.seated_fills, 0);
     assert_same(&seated, &general);
 }
 
@@ -294,7 +378,7 @@ fn slabs_beside_each_other_and_the_seam_on_a_drum_fuse_and_cut_as_the_general_bo
     let drum = Wall::Drum { bore: None, seam };
     let pair = [(0.0, 0.0), (4.7, 4.7)];
     let mut model = Model::new();
-    let (a, b) = wrapped_slabs(&mut model, drum, &pair, 1.0);
+    let (a, b) = wrapped_slabs(&mut model, drum, &blobs(&pair), 1.0);
     let lumps = explore_unique(&model, &b, ShapeType::Solid).unwrap();
     let boxes: Vec<_> = lumps
         .iter()
@@ -420,7 +504,7 @@ fn a_slab_sunk_through_a_face_on_the_cone_s_other_nappe_takes_the_general_boolea
         &ring,
         &upper,
         (at, Direction::Y),
-        &[(0.0, 0.0)],
+        &blobs(&[(0.0, 0.0)]),
         -4.0,
     );
     let (seated, general, work) = seated_and_general(model, &solid, &tool, false);

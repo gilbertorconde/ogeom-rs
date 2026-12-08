@@ -171,7 +171,7 @@ pub(super) fn slab_cut(
         boxes.push((slab_bounds(model, &slab, stated, tol)?, stated));
         slabs.push(slab);
     }
-    let mut walls: Vec<Option<Vec<Aabb>>> = vec![None; slabs.len()];
+    let mut walls: Vec<Option<Vec<WallBox>>> = vec![None; slabs.len()];
     for i in 0..boxes.len() {
         for j in i + 1..boxes.len() {
             let within = weld + boxes[i].1 + boxes[j].1;
@@ -191,8 +191,58 @@ pub(super) fn slab_cut(
             }
         }
     }
-    for (slab, (bounds, stated)) in slabs.iter().zip(&boxes) {
-        if !clear(model, &mut solid, slab, *bounds, weld + stated, side, tol)? {
+    // Each slab's face of the solid has its edges' curves and ranges on
+    // the slab's base, so in the slab, and each such edge, as `clear`
+    // reads it, within its tolerance of its curve. Where two slabs stand
+    // farther apart than `clear` asks of the edges of a face on either's
+    // host surface (each a face lying on that surface, its tolerance
+    // within the widest the solid states) and that widest tolerance, each
+    // one's edges stand that far from the other.
+    let widest = widest_stated(model, a)?;
+    let margins: Vec<Option<f64>> = slabs
+        .iter()
+        .zip(&boxes)
+        .map(|(slab, (_, stated))| {
+            let reach = weld + stated;
+            spread_of(slab, reach)
+                .map(|spread| spread.mul_add(reach + widest, widest) + tol.confusion())
+        })
+        .collect();
+    let mut far: Vec<FastSet<TShapeId>> = vec![FastSet::default(); slabs.len()];
+    for i in 0..slabs.len() {
+        for j in i + 1..slabs.len() {
+            let (Some(one), Some(other)) = (margins[i], margins[j]) else {
+                continue;
+            };
+            let within = one.max(other);
+            if boxes[i].0.distance_to_box(&boxes[j].0) <= within
+                && walls_apart(
+                    model,
+                    &solid,
+                    &slabs,
+                    &mut walls,
+                    (boxes[i].1, boxes[j].1),
+                    (i, j),
+                    within,
+                    tol,
+                )?
+            {
+                far[i].extend(slabs[j].edges.iter().map(|(_, e)| e.node()));
+                far[j].extend(slabs[i].edges.iter().map(|(_, e)| e.node()));
+            }
+        }
+    }
+    for ((slab, (bounds, stated)), far) in slabs.iter().zip(&boxes).zip(&far) {
+        if !clear(
+            model,
+            &mut solid,
+            slab,
+            *bounds,
+            weld + stated,
+            side,
+            far,
+            tol,
+        )? {
             return Ok(None);
         }
     }
@@ -1544,9 +1594,33 @@ fn cone_bounds(
     Some((d1, d2, least_r / most_w))
 }
 
+/// How far a face on the host's surface of `slab` may come along it
+/// toward the slab for every point of it `reach` from the slab: on a
+/// plane, as far; on a cylinder or a cone, a path along it from the foot
+/// of a point of the slab to a point within `reach` of it, the longer by
+/// the ratio of the greatest radius of the host face to the slab's inner
+/// radius, under its root, and by at most a quarter turn's arc over its
+/// chord. `None` where the inner radius is not past `reach`.
+fn spread_of(slab: &Slab, reach: f64) -> Option<f64> {
+    match slab.lies {
+        Lies::Plane { .. } => Some(1.0),
+        Lies::Cylinder { .. } | Lies::Cone { .. } => {
+            let inner = slab.inner - reach;
+            (inner > 0.0)
+                .then(|| core::f64::consts::FRAC_PI_2 * (slab.outer / inner).max(1.0).sqrt())
+        }
+    }
+}
+
 /// Whether every face of the solid but `slab`'s own stands clear of the
 /// slab, which lies on side `side` of that face, as the module states,
-/// `reach` past both their tolerances.
+/// `reach` past both their tolerances. The edges in `far`, of other
+/// slabs' faces of the solid, are known to stand farther from the slab
+/// than a face on its host's surface is asked to keep its edges.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the slab and what it is read against"
+)]
 fn clear(
     model: &Model,
     solid: &mut Solid,
@@ -1554,24 +1628,12 @@ fn clear(
     bounds: Aabb,
     reach: f64,
     side: f64,
+    far: &FastSet<TShapeId>,
     tol: Tolerances,
 ) -> OgeomResult<bool> {
     let lies = slab.lies;
-    // How far a face on the host's surface may come along it toward the
-    // slab for every point of it `reach` from the slab: on a plane, as far;
-    // on a cylinder or a cone, a path along it from the foot of a point of
-    // the slab to a point within `reach` of it, the longer by the ratio of
-    // the greatest radius of the host face to the slab's inner radius,
-    // under its root, and by at most a quarter turn's arc over its chord.
-    let spread = match lies {
-        Lies::Plane { .. } => 1.0,
-        Lies::Cylinder { .. } | Lies::Cone { .. } => {
-            let inner = slab.inner - reach;
-            if inner <= 0.0 {
-                return Ok(false);
-            }
-            core::f64::consts::FRAC_PI_2 * (slab.outer / inner).max(1.0).sqrt()
-        }
+    let Some(spread) = spread_of(slab, reach) else {
+        return Ok(false);
     };
     let host_vertices: FastSet<TShapeId> = slab.vertices.iter().map(|(_, v)| v.node()).collect();
     let host_edges: FastSet<TShapeId> = slab.edges.iter().map(|(_, e)| e.node()).collect();
@@ -1599,7 +1661,9 @@ fn clear(
             // `reach + drift`, and a point of its boundary stands within
             // `drift` of that boundary's foot.
             for walked in solid.loops[i].iter().flatten() {
-                if host_edges.contains(&walked.edge.node()) {
+                if host_edges.contains(&walked.edge.node())
+                    || (drift == 0.0 && far.contains(&walked.edge.node()))
+                {
                     continue;
                 }
                 let edge_box = edge_bounds(model, &walked.edge, tol)?;
@@ -1722,13 +1786,15 @@ fn beyond(
 /// and every description within the confusion distance and the tolerance
 /// it states of the region, so walls' boxes and both distances from the
 /// axis past `within` and three times both slabs' slack keep the slabs
-/// farther apart than `within`.
+/// farther apart than `within`. Two boxes that come nearer are cut, where
+/// both hold Bezier pieces of nets, into the boxes of the pieces' halves,
+/// as [`pieces_apart`] does, which hold the same walls.
 #[allow(clippy::too_many_arguments, reason = "the pair and what is read of it")]
 fn walls_apart(
     model: &Model,
     solid: &Solid,
     slabs: &[Slab],
-    walls: &mut [Option<Vec<Aabb>>],
+    walls: &mut [Option<Vec<WallBox>>],
     stated: (f64, f64),
     pair: (usize, usize),
     within: f64,
@@ -1756,15 +1822,253 @@ fn walls_apart(
     let (Some(near), Some(far)) = (&walls[pair.0], &walls[pair.1]) else {
         return Ok(false);
     };
-    Ok(near
-        .iter()
-        .all(|w| far.iter().all(|v| w.distance_to_box(v) > reach)))
+    Ok(near.iter().all(|w| {
+        far.iter().all(|v| {
+            w.bound.distance_to_box(&v.bound) > reach
+                || w.piece
+                    .as_ref()
+                    .zip(v.piece.as_ref())
+                    .is_some_and(|(a, b)| pieces_apart(a, b, reach, HALVINGS, &mut { WORK }))
+        })
+    }))
+}
+
+/// How many times [`pieces_apart`] may halve a pair of pieces along one
+/// path before it gives up on them, and how many pairs of boxes it may
+/// read for one pair of pieces in all.
+const HALVINGS: usize = 24;
+const WORK: usize = 1 << 14;
+
+/// A box holding part of a slab's wall, and the Bezier piece of the wall's
+/// net it holds, where the net is one [`Piece`] reads.
+#[derive(Clone)]
+struct WallBox {
+    bound: Aabb,
+    piece: Option<Piece>,
+}
+
+/// A Bezier piece of a net of two rows, linear across: each row's control
+/// points, homogeneous (the point times its weight, and the weight). The
+/// net over the piece is `(1 - s) P(t) + s Q(t)` in homogeneous terms, `P`
+/// and `Q` the rows' Bezier curves, so it is a weighted mean of the
+/// pieces' control points where every weight is positive and lies in
+/// their box.
+#[derive(Clone)]
+struct Piece {
+    rows: [Vec<(Vector, f64)>; 2],
+    /// The wall's own box and the tolerance it states, which every box of
+    /// the piece is cut to and widened by.
+    own: Aabb,
+    widened: f64,
+    /// A bound on every coordinate and weight of the net's control points,
+    /// and the least weight.
+    size: f64,
+    least: f64,
+    /// How many halvings made it.
+    depth: usize,
+}
+
+impl Piece {
+    /// The box holding the net over the piece, past the rounding cutting
+    /// it took: [`FORMING`] times the roundoff, the degree plus one and the
+    /// halvings plus one, of `size` for each homogeneous coordinate, each
+    /// halving's new control points means of old ones; that much over the
+    /// least weight, times one plus the size over it, for the points; the
+    /// halves' weights are means of the net's, so no less than its least
+    /// but for that rounding. `None` where a weight reads below half the
+    /// least.
+    fn bound(&self) -> Option<Aabb> {
+        let mut points = Vec::with_capacity(2 * self.rows[0].len());
+        for row in &self.rows {
+            for &(scaled, weight) in row {
+                if weight <= self.least * 0.5 {
+                    return None;
+                }
+                points.push(Point::ORIGIN + scaled * weight.recip());
+            }
+        }
+        #[allow(clippy::cast_precision_loss, reason = "a small degree and depth")]
+        let rounding = FORMING
+            * f64::EPSILON
+            * (self.rows[0].len() as f64)
+            * (self.depth as f64 + 1.0)
+            * self.size;
+        let slack = rounding / (self.least * 0.5) * (1.0 + self.size / (self.least * 0.5));
+        Some(
+            self.own
+                .intersection(&Aabb::of_points(&points).expanded(self.widened + slack)),
+        )
+    }
+
+    /// The lengths of the piece's control polygon along its rows, the
+    /// longer row's, and across them, the longest column's.
+    fn lengths(&self) -> (f64, f64) {
+        let at = |(scaled, weight): (Vector, f64)| Point::ORIGIN + scaled * weight.recip();
+        let along = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.windows(2)
+                    .map(|pair| at(pair[0]).distance(at(pair[1])))
+                    .sum::<f64>()
+            })
+            .fold(0.0_f64, f64::max);
+        let across = self.rows[0]
+            .iter()
+            .zip(&self.rows[1])
+            .map(|(p, q)| at(*p).distance(at(*q)))
+            .fold(0.0_f64, f64::max);
+        (along, across)
+    }
+
+    /// The piece's two halves across its rows: the net being linear
+    /// across in homogeneous terms, the row half way is the rows' mean.
+    fn halves_across(&self) -> (Self, Self) {
+        let middle: Vec<(Vector, f64)> = self.rows[0]
+            .iter()
+            .zip(&self.rows[1])
+            .map(|(p, q)| ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5))
+            .collect();
+        let mut low = self.clone();
+        let mut high = self.clone();
+        low.rows[1] = middle.clone();
+        high.rows[0] = middle;
+        low.depth += 1;
+        high.depth += 1;
+        (low, high)
+    }
+
+    /// The piece's two halves along its rows, by de Casteljau's
+    /// construction at the middle on each row.
+    fn halves(&self) -> (Self, Self) {
+        let mut left = self.clone();
+        let mut right = self.clone();
+        for (k, row) in self.rows.iter().enumerate() {
+            let n = row.len();
+            let mut work = row.clone();
+            let (mut first, mut last) = (vec![work[0]], vec![work[n - 1]]);
+            for level in 1..n {
+                for i in 0..n - level {
+                    work[i] = (
+                        (work[i].0 + work[i + 1].0) * 0.5,
+                        (work[i].1 + work[i + 1].1) * 0.5,
+                    );
+                }
+                first.push(work[0]);
+                last.push(work[n - 1 - level]);
+            }
+            last.reverse();
+            left.rows[k] = first;
+            right.rows[k] = last;
+        }
+        left.depth += 1;
+        right.depth += 1;
+        (left, right)
+    }
+}
+
+/// Whether pieces `a` and `b` of two walls stand farther apart than
+/// `reach`: their boxes do, or, halving the one with the longer box
+/// the way its control polygon is longer, both halves stand apart from
+/// the other, with `left` halvings left on this path and `work` boxes
+/// left to read.
+fn pieces_apart(a: &Piece, b: &Piece, reach: f64, left: usize, work: &mut usize) -> bool {
+    if *work == 0 {
+        return false;
+    }
+    *work -= 1;
+    let (Some(x), Some(y)) = (a.bound(), b.bound()) else {
+        return false;
+    };
+    if x.distance_to_box(&y) > reach {
+        return true;
+    }
+    if left == 0 {
+        return false;
+    }
+    let (cut, kept) = if x.diagonal() >= y.diagonal() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let (along, across) = cut.lengths();
+    let (one, other) = if along >= across {
+        cut.halves()
+    } else {
+        cut.halves_across()
+    };
+    pieces_apart(&one, kept, reach, left - 1, work)
+        && pieces_apart(&other, kept, reach, left - 1, work)
+}
+
+/// The Bezier pieces of `net` where it is two rows linear across with
+/// positive weights, one per span of the rows, from knot insertion; `None`
+/// otherwise.
+fn pieces_of(
+    net: &ogeom_geom::BSplineSurface,
+    own: Aabb,
+    widened: f64,
+    tol: Tolerances,
+) -> Option<Vec<Piece>> {
+    use ogeom_math::bspline::to_bezier_segments;
+    let grid = net.grid();
+    let (knots, count, pick): (_, usize, &dyn Fn(usize, usize) -> Option<_>) =
+        if net.v_knots().degree() == 1 && grid.v_count() == 2 {
+            (net.u_knots(), grid.u_count(), &|i, row| grid.get(i, row))
+        } else if net.u_knots().degree() == 1 && grid.u_count() == 2 {
+            (net.v_knots(), grid.v_count(), &|i, row| grid.get(row, i))
+        } else {
+            return None;
+        };
+    let (mut size, mut least) = (0.0_f64, f64::INFINITY);
+    let mut cut = Vec::with_capacity(2);
+    for row in 0..2 {
+        let (mut scaled, mut weights) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for i in 0..count {
+            let p = pick(i, row)?;
+            if p.weight <= 0.0 {
+                return None;
+            }
+            let v = p.scaled - Point::ORIGIN;
+            size = size
+                .max(v.x.abs())
+                .max(v.y.abs())
+                .max(v.z.abs())
+                .max(p.weight);
+            least = least.min(p.weight);
+            scaled.push(v);
+            weights.push(p.weight);
+        }
+        let points = to_bezier_segments(knots, &scaled, tol).ok()?;
+        let weights = to_bezier_segments(knots, &weights, tol).ok()?;
+        cut.push((points, weights));
+    }
+    let [(p0, w0), (p1, w1)] = <[_; 2]>::try_from(cut).ok()?;
+    let row = |p: &[Vector], w: &[f64]| -> Vec<(Vector, f64)> {
+        p.iter().copied().zip(w.iter().copied()).collect()
+    };
+    Some(
+        p0.iter()
+            .zip(&w0)
+            .zip(p1.iter().zip(&w1))
+            .map(|((a, wa), (b, wb))| Piece {
+                rows: [row(&a.1, &wa.1), row(&b.1, &wb.1)],
+                own,
+                widened,
+                size,
+                least,
+                depth: 0,
+            })
+            .collect(),
+    )
 }
 
 /// Boxes holding the walls of `slab` between them: each wall's
 /// conservative box, and for a net, that box cut to each of the net's
-/// spans, widened by the face's tolerance.
-fn wall_boxes(model: &Model, slab: &Slab, tol: Tolerances) -> OgeomResult<Vec<Aabb>> {
+/// spans, widened by the face's tolerance. A net of two rows, linear
+/// across, is cut into its Bezier pieces instead, each box keeping its
+/// piece for [`pieces_apart`] to halve.
+fn wall_boxes(model: &Model, slab: &Slab, tol: Tolerances) -> OgeomResult<Vec<WallBox>> {
     let mut boxes = Vec::new();
     for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
         if face.node() == slab.base.node() || face.node() == slab.far.node() {
@@ -1772,17 +2076,39 @@ fn wall_boxes(model: &Model, slab: &Slab, tol: Tolerances) -> OgeomResult<Vec<Aa
         }
         let own = ogeom_algo::shape_bounds(model, &face, tol)?;
         let widened = model.tolerance_of(&face)?.map_or(0.0, |t| t.get());
-        match surface_of(model, &face).and_then(|s| match s {
-            SurfaceGeometry::BSpline(net) => span_boxes(net),
+        let net = match surface_of(model, &face) {
+            Some(SurfaceGeometry::BSpline(net)) => Some(net),
             _ => None,
-        }) {
+        };
+        let pieces = net
+            .and_then(|net| pieces_of(net, own, widened, tol))
+            .and_then(|pieces| {
+                pieces
+                    .into_iter()
+                    .map(|piece| {
+                        piece.bound().map(|bound| WallBox {
+                            bound,
+                            piece: Some(piece),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
+        if let Some(pieces) = pieces {
+            boxes.extend(pieces.into_iter().filter(|b| b.bound.low().is_some()));
+            continue;
+        }
+        match net.and_then(span_boxes) {
             Some(spans) => boxes.extend(
                 spans
                     .iter()
                     .map(|span| own.intersection(&span.expanded(widened)))
-                    .filter(|b| b.low().is_some()),
+                    .filter(|b| b.low().is_some())
+                    .map(|bound| WallBox { bound, piece: None }),
             ),
-            None => boxes.push(own),
+            None => boxes.push(WallBox {
+                bound: own,
+                piece: None,
+            }),
         }
     }
     Ok(boxes)
