@@ -355,7 +355,8 @@ fn placed_surface(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<S
 /// surfaces are carried far enough, and a bore through a wedge would
 /// recover the line where the wedge closes. The meeting must stand in the
 /// wound's own room (the removed faces' bounds), which is where the edge
-/// the feature replaced stood.
+/// the feature replaced stood, or every ring edge of both faces must open
+/// onto it ([`opens_onto`]).
 fn wound_recovers(
     model: &Model,
     removed_faces: &[Shape],
@@ -370,6 +371,12 @@ fn wound_recovers(
     let Some(centre) = room.centre() else {
         return Ok(false);
     };
+    let mut removed_edges: FastSet<TShapeId> = FastSet::default();
+    for face in removed_faces {
+        for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
+            removed_edges.insert(edge.node());
+        }
+    }
     for (i, first) in candidates.iter().enumerate() {
         let sa = placed_surface(model, first, tol)?;
         for second in &candidates[i + 1..] {
@@ -381,13 +388,85 @@ fn wound_recovers(
             };
             for section in sections {
                 let foot = ogeom_algo::project_on_curve(&section.curve, centre, 64, tol)?;
-                if room.contains(foot.point) {
+                if room.contains(foot.point)
+                    || opens_onto(model, &section.curve, [first, second], &removed_edges, tol)?
+                {
                     return Ok(true);
                 }
             }
         }
     }
     Ok(false)
+}
+
+/// How many points each ring edge is read at in [`opens_onto`].
+const RING_READS: u32 = 8;
+
+/// The part of the way from a ring point to its foot on the curve that
+/// [`opens_onto`] steps: short, so the step stays beside the ring and does
+/// not reach past a thin stretch of the face's material beyond it.
+const STEP_FRACTION: f64 = 16.0;
+
+/// Whether every ring edge of both `sides` faces the wound toward `curve`.
+///
+/// The room's box is the world's, and a curve the removed faces stand
+/// round need not lie in it: a round on a rim leaning off the world's axes
+/// sits inside a box the sharp circle leaves, and the box's centre lies on
+/// the axis, as near one point of the circle as any other. What does not
+/// depend on the frame is the face itself: where the sides meet along the
+/// edge the removed faces replaced, the stretch of each side's surface
+/// between its ring edge and that edge is what the feature took away, and
+/// lies off the face. A curve the sides meet along elsewhere (the line a
+/// wedge closes on, past a bore through it) has some ring point whose
+/// stretch toward it crosses the face's own material.
+///
+/// Each ring edge is read at a few points; a point a short step from each
+/// toward its foot on `curve`, carried onto the side's surface, must not
+/// be in the side, and at least one must be off it. A point the curve
+/// passes through, or a step read as on the boundary, says nothing either
+/// way.
+fn opens_onto(
+    model: &Model,
+    curve: &Curve,
+    sides: [&Shape; 2],
+    removed_edges: &FastSet<TShapeId>,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let mut read = false;
+    for side in sides {
+        let surface = placed_surface(model, side, tol)?;
+        for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
+            if !removed_edges.contains(&edge.node()) {
+                continue;
+            }
+            let Some((ring, (lo, hi))) = ogeom_algo::placed_edge_curve(model, &edge, tol)? else {
+                return Ok(false);
+            };
+            for k in 0..RING_READS {
+                let t = lo + (hi - lo) * (f64::from(k) + 0.5) / f64::from(RING_READS);
+                let at = ring.point_at(t, tol)?;
+                let foot = ogeom_algo::project_on_curve(curve, at, 64, tol)?.point;
+                if at.distance(foot) <= tol.confusion() * 1e3 {
+                    continue;
+                }
+                let step = (foot - at) / STEP_FRACTION;
+                let on = ogeom_algo::project_on_surface(&surface, at + step, 16, tol)?.point;
+                // The boundary is drawn finely enough that its uncertain
+                // band stays well inside the step.
+                let coarse = ogeom_mesh::Deflection::default();
+                let fine = ogeom_mesh::Deflection {
+                    chord: coarse.chord.min(step.magnitude() / 4.0),
+                    ..coarse
+                };
+                match ogeom_algo::classify_on_face(model, side, on, fine, tol)? {
+                    ogeom_algo::Containment::In => return Ok(false),
+                    ogeom_algo::Containment::Out => read = true,
+                    ogeom_algo::Containment::On => {}
+                }
+            }
+        }
+    }
+    Ok(read)
 }
 
 /// One crease the wound recovers: the edge a removed band replaced, from
