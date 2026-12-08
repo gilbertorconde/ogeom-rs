@@ -27,7 +27,7 @@ pub mod wire2d;
 pub use draft::{DraftOptions, apply_draft, apply_draft_with};
 pub use feature::{Feature, feature_prism, feature_revol, feature_rib, feature_slot};
 pub use fill::{FillBoundary, FillSide, Filled, make_filling, make_filling_n};
-pub use loft::make_loft_solid;
+pub use loft::{make_loft_solid, make_loft_solid_with_ends};
 pub use middle::{MiddlePath, middle_path};
 pub use open_chain::{Cap, Rib, make_rib, make_rib_with_web, thicken_open_wire};
 pub use prism_until::{make_prism_until, make_prism_until_tapered};
@@ -36,7 +36,10 @@ pub use shape::{
     Walls, make_thick_solid, make_thick_solid_sided, make_thick_solid_with, move_faces,
     offset_faces, offset_shape,
 };
-pub use sheet::{make_loft_surface, make_ruled, make_sweep_surface, make_sweep_two_rails};
+pub use sheet::{
+    LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_ends, make_ruled,
+    make_sweep_surface, make_sweep_two_rails,
+};
 pub use sweep::{
     PipeContact, PipeCorners, PipeEvolution, PipeLaw, PipeLaws, PipePlacement, SpineFunction,
     SpineLaw, make_evolved, make_helical_sweep, make_loft, make_loft_skinned,
