@@ -1,0 +1,4 @@
+- **Fixed: a drill grazing a corner of the part refused with "the kept pieces did not close into a shell"** (#1557, the shaved-cube case).
+  - An oblique drill passing within a nanometre of a vertex, and crossing the corner's edge again a few micrometres on, had its second crossing snapped onto the vertex. The section between the two crossings kept no piece, and the drill's face never closed.
+  - A touch snapped to a vertex is now kept where the edge pierces the other face clear of the vertex.
+  - A piece admitted because it hugs an edge now states how far it stands off that edge, so the sew pairs it with the edge.

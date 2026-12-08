@@ -1198,7 +1198,7 @@ fn with_every_face(
     keep_aside: [bool; 2],
     keep: impl Fn(&FacePiece) -> Option<bool>,
 ) -> Built {
-    let fused = general_fuse_classified(model, a, b, None, T).unwrap();
+    let fused = general_fuse_classified(model, a, b, None, false, T).unwrap();
     let kept: Vec<(usize, bool)> = fused
         .pieces
         .iter()

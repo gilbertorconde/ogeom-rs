@@ -50,6 +50,9 @@ pub(crate) struct GeneralFused {
     /// Junctions several paves describe, each resolved once for every
     /// strand that ends in it.
     pub(crate) junctions: Vec<Junction>,
+    /// Each crossing the fill kept apart from the corner vertex a touch
+    /// would have snapped it onto, and that vertex.
+    pub(crate) kept_apart: Vec<(Point, Point)>,
 }
 
 /// One junction the paving found several times over.
