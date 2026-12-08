@@ -118,10 +118,16 @@ pub enum SheetMethod {
     /// Laid on a cylinder, a cone, a sphere, a torus, a revolved curve, and
     /// a trimmed or offset surface of one of those. Only which way
     /// [`SheetPlacement::x_direction`] points along the origin's parallel
-    /// is read: its part along the parallel is taken, as its part in the
-    /// tangent plane is for the other methods, so it may lean off the
-    /// parallel, and it is refused where that part vanishes, along the
-    /// meridian. The map is exact: [`SurfaceSheet::flattening_error`] is
+    /// is read: only its part along the parallel is used, and the sheet's
+    /// `+x` runs exactly along the parallel whatever else the direction
+    /// holds, so a direction leaning off the parallel lays the same sheet
+    /// as the parallel's own. The other methods take the lean as given: a
+    /// caller wanting text level should pass a direction along the
+    /// parallel, measured against the axis (the axis crossed with the
+    /// origin's offset from it), not a sketch's `x` projected onto the
+    /// tangent plane, which leans off the parallel wherever the sketch's
+    /// middle is off the meridian facing it. The direction is refused
+    /// where its part along the parallel vanishes, along the meridian. The map is exact: [`SurfaceSheet::flattening_error`] is
     /// zero.
     ///
     /// Refused (an error naming the surface) on a surface that is not one
@@ -137,8 +143,12 @@ pub struct SheetPlacement {
     /// The point of the face the sheet's origin lands on.
     pub at: Point,
     /// The direction the sheet's `+x` runs along at `at`, its part in the
-    /// tangent plane taken; for [`SheetMethod::Parallels`], only which way
-    /// it points along the parallel.
+    /// tangent plane taken. For [`SheetMethod::Parallels`] only its part
+    /// along the origin's parallel is used, so only which way it points
+    /// along the parallel counts: `+x` runs exactly along the parallel
+    /// even where this leans off it. To keep text level, pass a direction
+    /// along the parallel, measured against the axis, not one projected
+    /// from elsewhere.
     pub x_direction: Direction,
     /// How the sheet is carried away from `at`.
     pub method: SheetMethod,

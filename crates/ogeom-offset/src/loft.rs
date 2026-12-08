@@ -36,6 +36,17 @@ use crate::sheet::make_loft_surface;
 /// and the quarter arcs they pair with, and its caps the two sections'
 /// planes. Aligning the sections' starts is the caller's authorship.
 ///
+/// A ruled loft through coaxial circles whose walls are surfaces of
+/// revolution is built as one: each wall is the exact cone between circles
+/// of different radii, cylinder between equal ones or planar annulus
+/// between two in one plane (never the first or last pair), the solid
+/// [`make_loft_skinned`](crate::make_loft_skinned) gives the same circles
+/// when there are two, and the revolution of the meridian through their
+/// rims, seamed where the first circle starts its own frame, when there
+/// are more. Each wall is checked against the ruled surface first: circles
+/// started at different angles or wound against each other twist it off
+/// the cone, and keep the ruled B-spline.
+///
 /// The history records each section edge as generating the walls it lies
 /// on and each section vertex the edges through it; the start cap carries
 /// `SWEEP_BOTTOM` from the first section and the end cap `SWEEP_TOP` from
@@ -66,6 +77,15 @@ pub fn make_loft_solid(
                  wire"
             );
         }
+    }
+    if ruled
+        && guides.is_empty()
+        && let Some(mut built) = crate::sweep::ruled_circles_loft(model, sections, tol)?
+    {
+        for section in sections {
+            built.history.generate(section, built.shape.clone());
+        }
+        return crate::sweep::traced_loft(model, built, sections, tol.confusion(), tol);
     }
     let sheet = make_loft_surface(model, sections, false, guides, ruled, tol)?.shape;
     let mut faces = explore(model, &sheet, Filter::OfType(ShapeType::Face))?;

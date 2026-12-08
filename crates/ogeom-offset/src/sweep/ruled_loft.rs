@@ -74,14 +74,8 @@ pub(crate) fn loft_plain(
         if edges.len() != 1 {
             return Ok(None);
         }
-        let Some(data) = model.node(&edges[0]).and_then(|n| n.data().as_edge()) else {
-            return Ok(None);
-        };
-        let Some(EdgeRepr::Curve3d { curve, .. }) = data.curve3d() else {
-            return Ok(None);
-        };
-        match model.geometry().curve(*curve) {
-            Some(Curve::Circle(c)) => Ok(Some(c.circle())),
+        match ogeom_algo::placed_edge_curve(model, &edges[0], tol)? {
+            Some((Curve::Circle(c), _)) => Ok(Some(c.circle())),
             _ => Ok(None),
         }
     };
@@ -274,6 +268,108 @@ pub(crate) fn loft_plain(
     built.history.generate(bottom, built.shape.clone());
     built.history.generate(top, built.shape.clone());
     Ok(built)
+}
+
+/// The ruled solid loft through coaxial circles where its ruled walls are
+/// surfaces of revolution: a cone between circles of different radii, a
+/// cylinder between equal ones, a planar annulus between two in one plane.
+/// Each section is a closed edge or a wire of one, and the walls are the
+/// ruled surfaces [`make_loft_surface`](crate::make_loft_surface) builds
+/// through them, sampled and found on the meridian's segments to within a
+/// confusion; pairing circles started at different angles or wound against
+/// each other twists a wall off its cone, and that loft is `None`.
+///
+/// Two circles take [`make_loft`]'s cylinder or cone, the solid the
+/// skinned loft gives them; more take the revolution of the meridian
+/// through their rims, as the skinned loft revolves its spline. `None` too
+/// where the heights fall back anywhere, the first or last pair stands in
+/// one plane (its cap would lie on its wall), or two pairs in a row do.
+pub(crate) fn ruled_circles_loft(
+    model: &mut Model,
+    sections: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    if sections.len() < 2 {
+        return Ok(None);
+    }
+    let mut wires = Vec::with_capacity(sections.len());
+    for section in sections {
+        wires.push(match model.kind_of(section)? {
+            ShapeType::Wire => section.clone(),
+            ShapeType::Edge => {
+                ogeom_algo::make_wire(model, std::slice::from_ref(section), tol)?.shape
+            }
+            _ => return Ok(None),
+        });
+    }
+    let Some(stack) = coaxial_stack(model, &wires, tol)? else {
+        return Ok(None);
+    };
+    let rises: Vec<f64> = stack.heights.windows(2).map(|w| w[1] - w[0]).collect();
+    let flat = |rise: f64| rise.abs() <= tol.confusion();
+    if rises.iter().any(|r| *r < -tol.confusion())
+        || flat(rises[0])
+        || flat(rises[rises.len() - 1])
+        || rises.windows(2).any(|w| flat(w[0]) && flat(w[1]))
+    {
+        return Ok(None);
+    }
+    let Ok(walls) = crate::sheet::ruled_spans(model, sections, tol) else {
+        return Ok(None);
+    };
+    let [walls] = walls.as_slice() else {
+        return Ok(None);
+    };
+    let meridian: Vec<(f64, f64)> = stack
+        .circles
+        .iter()
+        .zip(&stack.heights)
+        .map(|(c, h)| (*h, c.radius()))
+        .collect();
+    for (k, wall) in walls.iter().enumerate() {
+        if !on_meridian(wall, &stack, (meridian[k], meridian[k + 1]), tol)? {
+            return Ok(None);
+        }
+    }
+    let built = if wires.len() == 2 {
+        loft_plain(model, &wires[0], &wires[1], tol)?
+    } else {
+        revolved_stack(model, &stack, None, tol)?
+    };
+    Ok(Some(built))
+}
+
+/// Whether `wall` lies on the surface the meridian segment `(from, to)`
+/// sweeps about `stack`'s axis, each as `(height, radius)`: sampled over
+/// its chart, every point within a confusion of the segment in the
+/// meridian half-plane.
+fn on_meridian(
+    wall: &ogeom_geom::BSplineSurface,
+    stack: &CoaxialStack,
+    (from, to): ((f64, f64), (f64, f64)),
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_geom::Surface as _;
+    const ROUND: u32 = 64;
+    const ACROSS: u32 = 8;
+    let ((u0, u1), (v0, v1)) = wall.domain();
+    let (dh, dr) = (to.0 - from.0, to.1 - from.1);
+    let length2 = dh.mul_add(dh, dr * dr);
+    for i in 0..ROUND {
+        let u = u0 + (u1 - u0) * f64::from(i) / f64::from(ROUND);
+        for j in 0..=ACROSS {
+            let v = v0 + (v1 - v0) * f64::from(j) / f64::from(ACROSS);
+            let off = wall.point_at(u, v, tol)? - stack.base;
+            let h = off.dot(stack.axis);
+            let r = (off - stack.axis * h).magnitude();
+            let t = (((h - from.0) * dh + (r - from.1) * dr) / length2).clamp(0.0, 1.0);
+            let (fh, fr) = (from.0 + dh * t, from.1 + dr * t);
+            if (h - fh).hypot(r - fr) > tol.confusion() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The ruled wall between two straight segments that are not coplanar: the

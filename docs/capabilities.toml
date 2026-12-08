@@ -2768,7 +2768,11 @@ polygon sections may be turned against each other. `make_loft_solid` \
 closes the loft sheet into a solid through N closed sections with planar \
 ends, ruled or smooth: sections of different edge counts, lines, arcs and \
 splines mixed, are split to match by arc length, every piece exact, so a \
-ruled square to circle is exact; with guide curves the walls are the \
+ruled square to circle is exact; ruled through coaxial circles whose \
+ruled walls are surfaces of revolution, its walls are those exactly \
+(cones, cylinders, a planar annulus between two circles in one plane), \
+the solid the skinned loft gives two such circles; with guide curves the \
+walls are the \
 guided Gordon sheet, capped by the end sections' planes, holding every \
 section exactly and every guide to ten confusions. Guided sections of \
 several edges share one edge count and a guide runs through every corner \

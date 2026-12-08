@@ -1,0 +1,5 @@
+- **Fixed: a ruled `make_loft_solid` between coaxial circles gives a B-spline wall, not the cone** (#1581).
+  - Where each ruled wall between neighbouring coaxial circles lies on the surface its meridian segment sweeps (sampled, to within a confusion), the walls are built exact: a cone between circles of different radii, a cylinder between equal ones, a planar annulus between two in one plane. Two circles give the solid the skinned loft builds through them, surfaces, seam and history alike; more give the revolution of the meridian through their rims.
+  - Circles started at different angles or wound against each other twist the wall off the cone, and keep the ruled B-spline.
+  - A loft of placed circle edges, two sections, now reads each circle where its edge places it.
+  - `SheetMethod::Parallels` and `SheetPlacement::x_direction` say plainly that only the direction's part along the parallel is used, and that level text wants a direction along the parallel measured against the axis.
