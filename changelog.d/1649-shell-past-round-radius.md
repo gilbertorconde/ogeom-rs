@@ -1,0 +1,3 @@
+- **Fixed: a shell or inward offset thicker than a convex round's radius was refused** (#1649).
+  - `make_thick_solid` and `offset_shape` refused with "the offset consumes the cylinder's radius" wherever the wall was at least as thick as a round: a 1 mm bottom round under a 1.5 mm wall, a box with every edge rounded and shelled thicker than the rounds.
+  - Moved inward past its radius, a convex round's parallel body is the sharp edge's. The cavity (or the offset) is now built from the solid with those rounds taken away, and a shell's walls keep the rounds on the outside.

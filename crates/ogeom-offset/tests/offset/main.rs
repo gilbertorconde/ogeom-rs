@@ -17,6 +17,7 @@ mod placed_spine;
 mod prism_until;
 mod reversed_section;
 mod shape;
+mod shell_past_rounds;
 mod sweep;
 mod sweep_history;
 mod thick_both_sides;
