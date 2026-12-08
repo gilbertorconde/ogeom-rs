@@ -34,7 +34,7 @@ pub use prism_until::{make_prism_until, make_prism_until_tapered};
 pub use project::{Projected, normal_projection};
 pub use shape::{
     Walls, make_thick_solid, make_thick_solid_sided, make_thick_solid_with, move_faces,
-    offset_faces, offset_shape,
+    offset_faces, offset_shape, offset_shape_with,
 };
 pub use sheet::{
     LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_ends, make_ruled,

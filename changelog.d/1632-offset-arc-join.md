@@ -1,0 +1,3 @@
+- **Added: a rounded (arc-join) offset of a closed solid** (#1632).
+  - `offset_shape_with(model, solid, offset, join, tol)` takes a `Join`. `Join::Intersection` is `offset_shape`. `Join::Arc` gives the rounded parallel body: grown, each convex edge is rounded by a cylinder of the offset's radius about the old edge and each corner by a ball; shrunk, the concave edges are rounded instead.
+  - Edges where faces meet tangentially are no longer rounded by the arc join, here or in `make_thick_solid_with` and `make_thick_solid_sided`: the moved faces still meet there.
