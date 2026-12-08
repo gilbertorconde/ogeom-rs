@@ -1,54 +1,61 @@
-//! A union with slabs that sit on planar faces of the solid, made by
-//! taking out the faces they cover rather than by the general fuse.
+//! A union with slabs that sit on planar faces of the solid, or a cut by
+//! slabs sunk into it from them, made by taking out the faces they cover
+//! rather than by the general fuse.
 //!
 //! A slab is a solid swept from a planar face along that face's normal: a
-//! bottom face, a top face on the parallel plane a height `h` above it, and
-//! one wall over each edge of the bottom, the edge swept up to the top. A
-//! sheet thickened one way is one. Where the bottom is the exact copy of a
-//! face `F` of the solid (the same plane, faced the other way, bounded by
-//! edges whose curves, ranges and end points are the same to the bit), the
-//! slab stands on `F`, and where nothing else of the solid comes near it
-//! the union is known without intersecting anything: `F` and the bottom go,
-//! the walls stand on `F`'s edges, and every other face stays.
+//! base face, a far face on the parallel plane a depth `h` from it, and one
+//! wall over each edge of the base, the edge swept across to the far face.
+//! A sheet thickened one way is one. Where the base is the exact copy of a
+//! face `F` of the solid (the same plane, bounded by edges whose curves,
+//! ranges and end points are the same to the bit), faced the other way for
+//! a slab standing on `F` and the same way for one sunk from it, and where
+//! nothing else of the solid comes near it, the boolean is known without
+//! intersecting anything: `F` and the base go, the walls stand on `F`'s
+//! edges, and every other face stays.
 //!
-//! Each condition is checked, and where one fails the union is not made
-//! here. With `n` the outward normal of `F` and `g` the height above `F`'s
-//! plane along it:
+//! Each condition is checked, and where one fails the boolean is not made
+//! here. With `n` the outward normal of `F`, `g` the height above `F`'s
+//! plane along it, and `s` the side the slab lies on (`+1` standing, `-1`
+//! sunk):
 //!
-//! - The top is a plane facing `n` at a height `h` past the reach the
-//!   boolean welds. Every other face but the bottom is a wall of four edges:
-//!   an edge of the bottom, an edge of the top, and two straight risers
-//!   from a vertex of the bottom to the vertex of the top `h n` above it.
-//!   The wall's surface is a plane through `n`, a cylinder about `n`, or a
-//!   B-spline net of two rows, linear across, each control point of one row
-//!   the one below it moved by `h n`, the lower row on `F`'s plane. Each is
-//!   swept along `n`: a plane through `n` meets `F`'s plane and the top's
-//!   in two lines, a cylinder about `n` in two arcs, and the net is a curve
-//!   moved along `n`. So each wall is its bottom edge swept up by `h`, the
-//!   top is the bottom moved by `h n`, and the slab is the prism over `F`'s
-//!   region, of height `h`, every description within the tolerance it
-//!   states.
+//! - The far face is a plane facing `s n` at `g = s h`, `h` past the reach
+//!   the boolean welds. Every other face but the base is a wall of four
+//!   edges: an edge of the base, an edge of the far face, and two straight
+//!   risers from a vertex of the base to the vertex of the far face `s h n`
+//!   from it. The wall's surface is a plane through `n`, a cylinder about
+//!   `n`, or a B-spline net of two rows, linear across, each control point
+//!   of one row the one of the other moved by `s h n`, that row on `F`'s
+//!   plane. Each is swept along `n`: a plane through `n` meets `F`'s plane
+//!   and the far face's in two lines, a cylinder about `n` in two arcs, and
+//!   the net is a curve moved along `n`. So each wall is its base edge
+//!   swept by `s h n`, the far face is the base moved so, and the slab is
+//!   the prism over `F`'s region between `g = 0` and `g = s h`, every
+//!   description within the tolerance it states.
 //! - Every face of the solid but `F` stands clear of the slab past the
 //!   boolean's reach and both tolerances, or lies on `F`'s plane. A face off
 //!   that plane may share no vertex with `F`, and stands clear by its box,
-//!   or below `F`'s plane by its box. A face on the plane meets the prism
-//!   only where it meets `F`'s region in the plane, which two faces of a
-//!   solid do only along their shared boundary; each of its edges `F` does
-//!   not share stands clear by its box, so it comes within reach of the
-//!   prism nowhere else.
+//!   or by its box on the other side of `F`'s plane from the slab. A face on
+//!   the plane meets the prism only where it meets `F`'s region in the
+//!   plane, which two faces of a solid do only along their shared boundary;
+//!   each of its edges `F` does not share stands clear by its box, so it
+//!   comes within reach of the prism nowhere else.
 //! - Slabs stand apart from each other past that reach, each on a face of
 //!   its own.
 //!
-//! The prism's inside then meets no face of the solid, and above `F` is
-//! outside the solid, so the whole prism is outside it, touching it on `F`
-//! alone. The union is bounded by the solid's faces less `F` and by the
-//! slab's less its bottom, the walls joined to the faces beside `F` along
-//! `F`'s edges.
+//! The prism's inside then meets no face of the solid. Beside `F` the
+//! solid is on the side against `n` and the outside on the side along it,
+//! so a standing prism lies wholly outside the solid and a sunk one wholly
+//! inside, either touching the solid's boundary on `F` alone. The union is
+//! bounded by the solid's faces less `F` and by the slab's less its base;
+//! the cut by the same faces, the slab's turned to face out of the
+//! material. Either way the walls join the faces beside `F` along `F`'s
+//! edges.
 //!
 //! The result is put together as the general fuse puts its own together:
-//! the faces it would set aside kept, `F` and each bottom deleted, and every
-//! other face copied, each edge of `F` copied once with the images of the
-//! bottom's edge on its wall, so the two record the same history.
+//! the faces it would set aside kept, `F` and each base deleted, every
+//! other face copied (a cut's slab faces turned, and recorded as
+//! modified), each edge of `F` copied once with the images of the base's
+//! edge on its wall, so the two record the same history.
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{FastMap, FastSet, OgeomResult, Tolerance, Tolerances};
@@ -58,26 +65,29 @@ use ogeom_topo::{EdgeRepr, Model, NodeData, Orientation, Shape, ShapeType, TShap
 
 use super::{Copies, Solid, curve_of, lumps, plane_of, read_solid, vertex_at};
 
-/// A slab read on a face of the solid: the slab, the face it stands on, its
-/// bottom, and each edge and vertex of the bottom with the one of the face
-/// it copies.
+/// A slab read on a face of the solid: the slab, the face it stands on or
+/// is sunk from, its base, and each edge and vertex of the base with the
+/// one of the face it copies.
 struct Slab {
     lump: Shape,
     host: usize,
-    bottom: Shape,
+    base: Shape,
     edges: Vec<(Shape, Shape)>,
     vertices: Vec<(Shape, Shape)>,
 }
 
-/// `a` with the slabs of `b` fused on to it, with the faces' history as the
-/// general fuse records it; `None` where a condition of the module's fails,
-/// and the union is the general fuse's.
-pub(super) fn slab_fill(
+/// `a` with the slabs of `b` fused on to it, or where `sunk` is set cut
+/// from it, with the faces' history as the general fuse records it; `None`
+/// where a condition of the module's fails, and the boolean is the general
+/// fuse's.
+pub(super) fn slab_cut(
     model: &mut Model,
     a: &Shape,
     b: &Shape,
+    sunk: bool,
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
+    let side = if sunk { -1.0 } else { 1.0 };
     let Some(lumps) = lumps(model, b)? else {
         return Ok(None);
     };
@@ -102,24 +112,28 @@ pub(super) fn slab_fill(
     }
     let mut slabs: Vec<Slab> = Vec::with_capacity(lumps.len());
     for (lump, (bounds, stated)) in lumps.iter().zip(&boxes) {
-        let Some(slab) = read_slab(model, &solid, lump, tol)? else {
+        let Some(slab) = read_slab(model, &solid, lump, side, tol)? else {
             return Ok(None);
         };
         if slabs.iter().any(|s| s.host == slab.host)
-            || !clear(model, &mut solid, &slab, *bounds, weld + stated, tol)?
+            || !clear(model, &mut solid, &slab, *bounds, weld + stated, side, tol)?
         {
             return Ok(None);
         }
         slabs.push(slab);
     }
     // The faces the general fuse would set aside, which it passes through as
-    // they stand: none is a face a slab stands on, a bottom or a wall, nor
-    // holds an edge of a face a slab stands on.
+    // they stand: none is a slab's face of the solid, a base or a wall, nor
+    // holds an edge of a slab's face of the solid. A cut sets aside none of
+    // a slab's faces, which would then leave the result.
     let mut aside_a: FastSet<TShapeId> = FastSet::default();
     let mut aside_b: FastSet<TShapeId> = FastSet::default();
     if let Some(sides) = crate::aside::set_aside(model, a, b, tol)? {
         aside_a.extend(sides[0].faces.iter().map(|(f, _)| f.node()));
         aside_b.extend(sides[1].faces.iter().map(|(f, _)| f.node()));
+    }
+    if sunk && !aside_b.is_empty() {
+        return Ok(None);
     }
     let mut copies = Copies {
         kept: FastSet::default(),
@@ -147,13 +161,13 @@ pub(super) fn slab_fill(
             return Ok(None);
         }
         for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
-            if aside_b.contains(&face.node()) && !is_top(model, &face, slab)? {
+            if aside_b.contains(&face.node()) && !is_far(model, &face, slab)? {
                 return Ok(None);
             }
         }
     }
-    // Each edge of a face a slab stands on, copied once with its bottom's
-    // images on the walls, and each vertex as wide as the bottom's.
+    // Each edge of a slab's face of the solid, copied once with its base's
+    // images on the walls, and each vertex as wide as the base's.
     let mut standing: FastMap<TShapeId, Shape> = FastMap::default();
     for slab in &slabs {
         for (own, held) in &slab.vertices {
@@ -164,10 +178,10 @@ pub(super) fn slab_fill(
             }
             standing.insert(own.node(), held.clone());
         }
-        let Some(NodeData::Face(bottom)) = model.node(&slab.bottom).map(|n| n.data()) else {
+        let Some(NodeData::Face(base)) = model.node(&slab.base).map(|n| n.data()) else {
             return Ok(None);
         };
-        let bottom_surface = bottom.surface;
+        let base_surface = base.surface;
         for (own, held) in &slab.edges {
             let (Some(own_data), Some(held_node)) = (
                 model.node(own).and_then(|n| n.data().as_edge()).cloned(),
@@ -184,7 +198,7 @@ pub(super) fn slab_fill(
             for repr in &own_data.representations {
                 let on_wall = match repr {
                     EdgeRepr::PCurve { surface, .. } | EdgeRepr::Seam { surface, .. } => {
-                        *surface != bottom_surface
+                        *surface != base_surface
                     }
                     _ => false,
                 };
@@ -209,15 +223,19 @@ pub(super) fn slab_fill(
     let gone: FastSet<TShapeId> = slabs
         .iter()
         .map(|s| solid.faces[s.host].node())
-        .chain(slabs.iter().map(|s| s.bottom.node()))
+        .chain(slabs.iter().map(|s| s.base.node()))
         .collect();
     let mut history = History::new();
     let mut faces: Vec<Shape> = Vec::new();
-    let mut every: Vec<Shape> = solid.faces.clone();
+    // Each face with whether the result turns it: a slab's, in a cut, faces
+    // out of the material, against the way it faces the slab.
+    let mut every: Vec<(Shape, bool)> = solid.faces.iter().map(|f| (f.clone(), false)).collect();
     for slab in &slabs {
-        every.extend(model.children_of(&model.children_of(&slab.lump)?[0])?);
+        for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
+            every.push((face, sunk));
+        }
     }
-    for face in &every {
+    for (face, turned) in &every {
         if gone.contains(&face.node()) {
             history.delete(face);
             continue;
@@ -246,8 +264,19 @@ pub(super) fn slab_fill(
             }
             wires.push(model.add_wire(&edges)?.oriented(wire.orientation()));
         }
-        let image = model.add_face(data, &wires)?.oriented(face.orientation());
-        history.copy(face, image.clone());
+        let orientation = if *turned {
+            face.orientation().reversed()
+        } else {
+            face.orientation()
+        };
+        let image = model.add_face(data, &wires)?.oriented(orientation);
+        // The general fuse records a face it turns as modified, one it keeps
+        // facing its way as copied.
+        if *turned {
+            history.modify(face, image.clone());
+        } else {
+            history.copy(face, image.clone());
+        }
         faces.push(image);
     }
     let shell = model.add_shell(&faces)?;
@@ -258,7 +287,7 @@ pub(super) fn slab_fill(
 }
 
 /// An edge as the result holds it, forward, its vertices taken for the
-/// face's vertices they copy where they are a bottom's.
+/// face's vertices they copy where they are a base's.
 fn copy_edge(
     model: &mut Model,
     copies: &mut Copies,
@@ -315,34 +344,36 @@ fn surface_of<'m>(model: &'m Model, face: &Shape) -> Option<&'m SurfaceGeometry>
     model.geometry().surface(data.surface)
 }
 
-/// Whether `face` of a slab is its top: a plane facing the way the face
-/// it stands on does, other than its bottom.
-fn is_top(model: &Model, face: &Shape, slab: &Slab) -> OgeomResult<bool> {
-    if face.is_same(&slab.bottom) {
+/// Whether `face` of a slab standing on a face is its far face: a plane
+/// facing the way the face it stands on does, other than its base.
+fn is_far(model: &Model, face: &Shape, slab: &Slab) -> OgeomResult<bool> {
+    if face.is_same(&slab.base) {
         return Ok(false);
     }
     let (Some((_, _, up)), Some((_, _, own))) =
-        (plane_of(model, &slab.bottom), plane_of(model, face))
+        (plane_of(model, &slab.base), plane_of(model, face))
     else {
         return Ok(false);
     };
     Ok((own + up).magnitude() <= 1e-12)
 }
 
-/// The slab `lump` reads as on a face of the solid, as the module states;
-/// `None` where it is not one.
+/// The slab `lump` reads as on side `side` of a face of the solid, as the
+/// module states; `None` where it is not one.
 fn read_slab(
     model: &Model,
     solid: &Solid,
     lump: &Shape,
+    side: f64,
     tol: Tolerances,
 ) -> OgeomResult<Option<Slab>> {
     let eta = tol.confusion();
     let Some(own) = read_solid(model, lump)? else {
         return Ok(None);
     };
-    // The bottom: the one face of the slab that is the exact copy of a face
-    // of the solid, faced the other way.
+    // The base: the one face of the slab that is the exact copy of a face of
+    // the solid, faced the other way for a slab standing on it and the same
+    // way for one sunk from it.
     let mut found = None;
     for (k, face) in own.faces.iter().enumerate() {
         if plane_of(model, face).is_none() {
@@ -352,7 +383,7 @@ fn read_slab(
             continue;
         };
         for (i, host) in solid.faces.iter().enumerate() {
-            if host.orientation() == face.orientation()
+            if (host.orientation() == face.orientation()) != (side < 0.0)
                 || surface_of(model, host).is_none_or(|s| s != surface)
             {
                 continue;
@@ -369,15 +400,16 @@ fn read_slab(
     let Some((k, host, (edges, vertices))) = found else {
         return Ok(None);
     };
-    let bottom = own.faces[k].clone();
+    let base = own.faces[k].clone();
     let Some((_, origin, outward)) = plane_of(model, &solid.faces[host]) else {
         return Ok(None);
     };
     let n = outward;
     let g = |p: Point| n.dot(p - origin);
-    let bottom_edges: FastSet<TShapeId> = edges.iter().map(|(e, _)| e.node()).collect();
-    // The top: one plane facing along `n` at a height `h` past the weld.
-    let mut top: Option<(usize, f64)> = None;
+    let base_edges: FastSet<TShapeId> = edges.iter().map(|(e, _)| e.node()).collect();
+    // The far face: one plane facing along `side n` at a depth `h` past the
+    // weld.
+    let mut far: Option<(usize, f64)> = None;
     for (j, face) in own.faces.iter().enumerate() {
         if j == k {
             continue;
@@ -385,28 +417,28 @@ fn read_slab(
         let Some((_, at, facing)) = plane_of(model, face) else {
             continue;
         };
-        if (facing - n).magnitude() > eta {
+        if (facing - n * side).magnitude() > eta {
             continue;
         }
-        if top.is_some() {
+        if far.is_some() {
             return Ok(None);
         }
-        top = Some((j, g(at)));
+        far = Some((j, side * g(at)));
     }
-    let Some((t, h)) = top else {
+    let Some((t, h)) = far else {
         return Ok(None);
     };
     if h <= crate::sub_shapes::reach(tol) + eta {
         return Ok(None);
     }
-    let top_edges: FastSet<TShapeId> = own.loops[t]
+    let far_edges: FastSet<TShapeId> = own.loops[t]
         .iter()
         .flatten()
         .map(|w| w.edge.node())
         .collect();
-    let lift = n * h;
-    // Every other face a wall: four edges, one of the bottom, one of the
-    // top and two risers `h n` long along `n`, on a surface swept along `n`.
+    let lift = n * (side * h);
+    // Every other face a wall: four edges, one of the base, one of the far
+    // face and two risers `h` long along `n`, on a surface swept along `n`.
     for (j, rings) in own.loops.iter().enumerate() {
         if j == k || j == t {
             continue;
@@ -419,11 +451,11 @@ fn read_slab(
         }
         let (mut low, mut high, mut risers) = (0, 0, 0);
         for walked in ring {
-            if bottom_edges.contains(&walked.edge.node()) {
+            if base_edges.contains(&walked.edge.node()) {
                 low += 1;
-            } else if top_edges.contains(&walked.edge.node()) {
+            } else if far_edges.contains(&walked.edge.node()) {
                 high += 1;
-            } else if is_riser(model, &walked.edge, lift, &bottom_vertices(&vertices), eta)? {
+            } else if is_riser(model, &walked.edge, lift, &base_vertices(&vertices), eta)? {
                 risers += 1;
             } else {
                 return Ok(None);
@@ -441,7 +473,7 @@ fn read_slab(
     Ok(Some(Slab {
         lump: lump.clone(),
         host,
-        bottom,
+        base,
         edges,
         vertices,
     }))
@@ -521,18 +553,18 @@ fn copied_edges(
     Ok(Some((edges, vertices)))
 }
 
-/// The bottom's vertices among the pairs read.
-fn bottom_vertices(vertices: &FastMap<TShapeId, (Shape, Shape)>) -> FastSet<TShapeId> {
+/// The base's vertices among the pairs read.
+fn base_vertices(vertices: &FastMap<TShapeId, (Shape, Shape)>) -> FastSet<TShapeId> {
     vertices.keys().copied().collect()
 }
 
-/// Whether `edge` is a riser: a straight edge from a vertex of the bottom to
-/// the point `lift` above it.
+/// Whether `edge` is a riser: a straight edge from a vertex of the base to
+/// the point `lift` from it.
 fn is_riser(
     model: &Model,
     edge: &Shape,
     lift: Vector,
-    bottom: &FastSet<TShapeId>,
+    base: &FastSet<TShapeId>,
     eta: f64,
 ) -> OgeomResult<bool> {
     let Some((curve, _, _)) = curve_of(model, edge) else {
@@ -548,9 +580,9 @@ fn is_riser(
         return Ok(false);
     };
     Ok(
-        if bottom.contains(&first.node()) && !bottom.contains(&last.node()) {
+        if base.contains(&first.node()) && !base.contains(&last.node()) {
             (q - p - lift).magnitude() <= eta
-        } else if bottom.contains(&last.node()) && !bottom.contains(&first.node()) {
+        } else if base.contains(&last.node()) && !base.contains(&first.node()) {
             (p - q - lift).magnitude() <= eta
         } else {
             false
@@ -625,14 +657,16 @@ fn swept(
     }
 }
 
-/// Whether every face of the solid but the one `slab` stands on stands
-/// clear of it, as the module states, `reach` past both their tolerances.
+/// Whether every face of the solid but `slab`'s own stands clear of the
+/// slab, which lies on side `side` of that face, as the module states,
+/// `reach` past both their tolerances.
 fn clear(
     model: &Model,
     solid: &mut Solid,
     slab: &Slab,
     bounds: Aabb,
     reach: f64,
+    side: f64,
     tol: Tolerances,
 ) -> OgeomResult<bool> {
     let eta = tol.confusion();
@@ -669,12 +703,14 @@ fn clear(
         if touches {
             return Ok(false);
         }
-        let below = face_box
+        // How far the face's box reaches toward the slab's side of the
+        // plane: below `-reach`, it lies wholly on the other side.
+        let toward = face_box
             .corners()
             .iter()
-            .map(|c| n.dot(*c - origin))
+            .map(|c| side * n.dot(*c - origin))
             .fold(f64::NEG_INFINITY, f64::max);
-        if face_box.distance_to_box(&bounds) <= reach + stated && below >= -(reach + stated) {
+        if face_box.distance_to_box(&bounds) <= reach + stated && toward >= -(reach + stated) {
             return Ok(false);
         }
     }

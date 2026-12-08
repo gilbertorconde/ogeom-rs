@@ -2,7 +2,8 @@
 //! trimming the faces they sit on rather than by the general fuse. This
 //! module trims straight bands, straight bands cut back where they run
 //! into a blend of the solid as [`junction`] reads them, and pieces of rims
-//! as [`sector`] reads them; [`ring`] trims whole rims.
+//! as [`sector`] reads them; [`ring`] trims whole rims. [`slab`] takes out
+//! the planar faces that slabs stand on or are sunk from.
 //!
 //! A straight blend's wedge is bounded by planar seats (its legs along the
 //! two faces it rounds, its caps) and by the blend, a strip of a cylinder
@@ -200,13 +201,11 @@ pub(crate) fn seated_cut(
     let mark = model.note_widened();
     let cut = if ringed {
         ring::ring_cut(model, a, b, fill, b, tol)
-    } else if fill {
-        match slab::slab_fill(model, a, b, tol) {
+    } else {
+        match slab::slab_cut(model, a, b, !fill, tol) {
             Ok(None) => trimmed_cut(model, a, b, fill, tol),
             done => done,
         }
-    } else {
-        trimmed_cut(model, a, b, fill, tol)
     };
     match cut {
         Ok(Some(built)) => {
