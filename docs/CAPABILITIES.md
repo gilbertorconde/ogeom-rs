@@ -39,7 +39,7 @@ per module. Each verdict cites the symbols and tests that back it, and
 - **algo.primitives**: The primitive solids: box, wedge, cylinder, cone, sphere, torus, half-space, prism, revolution · `covered`
 - **algo.rotation-minimizing-frames**: Rotation-minimizing frames along a curve or a wire at shares of its length, with a closed path's holonomy, the frames the pipe sweeps use · `covered`
 - **algo.sewing**: Sewing faces into shells along coincident edges, or across a gap asked for, with spatial acceleration; wires welded across ends within a distance · `covered`
-- **algo.shape-distance**: Distance, proximity and overlap between whole shapes, and self-intersection · `covered`
+- **algo.shape-distance**: Distance, deviation (largest and Hausdorff distance), proximity and overlap between whole shapes, and self-intersection · `covered`
 - **algo.signed-distance**: Signed distances from many points to a mesh or a shape's own faces, facing-aware · `covered`
 - **algo.spatial-acceleration**: Generic bounding-volume hierarchies · `divergent`
   - *reasoning:* No generic BVH container library: the kernel's standing indexes are keyed on what a caller asks of a mesh or a cloud (mesh.spatial-index), and the acceleration structures inside its algorithms (sewing's cell filter, the classifier's bounds, the distance walk's pruning) stay internal to them, sized and keyed for their one question. Picking, outside the kernel (outside/crates/ogeom-select), builds on mesh.spatial-index's triangle hierarchy.
@@ -380,4 +380,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 3ec87d5edbf4055f -->
+<!-- ledger-checksum: 8fda5f554bb6c14c -->
