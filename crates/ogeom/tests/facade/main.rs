@@ -37,6 +37,7 @@ mod boolean_nesting;
 mod boolean_pole_drill;
 mod boolean_rounded_drill;
 mod boolean_scale;
+mod boolean_seated_slab;
 mod boolean_tangent_bands;
 mod boolean_tangent_profile;
 mod bore_rim;
