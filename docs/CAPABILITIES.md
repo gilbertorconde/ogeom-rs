@@ -184,19 +184,22 @@ edge to grow to, and a gap the recovered edges do not bridge.
 
 ### ogeom-io
 
-- **io.3mf-colours-and-roles**: 3MF colours from colour groups, base materials and textures, and the roles of objects and volumes; object and triangle colours written · `partial`
+- **io.3mf-colours-and-roles**: 3MF colours from colour groups, base materials, composites, multi-properties and textures, and the roles of objects and volumes; colours, roles and volumes written · `partial`
   - *restriction:* Colour groups, base materials and texture groups read at
 each triangle's corners, textures (PNG or JPEG parts) sampled by the
 nearest texel and tiled as the texture says, `none` read as `clamp`.
-Composite materials and multi-properties are passed over with a warning.
+A composite reads as its base materials' colours mixed by its values, normalised by their sum; multi-properties read their topmost colour or texture layer, the layers beneath not blended in; a group with no colour to read is passed over with a warning.
 Roles (part, modifier, support blocker, support enforcer, negative volume,
 or another as written) are read by name from objects' metadata and from
 the configuration parts under `Metadata/`, by triangle range or by
 component; a role kept in any other form is not seen, and the volume reads
 as a part. A volume's triangles stay in its object's mesh, the volumes
 saying which they are. Writing gives each object colour a base material
-and each object with triangle colours a colour group; textures and roles
-are not written.
+and each object with triangle colours a colour group; an object's role
+and its volumes (runs of its triangles, in order, covering them all) go to
+the configuration part `Metadata/model.config` by triangle range, which
+the reader reads back; a tool keeping volumes under a part of another name
+does not see them. Textures are not written.
 - **io.dxf**: DXF drawings, both directions: lines, arcs, circles, ellipses, bulged polylines, splines and text, with units and layers · `covered`
 - **io.iges**: IGES, both directions: solids as manifold B-rep, sheets as trimmed surfaces, surface files sewn, units converted · `partial`
   - *restriction:* The core entity set reads and writes, and eight round-trip cases hold it to measured volumes: planes, a periodic
@@ -358,4 +361,4 @@ than a plane or a B-spline over its patch's parameters.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: bc1aa81b29fc1558 -->
+<!-- ledger-checksum: aecfe5055ac51d0b -->

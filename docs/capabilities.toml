@@ -3549,21 +3549,24 @@ tests = [
 
 [[capability]]
 id = "io.3mf-colours-and-roles"
-title = "3MF colours from colour groups, base materials and textures, and the roles of objects and volumes; object and triangle colours written"
+title = "3MF colours from colour groups, base materials, composites, multi-properties and textures, and the roles of objects and volumes; colours, roles and volumes written"
 crate = "ogeom-io"
 verdict = "partial"
 restriction = """Colour groups, base materials and texture groups read at
 each triangle's corners, textures (PNG or JPEG parts) sampled by the
 nearest texel and tiled as the texture says, `none` read as `clamp`.
-Composite materials and multi-properties are passed over with a warning.
+A composite reads as its base materials' colours mixed by its values, normalised by their sum; multi-properties read their topmost colour or texture layer, the layers beneath not blended in; a group with no colour to read is passed over with a warning.
 Roles (part, modifier, support blocker, support enforcer, negative volume,
 or another as written) are read by name from objects' metadata and from
 the configuration parts under `Metadata/`, by triangle range or by
 component; a role kept in any other form is not seen, and the volume reads
 as a part. A volume's triangles stay in its object's mesh, the volumes
 saying which they are. Writing gives each object colour a base material
-and each object with triangle colours a colour group; textures and roles
-are not written."""
+and each object with triangle colours a colour group; an object's role
+and its volumes (runs of its triangles, in order, covering them all) go to
+the configuration part `Metadata/model.config` by triangle range, which
+the reader reads back; a tool keeping volumes under a part of another name
+does not see them. Textures are not written."""
 symbols = [
     "ogeom_io::ThreeMfObject", "ogeom_io::ObjectRole", "ogeom_io::ThreeMfVolume",
     "ogeom_io::write_3mf",
@@ -3574,6 +3577,9 @@ tests = [
     "crates/ogeom-io/src/threemf.rs::a_modifier_volume_reports_its_role_by_triangle_range",
     "crates/ogeom-io/src/threemf.rs::component_and_object_roles_read_by_name",
     "crates/ogeom-io/src/threemf.rs::colour_groups_and_textures_read_as_mesh_colours",
+    "crates/ogeom-io/src/threemf.rs::a_composite_reads_as_its_bases_mixed_by_its_values",
+    "crates/ogeom-io/src/threemf.rs::multi_properties_read_their_top_colour_layer",
+    "crates/ogeom-io/src/threemf.rs::volumes_and_roles_round_trip_through_the_configuration_part",
     "crates/ogeom-io/src/threemf.rs::hostile_packages_never_panic",
     "crates/ogeom/tests/corpus_suites/exchange.rs::per_triangle_colours_and_supports_are_read_with_a_warning",
 ]
