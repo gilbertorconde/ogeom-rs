@@ -1,50 +1,73 @@
-//! A union with slabs that sit on planar faces of the solid, or a cut by
-//! slabs sunk into it from them, made by taking out the faces they cover
-//! rather than by the general fuse.
+//! A union with slabs that sit on planar or cylindrical faces of the
+//! solid, or a cut by slabs sunk into it from them, made by taking out the
+//! faces they cover rather than by the general fuse.
 //!
-//! A slab is a solid swept from a planar face along that face's normal: a
-//! base face, a far face on the parallel plane a depth `h` from it, and one
-//! wall over each edge of the base, the edge swept across to the far face.
-//! A sheet thickened one way is one. Where the base is the exact copy of a
-//! face `F` of the solid (the same plane, bounded by edges whose curves,
-//! ranges and end points are the same to the bit), faced the other way for
-//! a slab standing on `F` and the same way for one sunk from it, and where
-//! nothing else of the solid comes near it, the boolean is known without
-//! intersecting anything: `F` and the base go, the walls stand on `F`'s
-//! edges, and every other face stays.
+//! A slab is a solid swept from a face along that face's normal: a base
+//! face, a far face on the surface parallel to the base's a depth `h` from
+//! it, and one wall over each edge of the base, the edge swept across to
+//! the far face. A sheet thickened one way is one. Where the base is the
+//! exact copy of a face `F` of the solid (the same surface, bounded by
+//! edges whose curves, ranges and end points are the same to the bit),
+//! faced the other way for a slab standing on `F` and the same way for one
+//! sunk from it, and where nothing else of the solid comes near it, the
+//! boolean is known without intersecting anything: `F` and the base go,
+//! the walls stand on `F`'s edges, and every other face stays.
 //!
 //! Each condition is checked, and where one fails the boolean is not made
-//! here. With `n` the outward normal of `F`, `g` the height above `F`'s
-//! plane along it, and `s` the side the slab lies on (`+1` standing, `-1`
-//! sunk):
+//! here. With `n` the outward normal of `F`, `g` the height over `F`'s
+//! surface along it (over a plane, the height above it; over a cylinder,
+//! the distance from its axis less its radius, counted away from the axis
+//! where `F` faces away from it), and `s` the side the slab lies on (`+1`
+//! standing, `-1` sunk):
 //!
-//! - The far face is a plane facing `s n` at `g = s h`, `h` past the reach
-//!   the boolean welds. Every other face but the base is a wall of four
-//!   edges: an edge of the base, an edge of the far face, and two straight
-//!   risers from a vertex of the base to the vertex of the far face `s h n`
-//!   from it. The wall's surface is a plane through `n`, a cylinder about
-//!   `n`, or a B-spline net of two rows, linear across, each control point
-//!   of one row the one of the other moved by `s h n`, that row on `F`'s
-//!   plane. Each is swept along `n`: a plane through `n` meets `F`'s plane
-//!   and the far face's in two lines, a cylinder about `n` in two arcs, and
-//!   the net is a curve moved along `n`. So each wall is its base edge
-//!   swept by `s h n`, the far face is the base moved so, and the slab is
-//!   the prism over `F`'s region between `g = 0` and `g = s h`, every
-//!   description within the tolerance it states.
+//! - The far face lies on the surface at `g = s h` facing `s n`: a parallel
+//!   plane, or a cylinder about the same axis. `h` is past the reach the
+//!   boolean welds. Every other face but the base is a wall of four edges:
+//!   an edge of the base, an edge of the far face, and two straight risers
+//!   from a vertex `p` of the base to the point `s h n(p)` from it. Over a
+//!   plane the wall's surface is a plane through `n`, a cylinder about `n`,
+//!   or a B-spline net of two rows, linear across, each control point of
+//!   one row the one of the other moved by `s h n`, that row on `F`'s
+//!   plane. Over a cylinder it is such a net whose rows are related by the
+//!   scaling about the axis that carries the cylinder to the far one: a net
+//!   fitted to points on the base's edge and the same points moved along
+//!   `n` keeps that relation, a fit being linear in its points and keeping
+//!   a point that stands still. Each wall is then its first row swept along
+//!   `n` to the far surface: a plane through `n` meets two parallel planes
+//!   in two lines, a cylinder about `n` in two arcs, the net over a plane
+//!   is a curve moved along `n`, and the net over a cylinder holds, at each
+//!   parameter along it, the segment from its first row's point away from
+//!   the axis. The first row is the base's edge within the tolerance the
+//!   edge states, so the slab is the region between `g = 0` and `g = s h`
+//!   over `F`, every description within the tolerance it states.
 //! - Every face of the solid but `F` stands clear of the slab past the
-//!   boolean's reach and both tolerances, or lies on `F`'s plane. A face off
-//!   that plane may share no vertex with `F`, and stands clear by its box,
-//!   or by its box on the other side of `F`'s plane from the slab. A face on
-//!   the plane meets the prism only where it meets `F`'s region in the
-//!   plane, which two faces of a solid do only along their shared boundary;
-//!   each of its edges `F` does not share stands clear by its box, so it
-//!   comes within reach of the prism nowhere else.
+//!   boolean's reach and both tolerances, or lies on `F`'s surface. A face
+//!   off that surface may share no vertex with `F`, and stands clear by its
+//!   box, or lies beyond the slab across `g`: over a plane, its box on the
+//!   other side of the plane from the slab; over a cylinder, on a cylinder
+//!   about the same axis whose radius is past the slab's. `g` changes no
+//!   more than a point moves, so either way it is farther than the reach.
+//!   A face on the surface meets the region only where it meets `F` within
+//!   the surface, which two faces of a solid do only along their shared
+//!   boundary; each of its edges `F` does not share stands clear by its
+//!   box, so it comes within reach of the region nowhere else. Over a
+//!   cylinder that box is farther by a factor: from a point of the face
+//!   within reach `r` of the region to the foot on the cylinder of the
+//!   region's point nearest it is at most `r` times the root of the radius
+//!   over the slab's inner radius, and a path along the cylinder between
+//!   them at most a quarter turn's arc over its chord longer.
 //! - Slabs stand apart from each other past that reach, each on a face of
 //!   its own.
 //!
-//! The prism's inside then meets no face of the solid. Beside `F` the
+//! The boxes are sound. Over a cylinder an edge lying on it is boxed from
+//! its pcurve's chart window lifted to the cylinder, the base and the far
+//! face from their edges' pcurves (each coordinate is linear along the
+//! axis at each angle, so it is greatest and least on the face's
+//! boundary), and a wall by its net's control points, which hold it.
+//!
+//! The region's inside then meets no face of the solid. Beside `F` the
 //! solid is on the side against `n` and the outside on the side along it,
-//! so a standing prism lies wholly outside the solid and a sunk one wholly
+//! so a standing slab lies wholly outside the solid and a sunk one wholly
 //! inside, either touching the solid's boundary on `F` alone. The union is
 //! bounded by the solid's faces less `F` and by the slab's less its base;
 //! the cut by the same faces, the slab's turned to face out of the
@@ -55,23 +78,29 @@
 //! the faces it would set aside kept, `F` and each base deleted, every
 //! other face copied (a cut's slab faces turned, and recorded as
 //! modified), each edge of `F` copied once with the images of the base's
-//! edge on its wall, so the two record the same history.
+//! edge on its wall, and each closed edge of a face made again cut at its
+//! middle as the general fuse cuts one holding a single vertex, its faces
+//! recorded as modified, so the two record the same history.
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{FastMap, FastSet, OgeomResult, Tolerance, Tolerances};
-use ogeom_geom::SurfaceGeometry;
+use ogeom_geom::{Curve2d as _, PlanarCurve, SurfaceGeometry};
 use ogeom_math::{Aabb, Point, Vector};
 use ogeom_topo::{EdgeRepr, Model, NodeData, Orientation, Shape, ShapeType, TShapeId};
 
-use super::{Copies, Solid, curve_of, lumps, plane_of, read_solid, vertex_at};
+use super::{Copies, Lies, Solid, curve_of, cylinder_lies, lumps, plane_of, read_solid, vertex_at};
 
 /// A slab read on a face of the solid: the slab, the face it stands on or
-/// is sunk from, its base, and each edge and vertex of the base with the
-/// one of the face it copies.
+/// is sunk from and the surface that face lies on, its base, its far face
+/// and depth, and each edge and vertex of the base with the one of the face
+/// it copies.
 struct Slab {
     lump: Shape,
     host: usize,
+    lies: Lies,
     base: Shape,
+    far: Shape,
+    depth: f64,
     edges: Vec<(Shape, Shape)>,
     vertices: Vec<(Shape, Shape)>,
 }
@@ -95,13 +124,20 @@ pub(super) fn slab_cut(
         return Ok(None);
     };
     let weld = crate::sub_shapes::reach(tol) + tol.confusion();
-    // Each lump's box and the widest tolerance anything of it states.
+    // Each lump read as a slab, with its box and the widest tolerance
+    // anything of it states.
+    let mut slabs: Vec<Slab> = Vec::with_capacity(lumps.len());
     let mut boxes = Vec::with_capacity(lumps.len());
     for lump in &lumps {
-        boxes.push((
-            ogeom_algo::shape_bounds(model, lump, tol)?,
-            widest_stated(model, lump)?,
-        ));
+        let Some(slab) = read_slab(model, &solid, lump, side, tol)? else {
+            return Ok(None);
+        };
+        if slabs.iter().any(|s| s.host == slab.host) {
+            return Ok(None);
+        }
+        let stated = widest_stated(model, lump)?;
+        boxes.push((slab_bounds(model, &slab, stated, tol)?, stated));
+        slabs.push(slab);
     }
     for i in 0..boxes.len() {
         for j in i + 1..boxes.len() {
@@ -110,17 +146,10 @@ pub(super) fn slab_cut(
             }
         }
     }
-    let mut slabs: Vec<Slab> = Vec::with_capacity(lumps.len());
-    for (lump, (bounds, stated)) in lumps.iter().zip(&boxes) {
-        let Some(slab) = read_slab(model, &solid, lump, side, tol)? else {
-            return Ok(None);
-        };
-        if slabs.iter().any(|s| s.host == slab.host)
-            || !clear(model, &mut solid, &slab, *bounds, weld + stated, side, tol)?
-        {
+    for (slab, (bounds, stated)) in slabs.iter().zip(&boxes) {
+        if !clear(model, &mut solid, slab, *bounds, weld + stated, side, tol)? {
             return Ok(None);
         }
-        slabs.push(slab);
     }
     // The faces the general fuse would set aside, which it passes through as
     // they stand: none is a slab's face of the solid, a base or a wall, nor
@@ -161,11 +190,34 @@ pub(super) fn slab_cut(
             return Ok(None);
         }
         for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
-            if aside_b.contains(&face.node()) && !is_far(model, &face, slab)? {
+            if aside_b.contains(&face.node()) && !face.is_same(&slab.far) {
                 return Ok(None);
             }
         }
     }
+    // Every closed edge of a face made again, cut at its middle as the
+    // general fuse cuts one holding a single vertex. A slab's face of the
+    // solid holds none, its edges being copied whole.
+    for slab in &slabs {
+        for (_, held) in &slab.edges {
+            let Some((first, last)) = ogeom_algo::edge_vertices(model, held)? else {
+                return Ok(None);
+            };
+            if first.node() == last.node() {
+                return Ok(None);
+            }
+        }
+    }
+    let aside: Vec<bool> = solid
+        .faces
+        .iter()
+        .map(|f| aside_a.contains(&f.node()))
+        .collect();
+    let Some(halves) =
+        super::ring::halved(model, &solid, &aside, &FastSet::default(), &mut copies, tol)?
+    else {
+        return Ok(None);
+    };
     // Each edge of a slab's face of the solid, copied once with its base's
     // images on the walls, and each vertex as wide as the base's.
     let mut standing: FastMap<TShapeId, Shape> = FastMap::default();
@@ -251,9 +303,19 @@ pub(super) fn slab_cut(
         let mut data = (**data).clone();
         data.triangulation = None;
         let mut wires = Vec::new();
+        let mut halved = false;
         for wire in model.node(face).map_or(&[][..], |n| n.children()).to_vec() {
             let mut edges = Vec::new();
             for edge in model.node(&wire).map_or(&[][..], |n| n.children()).to_vec() {
+                if let Some(parts) = halves.get(&edge.node()) {
+                    halved = true;
+                    if edge.orientation() == Orientation::Reversed {
+                        edges.extend(parts.iter().rev().map(Shape::reversed));
+                    } else {
+                        edges.extend(parts.iter().cloned());
+                    }
+                    continue;
+                }
                 let held = standing
                     .get(&edge.node())
                     .cloned()
@@ -270,9 +332,9 @@ pub(super) fn slab_cut(
             face.orientation()
         };
         let image = model.add_face(data, &wires)?.oriented(orientation);
-        // The general fuse records a face it turns as modified, one it keeps
-        // facing its way as copied.
-        if *turned {
+        // The general fuse records a face it turns, or whose closed edge it
+        // cuts, as modified, and one it keeps whole facing its way as copied.
+        if *turned || halved {
             history.modify(face, image.clone());
         } else {
             history.copy(face, image.clone());
@@ -344,18 +406,73 @@ fn surface_of<'m>(model: &'m Model, face: &Shape) -> Option<&'m SurfaceGeometry>
     model.geometry().surface(data.surface)
 }
 
-/// Whether `face` of a slab standing on a face is its far face: a plane
-/// facing the way the face it stands on does, other than its base.
-fn is_far(model: &Model, face: &Shape, slab: &Slab) -> OgeomResult<bool> {
-    if face.is_same(&slab.base) {
-        return Ok(false);
+/// The surface `face` lies on where it is a plane or a cylinder at no
+/// placement, facing the way the face does.
+fn lies_of(model: &Model, face: &Shape) -> Option<Lies> {
+    if let Some((_, origin, outward)) = plane_of(model, face) {
+        return Some(Lies::Plane { origin, outward });
     }
-    let (Some((_, _, up)), Some((_, _, own))) =
-        (plane_of(model, &slab.base), plane_of(model, face))
-    else {
-        return Ok(false);
-    };
-    Ok((own + up).magnitude() <= 1e-12)
+    cylinder_lies(model, face)
+}
+
+/// The part of `v` square to the unit `axis`.
+fn square_to(v: Vector, axis: Vector) -> Vector {
+    v - axis * v.dot(axis)
+}
+
+/// The outward normal of `lies` at the foot of `p`: a plane's own, or a
+/// cylinder's radial direction through `p`; `None` on a cylinder's axis.
+fn normal_at(lies: Lies, p: Point) -> Option<Vector> {
+    match lies {
+        Lies::Plane { outward, .. } => Some(outward),
+        Lies::Cylinder {
+            origin,
+            axis,
+            sense,
+            ..
+        } => {
+            let out = square_to(p - origin, axis);
+            let length = out.magnitude();
+            (length > 0.0).then(|| out * (sense / length))
+        }
+    }
+}
+
+/// Where `other` lies parallel to `lies` (a plane parallel to a plane
+/// within the confusion distance, or a cylinder about the same axis as a
+/// cylinder, its direction within the angular tolerance and a point of it
+/// within the confusion distance), the height of `other`'s surface over
+/// `lies`'s along its outward normal, and `+1` where it faces the way
+/// `lies` does, `-1` against it.
+fn level(lies: Lies, other: Lies, tol: Tolerances) -> Option<(f64, f64)> {
+    let eta = tol.confusion();
+    match (lies, other) {
+        (
+            Lies::Plane { origin, outward },
+            Lies::Plane {
+                origin: at,
+                outward: facing,
+            },
+        ) => (facing.cross(outward).magnitude() <= eta)
+            .then(|| (outward.dot(at - origin), facing.dot(outward).signum())),
+        (
+            Lies::Cylinder {
+                origin,
+                axis,
+                radius,
+                sense,
+            },
+            Lies::Cylinder {
+                origin: at,
+                axis: along,
+                radius: own,
+                sense: facing,
+            },
+        ) => (along.cross(axis).magnitude() <= tol.angular()
+            && square_to(at - origin, axis).magnitude() <= eta)
+            .then_some((sense * (own - radius), facing * sense)),
+        _ => None,
+    }
 }
 
 /// The slab `lump` reads as on side `side` of a face of the solid, as the
@@ -376,7 +493,7 @@ fn read_slab(
     // way for one sunk from it.
     let mut found = None;
     for (k, face) in own.faces.iter().enumerate() {
-        if plane_of(model, face).is_none() {
+        if lies_of(model, face).is_none() {
             continue;
         }
         let Some(surface) = surface_of(model, face) else {
@@ -401,29 +518,27 @@ fn read_slab(
         return Ok(None);
     };
     let base = own.faces[k].clone();
-    let Some((_, origin, outward)) = plane_of(model, &solid.faces[host]) else {
+    let Some(lies) = lies_of(model, &solid.faces[host]) else {
         return Ok(None);
     };
-    let n = outward;
-    let g = |p: Point| n.dot(p - origin);
     let base_edges: FastSet<TShapeId> = edges.iter().map(|(e, _)| e.node()).collect();
-    // The far face: one plane facing along `side n` at a depth `h` past the
-    // weld.
+    // The far face: the one face on the surface parallel to the host's,
+    // facing along `side n`, at a depth `h` past the weld.
     let mut far: Option<(usize, f64)> = None;
     for (j, face) in own.faces.iter().enumerate() {
         if j == k {
             continue;
         }
-        let Some((_, at, facing)) = plane_of(model, face) else {
+        let Some((at, facing)) = lies_of(model, face).and_then(|l| level(lies, l, tol)) else {
             continue;
         };
-        if (facing - n * side).magnitude() > eta {
+        if facing != side {
             continue;
         }
         if far.is_some() {
             return Ok(None);
         }
-        far = Some((j, side * g(at)));
+        far = Some((j, side * at));
     }
     let Some((t, h)) = far else {
         return Ok(None);
@@ -431,14 +546,22 @@ fn read_slab(
     if h <= crate::sub_shapes::reach(tol) + eta {
         return Ok(None);
     }
+    // A sunk slab's far face on a cylinder facing away from the axis lies
+    // inside it, and stands off the axis.
+    if let Lies::Cylinder { radius, sense, .. } = lies
+        && radius + sense * side * h <= eta
+    {
+        return Ok(None);
+    }
     let far_edges: FastSet<TShapeId> = own.loops[t]
         .iter()
         .flatten()
         .map(|w| w.edge.node())
         .collect();
-    let lift = n * (side * h);
+    let lift = |p: Point| normal_at(lies, p).map(|n| n * (side * h));
     // Every other face a wall: four edges, one of the base, one of the far
-    // face and two risers `h` long along `n`, on a surface swept along `n`.
+    // face and two risers `h` long along the normal, on a surface swept
+    // along it.
     for (j, rings) in own.loops.iter().enumerate() {
         if j == k || j == t {
             continue;
@@ -455,7 +578,7 @@ fn read_slab(
                 low += 1;
             } else if far_edges.contains(&walked.edge.node()) {
                 high += 1;
-            } else if is_riser(model, &walked.edge, lift, &base_vertices(&vertices), eta)? {
+            } else if is_riser(model, &walked.edge, &lift, &base_vertices(&vertices), eta)? {
                 risers += 1;
             } else {
                 return Ok(None);
@@ -464,7 +587,7 @@ fn read_slab(
         if (low, high, risers) != (1, 1, 2) {
             return Ok(None);
         }
-        if !swept(surface_of(model, &own.faces[j]), n, origin, lift, eta) {
+        if !swept(surface_of(model, &own.faces[j]), lies, side * h, eta) {
             return Ok(None);
         }
     }
@@ -473,7 +596,10 @@ fn read_slab(
     Ok(Some(Slab {
         lump: lump.clone(),
         host,
+        lies,
         base,
+        far: own.faces[t].clone(),
+        depth: h,
         edges,
         vertices,
     }))
@@ -558,12 +684,12 @@ fn base_vertices(vertices: &FastMap<TShapeId, (Shape, Shape)>) -> FastSet<TShape
     vertices.keys().copied().collect()
 }
 
-/// Whether `edge` is a riser: a straight edge from a vertex of the base to
-/// the point `lift` from it.
+/// Whether `edge` is a riser: a straight edge from a vertex `p` of the base
+/// to the point `lift(p)` from it.
 fn is_riser(
     model: &Model,
     edge: &Shape,
-    lift: Vector,
+    lift: &impl Fn(Point) -> Option<Vector>,
     base: &FastSet<TShapeId>,
     eta: f64,
 ) -> OgeomResult<bool> {
@@ -579,41 +705,64 @@ fn is_riser(
     let (Some((p, _)), Some((q, _))) = (vertex_at(model, &first), vertex_at(model, &last)) else {
         return Ok(false);
     };
-    Ok(
-        if base.contains(&first.node()) && !base.contains(&last.node()) {
-            (q - p - lift).magnitude() <= eta
-        } else if base.contains(&last.node()) && !base.contains(&first.node()) {
-            (p - q - lift).magnitude() <= eta
-        } else {
-            false
-        },
-    )
+    let (from, to) = if base.contains(&first.node()) && !base.contains(&last.node()) {
+        (p, q)
+    } else if base.contains(&last.node()) && !base.contains(&first.node()) {
+        (q, p)
+    } else {
+        return Ok(false);
+    };
+    Ok(lift(from).is_some_and(|lift| (to - from - lift).magnitude() <= eta))
 }
 
-/// Whether `surface` is swept along `n`: a plane through `n`, a cylinder
-/// about `n`, or a net of two rows linear across, one row on the plane
-/// through `origin` normal to `n` and the other it moved by `lift`, row by
+/// Whether `surface` is swept along the normal of `lies` by `rise`, each
+/// point of one boundary moved by `rise` along the normal at it, row by
 /// row within `eta`.
-fn swept(
-    surface: Option<&SurfaceGeometry>,
-    n: Vector,
-    origin: Point,
-    lift: Vector,
-    eta: f64,
-) -> bool {
-    match surface {
-        Some(SurfaceGeometry::Plane(plane)) => plane.plane().normal().vector().dot(n).abs() <= eta,
-        Some(SurfaceGeometry::Cylinder(cylinder)) => {
+///
+/// Over a plane of outward normal `n`, the surface is a plane through `n`,
+/// a cylinder about `n`, or a net of two rows linear across, one row on
+/// the plane and the other it moved by `rise n`. Over a cylinder, it is a
+/// net of two rows linear across, each control point of one row the one of
+/// the other moved away from the axis in proportion, by the ratio of the
+/// far radius to the cylinder's: the move from the cylinder to its offset
+/// is that scaling about the axis, which a net fitted to points and their
+/// moved points at the same parameters keeps, as a fit is linear in the
+/// points it is fitted to and keeps a point that stands still. The net's
+/// points then each lie on the line from the axis through its point of the
+/// first row, square to the axis.
+fn swept(surface: Option<&SurfaceGeometry>, lies: Lies, rise: f64, eta: f64) -> bool {
+    let moved = |p: Point| -> (Point, bool) {
+        match lies {
+            Lies::Plane { origin, outward } => {
+                (p + outward * rise, outward.dot(p - origin).abs() <= eta)
+            }
+            Lies::Cylinder {
+                origin,
+                axis,
+                radius,
+                sense,
+            } => {
+                let ratio = (radius + sense * rise) / radius;
+                let out = square_to(p - origin, axis);
+                (p + out * (ratio - 1.0), true)
+            }
+        }
+    };
+    match (surface, lies) {
+        (Some(SurfaceGeometry::Plane(plane)), Lies::Plane { outward, .. }) => {
+            plane.plane().normal().vector().dot(outward).abs() <= eta
+        }
+        (Some(SurfaceGeometry::Cylinder(cylinder)), Lies::Plane { outward, .. }) => {
             cylinder
                 .cylinder()
                 .axis()
                 .direction
                 .vector()
-                .cross(n)
+                .cross(outward)
                 .magnitude()
                 <= eta
         }
-        Some(SurfaceGeometry::BSpline(net)) => {
+        (Some(SurfaceGeometry::BSpline(net)), _) => {
             let grid = net.grid();
             let (across, along) = if net.v_knots().degree() == 1 && grid.v_count() == 2 {
                 (2, grid.u_count())
@@ -639,8 +788,9 @@ fn swept(
                     return false;
                 }
                 let (p, q) = (p.point(), q.point());
-                let up = (q - p - lift).magnitude() <= eta && n.dot(p - origin).abs() <= eta;
-                let down = (p - q - lift).magnitude() <= eta && n.dot(q - origin).abs() <= eta;
+                let ((up, from_p), (down, from_q)) = (moved(p), moved(q));
+                let up = from_p && up.distance(q) <= eta;
+                let down = from_q && down.distance(p) <= eta;
                 let this = match (up, down) {
                     (true, false) => true,
                     (false, true) => false,
@@ -669,9 +819,22 @@ fn clear(
     side: f64,
     tol: Tolerances,
 ) -> OgeomResult<bool> {
-    let eta = tol.confusion();
-    let Some((_, origin, n)) = plane_of(model, &solid.faces[slab.host]) else {
-        return Ok(false);
+    let lies = slab.lies;
+    // How far a face on the host's surface may come along it toward the
+    // slab for every point of it `reach` from the slab: on a plane, as far;
+    // on a cylinder, a path along it from the foot of a point of the slab
+    // to a point within `reach` of it, the longer by the ratio of the
+    // radius to the slab's inner radius, under its root, and by at most a
+    // quarter turn's arc over its chord.
+    let spread = match lies {
+        Lies::Plane { .. } => 1.0,
+        Lies::Cylinder { radius, sense, .. } => {
+            let inner = radius.min(radius + sense * side * slab.depth) - reach;
+            if inner <= 0.0 {
+                return Ok(false);
+            }
+            core::f64::consts::FRAC_PI_2 * (radius / inner).sqrt()
+        }
     };
     let host_vertices: FastSet<TShapeId> = slab.vertices.iter().map(|(_, v)| v.node()).collect();
     let host_edges: FastSet<TShapeId> = slab.edges.iter().map(|(_, e)| e.node()).collect();
@@ -681,16 +844,16 @@ fn clear(
         }
         let face = solid.faces[i].clone();
         let (face_box, stated) = solid.face_box(model, i, tol)?;
-        let on_plane = plane_of(model, &face).is_some_and(|(_, at, facing)| {
-            facing.cross(n).magnitude() <= eta && n.dot(at - origin).abs() <= eta
-        });
-        if on_plane {
+        let on_surface = lies_of(model, &face)
+            .and_then(|other| level(lies, other, tol))
+            .is_some_and(|(at, _)| at.abs() <= tol.confusion());
+        if on_surface {
             for walked in solid.loops[i].iter().flatten() {
                 if host_edges.contains(&walked.edge.node()) {
                     continue;
                 }
-                let edge_box = ogeom_algo::shape_bounds(model, &walked.edge, tol)?;
-                if edge_box.distance_to_box(&bounds) <= reach + stated {
+                let edge_box = edge_bounds(model, &walked.edge, tol)?;
+                if edge_box.distance_to_box(&bounds) <= spread * (reach + stated) {
                     return Ok(false);
                 }
             }
@@ -703,16 +866,244 @@ fn clear(
         if touches {
             return Ok(false);
         }
-        // How far the face's box reaches toward the slab's side of the
-        // plane: below `-reach`, it lies wholly on the other side.
-        let toward = face_box
-            .corners()
-            .iter()
-            .map(|c| side * n.dot(*c - origin))
-            .fold(f64::NEG_INFINITY, f64::max);
-        if face_box.distance_to_box(&bounds) <= reach + stated && toward >= -(reach + stated) {
+        if face_box.distance_to_box(&bounds) <= reach + stated
+            && !beyond(
+                model,
+                &face,
+                face_box,
+                lies,
+                slab.depth * side,
+                reach + stated,
+                tol,
+            )
+        {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether `face` stands clear of a slab reaching `rise` along the normal
+/// of `lies` past `reach`, by where it lies: for a plane, every corner of
+/// its box `face_box` farther than `reach` on the side the slab is not on,
+/// the height over a plane being linear and so greatest over a box at a
+/// corner; for a cylinder, `face` on a cylinder about the same axis whose
+/// radius stands farther than `reach` from every radius the slab reaches.
+/// Each measure moves no more than a point does.
+fn beyond(
+    model: &Model,
+    face: &Shape,
+    face_box: Aabb,
+    lies: Lies,
+    rise: f64,
+    reach: f64,
+    tol: Tolerances,
+) -> bool {
+    match lies {
+        Lies::Plane { origin, outward } => {
+            let side = rise.signum();
+            let toward = face_box
+                .corners()
+                .iter()
+                .map(|c| side * outward.dot(*c - origin))
+                .fold(f64::NEG_INFINITY, f64::max);
+            toward < -reach
+        }
+        Lies::Cylinder { .. } => lies_of(model, face)
+            .and_then(|other| level(lies, other, tol))
+            .is_some_and(|(at, _)| at < rise.min(0.0) - reach || at > rise.max(0.0) + reach),
+    }
+}
+
+/// A box holding the slab: its own conservative box, and on a cylinder
+/// the box of its faces' chart boxes and its walls' nets, widened by
+/// `stated`. A solid lies within the box of its faces; a face on a
+/// cylinder within the box of its edges' pcurves lifted to it, every
+/// coordinate in space being linear along the axis at each angle, so that
+/// over each line of the face along the axis it is greatest and least at
+/// the face's boundary; and a net within the hull of its control points.
+fn slab_bounds(model: &Model, slab: &Slab, stated: f64, tol: Tolerances) -> OgeomResult<Aabb> {
+    let own = ogeom_algo::shape_bounds(model, &slab.lump, tol)?;
+    if matches!(slab.lies, Lies::Plane { .. }) {
+        return Ok(own);
+    }
+    let mut bound = Aabb::EMPTY;
+    for face in model.children_of(&model.children_of(&slab.lump)?[0])? {
+        let found = match surface_of(model, &face) {
+            Some(SurfaceGeometry::Cylinder(_)) => cylinder_face_bounds(model, &face, tol),
+            Some(SurfaceGeometry::BSpline(net)) => net_bounds(net),
+            _ => None,
+        };
+        let Some(found) = found else {
+            return Ok(own);
+        };
+        let widened = model.tolerance_of(&face)?.map_or(0.0, |t| t.get());
+        bound = bound.union(&found.expanded(widened));
+    }
+    Ok(own.intersection(&bound.expanded(stated)))
+}
+
+/// A box holding an edge: its conservative box, and where its curve is a
+/// pcurve on a cylinder, the box of that pcurve's chart window lifted to
+/// it, widened by the edge's tolerance.
+fn edge_bounds(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Aabb> {
+    let own = ogeom_algo::shape_bounds(model, edge, tol)?;
+    let Some((ogeom_geom::Curve::OnSurface(on), range, widened)) = curve_of(model, edge) else {
+        return Ok(own);
+    };
+    let SurfaceGeometry::Cylinder(cylinder) = on.surface() else {
+        return Ok(own);
+    };
+    let cylinder = cylinder.cylinder();
+    let Some(window) = chart_window(on.pcurve(), range, tol) else {
+        return Ok(own);
+    };
+    let radius = cylinder.radius();
+    Ok(own.intersection(&sector_bounds(&cylinder, (radius, radius), window).expanded(widened)))
+}
+
+/// The box of a face on a cylinder at no placement from its edges' pcurves
+/// on its surface; `None` where an edge has none there, or is a seam.
+fn cylinder_face_bounds(model: &Model, face: &Shape, tol: Tolerances) -> Option<Aabb> {
+    let NodeData::Face(data) = model.node(face)?.data() else {
+        return None;
+    };
+    let Some(SurfaceGeometry::Cylinder(surface)) = surface_of(model, face) else {
+        return None;
+    };
+    let cylinder = surface.cylinder();
+    let mut window: Option<((f64, f64), (f64, f64))> = None;
+    for wire in model.node(face)?.children() {
+        for edge in model.node(wire)?.children() {
+            let held = model.node(edge)?.data().as_edge()?;
+            let mut found = None;
+            for repr in &held.representations {
+                match repr {
+                    EdgeRepr::PCurve {
+                        curve,
+                        surface,
+                        location,
+                        range,
+                    } if *surface == data.surface && location.is_identity() => {
+                        found = Some((model.geometry().pcurve(*curve)?, *range));
+                    }
+                    EdgeRepr::Seam { surface, .. } if *surface == data.surface => return None,
+                    _ => {}
+                }
+            }
+            let (pcurve, range) = found?;
+            let ((u0, u1), (v0, v1)) = chart_window(pcurve, range, tol)?;
+            window = Some(match window {
+                None => ((u0, u1), (v0, v1)),
+                Some(((a0, a1), (b0, b1))) => ((a0.min(u0), a1.max(u1)), (b0.min(v0), b1.max(v1))),
+            });
+        }
+    }
+    let radius = cylinder.radius();
+    Some(sector_bounds(&cylinder, (radius, radius), window?))
+}
+
+/// The box of a B-spline net's control points, which hold it in their hull
+/// where every weight is positive.
+fn net_bounds(net: &ogeom_geom::BSplineSurface) -> Option<Aabb> {
+    let grid = net.grid();
+    let mut points = Vec::with_capacity(grid.u_count() * grid.v_count());
+    for i in 0..grid.u_count() {
+        for j in 0..grid.v_count() {
+            let p = grid.get(i, j)?;
+            if p.weight <= 0.0 {
+                return None;
+            }
+            points.push(p.point());
+        }
+    }
+    Some(Aabb::of_points(&points))
+}
+
+/// The window of the chart `pcurve` covers over `range`, widened by the
+/// parametric slack a surface clamps to its domain: a line's ends, or a
+/// B-spline's control points, which hold it in their hull where every
+/// weight is positive.
+fn chart_window(
+    pcurve: &PlanarCurve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> Option<((f64, f64), (f64, f64))> {
+    let points: Vec<ogeom_math::Point2> = match pcurve {
+        PlanarCurve::Line(_) => vec![
+            pcurve.point_at(range.0, tol).ok()?,
+            pcurve.point_at(range.1, tol).ok()?,
+        ],
+        PlanarCurve::BSpline(spline) => {
+            let mut points = Vec::with_capacity(spline.control_points().len());
+            for p in spline.control_points() {
+                if p.weight <= 0.0 {
+                    return None;
+                }
+                points.push(p.point());
+            }
+            points
+        }
+        _ => return None,
+    };
+    let slack = tol.parametric();
+    let mut window = (
+        (f64::INFINITY, f64::NEG_INFINITY),
+        (f64::INFINITY, f64::NEG_INFINITY),
+    );
+    for p in points {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
+        window.0 = (window.0.0.min(p.x - slack), window.0.1.max(p.x + slack));
+        window.1 = (window.1.0.min(p.y - slack), window.1.1.max(p.y + slack));
+    }
+    window.0.0.is_finite().then_some(window)
+}
+
+/// The box of the part of the space about `cylinder`'s axis between the
+/// radii `radii`, at the angles and heights of the chart window `window`:
+/// over each angle the coordinates are linear in the radius, and over each
+/// radius they are greatest and least at the window's ends or where the
+/// angle crosses an axis of the frame, so the box of those points is the
+/// part's in the frame, and that box carried into space holds it.
+fn sector_bounds(
+    cylinder: &ogeom_math::Cylinder,
+    radii: (f64, f64),
+    ((u0, u1), (v0, v1)): ((f64, f64), (f64, f64)),
+) -> Aabb {
+    let quarter = core::f64::consts::FRAC_PI_2;
+    let mut angles = vec![u0, u1];
+    if u1 - u0 >= core::f64::consts::TAU {
+        angles.extend([0.0, quarter, 2.0 * quarter, 3.0 * quarter]);
+    } else {
+        let mut k = (u0 / quarter).ceil();
+        while k * quarter <= u1 {
+            angles.push(k * quarter);
+            k += 1.0;
+        }
+    }
+    let frame = cylinder.frame();
+    let (x, y, z) = (frame.x().vector(), frame.y().vector(), frame.z().vector());
+    let (mut low, mut high) = (
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for angle in angles {
+        let (sin, cos) = angle.sin_cos();
+        for radius in [radii.0, radii.1] {
+            let (a, b) = (radius * cos, radius * sin);
+            low = (low.0.min(a), low.1.min(b));
+            high = (high.0.max(a), high.1.max(b));
+        }
+    }
+    let mut corners = Vec::with_capacity(8);
+    for a in [low.0, high.0] {
+        for b in [low.1, high.1] {
+            for c in [v0, v1] {
+                corners.push(frame.origin() + x * a + y * b + z * c);
+            }
+        }
+    }
+    Aabb::of_points(&corners)
 }

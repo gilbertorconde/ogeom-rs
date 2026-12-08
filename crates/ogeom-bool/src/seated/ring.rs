@@ -1267,7 +1267,7 @@ fn build(
 /// Every closed edge of the solid the faces made again keep, cut at its
 /// middle as the general fuse cuts one holding a single vertex; `None` where
 /// a face set aside keeps it whole.
-fn halved(
+pub(super) fn halved(
     model: &mut Model,
     solid: &Solid,
     aside: &[bool],
