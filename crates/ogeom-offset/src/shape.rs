@@ -128,7 +128,15 @@ pub(crate) fn canonical_input(
 }
 
 /// Offset a solid by `offset`: positive grows it, negative shrinks it, and
-/// the topology is preserved one-for-one.
+/// the topology is preserved one-for-one where every face keeps a place in
+/// the offset.
+///
+/// Where a face has none (a wall or step thinner than the offset, a
+/// narrow part's faces moving past each other) on a solid of planar faces,
+/// the face vanishes: the offset is built from each face's slab (see the
+/// `vanishing` module), the narrow part is taken whole, a solid may come
+/// apart into several, and the history deletes each vanished face and
+/// takes each kept one to what is left of its moved copy.
 ///
 /// # Errors
 ///
@@ -153,8 +161,19 @@ pub fn offset_shape(
         out.history = prefix.then(&out.history);
         return Ok(out);
     }
-    let built = rebuilt(model, solid, &|_| offset, &|_| None, tol)?;
-    right_side_out(model, built, tol)
+    match rebuilt(model, solid, &|_| offset, &|_| None, tol)
+        .and_then(|b| right_side_out(model, b, tol))
+    {
+        Err(refused @ ogeom_core::OgeomError::Construction(_)) => {
+            // A face the offset leaves no room for: the slabs build the
+            // offset without it, on a solid of planar faces.
+            match crate::vanishing::offset_by_slabs(model, solid, offset, tol) {
+                Ok(Some(built)) => Ok(built),
+                _ => Err(refused),
+            }
+        }
+        done => done,
+    }
 }
 
 /// [`offset_shape`] with a choice of how the moved faces meet across an
@@ -412,6 +431,10 @@ fn chosen_faces(
 /// constant-thickness wall has there, which is correct rather than a
 /// defect.
 ///
+/// On a solid of planar faces, a wall or step thinner than `thickness`
+/// leaves no cavity behind it and stays solid, the cavity built without
+/// the faces it has no room for, as [`offset_shape`] builds an offset.
+///
 /// # Errors
 ///
 /// As [`offset_shape`], and additionally if `thickness` is not a usable
@@ -495,8 +518,22 @@ pub fn make_thick_solid_with(
             },
             &|_| None,
             tol,
-        )?;
-        let moved = right_side_out(model, moved, tol)?;
+        )
+        .and_then(|moved| right_side_out(model, moved, tol));
+        let moved = match moved {
+            Err(refused @ ogeom_core::OgeomError::Construction(_))
+                if join == Join::Intersection =>
+            {
+                // A wall or step thinner than the shell: the kept faces'
+                // slabs build the walls, solid where the cavity vanishes.
+                return match crate::vanishing::thick_by_slabs(model, solid, removed, thickness, tol)
+                {
+                    Ok(Some(built)) => Ok(built),
+                    _ => Err(refused),
+                };
+            }
+            moved => moved?,
+        };
         // The arc join rounds the moved copy about every edge between two
         // moved faces that is convex on the growing side: a ball of the
         // wall's thickness touching both moved walls stands on the old edge.

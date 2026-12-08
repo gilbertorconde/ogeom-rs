@@ -23,6 +23,7 @@ pub mod sweep;
 pub mod thick;
 pub mod thread;
 pub mod unfold;
+mod vanishing;
 pub mod wire2d;
 
 pub use draft::{DraftOptions, apply_draft, apply_draft_with};
