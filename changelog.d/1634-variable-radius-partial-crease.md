@@ -1,0 +1,4 @@
+- **Added: a variable-radius round over one arc of a closed crease** (#1634).
+  - A radius law given for one arc of a crease that closes through other edges (one arc of a cut drum's rim, one arc of a boss's junction with a plate) used to be refused with "closes through". It now rounds that arc.
+  - The law stands over the arc, and the march runs on round the rest of the loop on a monotone return leg, so the band trimmed to the arc meets both faces tangent along its rails.
+  - Refused by name: an arc that spans none or all of its loop.

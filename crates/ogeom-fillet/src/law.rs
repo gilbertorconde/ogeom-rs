@@ -268,6 +268,45 @@ impl Profile {
         hermite(i, i + 1, self.at[i], self.at[i + 1] - self.at[i], s)
     }
 
+    /// This open law laid over the window `[0, span]` of a closed loop's
+    /// fractions and run on round the rest of the loop back to its start.
+    /// Over the window it is the law itself, piece for piece. Past it, one
+    /// level point stands a little in from each end of the window, close
+    /// enough that the radius there keeps above half the window's end
+    /// radius. Each piece from an end of the window to its level point
+    /// then runs one way without overshooting (its end slope is twice its
+    /// secant), and so does the piece between the two level points.
+    pub(crate) fn round_loop(&self, span: f64) -> Self {
+        let open = self.window(0.0, 1.0);
+        let mut at: Vec<f64> = open.at.iter().map(|s| s * span).collect();
+        let mut radius = open.radius.clone();
+        let mut slope: Vec<f64> = open.slope.iter().map(|m| m / span).collect();
+        let n = at.len();
+        let gap = 1.0 - span;
+        let reach = |r: f64, m: f64| {
+            if m == 0.0 {
+                gap / 3.0
+            } else {
+                (gap / 3.0).min(r / m.abs())
+            }
+        };
+        let (r_end, m_end) = (radius[n - 1], slope[n - 1]);
+        let (r_start, m_start) = (radius[0], slope[0]);
+        let (past_end, before_start) = (reach(r_end, m_end), reach(r_start, m_start));
+        at.push(span + past_end);
+        radius.push(m_end.mul_add(past_end / 2.0, r_end));
+        slope.push(0.0);
+        at.push(1.0 - before_start);
+        radius.push((-m_start).mul_add(before_start / 2.0, r_start));
+        slope.push(0.0);
+        Self {
+            at,
+            radius,
+            slope,
+            closed: true,
+        }
+    }
+
     /// The law over one stretch of its chain, `from` to `to` (the
     /// stretch's start and end by fraction, `to` below `from` where the
     /// stretch runs against the chain), read by the fraction of the

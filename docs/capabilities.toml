@@ -1727,7 +1727,11 @@ material refuses; in a chain the cut-off band's contacts are carried \
 past the face's side and checked against the other bands at every \
 station. A curved edge alone, and a closed loop of arcs of one curve \
 marched as one seat (a drum's rim beside a ring grooved into its cap), \
-are read so too, the law laid by arc length as the march lays it; and a \
+are read so too, the law laid by arc length as the march lays it; one \
+arc of a crease that closes through other edges (one arc of a cut \
+drum's rim, one arc of a boss's junction) takes the law over that arc \
+and runs on round the rest of the loop, the band trimmed to the arc; \
+and a \
 straight edge alone beside a narrow strip the ball takes off whole at \
 every radius of the law, as the constant round takes it off (its ball \
 off the edge's faces), the exact envelope over the seat between the \
@@ -1746,8 +1750,7 @@ law runs off a face beside the edge into the material (a step raised \
 beside a strip), or off a face beside an open chain of arcs of one \
 curve or an edge of a chain met in rounds, two bands overlapping across a face they share, any \
 other straight edge whose faces are not both planes (a drum's ruling \
-inside a chain among them), a law over one arc of a crease that closes through other \
-edges (the whole loop is given instead), and a ball at the law's largest radius that does not fit \
+inside a chain among them), and a ball at the law's largest radius that does not fit \
 the faces."""
 symbols = ["ogeom_fillet::BlendRequest", "ogeom_fillet::BlendSection", "ogeom_fillet::RadiusLaw"]
 tests = ["crates/ogeom-fillet/tests/fillet/variable.rs"]
