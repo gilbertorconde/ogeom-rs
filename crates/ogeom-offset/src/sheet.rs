@@ -47,7 +47,10 @@ use ogeom_topo::{Location, Model, Orientation, Shape, ShapeType};
 
 use crate::sweep::{PipeLaw, SpineStation, law_normals, spine_curve_of, station_frame};
 
+mod ends;
 mod guided;
+
+pub use ends::{LoftEnd, LoftEnds, make_loft_surface_with_ends};
 
 /// Knots closer than this, on the unit domain every section is restated
 /// over, are one knot.
