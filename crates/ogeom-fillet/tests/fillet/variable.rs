@@ -360,18 +360,31 @@ fn a_law_of_points_rounds_a_marched_seat_tangent_to_both_faces() {
     let seat = chain[0].clone();
 
     let law = RadiusLaw::Points(vec![(0.0, 0.5), (0.5, 1.0)]);
-    // One arc alone is a crease that closes through the other: its law
-    // would be read round the whole loop the march walks.
-    match BlendRequest::new()
+    // One arc alone is a crease that closes through the other: the law
+    // stands over that arc and the round runs on round the rest of the
+    // loop, so the band it leaves takes off more than the constant round
+    // of the law's least radius over that arc and less than its largest's.
+    let one = BlendRequest::new()
         .chain(
             chain[..1].iter().cloned(),
             BlendSection::RoundLaw(law.clone()),
         )
         .build(&mut model, &joined, T)
-    {
-        Err(e) => assert!(e.to_string().contains("closes through"), "{e}"),
-        Ok(_) => panic!("one arc of a closed crease took a law of its own"),
-    }
+        .unwrap();
+    valid(&model, &one.shape);
+    assert!(one.history.is_deleted(&seat));
+    let base = volume(&model, &joined, 1e-3);
+    let taken = base - volume(&model, &one.shape, 1e-3);
+    let mut constant = |r: f64| {
+        let s = BlendRequest::new()
+            .round([seat.clone()], r)
+            .build(&mut model, &joined, T)
+            .unwrap()
+            .shape;
+        base - volume(&model, &s, 1e-3)
+    };
+    let (least, most) = (constant(0.5), constant(1.0));
+    assert!(least < taken && taken < most, "{least} < {taken} < {most}");
     let rounded = BlendRequest::new()
         .chain(chain.iter().cloned(), BlendSection::RoundLaw(law.clone()))
         .build(&mut model, &joined, T)
@@ -2650,4 +2663,60 @@ fn variable_laws_and_conic_tools_build_valid_rounds_that_delete_their_edges() {
         .unwrap_err()
         .to_string();
     assert!(why.contains("a chain of no edges rounds nothing"), "{why}");
+}
+
+/// A boss stood on a plate meets it along a circle the boolean splits in
+/// arcs. A linear law over one arc rounds that arc and runs on round the
+/// rest of the junction, a concave crease, so the round adds more than the
+/// constant round of the law's least radius over the arc and less than
+/// its largest's.
+#[test]
+fn a_linear_law_rounds_one_arc_of_a_boss_s_junction() {
+    let mut model = Model::new();
+    let plate = ogeom_algo::make_box(&mut model, at(0.0, 0.0, 0.0), (6.0, 6.0, 1.0), T)
+        .unwrap()
+        .shape;
+    let boss = ogeom_algo::make_cylinder(&mut model, at(3.0, 3.0, 0.5), 1.0, 2.5, T)
+        .unwrap()
+        .shape;
+    let joined = ogeom_bool::fuse(&mut model, &plate, &boss, T)
+        .unwrap()
+        .shape;
+    let arcs: Vec<Shape> = explore_unique(&model, &joined, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            let (c, (lo, hi)) = ogeom_algo::placed_edge_curve(&model, e, T)
+                .unwrap()
+                .unwrap();
+            [lo, 0.5 * (lo + hi), hi].iter().all(|&t| {
+                let p = c.point_at(t, T).unwrap();
+                (p.z - 1.0).abs() < 1e-9 && ((p.x - 3.0).hypot(p.y - 3.0) - 1.0).abs() < 1e-9
+            })
+        })
+        .collect();
+    assert!(arcs.len() >= 2, "the junction is {} arcs", arcs.len());
+    let seat = arcs[0].clone();
+    let law = RadiusLaw::Linear {
+        start: 0.2,
+        end: 0.4,
+    };
+    let rounded = BlendRequest::new()
+        .chain([seat.clone()], BlendSection::RoundLaw(law))
+        .build(&mut model, &joined, T)
+        .unwrap();
+    valid(&model, &rounded.shape);
+    assert!(rounded.history.is_deleted(&seat));
+    let base = volume(&model, &joined, 1e-3);
+    let added = volume(&model, &rounded.shape, 1e-3) - base;
+    let mut constant = |r: f64| {
+        let s = BlendRequest::new()
+            .round([seat.clone()], r)
+            .build(&mut model, &joined, T)
+            .unwrap()
+            .shape;
+        volume(&model, &s, 1e-3) - base
+    };
+    let (least, most) = (constant(0.2), constant(0.4));
+    assert!(least < added && added < most, "{least} < {added} < {most}");
 }

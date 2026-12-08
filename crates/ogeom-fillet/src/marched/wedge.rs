@@ -226,16 +226,10 @@ fn marched_fillet_by(
     // reversed edge, its stored end; past the window the law holds level
     // at the end's radius, and the ball runs out at that one radius.
     // A law given over one arc of a crease that closes through others (a
-    // seat the boolean split at its hosts' seams) would be read round the
-    // whole loop the march walks; the loop is given whole instead.
-    if law.is_some_and(|profile| loops && !profile.closed()) {
-        ogeom_bail!(
-            Construction,
-            "a variable radius over one arc of a crease that closes through \
-             other edges is still owed; give the whole loop as the chain; see \
-             docs/CAPABILITIES.md, fillet.variable"
-        );
-    }
+    // seat the boolean split at its hosts' seams) is laid over the edge's
+    // window of the loop the march walks, and run on round the rest of the
+    // loop back to its start: the band is trimmed to the edge, so only the
+    // window shows.
     let along = match law {
         Some(profile) if !loops => {
             let ruler = crate::law::Ruler::new(steering.clone(), edge_range, false, tol)?;
@@ -259,7 +253,27 @@ fn marched_fillet_by(
             let at = ogeom_algo::project_on_curve(steering, start, 256, tol)?.parameter;
             let reversed = steering.d1_at(at, tol)?.dot(heading) < 0.0;
             let origin = ruler.fraction(at, tol)?.0;
-            let along = crate::law::RadiusAlong::new(profile.clone(), ruler, origin, reversed);
+            let laid = if profile.closed() {
+                profile.clone()
+            } else {
+                let finish = if edge.orientation() == Orientation::Reversed {
+                    stored.point_at(lo, tol)?
+                } else {
+                    stored.point_at(hi, tol)?
+                };
+                let at_finish = ogeom_algo::project_on_curve(steering, finish, 256, tol)?.parameter;
+                let end = ruler.fraction(at_finish, tol)?.0;
+                let span = if reversed { origin - end } else { end - origin }.rem_euclid(1.0);
+                if span <= tol.parametric() || span >= 1.0 - tol.parametric() {
+                    ogeom_bail!(
+                        Construction,
+                        "an open law over an edge that runs round its whole crease has \
+                         no start or end to hold; give its radii as a closed law"
+                    );
+                }
+                profile.round_loop(span)
+            };
+            let along = crate::law::RadiusAlong::new(laid, ruler, origin, reversed);
             Some(along)
         }
         None => None,
