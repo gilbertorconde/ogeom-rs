@@ -11,7 +11,7 @@ use ogeom::math::{Direction, Frame, Point, Vector};
 use ogeom::offset::make_thick_sheet;
 use ogeom::topo::{Model, Shape, ShapeType, explore_unique};
 
-const T: Tolerances = Tolerances::millimetres();
+pub(crate) const T: Tolerances = Tolerances::millimetres();
 
 /// A closed polygon of `n` corners round `(cx, cy)` at height 25, every
 /// other corner pulled in to 0.6 of the radius where `wobble` is set.
@@ -142,19 +142,17 @@ fn records(model: &Model, history: &History, roots: [&Shape; 2]) -> Vec<String> 
 }
 
 /// A union's volume, whether it checks valid, and its history's records.
-type Union = (f64, bool, Vec<String>);
+pub(crate) type Union = (f64, bool, Vec<String>);
 
-/// The boolean the seated fuse makes, a union where `thickness` is above
-/// zero and a cut below, and the one the general fuse makes, with how many
-/// were made without the general fuse.
-fn both_ways(
-    centres: &[(f64, f64)],
-    thickness: f64,
-    lift: f64,
-    pocket: bool,
+/// The boolean the seated fuse makes, a union where `fuse` is set and a
+/// cut otherwise, and the one the general fuse makes, with how many were
+/// made without the general fuse.
+pub(crate) fn seated_and_general(
+    mut model: Model,
+    a: &Shape,
+    b: &Shape,
+    fuse: bool,
 ) -> (Union, Union, ogeom_bool::work::Work) {
-    let mut model = Model::new();
-    let (a, b) = slabs_on_a_box(&mut model, centres, thickness, lift, pocket);
     let mut general = model.clone();
     let deflection = ogeom::mesh::Deflection::for_tolerances(T);
     let read = |model: &Model, built: &ogeom::algo::Built| {
@@ -165,21 +163,48 @@ fn both_ways(
             ogeom::algo::check(model, &built.shape, T)
                 .unwrap()
                 .is_valid(),
-            records(model, &built.history, [&a, &b]),
+            records(model, &built.history, [a, b]),
         )
     };
-    let seated_op = if thickness > 0.0 {
+    let seated_op = if fuse {
         ogeom_bool::fuse_seated
     } else {
         ogeom_bool::cut_seated
     };
-    let (seated, work) = ogeom_bool::work::counted(|| seated_op(&mut model, &a, &b, T));
-    let unseated = ogeom_bool::work::unseated(|| seated_op(&mut general, &a, &b, T));
+    let (seated, work) = ogeom_bool::work::counted(|| seated_op(&mut model, a, b, T));
+    let unseated = ogeom_bool::work::unseated(|| seated_op(&mut general, a, b, T));
     (
         read(&model, &seated.unwrap()),
         read(&general, &unseated.unwrap()),
         work,
     )
+}
+
+/// The same solid and history both ways: equal volumes, both valid, and
+/// every record the same.
+pub(crate) fn assert_same(seated: &Union, general: &Union) {
+    assert!(seated.1 && general.1);
+    assert!(
+        (seated.0 - general.0).abs() <= general.0 * 1e-12,
+        "{} against {}",
+        seated.0,
+        general.0
+    );
+    assert_eq!(seated.2, general.2);
+}
+
+/// [`seated_and_general`] on a box whose top holds slabs as
+/// [`slabs_on_a_box`] makes them, a union where `thickness` is above zero
+/// and a cut below.
+fn both_ways(
+    centres: &[(f64, f64)],
+    thickness: f64,
+    lift: f64,
+    pocket: bool,
+) -> (Union, Union, ogeom_bool::work::Work) {
+    let mut model = Model::new();
+    let (a, b) = slabs_on_a_box(&mut model, centres, thickness, lift, pocket);
+    seated_and_general(model, &a, &b, thickness > 0.0)
 }
 
 /// Two slabs on a box's top, one holding a hole down to the box, fuse
@@ -189,14 +214,7 @@ fn both_ways(
 fn slabs_on_pieces_of_a_planar_face_fuse_as_the_general_fuse_does() {
     let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], 1.0, 0.0, false);
     assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
-    assert!(seated.1 && general.1);
-    assert!(
-        (seated.0 - general.0).abs() <= general.0 * 1e-12,
-        "{} against {}",
-        seated.0,
-        general.0
-    );
-    assert_eq!(seated.2, general.2);
+    assert_same(&seated, &general);
 }
 
 /// A slab reaching the box's side, so the face it stands on shares a vertex
@@ -218,14 +236,7 @@ fn slabs_touching_another_face_or_off_their_face_take_the_general_fuse() {
 fn slabs_sunk_from_pieces_of_a_planar_face_cut_as_the_general_cut_does() {
     let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], -1.0, 0.0, false);
     assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
-    assert!(seated.1 && general.1);
-    assert!(
-        (seated.0 - general.0).abs() <= general.0 * 1e-12,
-        "{} against {}",
-        seated.0,
-        general.0
-    );
-    assert_eq!(seated.2, general.2);
+    assert_same(&seated, &general);
 }
 
 /// A slab sunk deeper than the ceiling of a pocket under it, a slab sunk

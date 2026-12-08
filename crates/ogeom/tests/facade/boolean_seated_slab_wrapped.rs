@@ -1,0 +1,208 @@
+//! Slabs thickened from pieces of a drum's wall, the pieces cut along
+//! curves wrapped onto it, and fused back on to the drum or sunk into it
+//! and cut away, are fused or cut by taking out the faces they cover,
+//! without the general fuse, to the solid and history the general fuse
+//! gives. Slabs on a cone's wall take the general fuse.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+
+use ogeom::algo::{SheetMethod, SheetPlacement, SurfaceSheet, copied, make_cone, make_cylinder};
+use ogeom::geom::{Line2d, PlanarCurve, SurfaceGeometry};
+use ogeom::heal::{Projection, SplitOptions, split_face_with};
+use ogeom::math::{Direction, Frame, Point, Point2};
+use ogeom::offset::make_thick_sheet;
+use ogeom::topo::{Model, NodeData, Shape, ShapeType, explore_unique};
+
+use super::boolean_seated_slab::{T, Union, assert_same, seated_and_general};
+
+/// A closed polygon of 16 corners of radius `r` round `(cx, cy)` on the
+/// sheet, every other corner pulled in to 0.6 of the radius, or a hexagon
+/// where `hexagon` is set.
+fn blob(cx: f64, cy: f64, r: f64, hexagon: bool) -> Vec<Point2> {
+    let n = if hexagon { 6 } else { 16 };
+    (0..n)
+        .map(|i| {
+            let a = core::f64::consts::TAU * f64::from(i) / f64::from(n);
+            let rr = if !hexagon && i % 2 == 1 { r * 0.6 } else { r };
+            Point2::new(cx + rr * a.cos(), cy + rr * a.sin())
+        })
+        .collect()
+}
+
+/// The wall slabs stand on: a drum of radius 20, with a bore of radius
+/// `bore` through it where one is given, or a cone from radius 25 to 15.
+#[derive(Clone, Copy)]
+enum Wall {
+    Drum { bore: Option<f64> },
+    Cone,
+}
+
+/// A solid 40 tall about `z` whose wall `wall` says, the wall split along
+/// a 16-gon of radius 2.5 round each of `centres` (the first holding a
+/// hexagon) laid on a sheet along the wall's parallels from
+/// `(0, -20, 20)`, its `x` round the wall and its `y` up it; and the
+/// pieces inside the polygons (outside the hexagon) thickened by
+/// `thickness` from their copies, out of the solid where it is above zero
+/// and into it below. The solid and the slabs.
+fn wrapped_slabs(
+    model: &mut Model,
+    wall: Wall,
+    centres: &[(f64, f64)],
+    thickness: f64,
+) -> (Shape, Shape) {
+    let mut solid = match wall {
+        Wall::Drum { .. } => {
+            make_cylinder(model, Frame::WORLD, 20.0, 40.0, T)
+                .unwrap()
+                .shape
+        }
+        Wall::Cone => {
+            make_cone(model, Frame::WORLD, 25.0, 15.0, 40.0, T)
+                .unwrap()
+                .shape
+        }
+    };
+    if let Wall::Drum { bore: Some(bore) } = wall {
+        let at = Frame::new(Point::new(0.0, 0.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+        let hole = make_cylinder(model, at, bore, 42.0, T).unwrap().shape;
+        solid = ogeom::boolean::cut(model, &solid, &hole, T).unwrap().shape;
+    }
+    let face = explore_unique(model, &solid, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            let Some(NodeData::Face(d)) = model.node(f).map(|n| n.data()) else {
+                return false;
+            };
+            match model.geometry().surface(d.surface) {
+                Some(SurfaceGeometry::Cylinder(c)) => c.cylinder().radius() == 20.0,
+                Some(SurfaceGeometry::Cone(_)) => true,
+                _ => false,
+            }
+        })
+        .unwrap();
+    let sheet = SurfaceSheet::new(
+        model,
+        &face,
+        &SheetPlacement {
+            at: Point::new(0.0, -20.0, 20.0),
+            x_direction: Direction::X,
+            method: SheetMethod::Parallels,
+        },
+        30.0,
+        T,
+    )
+    .unwrap();
+    let ring = |model: &mut Model, corners: &[Point2]| {
+        let mut edges = Vec::new();
+        for (i, &from) in corners.iter().enumerate() {
+            let to = corners[(i + 1) % corners.len()];
+            let side = PlanarCurve::Line(Line2d::segment(from, to, T).unwrap());
+            edges.extend(
+                sheet
+                    .chart_edges(model, &side, (0.0, from.distance(to)), 1e-4)
+                    .unwrap(),
+            );
+        }
+        model.add_compound(&edges).unwrap()
+    };
+    let (mut wires, mut groups) = (Vec::new(), Vec::new());
+    for (k, &(cx, cy)) in centres.iter().enumerate() {
+        let outer = wires.len();
+        wires.push(ring(model, &blob(cx, cy, 2.5, false)));
+        let hole = (k == 0).then(|| {
+            wires.push(ring(model, &blob(cx, cy, 0.8, true)));
+            wires.len() - 1
+        });
+        groups.push((outer, hole));
+    }
+    let split = split_face_with(
+        model,
+        &solid,
+        &face,
+        &wires,
+        Projection::OnFace,
+        SplitOptions { skip_misses: true },
+        T,
+    )
+    .unwrap();
+    let mut slabs = Vec::new();
+    for piece in &split.pieces {
+        let covered = groups.iter().any(|(o, h)| {
+            piece.inside_of.contains(o) && !h.is_some_and(|h| piece.inside_of.contains(&h))
+        });
+        if covered {
+            let sheet = copied(model, &piece.piece).unwrap().shape;
+            slabs.push(
+                make_thick_sheet(model, &sheet, thickness, false, T)
+                    .unwrap()
+                    .shape,
+            );
+        }
+    }
+    let tool = model.add_compound(&slabs).unwrap();
+    (split.built.shape, tool)
+}
+
+/// [`seated_and_general`] on the slabs [`wrapped_slabs`] makes, a union
+/// where `thickness` is above zero and a cut below.
+fn both_ways(
+    wall: Wall,
+    centres: &[(f64, f64)],
+    thickness: f64,
+) -> (Union, Union, ogeom_bool::work::Work) {
+    let mut model = Model::new();
+    let (a, b) = wrapped_slabs(&mut model, wall, centres, thickness);
+    seated_and_general(model, &a, &b, thickness > 0.0)
+}
+
+/// Two slabs on a drum's wall, one holding a hole down to the drum, fuse
+/// standing on it and cut sunk into it without the general fuse gathering
+/// a face, to the volume, validity and history the general boolean gives;
+/// and so do two slabs sunk into a tube's wall either side of the sheet's
+/// middle, whose boxes the bore's takes in, so only its radius keeps it
+/// clear of them.
+#[test]
+fn slabs_on_pieces_of_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
+    let drum = Wall::Drum { bore: None };
+    let pair = [(-4.0, 0.0), (4.0, 0.0)];
+    let (seated, general, work) = both_ways(drum, &pair, 1.0);
+    assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+    let (seated, general, work) = both_ways(drum, &pair, -1.0);
+    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+    let tube = Wall::Drum { bore: Some(18.0) };
+    let (seated, general, work) = both_ways(tube, &[(-14.0, 0.0), (14.0, 0.0)], -1.0);
+    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+}
+
+/// A slab whose piece reaches within 1e-7 of the drum's rim, a slab sunk
+/// past a tube's bore, and a slab on a cone's wall are left to the general
+/// boolean.
+#[test]
+fn slabs_at_a_rim_past_a_bore_or_on_a_cone_take_the_general_boolean() {
+    let (_, _, work) = both_ways(Wall::Drum { bore: None }, &[(0.0, 17.5 - 1e-7)], 1.0);
+    assert_eq!(work.seated_fills, 0);
+    let (_, _, work) = both_ways(Wall::Drum { bore: Some(19.2) }, &[(0.0, 0.0)], -1.0);
+    assert_eq!(work.seated_cuts, 0);
+    let (_, _, work) = both_ways(Wall::Cone, &[(0.0, 0.0)], 1.0);
+    assert_eq!(work.seated_fills, 0);
+}
+
+/// Fourteen slabs on a drum of radius 20, in two rows of seven, fuse and
+/// cut without the general fuse, to the solid and history it gives.
+#[test]
+#[ignore = "heavy: runs the general fuse and cut on fourteen slabs, about 5 s"]
+fn fourteen_slabs_on_a_drum_s_wall_fuse_and_cut_as_the_general_boolean_does() {
+    let centres: Vec<(f64, f64)> = (0..7)
+        .flat_map(|i| [-3.0, 3.0].map(|y| (6.0f64.mul_add(f64::from(i), -18.0), y)))
+        .collect();
+    let drum = Wall::Drum { bore: None };
+    let (seated, general, work) = both_ways(drum, &centres, 1.0);
+    assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+    let (seated, general, work) = both_ways(drum, &centres, -1.0);
+    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+}

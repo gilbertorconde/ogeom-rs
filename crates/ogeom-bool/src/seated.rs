@@ -3,7 +3,7 @@
 //! module trims straight bands, straight bands cut back where they run
 //! into a blend of the solid as [`junction`] reads them, and pieces of rims
 //! as [`sector`] reads them; [`ring`] trims whole rims. [`slab`] takes out
-//! the planar faces that slabs stand on or are sunk from.
+//! the planar and cylindrical faces that slabs stand on or are sunk from.
 //!
 //! A straight blend's wedge is bounded by planar seats (its legs along the
 //! two faces it rounds, its caps) and by the blend, a strip of a cylinder
