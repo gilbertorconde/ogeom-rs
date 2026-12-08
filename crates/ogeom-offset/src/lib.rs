@@ -20,6 +20,7 @@ pub mod project;
 pub mod shape;
 pub mod sheet;
 pub mod sweep;
+pub mod text;
 pub mod thick;
 pub mod thread;
 pub mod unfold;
@@ -50,6 +51,7 @@ pub use sweep::{
     make_pipe_shell_with, make_pipe_skinned, make_revolution, make_revolution_until,
     place_on_spine,
 };
+pub use text::make_text_faces;
 pub use thick::{make_thick_sheet, make_thick_sheet_sided, offset_sheet};
 pub use thread::{ThreadForm, make_thread};
 pub use unfold::{Unfolded, UnfoldedBend, unfold_sheet};

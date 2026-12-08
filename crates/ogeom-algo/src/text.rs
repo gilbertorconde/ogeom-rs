@@ -279,7 +279,8 @@ fn glyph_of(c: char) -> Option<Glyph> {
 /// Build `text` as engraved wires in the `xy` plane of `frame`, `height`
 /// tall at the capitals, reading along `x`.
 ///
-/// The result is a compound of open wires, one per stroke, with history
+/// The result is a compound of wires, one per stroke, closed where the
+/// stroke returns to its start and open otherwise, with history
 /// generating each from nothing. A space advances; any other character the
 /// font does not carry refuses by name.
 ///
@@ -320,10 +321,17 @@ pub fn make_text(
             if stroke.len() < 2 {
                 continue;
             }
-            let vertices: Vec<Shape> = stroke
+            // A stroke returning to its start (an O, a loop of a B, the
+            // dot) closes on its first vertex.
+            let closed = stroke.first() == stroke.last();
+            let mut vertices: Vec<Shape> = stroke
                 .iter()
+                .take(stroke.len() - usize::from(closed))
                 .map(|(x, y)| make_vertex(model, place(pen, *x, *y)).shape)
                 .collect();
+            if closed {
+                vertices.push(vertices[0].clone());
+            }
             let mut edges = Vec::with_capacity(stroke.len() - 1);
             for i in 0..stroke.len() - 1 {
                 let a = place(pen, stroke[i].0, stroke[i].1);
