@@ -4,6 +4,7 @@
 mod dxf;
 mod hostile_input;
 mod iges_construction;
+mod occurrence_colour;
 mod sheet_export;
 mod step_colour;
 mod step_construction;

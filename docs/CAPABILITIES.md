@@ -104,7 +104,7 @@ edge to grow to, and a gap the recovered edges do not bridge.
 
 ### ogeom-doc
 
-- **doc.appearance**: Colours, layers, materials and textures, per shape and per sub-shape, with inheritance resolved · `covered`
+- **doc.appearance**: Colours, layers, materials and textures, per shape, per sub-shape and per assembly occurrence, with inheritance resolved · `covered`
 - **doc.colour-values**: Colour values and their names · `covered`
 - **doc.pmi**: Semantic PMI: dimensions, tolerances with datum reference frames and material modifiers, datums, datum targets, and their presentation · `covered`
 - **doc.product-structure**: Products, occurrences and instances with placements: the assembly tree · `covered`
@@ -380,4 +380,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: e1584e52dc2fbe5d -->
+<!-- ledger-checksum: 2e9532f99fa8836c -->
