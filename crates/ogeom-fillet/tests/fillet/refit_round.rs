@@ -196,6 +196,57 @@ fn a_ball_a_hair_wider_than_a_bore_s_rim_round_takes_it_off_again() {
     );
 }
 
+/// A drum of radius 2.9122 and height 3.0275 on a leaning axis, its top
+/// rim rounded 0.49323; then the wall and the top blended with a ball
+/// about a thousandth wider. The sharp rim leaves the world-aligned box
+/// of the round on such an axis. The solid is the sharp drum less the
+/// spandrel of the new radius turned about the axis (Pappus).
+#[test]
+fn a_ball_a_hair_wider_than_a_leaning_drum_s_rim_round_takes_it_off_again() {
+    let (radius, height) = (2.912_2, 3.027_5);
+    let (rho, r) = (0.493_234_045_684_319_5, 0.493_759_809_887_238_2);
+    let mut m = Model::new();
+    let axis = Direction::new(Vector::new(-0.711_276, 0.042_732, -0.701_613), T).unwrap();
+    let across = Direction::new(Vector::new(0.0, -0.998_150, -0.060_793), T).unwrap();
+    let frame = Frame::new(
+        Point::new(-1.859_853, -2.917_540, -2.766_907),
+        axis,
+        across,
+        T,
+    )
+    .unwrap();
+    let sharp = ogeom_algo::make_cylinder(&mut m, frame, radius, height, T)
+        .unwrap()
+        .shape;
+    let sharp_volume = volume(&m, &sharp);
+    let (o, z) = (frame.origin(), frame.z().vector());
+    let side = frame.x().vector() * 0.6 + frame.y().vector() * 0.8;
+    let on_wall = o + z * (height / 2.0) + side * radius;
+    let on_top = o + z * height + side * (radius / 2.0);
+    let wall = face_at(&m, &sharp, SurfaceKind::Cylinder, on_wall);
+    let top = face_at(&m, &sharp, SurfaceKind::Plane, on_top);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(shared(&m, &wall, &top), rho)
+        .build(&mut m, &sharp, T)
+        .unwrap()
+        .shape;
+    let wall = face_at(&m, &rounded, SurfaceKind::Cylinder, on_wall);
+    let top = face_at(&m, &rounded, SurfaceKind::Plane, on_top);
+
+    let blended = ogeom_fillet::blend_faces(&mut m, &rounded, &wall, &top, r, T).unwrap();
+
+    assert!(ogeom_algo::check(&m, &blended.shape, T).unwrap().is_valid());
+    let (area, out) = spandrel(r);
+    let want = sharp_volume - area * TAU * (radius - out);
+    let (old_area, old_out) = spandrel(rho);
+    let old = sharp_volume - old_area * TAU * (radius - old_out);
+    let got = volume(&m, &blended.shape);
+    assert!(
+        (got - want).abs() < 1e-4,
+        "{got} against {want} (the old round's {old})"
+    );
+}
+
 /// The same bore's rim round asked of a ball a thousandth narrower: the
 /// smaller ball touches the wall and the top only where the round took
 /// them away, and the blend says so by name.
