@@ -1,3 +1,0 @@
-- **Fixed: a box rounded in two requests could not be shelled or offset** (#1652).
-  - Upright edges rounded at R, then the bottom loop at r in a later call: `make_thick_solid` and `offset_shape` refused with "the moved faces meet along nothing circular where a circle was".
-  - There the bottom round meets the earlier round's torus tangentially along a circle. The moved pair still touches along that circle's parallel, but no transversal intersection reports a tangent contact. The offset now finds that circle from the edge's own points carried onto the moved supports, and checks it on both.

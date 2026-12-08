@@ -1,4 +1,0 @@
-- **Fixed: a later round over a loop of earlier rounds refused past half their radius** (#1650).
-  - A box's upright edges rounded at R, then its bottom loop rounded at r in a second call, refused for every r above R/2 (r4 then 2.5, r10 then 6).
-  - Over each earlier round's arc, the ball sweeps a torus whose tube is wider than its spine once r > R/2. The band the ball rolls stays on the tube's outer side, clear of where the torus folds over itself, so it is now built. A rim whose band would reach the fold is still handed on.
-  - r equal to R (the torus shrunk to a sphere) is still refused.

@@ -1,4 +1,0 @@
-- **Added: draft carried along tangent edges** (#1603).
-  - `apply_draft_with` takes `DraftOptions`; with tangent propagation (the default) a picked wall drafts together with every face it reaches across tangent edges, so the rounds between drafted walls turn into cones with them. Planar faces square to the pull stop the walk.
-  - `tangent_faces` and `tangent_faces_with` return the faces of a solid reached from a selection across edges where the two faces meet tangent.
-  - `apply_draft` refuses by name a selection that leaves a face undrafted beside a drafted face it meets tangent, where it failed before with a vertex mismatch from the rebuild.

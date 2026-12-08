@@ -1,5 +1,0 @@
-- **Added: colours on one occurrence in an assembly** (#1635).
-  - `Instance::colour` and `Document::set_instance_colour(assembly, index, colour)` colour one use of a product over the product's own colours. `Occurrence::colour` is the deepest instance colour on the occurrence's path, and `Document::resolved_occurrence_colour` resolves a sub-shape's colour in one occurrence.
-  - STEP writes an instance colour as a context-dependent overriding style over each item of the parts under the instance, in the context of the instance's representation relationship, and reads it back onto the instance. An overriding style whose context names several usages goes on the last of them.
-  - The native format keeps instance colours.
-  - `Instance` and `Occurrence` each gain a field, so code building them by struct literal needs it added.
