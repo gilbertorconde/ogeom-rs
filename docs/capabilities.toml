@@ -2533,6 +2533,16 @@ tests = [
 ]
 
 [[capability]]
+id = "offset.sheet-unfold"
+title = "Unfolding a bent sheet (planar flanges, cylindrical bends, one thickness) to its flat pattern with a K-factor"
+crate = "ogeom-offset"
+verdict = "covered"
+symbols = [
+    "ogeom_offset::unfold_sheet", "ogeom_offset::Unfolded", "ogeom_offset::UnfoldedBend",
+]
+tests = ["crates/ogeom-offset/tests/offset/unfold.rs"]
+
+[[capability]]
 id = "offset.wire-offset"
 title = "Offsetting planar wires, with the join styles"
 crate = "ogeom-offset"
