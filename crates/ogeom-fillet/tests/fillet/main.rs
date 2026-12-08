@@ -71,6 +71,7 @@ mod leaning_end;
 mod limit_chamfers;
 mod limit_overflow;
 mod loop_arcs;
+mod loop_over_rounds;
 mod marched_blend;
 mod marched_fillet;
 mod mixed_vertex;
