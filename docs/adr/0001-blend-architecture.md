@@ -6521,6 +6521,72 @@ square ends the bored reference matches the square part's.
 - A boss on the drum under the contact is refused, not built.
 - Each test holds the error within 1e-9 plus the bound.
 
+### Amendment: a signed corner beside a concave edge left sharp (#1625)
+
+Question 6 settled a convex and a concave round sharing a face at a vertex
+of three faces, the third edge left sharp, as one patch between the two
+strips' natural ends. Only a convex sharp edge was built (the L-bracket's
+upright front edge); a concave one (a block standing on a plate, its
+vertical edge and one foot rounded, the other foot left sharp) was refused
+by name.
+
+**Survey.** The permissively licensed fillet code read for question 6
+[14] builds this corner, whatever the sharp edge's convexity, as one
+three-sided patch: one round's rail ends on the sharp edge, the other's on
+the sharp edge's line carried past the vertex, and the patch's third side
+runs along that line through the vertex, on the face carrying the line.
+Its port fixes which round takes which role: beside a convex sharp edge
+the concave round's rail crosses the edge, beside a concave one the convex
+round's does ("the corner patch's boundary ran off to the far side of the
+boss" before). The vertex-blending papers [5, 6, 7] treat mixed corners
+next to an unblended edge only as setback patches, which question 2 keeps
+opt-in.
+
+**Rule.**
+
+- The corner closes on the signed patch of question 6 for either
+  convexity of the sharp edge. Each face's setback corner already says
+  which role a round takes: beside a concave sharp edge the convex round's
+  other face has its corner on the sharp edge past the vertex, and the
+  concave round's other face (the carrier) has its corner on the line
+  carried back past the vertex. The patch's sides are the convex strip's
+  end, the sharp line from the convex face's corner to the vertex
+  (tangent to that face), on to the carrier's corner (tangent to the
+  carrier), and the concave strip's end. The sharp edge stays sharp up to
+  the vertex.
+- A patch that misses the bands' fit target there is refused by name as a
+  convex and a concave round beside a concave edge left sharp.
+- The request check (`setback::signed_corners`) no longer refuses the
+  sharp edge's convexity: where the planar engine does not build such a
+  request, what is named is what does not fit (a setback across a face
+  too short, bands overlapping, a round of a kind not built).
+- A conic round beside a concave sharp edge still declines.
+
+**Oracle** (`tests/fillet/mixed_vertex.rs`). A plate 20 x 20 x 5 and a
+block 6 x 6 x 10 on it, its vertical edge rounded `rv` and one foot `rf`,
+the other foot left sharp, at (1, 1), (1.5, 1) and (1, 1.5), both request
+orders. Independent of the construction:
+
+- valid, and the same solid to the bit in either order;
+- every mesh point within 6 of the corner lies within the plate, the
+  block and the foot round's fill (the region of question 7), and
+  outside what certainly stays: the plate below its top and the block
+  farther than `rv` from both sides at the corner, each within 2e-4;
+- the patches tangent to their neighbours within 2e-4 rad but along the
+  sharp foot;
+- the volume moved within the two rounds' prisms, `(1 - pi/4)` times
+  `6 rf^2 - 10 rv^2`, less `(pi/4) rv^2 rf + (1 - pi/4) rf^2 rv`, plus
+  `(1 - pi/4) rv^2 rf`: what the corner cell between the two rounds'
+  reach can lose or keep.
+
+**Blend scorecard, seeds 1 to 20.** Of the 26 `blend/boxes` cases refused
+for a concave edge left sharp, 12 build. 3 more meet the corner and miss
+the fit target: the patch stands 2e-3 rad off the concave strip at one
+spot. The other 11 never reach it, because the planar engine declines a
+face set back past one of its sides, or a contact off its face, on boxes
+leaning far from square; they are named by what does not fit. No case
+changed for the worse.
+
 ## 12. Acceptance corpus
 
 From #902:
@@ -6722,7 +6788,8 @@ tangent to both, never left stepped or cut square.
 **Rule:** the two strips end at their natural ends and **one G1 patch**
 closes the corner between them, bounded by both ends and the sharp edge's
 faces' setback curves, as SMLib builds it. It is proved against the
-material set out under question 7.
+material set out under question 7. The sharp edge may be convex or
+concave (amendment "a signed corner beside a concave edge left sharp").
 
 ### Question 7: mixed convexity where three or more rounds meet (saddle corners)
 

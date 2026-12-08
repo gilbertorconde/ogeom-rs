@@ -415,14 +415,6 @@ pub(crate) fn assemble(
                         } else if let Some(corner) =
                             signed_at(&sections, &here, &round, corners, v, planar, reach)
                         {
-                            let sharp = here.iter().find(|s| s.edge == corner.sharp);
-                            if sharp.is_some_and(|s| !s.convex) {
-                                ogeom_core::ogeom_bail!(
-                                    Construction,
-                                    "a convex and a concave round beside a sharp edge close only where \
-                                     an edge the request leaves sharp is convex"
-                                );
-                            }
                             signed.insert(v, corner);
                             if round.iter().any(|f| consumed[*f]) {
                                 return Ok(None);
@@ -1927,10 +1919,16 @@ pub(crate) fn assemble(
         }
         let patch = crate::round::transfinite::corner_patch(model, &sides, tol)?;
         if !(patch.gap <= fit && patch.angle <= fit) {
+            let beside = if corner.sharp_convex {
+                "a signed corner's patch"
+            } else {
+                "a convex and a concave round beside a concave edge left sharp close on a patch \
+                 that"
+            };
             ogeom_core::ogeom_bail!(
                 Construction,
-                "a signed corner's patch misses the bands' fit target: {:.1e} off its sides, \
-                 {:.1e} rad off their tangent planes",
+                "{beside} misses the bands' fit target: {:.1e} off its sides, {:.1e} rad off \
+                 their tangent planes",
                 patch.gap,
                 patch.angle
             );
