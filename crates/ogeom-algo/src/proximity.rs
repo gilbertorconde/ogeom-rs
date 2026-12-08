@@ -279,8 +279,10 @@ impl Elements {
     ///
     /// Each element is held by the convex hull of a few points: a vertex by
     /// itself, a B-spline curve or patch by its control net, a line by its
-    /// ends, a plane by its corners, any other curve by the corners of its
-    /// bound. Two hulls are apart where their boxes are, or where their
+    /// ends, a plane by its corners, a cylinder or cone by the triangles
+    /// about its arcs, a curve drawn on a plane, cylinder or cone by that
+    /// surface's hull over its pcurve's chart rectangle, any other curve by
+    /// the corners of its bound. Two hulls are apart where their boxes are, or where their
     /// shadows on one axis are (a patch's normal, or the line between the
     /// pieces with a curve's chord taken out). Pairs not yet apart are
     /// refined by halving the larger piece, until every pair is apart or a
@@ -348,6 +350,12 @@ enum Piece<'a> {
     Arc(&'a Curve, (f64, f64)),
     /// A B-spline patch in its face's frame, held by its control net.
     Patch(Box<ogeom_geom::BSplineSurface>, &'a Transform),
+    /// A stretch of a curve drawn on a plane, a cylinder or a cone, held
+    /// by its chart run's rectangle carried onto the surface.
+    Chart(&'a SurfaceGeometry, ChartRun),
+    /// A cylinder or a cone over a parameter rectangle, held by the
+    /// triangles about its arcs at the rectangle's two heights.
+    Round(&'a SurfaceGeometry, (f64, f64), (f64, f64), &'a Transform),
     /// A plane over a parameter rectangle, held by its corners.
     Flat(
         &'a ogeom_geom::PlaneSurface,
@@ -355,6 +363,159 @@ enum Piece<'a> {
         (f64, f64),
         &'a Transform,
     ),
+}
+
+/// A stretch of a pcurve whose chart rectangle is known: a segment is the
+/// rectangle of its ends, and a B-spline with positive weights stays in
+/// the hull of its control points, so in their rectangle.
+enum ChartRun {
+    Segment(Point2, Point2),
+    Spline(Box<ogeom_math::bspline::Spline<ogeom_math::Weighted<Point2>>>),
+}
+
+/// A chart rectangle as its `u` and `v` ranges, with the two ends of the
+/// run it holds.
+type ChartRectangle = ((f64, f64), (f64, f64), Point2, Point2);
+
+impl ChartRun {
+    /// The run of `pcurve` over `range`; `None` for a kind whose rectangle
+    /// this does not know.
+    fn of(pcurve: &ogeom_geom::PlanarCurve, range: (f64, f64), tol: Tolerances) -> Option<Self> {
+        use ogeom_geom::{Curve2d as _, PlanarCurve};
+        match pcurve {
+            PlanarCurve::Line(_) => Some(Self::Segment(
+                pcurve.point_at(range.0, tol).ok()?,
+                pcurve.point_at(range.1, tol).ok()?,
+            )),
+            PlanarCurve::BSpline(spline) => {
+                let knots = spline.knots();
+                let (a, b) = knots.domain();
+                let eps = tol.parametric();
+                if range.0 < a - eps || range.1 > b + eps || range.1 <= range.0 + eps {
+                    return None;
+                }
+                let mut piece = (knots.clone(), spline.control_points().to_vec());
+                if range.0 > a + eps {
+                    piece = ogeom_math::bspline::split(&piece.0, &piece.1, range.0, tol)
+                        .ok()?
+                        .1;
+                }
+                if range.1 < b - eps {
+                    piece = ogeom_math::bspline::split(&piece.0, &piece.1, range.1, tol)
+                        .ok()?
+                        .0;
+                }
+                Some(Self::Spline(Box::new(piece)))
+            }
+            PlanarCurve::Trimmed(trimmed) if !trimmed.is_reversed() => {
+                Self::of(trimmed.basis(), range, tol)
+            }
+            _ => None,
+        }
+    }
+
+    /// The chart rectangle holding the run, and the run's two ends.
+    fn rectangle(&self) -> Option<ChartRectangle> {
+        let (points, ends): (Vec<Point2>, _) = match self {
+            Self::Segment(a, b) => (vec![*a, *b], (*a, *b)),
+            Self::Spline(piece) => {
+                // A weight not above zero leaves the hull property behind.
+                if piece.1.iter().any(|w| w.weight.is_nan() || w.weight <= 0.0) {
+                    return None;
+                }
+                let first = piece.1.first()?.point();
+                let last = piece.1.last()?.point();
+                (piece.1.iter().map(|w| w.point()).collect(), (first, last))
+            }
+        };
+        let mut u = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut v = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in &points {
+            u = (u.0.min(p.x), u.1.max(p.x));
+            v = (v.0.min(p.y), v.1.max(p.y));
+        }
+        Some((u, v, ends.0, ends.1))
+    }
+
+    /// The run cut in two halves of its parameter.
+    fn halves(&self, tol: Tolerances) -> Option<(Self, Self)> {
+        match self {
+            Self::Segment(a, b) => {
+                let m = Point2::new(f64::midpoint(a.x, b.x), f64::midpoint(a.y, b.y));
+                Some((Self::Segment(*a, m), Self::Segment(m, *b)))
+            }
+            Self::Spline(piece) => {
+                let (a, b) = piece.0.domain();
+                let (left, right) =
+                    ogeom_math::bspline::split(&piece.0, &piece.1, f64::midpoint(a, b), tol)
+                        .ok()?;
+                Some((Self::Spline(Box::new(left)), Self::Spline(Box::new(right))))
+            }
+        }
+    }
+}
+
+/// Points whose hull holds `surface` over the chart rectangle `u` by `v`:
+/// a plane's four corners; on a cylinder or a cone, for each of the two
+/// heights, the triangle about each quarter turn of the angle that holds
+/// its arc (the arc's ends and where its end tangents meet). At a fixed
+/// height a cylinder's or cone's points are a circle round the axis whose
+/// radius runs affinely with the height, so every point of the patch is a
+/// mix of a point of the triangles at the two heights, weighted as the
+/// height runs between them. `None` for any other surface, or an angle
+/// run past two turns, which bounds the work a hull asks for.
+fn surface_hull(
+    surface: &SurfaceGeometry,
+    u: (f64, f64),
+    v: (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<Point>> {
+    use ogeom_geom::Surface as _;
+    let at = |a: f64, b: f64| surface.point_at(a, b, tol).ok();
+    let axis = match surface {
+        SurfaceGeometry::Plane(_) => {
+            return Some(vec![
+                at(u.0, v.0)?,
+                at(u.1, v.0)?,
+                at(u.0, v.1)?,
+                at(u.1, v.1)?,
+            ]);
+        }
+        SurfaceGeometry::Cylinder(c) => c.cylinder().axis(),
+        SurfaceGeometry::Cone(c) => c.cone().axis(),
+        _ => return None,
+    };
+    let turn = u.1 - u.0;
+    if turn > 2.0 * core::f64::consts::TAU {
+        return None;
+    }
+    let quarter = core::f64::consts::FRAC_PI_2;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "at most eight quarter turns, checked above"
+    )]
+    let steps = ((turn / quarter).ceil() as usize).max(1);
+    #[allow(clippy::cast_precision_loss, reason = "at most eight steps")]
+    let step = turn / steps as f64;
+    let reach = 1.0 / (0.5 * step).cos();
+    let dir = axis.direction.vector();
+    let mut hull = Vec::with_capacity(6 * steps);
+    for height in [v.0, v.1] {
+        for k in 0..steps {
+            #[allow(clippy::cast_precision_loss, reason = "at most eight steps")]
+            let (a, b) = (
+                step.mul_add(k as f64, u.0),
+                step.mul_add((k + 1) as f64, u.0),
+            );
+            let mid = at(f64::midpoint(a, b), height)?;
+            let centre = axis.location + dir * (mid - axis.location).dot(dir);
+            hull.push(at(a, height)?);
+            hull.push(at(b, height)?);
+            hull.push(centre + (mid - centre) * reach);
+        }
+    }
+    Some(hull)
 }
 
 struct Node<'a> {
@@ -494,7 +655,9 @@ fn curve_piece(curve: &Curve, tol: Tolerances) -> Option<Piece<'_>> {
             Some(Piece::Spline(Box::new(spline.clone())))
         }
         Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) => Some(Piece::Arc(curve, range)),
+        Curve::OnSurface(drawn) => chart_piece(drawn, range, tol).or_else(whole),
         Curve::Trimmed(trimmed) if !trimmed.is_reversed() => match trimmed.basis() {
+            Curve::OnSurface(drawn) => chart_piece(drawn, range, tol).or_else(whole),
             Curve::BSpline(spline) => spline
                 .segment(range, tol)
                 .map_or_else(|_| whole(), |piece| Some(Piece::Spline(Box::new(piece)))),
@@ -505,6 +668,20 @@ fn curve_piece(curve: &Curve, tol: Tolerances) -> Option<Piece<'_>> {
         },
         _ => whole(),
     }
+}
+
+/// A stretch of a curve on a surface as a piece, where the surface's patch
+/// over a chart rectangle has a known hull and the pcurve's run a known
+/// rectangle.
+fn chart_piece<'a>(
+    drawn: &'a ogeom_geom::CurveOnSurface,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> Option<Piece<'a>> {
+    let run = ChartRun::of(drawn.pcurve(), range, tol)?;
+    let (u, v, _, _) = run.rectangle()?;
+    surface_hull(drawn.surface(), u, v, tol)?;
+    Some(Piece::Chart(drawn.surface(), run))
 }
 
 /// A face's restricted surface as a piece; `None` for a surface this does
@@ -521,6 +698,11 @@ fn face_piece(face: &Prepared, tol: Tolerances) -> Option<Piece<'_>> {
         SurfaceGeometry::Plane(plane) => {
             let (u, v) = face.span?;
             Some(Piece::Flat(plane, u, v, &face.placement))
+        }
+        SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_) => {
+            let (u, v) = face.span?;
+            surface_hull(&face.local, u, v, tol)?;
+            Some(Piece::Round(&face.local, u, v, &face.placement))
         }
         _ => None,
     }
@@ -554,6 +736,13 @@ fn hull_of(piece: &Piece<'_>, tol: Tolerances) -> Option<Hull> {
             };
             (hull, None, Some(end - start))
         }
+        Piece::Chart(surface, run) => {
+            let (u, v, start, end) = run.rectangle()?;
+            let hull = surface_hull(surface, u, v, tol)?;
+            let chord = surface.point_at(end.x, end.y, tol).ok()?
+                - surface.point_at(start.x, start.y, tol).ok()?;
+            (hull, None, Some(chord))
+        }
         Piece::Patch(patch, placement) => {
             let grid = patch.grid();
             let (nu, nv) = (grid.u_count(), grid.v_count());
@@ -569,6 +758,21 @@ fn hull_of(piece: &Piece<'_>, tol: Tolerances) -> Option<Hull> {
                 .iter()
                 .map(|w| placement.apply(w.point()))
                 .collect();
+            (hull, Some(normal(corners)), None)
+        }
+        Piece::Round(surface, u, v, placement) => {
+            let hull: Vec<Point> = surface_hull(surface, *u, *v, tol)?
+                .into_iter()
+                .map(|p| placement.apply(p))
+                .collect();
+            let mut corners = [Point::ORIGIN; 4];
+            for (corner, (a, b)) in
+                corners
+                    .iter_mut()
+                    .zip([(u.0, v.0), (u.1, v.0), (u.0, v.1), (u.1, v.1)])
+            {
+                *corner = placement.apply(surface.point_at(a, b, tol).ok()?);
+            }
             (hull, Some(normal(corners)), None)
         }
         Piece::Flat(plane, u, v, placement) => {
@@ -602,6 +806,10 @@ fn split<'a>(piece: &Piece<'a>, tol: Tolerances) -> Option<(Piece<'a>, Piece<'a>
         Piece::Arc(curve, (a, b)) => {
             let m = mid((*a, *b));
             Some((Piece::Arc(curve, (*a, m)), Piece::Arc(curve, (m, *b))))
+        }
+        Piece::Chart(surface, run) => {
+            let (a, b) = run.halves(tol)?;
+            Some((Piece::Chart(surface, a), Piece::Chart(surface, b)))
         }
         Piece::Patch(patch, placement) => {
             let (u, v) = patch.domain();
@@ -649,6 +857,25 @@ fn split<'a>(piece: &Piece<'a>, tol: Tolerances) -> Option<(Piece<'a>, Piece<'a>
                 Piece::Patch(Box::new(pieces.0.ok()?), placement),
                 Piece::Patch(Box::new(pieces.1.ok()?), placement),
             ))
+        }
+        Piece::Round(surface, u, v, placement) => {
+            // Across the direction that runs longer in space, measured
+            // along the rectangle's middle lines.
+            let at = |a: f64, b: f64| surface.point_at(a, b, tol).ok();
+            let (mu, mv) = (mid(*u), mid(*v));
+            let along_u = at(u.0, mv)?.distance(at(u.1, mv)?);
+            let along_v = at(mu, v.0)?.distance(at(mu, v.1)?);
+            Some(if along_u >= along_v {
+                (
+                    Piece::Round(surface, (u.0, mu), *v, placement),
+                    Piece::Round(surface, (mu, u.1), *v, placement),
+                )
+            } else {
+                (
+                    Piece::Round(surface, *u, (v.0, mv), placement),
+                    Piece::Round(surface, *u, (mv, v.1), placement),
+                )
+            })
         }
         Piece::Flat(plane, u, v, placement) => {
             if u.1 - u.0 >= v.1 - v.0 {
@@ -1219,5 +1446,313 @@ mod tests {
         // z = 3 - 1/sqrt(2), facing the top face at z = 1.
         let exact = 2.0 - core::f64::consts::FRAC_1_SQRT_2;
         assert!((found.distance - exact).abs() < 1e-7, "{}", found.distance);
+    }
+
+    /// Directions spread evenly over the sphere: a point outside a hull
+    /// stands past the hull's shadow along some direction, and along one
+    /// of these unless it is within a whisker of the hull.
+    fn directions() -> Vec<Vector> {
+        let n = 240;
+        let golden = core::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+        (0..n)
+            .map(|k| {
+                let z = 1.0 - 2.0 * (f64::from(k) + 0.5) / f64::from(n);
+                let r = (1.0 - z * z).sqrt();
+                let a = golden * f64::from(k);
+                Vector::new(r * a.cos(), r * a.sin(), z)
+            })
+            .collect()
+    }
+
+    fn assert_held(hull: &[Point], p: Point, what: &str) {
+        for d in directions() {
+            let reach = hull
+                .iter()
+                .map(|q| q.to_vector().dot(d))
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                p.to_vector().dot(d) <= reach + 1e-9,
+                "{what}: {p:?} stands {} outside the hull along {d:?}",
+                p.to_vector().dot(d) - reach
+            );
+        }
+    }
+
+    #[test]
+    fn every_point_of_a_plane_cylinder_or_cone_patch_lies_in_its_hull() {
+        // Turns from a sliver to past a whole one, on a tilted plane, a
+        // drum, the drum mirrored (its angle runs the other way), and
+        // cones widening either way over heights reaching past the apex,
+        // where the radius runs negative.
+        use ogeom_geom::{ConeSurface, CylinderSurface, PlaneSurface, Surface as _};
+        use ogeom_math::{Cone, Cylinder, Plane};
+        let tilted = Frame::new(
+            Point::new(1.0, -2.0, 0.5),
+            Direction::new(Vector::new(0.3, -0.4, 1.0), T).unwrap(),
+            Direction::new(Vector::new(1.0, 0.0, -0.3), T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let drum: SurfaceGeometry =
+            CylinderSurface::new(Cylinder::new(tilted, 3.0, T).unwrap(), (-50.0, 50.0))
+                .unwrap()
+                .into();
+        let mirrored = drum
+            .transformed(
+                &Transform::plane_mirror(Point::new(0.5, 0.0, 0.0), Direction::X),
+                T,
+            )
+            .unwrap();
+        let cone = |half_angle: f64| -> SurfaceGeometry {
+            ConeSurface::new(
+                Cone::new(tilted, 2.0, half_angle, T).unwrap(),
+                (-50.0, 50.0),
+            )
+            .unwrap()
+            .into()
+        };
+        let surfaces = [
+            (
+                "plane",
+                PlaneSurface::over(Plane::new(tilted), (-50.0, 50.0), (-50.0, 50.0))
+                    .unwrap()
+                    .into(),
+            ),
+            ("drum", drum),
+            ("mirrored drum", mirrored),
+            ("widening cone", cone(0.3)),
+            ("narrowing cone", cone(-0.3)),
+        ];
+        for (name, surface) in &surfaces {
+            for turn in [0.05, 1.2, 2.5, 6.0, 9.0] {
+                let (u, v) = ((-1.0, turn - 1.0), (-12.0, 3.0));
+                let hull = surface_hull(surface, u, v, T).unwrap();
+                for i in 0..=14 {
+                    for j in 0..=14 {
+                        let a = u.0 + (u.1 - u.0) * f64::from(i) / 14.0;
+                        let b = v.0 + (v.1 - v.0) * f64::from(j) / 14.0;
+                        let p = surface.point_at(a, b, T).unwrap();
+                        assert_held(&hull, p, &format!("{name} over a turn of {turn}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_chart_run_and_its_halves_hold_their_pcurve() {
+        // A slanted line, a rational quarter circle and a two-span cubic,
+        // taken over part of their domains and halved three times: each
+        // piece's rectangle holds the pcurve over that piece's parameters.
+        use ogeom_geom::{BSpline2d, Curve2d as _, Line2d, PlanarCurve};
+        use ogeom_math::{KnotVector, Weighted};
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = BSpline2d::rational(
+            KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+            vec![
+                Weighted::new(Point2::new(1.0, 0.0), 1.0, T).unwrap(),
+                Weighted::new(Point2::new(1.0, 1.0), w, T).unwrap(),
+                Weighted::new(Point2::new(0.0, 1.0), 1.0, T).unwrap(),
+            ],
+        )
+        .unwrap();
+        let wave = BSpline2d::new(
+            KnotVector::new(vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], 3).unwrap(),
+            vec![
+                Point2::new(0.0, 0.0),
+                Point2::new(0.3, 2.0),
+                Point2::new(0.6, -2.0),
+                Point2::new(0.8, 1.5),
+                Point2::new(1.0, 0.0),
+            ],
+            T,
+        )
+        .unwrap();
+        let line = Line2d::segment(Point2::new(0.5, -1.0), Point2::new(-0.3, 2.0), T).unwrap();
+        for pcurve in [
+            PlanarCurve::Line(line),
+            PlanarCurve::BSpline(arc),
+            PlanarCurve::BSpline(wave),
+        ] {
+            let (a, b) = pcurve.domain();
+            let range = (0.85f64.mul_add(a, 0.15 * b), 0.15f64.mul_add(a, 0.85 * b));
+            let mut runs = vec![(ChartRun::of(&pcurve, range, T).unwrap(), range)];
+            for _ in 0..3 {
+                let mut next = Vec::new();
+                for (run, (a, b)) in &runs {
+                    let (u, v, _, _) = run.rectangle().unwrap();
+                    for k in 0..=40 {
+                        let p = pcurve
+                            .point_at(a + (b - a) * f64::from(k) / 40.0, T)
+                            .unwrap();
+                        assert!(
+                            p.x >= u.0 - 1e-12
+                                && p.x <= u.1 + 1e-12
+                                && p.y >= v.0 - 1e-12
+                                && p.y <= v.1 + 1e-12,
+                            "{p:?} outside {u:?} by {v:?}"
+                        );
+                    }
+                    let (first, second) = run.halves(T).unwrap();
+                    // Halving tightens: each half's rectangle is smaller
+                    // than the whole's.
+                    let diagonal = |r: &ChartRun| {
+                        let (u, v, _, _) = r.rectangle().unwrap();
+                        (u.1 - u.0).hypot(v.1 - v.0)
+                    };
+                    assert!(diagonal(&first).max(diagonal(&second)) < diagonal(run));
+                    let m = f64::midpoint(*a, *b);
+                    next.push((first, (*a, m)));
+                    next.push((second, (m, *b)));
+                }
+                runs = next;
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_off_its_pcurve_a_weight_not_above_zero_or_a_long_turn_has_no_hull() {
+        // A range leaving the pcurve's domain, a control point weighted
+        // below zero (the spline then leaves its control points' hull),
+        // and an angle run past two turns.
+        use ogeom_geom::{BSpline2d, CylinderSurface, PlanarCurve};
+        use ogeom_math::{Cylinder, KnotVector, Weighted};
+        let knots = || KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap();
+        let corners = [
+            Point2::new(0.0, 0.0),
+            Point2::new(1.0, 1.0),
+            Point2::new(2.0, 0.0),
+        ];
+        let plain = BSpline2d::new(knots(), corners.to_vec(), T).unwrap();
+        assert!(ChartRun::of(&PlanarCurve::BSpline(plain.clone()), (-0.5, 0.5), T).is_none());
+        assert!(ChartRun::of(&PlanarCurve::BSpline(plain), (0.2, 0.5), T).is_some());
+        let weights = [1.0, -0.5, 1.0];
+        let tilted = BSpline2d::rational(
+            knots(),
+            corners
+                .iter()
+                .zip(weights)
+                .map(|(p, w)| Weighted {
+                    scaled: Point2::new(p.x * w, p.y * w),
+                    weight: w,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let run = ChartRun::of(&PlanarCurve::BSpline(tilted), (0.0, 1.0), T).unwrap();
+        assert!(run.rectangle().is_none());
+        let drum: SurfaceGeometry =
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, 3.0, T).unwrap(), (-5.0, 5.0))
+                .unwrap()
+                .into();
+        assert!(surface_hull(&drum, (0.0, 12.0), (0.0, 1.0), T).is_some());
+        assert!(surface_hull(&drum, (0.0, 13.0), (0.0, 1.0), T).is_none());
+    }
+
+    /// An edge along the line from `from` to `to` in the chart of
+    /// `surface`, its curve the pcurve drawn on the surface.
+    fn drawn_edge(model: &mut Model, surface: &SurfaceGeometry, from: Point2, to: Point2) -> Shape {
+        use ogeom_geom::{CurveOnSurface, Line2d, PlanarCurve, Surface as _};
+        let line = Line2d::segment(from, to, T).unwrap();
+        let curve = Curve::OnSurface(Box::new(CurveOnSurface::new(
+            PlanarCurve::Line(line),
+            surface.clone(),
+        )));
+        let a = crate::make_vertex(model, surface.point_at(from.x, from.y, T).unwrap()).shape;
+        let b = crate::make_vertex(model, surface.point_at(to.x, to.y, T).unwrap()).shape;
+        crate::make_edge_between(model, curve, (0.0, from.distance(to)), &a, &b, T)
+            .unwrap()
+            .shape
+    }
+
+    #[test]
+    fn curves_drawn_on_drums_and_cones_a_whisker_apart_are_proven_apart() {
+        // The same slanted chart line on a drum or cone and on its
+        // neighbour 0.01 out: the whole surfaces' boxes meet, and the
+        // curves' own pieces prove them apart. The line on a drum crossing
+        // its neighbour's line is not.
+        use ogeom_geom::{ConeSurface, CylinderSurface};
+        use ogeom_math::{Cone, Cylinder};
+        let drum = |r: f64| -> SurfaceGeometry {
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, r, T).unwrap(), (-10.0, 10.0))
+                .unwrap()
+                .into()
+        };
+        let cone = |r: f64| -> SurfaceGeometry {
+            ConeSurface::new(Cone::new(Frame::WORLD, r, 0.25, T).unwrap(), (-10.0, 10.0))
+                .unwrap()
+                .into()
+        };
+        let (from, to) = (Point2::new(0.2, -2.0), Point2::new(1.4, 3.0));
+        let mut model = Model::new();
+        for (near, far) in [(drum(20.0), drum(20.01)), (cone(20.0), cone(20.01))] {
+            let a = drawn_edge(&mut model, &near, from, to);
+            let b = drawn_edge(&mut model, &far, from, to);
+            let (ea, eb) = (
+                Elements::of(&model, &a, T).unwrap(),
+                Elements::of(&model, &b, T).unwrap(),
+            );
+            assert!(ea.apart_by_more_than(&eb, T.confusion(), T));
+        }
+        let a = drawn_edge(&mut model, &drum(20.0), from, to);
+        let b = drawn_edge(
+            &mut model,
+            &drum(20.0),
+            Point2::new(0.2, 3.0),
+            Point2::new(1.4, -2.0),
+        );
+        let (ea, eb) = (
+            Elements::of(&model, &a, T).unwrap(),
+            Elements::of(&model, &b, T).unwrap(),
+        );
+        assert!(!ea.apart_by_more_than(&eb, T.confusion(), T));
+    }
+
+    #[test]
+    fn drums_a_whisker_apart_are_proven_apart_and_crossing_ones_are_not() {
+        // The walls of two coaxial drums 0.1 apart in radius, and of a
+        // drum and one beside it whose wall crosses it.
+        let wall = |model: &mut Model, origin: Point, r: f64| -> Shape {
+            let drum = make_cylinder(model, frame_at(origin), r, 5.0, T)
+                .unwrap()
+                .shape;
+            explore_unique(model, &drum, ShapeType::Face)
+                .unwrap()
+                .into_iter()
+                .find(|f| {
+                    let Some(NodeData::Face(d)) = model.node(f).map(|n| n.data()) else {
+                        return false;
+                    };
+                    matches!(
+                        model.geometry().surface(d.surface),
+                        Some(SurfaceGeometry::Cylinder(_))
+                    )
+                })
+                .unwrap()
+        };
+        let mut model = Model::new();
+        let inner = wall(&mut model, Point::ORIGIN, 2.0);
+        let outer = wall(&mut model, Point::ORIGIN, 2.1);
+        let beside = wall(&mut model, Point::new(3.0, 0.0, 1.0), 2.0);
+        let of = |s: &Shape| Elements::of(&model, s, T).unwrap();
+        assert!(of(&inner).apart_by_more_than(&of(&outer), T.confusion(), T));
+        assert!(!of(&inner).apart_by_more_than(&of(&beside), T.confusion(), T));
+        let pair = crate::make_compound(&mut model, &[inner.clone(), outer])
+            .unwrap()
+            .shape;
+        assert!(
+            crate::check_self_intersection(&model, &pair, T)
+                .unwrap()
+                .is_empty()
+        );
+        let crossed = crate::make_compound(&mut model, &[inner, beside])
+            .unwrap()
+            .shape;
+        assert_eq!(
+            crate::check_self_intersection(&model, &crossed, T)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
