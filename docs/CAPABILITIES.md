@@ -195,11 +195,14 @@ the configuration parts under `Metadata/`, by triangle range or by
 component; a role kept in any other form is not seen, and the volume reads
 as a part. A volume's triangles stay in its object's mesh, the volumes
 saying which they are. Writing gives each object colour a base material
-and each object with triangle colours a colour group; an object's role
+and each object with triangle colours a colour group, and writes a
+texture as its PNG part, the model part's relationship to it and a
+texture group of each triangle's corner coordinates, tiled as asked (an
+object carries triangle colours or a texture, not both); an object's role
 and its volumes (runs of its triangles, in order, covering them all) go to
 the configuration part `Metadata/model.config` by triangle range, which
 the reader reads back; a tool keeping volumes under a part of another name
-does not see them. Textures are not written.
+does not see them.
 - **io.dxf**: DXF drawings, both directions: lines, arcs, circles, ellipses, bulged polylines, splines and text, with units and layers · `covered`
 - **io.iges**: IGES, both directions: solids as manifold B-rep, sheets as trimmed surfaces, surface files sewn, units converted · `partial`
   - *restriction:* The core entity set reads and writes, and eight round-trip cases hold it to measured volumes: planes, a periodic
@@ -361,4 +364,4 @@ than a plane or a B-spline over its patch's parameters.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: aecfe5055ac51d0b -->
+<!-- ledger-checksum: f7832f6dbb1e55cf -->

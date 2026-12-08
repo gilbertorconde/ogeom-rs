@@ -57,6 +57,7 @@ pub use mesh_formats::{
 pub use step::{StepImport, StepReport, UntrimmedFace, WarningSummary, read_step, write_step};
 pub use stl::{Encoding, StlMesh, read, read_with_quantum, write};
 pub use threemf::{
-    ObjectRole, ObjectType, ThreeMfImport, ThreeMfObject, ThreeMfVolume, read_3mf, write_3mf,
+    ObjectRole, ObjectType, ThreeMfImport, ThreeMfObject, ThreeMfTexture, ThreeMfVolume, TileStyle,
+    read_3mf, write_3mf,
 };
 pub use vrml::read_vrml;
