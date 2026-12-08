@@ -2987,14 +2987,18 @@ tests = [
 
 [[capability]]
 id = "doc.appearance"
-title = "Colours, layers, materials and textures, per shape and per sub-shape, with inheritance resolved"
+title = "Colours, layers, materials and textures, per shape, per sub-shape and per assembly occurrence, with inheritance resolved"
 crate = "ogeom-doc"
 verdict = "covered"
 symbols = [
     "ogeom_doc::Colour", "ogeom_doc::Layer", "ogeom_doc::Material",
-    "ogeom_doc::Texture",
+    "ogeom_doc::Texture", "ogeom_doc::Document::set_instance_colour",
+    "ogeom_doc::Document::resolved_occurrence_colour",
 ]
-tests = ["crates/ogeom/tests/facade/document.rs", "crates/ogeom/tests/corpus_suites/exchange.rs"]
+tests = [
+    "crates/ogeom/tests/facade/document.rs", "crates/ogeom/tests/corpus_suites/exchange.rs",
+    "crates/ogeom-io/tests/io/occurrence_colour.rs",
+]
 
 [[capability]]
 id = "doc.pmi"

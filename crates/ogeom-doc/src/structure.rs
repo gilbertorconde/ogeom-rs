@@ -61,6 +61,9 @@ pub struct Instance {
     pub location: Location,
     /// The occurrence's own name: "bolt-3", not the product's "bolt".
     pub name: Option<String>,
+    /// This occurrence's own colour, over the product's and everything in
+    /// it, for this use of the product only.
+    pub colour: Option<Colour>,
 }
 
 /// What a product is: geometry, or uses of other products.
@@ -99,6 +102,9 @@ pub struct Occurrence {
     /// The path of names from the root to here, `/`-separated, instance
     /// names where they exist and product names where they do not.
     pub path: String,
+    /// The colour of the deepest instance on the path that has one: the
+    /// occurrence's colour over the part's own.
+    pub colour: Option<Colour>,
 }
 
 /// A model with product structure, appearance and names over it.
@@ -260,6 +266,7 @@ impl Document {
             product,
             location,
             name,
+            colour: None,
         });
         Ok(())
     }
@@ -299,6 +306,7 @@ impl Document {
             product,
             location,
             name,
+            colour: None,
         });
         Ok(())
     }
@@ -384,6 +392,7 @@ impl Document {
             root,
             &Location::identity(),
             &root.name.clone(),
+            None,
             &mut out,
         );
         Ok(out)
@@ -395,6 +404,7 @@ impl Document {
         product: &Product,
         above: &Location,
         path: &str,
+        colour: Option<Colour>,
         out: &mut Vec<Occurrence>,
     ) {
         match &product.kind {
@@ -402,6 +412,7 @@ impl Document {
                 part: id,
                 shape: shape.moved(above),
                 path: path.to_string(),
+                colour,
             }),
             ProductKind::Assembly { children } => {
                 for instance in children {
@@ -411,7 +422,8 @@ impl Document {
                     let below = above.then(&instance.location);
                     let step = instance.name.as_deref().unwrap_or(&child.name);
                     let path = format!("{path}/{step}");
-                    self.flatten(instance.product, child, &below, &path, out);
+                    let colour = instance.colour.or(colour);
+                    self.flatten(instance.product, child, &below, &path, colour, out);
                 }
             }
         }
@@ -428,6 +440,39 @@ impl Document {
             ogeom_bail!(Dangling, "the product is not in this document");
         };
         entry.colour = Some(colour);
+        Ok(())
+    }
+
+    /// Colour one instance of an assembly, the `index`-th of its children:
+    /// that use of the product shows the colour over the product's own and
+    /// everything in it, other uses keep theirs.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if
+    /// `assembly` is not in this document or has no `index`-th instance;
+    /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+    /// it is a part.
+    pub fn set_instance_colour(
+        &mut self,
+        assembly: ProductId,
+        index: usize,
+        colour: Colour,
+    ) -> OgeomResult<()> {
+        let Some(entry) = self.products.get_mut(assembly.0 as usize) else {
+            ogeom_bail!(Dangling, "the assembly is not in this document");
+        };
+        let ProductKind::Assembly { children } = &mut entry.kind else {
+            ogeom_bail!(Construction, "instances are in assemblies, not parts");
+        };
+        let Some(instance) = children.get_mut(index) else {
+            ogeom_bail!(
+                Dangling,
+                "the assembly has {} instances, not an instance {index}",
+                children.len()
+            );
+        };
+        instance.colour = Some(colour);
         Ok(())
     }
 
@@ -689,6 +734,20 @@ impl Document {
             return Some(whole);
         }
         product.colour
+    }
+
+    /// The colour a sub-shape of a part shows in one occurrence of it: the
+    /// occurrence's colour (the deepest instance colour on its path), else
+    /// as [`Document::resolved_colour`].
+    #[must_use]
+    pub fn resolved_occurrence_colour(
+        &self,
+        occurrence: &Occurrence,
+        sub: &Shape,
+    ) -> Option<Colour> {
+        occurrence
+            .colour
+            .or_else(|| self.resolved_colour(occurrence.part, sub))
     }
 
     /// Name a shape's node: a face someone will want to find again.

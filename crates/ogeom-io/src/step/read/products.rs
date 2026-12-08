@@ -281,11 +281,24 @@ impl<'a> Reader<'a> {
         sets.extend(construction);
         let structure = self.product_structure(by_item, &mut sets);
         let colours = self.colours(by_item);
+        let occurrence_colours = self.occurrence_colours();
         let pmi = self.pmi_of();
 
         let mut document = ogeom_doc::Document::over(std::mem::take(&mut self.model));
         match structure {
-            Some(products) => self.build_products(&mut document, products),
+            Some(products) => {
+                let usages = self.build_products(&mut document, products);
+                // A colour for one usage goes on its instance. A path of
+                // usages names one occurrence; an instance colour is the
+                // nearest the document holds, so it goes on the usage that
+                // places the part, the path's last.
+                for (path, colour) in occurrence_colours {
+                    let Some(&(assembly, index)) = path.last().and_then(|u| usages.get(u)) else {
+                        continue;
+                    };
+                    let _ = document.set_instance_colour(assembly, index, colour);
+                }
+            }
             None => {
                 for (i, solid) in solids.iter().enumerate() {
                     document.add_part(format!("solid-{i}"), solid.clone());
@@ -466,7 +479,7 @@ impl<'a> Reader<'a> {
                 .usage_transform(nauo, child_sr)
                 .unwrap_or(Transform::IDENTITY);
             if let Some(&at_index) = entry_of_pd.get(&parent) {
-                entries[at_index].children.push((child, at, name));
+                entries[at_index].children.push((child, at, name, nauo));
             }
         }
         Some(entries)
@@ -618,7 +631,15 @@ impl<'a> Reader<'a> {
 
     /// Products into the document: assemblies for the parents, parts for the
     /// shaped, instances for the usage edges.
-    fn build_products(&mut self, document: &mut ogeom_doc::Document, mut entries: Vec<PdEntry>) {
+    ///
+    /// Returns each usage written as an instance, by the usage's id: the
+    /// assembly it is in and its index among the assembly's instances.
+    fn build_products(
+        &mut self,
+        document: &mut ogeom_doc::Document,
+        mut entries: Vec<PdEntry>,
+    ) -> FastMap<u64, (ogeom_doc::ProductId, usize)> {
+        let mut usages = FastMap::default();
         let mut ids: FastMap<u64, ogeom_doc::ProductId> = FastMap::default();
         for entry in &mut entries {
             let shape = match entry.shapes.len() {
@@ -662,20 +683,94 @@ impl<'a> Reader<'a> {
             let Some(&parent) = ids.get(&entry.pd) else {
                 continue;
             };
-            for (child, at, name) in &entry.children {
+            for (child, at, name, nauo) in &entry.children {
                 let Some(&child_id) = ids.get(child) else {
                     self.report.warnings.push(format!(
                         "#{child}: an assembly child holds nothing readable"
                     ));
                     continue;
                 };
-                if let Err(e) = document.add_instance(parent, child_id, *at, name.clone()) {
-                    self.report
+                let index = match document.get(parent).map(|p| &p.kind) {
+                    Some(ogeom_doc::ProductKind::Assembly { children }) => children.len(),
+                    _ => 0,
+                };
+                match document.add_instance(parent, child_id, *at, name.clone()) {
+                    Ok(()) => {
+                        usages.insert(*nauo, (parent, index));
+                    }
+                    Err(e) => self
+                        .report
                         .warnings
-                        .push(format!("assembly edge #{} -> #{child}: {e}", entry.pd));
+                        .push(format!("assembly edge #{} -> #{child}: {e}", entry.pd)),
                 }
             }
         }
+        usages
+    }
+
+    /// Colours given to one occurrence: each context-dependent overriding
+    /// style, with the usages its context names, outermost first. A context
+    /// may name a usage's representation relationship, its
+    /// context-dependent shape representation or the usage itself.
+    fn occurrence_colours(&mut self) -> Vec<(Vec<u64>, ogeom_doc::Colour)> {
+        const KEYWORD: &str = "CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM";
+        let mut ids: Vec<u64> = self
+            .instances
+            .iter()
+            .filter(|(_, inst)| inst.part(KEYWORD).is_some())
+            .map(|(id, _)| id)
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        ids.sort_unstable();
+        // Each usage's relationship and context-dependent representation,
+        // back to the usage.
+        let mut usage_of: FastMap<u64, u64> = FastMap::default();
+        let described: Vec<(u64, u64)> = self
+            .cdsr_of_nauo
+            .as_ref()
+            .map(|map| map.iter().map(|(&nauo, &cdsr)| (nauo, cdsr)).collect())
+            .unwrap_or_default();
+        for (nauo, cdsr) in described {
+            usage_of.insert(nauo, nauo);
+            usage_of.insert(cdsr, nauo);
+            if let Some(rr) = self
+                .args(cdsr, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+                .ok()
+                .and_then(|args| args.first().and_then(Arg::reference))
+            {
+                usage_of.insert(rr, nauo);
+            }
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            let Ok(args) = self.args(id, KEYWORD) else {
+                continue;
+            };
+            let styles: Vec<u64> = args
+                .get(1)
+                .and_then(Arg::list)
+                .map(|list| list.iter().filter_map(Arg::reference).collect())
+                .unwrap_or_default();
+            let path: Vec<u64> = args
+                .get(4)
+                .and_then(Arg::list)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Arg::reference)
+                        .filter_map(|c| usage_of.get(&c).copied())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if path.is_empty() {
+                continue;
+            }
+            if let Some(colour) = styles.iter().find_map(|&style| self.colour_in(style, 0)) {
+                out.push((path, colour));
+            }
+        }
+        out
     }
 
     /// Colours from styled items, keyed to the shapes they style.
@@ -795,5 +890,7 @@ struct PdEntry {
     shapes: Vec<Shape>,
     /// The construction geometry its representations carry.
     construction: Vec<(String, ConstructionGeometry)>,
-    children: Vec<(u64, Transform, Option<String>)>,
+    /// Each usage: the child's definition, its placement, its name and the
+    /// usage's own id.
+    children: Vec<(u64, Transform, Option<String>, u64)>,
 }

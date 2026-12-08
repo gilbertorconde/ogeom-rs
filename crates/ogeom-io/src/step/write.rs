@@ -98,6 +98,9 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     // shape representation before the assembly edges tie them together.
     let mut pd_of: FastMap<ProductId, u64> = FastMap::default();
     let mut sr_of: FastMap<ProductId, u64> = FastMap::default();
+    // Each part's top-level representation items: what an instance's
+    // colour overrides.
+    let mut items_of: FastMap<ProductId, Vec<u64>> = FastMap::default();
     let mut anchor_pds: Option<(u64, u64)> = None;
     let mut owner: FastMap<ogeom_topo::TShapeId, (u64, u64)> = FastMap::default();
     for (id, product) in document.products() {
@@ -147,6 +150,10 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
                     ))
                 });
                 let geometric = writer.construction(&construction, &name, gctx)?;
+                items_of.insert(
+                    id,
+                    solids[1..].iter().chain(&sheets[1..]).copied().collect(),
+                );
                 let sr = match (brep, surface) {
                     (Some(brep), Some(surface)) => {
                         writer.entity(format!(
@@ -206,6 +213,7 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     // through the transformation between the parent's world frame and the
     // child's placement frame.
     let mut usage = 0_usize;
+    let mut coloured_instances: Vec<(ProductId, u64, ogeom_doc::Colour)> = Vec::new();
     for (id, product) in document.products() {
         let ProductKind::Assembly { children } = &product.kind else {
             continue;
@@ -238,6 +246,9 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
             writer.entity(format!(
                 "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{rr},#{pds})"
             ));
+            if let Some(colour) = instance.colour {
+                coloured_instances.push((instance.product, rr, colour));
+            }
         }
     }
 
@@ -253,9 +264,14 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     for &(node, step_id) in &written {
         by_node.entry(node).or_default().push(step_id);
     }
+    // The styled item over each written entity, for an instance colour to
+    // override.
+    let mut style_of: FastMap<u64, u64> = FastMap::default();
     for &(node, step_id) in &written {
         if let Some(colour) = node_colours.get(&node) {
-            styled.push(writer.styled_item(step_id, *colour));
+            let item = writer.styled_item(step_id, *colour);
+            style_of.insert(step_id, item);
+            styled.push(item);
         }
     }
     for (_, product) in document.products() {
@@ -269,7 +285,9 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
             continue;
         }
         for &step_id in by_node.get(&shape.node()).map_or(&[][..], Vec::as_slice) {
-            styled.push(writer.styled_item(step_id, colour));
+            let item = writer.styled_item(step_id, colour);
+            style_of.entry(step_id).or_insert(item);
+            styled.push(item);
         }
     }
     writer.written_nodes = written;
@@ -280,6 +298,26 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
         }
     }
     writer.written_edges = edges;
+    // An instance's colour: a context-dependent overriding style over each
+    // representation item of every part under it, in the context of the
+    // instance's representation relationship. An item without a style of
+    // its own is first given a null one to override.
+    for (product, rr, colour) in coloured_instances {
+        for part in parts_under(document, product) {
+            for &item in items_of.get(&part).map_or(&[][..], Vec::as_slice) {
+                let over = match style_of.get(&item) {
+                    Some(&style) => style,
+                    None => {
+                        let style = writer.null_styled_item(item);
+                        style_of.insert(item, style);
+                        styled.push(style);
+                        style
+                    }
+                };
+                styled.push(writer.overriding_styled_item(item, colour, over, rr));
+            }
+        }
+    }
     if !styled.is_empty() {
         let list = styled
             .iter()
@@ -1810,6 +1848,12 @@ impl Writer<'_> {
 
     /// A styled item colouring one written entity.
     fn styled_item(&mut self, item: u64, colour: ogeom_doc::Colour) -> u64 {
+        let psa = self.surface_style(colour);
+        self.entity(format!("STYLED_ITEM('',(#{psa}),#{item})"))
+    }
+
+    /// A presentation style assignment painting both sides of a surface.
+    fn surface_style(&mut self, colour: ogeom_doc::Colour) -> u64 {
         let rgb = self.entity(format!(
             "COLOUR_RGB('',{},{},{})",
             real(colour.r),
@@ -1821,8 +1865,29 @@ impl Writer<'_> {
         let ssfa = self.entity(format!("SURFACE_STYLE_FILL_AREA(#{fas})"));
         let sss = self.entity(format!("SURFACE_SIDE_STYLE('',(#{ssfa}))"));
         let ssu = self.entity(format!("SURFACE_STYLE_USAGE(.BOTH.,#{sss})"));
-        let psa = self.entity(format!("PRESENTATION_STYLE_ASSIGNMENT((#{ssu}))"));
+        self.entity(format!("PRESENTATION_STYLE_ASSIGNMENT((#{ssu}))"))
+    }
+
+    /// A styled item that gives an entity no style: what an instance's
+    /// colour overrides on an entity with no colour of its own.
+    fn null_styled_item(&mut self, item: u64) -> u64 {
+        let psa = self.entity("PRESENTATION_STYLE_ASSIGNMENT((NULL_STYLE(.NULL.)))".to_owned());
         self.entity(format!("STYLED_ITEM('',(#{psa}),#{item})"))
+    }
+
+    /// A surface colour over one written entity in the context of one
+    /// instance's representation relationship, overriding `over`.
+    fn overriding_styled_item(
+        &mut self,
+        item: u64,
+        colour: ogeom_doc::Colour,
+        over: u64,
+        context: u64,
+    ) -> u64 {
+        let psa = self.surface_style(colour);
+        self.entity(format!(
+            "CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#{psa}),#{item},#{over},(#{context}))"
+        ))
     }
 
     /// A styled item colouring one written edge: a continuous curve style
@@ -1848,6 +1913,26 @@ impl Writer<'_> {
         let psa = self.entity(format!("PRESENTATION_STYLE_ASSIGNMENT((#{style}))"));
         self.entity(format!("STYLED_ITEM('',(#{psa}),#{item})"))
     }
+}
+
+/// Every part under `product`, itself if it is one, each once.
+fn parts_under(document: &Document, product: ProductId) -> Vec<ProductId> {
+    let mut out = Vec::new();
+    let mut seen = ogeom_core::FastSet::default();
+    let mut stack = vec![product];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match document.get(id).map(|p| &p.kind) {
+            Some(ProductKind::Part { .. }) => out.push(id),
+            Some(ProductKind::Assembly { children }) => {
+                stack.extend(children.iter().rev().map(|i| i.product));
+            }
+            None => {}
+        }
+    }
+    out
 }
 
 /// The tolerance kinds AP242 derives from
