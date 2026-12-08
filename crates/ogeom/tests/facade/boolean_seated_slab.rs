@@ -26,24 +26,44 @@ fn blob(cx: f64, cy: f64, r: f64, n: u32, wobble: bool) -> Vec<Point> {
         .collect()
 }
 
+/// What is cut from the box before its top is split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Under {
+    /// Nothing.
+    Nothing,
+    /// A 4 by 4 pocket up from the box's floor under the first centre, to
+    /// 0.5 below the top.
+    Pocket,
+    /// A bore of radius 1.5 through the box at `(26, 4)`, clear of the
+    /// slabs, its hole in the top left out of the general fuse's
+    /// arrangement.
+    Bore,
+}
+
 /// A box with its top split along a concave 16-gon round each of
 /// `centres`, the first holding a hexagon, and the pieces inside the
 /// polygons (outside the hexagon) thickened by `thickness` from their
 /// copies, lifted by `lift`: up out of the box where `thickness` is above
-/// zero, down into it below. Where `pocket` is set, a 4 by 4 pocket is cut
-/// up from the box's floor under the first centre, to 0.5 below the top.
+/// zero, down into it below. What `under` says is cut from the box first.
 /// The box and the slabs.
 fn slabs_on_a_box(
     model: &mut Model,
     centres: &[(f64, f64)],
     thickness: f64,
     lift: f64,
-    pocket: bool,
+    under: Under,
 ) -> (Shape, Shape) {
     let mut solid = make_box(model, Frame::WORLD, (30.0, 20.0, 10.0), T)
         .unwrap()
         .shape;
-    if pocket {
+    if under == Under::Bore {
+        let at = Frame::new(Point::new(26.0, 4.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+        let bore = ogeom::algo::make_cylinder(model, at, 1.5, 12.0, T)
+            .unwrap()
+            .shape;
+        solid = ogeom_bool::cut(model, &solid, &bore, T).unwrap().shape;
+    }
+    if under == Under::Pocket {
         let (cx, cy) = centres[0];
         let at = Frame::new(
             Point::new(cx - 2.0, cy - 2.0, 0.0),
@@ -283,10 +303,10 @@ fn both_ways(
     centres: &[(f64, f64)],
     thickness: f64,
     lift: f64,
-    pocket: bool,
+    under: Under,
 ) -> (Union, Union, ogeom_bool::work::Work) {
     let mut model = Model::new();
-    let (a, b) = slabs_on_a_box(&mut model, centres, thickness, lift, pocket);
+    let (a, b) = slabs_on_a_box(&mut model, centres, thickness, lift, under);
     seated_and_general(model, &a, &b, thickness > 0.0)
 }
 
@@ -295,7 +315,7 @@ fn both_ways(
 /// history the general fuse gives.
 #[test]
 fn slabs_on_pieces_of_a_planar_face_fuse_as_the_general_fuse_does() {
-    let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], 1.0, 0.0, false);
+    let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], 1.0, 0.0, Under::Nothing);
     assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
     assert_same(&seated, &general);
 }
@@ -306,9 +326,9 @@ fn slabs_on_pieces_of_a_planar_face_fuse_as_the_general_fuse_does() {
 /// the general fuse.
 #[test]
 fn slabs_touching_another_face_or_off_their_face_take_the_general_fuse() {
-    let (_, _, work) = both_ways(&[(6.0, 18.5)], 1.0, 0.0, false);
+    let (_, _, work) = both_ways(&[(6.0, 18.5)], 1.0, 0.0, Under::Nothing);
     assert_eq!(work.seated_fills, 0);
-    let (_, _, work) = both_ways(&[(6.0, 10.0)], 1.0, 1e-3, false);
+    let (_, _, work) = both_ways(&[(6.0, 10.0)], 1.0, 1e-3, Under::Nothing);
     assert_eq!(work.seated_fills, 0);
 }
 
@@ -317,7 +337,8 @@ fn slabs_touching_another_face_or_off_their_face_take_the_general_fuse() {
 /// validity and history the general cut gives.
 #[test]
 fn slabs_sunk_from_pieces_of_a_planar_face_cut_as_the_general_cut_does() {
-    let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], -1.0, 0.0, false);
+    let (seated, general, work) =
+        both_ways(&[(6.0, 10.0), (16.0, 10.0)], -1.0, 0.0, Under::Nothing);
     assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
     assert_same(&seated, &general);
 }
@@ -328,11 +349,11 @@ fn slabs_sunk_from_pieces_of_a_planar_face_cut_as_the_general_cut_does() {
 /// vertex with a face off its plane, are all left to the general cut.
 #[test]
 fn slabs_into_a_pocket_or_touching_another_face_take_the_general_cut() {
-    let (_, _, work) = both_ways(&[(6.0, 10.0)], -1.0, 0.0, true);
+    let (_, _, work) = both_ways(&[(6.0, 10.0)], -1.0, 0.0, Under::Pocket);
     assert_eq!(work.seated_cuts, 0);
-    let (_, _, work) = both_ways(&[(6.0, 10.0)], -12.0, 0.0, false);
+    let (_, _, work) = both_ways(&[(6.0, 10.0)], -12.0, 0.0, Under::Nothing);
     assert_eq!(work.seated_cuts, 0);
-    let (_, _, work) = both_ways(&[(6.0, 18.5)], -1.0, 0.0, false);
+    let (_, _, work) = both_ways(&[(6.0, 18.5)], -1.0, 0.0, Under::Nothing);
     assert_eq!(work.seated_cuts, 0);
 }
 
@@ -357,5 +378,44 @@ fn slabs_on_a_closed_outline_and_on_overlapping_boxes_fuse_and_cut_as_the_genera
             );
             assert_same(&seated, &general);
         }
+    }
+}
+
+/// Two slabs on a box's top beside a bore through the box, whose hole in
+/// the top the general fuse leaves out of its arrangement, fuse standing
+/// on it and cut sunk into it without the general fuse gathering a face,
+/// to the volume, validity and history the general boolean gives.
+#[test]
+fn slabs_beside_a_hole_left_out_fuse_and_cut_as_the_general_boolean_does() {
+    let pair = [(6.0, 10.0), (16.0, 10.0)];
+    let (seated, general, work) = both_ways(&pair, 1.0, 0.0, Under::Bore);
+    assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+    let (seated, general, work) = both_ways(&pair, -1.0, 0.0, Under::Bore);
+    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert_same(&seated, &general);
+}
+
+/// A slab on a box's top whose outline's edges on the box are widened to
+/// 1e-3, where the general fuse's sections end on them, fuses standing on
+/// it and cuts sunk into it without the general fuse, to the volume,
+/// validity and history the general boolean gives.
+#[test]
+fn slabs_at_loose_edges_fuse_and_cut_as_the_general_boolean_does() {
+    for thickness in [1.0, -1.0] {
+        let mut model = Model::new();
+        let (a, b) = slabs_on_a_box(&mut model, &[(16.0, 10.0)], thickness, 0.0, Under::Nothing);
+        for edge in explore_unique(&model, &a, ShapeType::Edge).unwrap() {
+            let bounds = shape_bounds(&model, &edge, T).unwrap();
+            let (low, high) = (bounds.low().unwrap(), bounds.high().unwrap());
+            if low.z > 9.9 && low.x > 13.0 && high.x < 19.0 && low.y > 7.0 && high.y < 13.0 {
+                model
+                    .widen(&edge, Tolerance::new_in(1e-3, T).unwrap())
+                    .unwrap();
+            }
+        }
+        let (seated, general, work) = seated_and_general(model, &a, &b, thickness > 0.0);
+        assert_eq!(work.seated_fills + work.seated_cuts, 1, "{thickness}");
+        assert_same(&seated, &general);
     }
 }
