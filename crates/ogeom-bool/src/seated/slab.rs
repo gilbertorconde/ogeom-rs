@@ -84,7 +84,9 @@
 //! `F` once it holds the wall's images, its halves on both faces), its
 //! faces recorded as modified. A face with a corner at a junction the
 //! general fuse makes at a wide vertex is recorded as modified too, so the
-//! two record the same history.
+//! two record the same history. The junctions are read from the edges the
+//! general fuse gathers, and a face whose record a merge or a junction
+//! from its paves could change is left to it.
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{FastMap, FastSet, OgeomResult, Tolerance, Tolerances};
@@ -170,15 +172,28 @@ pub(super) fn slab_cut(
             return Ok(None);
         }
     }
+    // Where the general fuse's sections may end on a loose edge, a pave
+    // junction of its own may stand.
+    let mut loose = Vec::new();
+    for slab in &slabs {
+        let Some(found) = loose_corners(model, &solid, slab, tol)? else {
+            return Ok(None);
+        };
+        loose.extend(found);
+    }
     // The faces the general fuse would set aside, which it passes through as
     // they stand: none is a slab's face of the solid, a base or a wall, nor
     // holds an edge of a slab's face of the solid. A cut sets aside none of
     // a slab's faces, which would then leave the result.
     let mut aside_a: FastSet<TShapeId> = FastSet::default();
     let mut aside_b: FastSet<TShapeId> = FastSet::default();
+    let mut holes: Holes = FastMap::default();
     if let Some(sides) = crate::aside::set_aside(model, a, b, tol)? {
         aside_a.extend(sides[0].faces.iter().map(|(f, _)| f.node()));
         aside_b.extend(sides[1].faces.iter().map(|(f, _)| f.node()));
+        for side in &sides {
+            holes.extend(side.holes.iter().map(|(k, h)| (k.clone(), h.clone())));
+        }
     }
     if sunk && !aside_b.is_empty() {
         return Ok(None);
@@ -356,7 +371,7 @@ pub(super) fn slab_cut(
         .filter(|(f, _)| aside_any(f))
         .map(|(f, _)| f.clone())
         .collect();
-    let Some(junctions) = Junctions::of(model, &gathered, &set_aside, tol)? else {
+    let Some(junctions) = Junctions::of(model, &gathered, &set_aside, &holes, tol)? else {
         return Ok(None);
     };
     for (face, turned) in &every {
@@ -413,6 +428,9 @@ pub(super) fn slab_cut(
         if *turned || halved || at_junction {
             history.modify(face, image.clone());
         } else {
+            if near_loose(model, face, &loose)? {
+                return Ok(None);
+            }
             history.copy(face, image.clone());
         }
         faces.push(image);
@@ -424,15 +442,27 @@ pub(super) fn slab_cut(
     Ok(Some(Built::new(result, history)))
 }
 
+/// The holes of each gathered plane the general fuse leaves out of its
+/// arrangement, by the face's node and placement.
+type Holes = FastMap<ogeom_topo::SameKey, std::sync::Arc<[crate::aside::Hole]>>;
+
 /// The junctions the general fuse makes at the vertices of the faces it
-/// gathers: each end of each edge of such a face, as far as its vertex's
-/// tolerance reaches past the confusion distance, where that is more than
-/// ten confusions and no vertex the gathered faces share with faces set
-/// aside stands within it; merged as the general fuse merges them. The
-/// general fuse records a face whose corner stands at one as modified even
-/// where it keeps the face whole.
+/// gathers: each end of each edge it gathers of such a face, as far as its
+/// vertex's tolerance reaches past the confusion distance, where that is
+/// more than ten confusions and no vertex of an edge the gathered faces
+/// share with faces set aside stands within it; merged as the general fuse
+/// merges them. The general fuse records a face whose corner stands at one
+/// as modified even where it keeps the face whole.
+///
+/// The edges are the ones the general fuse gathers of each face: each once,
+/// however often the face's wires walk it (a seam twice), less the wires
+/// of the holes it leaves out and the face's slits. Each junction merged
+/// from several keeps how far its centre stands from its farthest member,
+/// by which a merge the general fuse makes of one more or one fewer member
+/// may move it.
 struct Junctions {
     list: Vec<crate::pieces::Junction>,
+    spread: Vec<f64>,
     bins: crate::bins::Bins,
 }
 
@@ -443,14 +473,20 @@ impl Junctions {
         model: &Model,
         gathered: &[Shape],
         aside: &[Shape],
+        holes: &Holes,
         tol: Tolerances,
     ) -> OgeomResult<Option<Self>> {
         let eta = tol.confusion();
-        let mut held: FastSet<TShapeId> = FastSet::default();
+        let mut each = Vec::with_capacity(gathered.len());
         for face in gathered {
-            for edge in ogeom_topo::explore_unique(model, face, ShapeType::Edge)? {
-                held.insert(edge.node());
-            }
+            let Some(edges) = gathered_edges(model, face, holes, tol)? else {
+                return Ok(None);
+            };
+            each.push(edges);
+        }
+        let mut held: FastSet<TShapeId> = FastSet::default();
+        for edge in each.iter().flatten() {
+            held.insert(edge.node());
         }
         let mut kept: Vec<Point> = Vec::new();
         for face in aside {
@@ -466,41 +502,50 @@ impl Junctions {
             }
         }
         let mut list = Vec::new();
-        for face in gathered {
-            for wire in model.children_of(face)? {
-                for edge in model.children_of(&wire)? {
-                    let Some((curve, range, _)) =
-                        curve_of(model, &edge.oriented(Orientation::Forward))
-                    else {
-                        return Ok(None);
-                    };
-                    let (a, b) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
-                    let mut ends = [(a, eta), (b, eta)];
-                    for vertex in model.children_of(&edge)? {
-                        let Some((at, own)) = vertex_at(model, &vertex) else {
-                            return Ok(None);
-                        };
-                        let k = usize::from(at.distance(b) < at.distance(a));
-                        ends[k].1 = ends[k].1.max(own);
-                    }
-                    for (at, radius) in ends {
-                        if radius > eta * 10.0 && !kept.iter().any(|p| p.distance(at) <= radius) {
-                            list.push(crate::pieces::Junction {
-                                at,
-                                reach: radius,
-                                onto_vertex: false,
-                            });
-                        }
-                    }
+        for edge in each.iter().flatten() {
+            let Some((curve, range, _)) = curve_of(model, &edge.oriented(Orientation::Forward))
+            else {
+                return Ok(None);
+            };
+            let (a, b) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
+            let mut ends = [(a, eta), (b, eta)];
+            for vertex in model.children_of(edge)? {
+                let Some((at, own)) = vertex_at(model, &vertex) else {
+                    return Ok(None);
+                };
+                let k = usize::from(at.distance(b) < at.distance(a));
+                ends[k].1 = ends[k].1.max(own);
+            }
+            for (at, radius) in ends {
+                if radius > eta * 10.0 && !kept.iter().any(|p| p.distance(at) <= radius) {
+                    list.push(crate::pieces::Junction {
+                        at,
+                        reach: radius,
+                        onto_vertex: false,
+                    });
                 }
             }
         }
+        let members = list.clone();
         let list = crate::pieces::merge_junctions(list);
+        // A merged junction's ball holds each of its members' balls, and no
+        // other member's: a member outside every ball it overlaps would
+        // have merged with it.
+        let spread = list
+            .iter()
+            .map(|j| {
+                members
+                    .iter()
+                    .filter(|m| j.at.distance(m.at) + m.reach <= j.reach * (1.0 + 1e-12))
+                    .map(|m| j.at.distance(m.at))
+                    .fold(0.0_f64, f64::max)
+            })
+            .collect();
         let mut bins = crate::bins::Bins::new(eta * 1e2);
         for (index, j) in list.iter().enumerate() {
             bins.insert(j.at, index);
         }
-        Ok(Some(Self { list, bins }))
+        Ok(Some(Self { list, spread, bins }))
     }
 
     /// Whether a corner of `face` stands at a junction as the general fuse
@@ -516,28 +561,148 @@ impl Junctions {
         let least = tol.confusion() * 1e2;
         let most = least.max(3.0 * crate::sections::honest(f64::INFINITY, tol));
         let widest = self.list.iter().map(|j| j.reach).fold(0.0_f64, f64::max);
+        let far = self.spread.iter().copied().fold(0.0_f64, f64::max);
         let mut near = Vec::new();
         let mut doubt = false;
         for vertex in ogeom_topo::explore_unique(model, face, ShapeType::Vertex)? {
             let Some((at, _)) = vertex_at(model, &vertex) else {
                 return Ok(None);
             };
-            let candidates: Vec<usize> = if self.bins.near_into(at, widest + most, &mut near) {
+            let candidates: Vec<usize> = if self.bins.near_into(at, widest + most + far, &mut near)
+            {
                 near.clone()
             } else {
                 (0..self.list.len()).collect()
             };
             for i in candidates {
-                let j = &self.list[i];
+                let (j, spread) = (&self.list[i], self.spread[i]);
                 let apart = j.at.distance(at);
-                if apart <= j.reach + least {
+                if apart + spread <= j.reach + least {
                     return Ok(Some(true));
                 }
-                doubt |= apart <= j.reach + most;
+                doubt |= apart <= j.reach + most + spread;
             }
         }
         Ok((!doubt).then_some(false))
     }
+}
+
+/// The corners of `slab` where the general fuse may make a junction from
+/// its paves, each with how far one could reach: each vertex of the slab's
+/// face of the solid at which an edge is tolerant past a hundred
+/// confusions, an edge of the slab from its base or an edge of the solid.
+/// The general fuse's sections there run along the face's edges and end
+/// at its corners, and a section ending on such an edge makes a junction
+/// reaching twice the edge's tolerance past the paves' spread and
+/// honesty, which are not read here: the reach is taken as four times
+/// that floor past the band [`Junctions::holds`] doubts. `None` where a
+/// vertex stands at a placement.
+fn loose_corners(
+    model: &Model,
+    solid: &Solid,
+    slab: &Slab,
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<(Point, f64)>>> {
+    let floor = tol.confusion() * 1e2;
+    let stated = |edge: &Shape| -> OgeomResult<f64> {
+        Ok(model.tolerance_of(edge)?.map_or(0.0, |t| t.get()))
+    };
+    let mut widest: FastMap<TShapeId, f64> = FastMap::default();
+    let base: FastMap<TShapeId, TShapeId> = slab
+        .vertices
+        .iter()
+        .map(|(mine, theirs)| (mine.node(), theirs.node()))
+        .collect();
+    for edge in ogeom_topo::explore_unique(model, &slab.lump, ShapeType::Edge)? {
+        for vertex in model.children_of(&edge)? {
+            if let Some(host) = base.get(&vertex.node()) {
+                let most = widest.entry(*host).or_insert(0.0);
+                *most = most.max(stated(&edge)?);
+            }
+        }
+    }
+    for walked in solid.loops.iter().flatten().flatten() {
+        for end in [walked.from, walked.to] {
+            if let Some(most) = widest.get_mut(&end) {
+                *most = most.max(stated(&walked.edge)?);
+            }
+        }
+    }
+    let most = floor.max(3.0 * crate::sections::honest(f64::INFINITY, tol));
+    let mut out = Vec::new();
+    for (_, vertex) in &slab.vertices {
+        let Some(&edge) = widest.get(&vertex.node()) else {
+            continue;
+        };
+        if edge <= floor {
+            continue;
+        }
+        let Some((at, own)) = vertex_at(model, vertex) else {
+            return Ok(None);
+        };
+        out.push((at, 8.0 * edge.max(own) + most));
+    }
+    Ok(Some(out))
+}
+
+/// Whether a corner of `face` stands within reach of one of `loose`.
+fn near_loose(model: &Model, face: &Shape, loose: &[(Point, f64)]) -> OgeomResult<bool> {
+    if loose.is_empty() {
+        return Ok(false);
+    }
+    for vertex in ogeom_topo::explore_unique(model, face, ShapeType::Vertex)? {
+        let Some((at, _)) = vertex_at(model, &vertex) else {
+            return Ok(true);
+        };
+        if loose.iter().any(|(p, reach)| p.distance(at) <= *reach) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The edges of `face` the general fuse gathers, as `gather` reads them:
+/// each once, less the wires of the holes `holes` holds for it and the
+/// face's slits; `None` where the face stands at a placement or holds no
+/// surface.
+fn gathered_edges(
+    model: &Model,
+    face: &Shape,
+    holes: &Holes,
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<Shape>>> {
+    let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+        return Ok(None);
+    };
+    if !face.location().is_identity() || !data.location.is_identity() {
+        return Ok(None);
+    }
+    let Some(surface) = model.geometry().surface(data.surface) else {
+        return Ok(None);
+    };
+    let left = holes.get(&ogeom_topo::SameKey(face.clone()));
+    let mut edges = match left {
+        Some(left) if !left.is_empty() => {
+            let wires = model.children_of(face)?;
+            let mut seen: FastSet<TShapeId> = FastSet::default();
+            let mut edges = Vec::new();
+            for (k, wire) in wires.iter().enumerate() {
+                if left.iter().any(|hole| hole.at == k) {
+                    continue;
+                }
+                for edge in ogeom_topo::explore_unique(model, wire, ShapeType::Edge)? {
+                    if seen.insert(edge.node()) {
+                        edges.push(edge);
+                    }
+                }
+            }
+            edges
+        }
+        _ => ogeom_topo::explore_unique(model, face, ShapeType::Edge)?,
+    };
+    let slits = crate::gather::slits(model, face, surface, data.surface, tol)?;
+    edges.retain(|edge| !slits.contains(&crate::gather::EdgeKey::of(edge)));
+    Ok(Some(edges))
 }
 
 /// An edge as the result holds it, forward, its vertices taken for the
