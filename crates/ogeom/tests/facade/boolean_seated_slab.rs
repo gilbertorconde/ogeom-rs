@@ -1,6 +1,7 @@
 //! Slabs thickened from pieces of a planar face and fused back on to the
-//! solid are fused by taking out the faces they cover, without the general
-//! fuse, to the solid and history the general fuse gives.
+//! solid, or sunk into it and cut away, are fused or cut by taking out the
+//! faces they cover, without the general fuse, to the solid and history the
+//! general fuse gives.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{History, copied, make_box, make_polygon, shape_bounds};
@@ -26,17 +27,33 @@ fn blob(cx: f64, cy: f64, r: f64, n: u32, wobble: bool) -> Vec<Point> {
 
 /// A box with its top split along a concave 16-gon round each of
 /// `centres`, the first holding a hexagon, and the pieces inside the
-/// polygons (outside the hexagon) thickened up by `thickness` from their
-/// copies, lifted by `lift`: the box and the slabs.
+/// polygons (outside the hexagon) thickened by `thickness` from their
+/// copies, lifted by `lift`: up out of the box where `thickness` is above
+/// zero, down into it below. Where `pocket` is set, a 4 by 4 pocket is cut
+/// up from the box's floor under the first centre, to 0.5 below the top.
+/// The box and the slabs.
 fn slabs_on_a_box(
     model: &mut Model,
     centres: &[(f64, f64)],
     thickness: f64,
     lift: f64,
+    pocket: bool,
 ) -> (Shape, Shape) {
-    let solid = make_box(model, Frame::WORLD, (30.0, 20.0, 10.0), T)
+    let mut solid = make_box(model, Frame::WORLD, (30.0, 20.0, 10.0), T)
         .unwrap()
         .shape;
+    if pocket {
+        let (cx, cy) = centres[0];
+        let at = Frame::new(
+            Point::new(cx - 2.0, cy - 2.0, 0.0),
+            Direction::Z,
+            Direction::X,
+            T,
+        )
+        .unwrap();
+        let hole = make_box(model, at, (4.0, 4.0, 9.5), T).unwrap().shape;
+        solid = ogeom_bool::cut(model, &solid, &hole, T).unwrap().shape;
+    }
     let top = explore_unique(model, &solid, ShapeType::Face)
         .unwrap()
         .into_iter()
@@ -127,15 +144,17 @@ fn records(model: &Model, history: &History, roots: [&Shape; 2]) -> Vec<String> 
 /// A union's volume, whether it checks valid, and its history's records.
 type Union = (f64, bool, Vec<String>);
 
-/// The union the seated fuse makes and the one the general fuse makes, with
-/// how many unions were made without the general fuse.
+/// The boolean the seated fuse makes, a union where `thickness` is above
+/// zero and a cut below, and the one the general fuse makes, with how many
+/// were made without the general fuse.
 fn both_ways(
     centres: &[(f64, f64)],
     thickness: f64,
     lift: f64,
+    pocket: bool,
 ) -> (Union, Union, ogeom_bool::work::Work) {
     let mut model = Model::new();
-    let (a, b) = slabs_on_a_box(&mut model, centres, thickness, lift);
+    let (a, b) = slabs_on_a_box(&mut model, centres, thickness, lift, pocket);
     let mut general = model.clone();
     let deflection = ogeom::mesh::Deflection::for_tolerances(T);
     let read = |model: &Model, built: &ogeom::algo::Built| {
@@ -149,9 +168,13 @@ fn both_ways(
             records(model, &built.history, [&a, &b]),
         )
     };
-    let (seated, work) =
-        ogeom_bool::work::counted(|| ogeom_bool::fuse_seated(&mut model, &a, &b, T));
-    let unseated = ogeom_bool::work::unseated(|| ogeom_bool::fuse_seated(&mut general, &a, &b, T));
+    let seated_op = if thickness > 0.0 {
+        ogeom_bool::fuse_seated
+    } else {
+        ogeom_bool::cut_seated
+    };
+    let (seated, work) = ogeom_bool::work::counted(|| seated_op(&mut model, &a, &b, T));
+    let unseated = ogeom_bool::work::unseated(|| seated_op(&mut general, &a, &b, T));
     (
         read(&model, &seated.unwrap()),
         read(&general, &unseated.unwrap()),
@@ -164,7 +187,7 @@ fn both_ways(
 /// history the general fuse gives.
 #[test]
 fn slabs_on_pieces_of_a_planar_face_fuse_as_the_general_fuse_does() {
-    let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], 1.0, 0.0);
+    let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], 1.0, 0.0, false);
     assert_eq!((work.seated_fills, work.faces_gathered), (1, 0));
     assert!(seated.1 && general.1);
     assert!(
@@ -182,8 +205,39 @@ fn slabs_on_pieces_of_a_planar_face_fuse_as_the_general_fuse_does() {
 /// the general fuse.
 #[test]
 fn slabs_touching_another_face_or_off_their_face_take_the_general_fuse() {
-    let (_, _, work) = both_ways(&[(6.0, 18.5)], 1.0, 0.0);
+    let (_, _, work) = both_ways(&[(6.0, 18.5)], 1.0, 0.0, false);
     assert_eq!(work.seated_fills, 0);
-    let (_, _, work) = both_ways(&[(6.0, 10.0)], 1.0, 1e-3);
+    let (_, _, work) = both_ways(&[(6.0, 10.0)], 1.0, 1e-3, false);
     assert_eq!(work.seated_fills, 0);
+}
+
+/// Two slabs sunk into a box from pieces of its top, one holding a hole,
+/// are cut without the general fuse gathering a face, to the volume,
+/// validity and history the general cut gives.
+#[test]
+fn slabs_sunk_from_pieces_of_a_planar_face_cut_as_the_general_cut_does() {
+    let (seated, general, work) = both_ways(&[(6.0, 10.0), (16.0, 10.0)], -1.0, 0.0, false);
+    assert_eq!((work.seated_cuts, work.faces_gathered), (1, 0));
+    assert!(seated.1 && general.1);
+    assert!(
+        (seated.0 - general.0).abs() <= general.0 * 1e-12,
+        "{} against {}",
+        seated.0,
+        general.0
+    );
+    assert_eq!(seated.2, general.2);
+}
+
+/// A slab sunk deeper than the ceiling of a pocket under it, a slab sunk
+/// deeper than the box is tall, so it runs out through the floor, and a
+/// slab reaching the box's side, so the face it is sunk from shares a
+/// vertex with a face off its plane, are all left to the general cut.
+#[test]
+fn slabs_into_a_pocket_or_touching_another_face_take_the_general_cut() {
+    let (_, _, work) = both_ways(&[(6.0, 10.0)], -1.0, 0.0, true);
+    assert_eq!(work.seated_cuts, 0);
+    let (_, _, work) = both_ways(&[(6.0, 10.0)], -12.0, 0.0, false);
+    assert_eq!(work.seated_cuts, 0);
+    let (_, _, work) = both_ways(&[(6.0, 18.5)], -1.0, 0.0, false);
+    assert_eq!(work.seated_cuts, 0);
 }

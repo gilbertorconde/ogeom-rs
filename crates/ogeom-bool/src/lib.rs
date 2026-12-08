@@ -1265,6 +1265,12 @@ pub fn cut(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRes
 /// standing further from every other lump's than the boolean welds, the
 /// rims are trimmed out so and the other lumps cut from what is left, to
 /// the solid and history the general fuse gives cutting all of `b`.
+/// Where `b` is a slab, or a compound of slabs standing apart, sunk from
+/// a planar face of `a`: its top the exact copy of that face, its walls
+/// its top's edges swept along the face's normal into `a`, and no other
+/// face of `a` coming near it, the face and the top are taken out and the
+/// slab's other faces turned to close the cut, to the solid and history
+/// the general fuse gives.
 /// Otherwise, and where `a` or `b` is anything else, this is [`cut`].
 ///
 /// # Errors
