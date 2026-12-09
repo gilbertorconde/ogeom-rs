@@ -271,15 +271,18 @@ pub(crate) fn build_with_widths(
             .and_then(|n| n.data().as_face())
             .map(|d| d.surface);
         if let Some(surface) = surface {
-            let mut closed = Vec::with_capacity(face.rings.len());
-            let mut grew = false;
-            for wire in &wires {
-                let uses = model.children_of(wire)?;
-                let with_poles = ogeom_algo::closed_at_poles(model, surface, &uses, tol)?;
-                grew |= with_poles.len() > uses.len();
-                closed.push(with_poles);
+            let mut closed = closed_at_poles(model, surface, &wires, tol)?;
+            // A ring fitted its seam on one column walks to the pole and
+            // back on that column, so the chart meets itself there and no
+            // run is missing. The seam given its second column, the pole's
+            // run shows, and is sought again.
+            if closed.is_none() {
+                in_one_period(model, &built, tol)?;
+                if seam_columns_split(model, &built, surface, tol)? {
+                    closed = closed_at_poles(model, surface, &wires, tol)?;
+                }
             }
-            if grew {
+            if let Some(closed) = closed {
                 let wires = closed
                     .iter()
                     .map(|uses| Ok(ogeom_algo::make_wire(model, uses, tol)?.shape))
@@ -505,6 +508,141 @@ fn in_one_period(model: &mut Model, face: &Shape, tol: Tolerances) -> OgeomResul
         }
     }
     Ok(())
+}
+
+/// Each wire's edge uses with the pole runs put in where the chart breaks
+/// at a pole ([`ogeom_algo::closed_at_poles`]), or `None` where no wire
+/// needs one.
+fn closed_at_poles(
+    model: &mut Model,
+    surface: ogeom_topo::SurfaceId,
+    wires: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<Vec<Shape>>>> {
+    let mut closed = Vec::with_capacity(wires.len());
+    let mut grew = false;
+    for wire in wires {
+        let uses = model.children_of(wire)?;
+        let with_poles = ogeom_algo::closed_at_poles(model, surface, &uses, tol)?;
+        grew |= with_poles.len() > uses.len();
+        closed.push(with_poles);
+    }
+    Ok(grew.then_some(closed))
+}
+
+/// Each edge a ring of `face` walks twice, once each way, standing on one
+/// column of a chart closed in `u`, made a seam with a column for each walk
+/// where the two walks meet their neighbours a period apart: each walk
+/// takes the copy of the column, a whole number of periods over, that ends
+/// where the use before it ends, or else starts where the one after it
+/// starts. Whether any edge was made a seam.
+///
+/// Only the face walks such an edge, so changing it reaches no other face.
+fn seam_columns_split(
+    model: &mut Model,
+    face: &Shape,
+    surface: ogeom_topo::SurfaceId,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_geom::Surface as _;
+    let Some(period) = model.geometry().surface(surface).and_then(|s| {
+        let ((u0, u1), _) = s.domain();
+        s.is_periodic_u().then_some(u1 - u0)
+    }) else {
+        return Ok(false);
+    };
+    let mut split = false;
+    for wire in ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Wire))? {
+        let walked = model.ordered_children_of(&wire)?;
+        let n = walked.len();
+        for (i, edge) in walked.iter().enumerate() {
+            let walks: Vec<usize> = (0..n).filter(|k| walked[*k].is_same(edge)).collect();
+            let [first, second] = walks[..] else {
+                continue;
+            };
+            if i != first || walked[first].orientation() == walked[second].orientation() {
+                continue;
+            }
+            let Some((curve, _)) = one_pcurve(model, edge, surface) else {
+                continue;
+            };
+            let Some((start, end)) = walk_ends(model, edge, surface, tol)? else {
+                continue;
+            };
+            if (start.x - end.x).abs() > SEAM_COLUMN {
+                continue;
+            }
+            let mut shifts = [0.0; 2];
+            let mut found = [false; 2];
+            for (slot, k) in [first, second].into_iter().enumerate() {
+                let Some((from, to)) = walk_ends(model, &walked[k], surface, tol)? else {
+                    continue;
+                };
+                let before = &walked[(k + n - 1) % n];
+                let after = &walked[(k + 1) % n];
+                let met = if before.is_same(edge) {
+                    None
+                } else {
+                    walk_ends(model, before, surface, tol)?.map(|(_, end)| end.x - from.x)
+                };
+                let met = match met {
+                    Some(met) => Some(met),
+                    None if !after.is_same(edge) => {
+                        walk_ends(model, after, surface, tol)?.map(|(start, _)| start.x - to.x)
+                    }
+                    None => None,
+                };
+                if let Some(met) = met {
+                    shifts[slot] = (met / period).round() * period;
+                    found[slot] = true;
+                }
+            }
+            if found != [true, true] || (shifts[0] - shifts[1]).abs() < 0.5 * period {
+                continue;
+            }
+            let Some(column) = model.geometry().pcurve(curve).cloned() else {
+                continue;
+            };
+            let mut copy = |shift: f64| -> OgeomResult<ogeom_topo::PCurveId> {
+                let moved = column.transformed(
+                    &ogeom_math::Transform2::translation(ogeom_math::Vector2::new(shift, 0.0)),
+                    tol,
+                )?;
+                Ok(model.geometry_mut().add_pcurve(moved))
+            };
+            let forward_first = walked[first].orientation() == Orientation::Forward;
+            let (forward, reversed) = if forward_first {
+                (copy(shifts[0])?, copy(shifts[1])?)
+            } else {
+                (copy(shifts[1])?, copy(shifts[0])?)
+            };
+            let Some(ogeom_topo::NodeData::Edge(data)) = model.node_mut(edge).map(|n| n.data_mut())
+            else {
+                continue;
+            };
+            for r in &mut data.representations {
+                if let ogeom_topo::EdgeRepr::PCurve {
+                    surface: s,
+                    location,
+                    range,
+                    ..
+                } = r
+                    && *s == surface
+                {
+                    *r = ogeom_topo::EdgeRepr::Seam {
+                        forward,
+                        reversed,
+                        surface,
+                        location: location.clone(),
+                        range: *range,
+                    };
+                    split = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(split)
 }
 
 /// How far apart in `u` a seam's ends may stand and the seam still be one
