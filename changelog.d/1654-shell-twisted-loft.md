@@ -1,0 +1,3 @@
+- **Fixed: a shell or offset of a free-form face that folds between the curvature probes names the fold** (#1654).
+  - A square-to-circle loft whose circle starts a quarter turn and more from the square's first corner twists each side until its chart pinches to a point with no normal. Shelling it 0.5 thick was refused with "the offset of a free-form face did not fit within 0.00005; the closest fit was 0.49999 off", because the curvature probes stepped over the pinch.
+  - When the fit of a free-form face's parallel fails, a search from the probe nearest to folding now climbs the curvature. Where it finds the fold, the refusal says the offset reaches past the face's radius of curvature, and where. A fit that succeeds is unchanged.

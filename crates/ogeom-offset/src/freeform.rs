@@ -99,7 +99,13 @@ pub(crate) fn moved_free_form(
             });
         match fitted {
             Ok((fitted, _, worst)) => return Ok((fitted, worst)),
-            Err(e) if reach < amount.abs() => return Err(e),
+            // A fit that fails over the face's own window may fail for a
+            // fold between the curvature probes; that fold is the reason
+            // given, where the search finds one.
+            Err(e) if reach < amount.abs() => {
+                crate::thick::folds_near(base, total, amount, own, tol)?;
+                return Err(e);
+            }
             Err(_) => reach *= 0.5,
         }
     }
