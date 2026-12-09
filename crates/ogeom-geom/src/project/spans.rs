@@ -97,6 +97,12 @@ pub(super) struct SpanBoxes {
     uniform: Option<f64>,
     /// The starting blocks and their boxes.
     blocks: Vec<(Block, Bounds)>,
+    /// How far a point the patch evaluates to may stand outside the box
+    /// of the control points it blends, by rounding: see
+    /// [`SpanBoxes::farther_than`].
+    slack: f64,
+    /// The least weight of the net.
+    light: f64,
 }
 
 /// The patch a search reads: knots, degrees and net.
@@ -185,11 +191,26 @@ impl SpanBoxes {
         let net = spline.grid().points();
         let first = net[0].weight;
         let uniform = net.iter().all(|w| w.weight == first).then(|| 1.0 / first);
+        // De Boor blends by ratios in [0, 1], so each step rounds by a few
+        // units in the last place of the largest homogeneous coordinate,
+        // and the division by the blended weight, no smaller than the least
+        // weight, scales that by the weights' spread. A billionth of the
+        // largest coordinate times that spread is far past it.
+        let (mut largest, mut light, mut heavy) = (0.0_f64, f64::INFINITY, 0.0_f64);
+        for w in net {
+            for x in [w.scaled.x, w.scaled.y, w.scaled.z] {
+                largest = largest.max((x / w.weight).abs());
+            }
+            light = light.min(w.weight);
+            heavy = heavy.max(w.weight);
+        }
         let mut boxes = Self {
             starts,
             degree: (spline.u_knots().degree(), spline.v_knots().degree()),
             uniform,
             blocks: Vec::new(),
+            slack: 1e-9 * (1.0 + largest) * (heavy / light),
+            light,
         };
         let patch = Patch::of(spline, uniform);
         let (along_u, along_v) = (cut(boxes.starts.0.len()), cut(boxes.starts.1.len()));
@@ -213,6 +234,57 @@ impl SpanBoxes {
             }
         }
         bounds
+    }
+
+    /// Whether every point `spline` evaluates to over its domain lies
+    /// farther than `distance` from `target`, as the boxes of the control
+    /// points its spans read prove; `false` where they do not. `spline` is
+    /// the patch this was built from.
+    ///
+    /// The evaluator finds a parameter's span among those of positive
+    /// length, and the point it returns blends the control points that
+    /// span reads with non-negative factors summing to one, a rational
+    /// patch's too, its weights positive; so the point lies in their box
+    /// but for rounding, which [`SpanBoxes::slack`] covers.
+    ///
+    /// A rational patch's evaluation at `tol` fails where the blended
+    /// weight is within the confusion distance of zero. That weight blends
+    /// the net's weights the same way, so it is no less than the least of
+    /// them but for rounding: a net whose least weight is not clear of the
+    /// confusion proves nothing here, its points perhaps not evaluating.
+    pub(super) fn farther_than(
+        &self,
+        spline: &BSplineSurface,
+        target: Point,
+        distance: f64,
+        tol: Tolerances,
+    ) -> bool {
+        if self.light * (1.0 - 1e-9) <= tol.confusion() {
+            return false;
+        }
+        let patch = Patch::of(spline, self.uniform);
+        let target = [target.x, target.y, target.z];
+        let far = distance + self.slack;
+        if !far.is_finite() {
+            return false;
+        }
+        for &((u, v), bounds) in &self.blocks {
+            if bounds.gap(target) > far {
+                continue;
+            }
+            for i in u.0..u.1 {
+                for j in v.0..v.1 {
+                    if self
+                        .net_bounds(&patch, ((i, i + 1), (j, j + 1)))
+                        .gap(target)
+                        <= far
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// A lower bound on the distance from `target` to one span, from the
