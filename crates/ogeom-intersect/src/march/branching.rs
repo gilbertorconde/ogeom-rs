@@ -24,7 +24,8 @@ use super::*;
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the settings are
-/// unusable.
+/// unusable, and [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) if the
+/// active progress watch was cancelled while it ran.
 pub fn branches(
     a: &SurfaceGeometry,
     b: &SurfaceGeometry,
@@ -54,7 +55,10 @@ pub fn branches_cut_at_poles(
     reach: f64,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Traced>> {
-    let (traced, touched) = branches_from_touches(a, b, options, reach, tol)?;
+    // A trace the cancel stopped is passed over like one that failed, so
+    // what is left is told apart here.
+    let (traced, touched) =
+        ogeom_core::progress::finished(branches_from_touches(a, b, options, reach, tol))?;
     Ok(traced
         .into_iter()
         .map(|(branch, _)| branch)

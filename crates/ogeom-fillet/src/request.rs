@@ -276,7 +276,11 @@ impl BlendRequest {
     pub fn build(&self, model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Built> {
         // The routes a build tries run many booleans on the one solid, and
         // a route tried after another asks many of its sections again.
-        ogeom_bool::sharing_sections(|| self.build_each(model, solid, tol))
+        // A route that met the cancel may give way to one that asks no
+        // checkpoint after it, and still build.
+        ogeom_core::progress::finished(ogeom_bool::sharing_sections(|| {
+            self.build_each(model, solid, tol)
+        }))
     }
 
     /// [`build`](Self::build), each boolean asking its own sections.
@@ -436,7 +440,11 @@ impl BlendRequest {
         solid: &Shape,
         tol: Tolerances,
     ) -> Result<Built, BlendRefusal> {
-        ogeom_bool::sharing_sections(|| self.build_checked_each(model, solid, tol))
+        let built = ogeom_bool::sharing_sections(|| self.build_checked_each(model, solid, tol));
+        match ogeom_core::progress::checkpoint() {
+            Ok(()) => built,
+            Err(cancelled) => Err(BlendRefusal::whole(cancelled)),
+        }
     }
 
     /// [`build_checked`](Self::build_checked), each boolean asking its own
