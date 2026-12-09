@@ -2562,6 +2562,14 @@ tests = [
 ]
 
 [[capability]]
+id = "offset.text-faces"
+title = "Text drawn with a round pen as planar faces, for embossing and engraving"
+crate = "ogeom-offset"
+verdict = "covered"
+symbols = ["ogeom_offset::make_text_faces"]
+tests = ["crates/ogeom-offset/tests/offset/text_faces.rs"]
+
+[[capability]]
 id = "offset.sweeps"
 title = "Sweeping profiles along spines: pipes, pipe shells, evolved shapes, the frame laws"
 crate = "ogeom-offset"

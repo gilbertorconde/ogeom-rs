@@ -20,6 +20,7 @@ mod shape;
 mod shell_past_rounds;
 mod sweep;
 mod sweep_history;
+mod text_faces;
 mod thick_both_sides;
 mod thick_cone;
 mod thick_sheet;
