@@ -1220,8 +1220,36 @@ fn rounds_by_engine_unplaced(
     crate::engine::remembering(|| rounds_by_engine_unplaced_routes(model, solid, edges, tol))
 }
 
-/// The routes [`rounds_by_engine_unplaced`] tries, in turn.
+/// The routes [`rounds_by_engine_unplaced`] tries, in turn; where none
+/// takes the request and an asked edge ends at a pole of a sphere the
+/// solid has faces on (a meridian of a ball cut into a box's corner), the
+/// same again with that sphere charted with its poles and seam clear of
+/// its faces' edges.
 fn rounds_by_engine_unplaced_routes(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    if let Some(built) = rounds_by_engine_unplaced_as_given(model, solid, edges, tol)? {
+        return Ok(Some(built));
+    }
+    let mut scratch = model.clone();
+    let Some((turned, history)) =
+        crate::turned_pole::poles_cleared(&mut scratch, solid, edges, tol)?
+    else {
+        return Ok(None);
+    };
+    let Some(built) = rounds_by_engine_unplaced_as_given(&mut scratch, &turned, edges, tol)? else {
+        return Ok(None);
+    };
+    *model = scratch;
+    Ok(Some(Built::new(built.shape, history.then(&built.history))))
+}
+
+/// The routes [`rounds_by_engine_unplaced_routes`] tries on the solid as
+/// it is charted.
+fn rounds_by_engine_unplaced_as_given(
     model: &mut Model,
     solid: &Shape,
     edges: &[(Shape, f64)],

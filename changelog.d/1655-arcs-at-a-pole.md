@@ -1,0 +1,3 @@
+- **Fixed: rounds on the arcs of a ball cut into a box's corner refused** (#1655).
+  - Two of the three arcs are meridians of the ball's chart and meet at its pole. Each refused even alone, and with the pole's edge counted, their shared vertex looked like it had four edges.
+  - Where no route takes a request and an asked edge ends at a sphere's pole, the sphere's faces are now charted again with the poles and seam clear of their edges, and the routes are tried once more. Each arc, each pair and all three now round; arcs meeting across a convex turn take the union of their cuts, as elsewhere.

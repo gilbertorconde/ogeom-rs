@@ -99,6 +99,7 @@ mod rounded_corner_booleans;
 mod seam_edges;
 mod setback;
 mod signed_corner_beside_bevel;
+mod sphere_corner_arcs;
 mod swallowtail;
 mod switch_over;
 mod tangent_chain;
