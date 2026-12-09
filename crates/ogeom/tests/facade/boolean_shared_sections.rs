@@ -4,7 +4,8 @@
 
 use ogeom::algo::{make_box, make_cylinder, volume_properties};
 use ogeom::boolean::{cut, sharing_sections};
-use ogeom::core::Tolerances;
+use ogeom::core::progress::{Watch, watched};
+use ogeom::core::{OgeomError, Tolerances};
 use ogeom::math::{Direction, Frame, Point, Vector};
 use ogeom::mesh::Deflection;
 use ogeom::topo::{Model, Shape, ShapeType, explore_unique};
@@ -56,4 +57,56 @@ fn a_boolean_asking_sections_an_earlier_one_asked_solves_none_and_builds_the_sam
     }
     // Outside, the answers are gone.
     assert_eq!(bored(&mut Model::new()), alone);
+}
+
+/// The cube with an upright bore, and a second bore across it whose
+/// section with the first is marched.
+fn crossing(model: &mut Model) -> (Shape, Shape) {
+    let block = make_box(model, Frame::WORLD, (10.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let upright = Frame::new(Point::new(5.0, 5.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let upright = make_cylinder(model, upright, 2.5, 12.0, T).unwrap().shape;
+    let held = cut(model, &block, &upright, T).unwrap().shape;
+    let across = Frame::new(Point::new(-1.0, 4.0, 5.5), Direction::X, Direction::Y, T).unwrap();
+    let across = make_cylinder(model, across, 2.0, 12.0, T).unwrap().shape;
+    (held, across)
+}
+
+#[test]
+fn a_cut_cancelled_inside_a_sharing_leaves_no_answer_behind() {
+    let mut model = Model::new();
+    let (held, across) = crossing(&mut model);
+    let started = ogeom::core::clock::Instant::now();
+    let alone = cut(&mut model, &held, &across, T).unwrap().shape;
+    let took = started.elapsed();
+    let alone = read(&model, &alone);
+    // Cancelled at growing delays, the watched cut stops at different
+    // points of its work, some inside a march, until it outruns the
+    // cancel.
+    for step in 0..=24u32 {
+        let finished = sharing_sections(|| {
+            let mut model = Model::new();
+            let (held, across) = crossing(&mut model);
+            let watch = Watch::new();
+            let stop = watch.canceller();
+            let stopped = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(took * step / 16);
+                    stop.cancel();
+                });
+                watched(&watch, || cut(&mut model, &held, &across, T))
+            });
+            assert!(matches!(stopped, Ok(_) | Err(OgeomError::Cancelled)));
+            let later = cut(&mut model, &held, &across, T)
+                .expect("a cut after a cancelled one, outside its watch, succeeds")
+                .shape;
+            assert_eq!(read(&model, &later), alone, "and builds the same");
+            stopped.is_ok()
+        });
+        if finished {
+            return;
+        }
+    }
+    panic!("the watched cut never outran its cancel");
 }

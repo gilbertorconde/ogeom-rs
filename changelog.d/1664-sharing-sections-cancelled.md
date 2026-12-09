@@ -1,0 +1,3 @@
+- **Fixed: a boolean cancelled inside `sharing_sections` no longer leaves anything behind that a later boolean would take** (#1664).
+  - A march running when its progress watch was cancelled could stop early and still answer, and that answer, or the cancellation itself, was stored for the later booleans of the sharing. Neither is stored now, so a later boolean marches that section afresh and builds what it builds alone.
+  - The shared store keeps a copy of each section's inputs, compared to the bit, instead of their written-out text, which took more memory than the inputs.
