@@ -34,6 +34,7 @@ mod chamfer_marched;
 mod chamfer_marched_open;
 mod chamfer_overflow;
 mod chamfer_point_and_pockets;
+mod chamfer_sphere_pair;
 mod chamfer_sphere_rim;
 mod chamfer_torus_groove;
 mod chamfer_torus_rim;
