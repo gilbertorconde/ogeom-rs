@@ -648,7 +648,13 @@ struct PreparedFace {
     /// The widest tolerance among the face's edges and vertices, read the
     /// first time a ray meets the face (see [`PreparedFace::rim`]).
     rim: std::sync::OnceLock<OgeomResult<f64>>,
+    /// A spline surface's projection seeds, built the first time a point
+    /// comes near the face; `None` inside for any other surface.
+    seeds: std::sync::OnceLock<Option<ogeom_geom::SurfaceSeeds>>,
 }
+
+/// The seed samples a point asking a face projects with.
+const PROJECTION_SAMPLES: usize = 32;
 
 /// How many bands from a curved face's trim a ray's hit is read again
 /// against the rings drawn finer.
@@ -1000,7 +1006,23 @@ impl PreparedFace {
     ) -> OgeomResult<Containment> {
         let (surface, inverse) = self.placed(model)?;
         let local = inverse.apply(point);
-        let projection = project_on_surface(surface, local, 32, tol)?;
+        // A spline's span boxes, kept, project as `project_on_surface`
+        // does to the bit; and where they hold the point farther than the
+        // reach from every point of the surface, the foot it would find is
+        // farther too, and the answer is the same without it.
+        let seeds = self.seeds.get_or_init(|| match surface {
+            ogeom_geom::SurfaceGeometry::BSpline(_) => {
+                ogeom_geom::SurfaceSeeds::over(surface, PROJECTION_SAMPLES, tol).ok()
+            }
+            _ => None,
+        });
+        let projection = match seeds {
+            Some(seeds) if seeds.farther_than(surface, local, self.reach) => {
+                return Ok(Containment::Out);
+            }
+            Some(seeds) => seeds.project(surface, local, tol)?,
+            None => project_on_surface(surface, local, PROJECTION_SAMPLES, tol)?,
+        };
         if projection.distance > self.reach {
             return Ok(Containment::Out);
         }
@@ -1307,6 +1329,7 @@ impl SolidBoundary {
                 own,
                 reach: tol.confusion().max(data.tolerance.get()),
                 rim: std::sync::OnceLock::new(),
+                seeds: std::sync::OnceLock::new(),
             }))
         };
         // Where every face keeps its box, preparing is a read per face. A

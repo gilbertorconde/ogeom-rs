@@ -580,6 +580,24 @@ impl SurfaceSeeds {
         })
     }
 
+    /// Whether every point of `surface` lies farther than `distance` from
+    /// `target`, as a B-spline patch's span boxes prove; `false` where they
+    /// do not, or for a surface without them. `surface` is the one these
+    /// seeds were built over.
+    ///
+    /// Where it is `true`, [`SurfaceSeeds::project`] and
+    /// [`project_on_surface`] answer a foot farther than `distance` too: the
+    /// foot they report is a point the surface evaluates to.
+    #[must_use]
+    pub fn farther_than(&self, surface: &SurfaceGeometry, target: Point, distance: f64) -> bool {
+        match (&self.spans, surface) {
+            (Some(spans), SurfaceGeometry::BSpline(spline)) => {
+                spans.farther_than(spline, target, distance)
+            }
+            _ => false,
+        }
+    }
+
     /// Project `target`, seeded from the stored structure, bit-identical to
     /// [`project_on_surface`] at the same sample count.
     ///
@@ -1212,5 +1230,79 @@ mod tests {
                 found.parameters
             );
         }
+    }
+
+    /// What the span boxes say is farther than a distance is: every point
+    /// of a dense grid of the patch, and the foot projection finds, lies
+    /// past it; and a point on the patch is never farther than anything.
+    #[test]
+    fn a_patch_its_span_boxes_hold_farther_than_a_distance_is_that_far_everywhere() {
+        use crate::Surface as _;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            #[allow(clippy::cast_precision_loss)]
+            let x = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            x
+        };
+        let (mut held, mut open) = (0, 0);
+        for case in 0..24_usize {
+            let degree = (1 + case % 6, 1 + (case / 6) % 3);
+            let (nu, nv) = (degree.0 + 1 + case % 9, degree.1 + 1 + case % 4);
+            let (a, b) = (unit() * 6.0, unit() * 4.0);
+            let surface = patch(degree, None, (nu, nv), |s, t| {
+                let weight = 0.3 + 2.7 * (0.5 + 0.5 * (a * s + b * t).sin());
+                let point = Point::new(
+                    20.0 * s,
+                    8.0 * t + (a * s).cos(),
+                    3.0 * (b * t).sin() * (a * s).sin(),
+                );
+                (point, weight)
+            });
+            let seeds = SurfaceSeeds::over(&surface, 16, T).unwrap();
+            let ((ua, ub), (va, vb)) = surface.domain();
+            let grid: Vec<Point> = (0..=120)
+                .flat_map(|i| (0..=40).map(move |j| (i, j)))
+                .map(|(i, j)| {
+                    let (s, t) = (f64::from(i) / 120.0, f64::from(j) / 40.0);
+                    surface
+                        .point_at(ua + (ub - ua) * s, va + (vb - va) * t, T)
+                        .unwrap()
+                })
+                .collect();
+            for _ in 0..40 {
+                let target = Point::new(
+                    unit().mul_add(26.0, -3.0),
+                    unit().mul_add(14.0, -3.0),
+                    unit().mul_add(10.0, -5.0),
+                );
+                let distance = unit() * 2.0;
+                if !seeds.farther_than(&surface, target, distance) {
+                    open += 1;
+                    continue;
+                }
+                held += 1;
+                let nearest = grid
+                    .iter()
+                    .map(|p| p.distance(target))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    nearest > distance,
+                    "case {case}: a grid point {nearest} off"
+                );
+                let foot = project_on_surface(&surface, target, 32, T).unwrap();
+                assert!(
+                    foot.distance > distance,
+                    "case {case}: the foot {} off",
+                    foot.distance
+                );
+            }
+            for p in grid.iter().step_by(97) {
+                assert!(!seeds.farther_than(&surface, *p, 0.0), "case {case}: {p:?}");
+            }
+        }
+        assert!(held > 100 && open > 100, "{held} held, {open} open");
     }
 }
