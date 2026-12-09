@@ -93,6 +93,7 @@ mod rolling_curved;
 mod round_end_reach;
 mod round_entries;
 mod rounded_corner_booleans;
+mod seam_edges;
 mod setback;
 mod signed_corner_beside_bevel;
 mod swallowtail;

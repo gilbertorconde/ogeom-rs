@@ -1654,6 +1654,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/contact_regressions.rs",
     "crates/ogeom-fillet/tests/fillet/rim_bounds.rs",
     "crates/ogeom-fillet/tests/fillet/loop_over_rounds.rs",
+    "crates/ogeom-fillet/tests/fillet/seam_edges.rs",
     "crates/ogeom-fillet/tests/fillet/cap_history.rs",
     "crates/ogeom-fillet/tests/fillet/corner_history.rs",
     "crates/ogeom-fillet/tests/fillet/rolling_curved.rs",

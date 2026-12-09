@@ -6,7 +6,7 @@
 //! it the arguments that call takes, so each refusal text is that call's
 //! own. A combination no call builds is refused by name.
 
-use ogeom_algo::Built;
+use ogeom_algo::{Built, History};
 use ogeom_core::{OgeomError, OgeomResult, Tolerances, ogeom_err};
 use ogeom_topo::{Model, Shape};
 
@@ -281,6 +281,11 @@ impl BlendRequest {
 
     /// [`build`](Self::build), each boolean asking its own sections.
     fn build_each(&self, model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Built> {
+        match self.without_seams(model, solid, tol)? {
+            PastSeams::Unchanged => {}
+            PastSeams::Nothing => return Ok(Built::new(solid.clone(), History::new())),
+            PastSeams::Trimmed(trimmed) => return trimmed.build(model, solid, tol),
+        }
         let lowered = self.lower()?;
         let what = lowered.what();
         let rolling = self.round_corner == FilletCorner::Rolling;
@@ -443,6 +448,11 @@ impl BlendRequest {
         tol: Tolerances,
     ) -> Result<Built, BlendRefusal> {
         let whole = BlendRefusal::whole;
+        match self.without_seams(model, solid, tol).map_err(whole)? {
+            PastSeams::Unchanged => {}
+            PastSeams::Nothing => return Ok(Built::new(solid.clone(), History::new())),
+            PastSeams::Trimmed(trimmed) => return trimmed.build_checked(model, solid, tol),
+        }
         let lowered = self.lower().map_err(whole)?;
         if !self.setbacks.is_empty() {
             return Err(whole(refused(
@@ -494,6 +504,13 @@ impl BlendRequest {
         solid: &Shape,
         tol: Tolerances,
     ) -> OgeomResult<(Built, Vec<BlendRefusal>)> {
+        match self.without_seams(model, solid, tol)? {
+            PastSeams::Unchanged => {}
+            PastSeams::Nothing => {
+                return Ok((Built::new(solid.clone(), History::new()), Vec::new()));
+            }
+            PastSeams::Trimmed(trimmed) => return trimmed.build_partial(model, solid, tol),
+        }
         let lowered = self.lower()?;
         if !self.setbacks.is_empty() {
             return Err(refused(
@@ -973,4 +990,57 @@ fn bevel_measure(specs: &[(Shape, Chamfer)]) -> OgeomResult<f64> {
         ));
     }
     usable(unit, "bevels of measure")
+}
+
+/// A request read past its seams.
+enum PastSeams {
+    /// No edge asked is a seam.
+    Unchanged,
+    /// Every edge asked is a seam: nothing to blend.
+    Nothing,
+    /// The request without its seams.
+    Trimmed(BlendRequest),
+}
+
+impl BlendRequest {
+    /// The request without the edges of constant sections that are seams
+    /// of `solid`: edges between two faces of one shell on one surface
+    /// facing one way (a fuse's split where two coplanar faces meet), with
+    /// no corner to blend. A chain under a law keeps every edge, a law
+    /// reading the chain whole.
+    fn without_seams(
+        &self,
+        model: &Model,
+        solid: &Shape,
+        tol: Tolerances,
+    ) -> OgeomResult<PastSeams> {
+        let mut trimmed = self.clone();
+        let mut dropped = false;
+        for entry in &mut trimmed.entries {
+            if matches!(
+                entry.section,
+                BlendSection::RoundLaw(_) | BlendSection::DistanceLaws { .. }
+            ) {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(entry.edges.len());
+            for edge in &entry.edges {
+                if crate::engine::is_seam(model, solid, edge, tol)? {
+                    dropped = true;
+                } else {
+                    kept.push(edge.clone());
+                }
+            }
+            entry.edges = kept;
+        }
+        if !dropped {
+            return Ok(PastSeams::Unchanged);
+        }
+        trimmed.entries.retain(|entry| !entry.edges.is_empty());
+        Ok(if trimmed.entries.is_empty() {
+            PastSeams::Nothing
+        } else {
+            PastSeams::Trimmed(trimmed)
+        })
+    }
 }
