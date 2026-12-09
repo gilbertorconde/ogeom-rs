@@ -59,8 +59,15 @@ fn is_free_form(surface: &SurfaceGeometry) -> bool {
     )
 }
 
+/// The independent normals a vertex's seats offer, their amounts, and the
+/// seats offering them.
+type Seats = (Vec<Vector>, Vec<f64>, Vec<usize>);
+
 /// The displacement constraint one face puts on a point of itself.
-type Displacement<'a> = dyn Fn(&Model, usize, Point) -> OgeomResult<Option<(Vector, f64)>> + 'a;
+///
+/// The point counts as on the face within the last argument's distance.
+type Displacement<'a> =
+    dyn Fn(&Model, usize, Point, f64) -> OgeomResult<Option<(Vector, f64)>> + 'a;
 
 /// A tenth of a micron in every unit: what a fitted support (a drafted
 /// wall, its border rows) holds to.
@@ -1378,40 +1385,41 @@ pub(crate) fn rebuilt(
     // The displacement constraint each face puts on a point of itself: the
     // surface normal there, moved its amount along it. Exact, because a
     // normal offset moves every point of a surface along its own normal.
-    let constraint = |model: &Model, fi: usize, at: Point| -> OgeomResult<Option<(Vector, f64)>> {
-        let face = &faces[fi];
-        let Some(node) = model.node(face) else {
-            ogeom_bail!(Dangling, "face is not in this model");
-        };
-        let NodeData::Face(data) = node.data() else {
-            ogeom_bail!(Construction, "face node holds no face data");
-        };
-        let Some(surface) = model.geometry().surface(data.surface) else {
-            ogeom_bail!(Dangling, "face refers to a surface not in this model");
-        };
-        let projection = ogeom_algo::project_on_surface(surface, at, 32, tol)?;
-        if projection.distance > tol.confusion() * 100.0 {
-            return Ok(None);
-        }
-        let (u, v) = projection.parameters;
-        let (du, dv) = surface.d1_at(u, v, tol)?;
-        let n = du.cross(dv);
-        let m = n.magnitude();
-        if m <= tol.confusion() {
-            // A free-form face's pole moves along the limit of the normals
-            // approaching it, as its fitted parallel moved it; an analytic
-            // family's apex and pole are answered by the moved surface.
-            if prepared[fi].amount == 0.0 || !is_free_form(surface) {
+    let constraint =
+        |model: &Model, fi: usize, at: Point, reach: f64| -> OgeomResult<Option<(Vector, f64)>> {
+            let face = &faces[fi];
+            let Some(node) = model.node(face) else {
+                ogeom_bail!(Dangling, "face is not in this model");
+            };
+            let NodeData::Face(data) = node.data() else {
+                ogeom_bail!(Construction, "face node holds no face data");
+            };
+            let Some(surface) = model.geometry().surface(data.surface) else {
+                ogeom_bail!(Dangling, "face refers to a surface not in this model");
+            };
+            let projection = ogeom_algo::project_on_surface(surface, at, 32, tol)?;
+            if projection.distance > reach {
                 return Ok(None);
             }
-            let amount = prepared[fi].amount;
-            let along = amount * prepared[fi].sign;
-            return Ok(crate::freeform::limit_normal(surface, u, v, along, tol)?
-                .map(|n| (n * prepared[fi].sign, amount)));
-        }
-        let outward = n / m * prepared[fi].sign;
-        Ok(Some((outward, prepared[fi].amount)))
-    };
+            let (u, v) = projection.parameters;
+            let (du, dv) = surface.d1_at(u, v, tol)?;
+            let n = du.cross(dv);
+            let m = n.magnitude();
+            if m <= tol.confusion() {
+                // A free-form face's pole moves along the limit of the normals
+                // approaching it, as its fitted parallel moved it; an analytic
+                // family's apex and pole are answered by the moved surface.
+                if prepared[fi].amount == 0.0 || !is_free_form(surface) {
+                    return Ok(None);
+                }
+                let amount = prepared[fi].amount;
+                let along = amount * prepared[fi].sign;
+                return Ok(crate::freeform::limit_normal(surface, u, v, along, tol)?
+                    .map(|n| (n * prepared[fi].sign, amount)));
+            }
+            let outward = n / m * prepared[fi].sign;
+            Ok(Some((outward, prepared[fi].amount)))
+        };
 
     // New vertices: the linear constraint solve seeds a Newton polish onto
     // the moved surfaces themselves; the tangent-plane answer is exact for
@@ -1433,32 +1441,37 @@ pub(crate) fn rebuilt(
         if seats.is_empty() {
             continue;
         }
+        let vertex_tolerance = data.tolerance.get();
         // Independent constraints only: tangent faces share their normal and
         // must agree on the displacement, or the vertex tears.
-        let mut normals: Vec<Vector> = Vec::new();
-        let mut amounts: Vec<f64> = Vec::new();
-        let mut kept: Vec<usize> = Vec::new();
-        for fi in &seats {
-            let Some((n, w)) = constraint(model, *fi, at)? else {
-                continue;
-            };
-            if let Some(k) = normals
-                .iter()
-                .position(|m| m.cross(n).magnitude() <= tol.angular().max(1e-6))
-            {
-                if (amounts[k] - w).abs() > tol.confusion() {
-                    ogeom_bail!(
-                        Construction,
-                        "two tangent faces move a shared vertex by different \
+        let read_seats = |model: &Model, reach: f64| -> OgeomResult<Seats> {
+            let mut normals: Vec<Vector> = Vec::new();
+            let mut amounts: Vec<f64> = Vec::new();
+            let mut kept: Vec<usize> = Vec::new();
+            for fi in &seats {
+                let Some((n, w)) = constraint(model, *fi, at, reach)? else {
+                    continue;
+                };
+                if let Some(k) = normals
+                    .iter()
+                    .position(|m| m.cross(n).magnitude() <= tol.angular().max(1e-6))
+                {
+                    if (amounts[k] - w).abs() > tol.confusion() {
+                        ogeom_bail!(
+                            Construction,
+                            "two tangent faces move a shared vertex by different \
                          amounts; the offset tears it"
-                    );
+                        );
+                    }
+                    continue;
                 }
-                continue;
+                normals.push(n);
+                amounts.push(w);
+                kept.push(*fi);
             }
-            normals.push(n);
-            amounts.push(w);
-            kept.push(*fi);
-        }
+            Ok((normals, amounts, kept))
+        };
+        let (mut normals, mut amounts, mut kept) = read_seats(model, tol.confusion() * 100.0)?;
         if normals.is_empty() {
             // A cone's apex has no normal to offer (the projection there is
             // degenerate), but the parallel cone knows exactly where its own
@@ -1512,15 +1525,23 @@ pub(crate) fn rebuilt(
                     break;
                 }
             }
-            let Some(moved) = apex else {
+            if let Some(moved) = apex {
+                new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
+                continue;
+            }
+            // A vertex stands on each seat within its own tolerance, which a
+            // fitted meeting (a blend's end on its support) can leave wider
+            // than the least distance a seat is read at.
+            if vertex_tolerance > tol.confusion() * 100.0 {
+                (normals, amounts, kept) = read_seats(model, vertex_tolerance)?;
+            }
+            if normals.is_empty() {
                 ogeom_bail!(
                     Construction,
                     "a vertex with no seat the rebuild can read cannot be \
                      re-solved"
                 );
-            };
-            new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
-            continue;
+            }
         }
         if normals.len() == 1 {
             // Every seat is tangent to the rest, and the dedup above made
@@ -1575,7 +1596,25 @@ pub(crate) fn rebuilt(
             let step: Vec<f64> = rs.iter().map(|r| -r).collect();
             moved += solve_corner(&ns, &step, tol)?;
         }
-        corner_met(&prepared, &kept, moved, tol)?;
+        if let Err(missed) = corner_met(&prepared, &kept, moved, tol) {
+            // Two seats a fit leaves only nearly tangent cross at so shallow
+            // an angle that the corner solve slides along their meeting. They
+            // move the vertex along their shared normal, as tangent seats do,
+            // and the vertex owns how far the moved seats stand off it.
+            let Some((moved, slack)) =
+                near_tangent_corner(&prepared, &kept, &normals, &amounts, at, tol)?
+            else {
+                return Err(missed);
+            };
+            // The vertex carries the breadth the old one had, too.
+            let breadth = (slack * 2.0).max(vertex_tolerance);
+            let built = make_vertex(model, moved).shape;
+            if breadth > tol.confusion() {
+                model.widen(&built, ogeom_core::Tolerance::new_in(breadth, tol)?)?;
+            }
+            new_vertices.insert(vertex.node(), (built, moved));
+            continue;
+        }
         new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
     }
 
@@ -1859,191 +1898,213 @@ pub(crate) fn rebuilt(
                 // kept and trimmed between the re-solved ends. The section's
                 // stated slop widens the edge; nothing pretends the fit is
                 // exact.
-                let mid = curve.point_at(f64::midpoint(range.0, range.1), tol)?;
-                let found = ogeom_intersect::intersect_surfaces(
-                    &prepared[sides[0]].surface,
-                    &prepared[sides[1]].surface,
-                    ogeom_intersect::IntersectOptions::default(),
-                    tol,
-                )?;
-                let ogeom_intersect::SurfaceIntersection::Along(candidates) = found else {
-                    ogeom_bail!(
-                        Construction,
-                        "the moved faces no longer meet along the edge they \
+                let marched = (|| -> OgeomResult<Shape> {
+                    let mid = curve.point_at(f64::midpoint(range.0, range.1), tol)?;
+                    let found = ogeom_intersect::intersect_surfaces(
+                        &prepared[sides[0]].surface,
+                        &prepared[sides[1]].surface,
+                        ogeom_intersect::IntersectOptions::default(),
+                        tol,
+                    )?;
+                    let ogeom_intersect::SurfaceIntersection::Along(candidates) = found else {
+                        ogeom_bail!(
+                            Construction,
+                            "the moved faces no longer meet along the edge they \
                          shared; the offset collapses it"
-                    );
-                };
-                let mut best: Option<(Curve, f64, f64)> = None;
-                for section in candidates {
-                    let Ok(projected) = ogeom_algo::project_on_curve(&section.curve, mid, 64, tol)
-                    else {
-                        continue;
+                        );
                     };
-                    if best
-                        .as_ref()
-                        .is_none_or(|(_, _, held)| projected.distance < *held)
-                    {
-                        best = Some((section.curve, section.tolerance, projected.distance));
+                    let mut best: Option<(Curve, f64, f64)> = None;
+                    for section in candidates {
+                        let Ok(projected) =
+                            ogeom_algo::project_on_curve(&section.curve, mid, 64, tol)
+                        else {
+                            continue;
+                        };
+                        if best
+                            .as_ref()
+                            .is_none_or(|(_, _, held)| projected.distance < *held)
+                        {
+                            best = Some((section.curve, section.tolerance, projected.distance));
+                        }
                     }
-                }
-                let Some((moved, slop, _)) = best else {
-                    ogeom_bail!(
-                        Construction,
-                        "the moved faces meet along nothing where the edge \
+                    let Some((moved, slop, _)) = best else {
+                        ogeom_bail!(
+                            Construction,
+                            "the moved faces meet along nothing where the edge \
                          was; the offset collapses it"
-                    );
-                };
-                let closed = {
-                    let Some((sv, ev)) = edge_vertices(model, &forward)? else {
-                        ogeom_bail!(Construction, "an edge has no vertices");
+                        );
                     };
-                    sv.node() == ev.node()
-                };
-                let built = if closed {
-                    // A ring's one vertex is a corner the neighbours' seams
-                    // start from, re-solved like any other: the marched
-                    // section is re-seamed to begin there, so the ring and
-                    // the seam meet at one vertex rather than at two a
-                    // section's start apart.
-                    let Some((sv, _)) = edge_vertices(model, &forward)? else {
-                        ogeom_bail!(Construction, "a ring has no vertex");
+                    let closed = {
+                        let Some((sv, ev)) = edge_vertices(model, &forward)? else {
+                            ogeom_bail!(Construction, "an edge has no vertices");
+                        };
+                        sv.node() == ev.node()
                     };
-                    match (new_vertices.get(&sv.node()).cloned(), &moved) {
-                        (Some((v_at, p_at)), Curve::BSpline(spline)) => {
-                            let t = ogeom_algo::project_on_curve(&moved, p_at, 64, tol)?;
-                            let (lo, hi) = moved.domain();
-                            let seamed: Curve = if t.parameter > lo + tol.parametric()
-                                && t.parameter < hi - tol.parametric()
-                            {
-                                Curve::BSpline(spline.reseamed_at(t.parameter, tol)?)
-                            } else {
-                                moved.clone()
-                            };
-                            // Run the way the old ring ran: the wire uses the
-                            // rebuilt edge with the old orientation, and a
-                            // march has no opinion about direction.
-                            let seamed = {
-                                use ogeom_geom::Reversible as _;
-                                let (a, _) = seamed.domain();
-                                let old = curve.d1_at(range.0, tol)?;
-                                if seamed.d1_at(a, tol)?.dot(old) < 0.0 {
-                                    seamed.reversed()
+                    let built = if closed {
+                        // A ring's one vertex is a corner the neighbours' seams
+                        // start from, re-solved like any other: the marched
+                        // section is re-seamed to begin there, so the ring and
+                        // the seam meet at one vertex rather than at two a
+                        // section's start apart.
+                        let Some((sv, _)) = edge_vertices(model, &forward)? else {
+                            ogeom_bail!(Construction, "a ring has no vertex");
+                        };
+                        match (new_vertices.get(&sv.node()).cloned(), &moved) {
+                            (Some((v_at, p_at)), Curve::BSpline(spline)) => {
+                                let t = ogeom_algo::project_on_curve(&moved, p_at, 64, tol)?;
+                                let (lo, hi) = moved.domain();
+                                let seamed: Curve = if t.parameter > lo + tol.parametric()
+                                    && t.parameter < hi - tol.parametric()
+                                {
+                                    Curve::BSpline(spline.reseamed_at(t.parameter, tol)?)
                                 } else {
-                                    seamed
+                                    moved.clone()
+                                };
+                                // Run the way the old ring ran: the wire uses the
+                                // rebuilt edge with the old orientation, and a
+                                // march has no opinion about direction.
+                                let seamed = {
+                                    use ogeom_geom::Reversible as _;
+                                    let (a, _) = seamed.domain();
+                                    let old = curve.d1_at(range.0, tol)?;
+                                    if seamed.d1_at(a, tol)?.dot(old) < 0.0 {
+                                        seamed.reversed()
+                                    } else {
+                                        seamed
+                                    }
+                                };
+                                let miss = t.distance.max(slop);
+                                if miss > tol.confusion() {
+                                    model.widen(
+                                        &v_at,
+                                        ogeom_core::Tolerance::new_in(miss * 2.0, tol)?,
+                                    )?;
                                 }
-                            };
-                            let miss = t.distance.max(slop);
-                            if miss > tol.confusion() {
-                                model.widen(
-                                    &v_at,
-                                    ogeom_core::Tolerance::new_in(miss * 2.0, tol)?,
-                                )?;
+                                let window = seamed.domain();
+                                make_edge_between(model, seamed, window, &v_at, &v_at, tol)?.shape
                             }
-                            let window = seamed.domain();
-                            make_edge_between(model, seamed, window, &v_at, &v_at, tol)?.shape
-                        }
-                        _ => {
-                            let window = moved.domain();
-                            make_edge(model, moved, window, tol)?.shape
-                        }
-                    }
-                } else {
-                    let Some((sv, ev)) = edge_vertices(model, &forward)? else {
-                        ogeom_bail!(Construction, "an edge has no vertices");
-                    };
-                    let (Some((v_from, p_from)), Some((v_to, p_to))) = (
-                        new_vertices.get(&sv.node()).cloned(),
-                        new_vertices.get(&ev.node()).cloned(),
-                    ) else {
-                        ogeom_bail!(Construction, "an edge end has no re-solved vertex");
-                    };
-                    // The fitted section lands within its stated slop of the
-                    // re-solved ends; the vertices own that slop.
-                    if slop > tol.confusion() {
-                        for v in [&v_from, &v_to] {
-                            model.widen(v, ogeom_core::Tolerance::new_in(slop * 2.0, tol)?)?;
-                        }
-                    }
-                    let ta = ogeom_algo::project_on_curve(&moved, p_from, 64, tol)?.parameter;
-                    let tb = ogeom_algo::project_on_curve(&moved, p_to, 64, tol)?.parameter;
-                    if (tb - ta).abs() <= tol.parametric() {
-                        ogeom_bail!(Construction, "the offset collapses an edge");
-                    }
-                    // The ends run with the curve or against it; a run
-                    // against builds on the reversed parameterization so
-                    // the edge still leaves `v_from` first. On a periodic
-                    // section the order of the two parameters says nothing
-                    // (either arc joins them), so the old edge's direction
-                    // picks the run and the far end is taken one period on
-                    // where it falls behind the near one.
-                    let (moved, ta, tb) = if moved.is_periodic() {
-                        let along = moved.d1_at(ta, tol)?.dot(curve.d1_at(range.0, tol)?) >= 0.0;
-                        let (moved, ta, tb) = if along {
-                            (moved, ta, tb)
-                        } else {
-                            use ogeom_geom::Reversible as _;
-                            let (lo, hi) = moved.domain();
-                            (moved.reversed(), lo + hi - ta, lo + hi - tb)
-                        };
-                        let (lo, hi) = moved.domain();
-                        let tb = ta + (tb - ta).rem_euclid(hi - lo);
-                        if tb - ta <= tol.parametric() {
-                            ogeom_bail!(Construction, "the offset collapses an edge");
-                        }
-                        (moved, ta, tb)
-                    } else if let (true, Curve::BSpline(_)) = (moved.is_closed(tol), &moved) {
-                        // A section that closes without repeating (a march
-                        // round a drafted drum, or round a boss's foot) is
-                        // a loop whose closure lies wherever the march
-                        // began, and either arc between the ends may run
-                        // through it. The arc kept is the one holding the
-                        // old edge's middle; one through the closure is
-                        // read on the loop reseamed at its start, where an
-                        // old parameter behind the start stands a domain's
-                        // length on.
-                        use ogeom_geom::Reversible as _;
-                        let (lo, hi) = moved.domain();
-                        let period = hi - lo;
-                        let tm = ogeom_algo::project_on_curve(&moved, mid, 64, tol)?.parameter;
-                        let ahead = |t: f64| (t - ta).rem_euclid(period);
-                        let (moved, ta, tb) = if ahead(tm) <= ahead(tb) {
-                            (moved, ta, tb)
-                        } else {
-                            (moved.reversed(), lo + hi - ta, lo + hi - tb)
-                        };
-                        let ta = if ta >= hi - tol.parametric() { lo } else { ta };
-                        let tb = if tb <= lo + tol.parametric() { hi } else { tb };
-                        if tb > ta + tol.parametric() {
-                            (moved, ta, tb)
-                        } else {
-                            let Curve::BSpline(spline) = &moved else {
-                                ogeom_bail!(Construction, "a reversed section is not a spline");
-                            };
-                            let reseamed = Curve::BSpline(spline.reseamed_at(ta, tol)?);
-                            let tb = tb + period;
-                            if tb - ta <= tol.parametric() {
-                                ogeom_bail!(Construction, "the offset collapses an edge");
+                            _ => {
+                                let window = moved.domain();
+                                make_edge(model, moved, window, tol)?.shape
                             }
-                            (reseamed, ta, tb)
                         }
                     } else {
-                        let (lo, hi) = moved.domain();
+                        let Some((sv, ev)) = edge_vertices(model, &forward)? else {
+                            ogeom_bail!(Construction, "an edge has no vertices");
+                        };
+                        let (Some((v_from, p_from)), Some((v_to, p_to))) = (
+                            new_vertices.get(&sv.node()).cloned(),
+                            new_vertices.get(&ev.node()).cloned(),
+                        ) else {
+                            ogeom_bail!(Construction, "an edge end has no re-solved vertex");
+                        };
+                        // The fitted section lands within its stated slop of the
+                        // re-solved ends; the vertices own that slop.
+                        if slop > tol.confusion() {
+                            for v in [&v_from, &v_to] {
+                                model.widen(v, ogeom_core::Tolerance::new_in(slop * 2.0, tol)?)?;
+                            }
+                        }
+                        let ta = ogeom_algo::project_on_curve(&moved, p_from, 64, tol)?.parameter;
+                        let tb = ogeom_algo::project_on_curve(&moved, p_to, 64, tol)?.parameter;
                         if (tb - ta).abs() <= tol.parametric() {
                             ogeom_bail!(Construction, "the offset collapses an edge");
                         }
-                        if ta <= tb {
+                        // The ends run with the curve or against it; a run
+                        // against builds on the reversed parameterization so
+                        // the edge still leaves `v_from` first. On a periodic
+                        // section the order of the two parameters says nothing
+                        // (either arc joins them), so the old edge's direction
+                        // picks the run and the far end is taken one period on
+                        // where it falls behind the near one.
+                        let (moved, ta, tb) = if moved.is_periodic() {
+                            let along =
+                                moved.d1_at(ta, tol)?.dot(curve.d1_at(range.0, tol)?) >= 0.0;
+                            let (moved, ta, tb) = if along {
+                                (moved, ta, tb)
+                            } else {
+                                use ogeom_geom::Reversible as _;
+                                let (lo, hi) = moved.domain();
+                                (moved.reversed(), lo + hi - ta, lo + hi - tb)
+                            };
+                            let (lo, hi) = moved.domain();
+                            let tb = ta + (tb - ta).rem_euclid(hi - lo);
+                            if tb - ta <= tol.parametric() {
+                                ogeom_bail!(Construction, "the offset collapses an edge");
+                            }
                             (moved, ta, tb)
-                        } else {
+                        } else if let (true, Curve::BSpline(_)) = (moved.is_closed(tol), &moved) {
+                            // A section that closes without repeating (a march
+                            // round a drafted drum, or round a boss's foot) is
+                            // a loop whose closure lies wherever the march
+                            // began, and either arc between the ends may run
+                            // through it. The arc kept is the one holding the
+                            // old edge's middle; one through the closure is
+                            // read on the loop reseamed at its start, where an
+                            // old parameter behind the start stands a domain's
+                            // length on.
                             use ogeom_geom::Reversible as _;
-                            (moved.reversed(), lo + hi - ta, lo + hi - tb)
-                        }
+                            let (lo, hi) = moved.domain();
+                            let period = hi - lo;
+                            let tm = ogeom_algo::project_on_curve(&moved, mid, 64, tol)?.parameter;
+                            let ahead = |t: f64| (t - ta).rem_euclid(period);
+                            let (moved, ta, tb) = if ahead(tm) <= ahead(tb) {
+                                (moved, ta, tb)
+                            } else {
+                                (moved.reversed(), lo + hi - ta, lo + hi - tb)
+                            };
+                            let ta = if ta >= hi - tol.parametric() { lo } else { ta };
+                            let tb = if tb <= lo + tol.parametric() { hi } else { tb };
+                            if tb > ta + tol.parametric() {
+                                (moved, ta, tb)
+                            } else {
+                                let Curve::BSpline(spline) = &moved else {
+                                    ogeom_bail!(Construction, "a reversed section is not a spline");
+                                };
+                                let reseamed = Curve::BSpline(spline.reseamed_at(ta, tol)?);
+                                let tb = tb + period;
+                                if tb - ta <= tol.parametric() {
+                                    ogeom_bail!(Construction, "the offset collapses an edge");
+                                }
+                                (reseamed, ta, tb)
+                            }
+                        } else {
+                            let (lo, hi) = moved.domain();
+                            if (tb - ta).abs() <= tol.parametric() {
+                                ogeom_bail!(Construction, "the offset collapses an edge");
+                            }
+                            if ta <= tb {
+                                (moved, ta, tb)
+                            } else {
+                                use ogeom_geom::Reversible as _;
+                                (moved.reversed(), lo + hi - ta, lo + hi - tb)
+                            }
+                        };
+                        make_edge_between(model, moved, (ta, tb), &v_from, &v_to, tol)?.shape
                     };
-                    make_edge_between(model, moved, (ta, tb), &v_from, &v_to, tol)?.shape
-                };
-                if slop > tol.confusion() {
-                    model.widen(&built, ogeom_core::Tolerance::new_in(slop, tol)?)?;
+                    if slop > tol.confusion() {
+                        model.widen(&built, ogeom_core::Tolerance::new_in(slop, tol)?)?;
+                    }
+                    Ok(built)
+                })();
+                match marched {
+                    Ok(built) => built,
+                    // Supports a fit leaves only nearly tangent meet at so
+                    // shallow an angle that a march of their crossing
+                    // wanders; their edge moves along the shared normal.
+                    Err(missed) => near_tangent_edge(
+                        model,
+                        &edge,
+                        &forward,
+                        (&curve, range),
+                        (sides[0], sides[1]),
+                        &prepared,
+                        &constraint,
+                        &new_vertices,
+                        tol,
+                    )?
+                    .ok_or(missed)?,
                 }
-                built
             }
         };
         history.modify(&edge, built.clone());
@@ -2272,18 +2333,26 @@ fn rebuilt_seam_edge(
                     pcurve.point_at(range.0, tol)?,
                     pcurve.point_at(range.1, tol)?,
                 );
-                // A seam running along a row (a torus's tube seam) is no
-                // column, and the iso-u curve below is not its curve.
+                // A seam running along a row (a torus's tube seam, a
+                // blend's cross-section where its spine closes) is the
+                // iso-v curve, which a fitted support has exactly; on the
+                // analytic kinds, or on a band that rebuilds its own, it is
+                // not rebuilt here.
                 if (to.x - from.x).abs() >= (to.y - from.y).abs() {
-                    return Ok(None);
+                    if prep.rings.is_some() || !matches!(prep.surface, SurfaceGeometry::BSpline(_))
+                    {
+                        return Ok(None);
+                    }
+                    found = Some((true, from.y, (from.x, to.x)));
+                } else {
+                    found = Some((false, from.x, (from.y, to.y)));
                 }
-                found = Some((from.x, (from.y, to.y)));
                 break;
             }
         }
         found
     };
-    let Some((column, rows)) = found else {
+    let Some((along_row, column, rows)) = found else {
         return Ok(None);
     };
     // Rebuilt edges are kept in their node's own direction, each wire
@@ -2303,7 +2372,11 @@ fn rebuilt_seam_edge(
     ) else {
         ogeom_bail!(Construction, "a seam end has no re-solved vertex");
     };
-    let Some(curve) = ogeom_algo::surface_iso_u_curve(&prep.surface, column, tol) else {
+    let iso = match (&prep.surface, along_row) {
+        (SurfaceGeometry::BSpline(b), true) => Some(Curve::BSpline(b.iso_v_curve(column, tol)?)),
+        _ => ogeom_algo::surface_iso_u_curve(&prep.surface, column, tol),
+    };
+    let Some(curve) = iso else {
         ogeom_bail!(
             Construction,
             "the moved surface's iso-curve has no closed form; no seam can \
@@ -2367,7 +2440,13 @@ fn rebuilt_seam_edge(
     };
     for (t, p, v) in [(t_start, p_from, &v_from), (t_end, p_to, &v_to)] {
         let off = curve.point_at(t, tol)?.distance(p);
-        if off > slack {
+        // An end the corner solve already gave a breadth (a near-tangent
+        // corner) may stand off the column by that breadth.
+        let owned = model
+            .node(v)
+            .and_then(|n| n.data().as_vertex())
+            .map_or(0.0, |d| d.tolerance.get());
+        if off > slack.max(owned) {
             return Ok(None);
         }
         // The end sits on the column to the fit's breadth, and the vertex
@@ -2492,13 +2571,19 @@ fn assembled_with_seam(
                     ) else {
                         ogeom_bail!(Dangling, "a seam pcurve is not in this model");
                     };
-                    columns = Some((f.point_at(range.0, tol)?.x, r.point_at(range.0, tol)?.x));
+                    let (from, to) = (f.point_at(range.0, tol)?, f.point_at(range.1, tol)?);
+                    let back = r.point_at(range.0, tol)?;
+                    columns = Some(if (to.x - from.x).abs() >= (to.y - from.y).abs() {
+                        (true, from.y, back.y)
+                    } else {
+                        (false, from.x, back.x)
+                    });
                     break;
                 }
             }
             columns
         };
-        if let Some((forward_col, reversed_col)) = columns {
+        if let Some((along_row, forward_col, reversed_col)) = columns {
             // The rows the moved seam spans, from its own rebuilt range,
             // identical to the curve range except a cone's slant rescale.
             let rows = match &prep.surface {
@@ -2508,12 +2593,22 @@ fn assembled_with_seam(
                 }
                 _ => fresh_range,
             };
+            // A row seam (on a fitted support) runs along u at its row, a
+            // column seam along v at its column.
             let column = |u: f64| -> OgeomResult<ogeom_geom::PlanarCurve> {
-                Ok(ogeom_geom::Line2d::over(
-                    ogeom_math::Axis2::new(
+                let (origin, direction) = if along_row {
+                    (
+                        ogeom_math::Point2::new(0.0, u),
+                        ogeom_math::Vector2::new(1.0, 0.0),
+                    )
+                } else {
+                    (
                         ogeom_math::Point2::new(u, 0.0),
-                        ogeom_math::Direction2::new(ogeom_math::Vector2::new(0.0, 1.0), tol)?,
-                    ),
+                        ogeom_math::Vector2::new(0.0, 1.0),
+                    )
+                };
+                Ok(ogeom_geom::Line2d::over(
+                    ogeom_math::Axis2::new(origin, ogeom_math::Direction2::new(direction, tol)?),
                     rows.0 - 1.0,
                     rows.1 + 1.0,
                 )?
@@ -2724,7 +2819,7 @@ fn rebuilt_lone_edge(
         #[allow(clippy::cast_precision_loss, reason = "k is 0..3")]
         let t = (range.1 - range.0).mul_add(k as f64 / 3.0, range.0);
         let p = Curve::Circle(c).point_at(t, tol)?;
-        let Some((n, w)) = constraint(model, fi, p)? else {
+        let Some((n, w)) = constraint(model, fi, p, tol.confusion() * 100.0)? else {
             return Ok(None);
         };
         moved_points.push(p + n * w);
@@ -2755,6 +2850,144 @@ fn rebuilt_lone_edge(
 /// sits on: a plane moved clear of the drum it was tangent to meets it
 /// nowhere, and the solve stops on neither. Within the supports' own
 /// stated accuracy, as the hinge test allows a fitted support.
+/// The bound on the sine between two seats' normals within which a fit's
+/// meeting counts as tangent: the turn at which a tangent chain stops.
+fn near_tangent_sine() -> f64 {
+    ogeom_fillet::TANGENT_CHAIN_ANGLE.sin()
+}
+
+/// How far `at` stands off a moved support. An analytic support's distance
+/// is its own; a projection is clamped to the surface's parameter window
+/// and measures the window's edge where the point lies past it.
+fn support_distance(
+    prepared: &[Prepared],
+    fi: usize,
+    at: Point,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    Ok(match &prepared[fi].surface {
+        SurfaceGeometry::Plane(s) => s.plane().distance_to(at),
+        SurfaceGeometry::Cylinder(s) => s.cylinder().distance_to(at),
+        SurfaceGeometry::Cone(s) => s.cone().distance_to(at),
+        SurfaceGeometry::Sphere(s) => s.sphere().distance_to(at),
+        SurfaceGeometry::Torus(s) => s.torus().distance_to(at),
+        other => ogeom_algo::project_on_surface(other, at, 32, tol)?.distance,
+    })
+}
+
+/// A vertex on two seats whose normals there agree within a tangent
+/// chain's turn and whose amounts agree, moved along their mean normal,
+/// with the farthest the moved seats stand off it. `None` for any other
+/// corner.
+fn near_tangent_corner(
+    prepared: &[Prepared],
+    kept: &[usize],
+    normals: &[Vector],
+    amounts: &[f64],
+    at: Point,
+    tol: Tolerances,
+) -> OgeomResult<Option<(Point, f64)>> {
+    let (&[a, b], &[wa, wb]) = (normals, amounts) else {
+        return Ok(None);
+    };
+    if a.cross(b).magnitude() > near_tangent_sine() || (wa - wb).abs() > tol.confusion() {
+        return Ok(None);
+    }
+    let mean = a + b;
+    let m = mean.magnitude();
+    if m <= tol.confusion() {
+        return Ok(None);
+    }
+    let moved = at + mean * (wa / m);
+    let mut slack = 0.0_f64;
+    for fi in kept {
+        slack = slack.max(support_distance(prepared, *fi, moved, tol)?);
+    }
+    Ok(Some((moved, slack)))
+}
+
+/// An open edge between two faces whose normals agree within a tangent
+/// chain's turn all along it and whose amounts agree, moved point by point
+/// along their mean normal and fitted, its ends on the re-solved vertices.
+/// The edge and its vertices own how far the moved supports stand off the
+/// fit. `None` for any other edge.
+#[allow(clippy::too_many_arguments, reason = "the rebuild's shared state")]
+fn near_tangent_edge(
+    model: &mut Model,
+    edge: &Shape,
+    forward: &Shape,
+    (curve, range): (&Curve, (f64, f64)),
+    (fa, fb): (usize, usize),
+    prepared: &[Prepared],
+    constraint: &Displacement<'_>,
+    new_vertices: &FastMap<TShapeId, (Shape, Point)>,
+    tol: Tolerances,
+) -> OgeomResult<Option<Shape>> {
+    const SAMPLES: u32 = 32;
+    let Some((sv, ev)) = edge_vertices(model, forward)? else {
+        return Ok(None);
+    };
+    if sv.node() == ev.node() {
+        return Ok(None);
+    }
+    let (Some((v_from, p_from)), Some((v_to, p_to))) = (
+        new_vertices.get(&sv.node()).cloned(),
+        new_vertices.get(&ev.node()).cloned(),
+    ) else {
+        return Ok(None);
+    };
+    let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+        return Ok(None);
+    };
+    let reach = (tol.confusion() * 100.0).max(data.tolerance.get());
+    let mut points = Vec::with_capacity(SAMPLES as usize + 1);
+    for i in 0..=SAMPLES {
+        let t = (range.1 - range.0).mul_add(f64::from(i) / f64::from(SAMPLES), range.0);
+        let p = curve.point_at(t, tol)?;
+        let (Some((a, wa)), Some((b, wb))) = (
+            constraint(model, fa, p, reach)?,
+            constraint(model, fb, p, reach)?,
+        ) else {
+            return Ok(None);
+        };
+        if a.cross(b).magnitude() > near_tangent_sine() || (wa - wb).abs() > tol.confusion() {
+            return Ok(None);
+        }
+        let mean = a + b;
+        let m = mean.magnitude();
+        if m <= tol.confusion() {
+            return Ok(None);
+        }
+        points.push(p + mean * (wa / m));
+    }
+    let fitted = ogeom_geom::fit::fit_points(&points, 3, support_fit_target(tol) * 0.1, tol)?;
+    let moved: Curve = fitted.curve.into();
+    let (t0, t1) = moved.domain();
+    let mut slop = fitted.error;
+    for i in 0..=2 * SAMPLES {
+        let t = (t1 - t0).mul_add(f64::from(i) / f64::from(2 * SAMPLES), t0);
+        let p = moved.point_at(t, tol)?;
+        for fi in [fa, fb] {
+            slop = slop.max(fitted.error + support_distance(prepared, fi, p, tol)?);
+        }
+    }
+    let gap = moved
+        .point_at(t0, tol)?
+        .distance(p_from)
+        .max(moved.point_at(t1, tol)?.distance(p_to));
+    let miss = gap.max(slop);
+    if miss > tol.confusion() {
+        for v in [&v_from, &v_to] {
+            model.widen(v, ogeom_core::Tolerance::new_in(miss * 2.0, tol)?)?;
+        }
+    }
+    let built = make_edge_between(model, moved, (t0, t1), &v_from, &v_to, tol)?.shape;
+    if slop > tol.confusion() {
+        model.widen(&built, ogeom_core::Tolerance::new_in(slop, tol)?)?;
+    }
+    Ok(Some(built))
+}
+
 fn corner_met(
     prepared: &[Prepared],
     seats: &[usize],
@@ -2762,17 +2995,7 @@ fn corner_met(
     tol: Tolerances,
 ) -> OgeomResult<()> {
     for fi in seats {
-        // An analytic support's distance is its own; a projection is
-        // clamped to the surface's parameter window and measures the
-        // window's edge where the point lies past it.
-        let off = match &prepared[*fi].surface {
-            SurfaceGeometry::Plane(s) => s.plane().distance_to(at),
-            SurfaceGeometry::Cylinder(s) => s.cylinder().distance_to(at),
-            SurfaceGeometry::Cone(s) => s.cone().distance_to(at),
-            SurfaceGeometry::Sphere(s) => s.sphere().distance_to(at),
-            SurfaceGeometry::Torus(s) => s.torus().distance_to(at),
-            other => ogeom_algo::project_on_surface(other, at, 32, tol)?.distance,
-        };
+        let off = support_distance(prepared, *fi, at, tol)?;
         if off > support_fit_target(tol) {
             ogeom_bail!(
                 Construction,
