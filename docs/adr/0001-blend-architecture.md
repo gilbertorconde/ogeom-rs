@@ -6587,6 +6587,36 @@ face set back past one of its sides, or a contact off its face, on boxes
 leaning far from square; they are named by what does not fit. No case
 changed for the worse.
 
+### Amendment: a rim's round at its wall's radius (#1661)
+
+A loop of rounds over earlier rounds (a box's upright edges rounded at
+`R`, then its bottom loop) asked at `R` again was refused. Over each
+earlier round's quarter arc the ball's centre lies on that round's axis,
+so the torus the strip route builds shrinks to a sphere and the floor
+contact to one point, where the straight bands' floor contacts meet.
+The solid asked is the one rounding the box's upright and bottom edges
+in one request builds, each corner the eighth of a ball.
+
+**Rule.**
+
+- A convex open arc between a plane square to its axis and a coaxial
+  cylinder of the round's radius, each end running on tangent into
+  another edge of the request on the same cap at the same radius, is
+  rounded by its section turned about the axis over its own arc: the
+  other edges are rounded alone first, each ending square where the arc
+  begins, and the arc's tool is cut from what they leave. Its band is the
+  sphere about the point a radius up the axis.
+- A whole rim at its own radius stays refused, as a rim's round as wide
+  as its cap is; an arc that meets a face at an angle at either end is
+  handed on.
+
+**Oracle** (`tests/fillet/loop_over_rounds.rs`). The 40 x 30 x 20 box at
+`R` = 2, 4 and 10, valid; its volume the box less the upright rounds'
+`R^2 (1 - pi/4)` per unit height, the straight bands' as much per unit
+length, and `pi R^3 / 12` per corner (the quarter cylinder of radius and
+height `R` less the quarter of the lower half ball), within 1e-6; one
+face per corner on the ball.
+
 ## 12. Acceptance corpus
 
 From #902:

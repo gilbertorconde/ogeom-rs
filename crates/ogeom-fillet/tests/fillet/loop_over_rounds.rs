@@ -91,3 +91,60 @@ fn a_bottom_loop_rounded_after_its_upright_edges_builds_past_half_their_radius()
         );
     }
 }
+
+/// At the earlier radius the ball over each quarter arc touches the floor
+/// on the upright round's axis: the round there is the eighth of the
+/// sphere of radius `R` about the point `R` up that axis, between the
+/// planes through the axis at the arc's ends. Each corner takes the
+/// quarter cylinder of radius `R` and height `R` less the quarter of the
+/// lower half ball, `pi R^3 / 4 - pi R^3 / 6 = pi R^3 / 12`, and the
+/// straight rounds take `R^2 (1 - pi/4)` per unit length.
+#[test]
+fn a_bottom_loop_rounded_at_its_upright_edges_radius_closes_on_eighths_of_a_ball() {
+    let (w, d, h) = (40.0, 30.0, 20.0);
+    for big in [4.0, 2.0, 10.0] {
+        let mut m = Model::new();
+        let s = rounded_twice(&mut m, big, big).unwrap_or_else(|e| panic!("R {big} twice: {e}"));
+        let diagnosis = ogeom_algo::check(&m, &s, T).unwrap();
+        assert!(
+            diagnosis.is_valid(),
+            "R {big} twice: {:?}",
+            diagnosis.problems
+        );
+        let section = big * big * (1.0 - FRAC_PI_4);
+        let straight = 2.0 * (w - 2.0 * big) + 2.0 * (d - 2.0 * big);
+        let want =
+            w * d * h - 4.0 * section * h - section * straight - 4.0 * PI * big.powi(3) / 12.0;
+        let got = volume(&m, &s);
+        assert!(
+            (got - want).abs() < 1e-6 * want,
+            "R {big} twice: volume {got}, by hand {want}"
+        );
+        // Each corner's ball: every point of the faces between the upright
+        // round's foot and the floor's inset corner stands `R` from it.
+        let centres = [
+            (big, big),
+            (w - big, big),
+            (big, d - big),
+            (w - big, d - big),
+        ]
+        .map(|(x, y)| Point::new(x, y, big));
+        let on_balls = explore_unique(&m, &s, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .filter(|f| {
+                let points = explore_unique(&m, f, ShapeType::Vertex).unwrap();
+                centres.iter().any(|c| {
+                    points.iter().all(|v| {
+                        let p = m.node(v).unwrap().data().as_vertex().unwrap().point;
+                        (p.distance(*c) - big).abs() < T.confusion()
+                    })
+                })
+            })
+            .count();
+        assert_eq!(
+            on_balls, 4,
+            "R {big} twice: one eighth of a ball per corner"
+        );
+    }
+}
