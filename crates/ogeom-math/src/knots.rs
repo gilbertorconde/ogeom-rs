@@ -241,7 +241,12 @@ impl KnotVector {
     /// The multiplicity of `value`, or zero if it is not a knot.
     #[must_use]
     pub fn multiplicity_of(&self, value: f64) -> usize {
-        self.knots.iter().filter(|k| **k == value).count()
+        // The knots ascend, so the copies of `value` sit in one run.
+        let first = self.knots.partition_point(|k| *k < value);
+        self.knots[first..]
+            .iter()
+            .take_while(|k| **k == value)
+            .count()
     }
 
     /// The distinct knot values with their multiplicities, in order.
