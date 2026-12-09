@@ -11,6 +11,26 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-09
+
+A patch release with no API break: `make_text_faces` is new, and nothing public changes shape. Text can be drawn as planar faces with a round pen, ready to emboss or engrave with a prism and a boolean, and spline products, degree elevation and Bezier splitting no longer slow down with the square of the knot count, and give the same values to the bit. A boolean cancelled inside `sharing_sections` no longer leaves a partial section for the later booleans of the sharing to take.
+
+- **Results that change without an API change** (#1653).
+  - `make_text` returns a stroke that comes back to its start (O, D, 0, the dot, a loop of B or 8) as a closed wire, where it was an open wire whose last vertex stood apart from its first at the same point. Code that reads such a stroke's ends or counts its vertices sees one vertex fewer.
+
+- **Added: text as planar faces of a given stroke width, and closed text strokes** (#1653).
+  - `make_text_faces` draws the built-in font's strokes with a round pen: each piece's band with round ends, unioned into one face per piece of ink, facing along the frame's z. Embossing or engraving is a prism of the faces and a boolean.
+  - Strokes that touch themselves or each other (B, P, R, 4, 6, 8, 9, Q) draw as the pen draws them.
+  - `make_text` now returns a stroke that comes back to its start (O, D, 0, the dot, a loop of B or 8) as a closed wire, so `offset_wire` takes it.
+
+- **Fixed: a boolean cancelled inside `sharing_sections` no longer leaves anything behind that a later boolean would take** (#1664).
+  - A march running when its progress watch was cancelled could stop early and still answer, and that answer, or the cancellation itself, was stored for the later booleans of the sharing. Neither is stored now, so a later boolean marches that section afresh and builds what it builds alone.
+  - The shared store keeps a copy of each section's inputs, compared to the bit, instead of their written-out text, which took more memory than the inputs.
+
+- **Faster: spline products, degree elevation and Bezier splitting on splines with many knots** (#1593).
+  - `product`, `elevate_degree` and `to_bezier_segments` inserted and removed knots one value at a time, copying the whole spline at each, so their cost grew with the square of the knot count. Each insertion or removal now works on a window of the spline about its value, holding the knots and points it reads, and the results are the same to the bit. `KnotVector::multiplicity_of` finds a value's run by binary search.
+  - The exact walls `make_thick_sheet` builds on a cone face take these products over up to a few hundred knots: fourteen letters wrapped on a cone thicken in about 18% less processor time, to the same solids.
+
 ## [0.24.0] - 2026-12-08
 
 A minor release that breaks the API: public structs gain fields, so struct literals that name every field stop compiling; the native format gains a record older readers refuse; and a ruled loft through coaxial circles gives a different solid. The migration steps are in the first entry below. Text embossed or debossed on planar, cylindrical and conical faces fuses and cuts in a fraction of a second where it took seconds to a minute, and the self-intersection check proves wrapped slabs apart without measuring them. A box rounded in two calls, its bottom loop past half the uprights' radius, now rounds and then shells and offsets. Rounding every edge of a fused part skips the fuse's seams, and a shell thicker than a convex round's radius builds. New: threads on cones, threads with unlike flanks and rounded roots, a smooth loft with end conditions, draft carried along tangent faces, rounded and face-vanishing offsets, sheet-metal unfolding, small-edge healing, feature finding by size, the Hausdorff distance between shapes, colours on single assembly occurrences, 3MF roles, volumes and textures, and IGES colours, levels and groups.
@@ -16425,7 +16445,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.1...HEAD
+[0.24.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.6...v0.24.0
 [0.23.6]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.5...v0.23.6
 [0.23.5]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...v0.23.5
