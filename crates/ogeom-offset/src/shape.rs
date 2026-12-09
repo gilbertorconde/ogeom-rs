@@ -335,6 +335,49 @@ pub fn offset_shape_with(
         moved.history.then(&rounded.history),
     ))
 }
+/// The circle `first` and `second`, moved, meet along in place of
+/// `circle` (over `range` of it): their own analytic intersection's circle
+/// nearest it, or the circle they stay tangent along. `None` where they
+/// meet along nothing circular there.
+fn moved_circle(
+    circle: &ogeom_math::Circle,
+    range: (f64, f64),
+    first: &SurfaceGeometry,
+    second: &SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_math::Circle>> {
+    // The moved pair's own analytic intersection, taken in the circle's
+    // old frame so parameters and orientations carry.
+    let found = ogeom_intersect::intersect_surfaces(
+        first,
+        second,
+        ogeom_intersect::IntersectOptions::default(),
+        tol,
+    )?;
+    let ogeom_intersect::SurfaceIntersection::Along(candidates) = found else {
+        ogeom_bail!(
+            Construction,
+            "the moved faces no longer meet along the edge they \
+             shared; the offset collapses it"
+        );
+    };
+    let mut best: Option<(ogeom_math::Circle, f64)> = None;
+    for section in &candidates {
+        let Curve::Circle(cc) = &section.curve else {
+            continue;
+        };
+        let candidate = cc.circle();
+        let score = candidate.centre().distance(circle.centre())
+            + (candidate.radius() - circle.radius()).abs();
+        if best.as_ref().is_none_or(|(_, held)| score < *held) {
+            best = Some((candidate, score));
+        }
+    }
+    match best {
+        Some((found, _)) => Ok(Some(found)),
+        None => tangent_circle(circle, range, first, second, tol),
+    }
+}
 
 /// The circle two moved supports still touch along where they met
 /// tangentially along `circle` over its parameters `range`: a band's torus
@@ -1640,6 +1683,25 @@ pub(crate) fn rebuilt(
         } else {
             edge.clone()
         };
+        // The circle the moved pair meets along where the edge was a circle
+        // between analytic supports. A pair that meets along something else
+        // there (a plane through a torus's axis, moved off it, cuts the
+        // moved torus in a quartic) rebuilds as the general edge below.
+        let circular = match &curve {
+            Curve::Circle(c)
+                if !matches!(prepared[sides[0]].surface, SurfaceGeometry::BSpline(_))
+                    && !matches!(prepared[sides[1]].surface, SurfaceGeometry::BSpline(_)) =>
+            {
+                moved_circle(
+                    &c.circle(),
+                    range,
+                    &prepared[sides[0]].surface,
+                    &prepared[sides[1]].surface,
+                    tol,
+                )?
+            }
+            _ => None,
+        };
         let built = match &curve {
             Curve::Line(_) => {
                 // A straight edge is the line through its own re-solved
@@ -1665,56 +1727,10 @@ pub(crate) fn rebuilt(
                 let moved: Curve = segment.into();
                 make_edge_between(model, moved, (t0, t1), &v_from, &v_to, tol)?.shape
             }
-            Curve::Circle(c)
-                if !matches!(prepared[sides[0]].surface, SurfaceGeometry::BSpline(_))
-                    && !matches!(prepared[sides[1]].surface, SurfaceGeometry::BSpline(_)) =>
-            {
-                // The moved pair's own analytic intersection, taken in the
-                // circle's old frame so parameters and orientations carry.
-                // Between analytic supports a circle stays a circle; against
-                // a fitted support it is whatever the march finds, below.
+            Curve::Circle(c) if circular.is_some() => {
                 let circle = c.circle();
-                let found = ogeom_intersect::intersect_surfaces(
-                    &prepared[sides[0]].surface,
-                    &prepared[sides[1]].surface,
-                    ogeom_intersect::IntersectOptions::default(),
-                    tol,
-                )?;
-                let ogeom_intersect::SurfaceIntersection::Along(candidates) = found else {
-                    ogeom_bail!(
-                        Construction,
-                        "the moved faces no longer meet along the edge they \
-                         shared; the offset collapses it"
-                    );
-                };
-                let mut best: Option<(ogeom_math::Circle, f64)> = None;
-                for section in &candidates {
-                    let Curve::Circle(cc) = &section.curve else {
-                        continue;
-                    };
-                    let candidate = cc.circle();
-                    let score = candidate.centre().distance(circle.centre())
-                        + (candidate.radius() - circle.radius()).abs();
-                    if best.as_ref().is_none_or(|(_, held)| score < *held) {
-                        best = Some((candidate, score));
-                    }
-                }
-                let best = match best {
-                    Some((found, _)) => Some(found),
-                    None => tangent_circle(
-                        &circle,
-                        range,
-                        &prepared[sides[0]].surface,
-                        &prepared[sides[1]].surface,
-                        tol,
-                    )?,
-                };
-                let Some(candidate) = best else {
-                    ogeom_bail!(
-                        Construction,
-                        "the moved faces meet along nothing circular where a \
-                         circle was; the offset needs the general rebuild"
-                    );
+                let Some(candidate) = circular else {
+                    ogeom_bail!(Construction, "a moved circle went missing");
                 };
                 let reframed = ogeom_math::Circle::new(
                     Frame::new(
@@ -2223,13 +2239,14 @@ pub(crate) fn rebuilt(
 }
 
 /// Rebuild a seam for a face assembled wire by wire: the same iso-column on
-/// the moved surface, over the same rows.
+/// the moved surface, over the same rows, or for a torus's tube seam the
+/// same row.
 ///
 /// A same-family move preserves the chart (every point travels along its
 /// own normal without changing its parameters), so the moved seam sits at
-/// the column the old one's own pcurves state, between the re-solved end
-/// vertices. `None` when the old edge carries no seam representation on this
-/// face's surface.
+/// the column (or row) the old one's own pcurves state, between the
+/// re-solved end vertices. `None` when the old edge carries no seam
+/// representation on this face's surface.
 fn rebuilt_seam_edge(
     model: &mut Model,
     edge: &Shape,
@@ -2272,18 +2289,19 @@ fn rebuilt_seam_edge(
                     pcurve.point_at(range.0, tol)?,
                     pcurve.point_at(range.1, tol)?,
                 );
-                // A seam running along a row (a torus's tube seam) is no
-                // column, and the iso-u curve below is not its curve.
-                if (to.x - from.x).abs() >= (to.y - from.y).abs() {
-                    return Ok(None);
-                }
-                found = Some((from.x, (from.y, to.y)));
+                // A seam running along a row (a torus's tube seam) stays on
+                // its row, as a column seam stays on its column.
+                found = Some(if (to.x - from.x).abs() >= (to.y - from.y).abs() {
+                    (true, from.y, (from.x, to.x))
+                } else {
+                    (false, from.x, (from.y, to.y))
+                });
                 break;
             }
         }
         found
     };
-    let Some((column, rows)) = found else {
+    let Some((along_row, at, rows)) = found else {
         return Ok(None);
     };
     // Rebuilt edges are kept in their node's own direction, each wire
@@ -2303,7 +2321,12 @@ fn rebuilt_seam_edge(
     ) else {
         ogeom_bail!(Construction, "a seam end has no re-solved vertex");
     };
-    let Some(curve) = ogeom_algo::surface_iso_u_curve(&prep.surface, column, tol) else {
+    let iso = if along_row {
+        torus_row(&prep.surface, at, tol)
+    } else {
+        ogeom_algo::surface_iso_u_curve(&prep.surface, at, tol)
+    };
+    let Some(curve) = iso else {
         ogeom_bail!(
             Construction,
             "the moved surface's iso-curve has no closed form; no seam can \
@@ -2388,6 +2411,22 @@ fn rebuilt_seam_edge(
     }))
 }
 
+/// The torus's `v = at` row, a circle about its axis framed so the
+/// circle's own angle is the surface's `u`. `None` on any other surface:
+/// no other has a seam along a row.
+fn torus_row(surface: &SurfaceGeometry, at: f64, tol: Tolerances) -> Option<Curve> {
+    let SurfaceGeometry::Torus(t) = surface else {
+        return None;
+    };
+    let torus = t.torus();
+    let frame = torus.frame();
+    let centre = frame.origin() + frame.z().vector() * (torus.minor_radius() * at.sin());
+    let radius = torus.major_radius() + torus.minor_radius() * at.cos();
+    let row_frame = Frame::new(centre, frame.z(), frame.x(), tol).ok()?;
+    let circle = ogeom_math::Circle::new(row_frame, radius, tol).ok()?;
+    Some(ogeom_geom::CircleCurve::new(circle).into())
+}
+
 /// Assemble a moved face whose wires contain a seam.
 ///
 /// Every ordinary edge gets its exact pcurve recomputed on the moved
@@ -2407,6 +2446,14 @@ fn assembled_with_seam(
         rings.push(ogeom_algo::make_wire(model, edges, tol)?.shape);
     }
     let face = ogeom_algo::make_face(model, prep.surface.clone(), &rings, tol)?.shape;
+    // A seam is an edge the face uses twice. An edge lying along the
+    // chart's seam line but used once (a torus cut by a plane through its
+    // axis, the cut on the column where the chart closes) bounds the face on
+    // one side only and takes an ordinary pcurve.
+    let mut twice: FastMap<TShapeId, usize> = FastMap::default();
+    for edge in wires.iter().flatten() {
+        *twice.entry(edge.node()).or_insert(0) += 1;
+    }
     let new_surface = {
         let Some(NodeData::Face(data)) = model.node(&face).map(ogeom_topo::TShape::data) else {
             ogeom_bail!(Construction, "the face just built holds no face data");
@@ -2470,7 +2517,9 @@ fn assembled_with_seam(
             };
             (geometry.clone(), *range)
         };
-        let columns = {
+        let columns = if twice.get(&fresh.node()).copied().unwrap_or(0) < 2 {
+            None
+        } else {
             let Some(data) = model.node(&used).and_then(|n| n.data().as_edge()) else {
                 ogeom_bail!(Construction, "edge node holds no edge data");
             };
@@ -2492,13 +2541,44 @@ fn assembled_with_seam(
                     ) else {
                         ogeom_bail!(Dangling, "a seam pcurve is not in this model");
                     };
-                    columns = Some((f.point_at(range.0, tol)?.x, r.point_at(range.0, tol)?.x));
+                    let (start, end) = (f.point_at(range.0, tol)?, f.point_at(range.1, tol)?);
+                    let reversed_start = r.point_at(range.0, tol)?;
+                    // A torus's tube seam runs along a row: its two sides
+                    // are rows, as a column seam's are columns.
+                    columns = Some(if (end.x - start.x).abs() >= (end.y - start.y).abs() {
+                        (true, start.y, reversed_start.y)
+                    } else {
+                        (false, start.x, reversed_start.x)
+                    });
                     break;
                 }
             }
             columns
         };
-        if let Some((forward_col, reversed_col)) = columns {
+        if let Some((true, forward_row, reversed_row)) = columns {
+            // The row seam's columns are the rebuilt circle's own angles,
+            // which are the surface's u.
+            let row = |v: f64| -> OgeomResult<ogeom_geom::PlanarCurve> {
+                Ok(ogeom_geom::Line2d::over(
+                    ogeom_math::Axis2::new(
+                        ogeom_math::Point2::new(0.0, v),
+                        ogeom_math::Direction2::new(ogeom_math::Vector2::new(1.0, 0.0), tol)?,
+                    ),
+                    fresh_range.0 - 1.0,
+                    fresh_range.1 + 1.0,
+                )?
+                .into())
+            };
+            ogeom_algo::attach_seam(
+                model,
+                &fresh,
+                row(forward_row)?,
+                row(reversed_row)?,
+                new_surface,
+                ogeom_topo::Location::identity(),
+                fresh_range,
+            )?;
+        } else if let Some((false, forward_col, reversed_col)) = columns {
             // The rows the moved seam spans, from its own rebuilt range,
             // identical to the curve range except a cone's slant rescale.
             let rows = match &prep.surface {
