@@ -1991,26 +1991,43 @@ pub(crate) fn rebuilt(
                             ogeom_bail!(Construction, "the offset collapses an edge");
                         }
                         (moved, ta, tb)
-                    } else {
-                        // A section that closes without repeating (a
-                        // march round a drafted drum) has one point at both
-                        // ends of its domain, and an end there projects to
-                        // either: the old edge's direction picks the run,
-                        // and an end on the closure is read at the end of
-                        // the domain that run reaches.
+                    } else if let (true, Curve::BSpline(_)) = (moved.is_closed(tol), &moved) {
+                        // A section that closes without repeating (a march
+                        // round a drafted drum, or round a boss's foot) is
+                        // a loop whose closure lies wherever the march
+                        // began, and either arc between the ends may run
+                        // through it. The arc kept is the one holding the
+                        // old edge's middle; one through the closure is
+                        // read on the loop reseamed at its start, where an
+                        // old parameter behind the start stands a domain's
+                        // length on.
+                        use ogeom_geom::Reversible as _;
                         let (lo, hi) = moved.domain();
-                        let (ta, tb) = if moved.is_closed(tol) {
-                            let along =
-                                moved.d1_at(ta, tol)?.dot(curve.d1_at(range.0, tol)?) >= 0.0;
-                            let at = |t: f64, end: f64| (t - end).abs() <= tol.parametric();
-                            let (start, finish) = if along { (lo, hi) } else { (hi, lo) };
-                            (
-                                if at(ta, finish) { start } else { ta },
-                                if at(tb, start) { finish } else { tb },
-                            )
+                        let period = hi - lo;
+                        let tm = ogeom_algo::project_on_curve(&moved, mid, 64, tol)?.parameter;
+                        let ahead = |t: f64| (t - ta).rem_euclid(period);
+                        let (moved, ta, tb) = if ahead(tm) <= ahead(tb) {
+                            (moved, ta, tb)
                         } else {
-                            (ta, tb)
+                            (moved.reversed(), lo + hi - ta, lo + hi - tb)
                         };
+                        let ta = if ta >= hi - tol.parametric() { lo } else { ta };
+                        let tb = if tb <= lo + tol.parametric() { hi } else { tb };
+                        if tb > ta + tol.parametric() {
+                            (moved, ta, tb)
+                        } else {
+                            let Curve::BSpline(spline) = &moved else {
+                                ogeom_bail!(Construction, "a reversed section is not a spline");
+                            };
+                            let reseamed = Curve::BSpline(spline.reseamed_at(ta, tol)?);
+                            let tb = tb + period;
+                            if tb - ta <= tol.parametric() {
+                                ogeom_bail!(Construction, "the offset collapses an edge");
+                            }
+                            (reseamed, ta, tb)
+                        }
+                    } else {
+                        let (lo, hi) = moved.domain();
                         if (tb - ta).abs() <= tol.parametric() {
                             ogeom_bail!(Construction, "the offset collapses an edge");
                         }
