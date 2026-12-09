@@ -1,0 +1,3 @@
+- **Fixed: a later round over a loop of earlier rounds refused at their own radius** (#1661).
+  - A box's upright edges rounded at R, then its bottom loop rounded at R in a second call, refused (r4 then r4, r2 then r2).
+  - Over each earlier round's arc the ball then touches the floor on the earlier round's axis, so the round there is an eighth of a sphere and its floor contact is one point. That arc is now cut by its section turned about the axis, after its straight neighbours in the loop are rounded alone, as each ends square where the arc begins.

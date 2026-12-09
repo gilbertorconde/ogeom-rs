@@ -21,6 +21,13 @@
 //! the rim's tool is cut from what that leaves: past where the bands meet
 //! each runs out as it does alone, and the request takes the union of the
 //! cuts, whatever the order.
+//!
+//! A rim whose wall's radius is the round's (amendment "a rim's round at
+//! its wall's radius") has its ball touch the cap on the axis, its band an
+//! eighth of a ball. Where each end of its arc runs on tangent into
+//! another asked edge on the cap (a loop over earlier rounds), its tool is
+//! its section turned over its own arc, cut from what the others rounded
+//! alone leave, each of them ending square where the arc begins.
 
 use ogeom_algo::Built;
 use ogeom_core::{OgeomResult, Tolerances};
@@ -89,6 +96,16 @@ pub(crate) fn rounds(
             others.push((edge.clone(), *radius));
             continue;
         };
+        if collapsed(&curved, &rim, tol)? {
+            if !seated(model, solid, &curved, &rim, tol)?
+                || !runs_on_asked(&curved, &rim, asked, tol)?
+            {
+                return Ok(None);
+            }
+            let range = rim.range;
+            rims.push((rim, range, Vec::new(), Vec::new()));
+            continue;
+        }
         if !seated(model, solid, &curved, &rim, tol)? || !ends_apart(&curved, &rim, id(edge), tol) {
             return Ok(None);
         }
@@ -512,6 +529,59 @@ fn ball(curved: &Curved, rim: &Rim, t: f64, tol: Tolerances) -> OgeomResult<Opti
         centre + nt * rim.radius,
         centre + nw * rim.radius,
     ]))
+}
+
+/// Whether the rim's ball touches its cap on the axis, its wall a cylinder
+/// of the round's radius: the band a piece of the sphere about the ball's
+/// centre, its cap contact one point.
+fn collapsed(curved: &Curved, rim: &Rim, tol: Tolerances) -> OgeomResult<bool> {
+    if !matches!(curved.faces[rim.wall].surface, SurfaceGeometry::Cylinder(_)) {
+        return Ok(false);
+    }
+    let (a, b) = rim.range;
+    let Some([_, _, on_top, _]) = ball(curved, rim, 0.5 * (a + b), tol)? else {
+        return Ok(false);
+    };
+    let off = on_top - rim.circle.centre();
+    let up = rim.circle.frame().z().vector();
+    Ok((off - up * off.dot(up)).magnitude() <= tol.confusion())
+}
+
+/// Whether each end of the rim's arc runs on tangent into another of the
+/// `asked` edges on the rim's cap: a loop of rounds the rim's band closes
+/// with its neighbours' bands, each ending square there.
+fn runs_on_asked(
+    curved: &Curved,
+    rim: &Rim,
+    asked: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let arc = CircleCurve::new(rim.circle);
+    for (v, t) in [(rim.ends.0, rim.range.0), (rim.ends.1, rim.range.1)] {
+        let along = arc.d1_at(t, tol)?;
+        let mut found = false;
+        for (other, radius) in asked {
+            let o = id(other);
+            if o == id(&rim.shape) || (*radius - rim.radius).abs() > tol.confusion() {
+                continue;
+            }
+            let Some(g) = curved.edges.get(&o) else {
+                continue;
+            };
+            if (g.ends.0 != v && g.ends.1 != v) || !faces_of(curved, o).contains(&rim.top) {
+                continue;
+            }
+            let s = if g.ends.0 == v { g.range.0 } else { g.range.1 };
+            let d = g.curve.d1_at(s, tol)?;
+            if d.cross(along).magnitude() <= 1e-6 * d.magnitude() * along.magnitude() {
+                found = true;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the rim's ball sits on both its faces along its arc: each
