@@ -323,10 +323,12 @@ impl Hulls<'_> {
     /// surface's hull over its pcurve's chart rectangle, any other curve by
     /// the corners of its bound. Two hulls are apart where their boxes are, or where their
     /// shadows on one axis are (a patch's normal, or the line between the
-    /// pieces with a curve's chord taken out). Pairs not yet apart are
-    /// refined by halving the larger piece, until every pair is apart or a
-    /// pair cannot be refined within a fixed budget. `false` proves
-    /// nothing: the pair is then measured.
+    /// pieces with a curve's chord taken out), or where their distances
+    /// from the axis a cylinder, cone or circle piece runs round are.
+    /// Pairs not yet apart are refined by halving the larger piece, until
+    /// every pair is apart, or a pair cannot be refined within a fixed
+    /// budget, or halving stops shrinking a pair's overlap against its
+    /// size. `false` proves nothing: the pair is then measured.
     ///
     /// A face counts as its whole surface over the rectangle its rings
     /// enclose, the same restricted surface the distance is measured on,
@@ -335,18 +337,34 @@ impl Hulls<'_> {
         let (Some(mine), Some(theirs)) = (&self.0, &other.0) else {
             return false;
         };
-        let mut stack: Vec<(&Node<'_>, &Node<'_>)> = mine
+        // Each pair carries the least overlap, against the two pieces'
+        // size, its line of halvings has reached, and how many halvings
+        // since have not halved it.
+        let mut stack: Vec<(&Node<'_>, &Node<'_>, f64, usize)> = mine
             .iter()
-            .flat_map(|i| theirs.iter().map(move |j| (i, j)))
+            .flat_map(|i| theirs.iter().map(move |j| (i, j, f64::INFINITY, 0)))
             .collect();
         let mut visits = 0_usize;
-        while let Some((i, j)) = stack.pop() {
+        while let Some((i, j, least, stale)) = stack.pop() {
             visits += 1;
             if visits > COVER_VISITS {
                 return false;
             }
-            if i.apart_from(j, gap) {
+            let separation = i.separation(j, gap);
+            if separation > gap {
                 continue;
+            }
+            // Where the hulls overlap by a share of their size that
+            // halving no longer shrinks (two pieces that cross, or meet
+            // nearer than `gap`), no number of halvings would part them.
+            let overlap = (gap - separation) / (i.size + j.size);
+            let (least, stale) = if overlap <= 0.5 * least {
+                (overlap, 0)
+            } else {
+                (least, stale + 1)
+            };
+            if stale > STALLED_HALVINGS {
+                return false;
             }
             let (big, small) = if i.size >= j.size { (i, j) } else { (j, i) };
             let halves = match big.halves(gap, tol) {
@@ -356,8 +374,8 @@ impl Hulls<'_> {
             let Some(([a, b], with)) = halves else {
                 return false;
             };
-            stack.push((a, with));
-            stack.push((b, with));
+            stack.push((a, with, least, stale));
+            stack.push((b, with, least, stale));
         }
         true
     }
@@ -366,6 +384,11 @@ impl Hulls<'_> {
 /// How many pairs of pieces [`Hulls::apart_by_more_than`] looks at before
 /// it leaves the pair to be measured.
 const COVER_VISITS: usize = 20_000;
+
+/// How many halvings in a row may leave a pair's overlap, against its
+/// size, above half the least it has been, before
+/// [`Hulls::apart_by_more_than`] leaves the pair to be measured.
+const STALLED_HALVINGS: usize = 12;
 
 /// A piece of one element's geometry that can be held and halved.
 enum Piece<'a> {
@@ -525,16 +548,24 @@ fn surface_hull(
     let steps = ((turn / quarter).ceil() as usize).max(1);
     #[allow(clippy::cast_precision_loss, reason = "at most eight steps")]
     let step = turn / steps as f64;
-    let reach = 1.0 / (0.5 * step).cos();
     let dir = axis.direction.vector();
     let mut hull = Vec::with_capacity(6 * steps);
     for height in [v.0, v.1] {
         for k in 0..steps {
+            // The last step ends on `u.1` itself: a step's end summed from
+            // `u.0` can fall an ulp short of it, and the arc past that end
+            // would be held by no triangle.
             #[allow(clippy::cast_precision_loss, reason = "at most eight steps")]
             let (a, b) = (
                 step.mul_add(k as f64, u.0),
-                step.mul_add((k + 1) as f64, u.0),
+                if k + 1 == steps {
+                    u.1
+                } else {
+                    step.mul_add((k + 1) as f64, u.0)
+                },
             );
+            // The tangents meet as far out as the arc this step spans asks.
+            let reach = 1.0 / (0.5 * (b - a)).cos();
             let mid = at(f64::midpoint(a, b), height)?;
             let centre = axis.location + dir * (mid - axis.location).dot(dir);
             hull.push(at(a, height)?);
@@ -558,16 +589,60 @@ struct Node<'a> {
     chord: Option<Vector>,
     /// The two halves once asked for; `None` inside where there are none.
     halves: std::sync::OnceLock<Option<Box<[Node<'a>; 2]>>>,
+    /// On a cylinder, a cone or a circle: the line every point of the
+    /// piece stands a known distance from.
+    radial: Option<Radial>,
+}
+
+/// An axis and the band of distances from it that holds every point of a
+/// piece: a cylinder's or cone's points over a rectangle stand `|r(v)|`
+/// from its axis, `r` affine in the height, and a circle's its radius.
+struct Radial {
+    /// A point of the axis.
+    at: Point,
+    /// The axis's unit direction.
+    dir: Vector,
+    /// The least and the greatest distance of the piece from the axis.
+    band: (f64, f64),
+    /// Where the piece's hull reaches along the axis, from `at`.
+    span: (f64, f64),
+}
+
+impl Radial {
+    /// The distance from `p` to the axis.
+    fn distance(&self, p: Point) -> f64 {
+        let w = p - self.at;
+        (w - self.dir * w.dot(self.dir)).magnitude()
+    }
 }
 
 impl Node<'_> {
-    /// Whether the two hulls are proven farther than `gap` apart.
-    fn apart_from(&self, other: &Self, gap: f64) -> bool {
-        if self.bound.distance_to_box(&other.bound) > gap {
-            return true;
+    /// A distance the two pieces are proven at least as far apart as,
+    /// from the first test past `gap`, or the largest of them all where
+    /// none passes it (then negative where the hulls overlap): the gap
+    /// between their boxes, between their shadows on an axis, and between
+    /// their bands of distance from an axis one of them runs round.
+    fn separation(&self, other: &Self, gap: f64) -> f64 {
+        let boxes = self.bound.distance_to_box(&other.bound);
+        if boxes > gap {
+            return boxes;
+        }
+        // Boxes that meet say nothing of how far the hulls overlap.
+        let mut best = if boxes > 0.0 {
+            boxes
+        } else {
+            f64::NEG_INFINITY
+        };
+        for (round, piece) in [(self, other), (other, self)] {
+            if let Some(axis) = &round.radial {
+                best = best.max(piece.radial_gap(axis));
+                if best > gap {
+                    return best;
+                }
+            }
         }
         let (Some(here), Some(there)) = (self.bound.centre(), other.bound.centre()) else {
-            return false;
+            return best;
         };
         let between = there - here;
         let square = |v: Vector| {
@@ -580,7 +655,7 @@ impl Node<'_> {
             let chord = square(chord?)?;
             square(between - chord * between.dot(chord))
         };
-        [
+        for axis in [
             self.normal.and_then(square),
             other.normal.and_then(square),
             square(between),
@@ -589,7 +664,7 @@ impl Node<'_> {
         ]
         .into_iter()
         .flatten()
-        .any(|axis| {
+        {
             let shadow = |hull: &[Point]| {
                 hull.iter()
                     .map(|p| (*p - Point::ORIGIN).dot(axis))
@@ -598,10 +673,99 @@ impl Node<'_> {
                     })
             };
             let (a, b) = (shadow(&self.hull), shadow(&other.hull));
-            b.0 - a.1 > gap || a.0 - b.1 > gap
-        })
+            best = best.max(b.0 - a.1).max(a.0 - b.1);
+            if best > gap {
+                return best;
+            }
+        }
+        best
+    }
+
+    /// How far this piece's distances from `axis` stand outside the band
+    /// `axis` holds its own piece in, either way: two points whose
+    /// distances from one line differ by `d` stand at least `d` apart.
+    fn radial_gap(&self, axis: &Radial) -> f64 {
+        let (lo, hi) = self.band_about(axis);
+        // The bands come from evaluated points, and a measurement reads
+        // the distance between evaluated points too: each stands off its
+        // piece by rounding in coordinates of this size, so a gap is kept
+        // only past that much, where the two cannot disagree.
+        let own_at = self
+            .radial
+            .as_ref()
+            .map_or(0.0, |own| (own.at - Point::ORIGIN).magnitude());
+        let scale = (axis.at - Point::ORIGIN).magnitude()
+            + own_at
+            + axis.span.0.abs().max(axis.span.1.abs())
+            + axis.band.1
+            + hi;
+        (lo - axis.band.1).max(axis.band.0 - hi) - RADIAL_ROUNDING * scale
+    }
+
+    /// A band of distances from `axis` holding every point of this piece.
+    ///
+    /// A piece round an axis `B` of its own carries its band across. For a
+    /// point `p` of it, with `f` its foot on `B` and `q` its foot on
+    /// `axis`, `d(p, axis) <= d(p, B) + d(f, axis)` and
+    /// `d(p, B) <= d(p, axis) + d(q, B)`. The feet lie on the piece's
+    /// shadows on the two lines, and distance from a line runs convex
+    /// along another, so each stray is largest at a shadow's end. A hull
+    /// of one point or a segment is measured exactly, and any other is held
+    /// between nothing and its farthest corner, distance from a line being
+    /// convex.
+    fn band_about(&self, axis: &Radial) -> (f64, f64) {
+        match (&self.radial, self.hull.as_slice()) {
+            (Some(own), hull) => {
+                let out = [own.span.0, own.span.1]
+                    .into_iter()
+                    .map(|t| axis.distance(own.at + own.dir * t))
+                    .fold(0.0_f64, f64::max);
+                let along = |p: &Point| (*p - axis.at).dot(axis.dir);
+                let shadow = hull
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                        (lo.min(along(p)), hi.max(along(p)))
+                    });
+                let back = [shadow.0, shadow.1]
+                    .into_iter()
+                    .map(|t| own.distance(axis.at + axis.dir * t))
+                    .fold(0.0_f64, f64::max);
+                (own.band.0 - back, own.band.1 + out)
+            }
+            (None, [p]) => {
+                let d = axis.distance(*p);
+                (d, d)
+            }
+            (None, [p, q]) => {
+                // Seen down the axis, the segment's nearest point to it.
+                let off = |x: Point| {
+                    let w = x - axis.at;
+                    w - axis.dir * w.dot(axis.dir)
+                };
+                let (a, b) = (off(*p), off(*q));
+                let run = b - a;
+                let square = run.dot(run);
+                let t = if square > 0.0 {
+                    (-a.dot(run) / square).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let near = (a + run * t).magnitude();
+                (near, a.magnitude().max(b.magnitude()))
+            }
+            (None, hull) => (
+                0.0,
+                hull.iter()
+                    .map(|p| axis.distance(*p))
+                    .fold(0.0_f64, f64::max),
+            ),
+        }
     }
 }
+
+/// The share of the coordinates' size a radial gap gives up to rounding:
+/// a thousand ulps, far past what evaluating a point and a distance loses.
+const RADIAL_ROUNDING: f64 = 1024.0 * f64::EPSILON;
 
 impl<'a> Node<'a> {
     /// The node holding `piece`, or `None` if its hull is empty or
@@ -616,6 +780,7 @@ impl<'a> Node<'a> {
             return None;
         }
         let bound = ogeom_math::Aabb::of_points(&hull);
+        let radial = radial_of(&piece, &hull, tol);
         Some(Self {
             piece,
             size: bound.diagonal(),
@@ -624,6 +789,7 @@ impl<'a> Node<'a> {
             normal,
             chord,
             halves: std::sync::OnceLock::new(),
+            radial,
         })
     }
 
@@ -807,6 +973,74 @@ fn hull_of(piece: &Piece<'_>, tol: Tolerances) -> Option<Hull> {
             (corners.to_vec(), Some(normal(corners)), None)
         }
     })
+}
+
+/// The axis a piece runs round and its band of distances from it: a
+/// cylinder or cone over a rectangle (a face's, or a curve's chart run on
+/// it) and an arc of a circle. `None` for any other piece.
+fn radial_of(piece: &Piece<'_>, hull: &[Point], tol: Tolerances) -> Option<Radial> {
+    use ogeom_geom::Surface as _;
+    let round =
+        |surface: &SurfaceGeometry, u: (f64, f64), v: (f64, f64), placement: Option<&Transform>| {
+            let axis = match surface {
+                SurfaceGeometry::Cylinder(c) => c.cylinder().axis(),
+                SurfaceGeometry::Cone(c) => c.cone().axis(),
+                _ => return None,
+            };
+            let place = |p: Point| placement.map_or(p, |t| t.apply(p));
+            let at = place(axis.location);
+            let dir = place(axis.location + axis.direction.vector()) - at;
+            let length = dir.magnitude();
+            if !(length > 0.0 && length.is_finite()) {
+                return None;
+            }
+            let dir = dir / length;
+            // Off the axis by r(v) along one radial direction at each angle:
+            // the corners at one angle on opposite sides put the apex, where
+            // the distance is nothing, between the two heights.
+            let mut band = (f64::INFINITY, 0.0_f64);
+            for a in [u.0, u.1] {
+                let off = |b: f64| -> Option<Vector> {
+                    let w = place(surface.point_at(a, b, tol).ok()?) - at;
+                    Some(w - dir * w.dot(dir))
+                };
+                let (low, high) = (off(v.0)?, off(v.1)?);
+                let (dl, dh) = (low.magnitude(), high.magnitude());
+                let least = if low.dot(high) < 0.0 { 0.0 } else { dl.min(dh) };
+                band = (band.0.min(least), band.1.max(dl.max(dh)));
+            }
+            Some(Radial {
+                at,
+                dir,
+                band,
+                span: (0.0, 0.0),
+            })
+        };
+    let mut radial = match piece {
+        Piece::Round(surface, u, v, placement) => round(surface, *u, *v, Some(placement))?,
+        Piece::Chart(surface, run) => {
+            let (u, v, _, _) = run.rectangle()?;
+            round(surface, u, v, None)?
+        }
+        Piece::Arc(Curve::Circle(circle), _) => {
+            let circle = circle.circle();
+            let radius = circle.radius();
+            Radial {
+                at: circle.centre(),
+                dir: circle.frame().z().vector(),
+                band: (radius, radius),
+                span: (0.0, 0.0),
+            }
+        }
+        _ => return None,
+    };
+    let along = |p: &Point| (*p - radial.at).dot(radial.dir);
+    radial.span = hull
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(along(p)), hi.max(along(p)))
+        });
+    (radial.band.0.is_finite() && radial.band.1.is_finite()).then_some(radial)
 }
 
 /// A piece cut into two halves of its parameter range.
@@ -1787,6 +2021,250 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn every_point_of_a_cylinder_or_cone_patch_lies_in_its_radial_band() {
+        // A drum, the drum mirrored, and cones widening either way over
+        // heights reaching past the apex, where the band reaches the axis.
+        use ogeom_geom::{ConeSurface, CylinderSurface, Surface as _};
+        use ogeom_math::{Cone, Cylinder};
+        let tilted = Frame::new(
+            Point::new(1.0, -2.0, 0.5),
+            Direction::new(Vector::new(0.3, -0.4, 1.0), T).unwrap(),
+            Direction::new(Vector::new(1.0, 0.0, -0.3), T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let drum: SurfaceGeometry =
+            CylinderSurface::new(Cylinder::new(tilted, 3.0, T).unwrap(), (-50.0, 50.0))
+                .unwrap()
+                .into();
+        let cone = |half_angle: f64| -> SurfaceGeometry {
+            ConeSurface::new(
+                Cone::new(tilted, 2.0, half_angle, T).unwrap(),
+                (-50.0, 50.0),
+            )
+            .unwrap()
+            .into()
+        };
+        let placement = Transform::plane_mirror(Point::new(0.5, 0.0, 0.0), Direction::X);
+        for (name, surface) in [
+            ("drum", drum),
+            ("widening cone", cone(0.3)),
+            ("narrowing cone", cone(-0.3)),
+        ] {
+            for (u, v) in [((-1.0, 0.2), (-12.0, 3.0)), ((0.5, 6.0), (1.0, 2.0))] {
+                let piece = Piece::Round(&surface, u, v, &placement);
+                let hull = hull_of(&piece, T).unwrap().0;
+                let radial = radial_of(&piece, &hull, T).unwrap();
+                for i in 0..=14 {
+                    for j in 0..=14 {
+                        let a = u.0 + (u.1 - u.0) * f64::from(i) / 14.0;
+                        let b = v.0 + (v.1 - v.0) * f64::from(j) / 14.0;
+                        let p = placement.apply(surface.point_at(a, b, T).unwrap());
+                        let d = radial.distance(p);
+                        assert!(
+                            d >= radial.band.0 - 1e-9 && d <= radial.band.1 + 1e-9,
+                            "{name}: {d} off the band {:?}",
+                            radial.band
+                        );
+                        let along = (p - radial.at).dot(radial.dir);
+                        assert!(along >= radial.span.0 - 1e-9 && along <= radial.span.1 + 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coaxial_drums_a_millionth_apart_are_proven_apart_and_touching_ones_are_not() {
+        // Two coaxial walls 1e-6 apart in radius at 20, ten confusions:
+        // the hulls about their arcs part them only after some 15000
+        // pieces a turn, their distances from the axis at once. A wall
+        // on the axis of a third drum of the same radius, overlapping it
+        // in height, meets it.
+        let wall = |model: &mut Model, z: f64, r: f64| -> Shape {
+            let drum = make_cylinder(model, frame_at(Point::new(0.0, 0.0, z)), r, 5.0, T)
+                .unwrap()
+                .shape;
+            explore_unique(model, &drum, ShapeType::Face)
+                .unwrap()
+                .into_iter()
+                .find(|f| {
+                    let Some(NodeData::Face(d)) = model.node(f).map(|n| n.data()) else {
+                        return false;
+                    };
+                    matches!(
+                        model.geometry().surface(d.surface),
+                        Some(SurfaceGeometry::Cylinder(_))
+                    )
+                })
+                .unwrap()
+        };
+        let mut model = Model::new();
+        let inner = wall(&mut model, 0.0, 20.0);
+        let outer = wall(&mut model, 0.0, 20.0 + 1e-6);
+        let above = wall(&mut model, 3.0, 20.0);
+        let of = |s: &Shape| Elements::of(&model, s, T).unwrap();
+        assert!(
+            of(&inner)
+                .hulls(T)
+                .apart_by_more_than(&of(&outer).hulls(T), T.confusion(), T)
+        );
+        assert!(
+            !of(&inner)
+                .hulls(T)
+                .apart_by_more_than(&of(&above).hulls(T), T.confusion(), T)
+        );
+    }
+
+    #[test]
+    fn every_point_of_a_patch_round_a_skew_or_crossing_axis_lies_in_its_band_about_another() {
+        // Patches of drums and cones whose axes cross another's at a
+        // right angle, at a slant, or pass it skew, against a drum on the
+        // z axis: each patch's band about that axis holds its points.
+        use ogeom_geom::{ConeSurface, CylinderSurface, Surface as _};
+        use ogeom_math::{Cone, Cylinder};
+        let frame = |at: Point, z: Vector| {
+            let z = Direction::new(z, T).unwrap();
+            let x = if z.vector().cross(Vector::new(0.0, 0.0, 1.0)).magnitude() > 1e-3 {
+                Direction::new(z.vector().cross(Vector::new(0.0, 0.0, 1.0)), T).unwrap()
+            } else {
+                Direction::X
+            };
+            Frame::new(at, z, x, T).unwrap()
+        };
+        let drum = |f: Frame, r: f64| -> SurfaceGeometry {
+            CylinderSurface::new(Cylinder::new(f, r, T).unwrap(), (-50.0, 50.0))
+                .unwrap()
+                .into()
+        };
+        let base = drum(frame(Point::ORIGIN, Vector::new(0.0, 0.0, 1.0)), 3.0);
+        let others: Vec<(&str, SurfaceGeometry)> = vec![
+            (
+                "wheel",
+                drum(frame(Point::ORIGIN, Vector::new(1.0, 0.0, 0.0)), 10.0),
+            ),
+            (
+                "crossing drum",
+                drum(
+                    frame(Point::new(-1.0, 0.0, 4.0), Vector::new(1.0, 0.0, 0.0)),
+                    2.0,
+                ),
+            ),
+            (
+                "slanted drum",
+                drum(
+                    frame(Point::new(0.5, -0.5, 1.0), Vector::new(1.0, 0.3, 0.8)),
+                    1.5,
+                ),
+            ),
+            (
+                "skew drum",
+                drum(
+                    frame(Point::new(0.0, 4.0, 2.0), Vector::new(1.0, 0.0, 0.2)),
+                    1.0,
+                ),
+            ),
+            (
+                "skew cone",
+                ConeSurface::new(
+                    Cone::new(
+                        frame(Point::new(2.0, 3.0, -1.0), Vector::new(0.2, 1.0, 0.5)),
+                        1.0,
+                        0.4,
+                        T,
+                    )
+                    .unwrap(),
+                    (-50.0, 50.0),
+                )
+                .unwrap()
+                .into(),
+            ),
+        ];
+        let placed = Transform::IDENTITY;
+        let axis_node = Node::of(Piece::Round(&base, (0.0, 1.5), (-2.0, 6.0), &placed), T).unwrap();
+        for (name, surface) in &others {
+            for (u, v) in [
+                ((0.0, 1.5), (-1.0, 2.0)),
+                ((-2.0, 1.0), (0.5, 4.0)),
+                ((1.0, 6.0), (-3.0, 3.0)),
+                ((0.0, 6.2), (-0.5, 0.5)),
+            ] {
+                let node = Node::of(Piece::Round(surface, u, v, &placed), T).unwrap();
+                let axis = axis_node.radial.as_ref().unwrap();
+                let (lo, hi) = node.band_about(axis);
+                for i in 0..=16 {
+                    for j in 0..=16 {
+                        let a = u.0 + (u.1 - u.0) * f64::from(i) / 16.0;
+                        let b = v.0 + (v.1 - v.0) * f64::from(j) / 16.0;
+                        let d = axis.distance(surface.point_at(a, b, T).unwrap());
+                        assert!(
+                            d >= lo - 1e-9 && d <= hi + 1e-9,
+                            "{name} over {u:?} x {v:?}: {d} off the band ({lo}, {hi})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wheel_and_a_tube_crossing_at_a_right_angle_are_not_proven_apart() {
+        // A wheel round x, radius 10, a unit wide, and a tube round z,
+        // radius 1, standing through the wheel's rim: their walls cross
+        // near (0, +-1, 9.95).
+        let wall = |model: &mut Model, at: Point, z: Direction, x: Direction, r: f64, h: f64| {
+            let drum = make_cylinder(model, Frame::new(at, z, x, T).unwrap(), r, h, T)
+                .unwrap()
+                .shape;
+            explore_unique(model, &drum, ShapeType::Face)
+                .unwrap()
+                .into_iter()
+                .find(|f| {
+                    let Some(NodeData::Face(d)) = model.node(f).map(|n| n.data()) else {
+                        return false;
+                    };
+                    matches!(
+                        model.geometry().surface(d.surface),
+                        Some(SurfaceGeometry::Cylinder(_))
+                    )
+                })
+                .unwrap()
+        };
+        let mut model = Model::new();
+        let wheel = wall(
+            &mut model,
+            Point::new(-0.5, 0.0, 0.0),
+            Direction::X,
+            Direction::Y,
+            10.0,
+            1.0,
+        );
+        let tube = wall(
+            &mut model,
+            Point::new(0.0, 0.0, 9.9),
+            Direction::Z,
+            Direction::X,
+            1.0,
+            0.2,
+        );
+        let of = |s: &Shape| Elements::of(&model, s, T).unwrap();
+        let met = distance_between_prepared(&of(&wheel), &of(&tube), ExtremaOptions::default(), T)
+            .unwrap()
+            .distance;
+        assert!(met <= T.confusion(), "{met}");
+        assert!(
+            !of(&wheel)
+                .hulls(T)
+                .apart_by_more_than(&of(&tube).hulls(T), T.confusion(), T)
+        );
+        assert!(
+            !of(&tube)
+                .hulls(T)
+                .apart_by_more_than(&of(&wheel).hulls(T), T.confusion(), T)
         );
     }
 }
