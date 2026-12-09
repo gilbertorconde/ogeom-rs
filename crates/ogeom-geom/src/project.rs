@@ -549,6 +549,20 @@ pub struct SurfaceSeeds {
 }
 
 impl SurfaceSeeds {
+    /// The seeds of a B-spline patch whose span boxes answer its
+    /// projections; `None` for any other surface, or a patch whose net
+    /// gives no boxes (a weight not positive, a point not finite).
+    ///
+    /// They read no tolerance, so they serve projections at any.
+    #[must_use]
+    pub fn spans_of(surface: &SurfaceGeometry) -> Option<Self> {
+        Some(Self {
+            rows: Vec::new(),
+            spans: Some(span_boxes(surface)?),
+            profile: None,
+        })
+    }
+
     /// Build the seeding structure `project_on_surface` would use, once.
     ///
     /// # Errors
@@ -578,6 +592,31 @@ impl SurfaceSeeds {
             spans: None,
             profile,
         })
+    }
+
+    /// Whether every point of `surface` lies farther than `distance` from
+    /// `target`, as a B-spline patch's span boxes prove; `false` where they
+    /// do not, or for a surface without them. `surface` is the one these
+    /// seeds were built over.
+    ///
+    /// Where it is `true`, [`SurfaceSeeds::project`] and
+    /// [`project_on_surface`] at `tol` answer a foot farther than
+    /// `distance` too, and do not fail: the foot they report is a point the
+    /// surface evaluates to.
+    #[must_use]
+    pub fn farther_than(
+        &self,
+        surface: &SurfaceGeometry,
+        target: Point,
+        distance: f64,
+        tol: Tolerances,
+    ) -> bool {
+        match (&self.spans, surface) {
+            (Some(spans), SurfaceGeometry::BSpline(spline)) => {
+                spans.farther_than(spline, target, distance, tol)
+            }
+            _ => false,
+        }
     }
 
     /// Project `target`, seeded from the stored structure, bit-identical to
@@ -1212,5 +1251,132 @@ mod tests {
                 found.parameters
             );
         }
+    }
+
+    /// What the span boxes say is farther than a distance is: every point
+    /// of a dense grid of the patch, and the foot projection finds, lies
+    /// past it; and a point on the patch is never farther than anything.
+    #[test]
+    fn a_patch_its_span_boxes_hold_farther_than_a_distance_is_that_far_everywhere() {
+        use crate::Surface as _;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            #[allow(clippy::cast_precision_loss)]
+            let x = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            x
+        };
+        let (mut held, mut open) = (0, 0);
+        for case in 0..24_usize {
+            let degree = (1 + case % 6, 1 + (case / 6) % 3);
+            let (nu, nv) = (degree.0 + 1 + case % 9, degree.1 + 1 + case % 4);
+            let (a, b) = (unit() * 6.0, unit() * 4.0);
+            let surface = patch(degree, None, (nu, nv), |s, t| {
+                let weight = 0.3 + 2.7 * (0.5 + 0.5 * (a * s + b * t).sin());
+                let point = Point::new(
+                    20.0 * s,
+                    8.0 * t + (a * s).cos(),
+                    3.0 * (b * t).sin() * (a * s).sin(),
+                );
+                (point, weight)
+            });
+            let seeds = SurfaceSeeds::over(&surface, 16, T).unwrap();
+            let ((ua, ub), (va, vb)) = surface.domain();
+            let grid: Vec<Point> = (0..=120)
+                .flat_map(|i| (0..=40).map(move |j| (i, j)))
+                .map(|(i, j)| {
+                    let (s, t) = (f64::from(i) / 120.0, f64::from(j) / 40.0);
+                    surface
+                        .point_at(ua + (ub - ua) * s, va + (vb - va) * t, T)
+                        .unwrap()
+                })
+                .collect();
+            for _ in 0..40 {
+                let target = Point::new(
+                    unit().mul_add(26.0, -3.0),
+                    unit().mul_add(14.0, -3.0),
+                    unit().mul_add(10.0, -5.0),
+                );
+                let distance = unit() * 2.0;
+                if !seeds.farther_than(&surface, target, distance, T) {
+                    open += 1;
+                    continue;
+                }
+                held += 1;
+                let nearest = grid
+                    .iter()
+                    .map(|p| p.distance(target))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    nearest > distance,
+                    "case {case}: a grid point {nearest} off"
+                );
+                let foot = project_on_surface(&surface, target, 32, T).unwrap();
+                assert!(
+                    foot.distance > distance,
+                    "case {case}: the foot {} off",
+                    foot.distance
+                );
+            }
+            for p in grid.iter().step_by(97) {
+                assert!(
+                    !seeds.farther_than(&surface, *p, 0.0, T),
+                    "case {case}: {p:?}"
+                );
+            }
+        }
+        assert!(held > 100 && open > 100, "{held} held, {open} open");
+    }
+
+    /// A rational patch whose weights are all within the confusion of
+    /// zero does not evaluate, and its projection fails: its span boxes
+    /// hold nothing farther than anything, so a point asked against it
+    /// fails as it did, where it is far from the patch too. Weights just
+    /// clear of the confusion evaluate, and what the boxes hold farther
+    /// is.
+    #[test]
+    fn span_boxes_hold_nothing_farther_on_a_patch_too_light_to_evaluate() {
+        use ogeom_math::{ControlGrid, KnotVector, Weighted};
+        let light = |least: f64| -> SurfaceGeometry {
+            let (nu, nv) = (5, 3);
+            #[allow(clippy::cast_precision_loss)]
+            let net = (0..nu)
+                .flat_map(|i| (0..nv).map(move |j| (i as f64, j as f64)))
+                .map(|(i, j)| {
+                    let weight = least * (1.0 + 0.4 * ((i + j) % 3.0));
+                    let point = Point::new(i, j, (i * j).sin());
+                    Weighted {
+                        scaled: ogeom_math::bspline::Blend::scale(point, weight),
+                        weight,
+                    }
+                })
+                .collect();
+            crate::BSplineSurface::rational(
+                KnotVector::clamped_uniform(2, nu).unwrap(),
+                KnotVector::clamped_uniform(2, nv).unwrap(),
+                ControlGrid::new(net, nu, nv).unwrap(),
+            )
+            .unwrap()
+            .into()
+        };
+        let far = Point::new(40.0, -30.0, 25.0);
+        let near = Point::new(2.0, 1.0, 3.0);
+        let tiny = light(T.confusion() * 0.5);
+        assert!(project_on_surface(&tiny, far, 32, T).is_err());
+        let seeds = SurfaceSeeds::spans_of(&tiny).unwrap();
+        assert!(seeds.project(&tiny, far, T).is_err());
+        assert!(!seeds.farther_than(&tiny, far, 1.0, T));
+        let clear = light(T.confusion() * 2.0);
+        let seeds = SurfaceSeeds::spans_of(&clear).unwrap();
+        for target in [far, near] {
+            let foot = project_on_surface(&clear, target, 32, T).unwrap();
+            assert_eq!(seeds.project(&clear, target, T).unwrap(), foot);
+            if seeds.farther_than(&clear, target, 1.0, T) {
+                assert!(foot.distance > 1.0);
+            }
+        }
+        assert!(seeds.farther_than(&clear, far, 1.0, T));
     }
 }
