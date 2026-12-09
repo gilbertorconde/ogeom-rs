@@ -20,6 +20,7 @@ mod reversed_section;
 mod shape;
 mod shell_past_rounds;
 mod shell_side_boss;
+mod shell_twisted_loft;
 mod sweep;
 mod sweep_history;
 mod text_faces;

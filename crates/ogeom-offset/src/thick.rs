@@ -1389,6 +1389,72 @@ pub(crate) fn folds_within(
     Ok(())
 }
 
+/// Like [`folds_within`], but the probes only seed a search: from the
+/// probe where the offset comes nearest to folding, a compass search climbs
+/// the curvature until its step is a millionth of the window or the fold is
+/// found. A curvature that peaks between probes (a twisted face pinching to
+/// a point where its chart determines no normal) is found where the probes
+/// alone step over it.
+pub(crate) fn folds_near(
+    base: &SurfaceGeometry,
+    total: f64,
+    distance: f64,
+    window: ((f64, f64), (f64, f64)),
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let ((u0, u1), (v0, v1)) = window;
+    // How near the offset comes to folding at a point: the largest
+    // `total * k` over the principal curvatures there.
+    let reach = |u: f64, v: f64| -> OgeomResult<Option<f64>> {
+        Ok(principal_curvatures(base, u, v, tol)?
+            .map(|ks| ks.iter().fold(f64::NEG_INFINITY, |a, k| a.max(total * k))))
+    };
+    let mut seed: Option<(f64, f64, f64)> = None;
+    for i in 0..=PROBES {
+        for j in 0..=PROBES {
+            let u = u0 + (u1 - u0) * f64::from(i) / f64::from(PROBES);
+            let v = v0 + (v1 - v0) * f64::from(j) / f64::from(PROBES);
+            if let Some(r) = reach(u, v)?
+                && seed.is_none_or(|(held, _, _)| r > held)
+            {
+                seed = Some((r, u, v));
+            }
+        }
+    }
+    let Some((mut best, mut u, mut v)) = seed else {
+        return Ok(());
+    };
+    let (mut du, mut dv) = ((u1 - u0) / f64::from(PROBES), (v1 - v0) / f64::from(PROBES));
+    let (floor_u, floor_v) = ((u1 - u0) * 1e-6, (v1 - v0) * 1e-6);
+    while best < 1.0 - 1e-9 && (du > floor_u || dv > floor_v) {
+        let mut moved = false;
+        for (su, sv) in [(du, 0.0), (-du, 0.0), (0.0, dv), (0.0, -dv)] {
+            let (cu, cv) = ((u + su).clamp(u0, u1), (v + sv).clamp(v0, v1));
+            if let Some(r) = reach(cu, cv)?
+                && r > best
+            {
+                (best, u, v) = (r, cu, cv);
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            du *= 0.5;
+            dv *= 0.5;
+        }
+    }
+    if best >= 1.0 - 1e-9 {
+        ogeom_bail!(
+            Construction,
+            "an offset of {distance} reaches past the face's radius of \
+             curvature of {} at ({u}, {v}); the moved face would fold over \
+             itself",
+            total.abs() / best
+        );
+    }
+    Ok(())
+}
+
 /// The parallel of `own` over `window` of its chart, fitted at the
 /// chart's own parameters to the points `moved_at` gives, refined until the
 /// points it was not fitted to (the cell centres and edge middles) agree
