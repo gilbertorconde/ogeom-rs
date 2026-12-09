@@ -1003,11 +1003,11 @@ enum PastSeams {
 }
 
 impl BlendRequest {
-    /// The request without the edges of constant sections that are seams
-    /// of `solid`: edges between two faces of one shell on one surface
-    /// facing one way (a fuse's split where two coplanar faces meet), with
-    /// no corner to blend. A chain under a law keeps every edge, a law
-    /// reading the chain whole.
+    /// The request without the edges of constant sections that have no
+    /// corner to blend ([`corner_of`]). A chain under a law keeps every
+    /// edge, a law reading the chain whole. An edge its faces are tangent
+    /// along is dropped only beside an edge with a corner: named alone, it
+    /// asks for the blend it bounds to be taken larger.
     fn without_seams(
         &self,
         model: &Model,
@@ -1015,17 +1015,36 @@ impl BlendRequest {
         tol: Tolerances,
     ) -> OgeomResult<PastSeams> {
         let mut trimmed = self.clone();
-        let mut dropped = false;
-        for entry in &mut trimmed.entries {
-            if matches!(
+        let constant = |entry: &Entry| {
+            !matches!(
                 entry.section,
                 BlendSection::RoundLaw(_) | BlendSection::DistanceLaws { .. }
-            ) {
+            )
+        };
+        let mut corners = Vec::with_capacity(trimmed.entries.len());
+        for entry in &trimmed.entries {
+            let mut read = Vec::with_capacity(entry.edges.len());
+            if constant(entry) {
+                for edge in &entry.edges {
+                    read.push(corner_of(model, solid, edge, tol)?);
+                }
+            }
+            corners.push(read);
+        }
+        let cornered = corners.iter().flatten().any(|c| *c == Corner::Turns);
+        let mut dropped = false;
+        for (entry, read) in trimmed.entries.iter_mut().zip(&corners) {
+            if !constant(entry) {
                 continue;
             }
             let mut kept = Vec::with_capacity(entry.edges.len());
-            for edge in &entry.edges {
-                if crate::engine::is_seam(model, solid, edge, tol)? {
+            for (edge, corner) in entry.edges.iter().zip(read) {
+                let drop = match corner {
+                    Corner::Turns => false,
+                    Corner::Tangent => cornered,
+                    Corner::None => true,
+                };
+                if drop {
                     dropped = true;
                 } else {
                     kept.push(edge.clone());
@@ -1043,4 +1062,118 @@ impl BlendRequest {
             PastSeams::Trimmed(trimmed)
         })
     }
+}
+
+/// What corner an edge has to blend.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Corner {
+    /// Its faces meet at an angle somewhere along it.
+    Turns,
+    /// Its two faces stay tangent from end to end: a drill's wall running
+    /// into a slot's flat side, or a round's own boundary.
+    Tangent,
+    /// None at all: a degenerate edge (a sphere's pole), a face's own seam
+    /// (a cylinder's seam line, the face on both sides), or a seam between
+    /// two faces of one shell on one surface facing one way (a fuse's split
+    /// where coplanar faces meet).
+    None,
+}
+
+/// The corner `edge` of `solid` has to blend. An edge tangent only
+/// somewhere along it has a corner elsewhere.
+fn corner_of(model: &Model, solid: &Shape, edge: &Shape, tol: Tolerances) -> OgeomResult<Corner> {
+    use ogeom_topo::{Filter, ShapeType, ancestors_of, explore};
+    let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+        return Ok(Corner::Turns);
+    };
+    if data.degenerate || data.curve3d().is_none() {
+        return Ok(Corner::None);
+    }
+    let faces = ancestors_of(model, solid, edge, ShapeType::Face)?;
+    match faces.as_slice() {
+        [one] => {
+            let uses = explore(model, one, Filter::OfType(ShapeType::Edge))?
+                .iter()
+                .filter(|e| e.node() == edge.node())
+                .count();
+            Ok(if uses == 2 {
+                Corner::None
+            } else {
+                Corner::Turns
+            })
+        }
+        [a, b] if a.node() == b.node() => Ok(Corner::None),
+        [a, b] => Ok(if crate::engine::is_seam(model, solid, edge, tol)? {
+            Corner::None
+        } else if tangent_all_along(model, [a, b], edge, tol)? {
+            Corner::Tangent
+        } else {
+            Corner::Turns
+        }),
+        _ => Ok(Corner::Turns),
+    }
+}
+
+/// A crease turning by less than this many radians has no corner: a round
+/// of a metre's radius on it would be a micron wide.
+const NO_TURN: f64 = 1e-6;
+
+/// Whether the two faces' outward normals agree, to within [`NO_TURN`], at
+/// both ends and seven points between of `edge`.
+fn tangent_all_along(
+    model: &Model,
+    faces: [&Shape; 2],
+    edge: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_geom::Curve3d as _;
+    let Some((curve, (lo, hi))) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+        return Ok(false);
+    };
+    for k in 0..=8 {
+        let at = curve.point_at(lo + (hi - lo) * f64::from(k) / 8.0, tol)?;
+        let (Some(na), Some(nb)) = (
+            outward_normal(model, faces[0], at, tol)?,
+            outward_normal(model, faces[1], at, tol)?,
+        ) else {
+            return Ok(false);
+        };
+        if na.dot(nb) <= 0.0 || na.cross(nb).magnitude() > NO_TURN {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The outward normal of `face` at its surface's point nearest `at`;
+/// `None` where that point is not on the surface or the normal is not
+/// defined there.
+fn outward_normal(
+    model: &Model,
+    face: &Shape,
+    at: ogeom_math::Point,
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_math::Vector>> {
+    use ogeom_geom::Surface as _;
+    let Some(ogeom_topo::NodeData::Face(data)) = model.node(face).map(ogeom_topo::TShape::data)
+    else {
+        return Ok(None);
+    };
+    let Some(surface) = model.geometry().surface(data.surface) else {
+        return Ok(None);
+    };
+    let placement = face.transform(model.datums())?;
+    let local = placement.inverse()?.apply(at);
+    let foot = ogeom_algo::project_on_surface(surface, local, 17, tol)?;
+    if foot.distance > tol.confusion() * 1e2 {
+        return Ok(None);
+    }
+    let Ok(normal) = surface.normal_at(foot.parameters.0, foot.parameters.1, tol) else {
+        return Ok(None);
+    };
+    let mut normal = placement.apply_vector(normal.vector());
+    if face.orientation() == ogeom_topo::Orientation::Reversed {
+        normal = -normal;
+    }
+    Ok(Some(normal / normal.magnitude()))
 }
