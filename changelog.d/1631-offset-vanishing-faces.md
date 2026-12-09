@@ -1,5 +1,0 @@
-- **Added: offsets and shells of planar solids in which faces vanish** (#1631).
-  - `offset_shape`, `make_thick_solid` and `make_thick_solid_with` (intersection join) refused with "the offset runs the solid's faces through each other and collapses it" wherever a wall or step was thinner than the offset. On a solid of planar faces they now build the parallel body without those faces.
-  - Each face's slab, bounded at each edge by the plane through it and the line where the moved planes meet, is cut from the solid (inward), joined to it (outward), or kept within it (a shell). A thin upright vanishes from an inward offset and stays solid in a shell, and a solid joined by a thin neck comes apart into two.
-  - History deletes each vanished face.
-  - Still refused by name: curved faces in the same situation, the arc join, and a face whose own outline closes on itself under the offset (a notch narrower than twice an outward offset).

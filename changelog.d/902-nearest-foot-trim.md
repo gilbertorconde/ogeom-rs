@@ -1,3 +1,0 @@
-- **Faster: a point's distance to a curved face whose surface's nearest point lies off the face** (#902).
-  - `PointDistance::nearest` seeks the face's local nearest points from samples inside its trim, and tested the trim, a projection onto the whole surface, at every one. It now tests it only at points nearer than the best candidate already held, nearest first, and stops at the first inside the trim. Every distance and point is the same to the bit.
-  - A blend between a leaning drum and the block under it, over a slightly smaller round already on the foot, took 55 s and now takes 33 s.

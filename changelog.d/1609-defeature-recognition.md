@@ -1,2 +1,0 @@
-- **Added: rounds, chamfers, holes and bosses found by size** (#1609).
-  - `find_rounds`, `find_chamfers` and `find_holes` read a solid and return its features no larger than a bound, each as the face set `remove_faces` takes, with its radius, width or diameter.

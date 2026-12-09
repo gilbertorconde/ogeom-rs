@@ -1,4 +1,0 @@
-- **Added: unfolding a bent sheet to its flat pattern** (#1636).
-  - `unfold_sheet(model, solid, fixed_face, k_factor, tol)` lays a sheet of planar flanges and cylindrical bends, of one thickness, flat about a planar face of it. Each bend is straightened at its neutral radius `r + k t`, and the flat solid stands the thickness on the pattern in the fixed face's plane.
-  - `Unfolded` gives the flat solid, the thickness, and each bend's angle, inner radius and two tangent lines on the pattern.
-  - Refused by name: a face that is neither a plane nor a cylinder on the sheet's side, a bend with no coaxial face a thickness across, bends meeting with no flange between, an edge across a bend other than a square cut or a line along it, and a pattern that overlaps itself.

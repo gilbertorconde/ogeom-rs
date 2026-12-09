@@ -1,3 +1,0 @@
-- **Added: the IGES writer writes colours, levels and groups, and can write solids as faces** (#1608).
-  - Each part's colour goes out as a colour definition (314), a layer named `level N` as that level, and any other layer as a group (402 form 7); the reader reads them back.
-  - `write_iges_with` with `IgesOptions::with_solids_as_faces` writes each solid as its trimmed faces (144) for readers without the manifold solid entities.

@@ -1,4 +1,0 @@
-- **Changed: a blend build marches each surface section once across all the booleans it runs** (#1658).
-  - The routes a build tries cut and fuse the same solid many times, and a route tried after another asked many of the same sections again. A boolean kept the sections its own attempts asked, but dropped them when it returned.
-  - `BlendRequest::build` and `build_checked` now share one store of sections across their booleans. The new `ogeom::boolean::sharing_sections` does the same for any run of booleans on one thread.
-  - The answers are unchanged: a section is stored under everything it is a function of, to the bit, and the intersector keeps nothing between calls.

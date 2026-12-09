@@ -1,3 +1,0 @@
-- **Added: 3MF roles and volumes written; composites and multi-properties read** (#1606).
-  - `threemf::Object` gains `role` and `volumes`. `write_3mf` writes them to the configuration part `Metadata/model.config`, each volume by its first and last triangle with its name and role, so a part with a modifier, a support blocker or a negative volume reads back with its roles. Volumes that are not runs of the triangles in order covering all of them are refused.
-  - `read_3mf` reads a composite material as its base materials' colours mixed by its values, and multi-properties as their topmost colour or texture layer, where it passed both over with a warning.

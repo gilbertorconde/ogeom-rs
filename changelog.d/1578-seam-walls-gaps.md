@@ -1,5 +1,0 @@
-- **Fixed: a path dropped onto a drum across its seam left a sliver edge where it met the seam** (#1578).
-  - A path that crosses the seam exactly at one of its own corners was cut a hair before the seam line instead of at the corner. The hair became an edge about 5e-7 long between two vertices at one point, and the region on either side of the seam did not join into one face.
-  - The path is now cut at the corner. Its two sides of the seam share one vertex, and a sheet thickened from those pieces has no wall a hair wide, so its self-check no longer measures pairs of walls that nearly touch.
-  - Raising edges' tolerances to cover their pcurves (`state_pcurve_gaps_of`, and with it `make_thick_sheet`) measures the edges side by side. The tolerances are the same to the bit at any thread count.
-  - Thickening the pieces of fourteen 40-gons wrapped across a drum's seam took 0.56 s and now takes 0.17 s.

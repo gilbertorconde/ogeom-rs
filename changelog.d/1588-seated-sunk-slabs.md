@@ -1,4 +1,0 @@
-- **Faster: `cut_seated` with slabs sunk from pieces of a planar face** (#1588).
-  - Slabs made by copying pieces of a planar face of a solid and thickening them inward went through the general cut. Fourteen slabs sunk into a box's top took 3.7 s.
-  - A slab whose top is the exact copy of a face of the solid (same plane faced the same way, same edges), whose walls are its top's edges swept along the face's normal into the solid, and which no other face of the solid comes near, is now cut by taking out the face and the top and turning the floor and walls to face out. The result and its history are those the general cut gives, and those fourteen slabs cut in 0.22 s.
-  - A slab deeper than the solid beside it, touching another face, or on a curved face still goes through the general cut.
