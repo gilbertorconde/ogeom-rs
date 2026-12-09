@@ -23,6 +23,7 @@ mod shell_side_boss;
 mod shell_twisted_loft;
 mod sweep;
 mod sweep_history;
+mod tee_rounded_junction;
 mod text_faces;
 mod thick_both_sides;
 mod thick_cone;
