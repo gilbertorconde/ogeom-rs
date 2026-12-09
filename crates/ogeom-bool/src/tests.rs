@@ -254,6 +254,53 @@ fn two_vertices_whose_balls_overlap_but_hold_neither_stay_two() {
     }
 }
 
+/// A cubic patch on `[0, 1]²` fanning out of a pole at the origin along
+/// `v = 0`: its row of control points there alternates `±spread` along x
+/// about the pole, and opens to a segment a unit long at `v = 1`.
+fn fan(spread: f64) -> SurfaceGeometry {
+    let mut points = Vec::with_capacity(16);
+    for i in 0..4 {
+        for j in 0..4 {
+            let (s, t) = (f64::from(i) / 3.0, f64::from(j) / 3.0);
+            points.push(if j == 0 {
+                Point::new(if i % 2 == 0 { spread } else { -spread }, 0.0, 0.0)
+            } else {
+                Point::new((s - 0.5) * t, t, 0.0)
+            });
+        }
+    }
+    let knots = ogeom_math::KnotVector::clamped_uniform(3, 4).unwrap();
+    let grid = ogeom_math::ControlGrid::new(points, 4, 4).unwrap();
+    ogeom_geom::BSplineSurface::new(knots.clone(), knots, &grid, T)
+        .unwrap()
+        .into()
+}
+
+/// A degenerate edge along a spline's pole row is a pole, whether the
+/// row's control points meet at the pole or spread 3e-8 either side of
+/// it: the row then stands within 3e-8 of the pole, inside its radius of
+/// 1e-7, though it moves along the chart at 1.8e-7 a unit at its ends.
+/// Scattered 1e-6 or 1e-4 either side, as an imported dome's may be, the
+/// row stands beyond that radius but holds far less than the row a
+/// sixteenth across, 7e-2 from the pole: still a pole. A degenerate edge a
+/// fifth of the far row long, where the patch is regular, is a stub.
+#[test]
+fn a_spline_s_pole_is_read_by_its_row_s_gap_from_the_pole() {
+    let radius = 1e-7;
+    let ends = (Point2::new(0.0, 0.0), Point2::new(1.0, 0.0));
+    for spread in [0.0, 3e-8, 1e-6, 1e-4] {
+        let patch = fan(spread);
+        assert!(
+            !degenerate_edge_is_stub(&patch, ends, Point::ORIGIN, radius, T),
+            "spread {spread:e}"
+        );
+    }
+    let patch = fan(0.0);
+    let far = (Point2::new(0.4, 1.0), Point2::new(0.6, 1.0));
+    let mid = patch.point_at(0.5, 1.0, T).unwrap();
+    assert!(degenerate_edge_is_stub(&patch, far, mid, radius, T));
+}
+
 #[test]
 fn a_hug_measures_the_curve_rather_than_its_sampling_chords() {
     let circle = ogeom_math::Circle::new(Frame::WORLD, 100.0, T).unwrap();

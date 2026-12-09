@@ -271,6 +271,9 @@ pub(crate) struct PoleEdge {
     /// The chart line the pole runs along.
     pub(crate) pcurve: PlanarCurve,
     pub(crate) prange: (f64, f64),
+    /// The pole vertex's radius: how far from the pole the surface may
+    /// still stand and the row be read as collapsed.
+    pub(crate) radius: f64,
 }
 
 /// One face, gathered and vetted.
@@ -633,10 +636,10 @@ pub(crate) fn gather(
                         ogeom_bail!(Dangling, "pcurve is not in this model");
                     };
                     let at = explore_unique(model, &edge, ShapeType::Vertex)?;
-                    let Some(point) = at
+                    let Some((point, radius)) = at
                         .first()
                         .and_then(|v| model.node(v))
-                        .and_then(|n| n.data().as_vertex().map(|d| d.point))
+                        .and_then(|n| n.data().as_vertex().map(|d| (d.point, d.tolerance.get())))
                     else {
                         ogeom_bail!(Construction, "a pole with no vertex is nowhere");
                     };
@@ -646,6 +649,7 @@ pub(crate) fn gather(
                         point: placed,
                         pcurve,
                         prange,
+                        radius: radius.max(tol.confusion()),
                     });
                     pole_keys.push(EdgeKey::of(&edge));
                 }
@@ -2055,6 +2059,7 @@ pub(crate) fn close_pole_joints(
                 point: at,
                 pcurve: line.into(),
                 prange,
+                radius: reach,
             });
         }
     }
