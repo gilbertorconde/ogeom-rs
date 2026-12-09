@@ -8,8 +8,21 @@ use super::*;
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the settings are
 /// unusable; [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if the two surfaces
-/// are tangent at the seed, where there is no single direction to follow.
+/// are tangent at the seed, where there is no single direction to follow;
+/// [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) if the active progress
+/// watch was cancelled while it ran.
 pub fn trace(
+    a: &SurfaceGeometry,
+    b: &SurfaceGeometry,
+    from: Contact,
+    options: Marching,
+    tol: Tolerances,
+) -> OgeomResult<Traced> {
+    ogeom_core::progress::finished(followed(a, b, from, options, tol))
+}
+
+/// [`trace`], before the watch is asked whether it was cancelled.
+fn followed(
     a: &SurfaceGeometry,
     b: &SurfaceGeometry,
     from: Contact,

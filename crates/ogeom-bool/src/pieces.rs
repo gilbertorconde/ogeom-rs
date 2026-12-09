@@ -1697,6 +1697,17 @@ thread_local! {
 pub(crate) fn settled(
     model: &mut Model,
     tol: Tolerances,
+    attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
+) -> OgeomResult<Built> {
+    // An attempt that met the cancel may have fallen back on a route that
+    // asks no checkpoint after it, and still built.
+    ogeom_core::progress::finished(settled_through(model, tol, attempt))
+}
+
+/// [`settled`], before the watch is asked whether it was cancelled.
+fn settled_through(
+    model: &mut Model,
+    tol: Tolerances,
     mut attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
 ) -> OgeomResult<Built> {
     // The attempts ask many of the same sections; a boolean nested in one

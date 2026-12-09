@@ -179,6 +179,21 @@ pub fn checkpoint() -> OgeomResult<()> {
     })
 }
 
+/// `result`, or [`OgeomError::Cancelled`] if the active watch has been
+/// cancelled. An operation hands back what it found through this: a step
+/// that meets the cancel may end its part of the work early and still
+/// answer, and a cancel stays raised once it is, so one met anywhere
+/// inside the operation, on its own thread or a worker's, is seen here.
+///
+/// # Errors
+///
+/// [`OgeomError::Cancelled`] if the active watch has been cancelled;
+/// otherwise `result`'s own error.
+pub fn finished<T>(result: OgeomResult<T>) -> OgeomResult<T> {
+    checkpoint()?;
+    result
+}
+
 /// Announce a stage boundary to the active watch's sink, if there is one.
 pub fn stage(name: &str) {
     announce(Stage {

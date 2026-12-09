@@ -150,8 +150,10 @@ pub enum SurfaceIntersection {
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the options
-/// are unusable. A pair the marcher finds nothing for is [`Apart`], not an
-/// error; see that variant for what it can and cannot claim.
+/// are unusable, and [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled)
+/// if the active progress watch was cancelled while it ran. A pair the
+/// marcher finds nothing for is [`Apart`], not an error; see that variant
+/// for what it can and cannot claim.
 ///
 /// [`Apart`]: SurfaceIntersection::Apart
 /// [`Same`]: SurfaceIntersection::Same
@@ -189,6 +191,18 @@ pub type ParameterWindow = ((f64, f64), (f64, f64));
 ///
 /// As [`intersect_surfaces`].
 pub fn intersect_surfaces_within(
+    a: &SurfaceGeometry,
+    b: &SurfaceGeometry,
+    windows: (Option<ParameterWindow>, Option<ParameterWindow>),
+    options: IntersectOptions,
+    tol: Tolerances,
+) -> OgeomResult<SurfaceIntersection> {
+    ogeom_core::progress::finished(sectioned(a, b, windows, options, tol))
+}
+
+/// [`intersect_surfaces_within`], before the watch is asked whether it was
+/// cancelled.
+fn sectioned(
     a: &SurfaceGeometry,
     b: &SurfaceGeometry,
     windows: (Option<ParameterWindow>, Option<ParameterWindow>),

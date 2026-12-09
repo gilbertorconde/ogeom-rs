@@ -24,6 +24,7 @@ mod blend_slanted_rim;
 mod blends;
 mod book;
 mod boolean_bore_drill;
+mod boolean_cancelled;
 mod boolean_chart_offsets;
 mod boolean_contact;
 mod boolean_contact_column;

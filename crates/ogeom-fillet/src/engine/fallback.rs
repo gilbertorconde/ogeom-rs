@@ -639,7 +639,8 @@ pub(crate) struct Tool {
 ///
 /// # Errors
 ///
-/// As the booleans, other than their refusals, which decline.
+/// As the booleans, other than their refusals, which decline;
+/// [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) passes through.
 pub(crate) fn apply(
     model: &mut Model,
     solid: &Shape,
@@ -669,7 +670,7 @@ pub(crate) fn apply(
             };
             let step = match step {
                 Ok(step) => step,
-                Err(ogeom_core::OgeomError::Cancelled) => return Ok(None),
+                Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
                 Err(_) => {
                     if let Some(key) = key {
                         remember_refused(key);

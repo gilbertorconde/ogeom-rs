@@ -808,8 +808,22 @@ impl Walk<'_> {
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
 /// settings are unusable, the surfaces cross at the seed rather than touch,
 /// or the seed corrects to no contact: the surfaces come near there without
-/// touching, or touch at an isolated point.
+/// touching, or touch at an isolated point;
+/// [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) if the active
+/// progress watch was cancelled while it ran.
 pub fn trace_tangential(
+    a: &SurfaceGeometry,
+    b: &SurfaceGeometry,
+    from: Contact,
+    options: Marching,
+    tol: Tolerances,
+) -> OgeomResult<Traced> {
+    ogeom_core::progress::finished(traced_tangentially(a, b, from, options, tol))
+}
+
+/// [`trace_tangential`], before the watch is asked whether it was
+/// cancelled.
+fn traced_tangentially(
     a: &SurfaceGeometry,
     b: &SurfaceGeometry,
     from: Contact,
