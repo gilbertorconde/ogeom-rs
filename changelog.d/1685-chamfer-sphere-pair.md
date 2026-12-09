@@ -1,0 +1,2 @@
+- **Fixed: chamfering the rim where two balls meet** (#1685).
+  - A chamfer on the circle where two spheres meet in a convex crease, such as a lens's rim, was refused. Each leg now runs along its ball's great circle, and the bevel is the cone (a cylinder when the legs are equal) through the two contact rings. Symmetric and two-distance chamfers are supported; distance-and-angle chamfers and concave creases between spheres are still refused.

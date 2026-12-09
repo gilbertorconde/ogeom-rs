@@ -95,7 +95,10 @@ pub(super) fn bevel_of(
             Ok(Legs::Sphere(seat, on_wall, on_cap)) => {
                 sphere_rim(curved, edge, faces, &seat, on_wall, on_cap, tol)
             }
-            _ => torus_rim(curved, edge, circle, faces, spec, tol),
+            _ => match torus_rim(curved, edge, circle, faces, spec, tol)? {
+                Some(strip) => Ok(Some(strip)),
+                None => sphere_pair_rim(model, curved, edge, circle, faces, spec, tol),
+            },
         },
         _ => extruded_crease(curved, edge, e, faces, spec, tol),
     }
@@ -682,6 +685,131 @@ fn torus_rim(
         Frame::new(o + a * c.1, axis_dir, x, tol)?,
         c.0,
         (w.0, w.1 - c.1),
+        tol,
+    )?;
+    Ok(Some(Strip {
+        edge,
+        faces,
+        contacts,
+        surface,
+        section: Section::Line,
+    }))
+}
+
+/// A convex rim between two spheres, the rim's circle square to the line
+/// through their centres: in the meridian half-plane through a point of
+/// the rim, `(rho, z)` from the first centre along that line, each leg
+/// runs round its sphere's great circle into its face, and the bevel is
+/// the cone through the two contact rings. `None` for an angle, where the
+/// faces are not two spheres so placed, the edge is not convex, or a leg
+/// reaches the line through the centres.
+fn sphere_pair_rim(
+    model: &Model,
+    curved: &Curved,
+    edge: Id,
+    rim: &CircleCurve,
+    faces: [usize; 2],
+    spec: &Chamfer,
+    tol: Tolerances,
+) -> OgeomResult<Option<Strip>> {
+    let (eps, ang) = (tol.confusion(), tol.angular());
+    let (SurfaceGeometry::Sphere(s0), SurfaceGeometry::Sphere(s1)) = (
+        &curved.faces[faces[0]].surface,
+        &curved.faces[faces[1]].surface,
+    ) else {
+        return Ok(None);
+    };
+    let Some(legs) = distances(curved, faces, spec) else {
+        return Ok(None);
+    };
+    let spheres = [s0.sphere(), s1.sphere()];
+    let centres = [spheres[0].centre(), spheres[1].centre()];
+    let radii = [spheres[0].radius(), spheres[1].radius()];
+    let o = centres[0];
+    let apart = centres[1] - o;
+    if apart.magnitude() <= eps {
+        return Ok(None);
+    }
+    let a = apart / apart.magnitude();
+    let circle = rim.circle();
+    let off = circle.centre() - o;
+    if circle.frame().z().vector().cross(a).magnitude() > ang
+        || (off - a * off.dot(a)).magnitude() > eps
+    {
+        return Ok(None);
+    }
+    let (rim_rho, rim_z) = (circle.radius(), off.dot(a));
+    let heights = [0.0, apart.magnitude()];
+    // A point of the rim, the way its meridian leaves the axis, and each
+    // face's direction off the rim there, read on the face.
+    let e = &curved.edges[&edge];
+    let t = f64::midpoint(e.range.0, e.range.1);
+    let p = e.curve.point_at(t, tol)?;
+    let q = p - o;
+    let radial = q - a * q.dot(a);
+    if radial.magnitude() <= eps {
+        return Ok(None);
+    }
+    let radial = radial / radial.magnitude();
+    let mut contacts_at = [(0.0, 0.0); 2];
+    let mut into = [Vector::new(0.0, 0.0, 0.0); 2];
+    for k in 0..2 {
+        let Some(dir) = into_face(model, curved, (faces[k], edge), (p, t), tol)? else {
+            return Ok(None);
+        };
+        into[k] = dir;
+        // The rim's angle on sphere k about its centre, in the meridian,
+        // and which way round the great circle the face lies.
+        let phi = (rim_z - heights[k]).atan2(rim_rho);
+        let ahead = (-phi.sin(), phi.cos());
+        let turn = (dir.dot(radial) * ahead.0 + dir.dot(a) * ahead.1).signum();
+        let reached = turn.mul_add(legs[k] / radii[k], phi);
+        if reached.abs() >= core::f64::consts::FRAC_PI_2 - ang {
+            return Ok(None);
+        }
+        contacts_at[k] = (
+            radii[k] * reached.cos(),
+            radii[k].mul_add(reached.sin(), heights[k]),
+        );
+    }
+    // Convex: going into either face runs under the other's outward side.
+    for k in 0..2 {
+        let Some(n) = outward(curved, faces[1 - k], p) else {
+            return Ok(None);
+        };
+        if into[k].dot(n) >= -ang {
+            return Ok(None);
+        }
+    }
+    let [(rho0, z0), (rho1, z1)] = contacts_at;
+    if rho0 <= eps || rho1 <= eps || (z1 - z0).abs() <= eps {
+        return Ok(None);
+    }
+    // The chord between the contacts meets neither sphere again between
+    // them.
+    for k in 0..2 {
+        let chord = (rho1 - rho0, z1 - z0);
+        let from = contacts_at[k];
+        let spoke = (from.0, from.1 - heights[k]);
+        let dir = if k == 0 { chord } else { (-chord.0, -chord.1) };
+        let length2 = dir.0.mul_add(dir.0, dir.1 * dir.1);
+        let again = -2.0 * spoke.0.mul_add(dir.0, spoke.1 * dir.1) / length2;
+        if again * length2.sqrt() > eps && again < 1.0 {
+            return Ok(None);
+        }
+    }
+    let x = circle.frame().x().vector();
+    let x = Direction::new(x - a * x.dot(a), tol)?;
+    let axis_dir = Direction::new(a, tol)?;
+    let ring = |z: f64, radius: f64| -> OgeomResult<Curve> {
+        let frame = Frame::new(o + a * z, axis_dir, x, tol)?;
+        Ok(CircleCurve::new(Circle::new(frame, radius, tol)?).into())
+    };
+    let contacts = [ring(z0, rho0)?, ring(z1, rho1)?];
+    let surface = coaxial_cone(
+        Frame::new(o + a * z0, axis_dir, x, tol)?,
+        rho0,
+        (rho1, z1 - z0),
         tol,
     )?;
     Ok(Some(Strip {

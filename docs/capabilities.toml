@@ -1864,6 +1864,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/chamfer_corner.rs",
     "crates/ogeom-fillet/tests/fillet/chamfer_cone_rim.rs",
     "crates/ogeom-fillet/tests/fillet/chamfer_sphere_rim.rs",
+    "crates/ogeom-fillet/tests/fillet/chamfer_sphere_pair.rs",
     "crates/ogeom-fillet/tests/fillet/chamfer_marched.rs",
     "crates/ogeom-fillet/tests/fillet/periodic_pad.rs",
     "crates/ogeom-fillet/tests/fillet/chamfer_marched_open.rs",
