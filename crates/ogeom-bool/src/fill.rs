@@ -1475,6 +1475,8 @@ pub(crate) fn fill(
                                                 at: vertex,
                                                 reach: gap + tol.confusion() * 1e2,
                                                 onto_vertex: true,
+                                                vertex: None,
+                                                found: 0.0,
                                             });
                                         }
                                     }
@@ -1782,6 +1784,8 @@ pub(crate) fn fill(
                                             at: split,
                                             reach: gap + tol.confusion() * 1e2,
                                             onto_vertex: false,
+                                            vertex: None,
+                                            found: 0.0,
                                         });
                                     }
                                 }

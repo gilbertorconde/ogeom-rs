@@ -6,6 +6,254 @@ use ogeom_mesh::Deflection;
 const T: Tolerances = Tolerances::millimetres();
 const PI: f64 = core::f64::consts::PI;
 
+/// Two input vertices fifteen microns apart, of radii 1.231e-2 and
+/// 4.99e-3: their balls overlap, and a junction the arrangement found
+/// between them overlaps both. Merged, they stay two junctions, each on
+/// its vertex and as wide as the vertex states, and merging the result
+/// again changes nothing: a second merge that measured growth against the
+/// reaches the first one produces would let them swell round after round.
+#[test]
+fn two_stated_vertices_are_never_merged_into_one_junction() {
+    let mut model = Model::new();
+    let (a, b) = (Point::new(1.0, 2.0, 3.0), Point::new(1.015, 2.0, 3.0));
+    let va = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let vb = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, b).shape);
+    let stated = |at: Point, reach: f64, vertex: EdgeKey| Junction {
+        at,
+        reach,
+        onto_vertex: false,
+        vertex: Some(StatedVertex::new(vertex, at, reach)),
+        found: reach,
+    };
+    let mut junctions = vec![
+        stated(a, 1.231e-2, va),
+        stated(b, 4.99e-3, vb),
+        stated(a, 1.231e-2, va),
+        stated(b, 4.99e-3, vb),
+        stated(a, 1.231e-2, va),
+    ];
+    junctions.push(Junction {
+        at: Point::new(1.008, 2.0, 3.0),
+        reach: 3e-3,
+        onto_vertex: false,
+        vertex: None,
+        found: 0.0,
+    });
+    // A third vertex a tenth of a micron off the first, within its
+    // radius, tight: two names for one point, merged into the first,
+    // which stays as wide as it states.
+    let vc = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    junctions.push(stated(Point::new(1.0, 2.0, 3.0 + 1e-4), 4e-6, vc));
+    let once = merge_junctions(junctions);
+    assert_eq!(once.len(), 2, "{once:?}");
+    for j in &once {
+        // The wider vertex's radius, to the rounding of a sum.
+        assert!(j.reach <= 1.231e-2 + 1e-15, "{j:?}");
+        let key = j.vertex.map(|v| v.key);
+        let (at, vertex) = if key == Some(va) { (a, va) } else { (b, vb) };
+        assert_eq!(key, Some(vertex));
+        assert_eq!(j.at, at);
+    }
+    let twice = merge_junctions(once.clone());
+    assert_eq!(twice.len(), once.len());
+    for (x, y) in once.iter().zip(&twice) {
+        assert_eq!((x.at, x.reach, x.vertex), (y.at, y.reach, y.vertex));
+    }
+}
+
+/// A section crossing an edge 0.02 from a vertex of radius 0.017 is not
+/// the vertex: the vertex does not claim it, and the junction welding the
+/// two stands between them, as wide as holds both, still standing for the
+/// vertex. Centred on the vertex, it would carry the crossing onto the corner and close
+/// the sliver the section leaves beside it.
+#[test]
+fn a_crossing_beyond_a_vertex_s_radius_is_welded_between_the_two() {
+    let mut model = Model::new();
+    let (a, crossing) = (Point::new(0.0, 0.0, 10.0), Point::new(0.02, 0.0, 10.0));
+    let vertex = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let junctions = vec![
+        Junction {
+            at: a,
+            reach: 0.017,
+            onto_vertex: false,
+            vertex: Some(StatedVertex::new(vertex, a, 0.017)),
+            found: 0.017,
+        },
+        Junction {
+            at: crossing,
+            reach: 0.034,
+            onto_vertex: false,
+            vertex: None,
+            found: 0.0,
+        },
+    ];
+    let merged = merge_junctions(junctions);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let j = merged[0];
+    // Centre and reach are sums of the inputs: rounding only.
+    assert!(j.at.distance(a.midpoint(crossing)) < 1e-12, "{j:?}");
+    assert!((j.reach - 0.044).abs() < 1e-12, "{j:?}");
+    let v = j.vertex.unwrap();
+    assert_eq!((v.key, v.at, v.radius), (vertex, a, 0.017));
+}
+
+/// A junction stating `vertex` at `at`, as the seeding makes one.
+fn stated_junction(at: Point, radius: f64, vertex: EdgeKey) -> Junction {
+    Junction {
+        at,
+        reach: radius,
+        onto_vertex: false,
+        vertex: Some(StatedVertex::new(vertex, at, radius)),
+        found: radius,
+    }
+}
+
+/// Two vertices of radius 0.01, 0.03 apart along x, and a crossing 0.018
+/// from the first and 0.012 from the second whose ball, 0.009 wide,
+/// overlaps both. It joins the second, which it overlaps deeper, and is
+/// welded with it between the two, beyond the vertex's radius; the first
+/// stays as it states. The same, mirrored along x: which vertex a
+/// crossing joins does not hang on which the merge meets first.
+#[test]
+fn a_crossing_overlapping_two_vertices_joins_the_one_it_overlaps_deeper() {
+    for side in [1.0, -1.0] {
+        let mut model = Model::new();
+        let (a, b) = (Point::new(0.0, 0.0, 0.0), Point::new(0.03 * side, 0.0, 0.0));
+        let crossing = Point::new(0.018 * side, 0.0, 0.0);
+        let va = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+        let vb = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, b).shape);
+        let junctions = vec![
+            stated_junction(a, 0.01, va),
+            stated_junction(b, 0.01, vb),
+            Junction {
+                at: crossing,
+                reach: 0.009,
+                onto_vertex: false,
+                vertex: None,
+                found: 0.0,
+            },
+        ];
+        let merged = merge_junctions(junctions);
+        assert_eq!(merged.len(), 2, "side {side}: {merged:?}");
+        let first = merged.iter().find(|j| j.at == a).unwrap();
+        assert_eq!(first.vertex.map(|v| v.key), Some(va), "side {side}");
+        assert_eq!(first.reach, 0.01, "side {side}");
+        let welded = merged.iter().find(|j| j.at != a).unwrap();
+        assert_eq!(welded.vertex.map(|v| v.key), Some(vb), "side {side}");
+        // Centre and reach are sums of the inputs: rounding only.
+        assert!(
+            welded.at.distance(b.midpoint(crossing)) < 1e-12,
+            "side {side}: {welded:?}"
+        );
+        assert!(
+            (welded.reach - 0.016).abs() < 1e-12,
+            "side {side}: {welded:?}"
+        );
+    }
+}
+
+/// Two vertices of radius 0.005, 0.012 apart: their balls do not overlap,
+/// but a crossing 0.0045 from the first, within its radius, reaches 0.008
+/// and holds both. Joined to the first, its ball holds the second vertex:
+/// the crossing's ball says every point within it is one point, so the
+/// two vertices are welded with it, at once. Merging the result again
+/// changes nothing: the welded junction's ball holds every member's.
+#[test]
+fn a_crossing_holding_two_vertices_welds_them_in_one_merge() {
+    let mut model = Model::new();
+    let (a, b) = (Point::new(0.0, 0.0, 0.0), Point::new(0.012, 0.0, 0.0));
+    let va = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let vb = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, b).shape);
+    let junctions = vec![
+        stated_junction(a, 0.005, va),
+        stated_junction(b, 0.005, vb),
+        Junction {
+            at: Point::new(0.0045, 0.0, 0.0),
+            reach: 0.008,
+            onto_vertex: false,
+            vertex: None,
+            found: 0.0,
+        },
+    ];
+    let once = merge_junctions(junctions);
+    assert_eq!(once.len(), 1, "{once:?}");
+    let twice = merge_junctions(once.clone());
+    assert_eq!(twice.len(), 1, "{twice:?}");
+    assert_eq!(
+        (twice[0].at, twice[0].reach, twice[0].vertex),
+        (once[0].at, once[0].reach, once[0].vertex)
+    );
+}
+
+/// A vertex of radius 1e-3 at 0, a crossing 1.5e-3 along reaching 1e-3,
+/// and a second vertex of radius 1e-3 at 3.2e-3. The crossing joins the
+/// first vertex, which it overlaps deeper; beyond the vertex's radius, the
+/// two are welded at their centroid, 0.75e-3 along, reaching 1.75e-3.
+/// Neither the first vertex's radius nor the crossing's ball holds the
+/// second: the two vertices stay apart. Merged again, the welded junction
+/// still stands for the first vertex, and its ball, which now overlaps the
+/// second's, does not hold it, so the second still stays apart.
+#[test]
+fn a_group_welded_off_its_vertex_still_stands_for_it_in_the_next_merge() {
+    let mut model = Model::new();
+    let (a, b) = (Point::new(0.0, 0.0, 0.0), Point::new(3.2e-3, 0.0, 0.0));
+    let va = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let vb = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, b).shape);
+    let junctions = vec![
+        stated_junction(a, 1e-3, va),
+        stated_junction(b, 1e-3, vb),
+        Junction {
+            at: Point::new(1.5e-3, 0.0, 0.0),
+            reach: 1e-3,
+            onto_vertex: false,
+            vertex: None,
+            found: 0.0,
+        },
+    ];
+    let once = merge_junctions(junctions);
+    assert_eq!(once.len(), 2, "{once:?}");
+    let welded = once.iter().find(|j| j.at != b).unwrap();
+    // Centre, reach and claim are sums of the inputs: rounding only.
+    assert!(
+        welded.at.distance(Point::new(0.75e-3, 0.0, 0.0)) < 1e-15,
+        "{welded:?}"
+    );
+    assert!((welded.reach - 1.75e-3).abs() < 1e-15, "{welded:?}");
+    let v = welded.vertex.unwrap();
+    assert_eq!((v.key, v.at, v.radius), (va, a, 1e-3));
+    let twice = merge_junctions(once.clone());
+    assert_eq!(twice.len(), 2, "{twice:?}");
+    for (x, y) in once.iter().zip(&twice) {
+        assert_eq!((x.at, x.reach, x.vertex), (y.at, y.reach, y.vertex));
+    }
+}
+
+/// Two vertices of radius 1e-5, one from each operand, 1.5e-5 apart: their
+/// balls overlap, but neither stands within the other's radius. Two
+/// tolerant points are one where one holds the other, the larger radius,
+/// not the sum: they stay two junctions, each on its vertex.
+#[test]
+fn two_vertices_whose_balls_overlap_but_hold_neither_stay_two() {
+    let mut model = Model::new();
+    let (a, b) = (
+        Point::new(1.0, 2.0, 3.0),
+        Point::new(1.0 + 1.5e-5, 2.0, 3.0),
+    );
+    let va = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let vb = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, b).shape);
+    let merged = merge_junctions(vec![
+        stated_junction(a, 1e-5, va),
+        stated_junction(b, 1e-5, vb),
+    ]);
+    assert_eq!(merged.len(), 2, "{merged:?}");
+    for (j, (at, key)) in merged.iter().zip([(a, va), (b, vb)]) {
+        assert_eq!(
+            (j.at, j.reach, j.vertex.map(|v| v.key)),
+            (at, 1e-5, Some(key))
+        );
+    }
+}
+
 #[test]
 fn a_hug_measures_the_curve_rather_than_its_sampling_chords() {
     let circle = ogeom_math::Circle::new(Frame::WORLD, 100.0, T).unwrap();
@@ -1987,4 +2235,42 @@ fn a_cut_then_a_move_traces_every_edge_and_vertex() {
             }
         }
     }
+}
+
+/// Two vertices of radius 1e-5, 1.5e-5 apart along x, and a section
+/// crossing 1e-5 above the first, reaching 0.6e-5. The crossing overlaps
+/// the first deepest and joins it. A ball about the first vertex holding
+/// the crossing's would reach 1.6e-5 and hold the second vertex, but no
+/// ball does: the second stands 1.5e-5 from the first, beyond its radius,
+/// and 1.8e-5 from the crossing, beyond its reach. The two vertices stay
+/// apart, as two vertices whose balls overlap but hold neither do.
+#[test]
+fn a_crossing_off_the_axis_does_not_carry_a_vertex_s_claim_to_its_far_side() {
+    let mut model = Model::new();
+    let (a, b) = (Point::new(0.0, 0.0, 0.0), Point::new(1.5e-5, 0.0, 0.0));
+    let va = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let vb = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, b).shape);
+    let junctions = vec![
+        stated_junction(a, 1e-5, va),
+        stated_junction(b, 1e-5, vb),
+        Junction {
+            at: Point::new(0.0, 1e-5, 0.0),
+            reach: 0.6e-5,
+            onto_vertex: false,
+            vertex: None,
+            found: 0.0,
+        },
+    ];
+    let merged = merge_junctions(junctions);
+    assert_eq!(merged.len(), 2, "{merged:?}");
+    let keys: Vec<_> = merged
+        .iter()
+        .filter_map(|j| j.vertex.map(|v| v.key))
+        .collect();
+    assert!(keys.contains(&va) && keys.contains(&vb), "{merged:?}");
+    let second = merged
+        .iter()
+        .find(|j| j.vertex.map(|v| v.key) == Some(vb))
+        .unwrap();
+    assert_eq!((second.at, second.reach), (b, 1e-5));
 }
