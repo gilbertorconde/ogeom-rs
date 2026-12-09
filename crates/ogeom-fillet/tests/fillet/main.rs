@@ -49,6 +49,7 @@ mod contact_regressions;
 mod corner_history;
 mod corner_in_band;
 mod curved_chamfer;
+mod dome_on_block;
 mod exact_limits;
 mod extrusion_cap;
 mod fillet;
