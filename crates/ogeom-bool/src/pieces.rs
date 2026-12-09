@@ -75,6 +75,37 @@ pub(crate) struct Junction {
     /// the edge was welded onto: the section's chart image is bent onto it
     /// rather than left where the section stopped.
     pub(crate) onto_vertex: bool,
+    /// The input vertex the junction stands for, where it stands for one:
+    /// two junctions of two vertices are two vertices, however their balls
+    /// overlap, unless one stands within the other's claim. The junction
+    /// stands on it (`at` is the vertex's own point) unless a merge welded
+    /// it with a point beyond the vertex's radius; it still stands for the
+    /// vertex, through every later merge.
+    pub(crate) vertex: Option<StatedVertex>,
+    /// The widest reach any junction merged into this one was found with,
+    /// before merging: what a merge measures a group's growth against, so
+    /// merging again merges nothing more.
+    pub(crate) found: f64,
+}
+
+/// An input vertex a junction stands for, and the radius it states.
+///
+/// The radius stays the vertex's own through every merge, however wide the
+/// junction's reach grows: a merged junction's reach is how far its
+/// members' ends lie, not how far the vertex reaches.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StatedVertex {
+    pub(crate) key: EdgeKey,
+    /// Where the vertex itself stands.
+    pub(crate) at: Point,
+    pub(crate) radius: f64,
+}
+
+impl StatedVertex {
+    /// The vertex `key` at `at`, of `radius`.
+    pub(crate) fn new(key: EdgeKey, at: Point, radius: f64) -> Self {
+        Self { key, at, radius }
+    }
 }
 
 /// Paves on each seam of `solid`'s faces where a junction the seam passes
@@ -175,9 +206,32 @@ pub(crate) fn seams_through_junctions(
     Ok(())
 }
 
+impl Junction {
+    /// Whether the junction stands on the vertex it stands for.
+    fn on_its_vertex(&self) -> bool {
+        self.vertex.is_none_or(|v| v.at == self.at)
+    }
+
+    /// The reach this junction was found with, before any merge.
+    fn found_reach(&self) -> f64 {
+        if self.found > 0.0 {
+            self.found
+        } else {
+            self.reach
+        }
+    }
+}
+
 /// Junctions whose balls overlap, merged transitively into one junction
-/// each: at the members' centroid, reaching as far as the farthest member's
-/// own reach extends from it.
+/// each: at the members' centroid, or at the input vertex the group stands
+/// for where its ball holds every member, reaching as far as the farthest
+/// member's own reach extends from it. Two input vertices are never merged
+/// into one, unless one stands within the other's claim: its radius, or
+/// the ball of a junction joined to it, each of which says every point
+/// within it is one point. An earlier boolean may leave a tight vertex
+/// inside a loose one, two names for one point, and a section crossing may
+/// hold two tight vertices it cannot tell apart. The group then stands for
+/// the wider of them, on it or welded off it.
 pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
     let n = junctions.len();
     let mut parent: Vec<usize> = (0..n).collect();
@@ -190,26 +244,75 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
     }
     // Swept along x: two balls overlap only if their centres are within
     // both reaches along every axis, so each junction is asked only of those
-    // ahead of it by no more than its reach and the widest. The groups are
+    // ahead of it by no more than its reach and the widest. The pairs are
     // the same as asking every pair, which for the tens of thousands of
     // junctions a converted part carries costs seconds.
     let widest = junctions.iter().map(|j| j.reach).fold(0.0_f64, f64::max);
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&x, &y| junctions[x].at.x.total_cmp(&junctions[y].at.x));
+    // Each overlapping pair, with how deep the two balls overlap.
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     for (k, &i) in order.iter().enumerate() {
         let limit = junctions[i].at.x + junctions[i].reach + widest;
         for &j in &order[k + 1..] {
             if junctions[j].at.x > limit {
                 break;
             }
-            if junctions[i].at.distance(junctions[j].at) <= junctions[i].reach + junctions[j].reach
-            {
-                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
-                if ri != rj {
-                    parent[rj] = ri;
-                }
+            let gap = junctions[i].at.distance(junctions[j].at)
+                - (junctions[i].reach + junctions[j].reach);
+            if gap <= 0.0 {
+                pairs.push((gap, i.min(j), i.max(j)));
             }
         }
+    }
+    // The vertex each group stands for: two groups of two input vertices
+    // are never joined, directly or through a ball overlapping both,
+    // unless one stands within the other's claim: within its vertex's
+    // radius, or within the ball of one of its members, each of which says
+    // every point within it is the one point. The claim is the union of
+    // those balls, not one ball about the vertex enclosing them: a ball
+    // about the vertex reaching past a member's would also hold points on
+    // the vertex's far side that no ball holds. The group keeps the wider
+    // vertex. A group welded off its vertex is one junction in the next
+    // merge, whose ball holds every member's, so merging again joins
+    // nothing more. Joined deepest overlap first, so a junction
+    // overlapping two vertices joins the one it overlaps deeper, wherever
+    // the two lie: without vertices the groups are the same in any order.
+    pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    let mut vertex_of: Vec<Option<StatedVertex>> = junctions.iter().map(|j| j.vertex).collect();
+    let mut members_of: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    let claims = |members: &[usize], v: StatedVertex, q: Point| {
+        q.distance(v.at) <= v.radius
+            || members
+                .iter()
+                .any(|&m| q.distance(junctions[m].at) <= junctions[m].reach)
+    };
+    for (_, i, j) in pairs {
+        let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+        if ri == rj {
+            continue;
+        }
+        let vertex = match (vertex_of[ri], vertex_of[rj]) {
+            (Some(a), Some(b)) => {
+                if a.key != b.key
+                    && !claims(&members_of[ri], a, b.at)
+                    && !claims(&members_of[rj], b, a.at)
+                {
+                    continue;
+                }
+                Some(if b.radius > a.radius { b } else { a })
+            }
+            (a, b) => a.or(b),
+        };
+        let (big, small) = if members_of[ri].len() >= members_of[rj].len() {
+            (ri, rj)
+        } else {
+            (rj, ri)
+        };
+        parent[small] = big;
+        vertex_of[big] = vertex;
+        let moved = core::mem::take(&mut members_of[small]);
+        members_of[big].extend(moved);
     }
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut of_root: Vec<Option<usize>> = vec![None; n];
@@ -226,27 +329,47 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
     // A group is one junction only while it stays a junction's size: a
     // chain of overlapping balls along an edge would otherwise merge into
     // one reaching the chain's length, and the rebuild would weld the edge
-    // into a point. A group reaching beyond four of its widest member stays
-    // as it was.
+    // into a point. A group reaching beyond four of its widest member, as
+    // its members were found, is not merged: its members are kept apart.
+    // A group standing for an input vertex is centred on it where every
+    // member stands within the vertex's radius, itself on its own vertex
+    // if it stands for one. A member found beyond it is another point, a
+    // section crossing an edge beside the vertex: the group welds the two
+    // at their centroid. Centred on the vertex it would carry the crossing
+    // its whole distance onto the corner, closing the sliver between the
+    // section and the corner's own edge. Welded off it, the group still
+    // stands for the vertex, and its ball holds every member's.
     let mut out = Vec::with_capacity(groups.len());
     for members in groups {
         if members.len() == 1 {
             out.push(junctions[members[0]]);
             continue;
         }
-        let mut sum = ogeom_math::Vector::ZERO;
-        for &m in &members {
-            sum += junctions[m].at - Point::ORIGIN;
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let at = Point::ORIGIN + sum / (members.len() as f64);
+        let vertex = vertex_of[root(&mut parent, members[0])];
+        let centred = vertex.filter(|v| {
+            members.iter().all(|&m| {
+                v.at.distance(junctions[m].at) <= v.radius && junctions[m].on_its_vertex()
+            })
+        });
+        let at = match centred {
+            Some(v) => v.at,
+            None => {
+                let mut sum = ogeom_math::Vector::ZERO;
+                for &m in &members {
+                    sum += junctions[m].at - Point::ORIGIN;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let centroid = Point::ORIGIN + sum / (members.len() as f64);
+                centroid
+            }
+        };
         let reach = members
             .iter()
             .map(|&m| at.distance(junctions[m].at) + junctions[m].reach)
             .fold(0.0_f64, f64::max);
         let widest = members
             .iter()
-            .map(|&m| junctions[m].reach)
+            .map(|&m| junctions[m].found_reach())
             .fold(0.0_f64, f64::max);
         if reach > widest * 4.0 {
             out.extend(members.iter().map(|&m| junctions[m]));
@@ -255,6 +378,8 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
                 at,
                 reach,
                 onto_vertex: members.iter().any(|&m| junctions[m].onto_vertex),
+                vertex,
+                found: widest,
             });
         }
     }
@@ -303,6 +428,8 @@ pub(crate) fn pave_junctions(
                     at: cluster.at,
                     reach: cluster.span + cluster.honesty.max(floor),
                     onto_vertex: false,
+                    vertex: None,
+                    found: 0.0,
                 });
             }
         }
