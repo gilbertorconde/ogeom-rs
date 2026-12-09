@@ -109,3 +109,52 @@ fn a_pole_s_piece_between_two_ends_its_weld_reaches_keeps_them_apart() {
     // Integrated over the exact surfaces: rounding only (1e-15 measured).
     assert!((got - want).abs() <= 1e-12 * want, "{got} for {want}");
 }
+
+#[test]
+fn a_section_ending_beside_the_pole_does_not_join_the_pole_s_two_ends() {
+    // A block over the wedge's tip, its side 0.05 off the axis: the
+    // section along its foot ends within the apex's radius of 0.1, and
+    // within reach of both generators' ends at the apex. Joined through it,
+    // they would leave the pole's piece hanging from one end, as joined
+    // directly, and the fuse and the cut be refused.
+    let mut volumes = Vec::new();
+    for fuse in [true, false] {
+        let mut model = Model::new();
+        let wedge = cone_wedge(&mut model, 0.05);
+        let apex = vertex_at(&model, &wedge, Point::new(0.0, 0.0, 1.0));
+        model.widen(&apex, Tolerance::new(0.1).unwrap()).unwrap();
+        let block = ogeom_algo::make_box(
+            &mut model,
+            Frame::new(Point::new(-1.0, -1.0, 0.93), Direction::Z, Direction::X, T).unwrap(),
+            (1.05, 2.0, 1.0),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let done = if fuse {
+            ogeom_bool::fuse(&mut model, &wedge, &block, T)
+        } else {
+            ogeom_bool::cut(&mut model, &wedge, &block, T)
+        }
+        .unwrap();
+        let found = ogeom_algo::check(&model, &done.shape, T).unwrap();
+        assert!(found.is_valid(), "{:?}", found.problems);
+        volumes.push(
+            ogeom_algo::volume_properties(
+                &model,
+                &done.shape,
+                ogeom_mesh::Deflection::default(),
+                T,
+            )
+            .unwrap()
+            .mass,
+        );
+    }
+    // The tip the block takes lies within the apex's radius: the two
+    // meet within that one vertex, and how much of the tip each keeps is
+    // the vertex's to say. Whatever it says, the fuse is what the cut
+    // leaves and the block, 2.1, to rounding.
+    let (fused, cut) = (volumes[0], volumes[1]);
+    assert!(cut > 0.0 && cut <= 0.05 / 6.0, "{cut}");
+    assert!((fused - cut - 2.1).abs() <= 1e-12, "{fused} less {cut}");
+}

@@ -574,7 +574,8 @@ pub(crate) fn general_fuse_as(
             }
             stub
         };
-        let true_pole = |tag: &Tag| matches!(tag, Tag::Pole { pole, .. } if !stub[*pole]);
+        let true_pole =
+            |tag: &Tag| matches!(tag, Tag::Pole { pole, .. } if stub.get(*pole) != Some(&true));
         // A section's end the paving read at a pole (its crossing within
         // the window that reads a crossing as an edge's end vertex, at the
         // pole vertex of a seam) stands beside the pole in space by at most
@@ -1038,7 +1039,7 @@ pub(crate) fn general_fuse_as(
                 .fold(near, |acc, e| acc.max(e.4));
             match strands[si].tag {
                 Tag::Section { section, .. } => at_ends.max(everywhere(other(section))),
-                Tag::Pole { pole, .. } if !stub[pole] => f64::INFINITY,
+                Tag::Pole { pole, .. } if stub.get(pole) != Some(&true) => f64::INFINITY,
                 Tag::Pole { .. } | Tag::Boundary { .. } | Tag::Contact { .. } => at_ends,
             }
         };
@@ -1168,17 +1169,38 @@ pub(crate) fn general_fuse_as(
         // keeps them apart in the chart however near they stand there, as
         // its own strand is never welded. Welded within either's reach, one
         // boundary edge would meet the next past the pole and leave the
-        // pole's piece hanging.
-        let pole_apart = |i: usize, j: usize| -> bool {
-            let (a, b) = (ends[i].2, ends[j].2);
-            strands.iter().any(|st| {
-                true_pole(&st.tag) && st.polyline.len() >= 2 && {
-                    let (p, q) = (st.polyline[0], st.polyline[st.polyline.len() - 1]);
-                    (p.distance(a) <= PARAM_SNAP && q.distance(b) <= PARAM_SNAP)
-                        || (p.distance(b) <= PARAM_SNAP && q.distance(a) <= PARAM_SNAP)
-                }
+        // pole's piece hanging. Kept apart by class, not by pair: a third
+        // end within reach of both (a section ending beside the pole) would
+        // join them through itself. Each pole's piece, with the ends at
+        // either end of it.
+        let pole_sides: Vec<[Vec<usize>; 2]> = strands
+            .iter()
+            .filter(|st| true_pole(&st.tag) && st.polyline.len() >= 2)
+            .map(|st| {
+                let at = [st.polyline[0], st.polyline[st.polyline.len() - 1]];
+                at.map(|p| {
+                    (0..ends.len())
+                        .filter(|&k| ends[k].2.distance(p) <= PARAM_SNAP)
+                        .collect()
+                })
             })
-        };
+            .collect();
+        // Whether joining the classes `ri` and `rj` would hold both ends of
+        // a pole's piece.
+        fn splits_pole(
+            class: &mut [usize],
+            sides: &[[Vec<usize>; 2]],
+            ri: usize,
+            rj: usize,
+        ) -> bool {
+            sides.iter().any(|[first, last]| {
+                let mut within = |k: usize| {
+                    let r = root(class, k);
+                    r == ri || r == rj
+                };
+                first.iter().any(|&k| within(k)) && last.iter().any(|&k| within(k))
+            })
+        }
         // Two ends at one point in space, whose stretch in the chart
         // between them lies at that point too, are that point however far
         // apart the chart holds them: a chart that shrinks a direction to
@@ -1229,25 +1251,46 @@ pub(crate) fn general_fuse_as(
                 if j == i || !wide && (j < i || !edge_end(i) || !edge_end(j)) {
                     continue;
                 }
-                if !pole_apart(i, j)
-                    && (wide && ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j))
-                {
+                if wide && ends[i].2.distance(ends[j].2) <= reach[i] || one_vertex(i, j) {
                     let (ri, rj) = (root(&mut class, i), root(&mut class, j));
-                    if ri != rj {
+                    if ri != rj && !splits_pole(&mut class, &pole_sides, ri, rj) {
                         class[ri.max(rj)] = ri.min(rj);
                         welded = true;
                     }
                 }
             }
         }
+        // Ends at one point are joined only while every two of them stand
+        // within a confusion: a chain of such pairs would otherwise reach
+        // further, a step at a time.
+        let mut alike: Vec<usize> = (0..ends.len()).collect();
+        let mut alike_members: Vec<Vec<usize>> = (0..ends.len()).map(|k| vec![k]).collect();
         for i in 0..ends.len() {
             for j in i + 1..ends.len() {
-                if !pole_apart(i, j) && same_point(i, j) {
-                    let (ri, rj) = (root(&mut class, i), root(&mut class, j));
-                    if ri != rj {
-                        class[ri.max(rj)] = ri.min(rj);
-                        welded = true;
-                    }
+                if !same_point(i, j) {
+                    continue;
+                }
+                let (gi, gj) = (root(&mut alike, i), root(&mut alike, j));
+                let together = gi != gj
+                    && alike_members[gi].iter().all(|&x| {
+                        alike_members[gj]
+                            .iter()
+                            .all(|&y| ends[x].3.distance(ends[y].3) <= tol.confusion())
+                    });
+                if !together {
+                    continue;
+                }
+                let (ri, rj) = (root(&mut class, i), root(&mut class, j));
+                if ri != rj && splits_pole(&mut class, &pole_sides, ri, rj) {
+                    continue;
+                }
+                let (keep, gone) = (gi.min(gj), gi.max(gj));
+                alike[gone] = keep;
+                let moved = core::mem::take(&mut alike_members[gone]);
+                alike_members[keep].extend(moved);
+                if ri != rj {
+                    class[ri.max(rj)] = ri.min(rj);
+                    welded = true;
                 }
             }
         }
@@ -2365,14 +2408,19 @@ pub(crate) fn general_fuse_as(
 /// `surface`'s chart, is a stub on a surface regular there rather than a
 /// pole the surface collapses to.
 ///
-/// A pole collapses the chart's whole row through the edge to one point:
-/// every point of the row stands within the pole vertex's `radius` of
-/// `pole`, as a joint is read a pole. The row is sampled across the whole
-/// domain at seventeen evenly spaced points, and any one standing farther
-/// from the pole makes the edge a stub. A spline's pole, its row of control
-/// points spread within the radius rather than at one point, is a pole:
-/// its row moves along the chart, but stands within the radius. A row
-/// unbounded in the chart collapses nowhere: a stub.
+/// A pole collapses the chart's row through the edge to one point. The
+/// row is sampled across the whole domain at seventeen evenly spaced
+/// points, and its reach is the farthest of them from `pole`. A row whose
+/// reach stays within the pole vertex's `radius` is a pole, as a joint is
+/// read a pole. A spline's pole whose row of control points scatters
+/// beyond that radius is a pole too, read against the rows beside it, a
+/// sixteenth of the domain across on either side: a surface regular
+/// across the row spreads it as much as them, while one that collapses
+/// there holds it at a sixteenth of their reach or less. Rows near a
+/// collapse spread in proportion to their distance from it, so that
+/// sixteenth only takes in a row within a fifteenth of that step of it. A
+/// row unbounded in the chart, or with no row beside it, collapses
+/// nowhere: a stub.
 pub(crate) fn degenerate_edge_is_stub(
     surface: &SurfaceGeometry,
     ends: (Point2, Point2),
@@ -2383,19 +2431,35 @@ pub(crate) fn degenerate_edge_is_stub(
     let ((u0, u1), (v0, v1)) = surface.domain();
     let (a, b) = ends;
     let along_u = (b.x - a.x).abs() >= (b.y - a.y).abs();
-    let ((lo, hi), at) = if along_u {
-        ((u0, u1), a.y.midpoint(b.y))
+    let ((lo, hi), (across_lo, across_hi), at) = if along_u {
+        ((u0, u1), (v0, v1), a.y.midpoint(b.y))
     } else {
-        ((v0, v1), a.x.midpoint(b.x))
+        ((v0, v1), (u0, u1), a.x.midpoint(b.x))
     };
     if !(lo.is_finite() && hi.is_finite()) {
         return true;
     }
-    (0..=16).any(|k| {
-        let t = lo + (hi - lo) * (f64::from(k) / 16.0);
-        let (u, v) = if along_u { (t, at) } else { (at, t) };
-        surface
-            .point_at(u, v, tol)
-            .is_ok_and(|q| q.distance(pole) > radius)
-    })
+    let reach = |w: f64| -> f64 {
+        (0..=16)
+            .filter_map(|k| {
+                let t = lo + (hi - lo) * (f64::from(k) / 16.0);
+                let (u, v) = if along_u { (t, w) } else { (w, t) };
+                surface.point_at(u, v, tol).ok().map(|q| q.distance(pole))
+            })
+            .fold(0.0, f64::max)
+    };
+    let own = reach(at);
+    if own <= radius {
+        return false;
+    }
+    if !(across_lo.is_finite() && across_hi.is_finite()) {
+        return true;
+    }
+    let step = (across_hi - across_lo) / 16.0;
+    let beside = [at - step, at + step]
+        .into_iter()
+        .filter(|w| (across_lo..=across_hi).contains(w))
+        .map(reach)
+        .fold(0.0, f64::max);
+    own > beside / 16.0
 }
