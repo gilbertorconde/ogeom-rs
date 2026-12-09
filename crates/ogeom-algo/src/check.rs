@@ -2338,6 +2338,52 @@ pub fn check_self_intersection_near(
     crossings_among(model, shape, Some(&near), tol)
 }
 
+/// What the self-intersection checks run on one thread did, summed: a
+/// measure of their work that, unlike their time, does not move with the
+/// machine. Present only with the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CrossingWork {
+    /// Pairs of faces whose boxes meet and that share no edge or vertex.
+    pub pairs: usize,
+    /// Pairs the hulls of their pieces proved apart.
+    pub cleared: usize,
+    /// Pairs put through the minimum-distance measurement.
+    pub measured: usize,
+}
+
+#[cfg(feature = "test-hooks")]
+std::thread_local! {
+    static CROSSING_WORK: core::cell::Cell<Option<CrossingWork>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Run `f` and count the work the self-intersection checks it runs on
+/// this thread do. A check's pairs are counted on the thread that called
+/// it, wherever they were measured.
+#[cfg(feature = "test-hooks")]
+pub fn crossing_work_counted<R>(f: impl FnOnce() -> R) -> (R, CrossingWork) {
+    struct Restore(Option<CrossingWork>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CROSSING_WORK.set(self.0);
+        }
+    }
+    let restore = Restore(CROSSING_WORK.replace(Some(CrossingWork::default())));
+    let out = f();
+    let work = CROSSING_WORK.get().unwrap_or_default();
+    drop(restore);
+    (out, work)
+}
+
+/// How one candidate pair was settled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    Cleared,
+    Apart,
+    Touching,
+}
+
 fn crossings_among(
     model: &Model,
     shape: &Shape,
@@ -2392,7 +2438,7 @@ fn crossings_among(
     }
     pairs.sort_unstable();
 
-    let touching = ogeom_core::parallel::map_ordered(&pairs, |_, &(i, j)| {
+    let settled = ogeom_core::parallel::map_ordered(&pairs, |_, &(i, j)| {
         ogeom_core::progress::checkpoint()?;
         // Faces whose boxes meet are often proven apart by the hulls of
         // their pieces, at a fraction of the cost of measuring them.
@@ -2400,7 +2446,7 @@ fn crossings_among(
             .1
             .apart_by_more_than(&prepared[j].1, tol.confusion(), tol)
         {
-            return Ok(false);
+            return Ok(Settled::Cleared);
         }
         let reach = crate::proximity::distance_between_prepared(
             &prepared[i].1,
@@ -2408,14 +2454,38 @@ fn crossings_among(
             ogeom_intersect::ExtremaOptions::default(),
             tol,
         )?;
-        Ok(reach.distance <= tol.confusion())
+        Ok(if reach.distance <= tol.confusion() {
+            Settled::Touching
+        } else {
+            Settled::Apart
+        })
     });
     let mut crossings = Vec::new();
-    for (&(i, j), touching) in pairs.iter().zip(touching) {
-        if touching? {
+    #[cfg(feature = "test-hooks")]
+    let mut work = CrossingWork {
+        pairs: pairs.len(),
+        ..CrossingWork::default()
+    };
+    for (&(i, j), settled) in pairs.iter().zip(settled) {
+        let settled = settled?;
+        #[cfg(feature = "test-hooks")]
+        match settled {
+            Settled::Cleared => work.cleared += 1,
+            Settled::Apart | Settled::Touching => work.measured += 1,
+        }
+        if settled == Settled::Touching {
             crossings.push((faces[i].clone(), faces[j].clone()));
         }
     }
+    #[cfg(feature = "test-hooks")]
+    CROSSING_WORK.with(|counted| {
+        if let Some(mut held) = counted.get() {
+            held.pairs += work.pairs;
+            held.cleared += work.cleared;
+            held.measured += work.measured;
+            counted.set(Some(held));
+        }
+    });
     Ok(crossings)
 }
 

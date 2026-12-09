@@ -1099,6 +1099,26 @@ pub fn write_document(
         }
         emit(&mut out, &t);
     }
+    // Instance colours after every product, as a record of their own: the
+    // assembly, the instance's index in it, the colour.
+    for (id, product) in document.products() {
+        let ogeom_doc::ProductKind::Assembly { children } = &product.kind else {
+            continue;
+        };
+        for (index, instance) in children.iter().enumerate() {
+            let Some(c) = instance.colour else {
+                continue;
+            };
+            let mut t = Tokens::default();
+            w(&mut t, "instance-colour");
+            u(&mut t, u64::from(id.index()));
+            u(&mut t, index as u64);
+            for channel in [c.r, c.g, c.b, c.a] {
+                n(&mut t, channel);
+            }
+            emit(&mut out, &t);
+        }
+    }
 
     let mut colours: Vec<_> = document.colours().collect();
     colours.sort_by_key(|(node, _)| (node.index(), node.generation()));
@@ -1423,6 +1443,7 @@ pub fn read_document(text: &str) -> OgeomResult<ogeom_doc::Document> {
     // instances are held back and applied at the end.
     let mut ids: Vec<ogeom_doc::ProductId> = Vec::new();
     let mut instances: Vec<(usize, usize, Location, Option<String>)> = Vec::new();
+    let mut instance_colours: Vec<(usize, usize, ogeom_doc::Colour)> = Vec::new();
     let mut order = 0_usize;
 
     while let Some(tag) = pending.take().or_else(|| {
@@ -1480,6 +1501,17 @@ pub fn read_document(text: &str) -> OgeomResult<ogeom_doc::Document> {
                     document.set_product_colour(id, c)?;
                 }
                 order += 1;
+            }
+            "instance-colour" => {
+                let assembly = cursor.count()?;
+                let index = cursor.count()?;
+                let colour = ogeom_doc::Colour {
+                    r: cursor.number()?,
+                    g: cursor.number()?,
+                    b: cursor.number()?,
+                    a: cursor.number()?,
+                };
+                instance_colours.push((assembly, index, colour));
             }
             "doc-colour" => {
                 let node: TShapeId = cursor.handle()?;
@@ -1806,6 +1838,15 @@ pub fn read_document(text: &str) -> OgeomResult<ogeom_doc::Document> {
         };
         let at = document.model().bind_location(&at)?;
         document.add_instance_at(parent, child, at, name)?;
+    }
+    for (assembly, index, colour) in instance_colours {
+        let Some(&assembly) = ids.get(assembly) else {
+            ogeom_bail!(
+                Dangling,
+                "an instance colour names a product not in the file"
+            );
+        };
+        document.set_instance_colour(assembly, index, colour)?;
     }
     Ok(document)
 }

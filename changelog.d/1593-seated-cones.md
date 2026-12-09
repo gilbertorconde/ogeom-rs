@@ -1,3 +1,0 @@
-- **Faster: `fuse_seated` and `cut_seated` with slabs on a cone** (#1593).
-  - A slab thickened from a piece of a cone's wall went through the general boolean, its walls fitted. Its walls are now the exact sweeps along the cone's normal, which the seated path proves from their B-spline coefficients, and the slabs are fused or cut by taking out the faces they cover.
-  - Fourteen wrapped slabs on a cone from radius 25 to 15 now fuse and cut with the general boolean's result and history without its intersections.

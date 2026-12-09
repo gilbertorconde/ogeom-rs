@@ -1,4 +1,0 @@
-- **Faster: `fuse_seated` with slabs thickened from pieces of a planar face** (#1578).
-  - Slabs made by copying pieces of a planar face of a solid and thickening them outward went through the general fuse. Fourteen slabs on a box's top took 8.8 s.
-  - A slab whose bottom is the exact copy of a face of the solid (same plane faced the other way, same edges), whose walls are its bottom's edges swept along the face's normal, and which no other face of the solid comes near, is now fused by taking out the face and the bottom and joining the walls to the faces beside it. The result and its history are those the general fuse gives, and those fourteen slabs fuse in 0.26 s.
-  - Anything else, slabs on curved faces included, still goes through the general fuse.

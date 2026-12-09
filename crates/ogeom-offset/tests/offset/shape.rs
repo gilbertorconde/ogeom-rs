@@ -610,3 +610,150 @@ fn a_rounded_cube_shells_at_several_walls() {
         shell_rounded_cube(&mut model, &part, t);
     }
 }
+
+/// The volume of a box `a` by `b` by `c` swept by a ball of radius `r`
+/// (Steiner): the box, a slab on each face, a quarter cylinder along each
+/// edge and an eighth of the ball at each corner.
+fn swept_box_volume((a, b, c): (f64, f64, f64), r: f64) -> f64 {
+    let pi = core::f64::consts::PI;
+    a * b * c
+        + 2.0 * r * (a * b + b * c + c * a)
+        + pi * r * r * (a + b + c)
+        + 4.0 / 3.0 * pi * r.powi(3)
+}
+
+fn arc_offset(
+    model: &mut ogeom_topo::Model,
+    part: &ogeom_topo::Shape,
+    d: f64,
+) -> ogeom_topo::Shape {
+    let result = ogeom_offset::offset_shape_with(model, part, d, ogeom_offset::Join::Arc, T)
+        .unwrap_or_else(|e| panic!("arc offset {d}: {e}"));
+    let diagnosis = ogeom_algo::check(model, &result.shape, T).unwrap();
+    assert!(
+        diagnosis.is_valid(),
+        "arc offset {d}: {:?}",
+        diagnosis.problems
+    );
+    result.shape
+}
+
+fn surface_kinds(model: &ogeom_topo::Model, shape: &ogeom_topo::Shape) -> [usize; 3] {
+    use ogeom_geom::SurfaceGeometry;
+    let mut kinds = [0; 3];
+    for face in explore(model, shape, Filter::OfType(ShapeType::Face)).unwrap() {
+        let surface = model
+            .node(&face)
+            .and_then(|n| n.data().as_face())
+            .and_then(|f| model.geometry().surface(f.surface))
+            .unwrap();
+        match surface {
+            SurfaceGeometry::Plane(_) => kinds[0] += 1,
+            SurfaceGeometry::Cylinder(_) => kinds[1] += 1,
+            SurfaceGeometry::Sphere(_) => kinds[2] += 1,
+            other => panic!("unexpected surface {other:?}"),
+        }
+    }
+    kinds
+}
+
+/// Grown with the arc join, a box is the box swept by a ball: six planes,
+/// a cylinder along each edge and a ball's eighth at each corner, with
+/// Steiner's volume. The edges each generate their round.
+#[test]
+fn a_box_offset_with_the_arc_join_is_the_box_swept_by_a_ball() {
+    let mut model = ogeom_topo::Model::new();
+    let size = (10.0, 6.0, 4.0);
+    let part = ogeom_algo::make_box(&mut model, Frame::WORLD, size, T)
+        .unwrap()
+        .shape;
+    let result =
+        ogeom_offset::offset_shape_with(&mut model, &part, 1.5, ogeom_offset::Join::Arc, T)
+            .unwrap();
+    let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    assert_eq!(surface_kinds(&model, &result.shape), [6, 12, 8]);
+    let (got, want) = (volume(&model, &result.shape), swept_box_volume(size, 1.5));
+    assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+    for edge in ogeom_topo::explore_unique(&model, &part, ShapeType::Edge).unwrap() {
+        assert!(
+            !result.history.generated(&edge).is_empty(),
+            "an edge of the box generated no round"
+        );
+    }
+}
+
+/// Shrunk, a box has no edge convex toward the inside: the arc join is
+/// the sharp one.
+#[test]
+fn a_box_shrunk_with_the_arc_join_stays_sharp() {
+    let mut model = ogeom_topo::Model::new();
+    let part = ogeom_algo::make_box(&mut model, Frame::WORLD, (10.0, 6.0, 4.0), T)
+        .unwrap()
+        .shape;
+    let shrunk = arc_offset(&mut model, &part, -1.0);
+    assert_eq!(surface_kinds(&model, &shrunk), [6, 0, 0]);
+    let (got, want) = (volume(&model, &shrunk), 8.0 * 4.0 * 2.0);
+    assert!((got - want).abs() < 1e-9 * want, "{got} against {want}");
+}
+
+/// A cylinder of radius `R` and height `h` swept by a ball of radius `r`:
+/// the grown drum, the two cap slabs and a half torus tube round each rim
+/// (Pappus: the quarter disc's area times its centroid's turn), with
+/// Steiner's volume.
+#[test]
+fn a_cylinder_offset_with_the_arc_join_rounds_its_rims() {
+    let pi = core::f64::consts::PI;
+    let mut model = ogeom_topo::Model::new();
+    let (big, h, r) = (3.0, 4.0, 1.0);
+    let part = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, big, h, T)
+        .unwrap()
+        .shape;
+    let grown = arc_offset(&mut model, &part, r);
+    let want = pi * big * big * h
+        + (2.0 * pi * big * h + 2.0 * pi * big * big) * r
+        + (pi * h + pi * pi * big) * r * r
+        + 4.0 / 3.0 * pi * r.powi(3);
+    let got = volume(&model, &grown);
+    assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+}
+
+/// The rounded parallel body of a union is the union of the parts'
+/// bodies: an L of two boxes, grown with the arc join, against the two
+/// boxes each grown so and fused. The L's concave edge stays sharp.
+#[test]
+fn an_l_block_offset_with_the_arc_join_is_the_union_of_its_boxes_offsets() {
+    let mut model = ogeom_topo::Model::new();
+    let base = ogeom_algo::make_box(&mut model, Frame::WORLD, (8.0, 6.0, 2.0), T)
+        .unwrap()
+        .shape;
+    let upright = ogeom_algo::make_box(&mut model, Frame::WORLD, (3.0, 6.0, 7.0), T)
+        .unwrap()
+        .shape;
+    let l = ogeom_bool::fuse(&mut model, &base, &upright, T)
+        .unwrap()
+        .shape;
+    let r = 1.0;
+    let grown = arc_offset(&mut model, &l, r);
+    let (a, b) = (
+        arc_offset(&mut model, &base, r),
+        arc_offset(&mut model, &upright, r),
+    );
+    let union = ogeom_bool::fuse(&mut model, &a, &b, T).unwrap().shape;
+    let (got, want) = (volume(&model, &grown), volume(&model, &union));
+    assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+}
+
+/// Edges where faces meet tangentially need no round: the rounded cube
+/// grown with the arc join is the sharp offset, the cube of side 6 swept
+/// by a ball of radius 3.
+#[test]
+fn a_rounded_cube_offset_with_the_arc_join_adds_no_round() {
+    let mut model = ogeom_topo::Model::new();
+    let part = rounded_cube(&mut model);
+    let grown = arc_offset(&mut model, &part, 1.0);
+    let faces = explore(&model, &grown, Filter::OfType(ShapeType::Face)).unwrap();
+    assert_eq!(faces.len(), 26);
+    let (got, want) = (volume(&model, &grown), rounded_cube_volume(3.0));
+    assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+}

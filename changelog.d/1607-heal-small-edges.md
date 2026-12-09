@@ -1,3 +1,0 @@
-- **Added: `fix_small_edges`, collapsing edges shorter than a caller's length** (#1607).
-  - Every edge shorter than the length goes and its two vertices become one. The vertex kept stays where it stood and widens to own the curves that ended at the one it absorbs, up to a caller's maximum tolerance. No geometry moves.
-  - An edge whose collapse would need a wider tolerance, or would leave a wire of fewer than three edges (a small face, for `fix_small_faces`), stays and is reported in `SmallEdges::left`. A closed edge is never collapsed. A shape that checked valid and would not after the collapse is refused.

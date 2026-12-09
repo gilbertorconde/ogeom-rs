@@ -1,0 +1,4 @@
+- **Added: text as planar faces of a given stroke width, and closed text strokes** (#1653).
+  - `make_text_faces` draws the built-in font's strokes with a round pen: each piece's band with round ends, unioned into one face per piece of ink, facing along the frame's z. Embossing or engraving is a prism of the faces and a boolean.
+  - Strokes that touch themselves or each other (B, P, R, 4, 6, 8, 9, Q) draw as the pen draws them.
+  - `make_text` now returns a stroke that comes back to its start (O, D, 0, the dot, a loop of B or 8) as a closed wire, so `offset_wire` takes it.

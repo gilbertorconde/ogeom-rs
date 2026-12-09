@@ -20,8 +20,11 @@ pub mod project;
 pub mod shape;
 pub mod sheet;
 pub mod sweep;
+pub mod text;
 pub mod thick;
 pub mod thread;
+pub mod unfold;
+mod vanishing;
 pub mod wire2d;
 
 pub use draft::{DraftOptions, apply_draft, apply_draft_with};
@@ -34,7 +37,7 @@ pub use prism_until::{make_prism_until, make_prism_until_tapered};
 pub use project::{Projected, normal_projection};
 pub use shape::{
     Walls, make_thick_solid, make_thick_solid_sided, make_thick_solid_with, move_faces,
-    offset_faces, offset_shape,
+    offset_faces, offset_shape, offset_shape_with,
 };
 pub use sheet::{
     LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_ends, make_ruled,
@@ -48,6 +51,8 @@ pub use sweep::{
     make_pipe_shell_with, make_pipe_skinned, make_revolution, make_revolution_until,
     place_on_spine,
 };
+pub use text::make_text_faces;
 pub use thick::{make_thick_sheet, make_thick_sheet_sided, offset_sheet};
 pub use thread::{ThreadForm, make_thread};
+pub use unfold::{Unfolded, UnfoldedBend, unfold_sheet};
 pub use wire2d::{Join, offset_wire};

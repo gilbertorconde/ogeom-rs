@@ -15,6 +15,9 @@ pub struct Work {
     /// Pairs of faces whose exact section had no chart image on one of
     /// them, marched instead.
     pub marched_pairs: usize,
+    /// Sections between two surfaces solved, rather than taken from an
+    /// answer to the same question asked before.
+    pub sections_solved: usize,
     /// Pieces the gathered faces were split into and classified.
     pub pieces: usize,
     /// Cuts made by trimming the faces a tool's wedges sit on, with no
@@ -37,6 +40,7 @@ thread_local! {
             faces_gathered: 0,
             face_pairs: 0,
             marched_pairs: 0,
+            sections_solved: 0,
             pieces: 0,
             seated_cuts: 0,
             seated_fills: 0,

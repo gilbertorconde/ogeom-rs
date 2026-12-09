@@ -621,16 +621,22 @@ pub fn to_bezier_segments<P: Blend>(
         (current_knots, current_points) = reverse(&reversed_knots, &reversed_points);
     }
     let (start, end) = current_knots.domain();
-    for (value, multiplicity) in current_knots.clone().distinct() {
+    let mut sliding = Sliding::new(current_knots.knots(), &current_points, p);
+    let mut inserted = false;
+    for (value, multiplicity) in current_knots.distinct() {
         if value <= start || value >= end {
             continue;
         }
         let needed = p.saturating_sub(multiplicity);
         if needed > 0 {
-            let (k, c) = insert_knot(&current_knots, &current_points, value, needed, tol)?;
-            current_knots = k;
-            current_points = c;
+            sliding.insert(value, needed, tol)?;
+            inserted = true;
         }
+    }
+    if inserted {
+        let (k, c) = sliding.finish();
+        current_knots = KnotVector::new(k, p)?;
+        current_points = c;
     }
 
     let breaks: Vec<f64> = core::iter::once(start)
@@ -703,15 +709,17 @@ pub fn elevate_degree<P: Blend>(
     // Each interior knot stands at full multiplicity, `p + 1` in degree
     // `p + 1`. The curve is as smooth there as it was, so all but `m + 1`
     // come out exactly.
+    let mut sliding = Sliding::new(&new_knots, &points, p + 1);
     for (value, multiplicity) in knots.distinct() {
         let (start, end) = knots.domain();
         if value <= start || value >= end {
             continue;
         }
         for _ in multiplicity..p {
-            (new_knots, points) = remove_knot_once(&new_knots, &points, p + 1, value);
+            sliding.remove(value);
         }
     }
+    let (new_knots, points) = sliding.finish();
 
     Ok((KnotVector::new(new_knots, p + 1)?, points))
 }
@@ -782,9 +790,13 @@ pub fn product<P: Blend>(
     for (value, mult) in inside(&a.0) {
         breaks.push((value, da - mult.min(da)));
     }
+    // The first factor's breaks are ascending and distinct, so a value's
+    // match among them is the first at or above it.
+    let ours = breaks.len();
     for (value, mult) in inside(&b.0) {
         let smooth = db - mult.min(db);
-        match breaks.iter_mut().find(|(v, _)| *v == value) {
+        let at = breaks[..ours].partition_point(|(v, _)| *v < value);
+        match breaks[..ours].get_mut(at).filter(|(v, _)| *v == value) {
             Some(entry) => entry.1 = entry.1.min(smooth),
             None => breaks.push((value, smooth)),
         }
@@ -814,11 +826,13 @@ pub fn product<P: Blend>(
         }
     }
     knots.extend(core::iter::repeat_n(end, degree + 1));
+    let mut sliding = Sliding::new(&knots, &points, degree);
     for (value, smooth) in breaks {
         for _ in 0..smooth.min(degree - 1) {
-            (knots, points) = remove_knot_once(&knots, &points, degree, value);
+            sliding.remove(value);
         }
     }
+    let (knots, points) = sliding.finish();
     Ok((KnotVector::new(knots, degree)?, points))
 }
 
@@ -835,6 +849,102 @@ fn cut_at<P: Blend>(
         }
     }
     to_bezier_segments(&knots, &control, tol)
+}
+
+/// A spline edited at ascending interior knot values, each edit made on a
+/// window of it about its value instead of on the whole.
+///
+/// An edit here, [`insert_knot`] or [`remove_knot_once`], reads and writes
+/// only the run of knots at its value, the `degree + 1` knots on either side
+/// of the run and the points those carry, by their places relative to the
+/// run. A window that holds them gives the edit the same numbers at the same
+/// relative places, so it computes the same values in the same order as on
+/// the whole spline. The values ascend, so what lies more than `degree + 2`
+/// knots behind the current one is final: it leaves the window, and each
+/// edit costs the window's length instead of the spline's.
+struct Sliding<'a, P> {
+    degree: usize,
+    done: (Vec<f64>, Vec<P>),
+    window: (Vec<f64>, Vec<P>),
+    rest: (&'a [f64], &'a [P]),
+    last: f64,
+}
+
+impl<'a, P: Blend> Sliding<'a, P> {
+    fn new(knots: &'a [f64], control: &'a [P], degree: usize) -> Self {
+        // Point `i` rides with knot `i`: the window starts with the first
+        // `degree + 1` knots and no points, and each step brings one of each.
+        let head = (degree + 1).min(knots.len());
+        Self {
+            degree,
+            done: (
+                Vec::with_capacity(knots.len()),
+                Vec::with_capacity(control.len()),
+            ),
+            window: (knots[..head].to_vec(), Vec::new()),
+            rest: (&knots[head..], control),
+            last: f64::NEG_INFINITY,
+        }
+    }
+
+    /// Slide the window to `value`: `degree + 2` knots past its run where
+    /// the spline has them, and no more than `degree + 2` before it.
+    fn slide(&mut self, value: f64) {
+        debug_assert!(value >= self.last, "the edits' values must ascend");
+        self.last = value;
+        let margin = self.degree + 2;
+        while self
+            .window
+            .0
+            .iter()
+            .rev()
+            .take_while(|k| **k > value)
+            .count()
+            < margin
+        {
+            let (Some((k, knots)), Some((c, control))) =
+                (self.rest.0.split_first(), self.rest.1.split_first())
+            else {
+                break;
+            };
+            self.window.0.push(*k);
+            self.window.1.push(*c);
+            self.rest = (knots, control);
+        }
+        // The domain's end lies past an interior value, and `degree + 1`
+        // knots with it, so the window holds a point for each knot behind.
+        let behind = self.window.0.partition_point(|k| *k < value);
+        if behind > margin {
+            let gone = behind - margin;
+            self.done.0.extend(self.window.0.drain(..gone));
+            self.done.1.extend(self.window.1.drain(..gone));
+        }
+    }
+
+    /// [`insert_knot`] of `count` copies of the interior `value`.
+    fn insert(&mut self, value: f64, count: usize, tol: Tolerances) -> OgeomResult<()> {
+        self.slide(value);
+        let knots = KnotVector::new(core::mem::take(&mut self.window.0), self.degree)?;
+        let (knots, control) = insert_knot(&knots, &self.window.1, value, count, tol)?;
+        self.window = (knots.knots().to_vec(), control);
+        Ok(())
+    }
+
+    /// [`remove_knot_once`] of the interior `value`.
+    fn remove(&mut self, value: f64) {
+        self.slide(value);
+        self.window = remove_knot_once(&self.window.0, &self.window.1, self.degree, value);
+    }
+
+    /// The edited spline's knots and points.
+    fn finish(self) -> (Vec<f64>, Vec<P>) {
+        let (mut knots, mut control) = self.done;
+        knots.extend(self.window.0);
+        knots.extend_from_slice(self.rest.0);
+        control.extend(self.window.1);
+        control.extend_from_slice(self.rest.1);
+        (knots, control)
+    }
 }
 
 /// One occurrence of the interior knot `u` taken out of a degree-`p` spline
@@ -2132,6 +2242,280 @@ mod surface_tests {
                 let rational = evaluate_rational_surface(&ku, &kv, &weighted, u, v, T).unwrap();
                 assert!(plain.is_equal(rational, T));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sliding_tests {
+    //! The sliding window against the whole-spline loops it replaced: the
+    //! same numbers, bit for bit.
+    #![allow(
+        clippy::unwrap_used,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation
+    )]
+
+    use super::*;
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// A small deterministic generator: the cases are reproducible.
+    struct Draw(u64);
+
+    impl Draw {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Knots of degree `p` over `[0, 1]`: clamped or not, with interior
+    /// runs of up to `p` copies, some of them from `shared`.
+    fn knots(draw: &mut Draw, p: usize, clamped: bool, shared: &[f64]) -> KnotVector {
+        let mut inside: Vec<f64> = (0..draw.below(40)).map(|_| draw.unit()).collect();
+        inside.extend(shared.iter().filter(|_| draw.below(2) == 0));
+        inside.retain(|v| *v > 0.0 && *v < 1.0);
+        inside.sort_by(f64::total_cmp);
+        inside.dedup();
+        let mut all = Vec::new();
+        for i in 0..=p {
+            all.push(if clamped {
+                0.0
+            } else {
+                -1.0 + i as f64 / (p + 1) as f64
+            });
+        }
+        for v in inside {
+            all.extend(core::iter::repeat_n(v, 1 + draw.below(p)));
+        }
+        for i in 0..=p {
+            all.push(if clamped {
+                1.0
+            } else {
+                1.0 + (i + 1) as f64 / (p + 1) as f64
+            });
+        }
+        KnotVector::new(all, p).unwrap()
+    }
+
+    fn points(draw: &mut Draw, knots: &KnotVector) -> Vec<Point> {
+        (0..knots.control_point_count())
+            .map(|_| Point::new(draw.unit() * 9.0, draw.unit() - 0.5, draw.unit() * 1e3))
+            .collect()
+    }
+
+    fn bezier_whole<P: Blend>(knots: &KnotVector, control: &[P]) -> Vec<BezierSegment<P>> {
+        let p = knots.degree();
+        let end = knots.domain().1;
+        let clamp_start = |knots: &KnotVector, control: &[P]| -> Spline<P> {
+            let (start, _) = knots.domain();
+            let needed = p.saturating_sub(knots.multiplicity_of(start));
+            insert_knot(knots, control, start, needed, T).unwrap()
+        };
+        let (mut current_knots, mut current_points) = clamp_start(knots, control);
+        if current_knots.multiplicity_of(end) < p {
+            let (k, c) = reverse(&current_knots, &current_points);
+            let (k, c) = clamp_start(&k, &c);
+            (current_knots, current_points) = reverse(&k, &c);
+        }
+        let (start, end) = current_knots.domain();
+        for (value, multiplicity) in current_knots.clone().distinct() {
+            if value <= start || value >= end {
+                continue;
+            }
+            let needed = p.saturating_sub(multiplicity);
+            if needed > 0 {
+                (current_knots, current_points) =
+                    insert_knot(&current_knots, &current_points, value, needed, T).unwrap();
+            }
+        }
+        let breaks: Vec<f64> = current_knots
+            .distinct()
+            .into_iter()
+            .map(|(v, _)| v)
+            .filter(|v| *v >= start && *v <= end)
+            .collect();
+        breaks
+            .windows(2)
+            .map(|w| {
+                let span = current_knots.span(f64::midpoint(w[0], w[1]), T).unwrap();
+                ((w[0], w[1]), current_points[span - p..=span].to_vec())
+            })
+            .collect()
+    }
+
+    fn elevate_whole<P: Blend>(knots: &KnotVector, control: &[P]) -> (Vec<f64>, Vec<P>) {
+        let p = knots.degree();
+        let segments = bezier_whole(knots, control);
+        let (mut new_knots, mut points) = (Vec::new(), Vec::new());
+        for (index, ((a, b), segment)) in segments.iter().enumerate() {
+            let mut elevated = vec![segment[0]];
+            for i in 1..=p {
+                let t = i as f64 / (p + 1) as f64;
+                elevated.push(segment[i - 1].lerp(segment[i], 1.0 - t));
+            }
+            elevated.push(segment[p]);
+            if index == 0 {
+                points.extend_from_slice(&elevated);
+                new_knots.extend(core::iter::repeat_n(*a, p + 2));
+            } else {
+                points.extend_from_slice(&elevated[1..]);
+                new_knots.extend(core::iter::repeat_n(*a, p + 1));
+            }
+            if index == segments.len() - 1 {
+                new_knots.extend(core::iter::repeat_n(*b, p + 2));
+            }
+        }
+        for (value, multiplicity) in knots.distinct() {
+            let (start, end) = knots.domain();
+            if value <= start || value >= end {
+                continue;
+            }
+            for _ in multiplicity..p {
+                (new_knots, points) = remove_knot_once(&new_knots, &points, p + 1, value);
+            }
+        }
+        (new_knots, points)
+    }
+
+    fn product_whole<P: Blend>(a: &Spline<f64>, b: &Spline<P>) -> (Vec<f64>, Vec<P>) {
+        let (start, end) = a.0.domain();
+        let inside = |knots: &KnotVector| -> Vec<(f64, usize)> {
+            knots
+                .distinct()
+                .into_iter()
+                .filter(|(v, _)| *v > start && *v < end)
+                .collect()
+        };
+        let (da, db) = (a.0.degree(), b.0.degree());
+        let degree = da + db;
+        let mut breaks: Vec<(f64, usize)> = Vec::new();
+        for (value, mult) in inside(&a.0) {
+            breaks.push((value, da - mult.min(da)));
+        }
+        for (value, mult) in inside(&b.0) {
+            let smooth = db - mult.min(db);
+            match breaks.iter_mut().find(|(v, _)| *v == value) {
+                Some(entry) => entry.1 = entry.1.min(smooth),
+                None => breaks.push((value, smooth)),
+            }
+        }
+        breaks.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let cut = |spline: &Spline<f64>| -> Vec<BezierSegment<f64>> {
+            let (mut knots, mut control) = spline.clone();
+            for (value, _) in &breaks {
+                if !knots.knots().contains(value) {
+                    (knots, control) = insert_knot(&knots, &control, *value, 1, T).unwrap();
+                }
+            }
+            bezier_whole(&knots, &control)
+        };
+        let cut_p = |spline: &Spline<P>| -> Vec<BezierSegment<P>> {
+            let (mut knots, mut control) = spline.clone();
+            for (value, _) in &breaks {
+                if !knots.knots().contains(value) {
+                    (knots, control) = insert_knot(&knots, &control, *value, 1, T).unwrap();
+                }
+            }
+            bezier_whole(&knots, &control)
+        };
+        let (pieces_a, pieces_b) = (cut(a), cut_p(b));
+        let mut knots: Vec<f64> = vec![start; degree + 1];
+        let mut points: Vec<P> = Vec::new();
+        for (index, ((range, pa), (_, pb))) in pieces_a.iter().zip(&pieces_b).enumerate() {
+            let piece = bezier_product(pa, pb);
+            if index == 0 {
+                points.extend_from_slice(&piece);
+            } else {
+                if let Some(last) = points.last_mut() {
+                    *last = last.lerp(piece[0], 0.5);
+                }
+                points.extend_from_slice(&piece[1..]);
+            }
+            if index + 1 < pieces_a.len() {
+                knots.extend(core::iter::repeat_n(range.1, degree));
+            }
+        }
+        knots.extend(core::iter::repeat_n(end, degree + 1));
+        for (value, smooth) in breaks {
+            for _ in 0..smooth.min(degree - 1) {
+                (knots, points) = remove_knot_once(&knots, &points, degree, value);
+            }
+        }
+        (knots, points)
+    }
+
+    fn bits(points: &[Point]) -> Vec<[u64; 3]> {
+        points
+            .iter()
+            .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+            .collect()
+    }
+
+    fn knot_bits(knots: &[f64]) -> Vec<u64> {
+        knots.iter().map(|k| k.to_bits()).collect()
+    }
+
+    #[test]
+    fn bezier_pieces_and_raised_degrees_match_the_whole_spline_loops_bit_for_bit() {
+        let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
+        for case in 0..600 {
+            let p = 1 + case % 5;
+            let k = knots(&mut draw, p, case % 3 != 0, &[]);
+            let c = points(&mut draw, &k);
+            let ours = to_bezier_segments(&k, &c, T).unwrap();
+            let whole = bezier_whole(&k, &c);
+            assert_eq!(ours.len(), whole.len(), "case {case}");
+            for (a, b) in ours.iter().zip(&whole) {
+                assert_eq!(
+                    (a.0.0.to_bits(), a.0.1.to_bits()),
+                    (b.0.0.to_bits(), b.0.1.to_bits())
+                );
+                assert_eq!(bits(&a.1), bits(&b.1), "case {case}");
+            }
+            let (raised_k, raised_c) = elevate_degree(&k, &c, T).unwrap();
+            let (whole_k, whole_c) = elevate_whole(&k, &c);
+            assert_eq!(
+                knot_bits(raised_k.knots()),
+                knot_bits(&whole_k),
+                "case {case}"
+            );
+            assert_eq!(bits(&raised_c), bits(&whole_c), "case {case}");
+        }
+    }
+
+    #[test]
+    fn products_match_the_whole_spline_loop_bit_for_bit() {
+        let mut draw = Draw(0x2545_f491_4f6c_dd1d);
+        for case in 0..600 {
+            let (pa, pb) = (1 + case % 4, 1 + (case / 4) % 4);
+            let ka = knots(&mut draw, pa, true, &[]);
+            let shared: Vec<f64> = ka.knots().to_vec();
+            let kb = knots(&mut draw, pb, true, &shared);
+            let a: Spline<f64> = (
+                ka.clone(),
+                (0..ka.control_point_count())
+                    .map(|_| draw.unit() * 4.0 - 1.0)
+                    .collect(),
+            );
+            let b: Spline<Point> = (kb.clone(), points(&mut draw, &kb));
+            let (ours_k, ours_c) = product(&a, &b, T).unwrap();
+            let (whole_k, whole_c) = product_whole(&a, &b);
+            assert_eq!(
+                knot_bits(ours_k.knots()),
+                knot_bits(&whole_k),
+                "case {case}"
+            );
+            assert_eq!(bits(&ours_c), bits(&whole_c), "case {case}");
         }
     }
 }

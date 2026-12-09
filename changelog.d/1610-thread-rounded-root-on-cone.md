@@ -1,2 +1,0 @@
-- **Fixed: a rounded thread root on a conical face is refused by name** (#1610).
-  - A cone's section is read square to the axis and sheared along the generator, which would turn the root arc into an ellipse; the refusal replaces a failure deep in building the section's edges.

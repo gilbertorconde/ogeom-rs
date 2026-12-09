@@ -1,4 +1,0 @@
-- **Faster: `fuse_seated` and `cut_seated` with slabs thickened from pieces of a cylindrical face** (#1589).
-  - Text wrapped on a cylinder and embossed or debossed went through the general fuse or cut. Fourteen slabs on a drum of radius 20 took 2.0 s to fuse and 2.7 s to cut.
-  - A slab whose base is the exact copy of a piece of a cylindrical face, whose walls are its base's edges swept along the radius, and which no other face of the solid comes near, is now fused or cut as a slab on a planar face is. The result and its history are those the general boolean gives, and those fourteen slabs fuse or cut in under 0.1 s.
-  - Slabs on a cone still go through the general boolean.

@@ -13,31 +13,139 @@ pub(crate) type Met =
 /// options and the tolerances. A retry at the tolerances of an earlier
 /// attempt marches none of its sections again.
 ///
-/// Keyed by those inputs written out in full, every number in the form
-/// that reads back to its own bits, so only a question asked to the bit
-/// again shares an answer: the sign of a zero counts, which an equality
-/// of numbers would pass over.
+/// Only a question asked to the bit again shares an answer. The store
+/// keeps a copy of each question's inputs, filed under a hash of their
+/// written form, and takes a stored answer only for inputs equal as
+/// numbers and written out alike: every number is written in the form
+/// that reads back to its own bits, so the sign of a zero, which an
+/// equality of numbers passes over, counts, and a NaN, equal to nothing,
+/// is never shared.
 #[derive(Default)]
-pub(crate) struct MetBefore(std::sync::Mutex<ogeom_core::FastMap<String, Met>>);
+pub(crate) struct MetBefore(std::sync::Mutex<ogeom_core::FastMap<u64, Vec<(Asked, Met)>>>);
+
+/// The inputs of one section, as [`MetBefore`] keeps them.
+#[derive(Debug, PartialEq)]
+struct Asked {
+    surfaces: (SurfaceGeometry, SurfaceGeometry),
+    windows: (
+        Option<ogeom_intersect::ParameterWindow>,
+        Option<ogeom_intersect::ParameterWindow>,
+    ),
+    options: ogeom_intersect::IntersectOptions,
+    tol: Tolerances,
+}
+
+/// The inputs of one section, borrowed while they are looked up.
+type Asking<'a> = (
+    (&'a SurfaceGeometry, &'a SurfaceGeometry),
+    (
+        Option<ogeom_intersect::ParameterWindow>,
+        Option<ogeom_intersect::ParameterWindow>,
+    ),
+    ogeom_intersect::IntersectOptions,
+    Tolerances,
+);
+
+impl Asked {
+    fn is(&self, asking: &Asking<'_>) -> bool {
+        let (surfaces, windows, options, tol) = *asking;
+        let same = (&self.surfaces.0, &self.surfaces.1) == surfaces
+            && self.windows == windows
+            && self.options == options
+            && self.tol == tol;
+        same && format!(
+            "{:?}",
+            (
+                &self.surfaces.0,
+                &self.surfaces.1,
+                self.windows,
+                self.options,
+                self.tol
+            )
+        ) == format!("{:?}", (surfaces.0, surfaces.1, windows, options, tol))
+    }
+}
+
+/// A hash of the written form of a section's inputs, taken as it is
+/// written rather than from a copy of the text.
+fn written_hash(asking: &Asking<'_>) -> u64 {
+    use std::hash::Hasher as _;
+    struct Sink(std::hash::DefaultHasher);
+    impl std::fmt::Write for Sink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+    let (surfaces, windows, options, tol) = *asking;
+    let mut sink = Sink(std::hash::DefaultHasher::new());
+    // Writing into a hasher cannot fail.
+    let _ = std::fmt::Write::write_fmt(
+        &mut sink,
+        format_args!("{:?}", (surfaces.0, surfaces.1, windows, options, tol)),
+    );
+    sink.0.finish()
+}
 
 impl MetBefore {
-    fn entry(
+    /// The section `asking` describes: an answer stored for the same
+    /// question, or `solve`'s, stored for the next asker.
+    ///
+    /// A march the watch cancelled while it ran is not kept, whatever it
+    /// returned: a step that meets the cancel may end its part of the march
+    /// early and still answer. A cancel stays set once raised, so one met
+    /// inside the march is still seen when it returns; one raised after the
+    /// march returned had no part in it. A later question asked outside the
+    /// cancelled operation marches it afresh.
+    fn answer(
         &self,
-        surfaces: (&SurfaceGeometry, &SurfaceGeometry),
-        windows: (
-            Option<ogeom_intersect::ParameterWindow>,
-            Option<ogeom_intersect::ParameterWindow>,
-        ),
-        options: ogeom_intersect::IntersectOptions,
-        tol: Tolerances,
-    ) -> Met {
-        let key = format!("{:?}", (surfaces, windows, options, tol));
-        self.0
+        asking: Asking<'_>,
+        solve: impl FnOnce() -> OgeomResult<ogeom_intersect::SurfaceIntersection>,
+    ) -> OgeomResult<ogeom_intersect::SurfaceIntersection> {
+        let hash = written_hash(&asking);
+        let once = self.entry(hash, &asking);
+        let mut solved = false;
+        let met = once
+            .get_or_init(|| {
+                solved = true;
+                solve()
+            })
+            .clone();
+        let cancelled = matches!(met, Err(ogeom_core::OgeomError::Cancelled))
+            || ogeom_core::progress::checkpoint().is_err();
+        if solved && cancelled {
+            let mut store = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(bucket) = store.get_mut(&hash) {
+                bucket.retain(|(_, met)| !std::sync::Arc::ptr_eq(met, &once));
+            }
+        }
+        met
+    }
+
+    fn entry(&self, hash: u64, asking: &Asking<'_>) -> Met {
+        let mut store = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
-            .or_default()
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = store.entry(hash).or_default();
+        if let Some((_, met)) = bucket.iter().find(|(asked, _)| asked.is(asking)) {
+            return met.clone();
+        }
+        let ((a, b), windows, options, tol) = *asking;
+        let met = Met::default();
+        bucket.push((
+            Asked {
+                surfaces: (a.clone(), b.clone()),
+                windows,
+                options,
+                tol,
+            },
+            met.clone(),
+        ));
+        met
     }
 }
 
@@ -47,6 +155,59 @@ thread_local! {
     /// fill on the calling thread.
     pub(crate) static MET_BEFORE: std::cell::RefCell<Option<std::sync::Arc<MetBefore>>> =
         const { std::cell::RefCell::new(None) };
+
+    /// The sections asked inside the outermost [`sharing_sections`] on
+    /// this thread, which every outermost [`settled`] inside it starts
+    /// from; `None` outside one.
+    static SHARED: std::cell::RefCell<Option<std::sync::Arc<MetBefore>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the booleans it runs on this thread sharing the sections
+/// they ask between surfaces, as the attempts of one boolean do: a later
+/// boolean asking a section an earlier one asked, to the bit, takes its
+/// answer instead of marching it again. A sharing nested in another is the
+/// outer one.
+///
+/// The answers are those the booleans would have computed. A section is
+/// stored under everything it is a function of, the two surfaces, their
+/// windows, the march's options and the tolerances, and found again only
+/// by a question equal to it to the bit; the intersector keeps nothing
+/// between calls that could make a second answer differ from the first. A
+/// march cancelled through a progress watch is not stored, so a boolean
+/// cancelled inside `f` leaves nothing that a later one would take.
+///
+/// What sharing costs is memory, held until `f` returns: for each distinct
+/// pair of surfaces asked, a copy of the two surfaces (a B-spline's control
+/// net included) and the section curves found between them.
+pub fn sharing_sections<T>(f: impl FnOnce() -> T) -> T {
+    struct Forget;
+    impl Drop for Forget {
+        fn drop(&mut self) {
+            SHARED.with(|shared| shared.borrow_mut().take());
+        }
+    }
+    let outermost = SHARED.with(|shared| {
+        let mut shared = shared.borrow_mut();
+        let outermost = shared.is_none();
+        if outermost {
+            *shared = Some(std::sync::Arc::default());
+        }
+        outermost
+    });
+    if !outermost {
+        return f();
+    }
+    let _forget = Forget;
+    f()
+}
+
+/// The sections an outermost [`settled`] starts from: those of the
+/// enclosing [`sharing_sections`], or none.
+pub(crate) fn met_before_settling() -> std::sync::Arc<MetBefore> {
+    SHARED
+        .with(|shared| shared.borrow().clone())
+        .unwrap_or_default()
 }
 
 /// The sections between two gathered solids, with the paves they put on
@@ -94,6 +255,8 @@ pub(crate) fn fill(
         rim_crossed: bool,
         #[cfg(feature = "test-hooks")]
         marched: usize,
+        #[cfg(feature = "test-hooks")]
+        solved: usize,
     }
     let at_rims = AT_RIMS.get();
     let as_stated = AS_STATED.get();
@@ -196,31 +359,39 @@ pub(crate) fn fill(
                     SurfaceIntersection::Along(found)
                 }
             } else {
-                let once = match &met_before {
-                    Some(seen) => seen.entry(
-                        (&fa.surface, &fb.surface),
+                let solve = || {
+                    #[cfg(feature = "test-hooks")]
+                    {
+                        out.solved += 1;
+                    }
+                    intersect_surfaces_within(
+                        &fa.surface,
+                        &fb.surface,
                         (window_a, window_b),
                         options,
                         tol,
-                    ),
-                    None => met_once
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .entry((carrier_a, carrier_b, chord.to_bits()))
-                        .or_default()
-                        .clone(),
+                    )
                 };
-                let met = once
-                    .get_or_init(|| {
-                        intersect_surfaces_within(
-                            &fa.surface,
-                            &fb.surface,
+                let met = match &met_before {
+                    Some(seen) => seen.answer(
+                        (
+                            (&fa.surface, &fb.surface),
                             (window_a, window_b),
                             options,
                             tol,
-                        )
-                    })
-                    .clone()?;
+                        ),
+                        solve,
+                    ),
+                    None => {
+                        let once = met_once
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .entry((carrier_a, carrier_b, chord.to_bits()))
+                            .or_default()
+                            .clone();
+                        once.get_or_init(solve).clone()
+                    }
+                }?;
                 let wide_a = reaching(&fa.surface, &fb.surface, &met, tol)?;
                 let wide_b = reaching(&fb.surface, &fa.surface, &met, tol)?;
                 if wide_a.is_some() || wide_b.is_some() {
@@ -912,7 +1083,10 @@ pub(crate) fn fill(
             RIM_CROSSED.set(true);
         }
         #[cfg(feature = "test-hooks")]
-        work::add(|w| w.marched_pairs += pair.marched);
+        work::add(|w| {
+            w.marched_pairs += pair.marched;
+            w.sections_solved += pair.solved;
+        });
     }
     for section in &mut sections {
         if let Some(rebased) = seamed_at_a_stop(
@@ -4190,6 +4364,7 @@ fn pierced_where_leaving(
 mod met_before_tests {
     use super::*;
     use ogeom_geom::PlaneSurface;
+    use ogeom_intersect::SurfaceIntersection;
     use ogeom_math::Plane;
 
     /// A section asked again with the same inputs to the bit shares the
@@ -4207,38 +4382,116 @@ mod met_before_tests {
         };
         let window = Some(((0.0, 1.0), (0.0, 1.0)));
         let seen = MetBefore::default();
+        let solved = std::cell::Cell::new(0);
+        let ask = |asking: Asking<'_>| {
+            seen.answer(asking, || {
+                solved.set(solved.get() + 1);
+                Ok(SurfaceIntersection::Apart)
+            })
+            .unwrap();
+            solved.get()
+        };
         let (a, b) = (plane(0.0), plane(0.5));
-        let first = seen.entry((&a, &b), (window, None), options, tol);
-        let again = seen.entry((&plane(0.0), &plane(0.5)), (window, None), options, tol);
-        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert_eq!(ask(((&a, &b), (window, None), options, tol)), 1);
+        assert_eq!(
+            ask(((&plane(0.0), &plane(0.5)), (window, None), options, tol)),
+            1
+        );
         let signed = plane(-0.0);
         assert_eq!(signed, a, "the two planes compare equal as numbers");
-        let other = [
-            seen.entry((&signed, &b), (window, None), options, tol),
-            seen.entry(
-                (&a, &b),
-                (Some(((0.0, 1.0), (0.0, 0.5))), None),
-                options,
-                tol,
-            ),
-            seen.entry(
-                (&a, &b),
-                (window, None),
-                options,
-                tol.read_at(tol.scale() / 10.0).unwrap(),
-            ),
-            seen.entry(
-                (&a, &b),
-                (window, None),
-                ogeom_intersect::IntersectOptions {
-                    tolerance: 2e-7,
-                    ..options
-                },
-                tol,
-            ),
+        let narrower = Some(((0.0, 1.0), (0.0, 0.5)));
+        let finer = tol.read_at(tol.scale() / 10.0).unwrap();
+        let looser = ogeom_intersect::IntersectOptions {
+            tolerance: 2e-7,
+            ..options
+        };
+        let other: [Asking<'_>; 4] = [
+            ((&signed, &b), (window, None), options, tol),
+            ((&a, &b), (narrower, None), options, tol),
+            ((&a, &b), (window, None), options, finer),
+            ((&a, &b), (window, None), looser, tol),
         ];
-        for met in &other {
-            assert!(!std::sync::Arc::ptr_eq(&first, met));
+        for (n, asking) in other.into_iter().enumerate() {
+            assert_eq!(ask(asking), n + 2);
         }
+    }
+
+    /// Two questions filed under one hash share an answer only when they
+    /// are the same to the bit: a zero's sign tells them apart, and a NaN,
+    /// written alike but equal to nothing, never matches.
+    #[test]
+    fn a_shared_hash_is_no_shared_answer() {
+        let tol = Tolerances::millimetres();
+        let options = ogeom_intersect::IntersectOptions::default();
+        let plane = |u0: f64| {
+            SurfaceGeometry::Plane(PlaneSurface::over(Plane::XY, (u0, 1.0), (0.0, 1.0)).unwrap())
+        };
+        let (a, signed, b) = (plane(0.0), plane(-0.0), plane(0.5));
+        let seen = MetBefore::default();
+        let first = seen.entry(7, &((&a, &b), (None, None), options, tol));
+        let again = seen.entry(7, &((&a, &b), (None, None), options, tol));
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        let other = seen.entry(7, &((&signed, &b), (None, None), options, tol));
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
+        let nan = Some(((f64::NAN, 1.0), (0.0, 1.0)));
+        let unknown = seen.entry(7, &((&a, &b), (nan, None), options, tol));
+        let unknown_again = seen.entry(7, &((&a, &b), (nan, None), options, tol));
+        assert!(!std::sync::Arc::ptr_eq(&unknown, &unknown_again));
+    }
+
+    /// A march cancelled while it ran is not kept, whether it answers
+    /// the cancel or not, and the same question asked again outside the
+    /// cancelled watch is marched afresh. A cancel raised after an answer
+    /// was stored leaves it stored.
+    #[test]
+    fn a_cancelled_section_is_not_kept() {
+        use ogeom_core::OgeomError;
+        use ogeom_core::progress::{Watch, watched};
+        let tol = Tolerances::millimetres();
+        let plane = |u0: f64| {
+            SurfaceGeometry::Plane(PlaneSurface::over(Plane::XY, (u0, 1.0), (0.0, 1.0)).unwrap())
+        };
+        let (a, b) = (plane(0.0), plane(0.5));
+        let asking: Asking<'_> = (
+            (&a, &b),
+            (None, None),
+            ogeom_intersect::IntersectOptions::default(),
+            tol,
+        );
+        let seen = MetBefore::default();
+        let cancelled_inside = |answered: OgeomResult<SurfaceIntersection>| {
+            let watch = Watch::new();
+            let stop = watch.canceller();
+            watched(&watch, || {
+                seen.answer(asking, || {
+                    stop.cancel();
+                    answered
+                })
+            })
+        };
+        assert_eq!(
+            cancelled_inside(Err(OgeomError::Cancelled)),
+            Err(OgeomError::Cancelled)
+        );
+        assert_eq!(
+            cancelled_inside(Ok(SurfaceIntersection::Same)),
+            Ok(SurfaceIntersection::Same),
+            "a march may stop early and still answer"
+        );
+        assert_eq!(
+            seen.answer(asking, || Err(OgeomError::Cancelled)),
+            Err(OgeomError::Cancelled),
+            "a cancellation is never kept, watched or not"
+        );
+        let solve = || Ok(SurfaceIntersection::Apart);
+        assert_eq!(seen.answer(asking, solve), Ok(SurfaceIntersection::Apart));
+        let watch = Watch::new();
+        watch.canceller().cancel();
+        let unasked = || Ok(SurfaceIntersection::Same);
+        assert_eq!(
+            watched(&watch, || seen.answer(asking, unasked)),
+            Ok(SurfaceIntersection::Apart)
+        );
+        assert_eq!(seen.answer(asking, unasked), Ok(SurfaceIntersection::Apart));
     }
 }

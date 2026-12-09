@@ -162,7 +162,10 @@ fn walls(model: &Model, result: &Shape) -> Vec<Shape> {
             while let SurfaceGeometry::Trimmed(t) = s {
                 s = t.basis();
             }
-            !matches!(s, SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_))
+            !matches!(
+                s,
+                SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_)
+            )
         })
         .collect()
 }
@@ -1072,23 +1075,73 @@ fn root_arcs_wider_than_the_floor_are_refused_by_name() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("wider than its"), "{refused}");
+}
 
-    // A rounded root on a cone is refused rather than built sheared.
-    let frustum = make_cone(&mut model, Frame::WORLD, 8.0, 7.5, 12.0, T)
+/// The Whitworth form of the rounded-root test on a 1:16 taper, as the
+/// taper pipe threads cut it. The section is drawn with its heights square
+/// to the axis and sheared along the cone, so its root arc is an
+/// elliptical arc; the shear keeps areas and, along the cone, carries
+/// each point of the section to the cone's radius at its height plus its
+/// own height. So the removed volume is the length times the cylinder's
+/// measure at the mid-height radius, the rounded-off corners included, as
+/// for a sharp tapered thread. Valid, and every edge between two of the
+/// groove's walls smooth: a shear keeps the arc tangent to the flanks.
+#[test]
+#[ignore = "heavy"]
+fn a_tapered_rounded_root_thread_measures_its_closed_form_and_is_smooth() {
+    let mut model = Model::new();
+    let (r0, h) = (8.0, 12.0);
+    let r1 = r0 - TAPER * h;
+    let frustum = make_cone(&mut model, Frame::WORLD, r0, r1, h, T)
         .unwrap()
         .shape;
     let side = conical_face(&model, &frustum);
-    let rounded = ThreadForm {
-        root: 1.5 / 6.0,
-        root_radius: 0.05,
-        crest: 1.5 - 1.5 / 6.0 - ThreadForm::metric(1.5).depth * 2.0 * FRAC_PI_6.tan(),
-        ..ThreadForm::metric(1.5)
+    let pitch = 1.5;
+    let lean = 27.5_f64.to_radians();
+    let tall = pitch / (2.0 * lean.tan());
+    let radius = tall / 6.0 * lean.sin() / (1.0 - lean.sin());
+    let form = ThreadForm {
+        depth: 2.0 * tall / 3.0,
+        flank_angle: lean,
+        crest: pitch / 6.0,
+        root: pitch / 6.0,
+        root_radius: radius,
+        ..ThreadForm::metric(pitch)
     };
-    let refused = make_thread(&mut model, &frustum, &side, &rounded, T)
-        .unwrap_err()
-        .to_string();
+    let threaded = make_thread(&mut model, &frustum, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let middle = f64::midpoint(r0, r1);
+    let sliver = root_sliver(radius, lean, middle - form.depth, 1.0);
+    let want = removed(&form, middle, h, true) - TAU / pitch * h * 2.0 * sliver;
+    let whole = PI * h / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
+    let got = whole - volume(&model, &threaded);
     assert!(
-        refused.contains("rounded root is cut on a cylindrical face"),
-        "{refused}"
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
     );
+    let walls = walls(&model, &threaded);
+    let mut shared = 0;
+    for (i, a) in walls.iter().enumerate() {
+        let a_edges = explore_unique(&model, a, ShapeType::Edge).unwrap();
+        for b in &walls[i + 1..] {
+            for edge in explore_unique(&model, b, ShapeType::Edge).unwrap() {
+                if !a_edges.iter().any(|e| e.is_same(&edge)) {
+                    continue;
+                }
+                shared += 1;
+                for p in along(&model, &edge, 6) {
+                    let (na, nb) = (normal_near(&model, a, p), normal_near(&model, b, p));
+                    assert!(
+                        na.cross(nb).magnitude() < SMOOTH,
+                        "a crease of {} at {p:?}",
+                        na.cross(nb).magnitude()
+                    );
+                }
+            }
+        }
+    }
+    assert!(shared >= 2, "{shared} edges between walls");
 }

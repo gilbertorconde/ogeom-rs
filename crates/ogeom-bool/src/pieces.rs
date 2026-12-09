@@ -1867,7 +1867,8 @@ pub(crate) fn settled(
     mut attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
 ) -> OgeomResult<Built> {
     // The attempts ask many of the same sections; a boolean nested in one
-    // shares the outermost's.
+    // shares the outermost's, and the outermost those of an enclosing
+    // `sharing_sections`.
     struct Forget(bool);
     impl Drop for Forget {
         fn drop(&mut self) {
@@ -1880,7 +1881,7 @@ pub(crate) fn settled(
         let mut seen = seen.borrow_mut();
         let outermost = seen.is_none();
         if outermost {
-            *seen = Some(std::sync::Arc::default());
+            *seen = Some(crate::fill::met_before_settling());
         }
         outermost
     }));
