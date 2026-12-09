@@ -178,13 +178,15 @@ const SPLIT_SAMPLES: u32 = 32;
 
 /// A convex and a concave round beside an edge left sharp: the rounds'
 /// shared face, each round's other face (the convex's first), the rounds
-/// in that order, the sharp edge, the face whose setback corner stands on
-/// the sharp edge's line past the vertex (off the edge), and the other.
+/// in that order, the sharp edge and whether it is convex, the face whose
+/// setback corner stands on the sharp edge's line past the vertex (off the
+/// edge), and the other.
 pub(super) struct Signed {
     pub(super) shared: usize,
     pub(super) faces: [usize; 2],
     pub(super) rounds: [Id; 2],
     pub(super) sharp: Id,
+    pub(super) sharp_convex: bool,
     pub(super) carrier: usize,
     pub(super) other: usize,
 }
@@ -251,6 +253,7 @@ pub(super) fn signed_at(
         faces,
         rounds: [convex.edge, concave.edge],
         sharp: sharp.edge,
+        sharp_convex: sharp.convex,
         carrier,
         other,
     })

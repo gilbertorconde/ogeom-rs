@@ -25,7 +25,7 @@ use ogeom_geom::{
 use ogeom_math::{Axis, Circle, Direction, Frame, KnotVector, Point, Point2, Transform};
 use ogeom_mesh::Deflection;
 use ogeom_topo::{
-    EdgeData, EdgeRepr, Filter, Location, Model, NodeData, Orientation, Shape, ShapeType,
+    EdgeData, EdgeRepr, Filter, Location, Model, NodeData, Orientation, PCurveId, Shape, ShapeType,
     SurfaceId, TShapeId, VertexData, explore, explore_unique,
 };
 
@@ -768,6 +768,8 @@ const fn angular(surface: &SurfaceGeometry) -> (bool, bool) {
 pub(crate) struct Occurrence {
     pub(crate) edge: Shape,
     pcurve: PlanarCurve,
+    /// Where `pcurve` is held in the model.
+    pcurve_id: PCurveId,
     range: (f64, f64),
 }
 
@@ -783,6 +785,34 @@ impl Occurrence {
             .point_at(self.range.0 + (self.range.1 - self.range.0) * s, tol)
     }
 
+    /// What the traversal's points depend on: the trace as the model
+    /// holds it, the range walked, and the way it is walked. Two
+    /// traversals with one key have the same points.
+    pub(crate) fn key(&self) -> (PCurveId, u64, u64, bool) {
+        (
+            self.pcurve_id,
+            self.range.0.to_bits(),
+            self.range.1.to_bits(),
+            self.reversed(),
+        )
+    }
+
+    /// Corners of a box holding [`Occurrence::at`] for every fraction, up
+    /// to rounding, where the trace's kind gives one: a line's points lie
+    /// between its two ends (its parameter is clamped, which keeps the
+    /// order along it); see [`curve_hull`] for the rest. `None` where
+    /// there is no such box, or an end cannot be evaluated.
+    pub(crate) fn hull(&self, tol: Tolerances) -> Option<(Point2, Point2)> {
+        if let PlanarCurve::Line(_) = &self.pcurve {
+            let (a, b) = (self.at(0.0, tol).ok()?, self.at(1.0, tol).ok()?);
+            return Some((
+                Point2::new(a.x.min(b.x), a.y.min(b.y)),
+                Point2::new(a.x.max(b.x), a.y.max(b.y)),
+            ));
+        }
+        curve_hull(&self.pcurve)
+    }
+
     pub(crate) fn polyline(&self, samples: usize, tol: Tolerances) -> OgeomResult<Vec<Point2>> {
         (0..=samples)
             .map(|i| {
@@ -794,8 +824,60 @@ impl Occurrence {
     }
 }
 
-/// An edge's trim on a face: one pcurve, or a seam's two, over a range.
-type Trims = (PlanarCurve, Option<PlanarCurve>, (f64, f64));
+/// Corners of a box holding every point the planar curve takes, up to
+/// rounding: a circle's lie within its radius of its centre; a B-spline's
+/// are its control points blended with weights that are never negative
+/// (each step of its evaluation interpolates between two of them), so,
+/// where its weights share a sign, they lie in its control points' box,
+/// the quotient by the blended weight being a blend of the points too; a
+/// trimmed curve's are some of its basis's. Weights more than a thousand
+/// apart are passed over, so the rounding stays far below any margin a
+/// caller adds. `None` for any other curve.
+fn curve_hull(curve: &PlanarCurve) -> Option<(Point2, Point2)> {
+    match curve {
+        PlanarCurve::Circle(c) => {
+            let (centre, r) = (c.circle().centre(), c.circle().radius().abs());
+            Some((
+                Point2::new(centre.x - r, centre.y - r),
+                Point2::new(centre.x + r, centre.y + r),
+            ))
+        }
+        PlanarCurve::BSpline(b) => {
+            let control = b.control_points();
+            let (lo_w, hi_w) = control
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), c| {
+                    (lo.min(c.weight), hi.max(c.weight))
+                });
+            let same_sign = (lo_w > 0.0 || hi_w < 0.0) && lo_w.is_finite() && hi_w.is_finite();
+            if !same_sign || hi_w.abs().max(lo_w.abs()) > 1e3 * hi_w.abs().min(lo_w.abs()) {
+                return None;
+            }
+            let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+            let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for c in control {
+                let p = c.point();
+                lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
+                hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
+            }
+            (lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite())
+                .then_some((lo, hi))
+        }
+        PlanarCurve::Trimmed(t) => match t.basis() {
+            PlanarCurve::Line(_) => None,
+            basis => curve_hull(basis),
+        },
+        _ => None,
+    }
+}
+
+/// An edge's trim on a face: one pcurve, or a seam's two, over a range,
+/// with where the model holds each.
+type Trims = (
+    (PlanarCurve, PCurveId),
+    Option<(PlanarCurve, PCurveId)>,
+    (f64, f64),
+);
 
 /// A ring's edges, its chart outline, and the holes it holds.
 type Outer = (Vec<Shape>, Vec<Point2>, Vec<Vec<Shape>>);
@@ -822,14 +904,18 @@ pub(crate) fn rings(
                 };
             choices.push(match data.pcurve_for(surface, edge.location()) {
                 Some(EdgeRepr::PCurve { curve, range, .. }) => {
-                    Some((pcurve(*curve)?, None, *range))
+                    Some(((pcurve(*curve)?, *curve), None, *range))
                 }
                 Some(EdgeRepr::Seam {
                     forward,
                     reversed,
                     range,
                     ..
-                }) => Some((pcurve(*forward)?, Some(pcurve(*reversed)?), *range)),
+                }) => Some((
+                    (pcurve(*forward)?, *forward),
+                    Some((pcurve(*reversed)?, *reversed)),
+                    *range,
+                )),
                 _ => None,
             });
         }
@@ -854,12 +940,14 @@ pub(crate) fn rings(
                 };
                 let mut occurrence = Occurrence {
                     edge: edges[i].clone(),
-                    pcurve: a,
+                    pcurve: a.0,
+                    pcurve_id: a.1,
                     range,
                 };
                 if let Some(b) = b {
                     let other = Occurrence {
-                        pcurve: b,
+                        pcurve: b.0,
+                        pcurve_id: b.1,
                         ..occurrence.clone()
                     };
                     let take_other = match last {
@@ -1862,5 +1950,59 @@ mod tests {
             worst <= 2.0 * T.confusion(),
             "the iso-curve leaves the surface by {worst:.3e}"
         );
+    }
+
+    /// The box `curve_hull` draws holds every point of the curve: the
+    /// split passes a boundary edge over by it, so a point outside it would
+    /// pass over an edge the path runs along.
+    #[test]
+    fn a_curve_hull_holds_the_whole_curve() {
+        use ogeom_geom::{Circle2d, Trimmed2d};
+        use ogeom_math::{Circle2, Direction2, Frame2, KnotVector, Vector2, bspline::Weighted};
+        let frame = Frame2::new(
+            Point2::new(3.0, -2.0),
+            Direction2::new(Vector2::new(1.0, 1.0), T).unwrap(),
+        );
+        let circle = PlanarCurve::Circle(Circle2d::new(Circle2::new(frame, 1.5, T).unwrap()));
+        let knots = KnotVector::clamped_uniform(3, 6).unwrap();
+        let points = [
+            (0.0, 0.0),
+            (1.0, 4.0),
+            (3.0, -3.0),
+            (5.0, 2.0),
+            (6.0, 6.0),
+            (8.0, 1.0),
+        ];
+        let weighted = |weights: [f64; 6]| {
+            let control = points
+                .iter()
+                .zip(weights)
+                .map(|(&(x, y), w)| Weighted::new(Point2::new(x, y), w, T).unwrap())
+                .collect();
+            PlanarCurve::BSpline(BSpline2d::rational(knots.clone(), control).unwrap())
+        };
+        let rational = weighted([1.0, 4.0, 0.5, 2.0, 9.0, 1.0]);
+        let trimmed = PlanarCurve::Trimmed(Box::new(
+            Trimmed2d::new(rational.clone(), 0.2, 0.7, T).unwrap(),
+        ));
+        for curve in [&circle, &rational, &trimmed] {
+            let (lo, hi) = curve_hull(curve).unwrap();
+            let (a, b) = curve.domain();
+            for i in 0..=1000 {
+                let p = curve
+                    .point_at(a + (b - a) * f64::from(i) / 1000.0, T)
+                    .unwrap();
+                let slack = 1e-12 * (1.0 + p.x.abs().max(p.y.abs()));
+                assert!(
+                    p.x >= lo.x - slack
+                        && p.x <= hi.x + slack
+                        && p.y >= lo.y - slack
+                        && p.y <= hi.y + slack,
+                    "{p:?} outside {lo:?}..{hi:?}"
+                );
+            }
+        }
+        // Weights far apart are passed over.
+        assert!(curve_hull(&weighted([1.0, 1.0, 5e3, 1.0, 1.0, 1.0])).is_none());
     }
 }

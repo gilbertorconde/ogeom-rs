@@ -11,6 +11,7 @@
 )]
 
 pub mod divide;
+pub mod features;
 pub mod fix;
 pub mod fix_shape;
 pub mod free_bounds;
@@ -22,6 +23,7 @@ pub mod remodel;
 pub mod same_parameter;
 pub mod seam;
 pub mod small;
+pub mod small_edges;
 mod small_wires;
 pub mod solid;
 pub mod split;
@@ -36,6 +38,7 @@ pub use canonical::{CanonicalReport, Simplified, canonical_simplify, recognize_s
 pub use divide::{
     IsoLine, divide_by_angle, divide_by_area, divide_by_continuity, divide_face, to_bezier,
 };
+pub use features::{FoundFeature, find_chamfers, find_holes, find_rounds};
 pub use fix::{FixedTrims, ReanchoredBoundaries, fix_face_pcurves, reanchor_boundaries};
 pub use fix_shape::{FixReport, Fixed, fix_shape};
 pub use free_bounds::{FreeBounds, free_bounds};
@@ -46,6 +49,7 @@ pub use reshape::Reshape;
 pub use same_parameter::{SameParameterReport, repair_same_parameter};
 pub use seam::seam_periodic_faces;
 pub use small::{SmallFaces, fix_small_faces, remove_small_solids};
+pub use small_edges::{SmallEdges, fix_small_edges};
 pub use solid::solids_from_shells;
 pub use split::{PieceOrigin, Projection, Split, SplitOptions, split_face, split_face_with};
 pub use upgrade::{

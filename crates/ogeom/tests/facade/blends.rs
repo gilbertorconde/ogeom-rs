@@ -7656,15 +7656,16 @@ fn a_face_curvature_probe_with_a_reach_reads_f32_mesh_points_as_face_curvature_a
 }
 
 /// Told the points lie within 1e-5 of the ball, the probe over a mesh's
-/// `f32` vertices costs what it costs over the same points put exactly on
-/// the ball, where every hint's foot is kept: no global projection is
-/// left. Each run is timed on this thread's processor clock, so other work
-/// on a loaded machine does not count against it; the best of seven runs of
-/// each, taking turns. The projection from the last foot with the surface's
-/// curvature is timed alongside.
+/// `f32` vertices makes exactly the global projections it makes over the
+/// same points put exactly on the ball (where the hint's foot is near
+/// enough, it is kept); without the reach, the rounding costs more. The
+/// property is held by count: the cost it saves, about a third, is within
+/// what other work on a loaded machine adds to a processor-time ratio.
+/// The runs are still timed, best of seven taking turns on this thread's
+/// processor clock, and reported.
 #[test]
-#[ignore = "heavy: a timing comparison over thousands of points"]
-fn a_face_curvature_probe_with_a_reach_costs_at_f32_mesh_points_what_it_costs_on_the_surface() {
+#[ignore = "heavy: thousands of points read and timed several times"]
+fn a_face_curvature_probe_with_a_reach_projects_f32_mesh_points_as_it_does_points_on_the_surface() {
     use ogeom::fillet::FaceCurvatureProbe;
     use ogeom::geom::Surface as _;
     let r = 4.0;
@@ -7719,23 +7720,50 @@ fn a_face_curvature_probe_with_a_reach_costs_at_f32_mesh_points_what_it_costs_on
         reach / direct,
         plain / direct
     );
-    assert!(reach <= 1.3 * on, "{reach} ms against {on} ms");
+    let counted = |probe: FaceCurvatureProbe<'_>, points: &[Point]| {
+        let mut hint = None;
+        for &p in points {
+            hint = Some(probe.at(p, hint).unwrap().uv);
+        }
+        probe.counts()
+    };
+    let fresh = || FaceCurvatureProbe::new(&model, &face, T).unwrap();
+    let with_reach = counted(fresh().with_reach(1e-5), &points);
+    let on_surface = counted(fresh(), &exact);
+    let without = counted(fresh(), &points);
+    eprintln!(
+        "global projections over {} points: with reach {}, on the exact points {}, without \
+         reach {}",
+        points.len(),
+        with_reach.global_projections,
+        on_surface.global_projections,
+        without.global_projections
+    );
+    assert_eq!(with_reach.readings, points.len());
+    assert_eq!(
+        with_reach.global_projections, on_surface.global_projections,
+        "the reach leaves the f32 points no global projection the exact points do not make"
+    );
+    assert!(
+        without.global_projections > on_surface.global_projections,
+        "the rounding costs global projections where no reach is given: {without:?}"
+    );
 }
 
 /// A curvature map through the probe told its points lie on the face
-/// costs what the plain loop it replaces costs: the turned ball meshed at
+/// reads what the plain loop it replaces reads: the turned ball meshed at
 /// three degrees, its vertices rounded to `f32`, each read from the last
 /// foot with the reach `f32` rounding leaves. The plain loop projects from
 /// the last foot, falls back to the global projection past 1e-3, and reads
-/// the curvature. Best of seven interleaved, on this thread's processor
-/// clock: the probe on the face within 1.35 times the loop (it measures
-/// 1.07 to 1.11, the pole vertices on the trim's boundary taking the full
-/// test and their twin place), every reading the loop's curvature to 1e-9
-/// and the probe's without `on_face` exactly. The probe without `on_face`
-/// is timed alongside.
+/// the curvature. Every reading is the loop's curvature to 1e-9 and the
+/// probe's without `on_face` exactly, and one pass of the probe makes no
+/// more global projections than the loop falls back to. The cost is held
+/// by that count, not by time: the probe measures 1.07 to 1.16 times the
+/// loop idle, a ratio other work on a loaded machine moves by more. Best
+/// of seven interleaved, on this thread's processor clock, reported.
 #[test]
-#[ignore = "heavy: a timing comparison over thousands of points"]
-fn a_face_curvature_probe_on_a_whole_window_trim_costs_a_projection_and_a_curvature() {
+#[ignore = "heavy: thousands of points read and timed several times"]
+fn a_face_curvature_probe_on_a_whole_window_trim_projects_no_more_than_the_plain_loop() {
     use ogeom::fillet::FaceCurvatureProbe;
     use ogeom::geom::Surface as _;
     let r = 4.0;
@@ -7846,9 +7874,35 @@ fn a_face_curvature_probe_on_a_whole_window_trim_costs_a_projection_and_a_curvat
             ),
         }
     }
+    // By count: one pass of the probe on the face makes no more global
+    // projections than the plain loop falls back to.
+    let mut fallbacks = 0;
+    let mut last: Option<(f64, f64)> = None;
+    for &p in &points {
+        let near = last
+            .and_then(|g| ogeom::algo::project_on_surface_from(&surface, p, g, T).ok())
+            .filter(|f| f.distance <= 1e-3);
+        let foot = near.or_else(|| {
+            fallbacks += 1;
+            ogeom::algo::project_on_surface(&surface, p, 16, T).ok()
+        });
+        last = foot.map(|f| f.parameters).or(last);
+    }
+    let once = FaceCurvatureProbe::new(&model, &face, T)
+        .unwrap()
+        .with_reach(widest * f64::from(f32::EPSILON))
+        .on_face();
+    let _ = probed(&once);
+    let counts = once.counts();
+    eprintln!(
+        "global projections over {} points: probe {}, plain loop {fallbacks}",
+        points.len(),
+        counts.global_projections
+    );
+    assert_eq!(counts.readings, points.len());
     assert!(
-        best_probe <= 1.35 * best_plain,
-        "probe {best_probe} s, plain loop {best_plain} s"
+        counts.global_projections <= fallbacks,
+        "{counts:?} against {fallbacks} fallbacks"
     );
 }
 

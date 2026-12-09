@@ -2,6 +2,7 @@
 //! crate links once.
 
 mod curve_hit;
+mod deviation;
 mod distance;
 mod extend_face;
 mod frames;

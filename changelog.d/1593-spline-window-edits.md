@@ -1,0 +1,3 @@
+- **Faster: spline products, degree elevation and Bezier splitting on splines with many knots** (#1593).
+  - `product`, `elevate_degree` and `to_bezier_segments` inserted and removed knots one value at a time, copying the whole spline at each, so their cost grew with the square of the knot count. Each insertion or removal now works on a window of the spline about its value, holding the knots and points it reads, and the results are the same to the bit. `KnotVector::multiplicity_of` finds a value's run by binary search.
+  - The exact walls `make_thick_sheet` builds on a cone face take these products over up to a few hundred knots: fourteen letters wrapped on a cone thicken in about 18% less processor time, to the same solids.

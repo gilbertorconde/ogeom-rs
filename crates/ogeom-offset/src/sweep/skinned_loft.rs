@@ -354,6 +354,58 @@ fn coaxial_circles_loft(
     sections: &[Shape],
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
+    let Some(stack) = coaxial_stack(model, sections, tol)? else {
+        return Ok(None);
+    };
+    if stack
+        .heights
+        .windows(2)
+        .any(|w| w[1] <= w[0] + tol.confusion())
+    {
+        return Ok(None);
+    }
+    let meridian = stack.meridian();
+    let degree = (meridian.len() - 1).min(3);
+    let fitted = ogeom_geom::fit::fit_points(&meridian, degree, tol.confusion() * 1e-3, tol)?;
+    revolved_stack(model, &stack, Some(fitted.curve.into()), tol).map(Some)
+}
+
+/// Circles standing coaxial on parallel planes, one per section, each
+/// section a wire of one circular edge.
+pub(super) struct CoaxialStack {
+    /// The circles, placed.
+    pub(super) circles: Vec<Circle>,
+    /// The first circle's centre.
+    pub(super) base: Point,
+    /// The unit axis, from the first circle's centre to the last's.
+    pub(super) axis: Vector,
+    /// The first circle's own `x`: the half-plane the meridian lies in.
+    pub(super) x: Vector,
+    /// Each circle's height along `axis` above `base`.
+    pub(super) heights: Vec<f64>,
+}
+
+impl CoaxialStack {
+    /// The meridian's points: each circle's rim in the half-plane of `x`.
+    pub(super) fn meridian(&self) -> Vec<Point> {
+        self.circles
+            .iter()
+            .zip(&self.heights)
+            .map(|(c, h)| self.base + self.axis * *h + self.x * c.radius())
+            .collect()
+    }
+}
+
+/// The sections as a [`CoaxialStack`]: every section a wire of one
+/// circular edge, the circles' centres on one line and their planes square
+/// to it. The heights are in the sections' order, whatever that is. `None`
+/// where the sections are anything else, or the first and last circles
+/// stand on one plane.
+pub(super) fn coaxial_stack(
+    model: &Model,
+    sections: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Option<CoaxialStack>> {
     let mut circles = Vec::with_capacity(sections.len());
     for wire in sections {
         if model.kind_of(wire)? != ShapeType::Wire {
@@ -393,46 +445,75 @@ fn coaxial_circles_loft(
         }
         heights.push(off.dot(z));
     }
-    if heights.windows(2).any(|w| w[1] <= w[0] + tol.confusion()) {
-        return Ok(None);
-    }
-    let x = first.x().vector();
-    let meridian: Vec<Point> = circles
-        .iter()
-        .zip(&heights)
-        .map(|(c, h)| c0 + z * *h + x * c.radius())
-        .collect();
-    let degree = (meridian.len() - 1).min(3);
-    let fitted = ogeom_geom::fit::fit_points(&meridian, degree, tol.confusion() * 1e-3, tol)?;
-    let spline: ogeom_geom::Curve = fitted.curve.into();
-    let domain = spline.domain();
+    Ok(Some(CoaxialStack {
+        circles,
+        base: c0,
+        axis: z,
+        x: first.x().vector(),
+        heights,
+    }))
+}
+
+/// The solid of revolution of `stack`'s profile: the axis between its end
+/// heights, the radii out to its end circles, and between them `side`
+/// from the first rim to the last, or, without one, the straight segments
+/// through every rim of the meridian.
+pub(super) fn revolved_stack(
+    model: &mut Model,
+    stack: &CoaxialStack,
+    side: Option<ogeom_geom::Curve>,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let (c0, z, x) = (stack.base, stack.axis, stack.x);
+    let heights = &stack.heights;
+    let meridian = stack.meridian();
     let top = c0 + z * heights[heights.len() - 1];
     let vertex = |model: &mut Model, p: Point| ogeom_algo::make_vertex(model, p).shape;
     let (v_axis0, v_axis1) = (vertex(model, c0), vertex(model, top));
-    let (v_rim0, v_rim1) = (
-        vertex(model, meridian[0]),
-        vertex(model, meridian[meridian.len() - 1]),
-    );
     let segment =
         |model: &mut Model, a: (&Shape, Point), b: (&Shape, Point)| -> OgeomResult<Shape> {
             let line: ogeom_geom::Curve = LineCurve::segment(a.1, b.1, tol)?.into();
             let range = line.domain();
             Ok(make_edge_between(model, line, range, a.0, b.0, tol)?.shape)
         };
-    let bottom = segment(model, (&v_axis0, c0), (&v_rim0, meridian[0]))?;
-    let side = make_edge_between(model, spline, domain, &v_rim0, &v_rim1, tol)?.shape;
-    let top_edge = segment(
+    let mut ring = Vec::with_capacity(meridian.len() + 2);
+    let v_rim1 = match side {
+        Some(spline) => {
+            let (v_rim0, v_rim1) = (
+                vertex(model, meridian[0]),
+                vertex(model, meridian[meridian.len() - 1]),
+            );
+            ring.push(segment(model, (&v_axis0, c0), (&v_rim0, meridian[0]))?);
+            let domain = spline.domain();
+            ring.push(make_edge_between(model, spline, domain, &v_rim0, &v_rim1, tol)?.shape);
+            v_rim1
+        }
+        None => {
+            let rims: Vec<Shape> = meridian.iter().map(|p| vertex(model, *p)).collect();
+            ring.push(segment(model, (&v_axis0, c0), (&rims[0], meridian[0]))?);
+            for k in 0..meridian.len() - 1 {
+                ring.push(segment(
+                    model,
+                    (&rims[k], meridian[k]),
+                    (&rims[k + 1], meridian[k + 1]),
+                )?);
+            }
+            rims[rims.len() - 1].clone()
+        }
+    };
+    ring.push(segment(
         model,
         (&v_rim1, meridian[meridian.len() - 1]),
         (&v_axis1, top),
-    )?;
-    let axis_edge = segment(model, (&v_axis1, top), (&v_axis0, c0))?;
-    let wire = ogeom_algo::make_wire(model, &[bottom, side, top_edge, axis_edge], tol)?.shape;
+    )?);
+    ring.push(segment(model, (&v_axis1, top), (&v_axis0, c0))?);
+    let wire = ogeom_algo::make_wire(model, &ring, tol)?.shape;
     // Framed from a point inside the profile: a plane's own origin is
     // where its face is read when it carries no trims.
     let inside = c0
         + z * (heights[heights.len() - 1] * 0.5)
-        + x * (circles
+        + x * (stack
+            .circles
             .iter()
             .map(|c| c.radius())
             .fold(f64::INFINITY, f64::min)
@@ -448,8 +529,7 @@ fn coaxial_circles_loft(
         location: c0,
         direction: Direction::new(z, tol)?,
     };
-    let built = ogeom_algo::make_revolution(model, &face, axis, core::f64::consts::TAU, tol)?;
-    Ok(Some(built))
+    ogeom_algo::make_revolution(model, &face, axis, core::f64::consts::TAU, tol)
 }
 
 /// A loft through sections of one edge count, every vertex a corner: one

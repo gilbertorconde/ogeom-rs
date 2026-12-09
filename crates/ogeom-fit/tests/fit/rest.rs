@@ -428,32 +428,34 @@ fn plane_grouping_scan(mesh: &Triangulation) -> usize {
     planes.len()
 }
 
-/// The least of three timings of `f`.
-fn least_of_three(mut f: impl FnMut()) -> f64 {
-    (0..3)
-        .map(|_| {
-            let started = ogeom_core::clock::Instant::now();
-            f();
-            started.elapsed().as_secs_f64()
-        })
+/// The least of five processor-time readings of `f`, each on one thread.
+fn least_of_five(mut f: impl FnMut()) -> f64 {
+    (0..5)
+        .map(|_| crate::cpu_time::cpu_time(&mut f).1.as_secs_f64())
         .fold(f64::INFINITY, f64::min)
 }
 
 /// Half a million triangles, every point of the ball on the hull, within a
 /// few plane-grouping scans over the same mesh. Both are timed in the same
-/// build on the same machine, so the bound holds in an unoptimised test
-/// build and on a loaded runner alike. The rests take 7 to 9 such scans
-/// (best of three, in both the test and the release profile); the bound
-/// leaves room for load without letting a twofold slowdown through.
+/// build, in processor time on one thread, so neither the build profile
+/// nor other work on the machine moves the ratio. A scan is timed eight
+/// times over and divided, so its reading is as long as the rests' and a
+/// jitter of a few milliseconds weighs as little in both. The rests take
+/// 7 to 9 such scans (best of five); the bound leaves room for that spread
+/// without letting a twofold slowdown through.
 #[test]
 #[ignore = "heavy: a timing over half a million triangles"]
 fn a_half_million_triangle_ball_on_a_block_rests_within_a_few_plane_scans() {
     let mesh = ball_on_block(512);
     let mut rests = Vec::new();
-    let took = least_of_three(|| rests = resting_faces(&mesh, T).unwrap());
+    let took = least_of_five(|| rests = resting_faces(&mesh, T).unwrap());
     check_ball_on_block(&rests, 1e-4);
     let mut planes = 0;
-    let scan = least_of_three(|| planes = plane_grouping_scan(&mesh));
+    let scan = least_of_five(|| {
+        for _ in 0..SCANS_PER_READING {
+            planes = plane_grouping_scan(&mesh);
+        }
+    }) / f64::from(SCANS_PER_READING);
     assert!(planes > 0);
     eprintln!(
         "rests {took:.3} s, scan {scan:.3} s, ratio {:.2}",
@@ -468,3 +470,6 @@ fn a_half_million_triangle_ball_on_a_block_rests_within_a_few_plane_scans() {
 /// How many plane-grouping scans the rests of the half-million-triangle
 /// ball may take.
 const RESTS_PER_SCAN: f64 = 14.0;
+
+/// How many plane-grouping scans one timed reading of the scan runs.
+const SCANS_PER_READING: u32 = 8;

@@ -3,6 +3,7 @@
 
 mod between_samples;
 mod draft;
+mod draft_tangent;
 mod filling_n;
 mod frames_match_pipe;
 mod middle;
@@ -16,8 +17,14 @@ mod placed_spine;
 mod prism_until;
 mod reversed_section;
 mod shape;
+mod shell_past_rounds;
 mod sweep;
 mod sweep_history;
+mod text_faces;
 mod thick_both_sides;
+mod thick_cone;
 mod thick_sheet;
+mod twice_rounded;
+mod unfold;
+mod vanishing;
 mod wire2d;

@@ -11,6 +11,247 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-08
+
+A minor release that breaks the API: public structs gain fields, so struct literals that name every field stop compiling; the native format gains a record older readers refuse; and a ruled loft through coaxial circles gives a different solid. The migration steps are in the first entry below. Text embossed or debossed on planar, cylindrical and conical faces fuses and cuts in a fraction of a second where it took seconds to a minute, and the self-intersection check proves wrapped slabs apart without measuring them. A box rounded in two calls, its bottom loop past half the uprights' radius, now rounds and then shells and offsets. Rounding every edge of a fused part skips the fuse's seams, and a shell thicker than a convex round's radius builds. New: threads on cones, threads with unlike flanks and rounded roots, a smooth loft with end conditions, draft carried along tangent faces, rounded and face-vanishing offsets, sheet-metal unfolding, small-edge healing, feature finding by size, the Hausdorff distance between shapes, colours on single assembly occurrences, 3MF roles, volumes and textures, and IGES colours, levels and groups.
+
+- **Breaking: what to change when moving from 0.23** (#1606, #1610, #1611, #1581, #1635).
+  - `ogeom_io::threemf::Object` gains the public fields `role`, `volumes` (#1606) and `texture` (#1611). A struct literal that names every field no longer compiles: end it with `..Object::new(&mesh)`, or build it with `Object::new` and set the fields.
+  - `ogeom_offset::ThreadForm` gains the public fields `far_flank_angle` and `root_radius` (#1610). End a struct literal with `..ThreadForm::metric(pitch)`, or set `far_flank_angle: None, root_radius: 0.0` for the old form.
+  - `ogeom_doc::Instance` and `ogeom_doc::Occurrence` each gain a public `colour` (#1635). Add `colour: None` to a struct literal; `Document::add_instance` and `add_instance_at` are unchanged.
+  - The native format gains an `instance-colour` record (#1635), written only where an instance has a colour. Files without instance colours read in 0.23 as before; a 0.23 reader refuses a file that has one with "unknown record `instance-colour`". Readers and writers that exchange files need 0.24 on both sides, or leave instance colours unset.
+  - A ruled `make_loft_solid` through coaxial circles builds exact walls (#1581): two circles give the skinned loft's cone or cylinder, and three or more give the revolution of the meridian, its faces in a different order (the upper run first). Code that picks faces of such a loft by index should find them by surface or by the loft's history instead. Circles started at different angles or wound against each other keep the ruled B-spline.
+  - Results that change without an API change: `make_thick_sheet` builds a cone face's side walls as rational B-splines of degree 6 along the edge (#1593); the arc join of `make_thick_solid_with` and `make_thick_solid_sided` no longer rounds edges where faces meet tangentially (#1632); `offset_shape`, `make_thick_solid` and `make_thick_solid_with` build planar solids where faces vanish instead of refusing (#1631); `read_3mf` reads composites and multi-properties it used to pass over with a warning (#1606); and a round whose ball rests on an edge is fitted on new stations, within the same tolerance (#902).
+
+- **Changed: a blend build marches each surface section once across all the booleans it runs** (#1658).
+  - The routes a build tries cut and fuse the same solid many times, and a route tried after another asked many of the same sections again. A boolean kept the sections its own attempts asked, but dropped them when it returned.
+  - `BlendRequest::build` and `build_checked` now share one store of sections across their booleans. The new `ogeom::boolean::sharing_sections` does the same for any run of booleans on one thread.
+  - The answers are unchanged: a section is stored under everything it is a function of, to the bit, and the intersector keeps nothing between calls.
+
+- **Fixed: a box rounded in two requests could not be shelled or offset** (#1652).
+  - Upright edges rounded at R, then the bottom loop at r in a later call: `make_thick_solid` and `offset_shape` refused with "the moved faces meet along nothing circular where a circle was".
+  - There the bottom round meets the earlier round's torus tangentially along a circle. The moved pair still touches along that circle's parallel, but no transversal intersection reports a tangent contact. The offset now finds that circle from the edge's own points carried onto the moved supports, and checks it on both.
+
+- **Fixed: rounding every edge of a fused part refused on the fuse's seams** (#1651).
+  - An L bracket fused from two boxes keeps split faces where the boxes share a plane, and "round all edges" refused with "the edge's faces are tangent; there is no corner".
+  - `BlendRequest` now skips an edge between two faces of one shell on one surface facing one way: it has no corner. A request of nothing but such edges hands the solid back unchanged. Edges of a chain under a law are kept, since the law reads the chain whole.
+
+- **Fixed: a later round over a loop of earlier rounds refused past half their radius** (#1650).
+  - A box's upright edges rounded at R, then its bottom loop rounded at r in a second call, refused for every r above R/2 (r4 then 2.5, r10 then 6).
+  - Over each earlier round's arc, the ball sweeps a torus whose tube is wider than its spine once r > R/2. The band the ball rolls stays on the tube's outer side, clear of where the torus folds over itself, so it is now built. A rim whose band would reach the fold is still handed on.
+  - r equal to R (the torus shrunk to a sphere) is still refused.
+
+- **Fixed: a shell or inward offset thicker than a convex round's radius was refused** (#1649).
+  - `make_thick_solid` and `offset_shape` refused with "the offset consumes the cylinder's radius" wherever the wall was at least as thick as a round: a 1 mm bottom round under a 1.5 mm wall, a box with every edge rounded and shelled thicker than the rounds.
+  - Moved inward past its radius, a convex round's parallel body is the sharp edge's. The cavity (or the offset) is now built from the solid with those rounds taken away, and a shell's walls keep the rounds on the outside.
+
+- **Added: unfolding a bent sheet to its flat pattern** (#1636).
+  - `unfold_sheet(model, solid, fixed_face, k_factor, tol)` lays a sheet of planar flanges and cylindrical bends, of one thickness, flat about a planar face of it. Each bend is straightened at its neutral radius `r + k t`, and the flat solid stands the thickness on the pattern in the fixed face's plane.
+  - `Unfolded` gives the flat solid, the thickness, and each bend's angle, inner radius and two tangent lines on the pattern.
+  - Refused by name: a face that is neither a plane nor a cylinder on the sheet's side, a bend with no coaxial face a thickness across, bends meeting with no flange between, an edge across a bend other than a square cut or a line along it, and a pattern that overlaps itself.
+
+- **Added: colours on one occurrence in an assembly** (#1635).
+  - `Instance::colour` and `Document::set_instance_colour(assembly, index, colour)` colour one use of a product over the product's own colours. `Occurrence::colour` is the deepest instance colour on the occurrence's path, and `Document::resolved_occurrence_colour` resolves a sub-shape's colour in one occurrence.
+  - STEP writes an instance colour as a context-dependent overriding style over each item of the parts under the instance, in the context of the instance's representation relationship, and reads it back onto the instance. An overriding style whose context names several usages goes on the last of them.
+  - The native format keeps instance colours.
+  - `Instance` and `Occurrence` each gain a field, so code building them by struct literal needs it added.
+
+- **Added: a variable-radius round over one arc of a closed crease** (#1634).
+  - A radius law given for one arc of a crease that closes through other edges (one arc of a cut drum's rim, one arc of a boss's junction with a plate) used to be refused with "closes through". It now rounds that arc.
+  - The law stands over the arc, and the march runs on round the rest of the loop on a monotone return leg, so the band trimmed to the arc meets both faces tangent along its rails.
+  - Refused by name: an arc that spans none or all of its loop.
+
+- **Added: the largest distance and the Hausdorff distance between shapes** (#1633).
+  - `deviation_between_shapes(model, a, b, precision, tol)` returns each directed largest distance (from a point of one boundary to the other's) with its point, its foot and the bound left on it, and the Hausdorff distance.
+  - Distances are measured exactly at each point. The search splits the faces' (or edges') cells by an upper bound on each cell until the largest distance is known to within the precision, or `DEVIATION_EVALUATIONS` points have been measured.
+
+- **Added: a rounded (arc-join) offset of a closed solid** (#1632).
+  - `offset_shape_with(model, solid, offset, join, tol)` takes a `Join`. `Join::Intersection` is `offset_shape`. `Join::Arc` gives the rounded parallel body: grown, each convex edge is rounded by a cylinder of the offset's radius about the old edge and each corner by a ball; shrunk, the concave edges are rounded instead.
+  - Edges where faces meet tangentially are no longer rounded by the arc join, here or in `make_thick_solid_with` and `make_thick_solid_sided`: the moved faces still meet there.
+
+- **Added: offsets and shells of planar solids in which faces vanish** (#1631).
+  - `offset_shape`, `make_thick_solid` and `make_thick_solid_with` (intersection join) refused with "the offset runs the solid's faces through each other and collapses it" wherever a wall or step was thinner than the offset. On a solid of planar faces they now build the parallel body without those faces.
+  - Each face's slab, bounded at each edge by the plane through it and the line where the moved planes meet, is cut from the solid (inward), joined to it (outward), or kept within it (a shell). A thin upright vanishes from an inward offset and stays solid in a shell, and a solid joined by a thin neck comes apart into two.
+  - History deletes each vanished face.
+  - Still refused by name: curved faces in the same situation, the arc join, and a face whose own outline closes on itself under the offset (a notch narrower than twice an outward offset).
+
+- **Added: a rounded thread root on a conical (tapered) face** (#1629).
+  - `make_thread` refused `ThreadForm::root_radius > 0` on a cone. It now cuts it, so tapered pipe threads with rounded roots can be built.
+  - On a cone the section's heights are read square to the axis and sheared along the taper, so each root arc is built as the exact sheared conic: a rational quadratic elliptical arc, tangent to the floor and to both flanks.
+  - A Whitworth-form thread on a 1:16 taper removes the closed-form volume to 1e-6, and the edges between its root and flanks are smooth.
+
+- **Fixed: a convex and a concave round meeting at a vertex beside a concave edge left sharp were refused (#1625).**
+  - Rounding a block's vertical edge and one of its feet on a plate, the other foot left sharp, was refused: "a convex and a concave round beside a sharp edge close only where an edge the request leaves sharp is convex". The corner now closes on the same patch as beside a convex sharp edge: the convex round's rail ends on the sharp edge, the concave round's on the sharp edge's line carried past the vertex, and one patch closes the opening between the two strips' ends, the sharp edge staying sharp up to the vertex. Both request orders give the same solid.
+  - Where the planar engine does not build such a request, the request check no longer names the sharp edge's convexity; it names what does not fit.
+
+- **Added: `FaceCurvatureProbe::counts`** (#1621).
+  - It reports how many readings a probe has made, and how many needed a global projection or a full test of the face's trim.
+  - The two curvature-probe cost tests assert their property by those counts instead of by a processor-time ratio, which load on the machine moved past its bound.
+
+- **Fixed: a face blend a hair wider than the round already on a leaning drum's or frustum's rim was refused, the old round "cannot be taken off" (#1612).**
+  - `remove_faces` took a whole ring out of the cap and the wall and asked whether they meet again where the round sat by testing one point of the rim circle against the round's world-aligned bounding box. On an axis leaning off the world axes the sharp circle leaves that box, so the round was taken for a bore wall to drop, and the cap lost its outer boundary. The meeting is now also accepted where every ring edge of both neighbours opens toward it: a point a short way from the ring edge toward the curve lies off the face. A bore beside a plate's tapered end, whose top and base meet just past the end, is still dropped.
+
+- **Added: `write_3mf` writes textures** (#1611).
+  - `Object::texture` takes a PNG image, how it tiles along each axis and each triangle's corner coordinates; the package gets the image part, the model part's relationship to it and a texture group, which the reader samples back texel for texel.
+  - `Object` gains a public field, so a struct literal that names every field needs it; `..Object::new(&mesh)` keeps working.
+
+- **Added: threads with asymmetric flanks and rounded roots** (#1610).
+  - `ThreadForm::far_flank_angle` leans the flank on the far side unlike the near one, for buttress forms.
+  - `ThreadForm::root_radius` rounds the groove's floor into each flank with a tangent arc; where the two arcs take the whole floor they are one arc, as a Whitworth root.
+  - `ThreadForm` gains two public fields, so a struct literal that names every field needs them; `..ThreadForm::metric(pitch)` keeps working.
+
+- **Added: rounds, chamfers, holes and bosses found by size** (#1609).
+  - `find_rounds`, `find_chamfers` and `find_holes` read a solid and return its features no larger than a bound, each as the face set `remove_faces` takes, with its radius, width or diameter.
+
+- **Added: the IGES writer writes colours, levels and groups, and can write solids as faces** (#1608).
+  - Each part's colour goes out as a colour definition (314), a layer named `level N` as that level, and any other layer as a group (402 form 7); the reader reads them back.
+  - `write_iges_with` with `IgesOptions::with_solids_as_faces` writes each solid as its trimmed faces (144) for readers without the manifold solid entities.
+
+- **Added: `fix_small_edges`, collapsing edges shorter than a caller's length** (#1607).
+  - Every edge shorter than the length goes and its two vertices become one. The vertex kept stays where it stood and widens to own the curves that ended at the one it absorbs, up to a caller's maximum tolerance. No geometry moves.
+  - An edge whose collapse would need a wider tolerance, or would leave a wire of fewer than three edges (a small face, for `fix_small_faces`), stays and is reported in `SmallEdges::left`. A closed edge is never collapsed. A shape that checked valid and would not after the collapse is refused.
+
+- **Added: 3MF roles and volumes written; composites and multi-properties read** (#1606).
+  - `threemf::Object` gains `role` and `volumes`. `write_3mf` writes them to the configuration part `Metadata/model.config`, each volume by its first and last triangle with its name and role, so a part with a modifier, a support blocker or a negative volume reads back with its roles. Volumes that are not runs of the triangles in order covering all of them are refused.
+  - `read_3mf` reads a composite material as its base materials' colours mixed by its values, and multi-properties as their topmost colour or texture layer, where it passed both over with a warning.
+
+- **Added: tapered threads on conical faces** (#1605).
+  - `make_thread` cuts a thread on a conical face as well as a cylindrical one: a tapered pipe thread, external or internal, either hand, multi-start, with run-out and chamfer as on a cylinder. The groove runs a conical helix that keeps it on the cone, its floor parallel to the cone and its depth and widths read square to the axis, as the pipe-thread standards state them.
+  - A thread on any other face is refused naming both accepted kinds; a shaft's groove is checked against the axis where the face is narrowest.
+
+- **Added: start and end conditions on the smooth loft** (#1604).
+  - `make_loft_surface_with_ends` and `make_loft_solid_with_ends` take `LoftEnds`: at the first and the last section the skin may leave or arrive square to the section's plane (`LoftEnd::Normal`) or along a vector (`LoftEnd::Direction`), with a magnitude relative to the loft's length. Each column of the skin is interpolated with that end derivative, so the sections stay exact and the derivative across them is the asked vector at every point of the end section.
+  - A direction lying in its section's plane, a non-planar section held square, and a magnitude that is not positive are refused by name.
+
+- **Added: draft carried along tangent edges** (#1603).
+  - `apply_draft_with` takes `DraftOptions`; with tangent propagation (the default) a picked wall drafts together with every face it reaches across tangent edges, so the rounds between drafted walls turn into cones with them. Planar faces square to the pull stop the walk.
+  - `tangent_faces` and `tangent_faces_with` return the faces of a solid reached from a selection across edges where the two faces meet tangent.
+  - `apply_draft` refuses by name a selection that leaves a face undrafted beside a drafted face it meets tangent, where it failed before with a vertex mismatch from the rebuild.
+
+- **Changed: the self-intersection check proves faces on planes, cylinders and cones, and curves drawn on them, apart by hulls instead of measuring them** (#1600).
+  - `check_self_intersection` measures a pair of faces only where the hulls of their pieces do not prove them farther apart than the confusion tolerance. A curve drawn on a surface was held by the box of the whole surface, and a cylinder or cone face had no hull, so every pair holding one was measured. A curve drawn on a plane, cylinder or cone is now held by its pcurve's chart rectangle carried onto the surface, and a cylinder or cone face by its own, both halved where that does not settle the pair. The answers are the same: a pair is left unmeasured only where every point of one is proven farther than the tolerance from every point of the other.
+  - `make_thick_sheet` checks its solid this way, and the check measures none of a wrapped slab's pairs. Fourteen slabs wrapped on a drum of radius 20 thicken in 0.41 s of processor time instead of 21.2 s (0.18 s instead of 2.7 s on the clock), and on a cone in 0.59 s instead of 27.1 s (0.21 s instead of 3.8 s).
+
+- **Fixed: the seated slab path reads the general fuse's vertex junctions from the edges it gathers** (#1599).
+  - Each edge of a face is read once, a seam too, and the wires of holes left out of the arrangement and a face's slits are left out, as the general fuse gathers them.
+  - A face is recorded as modified or copied only where a merged junction's spread cannot change the answer, and a face that would be copied with a corner near a slab corner on an edge tolerant past a hundred confusions is left to the general boolean, where a junction from the paves could stand.
+
+- **Faster: `fuse_seated` and `cut_seated` with text holding an "o", or set close on a cylinder** (#1595).
+  - A slab on a face whose outline is one closed edge (an "o", a clamped spline closing on its own start) went through the general boolean. That edge is now cut at its middle, as the general boolean cuts it, on the face round the piece and on the slab's wall alike.
+  - Slabs whose boxes overlap (neighbouring letters a fraction of a millimetre apart) went through the general boolean too. Two slabs on one surface are now kept apart by their walls' boxes, a box per span of each wall.
+  - A face with a corner at a vertex wider than ten confusions is now recorded as modified, as the general boolean records it.
+  - Three words embossed or debossed on a box's top or on a cylinder now take 0.14 to 0.18 s rather than 5 to 7 s, with the general boolean's result and history.
+
+- **Changed: `make_thick_sheet` builds the side walls of a cone face as the exact sweep along the cone's normal** (#1593).
+  - A wall over a curved free edge of a cone face was a cubic B-spline fitted to the rulings, which on a cone matched the normal sweep only at its samples.
+  - It is now a rational B-spline, linear across, built in closed form from a curve drawn on the cone through the edge's chart curve: every ruling is the cone's normal segment at the curve's point, to rounding. The curve's distance from the edge is recorded in the wall's tolerance, as the fit's was.
+  - Walls on other faces are built as before. Thickened cone pieces keep their volumes and pass `check`; the walls are of degree 6 along the edge.
+
+- **Faster: `fuse_seated` and `cut_seated` with letters wrapped on a cone** (#1593).
+  - Slabs standing about 0.1 apart, as the letters of wrapped text do, went through the general boolean: the boxes of their long walls, and of a slab against its neighbours' outlines on the rest of the wall, overlapped. Walls' Bezier pieces are now halved where their boxes come near, and a neighbour's outline proven apart with its slab is not read again. Fourteen wrapped letters on a cone from radius 20 to 14 now emboss in about 0.44 s and deboss in about 0.53 s of processor time, against about 45 s and 52 s for the general boolean across its threads, to the same result and history.
+
+- **Faster: `fuse_seated` and `cut_seated` with slabs on a cone** (#1593).
+  - A slab thickened from a piece of a cone's wall went through the general boolean, its walls fitted. Its walls are now the exact sweeps along the cone's normal, which the seated path proves from their B-spline coefficients, and the slabs are fused or cut by taking out the faces they cover.
+  - Fourteen wrapped slabs on a cone from radius 25 to 15 now fuse and cut with the general boolean's result and history without its intersections.
+
+- **Faster: `fuse_seated` and `cut_seated` with slabs thickened from pieces of a cylindrical face** (#1589).
+  - Text wrapped on a cylinder and embossed or debossed went through the general fuse or cut. Fourteen slabs on a drum of radius 20 took 2.0 s to fuse and 2.7 s to cut.
+  - A slab whose base is the exact copy of a piece of a cylindrical face, whose walls are its base's edges swept along the radius, and which no other face of the solid comes near, is now fused or cut as a slab on a planar face is. The result and its history are those the general boolean gives, and those fourteen slabs fuse or cut in under 0.1 s.
+  - Slabs on a cone still go through the general boolean.
+
+- **Faster: `cut_seated` with slabs sunk from pieces of a planar face** (#1588).
+  - Slabs made by copying pieces of a planar face of a solid and thickening them inward went through the general cut. Fourteen slabs sunk into a box's top took 3.7 s.
+  - A slab whose top is the exact copy of a face of the solid (same plane faced the same way, same edges), whose walls are its top's edges swept along the face's normal into the solid, and which no other face of the solid comes near, is now cut by taking out the face and the top and turning the floor and walls to face out. The result and its history are those the general cut gives, and those fourteen slabs cut in 0.22 s.
+  - A slab deeper than the solid beside it, touching another face, or on a curved face still goes through the general cut.
+
+- **Fixed: a geodesic sheet stops mid-face on a smooth spline with "the chart degenerates"** (#1581).
+  - A step cut to end on a knot line started the next one on that line, and the spline was read there on the side the geodesic was leaving. Its second derivatives jump across the line, so the step's error grew with its own length and no step was short enough. A geodesic reading within the crossing slack of a knot line now reads the surface on the side it heads into. On the ruled spline between two coaxial circles, the geodesic sheet now lands where the frustum's own development does.
+  - Where steps still cannot meet the accuracy, the refusal says so instead of calling the chart degenerate. A pole is still refused by name.
+
+- **Fixed: a ruled `make_loft_solid` between coaxial circles gives a B-spline wall, not the cone** (#1581).
+  - Where each ruled wall between neighbouring coaxial circles lies on the surface its meridian segment sweeps (sampled, to within a confusion), the walls are built exact: a cone between circles of different radii, a cylinder between equal ones, a planar annulus between two in one plane. Two circles give the solid the skinned loft builds through them, surfaces, seam and history alike; more give the revolution of the meridian through their rims.
+  - Circles started at different angles or wound against each other twist the wall off the cone, and keep the ruled B-spline.
+  - A loft of placed circle edges, two sections, now reads each circle where its edge places it.
+  - `SheetMethod::Parallels` and `SheetPlacement::x_direction` say plainly that only the direction's part along the parallel is used, and that level text wants a direction along the parallel measured against the axis.
+
+- **Fixed: a path dropped onto a drum across its seam left a sliver edge where it met the seam** (#1578).
+  - A path that crosses the seam exactly at one of its own corners was cut a hair before the seam line instead of at the corner. The hair became an edge about 5e-7 long between two vertices at one point, and the region on either side of the seam did not join into one face.
+  - The path is now cut at the corner. Its two sides of the seam share one vertex, and a sheet thickened from those pieces has no wall a hair wide, so its self-check no longer measures pairs of walls that nearly touch.
+  - Raising edges' tolerances to cover their pcurves (`state_pcurve_gaps_of`, and with it `make_thick_sheet`) measures the edges side by side. The tolerances are the same to the bit at any thread count.
+  - Thickening the pieces of fourteen 40-gons wrapped across a drum's seam took 0.56 s and now takes 0.17 s.
+
+- **Faster: `fuse_seated` with slabs thickened from pieces of a planar face** (#1578).
+  - Slabs made by copying pieces of a planar face of a solid and thickening them outward went through the general fuse. Fourteen slabs on a box's top took 8.8 s.
+  - A slab whose bottom is the exact copy of a face of the solid (same plane faced the other way, same edges), whose walls are its bottom's edges swept along the face's normal, and which no other face of the solid comes near, is now fused by taking out the face and the bottom and joining the walls to the faces beside it. The result and its history are those the general fuse gives, and those fourteen slabs fuse in 0.26 s.
+  - Anything else, slabs on curved faces included, still goes through the general fuse.
+
+- **Faster: a point's distance to a curved face whose surface's nearest point lies off the face** (#902).
+  - `PointDistance::nearest` seeks the face's local nearest points from samples inside its trim, and tested the trim, a projection onto the whole surface, at every one. It now tests it only at points nearer than the best candidate already held, nearest first, and stops at the first inside the trim. Every distance and point is the same to the bit.
+  - A blend between a leaning drum and the block under it, over a slightly smaller round already on the foot, took 55 s and now takes 33 s.
+
+- **Fixed: a rolling ball resting on an edge was refused, or built off its balls, where the edge runs on tangent into the next; and where its sweep folds over itself, it was built with the fold inside or refused in other words** (#902).
+  - Where the ball rests on a line running on tangent into an arc, its centre turns its curvature at once at the joint. The run's fit, smooth across the joint, stood up to 1e-5 off the exact balls there, or the round was refused as a ball rolling past a vertex. The run now gives each joint of the edges it rests on a station of its own, breaks its fits there, and reads them against the exact balls midway between stations: a pin beside a plate's edge ending in a half-disc is rounded within 1.4e-6 of its balls. Every run that rests on an edge is fitted on these stations, so its surface differs from before within the same tolerance.
+  - Just past where the contact leaves its face over an edge, the ball's centre can turn tighter than its radius, and the envelope of the balls folds back over itself. A pin close to a plate's edge was built valid with the fold inside (3e-5 off the exact balls), or refused as "builds no round of this kind here". The run now reads `r k·d` along its balls and refuses by name where it reaches 1: "the rolling ball's sweep folds over itself where it rests on an edge".
+
+## [0.23.6] - 2026-12-07
+
+A patch release with no API break; `SheetMethod` is `non_exhaustive`, so its new variant is additive. A sheet can now be laid along a surface of revolution's parallels, so text wrapped round a cone stays level. Splitting a face along many closed curves runs in near-linear time: fourteen letter outlines take 0.12 s, not 25 s. Rounds over several arcs of one closed crease, and some rounds over a crease already rounded at a nearby radius, now build. Several slow blends and band booleans are faster, with the same results.
+
+- **Faster: `split_face_with` along many closed curves** (#1578).
+  - Each curve was tested against every boundary span of every face it might cut. The faces it had already cut had all the earlier curves on their boundary, so the work grew with the square of the number of curves. Fourteen concave 40-gons, half of them holding a 12-gon, dropped onto a box's top took 25 s.
+  - A span of a curve is now tested only against boundary spans whose boxes meet its own. A crossing lies on both spans, so a pair whose boxes are apart has none. On a plane, a boundary edge whose box stands farther from the curve than it may reach is no longer measured. Each face's outline and each edge's samples are read once, not again for every curve.
+  - The pieces are the same to the bit, and that split now takes 0.12 s.
+
+- **Added: `SheetMethod::Parallels`, a sheet laid along a surface of revolution's parallels and meridians** (#1574).
+  - A `Geodesic` sheet on a cone is its development, so a straight line on the sheet is a geodesic: a line of text laid round a cone drifts towards the wide end on both sides of where it starts.
+  - The new method lands the sheet point `(x, y)` a length `y` along the meridian through the origin, then `x / r0` round the axis, `r0` the origin's distance from it. A line of constant `y` runs along a parallel and one of constant `x` along a meridian. Lengths along the origin's parallel and every meridian are kept; another parallel stretches by `r / r0`. The map is exact, so `flattening_error` is 0. On a cylinder it equals `Geodesic`.
+  - It works on cylinders, cones, spheres, tori, revolved curves, and trimmed or offset surfaces of those. `chart_point`, `chart_curve`, `chart_edges` and the inverse `sheet_point` work as for the other methods.
+  - `x_direction` only picks which way along the parallel `+x` runs: its part along the parallel is taken, and it is refused along the meridian. A surface not of revolution, an origin on the axis, and a sheet point past where the meridian meets the axis (a sphere's pole, a cone's apex) are refused by name.
+
+- **Fixed: rounds over several arcs of one closed crease, such as a drum's rim split by its seam or two arcs where two bores cross** (#1561).
+  - The march of any one arc of a closed crease runs the whole loop. A request naming several arcs of it built one such band per arc and cut each into the part in turn. Every band after the first stood within its fit of the first, so the boolean left slivers with nothing inside them, retried at every setting, and refused. The engine then rounded the loop another way, or refused it by name.
+  - Arcs on one closed crease are now one band, marched from the first arc, before any route marches a band per arc. The arcs need not close the loop themselves: one arc asked alone already rounds the whole loop.
+  - In paired runs, the two builds at once on two cores, a tilted drum's rim round went from 40 s to 15 s, and two arcs of a bore crossing, refused by name after 104 s, now round in 3 s. Over seeds 1 to 20 of the blend scorecard, six such cross-bores cases now build, no other case changes outcome, and the cases over 30 s went from 37 to 18.
+
+- **Faster: booleans that retry, such as a round's band applied to a part** (#1561).
+  - Where a boolean refuses, it runs again with other settings, some at the same tolerances as before. Each attempt computed every section between the two solids' surfaces from scratch, and marching a section against a long blend band takes seconds.
+  - A boolean's attempts now share the sections they compute, keyed by everything a section depends on (the two surfaces, their windows, the march's options and the tolerances) written out to the bit. A retry at new tolerances still computes its own. Results are unchanged.
+  - In paired runs, the cross-bores fillet that refuses by name went from 203 s to 149 s, and `blend_faces` over slanted drum rims from 96 s to 79 s and 72 s to 56 s.
+
+- **Faster: `blend_faces` on leaning drums and pipe-and-branch creases** (#1560).
+  - Before a round between two faces is built, every other face of the solid is checked against the rolling ball at each station of its run. That took a point-to-face distance at every station, and on a B-spline face each one projected from 64 seed points, asking for each whether it lies inside the face. On the slow cases this check took 74 to 81% of the time.
+  - A face's distance changes no faster than the ball's centre moves. So a station whose clearance, read from the last station measured less the distance between their centres, already clears the ball is not measured. Every station the check decides on is decided the same way, and over seeds 1 to 20 of the stress tool's blend scenarios, an exact measurement at every station so skipped (448290 of them) agreed it was clear.
+  - A face's distance now asks which of its seed points lie inside the face once, not at every point it measures. The answers are the same to the bit.
+  - In paired runs, the two builds at once on one core's two threads, a leaning drum's round went from 22.5 s to 7.5 s, 19.1 s to 5.9 s and 30.8 s to 11.2 s, and a pipe-and-branch round from 32.0 s to 17.3 s, with the same outcomes.
+
+- **Faster: rounds whose band boolean marches closed sections, such as a slanted drum's rim** (#1560).
+  - A closed section is fitted by least squares with its join held smooth. That join ties the first unknown to the last few, so the system was solved as a dense matrix, at a cost of the unknowns cubed. On a long band this solve took most of a round's time.
+  - The solve now follows the matrix's band and the few rows its join fills in. It runs the same arithmetic in the same order and skips only products with a zero factor, so every fitted curve is the same to the bit.
+  - In paired runs, the two builds at once on two cores, `blend_faces` over slanted drum rims went from 582 s to 59 s, 662 s to 105 s, 509 s to 167 s and 269 s to 79 s, with the same outcomes.
+
+- **Fixed: booleans refuse with a cone's v parameter a millionth past its height** (#1556).
+  - A section that ends on a cone's rim has its image in the cone's chart fitted through samples. At the end, that image could land about 1e-6 past the cone's height, inside the section's own tolerance but outside the cone's domain. Rebuilding the face then refused with `domain error: v parameter ... outside [0, h]`.
+  - An image end that lies past a bounded edge of the chart, by no more than the piece's tolerance in space, now ends on that edge. An end further out is refused as before.
+
+- **Faster: band booleans whose band edge runs tangent to a face** (#1505).
+  - Where a section of two surfaces runs along a tangency, the boolean solves for the point where they touch from many of its samples. Each solve's damped line search measures many trial points and steps onto few, and it measured the Jacobian, five more surface evaluations, at every trial point.
+  - The touch solve now measures the Jacobian only at the points it steps onto. It is the same iteration on the same values, so every touch it finds is the same to the bit.
+
+- **Fixed: removing a round whose corner stands a hair off one of the curves it closes on, such as a leaning drum's foot round** (#902).
+  - Removing a round extends the faces beside it to the corner they meet at. The corner is found on each curve within a thousand confusion distances of it, but the new edge along a curve was built from the corner vertex at its own tolerance. Where the corner stood 1.7e-7 off a seam against a vertex tolerance of 1e-7, the edge was refused and the round stayed.
+  - The corner vertex is now widened to cover the gap measured to each curve it is built on.
+  - A ball a hair wider than such a round, which removes the round and rounds the bare corner, now builds where it was refused by name.
+
+- **Fixed: `blend_faces` refusing a ball wider than an older round between the two faces, such as a leaning drum's foot rounded again a little wider** (#902).
+  - A ball wider than the old round rolls over it as over any other face. Where the ball is only a little wider, its lines of contact run close along the round's, and the band's boolean could fail to close: the case was refused without a name after about 160 s.
+  - Where rolling over the round refuses, the round is now removed, the corner closed, and the bare corner rounded instead, as a ball a hair wider already was. Where the ball rolls supported all the way, the closing of a corner by a ball contains its closing by any smaller ball, so the two agree. Rounds that built before are unchanged.
+  - Over seeds 1 to 20 of the blend scorecard, the leaning drum case and a rim round refused by name now build, and no case leaves ok.
+
+- **Fixed: `fillet_faces` with a ball close to the radius of an older round on the crease, such as a pipe-and-branch tee or a leaning drum rounded again** (#902).
+  - The faces are cut back to the closed line the ball touches each on. With the ball's radius within about a thousandth of the old round's, that line runs within tolerance of the edge the round left, over most or all of its length, and never clearly crosses the face. Cutting the face along it found nothing to cut, and the round was refused without a name.
+  - Where that cut fails, the run of the face's boundary that lies on the line or behind it, within the ball's radius, is now replaced by the line itself, and an edge the line crosses is cut back at the crossing. The face kept is checked, and the area it loses must match the strip measured between the line and the boundary it replaces.
+  - Over seeds 1 to 20 of the blend scorecard, the seven such rounds refused without a name, and one refused by name, now build; no case leaves ok.
+
 ## [0.23.5] - 2026-12-06
 
 A patch release with no API break. Rounds and blends that a stress sweep found refusing now build: over a crease already rounded at a nearby radius, over a slanted drum's rim, along a drill seam on a rounded box, and three of the four pipe-and-branch tee crease rounds. Some slow rounds on fused oblique boxes and the face curvature probe are faster.
@@ -16184,7 +16425,9 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.6...v0.24.0
+[0.23.6]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.5...v0.23.6
 [0.23.5]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.4...v0.23.5
 [0.23.4]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.3...v0.23.4
 [0.23.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.2...v0.23.3

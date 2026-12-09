@@ -92,8 +92,53 @@ pub fn write_iges_reported(
     document: &ogeom_doc::Document,
     tol: Tolerances,
 ) -> OgeomResult<IgesExport> {
+    write_iges_with(document, IgesOptions::default(), tol)
+}
+
+/// How [`write_iges_with`] spells a document's bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct IgesOptions {
+    /// Write each solid as its faces, one trimmed surface (144) each,
+    /// rather than as a manifold solid B-rep object (186), for receivers
+    /// that read no solids. A reader sews the faces back into the solid.
+    pub solids_as_faces: bool,
+}
+
+impl IgesOptions {
+    /// These options writing solids as their faces where `on`.
+    #[must_use]
+    pub const fn with_solids_as_faces(self, on: bool) -> Self {
+        Self {
+            solids_as_faces: on,
+        }
+    }
+}
+
+/// Write a document as [`write_iges_reported`] does, under `options`.
+///
+/// Each body carries its colour and layers in its directory entry: the
+/// colour the document gives the body, or else its part's shape, as a
+/// colour definition (314, one per distinct colour, its components in
+/// percent) the entry's colour field points at; a layer named `level N`
+/// (the name the reader gives a level) as level `N`, several such through
+/// a definition-levels property (406, form 1); and any other layer as a
+/// group (402, form 7) of its bodies, labelled with the layer's name, cut
+/// to the label's eight columns.
+///
+/// # Errors
+///
+/// As [`write_iges_reported`].
+pub fn write_iges_with(
+    document: &ogeom_doc::Document,
+    options: IgesOptions,
+    tol: Tolerances,
+) -> OgeomResult<IgesExport> {
     let mut writer = Writer {
         model: document.model(),
+        attributes: FastMap::default(),
+        colours: FastMap::default(),
+        groups: Vec::new(),
         entities: Vec::new(),
         vertices: FastMap::default(),
         edges: FastMap::default(),
@@ -114,22 +159,32 @@ pub fn write_iges_reported(
         } else {
             crate::bodies::bodies_within(writer.model, shape, "IGES", true)?
         };
-        parts.push((product.name.clone(), bodies));
+        parts.push((product.name.clone(), shape.clone(), bodies));
     }
     if parts.is_empty() && document.construction().is_empty() {
         ogeom_bail!(Construction, "the document holds no part to write as IGES");
     }
-    for (label, bodies) in parts {
+    for (label, part, bodies) in parts {
         for solid in &bodies.solids {
-            writer.solid(solid, &label)?;
+            if options.solids_as_faces {
+                for face in explore(writer.model, solid, Filter::OfType(ShapeType::Face))? {
+                    writer.trimmed_surface(&face, &label)?;
+                    writer.attribute(document, &[&face, solid, &part])?;
+                }
+            } else {
+                writer.solid(solid, &label)?;
+                writer.attribute(document, &[solid, &part])?;
+            }
         }
         for shell in &bodies.shells {
             for face in writer.model.ordered_children_of(shell)? {
                 writer.trimmed_surface(&face, &label)?;
+                writer.attribute(document, &[&face, shell, &part])?;
             }
         }
         for face in &bodies.faces {
             writer.trimmed_surface(face, &label)?;
+            writer.attribute(document, &[face, &part])?;
         }
         for wire in &bodies.wires {
             writer.wireframe(wire, &label)?;
@@ -138,6 +193,7 @@ pub fn write_iges_reported(
             writer.free_point(vertex, &label)?;
         }
     }
+    writer.write_groups();
     let mut warnings = Vec::new();
     writer.construction_from = writer.entities.len();
     for item in document.construction() {
@@ -176,6 +232,15 @@ struct Pending {
 struct Writer<'a> {
     model: &'a ogeom_topo::Model,
     entities: Vec<Pending>,
+    /// The colour and level fields of an entity's directory entry, by
+    /// entity index, where they are not naught.
+    attributes: FastMap<usize, (i64, i64)>,
+    /// The colour definition (314) written for each colour, by its
+    /// components in hundredths of a percent.
+    colours: FastMap<[i64; 3], usize>,
+    /// The layers that are not levels, each with the bodies on it, in the
+    /// order first met.
+    groups: Vec<(String, Vec<usize>)>,
     /// Vertex index (1-based) in the current solid's 502, keyed by node
     /// *and position*: an instanced node placed twice is two vertices in the
     /// file, and keying by node alone would weld a prism's top to its bottom.
@@ -194,6 +259,112 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// Give the body just written (the last entity) the colour and layers
+    /// the document gives the first of `shapes` that has them: the body
+    /// itself, then what holds it.
+    fn attribute(&mut self, document: &ogeom_doc::Document, shapes: &[&Shape]) -> OgeomResult<()> {
+        let Some(body) = self.entities.len().checked_sub(1) else {
+            return Ok(());
+        };
+        let colour = shapes.iter().find_map(|s| document.colour_of(s));
+        let layers: Vec<String> = shapes
+            .iter()
+            .map(|s| document.layers_of(s))
+            .find(|l| !l.is_empty())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|id| document.layer(*id).map(|l| l.name.clone()))
+            .collect();
+        let colour_field = match colour {
+            None => 0,
+            Some(c) => {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "a percentage in hundredths"
+                )]
+                let key = [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 10_000.0).round() as i64);
+                let entity = match self.colours.get(&key) {
+                    Some(&e) => e,
+                    None => {
+                        #[allow(clippy::cast_precision_loss, reason = "at most 10 000")]
+                        let params = key
+                            .iter()
+                            .map(|k| fmt(*k as f64 / 100.0))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let e = self.push(Pending {
+                            kind: 314,
+                            form: 0,
+                            transform: None,
+                            independent: true,
+                            label: String::new(),
+                            params,
+                        });
+                        self.colours.insert(key, e);
+                        e
+                    }
+                };
+                -self.de(entity)
+            }
+        };
+        let mut levels = Vec::new();
+        for name in layers {
+            match name
+                .strip_prefix("level ")
+                .and_then(|n| n.trim().parse::<i64>().ok())
+                .filter(|n| *n > 0)
+            {
+                Some(level) => levels.push(level),
+                None => match self.groups.iter_mut().find(|(g, _)| *g == name) {
+                    Some((_, members)) => members.push(body),
+                    None => self.groups.push((name, vec![body])),
+                },
+            }
+        }
+        let level_field = match levels.as_slice() {
+            [] => 0,
+            [one] => *one,
+            several => {
+                let mut params = format!("{}", several.len());
+                for l in several {
+                    params.push_str(&format!(",{l}"));
+                }
+                let e = self.push(Pending {
+                    kind: 406,
+                    form: 1,
+                    transform: None,
+                    independent: true,
+                    label: String::new(),
+                    params,
+                });
+                -self.de(e)
+            }
+        };
+        if colour_field != 0 || level_field != 0 {
+            self.attributes.insert(body, (colour_field, level_field));
+        }
+        Ok(())
+    }
+
+    /// The layers that are not levels, each a group (402, form 7) of its
+    /// bodies.
+    fn write_groups(&mut self) {
+        for (name, members) in std::mem::take(&mut self.groups) {
+            let mut params = format!("{}", members.len());
+            for m in &members {
+                params.push_str(&format!(",{}", self.de(*m)));
+            }
+            self.push(Pending {
+                kind: 402,
+                form: 7,
+                transform: None,
+                independent: true,
+                label: name.chars().take(8).collect(),
+                params,
+            });
+        }
+    }
+
     fn push(&mut self, p: Pending) -> usize {
         self.entities.push(p);
         self.entities.len() - 1
@@ -1452,16 +1623,17 @@ impl Writer<'_> {
                 "00"
             };
             let status = format!("00{subordinate}{use_flag}00");
+            let (colour, level) = self.attributes.get(&i).copied().unwrap_or((0, 0));
             let line1 = format!(
                 "{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{status}",
-                e.kind, param_starts[i], 0, 0, 0, 0, transform_de, 0
+                e.kind, param_starts[i], 0, 0, level, 0, transform_de, 0
             );
             push_record(&mut s, &line1, 'D', d_seq);
             let line2 = format!(
                 "{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}",
                 e.kind,
                 0,
-                0,
+                colour,
                 param_lines[i].len(),
                 e.form,
                 "",

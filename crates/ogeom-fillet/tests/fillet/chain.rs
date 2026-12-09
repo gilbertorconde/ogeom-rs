@@ -5058,3 +5058,103 @@ fn a_ruling_whose_vertex_stands_off_its_line_rounds_on_its_line() {
         );
     }
 }
+
+/// The face of `solid` whose surface is a plane through `on` with normal
+/// along `normal`.
+fn plane_face(
+    model: &ogeom_topo::Model,
+    solid: &ogeom_topo::Shape,
+    on: Point,
+    normal: Vector,
+) -> ogeom_topo::Shape {
+    explore_unique(model, solid, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            let d = model.node(f).unwrap().data().as_face().unwrap();
+            matches!(
+                model.geometry().surface(d.surface),
+                Some(ogeom_geom::SurfaceGeometry::Plane(p))
+                    if p.plane().signed_distance_to(on).abs() < 1e-9
+                        && p.plane().normal().vector().cross(normal).magnitude() < 1e-9
+            )
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_wall_of_a_rounded_box_reaches_its_walls_and_rounds_and_nothing_else() {
+    let mut model = ogeom_topo::Model::new();
+    let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (20.0, 20.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let verticals: Vec<ogeom_topo::Shape> = explore_unique(&model, &block, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            let ends: Vec<Point> = explore_unique(&model, e, ShapeType::Vertex)
+                .unwrap()
+                .iter()
+                .map(|v| model.node(v).unwrap().data().as_vertex().unwrap().point)
+                .collect();
+            (ends[0].x - ends[1].x).abs() < 1e-9 && (ends[0].y - ends[1].y).abs() < 1e-9
+        })
+        .collect();
+    let solid = ogeom_fillet::BlendRequest::new()
+        .round(verticals, 3.0)
+        .build(&mut model, &block, T)
+        .unwrap()
+        .shape;
+    let wall = plane_face(
+        &model,
+        &solid,
+        Point::new(0.0, 10.0, 5.0),
+        Vector::new(1.0, 0.0, 0.0),
+    );
+    let chain = ogeom_fillet::tangent_faces(
+        &model,
+        &solid,
+        std::slice::from_ref(&wall),
+        ogeom_fillet::TANGENT_CHAIN_ANGLE,
+        T,
+    )
+    .unwrap();
+    assert_eq!(chain.len(), 8, "four walls and four rounds");
+    assert!(chain[0].is_same(&wall), "the seed comes first");
+    let tops = [Point::new(10.0, 10.0, 0.0), Point::new(10.0, 10.0, 10.0)];
+    for f in &chain {
+        for at in tops {
+            let cap = plane_face(&model, &solid, at, Vector::new(0.0, 0.0, 1.0));
+            assert!(!f.is_same(&cap), "a cap meets the walls at a right angle");
+        }
+    }
+    // A cap reaches nothing: every edge round it is a crease.
+    let top = plane_face(&model, &solid, tops[1], Vector::new(0.0, 0.0, 1.0));
+    let alone = ogeom_fillet::tangent_faces(
+        &model,
+        &solid,
+        std::slice::from_ref(&top),
+        ogeom_fillet::TANGENT_CHAIN_ANGLE,
+        T,
+    )
+    .unwrap();
+    assert_eq!(alone.len(), 1);
+    assert!(alone[0].is_same(&top));
+    // A refusal to cross the rounds stops the walk at the seed.
+    let walled = ogeom_fillet::tangent_faces_with(
+        &model,
+        &solid,
+        std::slice::from_ref(&wall),
+        ogeom_fillet::TANGENT_CHAIN_ANGLE,
+        &|f| {
+            let d = model.node(f).unwrap().data().as_face().unwrap();
+            matches!(
+                model.geometry().surface(d.surface),
+                Some(ogeom_geom::SurfaceGeometry::Plane(_))
+            )
+        },
+        T,
+    )
+    .unwrap();
+    assert_eq!(walled.len(), 1);
+}

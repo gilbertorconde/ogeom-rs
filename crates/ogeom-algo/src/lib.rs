@@ -21,6 +21,7 @@ pub mod check;
 pub mod classify;
 pub mod convert;
 pub mod derived;
+pub mod deviation;
 pub mod distance;
 pub mod extend;
 mod fill_n;
@@ -70,6 +71,8 @@ pub use build::{
 };
 pub use certify::{HalfSpaces, Uncertified, certify_face_within};
 pub use chart_cross::{ChartCrossing, chart_crossings};
+#[cfg(feature = "test-hooks")]
+pub use check::{CrossingWork, crossing_work_counted};
 pub use check::{
     Diagnosis, Problem, Severity, chart_breaks, check, check_kept, check_self_intersection,
     check_self_intersection_near, check_tessellation, inside_out_faces, inside_out_faces_kept,
@@ -87,6 +90,9 @@ pub use extend::{Extension, extend_face};
 pub use fill_n::{FillBoundary, FillSide, Filled, make_filling_n};
 // The blend engine's side of the filling: held inside a region, or fitted
 // once on a given net.
+pub use deviation::{
+    DEVIATION_EVALUATIONS, DirectedDeviation, ShapeDeviation, deviation_between_shapes,
+};
 #[doc(hidden)]
 pub use fill_n::{
     Region as FillRegion, make_filling_n_fixed, make_filling_n_region, make_filling_n_within,

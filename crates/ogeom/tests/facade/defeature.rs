@@ -151,6 +151,52 @@ fn removing_a_bores_wall_from_an_extruded_plate_makes_it_whole() {
     }
 }
 
+/// A bore half its radius from the thin end of a plate whose top slopes
+/// down toward that end, its wall removed. The top and base planes meet
+/// along a line 1.6 past the plate's end, which the bore's mouths face
+/// across the end, halfway there already past it: that line is not the
+/// edge the bore replaced, the mouths are dropped, and the plate comes
+/// back whole.
+#[test]
+fn removing_a_bore_near_a_tapered_plates_end_makes_it_whole() {
+    let mut model = Model::new();
+    let corners =
+        [(0.0, 0.0), (20.0, 0.0), (20.0, 0.6), (0.0, 8.0)].map(|(x, z)| Point::new(x, 0.0, z));
+    let outline = ogeom::algo::make_polygon(&mut model, &corners, true, T)
+        .unwrap()
+        .shape;
+    let surface = ogeom::geom::PlaneSurface::over(
+        ogeom::math::Plane::through(Point::ORIGIN, Direction::Y),
+        (-100.0, 100.0),
+        (-100.0, 100.0),
+    )
+    .unwrap();
+    let profile = ogeom::algo::make_face(&mut model, surface.into(), &[outline], T)
+        .unwrap()
+        .shape;
+    let plate = ogeom::algo::make_prism(&mut model, &profile, Vector::Y * 10.0, T)
+        .unwrap()
+        .shape;
+    let frame = Frame::new(Point::new(19.0, 5.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let drill = ogeom::algo::make_cylinder(&mut model, frame, 0.5, 12.0, T)
+        .unwrap()
+        .shape;
+    let drilled = ogeom::boolean::cut(&mut model, &plate, &drill, T)
+        .unwrap()
+        .shape;
+    let walls = faces_where(&model, &drilled, |s| {
+        matches!(s, SurfaceGeometry::Cylinder(_))
+    });
+    assert_eq!(walls.len(), 1, "one bore wall");
+
+    let built = ogeom::boolean::remove_faces(&mut model, &drilled, &walls, T).unwrap();
+
+    let diagnosis = ogeom::algo::check(&model, &built.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let healed = volume(&model, &built.shape);
+    assert!((healed - 860.0).abs() < 1e-6, "the plate, whole: {healed}");
+}
+
 /// A chamfer band removed: the band interrupts the top and side faces, whose
 /// planes re-intersect in the edge the chamfer replaced, and the end caps'
 /// edges extend to the recovered corners.

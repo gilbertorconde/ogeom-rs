@@ -47,7 +47,8 @@ pub(crate) mod xml;
 
 pub use cloud::{PointCloud, Scalar, XyzColumn, read_pts, read_xyz, write_xyz};
 pub use iges::{
-    IgesExport, IgesImport, IgesReport, read_iges, read_iges_file, write_iges, write_iges_reported,
+    IgesExport, IgesImport, IgesOptions, IgesReport, read_iges, read_iges_file, write_iges,
+    write_iges_reported, write_iges_with,
 };
 pub use mesh_formats::{
     ExportMesh, ImportedMesh, MeshColours, ObjImport, PlyImport, read_glb, read_gltf, read_obj,
@@ -57,6 +58,7 @@ pub use mesh_formats::{
 pub use step::{StepImport, StepReport, UntrimmedFace, WarningSummary, read_step, write_step};
 pub use stl::{Encoding, StlMesh, read, read_with_quantum, write};
 pub use threemf::{
-    ObjectRole, ObjectType, ThreeMfImport, ThreeMfObject, ThreeMfVolume, read_3mf, write_3mf,
+    ObjectRole, ObjectType, ThreeMfImport, ThreeMfObject, ThreeMfTexture, ThreeMfVolume, TileStyle,
+    read_3mf, write_3mf,
 };
 pub use vrml::read_vrml;

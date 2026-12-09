@@ -1,4 +1,0 @@
-- **Faster: rounds whose band boolean marches closed sections, such as a slanted drum's rim** (#1560).
-  - A closed section is fitted by least squares with its join held smooth. That join ties the first unknown to the last few, so the system was solved as a dense matrix, at a cost of the unknowns cubed. On a long band this solve took most of a round's time.
-  - The solve now follows the matrix's band and the few rows its join fills in. It runs the same arithmetic in the same order and skips only products with a zero factor, so every fitted curve is the same to the bit.
-  - In paired runs, the two builds at once on two cores, `blend_faces` over slanted drum rims went from 582 s to 59 s, 662 s to 105 s, 509 s to 167 s and 269 s to 79 s, with the same outcomes.

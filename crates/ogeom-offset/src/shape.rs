@@ -128,7 +128,20 @@ pub(crate) fn canonical_input(
 }
 
 /// Offset a solid by `offset`: positive grows it, negative shrinks it, and
-/// the topology is preserved one-for-one.
+/// the topology is preserved one-for-one where every face keeps a place in
+/// the offset.
+///
+/// Where a face has none (a wall or step thinner than the offset, a
+/// narrow part's faces moving past each other) on a solid of planar faces,
+/// the face vanishes: the offset is built from each face's slab (see the
+/// `vanishing` module), the narrow part is taken whole, a solid may come
+/// apart into several, and the history deletes each vanished face and
+/// takes each kept one to what is left of its moved copy.
+///
+/// Shrunk past a convex round's radius (a cylinder, torus or sphere that
+/// bulges out of the material), the round has no place in the offset: the
+/// offset is that of the solid with the round taken away and its edge left
+/// sharp, and the history deletes the round.
 ///
 /// # Errors
 ///
@@ -153,8 +166,215 @@ pub fn offset_shape(
         out.history = prefix.then(&out.history);
         return Ok(out);
     }
-    let built = rebuilt(model, solid, &|_| offset, &|_| None, tol)?;
-    right_side_out(model, built, tol)
+    match rebuilt(model, solid, &|_| offset, &|_| None, tol)
+        .and_then(|b| right_side_out(model, b, tol))
+    {
+        Err(refused @ ogeom_core::OgeomError::Construction(_)) => {
+            // Moved inward past a convex round's radius, the round has no
+            // place in the offset: the offset is the solid's without it,
+            // which runs this whole chain again on the sharp solid.
+            if offset < 0.0 {
+                let rounds = consumed_rounds(model, solid, &[], -offset, tol)?;
+                if !rounds.is_empty()
+                    && let Ok(sharp) = ogeom_bool::remove_faces(model, solid, &rounds, tol)
+                    && let Ok(mut out) = offset_shape(model, &sharp.shape, offset, tol)
+                {
+                    out.history = sharp.history.then(&out.history);
+                    return Ok(out);
+                }
+            }
+            // A face the offset leaves no room for: the slabs build the
+            // offset without it, on a solid of planar faces.
+            match crate::vanishing::offset_by_slabs(model, solid, offset, tol) {
+                Ok(Some(built)) => Ok(built),
+                _ => Err(refused),
+            }
+        }
+        done => done,
+    }
+}
+
+/// The convex rounds of `solid` a move of `reach` into its material
+/// consumes: its cylinders, tori (by their tubes) and spheres of radius
+/// no more than `reach` that bulge out of the material, but the faces of
+/// `skip`. The parallel body of a convex round moved in past its radius
+/// is the parallel body of the sharp edge it rounds: the round has no
+/// place in it.
+fn consumed_rounds(
+    model: &Model,
+    solid: &Shape,
+    skip: &[TShapeId],
+    reach: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Shape>> {
+    let mut out = Vec::new();
+    for face in explore_unique(model, solid, ShapeType::Face)? {
+        if skip.contains(&face.node()) {
+            continue;
+        }
+        let Some(NodeData::Face(data)) = model.node(&face).map(ogeom_topo::TShape::data) else {
+            continue;
+        };
+        let mut surface = model.geometry().surface(data.surface);
+        while let Some(SurfaceGeometry::Trimmed(t)) = surface {
+            surface = Some(t.basis());
+        }
+        let placement = face.transform(model.datums())?;
+        let scale = placement.scale_factor().abs();
+        let (at, normal) = ogeom_algo::face_normal(model, &face, tol)?;
+        // The centre of curvature the face bulges away from, and the
+        // radius about it.
+        let (centre, radius) = match surface {
+            Some(SurfaceGeometry::Cylinder(c)) => {
+                let frame = c.cylinder().frame();
+                let origin = placement.apply(frame.origin());
+                let axis = placement.apply_direction(frame.z(), tol)?.vector();
+                let q = at - origin;
+                (origin + axis * q.dot(axis), c.cylinder().radius() * scale)
+            }
+            Some(SurfaceGeometry::Sphere(sp)) => (
+                placement.apply(sp.sphere().centre()),
+                sp.sphere().radius() * scale,
+            ),
+            Some(SurfaceGeometry::Torus(t)) => {
+                let torus = t.torus();
+                let origin = placement.apply(torus.centre());
+                let axis = placement.apply_direction(torus.frame().z(), tol)?.vector();
+                let q = at - origin;
+                let flat = q - axis * q.dot(axis);
+                if flat.magnitude() <= tol.confusion() {
+                    continue;
+                }
+                let tube = origin + flat * (torus.major_radius() * scale / flat.magnitude());
+                (tube, torus.minor_radius() * scale)
+            }
+            _ => continue,
+        };
+        if radius <= reach + tol.confusion() && normal.dot(at - centre) > 0.0 {
+            out.push(face);
+        }
+    }
+    Ok(out)
+}
+
+/// `solid` hollowed as [`make_thick_solid_with`] hollows it, through the
+/// solid without the convex rounds a wall of `thickness` consumes: the
+/// cavity is that sharp solid's, and the walls are its shell taken in
+/// common with `solid`, so the outer skin keeps its rounds. `None` where
+/// no round is consumed or the rounds do not come away.
+fn shell_past_rounds(
+    model: &mut Model,
+    solid: &Shape,
+    removed: &[Shape],
+    thickness: f64,
+    join: Join,
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    let skip: Vec<TShapeId> = removed.iter().map(Shape::node).collect();
+    let rounds = consumed_rounds(model, solid, &skip, thickness, tol)?;
+    if rounds.is_empty() {
+        return Ok(None);
+    }
+    let Ok(sharp) = ogeom_bool::remove_faces(model, solid, &rounds, tol) else {
+        return Ok(None);
+    };
+    let mut openings = Vec::with_capacity(removed.len());
+    for face in removed {
+        match sharp.history.trace(face) {
+            [one] => openings.push(one.clone()),
+            _ => return Ok(None),
+        }
+    }
+    let shell = make_thick_solid_with(model, &sharp.shape, &openings, thickness, join, tol)?;
+    let mut result = ogeom_bool::common(model, solid, &shell.shape, tol)?;
+    for face in removed {
+        result.history.delete(face);
+    }
+    Ok(Some(result))
+}
+
+/// [`offset_shape`] with a choice of how the moved faces meet across an
+/// edge.
+///
+/// [`Join::Intersection`] is [`offset_shape`]: the moved faces run on to
+/// their meeting and corners stay sharp. [`Join::Arc`] gives the rounded
+/// parallel body, every point within `offset.abs()` of the solid (grown)
+/// or every point of it at least that far inside (shrunk): each edge
+/// convex on the side the faces move toward is rounded by a cylinder of
+/// that radius about the old edge (the exact round of its curve), and a
+/// ball closes each corner where several meet. Edges concave on that side,
+/// and edges where the faces meet tangentially, are the same under either
+/// join.
+///
+/// History: as [`offset_shape`]'s, then each rounded edge generates its
+/// round.
+///
+/// # Errors
+///
+/// As [`offset_shape`], and for [`Join::Arc`] if the rounding fails.
+pub fn offset_shape_with(
+    model: &mut Model,
+    solid: &Shape,
+    offset: f64,
+    join: Join,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let moved = offset_shape(model, solid, offset, tol)?;
+    if join != Join::Arc {
+        return Ok(moved);
+    }
+    let edges = growing_edges(model, &moved.shape, &[], offset > 0.0, tol)?;
+    if edges.is_empty() {
+        return Ok(moved);
+    }
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges, offset.abs())
+        .build(model, &moved.shape, tol)?;
+    Ok(Built::new(
+        rounded.shape,
+        moved.history.then(&rounded.history),
+    ))
+}
+
+/// The circle two moved supports still touch along where they met
+/// tangentially along `circle` over its parameters `range`: a band's torus
+/// and the round running into it share a circle of contact, and moved
+/// alike they share its parallel, which no transversal intersection
+/// reports. Three points of the edge carried to their feet on the first
+/// support fix it; the edge's own points, not the whole circle's, since a
+/// torus folded over itself (a spindle) holds nearer feet past the face.
+/// `None` unless the edge's span of it lies on both supports within the
+/// confusion.
+fn tangent_circle(
+    circle: &ogeom_math::Circle,
+    range: (f64, f64),
+    first: &SurfaceGeometry,
+    second: &SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_math::Circle>> {
+    let on = |c: &ogeom_math::Circle, angle: f64| {
+        let frame = c.frame();
+        frame.origin()
+            + (frame.x().vector() * angle.cos() + frame.y().vector() * angle.sin()) * c.radius()
+    };
+    let at = |i: u32, n: u32| range.0 + (range.1 - range.0) * f64::from(i) / f64::from(n);
+    let mut feet = [Point::ORIGIN; 3];
+    for (i, foot) in (0..3).zip(feet.iter_mut()) {
+        *foot = ogeom_geom::project_on_surface(first, on(circle, at(i, 2)), 17, tol)?.point;
+    }
+    let Ok(moved) = ogeom_math::Circle::through(feet[0], feet[1], feet[2], tol) else {
+        return Ok(None);
+    };
+    // The moved circle in the old one's frame, so the edge's angles carry.
+    for i in 0..=8 {
+        let p = ogeom_geom::project_on_surface(first, on(circle, at(i, 8)), 17, tol)?.point;
+        if moved.distance_to(p) > tol.confusion()
+            || ogeom_geom::project_on_surface(second, p, 17, tol)?.distance > tol.confusion()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(moved))
 }
 
 /// The offset solid, unless the offset ran its faces through each other.
@@ -369,6 +589,14 @@ fn chosen_faces(
 /// constant-thickness wall has there, which is correct rather than a
 /// defect.
 ///
+/// On a solid of planar faces, a wall or step thinner than `thickness`
+/// leaves no cavity behind it and stays solid, the cavity built without
+/// the faces it has no room for, as [`offset_shape`] builds an offset.
+///
+/// A wall at least as thick as a convex round's radius leaves the round
+/// no place in the cavity: the cavity is that of the solid with the round
+/// taken away, its corner sharp, while the outer skin keeps the round.
+///
 /// # Errors
 ///
 /// As [`offset_shape`], and additionally if `thickness` is not a usable
@@ -452,8 +680,30 @@ pub fn make_thick_solid_with(
             },
             &|_| None,
             tol,
-        )?;
-        let moved = right_side_out(model, moved, tol)?;
+        )
+        .and_then(|moved| right_side_out(model, moved, tol));
+        let moved = match moved {
+            Err(refused @ ogeom_core::OgeomError::Construction(_)) => {
+                // A wall at least as thick as a convex round: the cavity of
+                // the solid without it, the walls in common with the solid.
+                if !outward_walls
+                    && let Ok(Some(built)) =
+                        shell_past_rounds(model, solid, removed, reach, join, tol)
+                {
+                    return Ok(built);
+                }
+                // A wall or step thinner than the shell: the kept faces'
+                // slabs build the walls, solid where the cavity vanishes.
+                if join == Join::Intersection
+                    && let Ok(Some(built)) =
+                        crate::vanishing::thick_by_slabs(model, solid, removed, thickness, tol)
+                {
+                    return Ok(built);
+                }
+                return Err(refused);
+            }
+            moved => moved?,
+        };
         // The arc join rounds the moved copy about every edge between two
         // moved faces that is convex on the growing side: a ball of the
         // wall's thickness touching both moved walls stands on the old edge.
@@ -506,8 +756,17 @@ pub fn make_thick_solid_with(
     // keeps the tangencies intact), and each opening is drilled back out by
     // extruding its opening image through where the wall now stands.
     let displaced = if outward_walls { reach } else { -reach };
-    let moved = rebuilt(model, solid, &|_| displaced, &|_| None, tol)?;
-    let moved = right_side_out(model, moved, tol)?;
+    let moved = rebuilt(model, solid, &|_| displaced, &|_| None, tol)
+        .and_then(|moved| right_side_out(model, moved, tol));
+    let moved = match moved {
+        Err(refused @ ogeom_core::OgeomError::Construction(_)) if !outward_walls => {
+            return match shell_past_rounds(model, solid, removed, reach, join, tol) {
+                Ok(Some(built)) => Ok(built),
+                _ => Err(refused),
+            };
+        }
+        moved => moved?,
+    };
     let opening_normal = |model: &Model, face: &Shape| -> OgeomResult<Vector> {
         let Some(NodeData::Face(data)) = model.node(face).map(ogeom_topo::TShape::data) else {
             ogeom_bail!(Construction, "face node holds no face data");
@@ -1440,7 +1699,17 @@ pub(crate) fn rebuilt(
                         best = Some((candidate, score));
                     }
                 }
-                let Some((candidate, _)) = best else {
+                let best = match best {
+                    Some((found, _)) => Some(found),
+                    None => tangent_circle(
+                        &circle,
+                        range,
+                        &prepared[sides[0]].surface,
+                        &prepared[sides[1]].surface,
+                        tol,
+                    )?,
+                };
+                let Some(candidate) = best else {
                     ogeom_bail!(
                         Construction,
                         "the moved faces meet along nothing circular where a \
@@ -2619,6 +2888,23 @@ fn growing_edges(
         let mut n1 = placed.normal_at(u, v, tol)?.vector();
         if f1.orientation() == Orientation::Reversed {
             n1 = -n1;
+        }
+        // Faces meeting tangentially need no round: the moved faces still
+        // meet there without a gap.
+        if let Some(NodeData::Face(other)) = model.node(f2).map(ogeom_topo::TShape::data)
+            && let Some(surface) = model.geometry().surface(other.surface)
+        {
+            let placed = surface
+                .clone()
+                .transformed(&f2.transform(model.datums())?, tol)?;
+            let (u, v) = ogeom_algo::project_on_surface(&placed, p, 16, tol)?.parameters;
+            let mut n2 = placed.normal_at(u, v, tol)?.vector();
+            if f2.orientation() == Orientation::Reversed {
+                n2 = -n2;
+            }
+            if n1.angle(n2, tol)? <= ogeom_fillet::TANGENT_CHAIN_ANGLE {
+                continue;
+            }
         }
         // Which side of the first face's plane the other face lies: its
         // mesh point standing furthest off that plane says.

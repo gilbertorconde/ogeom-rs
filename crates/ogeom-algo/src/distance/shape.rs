@@ -188,6 +188,25 @@ impl Target {
         answers.into_iter().collect()
     }
 
+    /// The closest point of the shape to `p`, unsigned, at any distance.
+    pub(crate) fn closest_unsigned(
+        &self,
+        model: &Model,
+        p: Point,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<Closest<ShapeFeature>>> {
+        let options = DistanceOptions {
+            signed: false,
+            ..DistanceOptions::default()
+        };
+        self.closest(model, p, None, &options, tol)
+    }
+
+    /// The shape's vertices, edges and faces, placed.
+    pub(crate) const fn elements(&self) -> &PointDistance {
+        &self.elements
+    }
+
     /// The box of every element, widened by the confusion distance; `None`
     /// for a shape with none.
     pub fn extent(&self) -> Option<Aabb> {

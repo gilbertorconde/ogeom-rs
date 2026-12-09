@@ -147,10 +147,12 @@ pub(crate) fn round(
                 Ok(run) => run,
                 // A ball that would pass a vertex of the edge it rests on, or
                 // leave that edge at its end, takes a vertex for a seat, which
-                // is refused by name (ADR 0001, section 13, question 8).
+                // is refused by name (ADR 0001, section 13, question 8); so
+                // is a sweep that folds over itself on the edge.
                 Err(
                     why @ (super::seats::NotSeated::PastAVertex
-                    | super::seats::NotSeated::OffTheEdge),
+                    | super::seats::NotSeated::OffTheEdge
+                    | super::seats::NotSeated::FoldsOver),
                 ) => ogeom_core::ogeom_bail!(Construction, "{}", why.name()),
                 // A seat change not built here is handed back.
                 Err(_) => return Ok(None),
@@ -867,12 +869,24 @@ fn rim(
         feet[k] = foot;
     }
     // Nearer the axis than its radius, the ball's centre folds the torus
-    // over itself (a spindle). As far as its radius, the torus closes on
-    // the axis at one point (a horn), which the band between the contacts,
-    // on the far side of the centre from the axis, stays clear of: a turn
-    // as tight as the round (a corner's wall of twice its radius).
+    // over itself (a spindle), its tube crossing the axis on the side of
+    // the centre facing it. The band between the contacts is the shorter
+    // arc of the ball's section from one foot to the other; where that arc
+    // turns away from the axis (a convex rim's, whose feet lie on the far
+    // side of the centre or level with it) the band stays on the tube's
+    // outer side, clear of the fold.
     if ball.0 < radius - tol.confusion() {
-        return Ok(None);
+        let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+        let (a, b) = (
+            (feet[0].0 - ball.0, feet[0].1 - ball.1),
+            (feet[1].0 - ball.0, feet[1].1 - ball.1),
+        );
+        let turn = cross(a, b);
+        let axis = (-1.0, 0.0);
+        let holds_axis = cross(a, axis) * turn >= 0.0 && cross(axis, b) * turn >= 0.0;
+        if holds_axis {
+            return Ok(None);
+        }
     }
     // Each face holds its contact ring: nothing else of a plane face stands
     // between the rim and the ring, and nothing else of a wall between the
