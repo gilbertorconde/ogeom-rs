@@ -219,6 +219,47 @@ pub fn offset_shape_with(
     ))
 }
 
+/// The circle two moved supports still touch along where they met
+/// tangentially along `circle` over its parameters `range`: a band's torus
+/// and the round running into it share a circle of contact, and moved
+/// alike they share its parallel, which no transversal intersection
+/// reports. Three points of the edge carried to their feet on the first
+/// support fix it; the edge's own points, not the whole circle's, since a
+/// torus folded over itself (a spindle) holds nearer feet past the face.
+/// `None` unless the edge's span of it lies on both supports within the
+/// confusion.
+fn tangent_circle(
+    circle: &ogeom_math::Circle,
+    range: (f64, f64),
+    first: &SurfaceGeometry,
+    second: &SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<Option<ogeom_math::Circle>> {
+    let on = |c: &ogeom_math::Circle, angle: f64| {
+        let frame = c.frame();
+        frame.origin()
+            + (frame.x().vector() * angle.cos() + frame.y().vector() * angle.sin()) * c.radius()
+    };
+    let at = |i: u32, n: u32| range.0 + (range.1 - range.0) * f64::from(i) / f64::from(n);
+    let mut feet = [Point::ORIGIN; 3];
+    for (i, foot) in (0..3).zip(feet.iter_mut()) {
+        *foot = ogeom_geom::project_on_surface(first, on(circle, at(i, 2)), 17, tol)?.point;
+    }
+    let Ok(moved) = ogeom_math::Circle::through(feet[0], feet[1], feet[2], tol) else {
+        return Ok(None);
+    };
+    // The moved circle in the old one's frame, so the edge's angles carry.
+    for i in 0..=8 {
+        let p = ogeom_geom::project_on_surface(first, on(circle, at(i, 8)), 17, tol)?.point;
+        if moved.distance_to(p) > tol.confusion()
+            || ogeom_geom::project_on_surface(second, p, 17, tol)?.distance > tol.confusion()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(moved))
+}
+
 /// The offset solid, unless the offset ran its faces through each other.
 ///
 /// Driven inward past half the solid's thickness, opposite faces cross and
@@ -1520,7 +1561,17 @@ pub(crate) fn rebuilt(
                         best = Some((candidate, score));
                     }
                 }
-                let Some((candidate, _)) = best else {
+                let best = match best {
+                    Some((found, _)) => Some(found),
+                    None => tangent_circle(
+                        &circle,
+                        range,
+                        &prepared[sides[0]].surface,
+                        &prepared[sides[1]].surface,
+                        tol,
+                    )?,
+                };
+                let Some(candidate) = best else {
                     ogeom_bail!(
                         Construction,
                         "the moved faces meet along nothing circular where a \
