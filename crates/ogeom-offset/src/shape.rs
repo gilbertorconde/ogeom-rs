@@ -716,22 +716,17 @@ pub fn make_thick_solid_with(
     }
     if !tangent_opening {
         let skip: Vec<TShapeId> = removed.iter().map(Shape::node).collect();
-        let moved = rebuilt(
-            model,
-            solid,
-            &|face| {
-                if skip.contains(&face.node()) {
-                    0.0
-                } else if outward_walls {
-                    reach
-                } else {
-                    -reach
-                }
-            },
-            &|_| None,
-            tol,
-        )
-        .and_then(|moved| right_side_out(model, moved, tol));
+        let amount_of = |face: &Shape| {
+            if skip.contains(&face.node()) {
+                0.0
+            } else if outward_walls {
+                reach
+            } else {
+                -reach
+            }
+        };
+        let moved = rebuilt(model, solid, &amount_of, &|_| None, tol)
+            .and_then(|moved| right_side_out(model, moved, tol));
         let moved = match moved {
             Err(refused @ ogeom_core::OgeomError::Construction(_)) => {
                 // A wall at least as thick as a convex round: the cavity of
@@ -750,7 +745,10 @@ pub fn make_thick_solid_with(
                 {
                     return Ok(built);
                 }
-                return Err(refused);
+                // Last, walls fitted on past their old sides, where two
+                // nearly tangent walls meet the opening (see
+                // [`Pass::Continued`]).
+                rebuilt_continued(model, solid, &amount_of, refused, tol)?
             }
             moved => moved?,
         };
@@ -1218,11 +1216,11 @@ pub(crate) fn rebuilt(
     instead_of: &dyn Fn(&Shape) -> Option<SurfaceGeometry>,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    match rebuilt_in(model, solid, amount_of, instead_of, false, tol) {
+    match rebuilt_in(model, solid, amount_of, instead_of, Pass::Exact, tol) {
         // A refusal is asked again reading nearly tangent meetings as a
         // fit leaves them; an answer the exact rebuild gives is its own.
         Err(refused @ ogeom_core::OgeomError::Construction(_)) => {
-            match rebuilt_in(model, solid, amount_of, instead_of, true, tol) {
+            match rebuilt_in(model, solid, amount_of, instead_of, Pass::NearTangent, tol) {
                 Err(ogeom_core::OgeomError::Construction(_)) => Err(refused),
                 other => other,
             }
@@ -1231,8 +1229,43 @@ pub(crate) fn rebuilt(
     }
 }
 
-/// [`rebuilt`], exactly, or with `near` reading the meetings a fit leaves
-/// only nearly tangent (a blend on its supports) as tangent ones are read:
+/// [`rebuilt`] with fitted walls run on past their old sides
+/// ([`Pass::Continued`]), for a shell whose rebuild and every other way to
+/// build it refused with `refused`. Where this fails too, in whatever way,
+/// `refused` stands; cancelling is still cancelling.
+fn rebuilt_continued(
+    model: &mut Model,
+    solid: &Shape,
+    amount_of: &dyn Fn(&Shape) -> f64,
+    refused: ogeom_core::OgeomError,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    match rebuilt_in(model, solid, amount_of, &|_| None, Pass::Continued, tol)
+        .and_then(|moved| right_side_out(model, moved, tol))
+    {
+        Err(ogeom_core::OgeomError::Cancelled) => Err(ogeom_core::OgeomError::Cancelled),
+        Err(_) => Err(refused),
+        built => built,
+    }
+}
+
+/// How a rebuild reads the moved supports; see [`rebuilt_in`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Every meeting as the supports give it.
+    Exact,
+    /// Meetings a fit leaves only nearly tangent read as tangent ones.
+    NearTangent,
+    /// A fitted wall continued past its sides where its fit there fails
+    /// (see [`crate::freeform::moved_free_form`]), and an edge the march of
+    /// its supports' meeting does not carry between its ends solved point
+    /// by point ([`solved_edge`]).
+    Continued,
+}
+
+/// [`rebuilt`], exactly, continued (see [`Pass::Continued`]), or with
+/// [`Pass::NearTangent`] reading the meetings a fit leaves only nearly
+/// tangent (a blend on its supports) as tangent ones are read:
 ///
 /// - a vertex's seats are read within its own tolerance where the strict
 ///   reach finds none;
@@ -1252,10 +1285,12 @@ fn rebuilt_in(
     solid: &Shape,
     amount_of: &dyn Fn(&Shape) -> f64,
     instead_of: &dyn Fn(&Shape) -> Option<SurfaceGeometry>,
-    near: bool,
+    pass: Pass,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     use ogeom_geom::Surface as _;
+    let near = pass == Pass::NearTangent;
+    let continued = pass == Pass::Continued;
     let faces = explore(model, solid, Filter::OfType(ShapeType::Face))?;
 
     // Move every surface.
@@ -1422,6 +1457,7 @@ fn rebuilt_in(
                         free_form,
                         (sign, amount),
                         grow,
+                        continued,
                         tol,
                     )?;
                     fit_deviation = deviation;
@@ -1790,8 +1826,39 @@ fn rebuilt_in(
             }
             _ => None,
         };
+        // In the continued pass a straight edge against a fitted support
+        // stays straight only where the line through its re-solved ends
+        // lies on both moved supports: a free-form wall moved off a plane
+        // meets the moved plane along a curve where the wall's normal turns
+        // along the old edge.
+        let bowed = continued
+            && matches!(curve, Curve::Line(_))
+            && sides
+                .iter()
+                .any(|&fi| matches!(prepared[fi].surface, SurfaceGeometry::BSpline(_)))
+            && {
+                let ends = edge_vertices(model, &forward)?.and_then(|(sv, ev)| {
+                    Some((
+                        new_vertices.get(&sv.node())?.1,
+                        new_vertices.get(&ev.node())?.1,
+                    ))
+                });
+                match ends {
+                    Some((a, b)) => {
+                        let mut worst = 0.0_f64;
+                        for i in 1..8 {
+                            let p = a + (b - a) * (f64::from(i) / 8.0);
+                            for &fi in &sides {
+                                worst = worst.max(support_distance(&prepared, fi, p, tol)?);
+                            }
+                        }
+                        worst > tol.confusion()
+                    }
+                    None => false,
+                }
+            };
         let built = match &curve {
-            Curve::Line(_) => {
+            Curve::Line(_) if !bowed => {
                 // A straight edge is the line through its own re-solved
                 // ends. That is true whether the supports were translated
                 // or turned (an offset leaves the direction alone and this
@@ -2023,7 +2090,7 @@ fn rebuilt_in(
                         };
                         sv.node() == ev.node()
                     };
-                    let built = if closed {
+                    if closed {
                         // A ring's one vertex is a corner the neighbours' seams
                         // start from, re-solved like any other: the marched
                         // section is re-seamed to begin there, so the ring and
@@ -2032,7 +2099,7 @@ fn rebuilt_in(
                         let Some((sv, _)) = edge_vertices(model, &forward)? else {
                             ogeom_bail!(Construction, "a ring has no vertex");
                         };
-                        match (new_vertices.get(&sv.node()).cloned(), &moved) {
+                        let built = match (new_vertices.get(&sv.node()).cloned(), &moved) {
                             (Some((v_at, p_at)), Curve::BSpline(spline)) => {
                                 let t = ogeom_algo::project_on_curve(&moved, p_at, 64, tol)?;
                                 let (lo, hi) = moved.domain();
@@ -2070,7 +2137,11 @@ fn rebuilt_in(
                                 let window = moved.domain();
                                 make_edge(model, moved, window, tol)?.shape
                             }
+                        };
+                        if slop > tol.confusion() {
+                            model.widen(&built, ogeom_core::Tolerance::new_in(slop, tol)?)?;
                         }
+                        built
                     } else {
                         let Some((sv, ev)) = edge_vertices(model, &forward)? else {
                             ogeom_bail!(Construction, "an edge has no vertices");
@@ -2081,15 +2152,66 @@ fn rebuilt_in(
                         ) else {
                             ogeom_bail!(Construction, "an edge end has no re-solved vertex");
                         };
-                        // The fitted section lands within its stated slop of the
-                        // re-solved ends; the vertices own that slop.
-                        if slop > tol.confusion() {
-                            for v in [&v_from, &v_to] {
-                                model.widen(v, ogeom_core::Tolerance::new_in(slop * 2.0, tol)?)?;
-                            }
-                        }
                         let ta = ogeom_algo::project_on_curve(&moved, p_from, 64, tol)?.parameter;
                         let tb = ogeom_algo::project_on_curve(&moved, p_to, 64, tol)?.parameter;
+                        // A march that does not run between the re-solved ends
+                        // (it stops where two nearly tangent supports' meeting
+                        // crosses another branch) is solved point by point.
+                        // Within a vertex's own tolerance, or twice the
+                        // section's slop it is widened by where the march is
+                        // kept.
+                        let reach = |v: &Shape| {
+                            model
+                                .node(v)
+                                .and_then(|n| n.data().tolerance())
+                                .map_or(tol.confusion(), |t| t.get())
+                                .max(slop * 2.0)
+                        };
+                        let missed = continued
+                            && !moved.is_periodic()
+                            && !moved.is_closed(tol)
+                            && (moved.point_at(ta, tol)?.distance(p_from) > reach(&v_from)
+                                || moved.point_at(tb, tol)?.distance(p_to) > reach(&v_to));
+                        let solved = if missed {
+                            solved_edge(
+                                &prepared,
+                                (&curve, range),
+                                (sides[0], sides[1]),
+                                (p_from, p_to),
+                                tol,
+                            )?
+                        } else {
+                            None
+                        };
+                        // The solved edge and its ends own how far it stands off
+                        // the supports and the re-solved ends; a kept march's
+                        // section lands within its stated slop of the re-solved
+                        // ends, and the vertices own that slop.
+                        let (moved, ta, tb, solved_miss, slop) = match solved {
+                            Some((solved, miss)) => {
+                                if miss > tol.confusion() {
+                                    for v in [&v_from, &v_to] {
+                                        model.widen(
+                                            v,
+                                            ogeom_core::Tolerance::new_in(miss * 2.0, tol)?,
+                                        )?;
+                                    }
+                                }
+                                let (t0, t1) = solved.domain();
+                                (solved, t0, t1, miss, 0.0)
+                            }
+                            None => {
+                                if slop > tol.confusion() {
+                                    for v in [&v_from, &v_to] {
+                                        model.widen(
+                                            v,
+                                            ogeom_core::Tolerance::new_in(slop * 2.0, tol)?,
+                                        )?;
+                                    }
+                                }
+                                (moved, ta, tb, 0.0, slop)
+                            }
+                        };
                         if (tb - ta).abs() <= tol.parametric() {
                             ogeom_bail!(Construction, "the offset collapses an edge");
                         }
@@ -2163,12 +2285,14 @@ fn rebuilt_in(
                                 (moved.reversed(), lo + hi - ta, lo + hi - tb)
                             }
                         };
-                        make_edge_between(model, moved, (ta, tb), &v_from, &v_to, tol)?.shape
-                    };
-                    if slop > tol.confusion() {
-                        model.widen(&built, ogeom_core::Tolerance::new_in(slop, tol)?)?;
+                        let built =
+                            make_edge_between(model, moved, (ta, tb), &v_from, &v_to, tol)?.shape;
+                        let own = solved_miss.max(slop);
+                        if own > tol.confusion() {
+                            model.widen(&built, ogeom_core::Tolerance::new_in(own, tol)?)?;
+                        }
+                        built
                     }
-                    built
                 }
             }
         };
@@ -3137,6 +3261,123 @@ fn near_tangent_edge(
         model.widen(&built, ogeom_core::Tolerance::new_in(slop, tol)?)?;
     }
     Ok(Some(built))
+}
+
+/// An edge between two moved supports solved point by point between its
+/// re-solved ends, where the marched meeting of the supports does not run
+/// between them: two faces that close to tangent along the edge meet the
+/// moved ones in branches that cross there, and the march stops at the
+/// crossing.
+///
+/// Each sample of the old edge, carried by a shift running evenly from one
+/// end's move to the other's, is polished by Newton onto both moved
+/// supports within the plane across the old edge there. Each Newton starts
+/// from the point solved before it, moved as the carried samples move, so
+/// the points follow one branch of the meeting from the first end; where
+/// the branches cross, a start from the carried sample alone may settle on
+/// the other one. A point that steps back along the old edge, or lands
+/// further from its neighbour than twice the carried samples' spacing, has
+/// left the branch. The polished points are fitted, and the fit is kept
+/// only where it stands off both supports, and off the ends, within the
+/// supports' own fit target and the share of the thinner move a nearly
+/// tangent meeting is allowed. `None` where any sample does not settle,
+/// leaves the branch, or the fit stands off further.
+fn solved_edge(
+    prepared: &[Prepared],
+    (curve, range): (&Curve, (f64, f64)),
+    (fa, fb): (usize, usize),
+    (p_from, p_to): (Point, Point),
+    tol: Tolerances,
+) -> OgeomResult<Option<(Curve, f64)>> {
+    const SAMPLES: u32 = 32;
+    const STEPS: usize = 16;
+    let (start, end) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
+    let (start_shift, end_shift) = (p_from - start, p_to - end);
+    // The signed distance off a moved support and its unit normal there.
+    use ogeom_geom::Surface as _;
+    let reading = |fi: usize, q: Point| -> OgeomResult<Option<(f64, Vector)>> {
+        let surface = &prepared[fi].surface;
+        let found = ogeom_algo::project_on_surface(surface, q, 32, tol)?;
+        let (u, v) = found.parameters;
+        let (du, dv) = surface.d1_at(u, v, tol)?;
+        let n = du.cross(dv);
+        let m = n.magnitude();
+        if m <= tol.confusion() {
+            return Ok(None);
+        }
+        let n = n / m;
+        Ok(Some(((q - surface.point_at(u, v, tol)?).dot(n), n)))
+    };
+    // Whether `q` follows `last` along the branch: ahead along the old
+    // edge, and no further than twice the carried samples' step.
+    let follows = |last: Point, q: Point, step: Vector, along: Vector| {
+        let moved = q - last;
+        moved.dot(along) > 0.0 && moved.magnitude() <= step.magnitude() * 2.0
+    };
+    let mut points = Vec::with_capacity(SAMPLES as usize + 1);
+    points.push(p_from);
+    let mut last_seed = p_from;
+    for i in 1..SAMPLES {
+        let f = f64::from(i) / f64::from(SAMPLES);
+        let t = (range.1 - range.0).mul_add(f, range.0);
+        let across = curve.d1_at(t, tol)?;
+        let m = across.magnitude();
+        if m <= tol.confusion() {
+            return Ok(None);
+        }
+        let across = across / m;
+        let seed = curve.point_at(t, tol)? + start_shift * (1.0 - f) + end_shift * f;
+        let last = points[points.len() - 1];
+        let step = seed - last_seed;
+        last_seed = seed;
+        let mut q = last + step;
+        let mut settled = false;
+        for _ in 0..STEPS {
+            let (Some((ra, na)), Some((rb, nb))) = (reading(fa, q)?, reading(fb, q)?) else {
+                return Ok(None);
+            };
+            let off = (q - seed).dot(across);
+            if ra.abs().max(rb.abs()).max(off.abs()) <= tol.confusion() * 0.1 {
+                settled = true;
+                break;
+            }
+            let Ok(newton) = solve_corner(&[na, nb, across], &[-ra, -rb, -off], tol) else {
+                return Ok(None);
+            };
+            q += newton;
+        }
+        if !settled || !follows(last, q, step, across) {
+            return Ok(None);
+        }
+        points.push(q);
+    }
+    let last = points[points.len() - 1];
+    if !follows(last, p_to, p_to - last_seed, curve.d1_at(range.1, tol)?) {
+        return Ok(None);
+    }
+    points.push(p_to);
+    let thinner = prepared[fa].amount.abs().min(prepared[fb].amount.abs());
+    let target = support_fit_target(tol).min(thinner * NEAR_TANGENT_SHARE);
+    let fitted = ogeom_geom::fit::fit_points(&points, 3, target * 0.1, tol)?;
+    let moved: Curve = fitted.curve.into();
+    let (t0, t1) = moved.domain();
+    let mut slop = fitted.error;
+    for i in 0..=2 * SAMPLES {
+        let t = (t1 - t0).mul_add(f64::from(i) / f64::from(2 * SAMPLES), t0);
+        let p = moved.point_at(t, tol)?;
+        for fi in [fa, fb] {
+            slop = slop.max(fitted.error + support_distance(prepared, fi, p, tol)?);
+        }
+    }
+    let gap = moved
+        .point_at(t0, tol)?
+        .distance(p_from)
+        .max(moved.point_at(t1, tol)?.distance(p_to));
+    let miss = gap.max(slop);
+    if miss > target {
+        return Ok(None);
+    }
+    Ok(Some((moved, miss)))
 }
 
 /// Refuse a re-solved corner that does not lie on every moved support it

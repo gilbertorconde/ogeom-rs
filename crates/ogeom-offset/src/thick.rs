@@ -1347,6 +1347,7 @@ fn moved_surface(
         face.window,
         distance,
         (target, bound),
+        false,
         tol,
     )
 }
@@ -1460,7 +1461,9 @@ pub(crate) fn folds_near(
 /// points it was not fitted to (the cell centres and edge middles) agree
 /// within `target`, or the finest net is reached and the closest fit
 /// stands against `bound`. `base` is the surface whose knots the fit may
-/// turn at. Returns the fit and its measured deviation.
+/// turn at; where `within_chart`, only at those within its chart (see
+/// [`chart_corners`]). Returns the fit and its measured deviation.
+#[allow(clippy::too_many_arguments, reason = "one fit's inputs")]
 pub(crate) fn fitted_parallel(
     own: &SurfaceGeometry,
     base: &SurfaceGeometry,
@@ -1468,10 +1471,11 @@ pub(crate) fn fitted_parallel(
     window: ((f64, f64), (f64, f64)),
     distance: f64,
     (target, bound): (f64, f64),
+    within_chart: bool,
     tol: Tolerances,
 ) -> OgeomResult<(SurfaceGeometry, bool, f64)> {
     let ((u0, u1), (v0, v1)) = window;
-    let corners = chart_corners(base, window);
+    let corners = chart_corners(base, window, within_chart);
 
     // A fit at the chart's own parameters, refined until the points it was
     // not fitted to (the cell centres and edge middles) agree too, or the
@@ -1577,16 +1581,27 @@ type Knots = Vec<(f64, usize)>;
 /// across which the moved points are only C0, each as a cubic fit's knot
 /// of full multiplicity. A point of the surface is as smooth as its basis
 /// is at a knot and its normal one order less, so the moved point is C0
-/// wherever the surface is C1 or less.
+/// wherever the surface is C1 or less. Where `within_chart`, a window
+/// reaching past a side the chart does not repeat across (a continuation's
+/// fit) takes no corner at that side: the chart stops there and does not
+/// turn.
 fn chart_corners(
     surface: &SurfaceGeometry,
     ((u0, u1), (v0, v1)): ((f64, f64), (f64, f64)),
+    within_chart: bool,
 ) -> (Knots, Knots) {
+    use ogeom_geom::Surface as _;
     let SurfaceGeometry::BSpline(b) = surface else {
         return (Vec::new(), Vec::new());
     };
-    let corners = |knots: &ogeom_math::KnotVector, (lo, hi): (f64, f64)| {
+    let corners = |knots: &ogeom_math::KnotVector, (lo, hi): (f64, f64), periodic: bool| {
         let degree = knots.degree();
+        let (lo, hi) = if periodic || !within_chart {
+            (lo, hi)
+        } else {
+            let (start, end) = knots.domain();
+            (lo.max(start), hi.min(end))
+        };
         knots
             .distinct()
             .into_iter()
@@ -1595,8 +1610,8 @@ fn chart_corners(
             .collect()
     };
     (
-        corners(b.u_knots(), (u0, u1)),
-        corners(b.v_knots(), (v0, v1)),
+        corners(b.u_knots(), (u0, u1), surface.is_periodic_u()),
+        corners(b.v_knots(), (v0, v1), surface.is_periodic_v()),
     )
 }
 
