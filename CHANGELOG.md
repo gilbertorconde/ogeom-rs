@@ -11,6 +11,87 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-10
+
+A patch release with no API break: `ogeom::core::progress::finished` is new, and nothing public changes shape. Rounds now build past half a drum's radius, on a ball's arcs meeting at its pole, over a loop of earlier rounds at their own radius, under a dome and off the model's axes, and blending every edge skips the edges with no corner. The rim where two balls meet chamfers. A solid with a round boss on a curved side, a rounded pipe tee and a torus cut through its axis now shell and offset, and a twisted loft's shell names its fold. Booleans keep a loose vertex's radius and no longer refuse where a face's chart holds a pole's ends apart. A cancelled operation returns `Cancelled`. The self-intersection and inside-out checks of a thickened sheet are faster, with the same answers.
+
+- **Results that change without an API change** (#1674, #1693, #1672).
+  - An operation whose progress watch is cancelled while it runs returns `Cancelled`, where a march could stop early and still return a section a few ulps off the whole one.
+  - A boolean keeps each input vertex at its place and radius. Before, a loose vertex whose curves stopped either side of it was merged about the centroid of their ends and widened on every boolean, even one far from it, so results now carry smaller vertex tolerances.
+  - An offset or shell that the exact rebuild refuses, and that another path then built (dropping its rounds, or a slab), may now take the nearly tangent answer instead.
+
+- **Fixed: a round about an axis refused where its ball runs within its radius of the axis**.
+  - Blending a drum's wall and top, or a cup's floor and wall, by a ball wider than half the radius now builds: the round is the part of a spindle torus between the two faces, which stays off the axis. It was refused as a torus crossing its own axis.
+  - A ball wider than the drum or the cup, whose arc between the faces does reach the axis, is still refused by that name.
+
+- **Fixed: a round closed into a tool refused off the model's axes**.
+  - A round applied as a tool by a boolean (a ball overhanging a face beside its crease) caps each end square to the edge where the end face is a plane at right angles to it. That test now reads the edge's direction from its own derivative. A direction taken from two nearby points carried rounding far above the angular tolerance wherever the edge did not run along an axis of the model, so the same part refused on a turned frame and built on the world frame.
+  - Rounding a rod's crease with a block's top by a ball wider than the rod now builds on any frame, by `BlendRequest` or `blend_faces`.
+
+- **Fixed: booleans on a face whose pcurves stop short of a loose pole** (#1695).
+  - Where a face's chart runs into a pole and the edges beside the pole's piece stop short of the pole's line by more than the chart's snap, though within the pole vertex's radius, the two ends beside the pole were welded together and the boolean was refused with "a face boundary strand dangles". The nearest end within its own reach now stands for each side of the pole's piece, and the two stay apart.
+
+- **Fixed: booleans refusing with "a face boundary strand dangles" where a face's chart holds two ends of one vertex apart.**
+  - Three valid inputs made every boolean touching one face refuse: a loose vertex on a cone's apex, whose two generators' ends were welded past the pole and left the pole's own piece hanging; a narrow cylinder, whose chart stretched two ends at one point in space too far apart to be welded; and a run of curveless edges round a loose corner of a plane, each read as a pole and so never welded.
+  - The pole's piece is kept between the two ends it joins, two ends are welded when they are one point in space whatever their distance in the chart, and a curveless edge is read as a pole only where the surface collapses along it: where the chart's whole row through it stands within the pole vertex's radius of the pole, or holds at most a sixteenth of the reach of the rows a sixteenth of the domain beside it, as a spline pole's scattered row does.
+
+- **Fixed: a loose vertex grew on every boolean, even one far from it, when the curves ending on it stopped either side of it.**
+  - Each curve end on the vertex was seeded as a junction of its own, and their overlapping balls were merged into one about their centroid, wider than the vertex and off it. A cube's corner widened to 5e-3 came out of a slot cut far from it at 7.1e-3, and grew again on the next cut.
+  - A boolean now seeds one junction per input vertex, at the vertex and with its radius, and a junction of its own for a curve end beyond its vertex's radius. It never merges two input vertices unless one stands within the other's claim: within its radius, or within the ball of a junction joined to it. Two operands' vertices whose balls overlap but hold neither centre stay two. A group stands on its vertex only where the vertex's ball holds every member; otherwise it is welded between them as before, still standing for the vertex, so merging again merges nothing more. A junction overlapping two vertices joins the one it overlaps deeper, whichever the merge meets first.
+  - An edge shorter than its vertices' gap from its curve's ends no longer gives both vertices to one end.
+
+- **Fixed: chamfering the rim where two balls meet** (#1685).
+  - A chamfer on the circle where two spheres meet in a convex crease, such as a lens's rim, was refused. Each leg now runs along its ball's great circle, and the bevel is the cone (a cylinder when the legs are equal) through the two contact rings. Symmetric and two-distance chamfers are supported; distance-and-angle chamfers and concave creases between spheres are still refused.
+
+- **Fixed: a torus cut through its axis (a pipe elbow) refused offsetting and shelling** (#1684). An edge whose moved faces no longer meet in a circle (a cap plane moved off the torus's axis cuts it in a quartic) is rebuilt as a general edge. The torus's tube seam is rebuilt along its row. An edge lying on the chart's seam line but used once by the face takes an ordinary pcurve. An elbow tube shelled from both ends, and a half torus shelled or offset inward, now build with their exact volumes.
+
+- **Fixed: rounding a solid with a dome rebuilds the dome closed at its pole** (#1675).
+  - Rounds that rebuild a solid's faces rebuilt a sphere's face walked both ways along its seam with one column for both walks, and so without its pole. Where the dome met its base at or below the sphere's equator the result failed its check and the request was refused; above it, the solid passed with a volume a little short.
+  - The seam now gets a column for each walk and the pole is closed again, so a block's edges round under a dome, and with the dome's junction in the same request.
+
+- **Fixed: an operation whose progress watch is cancelled while it runs returns `Cancelled`, never an answer cut short** (#1674).
+  - A march that met the cancel could end its part early and still answer, so `intersect_surfaces_within`, `branches`, `trace` and `trace_tangential` could return a section a few ulps off the whole one. They now return `Cancelled` whenever the watch was cancelled while they ran.
+  - Booleans and blend builds check the watch once more before handing back what they built, and a blend's fallback route passes a cancelled boolean on instead of declining.
+  - New `ogeom::core::progress::finished` turns a result into `Cancelled` when the active watch has been cancelled, for operations built on the kernel's own.
+
+- **Fixed: a solid with a fitted round that meets its neighbours only nearly tangent can be offset and shelled** (#1672).
+  - A tee of two pipes with its junction rounded refused an inward offset with "a vertex with no seat the rebuild can read cannot be re-solved". The round is a fit, and at its seam end the vertex stands farther off both faces than seats were read at, though within its own tolerance.
+  - Where the exact rebuild refuses, the offset asks again, reading nearly tangent meetings by one rule:
+    - a vertex's seats are read within its tolerance;
+    - two faces whose normals point the same way within a tangent chain's turn, and move by the same amount, move their shared corners and edges along their mean normal;
+    - a seam along a row of a fitted face is rebuilt on that row.
+  - What the moved faces leave between them is stated on the vertices and edges, and the offset refuses past a thousandth of the distance moved rather than widen tolerances to cover it.
+  - Normals turned against each other, as at a knife edge, are not read as nearly tangent.
+  - Anything the exact rebuild builds is built as before. A solid it refused that another path then built (dropping its rounds, or a slab) may now take this answer instead.
+
+- **Fixed: a solid with a round boss on a curved side can be shelled** (#1671).
+  - Where the moved side and the moved boss meet in a closed section, the rebuilt foot edge took whichever arc of the loop avoided the point where the section was first traced, sometimes the long way round, and the boolean refused with "a face boundary strand dangles". It now takes the arc the old edge ran along.
+
+- **Fixed: blending every edge refused on edges with no corner** (#1670).
+  - A blend request now skips, besides seams between coplanar faces, a degenerate edge (a sphere's pole), a face's own seam (a cylinder's seam line) and an edge whose two faces stay tangent along it from end to end (a slot's flat side running into its round end), when the request also names an edge with a corner. A tangent edge named alone still takes the blend it bounds larger.
+  - Chamfering every edge of a plate with holes, and rounding every edge of a slotted plate or a half ball, now build. An edge tangent only somewhere along it is still blended or refused as before.
+
+- **Fixed: a later round over a loop of earlier rounds refused at their own radius** (#1661).
+  - A box's upright edges rounded at R, then its bottom loop rounded at R in a second call, refused (r4 then r4, r2 then r2).
+  - Over each earlier round's arc the ball then touches the floor on the earlier round's axis, so the round there is an eighth of a sphere and its floor contact is one point. That arc is now cut by its section turned about the axis, after its straight neighbours in the loop are rounded alone, as each ends square where the arc begins.
+
+- **Fixed: rounds on the arcs of a ball cut into a box's corner refused** (#1655).
+  - Two of the three arcs are meridians of the ball's chart and meet at its pole. Each refused even alone, and with the pole's edge counted, their shared vertex looked like it had four edges.
+  - Where no route takes a request and an asked edge ends at a sphere's pole, the sphere's faces are now charted again with the poles and seam clear of their edges, and the routes are tried once more. Each arc, each pair and all three now round; arcs meeting across a convex turn take the union of their cuts, as elsewhere.
+
+- **Fixed: a shell or offset of a free-form face that folds between the curvature probes names the fold** (#1654).
+  - A square-to-circle loft whose circle starts a quarter turn and more from the square's first corner twists each side until its chart pinches to a point with no normal. Shelling it 0.5 thick was refused with "the offset of a free-form face did not fit within 0.00005; the closest fit was 0.49999 off", because the curvature probes stepped over the pinch.
+  - When the fit of a free-form face's parallel fails, a search from the probe nearest to folding now climbs the curvature. Where it finds the fold, the refusal says the offset reaches past the face's radius of curvature, and where. A fit that succeeds is unchanged.
+
+- **Faster: the self-intersection and inside-out checks of a thickened sheet** (#1593).
+  - `check_self_intersection` proves most pairs of faces apart by the hulls of their pieces, halving the pieces until the hulls part. Each face's hulls were made again for every pair it is in, and halved again too; they are now made once per face and shared by its pairs, halves and all. The pairs read the same hulls in the same order, so the answers are the same.
+  - Both checks draw each edge of the solid for every face it bounds, and the inside-out check draws each face more than once (as a mesh, as a trim and among the rings its probes cross). An edge's samples at a deflection read only the edge, so within one check each edge is now sampled once per deflection and its samples are shared. The drawings are the same to the bit.
+  - `make_thick_sheet` runs both checks on every solid it builds. On fourteen letters wrapped on a cone, its processor time falls by about a tenth (0.72 s to 0.64 s pinned to one core).
+
+- **Faster: telling whether a point lies on a spline face, in classification and the inside-out check** (#1593).
+  - A point asked against a face of a solid's boundary was projected onto the face's surface to see whether it lies within the face's tolerance. On a B-spline surface the projection's span boxes are now kept per face, and where the boxes of the control points every span reads hold the point farther than that tolerance, it is off the face without projecting: the surface's points lie in those boxes, so the projection would find it farther too. The answers are the same.
+  - `make_thick_sheet` probes every face of its solid this way. On fourteen letters wrapped on a cone, about 90% of these projections are now not made.
+
 ## [0.24.1] - 2026-12-09
 
 A patch release with no API break: `make_text_faces` is new, and nothing public changes shape. Text can be drawn as planar faces with a round pen, ready to emboss or engrave with a prism and a boolean, and spline products, degree elevation and Bezier splitting no longer slow down with the square of the knot count, and give the same values to the bit. A boolean cancelled inside `sharing_sections` no longer leaves a partial section for the later booleans of the sharing to take.
@@ -16445,7 +16526,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.2...HEAD
+[0.24.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.6...v0.24.0
 [0.23.6]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.5...v0.23.6

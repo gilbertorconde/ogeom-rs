@@ -1,3 +1,0 @@
-- **Fixed: rounding a solid with a dome rebuilds the dome closed at its pole** (#1675).
-  - Rounds that rebuild a solid's faces rebuilt a sphere's face walked both ways along its seam with one column for both walks, and so without its pole. Where the dome met its base at or below the sphere's equator the result failed its check and the request was refused; above it, the solid passed with a volume a little short.
-  - The seam now gets a column for each walk and the pole is closed again, so a block's edges round under a dome, and with the dome's junction in the same request.
