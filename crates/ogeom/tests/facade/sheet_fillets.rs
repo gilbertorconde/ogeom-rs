@@ -1446,6 +1446,59 @@ fn a_plane_and_a_quarter_tube_round_over_its_quarter_turn() {
     );
 }
 
+/// A cup: a disc floor of radius 3 inside the tube of [`tube_on_floor`],
+/// both facing in, and the circle where they meet.
+fn cup(model: &mut Model) -> (Shape, Shape) {
+    let (sheet, ring) = tube_on_floor(model);
+    let tube = face_where(model, &sheet, |s| matches!(s, SurfaceGeometry::Cylinder(_)));
+    let disc = make_face_with_pcurves(
+        model,
+        PlaneSurface::new(Plane::through(Point::ORIGIN, Direction::Z)).into(),
+        &[vec![ring.clone()]],
+        T,
+    )
+    .unwrap()
+    .shape;
+    assert!(face_normal(model, &disc, T).unwrap().1.z > 0.5);
+    (model.add_shell(&[disc, tube.reversed()]).unwrap(), ring)
+}
+
+/// A cup's inside corner rounded by a ball wider than half its radius: the
+/// ball's centre runs `3 - r` from the axis, within its radius of it, and
+/// the round is the spindle torus with that core, of which only the
+/// quarter from the floor to the wall is used, all of it off the axis. By
+/// Pappus that quarter is `2 pi r (pi/2 (3 - r) + r)`; the floor loses the
+/// annulus from `3 - r` to 3 and the wall its band `r` high.
+#[test]
+fn a_cup_rounds_past_half_its_radius_on_a_spindle_torus() {
+    for r in [2.0, 2.9] {
+        let mut model = Model::new();
+        let (cup, rim) = cup(&mut model);
+        let before = area(&model, &cup);
+        let rounded = fillet_sheet_edges(&mut model, &cup, &[rim], r, T)
+            .unwrap()
+            .shape;
+        usable(&model, &rounded);
+        let round = face_where(&model, &rounded, |s| matches!(s, SurfaceGeometry::Torus(_)));
+        let SurfaceGeometry::Torus(t) = surface_of(&model, &round) else {
+            unreachable!()
+        };
+        let torus = t.torus();
+        assert!((torus.minor_radius() - r).abs() < 1e-12, "the radius asked");
+        assert!((torus.major_radius() - (3.0 - r)).abs() < 1e-12);
+        let quarter = 2.0 * PI * r * (PI / 2.0 * (3.0 - r) + r);
+        let round_area = area(&model, &round);
+        assert!(
+            (round_area - quarter).abs() < 1e-9 * quarter,
+            "{round_area} against {quarter}"
+        );
+        let lost = PI * (9.0 - (3.0 - r) * (3.0 - r)) + 2.0 * PI * 3.0 * r;
+        let after = area(&model, &rounded);
+        let want = before - lost + quarter;
+        assert!((after - want).abs() < 1e-9 * want, "{after} against {want}");
+    }
+}
+
 /// What curved faces are still refused, each by name.
 #[test]
 fn curved_rounds_refuse_by_name() {
@@ -1464,28 +1517,13 @@ fn curved_rounds_refuse_by_name() {
     let said = refusal(fillet_sheet_edges(&mut model, &narrow, &[ring], 2.0, T));
     assert!(said.contains("within the strip"), "{said}");
 
-    // A cup: a disc floor inside the tube, both facing in. A ball of radius
-    // 2 inside the radius 3 has its centre 1 from the axis, so its round
-    // would be a torus crossing its own axis.
+    // A cup: a disc floor inside the tube, both facing in. A ball wider
+    // than the tube's radius 3 rounds with an arc reaching past the axis,
+    // so its round would be a torus crossing its own axis.
     let mut model = Model::new();
-    let (cup, rim) = {
-        let (sheet, ring) = tube_on_floor(&mut model);
-        let tube = face_where(&model, &sheet, |s| {
-            matches!(s, SurfaceGeometry::Cylinder(_))
-        });
-        let disc = make_face_with_pcurves(
-            &mut model,
-            PlaneSurface::new(Plane::through(Point::ORIGIN, Direction::Z)).into(),
-            &[vec![ring.clone()]],
-            T,
-        )
-        .unwrap()
-        .shape;
-        assert!(face_normal(&model, &disc, T).unwrap().1.z > 0.5);
-        (model.add_shell(&[disc, tube.reversed()]).unwrap(), ring)
-    };
+    let (cup, rim) = cup(&mut model);
     assert!(fillet_sheet_edges(&mut model, &cup, std::slice::from_ref(&rim), 1.0, T).is_ok());
-    let said = refusal(fillet_sheet_edges(&mut model, &cup, &[rim], 2.0, T));
+    let said = refusal(fillet_sheet_edges(&mut model, &cup, &[rim], 3.5, T));
     assert!(said.contains("crossing its own axis"), "{said}");
 
     // A ball too big for the inside of a cylinder it would roll in: a floor

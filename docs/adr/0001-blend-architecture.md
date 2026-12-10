@@ -6649,6 +6649,42 @@ single rounds, and more than that less what each pair can share: a round
 reaches the other arc's face only within the turn `asin(r / rho)` of its
 end, `rho` the section's least.
 
+### Amendment: a torus round whose ball's centre runs within its radius of the axis
+
+The closed-form seat between two faces of revolution (`sheet_curved`)
+refused a round whose ball's centre runs closer to the axis than the
+ball's radius, as a torus crossing its own axis. That is the condition for
+the whole torus to be a spindle, not for the round: the round uses only
+the short arc of the ball between its two contacts, and on a rim the
+quarter from the wall to the top stays the ball's centre's distance from
+the axis or more. A rim rounded at 0.6 of the drum's radius, a cup's inside
+corner at 2 in a radius of 3, were refused though a ball rolls there.
+
+**Rule.**
+
+- The seat is refused as a torus crossing its own axis only where the
+  arc between the contacts comes within confusion of the axis: an end of
+  it, or the point straight at the axis where the arc passes that
+  direction. The round is that arc turned about the axis, the part of a
+  spindle torus off the axis, as the corner band of amendment "M5d"'s
+  triangle already is.
+- A ball wider than the drum, or than the cup, still reaches the axis and
+  is refused by that name.
+
+**Oracle.** `tests/fillet/rim_past_half_radius.rs`: a drum of radius 2 and
+height 3 with its rim chamfered 0.3 down the wall and 0.4 across the top,
+blended between wall and top at 1.2, 1.5 and 1.9, on the world frame and
+on one turned off every axis, against Pappus: the drum less `2 pi (R - c)
+r^2 (1 - pi/4)`, `c = r (10 - 3 pi) / (3 (4 - pi))`, within 1e-9.
+`tests/facade/sheet_fillets.rs`: the cup of radius 3 rounded at 2 and 2.9
+inside, the round's quarter of the spindle torus `2 pi r (pi/2 (3 - r) +
+r)` by Pappus and the sheet's area changed by that less the floor's
+annulus and the wall's band, within 1e-9.
+
+**Blend scorecard, seeds 1 to 20.** The 5 `faceblend/rim` cases refused
+this way, all a chamfered rim blended at 0.55 to 0.6 of the drum's
+radius, build to the oracle.
+
 ## 12. Acceptance corpus
 
 From #902:

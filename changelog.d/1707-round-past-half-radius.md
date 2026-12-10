@@ -1,0 +1,3 @@
+- **Fixed: a round about an axis refused where its ball runs within its radius of the axis**.
+  - Blending a drum's wall and top, or a cup's floor and wall, by a ball wider than half the radius now builds: the round is the part of a spindle torus between the two faces, which stays off the axis. It was refused as a torus crossing its own axis.
+  - A ball wider than the drum or the cup, whose arc between the faces does reach the axis, is still refused by that name.
