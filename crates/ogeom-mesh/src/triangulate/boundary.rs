@@ -163,147 +163,148 @@ pub(super) fn boundary_ring(
         // Whether the edge's start and end are vertices drawn one step past
         // its curve's ends, in the curve's direction.
         let mut stepped_ends = [false; 2];
-        let samples = match sample_parameters(model, data, along, tol)? {
-            Some((parameters, edge_met)) => {
-                met &= edge_met;
-                let mut parameters = match (in_chart, model.geometry().surface(surface)) {
-                    (true, Some(geometry)) => {
-                        let (refined, chart_met) = refine_in_chart(
-                            parameters,
-                            |t| to_pcurve_parameter(t, data, pcurve_range),
-                            pcurve,
-                            geometry,
-                            along,
-                            tol,
-                        );
-                        met &= chart_met;
-                        refined
-                    }
-                    _ => parameters,
-                };
-                if let Some(EdgeRepr::Curve3d { curve, .. }) = data.curve3d()
-                    && let Some(geometry) = model.geometry().curve(*curve)
-                    && let Ok(edge_placement) = edge.transform(model.datums())
-                {
-                    for t in &parameters {
-                        edge_anchors.push(
-                            geometry
-                                .point_at(*t, tol)
-                                .ok()
-                                .map(|p| edge_placement.apply(p)),
-                        );
-                    }
-                    // An edge's curve may end off its vertex by up to the
-                    // vertex's tolerance, and the next edge's off it on
-                    // another side: each face round the vertex would then
-                    // close its own gap between two of the ends, and
-                    // between them the faces leave a hole. Drawn from the
-                    // vertex itself, every face round it meets at one
-                    // point.
-                    //
-                    // Moved onto a vertex further off than the chord, an
-                    // end takes the edge's last segment off its faces by
-                    // that much along the whole segment: a straight edge
-                    // is one segment, and a face bounded by such edges
-                    // alone is drawn wholly beside its surface. The edge
-                    // then takes one more point on its curve, as far in
-                    // from the end as the vertex stands off it, and only
-                    // the step from there to the vertex leaves the curve.
-                    // The point is the edge's own, so every face along the
-                    // edge draws it, and every face round the vertex still
-                    // meets there. In the chart the vertex keeps the
-                    // curve's end: solved onto the vertex, it can stand
-                    // inside the face, where the triangulation joins it
-                    // across the face and takes the face off its surface
-                    // again.
-                    let chord = along.chord * edge_placement.scale_factor().abs();
-                    let corners: Vec<(Point, f64)> = model
-                        .ordered_children_of(&edge)?
-                        .iter()
-                        .filter_map(|v| {
-                            let data = model.node(v)?.data().as_vertex()?;
-                            let at = v.transform(model.datums()).ok()?.apply(data.point);
-                            Some((at, data.tolerance.get()))
-                        })
-                        .collect();
-                    let reach = data.tolerance.get();
-                    // The end last, so the start's index still holds.
-                    let mut snapped = [false; 2];
-                    for i in [edge_anchors.len().saturating_sub(1), 0] {
-                        let Some(Some(end)) = edge_anchors.get(i).copied() else {
-                            continue;
-                        };
-                        let Some(&(at, within)) = corners
-                            .iter()
-                            .min_by(|a, b| a.0.distance(end).total_cmp(&b.0.distance(end)))
-                        else {
-                            continue;
-                        };
-                        let off = at.distance(end);
-                        if off > within + reach {
-                            continue;
+        let samples =
+            match super::samples::edge_samples(model, edge.node().index(), data, along, tol)? {
+                Some((parameters, edge_met)) => {
+                    met &= edge_met;
+                    let mut parameters = match (in_chart, model.geometry().surface(surface)) {
+                        (true, Some(geometry)) => {
+                            let (refined, chart_met) = refine_in_chart(
+                                parameters,
+                                |t| to_pcurve_parameter(t, data, pcurve_range),
+                                pcurve,
+                                geometry,
+                                along,
+                                tol,
+                            );
+                            met &= chart_met;
+                            refined
                         }
-                        let next = if i == 0 { 1 } else { i - 1 };
-                        let mut stepped = false;
-                        if off > chord
-                            && let (Some(&from), Some(&to)) =
-                                (parameters.get(i), parameters.get(next))
-                            && let Some(Some(inner)) = edge_anchors.get(next).copied()
-                            && inner.distance(end) > 2.0 * off
-                        {
-                            let t = from + (to - from) * off / inner.distance(end);
-                            let step = if i == 0 { 1 } else { i };
-                            parameters.insert(step, t);
-                            edge_anchors.insert(
-                                step,
+                        _ => parameters,
+                    };
+                    if let Some(EdgeRepr::Curve3d { curve, .. }) = data.curve3d()
+                        && let Some(geometry) = model.geometry().curve(*curve)
+                        && let Ok(edge_placement) = edge.transform(model.datums())
+                    {
+                        for t in &parameters {
+                            edge_anchors.push(
                                 geometry
-                                    .point_at(t, tol)
+                                    .point_at(*t, tol)
                                     .ok()
                                     .map(|p| edge_placement.apply(p)),
                             );
-                            stepped = true;
                         }
-                        let i = if i == 0 { 0 } else { edge_anchors.len() - 1 };
-                        edge_anchors[i] = Some(at);
-                        snapped[usize::from(i != 0)] = !stepped;
-                        stepped_ends[usize::from(i != 0)] = stepped;
+                        // An edge's curve may end off its vertex by up to the
+                        // vertex's tolerance, and the next edge's off it on
+                        // another side: each face round the vertex would then
+                        // close its own gap between two of the ends, and
+                        // between them the faces leave a hole. Drawn from the
+                        // vertex itself, every face round it meets at one
+                        // point.
+                        //
+                        // Moved onto a vertex further off than the chord, an
+                        // end takes the edge's last segment off its faces by
+                        // that much along the whole segment: a straight edge
+                        // is one segment, and a face bounded by such edges
+                        // alone is drawn wholly beside its surface. The edge
+                        // then takes one more point on its curve, as far in
+                        // from the end as the vertex stands off it, and only
+                        // the step from there to the vertex leaves the curve.
+                        // The point is the edge's own, so every face along the
+                        // edge draws it, and every face round the vertex still
+                        // meets there. In the chart the vertex keeps the
+                        // curve's end: solved onto the vertex, it can stand
+                        // inside the face, where the triangulation joins it
+                        // across the face and takes the face off its surface
+                        // again.
+                        let chord = along.chord * edge_placement.scale_factor().abs();
+                        let corners: Vec<(Point, f64)> = model
+                            .ordered_children_of(&edge)?
+                            .iter()
+                            .filter_map(|v| {
+                                let data = model.node(v)?.data().as_vertex()?;
+                                let at = v.transform(model.datums()).ok()?.apply(data.point);
+                                Some((at, data.tolerance.get()))
+                            })
+                            .collect();
+                        let reach = data.tolerance.get();
+                        // The end last, so the start's index still holds.
+                        let mut snapped = [false; 2];
+                        for i in [edge_anchors.len().saturating_sub(1), 0] {
+                            let Some(Some(end)) = edge_anchors.get(i).copied() else {
+                                continue;
+                            };
+                            let Some(&(at, within)) = corners
+                                .iter()
+                                .min_by(|a, b| a.0.distance(end).total_cmp(&b.0.distance(end)))
+                            else {
+                                continue;
+                            };
+                            let off = at.distance(end);
+                            if off > within + reach {
+                                continue;
+                            }
+                            let next = if i == 0 { 1 } else { i - 1 };
+                            let mut stepped = false;
+                            if off > chord
+                                && let (Some(&from), Some(&to)) =
+                                    (parameters.get(i), parameters.get(next))
+                                && let Some(Some(inner)) = edge_anchors.get(next).copied()
+                                && inner.distance(end) > 2.0 * off
+                            {
+                                let t = from + (to - from) * off / inner.distance(end);
+                                let step = if i == 0 { 1 } else { i };
+                                parameters.insert(step, t);
+                                edge_anchors.insert(
+                                    step,
+                                    geometry
+                                        .point_at(t, tol)
+                                        .ok()
+                                        .map(|p| edge_placement.apply(p)),
+                                );
+                                stepped = true;
+                            }
+                            let i = if i == 0 { 0 } else { edge_anchors.len() - 1 };
+                            edge_anchors[i] = Some(at);
+                            snapped[usize::from(i != 0)] = !stepped;
+                            stepped_ends[usize::from(i != 0)] = stepped;
+                        }
+                        if snapped[0] {
+                            snapped_ends.push(0);
+                        }
+                        if snapped[1] {
+                            snapped_ends.push(edge_anchors.len() - 1);
+                        }
                     }
-                    if snapped[0] {
-                        snapped_ends.push(0);
-                    }
-                    if snapped[1] {
-                        snapped_ends.push(edge_anchors.len() - 1);
+                    map_to_pcurve(&parameters, data, pcurve_range)
+                }
+                // No 3D curve to defer to: the pcurve's own shape, measured in
+                // space through the surface, so the chord tolerance means the
+                // same thing it means everywhere else.
+                None => {
+                    let Some(geometry) = model.geometry().surface(surface) else {
+                        ogeom_bail!(Dangling, "face refers to a surface not in this model");
+                    };
+                    // At the chord the faces agreed for this edge, like the
+                    // 3D path above: a face that asked for finer gets it here
+                    // too.
+                    let (_, parameters) = crate::discretize::discretize_on_surface(
+                        pcurve,
+                        pcurve_range,
+                        geometry,
+                        along,
+                        tol,
+                    )?;
+                    if in_chart {
+                        let (refined, chart_met) =
+                            refine_in_chart(parameters, |t| t, pcurve, geometry, along, tol);
+                        met &= chart_met;
+                        refined
+                    } else {
+                        parameters
                     }
                 }
-                map_to_pcurve(&parameters, data, pcurve_range)
-            }
-            // No 3D curve to defer to: the pcurve's own shape, measured in
-            // space through the surface, so the chord tolerance means the
-            // same thing it means everywhere else.
-            None => {
-                let Some(geometry) = model.geometry().surface(surface) else {
-                    ogeom_bail!(Dangling, "face refers to a surface not in this model");
-                };
-                // At the chord the faces agreed for this edge, like the
-                // 3D path above: a face that asked for finer gets it here
-                // too.
-                let (_, parameters) = crate::discretize::discretize_on_surface(
-                    pcurve,
-                    pcurve_range,
-                    geometry,
-                    along,
-                    tol,
-                )?;
-                if in_chart {
-                    let (refined, chart_met) =
-                        refine_in_chart(parameters, |t| t, pcurve, geometry, along, tol);
-                    met &= chart_met;
-                    refined
-                } else {
-                    parameters
-                }
-            }
-        };
+            };
 
         let mut points: Vec<Point2> = samples
             .iter()
@@ -753,17 +754,6 @@ pub(super) fn close_wound_ring(
             anchors.push(None);
         }
     }
-}
-
-/// Parameters at which to sample an edge, taken from its 3D curve.
-fn sample_parameters(
-    model: &Model,
-    data: &ogeom_topo::EdgeData,
-    deflection: Deflection,
-    tol: Tolerances,
-) -> OgeomResult<Option<(Vec<f64>, bool)>> {
-    Ok(edge_polyline(model, data, deflection, tol)?
-        .map(|line| (line.parameters, line.deflection_met)))
 }
 
 /// An edge's polyline in its curve's own frame: its 3D curve discretized

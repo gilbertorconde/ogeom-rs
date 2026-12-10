@@ -49,6 +49,8 @@ INTERNAL: set[str] = {
     "ogeom_algo::make_revolution",
     # The welding the mesh conversion and the fitting share.
     "ogeom_mesh::weld_points",
+    # The edge samples the checks keep while they draw one model's faces.
+    "ogeom_mesh::EdgeSamples",
 }
 
 LEXEME = re.compile(

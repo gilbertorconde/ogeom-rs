@@ -296,8 +296,25 @@ impl Elements {
         Ok(Self(elements(model, shape, tol)?))
     }
 
-    /// Whether every point of these elements is proven farther than `gap`
-    /// from every point of `other`.
+    /// The hulls these elements are weighed by against others
+    /// ([`Hulls::apart_by_more_than`]), kept for weighing them against many:
+    /// each piece is halved at most once however many pairs ask for its
+    /// halves.
+    pub(crate) fn hulls(&self, tol: Tolerances) -> Hulls<'_> {
+        // Without a vertex on each side a measurement may find no candidate
+        // at all and refuse; that refusal is the measurement's to make.
+        let has_vertex = self.0.iter().any(|e| matches!(e, Element::Vertex(..)));
+        Hulls(has_vertex.then(|| roots(&self.0, tol)).flatten())
+    }
+}
+
+/// One hull per element of an [`Elements`], with the halves found below
+/// each kept; `None` where a side cannot be weighed by hulls at all.
+pub(crate) struct Hulls<'a>(Option<Vec<Node<'a>>>);
+
+impl Hulls<'_> {
+    /// Whether every point of the elements held here is proven farther than
+    /// `gap` from every point of those held by `other`.
     ///
     /// Each element is held by the convex hull of a few points: a vertex by
     /// itself, a B-spline curve or patch by its control net, a line by its
@@ -315,20 +332,12 @@ impl Elements {
     /// enclose, the same restricted surface the distance is measured on,
     /// so the hulls hold every candidate the measurement could find.
     pub(crate) fn apart_by_more_than(&self, other: &Self, gap: f64, tol: Tolerances) -> bool {
-        // Without a vertex on each side a measurement may find no candidate
-        // at all and refuse; that refusal is the measurement's to make.
-        let has_vertex = |e: &Self| e.0.iter().any(|e| matches!(e, Element::Vertex(..)));
-        if !has_vertex(self) || !has_vertex(other) {
-            return false;
-        }
-        let mut arena = Arena::default();
-        let (Some(mine), Some(theirs)) = (arena.roots(&self.0, tol), arena.roots(&other.0, tol))
-        else {
+        let (Some(mine), Some(theirs)) = (&self.0, &other.0) else {
             return false;
         };
-        let mut stack: Vec<(usize, usize)> = mine
+        let mut stack: Vec<(&Node<'_>, &Node<'_>)> = mine
             .iter()
-            .flat_map(|&i| theirs.iter().map(move |&j| (i, j)))
+            .flat_map(|i| theirs.iter().map(move |j| (i, j)))
             .collect();
         let mut visits = 0_usize;
         while let Some((i, j)) = stack.pop() {
@@ -336,17 +345,13 @@ impl Elements {
             if visits > COVER_VISITS {
                 return false;
             }
-            if arena.nodes[i].apart_from(&arena.nodes[j], gap) {
+            if i.apart_from(j, gap) {
                 continue;
             }
-            let (big, small) = if arena.nodes[i].size >= arena.nodes[j].size {
-                (i, j)
-            } else {
-                (j, i)
-            };
-            let halves = match arena.halves(big, gap, tol) {
+            let (big, small) = if i.size >= j.size { (i, j) } else { (j, i) };
+            let halves = match big.halves(gap, tol) {
                 Some(h) => Some((h, small)),
-                None => arena.halves(small, gap, tol).map(|h| (h, big)),
+                None => small.halves(gap, tol).map(|h| (h, big)),
             };
             let Some(([a, b], with)) = halves else {
                 return false;
@@ -358,7 +363,7 @@ impl Elements {
     }
 }
 
-/// How many pairs of pieces [`Elements::apart_by_more_than`] looks at before
+/// How many pairs of pieces [`Hulls::apart_by_more_than`] looks at before
 /// it leaves the pair to be measured.
 const COVER_VISITS: usize = 20_000;
 
@@ -551,8 +556,8 @@ struct Node<'a> {
     normal: Option<Vector>,
     /// Along a curve: from its start to its end.
     chord: Option<Vector>,
-    /// The two halves once asked for; `Some(None)` where there are none.
-    halves: Option<Option<[usize; 2]>>,
+    /// The two halves once asked for; `None` inside where there are none.
+    halves: std::sync::OnceLock<Option<Box<[Node<'a>; 2]>>>,
 }
 
 impl Node<'_> {
@@ -598,31 +603,11 @@ impl Node<'_> {
     }
 }
 
-#[derive(Default)]
-struct Arena<'a> {
-    nodes: Vec<Node<'a>>,
-}
-
-impl<'a> Arena<'a> {
-    /// One node per element, or `None` if an element has no hull to start
-    /// from.
-    fn roots(&mut self, elements: &'a [Element], tol: Tolerances) -> Option<Vec<usize>> {
-        let mut out = Vec::with_capacity(elements.len());
-        for element in elements {
-            let piece = match element {
-                Element::Vertex(_, p) => Piece::Fixed(vec![*p]),
-                Element::Edge(_, curve) => curve_piece(curve, tol)?,
-                Element::Face(_, face) => face_piece(face, tol)?,
-            };
-            out.push(self.add(piece, tol)?);
-        }
-        Some(out)
-    }
-
-    fn add(&mut self, piece: Piece<'a>, tol: Tolerances) -> Option<usize> {
+impl<'a> Node<'a> {
+    /// The node holding `piece`, or `None` if its hull is empty or
+    /// unmeasurable: it would prove a distance it does not hold.
+    fn of(piece: Piece<'a>, tol: Tolerances) -> Option<Self> {
         let (hull, normal, chord) = hull_of(&piece, tol)?;
-        // An empty or unmeasurable hull would prove a distance it does not
-        // hold.
         if hull.is_empty()
             || !hull
                 .iter()
@@ -631,36 +616,49 @@ impl<'a> Arena<'a> {
             return None;
         }
         let bound = ogeom_math::Aabb::of_points(&hull);
-        self.nodes.push(Node {
+        Some(Self {
             piece,
             size: bound.diagonal(),
             hull,
             bound,
             normal,
             chord,
-            halves: None,
-        });
-        Some(self.nodes.len() - 1)
+            halves: std::sync::OnceLock::new(),
+        })
     }
 
     /// The node's two halves, made once; `None` where it cannot be halved
     /// or is no larger than `gap` already.
-    fn halves(&mut self, i: usize, gap: f64, tol: Tolerances) -> Option<[usize; 2]> {
-        if let Some(known) = self.nodes[i].halves {
-            return known;
+    fn halves(&self, gap: f64, tol: Tolerances) -> Option<&[Self; 2]> {
+        if self.size <= gap {
+            return None;
         }
-        let found = if self.nodes[i].size <= gap {
-            None
-        } else {
-            split(&self.nodes[i].piece, tol).and_then(|(a, b)| {
-                let a = self.add(a, tol)?;
-                let b = self.add(b, tol)?;
-                Some([a, b])
+        self.halves
+            .get_or_init(|| {
+                split(&self.piece, tol).and_then(|(a, b)| {
+                    let a = Self::of(a, tol)?;
+                    let b = Self::of(b, tol)?;
+                    Some(Box::new([a, b]))
+                })
             })
-        };
-        self.nodes[i].halves = Some(found);
-        found
+            .as_deref()
     }
+}
+
+/// One node per element, or `None` if an element has no hull to start
+/// from.
+fn roots(elements: &[Element], tol: Tolerances) -> Option<Vec<Node<'_>>> {
+    elements
+        .iter()
+        .map(|element| {
+            let piece = match element {
+                Element::Vertex(_, p) => Piece::Fixed(vec![*p]),
+                Element::Edge(_, curve) => curve_piece(curve, tol)?,
+                Element::Face(_, face) => face_piece(face, tol)?,
+            };
+            Node::of(piece, tol)
+        })
+        .collect()
 }
 
 /// An edge's curve as a piece; `None` where it has no bound.
@@ -1714,7 +1712,10 @@ mod tests {
                 Elements::of(&model, &a, T).unwrap(),
                 Elements::of(&model, &b, T).unwrap(),
             );
-            assert!(ea.apart_by_more_than(&eb, T.confusion(), T));
+            assert!(
+                ea.hulls(T)
+                    .apart_by_more_than(&eb.hulls(T), T.confusion(), T)
+            );
         }
         let a = drawn_edge(&mut model, &drum(20.0), from, to);
         let b = drawn_edge(
@@ -1727,7 +1728,10 @@ mod tests {
             Elements::of(&model, &a, T).unwrap(),
             Elements::of(&model, &b, T).unwrap(),
         );
-        assert!(!ea.apart_by_more_than(&eb, T.confusion(), T));
+        assert!(
+            !ea.hulls(T)
+                .apart_by_more_than(&eb.hulls(T), T.confusion(), T)
+        );
     }
 
     #[test]
@@ -1757,8 +1761,16 @@ mod tests {
         let outer = wall(&mut model, Point::ORIGIN, 2.1);
         let beside = wall(&mut model, Point::new(3.0, 0.0, 1.0), 2.0);
         let of = |s: &Shape| Elements::of(&model, s, T).unwrap();
-        assert!(of(&inner).apart_by_more_than(&of(&outer), T.confusion(), T));
-        assert!(!of(&inner).apart_by_more_than(&of(&beside), T.confusion(), T));
+        assert!(
+            of(&inner)
+                .hulls(T)
+                .apart_by_more_than(&of(&outer).hulls(T), T.confusion(), T)
+        );
+        assert!(
+            !of(&inner)
+                .hulls(T)
+                .apart_by_more_than(&of(&beside).hulls(T), T.confusion(), T)
+        );
         let pair = crate::make_compound(&mut model, &[inner.clone(), outer])
             .unwrap()
             .shape;
