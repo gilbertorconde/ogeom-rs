@@ -227,25 +227,40 @@ fn a_gapless_table_is_written_at_version_two() {
 }
 
 /// The plate of a 24 x 24 grid of holes, each cut on its own, carries the
-/// provenance of all 576 intermediate plates. Its snapshot carries its own.
+/// provenance of all 576 intermediate plates. Its snapshot carries its own,
+/// and writing it costs what writing the same plate costs from a model
+/// holding nothing else: the snapshot read back, its own provenance only.
+/// A writer walking the model rather than the plate's closure pays for
+/// every intermediate plate there. Each cost is the least processor time
+/// of ten writes on this thread, the two taken in turn so that a busy
+/// machine slows both alike.
 #[test]
 #[ignore = "heavy"]
 fn a_582_face_plate_snapshot_is_small_and_quick() {
     let (model, plate) = holed_plate(24);
     assert_eq!(faces(&model, &plate), 582);
     let options = WriteOptions::default();
-    // The least processor time of ten writes, each on this thread.
-    let mut fastest = std::time::Duration::MAX;
-    let mut text = String::new();
-    for _ in 0..10 {
-        let (written, took) = cpu_time(|| write(&model, std::slice::from_ref(&plate), options));
-        text = written.unwrap();
-        fastest = fastest.min(took);
-    }
+    let text = write(&model, std::slice::from_ref(&plate), options).unwrap();
     assert!(text.len() < 2_000_000, "{} bytes", text.len());
-    assert!(
-        fastest.as_millis() < 50,
-        "written in {fastest:?} of processor time"
-    );
     assert_read_back_whole(&model, &plate, &text);
+    let (alone, roots) = read(&text).unwrap();
+    let mut fastest = [std::time::Duration::MAX; 2];
+    for _ in 0..10 {
+        for (k, (m, root)) in [(&model, &plate), (&alone, &roots[0])]
+            .into_iter()
+            .enumerate()
+        {
+            let (written, took) = cpu_time(|| write(m, std::slice::from_ref(root), options));
+            written.unwrap();
+            fastest[k] = fastest[k].min(took);
+        }
+    }
+    let [from_model, from_alone] = fastest.map(|d| d.as_secs_f64());
+    // The subset costs about a quarter more than the plate alone; the
+    // whole model, every intermediate plate's provenance with it, about
+    // six and a half times as much.
+    assert!(
+        from_model < 2.0 * from_alone,
+        "written in {from_model}s from the model, {from_alone}s alone"
+    );
 }
