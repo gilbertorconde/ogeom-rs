@@ -418,6 +418,8 @@ fn read_solid(
     let mut whole = Aabb::EMPTY;
     let mut boxed = true;
     let mut taken = 0;
+    // An edge bounds two faces: its box is found for the first.
+    let mut edge_boxes = ogeom_algo::FaceBoundsEdges::default();
     for (index, face) in found.into_iter().enumerate() {
         let index = u32::try_from(index).unwrap_or(u32::MAX);
         if let Some((source, read)) = kept
@@ -496,7 +498,7 @@ fn read_solid(
         let bound = match model.face_bounds(&face) {
             Some(kept) => kept,
             None => {
-                let found = ogeom_algo::face_bounds(model, &face)?;
+                let found = ogeom_algo::face_bounds_sharing(model, &face, &mut edge_boxes)?;
                 boxed &= model.face_bounds(&face) == Some(found);
                 found
             }

@@ -122,16 +122,44 @@ fn bounds_seen_by(
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
 /// `face` is not a face of the model; as [`tight_bounds`].
 pub fn face_bounds(model: &Model, face: &Shape) -> OgeomResult<Aabb> {
+    face_bounds_sharing(model, face, &mut FaceBoundsEdges::default())
+}
+
+/// The edges' boxes [`face_bounds_sharing`] has found, for the next face
+/// it is asked about: an edge bounding two faces is boxed once.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct FaceBoundsEdges(EdgeBoxes);
+
+impl std::fmt::Debug for FaceBoundsEdges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FaceBoundsEdges").finish_non_exhaustive()
+    }
+}
+
+/// [`face_bounds`], each edge's box taken from `edges` where an earlier
+/// face found it and kept there for the faces after. An edge's box is
+/// read off the edge alone, so the face's box is the same either way.
+///
+/// # Errors
+///
+/// As [`face_bounds`].
+#[doc(hidden)]
+pub fn face_bounds_sharing(
+    model: &Model,
+    face: &Shape,
+    edges: &mut FaceBoundsEdges,
+) -> OgeomResult<Aabb> {
     let tol = model.tolerances();
-    let mut edges = EdgeBoxes::default();
+    let edges = &mut edges.0;
     model.kept_face_box(face, |bare| {
-        face_box(model, bare, Transform::IDENTITY, tol, &mut edges)
+        face_box(model, bare, Transform::IDENTITY, tol, edges)
     })?;
     if let Some(kept) = model.face_bounds(face) {
         return Ok(kept);
     }
     let tolerance = model.tolerance_of(face)?.map_or(0.0, |t| t.get());
-    Ok(face_box(model, face, Transform::IDENTITY, tol, &mut edges)?.expanded(tolerance))
+    Ok(face_box(model, face, Transform::IDENTITY, tol, edges)?.expanded(tolerance))
 }
 
 /// Whether a placement carries a box onto a box: no turn off the axes.
