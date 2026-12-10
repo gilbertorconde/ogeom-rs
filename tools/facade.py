@@ -51,6 +51,9 @@ INTERNAL: set[str] = {
     "ogeom_mesh::weld_points",
     # The edge samples the checks keep while they draw one model's faces.
     "ogeom_mesh::EdgeSamples",
+    # The booleans' read of a solid boxes each edge once for its faces.
+    "ogeom_algo::FaceBoundsEdges",
+    "ogeom_algo::face_bounds_sharing",
 }
 
 LEXEME = re.compile(

@@ -1,0 +1,3 @@
+- **Faster: the booleans' read of a solid with many curved walls** (#1593).
+  - Before relating two solids, a boolean boxes each of their faces from its edges' boxes and its surface's extremes. An edge bounds two faces and was boxed again for each. Each edge is now boxed once per solid read and the box shared by its faces. An edge's box is read off the edge alone, so the faces' boxes are the same.
+  - On fourteen letters raised on a cone, whose walls are bounded by rational curves of degree 6, the fuse takes about 13% less processor time, and the cut about 8% less.
