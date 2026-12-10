@@ -245,3 +245,100 @@ fn a_pole_s_piece_keeps_its_ends_apart_where_the_neighbouring_pcurves_stop_short
             .mass;
     assert!((got - want).abs() <= 1e-9 * want, "{got} for {want}");
 }
+
+/// The vertex of `shape` nearest `at`, and its radius.
+fn nearest_vertex(model: &Model, shape: &Shape, at: Point) -> (Point, f64) {
+    ogeom_topo::explore_unique(model, shape, ShapeType::Vertex)
+        .unwrap()
+        .iter()
+        .filter_map(|v| model.node(v).and_then(|n| n.data().as_vertex()))
+        .map(|d| (d.point, d.tolerance.get()))
+        .min_by(|x, y| x.0.distance(at).total_cmp(&y.0.distance(at)))
+        .expect("a vertex")
+}
+
+/// The volume of each solid of `shape`, summed: the solids of a boolean
+/// meeting only within a loose vertex are measured apart.
+fn solids_volume(model: &Model, shape: &Shape) -> f64 {
+    ogeom_topo::explore_unique(model, shape, ShapeType::Solid)
+        .unwrap()
+        .iter()
+        .map(|solid| {
+            ogeom_algo::volume_properties(model, solid, ogeom_mesh::Deflection::default(), T)
+                .unwrap()
+                .mass
+        })
+        .sum()
+}
+
+/// A block over the wedge's tip, its foot 0.07 below the apex and its side
+/// 0.09 off the axis, `y` its near side, fused or cut from the wedge whose
+/// apex, of radius 0.1, stands `off` along x from the cone's own: each
+/// result's volume, solid by solid, after checking that it is valid and
+/// that the apex stands where the wedge's did, on the cone's axis within
+/// its radius.
+fn tip_block(y: f64, off: f64) -> [f64; 2] {
+    [true, false].map(|fuse| {
+        let mut model = Model::new();
+        let wedge = cone_wedge(&mut model, 0.05);
+        let apex = vertex_at(&model, &wedge, Point::new(0.0, 0.0, 1.0));
+        model.widen(&apex, Tolerance::new(0.1).unwrap()).unwrap();
+        let apex_at = Point::new(off, 0.0, 1.0);
+        if let Some(node) = model.node_mut(&apex)
+            && let ogeom_topo::NodeData::Vertex(data) = node.data_mut()
+        {
+            data.point = apex_at;
+        }
+        let block = ogeom_algo::make_box(
+            &mut model,
+            Frame::new(Point::new(-1.0, y, 0.93), Direction::Z, Direction::X, T).unwrap(),
+            (1.09, 2.0, 1.0),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let done = if fuse {
+            ogeom_bool::fuse(&mut model, &wedge, &block, T)
+        } else {
+            ogeom_bool::cut(&mut model, &wedge, &block, T)
+        }
+        .unwrap();
+        let found = ogeom_algo::check(&model, &done.shape, T).unwrap();
+        assert!(found.is_valid(), "{y} {off}: {:?}", found.problems);
+        let (at, radius) = nearest_vertex(&model, &done.shape, apex_at);
+        assert_eq!(at, apex_at, "{y} {off}: the apex moved");
+        assert!(at.x.hypot(at.y) <= radius, "{y} {off}: {at:?} off the axis");
+        solids_volume(&model, &done.shape)
+    })
+}
+
+#[test]
+fn a_loose_apex_stays_on_its_pole_when_a_section_end_welded_to_it_stands_beyond_it() {
+    // The sections along the block's foot and side cross the generators
+    // just beyond the apex's radius of 0.1, near enough that their ends
+    // join the apex's junction. Merged at the centroid of its members, the
+    // apex would stand off the pole, off the cone, where the chart reads it
+    // at no finite parameter, and the cone face would not mesh. The second
+    // block, its near side 5e-4 off the wedge's first wall, adds a section
+    // there. Kept on the pole, each fuse and cut is valid, and with the
+    // block across the whole wedge the fuse is what the cut leaves and the
+    // block, 2.18, to rounding.
+    for (y, across) in [(-1.0, true), (5e-4, false)] {
+        let [fused, cut] = tip_block(y, 0.0);
+        assert!(cut > 0.0 && cut <= 0.05 / 6.0 + 1e-12, "{y}: {cut}");
+        if across {
+            assert!((fused - cut - 2.18).abs() <= 1e-12, "{fused} less {cut}");
+        }
+    }
+}
+
+#[test]
+fn a_loose_apex_off_the_cone_s_own_stays_where_it_stands() {
+    // As above, the apex vertex standing 1e-4 off the cone's own apex,
+    // well within its radius: the faces' poles stand on the cone's apex,
+    // the vertex beside it, and the vertex is still read as their pole.
+    let [fused, cut] = tip_block(-1.0, 1e-4);
+    assert!(cut > 0.0 && cut <= 0.05 / 6.0 + 1e-12, "{cut}");
+    // Each solid measured on its own: rounding only.
+    assert!((fused - cut - 2.18).abs() <= 1e-12, "{fused} less {cut}");
+}

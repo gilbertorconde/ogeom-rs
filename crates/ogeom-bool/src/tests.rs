@@ -97,6 +97,141 @@ fn a_crossing_beyond_a_vertex_s_radius_is_welded_between_the_two() {
     assert_eq!((v.key, v.at, v.radius), (vertex, a, 0.017));
 }
 
+/// The crossing above, 0.02 from a vertex of radius 0.017, beside a vertex
+/// a face's surface collapses to: the junction welding the two stays on the
+/// vertex, reaching the crossing's far side. Beside a vertex on no pole the
+/// same two are welded at their midpoint, as above.
+#[test]
+fn a_crossing_beyond_a_pole_s_radius_is_welded_onto_the_pole() {
+    for pole in [true, false] {
+        let mut model = Model::new();
+        let (a, crossing) = (Point::new(0.0, 0.0, 10.0), Point::new(0.02, 0.0, 10.0));
+        let vertex = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+        let junctions = vec![
+            Junction {
+                at: a,
+                reach: 0.017,
+                onto_vertex: false,
+                vertex: Some(StatedVertex::new(vertex, a, 0.017).on_pole(pole)),
+                found: 0.017,
+            },
+            Junction {
+                at: crossing,
+                reach: 0.034,
+                onto_vertex: false,
+                vertex: None,
+                found: 0.0,
+            },
+        ];
+        let merged = merge_junctions(junctions);
+        assert_eq!(merged.len(), 1, "{pole}: {merged:?}");
+        let j = merged[0];
+        let (at, reach) = if pole {
+            (a, 0.054)
+        } else {
+            (a.midpoint(crossing), 0.044)
+        };
+        // Sums of the inputs: rounding only.
+        assert!(j.at.distance(at) < 1e-12, "{pole}: {j:?}");
+        assert!((j.reach - reach).abs() < 1e-12, "{pole}: {j:?}");
+        assert_eq!(j.vertex.map(|v| (v.key, v.pole)), Some((vertex, pole)));
+    }
+}
+
+/// A pole of radius 0.1 at the origin and a chain of section ends along x
+/// from 0.12 to 0.44, 0.04 apart and each reaching 0.021, the first
+/// overlapping the pole. Held on the pole, the group would reach 0.461,
+/// past four of its widest member (0.4), and be kept apart, its ends
+/// dangling. Welded at its members' centroid, 0.252 along x, it reaches
+/// 0.352 and stays one junction, still standing for the pole.
+#[test]
+fn a_pole_s_group_too_wide_on_the_pole_is_welded_at_its_centroid() {
+    let mut model = Model::new();
+    let vertex = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, Point::ORIGIN).shape);
+    let mut junctions = vec![Junction {
+        at: Point::ORIGIN,
+        reach: 0.1,
+        onto_vertex: false,
+        vertex: Some(StatedVertex::new(vertex, Point::ORIGIN, 0.1).on_pole(true)),
+        found: 0.1,
+    }];
+    for k in 0..9 {
+        junctions.push(Junction {
+            at: Point::new(0.12 + 0.04 * f64::from(k), 0.0, 0.0),
+            reach: 0.021,
+            onto_vertex: false,
+            vertex: None,
+            found: 0.0,
+        });
+    }
+    let merged = merge_junctions(junctions);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let j = merged[0];
+    // Sums of the inputs: rounding only.
+    assert!(j.at.distance(Point::new(0.252, 0.0, 0.0)) < 1e-12, "{j:?}");
+    assert!((j.reach - 0.352).abs() < 1e-12, "{j:?}");
+    assert_eq!(j.vertex.map(|v| (v.key, v.pole)), Some((vertex, true)));
+}
+
+/// A tight pole vertex 1e-4 off a wider vertex on no pole, within its
+/// radius of 0.017: two names for one point, standing for the wider
+/// vertex, and still a pole's. A crossing 0.02 off joins them, and the
+/// junction stays on the wider vertex rather than at the centroid.
+#[test]
+fn a_pole_merged_into_a_wider_vertex_keeps_the_group_a_pole_s() {
+    let mut model = Model::new();
+    let (a, crossing) = (Point::new(0.0, 0.0, 10.0), Point::new(0.02, 0.0, 10.0));
+    let tight = Point::new(0.0, 1e-4, 10.0);
+    let wide = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, a).shape);
+    let pole = EdgeKey::of(&ogeom_algo::make_vertex(&mut model, tight).shape);
+    let junctions = vec![
+        stated_junction(a, 0.017, wide),
+        Junction {
+            at: tight,
+            reach: 1e-3,
+            onto_vertex: false,
+            vertex: Some(StatedVertex::new(pole, tight, 1e-3).on_pole(true)),
+            found: 1e-3,
+        },
+        Junction {
+            at: crossing,
+            reach: 0.034,
+            onto_vertex: false,
+            vertex: None,
+            found: 0.0,
+        },
+    ];
+    let merged = merge_junctions(junctions);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let j = merged[0];
+    assert_eq!(j.at, a, "{j:?}");
+    let v = j.vertex.unwrap();
+    assert_eq!((v.key, v.at, v.radius, v.pole), (wide, a, 0.017, true));
+}
+
+/// A tight apex of the first operand at the origin, read within 1e-7. A
+/// loose vertex of radius 0.1 standing 0.09 off it is that apex's where it
+/// is the first operand's: a loose vertex of an apex may stand off the
+/// surface's own apex by up to its radius. Of the second operand it is a
+/// corner of its own, which the apex's faces do not reach; within the
+/// apex's own reading it stands on the apex, of either operand.
+#[test]
+fn a_vertex_of_the_other_operand_stands_on_a_pole_only_within_the_pole_s_own_reading() {
+    use crate::general_fuse::{Pole, on_a_pole};
+    let poles = [Pole {
+        at: Point::ORIGIN,
+        radius: 1e-7,
+        of_a: true,
+    }];
+    let near = Point::new(0.09, 0.0, 0.0);
+    assert!(on_a_pole(&poles, near, 0.1, true));
+    assert!(!on_a_pole(&poles, near, 0.1, false));
+    let on = Point::new(5e-8, 0.0, 0.0);
+    assert!(on_a_pole(&poles, on, 0.1, false));
+    assert!(on_a_pole(&poles, on, 1e-7, true));
+    assert!(!on_a_pole(&poles, Point::new(2e-7, 0.0, 0.0), 1e-7, true));
+}
+
 /// A junction stating `vertex` at `at`, as the seeding makes one.
 fn stated_junction(at: Point, radius: f64, vertex: EdgeKey) -> Junction {
     Junction {
