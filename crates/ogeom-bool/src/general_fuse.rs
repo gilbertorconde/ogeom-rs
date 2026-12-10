@@ -190,6 +190,19 @@ pub(crate) fn general_fuse_as(
     // the vertex's radius (a file understating it) is not within the
     // vertex's ball: it stands as a junction of its own, as wide.
     let mut seeded: ogeom_core::FastSet<EdgeKey> = ogeom_core::FastSet::default();
+    // Where a face's surface collapses to a point, and how far from it the
+    // collapse is read: a vertex standing within that, or within its own
+    // radius, of the point is a pole, which a merge keeps on its point. A
+    // pole read off the surface stands on its true apex, which a loose
+    // vertex may stand off by up to its radius. The faces are both
+    // operands': a corner of one standing on a pole of the other is a
+    // pole too, as the other's faces reach it only along their pole.
+    let poles: Vec<(Point, f64)> = ga
+        .faces
+        .iter()
+        .chain(gb.faces.iter())
+        .flat_map(|face| face.poles.iter().map(|pole| (pole.point, pole.radius)))
+        .collect();
     for face in ga.faces.iter().chain(gb.faces.iter()) {
         // An input vertex that owns a span (the corner an earlier boolean
         // welded three rims into, each ending a fraction of a micron from
@@ -225,8 +238,11 @@ pub(crate) fn general_fuse_as(
                             at,
                             reach: radius,
                             onto_vertex: false,
-                            vertex: vertex
-                                .map(|key| crate::pieces::StatedVertex::new(key, at, radius)),
+                            vertex: vertex.map(|key| {
+                                crate::pieces::StatedVertex::new(key, at, radius).on_pole(
+                                    poles.iter().any(|&(p, r)| p.distance(at) <= r.max(radius)),
+                                )
+                            }),
                             found: radius,
                         });
                     }
