@@ -19,7 +19,13 @@
 //! part), read on volumes integrated on the exact surfaces and held to a
 //! millionth of the solids. A solid the exact integral refuses is measured
 //! on a fine tessellation instead, allowed the chord times its area on
-//! top, and the report lists those cases. The face-blend scenario
+//! top, and the report lists those cases. The rounds of the `blend` and
+//! `fillet` scenarios are held to the rolling ball as well, read off the
+//! part before the round alone (`ball.rs`): wherever an edge's two planes
+//! are the only faces near a station of it, the arc between the ball's
+//! contacts is on the result, the spandrel changed sides and the ball's
+//! inside did not, and points away from every rounded edge kept their
+//! side. The face-blend scenario
 //! (`faceblend`) holds `blend_faces` and `fillet_faces` to the rolling ball
 //! worked out from the inputs alone: whether one rolls, the round's
 //! distance from its centres, and the volume it takes off or adds.
@@ -54,6 +60,7 @@ use ogeom::math::{Direction, Frame, Point, Vector};
 use ogeom::mesh::Deflection;
 use ogeom::topo::{Model, Shape, ShapeType, explore_unique};
 
+mod ball;
 mod faceblend;
 
 const T: Tolerances = Tolerances::millimetres();
@@ -1009,7 +1016,7 @@ fn blend_case(rng: &mut Rng) -> Verdict {
     let result = ogeom::fillet::BlendRequest::new()
         .round(chosen.iter().cloned(), radius)
         .build(&mut model, &fused, T);
-    let (_, m) = match judged(&model, &format!("{what}: fillet r {radius}"), result) {
+    let (rounded, m) = match judged(&model, &format!("{what}: fillet r {radius}"), result) {
         Ok(r) => r,
         Err(v) => return v,
     };
@@ -1023,7 +1030,11 @@ fn blend_case(rng: &mut Rng) -> Verdict {
             ),
         );
     }
-    Verdict::ok().read_from(&[("fused", &mf), ("filleted", &m)])
+    ball_verdict(
+        ball::rolling_ball(&model, &fused, &rounded, &chosen, radius, rng),
+        &format!("{what}: fillet r {radius:.4}"),
+    )
+    .read_from(&[("fused", &mf), ("filleted", &m)])
 }
 
 /// An oblique box with edges rounded or bevelled: one edge, two that share
@@ -1724,7 +1735,7 @@ fn fillet_case(part: &Part, rng: &mut Rng) -> Verdict {
     let result = ogeom::fillet::BlendRequest::new()
         .round(chosen.iter().cloned(), radius)
         .build(&mut model, &part.shape, T);
-    let (_, m) = match judged(&model, "fillet", result) {
+    let (rounded, m) = match judged(&model, "fillet", result) {
         Ok(r) => r,
         Err(v) => return v,
     };
@@ -1738,7 +1749,24 @@ fn fillet_case(part: &Part, rng: &mut Rng) -> Verdict {
             ),
         );
     }
-    Verdict::ok().read_from(&[("fillet", &m)])
+    ball_verdict(
+        ball::rolling_ball(&model, &part.shape, &rounded, &chosen, radius, rng),
+        &format!("fillet r {radius:.4}"),
+    )
+    .read_from(&[("fillet", &m)])
+}
+
+/// A round's verdict from the rolling ball: `wrong` where it contradicts
+/// the result, else `ok`, the stations it read kept in the note (an edge
+/// that is no segment between planes is held only to the volume bound).
+fn ball_verdict(reading: ball::Reading, what: &str) -> Verdict {
+    match reading {
+        ball::Reading::Contradicted(why) => Verdict::of(Outcome::Wrong, format!("{what}: {why}")),
+        ball::Reading::Held { stations } => {
+            Verdict::of(Outcome::Ok, format!("ball read at {stations} stations"))
+        }
+        ball::Reading::Unread => Verdict::of(Outcome::Ok, "ball unread"),
+    }
 }
 
 // --- running ---------------------------------------------------------------
