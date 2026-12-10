@@ -1485,7 +1485,11 @@ of the run (a face narrower than the ball's setback). An edge round \
 refuses by name \
 where its faces meet tangent (no corner), where the ball's contact on a \
 face stands past the face's far side in the material (a boss on the \
-wall) or all along the edge (a face narrower than the setback, which a \
+wall; but for a straight edge between planes whose face reaches out \
+beside the edge and is covered past that by a feature standing on it, a \
+ledge, a boss or a block's corner, where the round keeps its surface and \
+the feature is trimmed by the spandrel, refused by name with trim through \
+off) or all along the edge (a face narrower than the setback, which a \
 ball would roll over onto the face beyond), but for a convex straight \
 edge beside a planar strip (a chamfer, a narrow top) whose far edge is \
 convex too: where the strip lies wholly in the corner the ball touching \
@@ -1642,6 +1646,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/consumed_rim.rs",
     "crates/ogeom-fillet/tests/fillet/consumed_marched.rs",
     "crates/ogeom-fillet/tests/fillet/fillet_over_bevel.rs",
+    "crates/ogeom-fillet/tests/fillet/notch_under_feature.rs",
     "crates/ogeom-fillet/tests/fillet/concave.rs::a_round_rolls_on_the_far_edge_of_a_strip_narrower_than_its_setback",
     "crates/ogeom-fillet/tests/fillet/concave.rs::a_round_rolls_on_a_far_edge_parallel_to_the_face_it_touches",
     "crates/ogeom-fillet/tests/fillet/concave.rs::a_round_rolling_on_a_far_edge_refuses_where_the_ball_leaves_it",

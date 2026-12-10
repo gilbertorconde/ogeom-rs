@@ -620,7 +620,13 @@ const CONTACT_STATIONS: u32 = 16;
 /// its faces along it: each contact, and the way to it from the crease
 /// across its face, on the solid's boundary between the crease's ends (a
 /// contact past a groove beside the crease lands on the boundary again,
-/// the way to it over the groove does not).
+/// the way to it over the groove does not). Past the face beside the
+/// crease, the way may run on inside the solid: the contact runs where its
+/// face does not reach, under a feature standing on it, and the round
+/// keeps its surface, the feature trimmed by the spandrel (ADR 0001,
+/// amendment "M5c, non-local rounds keep their surfaces"). A way inside
+/// the solid from the crease on is the crease buried, not its face
+/// covered, and is no seat.
 ///
 /// # Errors
 ///
@@ -662,13 +668,15 @@ fn seated_along(
         let at = crease.a + (crease.b - crease.a) * fraction;
         for (k, n) in [na, nb].into_iter().enumerate() {
             let contact = at + centre + n * crease.radius;
+            let mut face_beside = false;
             for j in 1..=ACROSS_STATIONS {
                 let p = at + (contact - at) * (f64::from(j) / f64::from(ACROSS_STATIONS));
                 if past(p) {
                     continue;
                 }
                 match ogeom_algo::classify_in_solid_exact(model, solid, p, tol)? {
-                    Containment::On => {}
+                    Containment::On => face_beside = true,
+                    Containment::In if face_beside => {}
                     // In air where an earlier blend cut the face back (ADR
                     // 0001, amendment "a later round reaching an earlier
                     // band at its end"): the band runs on into that blend.

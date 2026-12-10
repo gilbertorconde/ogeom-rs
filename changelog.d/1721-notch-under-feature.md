@@ -1,0 +1,3 @@
+- **Fixed: a round whose contact runs under a feature fused onto its face keeps its surface** (#1721).
+  - A straight edge between planes whose face reaches out beside the edge but is covered short of the ball's contact (a ledge or boss against the face, a block's corner standing on it) was refused ("sets back ... across a face that does not reach so far"). The round now keeps its surface and the feature is trimmed by the spandrel, as ADR 0001 amendment "M5c" sets; with trim through off it is refused by name.
+  - Where the edge itself is buried at a station (it runs into the material at its end), the round is left to the end's rules as before.

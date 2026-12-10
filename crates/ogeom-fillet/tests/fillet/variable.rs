@@ -1710,9 +1710,11 @@ fn a_law_whose_ball_runs_off_a_narrow_face_is_cut_off_as_the_constant_round() {
 
 /// A block with a step raised beside its front top edge, a strip 0.5 wide
 /// left on top below it: past the strip the ball's contact on the top's
-/// plane stands in the step's material, where a band would cut under the
-/// step touching no face. The constant round is refused there, and a law
-/// reaching past the strip anywhere along the edge is refused too.
+/// plane stands in the step's material. A law reaching past the strip
+/// anywhere along the edge is refused by name. The constant round keeps
+/// its surface and trims the step (ADR 0001, amendment "M5c, non-local
+/// rounds keep their surfaces"): the block loses its spandrel whole along
+/// the edge's 20.
 #[test]
 fn a_law_whose_ball_runs_off_a_narrow_face_into_the_material_is_refused_by_name() {
     let mut model = Model::new();
@@ -1764,10 +1766,18 @@ fn a_law_whose_ball_runs_off_a_narrow_face_into_the_material_is_refused_by_name(
             )
             .build(&mut model, &stepped, T),
     );
-    says(
-        BlendRequest::new()
-            .round([front.clone()], 1.5)
-            .build(&mut model, &stepped, T),
+    let before = volume(&model, &stepped, 1e-4);
+    let constant = BlendRequest::new()
+        .round([front.clone()], 1.5)
+        .build(&mut model, &stepped, T)
+        .unwrap()
+        .shape;
+    assert!(ogeom_algo::check(&model, &constant, T).unwrap().is_valid());
+    let taken = before - volume(&model, &constant, 1e-4);
+    let spandrel = 1.5 * 1.5 * (1.0 - core::f64::consts::FRAC_PI_4) * 20.0;
+    assert!(
+        (taken - spandrel).abs() <= 1e-6 * spandrel,
+        "{taken} against {spandrel}"
     );
 }
 
