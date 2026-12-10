@@ -6617,6 +6617,38 @@ length, and `pi R^3 / 12` per corner (the quarter cylinder of radius and
 height `R` less the quarter of the lower half ball), within 1e-6; one
 face per corner on the ball.
 
+### Amendment: edges ending at a sphere's pole (#1655)
+
+A box with a ball cut into its corner, about the corner, leaves three
+quarter arcs. Two of them are meridians of the ball's chart and meet at
+its pole, on the box's edge. Rounds on either meridian refused, even
+alone, and two arcs meeting there read as a vertex of four edges, the
+pole's edge with no length among them. Where the pole falls is a matter
+of the chart, not of the solid.
+
+**Rule.**
+
+- Where no route takes a request and an end of an asked edge stands on a
+  pole of a sphere the solid has faces on, that sphere's faces are
+  charted again on the same sphere, with the pole on whichever of its
+  frame's axes and diagonals stands farthest from the asked edges and
+  the faces' own edges, and the seam through the widest gap between
+  them. The routes are then tried once more. The solid is the same; only
+  its chart changes.
+- Arcs meeting at the box's edges meet across convex turns, so each band
+  runs out as it does alone and the cuts take their union (amendment
+  "M5e"). The volume taken is less than the single rounds' sum, by what
+  each pair shares near its vertex.
+
+**Oracle** (`tests/fillet/sphere_corner_arcs.rs`). A 30 mm cube less the
+ball of radius 10 about its corner, arcs rounded at 1, valid in every
+case. Each arc alone takes, by Pappus and Green over its section (the
+face, the round's arc and the pocket's arc), the same volume within
+1e-6. All three together, and every pair, take less than that many
+single rounds, and more than that less what each pair can share: a round
+reaches the other arc's face only within the turn `asin(r / rho)` of its
+end, `rho` the section's least.
+
 ## 12. Acceptance corpus
 
 From #902:

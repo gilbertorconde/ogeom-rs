@@ -26,6 +26,68 @@ pub(crate) struct TurnedPole {
     pub(crate) history: History,
 }
 
+/// The solid with each sphere it has faces on that an end of an asked edge
+/// of `edges` stands on a pole of charted afresh by [`turned_clear`], the
+/// seat the asked edges, with what became of its faces; `None` where no
+/// asked edge ends at a pole or a sphere will not turn.
+///
+/// # Errors
+///
+/// As reading the edges and rebuilding the faces.
+pub(crate) fn poles_cleared(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<(Shape, History)>> {
+    let mut ends: Vec<Point> = Vec::new();
+    let mut seat: Vec<Point> = Vec::new();
+    for (edge, _) in edges {
+        let (curve, range) = crate::support::edge_curve(model, edge, tol)?;
+        ends.push(curve.point_at(range.0, tol)?);
+        ends.push(curve.point_at(range.1, tol)?);
+        for k in 0..=PER_EDGE {
+            let t = range.0 + (range.1 - range.0) * f64::from(k) / f64::from(PER_EDGE);
+            seat.push(curve.point_at(t, tol)?);
+        }
+    }
+    let mut hosts: Vec<SurfaceGeometry> = Vec::new();
+    for face in ogeom_topo::explore_unique(model, solid, ShapeType::Face)? {
+        let Some(data) = model.node(&face).and_then(|n| n.data().as_face()) else {
+            continue;
+        };
+        let Some(host @ SurfaceGeometry::Sphere(sphere)) = model.geometry().surface(data.surface)
+        else {
+            continue;
+        };
+        let (frame, radius) = (sphere.sphere().frame(), sphere.sphere().radius());
+        let reach = frame.z().vector() * radius;
+        let on_pole = ends.iter().any(|p| {
+            p.distance(frame.origin() + reach) <= tol.confusion()
+                || p.distance(frame.origin() - reach) <= tol.confusion()
+        });
+        if on_pole && !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
+    if hosts.is_empty() {
+        return Ok(None);
+    }
+    let mut solid = solid.clone();
+    let mut history: Option<History> = None;
+    for host in &hosts {
+        let Some(turned) = turned_clear(model, &solid, host, &seat, tol)? else {
+            return Ok(None);
+        };
+        solid = turned.solid;
+        history = Some(match history {
+            Some(earlier) => earlier.then(&turned.history),
+            None => turned.history,
+        });
+    }
+    Ok(history.map(|h| (solid, h)))
+}
+
 /// Samples per edge where the edges' clearance and columns are read.
 const PER_EDGE: u32 = 32;
 
@@ -44,6 +106,33 @@ pub(crate) fn turned_from_pole(
     solid: &Shape,
     host: &SurfaceGeometry,
     seat: &[Point],
+    tol: Tolerances,
+) -> OgeomResult<Option<TurnedPole>> {
+    turned(model, solid, host, seat, false, tol)
+}
+
+/// As [`turned_from_pole`], the pole on whichever of the frame's axes, the
+/// diagonals of its quadrants and the diagonals of its octants stands
+/// farthest from the seat and the faces' own edges (a sphere cut into a
+/// box's corner has its axes' poles at the corner's vertices).
+pub(crate) fn turned_clear(
+    model: &mut Model,
+    solid: &Shape,
+    host: &SurfaceGeometry,
+    seat: &[Point],
+    tol: Tolerances,
+) -> OgeomResult<Option<TurnedPole>> {
+    turned(model, solid, host, seat, true, tol)
+}
+
+/// [`turned_from_pole`], over the frame's axes alone, or with `diagonals`
+/// over [`turned_clear`]'s directions too.
+fn turned(
+    model: &mut Model,
+    solid: &Shape,
+    host: &SurfaceGeometry,
+    seat: &[Point],
+    diagonals: bool,
     tol: Tolerances,
 ) -> OgeomResult<Option<TurnedPole>> {
     let SurfaceGeometry::Sphere(sphere) = host else {
@@ -108,6 +197,38 @@ pub(crate) fn turned_from_pole(
         let far = clearance(axes[2]);
         if far > own && best.is_none_or(|(seen, _)| far > seen) {
             best = Some((far, axes));
+        }
+    }
+    if diagonals {
+        let (a, b, c) = (x.vector(), y.vector(), z.vector());
+        let signs: [i8; 3] = [-1, 0, 1];
+        for i in signs {
+            for j in signs {
+                for k in signs {
+                    // Each axis of a pair once, by its first nonzero sign,
+                    // and only the diagonals (the axes are read above).
+                    let first = [i, j, k].into_iter().find(|s| *s != 0);
+                    let nonzero = [i, j, k].iter().filter(|s| **s != 0).count();
+                    if first != Some(1) || nonzero < 2 {
+                        continue;
+                    }
+                    let d = a * f64::from(i) + b * f64::from(j) + c * f64::from(k);
+                    let axis = Direction::new(d, tol)?;
+                    let far = clearance(axis);
+                    if far > own && best.is_none_or(|(seen, _)| far > seen) {
+                        // Square to the axis, from the frame's axis least
+                        // along it.
+                        let along = [a, b, c]
+                            .into_iter()
+                            .min_by(|p, q| p.dot(d).abs().total_cmp(&q.dot(d).abs()))
+                            .unwrap_or(a);
+                        let u = axis.vector();
+                        let ex = Direction::new(along - u * along.dot(u), tol)?;
+                        let ey = Direction::new(u.cross(ex.vector()), tol)?;
+                        best = Some((far, [ex, ey, axis]));
+                    }
+                }
+            }
         }
     }
     let Some((_, [x, y, z])) = best else {
