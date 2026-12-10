@@ -111,3 +111,105 @@ fn a_step_instance_defined_twice_is_refused_by_name() {
     let message = ogeom_io::read_step(&twice, T).unwrap_err().to_string();
     assert!(message.contains(&format!("{name} ")), "{message}");
 }
+
+/// A `.brep` file holding `curves` and `surfaces`, records of the two
+/// tables, and one vertex.
+fn brep_tables(curves: &[&str], surfaces: &[&str]) -> String {
+    format!(
+        "DBRep_DrawableShape\n\nCASCADE Topology V3, (c) Open Cascade\nLocations 0\n\
+         Curve2ds 0\nCurves {}\n{}Polygon3D 0\nPolygonOnTriangulations 0\n\
+         Surfaces {}\n{}Triangulations 0\n\nTShapes 1\nVe\n1e-07\n0 0 0\n0 0\n\n\
+         0101101\n*\n\n+1 0\n",
+        curves.len(),
+        curves.iter().map(|c| format!("{c}\n")).collect::<String>(),
+        surfaces.len(),
+        surfaces
+            .iter()
+            .map(|s| format!("{s}\n"))
+            .collect::<String>(),
+    )
+}
+
+/// A spline of a degree its poles cannot carry, a periodic one of a degree
+/// past what is unrolled, or a periodic one whose ends repeat past its
+/// degree, is refused before anything is sized by it.
+#[test]
+fn a_brep_spline_past_its_bounds_is_refused() {
+    let refusal = |curves: &[&str], surfaces: &[&str]| {
+        ogeom_io::brep::read(&brep_tables(curves, surfaces), T)
+            .unwrap_err()
+            .to_string()
+    };
+    for degree in ["1", "1000000000000", "9223372036854775807"] {
+        let record = format!("7 0 0 {degree} 1 2 0 0 0 0 1 1 1");
+        let message = refusal(&[&record], &[]);
+        assert!(
+            message.contains("needs more poles than the 1 read"),
+            "{message}"
+        );
+    }
+    // Either way of a surface, two poles by two.
+    let poles = "0 0 0 0 1 0 1 0 0 1 1 0";
+    for degree in ["2", "9223372036854775807"] {
+        for degrees in [format!("{degree} 1"), format!("1 {degree}")] {
+            let record = format!("9 0 0 0 0 {degrees} 2 2 2 2 {poles} 0 2 1 2 0 2 1 2");
+            let message = refusal(&[], &[&record]);
+            assert!(
+                message.contains("needs more poles than the 2 read"),
+                "{message}"
+            );
+        }
+    }
+    // Three poles by two, of degrees two and one, and two by three, of
+    // one and two, read: each way's degree is held to its own count.
+    let grid = "0 0 0 0 1 0 1 0 0 1 1 0 2 0 0 2 1 0";
+    for shape in ["2 1 3 2 2 2", "1 2 2 3 2 2"] {
+        let knots = if shape.starts_with('2') {
+            "0 3 1 3 0 2 1 2"
+        } else {
+            "0 2 1 2 0 3 1 3"
+        };
+        let record = format!("9 0 0 0 0 {shape} {grid} {knots}");
+        ogeom_io::brep::read(&brep_tables(&[], &[&record]), T).unwrap();
+    }
+    // A count of knots no file could hold sizes nothing: the knots are
+    // read on into the next table's heading.
+    let record = "7 0 0 1 2 4611686018427387904 0 0 0 1 0 0 0 2 1 2";
+    let message = refusal(&[record], &[]);
+    assert!(message.contains("is not a number"), "{message}");
+    for degree in ["65", "1000000000000", "9223372036854775807"] {
+        let record = format!("7 0 1 {degree} 1 2 0 0 0 0 1 1 1");
+        let message = refusal(&[&record], &[]);
+        assert!(message.contains("this reads up to 64"), "{message}");
+    }
+    // A knot repeated past the spline's order, so far that repeating it
+    // would not fit in memory.
+    for multiplicity in ["3", "4611686018427387904"] {
+        let record = format!("7 0 0 1 2 2 0 0 0 1 0 0 0 {multiplicity} 1 2");
+        let message = refusal(&[&record], &[]);
+        assert!(
+            message.contains(&format!("multiplicity {multiplicity}")),
+            "{message}"
+        );
+    }
+    // A periodic record whose knots describe another number of poles than
+    // its ring holds.
+    let message = refusal(&["7 0 1 2 3 2 0 0 0 1 0 0 0 1 0 0 2 1 2"], &[]);
+    assert!(message.contains("describe 2 poles, got 3"), "{message}");
+    let message = refusal(&["7 0 1 2 2 4 0 0 0 1 0 0 0 1 1 1 2 1 3 1"], &[]);
+    assert!(message.contains("describe 3 poles, got 2"), "{message}");
+    // No period: a periodic record whose ends are not knots at all, whose
+    // first knot repeats past its degree, whose last knot is at another
+    // multiplicity than its first, or whose knots span nothing, or run
+    // backwards.
+    for record in [
+        "7 0 1 2 3 3 0 0 0 1 0 0 0 1 0 0 0 1 3 2 0",
+        "7 0 1 2 3 2 0 0 0 0 1 0 1 0 0 0 3 1 3",
+        "7 0 1 2 3 3 0 0 0 1 0 0 0 1 0 0 1 1 2 2 2",
+        "7 0 1 2 1 2 0 0 0 5 1 5 1",
+        "7 0 1 2 1 2 0 0 0 5 1 3 1",
+    ] {
+        let message = refusal(&[record], &[]);
+        assert!(message.contains("close a period"), "{record}: {message}");
+    }
+}
