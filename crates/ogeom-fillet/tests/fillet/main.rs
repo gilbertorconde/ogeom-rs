@@ -49,6 +49,7 @@ mod consumed_rim;
 mod contact_regressions;
 mod corner_history;
 mod corner_in_band;
+mod crease_off_axis;
 mod curved_chamfer;
 mod dome_on_block;
 mod exact_limits;

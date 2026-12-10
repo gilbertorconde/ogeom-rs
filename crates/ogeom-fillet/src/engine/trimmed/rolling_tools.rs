@@ -1604,7 +1604,16 @@ pub(crate) fn open_tool_over(
     for (k, end) in ends.iter().enumerate() {
         let (t, inward) = if k == 0 { (e0, h) } else { (e1, -h) };
         let p = line.point_at(t, tol)?;
-        let along = line.point_at(t + inward, tol)? - p;
+        // The edge's own derivative, inward: a difference of nearby points
+        // carries rounding far above the angular tolerance the end face's
+        // normal is held to below, wherever the edge does not run along an
+        // axis of the model.
+        let d1 = line.d1_at(t, tol)?;
+        let along = if d1.magnitude() > eps {
+            if k == 0 { d1 } else { -d1 }
+        } else {
+            line.point_at(t + inward, tol)? - p
+        };
         let along = along / along.magnitude();
         caps[k] = match end {
             // The strip's own end: on the one other face at its vertex,
