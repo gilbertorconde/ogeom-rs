@@ -1484,7 +1484,22 @@ fn cone_swept(net: &ogeom_geom::BSplineSurface, lies: Lies, rise: f64, tol: Tole
         }
         Some((weights, points, moves, size))
     };
-    [0, 1].into_iter().any(|on| {
+    // The row standing nearer the cone at its first point is read first:
+    // the wall passes where either row does, so the order only spares
+    // reading the row that does not hold the curve.
+    let off_cone = |on: usize| -> f64 {
+        pick(0, on).map_or(f64::INFINITY, |p| {
+            let v = p.point() - origin;
+            let z = v.dot(axis);
+            ((v - axis * z).magnitude() - slope.mul_add(z, radius)).abs()
+        })
+    };
+    let order = if off_cone(1) < off_cone(0) {
+        [1, 0]
+    } else {
+        [0, 1]
+    };
+    order.into_iter().any(|on| {
         reads(on).is_some_and(|(weights, points, moves, size)| {
             cone_bounds(
                 knots,
