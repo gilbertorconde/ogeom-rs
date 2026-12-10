@@ -714,7 +714,8 @@ fn unequal_radii_at_a_box_s_corners_patch_whatever_the_order() {
 
 /// ADR 0001 §7: every edge of a 50-edge prismatic part rounded in under a
 /// second, release build. A comb of four teeth on a base: 20 sweep edges
-/// and 40 on its ends.
+/// and 40 on its ends. The second is processor time on one thread, which
+/// a busy machine does not stretch.
 #[test]
 #[ignore = "heavy"]
 fn every_edge_of_a_sixty_edge_comb_rounds_in_under_a_second() {
@@ -734,12 +735,12 @@ fn every_edge_of_a_sixty_edge_comb_rounds_in_under_a_second() {
     let s = prism(&mut m, &profile, 20.0);
     let (all, _) = edges(&m, &s, 20.0);
     assert_eq!(all.len(), 60, "the comb's edges");
-    let started = ogeom_core::clock::Instant::now();
-    let built = ogeom_fillet::BlendRequest::new()
-        .round(all.iter().cloned(), 0.4)
-        .build(&mut m, &s, T)
-        .unwrap();
-    let took = started.elapsed();
+    let (built, took) = crate::cpu_time::cpu_time(|| {
+        ogeom_fillet::BlendRequest::new()
+            .round(all.iter().cloned(), 0.4)
+            .build(&mut m, &s, T)
+            .unwrap()
+    });
     let reaches = concave_edges(&profile, 20.0);
     guards(&m, &s, &built.shape, &reaches, 0.4);
     if !cfg!(debug_assertions) {
