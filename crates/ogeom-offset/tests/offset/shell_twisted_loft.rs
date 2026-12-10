@@ -106,3 +106,33 @@ fn a_twisted_loft_is_refused_its_shell_by_the_fold_at_its_pinch() {
         "the fold at v = {v}, the pinch at {want}"
     );
 }
+
+/// Walls thicker than the twisted face's radius of curvature, which the
+/// probes do see: a millimetre and a half reach past the 0.94 radius
+/// behind the side's corner, and each is refused by name rather than
+/// fitted or left to fail in the fit.
+#[test]
+fn a_twisted_loft_is_refused_walls_past_its_curvature() {
+    for thickness in [1.0, 1.5] {
+        let mut m = Model::new();
+        let loft = twisted_loft(&mut m);
+        let top = explore_unique(&m, &loft, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .find(|f| {
+                let b = ogeom_algo::tight_bounds(&m, f, T).unwrap();
+                (b.low().unwrap().z - 30.0).abs() < 1e-9
+            })
+            .expect("the top face");
+        let Err(OgeomError::Construction(why)) =
+            ogeom_offset::make_thick_solid(&mut m, &loft, &[top], thickness, T)
+        else {
+            panic!("a {thickness} wall past the face's curvature is refused as a construction");
+        };
+        let why = why.to_string();
+        assert!(
+            why.contains("radius of curvature") && why.contains("fold over itself"),
+            "{thickness}: {why}"
+        );
+    }
+}
