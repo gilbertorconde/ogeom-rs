@@ -1493,7 +1493,7 @@ fn with_every_face(
     keep_aside: [bool; 2],
     keep: impl Fn(&FacePiece) -> Option<bool>,
 ) -> Built {
-    let fused = general_fuse_classified(model, a, b, None, T).unwrap();
+    let fused = general_fuse_classified(model, a, b, None, None, T).unwrap();
     let kept: Vec<(usize, bool)> = fused
         .pieces
         .iter()
@@ -2320,4 +2320,35 @@ fn a_crossing_off_the_axis_does_not_carry_a_vertex_s_claim_to_its_far_side() {
         .find(|j| j.vertex.map(|v| v.key) == Some(vb))
         .unwrap();
     assert_eq!((second.at, second.reach), (b, 1e-5));
+}
+
+/// A box one hundredth thick, its kept crossing at a top corner and the
+/// corner it was kept from below it. Read as built, nothing folded. With
+/// the bottom corner widened past the hundredth, the edge between the two
+/// is shorter than its vertices' tolerance: folded. A corner the result
+/// does not hold, far from every vertex, matches none of them.
+#[test]
+fn a_kept_crossing_is_folded_where_its_edge_is_shorter_than_a_tolerance() {
+    let mut model = Model::new();
+    let slab = make_box(&mut model, Frame::WORLD, (1.0, 1.0, 0.01), T)
+        .unwrap()
+        .shape;
+    let kept = [(Point::new(0.0, 0.0, 0.01), Point::new(0.0, 0.0, 0.0))];
+    assert!(!folded_apart(&model, &slab, &kept, T).unwrap());
+    let dropped = [(Point::new(0.0, 0.0, 0.01), Point::new(-0.3, -0.3, 0.3))];
+    assert!(!folded_apart(&model, &slab, &dropped, T).unwrap());
+    let corner = explore_unique(&model, &slab, ShapeType::Vertex)
+        .unwrap()
+        .into_iter()
+        .find(|v| {
+            model
+                .node(v)
+                .and_then(|n| n.data().as_vertex())
+                .is_some_and(|d| d.point.distance(Point::ORIGIN) < 1e-12)
+        })
+        .unwrap();
+    model
+        .widen(&corner, ogeom_core::Tolerance::new(0.02).unwrap())
+        .unwrap();
+    assert!(folded_apart(&model, &slab, &kept, T).unwrap());
 }

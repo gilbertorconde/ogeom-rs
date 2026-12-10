@@ -309,7 +309,7 @@ pub fn cells(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomR
     // One arrangement answers all three: each cell is a different choice
     // of the same classified pieces, the choices `cut` and `common` make,
     // and the cut the other way round with the arguments' roles swapped.
-    let fused = general_fuse_classified(model, a, b, None, tol)?;
+    let fused = general_fuse_classified(model, a, b, None, None, tol)?;
     let keep = |choose: &dyn Fn(&FacePiece) -> Option<bool>| -> Vec<(usize, bool)> {
         fused
             .pieces
@@ -1163,8 +1163,8 @@ fn fused_and_assembled(
     tol: Tolerances,
     keep: impl Fn(&FacePiece) -> Option<bool>,
 ) -> OgeomResult<Built> {
-    let attempt = |model: &mut Model, aside: Option<&[aside::Aside; 2]>| {
-        let fused = general_fuse_classified(model, a, b, aside, tol)?;
+    let run = |model: &mut Model, aside: Option<&[aside::Aside; 2]>, apart: Option<&KeptApart>| {
+        let fused = general_fuse_classified(model, a, b, aside, apart, tol)?;
         let kept: Vec<(usize, bool)> = fused
             .pieces
             .iter()
@@ -1172,6 +1172,50 @@ fn fused_and_assembled(
             .filter_map(|(i, p)| keep(p).map(|flip| (i, flip)))
             .collect();
         assemble_result(model, &fused, &kept, keep_aside, a, b, tol)
+    };
+    // A crossing the fill kept apart from a corner is checked in the
+    // result: where the rebuild folded it into the corner's vertex anyway,
+    // left an edge shorter than its vertices' tolerance there, or refused
+    // to build at all, the run goes again with the crossing snapped onto
+    // the corner, as it was before. The second run starts from what the
+    // first widened put back.
+    let attempt = |model: &mut Model, aside: Option<&[aside::Aside; 2]>| {
+        let mark = model.note_widened();
+        let kept_apart = KeptApart::default();
+        let first = run(model, aside, Some(&kept_apart));
+        let kept_apart = kept_apart
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "test-hooks")]
+        let first = match first {
+            Ok(_) if !kept_apart.is_empty() && work::is_apart_refused() => Err(
+                ogeom_core::ogeom_err!(NotDone, "the run keeping crossings apart was refused"),
+            ),
+            other => other,
+        };
+        // A check that cannot be made is taken as a fold: the snap is the
+        // result that was trusted before. A cancelled check is cancelled.
+        let folded = match &first {
+            _ if kept_apart.is_empty() => false,
+            Ok(built) => match folded_apart(model, &built.shape, &kept_apart, tol) {
+                Ok(folded) => folded,
+                Err(ogeom_core::OgeomError::Cancelled) => {
+                    model.keep_widened(mark);
+                    return Err(ogeom_core::OgeomError::Cancelled);
+                }
+                Err(_) => true,
+            },
+            Err(ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_)) => false,
+            Err(_) => true,
+        };
+        if !folded {
+            model.keep_widened(mark);
+            return first;
+        }
+        model.undo_widened(mark);
+        #[cfg(feature = "test-hooks")]
+        work::add(|w| w.apart_reruns += 1);
+        run(model, aside, None)
     };
     if let Ok(Some(aside)) = aside::set_aside(model, a, b, tol) {
         // The faces set aside keep the solids' own edges and vertices, and
@@ -1193,6 +1237,82 @@ fn fused_and_assembled(
         }
     }
     attempt(model, None)
+}
+
+/// Whether the rebuild folded a crossing the fill kept apart into the
+/// corner it was kept from: the crossing's vertex in the result is the
+/// corner's, or an edge at the crossing's vertex runs back to it without
+/// closing, or between two vertices no farther apart than either's
+/// tolerance. The crossing's vertex and the corner's are each the result's
+/// vertex holding the point within its tolerance, if any: a point the
+/// result dropped matches none. Two vertices whose tolerances overlap with
+/// no edge between them are left to the shell's own check.
+fn folded_apart(
+    model: &Model,
+    shape: &Shape,
+    kept_apart: &[(Point, Point)],
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    #[cfg(feature = "test-hooks")]
+    if work::is_snapped() {
+        return Ok(true);
+    }
+    let vertices: Vec<(Shape, Point, f64)> = explore_unique(model, shape, ShapeType::Vertex)?
+        .into_iter()
+        .filter_map(|v| {
+            let node = model.node(&v)?;
+            let point = node.data().as_vertex()?.point;
+            let own = node.data().tolerance().map_or(0.0, |t| t.get());
+            Some((v, point, own.max(tol.confusion())))
+        })
+        .collect();
+    // Every vertex whose tolerance holds `p`: a small vertex nearer the
+    // point does not hide a wide one that holds it too.
+    let holding = |p: Point| -> Vec<_> {
+        vertices
+            .iter()
+            .filter(|(_, at, reach)| at.distance(p) <= *reach)
+            .map(|(v, ..)| v.node())
+            .collect()
+    };
+    let mut crossing_vertices = Vec::new();
+    for (crossing, corner) in kept_apart {
+        let own = holding(*crossing);
+        if holding(*corner).iter().any(|v| own.contains(v)) {
+            return Ok(true);
+        }
+        crossing_vertices.extend(own);
+    }
+    let reach_of = |v: &Shape| {
+        vertices
+            .iter()
+            .find(|(w, ..)| w.node() == v.node())
+            .map_or(tol.confusion(), |(.., reach)| *reach)
+    };
+    for edge in explore_unique(model, shape, ShapeType::Edge)? {
+        let Some((v0, v1)) = ogeom_algo::edge_vertices(model, &edge)? else {
+            continue;
+        };
+        if !crossing_vertices.contains(&v0.node()) && !crossing_vertices.contains(&v1.node()) {
+            continue;
+        }
+        let Some((curve, (lo, hi))) = ogeom_algo::placed_edge_curve(model, &edge, tol)? else {
+            continue;
+        };
+        let span = curve.point_at(lo, tol)?.distance(curve.point_at(hi, tol)?);
+        let reach = reach_of(&v0).max(reach_of(&v1));
+        // An edge on one vertex is fine where it closes (a full circle);
+        // between two, its ends must stand clear of both tolerances.
+        let folded = if v0.node() == v1.node() {
+            span > reach
+        } else {
+            span <= reach
+        };
+        if folded {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a boolean's result has no face: an empty compound, or one of
@@ -1626,7 +1746,7 @@ pub fn section(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeo
         &baked_if_scaled(model, a, tol)?,
         &baked_if_scaled(model, b, tol)?,
     );
-    let fused = general_fuse(model, a, b, None, tol)?;
+    let fused = general_fuse(model, a, b, None, None, tol)?;
     // Every section sub-edge that survived into some piece's ring, built
     // once per distinct sub-range.
     let mut wanted: Vec<(usize, (f64, f64))> = Vec::new();
