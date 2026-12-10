@@ -212,3 +212,15 @@ fn an_untwisted_loft_shells_open_at_its_circle() {
         "{lost_thick} / {lost_thin} = {ratio}"
     );
 }
+
+/// A wall of two millimetres, past the twisted loft's radius of curvature
+/// behind its corners, builds valid on the untwisted adapter, whose side
+/// faces curve gently everywhere: every wall stands its thickness off the
+/// loft and every seam the thickness off both faces it follows, as at the
+/// thinner walls above.
+#[test]
+#[ignore = "heavy"]
+fn an_untwisted_loft_shells_a_thick_wall() {
+    let share = held_share(2.0);
+    assert!(share > 0.0 && share < 1.0, "{share}");
+}
