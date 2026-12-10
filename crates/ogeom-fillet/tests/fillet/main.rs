@@ -82,6 +82,7 @@ mod narrow_passage;
 mod non_local_general;
 mod non_local_rims;
 mod non_local_straight;
+mod notch_under_feature;
 mod overflow;
 mod periodic_pad;
 mod polyhedral_chamfer;
