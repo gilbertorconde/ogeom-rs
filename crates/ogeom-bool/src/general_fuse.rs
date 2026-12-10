@@ -214,7 +214,23 @@ fn fused_as(
     // the vertex's radius (a file understating it) is not within the
     // vertex's ball: it stands as a junction of its own, as wide.
     let mut seeded: ogeom_core::FastSet<EdgeKey> = ogeom_core::FastSet::default();
-    for face in ga.faces.iter().chain(gb.faces.iter()) {
+    // Where each operand's faces collapse to a point (see
+    // `on_a_pole`).
+    let poles: Vec<Pole> = [(&ga, true), (&gb, false)]
+        .into_iter()
+        .flat_map(|(solid, of_a)| {
+            solid.faces.iter().flat_map(move |face| {
+                face.poles.iter().map(move |pole| Pole {
+                    at: pole.point,
+                    radius: pole.radius,
+                    of_a,
+                })
+            })
+        })
+        .collect();
+    let from_a = ga.faces.len();
+    for (index, face) in ga.faces.iter().chain(gb.faces.iter()).enumerate() {
+        let of_a = index < from_a;
         // An input vertex that owns a span (the corner an earlier boolean
         // welded three rims into, each ending a fraction of a micron from
         // the others) is a junction here as well: the rebuild's positional
@@ -223,6 +239,7 @@ fn fused_as(
         for e in &face.edges {
             for k in 0..2 {
                 let (end, radius, node) = (e.ends[k].0, e.ends[k].1, e.vertex_nodes[k]);
+                let own = e.vertex_radii[k];
                 let first = node.is_none_or(|v| seeded.insert(v));
                 let beyond = node.is_some() && end.distance(e.vertices[k]) > radius;
                 let seeds = [Some((e.vertices[k], node)), beyond.then_some((end, None))];
@@ -249,8 +266,10 @@ fn fused_as(
                             at,
                             reach: radius,
                             onto_vertex: false,
-                            vertex: vertex
-                                .map(|key| crate::pieces::StatedVertex::new(key, at, radius)),
+                            vertex: vertex.map(|key| {
+                                crate::pieces::StatedVertex::new(key, at, radius)
+                                    .on_pole(on_a_pole(&poles, at, own, of_a))
+                            }),
                             found: radius,
                         });
                     }
@@ -2532,4 +2551,35 @@ pub(crate) fn degenerate_edge_is_stub(
         .map(reach)
         .fold(0.0, f64::max);
     own > beside / 16.0
+}
+
+/// Where an operand's face collapses to a point, how far from it the
+/// collapse is read, and whether the face is the first operand's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pole {
+    pub(crate) at: Point,
+    pub(crate) radius: f64,
+    pub(crate) of_a: bool,
+}
+
+/// Whether a vertex of radius `radius` at `at`, of the first operand where
+/// `of_a` holds, stands on one of `poles`, which a merge keeps it on.
+///
+/// A vertex stands on a pole of its own operand within the pole's reading
+/// radius or its own: a pole read off the surface stands on the surface's
+/// true apex, which a loose vertex of that apex may stand off by up to its
+/// radius. A vertex of the other operand stands on a pole only within the
+/// pole's own radius, where the other's faces reach it along their pole:
+/// its own radius says nothing of where the other's surface collapses, and
+/// a loose corner standing near a tight apex is a corner, whose junction
+/// keeps the sliver a crossing beside it leaves.
+pub(crate) fn on_a_pole(poles: &[Pole], at: Point, radius: f64, of_a: bool) -> bool {
+    poles.iter().any(|pole| {
+        let reach = if pole.of_a == of_a {
+            pole.radius.max(radius)
+        } else {
+            pole.radius
+        };
+        pole.at.distance(at) <= reach
+    })
 }
