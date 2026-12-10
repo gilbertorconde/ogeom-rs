@@ -245,3 +245,57 @@ fn a_pole_s_piece_keeps_its_ends_apart_where_the_neighbouring_pcurves_stop_short
             .mass;
     assert!((got - want).abs() <= 1e-9 * want, "{got} for {want}");
 }
+
+#[test]
+fn a_loose_apex_stays_on_its_pole_when_a_section_end_welded_to_it_stands_beyond_it() {
+    // A block over the wedge's tip, its foot 0.07 below the apex and its
+    // side 0.09 off the axis: the sections along both cross the generators
+    // just beyond the apex's radius of 0.1, near enough that their ends
+    // join the apex's junction. Merged at the centroid of its members, the
+    // apex would stand off the pole, off the cone, where the chart reads it
+    // at no finite parameter, and the cone face would not mesh. The second
+    // block, its other side 5e-4 off the wedge's first wall, adds a section
+    // there. Both kept on the pole, each fuse and cut is valid, and the
+    // fuse with the block running across the whole wedge is what the cut
+    // leaves and the block, 2.18, to rounding.
+    for (y, across) in [(-1.0, true), (5e-4, false)] {
+        let mut volumes = Vec::new();
+        for fuse in [true, false] {
+            let mut model = Model::new();
+            let wedge = cone_wedge(&mut model, 0.05);
+            let apex = vertex_at(&model, &wedge, Point::new(0.0, 0.0, 1.0));
+            model.widen(&apex, Tolerance::new(0.1).unwrap()).unwrap();
+            let block = ogeom_algo::make_box(
+                &mut model,
+                Frame::new(Point::new(-1.0, y, 0.93), Direction::Z, Direction::X, T).unwrap(),
+                (1.09, 2.0, 1.0),
+                T,
+            )
+            .unwrap()
+            .shape;
+            let done = if fuse {
+                ogeom_bool::fuse(&mut model, &wedge, &block, T)
+            } else {
+                ogeom_bool::cut(&mut model, &wedge, &block, T)
+            }
+            .unwrap();
+            let found = ogeom_algo::check(&model, &done.shape, T).unwrap();
+            assert!(found.is_valid(), "{y}: {:?}", found.problems);
+            volumes.push(
+                ogeom_algo::volume_properties(
+                    &model,
+                    &done.shape,
+                    ogeom_mesh::Deflection::default(),
+                    T,
+                )
+                .unwrap()
+                .mass,
+            );
+        }
+        let (fused, cut) = (volumes[0], volumes[1]);
+        assert!(cut > 0.0 && cut <= 0.05 / 6.0 + 1e-12, "{y}: {cut}");
+        if across {
+            assert!((fused - cut - 2.18).abs() <= 1e-12, "{fused} less {cut}");
+        }
+    }
+}

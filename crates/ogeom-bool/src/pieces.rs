@@ -99,12 +99,27 @@ pub(crate) struct StatedVertex {
     /// Where the vertex itself stands.
     pub(crate) at: Point,
     pub(crate) radius: f64,
+    /// Whether a face's surface collapses to a point on the vertex (a
+    /// cone's apex, a sphere's pole): the faces' charts reach it only along
+    /// their pole's line, and a point merged off it lies on no line the
+    /// chart reads as the pole.
+    pub(crate) pole: bool,
 }
 
 impl StatedVertex {
-    /// The vertex `key` at `at`, of `radius`.
+    /// The vertex `key` at `at`, of `radius`, on no pole.
     pub(crate) fn new(key: EdgeKey, at: Point, radius: f64) -> Self {
-        Self { key, at, radius }
+        Self {
+            key,
+            at,
+            radius,
+            pole: false,
+        }
+    }
+
+    /// This vertex, standing on a pole where `pole` holds.
+    pub(crate) fn on_pole(self, pole: bool) -> Self {
+        Self { pole, ..self }
     }
 }
 
@@ -224,7 +239,7 @@ impl Junction {
 
 /// Junctions whose balls overlap, merged transitively into one junction
 /// each: at the members' centroid, or at the input vertex the group stands
-/// for where its ball holds every member, reaching as far as the farthest
+/// for where its ball holds every member or the vertex is a pole, reaching as far as the farthest
 /// member's own reach extends from it. Two input vertices are never merged
 /// into one, unless one stands within the other's claim: its radius, or
 /// the ball of a junction joined to it, each of which says every point
@@ -338,7 +353,11 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
     // at their centroid. Centred on the vertex it would carry the crossing
     // its whole distance onto the corner, closing the sliver between the
     // section and the corner's own edge. Welded off it, the group still
-    // stands for the vertex, and its ball holds every member's.
+    // stands for the vertex, and its ball holds every member's. A pole
+    // vertex is the exception: the group stays on it whatever its members.
+    // The faces collapsing there reach it only along their pole's line,
+    // and a centroid off the pole stands off every surface through it,
+    // where the chart reads it at no finite parameter.
     let mut out = Vec::with_capacity(groups.len());
     for members in groups {
         if members.len() == 1 {
@@ -347,9 +366,10 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
         }
         let vertex = vertex_of[root(&mut parent, members[0])];
         let centred = vertex.filter(|v| {
-            members.iter().all(|&m| {
-                v.at.distance(junctions[m].at) <= v.radius && junctions[m].on_its_vertex()
-            })
+            v.pole
+                || members.iter().all(|&m| {
+                    v.at.distance(junctions[m].at) <= v.radius && junctions[m].on_its_vertex()
+                })
         });
         let at = match centred {
             Some(v) => v.at,
