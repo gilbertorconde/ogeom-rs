@@ -3,14 +3,24 @@
 
 use super::*;
 
+/// Each crossing the fill kept apart from the corner vertex a touch would
+/// have snapped it onto, and that vertex.
+pub(crate) type KeptApart = std::sync::Mutex<Vec<(Point, Point)>>;
+
+/// The general fuse of two solids. With `apart`, a crossing a touch would
+/// snap onto a corner vertex is kept where the edge pierces the other face
+/// (see [`fill`]), and each such crossing is added to `apart` as soon as
+/// it is kept, for the caller to check once the result is rebuilt, or to
+/// try the snap where the fill, the fuse or the rebuild fails.
 pub(crate) fn general_fuse(
     model: &Model,
     a: &Shape,
     b: &Shape,
     aside: Option<&[aside::Aside; 2]>,
+    apart: Option<&KeptApart>,
     tol: Tolerances,
 ) -> OgeomResult<GeneralFused> {
-    general_fuse_as(model, a, b, Operands::Solids, aside, tol)
+    fused_as(model, a, b, Operands::Solids, aside, apart, tol)
 }
 
 /// [`general_fuse`] for an operation that keeps pieces by their state,
@@ -31,9 +41,10 @@ pub(crate) fn general_fuse_classified(
     a: &Shape,
     b: &Shape,
     aside: Option<&[aside::Aside; 2]>,
+    keep_apart: Option<&KeptApart>,
     tol: Tolerances,
 ) -> OgeomResult<GeneralFused> {
-    let fused = general_fuse(model, a, b, aside, tol)?;
+    let fused = general_fuse(model, a, b, aside, keep_apart, tol)?;
     #[cfg(feature = "test-hooks")]
     work::add(|w| w.pieces += fused.pieces.len());
     if !fused.sections.is_empty()
@@ -89,6 +100,19 @@ pub(crate) fn general_fuse_as(
     aside: Option<&[aside::Aside; 2]>,
     tol: Tolerances,
 ) -> OgeomResult<GeneralFused> {
+    fused_as(model, a, b, operands, aside, None, tol)
+}
+
+/// [`general_fuse_as`], filled with `apart` (see [`fill`]).
+fn fused_as(
+    model: &Model,
+    a: &Shape,
+    b: &Shape,
+    operands: Operands,
+    aside: Option<&[aside::Aside; 2]>,
+    apart: Option<&KeptApart>,
+    tol: Tolerances,
+) -> OgeomResult<GeneralFused> {
     // Read here, on the caller's thread: the pieces are classified on
     // worker threads, which do not share it.
     let settle = SETTLE_FROM_BOTH_SIDES.get();
@@ -133,7 +157,7 @@ pub(crate) fn general_fuse_as(
         same_a,
         same_b,
         hugs,
-    ) = fill(&ga, &gb, false, neighbours.as_deref(), tol)?;
+    ) = fill(&ga, &gb, false, apart, neighbours.as_deref(), tol)?;
     if operands == Operands::SheetBySheet && same_a.iter().any(|partners| !partners.is_empty()) {
         ogeom_bail!(
             NotDone,
@@ -327,7 +351,16 @@ pub(crate) fn general_fuse_as(
         // A pair only the unfiltered fill tries may refuse (a march beside a
         // pole the filter never sends it), which says nothing of the
         // filter. The audit says so and compares nothing.
-        match fill(&ga, &gb, true, neighbours.as_deref(), tol) {
+        // Its own sink: the audit's keeps are not the run's.
+        let audit_apart = apart.map(|_| KeptApart::default());
+        match fill(
+            &ga,
+            &gb,
+            true,
+            audit_apart.as_ref(),
+            neighbours.as_deref(),
+            tol,
+        ) {
             Ok((audit_sections, audit_pieces, ..)) => audit_fill_equivalence(
                 (&sections, &section_pieces),
                 (&audit_sections, &audit_pieces),

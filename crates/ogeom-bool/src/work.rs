@@ -4,7 +4,9 @@
 
 use std::cell::Cell;
 
-/// What the booleans run on one thread did, summed.
+/// What the booleans run on one thread did, summed. Every count sums over
+/// every run a boolean makes, the runs it retries or runs again with a
+/// crossing snapped included.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Work {
     /// Faces gathered into the general fuse, both operands', each time one
@@ -32,6 +34,9 @@ pub struct Work {
     /// The widest tolerance any section between the two operands states,
     /// over every general fuse run.
     pub widest_section: f64,
+    /// Booleans run again with a drill's crossing snapped onto the corner
+    /// it was kept apart from, the rebuild having folded the two anyway.
+    pub apart_reruns: usize,
 }
 
 thread_local! {
@@ -46,9 +51,13 @@ thread_local! {
             seated_fills: 0,
             stated_retries: 0,
             widest_section: 0.0,
+            apart_reruns: 0,
         })
     };
     static UNSEATED: Cell<bool> = const { Cell::new(false) };
+    static SNAPPED: Cell<bool> = const { Cell::new(false) };
+    static APART_REFUSED: Cell<bool> = const { Cell::new(false) };
+    static FILL_REFUSED: Cell<bool> = const { Cell::new(false) };
     static UNTURNED: Cell<bool> = const { Cell::new(false) };
     static TURN_REFUSED: Cell<usize> = const { Cell::new(0) };
 }
@@ -86,6 +95,63 @@ pub fn unseated<R>(f: impl FnOnce() -> R) -> R {
 /// general fuse.
 pub(crate) fn is_unseated() -> bool {
     UNSEATED.get()
+}
+
+/// Run `f` with every crossing a boolean on this thread kept apart from a
+/// corner taken as folded into it by the rebuild: each such boolean runs
+/// again with its crossings snapped onto their corners.
+pub fn snapped<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SNAPPED.set(self.0);
+        }
+    }
+    let _restore = Restore(SNAPPED.replace(true));
+    f()
+}
+
+/// Whether every crossing kept apart is taken as folded.
+pub(crate) fn is_snapped() -> bool {
+    SNAPPED.get()
+}
+
+/// Run `f` with every boolean on this thread taking a run that kept a
+/// crossing apart from a corner as refused, as where the rebuild cannot
+/// close it.
+pub fn apart_refused<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            APART_REFUSED.set(self.0);
+        }
+    }
+    let _restore = Restore(APART_REFUSED.replace(true));
+    f()
+}
+
+/// Whether a run that kept a crossing apart is taken as refused.
+pub(crate) fn is_apart_refused() -> bool {
+    APART_REFUSED.get()
+}
+
+/// Run `f` with every fill on this thread that kept a crossing apart from
+/// a corner refusing once its sections are paved, before the rest of the
+/// fill.
+pub fn fill_refused<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FILL_REFUSED.set(self.0);
+        }
+    }
+    let _restore = Restore(FILL_REFUSED.replace(true));
+    f()
+}
+
+/// Whether a fill that kept a crossing apart refuses.
+pub(crate) fn is_fill_refused() -> bool {
+    FILL_REFUSED.get()
 }
 
 /// Run `f` with every boolean on this thread taking its operands on the
