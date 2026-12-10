@@ -21,7 +21,7 @@
 //! own window is kept by the trim; the continuation says where the corner
 //! falls.
 
-use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
+use ogeom_core::{OgeomError, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Point, Vector};
 use ogeom_topo::{EdgeRepr, Filter, Model, NodeData, Shape, ShapeType, explore};
@@ -35,7 +35,9 @@ const SAMPLES: u32 = 24;
 /// The parallel of `face`'s free-form `surface` at `amount` along the
 /// face's outward side (`sign` relating it to the surface's own normal),
 /// opened by `reach` in space past the face so moved neighbours meet it.
-/// Returns the fit and its measured deviation.
+/// Where `continued`, an opened fit that fails is asked again turning only
+/// at the face's own corners before the reach is narrowed. Returns the fit
+/// and its measured deviation.
 ///
 /// # Errors
 ///
@@ -50,6 +52,7 @@ pub(crate) fn moved_free_form(
     surface: &SurfaceGeometry,
     (sign, amount): (f64, f64),
     reach: f64,
+    continued: bool,
     tol: Tolerances,
 ) -> OgeomResult<(SurfaceGeometry, f64)> {
     let (base, carried) = match surface {
@@ -85,18 +88,35 @@ pub(crate) fn moved_free_form(
             let p = opened.point_at(u, v, tol)?;
             Ok(limit_normal(&opened, u, v, total, tol)?.map(|n| p + n * total))
         };
-        let fitted =
-            crate::thick::folds_within(&opened, total, amount, window, tol).and_then(|()| {
-                crate::thick::fitted_parallel(
-                    &opened,
-                    &opened,
-                    &moved_at,
-                    window,
-                    amount,
-                    (target, bound),
-                    tol,
-                )
-            });
+        // The continuation carries the side's spans on as their own
+        // polynomials, so the knots where the chart used to end are no
+        // corners, though they stand in the continued surface at full
+        // multiplicity. A fit kept to turn there, those knots a sliver
+        // inside the opened window, can leave a span without data; where
+        // `continued`, it is asked again turning only where the face's own
+        // surface does.
+        let fit = |corners: &SurfaceGeometry| {
+            crate::thick::fitted_parallel(
+                &opened,
+                corners,
+                &moved_at,
+                window,
+                amount,
+                (target, bound),
+                continued,
+                tol,
+            )
+        };
+        let fitted = crate::thick::folds_within(&opened, total, amount, window, tol).and_then(
+            |()| match fit(&opened) {
+                Err(OgeomError::NotDone(_) | OgeomError::Construction(_))
+                    if continued && window != own =>
+                {
+                    fit(base)
+                }
+                done => done,
+            },
+        );
         match fitted {
             Ok((fitted, _, worst)) => return Ok((fitted, worst)),
             // A fit that fails over the face's own window may fail for a
