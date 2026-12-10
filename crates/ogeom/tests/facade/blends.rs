@@ -2262,10 +2262,9 @@ fn curved_face_blends_refuse_by_name() {
         &mut model, &chamfered, &wall, &top, 0.5, T,
     ));
     assert!(said.contains("does not touch both faces"), "{said}");
-    // A ball wider than the drum's radius less its own reaches past the
-    // axis.
+    // A ball wider than the drum reaches past the axis on the top.
     let said = refusal(ogeom::fillet::blend_faces(
-        &mut model, &chamfered, &wall, &top, 6.0, T,
+        &mut model, &chamfered, &wall, &top, 12.0, T,
     ));
     assert!(said.contains("crossing its own axis"), "{said}");
     let said = refusal(ogeom::fillet::blend_faces(

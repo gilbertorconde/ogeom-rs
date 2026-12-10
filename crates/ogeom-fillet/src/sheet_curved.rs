@@ -477,6 +477,23 @@ impl Section {
         (c.signum(), c.abs().atan2(dot2(a, b)))
     }
 
+    /// The least distance from the axis of the short arc between the
+    /// contacts, of radius `radius` about the centre: an end's, or the
+    /// centre's less the radius where the arc passes the direction
+    /// straight at the axis.
+    fn nearest_axis(&self, radius: f64) -> f64 {
+        let (sign, _) = self.turn();
+        let a = sub2(self.contacts[0], self.centre);
+        let b = sub2(self.contacts[1], self.centre);
+        let at_axis = (-1.0, 0.0);
+        let ends = self.contacts[0].0.min(self.contacts[1].0);
+        if cross2(a, at_axis) * sign >= 0.0 && cross2(at_axis, b) * sign >= 0.0 {
+            ends.min(self.centre.0 - radius)
+        } else {
+            ends
+        }
+    }
+
     /// The direction along each support away from the round: against the
     /// arc's tangent where it leaves that support.
     fn away(&self) -> [P2; 2] {
@@ -533,7 +550,9 @@ struct Exact {
 
 impl Exact {
     /// Check the section makes a round: the arc neither collapses nor
-    /// spans half the ball, and a torus does not cross its own axis.
+    /// spans half the ball, and a torus's arc between the faces does not
+    /// reach its axis: the ball's centre may run within its radius of the
+    /// axis (a spindle torus) where the arc it rounds with stays off it.
     fn checked(self, tol: Tolerances) -> OgeomResult<Self> {
         let (_, sweep) = self.section.turn();
         if sweep <= tol.angular() {
@@ -550,11 +569,11 @@ impl Exact {
             );
         }
         if self.layout.turns() {
-            if self.section.centre.0 - self.radius <= tol.confusion() {
+            if self.section.nearest_axis(self.radius) <= tol.confusion() {
                 ogeom_bail!(
                     Construction,
-                    "the ball's centre runs within its radius of the axis; the round would be a \
-                     torus crossing its own axis"
+                    "the ball's arc between the two faces reaches the axis; the round would be \
+                     a torus crossing its own axis"
                 );
             }
             for contact in self.section.contacts {
