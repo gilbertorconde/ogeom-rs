@@ -2299,10 +2299,22 @@ fn side_face(
     };
     let (t0, t1) = range;
     let height = hi - lo;
-    // The sheet's normal along the edge, from the face it bounds.
-    let normal_at = |t: f64| -> OgeomResult<(Point, Vector)> {
+    // The edge's point at `t` and its seat in the face's chart, found once
+    // for each `t` the wall is read or drawn at.
+    let seats: std::cell::RefCell<FastMap<u64, (Point, Point2)>> =
+        std::cell::RefCell::new(FastMap::default());
+    let seat_at = |t: f64| -> OgeomResult<(Point, Point2)> {
+        if let Some(found) = seats.borrow().get(&t.to_bits()) {
+            return Ok(*found);
+        }
         let at = curve.point_at(t, tol)?;
         let uv = seat_on(sheet, edge, used, (at, t, range), tol)?;
+        seats.borrow_mut().insert(t.to_bits(), (at, uv));
+        Ok((at, uv))
+    };
+    // The sheet's normal along the edge, from the face it bounds.
+    let normal_at = |t: f64| -> OgeomResult<(Point, Vector)> {
+        let (at, uv) = seat_at(t)?;
         let Some(n) = sheet_normal(face, uv, tol) else {
             ogeom_bail!(
                 Construction,
@@ -2367,42 +2379,110 @@ fn side_face(
     if chart.is_none()
         && let SurfaceGeometry::Cone(cone) = &face.surface
     {
-        let chart_at = |t: f64| -> OgeomResult<Point2> {
-            seat_on(sheet, edge, used, (curve.point_at(t, tol)?, t, range), tol)
-        };
-        let mut best: Option<(SurfaceGeometry, f64)> = None;
-        let mut spans: u32 = 4;
-        while spans <= 1024 {
-            let Some(wall) = cone_wall(
-                &cone.cone(),
-                face.sign,
-                range,
-                (lo, hi),
-                spans,
-                &chart_at,
-                tol,
-            )?
-            else {
-                break;
-            };
-            // The wall is the exact sweep of its own lower row, so it parts
-            // from the edge's sweep as that row parts from the edge: most
-            // between the nodes it was drawn through, and at the ends of
-            // the rulings.
-            let mut worst = measure(&wall, 0.0, 1.0)?;
+        let chart_at = |t: f64| -> OgeomResult<Point2> { Ok(seat_at(t)?.1) };
+        let cone = cone.cone();
+        let mid = |spans: u32, k: u32| t0 + (t1 - t0) * (f64::from(k) + 0.5) / f64::from(spans);
+        // The wall is the exact sweep of its own lower row, so it parts
+        // from the edge's sweep as that row parts from the edge: most
+        // between the nodes it was drawn through, and at the ends of the
+        // rulings.
+        let worst_of = |wall: &SurfaceGeometry, spans: u32| -> OgeomResult<f64> {
+            let mut worst = measure(wall, 0.0, 1.0)?;
             for k in 0..spans {
-                let t = t0 + (t1 - t0) * (f64::from(k) + 0.5) / f64::from(spans);
+                let t = mid(spans, k);
                 for s in [0.0, height] {
                     worst = worst.max(wall.point_at(t, s, tol)?.distance(ruled(t, s)?));
                 }
             }
-            if best.as_ref().is_none_or(|(_, b)| worst < *b) {
-                best = Some((wall, worst));
+            Ok(worst)
+        };
+        // How far the wall drawn through `drawn` parts from the edge's
+        // sweep at the points the measure above reads, at the least: read
+        // off the drawn curve itself rather than off the wall built from
+        // it, less a hundredth of the target. The two readings are one
+        // point to rounding, many orders below that hundredth, so the wall
+        // would be measured at least this far off.
+        let parted = |drawn: &ogeom_geom::BSplineCurve, spans: u32| -> OgeomResult<f64> {
+            let mut most = 0.0_f64;
+            let mut read = |t: f64, s: f64| -> OgeomResult<()> {
+                let at = cone_row(&cone, face.sign, drawn.point_at(t, tol)?, lo + s);
+                most = most.max(at.distance(ruled(t, s)?));
+                Ok(())
+            };
+            for k in 0..spans {
+                for s in [0.0, height] {
+                    read(mid(spans, k), s)?;
+                }
             }
+            for i in 0..=4 * PROBES {
+                let t = t0 + (t1 - t0) * f64::from(i) / f64::from(4 * PROBES);
+                for s in [0.0, 0.5 * height, height] {
+                    read(t, s)?;
+                }
+            }
+            Ok(most - target * 0.01)
+        };
+        // Each attempt, finer and finer, until one is measured within the
+        // target or a wall cannot be drawn: built and measured, or passed
+        // over unbuilt where its drawn curve already parts past the
+        // target. An attempt passed over is one the loop would have built,
+        // measured past the target, and gone on from. Where no attempt
+        // reaches the target the closest stands, if within the bound: an
+        // attempt passed over is built then, unless it parts past the
+        // bound too, when it cannot be the closest within it.
+        let mut tried: Vec<(u32, Attempt)> = Vec::new();
+        let mut met = false;
+        let mut spans: u32 = 4;
+        while spans <= 1024 {
+            let Some(draft) = cone_wall_draft(&cone, range, spans, &chart_at, tol)? else {
+                break;
+            };
+            let least = if draft.simple {
+                parted(&draft.drawn, spans)?
+            } else {
+                0.0
+            };
+            if least > target {
+                tried.push((
+                    spans,
+                    Attempt::Passed((least <= bound).then(|| Box::new(draft))),
+                ));
+                spans *= 2;
+                continue;
+            }
+            let Some(wall) = cone_wall(&cone, face.sign, (lo, hi), draft, tol)? else {
+                break;
+            };
+            let worst = worst_of(&wall, spans)?;
+            tried.push((spans, Attempt::Built(wall, worst)));
             if worst <= target {
+                met = true;
                 break;
             }
             spans *= 2;
+        }
+        let mut best: Option<(SurfaceGeometry, f64)> = None;
+        if met {
+            if let Some((_, Attempt::Built(wall, worst))) = tried.pop() {
+                best = Some((wall, worst));
+            }
+        } else {
+            for (spans, attempt) in tried {
+                let built = match attempt {
+                    Attempt::Built(wall, worst) => (wall, worst),
+                    Attempt::Passed(Some(draft)) => {
+                        let Some(wall) = cone_wall(&cone, face.sign, (lo, hi), *draft, tol)? else {
+                            break;
+                        };
+                        let worst = worst_of(&wall, spans)?;
+                        (wall, worst)
+                    }
+                    Attempt::Passed(None) => continue,
+                };
+                if best.as_ref().is_none_or(|(_, b)| built.1 < *b) {
+                    best = Some(built);
+                }
+            }
         }
         if let Some((wall, reached)) = best
             && reached <= bound
@@ -2568,46 +2648,81 @@ fn side_face(
     })
 }
 
-/// The side face over a free edge of a cone face, built as the exact sweep
-/// of a curve on the cone along the cone's normal, or `None` where the
-/// construction does not apply (the edge runs to the apex, or a weight
-/// comes out not positive).
-///
-/// The cone at angle `u` and height `v` is
-/// `O + r(v) (cos u x + sin u y) + v z`, with `r(v) = r0 + v tan(a)`, and
-/// its unit normal there is
-/// `cos(a) (cos u x + sin u y) - sin(a) z` (against it where the frame is
-/// left-handed), the sheet's that times `sign`.
-/// The edge's chart curve `(u(t), v(t))` is drawn through `spans + 1`
-/// even steps of `t` as a quadratic spline `(p(t), q(t), w(t))` standing
-/// for `(cos(u/2), sin(u/2), v)`, so the patch is of degree 6 along the
-/// edge and as smooth as the spline. Then with
-/// `W = p^2 + q^2`, `c = p^2 - q^2` and `s = 2 p q`, `c / W` and `s / W`
-/// are the cosine and sine of `2 atan2(q, p)` whatever `p` and `q` are, so
-/// the rational curve with homogeneous coordinates
-/// `(O W + r(w) (c x + s y) + w W z, W)` lies on the cone, at angle
-/// `2 atan2(q, p)` and height `w`. Its normal there, times `W`, is
-/// `cos(a) (c x + s y) - sin(a) W z`: polynomial too, and with no weight
-/// of its own. So the patch whose rows hold the curve moved `lo` and `hi`
-/// along that normal, both with the weights `W`, is linear across with
-/// equal weights in each pair: its ruling at `t` is the segment from the
-/// curve's point at `t` along the normal there, at the pace the height
-/// runs. Every product is taken in closed form on the B-spline
-/// coefficients, so the patch is the sweep to rounding, wherever the curve
-/// stands from the edge; how far it stands is what the caller measures.
-#[allow(
-    clippy::many_single_char_names,
-    reason = "the factors of a closed form"
-)]
-fn cone_wall(
+/// The first steps of [`cone_wall`]: the edge's chart curve drawn as the
+/// spline `(p, q, w)` standing for `(cos(u/2), sin(u/2), v)` through
+/// `spans + 1` even steps of `t`, and the factors of the patch's weight,
+/// or `None` where a radius or a weight comes out not positive.
+struct ConeWallDraft {
+    drawn: ogeom_geom::BSplineCurve,
+    /// The coordinates of `drawn`, and the radius at its heights.
+    p: ogeom_math::bspline::Spline<f64>,
+    q: ogeom_math::bspline::Spline<f64>,
+    w: ogeom_math::bspline::Spline<f64>,
+    radius: ogeom_math::bspline::Spline<f64>,
+    /// `p^2`, `q^2`, their sum, and the sum raised to the patch's degree.
+    pp: ogeom_math::bspline::Spline<f64>,
+    qq: ogeom_math::bspline::Spline<f64>,
+    sum: ogeom_math::bspline::Spline<f64>,
+    weight: ogeom_math::bspline::Spline<f64>,
+    /// Whether every interior knot of `drawn` is simple. Every product
+    /// [`cone_wall`] takes then comes out on one knot vector: the squares
+    /// keep each knot three times in degree 4, raised twice to five times
+    /// in degree 6, and the products with the radius and the height,
+    /// smooth to first order at each knot in both factors, keep it five
+    /// times in degree 6 as well.
+    simple: bool,
+}
+
+/// One try at a cone wall: built and measured, or passed over unbuilt,
+/// its draft kept where the wall may yet be wanted.
+enum Attempt {
+    Built(SurfaceGeometry, f64),
+    Passed(Option<Box<ConeWallDraft>>),
+}
+
+/// The degree the patch's rows take along the edge: a quadratic times a
+/// quartic.
+const CONE_WALL_DEGREE: usize = 6;
+
+/// The point of the cone wall drawn through `(p, q, w)`, `g` along the
+/// cone's normal times `sign`: the cone at angle `2 atan2(q, p)` and
+/// height `w`, as [`cone_wall`] builds it.
+fn cone_row(cone: &ogeom_math::Cone, sign: f64, at: Point, g: f64) -> Point {
+    let (p, q, w) = (at.x, at.y, at.z);
+    let weight = p.mul_add(p, q * q);
+    let (c, s) = (p.mul_add(p, -(q * q)) / weight, 2.0 * p * q / weight);
+    let r = cone.half_angle().tan().mul_add(w, cone.reference_radius());
+    let (along, up) = cone_wall_normal(cone, sign);
+    let frame = cone.frame();
+    frame.origin()
+        + frame.x().vector() * g.mul_add(along * c, r * c)
+        + frame.y().vector() * g.mul_add(along * s, r * s)
+        + frame.z().vector() * g.mul_add(up, w)
+}
+
+/// The cone's normal times `sign` at angle zero, as its parts along the
+/// frame's x and z: a left-handed frame turns the chart's normal,
+/// `du x dv`, against a right-handed one's.
+fn cone_wall_normal(cone: &ogeom_math::Cone, sign: f64) -> (f64, f64) {
+    let turned = if cone.frame().handedness() == ogeom_math::Handedness::Left {
+        -sign
+    } else {
+        sign
+    };
+    (
+        turned * cone.half_angle().cos(),
+        -turned * cone.half_angle().sin(),
+    )
+}
+
+/// The first steps of [`cone_wall`] over `(t0, t1)` in `spans` steps.
+fn cone_wall_draft(
     cone: &ogeom_math::Cone,
-    sign: f64,
     (t0, t1): (f64, f64),
-    (lo, hi): (f64, f64),
     spans: u32,
     chart_at: &dyn Fn(f64) -> OgeomResult<Point2>,
     tol: Tolerances,
-) -> OgeomResult<Option<SurfaceGeometry>> {
+) -> OgeomResult<Option<ConeWallDraft>> {
     use ogeom_math::bspline::{Spline, elevate_degree, product};
     let ts: Vec<f64> = (0..=spans)
         .map(|k| t0 + (t1 - t0) * f64::from(k) / f64::from(spans))
@@ -2657,6 +2772,86 @@ fn cone_wall(
     }
     let pp = product(&p, &p, tol)?;
     let qq = product(&q, &q, tol)?;
+    let sum: Spline<f64> = (
+        pp.0.clone(),
+        pp.1.iter().zip(&qq.1).map(|(x, y)| x + y).collect(),
+    );
+    let mut weight = sum.clone();
+    while weight.0.degree() < CONE_WALL_DEGREE {
+        weight = elevate_degree(&weight.0, &weight.1, tol)?;
+    }
+    if weight.1.iter().any(|w| *w <= tol.confusion()) {
+        return Ok(None);
+    }
+    let (start, end) = knots.domain();
+    let simple = knots
+        .distinct()
+        .iter()
+        .all(|(v, m)| *v <= start || *v >= end || *m == 1);
+    Ok(Some(ConeWallDraft {
+        drawn,
+        p,
+        q,
+        w,
+        radius,
+        pp,
+        qq,
+        sum,
+        weight,
+        simple,
+    }))
+}
+
+/// The side face over a free edge of a cone face, built as the exact sweep
+/// of a curve on the cone along the cone's normal, or `None` where the
+/// construction does not apply (the edge runs to the apex, or a weight
+/// comes out not positive).
+///
+/// The cone at angle `u` and height `v` is
+/// `O + r(v) (cos u x + sin u y) + v z`, with `r(v) = r0 + v tan(a)`, and
+/// its unit normal there is
+/// `cos(a) (cos u x + sin u y) - sin(a) z` (against it where the frame is
+/// left-handed), the sheet's that times `sign`.
+/// The edge's chart curve `(u(t), v(t))` is drawn by [`cone_wall_draft`]
+/// through `spans + 1` even steps of `t` as a quadratic spline
+/// `(p(t), q(t), w(t))` standing for `(cos(u/2), sin(u/2), v)`, so the
+/// patch is of degree 6 along the edge and as smooth as the spline. Then with
+/// `W = p^2 + q^2`, `c = p^2 - q^2` and `s = 2 p q`, `c / W` and `s / W`
+/// are the cosine and sine of `2 atan2(q, p)` whatever `p` and `q` are, so
+/// the rational curve with homogeneous coordinates
+/// `(O W + r(w) (c x + s y) + w W z, W)` lies on the cone, at angle
+/// `2 atan2(q, p)` and height `w`. Its normal there, times `W`, is
+/// `cos(a) (c x + s y) - sin(a) W z`: polynomial too, and with no weight
+/// of its own. So the patch whose rows hold the curve moved `lo` and `hi`
+/// along that normal, both with the weights `W`, is linear across with
+/// equal weights in each pair: its ruling at `t` is the segment from the
+/// curve's point at `t` along the normal there, at the pace the height
+/// runs. Every product is taken in closed form on the B-spline
+/// coefficients, so the patch is the sweep to rounding, wherever the curve
+/// stands from the edge; how far it stands is what the caller measures.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "the factors of a closed form"
+)]
+fn cone_wall(
+    cone: &ogeom_math::Cone,
+    sign: f64,
+    (lo, hi): (f64, f64),
+    draft: ConeWallDraft,
+    tol: Tolerances,
+) -> OgeomResult<Option<SurfaceGeometry>> {
+    use ogeom_math::bspline::{Spline, elevate_degree, product};
+    let ConeWallDraft {
+        p,
+        q,
+        w,
+        radius,
+        pp,
+        qq,
+        sum,
+        weight,
+        ..
+    } = draft;
     let pq = product(&p, &q, tol)?;
     let combined = |f: &dyn Fn(f64, f64) -> f64, a: &Spline<f64>, b: &Spline<f64>| {
         (
@@ -2667,12 +2862,11 @@ fn cone_wall(
                 .collect::<Vec<f64>>(),
         )
     };
-    let weight = combined(&|x, y| x + y, &pp, &qq);
     let cosine = combined(&|x, y| x - y, &pp, &qq);
     let sine: Spline<f64> = (pq.0.clone(), pq.1.iter().map(|x| 2.0 * x).collect());
     let x_part = product(&radius, &cosine, tol)?;
     let y_part = product(&radius, &sine, tol)?;
-    let z_part = product(&w, &weight, tol)?;
+    let z_part = product(&w, &sum, tol)?;
     let target = x_part.0.degree();
     let raised = |spline: &Spline<f64>| -> OgeomResult<Spline<f64>> {
         let mut out = spline.clone();
@@ -2681,15 +2875,12 @@ fn cone_wall(
         }
         Ok(out)
     };
-    let (weight, cosine, sine) = (raised(&weight)?, raised(&cosine)?, raised(&sine)?);
+    let (cosine, sine) = (raised(&cosine)?, raised(&sine)?);
     let space = &x_part.0;
     if [&y_part.0, &z_part.0, &weight.0, &cosine.0, &sine.0]
         .iter()
         .any(|k| k.knots() != space.knots())
     {
-        return Ok(None);
-    }
-    if weight.1.iter().any(|w| *w <= tol.confusion()) {
         return Ok(None);
     }
     let frame = cone.frame();
@@ -2699,17 +2890,7 @@ fn cone_wall(
         frame.y().vector(),
         frame.z().vector(),
     );
-    // A left-handed frame turns the chart's normal, `du x dv`, against the
-    // one above.
-    let turned = if frame.handedness() == ogeom_math::Handedness::Left {
-        -sign
-    } else {
-        sign
-    };
-    let (along, up) = (
-        turned * cone.half_angle().cos(),
-        -turned * cone.half_angle().sin(),
-    );
+    let (along, up) = cone_wall_normal(cone, sign);
     let mut grid: Vec<ogeom_math::Weighted<Point>> = Vec::with_capacity(2 * weight.1.len());
     for i in 0..weight.1.len() {
         let w = weight.1[i];

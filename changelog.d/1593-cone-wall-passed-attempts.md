@@ -1,0 +1,5 @@
+- **Faster: thickening a sheet on a cone** (#1593).
+  - A side wall over a free edge of a cone face is drawn finer and finer until it is measured within the target. Each try was built in full (six spline products and their degree raises) and measured, and most were then thrown away.
+  - A try is now read off its drawn curve first, at the points the measure reads. Where that already misses the target by more than a hundredth of it, the try is passed over unbuilt. The reading and the built wall's measure agree to rounding, many orders below that hundredth, so a try passed over is one the build would have measured past the target. Where no try reaches the target, the tries passed over are built after all, unless they miss the looser bound too.
+  - The edge's point and its seat in the face's chart are found once for each parameter, not again for each height and each try.
+  - The walls are the same to the bit. On fourteen letters wrapped on a cone, thickening takes about 8% less processor time.
