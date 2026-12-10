@@ -1,3 +1,0 @@
-- **Faster: telling whether a point lies on a spline face, in classification and the inside-out check** (#1593).
-  - A point asked against a face of a solid's boundary was projected onto the face's surface to see whether it lies within the face's tolerance. On a B-spline surface the projection's span boxes are now kept per face, and where the boxes of the control points every span reads hold the point farther than that tolerance, it is off the face without projecting: the surface's points lie in those boxes, so the projection would find it farther too. The answers are the same.
-  - `make_thick_sheet` probes every face of its solid this way. On fourteen letters wrapped on a cone, about 90% of these projections are now not made.

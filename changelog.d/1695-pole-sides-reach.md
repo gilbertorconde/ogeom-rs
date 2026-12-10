@@ -1,2 +1,0 @@
-- **Fixed: booleans on a face whose pcurves stop short of a loose pole** (#1695).
-  - Where a face's chart runs into a pole and the edges beside the pole's piece stop short of the pole's line by more than the chart's snap, though within the pole vertex's radius, the two ends beside the pole were welded together and the boolean was refused with "a face boundary strand dangles". The nearest end within its own reach now stands for each side of the pole's piece, and the two stay apart.

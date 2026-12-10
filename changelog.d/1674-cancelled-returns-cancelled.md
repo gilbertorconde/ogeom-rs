@@ -1,4 +1,0 @@
-- **Fixed: an operation whose progress watch is cancelled while it runs returns `Cancelled`, never an answer cut short** (#1674).
-  - A march that met the cancel could end its part early and still answer, so `intersect_surfaces_within`, `branches`, `trace` and `trace_tangential` could return a section a few ulps off the whole one. They now return `Cancelled` whenever the watch was cancelled while they ran.
-  - Booleans and blend builds check the watch once more before handing back what they built, and a blend's fallback route passes a cancelled boolean on instead of declining.
-  - New `ogeom::core::progress::finished` turns a result into `Cancelled` when the active watch has been cancelled, for operations built on the kernel's own.

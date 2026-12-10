@@ -1,2 +1,0 @@
-- **Fixed: a solid with a round boss on a curved side can be shelled** (#1671).
-  - Where the moved side and the moved boss meet in a closed section, the rebuilt foot edge took whichever arc of the loop avoided the point where the section was first traced, sometimes the long way round, and the boolean refused with "a face boundary strand dangles". It now takes the arc the old edge ran along.

@@ -1,3 +1,0 @@
-- **Fixed: blending every edge refused on edges with no corner** (#1670).
-  - A blend request now skips, besides seams between coplanar faces, a degenerate edge (a sphere's pole), a face's own seam (a cylinder's seam line) and an edge whose two faces stay tangent along it from end to end (a slot's flat side running into its round end), when the request also names an edge with a corner. A tangent edge named alone still takes the blend it bounds larger.
-  - Chamfering every edge of a plate with holes, and rounding every edge of a slotted plate or a half ball, now build. An edge tangent only somewhere along it is still blended or refused as before.
