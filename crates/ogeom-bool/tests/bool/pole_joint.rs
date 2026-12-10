@@ -2,9 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::{Tolerance, Tolerances};
-use ogeom_geom::{PlaneSurface, SurfaceGeometry};
-use ogeom_math::{Axis, Direction, Frame, Plane, Point};
-use ogeom_topo::{Model, Shape, ShapeType};
+use ogeom_geom::{Curve2d as _, PlanarCurve, PlaneSurface, Surface as _, SurfaceGeometry};
+use ogeom_math::{Axis, Direction, Frame, KnotVector, Plane, Point, Point2};
+use ogeom_topo::{EdgeRepr, Model, Shape, ShapeType};
 
 const T: Tolerances = Tolerances::millimetres();
 
@@ -157,4 +157,91 @@ fn a_section_ending_beside_the_pole_does_not_join_the_pole_s_two_ends() {
     let (fused, cut) = (volumes[0], volumes[1]);
     assert!(cut > 0.0 && cut <= 0.05 / 6.0, "{cut}");
     assert!((fused - cut - 2.1).abs() <= 1e-12, "{fused} less {cut}");
+}
+
+#[test]
+fn a_pole_s_piece_keeps_its_ends_apart_where_the_neighbouring_pcurves_stop_short() {
+    // As above, but the two generators' pcurves on the cone face stop 1e-4
+    // short of the pole's line in the chart, 1e-4 in space: within the
+    // apex's radius of 0.1, as a file's pcurves stop short of a loose
+    // vertex, yet far past the chart's snap. Each end of the pole's piece
+    // still has its generator's end beside it, and the two stay apart.
+    let mut model = Model::new();
+    let wedge = cone_wedge(&mut model, 0.05);
+    let apex_at = Point::new(0.0, 0.0, 1.0);
+    let apex = vertex_at(&model, &wedge, apex_at);
+    model.widen(&apex, Tolerance::new(0.1).unwrap()).unwrap();
+    let cone = ogeom_topo::explore_unique(&model, &wedge, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            model
+                .node(f)
+                .and_then(|n| n.data().as_face())
+                .and_then(|d| model.geometry().surface(d.surface))
+                .is_some_and(|s| matches!(s, SurfaceGeometry::Cone(_)))
+        })
+        .expect("the cone face");
+    let cone_id = model.node(&cone).unwrap().data().as_face().unwrap().surface;
+    let surface = model.geometry().surface(cone_id).unwrap().clone();
+    let at_apex = |c: Point2| surface.point_at(c.x, c.y, T).unwrap().distance(apex_at) <= 1e-9;
+    let mut shortened = 0;
+    for edge in ogeom_topo::explore_unique(&model, &cone, ShapeType::Edge).unwrap() {
+        let data = model.node(&edge).unwrap().data().as_edge().unwrap();
+        let Some(EdgeRepr::PCurve { curve, range, .. }) =
+            data.pcurve_for(cone_id, edge.location()).cloned()
+        else {
+            continue;
+        };
+        let old = model.geometry().pcurve(curve).unwrap().clone();
+        let (p, q) = (
+            old.point_at(range.0, T).unwrap(),
+            old.point_at(range.1, T).unwrap(),
+        );
+        // A generator: one end at the apex, the other on the foot.
+        if at_apex(p) == at_apex(q) {
+            continue;
+        }
+        let short = |from: Point2, to: Point2| {
+            let d = from.distance(to);
+            Point2::new(
+                to.x + (from.x - to.x) * 1e-4 / d,
+                to.y + (from.y - to.y) * 1e-4 / d,
+            )
+        };
+        let (p, q) = if at_apex(q) {
+            (p, short(p, q))
+        } else {
+            (short(q, p), q)
+        };
+        let knots = KnotVector::clamped_uniform(1, 2)
+            .unwrap()
+            .reparameterized(range.0, range.1)
+            .unwrap();
+        let line = ogeom_geom::BSpline2d::new(knots, vec![p, q], T).unwrap();
+        *model.geometry_mut().pcurve_mut(curve).unwrap() = PlanarCurve::BSpline(line);
+        shortened += 1;
+    }
+    assert_eq!(shortened, 2, "the two generators");
+    let block = ogeom_algo::make_box(
+        &mut model,
+        Frame::new(Point::new(0.5, -1.0, -0.5), Direction::Z, Direction::X, T).unwrap(),
+        (2.0, 2.0, 0.7),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let joined = ogeom_bool::fuse(&mut model, &wedge, &block, T).unwrap();
+    let solids = ogeom_topo::explore_unique(&model, &joined.shape, ShapeType::Solid).unwrap();
+    assert_eq!(solids.len(), 1, "one solid");
+    let found = ogeom_algo::check(&model, &joined.shape, T).unwrap();
+    assert!(found.is_valid(), "{:?}", found.problems);
+    // As the test above: the pcurves move by 1e-4 in the chart only.
+    let overlap = 0.05 * (0.064 + 0.052 / 3.0) - 0.025 * 0.05_f64.tan();
+    let want = 2.8 + 0.05 / 6.0 - overlap;
+    let got =
+        ogeom_algo::volume_properties(&model, &joined.shape, ogeom_mesh::Deflection::default(), T)
+            .unwrap()
+            .mass;
+    assert!((got - want).abs() <= 1e-9 * want, "{got} for {want}");
 }

@@ -1191,15 +1191,27 @@ pub(crate) fn general_fuse_as(
         // pole's piece hanging. Kept apart by class, not by pair: a third
         // end within reach of both (a section ending beside the pole) would
         // join them through itself. Each pole's piece, with the ends at
-        // either end of it.
+        // either end of it: those on it, or where a neighbouring pcurve
+        // stops short of the pole's line, the nearest end within its own
+        // reach.
         let pole_sides: Vec<[Vec<usize>; 2]> = strands
             .iter()
             .filter(|st| true_pole(&st.tag) && st.polyline.len() >= 2)
             .map(|st| {
                 let at = [st.polyline[0], st.polyline[st.polyline.len() - 1]];
                 at.map(|p| {
-                    (0..ends.len())
+                    let on: Vec<usize> = (0..ends.len())
                         .filter(|&k| ends[k].2.distance(p) <= PARAM_SNAP)
+                        .collect();
+                    if !on.is_empty() {
+                        return on;
+                    }
+                    (0..ends.len())
+                        .map(|k| (k, ends[k].2.distance(p)))
+                        .filter(|&(k, d)| d <= reach[k])
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(k, _)| k)
+                        .into_iter()
                         .collect()
                 })
             })
