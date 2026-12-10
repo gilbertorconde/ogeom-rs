@@ -1,0 +1,3 @@
+- **Fixed: a round closed into a tool refused off the model's axes**.
+  - A round applied as a tool by a boolean (a ball overhanging a face beside its crease) caps each end square to the edge where the end face is a plane at right angles to it. That test now reads the edge's direction from its own derivative. A direction taken from two nearby points carried rounding far above the angular tolerance wherever the edge did not run along an axis of the model, so the same part refused on a turned frame and built on the world frame.
+  - Rounding a rod's crease with a block's top by a ball wider than the rod now builds on any frame, by `BlendRequest` or `blend_faces`.
