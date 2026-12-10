@@ -1,0 +1,9 @@
+- **Fixed: a solid with a fitted round that meets its neighbours only nearly tangent can be offset and shelled** (#1672).
+  - A tee of two pipes with its junction rounded refused an inward offset with "a vertex with no seat the rebuild can read cannot be re-solved". The round is a fit, and at its seam end the vertex stands farther off both faces than seats were read at, though within its own tolerance.
+  - Where the exact rebuild refuses, the offset asks again, reading nearly tangent meetings by one rule:
+    - a vertex's seats are read within its tolerance;
+    - two faces whose normals point the same way within a tangent chain's turn, and move by the same amount, move their shared corners and edges along their mean normal;
+    - a seam along a row of a fitted face is rebuilt on that row.
+  - What the moved faces leave between them is stated on the vertices and edges, and the offset refuses past a thousandth of the distance moved rather than widen tolerances to cover it.
+  - Normals turned against each other, as at a knife edge, are not read as nearly tangent.
+  - Anything the exact rebuild builds is built as before. A solid it refused that another path then built (dropping its rounds, or a slab) may now take this answer instead.
