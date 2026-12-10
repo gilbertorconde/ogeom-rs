@@ -568,8 +568,12 @@ fn turned_in_against(
     faces: &[Shape],
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {
+    // Neighbouring faces draw their shared edges alike, and each face is
+    // drawn more than once: as a mesh, as a trim and among the rings the
+    // probes cross.
+    let samples = ogeom_mesh::EdgeSamples::new(model, tol);
     let inward = ogeom_core::parallel::map_ordered(faces, |_, face| {
-        faces_inward(model, face, boundary, tol)
+        samples.scope(|| faces_inward(model, face, boundary, tol))
     });
     let mut out = Vec::new();
     for (face, inward) in faces.iter().zip(inward) {
@@ -2395,17 +2399,20 @@ fn crossings_among(
     let asked = |i: usize| near.is_none_or(|n| n.contains(&faces[i].node()));
     // The topology below each face, for the adjacency exclusion, its
     // elements and its box: each face gathered and bounded once, not once
-    // per pair it is in.
+    // per pair it is in. The two faces beside an edge draw it alike.
+    let samples = ogeom_mesh::EdgeSamples::new(model, tol);
     let prepared = ogeom_core::parallel::map_ordered(&faces, |_, face| {
-        let mut below = ogeom_core::FastSet::default();
-        for kind in [ShapeType::Edge, ShapeType::Vertex] {
-            for sub in explore_unique(model, face, kind)? {
-                below.insert(sub.node());
+        samples.scope(|| {
+            let mut below = ogeom_core::FastSet::default();
+            for kind in [ShapeType::Edge, ShapeType::Vertex] {
+                for sub in explore_unique(model, face, kind)? {
+                    below.insert(sub.node());
+                }
             }
-        }
-        let gathered = crate::proximity::Elements::of(model, face, tol)?;
-        let bounds = crate::measure::shape_bounds(model, face, tol)?.expanded(tol.confusion());
-        Ok((below, gathered, bounds))
+            let gathered = crate::proximity::Elements::of(model, face, tol)?;
+            let bounds = crate::measure::shape_bounds(model, face, tol)?.expanded(tol.confusion());
+            Ok((below, gathered, bounds))
+        })
     });
     let prepared = prepared
         .into_iter()
@@ -2438,14 +2445,18 @@ fn crossings_among(
     }
     pairs.sort_unstable();
 
+    // Each face's hulls are made the first time a pair asks for them and
+    // shared by every pair it is in, halves and all.
+    let hulls: Vec<std::sync::OnceLock<crate::proximity::Hulls<'_>>> = prepared
+        .iter()
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
     let settled = ogeom_core::parallel::map_ordered(&pairs, |_, &(i, j)| {
         ogeom_core::progress::checkpoint()?;
         // Faces whose boxes meet are often proven apart by the hulls of
         // their pieces, at a fraction of the cost of measuring them.
-        if prepared[i]
-            .1
-            .apart_by_more_than(&prepared[j].1, tol.confusion(), tol)
-        {
+        let held = |k: usize| hulls[k].get_or_init(|| prepared[k].1.hulls(tol));
+        if held(i).apart_by_more_than(held(j), tol.confusion(), tol) {
             return Ok(Settled::Cleared);
         }
         let reach = crate::proximity::distance_between_prepared(
@@ -3126,8 +3137,16 @@ mod tests {
         let flat = spline_sheet(&mut model, 0.0, 0.0);
         let elements = |s: &Shape| crate::proximity::Elements::of(&model, s, T).unwrap();
         let (saddle_e, above_e, flat_e) = (elements(&saddle), elements(&above), elements(&flat));
-        assert!(saddle_e.apart_by_more_than(&above_e, T.confusion(), T));
-        assert!(!saddle_e.apart_by_more_than(&flat_e, T.confusion(), T));
+        assert!(
+            saddle_e
+                .hulls(T)
+                .apart_by_more_than(&above_e.hulls(T), T.confusion(), T)
+        );
+        assert!(
+            !saddle_e
+                .hulls(T)
+                .apart_by_more_than(&flat_e.hulls(T), T.confusion(), T)
+        );
 
         let nested = crate::make_compound(&mut model, &[saddle.clone(), above])
             .unwrap()

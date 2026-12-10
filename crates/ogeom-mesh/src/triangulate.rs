@@ -52,6 +52,7 @@ mod grid;
 mod inside;
 mod region;
 mod rings;
+mod samples;
 
 pub(crate) use boundary::edge_polyline;
 use boundary::{boundary_ring, close_wound_ring, domain_ring};
@@ -82,6 +83,7 @@ use rings::{
     Trimming, WalkedRing, chart_reach, collapse_close_points, is_slit, merge_near_duplicates,
     remove_spikes, sliver_fan, trimming_rings,
 };
+pub use samples::EdgeSamples;
 
 /// Triangulate one face.
 ///

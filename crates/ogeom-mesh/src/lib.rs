@@ -65,6 +65,8 @@ pub use section::{Chain, Section, section, sections};
 pub use shadow::shadow;
 pub use simplify::{Deviation, Simplified, Target, simplify};
 pub use thicken::{Thicken, Thickened, thicken};
+#[doc(hidden)]
+pub use triangulate::EdgeSamples;
 pub use triangulate::{
     EdgeChords, FaceMesh, FaceMeshCache, FaceMeshCacheStats, WeldedMesh, edge_chords_for,
     face_boundary, face_boundary_in_chart, face_boundary_in_chart_met, face_meshes_for,

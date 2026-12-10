@@ -1281,3 +1281,32 @@ fn slit_plate(at: Vector) -> (i64, f64) {
         make_wire(model, &edges, T).unwrap().shape
     })
 }
+
+/// Edges drawn through a store of their samples are drawn as without
+/// one: a face's rings and mesh read the same at two deflections asked in
+/// turn, the coarser after the finer, so samples kept for one deflection
+/// are never handed to the other.
+#[test]
+fn edges_drawn_through_kept_samples_draw_as_without() {
+    let mut model = Model::new();
+    let built = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, 10.0, 20.0, T).unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    let fine = Deflection::curvature_only(0.001, 0.5).unwrap();
+    let coarse = Deflection::curvature_only(0.1, 0.5).unwrap();
+    let draw = |face: &Shape, deflection: Deflection| {
+        (
+            face_boundary_in_chart(&model, face, deflection, T).unwrap(),
+            triangulate_face(&model, face, deflection, T).unwrap(),
+        )
+    };
+    let samples = EdgeSamples::new(&model, T);
+    for deflection in [fine, coarse] {
+        for face in &faces {
+            let kept = samples.scope(|| draw(face, deflection));
+            let (rings, mesh) = draw(face, deflection);
+            assert_eq!(kept.0, rings);
+            assert_eq!(kept.1.positions, mesh.positions);
+            assert_eq!(kept.1.triangles, mesh.triangles);
+        }
+    }
+}
