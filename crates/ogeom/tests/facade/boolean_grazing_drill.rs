@@ -1486,3 +1486,23 @@ fn a_crossing_taken_as_folded_snaps_onto_its_corner_again() {
         "the snap's refusal, not the fill's: {refused}"
     );
 }
+
+/// A drill along y whose wall is tangent to the plane x = 0 along the line
+/// z = 0.425, through `nist_ftc_11` where that plane holds the seam of the
+/// torus rounding the part's outer rim (stress drill scenario, seed 71,
+/// drill 4). The drill's section with the torus runs along the seam from
+/// where the line enters the torus's tube to where it leaves, and touches
+/// the seam at both. Cut, common and drill less the part are valid and add
+/// up to the part and the drill.
+#[test]
+fn a_drill_tangent_to_a_torus_s_seam_plane_cuts() {
+    let (mut model, part) = corpus_part("nist_ftc_11_asme1_rb.stp");
+    drill(
+        &mut model,
+        &part,
+        Point::new(-9.983_700_524_027_846, -97.537_530_427_640_32, 0.425),
+        (Vector::new(0.0, 1.0, 0.0), Vector::new(-1.0, 0.0, 0.0)),
+        9.983_700_524_027_848,
+        137.952_125_331_443_8,
+    );
+}

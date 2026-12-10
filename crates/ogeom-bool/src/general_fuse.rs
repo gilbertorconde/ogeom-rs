@@ -621,6 +621,7 @@ fn fused_as(
                 sag,
             });
         }
+        continue_across_domain_ends(&mut strands, &sections, &face.surface, tol);
         // A degenerate edge is a pole only where the surface collapses
         // along its line (see `degenerate_edge_is_stub`). A file also
         // leaves an edge without a curve where a run of edges falls within
@@ -2582,4 +2583,98 @@ pub(crate) fn on_a_pole(poles: &[Pole], at: Point, radius: f64, of_a: bool) -> b
         };
         pole.at.distance(at) <= reach
     })
+}
+
+/// Carry each closed section's piece that starts at the curve's own domain
+/// end onto the chart copy where the piece before it ends.
+///
+/// The filler splits a kept interval that wraps past a closed section's
+/// domain end there, and nowhere else inside it does the section cross the
+/// face's boundary: a crossing is a cut of its own. So the two halves are
+/// one piece and run on from each other in the chart. Each is folded into
+/// the chart by itself, and a half lying along a seam fits inside the trim
+/// on either copy of the seam; folded alone it can land on the copy across
+/// the seam from its other half, which leaves the region between the piece
+/// and the seam open. The later half moves by whole periods onto the end of
+/// the earlier one where that leaves it no further out of the trim's extent
+/// than it was folded; a half that does cross the seam where the curve's
+/// domain ends would stand a period's step outside it, and stays.
+fn continue_across_domain_ends(
+    strands: &mut [arrange::Strand<Tag>],
+    sections: &[SectionRec],
+    surface: &SurfaceGeometry,
+    tol: Tolerances,
+) {
+    let [span_u, span_v] = chart_spans(surface, tol);
+    if span_u.is_none() && span_v.is_none() {
+        return;
+    }
+    let (mut low, mut high) = (
+        Point2::new(f64::INFINITY, f64::INFINITY),
+        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for p in strands
+        .iter()
+        .filter(|st| st.boundary)
+        .flat_map(|st| st.polyline.iter())
+    {
+        low = Point2::new(low.x.min(p.x), low.y.min(p.y));
+        high = Point2::new(high.x.max(p.x), high.y.max(p.y));
+    }
+    if low.x > high.x {
+        return;
+    }
+    let outside = |line: &[Point2], du: f64, dv: f64| -> f64 {
+        line.iter()
+            .map(|p| {
+                let (u, v) = (p.x + du, p.y + dv);
+                (low.x - u)
+                    .max(u - high.x)
+                    .max(low.y - v)
+                    .max(v - high.y)
+                    .max(0.0)
+            })
+            .fold(0.0, f64::max)
+    };
+    let shifts =
+        |span: Option<f64>| -> Vec<f64> { span.map_or_else(|| vec![0.0], |s| vec![0.0, -s, s]) };
+    for later in 0..strands.len() {
+        let Tag::Section { section, range } = strands[later].tag else {
+            continue;
+        };
+        let curve = &sections[section];
+        if !curve.closed || range.0 != curve.curve.domain().1 {
+            continue;
+        }
+        let Some(earlier) = strands.iter().position(|st| {
+            matches!(st.tag, Tag::Section { section: s, range: r }
+                if s == section && r.1 == range.0)
+        }) else {
+            continue;
+        };
+        let Some(&end) = strands[earlier].polyline.last() else {
+            continue;
+        };
+        let line = &strands[later].polyline;
+        let Some(&start) = line.first() else {
+            continue;
+        };
+        let folded = outside(line, 0.0, 0.0);
+        let mut best = (start.distance(end), 0.0, 0.0);
+        for du in shifts(span_u) {
+            for dv in shifts(span_v) {
+                let gap = Point2::new(start.x + du, start.y + dv).distance(end);
+                if gap < best.0 && outside(line, du, dv) <= folded + tol.parametric() {
+                    best = (gap, du, dv);
+                }
+            }
+        }
+        let (_, du, dv) = best;
+        if du != 0.0 || dv != 0.0 {
+            for p in &mut strands[later].polyline {
+                p.x += du;
+                p.y += dv;
+            }
+        }
+    }
 }
