@@ -1,0 +1,3 @@
+- **Fixed: rounds on a pipe-and-branch crease took up to minutes to refuse** (#1505).
+  - A closed round band is fitted to its target. Beside the band's seam the fit could stand past a wall by most of that target, so the band crossed the wall at a hair's angle and the tool boolean refused with "the kept pieces did not close into a shell" after several retries.
+  - Where the tool boolean refuses and a closed band stood past a wall by more than a quarter of its target, the bands are now fitted again at a tenth of it and applied once more. These rounds build in a few seconds. Bands whose boolean builds are fitted as before.

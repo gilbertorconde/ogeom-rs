@@ -206,30 +206,70 @@ fn seated(
             _ => Ok(None),
         };
     }
+    let (tried, strayed) =
+        crate::marched::watching_strays(|| banded_and_applied(model, solid, once, &seats, tol));
+    let tried = match tried? {
+        // A closed band that stood past its seats can leave its tool
+        // boolean a strip of seat it does not read: the bands held to their
+        // seats are asked once more.
+        Tried::Unapplied if strayed => crate::marched::holding_to_seats(|| {
+            banded_and_applied(model, solid, once, &seats, tol)
+        })?,
+        tried => tried,
+    };
+    match tried {
+        Tried::Built(built) => Ok(Some(*built)),
+        Tried::Unapplied | Tried::Refused => {
+            let Some((edge, radius)) = alone else {
+                return Ok(None);
+            };
+            super::strip_taken::rounds(model, solid, edge, radius, tol)
+        }
+        Tried::Declined => Ok(None),
+    }
+}
+
+/// What [`banded_and_applied`] came to.
+enum Tried {
+    /// The bands built and applied, the model holding the result.
+    Built(Box<Built>),
+    /// The bands built, and a tool boolean refused them.
+    Unapplied,
+    /// The march refused an edge.
+    Refused,
+    /// Not the march's to build.
+    Declined,
+}
+
+/// `once`'s bands built on a scratch copy of the model and applied, the
+/// model taking the copy where they apply.
+fn banded_and_applied(
+    model: &mut Model,
+    solid: &Shape,
+    once: &[(Shape, f64)],
+    seats: &[Seat],
+    tol: Tolerances,
+) -> OgeomResult<Tried> {
     let mut scratch = model.clone();
-    match bands(&mut scratch, solid, once, &seats, tol)? {
+    Ok(match bands(&mut scratch, solid, once, seats, tol)? {
         Bands::Wedges(wedges, turned) => {
             let on = turned.as_ref().map_or(solid, |t| &t.shape);
-            if let Some(built) = applied(&mut scratch, on, once, &wedges, tol)? {
-                *model = scratch;
-                return Ok(Some(match turned {
-                    Some(turned) => Built::new(built.shape, turned.history.then(&built.history)),
-                    None => built,
-                }));
+            match applied(&mut scratch, on, once, &wedges, tol)? {
+                Some(built) => {
+                    *model = scratch;
+                    Tried::Built(Box::new(match turned {
+                        Some(turned) => {
+                            Built::new(built.shape, turned.history.then(&built.history))
+                        }
+                        None => built,
+                    }))
+                }
+                None => Tried::Unapplied,
             }
-            let Some((edge, radius)) = alone else {
-                return Ok(None);
-            };
-            super::strip_taken::rounds(model, solid, edge, radius, tol)
         }
-        Bands::Refused => {
-            let Some((edge, radius)) = alone else {
-                return Ok(None);
-            };
-            super::strip_taken::rounds(model, solid, edge, radius, tol)
-        }
-        Bands::Declined => Ok(None),
-    }
+        Bands::Refused => Tried::Refused,
+        Bands::Declined => Tried::Declined,
+    })
 }
 
 /// The wedges the march rounds `once`'s edges by, each built on `solid` as
