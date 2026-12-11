@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// How far a vertex stands off a face, against the chord, before the mesh
+/// keeps the face on its surface beside it: a tenth. Under that the tilt
+/// it gives a face is within what the chord allows anyway, and a point
+/// added nearer than that only crowds the mesh with slivers.
+pub(super) const LOOSE_SHARE: f64 = 0.1;
+
+/// The least step in from a loose vertex an edge takes, against the edge's
+/// length.
+const STEP_FLOOR: f64 = 1e-5;
+
 /// The boundary of one wire, in the face's parameter space.
 ///
 /// Each edge is drawn at its own polyline's points ([`edge_polyline`]) and
@@ -202,14 +212,18 @@ pub(super) fn boundary_ring(
                         // vertex itself, every face round it meets at one
                         // point.
                         //
-                        // Moved onto a vertex further off than the chord, an
-                        // end takes the edge's last segment off its faces by
-                        // that much along the whole segment: a straight edge
-                        // is one segment, and a face bounded by such edges
-                        // alone is drawn wholly beside its surface. The edge
-                        // then takes one more point on its curve, as far in
-                        // from the end as the vertex stands off it, and only
-                        // the step from there to the vertex leaves the curve.
+                        // Moved onto a vertex off its curve's end, an end
+                        // takes the edge's last segment off its faces by that
+                        // much along the whole segment: a straight edge is one
+                        // segment, and a face bounded by such edges alone is
+                        // drawn wholly tilted toward the vertex. Under the
+                        // chord too: every point then stands within the chord
+                        // of the face, but all on one side, and a volume or an
+                        // area read off the mesh takes the tilt over the whole
+                        // face. The edge then takes one more point on its
+                        // curve, as far in from the end as the vertex stands
+                        // off it, and only the step from there to the vertex
+                        // leaves the curve.
                         // The point is the edge's own, so every face along the
                         // edge draws it, and every face round the vertex still
                         // meets there. In the chart the vertex keeps the
@@ -217,7 +231,6 @@ pub(super) fn boundary_ring(
                         // inside the face, where the triangulation joins it
                         // across the face and takes the face off its surface
                         // again.
-                        let chord = along.chord * edge_placement.scale_factor().abs();
                         let corners: Vec<(Point, f64)> = model
                             .ordered_children_of(&edge)?
                             .iter()
@@ -230,6 +243,12 @@ pub(super) fn boundary_ring(
                         let reach = data.tolerance.get();
                         // The end last, so the start's index still holds.
                         let mut snapped = [false; 2];
+                        // The edge's length as drawn, the same for every
+                        // face along it.
+                        let length: f64 = edge_anchors
+                            .windows(2)
+                            .filter_map(|w| Some(w[0]?.distance(w[1]?)))
+                            .sum();
                         for i in [edge_anchors.len().saturating_sub(1), 0] {
                             let Some(Some(end)) = edge_anchors.get(i).copied() else {
                                 continue;
@@ -245,23 +264,35 @@ pub(super) fn boundary_ring(
                                 continue;
                             }
                             let next = if i == 0 { 1 } else { i - 1 };
+                            let chord = along.chord * edge_placement.scale_factor().abs();
                             let mut stepped = false;
-                            if off > chord
+                            // A vertex moved along its edge's own line stands
+                            // off the end but not the curve: the step would
+                            // land on it and draw a side of no length.
+                            //
+                            // And a step a hundred-thousandth of the edge or
+                            // less is a step a face as wide as the edge reads
+                            // as no step in its chart (a full turn of a large
+                            // drum's side, where a millionth is a point): one
+                            // face would keep it and the other draw the
+                            // corner without it. The edge decides, so every
+                            // face along it draws the same.
+                            if off > chord * LOOSE_SHARE
+                                && off > length * STEP_FLOOR
                                 && let (Some(&from), Some(&to)) =
                                     (parameters.get(i), parameters.get(next))
                                 && let Some(Some(inner)) = edge_anchors.get(next).copied()
                                 && inner.distance(end) > 2.0 * off
+                                && let t = from + (to - from) * off / inner.distance(end)
+                                && let Some(point) = geometry
+                                    .point_at(t, tol)
+                                    .ok()
+                                    .map(|p| edge_placement.apply(p))
+                                && point.distance(at) > 0.5 * off
                             {
-                                let t = from + (to - from) * off / inner.distance(end);
                                 let step = if i == 0 { 1 } else { i };
                                 parameters.insert(step, t);
-                                edge_anchors.insert(
-                                    step,
-                                    geometry
-                                        .point_at(t, tol)
-                                        .ok()
-                                        .map(|p| edge_placement.apply(p)),
-                                );
+                                edge_anchors.insert(step, Some(point));
                                 stepped = true;
                             }
                             let i = if i == 0 { 0 } else { edge_anchors.len() - 1 };
@@ -611,11 +642,22 @@ pub(super) fn boundary_ring(
                 (Some(Some(a)), Some(Some(b))) => a.distance(*b) <= tol.confusion() * 1e5,
                 _ => false,
             };
-        // A vertex drawn one step past both the last edge's curve and the
-        // first's stands at each curve's end in the chart: two points for
-        // one vertex, closed as the walk closes between any two edges. Ends
-        // a whole period apart lift to one point and stay to be wound.
-        let stepped = stepped_ring == [true, true]
+        // A vertex drawn one step past the last edge's curve or the first's
+        // stands at that curve's end in the chart, and where the other edge
+        // reaches it unstepped, at its own foot on the surface: two points
+        // for one vertex, closed as the walk closes between any two edges.
+        // Ends a whole period apart stay to be wound: a rim closing on its
+        // own vertex a turn round, stepped at one end only, lifts its ends
+        // the step apart and is still the one rim, its first point the
+        // vertex the band is paired through.
+        let wound = model.geometry().surface(surface).is_some_and(|geometry| {
+            use ogeom_geom::Surface as _;
+            let ((ua, ub), (va, vb)) = geometry.domain();
+            (wraps_u && (first.x - last.x).abs() > (ub - ua) * 0.5)
+                || (wraps_v && (first.y - last.y).abs() > (vb - va) * 0.5)
+        });
+        let stepped = stepped_ring.contains(&true)
+            && !wound
             && match (anchors.first(), anchors.last()) {
                 (Some(Some(a)), Some(Some(b))) => a.distance(*b) <= tol.confusion(),
                 _ => false,

@@ -496,8 +496,8 @@ pub(super) fn trimming_rings(
     // and a constraint through a vertex is one the triangulation refuses.
     for (ring, anchors) in rings.iter_mut().zip(ring_anchors.iter_mut()) {
         let reach = chart_reach(ring);
-        merge_near_duplicates(ring, anchors, reach);
-        remove_spikes(ring, anchors, reach);
+        merge_near_duplicates(ring, anchors, reach, tol.confusion());
+        remove_spikes(ring, anchors, reach, tol.confusion());
     }
     let long_enough: Vec<bool> = rings.iter().map(|r| r.len() >= 3).collect();
     let mut it = long_enough.iter();
@@ -757,11 +757,15 @@ pub(super) fn chart_reach(ring: &[Point2]) -> Option<ChartReach> {
 }
 
 /// Merge consecutive ring points within `reach` of each other,
-/// cyclically; the earlier point and its anchor stay.
+/// cyclically; the earlier point and its anchor stay. Two points whose
+/// anchors are more than `apart` from each other stay two: they are
+/// different points of the edges, which each face sharing those edges
+/// draws, however small this face's chart makes the step between them.
 pub(super) fn merge_near_duplicates(
     ring: &mut Vec<Point2>,
     anchors: &mut Vec<Option<Point>>,
     reach: Option<ChartReach>,
+    apart: f64,
 ) {
     let Some(reach) = reach else {
         return;
@@ -772,7 +776,11 @@ pub(super) fn merge_near_duplicates(
     let mut i = 0;
     while i < ring.len() && ring.len() >= 2 {
         let next = (i + 1) % ring.len();
-        if reach.joins(ring[i], ring[next]) {
+        let distinct = matches!(
+            (anchors[i], anchors[next]),
+            (Some(a), Some(b)) if a.distance(b) > apart
+        );
+        if reach.joins(ring[i], ring[next]) && !distinct {
             // The later point goes (the last one when the ring's end
             // repeats its start), and the earlier is looked at again, in
             // case it sits next to another near-duplicate.
@@ -792,11 +800,14 @@ pub(super) fn merge_near_duplicates(
 /// Strip every `p, q, p` from a ring (a point stepped out to and straight
 /// back from, the two `p` within `reach` of each other), with its anchors,
 /// until none is left. Cyclic: the ring's last point is its first's
-/// neighbour.
+/// neighbour. Two `p` whose anchors are more than `apart` from each other
+/// are not one point come back to: a vertex between two steps along its
+/// edges, which a large chart draws a hair apart, is no spike.
 pub(super) fn remove_spikes(
     ring: &mut Vec<Point2>,
     anchors: &mut Vec<Option<Point>>,
     reach: Option<ChartReach>,
+    apart: f64,
 ) {
     let Some(reach) = reach else {
         return;
@@ -806,8 +817,14 @@ pub(super) fn remove_spikes(
         if n < 3 || anchors.len() != n {
             return;
         }
-        let Some(tip) = (0..n).find(|&i| reach.joins(ring[(i + n - 1) % n], ring[(i + 1) % n]))
-        else {
+        let Some(tip) = (0..n).find(|&i| {
+            let (before, after) = ((i + n - 1) % n, (i + 1) % n);
+            reach.joins(ring[before], ring[after])
+                && !matches!(
+                    (anchors[before], anchors[after]),
+                    (Some(a), Some(b)) if a.distance(b) > apart
+                )
+        }) else {
             return;
         };
         // The tip and one of its two identical neighbours go.

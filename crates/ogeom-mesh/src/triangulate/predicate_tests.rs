@@ -194,9 +194,9 @@ fn a_ring_is_cleaned_of_duplicates_and_spikes() {
     ];
     let mut anchors = vec![None; ring.len()];
     let reach = chart_reach(&ring);
-    merge_near_duplicates(&mut ring, &mut anchors, reach);
+    merge_near_duplicates(&mut ring, &mut anchors, reach, 1e-7);
     assert_eq!(ring.len(), 7, "the closing duplicate is gone: {ring:?}");
-    remove_spikes(&mut ring, &mut anchors, reach);
+    remove_spikes(&mut ring, &mut anchors, reach, 1e-7);
     assert_eq!(
         ring,
         vec![
@@ -233,8 +233,8 @@ fn a_ring_narrow_in_one_chart_direction_keeps_its_width() {
     ring.push(p(w * 1e-9, 1e-9));
     let mut anchors = vec![None; ring.len()];
     let reach = chart_reach(&ring);
-    merge_near_duplicates(&mut ring, &mut anchors, reach);
-    remove_spikes(&mut ring, &mut anchors, reach);
+    merge_near_duplicates(&mut ring, &mut anchors, reach, 1e-7);
+    remove_spikes(&mut ring, &mut anchors, reach, 1e-7);
     assert_eq!(ring, strip, "the strip keeps every corner");
     assert_eq!(anchors.len(), ring.len());
 }
@@ -264,4 +264,30 @@ fn a_hole_is_outside_however_either_ring_is_wound() {
         ));
         assert!(inside_boundary_with::<Exact>(&rings, Point2::new(0.5, 0.5)));
     }
+}
+
+/// A loose vertex between the steps taken beside it along its two edges,
+/// all three a hair apart in a large chart, keeps its place in the ring:
+/// the three are different points of the edges, not one point drawn
+/// twice, nor a run out and back.
+#[test]
+fn ring_points_tied_to_different_points_stay_however_close_in_the_chart() {
+    let p = |x: f64, y: f64| Point2::new(x, y);
+    let mut ring = vec![
+        p(0.0, 0.0),
+        p(1000.0, 0.0),
+        p(1000.0, 500.0 - 1e-4),
+        p(1000.0, 500.0),
+        p(1000.0, 500.0 + 1e-4),
+        p(1000.0, 1000.0),
+        p(0.0, 1000.0),
+    ];
+    let lift = |q: &Point2| Some(Point::new(q.x, q.y, 0.0));
+    let mut anchors: Vec<Option<Point>> = ring.iter().map(lift).collect();
+    anchors[3] = Some(Point::new(1000.0025, 500.0, 0.0));
+    let (kept, tied) = (ring.clone(), anchors.clone());
+    let reach = chart_reach(&ring);
+    merge_near_duplicates(&mut ring, &mut anchors, reach, 1e-7);
+    remove_spikes(&mut ring, &mut anchors, reach, 1e-7);
+    assert_eq!((ring, anchors), (kept, tied));
 }
