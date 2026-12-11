@@ -2,7 +2,9 @@
 //! chosen direction, measured against closed forms.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom::algo::{check, make_cone, make_cylinder, make_edge, volume_properties};
+use ogeom::algo::{
+    check, make_box, make_cone, make_cylinder, make_edge, make_polygon, volume_properties,
+};
 use ogeom::core::Tolerances;
 use ogeom::geom::{CircleCurve, EllipseCurve, Surface as _, SurfaceGeometry};
 use ogeom::math::{Circle, Direction, Ellipse, Frame, Point, Vector};
@@ -444,4 +446,72 @@ fn ellipse(model: &mut Model, a: f64, b: f64, z: f64) -> Shape {
     make_edge(model, EllipseCurve::new(ellipse).into(), (0.0, 2.0 * PI), T)
         .unwrap()
         .shape
+}
+
+/// A square at height `z`, its corners at `lo` and `hi` along `x` and `y`.
+fn square(model: &mut Model, lo: f64, hi: f64, z: f64) -> Shape {
+    let corners = [
+        Point::new(lo, lo, z),
+        Point::new(hi, lo, z),
+        Point::new(hi, hi, z),
+        Point::new(lo, hi, z),
+    ];
+    make_polygon(model, &corners, true, T).unwrap().shape
+}
+
+#[test]
+fn a_skin_tangent_to_a_boxs_top_along_its_square_rim_meets_at_the_corners() {
+    // The box's top, z = 1 over [0, 2]^2, and a loft from its rim up to
+    // the square over [0.5, 1.5]^2 at z = 2, leaving the top tangent to
+    // it. Each wall's own slope at a corner would be square to that wall,
+    // and the walls would part along the edge between them; both take the
+    // diagonal there instead. With two sections and one condition each
+    // corner's column is the quadratic from the rim corner, leaving it
+    // level along the outward diagonal at the loft's length, sqrt(1.5),
+    // to the upper corner: its height is 1 + v^2 and its distance from
+    // the axis along x and y is a(v) = (1 - v)^2 + 2 v (1 - v)
+    // (1 + sqrt(1.5) / (2 sqrt 2)) + 0.5 v^2. Every wall is straight
+    // between its corners at one v, so the solid's slice at the height of
+    // v is the square of half-width a(v), and its volume is the integral
+    // of 4 a(v)^2 times 2 v over v.
+    let mut model = Model::new();
+    let block = make_box(&mut model, Frame::WORLD, (2.0, 2.0, 1.0), T)
+        .unwrap()
+        .shape;
+    let top = face_where(&model, &block, |s| {
+        matches!(s, SurfaceGeometry::Plane(_))
+            && (s.point_at(0.0, 0.0, T).unwrap().z - 1.0).abs() < 1e-12
+    });
+    let sections = [
+        square(&mut model, 0.0, 2.0, 1.0),
+        square(&mut model, 0.5, 1.5, 2.0),
+    ];
+    let free = LoftContact::End(LoftEnd::Free);
+    let solid = make_loft_solid_with_contacts(&mut model, &sections, &tangent(&top, 1.0), &free, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &solid, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    let reach = 1.5f64.sqrt() / (2.0 * 2.0f64.sqrt());
+    let a = |v: f64| (1.0 - v).powi(2) + 2.0 * v * (1.0 - v) * (1.0 + reach) + 0.5 * v * v;
+    // Five-point Gauss-Legendre on [0, 1]: exact for the quintic.
+    let nodes = [
+        (0.0, 128.0 / 225.0),
+        (-0.538_469_310_105_683, 0.478_628_670_499_366_5),
+        (0.538_469_310_105_683, 0.478_628_670_499_366_5),
+        (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+        (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+    ];
+    let exact: f64 = nodes
+        .iter()
+        .map(|(x, w)| {
+            let v = 0.5 * (x + 1.0);
+            0.5 * w * 4.0 * a(v).powi(2) * 2.0 * v
+        })
+        .sum();
+    let measured = volume(&model, &solid);
+    assert!(
+        (measured - exact).abs() <= exact * 1e-9,
+        "{measured} against {exact}"
+    );
 }

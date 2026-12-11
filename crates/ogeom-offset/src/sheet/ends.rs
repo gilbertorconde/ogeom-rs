@@ -162,12 +162,16 @@ pub fn make_loft_surface_with_contacts(
     let end_face = Contact::of(model, end, &read[n - 1], &read[n - 2], length, false, tol)?;
     let params = unit_params(&chords);
     let count = read[0].edges.len();
+    let start_corners = start_face.corners(model, &read[0], tol)?;
+    let end_corners = end_face.corners(model, &read[n - 1], tol)?;
     let mut surfaces = Vec::with_capacity(count);
     for e in 0..count {
         let mut refined = 0;
         let (start_columns, end_columns) = loop {
-            let at_start = start_face.columns(model, &read[0].edges[e].curve, tol)?;
-            let at_end = end_face.columns(model, &read[n - 1].edges[e].curve, tol)?;
+            let at_start =
+                start_face.columns(model, &read[0].edges[e].curve, start_corners[e], tol)?;
+            let at_end =
+                end_face.columns(model, &read[n - 1].edges[e].curve, end_corners[e], tol)?;
             let held = |c: &Option<Columns>| c.as_ref().is_none_or(|c| c.held);
             if held(&at_start) && held(&at_end) {
                 break (at_start.map(|c| c.vectors), at_end.map(|c| c.vectors));
@@ -238,6 +242,10 @@ enum Contact {
     },
 }
 
+/// The unit directions a tangent end sets at a section edge's first and
+/// last points where it shares them with a neighbouring edge.
+type Ends = (Option<Vector>, Option<Vector>);
+
 /// The derivatives a tangent end sets at one section edge's control
 /// columns, and whether they hold the face's tangent plane between its
 /// Greville points.
@@ -289,12 +297,56 @@ impl Contact {
         })
     }
 
+    /// For each edge of `section`, the directions a tangent end takes at
+    /// the corners it shares with its neighbours: the two edges' own
+    /// directions there summed and made unit, so both skins leave the
+    /// corner along one slope, which lies in the face's tangent plane as
+    /// both do. Refused by name where the two directions oppose (the
+    /// section turns back on itself there). No condition for other ends.
+    fn corners(&self, model: &Model, section: &Section, tol: Tolerances) -> OgeomResult<Vec<Ends>> {
+        let count = section.edges.len();
+        let mut out: Vec<Ends> = vec![(None, None); count];
+        let Self::Tangent {
+            face, away, which, ..
+        } = self
+        else {
+            return Ok(out);
+        };
+        let reader = FaceReader::of(model, face, which)?;
+        let mut ends = Vec::with_capacity(count);
+        for edge in &section.edges {
+            let curve = &edge.curve;
+            let sign = reader.sign(model, curve, *away, tol)?;
+            let (_, at_start) = reader.across(curve, 0.0, tol)?;
+            let (_, at_end) = reader.across(curve, 1.0, tol)?;
+            ends.push((at_start * sign, at_end * sign));
+        }
+        let joints = if section.closed { count } else { count - 1 };
+        for j in 0..joints {
+            let (before, after) = (j, (j + 1) % count);
+            let sum = ends[before].1 + ends[after].0;
+            let size = sum.magnitude();
+            if size <= 1e-6 {
+                ogeom_bail!(
+                    Construction,
+                    "the {which} section turns back on itself at the corner after its edge \
+                     {before}: the face's directions there oppose, and no one slope continues \
+                     both edges"
+                );
+            }
+            out[before].1 = Some(sum / size);
+            out[after].0 = Some(sum / size);
+        }
+        Ok(out)
+    }
+
     /// The column derivatives this end sets on `curve`, a section edge;
     /// `None` for a free end.
     fn columns(
         &self,
         model: &Model,
         curve: &BSplineCurve,
+        (first, last): Ends,
         tol: Tolerances,
     ) -> OgeomResult<Option<Columns>> {
         let count = curve.control_points().len();
@@ -318,14 +370,19 @@ impl Contact {
         let sites = greville(knots);
         // Which side of the section the face's material lies on, probed
         // once per edge at its middle site.
-        let middle = sites[sites.len() / 2];
-        let (_, across) = reader.across(curve, middle, tol)?;
-        let material = reader.material_side(model, curve, middle, across, tol)?;
-        let sign = if away == material { -1.0 } else { 1.0 };
+        let sign = reader.sign(model, curve, away, tol)?;
         let mut targets = Vec::with_capacity(count);
         for &t in &sites {
             let (_, across) = reader.across(curve, t, tol)?;
             targets.push(across * (sign * scale));
+        }
+        // At a corner shared with a neighbouring edge, the direction both
+        // edges take there.
+        if let Some(unit) = first {
+            targets[0] = unit * scale;
+        }
+        if let Some(unit) = last {
+            targets[count - 1] = unit * scale;
         }
         // The rational blend of the columns at each site is its target.
         let weights: Vec<f64> = curve.control_points().iter().map(|w| w.weight).collect();
@@ -467,6 +524,22 @@ impl<'m> FaceReader<'m> {
             );
         }
         Ok((p, side / size))
+    }
+
+    /// The sign that turns the face's direction across `curve` (its normal
+    /// crossed with the curve's tangent) away from the face's material
+    /// where `away`, into it otherwise, probed at the curve's middle.
+    fn sign(
+        &self,
+        model: &Model,
+        curve: &BSplineCurve,
+        away: bool,
+        tol: Tolerances,
+    ) -> OgeomResult<f64> {
+        let middle = 0.5;
+        let (_, across) = self.across(curve, middle, tol)?;
+        let material = self.material_side(model, curve, middle, across, tol)?;
+        Ok(if away == material { -1.0 } else { 1.0 })
     }
 
     /// Whether the face's material lies on the side of the section that
