@@ -38,6 +38,7 @@ NO_FIT = [
     r"no ball of radius .* seats between these supports",
     r"does not touch both faces",
     r"lies wholly beyond the line the ball",
+    r"no larger than the round already on this crease",
 ]
 
 GAP = [

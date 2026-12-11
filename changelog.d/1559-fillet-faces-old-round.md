@@ -1,0 +1,3 @@
+- **Fixed: `fillet_faces` names a ball no larger than the round already on the crease** (#1559).
+  - Where the two faces' fronts meet in a corner that a round already fills, a ball no larger than that round (give or take the scatter of its radius as read) touches the faces only where the round took them off. The refusal now says so, and gives the round's radius, rather than naming whichever later check failed first (a contact-line convergence miss, or a face beyond the contact).
+  - Only the message changes: a round built before is built the same way.

@@ -26,7 +26,8 @@ use ogeom_geom::{CircleCurve, Curve, CylinderSurface, PlaneSurface, SurfaceGeome
 use ogeom_geom::{Curve3d as _, Surface as _};
 use ogeom_math::{Circle, Cylinder, Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{
-    FaceData, Location, Model, NodeData, Orientation, Shape, ShapeType, SurfaceId, explore_unique,
+    FaceData, Filter, Location, Model, NodeData, Orientation, Shape, ShapeType, SurfaceId, explore,
+    explore_unique,
 };
 
 use crate::facepair::{meet, planar_face_of};
@@ -251,12 +252,111 @@ pub fn fillet_sheet_edges(
 /// - the stretches the two faces reach do not overlap;
 /// - one face's line of contact closes on itself across the face's own
 ///   boundary (round a seam) while the round spans only part of the turn;
+/// - the ball is no larger than a round already in the corner between the
+///   two faces' fronts (one sharing an edge with each), give or take the
+///   scatter of its radius as read: it touches them only where that round
+///   took them off;
 /// - with `trim`, cutting a face back over one stretch leaves it in more
 ///   than one piece, or
 ///   leaves a placed face, or, over several corners, a later corner's line
 ///   of contact misses what the earlier cuts left of the face or the cut
 ///   along it rebuilds an earlier one's edge.
 pub fn fillet_faces(
+    model: &mut Model,
+    a: &Shape,
+    b: &Shape,
+    radius: f64,
+    trim: bool,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    match rounded(model, a, b, radius, trim, tol) {
+        Err(e @ (ogeom_core::OgeomError::Construction(_) | ogeom_core::OgeomError::NotDone(_))) => {
+            // A ball no larger than a round already between the faces
+            // touches them only where that round took them off, which is
+            // why it does not roll; say so rather than which check met it
+            // first.
+            let old = match old_round_between(model, [a, b], tol) {
+                Ok(Some(old)) if old.not_larger(radius) => old,
+                _ => return Err(e),
+            };
+            let (read, within) = old.known();
+            ogeom_bail!(
+                Construction,
+                "the ball is no larger than the round already on this crease, so it touches the \
+                 faces only where that round took them off; change that round's radius instead \
+                 (it has radius {read} within {within:.1e}, against the ball's {radius})"
+            )
+        }
+        built => built,
+    }
+}
+
+/// The round between `a` and `b` already in the model, where it stands
+/// in the corner between their fronts, where `fillet_faces` rolls its
+/// ball: the faces of the model sharing an edge with both, where they are
+/// one ([`old_round`]) and each is hollow seen from the side `a` faces.
+/// The faces are found by their nodes, placed as `a` is and turned so
+/// that each runs its edge with `a` the other way round from `a`, as
+/// faces of one shell do.
+///
+/// [`old_round`]: crate::refit::old_round
+fn old_round_between(
+    model: &mut Model,
+    [a, b]: [&Shape; 2],
+    tol: Tolerances,
+) -> OgeomResult<Option<crate::refit::OldRound>> {
+    let edges_of =
+        |model: &Model, face: &Shape| explore(model, face, Filter::OfType(ShapeType::Edge));
+    let (of_a, of_b) = (edges_of(model, a)?, edges_of(model, b)?);
+    let candidates: Vec<Shape> = model
+        .nodes()
+        .filter(|(id, node)| node.kind() == ShapeType::Face && *id != a.node() && *id != b.node())
+        .map(|(id, _)| Shape::of(id).located(a.location().clone()))
+        .collect();
+    let mut between = Vec::new();
+    for face in candidates {
+        let edges = edges_of(model, &face)?;
+        let along = |of: &[Shape]| {
+            edges.iter().find_map(|e| {
+                of.iter()
+                    .find(|o| o.node() == e.node())
+                    .map(|o| o.orientation() == e.orientation())
+            })
+        };
+        let (Some(same), Some(_)) = (along(&of_a), along(&of_b)) else {
+            continue;
+        };
+        // A plane bends by no ball: an end face standing across both is no
+        // part of a round.
+        if crate::facepair::is_planar(model, &face)? {
+            continue;
+        }
+        let face = if same { face.reversed() } else { face };
+        // Hollow seen from the front: the bend across the band, the larger,
+        // reads positive.
+        let samples = crate::analyse::face_curvature_samples(model, &face, 2, tol)?;
+        let hollow = samples.iter().all(|(_, c)| {
+            let bend = if c.max.abs() >= c.min.abs() {
+                c.max
+            } else {
+                c.min
+            };
+            bend > 0.0
+        });
+        if samples.is_empty() || !hollow {
+            return Ok(None);
+        }
+        between.push(face);
+    }
+    if between.is_empty() {
+        return Ok(None);
+    }
+    let around = model.add_compound(&between)?;
+    crate::refit::old_round(model, &around, [a, b], tol)
+}
+
+/// [`fillet_faces`] as built, before a refusal is named.
+fn rounded(
     model: &mut Model,
     a: &Shape,
     b: &Shape,
