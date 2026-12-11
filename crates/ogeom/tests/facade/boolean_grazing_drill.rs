@@ -1486,3 +1486,63 @@ fn a_crossing_taken_as_folded_snaps_onto_its_corner_again() {
         "the snap's refusal, not the fill's: {refused}"
     );
 }
+
+/// A drill along y whose wall is tangent to the plane x = 0 along the line
+/// z = 0.425, through `nist_ftc_11` where that plane holds the seam of the
+/// torus rounding the part's outer rim (stress drill scenario, seed 71,
+/// drill 4). The drill's section with the torus runs along the seam from
+/// where the line enters the torus's tube to where it leaves, and touches
+/// the seam at both. With the drill's own seam turned either way, cut,
+/// common and drill less the part are valid, add up to the part and the
+/// drill within a millionth of a cubic millimetre, well under the lens
+/// between the section and the seam, and the two commons agree as closely.
+#[test]
+fn a_drill_tangent_to_a_torus_s_seam_plane_cuts() {
+    let (base, part) = corpus_part("nist_ftc_11_asme1_rb.stp");
+    let (r, length) = (9.983_700_524_027_848, 137.952_125_331_443_8);
+    let start = Point::new(-9.983_700_524_027_846, -97.537_530_427_640_32, 0.425);
+    let bore = core::f64::consts::PI * r * r * length;
+    let mut commons = Vec::new();
+    for seam in [-1.0, 1.0] {
+        let mut model = base.clone();
+        let frame = Frame::new(
+            start,
+            Direction::Y,
+            Direction::new(Vector::new(seam, 0.0, 0.0), T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let tool = make_cylinder(&mut model, frame, r, length, T)
+            .unwrap()
+            .shape;
+        let whole = volume(&model, &part);
+        let mut volumes = Vec::new();
+        for (name, made) in [
+            ("cut", ogeom::boolean::cut(&mut model, &part, &tool, T)),
+            (
+                "common",
+                ogeom::boolean::common(&mut model, &part, &tool, T),
+            ),
+            ("rest", ogeom::boolean::cut(&mut model, &tool, &part, T)),
+        ] {
+            let made = made.unwrap_or_else(|e| panic!("{name}, seam {seam}: {e}"));
+            let diagnosis = check(&model, &made.shape, T).unwrap();
+            assert!(diagnosis.is_valid(), "{name}, seam {seam}: {diagnosis}");
+            volumes.push(volume(&model, &made.shape));
+        }
+        let (cut, common, rest) = (volumes[0], volumes[1], volumes[2]);
+        assert!(
+            (cut + common - whole).abs() < 1e-6,
+            "seam {seam}: cut {cut} + common {common} against the part's {whole}"
+        );
+        assert!(
+            (rest + common - bore).abs() < 1e-6,
+            "seam {seam}: rest {rest} + common {common} against the drill's {bore}"
+        );
+        commons.push(common);
+    }
+    assert!(
+        (commons[0] - commons[1]).abs() < 1e-6,
+        "the commons with the seam turned each way: {commons:?}"
+    );
+}
