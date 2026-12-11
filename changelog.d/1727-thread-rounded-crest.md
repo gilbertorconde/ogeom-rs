@@ -1,0 +1,5 @@
+- **Added: `ThreadForm::crest_radius` rounds a thread's crest into its flanks** (#1727).
+  - Each corner between the land left on the face and a flank is rounded by an arc tangent to both, on cylinders and cones (where the arc is an exact elliptical arc), for external and internal threads. The arcs must leave part of the land flat, and must not meet the root's arcs on a flank; either is refused by name.
+  - `ThreadForm` gains a public field, so a struct literal that names every field needs it; `..ThreadForm::metric(pitch)` keeps working.
+  - A rounded crest is refused by name where a hole or another feature crosses the threaded stretch, since the teeth put back would fill it. A chamfer already turned on the face's end is kept.
+  - A rounded crest takes longer than a sharp one: the teeth's tops are swept and fused back after the groove is cut.
