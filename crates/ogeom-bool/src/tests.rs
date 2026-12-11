@@ -2487,3 +2487,85 @@ fn a_kept_crossing_is_folded_where_its_edge_is_shorter_than_a_tolerance() {
         .unwrap();
     assert!(folded_apart(&model, &slab, &kept, T).unwrap());
 }
+
+/// The trim of a torus face's chart, its two seam copies at `u = 0` and
+/// `u = 2pi`, `v` running from the outer equator over the top to `2.854`,
+/// with any `holes` as closed rings.
+fn torus_chart_trim(holes: &[Vec<Point2>]) -> crate::arrange::Trim {
+    use core::f64::consts::TAU;
+    let top = 2.854;
+    let mut lines = vec![
+        vec![Point2::new(0.0, 0.0), Point2::new(TAU, 0.0)],
+        vec![Point2::new(TAU, 0.0), Point2::new(TAU, top)],
+        vec![Point2::new(TAU, top), Point2::new(0.0, top)],
+        vec![Point2::new(0.0, top), Point2::new(0.0, 0.0)],
+    ];
+    lines.extend(holes.iter().cloned());
+    crate::arrange::Trim::new(lines)
+}
+
+/// A half of a split section piece lying along a torus face's seam on the
+/// `u = 0` copy, a couple of nanometres in `u` off it, moves onto the
+/// `u = 2pi` copy where its other half ends.
+#[test]
+fn a_split_piece_s_half_along_the_seam_moves_onto_its_other_half_s_copy() {
+    use crate::general_fuse::continuation_shift;
+    use core::f64::consts::TAU;
+    let trim = torus_chart_trim(&[]);
+    let along = [
+        Point2::new(-2.3e-9, 0.288_109),
+        Point2::new(-1.0e-9, 0.287_7),
+        Point2::new(1.8e-16, 0.287_268),
+    ];
+    let end = Point2::new(TAU - 2.3e-9, 0.288_109);
+    let spans = [Some(TAU), None];
+    assert_eq!(continuation_shift(&along, end, spans, &trim, T), (TAU, 0.0));
+    // Already running on from the other half, it stays.
+    let on = [Point2::new(TAU, 1.0), Point2::new(TAU - 0.3, 1.2)];
+    let end = Point2::new(TAU, 1.0);
+    assert_eq!(continuation_shift(&on, end, spans, &trim, T), (0.0, 0.0));
+}
+
+/// A half that crosses the seam where the curve's domain ends, arriving on
+/// the `u = 2pi` copy and leaving from `u = 0` into the face, keeps its
+/// folded place: carried onto the other half's end it would run 0.3 out
+/// past the seam. A ring of the trim drawn on the next period's copy,
+/// beyond `u = 2pi`, does not make room for it there, and an overshoot the
+/// half already has in `v` does not excuse one in `u`.
+#[test]
+fn a_split_piece_s_half_crossing_the_seam_keeps_its_folded_place() {
+    use crate::general_fuse::continuation_shift;
+    use core::f64::consts::TAU;
+    let spans = [Some(TAU), None];
+    let across = [
+        Point2::new(0.0, 1.0),
+        Point2::new(0.15, 1.1),
+        Point2::new(0.3, 1.2),
+    ];
+    let end = Point2::new(TAU, 1.0);
+    let trim = torus_chart_trim(&[]);
+    assert_eq!(
+        continuation_shift(&across, end, spans, &trim, T),
+        (0.0, 0.0)
+    );
+    let ring = vec![
+        Point2::new(TAU + 0.5, 0.5),
+        Point2::new(TAU + 0.8, 0.5),
+        Point2::new(TAU + 0.8, 1.5),
+        Point2::new(TAU + 0.5, 1.5),
+        Point2::new(TAU + 0.5, 0.5),
+    ];
+    let holed = torus_chart_trim(&[ring]);
+    assert_eq!(
+        continuation_shift(&across, end, spans, &holed, T),
+        (0.0, 0.0)
+    );
+    // Folded, the half dips 0.01 under the equator; moved, it would also
+    // stand 0.005 past the seam.
+    let dipping = [Point2::new(0.0, -0.01), Point2::new(0.005, 0.2)];
+    let end = Point2::new(TAU, -0.01);
+    assert_eq!(
+        continuation_shift(&dipping, end, spans, &trim, T),
+        (0.0, 0.0)
+    );
+}

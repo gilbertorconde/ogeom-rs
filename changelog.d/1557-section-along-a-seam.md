@@ -1,0 +1,3 @@
+- **Fixed: a drill tangent to the plane of a torus's seam refused with "the kept pieces did not close into a shell"** (#1557, the corpus case).
+  - A closed section's piece that runs past the curve's own start is split there in two. Each half was placed in the face's chart by itself, and a half lying along the face's seam could land on the far copy of the seam from the other half. The region between the section and the seam then never closed.
+  - The later half now continues from the earlier one's end, unless that would carry it out of the face.

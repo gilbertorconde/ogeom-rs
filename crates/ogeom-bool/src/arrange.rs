@@ -1207,6 +1207,29 @@ impl Trim {
         inside
     }
 
+    /// The point of the lines nearest `p`, `None` without lines.
+    pub(crate) fn nearest(&self, p: Point2) -> Option<Point2> {
+        let mut best: Option<(f64, Point2)> = None;
+        for line in &self.lines {
+            for w in line.windows(2) {
+                let (a, d) = (w[0], w[1] - w[0]);
+                let along = (p - a).dot(d) / d.dot(d).max(f64::MIN_POSITIVE);
+                let q = a + d * along.clamp(0.0, 1.0);
+                let gap = q.distance(p);
+                if best.is_none_or(|(b, _)| gap < b) {
+                    best = Some((gap, q));
+                }
+            }
+            if let [only] = line.as_slice() {
+                let gap = only.distance(p);
+                if best.is_none_or(|(b, _)| gap < b) {
+                    best = Some((gap, *only));
+                }
+            }
+        }
+        best.map(|(_, q)| q)
+    }
+
     /// [`inside_many`] along a leaning ray: a line whose box stands wholly on one side
     /// of the leaning ray's line, by the same exact test the crossing
     /// asks of each end, is not crossed.

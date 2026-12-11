@@ -621,6 +621,7 @@ fn fused_as(
                 sag,
             });
         }
+        continue_across_domain_ends(&mut strands, &sections, (&face.surface, &pole_lines), tol);
         // A degenerate edge is a pole only where the surface collapses
         // along its line (see `degenerate_edge_is_stub`). A file also
         // leaves an edge without a curve where a run of edges falls within
@@ -2582,4 +2583,122 @@ pub(crate) fn on_a_pole(poles: &[Pole], at: Point, radius: f64, of_a: bool) -> b
         };
         pole.at.distance(at) <= reach
     })
+}
+
+/// Carry each closed section's piece that starts at the curve's own domain
+/// end onto the chart copy where the piece before it ends.
+///
+/// The filler splits a kept interval that wraps past a closed section's
+/// domain end there, and nowhere else inside it does the section cross the
+/// face's boundary: a crossing is a cut of its own. So the two halves are
+/// one piece and run on from each other in the chart. Each is folded into
+/// the chart by itself, and a half lying along a seam fits inside the trim
+/// on either copy of the seam; folded alone it can land on the copy across
+/// the seam from its other half, which leaves the region between the piece
+/// and the seam open. [`continuation_shift`] says where the later half
+/// goes.
+///
+/// The split is always at the upper end, `domain().1`: the crossings that
+/// bound a section's intervals are parameters of its domain, so a wrap
+/// interval starts inside the domain and passes only its upper end. Both
+/// halves' ranges carry that end as the same value, the filler's cut.
+fn continue_across_domain_ends(
+    strands: &mut [arrange::Strand<Tag>],
+    sections: &[SectionRec],
+    face: (&SurfaceGeometry, &[Vec<Point2>]),
+    tol: Tolerances,
+) {
+    let (surface, poles) = face;
+    let spans = chart_spans(surface, tol);
+    if spans.iter().all(Option::is_none) {
+        return;
+    }
+    let mut trim: Option<arrange::Trim> = None;
+    for later in 0..strands.len() {
+        let Tag::Section { section, range } = strands[later].tag else {
+            continue;
+        };
+        let curve = &sections[section];
+        if !curve.closed || range.0 != curve.curve.domain().1 {
+            continue;
+        }
+        let Some(earlier) = strands.iter().position(|st| {
+            matches!(st.tag, Tag::Section { section: s, range: r }
+                if s == section && r.1 == range.0)
+        }) else {
+            continue;
+        };
+        let Some(&end) = strands[earlier].polyline.last() else {
+            continue;
+        };
+        let trim = trim.get_or_insert_with(|| {
+            arrange::Trim::new(
+                strands
+                    .iter()
+                    .filter(|st| st.boundary)
+                    .map(|st| st.polyline.clone())
+                    .chain(poles.iter().cloned())
+                    .collect(),
+            )
+        });
+        let (du, dv) = continuation_shift(&strands[later].polyline, end, spans, trim, tol);
+        if du != 0.0 || dv != 0.0 {
+            for p in &mut strands[later].polyline {
+                p.x += du;
+                p.y += dv;
+            }
+        }
+    }
+}
+
+/// The shift by whole chart spans that carries `line`, the later half of a
+/// split section piece, onto `end`, where the earlier half ends.
+///
+/// The copy whose start lies nearest `end` is taken, provided it stands no
+/// further outside the face's `trim` than `line` does, along either axis,
+/// by more than the parametric tolerance. A half that crosses the seam
+/// where the curve's domain ends runs into the face on its own copy, and
+/// carried onto the other half's end it would stand that far outside the
+/// trim across the seam: it stays. A half lying along the seam stands on
+/// the trim on both copies and moves.
+pub(crate) fn continuation_shift(
+    line: &[Point2],
+    end: Point2,
+    [span_u, span_v]: [Option<f64>; 2],
+    trim: &arrange::Trim,
+    tol: Tolerances,
+) -> (f64, f64) {
+    let Some(&start) = line.first() else {
+        return (0.0, 0.0);
+    };
+    // How far the line stands outside the trim, along each axis: each
+    // point outside is as far as the trim's nearest point to it.
+    let outside = |du: f64, dv: f64| -> (f64, f64) {
+        line.iter().fold((0.0_f64, 0.0_f64), |(fu, fv), p| {
+            let at = Point2::new(p.x + du, p.y + dv);
+            if trim.inside_slanted(at) {
+                return (fu, fv);
+            }
+            trim.nearest(at).map_or((fu, fv), |q| {
+                (fu.max((at.x - q.x).abs()), fv.max((at.y - q.y).abs()))
+            })
+        })
+    };
+    let shifts =
+        |span: Option<f64>| -> Vec<f64> { span.map_or_else(|| vec![0.0], |s| vec![0.0, -s, s]) };
+    let folded = outside(0.0, 0.0);
+    let mut best = (start.distance(end), 0.0, 0.0);
+    for du in shifts(span_u) {
+        for dv in shifts(span_v) {
+            let gap = Point2::new(start.x + du, start.y + dv).distance(end);
+            if gap >= best.0 {
+                continue;
+            }
+            let (ou, ov) = outside(du, dv);
+            if ou <= folded.0 + tol.parametric() && ov <= folded.1 + tol.parametric() {
+                best = (gap, du, dv);
+            }
+        }
+    }
+    (best.1, best.2)
 }
