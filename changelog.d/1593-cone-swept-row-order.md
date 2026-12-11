@@ -1,3 +1,0 @@
-- **Faster: sinking slabs into a cone** (#1593).
-  - A seated cut or fuse checks that each wall of a slab on a cone is the sweep of one of its two rows along the cone's normal, trying the rows in turn. The row holding the curve on the cone was always tried second for a slab sunk into it, so its walls were checked twice.
-  - The row standing nearer the cone at its first point is now tried first. A wall passes where either row does, so the answer is the same. On fourteen letters sunk into a cone, the cut takes about 20% less processor time; raised letters are unchanged.

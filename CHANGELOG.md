@@ -11,6 +11,33 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.24.3] - 2026-12-10
+
+A patch release with no API break; nothing public changes shape. Booleans on solids with many curved walls are faster: a slab sunk into a cone checks the cone's own row first (#1720), and each edge is boxed once when a solid's faces are read (#1724), so fourteen letters raised on a cone fuse in about 13% less processor time and cut into it in about 20% less. The self-intersection check proves coaxial cylinder and cone pieces apart by their distance from the axis, with the same answers (#1703). A drill grazing a part's corner keeps its crossing (#1701), a loose apex stays on its pole when a section ends just beyond it (#1719), and a square-to-circle loft open at its circle shells (#1712). A twisted square-to-circle loft is refused, by name, a wall past its radius of curvature, now under test (#1715).
+
+- **Fixed: shelling a square-to-circle loft open at its circle** (#1700).
+  - A 30 square lofted to a circle of radius 10, with the circle starting toward the square's first corner, was refused its shell, open at the circle, with "the moved faces no longer meet at a corner they shared", at any thickness.
+  - A free-form face's parallel is fitted over its surface continued past its sides, so the moved walls reach the opening. The fit turned at the knots where the chart used to end, as though they were corners, and with those knots a sliver inside the window it found no fit. The walls then stopped at the old rim.
+  - Two side faces close to tangent where they meet the circle, and their moved walls meet in branches that cross there, so the march of their meeting stopped at the crossing.
+  - Where every other way to build a shell refuses (the exact rebuild, the nearly tangent one, the cavity past rounds and the walls by slabs), the shell now tries one more rebuild. A failed fit is asked again turning only where the face's own surface does, since a continuation runs on as the side's own polynomial. An edge whose march does not reach its re-solved ends is solved point by point onto both moved walls, following one branch from its first end, and kept only within the walls' fit target and a thousandth of the thinner wall. A straight edge whose line strays off a moved free-form wall is marched instead, so the floor's seams lie on the walls rather than within a tolerance a tenth of the thickness wide. Anything the first two attempts build is unchanged, and where the third fails too the first refusal is returned.
+
+- **Fixed: a loose apex welded off its pole by a section ending just beyond it** (#1695).
+  - A boolean welds the section ends near a loose vertex into one junction. Where an end stood beyond the vertex's radius, the junction was centred on the ends' centroid rather than on the vertex. On a cone's apex, or any point a surface collapses to, that centroid stands off the surface, and its chart point lies at no finite parameter. The face then failed to mesh ("a boundary ring reaches 9.4e12 in the chart"), or measuring it did not return.
+  - A junction standing for a vertex a face's surface collapses to, in either operand, now stays on the vertex, whatever its members, and reaches every member. Where reaching from the vertex would make it too wide to stay one junction, it is welded at the centroid as before. Junctions of other vertices are centred as before.
+
+- **Faster: sinking slabs into a cone** (#1593).
+  - A seated cut or fuse checks that each wall of a slab on a cone is the sweep of one of its two rows along the cone's normal, trying the rows in turn. The row holding the curve on the cone was always tried second for a slab sunk into it, so its walls were checked twice.
+  - The row standing nearer the cone at its first point is now tried first. A wall passes where either row does, so the answer is the same. On fourteen letters sunk into a cone, the cut takes about 20% less processor time; raised letters are unchanged.
+
+- **Faster: the booleans' read of a solid with many curved walls** (#1593).
+  - Before relating two solids, a boolean boxes each of their faces from its edges' boxes and its surface's extremes. An edge bounds two faces and was boxed again for each. Each edge is now boxed once per solid read and the box shared by its faces. An edge's box is read off the edge alone, so the faces' boxes are the same.
+  - On fourteen letters raised on a cone, whose walls are bounded by rational curves of degree 6, the fuse takes about 13% less processor time, and the cut about 8% less.
+
+- **Fixed: a drill grazing a corner of the part refused with "the kept pieces did not close into a shell"** (#1557, the shaved-cube case).
+  - An oblique drill passing within a nanometre of a vertex, and crossing the corner's edge again a few micrometres on, had its second crossing snapped onto the vertex. The section between the two crossings kept no piece, and the drill's face never closed.
+  - A touch snapped to a vertex is now kept where the edge pierces the other face clear of the vertex.
+  - A piece admitted because it hugs an edge now states how far it stands off that edge, so the sew pairs it with the edge.
+
 ## [0.24.2] - 2026-12-10
 
 A patch release with no API break: `ogeom::core::progress::finished` is new, and nothing public changes shape. Rounds now build past half a drum's radius, on a ball's arcs meeting at its pole, over a loop of earlier rounds at their own radius, under a dome and off the model's axes, and blending every edge skips the edges with no corner. The rim where two balls meet chamfers. A solid with a round boss on a curved side, a rounded pipe tee and a torus cut through its axis now shell and offset, and a twisted loft's shell names its fold. Booleans keep a loose vertex's radius and no longer refuse where a face's chart holds a pole's ends apart. A cancelled operation returns `Cancelled`. The self-intersection and inside-out checks of a thickened sheet are faster, with the same answers.
@@ -16526,7 +16553,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.2...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.3...HEAD
+[0.24.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.2...v0.24.3
 [0.24.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.23.6...v0.24.0
