@@ -284,13 +284,16 @@ crate = "ogeom-heal"
 verdict = "partial"
 restriction = """Read-only finders over a solid's exact surfaces. A round is
 a cylinder, torus or sphere face, radius (a torus's tube) at most the bound,
-meeting two or more faces tangent, rounds meeting each other tangent one
-feature. A chamfer is a plane or cone face meeting two faces obliquely along
+or a face on a free-form surface (a spline patch, a revolution, extrusion
+or offset: a variable round, an imported blend) curved everywhere on it
+with a radius of curvature at most the bound (read over its mesh, so a
+face flat anywhere is none, nor one with a point whose curvature cannot be
+read, as a patch with a degenerate corner), meeting two or more faces tangent, rounds meeting each other tangent one feature. A chamfer is a plane or cone face meeting two faces obliquely along
 its rails, its width between them at most the bound. A hole or boss is the
 ring of coaxial cylinder and cone faces held by one face's inner loop, its
 diameter at most the bound, with the faces only its walls bound (a floor, a
-boss's top). Rounds and chamfers on spline surfaces (a variable blend, a
-fitted import) are not recognised, nor holes whose walls are splines."""
+boss's top). Chamfers on spline surfaces are not recognised, nor holes
+whose walls are splines."""
 symbols = [
     "ogeom_heal::find_rounds", "ogeom_heal::find_chamfers", "ogeom_heal::find_holes",
     "ogeom_heal::FoundFeature",
@@ -299,6 +302,9 @@ tests = [
     "crates/ogeom/tests/facade/feature_recognition.rs::rounds_and_a_hole_are_found_by_size_and_removed",
     "crates/ogeom/tests/facade/feature_recognition.rs::a_chamfer_is_found_by_its_width_and_removed",
     "crates/ogeom/tests/facade/feature_recognition.rs::a_blind_hole_brings_its_floor_and_a_thin_plate_has_no_chamfer",
+    "crates/ogeom/tests/facade/feature_recognition.rs::a_variable_round_on_a_spline_band_is_found_by_its_largest_radius_and_removed",
+    "crates/ogeom/tests/facade/feature_recognition.rs::a_lid_flat_in_the_middle_and_rounded_into_its_walls_is_no_round",
+    "crates/ogeom/tests/facade/feature_recognition.rs::a_variable_rounds_size_is_its_peak_between_the_readings",
 ]
 
 [[capability]]

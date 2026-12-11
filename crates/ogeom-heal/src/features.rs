@@ -6,8 +6,10 @@
 //! from its faces' exact surfaces and how they meet their neighbours:
 //!
 //! - a round is a cylinder, torus or sphere face, its radius (a torus's
-//!   tube) at most the bound, that meets two or more other faces tangent;
-//!   rounds meeting each other tangent are one feature;
+//!   tube) at most the bound, or a face on a free-form surface curved
+//!   everywhere across it no flatter than the bound, that meets two or
+//!   more other faces tangent; rounds meeting each other tangent are
+//!   one feature;
 //! - a chamfer is a plane or cone face that meets two other faces along
 //!   its rails at an angle between tangent and square, its width between
 //!   them at most the bound;
@@ -46,9 +48,18 @@ const SAMPLES: u32 = 7;
 ///
 /// A round face is a cylinder, a torus or a sphere face that meets at
 /// least two other faces tangent along an edge; its radius is the
-/// cylinder's or sphere's, or the torus's tube. Round faces meeting each
-/// other tangent are one round. A hole's wall meets its rims square, and
-/// is no round.
+/// cylinder's or sphere's, or the torus's tube. A face on a free-form
+/// surface (a spline patch, a surface of revolution or extrusion of a
+/// curve, an offset), as a variable round or an imported blend is, is a
+/// round face the same way where its radius of curvature (the inverse of
+/// the larger principal curvature's size) is at most the bound everywhere
+/// on it: read at every vertex and every triangle's middle of the face's
+/// mesh, and refined about the largest, which is its radius. A face flat
+/// anywhere (a lid flat in the middle and turning down into its walls)
+/// is no round, nor is a face whose curvature cannot be read somewhere on
+/// it (a patch with a degenerate corner, where it has no normal). Round
+/// faces meeting each other tangent are one round. A hole's wall meets its
+/// rims square, and is no round.
 ///
 /// # Errors
 ///
@@ -68,7 +79,8 @@ pub fn find_rounds(
             Some(SurfaceGeometry::Cylinder(c)) => Some(c.cylinder().radius()),
             Some(SurfaceGeometry::Sphere(s)) => Some(s.sphere().radius()),
             Some(SurfaceGeometry::Torus(t)) => Some(t.torus().minor_radius()),
-            _ => None,
+            Some(SurfaceGeometry::Plane(_) | SurfaceGeometry::Cone(_)) | None => None,
+            Some(_) => faces.curvature_radius(k, max_radius + tol.confusion())?,
         };
         let held = match radius {
             Some(r) if r <= max_radius + tol.confusion() => {
@@ -434,6 +446,95 @@ impl<'m> Faces<'m> {
         Ok(widest)
     }
 
+    /// The largest radius of curvature of face `k`'s surface, where it is
+    /// at most `bound` everywhere on the face: read at every vertex and
+    /// every triangle's middle of the face's mesh, then refined about the
+    /// largest reading by golden-section search along each parameter.
+    /// `None` where any reading passes the bound or cannot be taken.
+    fn curvature_radius(&self, k: usize, bound: f64) -> OgeomResult<Option<f64>> {
+        let Some(surface) = self.surfaces[k].as_ref() else {
+            return Ok(None);
+        };
+        let radius = |(u, v): (f64, f64)| -> Option<f64> {
+            let bend = surface.curvature_at(u, v, self.tol).ok()?;
+            let r = 1.0 / bend.max.abs().max(bend.min.abs());
+            r.is_finite().then_some(r)
+        };
+        let mesh = ogeom_mesh::triangulate_face(
+            self.model,
+            &self.unique[k],
+            ogeom_mesh::Deflection {
+                angular: 0.2,
+                ..ogeom_mesh::Deflection::default()
+            },
+            self.tol,
+        )?;
+        let mut largest: Option<(f64, (f64, f64))> = None;
+        let mut spacing: f64 = 0.0;
+        let mut charted: Vec<[(f64, f64); 3]> = Vec::with_capacity(mesh.triangles.len());
+        for n in 0..mesh.triangles.len() {
+            let Some(corners) = mesh.triangle_parameters(n) else {
+                return Ok(None);
+            };
+            charted.push(corners);
+            let middle = (
+                (corners[0].0 + corners[1].0 + corners[2].0) / 3.0,
+                (corners[0].1 + corners[1].1 + corners[2].1) / 3.0,
+            );
+            for (i, &at) in corners.iter().chain([&middle]).enumerate() {
+                let Some(r) = radius(at) else {
+                    return Ok(None);
+                };
+                if r > bound {
+                    return Ok(None);
+                }
+                if largest.is_none_or(|(l, _)| r > l) {
+                    largest = Some((r, at));
+                }
+                if i < 3 {
+                    let next = corners[(i + 1) % 3];
+                    spacing = spacing
+                        .max((next.0 - at.0).abs())
+                        .max((next.1 - at.1).abs());
+                }
+            }
+        }
+        let Some((mut r, (mut u, mut v))) = largest else {
+            return Ok(None);
+        };
+        // A peak between the readings: up and down each parameter within a
+        // triangle's reach of the largest, where the radius has one
+        // maximum, kept to the face: a point no triangle of its mesh holds
+        // in the chart is outside its trim, and is not read.
+        let on_face = |(u, v): (f64, f64)| charted.iter().any(|t| holds(t, (u, v)));
+        let ((ua, ub), (va, vb)) = surface.domain();
+        for _ in 0..2 {
+            for along_u in [true, false] {
+                let (lo, hi) = if along_u {
+                    ((u - spacing).max(ua), (u + spacing).min(ub))
+                } else {
+                    ((v - spacing).max(va), (v + spacing).min(vb))
+                };
+                let at = |t: f64| if along_u { (t, v) } else { (u, t) };
+                let t = golden_max(lo, hi, self.tol.parametric(), |t| {
+                    if on_face(at(t)) {
+                        radius(at(t)).unwrap_or(f64::NEG_INFINITY)
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                });
+                if on_face(at(t))
+                    && let Some(found) = radius(at(t))
+                    && found > r
+                {
+                    r = found;
+                    (u, v) = at(t);
+                }
+            }
+        }
+        Ok((r <= bound).then_some(r))
+    }
+
     /// The axis of face `k`'s cylinder or cone.
     fn axis(&self, k: usize) -> Option<Axis> {
         match self.basis(k)? {
@@ -558,4 +659,32 @@ fn distance_to_curve(
         }
     }
     Ok(best_d.min(at(f64::midpoint(lo, hi))?))
+}
+
+/// Where `f` peaks on `[lo, hi]`, to `eps`, by golden-section search.
+fn golden_max(mut lo: f64, mut hi: f64, eps: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
+    while hi - lo > eps {
+        let (x1, x2) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
+        if f(x1) > f(x2) {
+            hi = x2;
+        } else {
+            lo = x1;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+/// Whether the chart triangle `t` holds `p`, its edges included, to a
+/// relative hair.
+fn holds(t: &[(f64, f64); 3], p: (f64, f64)) -> bool {
+    let cross = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        (b.0 - a.0).mul_add(c.1 - a.1, -((b.1 - a.1) * (c.0 - a.0)))
+    };
+    let area = cross(t[0], t[1], t[2]);
+    if area == 0.0 {
+        return false;
+    }
+    let hair = -1e-9 * area.abs();
+    (0..3).all(|i| cross(t[i], t[(i + 1) % 3], p) * area.signum() >= hair)
 }

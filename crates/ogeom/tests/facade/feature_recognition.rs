@@ -190,3 +190,132 @@ fn a_blind_hole_brings_its_floor_and_a_thin_plate_has_no_chamfer() {
     let got = volume(&model, &filled.shape);
     assert!((got - 4000.0).abs() < 1e-6, "{got}");
 }
+
+/// A 20 x 20 x 10 block, its top front edge rounded under the law through
+/// radii 1, 2 and 1 at its ends and middle: a band on a spline surface,
+/// the arc of the law's radius across it. Its largest radius is the law's
+/// 2, where the law stands level at the middle, and it meets the lid and
+/// the front tangent: found as a round of size 2 under any bound from 2
+/// up, and its removal gives back the block.
+#[test]
+fn a_variable_round_on_a_spline_band_is_found_by_its_largest_radius_and_removed() {
+    let mut model = Model::new();
+    let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (20.0, 20.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let edge = edge_near(&model, &block, Point::new(10.0, 0.0, 10.0));
+    let law = ogeom::fillet::RadiusLaw::Points(vec![(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)]);
+    let part = ogeom::fillet::BlendRequest::new()
+        .chain([edge], ogeom::fillet::BlendSection::RoundLaw(law))
+        .build(&mut model, &block, T)
+        .unwrap()
+        .shape;
+    let rounds = find_rounds(&model, &part, 2.5, T).unwrap();
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert_eq!(rounds[0].faces.len(), 1);
+    assert!(
+        matches!(
+            surface_of(&model, &rounds[0].faces[0]),
+            SurfaceGeometry::BSpline(_)
+        ),
+        "the band is a spline"
+    );
+    assert!((rounds[0].size - 2.0).abs() < 1e-4, "{}", rounds[0].size);
+    assert_eq!(find_rounds(&model, &part, 2.0 + 1e-4, T).unwrap().len(), 1);
+    assert!(find_rounds(&model, &part, 1.9, T).unwrap().is_empty());
+    assert!(find_chamfers(&model, &part, 5.0, T).unwrap().is_empty());
+
+    let sharp = ogeom::boolean::remove_faces(&mut model, &part, &rounds[0].faces, T).unwrap();
+    let got = volume(&model, &sharp.shape);
+    assert!((got - 4000.0).abs() < 1e-6, "{got}");
+}
+
+/// A ring between radii 5 and 15, its top one face: the revolution of a
+/// spline that turns from the inner wall at radius 1, runs flat, and turns
+/// down into the outer wall at radius 1. It meets both walls tangent, and
+/// along both its edges its radius of curvature is 1, but it is flat over
+/// its middle: no round under any bound, and nothing is found.
+#[test]
+fn a_lid_flat_in_the_middle_and_rounded_into_its_walls_is_no_round() {
+    use ogeom::geom::{BSplineCurve, Curve, LineCurve, PlaneSurface};
+    use ogeom::math::{KnotVector, Plane, Weighted};
+    let mut model = Model::new();
+    let p = |x: f64, z: f64| Point::new(x, 0.0, z);
+    let h = core::f64::consts::FRAC_1_SQRT_2;
+    let control: Vec<Weighted<Point>> = [
+        (p(5.0, 9.0), 1.0),
+        (p(5.0, 10.0), h),
+        (p(6.0, 10.0), 1.0),
+        (p(10.0, 10.0), 1.0),
+        (p(14.0, 10.0), 1.0),
+        (p(15.0, 10.0), h),
+        (p(15.0, 9.0), 1.0),
+    ]
+    .iter()
+    .map(|&(q, w)| Weighted::new(q, w, T).unwrap())
+    .collect();
+    let knots = KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0], 2).unwrap();
+    let top: Curve = BSplineCurve::rational(knots, control).unwrap().into();
+    let corners = [p(5.0, 9.0), p(15.0, 9.0), p(15.0, 0.0), p(5.0, 0.0)];
+    let vertices: Vec<Shape> = corners
+        .iter()
+        .map(|&q| ogeom::algo::make_vertex(&mut model, q).shape)
+        .collect();
+    let mut edges = vec![
+        ogeom::algo::make_edge_between(&mut model, top, (0.0, 3.0), &vertices[0], &vertices[1], T)
+            .unwrap()
+            .shape,
+    ];
+    for k in 1..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let line: Curve = LineCurve::segment(a, b, T).unwrap().into();
+        let edge = ogeom::algo::make_edge_between(
+            &mut model,
+            line,
+            (0.0, a.distance(b)),
+            &vertices[k],
+            &vertices[(k + 1) % 4],
+            T,
+        )
+        .unwrap();
+        edges.push(edge.shape);
+    }
+    let wire = ogeom::algo::make_wire(&mut model, &edges, T).unwrap().shape;
+    let plane = Plane::new(Frame::new(Point::ORIGIN, Direction::Y, Direction::X, T).unwrap());
+    let profile = ogeom::algo::make_face(&mut model, PlaneSurface::new(plane).into(), &[wire], T)
+        .unwrap()
+        .shape;
+    let axis = ogeom::math::Axis {
+        location: Point::ORIGIN,
+        direction: Direction::Z,
+    };
+    let ring = ogeom::algo::make_revolution(&mut model, &profile, axis, 2.0 * PI, T)
+        .unwrap()
+        .shape;
+    let diagnosis = ogeom::algo::check(&model, &ring, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let found = find_rounds(&model, &ring, 2.5, T).unwrap();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// The block's edge rounded under the law through radii 1, 2 and 1 at 0,
+/// 0.37 and 1 along it: the law stands level at its peak of 2, which no
+/// reading of the band's mesh need fall on. Its size is still the peak's 2,
+/// found by the search between the readings.
+#[test]
+fn a_variable_rounds_size_is_its_peak_between_the_readings() {
+    let mut model = Model::new();
+    let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (20.0, 20.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let edge = edge_near(&model, &block, Point::new(10.0, 0.0, 10.0));
+    let law = ogeom::fillet::RadiusLaw::Points(vec![(0.0, 1.0), (0.37, 2.0), (1.0, 1.0)]);
+    let part = ogeom::fillet::BlendRequest::new()
+        .chain([edge], ogeom::fillet::BlendSection::RoundLaw(law))
+        .build(&mut model, &block, T)
+        .unwrap()
+        .shape;
+    let rounds = find_rounds(&model, &part, 2.5, T).unwrap();
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert!((rounds[0].size - 2.0).abs() < 1e-4, "{}", rounds[0].size);
+}
