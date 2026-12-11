@@ -92,7 +92,9 @@ enum Bands {
 /// one-edge request whose ball does not fit beside it, whose band does not
 /// build or whose band the boolean refuses, takes the strip beside it off
 /// whole where one comes off ([`super::strip_taken`]); so does a rim asked
-/// alone. `None` where no edge is a marched seat and none is taken off
+/// alone. Where no strip comes off and the boolean refused a closed band
+/// that stood past its seats, the bands are built once more held to their
+/// seats. `None` where no edge is a marched seat and none is taken off
 /// whole, a wedge does not build, a boolean refuses, or the result is not
 /// valid, nor where a one-edge request's band is refused and no strip
 /// comes off whole: the request goes on then. Where `fitted`, a rim on a
@@ -206,30 +208,74 @@ fn seated(
             _ => Ok(None),
         };
     }
+    let (tried, strayed) =
+        crate::marched::watching_strays(|| banded_and_applied(model, solid, once, &seats, tol));
+    let unapplied = match tried? {
+        Tried::Built(built) => return Ok(Some(*built)),
+        Tried::Declined => return Ok(None),
+        Tried::Unapplied => true,
+        Tried::Refused => false,
+    };
+    if let Some((edge, radius)) = alone
+        && let Some(built) = super::strip_taken::rounds(model, solid, edge, radius, tol)?
+    {
+        return Ok(Some(built));
+    }
+    if !(unapplied && strayed) {
+        return Ok(None);
+    }
+    // A closed band that stood past its seats can leave its tool boolean a
+    // strip of seat it does not read: where nothing else built, the bands
+    // held to their seats are asked once more, and anything short of a
+    // build declines as before.
+    match crate::marched::holding_to_seats(|| banded_and_applied(model, solid, once, &seats, tol)) {
+        Ok(Tried::Built(built)) => Ok(Some(*built)),
+        Err(e @ OgeomError::Cancelled) => Err(e),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
+/// What [`banded_and_applied`] came to.
+enum Tried {
+    /// The bands built and applied, the model holding the result.
+    Built(Box<Built>),
+    /// The bands built, and a tool boolean refused them.
+    Unapplied,
+    /// The march refused an edge.
+    Refused,
+    /// Not the march's to build.
+    Declined,
+}
+
+/// `once`'s bands built on a scratch copy of the model and applied, the
+/// model taking the copy where they apply.
+fn banded_and_applied(
+    model: &mut Model,
+    solid: &Shape,
+    once: &[(Shape, f64)],
+    seats: &[Seat],
+    tol: Tolerances,
+) -> OgeomResult<Tried> {
     let mut scratch = model.clone();
-    match bands(&mut scratch, solid, once, &seats, tol)? {
+    Ok(match bands(&mut scratch, solid, once, seats, tol)? {
         Bands::Wedges(wedges, turned) => {
             let on = turned.as_ref().map_or(solid, |t| &t.shape);
-            if let Some(built) = applied(&mut scratch, on, once, &wedges, tol)? {
-                *model = scratch;
-                return Ok(Some(match turned {
-                    Some(turned) => Built::new(built.shape, turned.history.then(&built.history)),
-                    None => built,
-                }));
+            match applied(&mut scratch, on, once, &wedges, tol)? {
+                Some(built) => {
+                    *model = scratch;
+                    Tried::Built(Box::new(match turned {
+                        Some(turned) => {
+                            Built::new(built.shape, turned.history.then(&built.history))
+                        }
+                        None => built,
+                    }))
+                }
+                None => Tried::Unapplied,
             }
-            let Some((edge, radius)) = alone else {
-                return Ok(None);
-            };
-            super::strip_taken::rounds(model, solid, edge, radius, tol)
         }
-        Bands::Refused => {
-            let Some((edge, radius)) = alone else {
-                return Ok(None);
-            };
-            super::strip_taken::rounds(model, solid, edge, radius, tol)
-        }
-        Bands::Declined => Ok(None),
-    }
+        Bands::Refused => Tried::Refused,
+        Bands::Declined => Tried::Declined,
+    })
 }
 
 /// The wedges the march rounds `once`'s edges by, each built on `solid` as
@@ -410,4 +456,146 @@ pub(super) fn applied(
         return Ok(None);
     }
     Ok(Some(built))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+    use super::{Tried, banded_and_applied, building_tools, seat};
+    use ogeom_algo::{PointDistance, make_cylinder};
+    use ogeom_core::Tolerances;
+    use ogeom_math::{Direction, Frame, Point, Vector};
+    use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// The face of `solid` nearest `at`.
+    fn face_at(model: &Model, solid: &Shape, at: Point) -> Shape {
+        explore_unique(model, solid, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                let d = PointDistance::of(model, &f, T)
+                    .unwrap()
+                    .nearest(at, T)
+                    .unwrap()
+                    .0;
+                (d, f)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap()
+            .1
+    }
+
+    /// A pipe of radius 2.73 fused with a leaning branch of radius 1.10
+    /// standing off its axis, and the edges of the closed crease between
+    /// them.
+    fn tee(model: &mut Model) -> (Shape, Vec<Shape>) {
+        let v = |c: [f64; 3]| Vector::new(c[0], c[1], c[2]);
+        let (r1, r2, slant, off, reach, tall): (f64, f64, f64, f64, f64, f64) = (
+            2.726_661_323_681_121,
+            1.096_464_249_497_580_3,
+            0.353_099_137_931_056_1,
+            -0.619_847_906_123_462,
+            7.823_125_573_178_701,
+            7.090_386_519_262_651,
+        );
+        let g = Frame::new(
+            Point::new(
+                2.591_470_878_496_285_7,
+                -2.200_762_690_028_047,
+                2.873_839_924_694_173,
+            ),
+            Direction::new(
+                v([
+                    0.470_499_730_918_581_2,
+                    0.696_618_775_450_420_7,
+                    0.541_620_055_846_807_6,
+                ]),
+                T,
+            )
+            .unwrap(),
+            Direction::new(
+                v([
+                    -2.879_936_767_247_759e-17,
+                    0.613_803_231_254_678_7,
+                    -0.789_459_051_060_481_3,
+                ]),
+                T,
+            )
+            .unwrap(),
+            T,
+        )
+        .unwrap();
+        let (gx, gy, gz) = (g.x().vector(), g.y().vector(), g.z().vector());
+        let pipe_frame = Frame::new(
+            g.origin() - gx * reach,
+            Direction::new(gx, T).unwrap(),
+            Direction::new(-gz, T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let pipe = make_cylinder(model, pipe_frame, r1, 2.0 * reach, T)
+            .unwrap()
+            .shape;
+        let (s, c) = slant.sin_cos();
+        let axis = gx * s + gz * c;
+        let start = g.origin() + gy * off;
+        let branch_frame = Frame::new(
+            start,
+            Direction::new(axis, T).unwrap(),
+            Direction::new(-(gx * c - gz * s), T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let branch = make_cylinder(model, branch_frame, r2, tall, T)
+            .unwrap()
+            .shape;
+        let sharp = ogeom_bool::fuse(model, &pipe, &branch, T).unwrap().shape;
+        let pipe_wall = face_at(model, &sharp, g.origin() + gx * (reach * 0.8) + gy * r1);
+        let branch_wall = face_at(model, &sharp, start + axis * (tall * 0.85) + gy * r2);
+        let theirs = explore_unique(model, &branch_wall, ShapeType::Edge).unwrap();
+        let crease = explore_unique(model, &pipe_wall, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .filter(|e| theirs.iter().any(|t| t.node() == e.node()))
+            .collect();
+        (sharp, crease)
+    }
+
+    /// A tee crease whose closed band stands past its seats: its tool
+    /// boolean refuses the band as first fitted, no strip comes off whole
+    /// in its place, and the band held to its seats applies. The end-to-end round is in the fillet suite's tee
+    /// crease tests.
+    #[test]
+    #[ignore = "heavy: a closed band fitted twice and applied twice"]
+    fn a_closed_band_standing_past_its_seats_is_refused_and_held_applies() {
+        let mut m = Model::new();
+        let (sharp, crease) = tee(&mut m);
+        // The loop's first arc, as the round over the whole loop asks it.
+        let once = [(crease[0].clone(), 0.053_160_476_314_268_304)];
+        let seats: Vec<_> = once
+            .iter()
+            .map(|(e, _)| seat(&m, &sharp, e, false, T).unwrap())
+            .collect();
+        let (first, strayed) = building_tools(|| {
+            crate::marched::watching_strays(|| banded_and_applied(&mut m, &sharp, &once, &seats, T))
+        });
+        assert!(matches!(first.unwrap(), Tried::Unapplied));
+        assert!(strayed);
+        // What the request came to before: no strip beside the arc comes
+        // off whole, so it declined.
+        let (edge, radius) = &once[0];
+        assert!(
+            super::super::strip_taken::rounds(&mut m, &sharp, edge, *radius, T)
+                .unwrap()
+                .is_none()
+        );
+        let held = building_tools(|| {
+            crate::marched::holding_to_seats(|| {
+                banded_and_applied(&mut m, &sharp, &once, &seats, T)
+            })
+        });
+        assert!(matches!(held.unwrap(), Tried::Built(_)));
+    }
 }
