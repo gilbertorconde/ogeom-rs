@@ -2974,8 +2974,11 @@ Other faces are refused by name. The section is a trapezoid whose \
 two flanks may lean differently (a buttress form), its floor optionally \
 rounded into the flanks by tangent arcs (a rounded root; on a cone the \
 shear along the taper makes each arc an exact elliptical arc, still \
-tangent to the flanks); the crest is \
-left flat, a rounded crest not built. A thread longer than its \
+tangent to the flanks), and the land on the face rounded into the flanks \
+the same way (a rounded crest), leaving part of the land flat; crest arcs \
+that take the whole land, or meet the root's on a flank, are refused by \
+name, as is a rounded crest where the solid is not plain over the \
+threaded stretch (a hole or another feature across it). A thread longer than its \
 face is refused rather than run on into the neighbouring faces."""
 symbols = [
     "ogeom_offset::make_thread", "ogeom_offset::ThreadForm",
@@ -2993,6 +2996,19 @@ tests = [
     "crates/ogeom/tests/facade/make_thread.rs::a_buttress_thread_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_rounded_root_thread_measures_its_closed_form_and_is_smooth",
     "crates/ogeom/tests/facade/make_thread.rs::a_tapered_rounded_root_thread_measures_its_closed_form_and_is_smooth",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_thread_measures_its_closed_form_and_is_smooth",
+    "crates/ogeom/tests/facade/make_thread.rs::an_internal_rounded_crest_thread_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::crest_arcs_that_take_the_whole_land_or_meet_the_roots_are_refused_by_name",
+    "crates/ogeom/tests/facade/make_thread.rs::a_tapered_rounded_crest_thread_measures_its_closed_form_and_is_smooth",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_thread_with_a_run_out_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_chamfered_rounded_crest_thread_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_two_start_left_hand_rounded_crest_thread_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_thread_on_a_pre_chamfered_shaft_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_across_a_cross_hole_is_refused_by_name",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_over_a_small_hole_in_a_large_shaft_is_refused_by_name",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_over_a_shallow_flat_is_refused_by_name",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_run_out_against_a_shoulder_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_tapered_internal_rounded_crest_thread_measures_its_closed_form",
 ]
 
 [[capability]]
