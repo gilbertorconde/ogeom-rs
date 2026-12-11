@@ -689,6 +689,18 @@ fn l_block_with_an_edge_past_its_inside_corner(
     reach: f64,
     vertex_follows: bool,
 ) -> (ogeom_topo::Shape, [ogeom_topo::Shape; 2]) {
+    l_block_past_its_corner_with(model, overrun, reach, vertex_follows, &|_| None)
+}
+
+/// [`l_block_with_an_edge_past_its_inside_corner`] with the solid `with`
+/// builds fused onto the L before its edge is stretched.
+fn l_block_past_its_corner_with(
+    model: &mut ogeom_topo::Model,
+    overrun: f64,
+    reach: f64,
+    vertex_follows: bool,
+    with: &dyn Fn(&mut ogeom_topo::Model) -> Option<ogeom_topo::Shape>,
+) -> (ogeom_topo::Shape, [ogeom_topo::Shape; 2]) {
     let block = ogeom_algo::make_box(model, Frame::WORLD, (20.0, 20.0, 5.0), T)
         .unwrap()
         .shape;
@@ -696,7 +708,10 @@ fn l_block_with_an_edge_past_its_inside_corner(
     let notch = ogeom_algo::make_box(model, notch_at, (20.0, 20.0, 7.0), T)
         .unwrap()
         .shape;
-    let l_block = ogeom_bool::cut(model, &block, &notch, T).unwrap().shape;
+    let mut l_block = ogeom_bool::cut(model, &block, &notch, T).unwrap().shape;
+    if let Some(extra) = with(model) {
+        l_block = ogeom_bool::fuse(model, &l_block, &extra, T).unwrap().shape;
+    }
     let edges = [
         edge_through(model, &l_block, Point::new(15.0, 10.0, 5.0)),
         edge_through(model, &l_block, Point::new(10.0, 15.0, 5.0)),
@@ -881,6 +896,56 @@ fn blends_at_an_inside_corner_whose_vertex_stands_off_the_wall_meet_at_the_wall(
                 "chamfer {chamfer}, reversed {reversed}: {measured} against {want}"
             );
         }
+    }
+}
+
+/// The L of the test above, its corner's vertex off the wall, with a
+/// ledge against the wall `y = 10` under the first edge over
+/// `14 <= x <= 17`, its top 0.3 below the edge and leaning 30 degrees out
+/// from level: the ball's contact on the wall runs under the ledge there.
+/// The rounds keep their surfaces and cut under the ledge (ADR 0001,
+/// amendment "M5c, non-local rounds keep their surfaces"), meeting at the
+/// corner as on the bare L: they take the bare L's `20` sections and the
+/// corner's cell, the ledge outside the block keeping all it had, and the
+/// ball sits across the first edge under the ledge.
+#[test]
+fn rounds_at_an_inside_corner_cut_under_a_ledge_leaning_over_a_wall() {
+    let size = 1.0;
+    let mut model = ogeom_topo::Model::new();
+    let ledge = |model: &mut ogeom_topo::Model| {
+        let (sin, cos) = 30.0_f64.to_radians().sin_cos();
+        let up = Direction::new(Vector::new(0.0, sin, cos), T).unwrap();
+        let foot = Point::new(14.0, 10.0, 4.7);
+        let frame = Frame::new(foot - up.vector() * 3.0, up, Direction::X, T).unwrap();
+        Some(
+            ogeom_algo::make_box(model, frame, (3.0, 2.5, 3.0), T)
+                .unwrap()
+                .shape,
+        )
+    };
+    let (part, edges) = l_block_past_its_corner_with(&mut model, 1e-3, 2e-3, true, &ledge);
+    let before = volume(&model, &part, 1e-5);
+    let rounded = ogeom_fillet::BlendRequest::new()
+        .round(edges.iter().cloned(), size)
+        .build(&mut model, &part, T)
+        .unwrap()
+        .shape;
+    assert!(ogeom_algo::check(&model, &rounded, T).unwrap().is_valid());
+    let section = (1.0 - core::f64::consts::FRAC_PI_4) * size * size;
+    let want = section * 20.0 + square_corner_cell(size);
+    let taken = before - volume(&model, &rounded, 1e-5);
+    assert!((taken - want).abs() < 2e-5, "{taken} against {want}");
+    // Across the first edge under the ledge: the ball's centre at
+    // (y, z) = (10 - r, 5 - r), its arc on the boundary, the corner gone.
+    let side = |p: Point| ogeom_algo::classify_in_solid_exact(&model, &rounded, p, T).unwrap();
+    for x in [14.5, 15.5, 16.5] {
+        for degrees in [10.0_f64, 45.0, 80.0] {
+            let (s, c) = degrees.to_radians().sin_cos();
+            let arc = Point::new(x, 10.0 - size + size * c, 5.0 - size + size * s);
+            assert_eq!(side(arc), ogeom_algo::Containment::On, "the arc at {arc:?}");
+        }
+        let corner = Point::new(x, 9.95, 4.95);
+        assert_eq!(side(corner), ogeom_algo::Containment::Out, "{corner:?}");
     }
 }
 

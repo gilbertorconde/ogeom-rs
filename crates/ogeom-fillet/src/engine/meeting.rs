@@ -622,6 +622,18 @@ const CONTACT_STATIONS: u32 = 16;
 /// contact past a groove beside the crease lands on the boundary again,
 /// the way to it over the groove does not).
 ///
+/// The way is read at eighths of it, the first an eighth of the setback
+/// off the crease. Once a point of it is on the boundary, the face lies
+/// beside the crease, and the way may run on inside the solid past it:
+/// the contact runs where its face does not reach, under a feature
+/// standing on it, and the round keeps its surface, the spandrel cut from
+/// under the feature (ADR 0001, amendment "M5c, non-local rounds keep
+/// their surfaces"). Where the way is inside the solid from its first
+/// point on, the face beside the crease is narrower than an eighth of the
+/// setback or absent (the crease run on past its edge's end into the
+/// material, or a face left a sliver by an earlier band's flush end), and
+/// there is no seat: the rules for a band's ends take it.
+///
 /// # Errors
 ///
 /// As classifying the contacts.
@@ -662,13 +674,15 @@ fn seated_along(
         let at = crease.a + (crease.b - crease.a) * fraction;
         for (k, n) in [na, nb].into_iter().enumerate() {
             let contact = at + centre + n * crease.radius;
+            let mut face_beside = false;
             for j in 1..=ACROSS_STATIONS {
                 let p = at + (contact - at) * (f64::from(j) / f64::from(ACROSS_STATIONS));
                 if past(p) {
                     continue;
                 }
                 match ogeom_algo::classify_in_solid_exact(model, solid, p, tol)? {
-                    Containment::On => {}
+                    Containment::On => face_beside = true,
+                    Containment::In if face_beside => {}
                     // In air where an earlier blend cut the face back (ADR
                     // 0001, amendment "a later round reaching an earlier
                     // band at its end"): the band runs on into that blend.
