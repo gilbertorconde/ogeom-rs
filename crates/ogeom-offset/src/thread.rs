@@ -5,10 +5,20 @@
 //! axis: a trapezoid whose flanks lean by their flank angles from the plane
 //! square to the axis, with a flat at its floor (the root), rounded into
 //! the flanks by tangent arcs where asked, and a flat land left on the face
-//! between neighbouring turns (the crest). Along the
+//! between neighbouring turns (the crest), its corners rounded into the
+//! flanks the same way where asked. Along the
 //! axis the cut is held to the thread's length by a turned clip shape,
 //! which also carries the run-out, the stretch over which the groove's
 //! depth falls to nothing.
+//!
+//! A rounded crest is not cut in one go: the arcs would meet the face
+//! tangent along whole helices, which a cut cannot settle. The groove is
+//! cut sharp, the teeth are turned down below where the crest arcs start,
+//! and each tooth's top, its land, crest arcs and the flanks down to that
+//! depth, is swept on its own and fused back, so the tangent contacts lie
+//! inside one sweep. The teeth put back would fill anything else crossing
+//! the threaded stretch, so a rounded crest is refused unless the solid
+//! there is just the band between the face and the turned-down depth.
 //!
 //! Which side the material is on is read from the face: a face whose
 //! material lies inside it (a shaft) takes an external thread, cut in
@@ -43,8 +53,9 @@ use crate::sweep::make_helical_sweep;
 /// plane square to the axis and the other `far_flank_angle` (the same lean
 /// when `None`). They close one pitch:
 /// `crest + root + depth (tan(flank_angle) + tan(far_flank_angle)) = pitch`.
-/// A `root_radius` rounds the floor into each flank with a tangent arc; the
-/// widths stay those of the sharp section.
+/// A `root_radius` rounds the floor into each flank with a tangent arc, and
+/// a `crest_radius` the land into each flank; the widths stay those of the
+/// sharp section.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThreadForm {
     /// The distance along the axis between neighbouring turns.
@@ -72,6 +83,11 @@ pub struct ThreadForm {
     /// heights square to the axis, so the shear along the cone turns it
     /// into an elliptical arc, still tangent to the floor and the flanks.
     pub root_radius: f64,
+    /// The radius of the arcs that round the land on the face into the
+    /// flanks, each tangent to the face and to its flank; zero leaves the
+    /// corners sharp. The arcs must leave some of the land flat. On a cone
+    /// the arc is an elliptical arc, as the root's.
+    pub crest_radius: f64,
     /// A left-hand thread: its grooves wind anticlockwise as they advance,
     /// seen looking along the advance; a right-hand thread's wind
     /// clockwise.
@@ -110,6 +126,7 @@ impl ThreadForm {
             crest: pitch / 8.0,
             root: pitch / 4.0,
             root_radius: 0.0,
+            crest_radius: 0.0,
             left_handed: false,
             starts: 1,
             length: None,
@@ -159,7 +176,18 @@ impl ThreadForm {
     /// near flank's and the far one's: `r tan(pi/4 - a/2)` for a flank
     /// leaning `a`, the arc turning through the right angle less `a`.
     fn root_reach(&self) -> (f64, f64) {
-        let reach = |a: f64| self.root_radius * a.cos() / (1.0 + a.sin());
+        self.reach(self.root_radius)
+    }
+
+    /// How far along the land each crest arc reaches from its corner, as
+    /// [`ThreadForm::root_reach`]: the land meets each flank at the same
+    /// angle the floor does.
+    fn crest_reach(&self) -> (f64, f64) {
+        self.reach(self.crest_radius)
+    }
+
+    fn reach(&self, radius: f64) -> (f64, f64) {
+        let reach = |a: f64| radius * a.cos() / (1.0 + a.sin());
         (reach(self.flank_angle), reach(self.far_flank()))
     }
 
@@ -173,6 +201,7 @@ impl ThreadForm {
             self.crest,
             self.root,
             self.root_radius,
+            self.crest_radius,
             self.run_out,
         ]
         .iter()
@@ -242,6 +271,44 @@ impl ThreadForm {
                 ogeom_bail!(
                     Construction,
                     "root arcs of radius {} rise past the face of a groove {} deep",
+                    self.root_radius,
+                    self.depth
+                );
+            }
+        }
+        if self.crest_radius < 0.0 {
+            ogeom_bail!(
+                Construction,
+                "a crest radius of {} is not a length",
+                self.crest_radius
+            );
+        }
+        if self.crest_radius > 0.0 {
+            // A groove's far crest arc and the next one's near arc share
+            // the land between them, and must leave some of it flat: arcs
+            // meeting on the face would touch it along a helix.
+            let (near, far) = self.crest_reach();
+            if near + far >= self.crest - eps {
+                ogeom_bail!(
+                    Construction,
+                    "crest arcs of radius {} reach {} along the land, leaving \
+                     none of its {} flat",
+                    self.crest_radius,
+                    near + far,
+                    self.crest
+                );
+            }
+            // Down each flank the crest arc must end above the root's.
+            let (root_near, root_far) = self.root_reach();
+            let down = |crest: f64, root: f64, a: f64| (crest + root) * a.cos();
+            if down(near, root_near, self.flank_angle).max(down(far, root_far, self.far_flank()))
+                >= self.depth - eps
+            {
+                ogeom_bail!(
+                    Construction,
+                    "crest arcs of radius {} and root arcs of radius {} meet on \
+                     the flanks of a groove {} deep",
+                    self.crest_radius,
                     self.root_radius,
                     self.depth
                 );
@@ -451,14 +518,18 @@ enum Piece {
 
 /// The groove's section for the start at `s`: its floor from `s` to
 /// `s + root` at `depth` below the face, its flanks up to `e` above it,
-/// and the floor rounded into the flanks where the form asks.
+/// and the floor rounded into the flanks where the form asks; the land is
+/// left sharp, a rounded crest being put back after the cut.
 fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Piece> {
     let depth = form.depth;
     let (a, b) = (form.flank_angle, form.far_flank());
-    let top_near = (e, s - (depth + e) * a.tan());
-    let top_far = (e, s + form.root + (depth + e) * b.tan());
+    // From the near flank up past the face to `e` above it and across to
+    // the far flank.
+    let mut pieces = vec![
+        Piece::Line((e, s - (depth + e) * a.tan())),
+        Piece::Line((e, s + form.root + (depth + e) * b.tan())),
+    ];
     if form.root_radius <= 0.0 {
-        let mut pieces = vec![Piece::Line(top_near), Piece::Line(top_far)];
         pieces.push(Piece::Line((-depth, s + form.root)));
         if form.root > tol.confusion() {
             pieces.push(Piece::Line((-depth, s)));
@@ -474,11 +545,7 @@ fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Pie
     let far_centre = (r - depth, s + form.root - far);
     let on_near_flank = (near.mul_add(a.cos(), -depth), s - near * a.sin());
     let on_far_flank = (far.mul_add(b.cos(), -depth), s + form.root + far * b.sin());
-    let mut pieces = vec![
-        Piece::Line(top_near),
-        Piece::Line(top_far),
-        Piece::Line(on_far_flank),
-    ];
+    pieces.push(Piece::Line(on_far_flank));
     if form.root - near - far > tol.confusion() {
         pieces.push(Piece::Arc {
             centre: far_centre,
@@ -528,6 +595,9 @@ fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Pie
 ///
 /// The groove's walls are fitted through their exact screw images within
 /// a hundred times `tol.confusion()`; its ends, on the clip, are exact.
+/// With a rounded crest the land left between the grooves is such a fitted
+/// wall too, the tooth's top swept with the rest of it, not the face's own
+/// cylinder or cone.
 ///
 /// The result is the solid less the grooves (and the chamfer), with the
 /// history of the cuts, in which the face generates the threaded solid.
@@ -539,7 +609,9 @@ fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Pie
 /// range; if `face` is not a cylindrical or conical face of `solid`; if the
 /// thread is longer than the face, the run-out not shorter than the thread,
 /// or an external groove reaches the axis where the face is narrowest; if
-/// a chamfer is asked at an end the solid carries on past; and as the
+/// a chamfer is asked at an end the solid carries on past; if a rounded
+/// crest is asked where the solid is not plain over the threaded stretch
+/// (a hole or another feature across it); and as the
 /// sweep and the booleans report.
 #[allow(clippy::too_many_lines)]
 pub fn make_thread(
@@ -651,20 +723,26 @@ pub fn make_thread(
     let mut steps: Vec<History> = Vec::new();
     let mut current = solid.clone();
 
-    if form.chamfer {
-        if !start_free {
-            ogeom_bail!(
-                Construction,
-                "a thread's chamfer is turned off an end where the solid stops; \
-                 the solid carries on past this one"
-            );
-        }
-        // A 45 degree cone from the groove's floor at the end out to the
-        // face a depth along, and on past both a little into the air.
+    if form.chamfer && !start_free {
+        ogeom_bail!(
+            Construction,
+            "a thread's chamfer is turned off an end where the solid stops; \
+             the solid carries on past this one"
+        );
+    }
+    // A 45 degree cone from the groove's floor at the end out to the face
+    // a depth along, and on past both a little into the air. A rounded
+    // crest's teeth are put back over the face's whole stretch, so there
+    // the cone is turned last; a cut commutes with the thread's.
+    let chamfer_tool = |model: &mut Model| -> OgeomResult<Shape> {
         let g = margin;
         let corners = [(-depth - g, -g), (g, -g), (g, depth + g)];
         let profile = section.face(model, &corners, tol)?;
-        let tool = make_revolution(model, &profile, axis, TAU, tol)?.shape;
+        Ok(make_revolution(model, &profile, axis, TAU, tol)?.shape)
+    };
+    let chamfer_first = form.chamfer && form.crest_radius <= 0.0;
+    if chamfer_first {
+        let tool = chamfer_tool(model)?;
         let cut = ogeom_bool::cut(model, &current, &tool, tol)?;
         current = cut.shape;
         steps.push(cut.history);
@@ -702,14 +780,84 @@ pub fn make_thread(
     let clip_profile = section.face(model, &clip_corners, tol)?;
     let clip = make_revolution(model, &clip_profile, axis, TAU, tol)?.shape;
 
+    // A rounded crest's tools, made and checked before anything is cut.
+    let crest = if form.crest_radius > 0.0 {
+        // The crest's arcs touch the face along a helix, which the cut
+        // cannot meet: the teeth are turned down to `under` below the
+        // face, between the crest arcs and the root's, and their tops,
+        // land and arcs swept whole, are put back.
+        let (near, far) = form.crest_reach();
+        let (root_near, root_far) = form.root_reach();
+        let (a, b) = (form.flank_angle, form.far_flank());
+        let crest_drop = (near * a.cos()).max(far * b.cos());
+        let root_rise = (root_near * a.cos()).max(root_far * b.cos());
+        let under = f64::midpoint(crest_drop, depth - root_rise);
+        // The teeth are turned down and put back over the face's own
+        // stretch only: past the solid's end the groove cuts air, and a
+        // tooth swept there would stand out in it.
+        let mut skin = vec![(-under, 0.0), (t_hi, 0.0)];
+        if form.run_out > 0.0 {
+            let slope = form.run_out / depth;
+            let blocked = length >= span - tol.confusion() && !end_free;
+            let t_top = if blocked { 0.0 } else { e / 2.0 };
+            let s_top = length + t_top * slope;
+            skin.push((t_hi, s_top));
+            skin.push((t_top, s_top));
+            skin.push((-under, length - under * slope));
+        } else {
+            skin.push((t_hi, length));
+            skin.push((-under, length));
+        }
+        let mut held_corners = skin.clone();
+        held_corners[0].0 = t_lo;
+        if let Some(last) = held_corners.last_mut() {
+            *last = if form.run_out > 0.0 {
+                let slope = form.run_out / depth;
+                (t_lo, length + t_lo * slope)
+            } else {
+                (t_lo, length)
+            };
+        }
+        let skin_profile = section.face(model, &skin, tol)?;
+        let skin = make_revolution(model, &skin_profile, axis, TAU, tol)?.shape;
+        let held_profile = section.face(model, &held_corners, tol)?;
+        let ridge_clip = make_revolution(model, &held_profile, axis, TAU, tol)?.shape;
+        // The planes square to the axis the skin ends in: where the thread
+        // starts, and where it ends unless a free run-out's cone ends it
+        // there, the plane then running through the skin above the face.
+        let blocked = length >= span - tol.confusion() && !end_free;
+        let mut ends = vec![section.start];
+        if form.run_out <= 0.0 || blocked {
+            ends.push(section.point(0.0, length));
+        }
+        let support = (axis, axis_radius, axis_slope);
+        if let Some(other) =
+            feature_over(model, solid, (face, support), &skin, (along, &ends), tol)?
+        {
+            ogeom_bail!(
+                Construction,
+                "a rounded crest is put back on a plain stretch of the face: a {other} of the \
+                 solid lies within {under} of the face over the thread (a hole or another \
+                 feature crosses the threaded stretch)"
+            );
+        }
+        Some((under, skin, ridge_clip))
+    } else {
+        None
+    };
+
     // The groove's section, a trapezoid (a triangle with no root) from the
     // floor up past the face, swept a lead beyond the clip each way.
     let s_lo = s_start - lead - pitch;
     let s_hi = length + margin + lead + pitch;
     let turns = (s_hi - s_lo) / lead;
+    let sharp = ThreadForm {
+        crest_radius: 0.0,
+        ..*form
+    };
     for k in 0..form.starts {
         let s = s_lo + pitch * f64::from(k);
-        let pieces = groove_section(form, s - form.root / 2.0, e, tol);
+        let pieces = groove_section(&sharp, s - form.root / 2.0, e, tol);
         let profile = section.rounded_face(model, &pieces, tol)?;
         let screw = Axis {
             location: section.start,
@@ -732,5 +880,159 @@ pub fn make_thread(
         current = cut.shape;
         steps.push(cut.history);
     }
+    if let Some((under, skin, ridge_clip)) = crest {
+        let turned = ogeom_bool::cut(model, &current, &skin, tol)?;
+        current = turned.shape;
+        steps.push(turned.history);
+        for k in 0..form.starts {
+            let s = s_lo + pitch * f64::from(k) - form.root / 2.0;
+            let pieces = ridge_section(form, s, under);
+            let profile = section.rounded_face(model, &pieces, tol)?;
+            let screw = Axis {
+                location: section.start,
+                direction: Direction::new(along, tol)?,
+            };
+            let ridge = make_helical_sweep(
+                model,
+                &profile,
+                screw,
+                lead,
+                turns,
+                form.left_handed,
+                slope * lead,
+                tol,
+            )?
+            .shape;
+            let held = ogeom_bool::common(model, &ridge, &ridge_clip, tol)?.shape;
+            let mut fused = ogeom_bool::fuse(model, &current, &held, tol)?;
+            fused.history.generate(face, fused.shape.clone());
+            current = fused.shape;
+            steps.push(fused.history);
+        }
+    }
+    if form.chamfer && !chamfer_first {
+        let tool = chamfer_tool(model)?;
+        let cut = ogeom_bool::cut(model, &current, &tool, tol)?;
+        current = cut.shape;
+        steps.push(cut.history);
+    }
     Ok(Built::new(current, History::chain(&steps)))
+}
+
+/// What of `solid`, other than `face`, bounds its material within
+/// `skin`, the turned-down band over the threaded stretch: the kind of
+/// the first face of their common that comes neither from the face nor
+/// from one of the skin's, lies neither on the face's own drum or cone
+/// (`support`, as [`support_of`] reads it) nor in one of the planes square
+/// to `along` through `ends` (an end of the solid lying in the skin's own
+/// end).
+/// `None` where there is none: the solid there is just the band between
+/// the face and the skin's floor, since nothing else bounds it. A hole, a
+/// flat, a void or material standing above the face each bound it with a
+/// face of their own.
+fn feature_over(
+    model: &mut Model,
+    solid: &Shape,
+    (face, support): (&Shape, (Axis, f64, f64)),
+    skin: &Shape,
+    (along, ends): (Vector, &[Point]),
+    tol: Tolerances,
+) -> OgeomResult<Option<String>> {
+    let common = ogeom_bool::common(model, solid, skin, tol)?;
+    let mut own: Vec<SameKey> = common
+        .history
+        .trace(face)
+        .iter()
+        .map(|f| SameKey(f.clone()))
+        .collect();
+    for f in explore_unique(model, skin, ShapeType::Face)? {
+        own.extend(common.history.trace(&f).iter().map(|f| SameKey(f.clone())));
+    }
+    for f in explore_unique(model, &common.shape, ShapeType::Face)? {
+        if own.contains(&SameKey(f.clone())) {
+            continue;
+        }
+        // Another face on the face's own drum or cone (the face split into
+        // pieces) bounds the band as the face does.
+        if let Ok(other) = support_of(model, &f, tol)
+            && same_support(support, other, tol)
+        {
+            continue;
+        }
+        let id = model
+            .node(&f)
+            .and_then(|n| n.data().as_face())
+            .map(|d| d.surface);
+        let Some(mut at) = id.and_then(|id| model.geometry().surface(id)) else {
+            return Ok(Some("face on no surface".into()));
+        };
+        while let SurfaceGeometry::Trimmed(t) = at {
+            at = t.basis();
+        }
+        if let SurfaceGeometry::Plane(plane) = at {
+            let placement = f.transform(model.datums())?;
+            let frame = plane.plane().frame();
+            let normal = placement.apply_direction(frame.z(), tol)?.vector();
+            let origin = placement.apply(frame.origin());
+            let square = normal.cross(along).magnitude() <= tol.angular();
+            if square
+                && ends
+                    .iter()
+                    .any(|e| (origin - *e).dot(along).abs() <= tol.confusion())
+            {
+                continue;
+            }
+        }
+        return Ok(Some(match at {
+            SurfaceGeometry::Plane(_) => "plane face".into(),
+            SurfaceGeometry::Cylinder(_) => "cylindrical face".into(),
+            SurfaceGeometry::Cone(_) => "conical face".into(),
+            _ => "face".into(),
+        }));
+    }
+    Ok(None)
+}
+
+/// Whether two supports read by [`support_of`] are one drum or cone: at
+/// two points of the first's axis a unit apart, each lies on the second's
+/// axis, and the two radii there agree, within the confusion distance.
+fn same_support(a: (Axis, f64, f64), b: (Axis, f64, f64), tol: Tolerances) -> bool {
+    let (d, e) = (a.0.direction.vector(), b.0.direction.vector());
+    [0.0, 1.0].iter().all(|&x| {
+        let p = a.0.location + d * x;
+        let w = p - b.0.location;
+        let t = w.dot(e);
+        let off = (w - e * t).magnitude();
+        let (ra, rb) = (a.2.mul_add(x, a.1), b.2.mul_add(t, b.1));
+        off <= tol.confusion() && (ra - rb).abs() <= tol.confusion()
+    })
+}
+
+/// The tooth after the groove whose floor starts at `s`, above `under`
+/// below the face: up the groove's far flank, along its crest arc onto the
+/// land, across the land, down the next groove's near crest arc and flank,
+/// and back along `under`.
+fn ridge_section(form: &ThreadForm, s: f64, under: f64) -> Vec<Piece> {
+    let depth = form.depth;
+    let (a, b) = (form.flank_angle, form.far_flank());
+    let r = form.crest_radius;
+    let (near, far) = form.crest_reach();
+    let next = s + form.pitch;
+    let corner_far = s + form.root + depth * b.tan();
+    let corner_near = next - depth * a.tan();
+    let (land_far, land_near) = (corner_far + far, corner_near - near);
+    vec![
+        Piece::Line((-under, s + form.root + (depth - under) * b.tan())),
+        Piece::Line((-far * b.cos(), corner_far - far * b.sin())),
+        Piece::Arc {
+            centre: (-r, land_far),
+            to: (0.0, land_far),
+        },
+        Piece::Line((0.0, land_near)),
+        Piece::Arc {
+            centre: (-r, land_near),
+            to: (-near * a.cos(), corner_near + near * a.sin()),
+        },
+        Piece::Line((-under, next - (depth - under) * a.tan())),
+    ]
 }
