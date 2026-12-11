@@ -348,6 +348,9 @@ fn volume_with(
     tol: Tolerances,
 ) -> OgeomResult<MassProperties> {
     deflection.validate()?;
+    if let Some(summed) = solid_by_solid(model, shape, deflection, turning, kept, tol)? {
+        return Ok(summed);
+    }
     if let Some(exact) = exact_volume_properties(model, shape, turning, kept, deflection, tol)? {
         return Ok(exact);
     }
@@ -410,6 +413,73 @@ fn volume_with(
         );
     }
     Ok(acc.finish(deflection.chord))
+}
+
+/// The volume of a shape holding several solids, each measured on its own
+/// and summed; `None` where it holds fewer than two, or a face under no
+/// solid.
+///
+/// Each solid's boundary closes on its own, and is measured whole about a
+/// point of its own. Taken together, one face of one solid the closed forms
+/// could not take would send every solid to the mesh, and a face's mesh may
+/// stand off its surface by as much as a loose vertex on its outline does:
+/// a plane's mesh drawn through a vertex standing off it tilts every
+/// triangle reaching that corner. And a solid whose faces meet only within
+/// a loose vertex closes only to within it, so its sum moves with the
+/// point it is taken about, which for the whole shape may lie on another
+/// solid.
+fn solid_by_solid(
+    model: &Model,
+    shape: &Shape,
+    deflection: Deflection,
+    turning: Turning,
+    kept: Option<&VolumeKept>,
+    tol: Tolerances,
+) -> OgeomResult<Option<MassProperties>> {
+    let solids = explore(model, shape, Filter::OfType(ShapeType::Solid))?;
+    if solids.len() < 2 {
+        return Ok(None);
+    }
+    let mut under: ogeom_core::FastSet<Occurrence> = ogeom_core::FastSet::default();
+    for solid in &solids {
+        for face in explore(model, solid, Filter::OfType(ShapeType::Face))? {
+            under.insert((face.node(), face.location().clone()));
+        }
+    }
+    for face in explore(model, shape, Filter::OfType(ShapeType::Face))? {
+        if !under.contains(&(face.node(), face.location().clone())) {
+            return Ok(None);
+        }
+    }
+    let mut each = Vec::with_capacity(solids.len());
+    for solid in &solids {
+        each.push(volume_with(model, solid, deflection, turning, kept, tol)?);
+    }
+    Ok(Some(summed(&each, deflection.chord)))
+}
+
+/// The mass properties of several disjoint pieces taken together: their
+/// masses summed, about their joint centre.
+fn summed(each: &[MassProperties], chord: f64) -> MassProperties {
+    let mass: f64 = each.iter().map(|p| p.mass).sum();
+    if mass <= 0.0 {
+        return MassProperties::none(chord);
+    }
+    let mut moment = Vector::ZERO;
+    for p in each {
+        moment += (p.centre - Point::ORIGIN) * p.mass;
+    }
+    let centre = Point::ORIGIN + moment * (1.0 / mass);
+    let mut inertia = Matrix3::ZERO;
+    for p in each {
+        inertia = add(inertia, p.inertia_about(centre));
+    }
+    MassProperties {
+        mass,
+        centre,
+        inertia,
+        deflection: each.iter().map(|p| p.deflection).fold(0.0, f64::max),
+    }
 }
 
 /// The meshed volume of a shape holding a solid with more than one shell,
@@ -3015,5 +3085,163 @@ mod tests {
         assert!(volume_properties(&model, &built.shape, bad, T).is_err());
         assert!(surface_properties(&model, &built.shape, bad, T).is_err());
         assert!(linear_properties(&model, &built.shape, bad, T).is_err());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod several_solids {
+    use super::*;
+    use crate::make_box;
+    use approx::assert_relative_eq;
+    use ogeom_core::Tolerance;
+    use ogeom_geom::{PlaneSurface, SurfaceGeometry};
+    use ogeom_math::{Axis, Frame, Plane};
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// A wedge of a cone, apex up on the z axis: the triangle (0,0,0),
+    /// (1,0,0), (0,0,1) turned `angle` about z.
+    fn cone_wedge(model: &mut Model, angle: f64) -> Shape {
+        let wire = crate::make_polygon(
+            model,
+            &[
+                Point::ORIGIN,
+                Point::new(1.0, 0.0, 0.0),
+                Point::new(0.0, 0.0, 1.0),
+            ],
+            true,
+            T,
+        )
+        .unwrap()
+        .shape;
+        let plane = Plane::new(Frame::new(Point::ORIGIN, Direction::Y, Direction::X, T).unwrap());
+        let surface =
+            SurfaceGeometry::Plane(PlaneSurface::over(plane, (-5.0, 5.0), (-5.0, 5.0)).unwrap());
+        let triangle = crate::make_face(model, surface, &[wire], T).unwrap().shape;
+        let axis = Axis {
+            location: Point::ORIGIN,
+            direction: Direction::Z,
+        };
+        crate::make_revolution(model, &triangle, axis, angle, T)
+            .unwrap()
+            .shape
+    }
+
+    /// Moves the vertex of `shape` at `at` by `by`, widened to `radius`.
+    fn loosen(model: &mut Model, shape: &Shape, at: Point, by: Vector, radius: f64) {
+        let vertex = explore_unique(model, shape, ShapeType::Vertex)
+            .unwrap()
+            .into_iter()
+            .find(|v| {
+                model
+                    .node(v)
+                    .and_then(|n| n.data().as_vertex())
+                    .is_some_and(|d| d.point.distance(at) <= 1e-9)
+            })
+            .unwrap();
+        model
+            .widen(&vertex, Tolerance::new(radius).unwrap())
+            .unwrap();
+        if let Some(node) = model.node_mut(&vertex)
+            && let NodeData::Vertex(data) = node.data_mut()
+        {
+            data.point = at + by;
+        }
+    }
+
+    #[test]
+    fn two_boxes_apart_take_their_inertia_about_their_joint_centre() {
+        // Unit boxes at the origin and at (2, 2, 2): the joint centre is
+        // (1.5, 1.5, 1.5), and each box's centre stands d = (1, 1, 1) from
+        // it, one way or the other. About its own centre a unit box has
+        // diag(1/6); moved by d it gains |d|^2 I - d d^T, which has
+        // products of inertia. Both boxes together: 13/3 on the diagonal,
+        // -2 off it.
+        let mut model = Model::new();
+        let place = |model: &mut Model, at: Point| {
+            make_box(
+                model,
+                Frame::new(at, Direction::Z, Direction::X, T).unwrap(),
+                (1.0, 1.0, 1.0),
+                T,
+            )
+            .unwrap()
+            .shape
+        };
+        let near = place(&mut model, Point::ORIGIN);
+        let far = place(&mut model, Point::new(2.0, 2.0, 2.0));
+        let both = crate::make_compound(&mut model, &[near, far])
+            .unwrap()
+            .shape;
+        let props = volume_properties(&model, &both, Deflection::default(), T).unwrap();
+        assert_relative_eq!(props.mass, 2.0, epsilon = 1e-12);
+        assert!(
+            props.centre.distance(Point::new(1.5, 1.5, 1.5)) <= 1e-12,
+            "{:?}",
+            props.centre
+        );
+        for (i, row) in props.inertia.rows.iter().enumerate() {
+            for (j, &got) in row.iter().enumerate() {
+                let want = if i == j { 13.0 / 3.0 } else { -2.0 };
+                assert_relative_eq!(got, want, epsilon = 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn several_solids_measure_the_sum_of_each_measured_alone() {
+        // A cone wedge with one face turned against its neighbours, which
+        // the closed forms leave to the mesh when asked as flagged, and
+        // apart from it a unit box whose corner vertex stands 0.07 above
+        // its top within a radius of 0.1. The box's closed forms read its
+        // planes and give 1; its mesh is drawn through the loose corner and
+        // gives more. Measured together, the wedge sent the box to its mesh
+        // too.
+        let mut model = Model::new();
+        let wedge = cone_wedge(&mut model, 0.05);
+        let faces: Vec<Shape> = explore(&model, &wedge, Filter::OfType(ShapeType::Face))
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| if i == 1 { f.reversed() } else { f })
+            .collect();
+        let shell = crate::make_shell(&mut model, &faces).unwrap().shape;
+        let wedge = crate::make_solid(&mut model, &[shell]).unwrap().shape;
+        let block = make_box(
+            &mut model,
+            Frame::new(Point::new(3.0, 0.0, 0.0), Direction::Z, Direction::X, T).unwrap(),
+            (1.0, 1.0, 1.0),
+            T,
+        )
+        .unwrap()
+        .shape;
+        loosen(
+            &mut model,
+            &block,
+            Point::new(4.0, 1.0, 1.0),
+            Vector::new(0.0, 0.0, 0.07),
+            0.1,
+        );
+        let both = crate::make_compound(&mut model, &[wedge.clone(), block.clone()])
+            .unwrap()
+            .shape;
+        let flagged =
+            |s: &Shape| volume_as_flagged(&model, s, Deflection::default(), None, T).unwrap();
+        let probed = |s: &Shape| volume_properties(&model, s, Deflection::default(), T).unwrap();
+        // The wedge is a twentieth of a radian of the unit cone: 0.05 / 6.
+        let closed = 1.0 + 0.05 / 6.0;
+        for measure in [&flagged as &dyn Fn(&Shape) -> MassProperties, &probed] {
+            let (w, b, all) = (measure(&wedge), measure(&block), measure(&both));
+            assert_relative_eq!(b.mass, 1.0, epsilon = 1e-12);
+            // The sum of the two, to rounding.
+            assert_relative_eq!(all.mass, w.mass + b.mass, epsilon = 1e-12);
+            let centre = Point::ORIGIN
+                + ((w.centre - Point::ORIGIN) * w.mass + (b.centre - Point::ORIGIN) * b.mass)
+                    * (1.0 / all.mass);
+            assert!(all.centre.distance(centre) <= 1e-12, "{:?}", all.centre);
+            // The closed form, to the wedge's mesh where it is meshed.
+            assert_relative_eq!(all.mass, closed, epsilon = 1e-5);
+        }
     }
 }

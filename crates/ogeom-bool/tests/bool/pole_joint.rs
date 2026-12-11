@@ -257,24 +257,28 @@ fn nearest_vertex(model: &Model, shape: &Shape, at: Point) -> (Point, f64) {
         .expect("a vertex")
 }
 
-/// The volume of each solid of `shape`, summed: the solids of a boolean
-/// meeting only within a loose vertex are measured apart.
+/// The volume of `shape`, checked against the volume of each of its solids
+/// measured alone, summed: the two meet only within a loose vertex.
 fn solids_volume(model: &Model, shape: &Shape) -> f64 {
-    ogeom_topo::explore_unique(model, shape, ShapeType::Solid)
+    let measure = |s: &Shape| {
+        ogeom_algo::volume_properties(model, s, ogeom_mesh::Deflection::default(), T)
+            .unwrap()
+            .mass
+    };
+    let each: f64 = ogeom_topo::explore_unique(model, shape, ShapeType::Solid)
         .unwrap()
         .iter()
-        .map(|solid| {
-            ogeom_algo::volume_properties(model, solid, ogeom_mesh::Deflection::default(), T)
-                .unwrap()
-                .mass
-        })
-        .sum()
+        .map(measure)
+        .sum();
+    let whole = measure(shape);
+    assert!((whole - each).abs() <= 1e-12 * each, "{whole} for {each}");
+    whole
 }
 
 /// A block over the wedge's tip, its foot 0.07 below the apex and its side
 /// 0.09 off the axis, `y` its near side, fused or cut from the wedge whose
 /// apex, of radius 0.1, stands `off` along x from the cone's own: each
-/// result's volume, solid by solid, after checking that it is valid and
+/// result's volume, after checking that it is valid and
 /// that the apex stands where the wedge's did, on the cone's axis within
 /// its radius.
 fn tip_block(y: f64, off: f64) -> [f64; 2] {
@@ -337,8 +341,15 @@ fn a_loose_apex_off_the_cone_s_own_stays_where_it_stands() {
     // As above, the apex vertex standing 1e-4 off the cone's own apex,
     // well within its radius: the faces' poles stand on the cone's apex,
     // the vertex beside it, and the vertex is still read as their pole.
-    let [fused, cut] = tip_block(-1.0, 1e-4);
-    assert!(cut > 0.0 && cut <= 0.05 / 6.0 + 1e-12, "{cut}");
-    // Each solid measured on its own: rounding only.
-    assert!((fused - cut - 2.18).abs() <= 1e-12, "{fused} less {cut}");
+    // The fuse is two solids, the wedge and the block, and at these
+    // offsets the closed forms cannot take the wedge's cone face: the
+    // shape's volume is still the sum of the two.
+    for off in [6e-5, 8e-5, 1e-4, 1.2e-4] {
+        let [fused, cut] = tip_block(-1.0, off);
+        assert!(cut > 0.0 && cut <= 0.05 / 6.0 + 1e-12, "{off}: {cut}");
+        assert!(
+            (fused - cut - 2.18).abs() <= 1e-12,
+            "{off}: {fused} less {cut}"
+        );
+    }
 }
