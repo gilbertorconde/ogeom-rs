@@ -1,0 +1,2 @@
+- **Added: `find_rounds` finds rounds on free-form surfaces** (#1728).
+  - A face on a spline, revolution, extrusion or offset surface that meets two or more faces tangent is a round when its radius of curvature is within the bound everywhere on it, and its largest radius is its size; a face flat anywhere, such as a lid flat in the middle and rounded into its walls, is not. Variable rounds and blends imported as B-spline patches are now found, so `remove_faces` can take them off.
