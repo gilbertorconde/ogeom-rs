@@ -1145,3 +1145,474 @@ fn a_tapered_rounded_root_thread_measures_its_closed_form_and_is_smooth() {
     }
     assert!(shared >= 2, "{shared} edges between walls");
 }
+
+/// A shaft of radius 4, 6 tall, its top edge chamfered 0.75 by 45 degrees:
+/// the cylinder from its base to 5.25 and the chamfer's cone above it.
+fn chamfered_shaft(model: &mut Model) -> Shape {
+    let body = make_cylinder(model, Frame::WORLD, 4.0, 5.25, T)
+        .unwrap()
+        .shape;
+    let tip = make_cone(
+        model,
+        Frame::about(Point::new(0.0, 0.0, 5.25), Direction::Z),
+        4.0,
+        3.25,
+        0.75,
+        T,
+    )
+    .unwrap()
+    .shape;
+    ogeom::boolean::fuse(model, &body, &tip, T).unwrap().shape
+}
+
+/// M8 x 1.25 from the free base of a shaft whose top is chamfered, over
+/// the cylinder's whole length: the groove runs on through the chamfer and
+/// out of the top, as a die cuts it, rather than ending square where the
+/// cylinder meets the chamfer. Cutting the groove and turning the chamfer
+/// commute, so the result is the plain 6 tall shaft threaded over its
+/// whole length, its top then turned to the chamfer: the same volume, and
+/// a groove in the chamfer where the plain shaft's groove passes it.
+#[test]
+fn a_thread_runs_on_through_a_chamfer_past_its_face() {
+    let form = ThreadForm::metric(1.25);
+    let mut model = Model::new();
+    let shaft = chamfered_shaft(&mut model);
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+
+    let plain = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let plain_side = cylindrical_face(&model, &plain, 4.0);
+    let plain_threaded = make_thread(&mut model, &plain, &plain_side, &form, T)
+        .unwrap()
+        .shape;
+    let blank = chamfered_shaft(&mut model);
+    let turned = ogeom::boolean::common(&mut model, &plain_threaded, &blank, T)
+        .unwrap()
+        .shape;
+    let (got, want) = (volume(&model, &threaded), volume(&model, &turned));
+    let taken = volume(&model, &blank) - want;
+    assert!(
+        (got - want).abs() < taken * VOLUME,
+        "{got} against {want}, {taken} taken"
+    );
+    // On its own geometry: the groove's floor, `depth` in from the face,
+    // leaves the 45 degree chamfer where the chamfer comes `depth` in, as
+    // far up as the groove reaches; the walls start at the free base.
+    let (lo, hi) = span_of(&model, &walls(&model, &threaded));
+    assert!(
+        lo.abs() < 1e-9 && (hi - (5.25 + form.depth)).abs() < FITTED,
+        "walls over {lo}..{hi}, the floor leaving the chamfer at {}",
+        5.25 + form.depth
+    );
+    // Halfway down the groove where it crosses the chamfer's middle, the
+    // plain shaft threaded and turned holds no material: neither does the
+    // thread run on.
+    let z = 5.625;
+    let rho = 4.0 - 0.375 - 0.2;
+    let groove = (0..360)
+        .map(|k| f64::from(k) * TAU / 360.0)
+        .find(|&theta| !inside(&model, &turned, at(rho, theta, z)))
+        .expect("the turned thread's groove crosses the chamfer");
+    assert!(!inside(&model, &threaded, at(rho, groove, z)));
+}
+
+/// A thread from the free base of an M8 shaft over its whole 5 long face,
+/// with what the solid carries on with past the face's top end: the groove
+/// stops square there, its walls reaching 5, unless the solid stays
+/// within the face's surface run on. Returns the threaded solid.
+fn threaded_to_five(model: &mut Model, part: &Shape) -> Shape {
+    threaded_to_five_on(model, part, 4.0)
+}
+
+/// [`threaded_to_five`] on the face of `radius`.
+fn threaded_to_five_on(model: &mut Model, part: &Shape, radius: f64) -> Shape {
+    let side = cylindrical_face(model, part, radius);
+    let form = ThreadForm::metric(1.25);
+    let threaded = make_thread(model, part, &side, &form, T).unwrap().shape;
+    let diagnosis = check(model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (lo, hi) = span_of(model, &walls(model, &threaded));
+    assert!(
+        lo.abs() < 1e-9 && (hi - 5.0).abs() < FITTED,
+        "walls over {lo}..{hi}"
+    );
+    threaded
+}
+
+fn fused(model: &mut Model, parts: &[Shape]) -> Shape {
+    let mut whole = parts[0].clone();
+    for part in &parts[1..] {
+        whole = ogeom::boolean::fuse(model, &whole, part, T).unwrap().shape;
+    }
+    whole
+}
+
+fn cylinder_from(model: &mut Model, z: f64, radius: f64, height: f64) -> Shape {
+    make_cylinder(
+        model,
+        Frame::about(Point::new(0.0, 0.0, z), Direction::Z),
+        radius,
+        height,
+        T,
+    )
+    .unwrap()
+    .shape
+}
+
+/// Past the threaded face a pin a little narrower than the face, above the
+/// groove's floor, runs 15 on, and a collar 0.05 thick stands on it 7
+/// along. Any sampling of the pin's length thinner than that misses the
+/// collar; the collar stops the groove at the face's end, and stays whole.
+#[test]
+fn a_thin_collar_far_past_the_face_stops_the_thread() {
+    let mut model = Model::new();
+    let parts = [
+        cylinder_from(&mut model, 0.0, 4.0, 5.0),
+        cylinder_from(&mut model, 5.0, 3.8, 15.0),
+        cylinder_from(&mut model, 12.0, 6.0, 0.05),
+    ];
+    let part = fused(&mut model, &parts);
+    let threaded = threaded_to_five(&mut model, &part);
+    for k in 0..12 {
+        let theta = f64::from(k) * TAU / 12.0;
+        assert!(inside(&model, &threaded, at(3.9, theta, 12.025)));
+    }
+}
+
+/// A lug standing on the chamfer of the shaft's top, at one place round
+/// the axis: it stands over the face's surface run on, so the groove stops
+/// at the face's end however the lug lies to any one section, and the lug
+/// stays whole.
+#[test]
+fn a_lug_past_the_face_stops_the_thread_wherever_it_stands() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 5.0, T)
+        .unwrap()
+        .shape;
+    let tip = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 5.0), Direction::Z),
+        4.0,
+        3.0,
+        1.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let lug = make_box(
+        &mut model,
+        Frame::new(Point::new(-0.3, 3.0, 5.2), Direction::Z, Direction::X, T).unwrap(),
+        (0.6, 1.6, 0.5),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = fused(&mut model, &[shaft, tip, lug]);
+    let threaded = threaded_to_five(&mut model, &part);
+    assert!(inside(&model, &threaded, at(4.4, PI / 2.0, 5.45)));
+}
+
+/// A shaft split across its length into two faces on one cylinder: the
+/// lower face bounds its thread, though nothing stands over the cylinder
+/// past it.
+#[test]
+fn a_thread_stops_where_its_cylinder_carries_on_as_another_face() {
+    let mut model = Model::new();
+    let parts = [
+        cylinder_from(&mut model, 0.0, 4.0, 5.0),
+        cylinder_from(&mut model, 5.0, 4.0, 3.0),
+    ];
+    let part = fused(&mut model, &parts);
+    let sides = explore_unique(&model, &part, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| on_cylinder(&model, f, 4.0))
+        .count();
+    assert_eq!(sides, 2, "the cylinder in two faces");
+    let lower = explore_unique(&model, &part, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            on_cylinder(&model, f, 4.0) && extent_along(&model, f, z_axis(), T).unwrap().0 < 1.0
+        })
+        .unwrap();
+    let form = ThreadForm::metric(1.25);
+    let threaded = make_thread(&mut model, &part, &lower, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (lo, hi) = span_of(&model, &walls(&model, &threaded));
+    assert!(
+        lo.abs() < 1e-9 && (hi - 5.0).abs() < FITTED,
+        "walls over {lo}..{hi}"
+    );
+}
+
+/// An internal thread up a bore 4 in radius from the plate's free base,
+/// the bore's top countersunk 0.75 at 45 degrees: the groove runs on
+/// through the countersink and out of the top, its floor, `depth` out
+/// from the bore, leaving the countersink where it widens by `depth`.
+#[test]
+fn an_internal_thread_runs_on_through_a_countersink() {
+    let mut model = Model::new();
+    let plate = make_box(
+        &mut model,
+        Frame::new(Point::new(-10.0, -10.0, 0.0), Direction::Z, Direction::X, T).unwrap(),
+        (20.0, 20.0, 6.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let hole = cylinder_from(&mut model, -1.0, 4.0, 8.0);
+    let sink = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 5.25), Direction::Z),
+        4.0,
+        5.0,
+        1.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let bored = ogeom::boolean::cut(&mut model, &plate, &hole, T)
+        .unwrap()
+        .shape;
+    let sunk = ogeom::boolean::cut(&mut model, &bored, &sink, T)
+        .unwrap()
+        .shape;
+    let bore = cylindrical_face(&model, &sunk, 4.0);
+    let form = ThreadForm::metric_internal(1.25);
+    let threaded = make_thread(&mut model, &sunk, &bore, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (lo, hi) = span_of(&model, &walls(&model, &threaded));
+    assert!(
+        lo.abs() < 1e-9 && (hi - (5.25 + form.depth)).abs() < FITTED,
+        "walls over {lo}..{hi}, the floor leaving the countersink at {}",
+        5.25 + form.depth
+    );
+}
+
+/// Past the threaded face, 3.99 in radius, a shank 4 in radius: it stands
+/// a hundredth over the face's surface run on, thinner than any band
+/// started above that surface, and stops the groove at the face's end. A
+/// shank a thousandth under the surface stops it too: the groove would
+/// run on into it all but whole. Either shank stays whole.
+#[test]
+fn a_shank_stepped_up_or_down_a_hair_stops_the_thread() {
+    for shank in [4.0, 3.989] {
+        let mut model = Model::new();
+        let parts = [
+            cylinder_from(&mut model, 0.0, 3.99, 5.0),
+            cylinder_from(&mut model, 5.0, shank, 5.0),
+        ];
+        let part = fused(&mut model, &parts);
+        let threaded = threaded_to_five_on(&mut model, &part, 3.99);
+        for k in 0..12 {
+            let theta = f64::from(k) * TAU / 12.0;
+            assert!(
+                inside(&model, &threaded, at(shank - 0.3, theta, 7.0)),
+                "the shank of radius {shank} cut at {theta}"
+            );
+        }
+    }
+}
+
+/// Past the threaded face an undercut narrower than the groove's floor and
+/// shorter than the groove's run past an end, then a shank flush with the
+/// face, on the face's own cylinder but no
+/// neighbour of the face: the band over the surface run on only touches
+/// the shank, and the shank bounds the thread at the face's end.
+#[test]
+fn a_flush_shank_past_an_undercut_stops_the_thread() {
+    let mut model = Model::new();
+    let parts = [
+        cylinder_from(&mut model, 0.0, 4.0, 5.0),
+        cylinder_from(&mut model, 5.0, 3.0, 0.2),
+        cylinder_from(&mut model, 5.2, 4.0, 4.8),
+    ];
+    let part = fused(&mut model, &parts);
+    let lower = explore_unique(&model, &part, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            on_cylinder(&model, f, 4.0) && extent_along(&model, f, z_axis(), T).unwrap().0 < 1.0
+        })
+        .unwrap();
+    let form = ThreadForm::metric(1.25);
+    let threaded = make_thread(&mut model, &part, &lower, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (lo, hi) = span_of(&model, &walls(&model, &threaded));
+    assert!(
+        lo.abs() < 1e-9 && (hi - 5.0).abs() < FITTED,
+        "walls over {lo}..{hi}"
+    );
+    for k in 0..12 {
+        let theta = f64::from(k) * TAU / 12.0;
+        assert!(inside(&model, &threaded, at(3.7, theta, 8.0)));
+    }
+}
+
+/// Past the threaded face a tip tapering in by one in a thousand over 1000,
+/// and halfway along it a lug standing 0.1 over the face's surface run on:
+/// far smaller than the band over that tip, it still stops the groove at
+/// the face's end, and stays whole.
+#[test]
+fn a_small_lug_far_along_a_long_tip_stops_the_thread() {
+    let mut model = Model::new();
+    let shaft = cylinder_from(&mut model, 0.0, 4.0, 5.0);
+    let tip = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 5.0), Direction::Z),
+        4.0,
+        3.0,
+        1000.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let lug = make_box(
+        &mut model,
+        Frame::new(Point::new(-0.05, 3.4, 505.0), Direction::Z, Direction::X, T).unwrap(),
+        (0.1, 0.7, 0.1),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = fused(&mut model, &[shaft, tip, lug]);
+    let threaded = threaded_to_five(&mut model, &part);
+    assert!(inside(&model, &threaded, at(4.05, PI / 2.0, 505.05)));
+}
+
+/// A shaft split across its length into two faces of one radius whose
+/// axes stand 2e-7 apart: the upper face is the lower one's surface
+/// carried on, and bounds its thread.
+#[test]
+fn a_split_face_a_hair_off_the_axis_stops_the_thread() {
+    let mut model = Model::new();
+    let lower = cylinder_from(&mut model, 0.0, 4.0, 5.0);
+    let upper = make_cylinder(
+        &mut model,
+        Frame::about(Point::new(2e-7, 0.0, 5.0), Direction::Z),
+        4.0,
+        3.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = fused(&mut model, &[lower, upper]);
+    let face = explore_unique(&model, &part, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            on_cylinder(&model, f, 4.0) && extent_along(&model, f, z_axis(), T).unwrap().0 < 1.0
+        })
+        .unwrap();
+    let form = ThreadForm::metric(1.25);
+    let threaded = make_thread(&mut model, &part, &face, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (lo, hi) = span_of(&model, &walls(&model, &threaded));
+    assert!(
+        lo.abs() < 1e-9 && (hi - 5.0).abs() < FITTED,
+        "walls over {lo}..{hi}"
+    );
+}
+
+/// Past the threaded face a tip tapering in at 5 degrees, inside the
+/// face's surface run on: the groove runs on through it and out, its floor
+/// leaving the taper where the taper has come in by the groove's depth.
+#[test]
+fn a_thread_runs_on_through_a_gentle_taper() {
+    let lean = 5.0_f64.to_radians();
+    let mut model = Model::new();
+    let shaft = cylinder_from(&mut model, 0.0, 4.0, 5.0);
+    let tip = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 5.0), Direction::Z),
+        4.0,
+        4.0 - 10.0 * lean.tan(),
+        10.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = fused(&mut model, &[shaft, tip]);
+    let side = cylindrical_face(&model, &part, 4.0);
+    let form = ThreadForm::metric(1.25);
+    let threaded = make_thread(&mut model, &part, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (lo, hi) = span_of(&model, &walls(&model, &threaded));
+    let leaves = 5.0 + form.depth / lean.tan();
+    assert!(
+        lo.abs() < 1e-9 && (hi - leaves).abs() < 1e-4,
+        "walls over {lo}..{hi}, the floor leaving the taper at {leaves}"
+    );
+}
+
+/// Past the threaded face a tip tapering in at 5 degrees, and on it a
+/// spherical boss of radius 2 whose cap stands 0.01 over the face's
+/// surface run on, lower than the cap's mesh sags: low and smooth, it still stops the groove at the
+/// face's end, and stays whole. (The boss's sphere is no wall of the
+/// groove, so the walls' span is not read here.)
+#[test]
+fn a_low_spherical_boss_past_the_face_stops_the_thread() {
+    let lean = 5.0_f64.to_radians();
+    let mut model = Model::new();
+    let shaft = cylinder_from(&mut model, 0.0, 4.0, 5.0);
+    let tip = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 5.0), Direction::Z),
+        4.0,
+        4.0 - 10.0 * lean.tan(),
+        10.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let boss = ogeom::algo::make_sphere(
+        &mut model,
+        Frame::about(Point::new(0.0, 2.01, 8.0), Direction::Z),
+        2.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = fused(&mut model, &[shaft, tip, boss]);
+    let side = cylindrical_face(&model, &part, 4.0);
+    let form = ThreadForm::metric(1.25);
+    let threaded = make_thread(&mut model, &part, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    // Halfway down a groove's depth, the tip past the face's end is whole
+    // all round: no groove ran on into it. The boss is whole too.
+    for k in 0..24 {
+        let theta = f64::from(k) * TAU / 24.0;
+        for z in [5.3, 5.9, 6.5] {
+            assert!(
+                inside(&model, &threaded, at(4.0 - form.depth / 2.0, theta, z)),
+                "grooved past the end at {theta}, {z}"
+            );
+        }
+    }
+    assert!(inside(&model, &threaded, at(4.005, PI / 2.0, 8.0)));
+}

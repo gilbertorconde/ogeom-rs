@@ -27,7 +27,9 @@ use ogeom_algo::{
     make_edge_between, make_face, make_polygon, make_revolution, make_vertex, make_wire,
 };
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
-use ogeom_geom::{BSplineCurve, CircleCurve, Curve, LineCurve, PlaneSurface, SurfaceGeometry};
+use ogeom_geom::{
+    BSplineCurve, CircleCurve, Curve, LineCurve, PlaneSurface, Surface as _, SurfaceGeometry,
+};
 use ogeom_math::{Axis, Circle, Direction, Frame, KnotVector, Plane, Point, Vector, Weighted};
 use ogeom_topo::{Model, SameKey, Shape, ShapeType, explore_unique};
 
@@ -501,6 +503,191 @@ fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Pie
     pieces
 }
 
+/// How the solid goes on past an end of the thread.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Past {
+    /// The solid stops at the end: the groove runs out into the air.
+    Free,
+    /// The solid carries on past the end, by the given length along the
+    /// thread, within the face's own surface run on (a chamfer, a tip
+    /// tapering in): the groove runs on through it and out.
+    RunsOn(f64),
+    /// The thread ends inside the face, or the solid carries on past the
+    /// end beyond the face's surface (a shoulder): the groove ends in the
+    /// end's plane.
+    Stops,
+}
+
+/// How `solid` goes on past the thread's end at `s` along it, `outward`
+/// the sign of the way out, the solid reaching `reach` past it.
+///
+/// Free where the solid holds neither of two points halfway down the
+/// groove just past the end. Otherwise the groove may run on only where
+/// nothing of the solid stands over the face's surface run on, anywhere
+/// round the axis, as far as the solid reaches: the band from that
+/// surface up to `top`, the clip's own reach, turned a whole turn from
+/// just past the end to past the solid's end, holds nothing of the solid
+/// standing more than ten tolerances over that surface, and no more of it
+/// than a skin a tolerance thick over its floor: the height catches a lug
+/// far along a long tip, whose volume is small beside the band's, and the
+/// volume a low smooth bump, whose top stands between the readings of its
+/// height. The band starts ten
+/// tolerances past the end, so that a chamfer or countersink leaving the
+/// face's end, which meets the surface run on only there, touches nothing
+/// of it. A band that holds any (a shoulder, a collar, a lug, a flat's
+/// shoulder) or only touches the solid over a face (a common with no
+/// volume) stops the groove at the end. So does a face of the solid on
+/// or just under the face's own surface past the end (`continued`): the
+/// face bounds the thread there, though nothing stands over it.
+#[allow(clippy::too_many_arguments, reason = "one end's reading")]
+fn past(
+    model: &mut Model,
+    solid: &Shape,
+    (section, axis): (&Section, Axis),
+    (s, outward): (f64, f64),
+    reach: f64,
+    margin: f64,
+    (depth, top): (f64, f64),
+    continued: bool,
+    tol: Tolerances,
+) -> OgeomResult<Past> {
+    let out = |model: &Model, beyond: f64| -> OgeomResult<bool> {
+        let probe = section.point(-depth / 2.0, s + outward * beyond);
+        Ok(classify_in_solid_exact(model, solid, probe, tol)? == Containment::Out)
+    };
+    if out(model, margin / 2.0)? && out(model, margin)? {
+        return Ok(Past::Free);
+    }
+    if continued || reach <= tol.confusion() {
+        return Ok(Past::Stops);
+    }
+    let near = s + outward * 10.0 * tol.confusion();
+    let far = s + outward * (reach + margin);
+    let corners = [(0.0, near), (top, near), (top, far), (0.0, far)];
+    let profile = section.face(model, &corners, tol)?;
+    let ring = make_revolution(model, &profile, axis, TAU, tol)?.shape;
+    let over = ogeom_bool::common(model, &ring, solid, tol)?.shape;
+    if explore_unique(model, &over, ShapeType::Face)?.is_empty() {
+        return Ok(Past::RunsOn(reach));
+    }
+    if explore_unique(model, &over, ShapeType::Solid)?.is_empty() {
+        return Ok(Past::Stops);
+    }
+    // How far what the band holds stands over the face's surface run on,
+    // read at its mesh's vertices and on each face's surface at its
+    // triangles' middles, and how much of it there is: a lug far along a
+    // long tip is small beside the band but stands high, and a low smooth
+    // bump stands between the readings but holds volume.
+    let d = axis.direction.vector();
+    let over_surface = |p: Point| {
+        let r = p - axis.location;
+        let radial = (r - d * r.dot(d)).magnitude();
+        let at = (p - section.start).dot(section.along);
+        section.air * (radial - section.slope.mul_add(at, section.radius))
+    };
+    let mut height = f64::NEG_INFINITY;
+    for face in explore_unique(model, &over, ShapeType::Face)? {
+        let mesh =
+            ogeom_mesh::triangulate_face(model, &face, ogeom_mesh::Deflection::default(), tol)?;
+        for &p in &mesh.positions {
+            height = height.max(over_surface(p));
+        }
+        let surface = model
+            .node(&face)
+            .and_then(|n| n.data().as_face())
+            .and_then(|f| model.geometry().surface(f.surface))
+            .cloned();
+        let placement = face.transform(model.datums())?;
+        if let Some(surface) = surface {
+            for n in 0..mesh.triangles.len() {
+                let Some(c) = mesh.triangle_parameters(n) else {
+                    continue;
+                };
+                let (u, v) = (
+                    (c[0].0 + c[1].0 + c[2].0) / 3.0,
+                    (c[0].1 + c[1].1 + c[2].1) / 3.0,
+                );
+                if let Ok(p) = surface.point_at(u, v, tol) {
+                    height = height.max(over_surface(placement.apply(p)));
+                }
+            }
+        }
+    }
+    let deflection = ogeom_mesh::Deflection::default();
+    let held = ogeom_algo::volume_properties(model, &over, deflection, tol)?.mass;
+    let radius = section.slope.mul_add(s, section.radius).abs();
+    let skin = TAU * radius * (far - near).abs() * tol.confusion();
+    Ok(if height <= 10.0 * tol.confusion() && held.abs() <= skin {
+        Past::RunsOn(reach)
+    } else {
+        Past::Stops
+    })
+}
+
+/// Which ends of `face` the solid carries on past on or just under the
+/// face's own surface, `(low, high)` along `axis` (its support, as
+/// [`support_of`] reads it): another face of the solid, on a cylinder or
+/// cone about the same axis (within `within` of it, and a microradian)
+/// and lying wholly past that end, every point of whose mesh stands no
+/// more than `within` from that surface run on on the material's side, or
+/// anywhere on the air's (`air` as [`Section`]'s). Such a face is the face's own surface carried on, a
+/// shank stepped up from it, or one stepped down too little for the
+/// groove to run on into it whole.
+fn continued_ends(
+    model: &Model,
+    solid: &Shape,
+    face: &Shape,
+    (axis, radius, slope): (Axis, f64, f64),
+    (low, high): (f64, f64),
+    (air, within): (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<(bool, bool)> {
+    let d = axis.direction.vector();
+    let radius_at = |x: f64| slope.mul_add(x, radius);
+    let mut ends = (false, false);
+    for other in explore_unique(model, solid, ShapeType::Face)? {
+        if SameKey(other.clone()) == SameKey(face.clone()) {
+            continue;
+        }
+        let Ok((n, _, _)) = support_of(model, &other, tol) else {
+            continue;
+        };
+        // About the same axis to within what the face may stand under the
+        // surface: a split face's support may sit a hair off.
+        let dn = n.direction.vector();
+        let offset = n.location - axis.location;
+        let off_axis = (offset - d * offset.dot(d)).magnitude();
+        if d.cross(dn).magnitude() > 1e-6 || off_axis > within {
+            continue;
+        }
+        let (lo, hi) = extent_along(model, &other, axis, tol)?;
+        if hi > low + tol.confusion() && lo < high - tol.confusion() {
+            continue;
+        }
+        // Where the face stands, read at its own mesh's vertices rather
+        // than from its support's equation, so a support a hair off the
+        // axis reads as where it is.
+        let mesh =
+            ogeom_mesh::triangulate_face(model, &other, ogeom_mesh::Deflection::default(), tol)?;
+        let standing = mesh.positions.iter().all(|&p| {
+            let r = p - axis.location;
+            let x = r.dot(d);
+            let radial = (r - d * x).magnitude();
+            air * (radial - radius_at(x)) >= -within - tol.confusion()
+        });
+        if !standing {
+            continue;
+        }
+        if hi <= low + tol.confusion() {
+            ends.0 = true;
+        }
+        if lo >= high - tol.confusion() {
+            ends.1 = true;
+        }
+    }
+    Ok(ends)
+}
+
 /// Cut a thread of `form` on `face`, a cylindrical or conical face of
 /// `solid`.
 ///
@@ -523,8 +710,11 @@ fn groove_section(form: &ThreadForm, s: f64, e: f64, tol: Tolerances) -> Vec<Pie
 /// from a cylinder, square to the axis.
 ///
 /// Where the solid stops at the face's end, the groove runs out of the
-/// material there. Where it carries on past the end (a shoulder), the
-/// groove ends in the end's plane, the run-out's cone too.
+/// material there. Where it carries on past the end within the face's
+/// surface run on (a chamfer, a tip tapering in), the groove runs on
+/// through it and out of the solid's end, as a die cuts it. Where it
+/// carries on past the end beyond that surface (a shoulder), the groove
+/// ends in the end's plane, the run-out's cone too.
 ///
 /// The groove's walls are fitted through their exact screw images within
 /// a hundred times `tol.confusion()`; its ends, on the clip, are exact.
@@ -632,21 +822,60 @@ pub fn make_thread(
     if air < 0.0 {
         e = e.min(narrowest / 4.0);
     }
-    // A probe a short way past each end, halfway down the groove: whether
-    // the solid stops at that end.
+    // How the solid goes on past each end of the face the thread reaches.
     let margin = (pitch / 4.0).min(depth);
-    let free_at = |model: &Model, near: f64, far: f64| -> OgeomResult<bool> {
-        for s in [near, far] {
-            let probe = section.point(-depth / 2.0, s);
-            if classify_in_solid_exact(model, solid, probe, tol)? != Containment::Out {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    let (solid_low, solid_high) = extent_along(model, solid, axis, tol)?;
+    // How far the solid reaches past the thread's start and past the end
+    // at `length`, along the thread.
+    let (past_start, past_end) = if form.from_far_end {
+        (solid_high - high, high - length - solid_low)
+    } else {
+        (low - solid_low, solid_high - (low + length))
     };
-    let start_free = free_at(model, -margin / 2.0, -margin)?;
-    let end_free =
-        length >= span - tol.confusion() && free_at(model, length + margin / 2.0, length + margin)?;
+    // How far into the air the clip reaches over the face's surface.
+    let g = (0.1 * depth).min(e);
+    let top = e + g;
+    let (past_low, past_high) = continued_ends(
+        model,
+        solid,
+        face,
+        (axis, axis_radius, axis_slope),
+        (low, high),
+        (air, e / 8.0),
+        tol,
+    )?;
+    let (continued_start, continued_end) = if form.from_far_end {
+        (past_high, past_low)
+    } else {
+        (past_low, past_high)
+    };
+    let start = past(
+        model,
+        solid,
+        (&section, axis),
+        (0.0, -1.0),
+        past_start,
+        margin,
+        (depth, top),
+        continued_start,
+        tol,
+    )?;
+    let end = if length >= span - tol.confusion() {
+        past(
+            model,
+            solid,
+            (&section, axis),
+            (length, 1.0),
+            past_end,
+            margin,
+            (depth, top),
+            continued_end,
+            tol,
+        )?
+    } else {
+        Past::Stops
+    };
+    let start_free = start == Past::Free;
 
     let mut steps: Vec<History> = Vec::new();
     let mut current = solid.clone();
@@ -673,8 +902,11 @@ pub fn make_thread(
     // The clip: the stretch of the axis the thread runs over, between
     // radii clear of the groove's floor and its top, with the run-out's
     // cone at the far end.
-    let g = (0.1 * depth).min(e);
-    let s_start = if start_free { -margin } else { 0.0 };
+    let s_start = match start {
+        Past::Free => -margin,
+        Past::RunsOn(reach) => -(reach + margin),
+        Past::Stops => 0.0,
+    };
     let (t_lo, t_hi) = (-depth - g, e + g);
     let mut clip_corners = vec![(t_lo, s_start), (t_hi, s_start)];
     if form.run_out > 0.0 {
@@ -683,7 +915,7 @@ pub fn make_thread(
         // solid carries on past the face's end, it stops in the end's plane
         // rather than cut past it.
         let slope = form.run_out / depth;
-        let blocked = length >= span - tol.confusion() && !end_free;
+        let blocked = end == Past::Stops && length >= span - tol.confusion();
         let t_top = if blocked { 0.0 } else { e / 2.0 };
         let s_top = length + t_top * slope;
         clip_corners.push((t_hi, s_top));
@@ -695,7 +927,11 @@ pub fn make_thread(
             clip_corners[0] = ((s_start - length) / slope, s_start);
         }
     } else {
-        let s_top = if end_free { length + margin } else { length };
+        let s_top = match end {
+            Past::Free => length + margin,
+            Past::RunsOn(reach) => length + reach + margin,
+            Past::Stops => length,
+        };
         clip_corners.push((t_hi, s_top));
         clip_corners.push((t_lo, s_top));
     }
@@ -705,7 +941,11 @@ pub fn make_thread(
     // The groove's section, a trapezoid (a triangle with no root) from the
     // floor up past the face, swept a lead beyond the clip each way.
     let s_lo = s_start - lead - pitch;
-    let s_hi = length + margin + lead + pitch;
+    let run_on = match end {
+        Past::RunsOn(reach) => reach,
+        Past::Free | Past::Stops => 0.0,
+    };
+    let s_hi = length + run_on + margin + lead + pitch;
     let turns = (s_hi - s_lo) / lead;
     for k in 0..form.starts {
         let s = s_lo + pitch * f64::from(k);
