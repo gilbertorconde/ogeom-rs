@@ -2982,7 +2982,17 @@ rounded into the flanks by tangent arcs (a rounded root; on a cone the \
 shear along the taper makes each arc an exact elliptical arc, still \
 tangent to the flanks); the crest is \
 left flat, a rounded crest not built. A thread longer than its \
-face is refused rather than run on into the neighbouring faces."""
+face is refused. At the face's end the groove runs on through what the \
+solid carries on with inside the face's surface run on (a chamfered tip, \
+a tip tapering in) and out of the solid's end, read as a whole turn of the band over the \
+face's surface run on holding nothing standing more than ten \
+tolerances over that surface nor more than a skin a tolerance thick \
+over its floor; a shoulder, collar or lug standing in that \
+band, however small and however far along, or a face past the end on the face's own \
+cylinder or cone or within an eighth of the clip's reach under it (a \
+shank flush with the face, even past an undercut), stops it square in \
+the end's plane. A step down to a pin further under the face but above \
+the groove's floor is grooved along its length."""
 symbols = [
     "ogeom_offset::make_thread", "ogeom_offset::ThreadForm",
     "ogeom_algo::extent_along",
@@ -2994,6 +3004,17 @@ tests = [
     "crates/ogeom/tests/facade/make_thread.rs::a_two_start_left_hand_thread_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_chamfered_thread_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_thread_against_a_shoulder_ends_in_its_plane",
+    "crates/ogeom/tests/facade/make_thread.rs::a_thread_runs_on_through_a_chamfer_past_its_face",
+    "crates/ogeom/tests/facade/make_thread.rs::an_internal_thread_runs_on_through_a_countersink",
+    "crates/ogeom/tests/facade/make_thread.rs::a_thin_collar_far_past_the_face_stops_the_thread",
+    "crates/ogeom/tests/facade/make_thread.rs::a_lug_past_the_face_stops_the_thread_wherever_it_stands",
+    "crates/ogeom/tests/facade/make_thread.rs::a_thread_stops_where_its_cylinder_carries_on_as_another_face",
+    "crates/ogeom/tests/facade/make_thread.rs::a_shank_stepped_up_or_down_a_hair_stops_the_thread",
+    "crates/ogeom/tests/facade/make_thread.rs::a_flush_shank_past_an_undercut_stops_the_thread",
+    "crates/ogeom/tests/facade/make_thread.rs::a_small_lug_far_along_a_long_tip_stops_the_thread",
+    "crates/ogeom/tests/facade/make_thread.rs::a_split_face_a_hair_off_the_axis_stops_the_thread",
+    "crates/ogeom/tests/facade/make_thread.rs::a_thread_runs_on_through_a_gentle_taper",
+    "crates/ogeom/tests/facade/make_thread.rs::a_low_spherical_boss_past_the_face_stops_the_thread",
     "crates/ogeom/tests/facade/make_thread.rs::a_tapered_thread_over_a_frustum_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_tapered_internal_thread_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_buttress_thread_measures_its_closed_form",
