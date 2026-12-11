@@ -50,7 +50,9 @@ use crate::sweep::{PipeLaw, SpineStation, law_normals, spine_curve_of, station_f
 mod ends;
 mod guided;
 
-pub use ends::{LoftEnd, LoftEnds, make_loft_surface_with_ends};
+pub use ends::{
+    LoftContact, LoftEnd, LoftEnds, make_loft_surface_with_contacts, make_loft_surface_with_ends,
+};
 
 /// Knots closer than this, on the unit domain every section is restated
 /// over, are one knot.
@@ -1476,13 +1478,20 @@ fn adopted_row(
     }
     for knot in inner {
         let (mut lo, mut hi) = (breaks[breaks.len() - 1].0, range.1);
+        // The bracket's `u` at each end: Newton starts between them, in
+        // proportion, so it stays on the stretch of the section the
+        // bracket spans and not on the far side of a closed one.
+        let (mut u_lo, mut u_hi) = (breaks[breaks.len() - 1].1, ends.1);
         for _ in 0..80 {
             let mid = f64::midpoint(lo, hi);
-            let below = u_at(mid, knot)? < knot;
+            let u = u_at(mid, f64::midpoint(u_lo, u_hi))?;
+            let below = u < knot;
             if below != reversed {
                 lo = mid;
+                u_lo = u;
             } else {
                 hi = mid;
+                u_hi = u;
             }
         }
         breaks.push((f64::midpoint(lo, hi), knot));

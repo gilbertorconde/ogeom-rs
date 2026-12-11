@@ -2833,8 +2833,17 @@ restriction = """`make_loft_surface_with_ends` and \
 the skin leaves its first section, or arrives at its last, square to the \
 section's plane or along a given vector, with a magnitude, every column \
 of the skin interpolated with that derivative so the sections stay \
-exact; a direction in its section's plane is refused by name. Closed and \
-guided lofts take no end conditions. \
+exact; a direction in its section's plane is refused by name. \
+`make_loft_surface_with_contacts` and `make_loft_solid_with_contacts` add \
+tangency to a face (`LoftContact::Tangent`, with a magnitude): the skin \
+continues a face whose boundary holds the section, square to the section \
+in the face's tangent plane, away from the face's material at the first \
+section and into it at the last; exact where that direction is an affine \
+image of the section (a plane, cylinder, cone, sphere or torus met along \
+a circle or line), elsewhere the sections are refined until the skin's \
+slope holds the face's tangent plane within a microradian. A section off \
+its face or not on its boundary is refused by name. Curvature (G2) to a \
+face is not offered. Closed and guided lofts take no end conditions. \
 The ruled loft takes two closed wire sections (coaxial \
 parallel circles, or polygons of the same corner count whose ruled walls \
 come out planar) or a section and a point: a cone on a circle's own axis, \
@@ -2870,7 +2879,8 @@ symbols = [
     "ogeom_offset::make_sweep_surface", "ogeom_offset::make_sweep_two_rails",
     "ogeom_offset::make_loft_solid",
     "ogeom_offset::make_loft_surface_with_ends", "ogeom_offset::make_loft_solid_with_ends",
-    "ogeom_offset::LoftEnd", "ogeom_offset::LoftEnds",
+    "ogeom_offset::LoftEnd", "ogeom_offset::LoftEnds", "ogeom_offset::LoftContact",
+    "ogeom_offset::make_loft_surface_with_contacts", "ogeom_offset::make_loft_solid_with_contacts",
 ]
 tests = [
     "crates/ogeom/tests/facade/surface_lofts.rs",

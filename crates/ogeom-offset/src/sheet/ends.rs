@@ -9,10 +9,12 @@
 //! the surface's derivative across the sections is that vector at every
 //! point of the end section, its weight standing still there.
 
-use ogeom_algo::{Built, History};
+use ogeom_algo::{Built, Containment, History, classify_on_face};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
+use ogeom_geom::{BSplineCurve, Curve3d as _, Surface as _, project_on_surface};
 use ogeom_math::{KnotVector, Point, Vector, Weighted};
-use ogeom_topo::{Model, Shape};
+use ogeom_mesh::Deflection;
+use ogeom_topo::{Model, NodeData, Shape, ShapeType};
 
 use super::{
     Section, combined, inverted, make_loft_surface, matched_sections, section_chord, sheet,
@@ -43,6 +45,33 @@ pub struct LoftEnds {
     pub start: LoftEnd,
     /// How the skin arrives at its last section.
     pub end: LoftEnd,
+}
+
+/// How a smooth loft meets one of its end sections: one of the
+/// conditions of [`LoftEnd`], or one read from a face of the model.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum LoftContact {
+    /// One of [`LoftEnd`]'s conditions.
+    End(LoftEnd),
+    /// Tangent to `face`, which the section lies on the boundary of: the
+    /// skin continues the face across the section, leaving it at the
+    /// first section and running into it at the last, square to the
+    /// section in the face's tangent plane, with `magnitude` as for
+    /// [`LoftEnd::Normal`].
+    Tangent {
+        /// The face the skin continues.
+        face: Shape,
+        /// The derivative's length, one being the loft's length through
+        /// its sections.
+        magnitude: f64,
+    },
+}
+
+impl From<LoftEnd> for LoftContact {
+    fn from(end: LoftEnd) -> Self {
+        Self::End(end)
+    }
 }
 
 impl LoftEnds {
@@ -78,7 +107,41 @@ pub fn make_loft_surface_with_ends(
     ends: LoftEnds,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    if ends.start == LoftEnd::Free && ends.end == LoftEnd::Free {
+    make_loft_surface_with_contacts(model, sections, &ends.start.into(), &ends.end.into(), tol)
+}
+
+/// [`make_loft_surface_with_ends`] with the conditions that read a face:
+/// the skin meets its first section as `start` asks and its last as `end`
+/// asks.
+///
+/// A [`LoftContact::Tangent`] end holds the skin tangent to its face along
+/// the section. The derivative across the sections at each control column
+/// is solved so that, at the section's Greville points, it is the face's
+/// direction square to the section in its tangent plane, pointing away
+/// from the face's material at the first section and into it at the last,
+/// times the magnitude and the loft's length. Where that direction is an
+/// affine image of the section's points (a plane, cylinder, cone, sphere
+/// or torus met along one of its circles or lines) the skin holds it
+/// exactly; elsewhere the sections are refined, knots inserted at their
+/// spans' middles, until the skin's derivative there lies in the face's
+/// tangent plane within a microradian.
+///
+/// # Errors
+///
+/// As [`make_loft_surface_with_ends`];
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, if a tangent end's face is not a face, if the section strays
+/// from the face, if the face does not border the section, or if the
+/// skin cannot be held to the face's tangent plane within a microradian.
+pub fn make_loft_surface_with_contacts(
+    model: &mut Model,
+    sections: &[Shape],
+    start: &LoftContact,
+    end: &LoftContact,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let free = LoftContact::End(LoftEnd::Free);
+    if *start == free && *end == free {
         return make_loft_surface(model, sections, false, &[], false, tol);
     }
     if sections.len() < 2 {
@@ -88,24 +151,51 @@ pub fn make_loft_surface_with_ends(
             sections.len()
         );
     }
-    let read = matched_sections(model, sections, false, tol)?;
+    let mut read = matched_sections(model, sections, false, tol)?;
     let n = read.len();
     let mut chords = Vec::with_capacity(n - 1);
     for k in 0..n - 1 {
         chords.push(section_chord(&read[k], &read[k + 1], k, tol)?);
     }
     let length: f64 = chords.iter().sum();
-    let start = end_vector(ends.start, &read[0], &read[1], length, true, tol)?;
-    let end = end_vector(ends.end, &read[n - 1], &read[n - 2], length, false, tol)?;
+    let start_face = Contact::of(model, start, &read[0], &read[1], length, true, tol)?;
+    let end_face = Contact::of(model, end, &read[n - 1], &read[n - 2], length, false, tol)?;
     let params = unit_params(&chords);
     let count = read[0].edges.len();
     let mut surfaces = Vec::with_capacity(count);
     for e in 0..count {
+        let mut refined = 0;
+        let (start_columns, end_columns) = loop {
+            let at_start = start_face.columns(model, &read[0].edges[e].curve, tol)?;
+            let at_end = end_face.columns(model, &read[n - 1].edges[e].curve, tol)?;
+            let held = |c: &Option<Columns>| c.as_ref().is_none_or(|c| c.held);
+            if held(&at_start) && held(&at_end) {
+                break (at_start.map(|c| c.vectors), at_end.map(|c| c.vectors));
+            }
+            if refined == REFINEMENTS {
+                ogeom_bail!(
+                    Construction,
+                    "the loft cannot be held tangent to its end face along section edge {e}: \
+                     refined {REFINEMENTS} times, its slope still leaves the face's tangent \
+                     plane by more than a microradian"
+                );
+            }
+            refined += 1;
+            for section in &mut read {
+                section.edges[e].curve = halved(&section.edges[e].curve, tol)?;
+            }
+        };
         let rows: Vec<Vec<Weighted<Point>>> = read
             .iter()
             .map(|s| s.edges[e].curve.control_points().to_vec())
             .collect();
-        let (v_knots, net) = interpolated_with_ends(&rows, &params, start, end, tol)?;
+        let (v_knots, net) = interpolated_with_ends(
+            &rows,
+            &params,
+            start_columns.as_deref(),
+            end_columns.as_deref(),
+            tol,
+        )?;
         surfaces.push(vec![surface_of(
             read[0].edges[e].curve.knots(),
             v_knots,
@@ -119,6 +209,334 @@ pub fn make_loft_surface_with_ends(
         history.generate(section, shape.clone());
     }
     Ok(Built { shape, history })
+}
+
+/// How far, in radians, a tangent end's skin may lean off its face's
+/// tangent plane between the points it is set at: a microradian, the
+/// tangency the blends hold.
+const TANGENT_HOLD: f64 = 1e-6;
+
+/// How many times a tangent end's sections are refined before the loft
+/// is refused: each halves every span, so the last reads the face at 64
+/// times the sections' own spans.
+const REFINEMENTS: usize = 6;
+
+/// One end's condition, read against its section.
+enum Contact {
+    /// No condition.
+    Free,
+    /// One derivative for every column.
+    Uniform(Vector),
+    /// Tangent to a face, the derivative's length `scale`, `away` whether
+    /// it points away from the face's material (the first section) or into
+    /// it (the last).
+    Tangent {
+        face: Shape,
+        scale: f64,
+        away: bool,
+        which: &'static str,
+    },
+}
+
+/// The derivatives a tangent end sets at one section edge's control
+/// columns, and whether they hold the face's tangent plane between its
+/// Greville points.
+struct Columns {
+    vectors: Vec<Vector>,
+    held: bool,
+}
+
+impl Contact {
+    fn of(
+        model: &Model,
+        contact: &LoftContact,
+        section: &Section,
+        neighbour: &Section,
+        length: f64,
+        first: bool,
+        tol: Tolerances,
+    ) -> OgeomResult<Self> {
+        let which = if first { "first" } else { "last" };
+        Ok(match contact {
+            LoftContact::End(end) => {
+                match end_vector(*end, section, neighbour, length, first, tol)? {
+                    Some(v) => Self::Uniform(v),
+                    None => Self::Free,
+                }
+            }
+            LoftContact::Tangent { face, magnitude } => {
+                if model.kind_of(face)? != ShapeType::Face {
+                    ogeom_bail!(
+                        Construction,
+                        "the {which} section's loft is to be tangent to a shape that is not a \
+                         face"
+                    );
+                }
+                if !magnitude.is_finite() || *magnitude <= 0.0 {
+                    ogeom_bail!(
+                        Construction,
+                        "the {which} section's loft condition has magnitude {magnitude}; it \
+                         must be finite and positive"
+                    );
+                }
+                Self::Tangent {
+                    face: face.clone(),
+                    scale: magnitude * length,
+                    away: first,
+                    which,
+                }
+            }
+        })
+    }
+
+    /// The column derivatives this end sets on `curve`, a section edge;
+    /// `None` for a free end.
+    fn columns(
+        &self,
+        model: &Model,
+        curve: &BSplineCurve,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<Columns>> {
+        let count = curve.control_points().len();
+        let (face, scale, away, which) = match self {
+            Self::Free => return Ok(None),
+            Self::Uniform(v) => {
+                return Ok(Some(Columns {
+                    vectors: vec![*v; count],
+                    held: true,
+                }));
+            }
+            Self::Tangent {
+                face,
+                scale,
+                away,
+                which,
+            } => (face, *scale, *away, *which),
+        };
+        let reader = FaceReader::of(model, face, which)?;
+        let knots = curve.knots();
+        let sites = greville(knots);
+        // Which side of the section the face's material lies on, probed
+        // once per edge at its middle site.
+        let middle = sites[sites.len() / 2];
+        let (_, across) = reader.across(curve, middle, tol)?;
+        let material = reader.material_side(model, curve, middle, across, tol)?;
+        let sign = if away == material { -1.0 } else { 1.0 };
+        let mut targets = Vec::with_capacity(count);
+        for &t in &sites {
+            let (_, across) = reader.across(curve, t, tol)?;
+            targets.push(across * (sign * scale));
+        }
+        // The rational blend of the columns at each site is its target.
+        let weights: Vec<f64> = curve.control_points().iter().map(|w| w.weight).collect();
+        let blend = |t: f64| -> OgeomResult<Vec<f64>> {
+            let span = knots.span(t, tol)?;
+            let p = knots.degree();
+            let mut line = vec![0.0; count];
+            let mut total = 0.0;
+            for (b, j) in knots.basis(span, t).iter().zip(span - p..=span) {
+                line[j] = b * weights[j];
+                total += line[j];
+            }
+            for x in &mut line {
+                *x /= total;
+            }
+            Ok(line)
+        };
+        let mut matrix = Vec::with_capacity(count);
+        for &t in &sites {
+            matrix.push(blend(t)?);
+        }
+        let inverse = inverted(matrix)?;
+        let vectors: Vec<Vector> = inverse
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(&targets)
+                    .fold(Vector::new(0.0, 0.0, 0.0), |sum, (a, v)| sum + *v * *a)
+            })
+            .collect();
+        // Between the sites: the blended slope against the face's plane.
+        let mut held = true;
+        let ends = knots.knots();
+        'spans: for pair in ends.windows(2) {
+            if pair[1] - pair[0] <= 0.0 {
+                continue;
+            }
+            for f in [0.25, 0.5, 0.75] {
+                let t = pair[0] + (pair[1] - pair[0]) * f;
+                let line = blend(t)?;
+                let slope = line
+                    .iter()
+                    .zip(&vectors)
+                    .fold(Vector::new(0.0, 0.0, 0.0), |sum, (a, v)| sum + *v * *a);
+                let normal = reader.normal(curve.point_at(t, tol)?, tol)?;
+                let size = slope.magnitude();
+                if size <= 0.0 || normal.dot(slope).abs() > TANGENT_HOLD * size {
+                    held = false;
+                    break 'spans;
+                }
+            }
+        }
+        Ok(Some(Columns { vectors, held }))
+    }
+}
+
+/// A face read for its tangent planes at points of a section on it.
+struct FaceReader<'m> {
+    face: &'m Shape,
+    surface: &'m ogeom_geom::SurfaceGeometry,
+    placement: ogeom_math::Transform,
+    local: ogeom_math::Transform,
+    reach: f64,
+    which: &'static str,
+}
+
+impl<'m> FaceReader<'m> {
+    fn of(model: &'m Model, face: &'m Shape, which: &'static str) -> OgeomResult<Self> {
+        let Some(node) = model.node(face) else {
+            ogeom_bail!(
+                Dangling,
+                "the {which} section's tangent face is not in this model"
+            );
+        };
+        let NodeData::Face(data) = node.data() else {
+            ogeom_bail!(
+                Construction,
+                "the {which} section's tangent face holds no face data"
+            );
+        };
+        let Some(surface) = model.geometry().surface(data.surface) else {
+            ogeom_bail!(
+                Dangling,
+                "the {which} section's tangent face has no surface"
+            );
+        };
+        let placement = face.transform(model.datums())?;
+        Ok(Self {
+            face,
+            surface,
+            local: placement.inverse()?,
+            placement,
+            reach: data.tolerance.get(),
+            which,
+        })
+    }
+
+    /// The face's foot under `p`, in the face's own frame, refused by name
+    /// where it stands off the face.
+    fn foot(&self, p: Point, tol: Tolerances) -> OgeomResult<(f64, f64)> {
+        let found = project_on_surface(self.surface, self.local.apply(p), 32, tol)?;
+        let reach = tol.confusion().max(self.reach);
+        if found.distance > reach {
+            ogeom_bail!(
+                Construction,
+                "the {} section strays {} from the face the loft is to be tangent to",
+                self.which,
+                found.distance
+            );
+        }
+        Ok(found.parameters)
+    }
+
+    /// The face's unit normal at `p`, placed.
+    fn normal(&self, p: Point, tol: Tolerances) -> OgeomResult<Vector> {
+        let (u, v) = self.foot(p, tol)?;
+        let n = self.surface.normal_at(u, v, tol)?.vector();
+        Ok(self.placement.apply_vector(n))
+    }
+
+    /// The point of `curve` at `t` and the unit direction square to it in
+    /// the face's tangent plane there (the normal crossed with the
+    /// curve's tangent).
+    fn across(
+        &self,
+        curve: &BSplineCurve,
+        t: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<(Point, Vector)> {
+        let p = curve.point_at(t, tol)?;
+        let tangent = curve.d1_at(t, tol)?;
+        let side = self.normal(p, tol)?.cross(tangent);
+        let size = side.magnitude();
+        if size <= tol.angular() * tangent.magnitude() || size <= 0.0 {
+            ogeom_bail!(
+                Construction,
+                "the {} section runs square to the face the loft is to be tangent to",
+                self.which
+            );
+        }
+        Ok((p, side / size))
+    }
+
+    /// Whether the face's material lies on the side of the section that
+    /// `across` points to, probed a small step off the section each way;
+    /// refused by name where neither side is the face.
+    fn material_side(
+        &self,
+        model: &Model,
+        curve: &BSplineCurve,
+        t: f64,
+        across: Vector,
+        tol: Tolerances,
+    ) -> OgeomResult<bool> {
+        let p = curve.point_at(t, tol)?;
+        // The trim is read at a chord of ten confusions, and the probe
+        // steps a hundredth of the edge's parameter speed off the section,
+        // well clear of the band the trim's chords leave uncertain.
+        let deflection = Deflection {
+            chord: 10.0 * tol.confusion(),
+            ..Deflection::for_tolerances(tol)
+        };
+        let step = (curve.d1_at(t, tol)?.magnitude() * 1e-2)
+            .max(1000.0 * tol.confusion())
+            .max(10.0 * (self.reach + deflection.chord));
+        let mut sides = [false; 2];
+        for (k, sign) in [1.0, -1.0].into_iter().enumerate() {
+            let off = p + across * (sign * step);
+            let found = project_on_surface(self.surface, self.local.apply(off), 32, tol)?;
+            let on = self.placement.apply(found.point);
+            sides[k] = classify_on_face(model, self.face, on, deflection, tol)? == Containment::In;
+        }
+        match sides {
+            [true, false] => Ok(true),
+            [false, true] => Ok(false),
+            _ => ogeom_bail!(
+                Construction,
+                "the face the loft is to be tangent to does not border the {} section",
+                self.which
+            ),
+        }
+    }
+}
+
+/// The Greville points of a knot vector: the means of each control
+/// point's `degree` interior knots.
+fn greville(knots: &KnotVector) -> Vec<f64> {
+    let p = knots.degree();
+    let k = knots.knots();
+    let count = k.len() - p - 1;
+    #[allow(clippy::cast_precision_loss)]
+    let mean = |j: usize| k[j + 1..=j + p].iter().sum::<f64>() / p as f64;
+    (0..count).map(mean).collect()
+}
+
+/// `curve` with a knot inserted at the middle of each of its spans: the
+/// same curve over twice the spans.
+fn halved(curve: &BSplineCurve, tol: Tolerances) -> OgeomResult<BSplineCurve> {
+    let middles: Vec<f64> = curve
+        .knots()
+        .knots()
+        .windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| 0.5 * (w[0] + w[1]))
+        .collect();
+    let mut knots = curve.knots().clone();
+    let mut control = curve.control_points().to_vec();
+    for m in middles {
+        (knots, control) = ogeom_math::bspline::insert_knot(&knots, &control, m, 1, tol)?;
+    }
+    BSplineCurve::rational(knots, control)
 }
 
 /// The derivative across the sections that `condition` sets at `section`,
@@ -229,8 +647,8 @@ fn centroid(section: &Section) -> Point {
 }
 
 /// The rows interpolated across at `params` as [`super::interpolated`]
-/// does, with the first derivative across set to `start` at the first row
-/// and `end` at the last where given: cubic from four conditions up, over
+/// does, with the first derivative across set at each column to `start`'s
+/// vector for it at the first row and `end`'s at the last where given: cubic from four conditions up, over
 /// knots averaged from the parameters with each end's repeated once for
 /// its derivative. Each derivative row is homogeneous, the vector scaled
 /// by its column's weight at that end and the weight's own derivative
@@ -238,8 +656,8 @@ fn centroid(section: &Section) -> Point {
 fn interpolated_with_ends(
     rows: &[Vec<Weighted<Point>>],
     params: &[f64],
-    start: Option<Vector>,
-    end: Option<Vector>,
+    start: Option<&[Vector]>,
+    end: Option<&[Vector]>,
     tol: Tolerances,
 ) -> OgeomResult<(KnotVector, Vec<Vec<Weighted<Point>>>)> {
     let n = rows.len();
@@ -268,9 +686,10 @@ fn interpolated_with_ends(
     let p = degree as f64;
     let mut matrix: Vec<Vec<f64>> = Vec::with_capacity(count);
     let mut right: Vec<Vec<Weighted<Point>>> = Vec::with_capacity(count);
-    let derivative_row = |d: Vector, at: &[Weighted<Point>]| -> Vec<Weighted<Point>> {
+    let derivative_row = |d: &[Vector], at: &[Weighted<Point>]| -> Vec<Weighted<Point>> {
         at.iter()
-            .map(|w| Weighted {
+            .zip(d)
+            .map(|(w, d)| Weighted {
                 scaled: Point::new(d.x * w.weight, d.y * w.weight, d.z * w.weight),
                 weight: 0.0,
             })
