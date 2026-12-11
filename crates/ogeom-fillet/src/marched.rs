@@ -120,7 +120,9 @@ pub(crate) use band_fit::{band_fit_target, conic_fit_met, fit_open_band};
 use band_fit::{fit_closed_conic, fit_open_band_by, fit_open_conic, fit_open_ruled, widen_edge};
 use chart::{averaged_chordal, chart_area, period_of, period_v_of, windowed};
 pub(crate) use chart::{chart_of, ruled_on};
-pub(crate) use closed_band::{closed_band_wedge, fit_closed_band, owned_once};
+pub(crate) use closed_band::{
+    closed_band_wedge, fit_closed_band, holding_to_seats, owned_once, watching_strays,
+};
 pub(crate) use continuation::continued_patch;
 use continuation::{
     arc_run_out, continued_curve, crease_continued, crease_loop, ends_apart,

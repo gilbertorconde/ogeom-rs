@@ -280,7 +280,7 @@ pub(crate) fn closed_band_wedge(
             let sections = conic_sections(&blend, [first, second], guide, weight, tol)?;
             fit_closed_conic(&sections, fit_target, tol)?
         }
-        _ => fit_closed_band(&blend, ball.constant(), fit_target, tol)?,
+        _ => fit_held_to_seats(&blend, ball.constant(), fit_target, tol)?,
     };
     if !fitted.met {
         ogeom_bail!(
@@ -584,6 +584,119 @@ pub(crate) fn owned_once(blend: &mut crate::march::MarchedBlend, tol: Tolerances
         blend.on_second.pop();
         blend.along.pop();
     }
+}
+
+thread_local! {
+    /// Whether closed bands are held to their seats ([`holding_to_seats`]).
+    static HOLD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// Whether a closed band fitted at its target alone stood past its
+    /// seats by more than a quarter of it ([`watching_strays`]).
+    static STRAYED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// `f` run with every closed band it fits held to its seats: a band whose
+/// rail stands past its seat by more than a quarter of its target at a
+/// station, the share each pass of an open band's fit is held to, fitted
+/// again at a tenth of the target.
+///
+/// The band meets each seat tangent along a rail. Where the fit strays
+/// past the seat, the band crosses it at a hair's angle, and between the
+/// rail and the crossing lies a strip of seat whose width goes as the
+/// square root of the stray's depth over the band's curvature against the
+/// seat's: a stray well inside the target leaves a strip many times wider
+/// than the target, which the tool boolean may not read on either side. A
+/// fit held to the target alone can run past the seats by most of it
+/// beside a loop's seam, where the closed fit is stiffest.
+pub(crate) fn holding_to_seats<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOLD.with(|hold| hold.set(self.0));
+        }
+    }
+    let _restore = Restore(HOLD.with(|hold| hold.replace(true)));
+    f()
+}
+
+/// `f` run, with whether any closed band it fitted at its target alone
+/// stood past its seats by more than [`holding_to_seats`] allows.
+pub(crate) fn watching_strays<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STRAYED.with(|strayed| strayed.set(self.0));
+        }
+    }
+    let restore = Restore(STRAYED.with(|strayed| strayed.replace(false)));
+    let out = f();
+    let strayed = STRAYED.with(core::cell::Cell::get);
+    drop(restore);
+    if strayed {
+        STRAYED.with(|outer| outer.set(true));
+    }
+    (out, strayed)
+}
+
+/// [`fit_closed_band`] at `target`, held to its seats where
+/// [`holding_to_seats`] asks.
+fn fit_held_to_seats(
+    blend: &crate::march::MarchedBlend,
+    radius: Option<f64>,
+    target: f64,
+    tol: Tolerances,
+) -> OgeomResult<(
+    ogeom_geom::fit::Fitted<ogeom_geom::BSplineSurface>,
+    Vec<Vec<Point>>,
+)> {
+    let first = fit_closed_band(blend, radius, target, tol)?;
+    if !first.0.met {
+        return Ok(first);
+    }
+    let strayed = past_seats(&first.0.curve, &first.1, blend, tol)?;
+    if strayed <= target * 0.25 {
+        return Ok(first);
+    }
+    if !HOLD.with(core::cell::Cell::get) {
+        STRAYED.with(|flag| flag.set(true));
+        return Ok(first);
+    }
+    let (mut held, rows) = fit_closed_band(blend, radius, target * 0.1, tol)?;
+    if held.error > target || past_seats(&held.curve, &rows, blend, tol)? >= strayed {
+        return Ok(first);
+    }
+    held.met = true;
+    Ok((held, rows))
+}
+
+/// How far the closed band `surface`, fitted through the arcs `rows`, stands
+/// past its seats at the stations: its rails' farthest step beyond each
+/// station's touch point, along the ball's radius there.
+fn past_seats(
+    surface: &ogeom_geom::BSplineSurface,
+    rows: &[Vec<Point>],
+    blend: &crate::march::MarchedBlend,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    use ogeom_geom::Surface as _;
+    let ((u0, u1), _) = surface.domain();
+    let v_at = averaged_chordal(rows);
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return Ok(0.0);
+    };
+    let mut worst = 0.0_f64;
+    for (at, v) in v_at.iter().enumerate().take(blend.len()) {
+        let centre = blend.spine[at];
+        for (touch, u) in [(first[at], u0), (last[at], u1)] {
+            let out = touch - centre;
+            let reach = out.magnitude();
+            if reach <= tol.confusion() {
+                continue;
+            }
+            let p = surface.point_at(u, *v, tol)?;
+            worst = worst.max((p - touch).dot(out) / reach);
+        }
+    }
+    Ok(worst)
 }
 
 /// The closed band through each station's exact ball arc, fitted round

@@ -1585,6 +1585,62 @@ mod tests {
             .mass
     }
 
+    /// A block fused with a block overlapping its corner, the fuse the
+    /// boolean builds. Asked inside one request after the same operands
+    /// were refused, the tool is declined without the boolean; asked with
+    /// nothing refused, or outside a request, it is fused.
+    #[test]
+    fn a_tool_boolean_refused_once_in_a_request_is_not_asked_again() {
+        use super::{Sense, Tool, apply, operands_key, remember_refused, remembering};
+        let mut m = Model::new();
+        let solid = block(&mut m, (0.0, 0.0, 0.0), (10.0, 10.0, 10.0));
+        let tool = block(&mut m, (8.0, 8.0, 8.0), (4.0, 4.0, 4.0));
+        let tools = [Tool {
+            solid: tool.clone(),
+            sense: Sense::Fuse,
+            faces: Vec::new(),
+        }];
+        let fused = 1000.0 + 64.0 - 8.0;
+        let built = remembering(|| apply(&mut m, &solid, &tools, T)).unwrap();
+        assert!((volume(&m, &built.unwrap().shape) - fused).abs() < 1e-6);
+        let declined = remembering(|| {
+            let key = operands_key(&m, &solid, &tool, Sense::Fuse, T).unwrap();
+            remember_refused(key);
+            apply(&mut m, &solid, &tools, T)
+        })
+        .unwrap();
+        assert!(declined.is_none());
+        let after = apply(&mut m, &solid, &tools, T).unwrap();
+        assert!((volume(&m, &after.unwrap().shape) - fused).abs() < 1e-6);
+    }
+
+    /// A tool the boolean refuses (a lone face, no solid) declines, and
+    /// within a request its operands are remembered as refused; outside
+    /// one nothing is remembered.
+    #[test]
+    fn a_tool_boolean_that_refuses_is_remembered_within_its_request() {
+        use super::{Sense, Tool, apply, operands_key, refused_before, remembering};
+        let mut m = Model::new();
+        let solid = block(&mut m, (0.0, 0.0, 0.0), (10.0, 10.0, 10.0));
+        let other = block(&mut m, (8.0, 8.0, 8.0), (4.0, 4.0, 4.0));
+        let face = explore_unique(&m, &other, ShapeType::Face).unwrap()[0].clone();
+        let tools = [Tool {
+            solid: face.clone(),
+            sense: Sense::Fuse,
+            faces: Vec::new(),
+        }];
+        let (declined, remembered) = remembering(|| {
+            let declined = apply(&mut m, &solid, &tools, T).unwrap();
+            let key = operands_key(&m, &solid, &face, Sense::Fuse, T).unwrap();
+            (declined, refused_before(&key))
+        });
+        assert!(declined.is_none());
+        assert!(remembered);
+        assert!(apply(&mut m, &solid, &tools, T).unwrap().is_none());
+        let key = operands_key(&m, &solid, &face, Sense::Fuse, T).unwrap();
+        assert!(!refused_before(&key));
+    }
+
     /// The edge of `s` along `x` at `y`, `z`, its whole length `length`.
     fn edge_along(m: &Model, s: &Shape, y: f64, z: f64, length: f64) -> Shape {
         explore_unique(m, s, ShapeType::Edge)
