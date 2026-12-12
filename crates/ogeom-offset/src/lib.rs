@@ -41,7 +41,8 @@ pub use shape::{
 };
 pub use sheet::{
     LoftContact, LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_contacts,
-    make_loft_surface_with_ends, make_ruled, make_sweep_surface, make_sweep_two_rails,
+    make_loft_surface_with_ends, make_ruled, make_sweep_surface, make_sweep_surface_with_contacts,
+    make_sweep_two_rails,
 };
 pub use sweep::{
     PipeContact, PipeCorners, PipeEvolution, PipeLaw, PipeLaws, PipePlacement, SpineFunction,

@@ -52,6 +52,7 @@ mod guided;
 
 pub use ends::{
     LoftContact, LoftEnd, LoftEnds, make_loft_surface_with_contacts, make_loft_surface_with_ends,
+    make_sweep_surface_with_contacts,
 };
 
 /// Knots closer than this, on the unit domain every section is restated
@@ -344,37 +345,33 @@ pub fn make_sweep_surface(
 ) -> OgeomResult<Built> {
     let section = read_section(model, profile, "sweep profile", tol)?;
     let target = tol.confusion() * 10.0;
-    let motions = |model: &Model, density: usize| -> OgeomResult<Placements> {
-        let stations = sweep_stations(model, spine, density, tol)?;
-        let breaks = stations
-            .windows(2)
-            .enumerate()
-            .filter(|(_, pair)| pair[0].edge != pair[1].edge)
-            .map(|(k, _)| k)
-            .collect();
-        if matches!(law, PipeLaw::Fixed) {
-            let start = stations[0].at;
-            return Ok(Placements {
-                motions: stations
-                    .iter()
-                    .map(|s| Transform::translation(s.at - start))
-                    .collect(),
-                breaks,
-            });
-        }
-        let normals = law_normals(model, spine, &stations, law, target, tol)?;
-        let start = station_frame(&stations[0], normals[0], tol)?;
-        let mut out = Vec::with_capacity(stations.len());
-        for (s, n) in stations.iter().zip(&normals) {
-            let frame = station_frame(s, *n, tol)?;
-            out.push(Transform::from_frame(&frame) * Transform::to_frame(&start));
-        }
-        Ok(Placements {
-            motions: out,
-            breaks,
-        })
+    let motions = |model: &Model, density: usize| {
+        sweep_motions(model, spine, law, density, (None, None), target, tol)
     };
-    let shape = swept_sheet(model, &section, motions, target, tol)?;
+    let skin = swept_skin(model, &section, motions, target, tol)?;
+    let shape = sheet(
+        model,
+        &skin.sections,
+        &skin.surfaces,
+        &skin.spans,
+        false,
+        false,
+        tol,
+    )?;
+    sweep_built(model, shape, profile, spine, law, target, tol)
+}
+
+/// A sweep's sheet with its history: each of `profile`, `spine` and a
+/// guide generating it, and each profile vertex the edges of its path.
+fn sweep_built(
+    model: &mut Model,
+    shape: Shape,
+    profile: &Shape,
+    spine: &Shape,
+    law: &PipeLaw<'_>,
+    target: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
     let mut history = History::new();
     history.generate(profile, shape.clone());
     history.generate(spine, shape.clone());
@@ -398,6 +395,61 @@ pub fn make_sweep_surface(
         target,
         tol,
     )
+}
+
+/// Where a sweep along `spine` under `law` places its profile at
+/// `density`. `run_ins` are the arc lengths, from the spine's start, where
+/// a run-in at the start ends and one at the end begins: the stations are
+/// cut there, each cut a break.
+fn sweep_motions(
+    model: &Model,
+    spine: &Shape,
+    law: &PipeLaw<'_>,
+    density: usize,
+    run_ins: (Option<f64>, Option<f64>),
+    target: f64,
+    tol: Tolerances,
+) -> OgeomResult<Placements> {
+    let cuts: Vec<f64> = [run_ins.0, run_ins.1].into_iter().flatten().collect();
+    let (stations, at_cuts) = sweep_stations(model, spine, density, &cuts, tol)?;
+    let mut at_cuts = at_cuts.into_iter();
+    let joins = (
+        run_ins.0.and_then(|_| at_cuts.next()),
+        run_ins.1.and_then(|_| at_cuts.next()),
+    );
+    let mut breaks: Vec<usize> = stations
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].edge != pair[1].edge)
+        .map(|(k, _)| k)
+        .chain(joins.0)
+        .chain(joins.1)
+        .collect();
+    breaks.sort_unstable();
+    breaks.dedup();
+    if matches!(law, PipeLaw::Fixed) {
+        let start = stations[0].at;
+        return Ok(Placements {
+            motions: stations
+                .iter()
+                .map(|s| Transform::translation(s.at - start))
+                .collect(),
+            breaks,
+            joins,
+        });
+    }
+    let normals = law_normals(model, spine, &stations, law, target, tol)?;
+    let start = station_frame(&stations[0], normals[0], tol)?;
+    let mut out = Vec::with_capacity(stations.len());
+    for (s, n) in stations.iter().zip(&normals) {
+        let frame = station_frame(s, *n, tol)?;
+        out.push(Transform::from_frame(&frame) * Transform::to_frame(&start));
+    }
+    Ok(Placements {
+        motions: out,
+        breaks,
+        joins,
+    })
 }
 
 /// Sweep a profile between two rails into a sheet.
@@ -496,9 +548,19 @@ pub fn make_sweep_two_rails(
         Ok(Placements {
             motions: out,
             breaks: Vec::new(),
+            joins: (None, None),
         })
     };
-    let shape = swept_sheet(model, &section, motions, target, tol)?;
+    let skin = swept_skin(model, &section, motions, target, tol)?;
+    let shape = sheet(
+        model,
+        &skin.sections,
+        &skin.surfaces,
+        &skin.spans,
+        false,
+        false,
+        tol,
+    )?;
     let mut history = History::new();
     for input in [profile, rail_a, rail_b] {
         history.generate(input, shape.clone());
@@ -1600,22 +1662,41 @@ struct Placements {
     /// Indices into `motions`, each even, where one piece of the path
     /// ends and the next begins.
     breaks: Vec<usize>,
+    /// Indices into `motions` where a run-in at the start ends and one at
+    /// the end begins, each among the breaks.
+    joins: (Option<usize>, Option<usize>),
 }
 
-/// A sheet swept from copies of `profile` placed by `motions`: for a
+/// A skin's control net, rows across its copies, with its knots across.
+type Net = (KnotVector, Vec<Vec<Weighted<Point>>>);
+
+/// A swept skin before it is made a sheet: the copies it passes through,
+/// one surface per profile edge and piece of the path, the pieces as runs
+/// of copies, and each surface's net with its knots across the copies.
+struct Skin {
+    sections: Vec<Section>,
+    surfaces: Vec<Vec<BSplineSurface>>,
+    spans: Vec<(usize, usize)>,
+    nets: Vec<Vec<Net>>,
+    /// The copies where a run-in at the start ends and one at the end
+    /// begins, indices into `sections`.
+    joins: (Option<usize>, Option<usize>),
+}
+
+/// A skin swept from copies of `profile` placed by `motions`: for a
 /// density, an odd run of placements whose even members the skin passes
 /// through and whose odd members (halfway between) it is measured against.
-/// The skin is one face per profile edge and piece of the path, each
+/// The skin is one surface per profile edge and piece of the path, each
 /// piece's skin interpolating its own copies, so a path that is smooth
 /// only to its tangent at a break is not smoothed across it. The density
 /// doubles until the skin keeps within `target` of the halfway copies.
-fn swept_sheet(
-    model: &mut Model,
+fn swept_skin(
+    model: &Model,
     profile: &Section,
     motions: impl Fn(&Model, usize) -> OgeomResult<Placements>,
     target: f64,
     tol: Tolerances,
-) -> OgeomResult<Shape> {
+) -> OgeomResult<Skin> {
     let count = profile.edges.len();
     let mut density = 1;
     let mut reached = (f64::INFINITY, 0);
@@ -1623,6 +1704,7 @@ fn swept_sheet(
         let Placements {
             motions: placed,
             breaks,
+            joins,
         } = motions(model, density)?;
         let skin_count = placed.len().div_ceil(2);
         if skin_count > MOST_SWEEP_SECTIONS {
@@ -1636,18 +1718,13 @@ fn swept_sheet(
         }
         let mut sections: Vec<Section> = Vec::with_capacity(skin_count);
         for (k, motion) in placed.iter().step_by(2).enumerate() {
-            let mut edges = Vec::with_capacity(count);
-            for piece in &profile.edges {
-                edges.push(SectionEdge {
-                    edge: if k == 0 { piece.edge.clone() } else { None },
-                    curve: moved(&piece.curve, motion, tol)?,
-                    paced: piece.paced,
-                });
+            let mut section = placed_section(profile, motion, tol)?;
+            if k == 0 {
+                for (edge, piece) in section.edges.iter_mut().zip(&profile.edges) {
+                    edge.edge.clone_from(&piece.edge);
+                }
             }
-            sections.push(Section {
-                edges,
-                closed: profile.closed,
-            });
+            sections.push(section);
         }
         let mut bounds = vec![0];
         bounds.extend(
@@ -1660,6 +1737,7 @@ fn swept_sheet(
         bounds.push(skin_count - 1);
         let spans: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
         let mut surfaces: Vec<Vec<BSplineSurface>> = vec![Vec::with_capacity(spans.len()); count];
+        let mut nets: Vec<Vec<_>> = vec![Vec::with_capacity(spans.len()); count];
         let mut span_params = Vec::with_capacity(spans.len());
         for &(lo, hi) in &spans {
             let mut chords = Vec::with_capacity(hi - lo);
@@ -1667,18 +1745,19 @@ fn swept_sheet(
                 chords.push(section_chord(&sections[k], &sections[k + 1], k, tol)?);
             }
             let params = unit_params(&chords);
-            for (e, per_span) in surfaces.iter_mut().enumerate() {
+            for e in 0..count {
                 let rows: Vec<Vec<Weighted<Point>>> = sections[lo..=hi]
                     .iter()
                     .map(|s| s.edges[e].curve.control_points().to_vec())
                     .collect();
                 let (v_knots, net) = interpolated(&rows, &params, tol)?;
-                per_span.push(surface_of(
+                surfaces[e].push(surface_of(
                     profile.edges[e].curve.knots(),
-                    v_knots,
+                    v_knots.clone(),
                     &net,
                     tol,
                 )?);
+                nets[e].push((v_knots, net));
             }
             span_params.push(params);
         }
@@ -1704,21 +1783,49 @@ fn swept_sheet(
         }
         reached = (worst, skin_count);
         if worst <= target {
-            return sheet(model, &sections, &surfaces, &spans, false, false, tol);
+            return Ok(Skin {
+                sections,
+                surfaces,
+                spans,
+                nets,
+                joins: (joins.0.map(|j| j / 2), joins.1.map(|j| j / 2)),
+            });
         }
         density *= 2;
     }
 }
 
+/// `profile` carried by `motion`, holding none of its edges.
+fn placed_section(profile: &Section, motion: &Transform, tol: Tolerances) -> OgeomResult<Section> {
+    let mut edges = Vec::with_capacity(profile.edges.len());
+    for piece in &profile.edges {
+        edges.push(SectionEdge {
+            edge: None,
+            curve: moved(&piece.curve, motion, tol)?,
+            paced: piece.paced,
+        });
+    }
+    Ok(Section {
+        edges,
+        closed: profile.closed,
+    })
+}
+
 /// Stations along an open spine with no sharp corner, evenly by parameter
 /// on each edge, an even number per edge by turning (at most a
 /// sixty-fourth of a turn apart at density one), `density` times as many.
+/// The spine is also cut at each of `cuts`, arc lengths from its start in
+/// increasing order: an edge holding a cut is stationed piece by piece,
+/// each piece an even number of stations by its share of the edge's
+/// length, and the indices of the stations at the cuts are returned with
+/// the stations.
 fn sweep_stations(
     model: &Model,
     spine: &Shape,
     density: usize,
+    cuts: &[f64],
     tol: Tolerances,
-) -> OgeomResult<Vec<SpineStation>> {
+) -> OgeomResult<(Vec<SpineStation>, Vec<usize>)> {
     let edges: Vec<Shape> = match model.kind_of(spine)? {
         ShapeType::Edge => vec![spine.clone()],
         ShapeType::Wire => model.ordered_children_of(spine)?,
@@ -1731,6 +1838,9 @@ fn sweep_stations(
         ogeom_bail!(Construction, "the spine has no edge to run along");
     }
     let mut out: Vec<SpineStation> = Vec::new();
+    let mut at_cuts = Vec::with_capacity(cuts.len());
+    let mut cut = cuts.iter().copied().peekable();
+    let mut walked = 0.0;
     for (ei, edge) in edges.iter().enumerate() {
         let (curve, range) = spine_curve_of(model, edge)?;
         let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
@@ -1756,38 +1866,101 @@ fn sweep_stations(
         )]
         let count =
             (turning / (core::f64::consts::TAU / 64.0)).ceil().max(8.0) as usize * 2 * density;
-        for i in 0..=count {
-            #[allow(clippy::cast_precision_loss)]
-            let f = i as f64 / count as f64;
-            let t = if reversed {
-                range.1 - (range.1 - range.0) * f
-            } else {
-                range.0 + (range.1 - range.0) * f
-            };
-            let p = curve.point_at(t, tol)?;
-            let d = curve.d1_at(t, tol)?;
-            if d.magnitude() <= tol.confusion() {
-                ogeom_bail!(Construction, "the spine stands still at {p:?}");
-            }
-            let tangent = (if reversed { -d } else { d }) / d.magnitude();
-            if let Some(prev) = out.last()
-                && prev.at.distance(p) <= tol.confusion()
-            {
-                if i == 0 && prev.tangent.dot(tangent) >= 1.0 - 1e-12 {
-                    continue;
+        // The edge's pieces as parameter runs in the spine's sense, each
+        // with its share of the edge's length, the cuts it ends at marked.
+        let (first, end) = if reversed {
+            (range.1, range.0)
+        } else {
+            (range.0, range.1)
+        };
+        let mut pieces: Vec<(f64, f64, f64, bool)> = Vec::new();
+        if cut.peek().is_some() {
+            let length = ogeom_algo::curve_length(&curve, range, tol)?;
+            let mut from = (first, 0.0);
+            while let Some(&c) = cut.peek() {
+                let into = c - walked;
+                if into > length + tol.confusion() {
+                    break;
                 }
-                ogeom_bail!(
-                    Construction,
-                    "the spine turns a sharp corner at {p:?}; a sweep surface follows a \
-                     spine whose direction is continuous"
-                );
+                cut.next();
+                if into >= length - tol.confusion() {
+                    pieces.push((from.0, end, length - from.1, true));
+                    from = (end, length);
+                    break;
+                }
+                if into <= from.1 + tol.confusion() {
+                    // On the edge's start, a station already there.
+                    if out.is_empty() {
+                        ogeom_bail!(Construction, "a sweep's run-in has no length");
+                    }
+                    if pieces.is_empty() {
+                        at_cuts.push(out.len() - 1);
+                        continue;
+                    }
+                    ogeom_bail!(Construction, "a sweep's run-ins meet");
+                }
+                let t = if reversed {
+                    ogeom_algo::parameter_at_length(&curve, range, length - into, tol)?
+                } else {
+                    ogeom_algo::parameter_at_length(&curve, range, into, tol)?
+                };
+                pieces.push((from.0, t, into - from.1, true));
+                from = (t, into);
             }
-            out.push(SpineStation {
-                at: p,
-                tangent,
-                edge: ei,
-                t,
-            });
+            if from.1 < length {
+                pieces.push((from.0, end, length - from.1, false));
+            }
+            walked += length;
+            for piece in &mut pieces {
+                piece.2 /= length;
+            }
+        } else {
+            pieces.push((first, end, 1.0, false));
+        }
+        for (a, b, share, marked) in pieces {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "a station count, bounded"
+            )]
+            let count = if share >= 1.0 {
+                count
+            } else {
+                ((count / 2) as f64 * share).ceil().max(1.0) as usize * 2
+            };
+            for i in 0..=count {
+                #[allow(clippy::cast_precision_loss)]
+                let f = i as f64 / count as f64;
+                let t = a + (b - a) * f;
+                let p = curve.point_at(t, tol)?;
+                let d = curve.d1_at(t, tol)?;
+                if d.magnitude() <= tol.confusion() {
+                    ogeom_bail!(Construction, "the spine stands still at {p:?}");
+                }
+                let tangent = (if reversed { -d } else { d }) / d.magnitude();
+                if let Some(prev) = out.last()
+                    && prev.at.distance(p) <= tol.confusion()
+                {
+                    if i == 0 && prev.tangent.dot(tangent) >= 1.0 - 1e-12 {
+                        continue;
+                    }
+                    ogeom_bail!(
+                        Construction,
+                        "the spine turns a sharp corner at {p:?}; a sweep surface follows a \
+                         spine whose direction is continuous"
+                    );
+                }
+                out.push(SpineStation {
+                    at: p,
+                    tangent,
+                    edge: ei,
+                    t,
+                });
+            }
+            if marked {
+                at_cuts.push(out.len() - 1);
+            }
         }
     }
     if out[0].at.distance(out[out.len() - 1].at) <= tol.confusion() {
@@ -1796,7 +1969,10 @@ fn sweep_stations(
             "a sweep surface along a closed spine is not built; sweep along an open one"
         );
     }
-    Ok(out)
+    if at_cuts.len() != cuts.len() {
+        ogeom_bail!(Construction, "a sweep's run-in reaches past its spine");
+    }
+    Ok((out, at_cuts))
 }
 
 /// A rail as a run of curves measured by length.
