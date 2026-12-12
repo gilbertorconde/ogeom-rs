@@ -1,0 +1,4 @@
+- **Added: 3MF to and from a document, with colours per solid and per face** (#1748).
+  - `write_3mf_document` writes each solid of each placed part as an object, meshed where its occurrence places it. The colour the occurrence shows is written as a base material, and where a face shows its own colour, each triangle's face colour is written as a colour group.
+  - `read_3mf_document` (feature `threemf-document` of `ogeom-io`, on by default and in `ogeom`) reads a package into a document. Each part object is rebuilt as a solid where its mesh closes, else kept as a shell, and each rebuilt face takes the colour its source triangles show. `ThreeMfDocumentImport` reports the solids, the shells and the objects dropped (anything that is not a part), with why.
+  - The mesh-level `write_3mf` and `read_3mf` are unchanged.

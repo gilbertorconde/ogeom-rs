@@ -13,10 +13,10 @@ per module. Each verdict cites the symbols and tests that back it, and
 | verdict | capabilities |
 |---|---|
 | `covered` | 111 |
-| `partial` | 20 |
+| `partial` | 21 |
 | `divergent` | 6 |
 
-137 capabilities. Ratchet: `unreviewed_max = 0`.
+138 capabilities. Ratchet: `unreviewed_max = 0`.
 
 ## Capabilities
 
@@ -216,6 +216,20 @@ and its volumes (runs of its triangles, in order, covering them all) go to
 the configuration part `Metadata/model.config` by triangle range, which
 the reader reads back; a tool keeping volumes under a part of another name
 does not see them.
+- **io.3mf-document**: A document written as 3MF, each placed solid an object with its solid's and faces' colours; a 3MF package read into a document, each part object rebuilt as a solid with its faces' colours · `partial`
+  - *restriction:* Writing meshes each solid of each placed part (a part
+with no solid as one object of its faces) where its occurrence places it,
+names the object after the solid, else the occurrence's path, writes the
+colour the occurrence shows as a base material, and, where a face shows
+another, every triangle's face colour as a colour group, a triangle with
+no colour at all light grey. Reading (feature `threemf-document`, on by
+default in `ogeom`) rebuilds each part object from its mesh as a solid
+where it closes, else a shell, as a part of its own; objects and volumes
+that are not parts are left out and reported. A rebuilt face takes the
+colour nine in ten of up to 64 points sampled in it find on their nearest
+source triangle; a face the rebuild joined across triangles of two
+colours stays uncoloured, with a warning. Textures are not carried to
+faces.
 - **io.dxf**: DXF drawings, both directions: lines, arcs, circles, ellipses, bulged polylines, splines and text, with units and layers · `covered`
 - **io.iges**: IGES, both directions: solids as manifold B-rep, sheets as trimmed surfaces, surface files sewn, units converted · `partial`
   - *restriction:* The core entity set reads and writes, and eight round-trip cases hold it to measured volumes: planes, a periodic
@@ -385,4 +399,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 03d76220417dd10c -->
+<!-- ledger-checksum: dd2611a752e26544 -->

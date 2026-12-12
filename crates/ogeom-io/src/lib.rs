@@ -42,6 +42,7 @@ mod ply;
 pub mod step;
 pub mod stl;
 pub mod threemf;
+mod threemf_document;
 pub mod vrml;
 pub(crate) mod xml;
 
@@ -61,4 +62,7 @@ pub use threemf::{
     ObjectRole, ObjectType, ThreeMfImport, ThreeMfObject, ThreeMfTexture, ThreeMfVolume, TileStyle,
     read_3mf, write_3mf,
 };
+pub use threemf_document::write_3mf_document;
+#[cfg(feature = "threemf-document")]
+pub use threemf_document::{ThreeMfDocumentImport, read_3mf_document};
 pub use vrml::read_vrml;

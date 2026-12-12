@@ -206,13 +206,14 @@ pub mod io {
     pub use ogeom_io::{
         Encoding, ExportMesh, IgesExport, IgesImport, IgesOptions, IgesReport, ImportedMesh,
         MeshColours, ObjImport, ObjectRole, ObjectType, PlyImport, PointCloud, Scalar, StepImport,
-        StepReport, StlMesh, ThreeMfImport, ThreeMfObject, ThreeMfTexture, ThreeMfVolume,
-        TileStyle, UntrimmedFace, WarningSummary, XyzColumn, brep, cloud, dxf, iges, json,
-        mesh_formats, native, read, read_3mf, read_glb, read_gltf, read_iges, read_iges_file,
-        read_obj, read_obj_file, read_obj_with_materials, read_ply, read_ply_bytes, read_pts,
-        read_step, read_vrml, read_with_quantum, read_xyz, step, stl, threemf, vrml, write,
-        write_3mf, write_glb, write_iges, write_iges_reported, write_iges_with, write_obj,
-        write_ply, write_ply_binary, write_step, write_xyz,
+        StepReport, StlMesh, ThreeMfDocumentImport, ThreeMfImport, ThreeMfObject, ThreeMfTexture,
+        ThreeMfVolume, TileStyle, UntrimmedFace, WarningSummary, XyzColumn, brep, cloud, dxf, iges,
+        json, mesh_formats, native, read, read_3mf, read_3mf_document, read_glb, read_gltf,
+        read_iges, read_iges_file, read_obj, read_obj_file, read_obj_with_materials, read_ply,
+        read_ply_bytes, read_pts, read_step, read_vrml, read_with_quantum, read_xyz, step, stl,
+        threemf, vrml, write, write_3mf, write_3mf_document, write_glb, write_iges,
+        write_iges_reported, write_iges_with, write_obj, write_ply, write_ply_binary, write_step,
+        write_xyz,
     };
 }
 

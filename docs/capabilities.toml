@@ -3718,6 +3718,37 @@ tests = [
 ]
 
 [[capability]]
+id = "io.3mf-document"
+title = "A document written as 3MF, each placed solid an object with its solid's and faces' colours; a 3MF package read into a document, each part object rebuilt as a solid with its faces' colours"
+crate = "ogeom-io"
+verdict = "partial"
+restriction = """Writing meshes each solid of each placed part (a part
+with no solid as one object of its faces) where its occurrence places it,
+names the object after the solid, else the occurrence's path, writes the
+colour the occurrence shows as a base material, and, where a face shows
+another, every triangle's face colour as a colour group, a triangle with
+no colour at all light grey. Reading (feature `threemf-document`, on by
+default in `ogeom`) rebuilds each part object from its mesh as a solid
+where it closes, else a shell, as a part of its own; objects and volumes
+that are not parts are left out and reported. A rebuilt face takes the
+colour nine in ten of up to 64 points sampled in it find on their nearest
+source triangle; a face the rebuild joined across triangles of two
+colours stays uncoloured, with a warning. Textures are not carried to
+faces."""
+symbols = [
+    "ogeom_io::write_3mf_document", "ogeom_io::read_3mf_document",
+    "ogeom_io::ThreeMfDocumentImport",
+]
+tests = [
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_coloured_box_writes_one_base_material_its_object_names",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_face_coloured_apart_names_its_colour_from_its_triangles_only",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_part_placed_twice_writes_two_objects_each_where_and_as_placed",
+    "crates/ogeom-io/tests/io/threemf_document.rs::written_packages_keep_the_core_rules",
+    "crates/ogeom-io/tests/io/threemf_document.rs::each_face_keeps_its_colour_through_a_round_trip",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_modifier_is_dropped_and_an_open_mesh_is_kept_as_a_shell",
+]
+
+[[capability]]
 id = "doc.colour-values"
 title = "Colour values and their names"
 crate = "ogeom-doc"
