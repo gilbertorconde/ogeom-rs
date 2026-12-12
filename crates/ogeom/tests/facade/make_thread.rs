@@ -1029,6 +1029,29 @@ fn a_rounded_crest_thread_with_a_run_out_measures_its_closed_form() {
     );
 }
 
+/// The rounded crest run over the whole shaft, fading out over the last
+/// 1.5 mm to the free end: the land would fade out on the shaft's rim, so
+/// the thread is refused by name before anything is cut.
+#[test]
+fn a_rounded_crest_run_out_to_a_free_end_is_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let form = ThreadForm {
+        run_out: 1.5,
+        ..rounded_crest(1.25)
+    };
+    let err = make_thread(&mut model, &shaft, &side, &form, T)
+        .expect_err("a rounded crest running out to a free end");
+    assert!(
+        err.to_string()
+            .contains("rounded crest's run-out ends at the face's end"),
+        "{err}"
+    );
+}
+
 /// The rounded crest under a chamfer: the cone takes each height `u` above
 /// the floor over `u` of the axis, so the corners take
 /// `(length - depth) m0 + m1`, on top of the sharp chamfered thread.
