@@ -27,11 +27,13 @@ use crate::shape::{rebuilt, support_fit_target};
 /// mould), and a negative one widens it. Leaning inwards tilts the face's
 /// outward normal *towards* the pull, which is how the sense is picked, by
 /// measurement. A face the neutral plane does not reach turns about where
-/// its surface, run on beyond the face, meets the plane. A face parallel
-/// to the neutral plane has no line to turn about and is refused by name,
-/// as is a face the plane crosses in two runs (a region beside both would
-/// turn about two hinges), a patch that stops short of the plane, and a
-/// face the rebuild cannot re-meet.
+/// its surface, run on beyond the face, meets the plane; a B-spline patch
+/// that stops short of the plane is continued past its side facing it, as
+/// the polynomial of its last span, until it crosses. A face parallel to
+/// the neutral plane has no line to turn about and is refused by name, as
+/// is a face the plane crosses in two runs (a region beside both would
+/// turn about two hinges), a patch no side of which heads towards the
+/// plane, and a face the rebuild cannot re-meet.
 ///
 /// # Errors
 ///
@@ -718,7 +720,8 @@ const HINGE_STATIONS: usize = 256;
 /// each meeting the plane at one closed-form `v`, and the window grows to
 /// hold them all (by a tenth of its span either way, so the crossing stands
 /// clear of its rows), short of a cone's apex. Anything else is its stored
-/// window, which a patch does not run past.
+/// window; a B-spline patch that misses the plane there is continued later
+/// (see [`patch_reaching`]).
 fn reaching(
     surface: &SurfaceGeometry,
     neutral: Plane,
@@ -763,6 +766,473 @@ fn reaching(
         SurfaceGeometry::Cone(c) => ogeom_geom::ConeSurface::new(c.cone(), (lo, hi))?.into(),
         _ => surface.clone(),
     })
+}
+
+/// How many stations a side of a patch is read at when continuing it.
+const SIDE_STATIONS: usize = 17;
+
+/// How far, in multiples of the patch's own size, a patch is continued to
+/// reach the neutral plane: beyond it the hinge would hang on how the
+/// polynomial strays, not on the face.
+const RUN_LIMIT: f64 = 10.0;
+
+/// `patch`, which misses `neutral` everywhere on its window, continued past
+/// one of its sides to cross the plane, as
+/// [`ogeom_geom::BSplineSurface::extended`] continues it at the patch's own
+/// degree across that side (the polynomial of its last span: a ruled or
+/// polynomial patch continues as itself).
+///
+/// The side continued is the one, of those the patch heads towards the
+/// plane across at every station (a closed direction has no side), that
+/// needs the least continuation: the farthest a station stands from the
+/// plane over the rate the patch closes on it there, per unit run across
+/// the side. It is continued that far and half as far again, doubling
+/// while its far side has not wholly passed the plane, up to
+/// [`RUN_LIMIT`] times the patch's size.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, where no side heads towards the plane, where reaching it would
+/// take more than [`RUN_LIMIT`] times the patch's size (a side nearly
+/// parallel to it), and where the continuation, before it reaches the
+/// plane, pinches (its rows close to a point, as a cone at its apex),
+/// turns over (its normal reverses), folds back (it runs back across its
+/// own side) or cannot be evaluated (a rational patch's weights pass
+/// through naught).
+fn patch_reaching(
+    patch: &ogeom_geom::BSplineSurface,
+    neutral: Plane,
+    tol: Tolerances,
+) -> OgeomResult<SurfaceGeometry> {
+    let ((ua, ub), (va, vb)) = patch.domain();
+    let distance = |p: Point| neutral.signed_distance_to(p);
+    let n = neutral.normal().vector();
+    #[allow(clippy::cast_precision_loss)]
+    let at = |k: usize| k as f64 / SIDE_STATIONS as f64;
+    // The patch's size: the diagonal of a grid of its points.
+    let mut bounds = ogeom_math::Aabb::EMPTY;
+    for i in 0..=SIDE_STATIONS {
+        for j in 0..=SIDE_STATIONS {
+            let p = patch.point_at(ua + (ub - ua) * at(i), va + (vb - va) * at(j), tol)?;
+            bounds = bounds.with_point(p);
+        }
+    }
+    let size = match (bounds.low(), bounds.high()) {
+        (Some(lo), Some(hi)) => (hi - lo).magnitude(),
+        _ => 0.0,
+    };
+    let start = distance(patch.point_at(ua, va, tol)?).signum();
+    // A side's station `f` along it, at the across parameter `c`.
+    let station =
+        |along_u: bool, c: f64, f: f64, ((ua, ub), (va, vb)): ((f64, f64), (f64, f64))| {
+            if along_u {
+                (c, va + (vb - va) * f)
+            } else {
+                (ua + (ub - ua) * f, c)
+            }
+        };
+    // For each side, `(along_u, at_end)`: the run across it in space that
+    // brings every station to the plane, if the patch heads towards the
+    // plane at every station.
+    let mut best: Option<((bool, bool), f64)> = None;
+    for (along_u, at_end) in [(true, false), (true, true), (false, false), (false, true)] {
+        let closed = if along_u {
+            patch.is_closed_u(tol)
+        } else {
+            patch.is_closed_v(tol)
+        };
+        if closed {
+            continue;
+        }
+        let c = match (along_u, at_end) {
+            (true, false) => ua,
+            (true, true) => ub,
+            (false, false) => va,
+            (false, true) => vb,
+        };
+        let mut need: f64 = 0.0;
+        let mut heading = true;
+        for k in 0..=SIDE_STATIONS {
+            let (u, v) = station(along_u, c, at(k), patch.domain());
+            let d = distance(patch.point_at(u, v, tol)?);
+            let (du, dv) = patch.d1_at(u, v, tol)?;
+            let across = if along_u { du } else { dv };
+            let out = if at_end { across } else { -across };
+            let speed = out.magnitude();
+            if speed <= tol.confusion() {
+                heading = false;
+                break;
+            }
+            // The rate the distance falls per unit run outwards.
+            let closing = -d.signum() * n.dot(out) / speed;
+            if closing <= tol.angular() {
+                heading = false;
+                break;
+            }
+            need = need.max(d.abs() / closing);
+        }
+        if heading && best.is_none_or(|(_, b)| need < b) {
+            best = Some(((along_u, at_end), need));
+        }
+    }
+    let Some(((along_u, at_end), need)) = best else {
+        ogeom_bail!(
+            Construction,
+            "no side of the drafted patch heads towards the neutral plane; \
+             it has no continuation to a hinge"
+        );
+    };
+    let limit = RUN_LIMIT * size;
+    if need > limit {
+        ogeom_bail!(
+            Construction,
+            "the drafted patch runs nearly parallel to the neutral plane: its \
+             continuation would run {need} to reach it, more than {RUN_LIMIT} \
+             times the patch's size"
+        );
+    }
+    let degree = if along_u {
+        patch.u_knots().degree()
+    } else {
+        patch.v_knots().degree()
+    };
+    let side = match (along_u, at_end) {
+        (true, false) => ua,
+        (true, true) => ub,
+        (false, false) => va,
+        (false, true) => vb,
+    };
+    let mut length = need * 1.5 + tol.confusion();
+    let longer = loop {
+        let longer = patch.extended(along_u, at_end, length, degree, tol)?;
+        let ((la, lb), (ma, mb)) = longer.domain();
+        let far = match (along_u, at_end) {
+            (true, false) => la,
+            (true, true) => lb,
+            (false, false) => ma,
+            (false, true) => mb,
+        };
+        let mut past = true;
+        for k in 0..=SIDE_STATIONS {
+            let (u, v) = station(along_u, far, at(k), longer.domain());
+            let p = longer.point_at(u, v, tol)?;
+            past &= distance(p) * start < 0.0;
+        }
+        if past {
+            break longer;
+        }
+        if length >= limit {
+            ogeom_bail!(
+                Construction,
+                "the drafted patch's continuation never reaches the neutral \
+                 plane within {RUN_LIMIT} times the patch's size"
+            );
+        }
+        length = (length * 2.0).min(limit);
+    };
+    check_continuation(&longer, (along_u, at_end), side, neutral, start, tol)?;
+    Ok(longer.into())
+}
+
+/// Refuse a continuation of a patch past its side at `side` that, before
+/// it reaches `neutral` (whose side the patch stands on is `start`), cannot
+/// be evaluated, pinches, turns over or folds back: read at stations along
+/// the side and steps across the continuation, each against the side's
+/// own normal, run along it and run across it.
+///
+/// A pinch need not fall on a step: every interval walked, from the side
+/// itself on, is cleared by a bound on how fast the run along the side can
+/// shrink, bounded from the homogeneous control net of the rows walked
+/// ([`turn_bound`]), or halved until it is cleared or the pinch found, so
+/// rows that close on a point and open again anywhere short of the plane
+/// are refused.
+/// The weights are checked exactly: over the stretch walked, up to the
+/// farthest crossing, every control weight whose span reaches into it
+/// must be positive, which keeps the weight positive throughout (a weight
+/// through naught would read as the plane crossed).
+fn check_continuation(
+    longer: &ogeom_geom::BSplineSurface,
+    (along_u, at_end): (bool, bool),
+    side: f64,
+    neutral: Plane,
+    start: f64,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    const STEPS: usize = 64;
+    let ((la, lb), (ma, mb)) = longer.domain();
+    let far = match (along_u, at_end) {
+        (true, false) => la,
+        (true, true) => lb,
+        (false, false) => ma,
+        (false, true) => mb,
+    };
+    let refuse = |what: &str| -> OgeomResult<()> {
+        ogeom_bail!(
+            Construction,
+            "the drafted patch's continuation {what} before it reaches the \
+             neutral plane; there is no hinge to turn about"
+        )
+    };
+    let step_at = |j: usize| {
+        #[allow(clippy::cast_precision_loss)]
+        let f = j as f64 / STEPS as f64;
+        side + (far - side) * f
+    };
+    let station = |k: usize| {
+        #[allow(clippy::cast_precision_loss)]
+        let f = k as f64 / SIDE_STATIONS as f64;
+        if along_u {
+            ma + (mb - ma) * f
+        } else {
+            la + (lb - la) * f
+        }
+    };
+    // The point, normal, run along the side and run across it at `c`
+    // across the side, on the station `along`.
+    let read = |along: f64,
+                c: f64|
+     -> Option<(
+        Point,
+        ogeom_math::Vector,
+        ogeom_math::Vector,
+        ogeom_math::Vector,
+    )> {
+        let (u, v) = if along_u { (c, along) } else { (along, c) };
+        let p = longer.point_at(u, v, tol).ok()?;
+        let (du, dv) = longer.d1_at(u, v, tol).ok()?;
+        let normal = longer.normal_at(u, v, tol).ok()?.vector();
+        let finite = [p.x, p.y, p.z].iter().all(|x| x.is_finite());
+        finite.then_some(if along_u {
+            (p, normal, dv, du)
+        } else {
+            (p, normal, du, dv)
+        })
+    };
+    // The walk: each station's run lengths at the steps up to where it
+    // crosses the plane, and how far across the walk went over all.
+    let mut walks: Vec<(f64, f64, Vec<f64>)> = Vec::with_capacity(SIDE_STATIONS + 1);
+    let mut reached = side;
+    for k in 0..=SIDE_STATIONS {
+        let along = station(k);
+        let Some((_, normal0, run0, across0)) = read(along, side) else {
+            return refuse("cannot be evaluated");
+        };
+        let pinch = run0.magnitude() * 1e-3;
+        let mut runs = vec![run0.magnitude()];
+        for j in 1..=STEPS {
+            let Some((p, normal, run, across)) = read(along, step_at(j)) else {
+                return refuse("cannot be evaluated (a weight passes through naught)");
+            };
+            runs.push(run.magnitude());
+            if run.magnitude() <= pinch {
+                return refuse("pinches to a point");
+            }
+            if normal.dot(normal0) <= 0.0 {
+                return refuse("turns over");
+            }
+            if across.dot(across0) <= 0.0 {
+                return refuse("folds back");
+            }
+            if neutral.signed_distance_to(p) * start <= 0.0 {
+                break;
+            }
+        }
+        let last = step_at(runs.len() - 1);
+        reached = if far > side {
+            reached.max(last)
+        } else {
+            reached.min(last)
+        };
+        walks.push((along, pinch, runs));
+    }
+    let Some(bound) = turn_bound(longer, along_u, (side, reached)) else {
+        return refuse("cannot be evaluated (a weight passes through naught)");
+    };
+    // Between the steps: every interval walked, the side's own included,
+    // cleared of a pinch by how fast the run can shrink.
+    for (along, pinch, runs) in &walks {
+        let run_length =
+            |c: f64| read(*along, c).map_or(f64::INFINITY, |(_, _, run, _)| run.magnitude());
+        let floor = pinch.max(tol.confusion());
+        for j in 0..runs.len() - 1 {
+            match clear_of_pinch(
+                (step_at(j), runs[j]),
+                (step_at(j + 1), runs[j + 1]),
+                bound,
+                floor,
+                &run_length,
+            ) {
+                Some(true) => {}
+                Some(false) => return refuse("pinches to a point"),
+                None => return refuse("cannot be bounded clear of a pinch"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the run's length `run` stays above `floor` over `[a, b]`,
+/// given its values at the ends and `bound`, a bound on how fast it
+/// changes: it can fall no lower than
+/// `(run(a) + run(b) - bound (b - a)) / 2` between them. Where that does
+/// not clear the floor the interval is halved, down to a millionth of
+/// it; an interval still not cleared holds a pinch (`Some(false)`). After
+/// [`PINCH_READINGS`] readings without a verdict the bound is too loose
+/// to decide, and the answer is `None`.
+fn clear_of_pinch(
+    (a, ra): (f64, f64),
+    (b, rb): (f64, f64),
+    bound: f64,
+    floor: f64,
+    run: &impl Fn(f64) -> f64,
+) -> Option<bool> {
+    let mut pending = vec![(a, ra, b, rb)];
+    let least_width = (b - a).abs() * 1e-6;
+    let mut readings = 0;
+    while let Some((a, ra, b, rb)) = pending.pop() {
+        if ra <= floor || rb <= floor {
+            return Some(false);
+        }
+        let width = (b - a).abs();
+        if 0.5 * (ra + rb - bound * width) > floor {
+            continue;
+        }
+        if width <= least_width {
+            return Some(false);
+        }
+        readings += 1;
+        if readings > PINCH_READINGS {
+            return None;
+        }
+        let m = 0.5 * (a + b);
+        let rm = run(m);
+        pending.push((a, ra, m, rm));
+        pending.push((m, rm, b, rb));
+    }
+    Some(true)
+}
+
+/// How many readings one step of the walk may take to clear itself of a
+/// pinch before the continuation is refused as undecided.
+const PINCH_READINGS: usize = 4096;
+
+/// A bound on the patch's mixed second derivative over the stretch
+/// `(from, to)` of its across parameter (its `u` where `along_u`, else
+/// its `v`), every along parameter included, read from the homogeneous
+/// control net of the rows whose basis reaches into the stretch; `None`
+/// where a weight among them is not positive.
+///
+/// The patch is `S = A / w`, `A` the weighted points and `w` the weight,
+/// each a spline whose derivatives' control points are the net's
+/// differences, so each derivative is bounded by its largest such
+/// difference. With every weight of those rows positive, `w` is at least
+/// their least and `S` lies in the hull of their points, and from
+/// `A = w S` (all about the rows' centroid `c`, `A` being `w (S - c)`):
+/// `|S_u| <= (|A_u| + |w_u| |S|) / w`, the same across, and
+/// `|S_uv| <= (|A_uv| + |w_uv| |S| + |w_u| |S_v| + |w_v| |S_u|) / w`.
+fn turn_bound(
+    patch: &ogeom_geom::BSplineSurface,
+    along_u: bool,
+    (from, to): (f64, f64),
+) -> Option<f64> {
+    let (lo, hi) = (from.min(to), from.max(to));
+    let grid = patch.grid();
+    let (us, vs) = (patch.u_knots(), patch.v_knots());
+    let (p, q) = (us.degree(), vs.degree());
+    let (ku, kv) = (us.knots(), vs.knots());
+    let (n, m) = (grid.u_count(), grid.v_count());
+    // The rows across whose basis reaches into the stretch.
+    let (kc, dc) = if along_u { (ku, p) } else { (kv, q) };
+    let reaches = |j: usize| kc[j] <= hi && kc[j + dc + 1] >= lo;
+    let kept = |i: usize, j: usize| reaches(if along_u { i } else { j });
+    let mut least_weight = f64::INFINITY;
+    let mut sum = ogeom_math::Vector::new(0.0, 0.0, 0.0);
+    let mut count = 0.0;
+    for i in 0..n {
+        for j in 0..m {
+            if !kept(i, j) {
+                continue;
+            }
+            let w = grid.get(i, j)?;
+            if w.weight <= 0.0 {
+                return None;
+            }
+            least_weight = least_weight.min(w.weight);
+            sum += w.point() - Point::ORIGIN;
+            count += 1.0;
+        }
+    }
+    if !least_weight.is_finite() {
+        return Some(0.0);
+    }
+    // Measured from the rows' centroid, so the bound does not grow with
+    // the patch's distance from the origin: `A - w c = w (S - c)`.
+    let centre = sum / count;
+    let mut farthest: f64 = 0.0;
+    for i in 0..n {
+        for j in 0..m {
+            if kept(i, j) {
+                let w = grid.get(i, j)?;
+                farthest = farthest.max((w.point() - Point::ORIGIN - centre).magnitude());
+            }
+        }
+    }
+    // A homogeneous control point split into its weighted point, about
+    // the centroid, and its weight.
+    let h = |i: usize, j: usize| -> Option<(ogeom_math::Vector, f64)> {
+        let w = grid.get(i, j)?;
+        Some((w.scaled - Point::ORIGIN - centre * w.weight, w.weight))
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let (pf, qf) = (p as f64, q as f64);
+    // Largest first differences along u and v, and mixed, of A and w.
+    let (mut a_u, mut w_u, mut a_v, mut w_v, mut a_uv, mut w_uv) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for i in 0..n {
+        for j in 0..m {
+            if i + 1 < n && p > 0 && kept(i, j) && kept(i + 1, j) {
+                let du = ku[i + p + 1] - ku[i + 1];
+                if du > 0.0 {
+                    let ((a1, w1), (a0, w0)) = (h(i + 1, j)?, h(i, j)?);
+                    a_u = a_u.max(pf * (a1 - a0).magnitude() / du);
+                    w_u = w_u.max(pf * (w1 - w0).abs() / du);
+                }
+            }
+            if j + 1 < m && q > 0 && kept(i, j) && kept(i, j + 1) {
+                let dv = kv[j + q + 1] - kv[j + 1];
+                if dv > 0.0 {
+                    let ((a1, w1), (a0, w0)) = (h(i, j + 1)?, h(i, j)?);
+                    a_v = a_v.max(qf * (a1 - a0).magnitude() / dv);
+                    w_v = w_v.max(qf * (w1 - w0).abs() / dv);
+                }
+            }
+            if i + 1 < n
+                && j + 1 < m
+                && p > 0
+                && q > 0
+                && kept(i, j)
+                && kept(i + 1, j + 1)
+                && kept(i + 1, j)
+                && kept(i, j + 1)
+            {
+                let du = ku[i + p + 1] - ku[i + 1];
+                let dv = kv[j + q + 1] - kv[j + 1];
+                if du > 0.0 && dv > 0.0 {
+                    let (a11, w11) = h(i + 1, j + 1)?;
+                    let (a10, w10) = h(i + 1, j)?;
+                    let (a01, w01) = h(i, j + 1)?;
+                    let (a00, w00) = h(i, j)?;
+                    let scale = pf * qf / (du * dv);
+                    a_uv = a_uv.max(scale * ((a11 - a10) - (a01 - a00)).magnitude());
+                    w_uv = w_uv.max(scale * ((w11 - w10) - (w01 - w00)).abs());
+                }
+            }
+        }
+    }
+    let s_u = (a_u + w_u * farthest) / least_weight;
+    let s_v = (a_v + w_v * farthest) / least_weight;
+    Some((a_uv + w_uv * farthest + w_u * s_v + w_v * s_u) / least_weight)
 }
 
 /// The segments a plane cuts from a face's mesh, one per triangle it
@@ -870,13 +1340,14 @@ fn general_draft(
     // The surface the hinge is read on: the face's own, or where the face
     // misses the plane, the same surface run on to meet it.
     let reached;
-    let surface: &SurfaceGeometry = if beyond {
+    let continued;
+    let mut surface: &SurfaceGeometry = if beyond {
         reached = reaching(surface, neutral, tol)?;
         &reached
     } else {
         surface
     };
-    if beyond {
+    let crossing_whole = |surface: &SurfaceGeometry| -> OgeomResult<Vec<_>> {
         let mut scratch = Model::new();
         let whole = ogeom_algo::make_natural_face(&mut scratch, surface.clone())?.shape;
         let whole_mesh = ogeom_mesh::triangulate_face(
@@ -889,7 +1360,18 @@ fn general_draft(
             },
             tol,
         )?;
-        segments = crossing_segments(&whole_mesh, neutral, on);
+        Ok(crossing_segments(&whole_mesh, neutral, on))
+    };
+    if beyond {
+        segments = crossing_whole(surface)?;
+        // A patch whose whole window misses the plane is continued to it.
+        if segments.is_empty()
+            && let SurfaceGeometry::BSpline(patch) = surface
+        {
+            continued = patch_reaching(patch, neutral, tol)?;
+            surface = &continued;
+            segments = crossing_whole(surface)?;
+        }
     }
     if segments.is_empty() {
         ogeom_bail!(
@@ -1550,4 +2032,176 @@ fn meet(a: Plane, b: Plane, along: Vector, tol: Tolerances) -> OgeomResult<Point
             + rows[2].cross(rows[0]) * rhs[1]
             + rows[0].cross(rows[1]) * rhs[2])
             / det)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+
+    use super::*;
+    use ogeom_math::{ControlGrid, Direction, KnotVector, Weighted};
+
+    /// A sheet 100 wide along `x`, its rows at `z = 0` (weight 1) and
+    /// `z = 10` (weight 2) for `v` 0 and 1, run on linearly in its
+    /// homogeneous coordinates back to `v = -3`: there `z` is
+    /// `20 v / (1 + v)`, its weight `1 + v` passing through naught at
+    /// `v = -1`, where `z` runs off to minus infinity. The plane at
+    /// `z = -1000` is met at `v = -0.98`, a step from the pole: what the
+    /// walk reads as a crossing is the sheet torn open there.
+    #[test]
+    fn a_continuation_whose_weight_passes_through_naught_is_refused_by_name() {
+        let tol = Tolerances::millimetres();
+        let at = |x: f64, z: f64, w: f64| Weighted {
+            scaled: Point::new(x * w, 0.0, z * w),
+            weight: w,
+        };
+        let mut points = Vec::new();
+        for x in [0.0, 100.0] {
+            points.extend([at(x, 30.0, -2.0), at(x, 0.0, 1.0), at(x, 10.0, 2.0)]);
+        }
+        let patch = ogeom_geom::BSplineSurface::rational(
+            KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap(),
+            KnotVector::new(vec![-3.0, -3.0, 0.0, 1.0, 1.0], 1).unwrap(),
+            ControlGrid::new(points, 2, 3).unwrap(),
+        )
+        .unwrap();
+        let neutral = Plane::through(Point::new(0.0, 0.0, -1000.0), Direction::Z);
+        let err = check_continuation(&patch, (false, false), 0.0, neutral, 1.0, tol)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("weight passes through naught"), "{err}");
+    }
+
+    /// A flat Bezier sheet, `x = (w - 1/2) 100 (s - 1.05)^2`, `z = 300 s`,
+    /// run on past its side `s = 1` towards the plane `z = 1800`: its rows
+    /// close to a point at `s = 1.05`, `z = 315`, nearer the side than half
+    /// a step of the walk, and open again.
+    #[test]
+    fn a_pinch_just_past_the_side_is_refused_by_name() {
+        let tol = Tolerances::millimetres();
+        let (b, z) = ([110.25, 5.25, 0.25], [0.0, 150.0, 300.0]);
+        let mut points = Vec::new();
+        for w in [0.0, 1.0] {
+            for k in 0..3 {
+                points.push(Weighted {
+                    scaled: Point::new((w - 0.5) * b[k], 0.0, z[k]),
+                    weight: 1.0,
+                });
+            }
+        }
+        let patch = ogeom_geom::BSplineSurface::rational(
+            KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap(),
+            KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+            ControlGrid::new(points, 2, 3).unwrap(),
+        )
+        .unwrap();
+        let neutral = Plane::through(Point::new(0.0, 0.0, 1800.0), Direction::Z);
+        let err = patch_reaching(&patch, neutral, tol)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pinches to a point"), "{err}");
+    }
+
+    /// A rational quarter turn swept along a parabola, its weights varying
+    /// both ways: the mixed derivative, read by differences of the first
+    /// derivatives at a grid of points, never exceeds the bound read from
+    /// its net.
+    #[test]
+    fn the_turn_bound_holds_a_rational_patchs_mixed_derivative() {
+        use ogeom_geom::Surface as _;
+        let tol = Tolerances::millimetres();
+        let r = core::f64::consts::FRAC_1_SQRT_2;
+        let mut points = Vec::new();
+        for (k, (x, y, w)) in [(1.0, 0.0, 1.0), (1.0, 1.0, r), (0.0, 1.0, 1.0)]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, z) in [0.0, 3.0, 4.0].into_iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let lean = (k * j) as f64 * 0.7;
+                let weight = w * [1.0, 1.6, 0.8][j];
+                points.push(Weighted {
+                    scaled: Point::new((x + lean) * weight, y * weight, z * weight),
+                    weight,
+                });
+            }
+        }
+        let patch = ogeom_geom::BSplineSurface::rational(
+            KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+            KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+            ControlGrid::new(points, 3, 3).unwrap(),
+        )
+        .unwrap();
+        let bound = turn_bound(&patch, false, (0.0, 1.0)).unwrap();
+        let h = 1e-6;
+        let mut most: f64 = 0.0;
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let (u, v) = (f64::from(i) / 20.0, f64::from(j) / 20.0);
+                let v1 = if v + h <= 1.0 { v + h } else { v - h };
+                let (du0, _) = patch.d1_at(u, v, tol).unwrap();
+                let (du1, _) = patch.d1_at(u, v1, tol).unwrap();
+                most = most.max((du1 - du0).magnitude() / h);
+            }
+        }
+        assert!(
+            most <= bound,
+            "mixed derivative {most} past the bound {bound}"
+        );
+    }
+
+    /// A flat rational sheet, linear across `w` and rational quadratic
+    /// along `c` over two spans, its last span's weight
+    /// `W = 1 + 1.8 c (c - 1)`: run on past `c = 1` its rows' width
+    /// `(c - 1.5)^2 / W` closes to naught at `c = 1.5`, `z = 57.4`, short
+    /// of the plane at `z = 99.99`, and opens again, every step of the
+    /// walk reading it clear. The bound read from the homogeneous net
+    /// finds it.
+    #[test]
+    fn a_rational_sheet_pinching_between_steps_is_refused_by_name() {
+        let tol = Tolerances::millimetres();
+        let rows = [
+            (1.125, -10000.0, 1.0),
+            (1.125, -10000.0, 1.0),
+            (1.125, 0.0, 1.0),
+            (3.75, -900.0, 0.1),
+            (0.125, 0.0, 1.0),
+        ];
+        let mut points = Vec::new();
+        for side in [-1.0, 1.0] {
+            for (half, z, w) in rows {
+                points.push(Weighted {
+                    scaled: Point::new(side * half * w, 0.0, z * w),
+                    weight: w,
+                });
+            }
+        }
+        let patch = ogeom_geom::BSplineSurface::rational(
+            KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap(),
+            KnotVector::new(vec![-1.0, -1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+            ControlGrid::new(points, 2, 5).unwrap(),
+        )
+        .unwrap();
+        let neutral = Plane::through(Point::new(0.0, 0.0, 99.99), Direction::Z);
+        let err = patch_reaching(&patch, neutral, tol)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pinches to a point"), "{err}");
+    }
+
+    #[test]
+    fn a_pinch_between_two_clear_readings_is_found() {
+        // |t - 0.3| reads 0.3 and 0.7 at the ends, and naught between.
+        let run = |t: f64| (t - 0.3).abs();
+        assert_eq!(
+            clear_of_pinch((0.0, 0.3), (1.0, 0.7), 1.0, 1e-9, &run),
+            Some(false)
+        );
+        // Kept above 0.1 everywhere, it is cleared.
+        let run = |t: f64| (t - 0.3).abs() + 0.1;
+        assert_eq!(
+            clear_of_pinch((0.0, 0.4), (1.0, 0.8), 1.0, 1e-9, &run),
+            Some(true)
+        );
+    }
 }

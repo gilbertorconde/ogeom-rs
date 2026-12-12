@@ -2923,9 +2923,20 @@ read off the face's own mesh and corrected onto the surface. A face the \
 neutral plane does not reach turns about where its own surface, run on \
 beyond the face, meets the plane: the planes' line, the neutral circle, \
 the ruling's closed-form height, a drum's or cone's rulings run on to the \
-plane, or a patch's crossing within its own extent; a patch that stops \
-short of the plane has no extension to carry the hinge and is refused by \
-name. A draft whose turned rulings cross inside the drafted window (a \
+plane, or a patch's crossing within its own extent, or past it: a \
+B-spline patch that stops short of the plane is continued past its side \
+facing the plane as the polynomial of its last span (a ruled or \
+polynomial patch continues as itself) until it crosses, a patch no side \
+of which heads towards the plane being refused by name, as is one that \
+would run more than ten times the patch's size to reach it, or whose \
+continuation pinches, turns over, folds back or cannot be evaluated \
+before it reaches the plane. A pinch is ruled out over every interval \
+walked, the first from the side included, by a bound on how fast the \
+width can shrink read from the homogeneous control net of the rows \
+walked (exact for rational patches as for polynomial ones), each \
+interval halved until the bound clears it or the pinch is found; a \
+control weight in those rows that is not positive is refused by name. \
+A draft whose turned rulings cross inside the drafted window (a \
 profile curled tighter than the draft's reach) is refused by name, as is \
 a face the neutral plane crosses in two runs: a region beside both would \
 turn about two hinges, and the face would split where the two turned \
@@ -2941,6 +2952,12 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/chain.rs::a_wall_of_a_rounded_box_reaches_its_walls_and_rounds_and_nothing_else",
     "crates/ogeom-offset/tests/offset/draft.rs",
     "crates/ogeom-offset/tests/offset/draft.rs::walls_below_an_oblique_neutral_turn_about_their_surfaces_crossing",
+    "crates/ogeom-offset/tests/offset/draft.rs::a_skinned_drum_below_the_neutral_plane_drafts_about_its_continuation",
+    "crates/ogeom-offset/tests/offset/draft.rs::a_skinned_drum_above_the_neutral_plane_drafts_about_its_continuation",
+    "crates/ogeom-offset/tests/offset/draft.rs::a_skinned_cone_short_of_the_neutral_plane_drafts_about_its_continuation",
+    "crates/ogeom-offset/tests/offset/draft.rs::a_skinned_barrel_drafts_about_its_curved_continuation",
+    "crates/ogeom-offset/tests/offset/draft.rs::a_continuation_that_pinches_before_the_neutral_plane_is_refused_by_name",
+    "crates/ogeom-offset/tests/offset/draft.rs::a_continuation_that_touches_its_axis_between_steps_is_refused_by_name",
 ]
 
 [[capability]]
