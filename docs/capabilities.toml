@@ -2841,7 +2841,8 @@ in the face's tangent plane, away from the face's material at the first \
 section and into it at the last; exact where that direction is an affine \
 image of the section (a plane, cylinder, cone, sphere or torus met along \
 a circle or line), elsewhere the sections are refined until the skin's \
-slope holds the face's tangent plane within a microradian. At a corner \
+slope holds the face's tangent plane within a microradian at the Greville \
+and quarter-span points it checks (sampled, not bounded, between them). At a corner \
 of the section both edges take one slope, the mitre of their two \
 directions, and each edge blends from its corner slopes to its own \
 square slope, so adjacent walls meet along one corner curve, inside \
@@ -2850,8 +2851,10 @@ is not possible); the lean is blended by arc length along the edge, so \
 an edge's pace does not bend its wall. A corner sharper than about 11.5 \
 degrees, whose mitre would run past ten times the slope, is refused by \
 name, as is a wall that would run backwards across itself (an edge \
-collapsing between inward corners) or a skin passing through itself \
-(walls colliding across a narrow slot). A section off \
+collapsing between inward corners; certified per patch from Bernstein \
+coefficients) or a skin passing through itself (walls colliding across \
+a narrow slot; found on a mesh whose chord follows the tolerance and the \
+lean, above a half-degree crossing angle). A section off \
 its face or not on its boundary is refused by name. Curvature (G2) to a \
 face is not offered. Closed and guided lofts take no end conditions. \
 The ruled loft takes two closed wire sections (coaxial \

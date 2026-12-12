@@ -12,11 +12,15 @@
 use ogeom_algo::{Built, Containment, History, classify_on_face};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{
-    BSplineCurve, BSplineSurface, Curve, Curve3d as _, Surface as _, project_on_surface,
+    BSplineCurve, BSplineSurface, Curve, Curve3d as _, Surface as _, Transformable as _,
+    TrimmedCurve, project_on_surface,
 };
+use ogeom_intersect::{CurveCurveOptions, intersect_curves};
 use ogeom_math::{KnotVector, Point, Vector, Weighted};
 use ogeom_mesh::Deflection;
-use ogeom_topo::{Model, NodeData, Shape, ShapeType};
+use ogeom_topo::{Model, NodeData, Shape, ShapeType, explore_unique};
+
+use crate::sweep::spine_curve_of;
 
 use super::{
     Section, combined, interpolated, inverted, make_loft_surface, matched_sections, section_chord,
@@ -125,8 +129,18 @@ pub fn make_loft_surface_with_ends(
 /// affine image of the section's points (a plane, cylinder, cone, sphere
 /// or torus met along one of its circles or lines) the skin holds it
 /// exactly; elsewhere the sections are refined, knots inserted at their
-/// spans' middles, until the skin's derivative there lies in the face's
-/// tangent plane within a microradian.
+/// spans' middles, until the skin's derivative lies in the face's tangent
+/// plane within a microradian at the Greville points and at each span's
+/// quarter points. Between those points the angle is sampled, not bounded.
+///
+/// The skin is certified not to fold back over a section: across each
+/// patch the dot of its along-section derivative with the free skin's is
+/// a polynomial whose Bernstein coefficients are all made positive by
+/// subdivision, or the loft is refused. Walls that collide without folding
+/// are found by meshing the skin with a chord tied to the tolerance and to
+/// the lean, and testing its triangles against each other; crossings at
+/// angles under about half a degree (a sine under 1e-2) are below that
+/// test's floor.
 ///
 /// # Errors
 ///
@@ -134,10 +148,12 @@ pub fn make_loft_surface_with_ends(
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, if a tangent end's face is not a face, if the section strays
 /// from the face, if the face does not border the section, if the
-/// skin cannot be held to the face's tangent plane within a microradian,
-/// if a wall runs backwards across itself (an edge collapsing as the
-/// walls beside it lean in over it) or if the skin passes through itself
-/// (walls colliding across a slot or notch narrower than they lean in).
+/// skin cannot be held to the face's tangent plane within a microradian
+/// at its checked points, if a wall runs backwards across itself (an edge
+/// collapsing as the walls beside it lean in over it), if a patch cannot
+/// be shown not to fold after eight subdivisions, or if the skin passes
+/// through itself (walls colliding across a slot or notch narrower than
+/// they lean in).
 pub fn make_loft_surface_with_contacts(
     model: &mut Model,
     sections: &[Shape],
@@ -169,6 +185,13 @@ pub fn make_loft_surface_with_contacts(
     let count = read[0].edges.len();
     let tangent =
         matches!(start, LoftContact::Tangent { .. }) || matches!(end, LoftContact::Tangent { .. });
+    start_face.borders(model, &read[0], &exact_curves(model, &read[0], tol)?, tol)?;
+    end_face.borders(
+        model,
+        &read[n - 1],
+        &exact_curves(model, &read[n - 1], tol)?,
+        tol,
+    )?;
     let start_corners = start_face.corners(model, &read[0], tol)?;
     let end_corners = end_face.corners(model, &read[n - 1], tol)?;
     let mut surfaces = Vec::with_capacity(count);
@@ -208,16 +231,50 @@ pub fn make_loft_surface_with_contacts(
             tol,
         )?;
         let u_knots = read[0].edges[e].curve.knots();
-        let skin = surface_of(u_knots, v_knots, &net, tol)?;
+        let skin = surface_of(u_knots, v_knots.clone(), &net, tol)?;
         if tangent {
             let (free_knots, free_net) = interpolated(&rows, &params, tol)?;
-            let free = surface_of(u_knots, free_knots, &free_net, tol)?;
-            runs_forward(&skin, &free, e, tol)?;
+            let free = surface_of(u_knots, free_knots.clone(), &free_net, tol)?;
+            runs_forward(
+                Skin {
+                    surface: &skin,
+                    u: u_knots,
+                    v: &v_knots,
+                    net: &net,
+                },
+                Skin {
+                    surface: &free,
+                    u: u_knots,
+                    v: &free_knots,
+                    net: &free_net,
+                },
+                e,
+                tol,
+            )?;
         }
         surfaces.push(vec![skin]);
     }
     let shape = sheet(model, &read, &surfaces, &[(0, n - 1)], false, false, tol)?;
-    if tangent && let Some(crossing) = ogeom_algo::self_crossings(model, &shape, tol)?.first() {
+    // Walls that collide without folding (two walls leaning towards each
+    // other across a gap) are found where their meshes cross, drawn at a
+    // thousandth of the slope's length: crossings deeper than that.
+    let lean = [&start_face, &end_face]
+        .iter()
+        .map(|c| match c {
+            Contact::Tangent { scale, .. } => *scale,
+            _ => 0.0,
+        })
+        .fold(0.0, f64::max);
+    let drawn = Deflection {
+        chord: (1e-3 * lean)
+            .min(Deflection::for_tolerances(tol).chord)
+            .max(100.0 * tol.confusion()),
+        angular: 0.1,
+        ..Deflection::for_tolerances(tol)
+    };
+    if tangent
+        && let Some(crossing) = ogeom_algo::self_crossings_at(model, &shape, drawn, tol)?.first()
+    {
         ogeom_bail!(
             Construction,
             "the loft's skin, held tangent to its end face, passes through itself at {:?}: \
@@ -233,53 +290,173 @@ pub fn make_loft_surface_with_contacts(
     Ok(Built { shape, history })
 }
 
+/// A skin as [`runs_forward`] reads it: the surface and the net it was
+/// built from, rows across the sections.
+#[derive(Clone, Copy)]
+struct Skin<'a> {
+    surface: &'a BSplineSurface,
+    u: &'a KnotVector,
+    v: &'a KnotVector,
+    net: &'a [Vec<Weighted<Point>>],
+}
+
+impl Skin<'_> {
+    /// The skin's weight at `(u, v)`.
+    fn weight(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<f64> {
+        let (su, sv) = (self.u.span(u, tol)?, self.v.span(v, tol)?);
+        let (p, q) = (self.u.degree(), self.v.degree());
+        let mut w = 0.0;
+        for (bv, j) in self.v.basis(sv, v).iter().zip(sv - q..=sv) {
+            for (bu, i) in self.u.basis(su, u).iter().zip(su - p..=su) {
+                w += bu * bv * self.net[j][i].weight;
+            }
+        }
+        Ok(w)
+    }
+}
+
+/// How many times [`runs_forward`] quarters a patch it cannot certify
+/// before it refuses the loft as uncertified.
+const FOLD_DEPTH: usize = 8;
+
 /// Refuse a tangent end's wall where a slice of it, a curve across the
 /// wall at one height, runs backwards: against the way the same slice of
 /// the skin without end conditions runs. That is the wall folding over
 /// itself, an edge between two inward corners collapsing as its
-/// neighbours lean in over it. Read on a grid of eight points to every
-/// span each way, both ends' own sections left out, where the skins
-/// agree.
-fn runs_forward(
-    skin: &BSplineSurface,
-    free: &BSplineSurface,
-    edge: usize,
-    tol: Tolerances,
-) -> OgeomResult<()> {
-    let ((_, _), (v0, v1)) = skin.domain();
+/// neighbours lean in over it.
+///
+/// The check is a proof, not a sampling. With `S` the skin, `F` the free
+/// skin and `w`, `f` their weights, `w^2 f^2 (S_u . F_u)` is a polynomial
+/// on each patch between the two skins' knots, of degree at most
+/// `4p - 2` along and `2(q_S + q_F)` across. It is read at that many
+/// points each way and restated in Bernstein form; every coefficient
+/// positive proves the slices run forward over the patch, a value at a
+/// read point not positive is a fold, refused by name, and a patch with
+/// neither is quartered and read again, [`FOLD_DEPTH`] times at most
+/// before the loft is refused as one whose walls cannot be shown not to
+/// fold.
+fn runs_forward(skin: Skin<'_>, free: Skin<'_>, edge: usize, tol: Tolerances) -> OgeomResult<()> {
     let distinct = |values: &[f64]| {
         let mut out: Vec<f64> = values.to_vec();
         out.dedup_by(|a, b| (*a - *b).abs() <= 0.0);
         out
     };
-    let us = distinct(skin.u_knots().knots());
-    let vs = distinct(skin.v_knots().knots());
-    for pair in us.windows(2) {
-        for i in 0..8 {
-            let u = pair[0] + (pair[1] - pair[0]) * (f64::from(i) + 0.5) / 8.0;
-            for rows in vs.windows(2) {
-                for j in 0..=8 {
-                    let v = rows[0] + (rows[1] - rows[0]) * f64::from(j) / 8.0;
-                    if v <= v0 || v >= v1 {
-                        continue;
-                    }
-                    let along = skin.d1_at(u, v, tol)?.0;
-                    let own = free.d1_at(u, v, tol)?.0;
-                    if along.dot(own) <= 0.0 {
-                        ogeom_bail!(
-                            Construction,
-                            "the loft's wall on section edge {edge}, held tangent to its end \
-                             face, runs backwards across itself at {:?}: its edge collapses \
-                             as the walls beside it lean in over it; lower the magnitude or \
-                             lengthen the edge",
-                            skin.point_at(u, v, tol)?
-                        );
+    let us = distinct(skin.u.knots());
+    let mut vs = distinct(skin.v.knots());
+    vs.extend(distinct(free.v.knots()));
+    vs.sort_by(f64::total_cmp);
+    vs.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
+    let p = skin.u.degree();
+    let along = 4 * p.max(1) - 2;
+    let across = 2 * (skin.v.degree() + free.v.degree());
+    let nodes = |d: usize| -> Vec<f64> {
+        #[allow(clippy::cast_precision_loss)]
+        (0..=d)
+            .map(|k| 0.5 * (1.0 - (core::f64::consts::PI * k as f64 / d as f64).cos()))
+            .collect()
+    };
+    let (nu, nv) = (nodes(along), nodes(across));
+    let to_bernstein = |at: &[f64]| -> OgeomResult<Vec<Vec<f64>>> {
+        let d = at.len() - 1;
+        let matrix = at
+            .iter()
+            .map(|&x| (0..=d).map(|j| bernstein(d, j, x)).collect())
+            .collect();
+        inverted(matrix)
+    };
+    let (mu, mv) = (to_bernstein(&nu)?, to_bernstein(&nv)?);
+    let value = |u: f64, v: f64| -> OgeomResult<f64> {
+        let a = skin.surface.d1_at(u, v, tol)?.0;
+        let b = free.surface.d1_at(u, v, tol)?.0;
+        let (ws, wf) = (skin.weight(u, v, tol)?, free.weight(u, v, tol)?);
+        Ok(ws * ws * wf * wf * a.dot(b))
+    };
+    let mut patches: Vec<Patch> = Vec::new();
+    for pu in us.windows(2) {
+        for pv in vs.windows(2) {
+            if pu[1] > pu[0] && pv[1] > pv[0] {
+                patches.push(((pu[0], pu[1]), (pv[0], pv[1]), 0));
+            }
+        }
+    }
+    while let Some(((u0, u1), (v0, v1), depth)) = patches.pop() {
+        let mut read = vec![vec![0.0; nv.len()]; nu.len()];
+        for (k, x) in nu.iter().enumerate() {
+            for (l, y) in nv.iter().enumerate() {
+                let (u, v) = (u0 + (u1 - u0) * x, v0 + (v1 - v0) * y);
+                let g = value(u, v)?;
+                if g <= 0.0 {
+                    ogeom_bail!(
+                        Construction,
+                        "the loft's wall on section edge {edge}, held tangent to its end \
+                         face, runs backwards across itself at {:?}: its edge collapses as \
+                         the walls beside it lean in over it; lower the magnitude or \
+                         lengthen the edge",
+                        skin.surface.point_at(u, v, tol)?
+                    );
+                }
+                read[k][l] = g;
+            }
+        }
+        // The Bernstein coefficients: the inverse collocation each way.
+        let mut certified = true;
+        'rows: for along in &mu {
+            for across in &mv {
+                let mut c = 0.0;
+                for (k, row) in read.iter().enumerate() {
+                    for (l, g) in row.iter().enumerate() {
+                        c += along[k] * across[l] * g;
                     }
                 }
+                if c <= 0.0 {
+                    certified = false;
+                    break 'rows;
+                }
+            }
+        }
+        if certified {
+            continue;
+        }
+        if depth == FOLD_DEPTH {
+            ogeom_bail!(
+                Construction,
+                "the loft's wall on section edge {edge}, held tangent to its end face, cannot \
+                 be shown not to fold near {:?}: its slices come within rounding of running \
+                 backwards",
+                skin.surface
+                    .point_at(0.5 * (u0 + u1), 0.5 * (v0 + v1), tol)?
+            );
+        }
+        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        for su in [(u0, um), (um, u1)] {
+            for sv in [(v0, vm), (vm, v1)] {
+                patches.push((su, sv, depth + 1));
             }
         }
     }
     Ok(())
+}
+
+/// A patch [`runs_forward`] reads: its `u` and `v` ranges and how many
+/// times it has been quartered.
+type Patch = ((f64, f64), (f64, f64), usize);
+
+/// A section edge's exact curve, placed, with its range.
+type Exact = (Curve, (f64, f64));
+
+/// The Bernstein polynomial `B_j^d` at `x`.
+fn bernstein(d: usize, j: usize, x: f64) -> f64 {
+    let mut choose = 1.0;
+    for i in 0..j {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            choose = choose * (d - i) as f64 / (i + 1) as f64;
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    {
+        choose * x.powi(j as i32) * (1.0 - x).powi((d - j) as i32)
+    }
 }
 
 /// How far, in radians, a tangent end's skin may lean off its face's
@@ -368,6 +545,117 @@ impl Contact {
                 }
             }
         })
+    }
+
+    /// Refuse by name a tangent end whose face does not border every
+    /// edge of `section` along its whole length, on one side. An edge that
+    /// is one of the face's own edges borders it. Any other is matched,
+    /// stretch by stretch, against the face's boundary edges by the
+    /// curve-overlap finder, on its exact curve where `exact` gives one
+    /// (the finder matches lines and conics on one support exactly) and on
+    /// its B-spline otherwise, and the stretches must cover it end to end.
+    /// The face's material is then read on each stretch, and all must find
+    /// it on the side the edge's middle does. No condition for other ends.
+    fn borders(
+        &self,
+        model: &Model,
+        section: &Section,
+        exact: &[Option<Exact>],
+        tol: Tolerances,
+    ) -> OgeomResult<()> {
+        let Self::Tangent { face, which, .. } = self else {
+            return Ok(());
+        };
+        let reader = FaceReader::of(model, face, which)?;
+        let bounding = explore_unique(model, face, ShapeType::Edge)?;
+        let mut placed = Vec::with_capacity(bounding.len());
+        for edge in &bounding {
+            let (curve, range) = spine_curve_of(model, edge)?;
+            let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+            if range.1 - range.0 > tol.parametric() {
+                placed.push(trimmed(curve, range, tol)?);
+            }
+        }
+        let reach = tol.confusion().max(reader.reach);
+        let options = CurveCurveOptions {
+            gap: reach,
+            ..CurveCurveOptions::for_tolerances(tol)
+        };
+        for (e, piece) in section.edges.iter().enumerate() {
+            let spline = &piece.curve;
+            if let Some(own) = &piece.edge
+                && bounding.iter().any(|b| b.node() == own.node())
+            {
+                continue;
+            }
+            // A section off the face altogether strays from it, before it
+            // fails to border it.
+            for t in [0.0, 0.5, 1.0] {
+                reader.foot(spline.point_at(t, tol)?, tol)?;
+            }
+            let (curve, range) = match exact.get(e) {
+                Some(Some((curve, range))) => (trimmed(curve.clone(), *range, tol)?, *range),
+                _ => (Curve::BSpline(spline.clone()), (0.0, 1.0)),
+            };
+            let length = ogeom_algo::curve_length(&curve, range, tol)?;
+            // A gap the overlaps may leave between them: ten confusions
+            // along the edge.
+            let slack = if length > 0.0 {
+                10.0 * reach / length * (range.1 - range.0)
+            } else {
+                range.1 - range.0
+            };
+            let mut stretches = Vec::new();
+            for other in &placed {
+                for overlap in intersect_curves(&curve, other, options, tol)?.overlaps {
+                    let (a, b) = overlap.on_a;
+                    stretches.push((a.min(b), a.max(b)));
+                }
+            }
+            stretches.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let mut reached = range.0;
+            for &(a, b) in &stretches {
+                if a > reached + slack {
+                    break;
+                }
+                reached = reached.max(b);
+            }
+            if reached < range.1 - slack {
+                ogeom_bail!(
+                    Construction,
+                    "the face the loft is to be tangent to does not border all of the {which} \
+                     section's edge {e}: {:.6} of the way along it, the edge leaves the face's \
+                     boundary",
+                    (reached - range.0) / (range.1 - range.0)
+                );
+            }
+            // The material's side on each stretch, read at the point of
+            // the section's own curve under the stretch's middle.
+            let side_at = |p: Point| -> OgeomResult<bool> {
+                let mut guess = (f64::INFINITY, 0.0);
+                for i in 0..=64 {
+                    let t = f64::from(i) / 64.0;
+                    let d = spline.point_at(t, tol)?.distance(p);
+                    if d < guess.0 {
+                        guess = (d, t);
+                    }
+                }
+                let t = super::foot_on(spline, p, guess.1, tol)?;
+                let (_, across) = reader.across(spline, t, tol)?;
+                reader.material_side(model, spline, t, across, tol)
+            };
+            let side = side_at(spline.point_at(0.5, tol)?)?;
+            for &(a, b) in &stretches {
+                if b - a > slack && side_at(curve.point_at(f64::midpoint(a, b), tol)?)? != side {
+                    ogeom_bail!(
+                        Construction,
+                        "the face the loft is to be tangent to lies on both sides of the \
+                         {which} section's edge {e}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// For each edge of `section`, the directions a tangent end takes at
@@ -676,6 +964,37 @@ impl<'m> FaceReader<'m> {
             ),
         }
     }
+}
+
+/// `curve` over `range`, the whole of it where `range` is its domain.
+fn trimmed(curve: Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<Curve> {
+    Ok(Curve::Trimmed(Box::new(TrimmedCurve::new(
+        curve, range.0, range.1, tol,
+    )?)))
+}
+
+/// The exact curves of a section's edges where they are the caller's own
+/// edges, placed, each with its range: what [`Contact::borders`] matches
+/// against the face's edges.
+fn exact_curves(
+    model: &Model,
+    section: &Section,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Option<Exact>>> {
+    let mut out = Vec::with_capacity(section.edges.len());
+    for piece in &section.edges {
+        out.push(match &piece.edge {
+            Some(edge) => {
+                let (curve, range) = spine_curve_of(model, edge)?;
+                Some((
+                    curve.transformed(&edge.transform(model.datums())?, tol)?,
+                    range,
+                ))
+            }
+            None => None,
+        });
+    }
+    Ok(out)
 }
 
 /// The Greville points of a knot vector: the means of each control

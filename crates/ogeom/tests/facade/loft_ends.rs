@@ -411,6 +411,16 @@ fn a_skin_continuing_a_lofted_wall_of_ellipses_keeps_its_tangent_plane() {
         let theirs = base_surface.normal_at(bu, bv, T).unwrap().vector();
         let off = ours.cross(theirs).magnitude();
         assert!(off <= 1e-6, "at {p:?} the skins' normals part by {off} rad");
+        // And on the right side: the skin carries on where the wall was
+        // heading, up past its top, not folding back down over it. The
+        // normals agreeing up to sign cannot tell those apart; the slopes
+        // across can.
+        let slope = skin.d1_at(u, v0, T).unwrap().1;
+        let heading = base_surface.d1_at(bu, bv, T).unwrap().1;
+        assert!(
+            slope.z > 0.0 && slope.dot(heading) > 0.0,
+            "at {p:?} the skin leaves along {slope:?}, back over the wall heading {heading:?}"
+        );
     }
 }
 
@@ -825,8 +835,7 @@ fn a_tangent_end_whose_walls_collide_across_a_narrow_slot_is_refused_by_name() {
             .unwrap_err()
             .to_string();
     assert!(
-        refused.contains("runs backwards across itself")
-            || refused.contains("passes through itself"),
+        refused.contains("runs backwards across itself"),
         "{refused}"
     );
 }
@@ -904,4 +913,141 @@ fn a_slot_floor_edge_running_slowly_at_its_ends_leaves_as_the_mitred_offset() {
             "the floor's slice reaches {p:?}, past its corner columns at x = {lo} and {hi}"
         );
     }
+}
+
+#[test]
+fn a_slot_that_turns_inside_out_between_sampled_heights_is_refused_by_name() {
+    // The U 24 across with a slot 4 wide, lofted 10 up to the same U,
+    // tangent to the plate below it with magnitude 1 and to a plate above
+    // with magnitude 0.58. The two lean rows make the walls' offset
+    // 10 (H10(v) + 0.58 (v^2 - v^3)), H10 = v^3 - 2 v^2 + v, which peaks
+    // at 2.0087 at v = 0.4367 and exceeds half the slot's floor, 2, only
+    // for v between 0.4053 and 0.4687: no eighth of the height falls in
+    // that band, and there the floor turns inside out and the slot's
+    // sides pass each other.
+    let mut model = Model::new();
+    let lower = plate(&mut model, &u_outline(24.0, 10.0, 14.0, 0.0));
+    let upper = plate(&mut model, &u_outline(24.0, 10.0, 14.0, 10.0));
+    let rim = make_polygon(&mut model, &u_outline(24.0, 10.0, 14.0, 0.0), true, T)
+        .unwrap()
+        .shape;
+    let top = make_polygon(&mut model, &u_outline(24.0, 10.0, 14.0, 10.0), true, T)
+        .unwrap()
+        .shape;
+    let refused = make_loft_solid_with_contacts(
+        &mut model,
+        &[rim, top],
+        &tangent(&lower, 1.0),
+        &tangent(&upper, 0.58),
+        T,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("runs backwards across itself"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn walls_leaning_into_each_other_across_a_gap_are_refused_by_name() {
+    // A square ring 20 across round a hole 10 across, cut through its
+    // bottom side by a gap 4 wide, x from 8 to 12: a C. Lofted 10 up to
+    // the same C tangent to the face with magnitude 1, its walls lean out
+    // 2.5 halfway up. The gap's two sides each run between two outward
+    // corners, so neither collapses and no slice runs backwards, but they
+    // lean towards each other 2.5 apiece across 4 and pass through each
+    // other.
+    let c = |z: f64| {
+        [
+            Point::new(0.0, 0.0, z),
+            Point::new(8.0, 0.0, z),
+            Point::new(8.0, 5.0, z),
+            Point::new(5.0, 5.0, z),
+            Point::new(5.0, 15.0, z),
+            Point::new(15.0, 15.0, z),
+            Point::new(15.0, 5.0, z),
+            Point::new(12.0, 5.0, z),
+            Point::new(12.0, 0.0, z),
+            Point::new(20.0, 0.0, z),
+            Point::new(20.0, 20.0, z),
+            Point::new(0.0, 20.0, z),
+        ]
+    };
+    let mut model = Model::new();
+    let face = plate(&mut model, &c(0.0));
+    let rim = make_polygon(&mut model, &c(0.0), true, T).unwrap().shape;
+    let top = make_polygon(&mut model, &c(10.0), true, T).unwrap().shape;
+    let free = LoftContact::End(LoftEnd::Free);
+    let refused =
+        make_loft_solid_with_contacts(&mut model, &[rim, top], &tangent(&face, 1.0), &free, T)
+            .unwrap_err()
+            .to_string();
+    assert!(refused.contains("passes through itself"), "{refused}");
+}
+
+#[test]
+fn a_section_running_partly_through_its_face_is_refused_by_name() {
+    // A half disc's outline on the unit disc: its arc is the disc's rim,
+    // but its diameter runs through the disc's middle, with the disc on
+    // both sides. The disc borders the section only in part.
+    let mut model = Model::new();
+    let disc = disc(&mut model);
+    let half = |model: &mut Model, r: f64, z: f64| {
+        let frame = Frame::new(Point::new(0.0, 0.0, z), Direction::Z, Direction::X, T).unwrap();
+        let arc = make_edge(
+            model,
+            CircleCurve::new(Circle::new(frame, r, T).unwrap()).into(),
+            (0.0, PI),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let across = straight_spline(model, Point::new(-r, 0.0, z), Point::new(r, 0.0, z), 1);
+        make_wire_welded(model, &[arc, across], 1e-9, T)
+            .unwrap()
+            .shape
+    };
+    let sections = [half(&mut model, 1.0, 0.0), half(&mut model, 0.5, -1.0)];
+    let free = LoftContact::End(LoftEnd::Free);
+    let refused =
+        make_loft_surface_with_contacts(&mut model, &sections, &tangent(&disc, 1.0), &free, T)
+            .unwrap_err()
+            .to_string();
+    assert!(refused.contains("does not border all of"), "{refused}");
+}
+
+#[test]
+fn a_face_whose_tangent_plane_turns_faster_than_refinement_holds_is_refused_by_name() {
+    // The ruled sheet between (0, 0, 0)-(10, 0, 0) and (0, 10, 0)-(10, 10,
+    // 1000), the hyperbolic paraboloid z = 10 x y: along its edge y = 0
+    // its normal turns from the z axis to within a degree of level, and
+    // the direction square to the edge in its tangent plane,
+    // (0, 1, 100 s) / sqrt(1 + 10^4 s^2), is no affine image of the edge.
+    // Six halvings leave 64 spans, between whose sites that direction
+    // still bends by far more than a microradian.
+    let mut model = Model::new();
+    let edge = straight_spline(&mut model, Point::ORIGIN, Point::new(10.0, 0.0, 0.0), 1);
+    let far = straight_spline(
+        &mut model,
+        Point::new(0.0, 10.0, 0.0),
+        Point::new(10.0, 10.0, 1000.0),
+        1,
+    );
+    let sheet = ogeom::offset::make_ruled(&mut model, &edge, &far, T)
+        .unwrap()
+        .shape;
+    let face = faces(&model, &sheet).into_iter().next().unwrap().0;
+    let below = straight_spline(
+        &mut model,
+        Point::new(0.0, -5.0, -5.0),
+        Point::new(10.0, -5.0, -5.0),
+        1,
+    );
+    let free = LoftContact::End(LoftEnd::Free);
+    let refused =
+        make_loft_surface_with_contacts(&mut model, &[edge, below], &tangent(&face, 1.0), &free, T)
+            .unwrap_err()
+            .to_string();
+    assert!(refused.contains("cannot be held tangent"), "{refused}");
 }

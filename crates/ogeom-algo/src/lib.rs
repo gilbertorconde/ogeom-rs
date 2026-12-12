@@ -127,7 +127,7 @@ pub use project_plane::{ProjectedCurve, project_edge_onto_plane};
 pub use proximity::{ClosestPair, PointDistance, ShapeDistance, distance_between_shapes};
 pub use reshape::Reshape;
 pub use seam_columns::join_seam_columns;
-pub use self_cross::{SelfCrossing, self_crossings};
+pub use self_cross::{SelfCrossing, self_crossings, self_crossings_at};
 // Reached from the crates above that convert and fit meshes: a wire's and an
 // edge's checks, the volume as the faces are flagged and what it keeps, the
 // face crossings on kept meshes, distances to a mesh whose normals are

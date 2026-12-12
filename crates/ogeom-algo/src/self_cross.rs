@@ -83,6 +83,30 @@ pub fn self_crossings(
     crossings(model, solid, &ogeom_mesh::FaceMeshCache::default(), tol)
 }
 
+/// [`self_crossings`] reading the faces through meshes drawn at
+/// `deflection` rather than the default: a crossing is found where the
+/// meshes cross, so a finer chord finds shallower ones. Crossings at a
+/// sine under a hundredth between the faces are not reported at any
+/// chord.
+///
+/// # Errors
+///
+/// As [`self_crossings`].
+pub fn self_crossings_at(
+    model: &Model,
+    solid: &Shape,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Vec<SelfCrossing>> {
+    crossings_drawn(
+        model,
+        solid,
+        &ogeom_mesh::FaceMeshCache::default(),
+        deflection,
+        tol,
+    )
+}
+
 /// The pairs of faces of `solid` (a face with itself among them) that
 /// cross each other, one point for each, in the order of the faces.
 ///
@@ -100,9 +124,20 @@ pub fn crossings(
     kept: &ogeom_mesh::FaceMeshCache,
     tol: Tolerances,
 ) -> OgeomResult<Vec<SelfCrossing>> {
+    crossings_drawn(model, solid, kept, Deflection::default(), tol)
+}
+
+/// [`crossings`] through meshes drawn at `deflection`.
+fn crossings_drawn(
+    model: &Model,
+    solid: &Shape,
+    kept: &ogeom_mesh::FaceMeshCache,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Vec<SelfCrossing>> {
     let faces = explore_unique(model, solid, ShapeType::Face)?;
     let meshed = ogeom_core::parallel::map_ordered(&faces, |_, face| {
-        ogeom_mesh::triangulate_face_kept(model, face, Deflection::default(), kept, tol).ok()
+        ogeom_mesh::triangulate_face_kept(model, face, deflection, kept, tol).ok()
     });
     let mut sheets = Vec::with_capacity(faces.len());
     let mut facets = Vec::new();
