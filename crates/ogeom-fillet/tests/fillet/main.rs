@@ -79,6 +79,7 @@ mod marched_blend;
 mod marched_fillet;
 mod mixed_vertex;
 mod narrow_passage;
+mod narrow_strip_choice;
 mod non_local_general;
 mod non_local_rims;
 mod non_local_straight;

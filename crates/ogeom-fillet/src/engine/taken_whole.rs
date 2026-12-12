@@ -8,11 +8,16 @@
 //! it adds (a concave one). The round is then the round of the crease `F`
 //! and `G` close in once `N` is gone: `N` comes off a copy of the solid
 //! ([`ogeom_bool::remove_faces`], its neighbours closing over it), that
-//! crease is rounded there by the engine, and the copy less its rounding
-//! and the rounding less the copy are applied to the solid as given, as
-//! the general non-local route applies them (amendment "M5c"). Built only
-//! where `N` is gone from the result, wholly taken; anything else (a ball
-//! that would still touch `N`) is handed back.
+//! crease is rounded there by the engine, and the solid less the rounded
+//! copy and the rounded copy less the solid are applied to the solid as
+//! given, as the general non-local route applies its differences
+//! (amendment "M5c"). They are taken from the solid, not from the copy:
+//! what the copy changed by losing `N` (a corner its neighbours close past
+//! it, a slit under it) is the round's too. Where both of `E`'s faces are
+//! such strips, `N` is the narrower. Built only where `N` is gone from the
+//! result, wholly taken; anything else (a ball that would still touch `N`)
+//! is handed back, as is a crease that runs on as an edge `F` and `G`
+//! already meet along, which the round would run along too.
 
 use ogeom_algo::Built;
 use ogeom_core::{OgeomResult, Tolerances};
@@ -88,6 +93,7 @@ pub(crate) fn rounds(
         &far,
         &near,
         &across,
+        true,
         round,
         tol,
     )?
@@ -114,9 +120,11 @@ pub(crate) fn rounds(
 
 /// The narrow face beside straight `edge` that its ball at `radius` is
 /// wider than, with the edge's other face and the face beyond the narrow
-/// one's far edge: `None` where neither of its planar faces is such a
-/// strip (its first edge met crossing it square from the edge's middle
-/// straight, nearer than the setback).
+/// one's far edge: the narrower where both of its planar faces are such
+/// strips (each one's first edge met crossing it square from the edge's
+/// middle straight, nearer than the setback). `None` where neither is, or
+/// where the edge's other face and the face beyond already meet along an
+/// edge.
 fn narrow_beside(
     model: &Model,
     curved: &super::curved::Curved,
@@ -150,6 +158,10 @@ fn narrow_beside(
     };
     let turn = na.dot(nb).clamp(-1.0, 1.0).acos();
     let setback = radius * (0.5 * turn).tan();
+    // Where the turn is near a half turn the setback is long, and both
+    // faces may read as strips narrower than it: the one taken is the
+    // narrower.
+    let mut taken: Option<(f64, usize, [usize; 2])> = None;
     for (n, f) in [(fa, fb), (fb, fa)] {
         let Some(into) = into_face(model, curved, n, (mid, along, length), tol)? else {
             continue;
@@ -157,7 +169,8 @@ fn narrow_beside(
         let Some((far, at, _)) = far_edge(curved, n, edge, mid, into, tol)? else {
             continue;
         };
-        if (at - mid).magnitude() >= setback - eps {
+        let across = (at - mid).magnitude();
+        if across >= setback - eps {
             continue;
         }
         let beyond = faces_of(curved, far);
@@ -168,7 +181,22 @@ fn narrow_beside(
         if g == f {
             continue;
         }
-        return Ok(Some((n, [f, g])));
+        if taken.is_none_or(|(narrowest, ..)| across < narrowest) {
+            taken = Some((across, n, [f, g]));
+        }
     }
-    Ok(None)
+    let Some((_, n, [f, g])) = taken else {
+        return Ok(None);
+    };
+    // Faces that already meet along an edge close in a crease that runs on
+    // as that edge, which is not asked: rounded on the copy, the round
+    // would run along it too.
+    let mut pair = [f, g];
+    pair.sort_unstable();
+    let meet = curved.faces[f].loops.iter().flatten().any(|(x, _)| {
+        let mut on = faces_of(curved, *x);
+        on.sort_unstable();
+        on == pair
+    });
+    Ok((!meet).then_some((n, [f, g])))
 }

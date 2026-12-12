@@ -1588,7 +1588,19 @@ here.
   route of amendment "M5c" applies them. This is that amendment's rule (the
   round keeps its surface, the feature it reaches is trimmed), the narrow
   face trimmed to nothing. It is built only where nothing of the narrow
-  face is left.
+  face is left. (#1237)
+  - The differences are the rounded copy's from the solid, not from the
+    copy. What the copy changed by losing the narrow face is the round's
+    too: a corner its neighbours close past it, which the ball does not
+    reach, or a slit under it that no ball enters.
+  - Where the turn is near a half turn the setback is long, and both of
+    the edge's faces may be narrower than it. The narrower is taken.
+  - Where the face beyond already meets the other face along an edge
+    from an end of the seam, the crease they close in runs on as that
+    edge. Rounded on the copy, the round would run along that edge too,
+    which was not asked, so this route hands the seam back. A slit floor
+    whose far edge leaves the seam at its end is of this kind; its round
+    is the next layer's.
 - **Not yet built.** Each of these is handed to the current path until its
   own layer: a ball carried across a change of support past the narrow
   face, an end met by other than one plane, two such seams meeting. A
