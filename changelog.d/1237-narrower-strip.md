@@ -1,3 +1,4 @@
 - **Fixed: a round wider than both faces beside its edge takes the narrower off**.
   - Where a sharp edge's two faces are both narrower than the round's setback, the round took off whichever face it read first. It now takes off the narrower one, and the corner of material that face's neighbours close past (out of the ball's reach) goes with it.
   - A narrow face whose neighbours already meet along an edge from the seam's end is no longer taken off this way, since the round would also run along that edge, which was not asked.
+  - A narrow face is taken off this way only where the ball cannot reach the material that goes with it: each corner of the face lies within the setback of the crease its neighbours close in, and that crease's ball stays clear of the face. Elsewhere the round is handled as before.

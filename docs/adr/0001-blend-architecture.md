@@ -1593,6 +1593,18 @@ here.
     copy. What the copy changed by losing the narrow face is the round's
     too: a corner its neighbours close past it, which the ball does not
     reach, or a slit under it that no ball enters.
+  - Taking the face off changes the solid between it and its neighbours'
+    planes. Where the crease stands beside the solid, the copy loses a
+    sliver there. A ball inside the solid reaches into it across the plane
+    carried on past the narrow face's far edge exactly where that edge
+    stands farther from the crease than the crease's own setback. Where
+    the crease stands off the solid, the copy gains the sliver, and the
+    round takes back only what lies within its setback and outside its
+    ball. So the face is taken only where each of its corners lies within
+    the crease's setback of it and the crease's ball stays clear of it,
+    both read exactly on its outline. A knife whose narrow face ends at a
+    reflex corner past which the next face turns only a little is handed
+    back: the crease there sets back far less than the knife is long.
   - Where the turn is near a half turn the setback is long, and both of
     the edge's faces may be narrower than it. The narrower is taken.
   - Where the face beyond already meets the other face along an edge

@@ -107,7 +107,7 @@ fn the_narrower_of_two_strips_is_taken_off_whole() {
 /// overhang, its floor a triangle whose far edge leaves the seam at one
 /// end. The face past that edge already meets the seam's other face along
 /// an edge from there, which is not asked: taking the triangle off would
-/// round that edge too. That edge is left as it was.
+/// round that edge too, so the triangle is not taken off.
 #[test]
 fn a_strip_whose_closing_faces_already_meet_is_not_taken() {
     let mut m = Model::new();
@@ -179,13 +179,48 @@ fn a_strip_whose_closing_faces_already_meet_is_not_taken() {
     );
     assert!(edge_between(&m, &solid, beyond, v).is_some());
     let radius = 0.388_942_021_935_939_7;
-    if let Ok(built) = BlendRequest::new()
+    // Handed back from taking the floor off; the ball past it is the next
+    // layer's, refused by name until then.
+    let refused = BlendRequest::new()
         .round([seam], radius)
         .build(&mut m, &solid, T)
-    {
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("does not rest on that edge over the whole crease"),
+        "{refused}"
+    );
+}
+
+/// A knife edge of 20 degrees whose narrow face ends at a reflex corner,
+/// past which the face beyond turns from the wide face's plane by `turn`
+/// degrees and meets it beyond the knife. The round of that crease sets
+/// back `0.2 tan(turn / 2)`, less than the reflex corner stands from it
+/// along the face beyond, so a ball touching the wide face and the reflex
+/// corner reaches material between the knife and the crease: the narrow
+/// face is not taken off whole there.
+#[test]
+fn a_strip_past_the_crease_round_s_reach_is_not_taken() {
+    let r = 0.2;
+    let (s20, c20) = 20f64.to_radians().sin_cos();
+    let b = [0.15 * c20, 0.15 * s20];
+    for turn in [10.0_f64, 30.0] {
+        let (st, ct) = turn.to_radians().sin_cos();
+        // The reflex corner stands `b[1] / st` from the crease.
+        assert!(b[1] / st > r * (0.5 * turn.to_radians()).tan());
+        let d = [b[0] - 2.0 * ct, b[1] + 2.0 * st];
+        let plan = [[0.0, 0.0], [3.0, 0.0], [3.0, 3.0], [d[0], 3.0], d, b];
+        let mut m = Model::new();
+        let solid = prism(&mut m, &plan);
+        let edge = edge_between(&m, &solid, Point::ORIGIN, Point::new(0.0, 0.0, 1.0)).unwrap();
+        let refused = BlendRequest::new()
+            .round([edge], r)
+            .build(&mut m, &solid, T)
+            .unwrap_err()
+            .to_string();
         assert!(
-            edge_between(&m, &built.shape, beyond, v).is_some(),
-            "the edge the faces already met along was rounded"
+            refused.contains("does not reach so far"),
+            "{turn}: {refused}"
         );
     }
 }
