@@ -2846,8 +2846,12 @@ of the section both edges take one slope, the mitre of their two \
 directions, and each edge blends from its corner slopes to its own \
 square slope, so adjacent walls meet along one corner curve, inside \
 corners included, with a crease there (G1 across a corner of the section \
-is not possible). A corner sharper than about 11.5 degrees, whose mitre \
-would run past ten times the slope, is refused by name. A section off \
+is not possible); the lean is blended by arc length along the edge, so \
+an edge's pace does not bend its wall. A corner sharper than about 11.5 \
+degrees, whose mitre would run past ten times the slope, is refused by \
+name, as is a wall that would run backwards across itself (an edge \
+collapsing between inward corners) or a skin passing through itself \
+(walls colliding across a narrow slot). A section off \
 its face or not on its boundary is refused by name. Curvature (G2) to a \
 face is not offered. Closed and guided lofts take no end conditions. \
 The ruled loft takes two closed wire sections (coaxial \

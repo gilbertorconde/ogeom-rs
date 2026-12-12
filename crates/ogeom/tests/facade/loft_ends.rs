@@ -646,49 +646,7 @@ fn a_skin_tangent_round_an_l_shaped_rim_does_not_fold_at_its_inner_corner() {
         make_loft_solid_with_contacts(&mut model, &[rim, upper], &tangent(&face, 1.0), &free, T)
             .unwrap()
             .shape;
-    let diagnosis = check(&model, &solid, T).unwrap();
-    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-    let walls: Vec<_> = faces(&model, &solid)
-        .into_iter()
-        .filter_map(|(_, s)| match s {
-            SurfaceGeometry::BSpline(b) => Some(b),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(walls.len(), 6, "six walls");
-    walls_meet_at_their_corners(&walls);
-    for skin in &walls {
-        let ((u0, u1), (v0, v1)) = skin.domain();
-        // Tangent to the face all round the rim.
-        let v = if skin.point_at(u0, v0, T).unwrap().z < 5.0 {
-            v0
-        } else {
-            v1
-        };
-        for i in 0..=64 {
-            let u = u0 + (u1 - u0) * f64::from(i) / 64.0;
-            let n = skin.normal_at(u, v, T).unwrap().vector();
-            assert!(
-                n.x.hypot(n.y) <= 1e-6,
-                "a wall leans off the face at u = {u}"
-            );
-        }
-        // No fold: a wall folding back over itself turns its normal round
-        // somewhere; every normal across the wall keeps to the side of the
-        // one at its middle.
-        let middle = skin
-            .normal_at(0.5 * (u0 + u1), 0.5 * (v0 + v1), T)
-            .unwrap()
-            .vector();
-        for i in 0..=32 {
-            for j in 1..=16 {
-                let u = u0 + (u1 - u0) * f64::from(i) / 32.0;
-                let v = v0 + (v1 - v0) * f64::from(j) / 16.0;
-                let n = skin.normal_at(u, v, T).unwrap().vector();
-                assert!(n.dot(middle) > 0.0, "a wall folds at ({u}, {v})");
-            }
-        }
-    }
+    held_tangent_without_folds(&model, &solid, 6, 5.0);
     // The construction's own closed form: each column the quadratic
     // from the rim to the upper L, height 10 v^2, the slice there the L
     // offset by d = 10 v (1 - v) with mitred corners, of area
@@ -780,4 +738,170 @@ fn plate(model: &mut Model, outline: &[Point]) -> Shape {
         .collect();
     assert_eq!(tops.len(), 1, "one top");
     tops.into_iter().next().unwrap()
+}
+
+/// The checks read off a finished solid lofted tangent to a level face
+/// below it, independent of how the loft is built: the solid is valid,
+/// its `count` walls meet along their corner curves, every wall's normal
+/// is level-square (vertical) all round the rim, so tangent to the face,
+/// and no normal across a wall turns over against the one at its middle,
+/// as it would where the wall folds back over itself. `mid` is a height
+/// between the rim and the far section.
+fn held_tangent_without_folds(model: &Model, solid: &Shape, count: usize, mid: f64) {
+    let diagnosis = check(model, solid, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    let walls: Vec<_> = faces(model, solid)
+        .into_iter()
+        .filter_map(|(_, s)| match s {
+            SurfaceGeometry::BSpline(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(walls.len(), count, "one wall to every edge");
+    walls_meet_at_their_corners(&walls);
+    for skin in &walls {
+        let ((u0, u1), (v0, v1)) = skin.domain();
+        let v = if skin.point_at(u0, v0, T).unwrap().z < mid {
+            v0
+        } else {
+            v1
+        };
+        for i in 0..=256 {
+            let u = u0 + (u1 - u0) * f64::from(i) / 256.0;
+            let n = skin.normal_at(u, v, T).unwrap().vector();
+            assert!(
+                n.x.hypot(n.y) <= 1e-6,
+                "a wall leans off the face at u = {u}"
+            );
+        }
+        let middle = skin
+            .normal_at(0.5 * (u0 + u1), 0.5 * (v0 + v1), T)
+            .unwrap()
+            .vector();
+        for i in 0..=256 {
+            for j in 1..=32 {
+                let u = u0 + (u1 - u0) * f64::from(i) / 256.0;
+                let v = v0 + (v1 - v0) * f64::from(j) / 32.0;
+                let n = skin.normal_at(u, v, T).unwrap().vector();
+                assert!(n.dot(middle) > 0.0, "a wall folds at ({u}, {v})");
+            }
+        }
+    }
+}
+
+/// A U-shaped outline at height `z`, `width` across and 20 deep, its slot
+/// running from `x = a` to `x = b` and down to `y = 10`, open at `y = 20`.
+fn u_outline(width: f64, a: f64, b: f64, z: f64) -> [Point; 8] {
+    [
+        Point::new(0.0, 0.0, z),
+        Point::new(width, 0.0, z),
+        Point::new(width, 20.0, z),
+        Point::new(b, 20.0, z),
+        Point::new(b, 10.0, z),
+        Point::new(a, 10.0, z),
+        Point::new(a, 20.0, z),
+        Point::new(0.0, 20.0, z),
+    ]
+}
+
+#[test]
+fn a_tangent_end_whose_walls_collide_across_a_narrow_slot_is_refused_by_name() {
+    // A U 24 across with a slot 4 wide, x from 10 to 14, lofted 10 up to
+    // the same U tangent to the face it bounds with magnitude 1: the walls
+    // leave the rim as its mitred offset, 2.5 out halfway up, and the
+    // slot's two sides, leaning in from 10 and 14, would pass each other
+    // at 12, the slot's floor turned inside out between them.
+    let mut model = Model::new();
+    let face = plate(&mut model, &u_outline(24.0, 10.0, 14.0, 0.0));
+    let rim = make_polygon(&mut model, &u_outline(24.0, 10.0, 14.0, 0.0), true, T)
+        .unwrap()
+        .shape;
+    let upper = make_polygon(&mut model, &u_outline(24.0, 10.0, 14.0, 10.0), true, T)
+        .unwrap()
+        .shape;
+    let free = LoftContact::End(LoftEnd::Free);
+    let refused =
+        make_loft_solid_with_contacts(&mut model, &[rim, upper], &tangent(&face, 1.0), &free, T)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        refused.contains("runs backwards across itself")
+            || refused.contains("passes through itself"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_slot_floor_edge_running_slowly_at_its_ends_leaves_as_the_mitred_offset() {
+    // A U 30 across with a slot 10 wide, x from 10 to 20: halfway up the
+    // walls lean 2.5 out and the slot keeps 5 of its width. The slot's
+    // floor is a straight cubic from (20, 10) to (10, 10) with control
+    // points at x = 20, 19.5, 10.5, 10: speed 1.5 at its ends against 30
+    // in its middle. Its wall leaves the rim as the floor's mitred offset,
+    // whatever the edge's pace, and so does not fold back past the corner
+    // columns at either end.
+    let mut model = Model::new();
+    let lower = u_outline(30.0, 10.0, 20.0, 0.0);
+    let face = plate(&mut model, &lower);
+    let outline = |model: &mut Model, z: f64| {
+        let corners = u_outline(30.0, 10.0, 20.0, z);
+        let mut edges = Vec::new();
+        for k in 0..8 {
+            let (a, b) = (corners[k], corners[(k + 1) % 8]);
+            edges.push(if k == 4 {
+                let knots =
+                    KnotVector::new(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 3).unwrap();
+                let points = [20.0, 19.5, 10.5, 10.0]
+                    .iter()
+                    .map(|x| Point::new(*x, 10.0, z))
+                    .collect();
+                let curve = BSplineCurve::new(knots, points, T).unwrap();
+                make_edge(model, Curve::BSpline(curve), (0.0, 1.0), T)
+                    .unwrap()
+                    .shape
+            } else {
+                straight_spline(model, a, b, 1)
+            });
+        }
+        make_wire_welded(model, &edges, 1e-9, T).unwrap().shape
+    };
+    let rim = outline(&mut model, 0.0);
+    let upper = outline(&mut model, 10.0);
+    let free = LoftContact::End(LoftEnd::Free);
+    let solid =
+        make_loft_solid_with_contacts(&mut model, &[rim, upper], &tangent(&face, 1.0), &free, T)
+            .unwrap()
+            .shape;
+    held_tangent_without_folds(&model, &solid, 8, 5.0);
+    // The floor's wall halfway up: the floor offset 2.5 towards y = 12.5
+    // (into the slot, away from the face) between its corner columns,
+    // which lean in to x = 17.5 and 12.5; every point of that slice lies
+    // between them.
+    let floor = faces(&model, &solid)
+        .into_iter()
+        .filter_map(|(_, s)| match s {
+            SurfaceGeometry::BSpline(b) => Some(b),
+            _ => None,
+        })
+        .find(|s| {
+            let ((u0, u1), (v0, _)) = s.domain();
+            let p = s.point_at(0.5 * (u0 + u1), v0, T).unwrap();
+            (p.y - 10.0).abs() < 1e-9 && (p.x - 15.0).abs() < 5.0 - 1e-6
+        })
+        .expect("the slot floor's wall");
+    let ((u0, u1), (v0, v1)) = floor.domain();
+    let v = 0.5 * (v0 + v1);
+    let ends = (
+        floor.point_at(u0, v, T).unwrap(),
+        floor.point_at(u1, v, T).unwrap(),
+    );
+    let (lo, hi) = (ends.0.x.min(ends.1.x), ends.0.x.max(ends.1.x));
+    for i in 0..=512 {
+        let u = u0 + (u1 - u0) * f64::from(i) / 512.0;
+        let p = floor.point_at(u, v, T).unwrap();
+        assert!(
+            (lo - 1e-9..=hi + 1e-9).contains(&p.x),
+            "the floor's slice reaches {p:?}, past its corner columns at x = {lo} and {hi}"
+        );
+    }
 }

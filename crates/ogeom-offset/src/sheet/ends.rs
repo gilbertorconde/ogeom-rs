@@ -11,14 +11,16 @@
 
 use ogeom_algo::{Built, Containment, History, classify_on_face};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
-use ogeom_geom::{BSplineCurve, Curve3d as _, Surface as _, project_on_surface};
+use ogeom_geom::{
+    BSplineCurve, BSplineSurface, Curve, Curve3d as _, Surface as _, project_on_surface,
+};
 use ogeom_math::{KnotVector, Point, Vector, Weighted};
 use ogeom_mesh::Deflection;
 use ogeom_topo::{Model, NodeData, Shape, ShapeType};
 
 use super::{
-    Section, combined, inverted, make_loft_surface, matched_sections, section_chord, sheet,
-    surface_of, unit_params,
+    Section, combined, interpolated, inverted, make_loft_surface, matched_sections, section_chord,
+    sheet, surface_of, unit_params,
 };
 
 /// How a smooth loft meets one of its end sections.
@@ -131,8 +133,11 @@ pub fn make_loft_surface_with_ends(
 /// As [`make_loft_surface_with_ends`];
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, if a tangent end's face is not a face, if the section strays
-/// from the face, if the face does not border the section, or if the
-/// skin cannot be held to the face's tangent plane within a microradian.
+/// from the face, if the face does not border the section, if the
+/// skin cannot be held to the face's tangent plane within a microradian,
+/// if a wall runs backwards across itself (an edge collapsing as the
+/// walls beside it lean in over it) or if the skin passes through itself
+/// (walls colliding across a slot or notch narrower than they lean in).
 pub fn make_loft_surface_with_contacts(
     model: &mut Model,
     sections: &[Shape],
@@ -162,6 +167,8 @@ pub fn make_loft_surface_with_contacts(
     let end_face = Contact::of(model, end, &read[n - 1], &read[n - 2], length, false, tol)?;
     let params = unit_params(&chords);
     let count = read[0].edges.len();
+    let tangent =
+        matches!(start, LoftContact::Tangent { .. }) || matches!(end, LoftContact::Tangent { .. });
     let start_corners = start_face.corners(model, &read[0], tol)?;
     let end_corners = end_face.corners(model, &read[n - 1], tol)?;
     let mut surfaces = Vec::with_capacity(count);
@@ -200,19 +207,79 @@ pub fn make_loft_surface_with_contacts(
             end_columns.as_deref(),
             tol,
         )?;
-        surfaces.push(vec![surface_of(
-            read[0].edges[e].curve.knots(),
-            v_knots,
-            &net,
-            tol,
-        )?]);
+        let u_knots = read[0].edges[e].curve.knots();
+        let skin = surface_of(u_knots, v_knots, &net, tol)?;
+        if tangent {
+            let (free_knots, free_net) = interpolated(&rows, &params, tol)?;
+            let free = surface_of(u_knots, free_knots, &free_net, tol)?;
+            runs_forward(&skin, &free, e, tol)?;
+        }
+        surfaces.push(vec![skin]);
     }
     let shape = sheet(model, &read, &surfaces, &[(0, n - 1)], false, false, tol)?;
+    if tangent && let Some(crossing) = ogeom_algo::self_crossings(model, &shape, tol)?.first() {
+        ogeom_bail!(
+            Construction,
+            "the loft's skin, held tangent to its end face, passes through itself at {:?}: \
+             the walls the face's tangency asks for collide (a slot or notch narrower than \
+             the walls lean in over); lower the magnitude or widen the opening",
+            crossing.at
+        );
+    }
     let mut history = History::new();
     for section in sections {
         history.generate(section, shape.clone());
     }
     Ok(Built { shape, history })
+}
+
+/// Refuse a tangent end's wall where a slice of it, a curve across the
+/// wall at one height, runs backwards: against the way the same slice of
+/// the skin without end conditions runs. That is the wall folding over
+/// itself, an edge between two inward corners collapsing as its
+/// neighbours lean in over it. Read on a grid of eight points to every
+/// span each way, both ends' own sections left out, where the skins
+/// agree.
+fn runs_forward(
+    skin: &BSplineSurface,
+    free: &BSplineSurface,
+    edge: usize,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let ((_, _), (v0, v1)) = skin.domain();
+    let distinct = |values: &[f64]| {
+        let mut out: Vec<f64> = values.to_vec();
+        out.dedup_by(|a, b| (*a - *b).abs() <= 0.0);
+        out
+    };
+    let us = distinct(skin.u_knots().knots());
+    let vs = distinct(skin.v_knots().knots());
+    for pair in us.windows(2) {
+        for i in 0..8 {
+            let u = pair[0] + (pair[1] - pair[0]) * (f64::from(i) + 0.5) / 8.0;
+            for rows in vs.windows(2) {
+                for j in 0..=8 {
+                    let v = rows[0] + (rows[1] - rows[0]) * f64::from(j) / 8.0;
+                    if v <= v0 || v >= v1 {
+                        continue;
+                    }
+                    let along = skin.d1_at(u, v, tol)?.0;
+                    let own = free.d1_at(u, v, tol)?.0;
+                    if along.dot(own) <= 0.0 {
+                        ogeom_bail!(
+                            Construction,
+                            "the loft's wall on section edge {edge}, held tangent to its end \
+                             face, runs backwards across itself at {:?}: its edge collapses \
+                             as the walls beside it lean in over it; lower the magnitude or \
+                             lengthen the edge",
+                            skin.point_at(u, v, tol)?
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How far, in radians, a tangent end's skin may lean off its face's
@@ -394,10 +461,20 @@ impl Contact {
         let (_, own_last) = reader.across(curve, 1.0, tol)?;
         let lean_first = first.map_or(zero, |m| m - own_first * sign);
         let lean_last = last.map_or(zero, |m| m - own_last * sign);
+        // Blended by the share of the edge's length, not its parameter: an
+        // edge that runs slowly near a corner would otherwise carry the
+        // corner's lean on past its own corner column and fold back.
+        let whole = Curve::BSpline(curve.clone());
+        let length = ogeom_algo::curve_length(&whole, (0.0, 1.0), tol)?;
         let mut targets = Vec::with_capacity(count);
         for &t in &sites {
             let (p, across) = reader.across(curve, t, tol)?;
-            let lean = lean_first * (1.0 - t) + lean_last * t;
+            let f = if length > 0.0 {
+                (ogeom_algo::curve_length(&whole, (0.0, t), tol)? / length).clamp(0.0, 1.0)
+            } else {
+                t
+            };
+            let lean = lean_first * (1.0 - f) + lean_last * f;
             let normal = reader.normal(p, tol)?;
             let lean = lean - normal * normal.dot(lean);
             targets.push((across * sign + lean) * scale);
