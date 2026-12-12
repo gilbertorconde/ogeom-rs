@@ -8,7 +8,8 @@
 //! it adds (a concave one). The round is then the round of the crease `F`
 //! and `G` close in once `N` is gone: `N` comes off a copy of the solid
 //! ([`ogeom_bool::remove_faces`], its neighbours closing over it), that
-//! crease is rounded there by the engine, and the solid less the rounded
+//! crease is rounded there by the planar engine's own ball touching `F` and
+//! `G` (the ball the guard below reads), and the solid less the rounded
 //! copy and the rounded copy less the solid are applied to the solid as
 //! given, as the general non-local route applies its differences
 //! (amendment "M5c"). They are taken from the solid, not from the copy:
@@ -221,23 +222,42 @@ fn narrow_beside(
                 })
         })
     });
-    Ok((!meet && cleared(curved, n, [f, g], convex, radius, tol)).then_some((n, [f, g])))
+    let clear = cleared(curved, n, [f, g], convex, radius, tol) == Clearance::Clear;
+    Ok((!meet && clear).then_some((n, [f, g])))
+}
+
+/// What [`cleared`] reads of the ball rounding the crease two faces close
+/// in once a narrow face is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clearance {
+    /// The ball reaches nothing that taking the face off changes.
+    Clear,
+    /// A corner of the face stands farther from the crease than its
+    /// setback: a ball reaches past the face's far edge.
+    Reached,
+    /// The ball's axis comes within a radius of the face.
+    Touched,
+    /// Not read: the face is not one outline of straight edges, a face
+    /// closing the crease is not a plane, or the two are parallel.
+    Unread,
 }
 
 /// Whether the ball of `radius` rounding the crease `f` and `g` close in
 /// once `n` is off reaches nothing that taking `n` off changes: every
-/// corner of `n` within that crease's own setback of it, and the round's
-/// axis at least a radius from `n`.
+/// corner of `n` within that crease's own setback of it, and the ball's
+/// axis at least a radius from `n`. Both are read exactly on `n`'s
+/// outline, `f` and `g` planes.
 ///
 /// Taking `n` off changes the solid between `n`, `f`'s and `g`'s planes.
 /// Where the crease stands beside the solid that is a sliver the copy
-/// loses, open to the solid only across the plane carried on past `n`'s far
-/// edge: a ball inside the solid reaches into it across that plane exactly
-/// where the far edge stands farther from the crease than the setback.
-/// Where the crease stands off the solid the copy gains the sliver, and the
-/// round takes back only what lies within its setback and outside its
-/// ball. `false` where `n` is not one outline of straight edges, or `f` and
-/// `g` are parallel.
+/// loses, open to the solid only across `g`'s plane carried on past `n`'s
+/// far edge: a ball inside the solid reaches into it only where that edge
+/// stands farther from the crease than the setback. Where the crease
+/// stands off the solid the copy gains the sliver, and the round takes
+/// back only what lies within its setback and outside its ball. The axis
+/// cannot pass through `n` once its corners are within the setback: it
+/// stands `radius / sin(half the crease's angle)` from the crease, farther
+/// than the setback, and no point of `n` stands farther than a corner.
 fn cleared(
     curved: &super::curved::Curved,
     n: usize,
@@ -245,35 +265,35 @@ fn cleared(
     convex: bool,
     radius: f64,
     tol: Tolerances,
-) -> bool {
+) -> Clearance {
     let eps = tol.confusion();
     let [ring] = &curved.faces[n].loops[..] else {
-        return false;
+        return Clearance::Unread;
     };
     let mut corners: Vec<Point> = Vec::with_capacity(ring.len());
     for (e, forward) in ring {
         let c = &curved.edges[e];
         if !matches!(c.curve, Curve::Line(_)) {
-            return false;
+            return Clearance::Unread;
         }
         corners.push(curved.points[if *forward { &c.ends.0 } else { &c.ends.1 }]);
     }
     let on = |face: usize| -> Option<(Vector, f64)> {
+        if !matches!(curved.faces[face].surface, SurfaceGeometry::Plane(_)) {
+            return None;
+        }
         let (e, _) = curved.faces[face].loops.first()?.first()?;
         let at = curved.points[&curved.edges[e].ends.0];
         let normal = outward(curved, face, at)?;
         Some((normal, normal.dot(at - Point::ORIGIN)))
     };
-    let (Some((nf, df)), Some((ng, dg)), Some(&first)) = (on(f), on(g), corners.first()) else {
-        return false;
-    };
-    let Some(nn) = outward(curved, n, first) else {
-        return false;
+    let (Some((nf, df)), Some((ng, dg))) = (on(f), on(g)) else {
+        return Clearance::Unread;
     };
     let line = nf.cross(ng);
     let sine = line.magnitude();
     if sine <= tol.angular() {
-        return false;
+        return Clearance::Unread;
     }
     let line = line / sine;
     // The crease: on both planes, square to the line through the origin.
@@ -285,10 +305,11 @@ fn cleared(
         (d - line * d.dot(line)).magnitude()
     };
     if corners.iter().any(|x| off(*x) > setback + eps) {
-        return false;
+        return Clearance::Reached;
     }
-    // The round's axis: a radius off both planes, inside a convex crease,
-    // outside a concave one.
+    // The ball's axis: a radius off both planes, inside a convex crease,
+    // outside a concave one. Its distance from each of `n`'s edges, square
+    // to the axis.
     let side = if convex { -radius } else { radius };
     let axis = p + (nf + ng) * (side / (1.0 + cosine));
     let from_axis = |x: Vector| x - line * x.dot(line);
@@ -307,36 +328,143 @@ fn cleared(
         })
         .fold(f64::INFINITY, f64::min);
     if near < radius - eps {
-        return false;
+        return Clearance::Touched;
     }
-    // The axis through `n`'s inside, clear of its edges.
-    let across = line.dot(nn);
-    if across.abs() > tol.angular() {
-        let hit = axis + line * (nn.dot(first - axis) / across);
-        let u = {
-            let d = first - hit;
-            let d = d - nn * d.dot(nn);
-            if d.magnitude() > eps {
-                d / d.magnitude()
-            } else {
-                return false;
-            }
-        };
-        let v = nn.cross(u);
-        let plan: Vec<(f64, f64)> = corners
+    Clearance::Clear
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+    use super::{Clearance, cleared, rounds};
+    use crate::engine::curved::{Curved, read};
+    use crate::engine::trimmed::faces_of;
+    use ogeom_core::Tolerances;
+    use ogeom_geom::SurfaceGeometry;
+    use ogeom_math::{Direction, Point, Vector};
+    use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// A unit-deep prism over the plan `points`, counter-clockwise.
+    fn prism(m: &mut Model, points: &[[f64; 2]]) -> Shape {
+        let pts: Vec<Point> = points.iter().map(|p| Point::new(p[0], p[1], 0.0)).collect();
+        let wire = ogeom_algo::make_polygon(m, &pts, true, T).unwrap().shape;
+        let plane: SurfaceGeometry = ogeom_geom::PlaneSurface::over(
+            ogeom_math::Plane::through(Point::ORIGIN, Direction::Z),
+            (-1e3, 1e3),
+            (-1e3, 1e3),
+        )
+        .unwrap()
+        .into();
+        let face = ogeom_algo::make_face(m, plane, &[wire], T).unwrap().shape;
+        let made = ogeom_algo::make_prism(m, &face, Vector::new(0.0, 0.0, 1.0), T)
+            .unwrap()
+            .shape;
+        let solid = explore_unique(m, &made, ShapeType::Solid)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap_or(made);
+        // The far end is the profile moved: read with that placement baked.
+        ogeom_algo::baked_where_placed(m, &solid, T).unwrap().shape
+    }
+
+    /// The side face of the prism standing on the plan edge from `a` to `b`.
+    fn side(curved: &Curved, a: [f64; 2], b: [f64; 2]) -> usize {
+        let at = |p: [f64; 2]| Point::new(p[0], p[1], 0.0);
+        let (pa, pb) = (at(a), at(b));
+        let edge = *curved
+            .edges
             .iter()
-            .map(|x| ((*x - hit).dot(u), (*x - hit).dot(v)))
-            .collect();
-        let crossings = plan
-            .iter()
-            .zip(plan.iter().cycle().skip(1))
-            .filter(|((x0, y0), (x1, y1))| {
-                (*y0 > 0.0) != (*y1 > 0.0) && x0 + (x1 - x0) * (-y0 / (y1 - y0)) > 0.0
+            .find(|(_, c)| {
+                let (p, q) = (curved.points[&c.ends.0], curved.points[&c.ends.1]);
+                (p.distance(pa) < 1e-9 && q.distance(pb) < 1e-9)
+                    || (p.distance(pb) < 1e-9 && q.distance(pa) < 1e-9)
             })
-            .count();
-        if crossings % 2 == 1 {
-            return false;
+            .unwrap()
+            .0;
+        faces_of(curved, edge)
+            .into_iter()
+            .find(|f| {
+                let SurfaceGeometry::Plane(plane) = &curved.faces[*f].surface else {
+                    return false;
+                };
+                plane.plane().normal().vector().z.abs() < 1e-9
+            })
+            .unwrap()
+    }
+
+    /// A unit square's corner at the origin chamfered `c` down each side,
+    /// rounded 1 as the crease the square's sides close in: the setback is
+    /// 1 and the ball's axis stands at (1, 1), `(2 - c) / sqrt 2` from the
+    /// chamfer. Clear at 0.25; touched by the ball at 0.8, its corners
+    /// still within the setback; reached past the setback at 1.2.
+    #[test]
+    fn each_clearance_is_read_on_a_chamfered_corner() {
+        for (c, want) in [
+            (0.25, Clearance::Clear),
+            (0.8, Clearance::Touched),
+            (1.2, Clearance::Reached),
+        ] {
+            let mut m = Model::new();
+            let plan = [[c, 0.0], [3.0, 0.0], [3.0, 3.0], [0.0, 3.0], [0.0, c]];
+            let solid = prism(&mut m, &plan);
+            let curved = read(&m, &solid, T).unwrap().unwrap();
+            let (f, n, g) = (
+                side(&curved, plan[0], plan[1]),
+                side(&curved, plan[4], plan[0]),
+                side(&curved, plan[3], plan[4]),
+            );
+            assert_eq!(
+                cleared(&curved, n, [f, g], true, 1.0, T),
+                want,
+                "chamfer {c}"
+            );
         }
     }
-    true
+
+    /// A 20 degree knife whose narrow face ends at a reflex corner, the face
+    /// past it turning `turn` degrees from the wide face. The route takes the
+    /// narrow face off only where its corners, the knife's and the reflex
+    /// one, stand within the crease's setback, `0.2 tan(turn / 2)`: at 78
+    /// degrees (0.152 and 0.052 against 0.162), not at 30 (0.230 and 0.103
+    /// against 0.054), where a ball reaches past the reflex corner.
+    #[test]
+    fn the_route_declines_a_knife_a_ball_reaches_past() {
+        let r = 0.2;
+        let (s20, c20) = 20f64.to_radians().sin_cos();
+        let b = [0.15 * c20, 0.15 * s20];
+        for (turn, taken) in [(30.0_f64, false), (78.0, true)] {
+            let (st, ct) = turn.to_radians().sin_cos();
+            let d = [b[0] - 2.0 * ct, b[1] + 2.0 * st];
+            let plan = [[0.0, 0.0], [3.0, 0.0], [3.0, 3.0], [d[0], 3.0], d, b];
+            let mut m = Model::new();
+            let solid = prism(&mut m, &plan);
+            let knife = explore_unique(&m, &solid, ShapeType::Edge)
+                .unwrap()
+                .into_iter()
+                .find(|e| {
+                    let (p, q) = ogeom_algo::edge_vertices(&m, e).unwrap().unwrap();
+                    let at = |v: &Shape| {
+                        let d = m.node(v).unwrap().data().as_vertex().unwrap().point;
+                        v.transform(m.datums()).unwrap().apply(d)
+                    };
+                    at(&p).x.abs() < 1e-9
+                        && at(&p).y.abs() < 1e-9
+                        && at(&q).x.abs() < 1e-9
+                        && at(&q).y.abs() < 1e-9
+                })
+                .unwrap();
+            let got = rounds(
+                &mut m,
+                &solid,
+                &[(knife, r)],
+                crate::fillet::rounds_by_plain_engine,
+                T,
+            )
+            .unwrap();
+            assert_eq!(got.is_some(), taken, "turn {turn}");
+        }
+    }
 }

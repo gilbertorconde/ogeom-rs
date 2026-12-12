@@ -224,3 +224,43 @@ fn a_strip_past_the_crease_round_s_reach_is_not_taken() {
         );
     }
 }
+
+/// The knife above where the face past the reflex corner turns 78 degrees:
+/// the knife and the reflex corner stand 0.152 and 0.052 from the crease
+/// the wide face and that face close in, within its setback (0.162), so no
+/// ball reaches the sliver between the knife and the crease. The narrow
+/// face comes off whole: the plan loses that sliver, and the crease's
+/// corner of 102 degrees is rounded.
+#[test]
+fn a_strip_just_inside_the_crease_round_s_reach_is_taken() {
+    let r = 0.2;
+    let (s20, c20) = 20f64.to_radians().sin_cos();
+    let b = [0.15 * c20, 0.15 * s20];
+    let turn = 78f64.to_radians();
+    let (st, ct) = turn.sin_cos();
+    let p = b[0] + b[1] * ct / st;
+    assert!(p.max(b[1] / st) < r * (0.5 * turn).tan());
+    let d = [b[0] - 2.0 * ct, b[1] + 2.0 * st];
+    let plan = [[0.0, 0.0], [3.0, 0.0], [3.0, 3.0], [d[0], 3.0], d, b];
+    let area = 0.5
+        * plan
+            .iter()
+            .zip(plan.iter().cycle().skip(1))
+            .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+            .sum::<f64>();
+    // The plan less the sliver between the knife and the crease at `p`.
+    let expected = area - 0.5 * p * b[1] - corner_area(r, core::f64::consts::PI - turn);
+    let mut m = Model::new();
+    let solid = prism(&mut m, &plan);
+    let edge = edge_between(&m, &solid, Point::ORIGIN, Point::new(0.0, 0.0, 1.0)).unwrap();
+    let built = BlendRequest::new()
+        .round([edge], r)
+        .build(&mut m, &solid, T)
+        .unwrap();
+    assert!(ogeom_algo::check(&m, &built.shape, T).unwrap().is_valid());
+    let got = volume(&m, &built.shape);
+    assert!(
+        (got - expected).abs() < 1e-6,
+        "volume {got}, expected {expected}"
+    );
+}
