@@ -1672,6 +1672,30 @@ fn rebuilt_in(
             new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
             continue;
         }
+        // Two nearly tangent seats fix the corner only along their normal,
+        // and a seam column crossing the other seat there crosses it at a
+        // hair's angle, where a fit's least deviation slides the crossing
+        // far along the edge. Where both seats move the corner along their
+        // mean normal within the share, that move is taken, the seam's
+        // crossing only where they do not.
+        if near
+            && let Some((moved, slack)) =
+                near_tangent_corner(&prepared, &kept, &normals, &amounts, at, tol)?
+        {
+            // The vertex owns how far the moved seats stand off it, and the
+            // breadth the old one had. A seam it ends may stand off it by
+            // that breadth, but never past the share of the move a nearly
+            // tangent rebuild is held to.
+            let share = amounts[0].abs() * NEAR_TANGENT_SHARE;
+            let breadth = (slack * 2.0).max(vertex_tolerance).min(share * 2.0);
+            let built = make_vertex(model, moved).shape;
+            if breadth > tol.confusion() {
+                model.widen(&built, ogeom_core::Tolerance::new_in(breadth, tol)?)?;
+            }
+            breadths.insert(built.node(), breadth.min(share));
+            new_vertices.insert(vertex.node(), (built, moved));
+            continue;
+        }
         // A vertex where a seam ends has two seats, not three, and the
         // third constraint is the seam itself: the vertex is where the moved
         // support's seam column meets the other seat. Solved as that
@@ -1681,26 +1705,6 @@ fn rebuilt_in(
             && let Some(moved) = seam_end(model, &faces, &prepared, &vertex, &kept, at, tol)?
         {
             new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
-            continue;
-        }
-        if near
-            && let Some((moved, slack)) =
-                near_tangent_corner(&prepared, &kept, &normals, &amounts, at, tol)?
-        {
-            // The vertex owns how far the moved seats stand off it, and the
-            // breadth the old one had. A seam it ends may stand off it by
-            // that breadth, but never past the share of the move a nearly
-            // tangent rebuild is held to.
-            let breadth = (slack * 2.0).max(vertex_tolerance);
-            let built = make_vertex(model, moved).shape;
-            if breadth > tol.confusion() {
-                model.widen(&built, ogeom_core::Tolerance::new_in(breadth, tol)?)?;
-            }
-            breadths.insert(
-                built.node(),
-                breadth.min(amounts[0].abs() * NEAR_TANGENT_SHARE),
-            );
-            new_vertices.insert(vertex.node(), (built, moved));
             continue;
         }
         let mut moved = at + solve_corner(&normals, &amounts, tol)?;
@@ -2040,7 +2044,6 @@ fn rebuilt_in(
                         &prepared,
                         &constraint,
                         &new_vertices,
-                        &breadths,
                         tol,
                     )?
                 } else {
@@ -2575,8 +2578,9 @@ fn rebuilt_seam_edge(
         );
     };
     // The parameters the re-solved ends land at, by the iso-curve's own
-    // closed form; the ends were Newton-polished onto this very surface, so
-    // they lie on the curve exactly.
+    // closed form. An end Newton-polished onto this very surface lies on
+    // the curve; one moved as nearly tangent may stand off it, and the
+    // check below holds it to the breadth it owns.
     let along = |p: Point| -> OgeomResult<f64> {
         match &curve {
             Curve::Line(l) => Ok((p - l.axis().location).dot(l.axis().direction.vector())),
@@ -3151,9 +3155,7 @@ fn near_tangent_corner(
 /// along their mean normal and fitted, its ends on the re-solved vertices.
 /// The edge and its vertices own how far the moved supports stand off the
 /// fit. `None` for any other edge, and for one whose fit stands off past
-/// the share of the move a nearly tangent rebuild is held to, unless both
-/// its corners were moved as nearly tangent (in `breadths`): that edge is
-/// refused, nothing else rebuilding it within the share.
+/// the share of the move a nearly tangent rebuild is held to.
 #[allow(clippy::too_many_arguments, reason = "the rebuild's shared state")]
 fn near_tangent_edge(
     model: &mut Model,
@@ -3164,7 +3166,6 @@ fn near_tangent_edge(
     prepared: &[Prepared],
     constraint: &Displacement<'_>,
     new_vertices: &FastMap<TShapeId, (Shape, Point)>,
-    breadths: &FastMap<TShapeId, f64>,
     tol: Tolerances,
 ) -> OgeomResult<Option<Shape>> {
     const SAMPLES: u32 = 32;
@@ -3239,16 +3240,8 @@ fn near_tangent_edge(
         .max(moved.point_at(t1, tol)?.distance(p_to));
     let miss = gap.max(slop);
     if miss > amount.abs() * NEAR_TANGENT_SHARE {
-        // Between two corners moved as nearly tangent, the edge is nearly
-        // tangent too, and nothing else rebuilds it within the share.
-        if breadths.contains_key(&v_from.node()) && breadths.contains_key(&v_to.node()) {
-            ogeom_bail!(
-                Construction,
-                "two nearly tangent faces move apart by {miss} along their \
-                 meeting, past what an offset of {amount} lets a rebuild \
-                 leave between them"
-            );
-        }
+        // The moved supports' own intersection is asked instead, and
+        // refuses by name where they meet along nothing.
         return Ok(None);
     }
     if miss > tol.confusion() {

@@ -44,8 +44,15 @@ fn widest(model: &Model, shape: &Shape) -> f64 {
 
 /// A pipe of radius `main` along x over `|x| <= half` fused with a branch
 /// of radius `branch` along z from the axis up to `top`, the junction
-/// rounded at `round`.
-fn tee(model: &mut Model, main: f64, branch: f64, half: f64, top: f64, round: f64) -> Shape {
+/// rounded at `round`; `held`, with the round's closed band held to its
+/// seats, fitted again tighter where it stands past them.
+fn tee(
+    model: &mut Model,
+    (main, branch): (f64, f64),
+    (half, top): (f64, f64),
+    round: f64,
+    held: bool,
+) -> Shape {
     let along_x = Frame::new(Point::new(-half, 0.0, 0.0), Direction::X, Direction::Y, T).unwrap();
     let pipe = ogeom_algo::make_cylinder(model, along_x, main, 2.0 * half, T)
         .unwrap()
@@ -67,11 +74,86 @@ fn tee(model: &mut Model, main: f64, branch: f64, half: f64, top: f64, round: f6
         })
         .collect();
     assert_eq!(junction.len(), 2, "the junction is two edges");
-    ogeom_fillet::BlendRequest::new()
-        .round(junction, round)
-        .build(model, &fused, T)
+    let build = |model: &mut Model| {
+        ogeom_fillet::BlendRequest::new()
+            .round(junction.clone(), round)
+            .build(model, &fused, T)
+            .unwrap()
+            .shape
+    };
+    if !held {
+        return build(model);
+    }
+    // The band held to its seats is a different fit, refitted at a tenth
+    // of its target: finer than the one fitted to the target alone.
+    let mut scratch = model.clone();
+    let loose_round = build(&mut scratch);
+    let loose = band_poles(&scratch, &loose_round);
+    let rounded = ogeom_fillet::holding_closed_bands_to_seats(|| build(model));
+    let tight = band_poles(model, &rounded);
+    assert!(
+        tight > loose,
+        "the band held to its seats has {tight} poles, as many as {loose}"
+    );
+    rounded
+}
+
+/// The most control points any B-spline face of `shape` has: the round's
+/// band, on a tee whose other faces are cylinders and planes.
+fn band_poles(model: &Model, shape: &Shape) -> usize {
+    explore_unique(model, shape, ShapeType::Face)
         .unwrap()
-        .shape
+        .iter()
+        .filter_map(|f| {
+            let id = model.node(f).unwrap().data().as_face().unwrap().surface;
+            match model.geometry().surface(id).unwrap() {
+                ogeom_geom::SurfaceGeometry::BSpline(b) => {
+                    Some(b.grid().u_count() * b.grid().v_count())
+                }
+                _ => None,
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The farthest any mesh node of a face of `shape` lying wholly `amount`
+/// from the faces `from` stands off that amount, and how many such faces
+/// there are: faces reaching back to them (a shell's outer faces) are not
+/// offset faces and are left out.
+fn offset_faces_off(model: &Model, from: &[Shape], shape: &Shape, amount: f64) -> (f64, usize) {
+    let measures: Vec<_> = from
+        .iter()
+        .map(|f| ogeom_algo::PointDistance::of(model, f, T).unwrap())
+        .collect();
+    let (mut worst, mut faces) = (0.0_f64, 0);
+    for face in explore_unique(model, shape, ShapeType::Face).unwrap() {
+        let mesh = ogeom_mesh::triangulate::triangulate_face(
+            model,
+            &face,
+            ogeom_mesh::Deflection::default(),
+            T,
+        )
+        .unwrap();
+        let distances: Vec<f64> = mesh
+            .positions
+            .iter()
+            .map(|p| {
+                measures
+                    .iter()
+                    .map(|m| m.nearest(*p, T).unwrap().0)
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        if distances.iter().any(|d| *d < amount * 0.5) {
+            continue;
+        }
+        faces += 1;
+        for d in distances {
+            worst = worst.max((d - amount).abs());
+        }
+    }
+    (worst, faces)
 }
 
 /// The rounded tee of radii 8 and 5 moved 1 inward. The round is concave,
@@ -83,42 +165,68 @@ fn tee(model: &mut Model, main: f64, branch: f64, half: f64, top: f64, round: f6
 #[test]
 #[ignore = "heavy"]
 fn a_rounded_tee_offsets_inward() {
+    offsets_inward(false);
+}
+
+/// The same with the round's band fitted tighter, held to its seats: the
+/// band meets each pipe as nearly tangent as before, and the corner where
+/// its seam ends on a pipe moves along the two faces' mean normal, as
+/// every other point of that meeting does.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_tee_whose_band_is_held_to_its_seats_offsets_inward() {
+    offsets_inward(true);
+}
+
+fn offsets_inward(held: bool) {
+    moves_in(held, (8.0, 5.0), 30.0, 1.0, 1.0);
+}
+
+/// The tee twice the size, rounded at twice the radius and moved twice as
+/// far: the corners moved as nearly tangent own a breadth that scales with
+/// the move, and it stays within twice the share of it a nearly tangent
+/// rebuild is held to.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_tee_twice_the_size_offsets_twice_as_far_inward() {
+    moves_in(false, (16.0, 10.0), 60.0, 2.0, 2.0);
+}
+
+/// The tee of radii `pipes` over `reach`, rounded at `round`, moved `by`
+/// inward: the tee of radii less `by`, its ends in by `by`, rounded at
+/// `round + by` along the same spine.
+fn moves_in(held: bool, (main, branch): (f64, f64), reach: f64, round: f64, by: f64) {
     let mut m = Model::new();
-    let part = tee(&mut m, 8.0, 5.0, 30.0, 30.0, 1.0);
-    let moved = ogeom_offset::offset_shape(&mut m, &part, -1.0, T)
+    let part = tee(&mut m, (main, branch), (reach, reach), round, held);
+    let moved = ogeom_offset::offset_shape(&mut m, &part, -by, T)
         .unwrap()
         .shape;
     valid(&m, &moved);
     // The nearly tangent meetings are moved by one rule, so their corners
-    // and edges agree: no tolerance widens much past the round's own.
+    // and edges agree: no tolerance widens much past the round's own, nor
+    // past twice the share of the move.
     let wide = widest(&m, &moved);
-    assert!(wide < 1e-3, "a tolerance widened to {wide}");
+    assert!(wide < 1e-3 * by.max(1.0), "a tolerance widened to {wide}");
 
-    let oracle = tee(&mut m, 7.0, 4.0, 29.0, 29.0, 2.0);
+    let oracle = tee(
+        &mut m,
+        (main - by, branch - by),
+        (reach - by, reach - by),
+        round + by,
+        false,
+    );
     let (got, want) = (volume(&m, &moved), volume(&m, &oracle));
     assert!(
         (got - want).abs() < 1e-6 * want,
         "offset volume {got}, want {want}"
     );
 
-    let measure = ogeom_algo::PointDistance::of(&m, &part, T).unwrap();
-    let mut worst = 0.0_f64;
-    for face in explore_unique(&m, &moved, ShapeType::Face).unwrap() {
-        let mesh = ogeom_mesh::triangulate::triangulate_face(
-            &m,
-            &face,
-            ogeom_mesh::Deflection::default(),
-            T,
-        )
-        .unwrap();
-        for p in &mesh.positions {
-            let (distance, _) = measure.nearest(*p, T).unwrap();
-            worst = worst.max((distance - 1.0).abs());
-        }
-    }
+    let all = explore_unique(&m, &part, ShapeType::Face).unwrap();
+    let (worst, faces) = offset_faces_off(&m, &all, &moved, by);
+    assert!(faces >= 3, "{faces} faces stand {by} off the part");
     assert!(
         worst < 5e-4,
-        "an offset point stands {worst} off 1 from the part"
+        "an offset point stands {worst} off {by} from the part"
     );
 }
 
@@ -128,8 +236,19 @@ fn a_rounded_tee_offsets_inward() {
 #[test]
 #[ignore = "heavy"]
 fn a_rounded_tee_shells_open_at_its_ends() {
+    shells_open(false);
+}
+
+/// The same with the round's band fitted tighter, held to its seats.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_tee_whose_band_is_held_to_its_seats_shells_open_at_its_ends() {
+    shells_open(true);
+}
+
+fn shells_open(held: bool) {
     let mut m = Model::new();
-    let part = tee(&mut m, 8.0, 5.0, 30.0, 30.0, 1.0);
+    let part = tee(&mut m, (8.0, 5.0), (30.0, 30.0), 1.0, held);
     let ends: Vec<Shape> = explore_unique(&m, &part, ShapeType::Face)
         .unwrap()
         .into_iter()
@@ -147,12 +266,26 @@ fn a_rounded_tee_shells_open_at_its_ends() {
     let wide = widest(&m, &shell);
     assert!(wide < 1e-3, "a tolerance widened to {wide}");
 
-    let cavity = tee(&mut m, 7.0, 4.0, 30.0, 30.0, 2.0);
+    let cavity = tee(&mut m, (7.0, 4.0), (30.0, 30.0), 2.0, false);
     let want = volume(&m, &part) - volume(&m, &cavity);
     let got = volume(&m, &shell);
     assert!(
         (got - want).abs() < 1e-6 * want,
         "shell volume {got}, want {want}"
+    );
+
+    // The cavity's walls, the pipes' and the round's, each stand 1 from
+    // the part's walls all over, out to the openings.
+    let walls: Vec<Shape> = explore_unique(&m, &part, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| ends.iter().all(|e| e.node() != f.node()))
+        .collect();
+    let (worst, faces) = offset_faces_off(&m, &walls, &shell, 1.0);
+    assert!(faces >= 3, "{faces} faces stand 1 off the part");
+    assert!(
+        worst < 5e-4,
+        "a cavity point stands {worst} off 1 from the part"
     );
 }
 
