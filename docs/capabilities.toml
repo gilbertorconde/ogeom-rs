@@ -2857,6 +2857,15 @@ a narrow slot; found on a mesh whose chord follows the tolerance and the \
 lean, above a half-degree crossing angle). A section off \
 its face or not on its boundary is refused by name. Curvature (G2) to a \
 face is not offered. Closed and guided lofts take no end conditions. \
+`make_sweep_surface_with_contacts` takes the same conditions at a sweep \
+surface's ends, the magnitude the run-in's length as a fraction of the \
+spine's: the skin leaves the end section along the condition's slope and \
+runs in to the rigid sweep, the run-in its own face on each spine edge, the rigid sweep plus \
+a cubic Hermite correction across that follows the spine through its \
+turns and shares the rigid sweep's tangent plane along the joining copy. \
+The loft's refusals apply, by name, as does a run-in shorter than ten \
+confusions, one running back against the spine, or run-ins reaching the \
+spine's length together. \
 The ruled loft takes two closed wire sections (coaxial \
 parallel circles, or polygons of the same corner count whose ruled walls \
 come out planar) or a section and a point: a cone on a circle's own axis, \
@@ -2894,6 +2903,7 @@ symbols = [
     "ogeom_offset::make_loft_surface_with_ends", "ogeom_offset::make_loft_solid_with_ends",
     "ogeom_offset::LoftEnd", "ogeom_offset::LoftEnds", "ogeom_offset::LoftContact",
     "ogeom_offset::make_loft_surface_with_contacts", "ogeom_offset::make_loft_solid_with_contacts",
+    "ogeom_offset::make_sweep_surface_with_contacts",
 ]
 tests = [
     "crates/ogeom/tests/facade/surface_lofts.rs",
@@ -2902,6 +2912,7 @@ tests = [
     "crates/ogeom/tests/facade/loft.rs",
     "crates/ogeom/tests/facade/loft_solid.rs",
     "crates/ogeom/tests/facade/loft_ends.rs",
+    "crates/ogeom/tests/facade/sweep_ends.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
 ]
 
