@@ -1,0 +1,3 @@
+- **Fixed: a small offset of a rounded leaning tee was refused** (#1759).
+  - An edge where a round meets a wall nearly tangent is moved along the two faces' mean normal and fitted. The fit was held to a thousandth of the move, which for a small move is tighter than the round's own fit lets the old edge meet its faces, so the offset was refused with the exact rebuild's message about a seam's iso-curve. The moved edge may now stand off the moved faces by the old edge's own tolerance plus that thousandth, and carries what it measures.
+  - Offsets that already built are unchanged: the allowance applies only on the retry that reads nearly tangent meetings, after the exact rebuild refuses.

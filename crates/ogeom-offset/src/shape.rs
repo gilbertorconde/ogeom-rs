@@ -3155,7 +3155,8 @@ fn near_tangent_corner(
 /// along their mean normal and fitted, its ends on the re-solved vertices.
 /// The edge and its vertices own how far the moved supports stand off the
 /// fit. `None` for any other edge, and for one whose fit stands off past
-/// the share of the move a nearly tangent rebuild is held to.
+/// the old edge's own tolerance and the share of the move a nearly tangent
+/// rebuild is held to.
 #[allow(clippy::too_many_arguments, reason = "the rebuild's shared state")]
 fn near_tangent_edge(
     model: &mut Model,
@@ -3184,7 +3185,8 @@ fn near_tangent_edge(
     let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
         return Ok(None);
     };
-    let reach = (tol.confusion() * 100.0).max(data.tolerance.get());
+    let own = data.tolerance.get();
+    let reach = (tol.confusion() * 100.0).max(own);
     let mut points = Vec::with_capacity(SAMPLES as usize + 1);
     let mut amount = 0.0_f64;
     for i in 0..=SAMPLES {
@@ -3238,8 +3240,12 @@ fn near_tangent_edge(
         .point_at(t0, tol)?
         .distance(p_from)
         .max(moved.point_at(t1, tol)?.distance(p_to));
+    // The old edge stood off its supports by up to its own tolerance (a
+    // fitted round meets its walls only to its fit), and the move along
+    // the normal carries that standoff over: it is the part's, not the
+    // move's, and only what the move adds past it is held to the share.
     let miss = gap.max(slop);
-    if miss > amount.abs() * NEAR_TANGENT_SHARE {
+    if miss > amount.abs().mul_add(NEAR_TANGENT_SHARE, own) {
         // The moved supports' own intersection is asked instead, and
         // refuses by name where they meet along nothing.
         return Ok(None);
