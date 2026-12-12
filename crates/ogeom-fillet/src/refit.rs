@@ -116,9 +116,22 @@ pub(crate) fn old_round(
             faces.push(face);
         }
     }
+    old_round_among(model, faces, [a, b], tol)
+}
+
+/// [`old_round`] read from `faces`, the faces that share an edge with both
+/// `a` and `b`, other than planes.
+pub(crate) fn old_round_among(
+    model: &Model,
+    faces: Vec<Shape>,
+    [a, b]: [&Shape; 2],
+    tol: Tolerances,
+) -> OgeomResult<Option<OldRound>> {
     if faces.is_empty() {
         return Ok(None);
     }
+    let edges_of = |face: &Shape| explore_unique(model, face, ShapeType::Edge);
+    let (edges_a, edges_b) = (edges_of(a)?, edges_of(b)?);
     let probes = [
         crate::analyse::FaceCurvatureProbe::new(model, a, tol)?.on_face(),
         crate::analyse::FaceCurvatureProbe::new(model, b, tol)?.on_face(),
