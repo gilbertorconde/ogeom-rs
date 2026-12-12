@@ -44,8 +44,15 @@ fn widest(model: &Model, shape: &Shape) -> f64 {
 
 /// A pipe of radius `main` along x over `|x| <= half` fused with a branch
 /// of radius `branch` along z from the axis up to `top`, the junction
-/// rounded at `round`.
-fn tee(model: &mut Model, main: f64, branch: f64, half: f64, top: f64, round: f64) -> Shape {
+/// rounded at `round`; `held`, with the round's closed band held to its
+/// seats, fitted again tighter where it stands past them.
+fn tee(
+    model: &mut Model,
+    (main, branch): (f64, f64),
+    (half, top): (f64, f64),
+    round: f64,
+    held: bool,
+) -> Shape {
     let along_x = Frame::new(Point::new(-half, 0.0, 0.0), Direction::X, Direction::Y, T).unwrap();
     let pipe = ogeom_algo::make_cylinder(model, along_x, main, 2.0 * half, T)
         .unwrap()
@@ -67,11 +74,18 @@ fn tee(model: &mut Model, main: f64, branch: f64, half: f64, top: f64, round: f6
         })
         .collect();
     assert_eq!(junction.len(), 2, "the junction is two edges");
-    ogeom_fillet::BlendRequest::new()
-        .round(junction, round)
-        .build(model, &fused, T)
-        .unwrap()
-        .shape
+    let build = || {
+        ogeom_fillet::BlendRequest::new()
+            .round(junction, round)
+            .build(model, &fused, T)
+            .unwrap()
+            .shape
+    };
+    if held {
+        ogeom_fillet::holding_closed_bands_to_seats(build)
+    } else {
+        build()
+    }
 }
 
 /// The rounded tee of radii 8 and 5 moved 1 inward. The round is concave,
@@ -83,8 +97,22 @@ fn tee(model: &mut Model, main: f64, branch: f64, half: f64, top: f64, round: f6
 #[test]
 #[ignore = "heavy"]
 fn a_rounded_tee_offsets_inward() {
+    offsets_inward(false);
+}
+
+/// The same with the round's band fitted tighter, held to its seats: the
+/// band meets each pipe as nearly tangent as before, and the corner where
+/// its seam ends on a pipe moves along the two faces' shared normal, as
+/// every other point of that meeting does.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_tee_whose_band_is_held_to_its_seats_offsets_inward() {
+    offsets_inward(true);
+}
+
+fn offsets_inward(held: bool) {
     let mut m = Model::new();
-    let part = tee(&mut m, 8.0, 5.0, 30.0, 30.0, 1.0);
+    let part = tee(&mut m, (8.0, 5.0), (30.0, 30.0), 1.0, held);
     let moved = ogeom_offset::offset_shape(&mut m, &part, -1.0, T)
         .unwrap()
         .shape;
@@ -94,7 +122,7 @@ fn a_rounded_tee_offsets_inward() {
     let wide = widest(&m, &moved);
     assert!(wide < 1e-3, "a tolerance widened to {wide}");
 
-    let oracle = tee(&mut m, 7.0, 4.0, 29.0, 29.0, 2.0);
+    let oracle = tee(&mut m, (7.0, 4.0), (29.0, 29.0), 2.0, false);
     let (got, want) = (volume(&m, &moved), volume(&m, &oracle));
     assert!(
         (got - want).abs() < 1e-6 * want,
@@ -128,8 +156,19 @@ fn a_rounded_tee_offsets_inward() {
 #[test]
 #[ignore = "heavy"]
 fn a_rounded_tee_shells_open_at_its_ends() {
+    shells_open(false);
+}
+
+/// The same with the round's band fitted tighter, held to its seats.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_tee_whose_band_is_held_to_its_seats_shells_open_at_its_ends() {
+    shells_open(true);
+}
+
+fn shells_open(held: bool) {
     let mut m = Model::new();
-    let part = tee(&mut m, 8.0, 5.0, 30.0, 30.0, 1.0);
+    let part = tee(&mut m, (8.0, 5.0), (30.0, 30.0), 1.0, held);
     let ends: Vec<Shape> = explore_unique(&m, &part, ShapeType::Face)
         .unwrap()
         .into_iter()
@@ -147,7 +186,7 @@ fn a_rounded_tee_shells_open_at_its_ends() {
     let wide = widest(&m, &shell);
     assert!(wide < 1e-3, "a tolerance widened to {wide}");
 
-    let cavity = tee(&mut m, 7.0, 4.0, 30.0, 30.0, 2.0);
+    let cavity = tee(&mut m, (7.0, 4.0), (30.0, 30.0), 2.0, false);
     let want = volume(&m, &part) - volume(&m, &cavity);
     let got = volume(&m, &shell);
     assert!(

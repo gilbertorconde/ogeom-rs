@@ -24,6 +24,8 @@ ogeom-heal.workspace = true
 ogeom-mesh.workspace = true
 
 [features]
+# Hooks the workspace's own tests reach the fitting through.
+test-hooks = []
 
 [dev-dependencies]
 approx.workspace = true
