@@ -1008,6 +1008,28 @@ pub(crate) fn rounds_by_engine(
     }
 }
 
+/// The planar engine's own rounds of `edges`, each ball touching both of
+/// its edge's faces, without the routes that take a face off or rest a
+/// ball elsewhere: where a route reads the ball before rounding, the ball
+/// it reads is the one built. `None` where that engine does not take the
+/// request.
+///
+/// # Errors
+///
+/// As [`rounds_by_engine`].
+pub(crate) fn rounds_by_plain_engine(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    let request = crate::engine::Request::from_rounds(edges, tol)?;
+    match crate::engine::run(model, solid, &request, tol)? {
+        Some(built) => crate::engine::merged(model, solid, built, tol).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// [`rounds_by_engine`] before the faces a route left in pieces on one
 /// carrier are merged.
 fn rounds_by_engine_pieces(
@@ -1433,7 +1455,7 @@ fn rounds_by_engine_routes(
     // A round wider than a narrow face beside its edge: the face taken off
     // whole, the crease its neighbours close in rounded (amendment "M5d").
     if let Some(built) =
-        crate::engine::taken_whole_rounds(model, solid, &once, rounds_by_engine, tol)?
+        crate::engine::taken_whole_rounds(model, solid, &once, rounds_by_plain_engine, tol)?
     {
         return Ok(Some(built));
     }

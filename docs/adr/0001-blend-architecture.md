@@ -1588,7 +1588,33 @@ here.
   route of amendment "M5c" applies them. This is that amendment's rule (the
   round keeps its surface, the feature it reaches is trimmed), the narrow
   face trimmed to nothing. It is built only where nothing of the narrow
-  face is left.
+  face is left. (#1237)
+  - The differences are the rounded copy's from the solid, not from the
+    copy. What the copy changed by losing the narrow face is the round's
+    too: a corner its neighbours close past it, which the ball does not
+    reach, or a slit under it that no ball enters.
+  - Taking the face off changes the solid between it and its neighbours'
+    planes. Where the crease stands beside the solid, the copy loses a
+    sliver there. A ball inside the solid reaches into it across the plane
+    carried on past the narrow face's far edge only where that edge
+    stands farther from the crease than the crease's own setback. Where
+    the crease stands off the solid, the copy gains the sliver, and the
+    round takes back only what lies within its setback and outside its
+    ball. So the face is taken only where each of its corners lies within
+    the crease's setback of it and the crease's ball stays clear of it,
+    both read exactly on its outline, the faces closing the crease
+    planes. The copy's crease is rounded by the planar engine alone, so
+    the ball read is the ball built. A knife whose narrow face ends at a
+    reflex corner past which the next face turns only a little is handed
+    back: the crease there sets back far less than the knife is long.
+  - Where the turn is near a half turn the setback is long, and both of
+    the edge's faces may be narrower than it. The narrower is taken.
+  - Where the face beyond already meets the other face along an edge
+    from an end of the seam, the crease they close in runs on as that
+    edge. Rounded on the copy, the round would run along that edge too,
+    which was not asked, so this route hands the seam back. A slit floor
+    whose far edge leaves the seam at its end is of this kind; its round
+    is the next layer's.
 - **Not yet built.** Each of these is handed to the current path until its
   own layer: a ball carried across a change of support past the narrow
   face, an end met by other than one plane, two such seams meeting. A

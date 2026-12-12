@@ -85,14 +85,16 @@ pub(crate) fn tools(
     round: Rounder,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Tool>>> {
-    tools_across(model, solid, rounds, far, near, &[], round, tol)
+    tools_across(model, solid, rounds, far, near, &[], false, round, tol)
 }
 
 /// [`tools`], each edge of `rounds` named in `across` with two faces
 /// rounded on the copy as the edge where those two faces meet there (an
 /// edge of a face the feature takes, which the copy no longer has, standing
 /// for the crease its neighbours close in). `None` also where those faces
-/// do not meet on the copy along one edge.
+/// do not meet on the copy along one edge. Where `taken_off`, the faces
+/// stay off in the result: the differences are the rounded copy's from
+/// `solid`, not from the copy.
 ///
 /// # Errors
 ///
@@ -105,6 +107,7 @@ pub(crate) fn tools_across(
     far: &[Shape],
     near: &[Shape],
     across: &[(Shape, [Shape; 2])],
+    taken_off: bool,
     round: Rounder,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Tool>>> {
@@ -156,10 +159,13 @@ pub(crate) fn tools_across(
     let Some(rounded) = round(model, &copy.shape, &once, tol)? else {
         return Ok(None);
     };
+    // Faces taken off for good: what the copy changed by losing them is the
+    // round's too.
+    let reference = if taken_off { solid } else { &copy.shape };
     let mut tools = Vec::with_capacity(2);
     for (sense, (from, less)) in [
-        (Sense::Fuse, (&rounded.shape, &copy.shape)),
-        (Sense::Cut, (&copy.shape, &rounded.shape)),
+        (Sense::Fuse, (&rounded.shape, reference)),
+        (Sense::Cut, (reference, &rounded.shape)),
     ] {
         let Ok(part) = ogeom_bool::cut(model, from, less, tol) else {
             return Ok(None);
