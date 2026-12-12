@@ -1,0 +1,3 @@
+- **Fixed: a rounded tee whose round band was fitted tighter could not be offset or shelled** (#1735).
+  - Where a corner sits on two nearly tangent faces, such as the end of a round's seam on the wall the round meets, the offset now moves it along the two faces' shared normal before trying the seam's crossing with the other face. That crossing is at a hair's angle, and a fit's least deviation slid it far along the edge, so the moved faces were refused as "no longer meet along the edge they shared".
+  - Offsets that already built are unchanged: the new order applies only on the retry that reads nearly tangent meetings, after the exact rebuild refuses.

@@ -1672,17 +1672,12 @@ fn rebuilt_in(
             new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
             continue;
         }
-        // A vertex where a seam ends has two seats, not three, and the
-        // third constraint is the seam itself: the vertex is where the moved
-        // support's seam column meets the other seat. Solved as that
-        // crossing where the seam has an iso-curve to offer; the nearest
-        // point two seats agree on is somewhere along their whole edge.
-        if kept.len() == 2
-            && let Some(moved) = seam_end(model, &faces, &prepared, &vertex, &kept, at, tol)?
-        {
-            new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
-            continue;
-        }
+        // Two nearly tangent seats fix the corner only along their normal,
+        // and a seam column crossing the other seat there crosses it at a
+        // hair's angle, where a fit's least deviation slides the crossing
+        // far along the edge. Where both seats move the corner along their
+        // shared normal within the share, that move is taken, the seam's
+        // crossing only where they do not.
         if near
             && let Some((moved, slack)) =
                 near_tangent_corner(&prepared, &kept, &normals, &amounts, at, tol)?
@@ -1701,6 +1696,17 @@ fn rebuilt_in(
                 breadth.min(amounts[0].abs() * NEAR_TANGENT_SHARE),
             );
             new_vertices.insert(vertex.node(), (built, moved));
+            continue;
+        }
+        // A vertex where a seam ends has two seats, not three, and the
+        // third constraint is the seam itself: the vertex is where the moved
+        // support's seam column meets the other seat. Solved as that
+        // crossing where the seam has an iso-curve to offer; the nearest
+        // point two seats agree on is somewhere along their whole edge.
+        if kept.len() == 2
+            && let Some(moved) = seam_end(model, &faces, &prepared, &vertex, &kept, at, tol)?
+        {
+            new_vertices.insert(vertex.node(), (make_vertex(model, moved).shape, moved));
             continue;
         }
         let mut moved = at + solve_corner(&normals, &amounts, tol)?;

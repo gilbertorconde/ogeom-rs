@@ -24,6 +24,7 @@ ogeom-mesh.workspace = true
 ogeom-fillet.workspace = true
 
 [dev-dependencies]
+ogeom-fillet = { workspace = true, features = ["test-hooks"] }
 approx.workspace = true
 proptest.workspace = true
 
