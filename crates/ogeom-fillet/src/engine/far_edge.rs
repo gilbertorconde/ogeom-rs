@@ -172,6 +172,10 @@ pub(crate) fn rounds(
             return Ok(None);
         };
         tools.push(tool);
+        let Some(slit) = slit_of(model, run, tol)? else {
+            return Ok(None);
+        };
+        tools.extend(slit);
     }
     let edges: Vec<Shape> = asked.iter().map(|(e, _)| e.clone()).collect();
     let Some(built) = super::fallback::applied(model, solid, &edges, &tools, tol)? else {
@@ -229,6 +233,10 @@ fn beside_others(
             return Ok(None);
         };
         tools.push(tool);
+        let Some(slit) = slit_of(&mut scratch, run, tol)? else {
+            return Ok(None);
+        };
+        tools.extend(slit);
     }
     let Some(step) = super::fallback::apply(&mut scratch, &first.shape, &tools, tol)? else {
         return Ok(None);
@@ -324,6 +332,10 @@ struct Run {
     /// tangent there is the same, but read apart it would leave two caps a
     /// rounding apart.
     joint: [Option<Vector>; 2],
+    /// The slit under the narrow face that no ball enters, where the fill
+    /// closes on a crease past it: the convex polytope `n . p <= d` over
+    /// these planes, fused with the fill. Empty for every other run.
+    slit: Vec<(Vector, f64)>,
 }
 
 impl Run {
@@ -636,6 +648,7 @@ fn run_of(
                 span: (0.0, 0.0),
                 joint: [None, None],
                 reaches: Vec::new(),
+                slit: Vec::new(),
             };
             let Some(span) = capped_span(&run, tol)? else {
                 return Ok(None);
@@ -682,6 +695,24 @@ fn run_of(
                         );
                     }
                 }
+            }
+            // A slit: the narrow face's far edge leaves the seam at an end,
+            // where the face beyond it already meets `F1`. No ball enters
+            // under the narrow face, and the ball touching `F1` comes down
+            // on the face beyond: the round is that corner's, along the
+            // seam's stretch.
+            if taken.is_empty()
+                && let Some(run) = buried(
+                    model,
+                    curved,
+                    (edge, [f1, f2], radius),
+                    (a, b, n1, n2),
+                    far,
+                    (caps, &end_faces),
+                    tol,
+                )?
+            {
+                return Ok(Some(vec![run]));
             }
             if taken.is_empty() && (hit - mid).magnitude() >= setback - eps {
                 break;
@@ -776,6 +807,7 @@ fn run_of(
         span: (0.0, 0.0),
         joint: [None, None],
         reaches: Vec::new(),
+        slit: Vec::new(),
     };
     // Along the seam itself both touches stand within the end faces' planes
     // and on their faces: an end face leaning over the seam (a corner's
@@ -806,6 +838,184 @@ fn run_of(
     let run = Run { span, ..run };
     Ok(proved(model, curved, &run, Held::Face { face: fb }, tol)?
         .map(|reaches| vec![Run { reaches, ..run }]))
+}
+
+/// The round of a seam whose narrow face `F2` is the floor of a slit: its
+/// far edge leaves the seam at the end `V`, and the face `G` beyond that
+/// edge already meets `F1` along an edge out of `V`. No ball enters under
+/// `F2`, and the ball touching `F1` comes down on `G`: the fill is that of
+/// the crease where `F1`'s plane meets `G`'s, a radius off both, from the
+/// plane square to the crease through `V` (past it the crease is that
+/// edge of the solid, which is not asked, and stays sharp) to the end
+/// face's plane at the seam's other end, with the slit under `F2` closed
+/// up to `G`'s plane. `None` where the seam is not of that kind or the run
+/// is not proved.
+#[allow(clippy::too_many_arguments, reason = "the run's whole reading")]
+fn buried(
+    model: &Model,
+    curved: &Curved,
+    (edge, [f1, f2], radius): (Id, [usize; 2], f64),
+    (a, b, n1, n2): (Point, Point, Vector, Vector),
+    far: Id,
+    (caps, end_faces): ([(Vector, f64); 2], &[usize]),
+    tol: Tolerances,
+) -> OgeomResult<Option<Run>> {
+    let ang = tol.angular();
+    let c = &curved.edges[&edge];
+    let ends = [c.ends.0, c.ends.1];
+    let fc = &curved.edges[&far];
+    let Some(k) = ends.iter().position(|v| *v == fc.ends.0 || *v == fc.ends.1) else {
+        return Ok(None);
+    };
+    let [ga, gb] = faces_of(curved, far)[..] else {
+        return Ok(None);
+    };
+    let g = if ga == f2 { gb } else { ga };
+    if g == f1 || !matches!(curved.faces[g].surface, SurfaceGeometry::Plane(_)) {
+        return Ok(None);
+    }
+    // `F1` and `G` already meet along an edge out of `V`.
+    let mut pair = [f1, g];
+    pair.sort_unstable();
+    let meets = curved.faces[f1].loops.iter().flatten().any(|(x, _)| {
+        let xc = &curved.edges[x];
+        let mut on = faces_of(curved, *x);
+        on.sort_unstable();
+        on == pair && (xc.ends.0 == ends[k] || xc.ends.1 == ends[k])
+    });
+    if !meets {
+        return Ok(None);
+    }
+    let (v, w) = if k == 0 { (a, b) } else { (b, a) };
+    let Some(ng) = outward(curved, g, v) else {
+        return Ok(None);
+    };
+    // The crease, from `V` toward the seam's other end.
+    let line = n1.cross(ng);
+    let m = line.magnitude();
+    if m <= ang {
+        return Ok(None);
+    }
+    let along = if line.dot(w - v) < 0.0 {
+        -line / m
+    } else {
+        line / m
+    };
+    // `G` rises out of `F1`'s plane on the ball's side: a concave corner.
+    let up = ng.cross(along);
+    if up.dot(n1).abs() <= ang {
+        return Ok(None);
+    }
+    // Into `F1` from the crease, square to it, on the air's side of `G`;
+    // and up `G` on the air's side of `F1`: the corner the ball stands in.
+    let into1 = {
+        let d = n1.cross(along);
+        if d.dot(ng) < 0.0 { -d } else { d }
+    };
+    let into_g = {
+        let d = ng.cross(along);
+        if d.dot(n1) < 0.0 { -d } else { d }
+    };
+    // To the plane of the end face at the seam's other end.
+    let (n4, d4) = caps[1 - k];
+    let rate = n4.dot(along);
+    if rate <= ang {
+        return Ok(None);
+    }
+    let length = (d4 - n4.dot(v - Point::ORIGIN)) / rate;
+    if length <= tol.confusion() {
+        return Ok(None);
+    }
+    let slit = vec![
+        (-n1, -n1.dot(v - Point::ORIGIN)),
+        (-n2, -n2.dot(v - Point::ORIGIN)),
+        (ng, ng.dot(v - Point::ORIGIN)),
+        (n4, d4),
+    ];
+    let piece = |touched: usize, n: Vector, into: Vector, flap: usize, support: Support| Run {
+        edge,
+        faces: [touched, flap],
+        radius,
+        start: v,
+        along,
+        length,
+        n1: n,
+        into1: into,
+        support,
+        taken: vec![f2],
+        caps: [(-along, -along.dot(v - Point::ORIGIN)), (n4, d4)],
+        end_faces: end_faces.to_vec(),
+        span: (0.0, 0.0),
+        joint: [None, None],
+        reaches: Vec::new(),
+        slit: slit.clone(),
+    };
+    let proved_run = |run: Run, held: Held| -> OgeomResult<Option<Run>> {
+        let Some(span) = capped_span(&run, tol)? else {
+            return Ok(None);
+        };
+        let run = Run { span, ..run };
+        Ok(proved(model, curved, &run, held, tol)?
+            .filter(Vec::is_empty)
+            .map(|reaches| Run { reaches, ..run }))
+    };
+    // The ball touching `F1` and coming down on `G`.
+    if into1.dot(ng).abs() > ang
+        && let Some(run) = proved_run(
+            piece(f1, n1, into1, g, Support::Plane { at: v, normal: ng }),
+            Held::Face { face: g },
+        )?
+    {
+        return Ok(Some(run));
+    }
+    // `F1` itself narrower than the setback beside the crease: the ball
+    // touching `G` rests on `F1`'s convex far edge.
+    let mid = v + along * (0.5 * length);
+    let Some((far1, hit, far_along)) = far_edge(curved, f1, edge, mid, into1, tol)? else {
+        return Ok(None);
+    };
+    let [ha, hb] = faces_of(curved, far1)[..] else {
+        return Ok(None);
+    };
+    let h = if ha == f1 { hb } else { ha };
+    let Some(nh) = outward(curved, h, hit) else {
+        return Ok(None);
+    };
+    let fc1 = &curved.edges[&far1];
+    let (p1, q1) = (
+        fc1.curve.point_at(fc1.range.0, tol)?,
+        fc1.curve.point_at(fc1.range.1, tol)?,
+    );
+    let Some(into_h) = into_face(
+        model,
+        curved,
+        h,
+        (p1.midpoint(q1), far_along, p1.distance(q1)),
+        tol,
+    )?
+    else {
+        return Ok(None);
+    };
+    if into_h.dot(n1) >= -ang {
+        return Ok(None);
+    }
+    proved_run(
+        piece(
+            g,
+            ng,
+            into_g,
+            f1,
+            Support::Edge {
+                at: hit,
+                along: far_along,
+            },
+        ),
+        Held::Edge {
+            far: far1,
+            faces: [f1, h],
+            normals: [n1, nh],
+        },
+    )
 }
 
 /// The two pieces of a run carried across a change of support at station
@@ -869,6 +1079,7 @@ fn carried(
         span: (0.0, 0.0),
         joint: [None, None],
         reaches: Vec::new(),
+        slit: Vec::new(),
     };
     let on_edge = piece(Support::Edge {
         at: hit,
@@ -964,6 +1175,7 @@ fn round_the_vertex(
         span: (0.0, 0.0),
         joint: [None, None],
         reaches: Vec::new(),
+        slit: Vec::new(),
     };
     // Each straight edge of the narrow face but the seam, convex, may hold
     // the ball up to one of its ends.
@@ -2077,6 +2289,22 @@ fn capped_end(run: &Run, k: usize, tol: Tolerances) -> OgeomResult<Option<f64>> 
         }
     }
     Ok(None)
+}
+
+/// The tools closing the slit `run` takes in, fused with its fill: none
+/// where it has none. `None` where the slit will not build.
+fn slit_of(model: &mut Model, run: &Run, tol: Tolerances) -> OgeomResult<Option<Vec<Tool>>> {
+    if run.slit.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(solid) = super::fallback::polytope(model, &run.slit, tol)? else {
+        return Ok(None);
+    };
+    Ok(Some(vec![Tool {
+        solid,
+        sense: Sense::Fuse,
+        faces: Vec::new(),
+    }]))
 }
 
 /// The fill tool of `run`: the strip's closed tool between the arcs'

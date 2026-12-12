@@ -1,0 +1,3 @@
+- **Added: a round at the floor of a narrow slit**.
+  - A concave edge at the floor of a slit too narrow for the ball now rounds the crease past the slit's mouth, where the faces either side of the slit's floor would meet, and fills the slit up to that crease. Before, it was refused.
+  - The edge those faces already meet along past the slit stays sharp.

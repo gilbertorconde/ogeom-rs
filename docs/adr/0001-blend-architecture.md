@@ -1614,10 +1614,34 @@ here.
     edge. Rounded on the copy, the round would run along that edge too,
     which was not asked, so this route hands the seam back. A slit floor
     whose far edge leaves the seam at its end is of this kind; its round
-    is the next layer's.
+    is the next item's.
+- **A slit floor (#1237).** A seam between `F1` and a narrow face `F2`,
+  the floor of a slit no ball enters: `F2`'s far edge leaves the seam at
+  its end `V`, and the face `G` past that edge already meets `F1` along an
+  edge out of `V`. The ball touching `G` comes down on the crease where
+  `F1`'s plane meets `G`'s, past `V` buried under `F2`.
+  - Its run is that crease's, from the plane square to it through `V` to
+    the end face's plane at the seam's other end. Both caps are flush:
+    past `V` the crease is the edge `F1` and `G` already meet along, not
+    asked, and it stays sharp.
+  - Where `F1` beside the crease is as wide as the setback the ball
+    touches `F1`; where narrower it rests on `F1`'s far edge, a convex
+    straight edge, as the run above does. Off the crease by a few degrees
+    that edge puts the centres on an ellipse and the fill is fitted.
+  - The fill is fused with the slit closed up to `G`'s plane: the
+    polytope inside `F1`'s and `F2`'s planes, `G`'s plane and the end
+    face's.
+  - Checked on two fused boxes leaving a slit 7 degrees wide, against the
+    slit's tetrahedron plus the corner the balls leave. That corner is
+    integrated over slices square to the crease, each ray across the slice
+    running to the nearest ball centre's radius, the ball's contacts or
+    the end face's plane. The engine's fill agrees to 1.4e-6 of 0.0235,
+    and a quasi-random Monte Carlo of the same region agrees within its
+    error.
 - **Not yet built.** Each of these is handed to the current path until its
   own layer: a ball carried across a change of support past the narrow
-  face, an end met by other than one plane, two such seams meeting. A
+  face, an end met by other than one plane, two such seams meeting, a slit
+  floor whose ball's contact runs off `G` before the seam's other end. A
   ball on a vertex is amendment "a round rolling round a vertex".
 
 ### Amendment: M5e, rounds carried on through an inside corner (#902)
