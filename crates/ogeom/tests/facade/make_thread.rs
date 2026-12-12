@@ -912,6 +912,445 @@ fn root_sliver(r: f64, lean: f64, a: f64, sigma: f64) -> f64 {
     triangles - sector
 }
 
+/// The moments `int rho dA` and `int rho y dA` of the corner [`root_sliver`]
+/// measures, `y` the height above the corner's flat (the floor, or the face
+/// for a crest corner): its two triangles by their edges' middles, exact
+/// for the quadratic `rho y`, and the arc's sector by Gauss-Legendre rules
+/// about its centre, two points along the radius and twelve across the
+/// angle.
+fn sliver_moments(r: f64, lean: f64, a: f64, sigma: f64) -> (f64, f64) {
+    let phi = core::f64::consts::FRAC_PI_2 - lean;
+    let d = r * (phi / 2.0).tan();
+    let rho = |y: f64| sigma.mul_add(y, a);
+    let corner = (0.0, 0.0);
+    let on_flat = (d, 0.0);
+    let centre = (d, r);
+    let on_flank = (-d * lean.sin(), d * lean.cos());
+    let triangle = |p: (f64, f64), q: (f64, f64), w: (f64, f64)| -> (f64, f64) {
+        let area = ((q.0 - p.0) * (w.1 - p.1) - (w.0 - p.0) * (q.1 - p.1)).abs() / 2.0;
+        let mids = [(p.1 + q.1) / 2.0, (q.1 + w.1) / 2.0, (w.1 + p.1) / 2.0];
+        mids.iter().fold((0.0, 0.0), |(m0, m1), &y| {
+            (m0 + area / 3.0 * rho(y), m1 + area / 3.0 * rho(y) * y)
+        })
+    };
+    let (a0, a1) = triangle(corner, on_flat, centre);
+    let (b0, b1) = triangle(corner, centre, on_flank);
+    // The sector runs from straight down the centre, to the flat, round to
+    // the flank.
+    let start = -core::f64::consts::FRAC_PI_2;
+    let (radial, angular) = (gauss(2), gauss(12));
+    let (mut s0, mut s1) = (0.0, 0.0);
+    for &(xa, wa) in &angular {
+        let theta = start - phi * (xa + 1.0) / 2.0;
+        for &(xr, wr) in &radial {
+            let t = r * (xr + 1.0) / 2.0;
+            let y = centre.1 + t * theta.sin();
+            let weight = wa * wr * phi / 2.0 * r / 2.0 * t;
+            s0 += weight * rho(y);
+            s1 += weight * rho(y) * y;
+        }
+    }
+    (a0 + b0 - s0, a1 + b1 - s1)
+}
+
+/// The Gauss-Legendre nodes and weights on `[-1, 1]`, by Newton's method
+/// on the Legendre polynomial.
+fn gauss(n: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss, reason = "a small count")]
+            let (k, m) = (i as f64, n as f64);
+            let mut x = (PI * (k + 0.75) / (m + 0.5)).cos();
+            let mut dp = 1.0;
+            for _ in 0..100 {
+                let (mut p0, mut p1) = (1.0, x);
+                for j in 2..=n {
+                    #[allow(clippy::cast_precision_loss, reason = "a small count")]
+                    let j = j as f64;
+                    let p2 = ((2.0 * j - 1.0) * x * p1 - (j - 1.0) * p0) / j;
+                    p0 = p1;
+                    p1 = p2;
+                }
+                dp = m * (x * p1 - p0) / (x * x - 1.0);
+                let step = p1 / dp;
+                x -= step;
+                if step.abs() < 1e-16 {
+                    break;
+                }
+            }
+            (x, 2.0 / ((1.0 - x * x) * dp * dp))
+        })
+        .collect()
+}
+
+/// The two rounded-off corners of a groove's land over `length`, the
+/// share of each height cut over a run-out or under a chamfer `share`
+/// gives from the corner's moments: `2 pi / pitch` times both corners.
+fn crest_corners(
+    form: &ThreadForm,
+    radius: f64,
+    sigma: f64,
+    share: impl Fn(f64, f64) -> f64,
+) -> f64 {
+    let (m0, m1) = sliver_moments(form.crest_radius, form.flank_angle, radius, sigma);
+    assert!((m0 - root_sliver(form.crest_radius, form.flank_angle, radius, sigma)).abs() < 1e-15);
+    TAU / form.pitch * 2.0 * share(m0, m1)
+}
+
+/// The rounded crest over a run-out: each height `u = depth - y` above the
+/// floor is cut over the run-out's share `u / depth`, so the corners take
+/// `length m0 - run_out m1 / depth`, `y` the depth under the face.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_crest_thread_with_a_run_out_measures_its_closed_form() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 20.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let form = ThreadForm {
+        length: Some(15.0),
+        run_out: 2.0,
+        ..rounded_crest(1.25)
+    };
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let corners = crest_corners(&form, 4.0, -1.0, |m0, m1| {
+        15.0 * m0 - form.run_out * m1 / form.depth
+    });
+    let want = removed(&form, 4.0, 15.0, true) + corners;
+    let got = PI * 16.0 * 20.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// The rounded crest under a chamfer: the cone takes each height `u` above
+/// the floor over `u` of the axis, so the corners take
+/// `(length - depth) m0 + m1`, on top of the sharp chamfered thread.
+#[test]
+#[ignore = "heavy"]
+fn a_chamfered_rounded_crest_thread_measures_its_closed_form() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 5.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let form = ThreadForm {
+        chamfer: true,
+        from_far_end: true,
+        ..rounded_crest(1.25)
+    };
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (r, h) = (4.0_f64, form.depth);
+    let cone = PI * (r * r * h - (r.powi(3) - (r - h).powi(3)) / 3.0);
+    let (_, g1) = moments(&form, r - h, 1.0);
+    let corners = crest_corners(&form, r, -1.0, |m0, m1| (5.0 - h) * m0 + m1);
+    let want = cone + removed(&form, r, 5.0, true) - TAU / form.pitch * g1 + corners;
+    let got = PI * 16.0 * 5.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// A shaft already chamfered at its top, 45 degrees and a thread's depth
+/// deep: the groove runs on over the chamfer, and the teeth are rounded
+/// there under the cone as a die leaves them, so the solid matches the
+/// thread whose own chamfer is turned off a plain shaft.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_crest_thread_on_a_pre_chamfered_shaft_measures_its_closed_form() {
+    let mut model = Model::new();
+    let form = ThreadForm {
+        from_far_end: true,
+        ..rounded_crest(1.25)
+    };
+    let (r, h) = (4.0_f64, form.depth);
+    let pin = make_cylinder(&mut model, Frame::WORLD, r, 5.0 - h, T)
+        .unwrap()
+        .shape;
+    let top = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 5.0 - h), Direction::Z),
+        r,
+        r - h,
+        h,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let shaft = ogeom::boolean::fuse(&mut model, &pin, &top, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, r);
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let cone = PI * (r * r * h - (r.powi(3) - (r - h).powi(3)) / 3.0);
+    let (_, g1) = moments(&form, r - h, 1.0);
+    let corners = crest_corners(&form, r, -1.0, |m0, m1| (5.0 - h) * m0 + m1);
+    let want = removed(&form, r, 5.0, true) - TAU / form.pitch * g1 + corners;
+    let got = PI * r * r * 5.0 - cone - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// A hole across the threaded stretch: the teeth put back for a rounded
+/// crest would fill it, so the thread is refused by name before anything
+/// is cut.
+#[test]
+fn a_rounded_crest_across_a_cross_hole_is_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let bar = make_cylinder(
+        &mut model,
+        Frame::about(Point::new(-5.0, 0.0, 3.0), Direction::X),
+        1.0,
+        10.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let drilled = ogeom::boolean::cut(&mut model, &shaft, &bar, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &drilled, 4.0);
+    let err = make_thread(&mut model, &drilled, &side, &rounded_crest(1.25), T)
+        .expect_err("a rounded crest across a hole");
+    assert!(
+        err.to_string().contains("plain stretch of the face"),
+        "{err}"
+    );
+}
+
+/// A hole a millimetre across in a shaft fifty in radius and 200 long: it
+/// takes under a cubic millimetre of the turned-down band, far less than a
+/// sheet a hundred confusion distances thick over the band's surface, and
+/// the teeth put back would still fill its mouth, so it is refused by name
+/// as any hole is.
+#[test]
+fn a_rounded_crest_over_a_small_hole_in_a_large_shaft_is_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 50.0, 200.0, T)
+        .unwrap()
+        .shape;
+    let bar = make_cylinder(
+        &mut model,
+        Frame::about(Point::new(-60.0, 0.0, 100.0), Direction::X),
+        0.5,
+        120.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let drilled = ogeom::boolean::cut(&mut model, &shaft, &bar, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &drilled, 50.0);
+    let form = ThreadForm {
+        crest_radius: 0.1,
+        ..ThreadForm::metric(2.0)
+    };
+    let err = make_thread(&mut model, &drilled, &side, &form, T)
+        .expect_err("a rounded crest over a hole");
+    assert!(
+        err.to_string().contains("plain stretch of the face"),
+        "{err}"
+    );
+}
+
+/// A flat a thousandth deep milled across part of the threaded stretch,
+/// taking a few ten-thousandths of a cubic millimetre: refused by name,
+/// its plane bounding the band.
+#[test]
+fn a_rounded_crest_over_a_shallow_flat_is_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let cutter = make_box(
+        &mut model,
+        Frame::new(Point::new(3.999, -5.0, 2.0), Direction::Z, Direction::X, T).unwrap(),
+        (2.0, 10.0, 2.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let milled = ogeom::boolean::cut(&mut model, &shaft, &cutter, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &milled, 4.0);
+    let err = make_thread(&mut model, &milled, &side, &rounded_crest(1.25), T)
+        .expect_err("a rounded crest over a flat");
+    assert!(
+        err.to_string().contains("plain stretch of the face"),
+        "{err}"
+    );
+}
+
+/// A shaft ending in a flange counterbored from behind just inside the
+/// shaft's radius, so the thread's end reads free and its run-out's cone
+/// runs on past the end into the flange's back face: the teeth turned
+/// down there would take a ring off the flange that nothing puts back, so
+/// it is refused by name.
+#[test]
+fn a_rounded_crest_run_out_into_a_flange_is_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 4.0, T)
+        .unwrap()
+        .shape;
+    let at_end = Frame::about(Point::new(0.0, 0.0, 4.0), Direction::Z);
+    let disc = make_cylinder(&mut model, at_end, 6.0, 1.0, T)
+        .unwrap()
+        .shape;
+    let bore = make_cylinder(&mut model, at_end, 3.9, 1.0, T)
+        .unwrap()
+        .shape;
+    let ring = ogeom::boolean::cut(&mut model, &disc, &bore, T)
+        .unwrap()
+        .shape;
+    let flanged = ogeom::boolean::fuse(&mut model, &shaft, &ring, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &flanged, 4.0);
+    let form = ThreadForm {
+        run_out: 1.5,
+        ..rounded_crest(1.25)
+    };
+    let err = make_thread(&mut model, &flanged, &side, &form, T)
+        .expect_err("a rounded crest running out into a flange");
+    assert!(
+        err.to_string().contains("plain stretch of the face"),
+        "{err}"
+    );
+}
+
+/// A shaft whose drum is cut into two half faces, as an import may give
+/// it: the other half lies on the threaded face's own drum, bounds the
+/// band as the face does, and the thread measures as on a whole drum.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_crest_thread_on_a_shaft_split_in_halves_measures_its_closed_form() {
+    let mut model = Model::new();
+    let whole = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let shaft = ogeom::heal::divide_by_angle(&mut model, &whole, PI, T)
+        .unwrap()
+        .shape;
+    let halves = explore_unique(&model, &shaft, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| on_cylinder(&model, f, 4.0))
+        .count();
+    assert_eq!(halves, 2);
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let form = rounded_crest(1.5);
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let sliver = root_sliver(form.crest_radius, form.flank_angle, 4.0, -1.0);
+    let want = removed(&form, 4.0, 6.0, true) + TAU / form.pitch * 6.0 * 2.0 * sliver;
+    let got = PI * 16.0 * 6.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// The rounded crest run down to a shoulder, fading out over the last
+/// 1.5 mm: the run-out's cone meets the face in the shoulder's plane, and
+/// the corners take their run-out share as over a free end.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_crest_run_out_against_a_shoulder_measures_its_closed_form() {
+    let mut model = Model::new();
+    let shoulder = make_cylinder(&mut model, Frame::WORLD, 6.0, 2.0, T)
+        .unwrap()
+        .shape;
+    let pin = make_cylinder(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 2.0), Direction::Z),
+        4.0,
+        4.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let stepped = ogeom::boolean::fuse(&mut model, &shoulder, &pin, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &stepped, 4.0);
+    let form = ThreadForm {
+        from_far_end: true,
+        run_out: 1.5,
+        ..rounded_crest(1.25)
+    };
+    let threaded = make_thread(&mut model, &stepped, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let whole = PI * (36.0 * 2.0 + 16.0 * 4.0);
+    let corners = crest_corners(&form, 4.0, -1.0, |m0, m1| {
+        4.0 * m0 - form.run_out * m1 / form.depth
+    });
+    let want = removed(&form, 4.0, 4.0, true) + corners;
+    let got = whole - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    // The shoulder is untouched.
+    assert!(inside(&model, &threaded, at(5.9, 0.4, 1.99)));
+}
+
+/// The rounded crest on a left-hand thread of two starts: the same volume
+/// per length as one start.
+#[test]
+#[ignore = "heavy"]
+fn a_two_start_left_hand_rounded_crest_thread_measures_its_closed_form() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 5.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let form = ThreadForm {
+        left_handed: true,
+        starts: 2,
+        ..rounded_crest(1.25)
+    };
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let corners = crest_corners(&form, 4.0, -1.0, |m0, _| 5.0 * m0);
+    let want = removed(&form, 4.0, 5.0, true) + corners;
+    let got = PI * 16.0 * 5.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
 /// A buttress form, its flank on the start's side leaning 3 degrees and
 /// the far one 45, over a whole shaft: valid, and the volume the section's
 /// first moment gives.
@@ -1019,18 +1458,25 @@ fn a_rounded_root_thread_measures_its_closed_form_and_is_smooth() {
     // tangent there exactly, and the walls' normals agree along it within
     // what their fit keeps of that, against the 62.5 degree crease a sharp
     // floor corner leaves.
-    let walls = walls(&model, &threaded);
+    assert_walls_smooth(&model, &threaded, 2);
+}
+
+/// Each edge two of the groove's walls share is smooth: the walls' normals
+/// agree along it within what their fit keeps of the section's tangency.
+/// At least `least` such edges.
+fn assert_walls_smooth(model: &Model, threaded: &Shape, least: usize) {
+    let walls = walls(model, threaded);
     let mut shared = 0;
     for (i, a) in walls.iter().enumerate() {
-        let a_edges = explore_unique(&model, a, ShapeType::Edge).unwrap();
+        let a_edges = explore_unique(model, a, ShapeType::Edge).unwrap();
         for b in &walls[i + 1..] {
-            for edge in explore_unique(&model, b, ShapeType::Edge).unwrap() {
+            for edge in explore_unique(model, b, ShapeType::Edge).unwrap() {
                 if !a_edges.iter().any(|e| e.is_same(&edge)) {
                     continue;
                 }
                 shared += 1;
-                for p in along(&model, &edge, 6) {
-                    let (na, nb) = (normal_near(&model, a, p), normal_near(&model, b, p));
+                for p in along(model, &edge, 6) {
+                    let (na, nb) = (normal_near(model, a, p), normal_near(model, b, p));
                     assert!(
                         na.cross(nb).magnitude() < SMOOTH,
                         "a crease of {} at {p:?}",
@@ -1040,7 +1486,46 @@ fn a_rounded_root_thread_measures_its_closed_form_and_is_smooth() {
             }
         }
     }
-    assert!(shared >= 2, "{shared} edges between walls");
+    assert!(shared >= least, "{shared} edges between walls");
+}
+
+/// Each edge two walls share within half the groove's depth of the face,
+/// where the crest's arcs meet the land and the flanks, is smooth, as
+/// [`assert_walls_smooth`]; `depth_at` is how far a point lies under the
+/// face. The floor may be sharp. At least `least` such edges.
+fn assert_crest_smooth(
+    model: &Model,
+    threaded: &Shape,
+    depth_at: impl Fn(Point) -> f64,
+    half: f64,
+    least: usize,
+) {
+    let walls = walls(model, threaded);
+    let mut shared = 0;
+    for (i, a) in walls.iter().enumerate() {
+        let a_edges = explore_unique(model, a, ShapeType::Edge).unwrap();
+        for b in &walls[i + 1..] {
+            for edge in explore_unique(model, b, ShapeType::Edge).unwrap() {
+                if !a_edges.iter().any(|e| e.is_same(&edge)) {
+                    continue;
+                }
+                let points = along(model, &edge, 6);
+                if points.iter().any(|p| depth_at(*p) > half) {
+                    continue;
+                }
+                shared += 1;
+                for p in points {
+                    let (na, nb) = (normal_near(model, a, p), normal_near(model, b, p));
+                    assert!(
+                        na.cross(nb).magnitude() < SMOOTH,
+                        "a crease of {} at {p:?}",
+                        na.cross(nb).magnitude()
+                    );
+                }
+            }
+        }
+    }
+    assert!(shared >= least, "{shared} edges between the crest's walls");
 }
 
 /// Points along an edge's curve over its range.
@@ -1122,28 +1607,228 @@ fn a_tapered_rounded_root_thread_measures_its_closed_form_and_is_smooth() {
         (got - want).abs() < want * VOLUME,
         "removed {got} against {want}"
     );
-    let walls = walls(&model, &threaded);
-    let mut shared = 0;
-    for (i, a) in walls.iter().enumerate() {
-        let a_edges = explore_unique(&model, a, ShapeType::Edge).unwrap();
-        for b in &walls[i + 1..] {
-            for edge in explore_unique(&model, b, ShapeType::Edge).unwrap() {
-                if !a_edges.iter().any(|e| e.is_same(&edge)) {
-                    continue;
-                }
-                shared += 1;
-                for p in along(&model, &edge, 6) {
-                    let (na, nb) = (normal_near(&model, a, p), normal_near(&model, b, p));
-                    assert!(
-                        na.cross(nb).magnitude() < SMOOTH,
-                        "a crease of {} at {p:?}",
-                        na.cross(nb).magnitude()
-                    );
-                }
-            }
-        }
+    assert_walls_smooth(&model, &threaded, 2);
+}
+
+/// An ISO metric 1.5 pitch form whose land is rounded into each flank by
+/// an arc of radius `0.1`, leaving part of the land flat.
+fn rounded_crest(pitch: f64) -> ThreadForm {
+    ThreadForm {
+        crest_radius: 0.1,
+        ..ThreadForm::metric(pitch)
     }
-    assert!(shared >= 2, "{shared} edges between walls");
+}
+
+/// The rounded-off corners of the land: each the same kite less sector as
+/// a root corner ([`root_sliver`]), standing in the material from the face
+/// rather than in the groove from its floor, so its radius falls with
+/// depth on a shaft and grows on a bore.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_crest_thread_measures_its_closed_form_and_is_smooth() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let form = rounded_crest(1.5);
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let sliver = root_sliver(form.crest_radius, form.flank_angle, 4.0, -1.0);
+    let want = removed(&form, 4.0, 6.0, true) + TAU / form.pitch * 6.0 * 2.0 * sliver;
+    let got = PI * 16.0 * 6.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    // A little under the face the material is the land left flat between
+    // the two arcs, the crest less each arc's reach along it, and the way
+    // each arc has run on past its end at that depth. The arc falls
+    // steeply there, so a fitted wall's error widens a few times.
+    let under = 0.02;
+    let rho = 4.0 - under;
+    let ups = entries(&model, &threaded, rho, 0.3, 1.0, 4.0);
+    assert!(!ups.is_empty());
+    let downs = bisect(ups[0] + 1e-4, ups[0] + 2.0 * form.crest, |z| {
+        !inside(&model, &threaded, at(rho, 0.3, z))
+    });
+    let r = form.crest_radius;
+    let reach = r * (FRAC_PI_6.cos() / (1.0 + FRAC_PI_6.sin()));
+    let beyond = (r * r - (r - under).powi(2)).sqrt();
+    let width = form.crest - 2.0 * (reach - beyond);
+    assert!(
+        (downs - ups[0] - width).abs() < 5.0 * ROUNDED,
+        "land {} wide just under the face, against {width}",
+        downs - ups[0]
+    );
+    let depth_at = |p: Point| 4.0 - p.x.hypot(p.y);
+    assert_crest_smooth(&model, &threaded, depth_at, form.depth / 2.0, 2);
+}
+
+/// The rounded crest on a bore, as the internal metric form cuts it.
+#[test]
+#[ignore = "heavy"]
+fn an_internal_rounded_crest_thread_measures_its_closed_form() {
+    let mut model = Model::new();
+    let plate = make_box(
+        &mut model,
+        Frame::new(Point::new(-10.0, -10.0, 0.0), Direction::Z, Direction::X, T).unwrap(),
+        (20.0, 20.0, 6.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let hole = make_cylinder(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, -1.0), Direction::Z),
+        3.4,
+        8.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let bored = ogeom::boolean::cut(&mut model, &plate, &hole, T)
+        .unwrap()
+        .shape;
+    let bore = cylindrical_face(&model, &bored, 3.4);
+    let form = ThreadForm {
+        crest_radius: 0.15,
+        ..ThreadForm::metric_internal(1.25).with_depth(0.6)
+    };
+    let threaded = make_thread(&mut model, &bored, &bore, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let sliver = root_sliver(form.crest_radius, form.flank_angle, 3.4, 1.0);
+    let want = removed(&form, 3.4, 6.0, false) + TAU / form.pitch * 6.0 * 2.0 * sliver;
+    let got = 2400.0 - PI * 3.4 * 3.4 * 6.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+#[test]
+fn crest_arcs_that_take_the_whole_land_or_meet_the_roots_are_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    // The metric crest is an eighth of the pitch; arcs of radius `p / 8`
+    // reach `0.577 p / 8` each along it, more than half of it.
+    let whole = ThreadForm {
+        crest_radius: 1.5 / 8.0,
+        ..ThreadForm::metric(1.5)
+    };
+    let refused = make_thread(&mut model, &shaft, &side, &whole, T)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("leaving none of its"), "{refused}");
+    // A wide land and a wide floor on a shallow groove: each pair of arcs
+    // fits its own flat, but together they take more than the flank.
+    let shallow = ThreadForm {
+        pitch: 2.0,
+        depth: 0.2,
+        crest: 0.9,
+        root: 2.0 - 0.9 - 0.4 * FRAC_PI_6.tan(),
+        crest_radius: 0.3,
+        root_radius: 0.3,
+        ..ThreadForm::metric(2.0)
+    };
+    let refused = make_thread(&mut model, &shaft, &side, &shallow, T)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("meet on"), "{refused}");
+}
+
+/// The rounded crest in a tapered bore: as on the tapered shaft, the
+/// length times the bore's measure at the mid-height radius, the corners
+/// standing in the material outside the bore.
+#[test]
+#[ignore = "heavy"]
+fn a_tapered_internal_rounded_crest_thread_measures_its_closed_form() {
+    let mut model = Model::new();
+    let plate = make_box(
+        &mut model,
+        Frame::new(Point::new(-12.0, -12.0, 0.0), Direction::Z, Direction::X, T).unwrap(),
+        (24.0, 24.0, 10.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let (r0, h) = (6.0, 10.0);
+    let tool = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, -1.0), Direction::Z),
+        r0 + TAPER,
+        r0 - TAPER * (h + 1.0),
+        h + 2.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let bored = ogeom::boolean::cut(&mut model, &plate, &tool, T)
+        .unwrap()
+        .shape;
+    let bore = conical_face(&model, &bored);
+    let form = ThreadForm {
+        crest_radius: 0.1,
+        ..ThreadForm::metric_internal(1.5).with_depth(0.7)
+    };
+    let threaded = make_thread(&mut model, &bored, &bore, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let r1 = r0 - TAPER * h;
+    let middle = f64::midpoint(r0, r1);
+    let whole = 24.0 * 24.0 * h - PI * h / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
+    let sliver = root_sliver(form.crest_radius, form.flank_angle, middle, 1.0);
+    let want = removed(&form, middle, h, false) + TAU / form.pitch * h * 2.0 * sliver;
+    let got = whole - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// The rounded crest on the 1:32 taper of the tapered thread: the shear
+/// along the cone keeps areas and carries each point to the cone's radius
+/// at its height plus its own height, so the removed volume is the length
+/// times the cylinder's measure at the mid-height radius, the land's
+/// rounded-off corners included.
+#[test]
+#[ignore = "heavy"]
+fn a_tapered_rounded_crest_thread_measures_its_closed_form_and_is_smooth() {
+    let mut model = Model::new();
+    let (r0, h) = (8.0, 12.0);
+    let r1 = r0 - TAPER * h;
+    let frustum = make_cone(&mut model, Frame::WORLD, r0, r1, h, T)
+        .unwrap()
+        .shape;
+    let side = conical_face(&model, &frustum);
+    let form = rounded_crest(1.5);
+    let threaded = make_thread(&mut model, &frustum, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let middle = f64::midpoint(r0, r1);
+    let sliver = root_sliver(form.crest_radius, form.flank_angle, middle, -1.0);
+    let want = removed(&form, middle, h, true) + TAU / form.pitch * h * 2.0 * sliver;
+    let whole = PI * h / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
+    let got = whole - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    let depth_at = |p: Point| r0 - TAPER * p.z - p.x.hypot(p.y);
+    assert_crest_smooth(&model, &threaded, depth_at, form.depth / 2.0, 2);
 }
 
 /// A shaft of radius 4, 6 tall, its top edge chamfered 0.75 by 45 degrees:
