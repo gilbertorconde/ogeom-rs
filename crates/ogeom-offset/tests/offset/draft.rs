@@ -1149,38 +1149,6 @@ fn a_drafted_drums_edges_state_their_pcurves_gaps() {
     }
 }
 
-/// A drum of radius ten from z = 0 to `height`, its wall skinned through
-/// circles at each of `levels` and so a raw fitted patch, and that wall.
-fn skinned_drum(
-    model: &mut ogeom_topo::Model,
-    levels: &[f64],
-) -> (ogeom_topo::Shape, ogeom_topo::Shape) {
-    let ring = |model: &mut ogeom_topo::Model, z: f64| {
-        let frame = Frame::new(
-            Point::new(0.0, 0.0, z),
-            ogeom_math::Direction::Z,
-            ogeom_math::Direction::X,
-            T,
-        )
-        .unwrap();
-        let circle = ogeom_math::Circle::new(frame, 10.0, T).unwrap();
-        let curve = ogeom_geom::Curve::Circle(ogeom_geom::CircleCurve::new(circle));
-        let edge = ogeom_algo::make_edge(model, curve, (0.0, core::f64::consts::TAU), T)
-            .unwrap()
-            .shape;
-        ogeom_algo::make_wire(model, std::slice::from_ref(&edge), T)
-            .unwrap()
-            .shape
-    };
-    let sections: Vec<_> = levels.iter().map(|z| ring(model, *z)).collect();
-    let hints: Vec<Point> = levels.iter().map(|z| Point::new(10.0, 0.0, *z)).collect();
-    let solid = ogeom_offset::make_loft_skinned_aligned(model, &sections, &hints, 1e-2, T)
-        .unwrap()
-        .shape;
-    let wall = fitted_wall_of(model, &solid);
-    (solid, wall)
-}
-
 /// The face of `solid` on a fitted patch.
 fn fitted_wall_of(model: &ogeom_topo::Model, solid: &ogeom_topo::Shape) -> ogeom_topo::Shape {
     explore(model, solid, Filter::OfType(ShapeType::Face))
@@ -1296,24 +1264,192 @@ fn walls_below_an_oblique_neutral_turn_about_their_surfaces_crossing() {
     }
 }
 
-/// A skinned drum whose patch ends at z = 10, drafted about z = 20: neither
-/// the wall nor its patch meets the plane, and a patch has no extension to
-/// carry the hinge further. Refused by name.
-#[test]
-fn a_patch_short_of_the_neutral_plane_is_refused_by_name() {
+/// A solid of revolution about Z whose wall is skinned through circles of
+/// the given `(height, radius)`, a raw fitted patch held to 1e-3, and that
+/// wall.
+fn skinned_frustum(
+    model: &mut ogeom_topo::Model,
+    levels: &[(f64, f64)],
+) -> (ogeom_topo::Shape, ogeom_topo::Shape) {
+    let ring = |model: &mut ogeom_topo::Model, (z, r): (f64, f64)| {
+        let frame = Frame::new(
+            Point::new(0.0, 0.0, z),
+            ogeom_math::Direction::Z,
+            ogeom_math::Direction::X,
+            T,
+        )
+        .unwrap();
+        let circle = ogeom_math::Circle::new(frame, r, T).unwrap();
+        let curve = ogeom_geom::Curve::Circle(ogeom_geom::CircleCurve::new(circle));
+        let edge = ogeom_algo::make_edge(model, curve, (0.0, core::f64::consts::TAU), T)
+            .unwrap()
+            .shape;
+        ogeom_algo::make_wire(model, std::slice::from_ref(&edge), T)
+            .unwrap()
+            .shape
+    };
+    let sections: Vec<_> = levels.iter().map(|&l| ring(model, l)).collect();
+    let hints: Vec<Point> = levels.iter().map(|&(z, r)| Point::new(r, 0.0, z)).collect();
+    let solid = ogeom_offset::make_loft_skinned_aligned(model, &sections, &hints, 1e-3, T)
+        .unwrap()
+        .shape;
+    let wall = fitted_wall_of(model, &solid);
+    (solid, wall)
+}
+
+/// A skinned wall whose patch stops short of the neutral plane at `h`,
+/// drafted: the patch is continued past its side facing the plane as the
+/// polynomial of its last span, and the wall turns about the circle where
+/// that continuation meets the plane, of radius `hinge`. The drafted wall
+/// is the cone through that circle leaning the draft off the pull, its
+/// radius at height `z` the hinge's plus `(h - z) tan(angle)`: the solid
+/// measures that cone's frustum between its caps, and its wall stands on
+/// it.
+fn drafts_about_its_continuation(levels: &[(f64, f64)], h: f64, hinge: f64) {
+    use ogeom_geom::Surface as _;
     let mut model = ogeom_topo::Model::new();
-    let (drum, wall) = skinned_drum(&mut model, &[0.0, 5.0, 10.0]);
+    let (solid, wall) = skinned_frustum(&mut model, levels);
+    let ((z0, _), (z1, _)) = (levels[0], levels[levels.len() - 1]);
+    let angle = 0.1_f64;
+    let drafted = ogeom_offset::apply_draft(
+        &mut model,
+        &solid,
+        std::slice::from_ref(&wall),
+        Plane::through(Point::new(0.0, 0.0, h), ogeom_math::Direction::Z),
+        ogeom_math::Direction::Z,
+        angle,
+        T,
+    )
+    .unwrap_or_else(|e| panic!("about z = {h}: {e}"));
+    let diagnosis = ogeom_algo::check(&model, &drafted.shape, T).unwrap();
+    assert!(
+        diagnosis.is_valid(),
+        "about z = {h}: {:?}",
+        diagnosis.problems
+    );
+    let radius = |z: f64| (h - z).mul_add(angle.tan(), hinge);
+    let (a, b) = (radius(z0), radius(z1));
+    let frustum = core::f64::consts::PI * (z1 - z0) / 3.0 * (a * a + a * b + b * b);
+    let after = volume(&model, &drafted.shape);
+    assert!(
+        (after - frustum).abs() < frustum * 1e-3,
+        "about z = {h}: {after} against the frustum's {frustum}"
+    );
+    let support = {
+        let face = fitted_wall_of(&model, &drafted.shape);
+        let d = model.node(&face).unwrap().data().as_face().unwrap().clone();
+        model.geometry().surface(d.surface).unwrap().clone()
+    };
+    let ((u0, u1), (v0, v1)) = support.domain();
+    let mut worst = 0.0_f64;
+    for i in 0..32 {
+        for j in 0..=8 {
+            let u = (u1 - u0).mul_add(f64::from(i) / 32.0, u0);
+            let v = (v1 - v0).mul_add(f64::from(j) / 8.0, v0);
+            let p = support.point_at(u, v, T).unwrap();
+            if !(z0..=z1).contains(&p.z) {
+                continue;
+            }
+            worst = worst.max((p.x.hypot(p.y) - radius(p.z)).abs());
+        }
+    }
+    assert!(
+        worst < 2e-3,
+        "about z = {h}: the wall strays {worst} off the cone"
+    );
+}
+
+const DRUM: [(f64, f64); 3] = [(0.0, 10.0), (5.0, 10.0), (10.0, 10.0)];
+
+/// A skinned drum whose patch ends at z = 10, drafted about z = 20 above
+/// it: the frustum about the radius-10 circle at the plane's height.
+#[test]
+fn a_skinned_drum_below_the_neutral_plane_drafts_about_its_continuation() {
+    drafts_about_its_continuation(&DRUM, 20.0, 10.0);
+}
+
+/// The drum drafted about z = -5, below its patch's start: continued
+/// downwards instead.
+#[test]
+fn a_skinned_drum_above_the_neutral_plane_drafts_about_its_continuation() {
+    drafts_about_its_continuation(&DRUM, -5.0, 10.0);
+}
+
+const CONE: [(f64, f64); 3] = [(0.0, 10.0), (5.0, 8.0), (10.0, 6.0)];
+
+/// A skinned cone narrowing from radius 10 to 6 over its height of 10,
+/// drafted about z = 13: its rows' radii fall linearly, so the patch runs
+/// on as the cone, to the circle of radius 4.8 at the plane, and the wall
+/// turns about that.
+#[test]
+fn a_skinned_cone_short_of_the_neutral_plane_drafts_about_its_continuation() {
+    drafts_about_its_continuation(&CONE, 13.0, 4.8);
+}
+
+/// A barrel skinned through radii 10, 10.5 and 10 at z = 0, 5 and 10:
+/// three rows equally spaced along its quadratic span, so the span is the
+/// parabola through them, `r(z) = 10 + 0.5 (1 - ((z - 5) / 5)^2)`, and the
+/// continuation curves in with it. Drafted about z = 12, short of where it
+/// pinches, it turns about that parabola's circle there, of radius 9.52.
+#[test]
+fn a_skinned_barrel_drafts_about_its_curved_continuation() {
+    let barrel = [(0.0, 10.0), (5.0, 10.5), (10.0, 10.0)];
+    let r = |z: f64| 0.5_f64.mul_add(1.0 - ((z - 5.0) / 5.0).powi(2), 10.0);
+    drafts_about_its_continuation(&barrel, 12.0, r(12.0));
+}
+
+/// A continuation that pinches before the plane: the skinned cone run on
+/// to z = 30 passes its apex at z = 25, and the barrel run on to z = 40
+/// closes to its axis near z = 27.9. Neither has a hinge: refused by name.
+#[test]
+fn a_continuation_that_pinches_before_the_neutral_plane_is_refused_by_name() {
+    for (levels, h) in [
+        (CONE, 30.0),
+        ([(0.0, 10.0), (5.0, 10.5), (10.0, 10.0)], 40.0),
+    ] {
+        let mut model = ogeom_topo::Model::new();
+        let (solid, wall) = skinned_frustum(&mut model, &levels);
+        let err = ogeom_offset::apply_draft(
+            &mut model,
+            &solid,
+            std::slice::from_ref(&wall),
+            Plane::through(Point::new(0.0, 0.0, h), ogeom_math::Direction::Z),
+            ogeom_math::Direction::Z,
+            0.1,
+            T,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("continuation") && err.contains("before it reaches"),
+            "about z = {h}: {err}"
+        );
+    }
+}
+
+/// Rows of radii 10, 5.625 and 2.5 at z = 0, 4.53125 and 10: their span,
+/// run on, closes to the axis at z = 23.75 and opens again, a touch, so
+/// its normal never turns over.
+/// Drafted about z = 58 the steps across the continuation fall either side
+/// of the touch, reading the rows a few thousandths of their start's
+/// length: the pinch is found between them, and the draft refused by name.
+#[test]
+fn a_continuation_that_touches_its_axis_between_steps_is_refused_by_name() {
+    let levels = [(0.0, 10.0), (4.53125, 5.625), (10.0, 2.5)];
+    let mut model = ogeom_topo::Model::new();
+    let (solid, wall) = skinned_frustum(&mut model, &levels);
     let err = ogeom_offset::apply_draft(
         &mut model,
-        &drum,
+        &solid,
         std::slice::from_ref(&wall),
-        Plane::through(Point::new(0.0, 0.0, 20.0), ogeom_math::Direction::Z),
+        Plane::through(Point::new(0.0, 0.0, 58.0), ogeom_math::Direction::Z),
         ogeom_math::Direction::Z,
         0.1,
         T,
     )
-    .unwrap_err();
-    assert!(err.to_string().contains("meets neither"), "{err}");
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("pinches to a point"), "{err}");
 }
 
 /// A skinned drum's lower half, cut out of it by a boolean, so its wall
