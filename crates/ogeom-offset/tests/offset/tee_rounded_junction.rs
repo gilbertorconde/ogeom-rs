@@ -1,7 +1,8 @@
 //! A tee of two pipes with its junction rounded, offset inward and
-//! shelled open at the pipe ends. The round is a fit that meets each pipe
-//! only nearly tangent, and the offset moves that meeting along the pipes'
-//! shared normal. Heavy: each builds, rounds and meshes two tees.
+//! shelled open at the pipe ends, and a leaning tee with a small round
+//! offset both ways. The round is a fit that meets each pipe only nearly
+//! tangent, and the offset moves that meeting along the two faces' mean
+//! normal. Heavy: each builds, rounds and meshes a tee or two.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
@@ -330,5 +331,193 @@ fn a_curved_knife_edge_offset_past_its_thickness_is_refused() {
     assert!(
         matches!(refused, Err(ogeom_core::OgeomError::Construction(_))),
         "a knife edge moved past its own thickness is refused, got {refused:?}"
+    );
+}
+
+/// A pipe of radius 2.73 fused with a leaning branch of radius 1.10
+/// standing off its axis, every wall moved out by `grow` (the radii and
+/// the open ends), and the edges of the closed crease between them.
+fn leaning_tee(model: &mut Model, grow: f64) -> (Shape, Vec<Shape>) {
+    use ogeom_math::Vector;
+    let v = |c: [f64; 3]| Vector::new(c[0], c[1], c[2]);
+    let (r1, r2, slant, off, reach, tall): (f64, f64, f64, f64, f64, f64) = (
+        2.726_661_323_681_121,
+        1.096_464_249_497_580_3,
+        0.353_099_137_931_056_1,
+        -0.619_847_906_123_462,
+        7.823_125_573_178_701,
+        7.090_386_519_262_651,
+    );
+    let g = Frame::new(
+        Point::new(
+            2.591_470_878_496_285_7,
+            -2.200_762_690_028_047,
+            2.873_839_924_694_173,
+        ),
+        Direction::new(
+            v([
+                0.470_499_730_918_581_2,
+                0.696_618_775_450_420_7,
+                0.541_620_055_846_807_6,
+            ]),
+            T,
+        )
+        .unwrap(),
+        Direction::new(
+            v([
+                -2.879_936_767_247_759e-17,
+                0.613_803_231_254_678_7,
+                -0.789_459_051_060_481_3,
+            ]),
+            T,
+        )
+        .unwrap(),
+        T,
+    )
+    .unwrap();
+    let (gx, gy, gz) = (g.x().vector(), g.y().vector(), g.z().vector());
+    let pipe_frame = Frame::new(
+        g.origin() - gx * (reach + grow),
+        Direction::new(gx, T).unwrap(),
+        Direction::new(-gz, T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let pipe = ogeom_algo::make_cylinder(model, pipe_frame, r1 + grow, 2.0 * (reach + grow), T)
+        .unwrap()
+        .shape;
+    let (s, c) = slant.sin_cos();
+    let axis = gx * s + gz * c;
+    let start = g.origin() + gy * off;
+    let branch_frame = Frame::new(
+        start,
+        Direction::new(axis, T).unwrap(),
+        Direction::new(-(gx * c - gz * s), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let branch = ogeom_algo::make_cylinder(model, branch_frame, r2 + grow, tall + grow, T)
+        .unwrap()
+        .shape;
+    let sharp = ogeom_bool::fuse(model, &pipe, &branch, T).unwrap().shape;
+    let nearest = |model: &Model, at: Point| {
+        explore_unique(model, &sharp, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .min_by(|a, b| {
+                let d = |f: &Shape| {
+                    ogeom_algo::PointDistance::of(model, f, T)
+                        .unwrap()
+                        .nearest(at, T)
+                        .unwrap()
+                        .0
+                };
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap()
+    };
+    let pipe_wall = nearest(model, g.origin() + gx * (reach * 0.8) + gy * (r1 + grow));
+    let branch_wall = nearest(model, start + axis * (tall * 0.85) + gy * (r2 + grow));
+    let theirs = explore_unique(model, &branch_wall, ShapeType::Edge).unwrap();
+    let crease = explore_unique(model, &pipe_wall, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .filter(|e| theirs.iter().any(|t| t.node() == e.node()))
+        .collect();
+    (sharp, crease)
+}
+
+/// The leaning tee with its crease rounded at a radius under a twentieth
+/// of the branch's, moved 0.02 inward: the tee of radii less 0.02, its
+/// ends in by 0.02, rounded at 0.02 more along the same spine.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_leaning_tee_offsets_inward() {
+    moves_leaning(-0.02);
+}
+
+/// The same moved 0.02 outward, toward the rolling ball's centre: the tee
+/// of radii more 0.02, its ends out by 0.02, rounded at 0.02 less.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_leaning_tee_offsets_outward() {
+    moves_leaning(0.02);
+}
+
+/// The rounded leaning tee moved `by`: valid, no tolerance wider than the
+/// rounded part's own, its volume that of the tee built and rounded
+/// directly with every wall moved `by` and the round's radius less `by`,
+/// no node nearer the part than `by`, and every node of the moved round
+/// `by` off the part to twice a fitted support's target.
+fn moves_leaning(by: f64) {
+    const ROUND: f64 = 0.053_160_476_314_268_304;
+    let rounded = |m: &mut Model, grow: f64, radius: f64| {
+        let (sharp, crease) = leaning_tee(m, grow);
+        ogeom_fillet::BlendRequest::new()
+            .round(crease, radius)
+            .build(m, &sharp, T)
+            .unwrap()
+            .shape
+    };
+    let mut m = Model::new();
+    let part = rounded(&mut m, 0.0, ROUND);
+    let moved = ogeom_offset::offset_shape(&mut m, &part, by, T)
+        .unwrap()
+        .shape;
+    valid(&m, &moved);
+    let (own, wide) = (widest(&m, &part), widest(&m, &moved));
+    assert!(
+        wide <= own,
+        "a tolerance widened to {wide}, past the part's {own}"
+    );
+
+    let oracle = rounded(&mut m, by, ROUND - by);
+    let (got, want) = (volume(&m, &moved), volume(&m, &oracle));
+    assert!(
+        (got - want).abs() < 1e-6 * want,
+        "offset volume {got}, want {want}"
+    );
+
+    let measures: Vec<_> = explore_unique(&m, &part, ShapeType::Face)
+        .unwrap()
+        .iter()
+        .map(|f| ogeom_algo::PointDistance::of(&m, f, T).unwrap())
+        .collect();
+    let (mut nearest, mut worst, mut nodes) = (f64::INFINITY, 0.0_f64, 0);
+    for face in explore_unique(&m, &moved, ShapeType::Face).unwrap() {
+        let surface = m.node(&face).unwrap().data().as_face().unwrap().surface;
+        let round = matches!(
+            m.geometry().surface(surface).unwrap(),
+            ogeom_geom::SurfaceGeometry::BSpline(_)
+        );
+        let mesh = ogeom_mesh::triangulate::triangulate_face(
+            &m,
+            &face,
+            ogeom_mesh::Deflection::default(),
+            T,
+        )
+        .unwrap();
+        for p in &mesh.positions {
+            let d = measures
+                .iter()
+                .map(|x| x.nearest(*p, T).unwrap().0)
+                .fold(f64::INFINITY, f64::min);
+            nearest = nearest.min(d);
+            if round {
+                worst = worst.max((d - by.abs()).abs());
+                nodes += 1;
+            }
+        }
+    }
+    // The moved part's sharp convex corners stand farther off, by the
+    // diagonal of the move; its round has none.
+    assert!(nodes > 0, "the moved part has no round");
+    assert!(
+        nearest > by.abs() - 2e-4,
+        "a node stands {nearest} off the part, nearer than {by}"
+    );
+    assert!(
+        worst < 2e-4,
+        "a node of the moved round stands {worst} off {by} from the part"
     );
 }

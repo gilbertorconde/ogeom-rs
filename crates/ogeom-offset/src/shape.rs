@@ -3130,7 +3130,14 @@ fn support_distance(
     at: Point,
     tol: Tolerances,
 ) -> OgeomResult<f64> {
-    Ok(match &prepared[fi].surface {
+    surface_distance(&prepared[fi].surface, at, tol)
+}
+
+/// How far `at` stands off `surface`: exact on an elementary surface, and
+/// on any other the distance to the foot a projection finds, a point of
+/// the surface, so never less than the true distance.
+fn surface_distance(surface: &SurfaceGeometry, at: Point, tol: Tolerances) -> OgeomResult<f64> {
+    Ok(match surface {
         SurfaceGeometry::Plane(s) => s.plane().distance_to(at),
         SurfaceGeometry::Cylinder(s) => s.cylinder().distance_to(at),
         SurfaceGeometry::Cone(s) => s.cone().distance_to(at),
@@ -3178,8 +3185,10 @@ fn near_tangent_corner(
 /// chain's turn all along it and whose amounts agree, moved point by point
 /// along their mean normal and fitted, its ends on the re-solved vertices.
 /// The edge and its vertices own how far the moved supports stand off the
-/// fit. `None` for any other edge, and for one whose fit stands off past
-/// the share of the move a nearly tangent rebuild is held to.
+/// fit, bounded over the whole fit, not only at samples. `None` for any
+/// other edge, and for one whose fit misses its target or cannot be shown
+/// to stand within the old edge's own standoff and the share of the move a
+/// nearly tangent rebuild is held to.
 #[allow(clippy::too_many_arguments, reason = "the rebuild's shared state")]
 fn near_tangent_edge(
     model: &mut Model,
@@ -3192,7 +3201,7 @@ fn near_tangent_edge(
     new_vertices: &FastMap<TShapeId, (Shape, Point)>,
     tol: Tolerances,
 ) -> OgeomResult<Option<Shape>> {
-    const SAMPLES: u32 = 32;
+    const SAMPLES: u32 = 128;
     let Some((sv, ev)) = edge_vertices(model, forward)? else {
         return Ok(None);
     };
@@ -3209,11 +3218,29 @@ fn near_tangent_edge(
         return Ok(None);
     };
     let reach = (tol.confusion() * 100.0).max(data.tolerance.get());
+    let mut old_surfaces = Vec::with_capacity(2);
+    for fi in [fa, fb] {
+        let Some(id) = model
+            .node(&prepared[fi].shape)
+            .and_then(|n| n.data().as_face())
+            .map(|f| f.surface)
+        else {
+            return Ok(None);
+        };
+        let Some(surface) = model.geometry().surface(id) else {
+            return Ok(None);
+        };
+        old_surfaces.push(surface.clone());
+    }
+    let mut standoff = 0.0_f64;
     let mut points = Vec::with_capacity(SAMPLES as usize + 1);
     let mut amount = 0.0_f64;
     for i in 0..=SAMPLES {
         let t = (range.1 - range.0).mul_add(f64::from(i) / f64::from(SAMPLES), range.0);
         let p = curve.point_at(t, tol)?;
+        for surface in &old_surfaces {
+            standoff = standoff.max(surface_distance(surface, p, tol)?);
+        }
         let (Some((a, wa)), Some((b, wb))) = (
             constraint(model, fa, p, reach)?,
             constraint(model, fb, p, reach)?,
@@ -3247,25 +3274,59 @@ fn near_tangent_edge(
         let f = i as f64 / count as f64;
         *point = *point + start_shift * (1.0 - f) + end_shift * f;
     }
+    // A shift is straight and the edge is not: carried along a curved
+    // meeting it leaves the samples off the supports by the shift's sag.
+    // Each sample between the corners is set back halfway between its feet
+    // on the two moved supports, as near both as two nearly tangent
+    // surfaces let a point be.
+    for point in points.iter_mut().take(count).skip(1) {
+        let a = ogeom_algo::project_on_surface(&prepared[fa].surface, *point, 32, tol)?.point;
+        let b = ogeom_algo::project_on_surface(&prepared[fb].surface, *point, 32, tol)?.point;
+        *point = a + (b - a) * 0.5;
+    }
     let fitted = ogeom_geom::fit::fit_points(&points, 3, support_fit_target(tol) * 0.1, tol)?;
-    let moved: Curve = fitted.curve.into();
-    let (t0, t1) = moved.domain();
-    let mut slop = fitted.error;
-    for i in 0..=2 * SAMPLES {
-        let t = (t1 - t0).mul_add(f64::from(i) / f64::from(2 * SAMPLES), t0);
-        let p = moved.point_at(t, tol)?;
+    if !fitted.met {
+        return Ok(None);
+    }
+    // The old edge stood off its faces by what a fit leaves (a fitted round
+    // meets its walls only to its fit), and the move along the normal
+    // carries that standoff over: it is the part's, not the move's, and only
+    // what the move adds past it is held to the share. The standoff is
+    // measured at the samples and owned only up to a fitted support's
+    // target; a stored tolerance, which only ever widens, is not read.
+    let mut limit = amount
+        .abs()
+        .mul_add(NEAR_TANGENT_SHARE, standoff.min(support_fit_target(tol)));
+    // The ends are the re-solved corners, which own how far they stand off
+    // the moved supports in their own tolerance: near them the edge stands
+    // off as far, and owns that much, no more than its corner does.
+    for (v, p) in [(&v_from, p_from), (&v_to, p_to)] {
+        let owned = model
+            .node(v)
+            .and_then(|n| n.data().as_vertex())
+            .map_or(0.0, |d| d.tolerance.get());
+        let mut off = 0.0_f64;
         for fi in [fa, fb] {
-            slop = slop.max(fitted.error + support_distance(prepared, fi, p, tol)?);
+            off = off.max(support_distance(prepared, fi, p, tol)?);
+        }
+        if off <= owned {
+            limit = limit.max(off);
         }
     }
+    let moved_supports = [&prepared[fa].surface, &prepared[fb].surface];
+    let Some(slop) = standoff_bound(&fitted.curve, &moved_supports, limit, tol)? else {
+        // The moved supports' own intersection is asked instead, and
+        // refuses by name where they meet along nothing.
+        return Ok(None);
+    };
+    let moved: Curve = fitted.curve.into();
+    let (t0, t1) = moved.domain();
     let gap = moved
         .point_at(t0, tol)?
         .distance(p_from)
         .max(moved.point_at(t1, tol)?.distance(p_to));
     let miss = gap.max(slop);
-    if miss > amount.abs() * NEAR_TANGENT_SHARE {
-        // The moved supports' own intersection is asked instead, and
-        // refuses by name where they meet along nothing.
+    if miss > limit {
         return Ok(None);
     }
     if miss > tol.confusion() {
@@ -3278,6 +3339,251 @@ fn near_tangent_edge(
         model.widen(&built, ogeom_core::Tolerance::new_in(slop, tol)?)?;
     }
     Ok(Some(built))
+}
+
+/// The control points of a polynomial B-spline's derivative, and its
+/// knots: the differences of `points` over the knot spans they bridge.
+/// A span with no length bridges no basis function and adds nothing.
+fn differenced(points: &[Vector], knots: &[f64], degree: usize) -> (Vec<Vector>, Vec<f64>) {
+    if degree == 0 || points.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a spline's degree")]
+    let scale = degree as f64;
+    let control = points
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let span = knots[i + degree + 1] - knots[i + 1];
+            if span > 0.0 {
+                (pair[1] - pair[0]) * (scale / span)
+            } else {
+                Vector::splat(0.0)
+            }
+        })
+        .collect();
+    (control, knots[1..knots.len() - 1].to_vec())
+}
+
+/// The longest of `points`: by the convex hull, a bound on the B-spline
+/// they control over its whole domain.
+fn longest(points: &[Vector]) -> f64 {
+    points.iter().map(|v| v.magnitude()).fold(0.0, f64::max)
+}
+
+/// Bounds on a polynomial B-spline surface's second derivatives over its
+/// whole domain, `(uu, uv, vv)`, from the control nets of its derivatives.
+fn second_derivative_bounds(b: &ogeom_geom::BSplineSurface) -> (f64, f64, f64) {
+    let grid = b.grid();
+    let (nu, nv) = (grid.u_count(), grid.v_count());
+    let at = |i: usize, j: usize| {
+        grid.get(i, j)
+            .map_or_else(|| Vector::splat(0.0), |w| w.scaled - Point::ORIGIN)
+    };
+    let (pu, pv) = (b.u_knots().degree(), b.v_knots().degree());
+    let (ku, kv) = (b.u_knots().knots(), b.v_knots().knots());
+    let (mut uu, mut uv, mut vv) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for j in 0..nv {
+        let column: Vec<Vector> = (0..nu).map(|i| at(i, j)).collect();
+        let (du, du_knots) = differenced(&column, ku, pu);
+        let (duu, _) = differenced(&du, &du_knots, pu.saturating_sub(1));
+        uu = uu.max(longest(&duu));
+    }
+    for i in 0..nu {
+        let row: Vec<Vector> = (0..nv).map(|j| at(i, j)).collect();
+        let (dv, dv_knots) = differenced(&row, kv, pv);
+        let (dvv, _) = differenced(&dv, &dv_knots, pv.saturating_sub(1));
+        vv = vv.max(longest(&dvv));
+    }
+    // The mixed derivative's net: the `v` differences of the `u` one's.
+    let du_rows: Vec<Vec<Vector>> = (0..nv)
+        .map(|j| differenced(&(0..nu).map(|i| at(i, j)).collect::<Vec<_>>(), ku, pu).0)
+        .collect();
+    for i in 0..nu.saturating_sub(1) {
+        let row: Vec<Vector> = du_rows.iter().map(|column| column[i]).collect();
+        uv = uv.max(longest(&differenced(&row, kv, pv).0));
+    }
+    (uu, uv, vv)
+}
+
+/// One sample of a fitted edge: its parameter, its point, and for each
+/// support how far it stands off it, with the support parameters of the
+/// surface point that distance is measured to where the support is a
+/// spline.
+#[derive(Clone)]
+struct Sample {
+    t: f64,
+    off: Vec<(f64, Option<(f64, f64)>)>,
+}
+
+/// An upper bound on how far a polynomial `curve` stands off any of
+/// `surfaces` anywhere over its domain, where that bound is at most
+/// `limit`; `None` where none within it is found, or a support is not a
+/// plane, a cylinder, a sphere or a polynomial spline.
+///
+/// Between two samples `h` apart a smooth function exceeds the larger of
+/// its two ends by at most `h * h / 8` times a bound on its second
+/// derivative. The distance to a plane is linear in the point, and to a
+/// cylinder or a sphere it is the distance to an axis or a centre less the
+/// radius, whose second derivative along the curve is at most the curve's
+/// own plus its speed squared over that distance; the curve's speed and
+/// second derivative are bounded by the control points of its derivatives.
+/// A spline support is measured to the surface at parameters running
+/// straight between the two samples' feet: a point of the surface, so
+/// never nearer than the surface is, and the second derivative of the gap
+/// to it is bounded by the curve's and the surface's second derivatives.
+/// Where that does not hold (feet either side of a closed spline's seam, a
+/// curve that may reach an axis), the distance growing no faster than the
+/// curve moves bounds it instead, and the smaller bound is taken.
+/// Intervals are halved until that excess is within a hundredth of `limit`;
+/// an end past `limit`, or an interval halved 24 times, has no bound.
+fn standoff_bound(
+    curve: &ogeom_geom::BSplineCurve,
+    surfaces: &[&SurfaceGeometry],
+    limit: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<f64>> {
+    const START: u32 = 64;
+    const DEPTH: u32 = 24;
+    if curve.is_rational() {
+        return Ok(None);
+    }
+    enum Bend {
+        Flat,
+        Round(f64),
+        Spline((f64, f64, f64), (f64, f64)),
+    }
+    let mut bends = Vec::with_capacity(surfaces.len());
+    for surface in surfaces {
+        bends.push(match surface {
+            SurfaceGeometry::Plane(_) => Bend::Flat,
+            SurfaceGeometry::Cylinder(c) => Bend::Round(c.cylinder().radius()),
+            SurfaceGeometry::Sphere(c) => Bend::Round(c.sphere().radius()),
+            SurfaceGeometry::BSpline(b) if !b.is_rational() => {
+                let ((u0, u1), (v0, v1)) = ogeom_geom::Surface::domain(b);
+                Bend::Spline(second_derivative_bounds(b), (u1 - u0, v1 - v0))
+            }
+            _ => return Ok(None),
+        });
+    }
+    let degree = curve.degree();
+    let knots = curve.knots().knots();
+    let control: Vec<Vector> = curve
+        .control_points()
+        .iter()
+        .map(|w| w.scaled - Point::ORIGIN)
+        .collect();
+    let (first, first_knots) = differenced(&control, knots, degree);
+    let (second, _) = differenced(&first, &first_knots, degree.saturating_sub(1));
+    let (speed, bend) = (longest(&first), longest(&second));
+
+    let sample = |t: f64, near: Option<&Sample>| -> OgeomResult<Sample> {
+        let p = curve.point_at(t, tol)?;
+        let mut off = Vec::with_capacity(surfaces.len());
+        for (k, surface) in surfaces.iter().enumerate() {
+            off.push(match surface {
+                SurfaceGeometry::BSpline(b) => {
+                    // The whole patch is searched, and a neighbour's foot
+                    // seeds a second search where there is one: a closed
+                    // band's far side can hold either. Both are points of
+                    // the surface, and the nearer is kept.
+                    let whole = ogeom_algo::project_on_surface(surface, p, 32, tol)?;
+                    let found = match near.and_then(|n| n.off[k].1) {
+                        Some(guess) => {
+                            let seeded =
+                                ogeom_algo::project_on_surface_from(surface, p, guess, tol)?;
+                            if seeded.distance < whole.distance {
+                                seeded
+                            } else {
+                                whole
+                            }
+                        }
+                        None => whole,
+                    };
+                    let (u, v) = found.parameters;
+                    let foot = ogeom_geom::Surface::point_at(b, u, v, tol)?;
+                    (p.distance(foot), Some((u, v)))
+                }
+                other => (surface_distance(other, p, tol)?, None),
+            });
+        }
+        Ok(Sample { t, off })
+    };
+    // How far past the larger end the gap to support `k` may rise between
+    // `a` and `b`; infinite where no bound holds over the interval.
+    let excess = |a: &Sample, b: &Sample, k: usize| -> f64 {
+        let h = b.t - a.t;
+        let (da, db) = (a.off[k].0, b.off[k].0);
+        // Distance to any surface grows no faster than the curve moves:
+        // past the larger end by at most what the tent of slopes `speed`
+        // from both ends rises to, which holds where the bend below does not.
+        let tent = (speed.mul_add(h, da + db) * 0.5 - da.max(db)).max(0.0);
+        let second = match &bends[k] {
+            Bend::Flat => bend,
+            Bend::Round(radius) => {
+                // The distance to the axis or centre, at least the radius
+                // less the gap at either end less what the curve travels.
+                let reach = radius - da.max(db) - speed * h * 0.5;
+                if reach <= 0.0 {
+                    return tent;
+                }
+                speed.mul_add(speed / reach, bend)
+            }
+            Bend::Spline((uu, uv, vv), (width, height)) => {
+                let (Some((ua, va)), Some((ub, vb))) = (a.off[k].1, b.off[k].1) else {
+                    return tent;
+                };
+                let (du, dv) = (ub - ua, vb - va);
+                // Feet across a closed spline's seam lie a whole window
+                // apart: no straight run of parameters joins them.
+                if du.abs() * 2.0 > *width || dv.abs() * 2.0 > *height {
+                    return tent;
+                }
+                let (a, b) = (du / h, dv / h);
+                bend + a * a * uu + 2.0 * (a * b).abs() * uv + b * b * vv
+            }
+        };
+        (h * h * 0.125 * second).min(tent)
+    };
+
+    let (start, end) = curve.domain();
+    let mut samples = Vec::with_capacity(START as usize + 1);
+    samples.push(sample(start, None)?);
+    for i in 1..=START {
+        let t = (end - start).mul_add(f64::from(i) / f64::from(START), start);
+        let next = sample(t, samples.last())?;
+        samples.push(next);
+    }
+    let mut pending: Vec<(Sample, Sample, u32)> = samples
+        .windows(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone(), 0))
+        .collect();
+    let fine = limit * 0.01;
+    let mut bound = 0.0_f64;
+    while let Some((a, b, depth)) = pending.pop() {
+        let mut worst = 0.0_f64;
+        let mut rise = 0.0_f64;
+        for k in 0..surfaces.len() {
+            let ends = a.off[k].0.max(b.off[k].0);
+            if ends > limit {
+                return Ok(None);
+            }
+            let e = excess(&a, &b, k);
+            rise = rise.max(e);
+            worst = worst.max(ends + e);
+        }
+        if rise <= fine && worst <= limit {
+            bound = bound.max(worst);
+            continue;
+        }
+        if depth == DEPTH {
+            return Ok(None);
+        }
+        let mid = sample((a.t + b.t) * 0.5, Some(&a))?;
+        pending.push((a, mid.clone(), depth + 1));
+        pending.push((mid, b, depth + 1));
+    }
+    Ok(Some(bound))
 }
 
 /// An edge between two moved supports solved point by point between its
