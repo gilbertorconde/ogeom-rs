@@ -56,6 +56,7 @@ mod exact_limits;
 mod extrusion_cap;
 mod fillet;
 mod fillet_cost;
+mod fillet_faces_old_round;
 mod fillet_over_bevel;
 mod hold_edge;
 mod hold_edge_beside_cone;
