@@ -1034,10 +1034,10 @@ pub fn make_thread(
         // through what the solid carries on with under the face's surface
         // (a chamfered tip), they are turned down and put back there too,
         // the teeth held to the solid, as a die leaves them.
+        let blocked = end == Past::Stops && length >= span - tol.confusion();
         let mut skin = vec![(-under, 0.0), (t_hi, 0.0)];
         if form.run_out > 0.0 {
             let slope = form.run_out / depth;
-            let blocked = end == Past::Stops && length >= span - tol.confusion();
             let t_top = if blocked { 0.0 } else { e / 2.0 };
             let s_top = length + t_top * slope;
             skin.push((t_hi, s_top));
@@ -1088,20 +1088,41 @@ pub fn make_thread(
         // The planes square to the axis the skin ends in: where the thread
         // starts, and where it ends unless a free run-out's cone ends it
         // there, the plane then running through the skin above the face.
-        let blocked = end == Past::Stops && length >= span - tol.confusion();
         let mut ends = vec![section.start];
         if form.run_out <= 0.0 || blocked {
             ends.push(section.point(0.0, length));
         }
         let support = (axis, axis_radius, axis_slope);
-        if let Some(other) =
-            feature_over(model, solid, (face, support), &skin, (along, &ends), tol)?
-        {
+        // The skin's stretch of the axis, the run-out's cone included.
+        let band = [
+            section.start,
+            section.start + along * (length + form.run_out.max(0.0)),
+        ];
+        if let Some(other) = feature_over(
+            model,
+            solid,
+            (face, support, band),
+            &skin,
+            (along, &ends),
+            tol,
+        )? {
             ogeom_bail!(
                 Construction,
                 "a rounded crest is put back on a plain stretch of the face: a {other} of the \
                  solid lies within {under} of the face over the thread (a hole or another \
                  feature crosses the threaded stretch)"
+            );
+        }
+        // A run-out ending on the face's own end with no shoulder there fades
+        // the land out on the face's rim, where the land, the run-out's cone
+        // and the end's plane meet in one circle: the teeth are not put back
+        // across it.
+        if form.run_out > 0.0 && length >= span - tol.confusion() && !blocked {
+            ogeom_bail!(
+                Construction,
+                "a rounded crest's run-out ends at the face's end where the solid does not \
+                 stop against a shoulder there: the land fades out on the face's rim, which \
+                 is not built; end the thread short of the face's end, or drop the run-out"
             );
         }
         Some((under, skin, ridge_clip, run_on_skins, run_on_clips))
@@ -1195,9 +1216,13 @@ pub fn make_thread(
 /// `skin`, the turned-down band over the threaded stretch: the kind of
 /// the first face of their common that comes neither from the face nor
 /// from one of the skin's, lies neither on the face's own drum or cone
-/// (`support`, as [`support_of`] reads it) nor in one of the planes square
-/// to `along` through `ends` (an end of the solid lying in the skin's own
-/// end).
+/// over the band (`support`, as [`support_of`] reads it, between the axis
+/// points `band`) nor in one of the planes square to `along` through
+/// `ends` (an end of the solid lying in the skin's own end). A face on the
+/// drum is taken whichever way it faces: inside the stretch the threaded
+/// face already covers the drum all round, so one facing the other way
+/// would need material joined to the shaft across the band, which brings
+/// a face of its own.
 /// `None` where there is none: the solid there is just the band between
 /// the face and the skin's floor, since nothing else bounds it. A hole, a
 /// flat, a void or material standing above the face each bound it with a
@@ -1205,7 +1230,7 @@ pub fn make_thread(
 fn feature_over(
     model: &mut Model,
     solid: &Shape,
-    (face, support): (&Shape, (Axis, f64, f64)),
+    (face, support, band): (&Shape, (Axis, f64, f64), [Point; 2]),
     skin: &Shape,
     (along, ends): (Vector, &[Point]),
     tol: Tolerances,
@@ -1225,9 +1250,18 @@ fn feature_over(
             continue;
         }
         // Another face on the face's own drum or cone (the face split into
-        // pieces) bounds the band as the face does.
+        // pieces) bounds the band as the face does, to within the larger of
+        // the two faces' tolerances.
+        let stated = |f: &Shape| {
+            model
+                .tolerance_of(f)
+                .ok()
+                .flatten()
+                .map_or(0.0, |t| t.get())
+        };
+        let within = tol.confusion().max(stated(face)).max(stated(&f));
         if let Ok(other) = support_of(model, &f, tol)
-            && same_support(support, other, tol)
+            && same_support(support, other, band, within)
         {
             continue;
         }
@@ -1265,18 +1299,21 @@ fn feature_over(
     Ok(None)
 }
 
-/// Whether two supports read by [`support_of`] are one drum or cone: at
-/// two points of the first's axis a unit apart, each lies on the second's
-/// axis, and the two radii there agree, within the confusion distance.
-fn same_support(a: (Axis, f64, f64), b: (Axis, f64, f64), tol: Tolerances) -> bool {
+/// Whether two supports read by [`support_of`] are one drum or cone over
+/// the band between the points `band` of the first's axis: at each, the
+/// point lies on the second's axis and the two radii there agree, within
+/// `within`. Both gaps are convex along the first axis (a point's distance
+/// from a line, and the size of a difference of two radii linear along
+/// it), so holding at the band's ends they hold all along it.
+fn same_support(a: (Axis, f64, f64), b: (Axis, f64, f64), band: [Point; 2], within: f64) -> bool {
     let (d, e) = (a.0.direction.vector(), b.0.direction.vector());
-    [0.0, 1.0].iter().all(|&x| {
-        let p = a.0.location + d * x;
+    band.iter().all(|&p| {
+        let x = (p - a.0.location).dot(d);
         let w = p - b.0.location;
         let t = w.dot(e);
         let off = (w - e * t).magnitude();
         let (ra, rb) = (a.2.mul_add(x, a.1), b.2.mul_add(t, b.1));
-        off <= tol.confusion() && (ra - rb).abs() <= tol.confusion()
+        off <= within && (ra - rb).abs() <= within
     })
 }
 
@@ -1307,4 +1344,45 @@ fn ridge_section(form: &ThreadForm, s: f64, under: f64) -> Vec<Piece> {
         },
         Piece::Line((-under, next - (depth - under) * a.tan())),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn z_support(radius: f64, tilt: f64) -> (Axis, f64, f64) {
+        let direction = Direction::new(Vector::new(tilt, 0.0, 1.0), Tolerances::millimetres())
+            .unwrap_or(Direction::Z);
+        (
+            Axis {
+                location: Point::ORIGIN,
+                direction,
+            },
+            radius,
+            0.0,
+        )
+    }
+
+    /// Two halves of one drum read a few microns apart in radius, as an
+    /// import gives them, are one drum within their stated tolerance, and
+    /// not within the confusion distance.
+    #[test]
+    fn halves_a_few_microns_apart_are_one_drum_within_their_tolerance() {
+        let band = [Point::ORIGIN, Point::new(0.0, 0.0, 200.0)];
+        let (a, b) = (z_support(50.0, 0.0), z_support(50.000_005, 0.0));
+        assert!(same_support(a, b, band, 1e-5));
+        assert!(!same_support(a, b, band, 1e-7));
+    }
+
+    /// An axis tilted by a confusion distance per unit stays within it near
+    /// the frame but drifts far from it across a long band: read at the
+    /// band's ends, the two are not one drum.
+    #[test]
+    fn an_axis_drifting_across_the_band_is_not_the_same_drum() {
+        let (a, b) = (z_support(4.0, 0.0), z_support(4.0, 1e-7));
+        let near = [Point::ORIGIN, Point::new(0.0, 0.0, 1.0)];
+        let far = [Point::ORIGIN, Point::new(0.0, 0.0, 200.0)];
+        assert!(same_support(a, b, near, 1e-7));
+        assert!(!same_support(a, b, far, 1e-7));
+    }
 }

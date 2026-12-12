@@ -3006,9 +3006,12 @@ shear along the taper makes each arc an exact elliptical arc, still \
 tangent to the flanks), and the land on the face rounded into the flanks \
 the same way (a rounded crest), leaving part of the land flat; crest arcs \
 that take the whole land, or meet the root's on a flank, are refused by \
-name, as is a rounded crest where the solid is not plain over the \
-threaded stretch (a hole or another feature across it); a face cut \
-into pieces on one drum or cone counts as one. A thread longer than its \
+name, as is a rounded crest's run-out ending on the face's end with no \
+shoulder there, and a rounded crest where the solid is not plain over the \
+threaded stretch (a hole or another feature across it); for that \
+check only, pieces of the face on its own drum or cone (halves split \
+along it) count as the face; a cut round the face is still the end of \
+its span, where the thread stops square. A thread longer than its \
 face is refused. At the face's end the groove runs on through what the \
 solid carries on with inside the face's surface run on (a chamfered tip, \
 a tip tapering in, a rounded crest's teeth rounded there under it as \
@@ -3063,6 +3066,7 @@ tests = [
     "crates/ogeom/tests/facade/make_thread.rs::a_tapered_internal_rounded_crest_thread_measures_its_closed_form",
     "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_run_out_into_a_flange_is_refused_by_name",
     "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_thread_on_a_shaft_split_in_halves_measures_its_closed_form",
+    "crates/ogeom/tests/facade/make_thread.rs::a_rounded_crest_run_out_to_a_free_end_is_refused_by_name",
 ]
 
 [[capability]]
