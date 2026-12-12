@@ -220,6 +220,11 @@ pub fn make_loft_surface_with_contacts(
 /// tangency the blends hold.
 const TANGENT_HOLD: f64 = 1e-6;
 
+/// The longest mitre a tangent end takes at a corner of its section, in
+/// lengths of the slope: `1 / cos(half the turn)`, so a corner sharper
+/// than about 11.5 degrees is refused.
+const MITRE_LIMIT: f64 = 10.0;
+
 /// How many times a tangent end's sections are refined before the loft
 /// is refused: each halves every span, so the last reads the face at 64
 /// times the sections' own spans.
@@ -242,8 +247,9 @@ enum Contact {
     },
 }
 
-/// The unit directions a tangent end sets at a section edge's first and
-/// last points where it shares them with a neighbouring edge.
+/// The directions (unit lengths of slope, a mitre longer than one) a
+/// tangent end sets at a section edge's first and last points where it
+/// shares them with a neighbouring edge.
 type Ends = (Option<Vector>, Option<Vector>);
 
 /// The derivatives a tangent end sets at one section edge's control
@@ -298,11 +304,16 @@ impl Contact {
     }
 
     /// For each edge of `section`, the directions a tangent end takes at
-    /// the corners it shares with its neighbours: the two edges' own
-    /// directions there summed and made unit, so both skins leave the
-    /// corner along one slope, which lies in the face's tangent plane as
-    /// both do. Refused by name where the two directions oppose (the
-    /// section turns back on itself there). No condition for other ends.
+    /// the corners it shares with its neighbours: the mitre of the two
+    /// edges' own directions `a` and `b` there, the vector `m` with
+    /// `m . a = m . b = 1`, `(a + b) / (1 + a . b)`. Both skins leave the
+    /// corner along it, in the face's tangent plane as both directions
+    /// are, and each edge, offset along its own direction by one, meets
+    /// the other at its tip: the walls leave the rim as the rim's mitred
+    /// offset. Refused by name where the mitre would run more than
+    /// [`MITRE_LIMIT`] times the slope (a corner sharper than about 11.5
+    /// degrees, or the section turning back on itself). No condition for
+    /// other ends.
     fn corners(&self, model: &Model, section: &Section, tol: Tolerances) -> OgeomResult<Vec<Ends>> {
         let count = section.edges.len();
         let mut out: Vec<Ends> = vec![(None, None); count];
@@ -324,18 +335,19 @@ impl Contact {
         let joints = if section.closed { count } else { count - 1 };
         for j in 0..joints {
             let (before, after) = (j, (j + 1) % count);
-            let sum = ends[before].1 + ends[after].0;
-            let size = sum.magnitude();
-            if size <= 1e-6 {
+            let (a, b) = (ends[before].1, ends[after].0);
+            // |m|^2 = 2 / (1 + a . b).
+            let meet = 1.0 + a.dot(b);
+            if meet * MITRE_LIMIT * MITRE_LIMIT < 2.0 {
                 ogeom_bail!(
                     Construction,
-                    "the {which} section turns back on itself at the corner after its edge \
-                     {before}: the face's directions there oppose, and no one slope continues \
-                     both edges"
+                    "the {which} section's corner after its edge {before} is too sharp for a \
+                     tangent end: its mitre would run more than {MITRE_LIMIT} times the slope"
                 );
             }
-            out[before].1 = Some(sum / size);
-            out[after].0 = Some(sum / size);
+            let mitre = (a + b) / meet;
+            out[before].1 = Some(mitre);
+            out[after].0 = Some(mitre);
         }
         Ok(out)
     }
@@ -371,18 +383,24 @@ impl Contact {
         // Which side of the section the face's material lies on, probed
         // once per edge at its middle site.
         let sign = reader.sign(model, curve, away, tol)?;
+        // At a corner shared with a neighbouring edge both edges take the
+        // corner's mitre. The difference from the edge's own direction is
+        // carried from each corner across the whole edge, falling off
+        // linearly in its parameter, and laid into the face's tangent
+        // plane at each point: on a straight edge of a plane, the slope
+        // runs linearly from mitre to mitre, the rim's mitred offset.
+        let zero = Vector::new(0.0, 0.0, 0.0);
+        let (_, own_first) = reader.across(curve, 0.0, tol)?;
+        let (_, own_last) = reader.across(curve, 1.0, tol)?;
+        let lean_first = first.map_or(zero, |m| m - own_first * sign);
+        let lean_last = last.map_or(zero, |m| m - own_last * sign);
         let mut targets = Vec::with_capacity(count);
         for &t in &sites {
-            let (_, across) = reader.across(curve, t, tol)?;
-            targets.push(across * (sign * scale));
-        }
-        // At a corner shared with a neighbouring edge, the direction both
-        // edges take there.
-        if let Some(unit) = first {
-            targets[0] = unit * scale;
-        }
-        if let Some(unit) = last {
-            targets[count - 1] = unit * scale;
+            let (p, across) = reader.across(curve, t, tol)?;
+            let lean = lean_first * (1.0 - t) + lean_last * t;
+            let normal = reader.normal(p, tol)?;
+            let lean = lean - normal * normal.dot(lean);
+            targets.push((across * sign + lean) * scale);
         }
         // The rational blend of the columns at each site is its target.
         let weights: Vec<f64> = curve.control_points().iter().map(|w| w.weight).collect();

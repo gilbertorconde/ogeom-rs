@@ -3,11 +3,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{
-    check, make_box, make_cone, make_cylinder, make_edge, make_polygon, volume_properties,
+    check, make_box, make_cone, make_cylinder, make_edge, make_face, make_polygon, make_prism,
+    make_wire_welded, volume_properties,
 };
 use ogeom::core::Tolerances;
-use ogeom::geom::{CircleCurve, EllipseCurve, Surface as _, SurfaceGeometry};
-use ogeom::math::{Circle, Direction, Ellipse, Frame, Point, Vector};
+use ogeom::geom::{
+    BSplineCurve, CircleCurve, Curve, EllipseCurve, PlaneSurface, Surface as _, SurfaceGeometry,
+};
+use ogeom::math::{Circle, Direction, Ellipse, Frame, KnotVector, Plane, Point, Vector};
 use ogeom::mesh::Deflection;
 use ogeom::offset::{
     LoftContact, LoftEnd, LoftEnds, make_loft_solid_with_contacts, make_loft_solid_with_ends,
@@ -465,15 +468,15 @@ fn a_skin_tangent_to_a_boxs_top_along_its_square_rim_meets_at_the_corners() {
     // the square over [0.5, 1.5]^2 at z = 2, leaving the top tangent to
     // it. Each wall's own slope at a corner would be square to that wall,
     // and the walls would part along the edge between them; both take the
-    // diagonal there instead. With two sections and one condition each
-    // corner's column is the quadratic from the rim corner, leaving it
-    // level along the outward diagonal at the loft's length, sqrt(1.5),
-    // to the upper corner: its height is 1 + v^2 and its distance from
-    // the axis along x and y is a(v) = (1 - v)^2 + 2 v (1 - v)
-    // (1 + sqrt(1.5) / (2 sqrt 2)) + 0.5 v^2. Every wall is straight
-    // between its corners at one v, so the solid's slice at the height of
-    // v is the square of half-width a(v), and its volume is the integral
-    // of 4 a(v)^2 times 2 v over v.
+    // corner's mitre there instead, (1, 1) slopes along the outward
+    // diagonal, and each wall's slope runs linearly between its corners'.
+    // The construction's own closed form: with two sections and one
+    // condition each column is the quadratic from the rim, leaving it
+    // level at the loft's length, sqrt(1.5), to the upper square: its
+    // height is 1 + v^2 and the slice at that height the square offset by
+    // v (1 - v) sqrt(1.5), of half-width a(v) = (1 - v)^2 +
+    // 2 v (1 - v) (1 + sqrt(1.5) / 2) + 0.5 v^2, the volume the integral of
+    // 4 a(v)^2 times 2 v over v.
     let mut model = Model::new();
     let block = make_box(&mut model, Frame::WORLD, (2.0, 2.0, 1.0), T)
         .unwrap()
@@ -492,7 +495,48 @@ fn a_skin_tangent_to_a_boxs_top_along_its_square_rim_meets_at_the_corners() {
         .shape;
     let diagnosis = check(&model, &solid, T).unwrap();
     assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
-    let reach = 1.5f64.sqrt() / (2.0 * 2.0f64.sqrt());
+    // Read off the walls themselves, whatever their construction: along
+    // the whole rim each wall is tangent to the top, its normal vertical;
+    // and at the rim's corners each wall leaves level along the outward
+    // diagonal, the one slope both walls there share.
+    let walls: Vec<_> = faces(&model, &solid)
+        .into_iter()
+        .filter_map(|(_, s)| match s {
+            SurfaceGeometry::BSpline(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(walls.len(), 4, "four walls");
+    let mut corners = 0;
+    for skin in &walls {
+        let ((u0, u1), (v0, v1)) = skin.domain();
+        let v = if skin.point_at(u0, v0, T).unwrap().z < 1.5 {
+            v0
+        } else {
+            v1
+        };
+        for i in 0..=32 {
+            let u = u0 + (u1 - u0) * f64::from(i) / 32.0;
+            let n = skin.normal_at(u, v, T).unwrap().vector();
+            let lean = n.x.hypot(n.y);
+            assert!(lean <= 1e-6, "the wall leans {lean} off the top at u = {u}");
+        }
+        for u in [u0, u1] {
+            let p = skin.point_at(u, v, T).unwrap();
+            let d = skin.d1_at(u, v, T).unwrap().1;
+            let d = if v == v0 { d } else { -d };
+            let out = Vector::new((p.x - 1.0).signum(), (p.y - 1.0).signum(), 0.0) / 2.0f64.sqrt();
+            let size = d.magnitude();
+            assert!(
+                (d / size - out).magnitude() <= 1e-9,
+                "at the corner {p:?} the wall leaves along {d:?}, not the diagonal"
+            );
+            corners += 1;
+        }
+    }
+    assert_eq!(corners, 8);
+    walls_meet_at_their_corners(&walls);
+    let reach = 1.5f64.sqrt() / 2.0;
     let a = |v: f64| (1.0 - v).powi(2) + 2.0 * v * (1.0 - v) * (1.0 + reach) + 0.5 * v * v;
     // Five-point Gauss-Legendre on [0, 1]: exact for the quintic.
     let nodes = [
@@ -514,4 +558,226 @@ fn a_skin_tangent_to_a_boxs_top_along_its_square_rim_meets_at_the_corners() {
         (measured - exact).abs() <= exact * 1e-9,
         "{measured} against {exact}"
     );
+}
+
+/// Every wall's end column, read at the same `v` steps, lies on another
+/// wall's end column: the walls meet along the curves rising from the
+/// rim's corners, read off the walls themselves.
+fn walls_meet_at_their_corners(walls: &[ogeom::geom::BSplineSurface]) {
+    let ends: Vec<(usize, Vec<Point>)> = walls
+        .iter()
+        .enumerate()
+        .flat_map(|(k, skin)| {
+            let ((u0, u1), (v0, v1)) = skin.domain();
+            [u0, u1].map(|u| {
+                let column = (0..=8)
+                    .map(|j| {
+                        skin.point_at(u, v0 + (v1 - v0) * f64::from(j) / 8.0, T)
+                            .unwrap()
+                    })
+                    .collect();
+                (k, column)
+            })
+        })
+        .collect();
+    for (k, column) in &ends {
+        let partner = ends.iter().any(|(other, theirs)| {
+            other != k
+                && column
+                    .iter()
+                    .zip(theirs)
+                    .all(|(a, b)| a.distance(*b) <= 1e-9)
+        });
+        assert!(partner, "wall {k}'s corner column meets no other wall's");
+    }
+}
+
+/// A straight edge from `a` to `b` as a clamped cubic of `spans` even
+/// spans, its control points at their Greville abscissae so its
+/// parameter runs evenly along it.
+fn straight_spline(model: &mut Model, a: Point, b: Point, spans: u32) -> Shape {
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..spans).map(|k| f64::from(k) / f64::from(spans)));
+    knots.extend([1.0; 4]);
+    let count = knots.len() - 4;
+    let points: Vec<Point> = (0..count)
+        .map(|j| {
+            let g = (knots[j + 1] + knots[j + 2] + knots[j + 3]) / 3.0;
+            a + (b - a) * g
+        })
+        .collect();
+    let curve = BSplineCurve::new(KnotVector::new(knots, 3).unwrap(), points, T).unwrap();
+    make_edge(model, Curve::BSpline(curve), (0.0, 1.0), T)
+        .unwrap()
+        .shape
+}
+
+#[test]
+fn a_skin_tangent_round_an_l_shaped_rim_does_not_fold_at_its_inner_corner() {
+    // An L-shaped face at z = 0, [0, 20] x [0, 10] with [0, 10] x [0, 20],
+    // lofted 10 up to the same L, its two edges into the inner corner
+    // (10, 10) cubic splines of 16 spans each, so the rim's edges there
+    // carry 16 spans too. Left tangent to the face, the walls leave the
+    // rim along its mitred offset: at the inner corner both leave along
+    // (1, 1), into the notch, and neither wall folds back on itself.
+    let mut model = Model::new();
+    let l = |z: f64| {
+        [
+            Point::new(0.0, 0.0, z),
+            Point::new(20.0, 0.0, z),
+            Point::new(20.0, 10.0, z),
+            Point::new(10.0, 10.0, z),
+            Point::new(10.0, 20.0, z),
+            Point::new(0.0, 20.0, z),
+        ]
+    };
+    let face = plate(&mut model, &l(0.0));
+    let rim = make_polygon(&mut model, &l(0.0), true, T).unwrap().shape;
+    let up = l(10.0);
+    let mut edges = Vec::new();
+    for k in 0..6 {
+        let (a, b) = (up[k], up[(k + 1) % 6]);
+        let spans = if k == 2 || k == 3 { 16 } else { 1 };
+        edges.push(straight_spline(&mut model, a, b, spans));
+    }
+    let upper = make_wire_welded(&mut model, &edges, 1e-9, T).unwrap().shape;
+    let free = LoftContact::End(LoftEnd::Free);
+    let solid =
+        make_loft_solid_with_contacts(&mut model, &[rim, upper], &tangent(&face, 1.0), &free, T)
+            .unwrap()
+            .shape;
+    let diagnosis = check(&model, &solid, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    let walls: Vec<_> = faces(&model, &solid)
+        .into_iter()
+        .filter_map(|(_, s)| match s {
+            SurfaceGeometry::BSpline(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(walls.len(), 6, "six walls");
+    walls_meet_at_their_corners(&walls);
+    for skin in &walls {
+        let ((u0, u1), (v0, v1)) = skin.domain();
+        // Tangent to the face all round the rim.
+        let v = if skin.point_at(u0, v0, T).unwrap().z < 5.0 {
+            v0
+        } else {
+            v1
+        };
+        for i in 0..=64 {
+            let u = u0 + (u1 - u0) * f64::from(i) / 64.0;
+            let n = skin.normal_at(u, v, T).unwrap().vector();
+            assert!(
+                n.x.hypot(n.y) <= 1e-6,
+                "a wall leans off the face at u = {u}"
+            );
+        }
+        // No fold: a wall folding back over itself turns its normal round
+        // somewhere; every normal across the wall keeps to the side of the
+        // one at its middle.
+        let middle = skin
+            .normal_at(0.5 * (u0 + u1), 0.5 * (v0 + v1), T)
+            .unwrap()
+            .vector();
+        for i in 0..=32 {
+            for j in 1..=16 {
+                let u = u0 + (u1 - u0) * f64::from(i) / 32.0;
+                let v = v0 + (v1 - v0) * f64::from(j) / 16.0;
+                let n = skin.normal_at(u, v, T).unwrap().vector();
+                assert!(n.dot(middle) > 0.0, "a wall folds at ({u}, {v})");
+            }
+        }
+    }
+    // The construction's own closed form: each column the quadratic
+    // from the rim to the upper L, height 10 v^2, the slice there the L
+    // offset by d = 10 v (1 - v) with mitred corners, of area
+    // 300 + 80 d + 4 d^2 (five outer corners adding d^2 each, the inner
+    // one taking it away).
+    let nodes = [
+        (0.0, 128.0 / 225.0),
+        (-0.538_469_310_105_683, 0.478_628_670_499_366_5),
+        (0.538_469_310_105_683, 0.478_628_670_499_366_5),
+        (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+        (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+    ];
+    let exact: f64 = nodes
+        .iter()
+        .map(|(x, w)| {
+            let v = 0.5 * (x + 1.0);
+            let d = 10.0 * v * (1.0 - v);
+            0.5 * w * (300.0 + 80.0 * d + 4.0 * d * d) * 20.0 * v
+        })
+        .sum();
+    let measured = volume(&model, &solid);
+    assert!(
+        (measured - exact).abs() <= exact * 1e-9,
+        "{measured} against {exact}"
+    );
+}
+
+#[test]
+fn a_tangent_end_on_a_sharp_corner_or_a_shape_not_a_face_is_refused_by_name() {
+    let mut model = Model::new();
+    // A thin triangle, its corner at the origin 4 degrees across.
+    let a = 4f64.to_radians();
+    let tip = |z: f64| {
+        [
+            Point::new(0.0, 0.0, z),
+            Point::new(20.0, 0.0, z),
+            Point::new(20.0 * a.cos(), 20.0 * a.sin(), z),
+        ]
+    };
+    let face = plate(&mut model, &tip(0.0));
+    let rim = make_polygon(&mut model, &tip(0.0), true, T).unwrap().shape;
+    let upper = make_polygon(&mut model, &tip(5.0), true, T).unwrap().shape;
+    let free = LoftContact::End(LoftEnd::Free);
+    let sections = [rim.clone(), upper];
+    let refused =
+        make_loft_surface_with_contacts(&mut model, &sections, &tangent(&face, 1.0), &free, T)
+            .unwrap_err()
+            .to_string();
+    assert!(refused.contains("too sharp"), "{refused}");
+    // An edge is no face to be tangent to.
+    let refused =
+        make_loft_surface_with_contacts(&mut model, &sections, &tangent(&rim, 1.0), &free, T)
+            .unwrap_err()
+            .to_string();
+    assert!(refused.contains("not a face"), "{refused}");
+}
+
+/// The top of a plate one deep under the polygon `outline`, which lies in
+/// a level plane: a planar face bounded by the outline, built by
+/// extrusion so its trim is charted.
+fn plate(model: &mut Model, outline: &[Point]) -> Shape {
+    let z = outline[0].z;
+    let below: Vec<Point> = outline
+        .iter()
+        .map(|p| Point::new(p.x, p.y, z - 1.0))
+        .collect();
+    let wire = make_polygon(model, &below, true, T).unwrap().shape;
+    let plane = Plane::through(Point::new(0.0, 0.0, z - 1.0), Direction::Z);
+    let base = make_face(model, PlaneSurface::new(plane).into(), &[wire], T)
+        .unwrap()
+        .shape;
+    let solid = make_prism(model, &base, Vector::new(0.0, 0.0, 1.0), T)
+        .unwrap()
+        .shape;
+    // The cap may carry the base's plane moved by its placement: read
+    // where each plane face's surface lands.
+    let tops: Vec<Shape> = faces(model, &solid)
+        .into_iter()
+        .filter(|(f, surface)| {
+            matches!(surface, SurfaceGeometry::Plane(_)) && {
+                let placed = f
+                    .transform(model.datums())
+                    .unwrap()
+                    .apply(surface.point_at(0.0, 0.0, T).unwrap());
+                (placed.z - z).abs() < 1e-12
+            }
+        })
+        .map(|(f, _)| f)
+        .collect();
+    assert_eq!(tops.len(), 1, "one top");
+    tops.into_iter().next().unwrap()
 }

@@ -2842,8 +2842,12 @@ section and into it at the last; exact where that direction is an affine \
 image of the section (a plane, cylinder, cone, sphere or torus met along \
 a circle or line), elsewhere the sections are refined until the skin's \
 slope holds the face's tangent plane within a microradian. At a corner \
-of the section both edges take one slope, their two directions summed, so \
-the walls meet (a corner where they oppose is refused by name). A section off \
+of the section both edges take one slope, the mitre of their two \
+directions, and each edge blends from its corner slopes to its own \
+square slope, so adjacent walls meet along one corner curve, inside \
+corners included, with a crease there (G1 across a corner of the section \
+is not possible). A corner sharper than about 11.5 degrees, whose mitre \
+would run past ten times the slope, is refused by name. A section off \
 its face or not on its boundary is refused by name. Curvature (G2) to a \
 face is not offered. Closed and guided lofts take no end conditions. \
 The ruled loft takes two closed wire sections (coaxial \
