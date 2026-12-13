@@ -2847,8 +2847,15 @@ in the face's tangent plane, away from the face's material at the first \
 section and into it at the last; exact where that direction is an affine \
 image of the section (a plane, cylinder, cone, sphere or torus met along \
 a circle or line), elsewhere the sections are refined until the skin's \
-slope holds the face's tangent plane within a microradian at the Greville \
-and quarter-span points it checks (sampled, not bounded, between them). At a corner \
+slope is proved to hold the face's tangent plane within a microradian \
+all along the section: a Bernstein bound over every knot span, split \
+until it settles, against the gradient of the face's implicit equation \
+on the analytic faces, allowing for the gradient's turn off a cone or \
+torus by the section's distance from it, bounded over each piece, and \
+the normal of its exact spline form on the others, allowing for the \
+normal's turn by the face's curvature between the read point and the \
+section's foot (a section more than a confusion off a free-form face, \
+or an offset of a free-form face, with no spline form, is refused). At a corner \
 of the section both edges take one slope, the mitre of their two \
 directions, and each edge blends from its corner slopes to its own \
 square slope, so adjacent walls meet along one corner curve, inside \

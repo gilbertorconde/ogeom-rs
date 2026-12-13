@@ -1037,6 +1037,71 @@ fn a_face_whose_tangent_plane_turns_faster_than_refinement_holds_is_refused_by_n
     assert!(refused.contains("cannot be held tangent"), "{refused}");
 }
 
+#[test]
+fn a_face_whose_tangent_plane_bends_only_between_the_checked_points_is_refused_by_name() {
+    // The ruled sheet from the x axis, (0, 0, 0)-(10, 0, 0), to a cubic
+    // at y = 1 whose height f(x) is zero but for one bump over x in
+    // (5.5, 6.3): along its edge on the x axis the sheet's normal is
+    // (0, -f, 1), level but for the bump. The loft's section there is one
+    // span, set at x = 0, 10/3, 20/3 and 10 and once read at its quarter
+    // points, x = 2.5, 5 and 7.5, none of them on the bump. Over the bump
+    // the face's tangent plane tilts by up to about a third of a radian, and a
+    // cubic slope following it to a microradian takes spans far finer
+    // than six halvings leave, so the loft is refused.
+    let mut model = Model::new();
+    let edge = straight_spline(&mut model, Point::ORIGIN, Point::new(10.0, 0.0, 0.0), 1);
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.0, 0.55, 0.57, 0.59, 0.61, 0.63, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let points: Vec<Point> = (0..9)
+        .map(|j| {
+            let g = (knots[j + 1] + knots[j + 2] + knots[j + 3]) / 3.0;
+            Point::new(10.0 * g, 1.0, if j == 4 { 0.5 } else { 0.0 })
+        })
+        .collect();
+    let bumped = BSplineCurve::new(KnotVector::new(knots, 3).unwrap(), points, T).unwrap();
+    let far = make_edge(&mut model, Curve::BSpline(bumped), (0.0, 1.0), T)
+        .unwrap()
+        .shape;
+    let sheet = ogeom::offset::make_ruled(&mut model, &edge, &far, T)
+        .unwrap()
+        .shape;
+    let face = faces(&model, &sheet).into_iter().next().unwrap().0;
+    let below = straight_spline(
+        &mut model,
+        Point::new(0.0, -5.0, -5.0),
+        Point::new(10.0, -5.0, -5.0),
+        1,
+    );
+    let free = LoftContact::End(LoftEnd::Free);
+    let refused =
+        make_loft_surface_with_contacts(&mut model, &[edge, below], &tangent(&face, 1.0), &free, T)
+            .unwrap_err()
+            .to_string();
+    // Refused where the face bends: the point the refusal names starts
+    // the piece left unproved, on the bump or within a few units of it
+    // where the slope, fitted through it, still rings; away from both
+    // ends of the section.
+    assert!(
+        refused.contains("held tangent to its end face"),
+        "{refused}"
+    );
+    let at = named_point(&refused);
+    assert!(at.x > 3.0 && at.x < 8.5 && at.y.abs() < 1e-6, "{refused}");
+}
+
+/// The point a refusal names, `near Point { x: .., y: .., z: .. }`.
+fn named_point(message: &str) -> Point {
+    assert!(message.contains("near Point"), "{message}");
+    let coordinate = |name: &str| -> f64 {
+        let start = message.find(&format!("{name}: ")).unwrap() + name.len() + 2;
+        let rest = &message[start..];
+        let end = rest.find([',', ' ', '}']).unwrap();
+        rest[..end].parse().unwrap()
+    };
+    Point::new(coordinate("x"), coordinate("y"), coordinate("z"))
+}
+
 /// The C of the gap tests at height `z`: a square ring 20 across round a
 /// hole 10 across, cut through its bottom side by a gap 4 wide, x from 8
 /// to 12.
