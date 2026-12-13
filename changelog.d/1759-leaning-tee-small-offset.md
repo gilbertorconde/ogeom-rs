@@ -1,0 +1,6 @@
+- **Fixed: a small offset of a rounded leaning tee was refused** (#1759).
+  - An edge where a round meets a wall nearly tangent is moved along the two faces' mean normal and fitted. The fit was held to a thousandth of the move. For a small move, that is tighter than the old edge itself met its faces, so the offset was refused, with the exact rebuild's message about a seam's iso-curve.
+  - The moved edge may now stand off the moved faces by the old edge's measured distance from its own faces, capped at a fitted support's target, plus that thousandth. It may also stand as far off as either corner already does, within that corner's tolerance.
+  - The samples carried onto the corners are set back between their feet on the two moved faces, and a fit that misses its target is not used.
+  - How far the fitted edge stands off the faces is now bounded over the whole edge, not only at samples. Between samples, the bound uses the curve's and the surfaces' second derivatives, read from their control points, or the curve's speed where those give no bound: across a crease of a spline face, where it is only C1. That bound is the edge's tolerance.
+  - Where no bound is found within the allowance, the moved faces' own intersection is used, as before.
