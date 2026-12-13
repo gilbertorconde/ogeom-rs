@@ -87,8 +87,12 @@ Neighbours the wound left on one surface facing one way (a slot right
 across a top, its two halves on one plane) come back as one face through
 both halves' surviving edges, and a curve two neighbours meet along that
 no other face stops (a rebate round a drum's rim) is taken whole, closing
-on itself at the wall's seam: the box and the drum come back exactly. What
-stays refused by name: a wound whose sides meet in no curve and lie on no
+on itself at the wall's seam: the box and the drum come back exactly. A
+keyway along a shaft closes each notched end with the arc of its circle
+between the keyway's sides, cut where the wall's seam reaches it, and
+where it runs the shaft's whole length the wall, meeting itself across it,
+grows back as a band between its two rings with a seam of its own (a wall
+holding other wires besides is refused). What stays refused by name: a wound whose sides meet in no curve and lie on no
 one surface, a removal that would leave a face with no boundary and no
 edge to grow to, and a gap the recovered edges do not bridge.
 - **bool.fuse-all**: The union of many solids in one call: solids that meet joined, groups apart kept as separate solids, faces of different solids on one carrier merged, one history over all · `covered`
@@ -385,4 +389,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 562e3e3e4f0d2df8 -->
+<!-- ledger-checksum: 112232def6106f68 -->

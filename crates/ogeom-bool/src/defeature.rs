@@ -67,6 +67,13 @@
 //! whole circle) is taken whole, closing on itself, cut where a side's
 //! seam reaches it.
 //!
+//! A keyway along a shaft leaves each end it reaches notched, its two sides
+//! dangling on one circle: the arc between them closes the notch, cut
+//! where the wall's seam, cut short by the keyway, reaches it. Where the
+//! keyway runs the shaft's whole length the wall meets itself across it,
+//! and it grows back over the slot as a band between its two rings with a
+//! seam of its own.
+//!
 //! What this does not yet close is refused by name: a wound whose sides
 //! do not meet in a curve and lie on no one surface, a removal that would
 //! leave a face with no boundary and no edge to grow to, and a gap the
@@ -853,68 +860,10 @@ fn wrap_round(
         );
     }
     let period = hi - lo;
-    let mut stops: Vec<f64> = Vec::new();
-    for side in sides {
-        let mut rim_vertices: FastSet<TShapeId> = FastSet::default();
-        for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
-            if is_ring(&edge) {
-                for v in model.ordered_children_of(&edge)? {
-                    rim_vertices.insert(v.node());
-                }
-            }
-        }
-        for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
-            if is_ring(&edge) {
-                continue;
-            }
-            let free: Vec<Point> = model
-                .ordered_children_of(&edge)?
-                .iter()
-                .filter(|v| rim_vertices.contains(&v.node()))
-                .filter_map(|v| {
-                    model
-                        .node(v)
-                        .and_then(|n| n.data().as_vertex())
-                        .map(|d| d.point)
-                })
-                .collect();
-            if free.is_empty() {
-                continue;
-            }
-            let Some(geometry) = edge_geometry(model, &edge, tol)? else {
-                continue;
-            };
-            for start in free {
-                // The two curves' closest approach, from the
-                // dangling end: each in turn answers where the
-                // other's nearest point is, and an edge that
-                // genuinely reaches the curve settles on it.
-                let mut point = start;
-                for _ in 0..8 {
-                    let on_curve = ogeom_algo::project_on_curve(curve, point, 64, tol)?;
-                    let t = parameter_near(&geometry, on_curve.point, tol)?;
-                    // A segment's own curve is its whole line, as
-                    // `corner_on_edge` reads it: a seam cut short of the
-                    // recovered circle reaches it along its line.
-                    let on_edge = match &geometry {
-                        Curve::Line(line) => {
-                            let axis = line.axis();
-                            axis.location + axis.direction.vector() * t
-                        }
-                        other => match other.point_at(t, tol) {
-                            Ok(p) => p,
-                            Err(_) => break,
-                        },
-                    };
-                    if on_edge.distance(on_curve.point) <= tol.confusion() * 10.0 {
-                        stops.push(lo + (on_curve.parameter - lo).rem_euclid(period));
-                        break;
-                    }
-                    point = on_edge;
-                }
-            }
-        }
-    }
+    let stops: Vec<f64> = reaches(model, curve, sides, is_ring, tol)?
+        .into_iter()
+        .map(|t| lo + (t - lo).rem_euclid(period))
+        .collect();
     // Re-anchored at the first corner, so the whole turn stands
     // inside the curve's own domain: a rim written from a corner
     // right round to itself would otherwise end a turn past the
@@ -987,6 +936,86 @@ fn wrap_round(
         edges.push(edge);
     }
     Ok((edges, cut))
+}
+
+/// Where the sides' surviving edges that dangle at the wound's rim reach
+/// `curve`: each such edge's own curve (a segment's whole line) followed to
+/// its closest approach, from the dangling end, kept where the two meet.
+/// The parameters are `curve`'s, as projection gives them. An edge lying
+/// along `curve` reaches it at its own dangling end.
+fn reaches(
+    model: &Model,
+    curve: &Curve,
+    sides: &[Shape],
+    is_ring: &dyn Fn(&Shape) -> bool,
+    tol: Tolerances,
+) -> OgeomResult<Vec<f64>> {
+    let mut stops: Vec<f64> = Vec::new();
+    for side in sides {
+        let mut rim_vertices: FastSet<TShapeId> = FastSet::default();
+        for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
+            if is_ring(&edge) {
+                for v in model.ordered_children_of(&edge)? {
+                    rim_vertices.insert(v.node());
+                }
+            }
+        }
+        for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
+            if is_ring(&edge) {
+                continue;
+            }
+            let free: Vec<Point> = model
+                .ordered_children_of(&edge)?
+                .iter()
+                .filter(|v| rim_vertices.contains(&v.node()))
+                .filter_map(|v| {
+                    model
+                        .node(v)
+                        .and_then(|n| n.data().as_vertex())
+                        .map(|d| d.point)
+                })
+                .collect();
+            if free.is_empty() {
+                continue;
+            }
+            let Some(geometry) = edge_geometry(model, &edge, tol)? else {
+                continue;
+            };
+            for start in free {
+                // The two curves' closest approach, from the
+                // dangling end: each in turn answers where the
+                // other's nearest point is, and an edge that
+                // genuinely reaches the curve settles on it.
+                let mut point = start;
+                for _ in 0..8 {
+                    let on_curve = ogeom_algo::project_on_curve(curve, point, 64, tol)?;
+                    let t = parameter_near(&geometry, on_curve.point, tol)?;
+                    // A segment's own curve is its whole line, as
+                    // `corner_on_edge` reads it: a seam cut short of the
+                    // recovered circle reaches it along its line.
+                    let on_edge = match &geometry {
+                        Curve::Line(line) => {
+                            let axis = line.axis();
+                            axis.location + axis.direction.vector() * t
+                        }
+                        other => match other.point_at(t, tol) {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        },
+                    };
+                    if on_edge.distance(on_curve.point) <= tol.confusion() * 10.0 {
+                        // Read back off `curve` from the edge's own point,
+                        // in closed form where `curve` has one: the
+                        // projection's iterate stops a little short.
+                        stops.push(parameter_near(curve, on_edge, tol)?);
+                        break;
+                    }
+                    point = on_edge;
+                }
+            }
+        }
+    }
+    Ok(stops)
 }
 
 /// Close a wound by extension alone: every pair of interrupted faces whose
@@ -1085,7 +1114,7 @@ fn close_by_extension(
 
     // The ends the removal leaves dangling: each interrupted face's edges
     // that survive and reach a vertex the rim owned.
-    let mut dangling: Vec<(Point, [TShapeId; 2])> = Vec::new();
+    let mut dangling: Vec<(Point, [TShapeId; 2], Shape)> = Vec::new();
     for face in interrupted {
         let mut rim_vertices: FastSet<TShapeId> = FastSet::default();
         for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
@@ -1111,8 +1140,8 @@ fn close_by_extension(
             for v in model.ordered_children_of(&edge)? {
                 if rim_vertices.contains(&v.node()) {
                     let p = point_of(model, &v)?;
-                    if !dangling.iter().any(|(q, _)| q.distance(p) <= near) {
-                        dangling.push((p, [rep_of(*a), rep_of(*b)]));
+                    if !dangling.iter().any(|(q, _, _)| q.distance(p) <= near) {
+                        dangling.push((p, [rep_of(*a), rep_of(*b)], v.clone()));
                     }
                 }
             }
@@ -1130,6 +1159,8 @@ fn close_by_extension(
     };
     let mut new_edges: Vec<(Shape, [TShapeId; 2])> = Vec::new();
     let mut corners: Vec<Shape> = Vec::new();
+    // Surviving edges a recovered arc meets at their own ends.
+    let mut met: Vec<Shape> = Vec::new();
     for (i, first) in leaders.iter().enumerate() {
         let sa = placed_surface(model, first, tol)?;
         for second in &leaders[i + 1..] {
@@ -1143,7 +1174,21 @@ fn close_by_extension(
             for section in sections {
                 let curve = section.curve;
                 let foot = ogeom_algo::project_on_curve(&curve, centre, 64, tol)?;
-                if !room.contains(foot.point) {
+                // The curve stands in the wound where its nearest point to
+                // the wound's centre is in the room, or where it carries
+                // this pair's own dangling ends, which stand on the rim: a
+                // circle across a keyway bulges past the removed faces'
+                // box, between ends that are in it.
+                let mut ends_on_it = false;
+                for (p, faces_of, _) in &dangling {
+                    if faces_of.contains(&pair[0])
+                        && faces_of.contains(&pair[1])
+                        && nearest_distance(&curve, *p, tol) <= near
+                    {
+                        ends_on_it = true;
+                    }
+                }
+                if !room.contains(foot.point) && !ends_on_it {
                     continue;
                 }
                 let anchor = foot.parameter;
@@ -1165,7 +1210,7 @@ fn close_by_extension(
                         stops.push((unwrapped(&curve, c.on_curve, anchor), c.point, false));
                     }
                 }
-                for (p, faces_of) in &dangling {
+                for (p, faces_of, _) in &dangling {
                     let shares = faces_of.contains(&pair[0]) && faces_of.contains(&pair[1]);
                     if !shares || nearest_distance(&curve, *p, tol) > near {
                         continue;
@@ -1200,6 +1245,79 @@ fn close_by_extension(
                          with no stop on one side; the corner cannot be placed"
                     );
                 };
+                // Two dangling ends on a closed curve (a keyway's notch in
+                // a shaft's end, its two sides on one circle): no edge runs
+                // on round the curve to the other, so the stretch between
+                // them is an edge of its own, as between two piercings,
+                // between the ends' own vertices: nothing moves to meet it.
+                let end_at = |p: Point| {
+                    dangling
+                        .iter()
+                        .find(|(q, faces_of, _)| {
+                            q.distance(p) <= near
+                                && faces_of.contains(&pair[0])
+                                && faces_of.contains(&pair[1])
+                        })
+                        .map(|(_, _, v)| v.clone())
+                };
+                let across = match (
+                    lo.2 && hi.2 && curve.is_periodic(),
+                    end_at(lo.1),
+                    end_at(hi.1),
+                ) {
+                    (true, Some(v0), Some(v1)) => Some((v0, v1)),
+                    _ => None,
+                };
+                if let Some((v0, v1)) = across {
+                    // Cut where a side's edge dangling at the rim reaches
+                    // the arc (a wall's seam the keyway cut short): that
+                    // edge extends to the cut, as to any corner.
+                    let sides = [first.clone(), second.clone()];
+                    let margin = tol.parametric().max(1e-9);
+                    let mut cuts: Vec<f64> = reaches(model, &curve, &sides, is_ring, tol)?
+                        .into_iter()
+                        .map(|t| unwrapped(&curve, t, anchor))
+                        .filter(|t| *t > lo.0 + margin && *t < hi.0 - margin)
+                        .collect();
+                    cuts.sort_by(f64::total_cmp);
+                    cuts.dedup_by(|a, b| (*a - *b).abs() <= margin);
+                    let (dlo, dhi) = curve.domain();
+                    let turns = ((lo.0 - dlo) / (dhi - dlo)).floor() * (dhi - dlo);
+                    let mut at = (lo.0, v0.clone());
+                    for t in cuts {
+                        let cut = vertex_at(model, curve.point_at(t, tol)?);
+                        let window = (at.0 - turns, t - turns);
+                        let edge =
+                            make_edge_between(model, curve.clone(), window, &at.1, &cut, tol)?
+                                .shape;
+                        new_edges.push((edge, pair));
+                        corners.push(cut.clone());
+                        at = (t, cut);
+                    }
+                    let window = (at.0 - turns, hi.0 - turns);
+                    let edge =
+                        make_edge_between(model, curve.clone(), window, &at.1, &v1, tol)?.shape;
+                    new_edges.push((edge, pair));
+                    // The edges the pair already shares that end at the
+                    // two ends are met there by the new arc and stay as
+                    // they are, not run on to a cut on their own curve.
+                    for side in &sides {
+                        for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
+                            let shared = users.get(&edge.node()).is_some_and(|fs| {
+                                fs.iter().any(|f| rep_of(f.node()) == pair[0])
+                                    && fs.iter().any(|f| rep_of(f.node()) == pair[1])
+                            });
+                            let ends = model.ordered_children_of(&edge)?;
+                            if shared
+                                && !is_ring(&edge)
+                                && ends.iter().any(|v| v.is_same(&v0) || v.is_same(&v1))
+                            {
+                                met.push(edge.oriented(ogeom_topo::Orientation::Forward));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 match (lo.2, hi.2) {
                     // Two piercings: the stretch is an edge of its own.
                     (false, false) => {
@@ -1228,6 +1346,9 @@ fn close_by_extension(
 
     let mut out = Vec::new();
     let mut extended: FastMap<TShapeId, Shape> = FastMap::default();
+    for edge in met {
+        extended.insert(edge.node(), edge);
+    }
     let rims_of = |model: &Model, face: &Shape| -> OgeomResult<Vec<Shape>> {
         Ok(explore(model, face, Filter::OfType(ShapeType::Edge))?
             .into_iter()
@@ -1323,6 +1444,163 @@ fn feature_groups(model: &Model, faces: &[Shape]) -> OgeomResult<Vec<Vec<Shape>>
     reason = "one face, everything it is rebuilt from"
 )]
 fn rebuild_interrupted(
+    model: &mut Model,
+    face: &Shape,
+    absorbed: &[Shape],
+    rims: &[Shape],
+    borders: &[Shape],
+    corners: &[Shape],
+    extended: &mut FastMap<TShapeId, Shape>,
+    tol: Tolerances,
+) -> OgeomResult<Shape> {
+    match splice_interrupted(model, face, absorbed, rims, borders, corners, extended, tol) {
+        Ok(built) => Ok(built),
+        Err(refused) if absorbed.is_empty() => {
+            regrow_band(model, face, rims, borders, corners, extended, tol)?.ok_or(refused)
+        }
+        Err(refused) => Err(refused),
+    }
+}
+
+/// A face on a surface closed in u that the wound cut right across (a
+/// keyway along a shaft's whole length), grown back over it as a band.
+///
+/// Such a face meets itself across the wound: its rim runs stand between
+/// its two rings, not within one of them, and no recovered edge bridges a
+/// run, since what the wound took is a strip from one ring to the other.
+/// Its surviving edges, extended to the corners, and the recovered edges
+/// bordering it close into the two rings; the face's seam edges, if any,
+/// are dropped, and the band between the rings is built with a seam of
+/// its own along the iso-curve through a vertex of each ring on one
+/// column ([`ogeom_algo::make_band_of_rings`]).
+///
+/// `None` where the face has more than its one touched wire, the edges do
+/// not close into exactly two rings, no two vertices of the rings share a
+/// column, or the band is not built: the splice's refusal then stands.
+fn regrow_band(
+    model: &mut Model,
+    face: &Shape,
+    rims: &[Shape],
+    borders: &[Shape],
+    corners: &[Shape],
+    extended: &mut FastMap<TShapeId, Shape>,
+    tol: Tolerances,
+) -> OgeomResult<Option<Shape>> {
+    let placement = face.transform(model.datums())?;
+    let Some(data) = model.node(face).and_then(|n| n.data().as_face().cloned()) else {
+        ogeom_bail!(Construction, "an interrupted face holds no face data");
+    };
+    let Some(surface) = model.geometry().surface(data.surface).cloned() else {
+        ogeom_bail!(
+            Construction,
+            "an interrupted face's surface is not in this model"
+        );
+    };
+    let surface = surface.transformed(&placement, tol)?;
+    if !surface.is_periodic_u() {
+        return Ok(None);
+    }
+    let wires = model.ordered_children_of(&face.oriented(ogeom_topo::Orientation::Forward))?;
+    let [wire] = wires.as_slice() else {
+        return Ok(None);
+    };
+    let edges = model.ordered_children_of(wire)?;
+    let rim_nodes: FastSet<TShapeId> = rims.iter().map(Shape::node).collect();
+    let mut rim_vertices: FastSet<TShapeId> = FastSet::default();
+    for edge in edges.iter().filter(|e| rim_nodes.contains(&e.node())) {
+        for v in model.ordered_children_of(edge)? {
+            rim_vertices.insert(v.node());
+        }
+    }
+    let walked = |edge: &Shape| edges.iter().filter(|e| e.node() == edge.node()).count();
+    let mut pool: Vec<Shape> = borders.to_vec();
+    for edge in &edges {
+        if rim_nodes.contains(&edge.node()) || walked(edge) == 2 {
+            continue;
+        }
+        pool.push(survivor(
+            model,
+            edge,
+            &rim_vertices,
+            corners,
+            extended,
+            tol,
+        )?);
+    }
+
+    // The rings, each chained from its edges by their shared vertices.
+    let mut rings: Vec<Vec<Shape>> = Vec::new();
+    while let Some(first) = pool.pop() {
+        let (start, mut end) = edge_ends(model, &first)?;
+        let mut ring = vec![first];
+        while end.node() != start.node() {
+            let mut next = None;
+            for (at, edge) in pool.iter().enumerate() {
+                let (a, b) = edge_ends(model, edge)?;
+                if a.node() == end.node() {
+                    next = Some((at, edge.clone(), b));
+                    break;
+                }
+                if b.node() == end.node() {
+                    next = Some((at, edge.clone().reversed(), a));
+                    break;
+                }
+            }
+            let Some((at, edge, reached)) = next else {
+                return Ok(None);
+            };
+            pool.remove(at);
+            ring.push(edge);
+            end = reached;
+        }
+        rings.push(ring);
+    }
+    let Ok([mut ring_a, mut ring_b]) = <[Vec<Shape>; 2]>::try_from(rings) else {
+        return Ok(None);
+    };
+
+    // A vertex of each ring on one column, the nearest pair: the band's
+    // seam runs between them, and each ring is walked from there.
+    let ((u_low, u_high), _) = surface.domain();
+    let period = u_high - u_low;
+    let column = |model: &Model, edge: &Shape| -> OgeomResult<f64> {
+        let (start, _) = edge_ends(model, edge)?;
+        let placed = start.transform(model.datums())?;
+        let Some(point) = model.node(&start).and_then(|n| n.data().as_vertex()) else {
+            ogeom_bail!(Dangling, "vertex is not in this model");
+        };
+        let foot = ogeom_algo::project_on_surface(&surface, placed.apply(point.point), 16, tol)?;
+        Ok(foot.parameters.0)
+    };
+    let mut best: Option<(f64, usize, usize)> = None;
+    for (i, a) in ring_a.iter().enumerate() {
+        let ua = column(model, a)?;
+        for (j, b) in ring_b.iter().enumerate() {
+            let apart = (ua - column(model, b)?).rem_euclid(period);
+            let apart = apart.min(period - apart);
+            if best.is_none_or(|(d, _, _)| apart < d) {
+                best = Some((apart, i, j));
+            }
+        }
+    }
+    let Some((_, i, j)) = best else {
+        return Ok(None);
+    };
+    ring_a.rotate_left(i);
+    ring_b.rotate_left(j);
+    let Ok(built) = ogeom_algo::make_band_of_rings(model, &surface, &ring_a, &ring_b, tol) else {
+        return Ok(None);
+    };
+    Ok(Some(orient_like(face, built)))
+}
+
+/// [`rebuild_interrupted`]'s splice: the face's wires in their own order,
+/// each run of rim edges bridged by the recovered edges.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the closure's state, passed through"
+)]
+fn splice_interrupted(
     model: &mut Model,
     face: &Shape,
     absorbed: &[Shape],

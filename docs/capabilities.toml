@@ -270,8 +270,12 @@ Neighbours the wound left on one surface facing one way (a slot right
 across a top, its two halves on one plane) come back as one face through
 both halves' surviving edges, and a curve two neighbours meet along that
 no other face stops (a rebate round a drum's rim) is taken whole, closing
-on itself at the wall's seam: the box and the drum come back exactly. What
-stays refused by name: a wound whose sides meet in no curve and lie on no
+on itself at the wall's seam: the box and the drum come back exactly. A
+keyway along a shaft closes each notched end with the arc of its circle
+between the keyway's sides, cut where the wall's seam reaches it, and
+where it runs the shaft's whole length the wall, meeting itself across it,
+grows back as a band between its two rings with a seam of its own (a wall
+holding other wires besides is refused). What stays refused by name: a wound whose sides meet in no curve and lie on no
 one surface, a removal that would leave a face with no boundary and no
 edge to grow to, and a gap the recovered edges do not bridge."""
 symbols = ["ogeom_bool::remove_faces"]
