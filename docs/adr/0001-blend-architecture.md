@@ -2142,6 +2142,26 @@ square to it there. Rounded alone, where does the round end?
   pieces: the whole turn rounds every edge they share.
 - **Not this route:** an arc ending on more than one face at an end or on
   a curved face, and an arc asked with other edges.
+- **The run-out is bounded.** The whole turn is cut only past the end
+  faces' planes, so it is the run-out only where, round the circle away
+  from the arc, the rim's section stands wholly past one of those planes
+  everywhere but within four radii of either end. The section lies in the
+  triangle on its corner and its two touches. A point `rho` off the axis
+  and `h` along it, turned by `theta`, stands past a plane where
+  `a + rho b cos(theta - theta_n) + h c > 0`, so the three corners do over
+  one arc of the circle, read in closed form. Where they do not, the route
+  hands back. That is so where the ball's touch on the cap never crosses
+  an end face (the face nearer the axis than the touch circle: a cube's
+  corner shaved by a drum, rounded wider than the drum stands off the
+  sides). There the run on would take a sliver off the side all along and
+  round the drum's next corner, which the turn met before. The round
+  is then the arc's own band, ended in the planes through the axis at its
+  vertices (amendment "contour chains on swept walls": a split rim that
+  stops is restricted to its own arc). The mainstream overflow, a trim by
+  the adjacent face, has no end here; the band ended at its vertices is
+  the bounded answer. Within the run-out the turn
+  must leave every face but the cap, the arc's walls and its end faces as
+  they stood, read on the boolean's own result. (#1237)
 
 ### Amendment: contour chains on swept walls use engine-owned tools
 

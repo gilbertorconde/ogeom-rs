@@ -101,6 +101,7 @@ mod round_entries;
 mod rounded_corner_booleans;
 mod seam_edges;
 mod setback;
+mod shaved_corner_rim;
 mod signed_corner_beside_bevel;
 mod sphere_corner_arcs;
 mod swallowtail;
