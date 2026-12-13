@@ -23,7 +23,13 @@ ogeom-heal.workspace = true
 ogeom-mesh.workspace = true
 ogeom-fillet.workspace = true
 
+[features]
+# Test-only seams for this workspace's own tests: not part of the API.
+test-hooks = []
+
 [dev-dependencies]
+ogeom-offset = { workspace = true, features = ["test-hooks"] }
+ogeom-fillet = { workspace = true, features = ["test-hooks"] }
 approx.workspace = true
 proptest.workspace = true
 

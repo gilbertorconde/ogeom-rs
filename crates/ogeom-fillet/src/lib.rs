@@ -49,6 +49,16 @@ mod support;
 mod tangent_chain;
 mod turned_pole;
 
+/// `f` run with every closed round band it fits held to its seats, as a
+/// band is fitted again where its tool boolean refuses one that stands past
+/// them: refitted at a tenth of its target wherever a rail stands past its
+/// seat by more than a quarter of it.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn holding_closed_bands_to_seats<T>(f: impl FnOnce() -> T) -> T {
+    marched::holding_to_seats(f)
+}
+
 pub use analyse::{
     BlendContact, FaceCurvature, FaceCurvatureProbe, ProbeCounts, analyse_blend, face_curvature_at,
     face_curvature_samples,
