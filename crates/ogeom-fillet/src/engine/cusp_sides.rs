@@ -565,8 +565,10 @@ pub(crate) fn rounds(
 /// block's top, filled); an end's plane may stand square to the arc (a
 /// meridian), where the round ends flush in it. `None` where the request is
 /// not one such arc, the cap and the wall share an edge not asked, an end's
-/// face is not one plane, or holds the rim's way on, the tool does not
-/// build, the boolean refuses, or the result is not valid.
+/// face is not one plane, or holds the rim's way on, the whole turn is
+/// more than the run-out ([`runs_out`]) or changes any face but the cap,
+/// the arc's walls and its end faces, the tool does not build, the boolean
+/// refuses, or the result is not valid.
 ///
 /// # Errors
 ///
@@ -636,6 +638,13 @@ pub(crate) fn oblique_rim_rounds(
         }
     }
     let mut cuts: Vec<(Point, Vector)> = Vec::new();
+    // The faces the round may change: the cap, every asked piece's wall
+    // and the faces the arc ends on.
+    let mut held: Vec<Shape> = Vec::new();
+    let mut leaving: Vec<(Point, Vector)> = Vec::new();
+    for (piece, _) in once {
+        held.extend(faces_at(model, solid, piece)?);
+    }
     for v in [a, b] {
         let p = point_of(model, v)?;
         // The way the circle runs on past the arc's end at `v`: out of
@@ -661,6 +670,7 @@ pub(crate) fn oblique_rim_rounds(
         } else {
             tangent
         };
+        leaving.push((p, ahead));
         let mut ends = Vec::new();
         for f in ogeom_topo::ancestors_of(model, solid, v, ShapeType::Face)? {
             if once.iter().any(|(piece, _)| {
@@ -675,6 +685,7 @@ pub(crate) fn oblique_rim_rounds(
         let [end] = ends.as_slice() else {
             return Ok(None);
         };
+        held.push(end.clone());
         let Some((on, out)) = plane_of(model, end, tol)? else {
             return Ok(None);
         };
@@ -693,6 +704,12 @@ pub(crate) fn oblique_rim_rounds(
         }) {
             cuts.push((on, out));
         }
+    }
+    let [first, last] = leaving.as_slice() else {
+        return Ok(None);
+    };
+    if !runs_out(&seat, *radius, [*first, *last], &cuts, tol) {
+        return Ok(None);
     }
     let mut scratch = model.clone();
     let Some(tool) = rim_tool(
@@ -731,9 +748,111 @@ pub(crate) fn oblique_rim_rounds(
     let Some(built) = super::fallback::applied(&mut scratch, solid, &edges, &tools, tol)? else {
         return Ok(None);
     };
+    // The whole turn, cut only past the end faces' planes, runs on round
+    // the circle: where the solid stands within the ball's reach of the
+    // rim's circle elsewhere (more pieces of the wall, faces between them
+    // nearer the axis than the wall), it cuts those too. Each other face
+    // must come through the boolean as it stood.
+    for face in explore_unique(model, solid, ShapeType::Face)? {
+        if held.iter().any(|h| h.is_same(&face)) {
+            continue;
+        }
+        match built.history.trace(&face) {
+            [image] if super::apart::untouched(&scratch, &face, image, tol)? => {}
+            _ => return Ok(None),
+        }
+    }
     if !ogeom_algo::check(&scratch, &built.shape, tol)?.is_valid() {
         return Ok(None);
     }
     *model = scratch;
     Ok(Some(built))
+}
+
+/// Whether the whole turn of the rim's section, cut off past `cuts` (each
+/// end face's plane, by a point on it and its outward normal), is the
+/// round's run-out past the arc's two ends `ends` (each end's point and
+/// the way the circle leaves the arc there) and nothing more: round the
+/// circle from one end to the other, away from the arc, the section
+/// stands wholly past one of the planes everywhere but within four radii
+/// of either end.
+///
+/// The section lies in the triangle on its corner and its two touches
+/// (its arc bulges toward the corner). A point at `rho` off the axis and
+/// `h` along it, turned by `theta`, stands past a plane where
+/// `a + rho b cos(theta - theta_n) + h c > 0`: `a` the centre's offset
+/// past the plane, `b` the normal's part square to the axis at the angle
+/// `theta_n`, `c` its part along the axis. All three corners do over one
+/// arc of the circle, about `theta_n`, read in closed form.
+fn runs_out(
+    seat: &crate::support::RevolvedSeat,
+    radius: f64,
+    ends: [(Point, Vector); 2],
+    cuts: &[(Point, Vector)],
+    tol: Tolerances,
+) -> bool {
+    use core::f64::consts::TAU;
+    let up = seat.up;
+    let radial = |v: Vector| v - up * v.dot(up);
+    let e1 = radial(ends[0].0 - seat.centre);
+    if e1.magnitude() <= tol.confusion() {
+        return false;
+    }
+    let e1 = e1 / e1.magnitude();
+    let e2 = up.cross(e1);
+    let way = if ends[0].1.dot(e2) >= 0.0 { 1.0 } else { -1.0 };
+    // The turn from the first end away from the arc.
+    let turn = |v: Vector| (way * v.dot(e2).atan2(v.dot(e1))).rem_euclid(TAU);
+    let span = turn(radial(ends[1].0 - seat.centre));
+    let ball = seat.ball(radius);
+    let section = [
+        (seat.radius, 0.0),
+        (ball.rho, 0.0),
+        (ball.wall_rho, ball.wall_height),
+    ];
+    let mut past: Vec<(f64, f64)> = Vec::new();
+    for (on, out) in cuts {
+        let a = out.dot(seat.centre - *on);
+        let flat = radial(*out);
+        let (b, c) = (flat.magnitude(), out.dot(up));
+        // The least `cos(theta - theta_n)` every corner needs.
+        let mut need = f64::NEG_INFINITY;
+        for (rho, h) in section {
+            let lift = a + h * c;
+            if rho * b <= tol.confusion() {
+                if lift <= 0.0 {
+                    need = f64::INFINITY;
+                }
+                continue;
+            }
+            need = need.max(-lift / (rho * b));
+        }
+        if need >= 1.0 {
+            continue;
+        }
+        if need < -1.0 || b <= tol.confusion() {
+            past.push((0.0, span));
+            continue;
+        }
+        let (mid, half) = (turn(flat), need.acos());
+        for shift in [-TAU, 0.0, TAU] {
+            let (lo, hi) = (
+                (mid - half + shift).max(0.0),
+                (mid + half + shift).min(span),
+            );
+            if lo < hi {
+                past.push((lo, hi));
+            }
+        }
+    }
+    let reach = 4.0 * radius / seat.radius;
+    past.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut at = 0.0_f64;
+    for (lo, hi) in past {
+        if lo > at && !(lo <= reach || at >= span - reach) {
+            return false;
+        }
+        at = at.max(hi);
+    }
+    at >= span - reach
 }
