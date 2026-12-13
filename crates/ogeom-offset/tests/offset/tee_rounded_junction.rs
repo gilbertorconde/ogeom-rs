@@ -204,6 +204,15 @@ fn a_rounded_tee_twice_the_size_whose_band_is_held_to_its_seats_offsets_twice_as
     moves_in(true, (16.0, 10.0), 60.0, 2.0, 2.0);
 }
 
+/// The tee moved 3 inward, more than half its branch's radius: the tee of
+/// radii 5 and 2, its ends in by 3, rounded at 4, a round wider than the
+/// branch it meets.
+#[test]
+#[ignore = "heavy"]
+fn a_rounded_tee_offsets_past_half_its_branch_inward() {
+    moves_in(false, (8.0, 5.0), 30.0, 1.0, 3.0);
+}
+
 /// The tee of radii `pipes` over `reach`, rounded at `round`, moved `by`
 /// inward: the tee of radii less `by`, its ends in by `by`, rounded at
 /// `round + by` along the same spine.
