@@ -96,7 +96,71 @@ fn refused_as_checked(
     let (fits, _) = crate::support::with_cut_offs(|| {
         crate::engine::request_fits(model, solid, &edges, &radii, tol)
     });
-    fits.map_err(|b| b.error)?;
+    if let Err(blocked) = fits {
+        if matches!(blocked.error, OgeomError::Construction(_)) {
+            far_edge_at_convex(model, solid, &edges, &radii, tol)?;
+        }
+        return Err(blocked.error);
+    }
+    Ok(())
+}
+
+/// The refusal for a request whose concave round rests on the far edge of
+/// the narrow face beside it and meets a convex round of the request at a
+/// vertex: that corner, of both kinds past a narrow face, is not built.
+/// Read only once the request has failed its check, whose own words name
+/// the band's setback across the narrow face, not why.
+///
+/// # Errors
+///
+/// The refusal, and whatever reading the solid reports.
+fn far_edge_at_convex(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    radii: &[f64],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let mut convex = Vec::with_capacity(edges.len());
+    for (edge, radius) in edges.iter().zip(radii) {
+        convex.push(crate::setback::edge_is_convex(
+            model, solid, edge, *radius, tol,
+        )?);
+    }
+    let ends = |edge: &Shape| ogeom_topo::explore_unique(model, edge, ShapeType::Vertex);
+    for (i, (edge, radius)) in edges.iter().zip(radii).enumerate() {
+        if convex[i] != Some(false) {
+            continue;
+        }
+        let rests = match crate::engine::rolled::rolled_run(model, solid, edge, *radius, tol) {
+            Ok(run) => run.is_some(),
+            Err(OgeomError::Construction(_)) => true,
+            Err(other) => return Err(other),
+        };
+        if !rests {
+            continue;
+        }
+        let own = ends(edge)?;
+        for (j, other) in edges.iter().enumerate() {
+            if convex[j] != Some(true)
+                || !ends(other)?
+                    .iter()
+                    .any(|v| own.iter().any(|w| w.is_same(v)))
+            {
+                continue;
+            }
+            let (curve, (lo, hi)) = crate::support::edge_curve(model, edge, tol)?;
+            let at = |u| ogeom_geom::Curve3d::point_at(&curve, u, tol);
+            let mid = at(lo)?.midpoint(at(hi)?);
+            ogeom_bail!(
+                Construction,
+                "a blend of radius {radius} on the edge through {mid:?} rests on the far edge \
+                 of the narrow face beside it, and meets a convex round of the request at a \
+                 vertex, a corner of both kinds past a narrow face not built; see \
+                 docs/CAPABILITIES.md, fillet.edge-blends"
+            );
+        }
+    }
     Ok(())
 }
 

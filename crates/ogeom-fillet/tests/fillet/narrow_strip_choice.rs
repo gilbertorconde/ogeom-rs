@@ -264,3 +264,110 @@ fn a_strip_just_inside_the_crease_round_s_reach_is_taken() {
         "volume {got}, expected {expected}"
     );
 }
+
+/// Two boxes fused at a slant leave a slit 14 degrees wide, whose floor
+/// seam meets a convex edge of the solid at a vertex. Alone the seam's
+/// ball rests on the far edge of the narrow face beside it, and with the
+/// convex edge asked too the two rounds meet at that vertex, one concave
+/// past the narrow face, one convex: a corner not built. The request is
+/// refused in those words, not by the seam's setback across the narrow
+/// face.
+#[test]
+fn a_slit_seam_meeting_a_convex_round_is_refused_by_name() {
+    let mut m = Model::new();
+    let boxes = [
+        (
+            (
+                5.563_556_801_182_165,
+                3.694_822_296_023_351_4,
+                4.910_261_542_056_647,
+            ),
+            [
+                0.809_282_206_145_868_4,
+                -1.806_764_447_212_562_8,
+                -1.223_895_654_531_831_5,
+            ],
+            [
+                -0.862_878_129_332_841_9,
+                0.211_813_409_763_837_83,
+                0.458_886_057_059_126_44,
+            ],
+            [0.0, 0.907_944_444_097_326, -0.419_090_546_818_700_9],
+        ),
+        (
+            (
+                4.152_323_410_122_213,
+                4.174_491_300_329_292,
+                2.228_746_628_141_250_2,
+            ),
+            [
+                -1.286_369_092_491_499_9,
+                -1.390_463_943_396_972_5,
+                -0.352_855_743_710_191_1,
+            ],
+            [
+                -0.051_167_279_328_412_515,
+                0.625_670_478_637_448_5,
+                0.778_407_580_697_743_9,
+            ],
+            [
+                -0.998_690_096_839_919_8,
+                -0.032_055_846_202_223_22,
+                -0.039_881_238_673_481_57,
+            ],
+        ),
+    ];
+    let [a, b] = boxes.map(|(size, at, z, x)| {
+        let z = Direction::new(Vector::new(z[0], z[1], z[2]), T).unwrap();
+        let x = Direction::new(Vector::new(x[0], x[1], x[2]), T).unwrap();
+        let frame = Frame::new(Point::new(at[0], at[1], at[2]), z, x, T).unwrap();
+        ogeom_algo::make_box(&mut m, frame, size, T).unwrap().shape
+    });
+    let solid = ogeom_bool::fuse(&mut m, &a, &b, T).unwrap().shape;
+    let corner = Point::new(
+        -4.346_212_776_566_023_5,
+        -1.423_922_103_547_034_4,
+        -0.394_481_625_681_999_4,
+    );
+    let seam = edge_between(
+        &m,
+        &solid,
+        Point::new(
+            -2.328_747_852_033_759,
+            -1.423_922_103_547_034_9,
+            -0.394_481_625_681_999_96,
+        ),
+        corner,
+    )
+    .unwrap();
+    let convex = edge_between(
+        &m,
+        &solid,
+        Point::new(
+            -5.295_082_775_547_929,
+            -2.102_841_872_909_23,
+            -1.865_336_640_808_141_3,
+        ),
+        corner,
+    )
+    .unwrap();
+    let r = 0.196_875_186_869_026_16;
+    let alone = BlendRequest::new()
+        .round([seam.clone()], r)
+        .build(&mut m, &solid, T)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        alone.contains("does not rest on that edge over the whole crease"),
+        "{alone}"
+    );
+    let both = BlendRequest::new()
+        .round([seam, convex], r)
+        .build(&mut m, &solid, T)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        both.contains("meets a convex round of the request at a vertex"),
+        "{both}"
+    );
+}
