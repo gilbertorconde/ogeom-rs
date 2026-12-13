@@ -56,7 +56,11 @@ per module. Each verdict cites the symbols and tests that back it, and
 - **bool.defeaturing**: Removing a set of faces from a solid by extending and re-intersecting its neighbours · `partial`
   - *restriction:* Inner-loop features (bores, bosses, pockets whose rim is a
 surviving face's inner wire) remove in full generality: wire surgery, no
-re-intersection, the block back to the last bit. Band features (fillets and
+re-intersection, the block back to the last bit; a rim across a closed
+face's seam (a hole or a boss across a drum's, a cone's or a ball's join),
+standing in the face's outer wire between two pieces of the seam, is
+dropped the same way and the pieces joined into one seam edge on their own
+curve and seam pcurves, where the seam is a line or a circle. Band features (fillets and
 chamfers along an edge) close for any number of bands in one call, each
 running straight through with two end faces or wrapping with none, and
 bands meeting at a corner close together: each recovers its own crease,
@@ -385,4 +389,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 47b8ac8c2e05d8de -->
+<!-- ledger-checksum: 384658f5d442498b -->

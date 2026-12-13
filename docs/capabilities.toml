@@ -239,7 +239,11 @@ crate = "ogeom-bool"
 verdict = "partial"
 restriction = """Inner-loop features (bores, bosses, pockets whose rim is a
 surviving face's inner wire) remove in full generality: wire surgery, no
-re-intersection, the block back to the last bit. Band features (fillets and
+re-intersection, the block back to the last bit; a rim across a closed
+face's seam (a hole or a boss across a drum's, a cone's or a ball's join),
+standing in the face's outer wire between two pieces of the seam, is
+dropped the same way and the pieces joined into one seam edge on their own
+curve and seam pcurves, where the seam is a line or a circle. Band features (fillets and
 chamfers along an edge) close for any number of bands in one call, each
 running straight through with two end faces or wrapping with none, and
 bands meeting at a corner close together: each recovers its own crease,
