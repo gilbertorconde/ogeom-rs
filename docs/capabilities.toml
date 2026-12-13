@@ -2853,7 +2853,9 @@ of the section both edges take one slope, the mitre of their two \
 directions, and each edge blends from its corner slopes to its own \
 square slope, so adjacent walls meet along one corner curve, inside \
 corners included, with a crease there (G1 across a corner of the section \
-is not possible); the lean is blended by arc length along the edge, so \
+is not possible); the lean is read in the edge's own frame (across and \
+along it) and blended in that frame by arc length along the edge, so it \
+turns with a curved edge and \
 an edge's pace does not bend its wall. A corner sharper than about 11.5 \
 degrees, whose mitre would run past ten times the slope, is refused by \
 name, as is a wall that would run backwards across itself (an edge \
