@@ -50,6 +50,7 @@ use crate::sweep::{PipeLaw, SpineStation, law_normals, spine_curve_of, station_f
 mod clear;
 mod ends;
 mod guided;
+mod hold;
 
 pub use ends::{
     LoftContact, LoftEnd, LoftEnds, make_loft_surface_with_contacts, make_loft_surface_with_ends,

@@ -22,6 +22,7 @@ use ogeom_mesh::Deflection;
 use ogeom_topo::{Model, NodeData, Orientation, Shape, ShapeType, explore_unique};
 
 use super::clear::{self, Meeting};
+use super::hold::{self, Field, Hold};
 use super::{
     Net, Placements, Section, combined, interpolated, inverted, make_loft_surface,
     make_sweep_surface, matched_sections, placed_section, read_section, section_chord, sheet,
@@ -131,9 +132,13 @@ pub fn make_loft_surface_with_ends(
 /// affine image of the section's points (a plane, cylinder, cone, sphere
 /// or torus met along one of its circles or lines) the skin holds it
 /// exactly; elsewhere the sections are refined, knots inserted at their
-/// spans' middles, until the skin's derivative lies in the face's tangent
-/// plane within a microradian at the Greville points and at each span's
-/// quarter points. Between those points the angle is sampled, not bounded.
+/// spans' middles, until the skin's derivative is proved to lie in the
+/// face's tangent plane within a microradian all along each section edge.
+/// The proof bounds the angle over every knot span in Bernstein form,
+/// splitting a span until the bound settles it: against the gradient of
+/// the face's implicit equation on a plane, cylinder, cone, sphere or
+/// torus, and on any other face against its exact spline form's normal
+/// at points of it within a confusion of the section.
 ///
 /// The skin is certified not to fold back over a section: across each
 /// patch the dot of its along-section derivative with the free skin's is
@@ -154,8 +159,9 @@ pub fn make_loft_surface_with_ends(
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, if a tangent end's face is not a face, if the section strays
 /// from the face, if the face does not border the section, if the
-/// skin cannot be held to the face's tangent plane within a microradian
-/// at its checked points, if a wall runs backwards across itself (an edge
+/// face has no exact spline form (an offset of a free-form surface), if
+/// the skin cannot be held to the face's tangent plane within a
+/// microradian or cannot be shown to be, if a wall runs backwards across itself (an edge
 /// collapsing as the walls beside it lean in over it), if a patch cannot
 /// be shown not to fold after eight subdivisions, if the skin passes
 /// through itself (walls colliding across a slot or notch narrower than
@@ -233,17 +239,8 @@ pub fn make_loft_surface_with_contacts(
                 start_face.columns(model, &read[0].edges[e].curve, start_corners[e], tol)?;
             let at_end =
                 end_face.columns(model, &read[n - 1].edges[e].curve, end_corners[e], tol)?;
-            let held = |c: &Option<Columns>| c.as_ref().is_none_or(|c| c.held);
-            if held(&at_start) && held(&at_end) {
+            if held(&at_start, &at_end, ("loft", "section", e), refined)? {
                 break (at_start.map(|c| c.vectors), at_end.map(|c| c.vectors));
-            }
-            if refined == REFINEMENTS {
-                ogeom_bail!(
-                    Construction,
-                    "the loft cannot be held tangent to its end face along section edge {e}: \
-                     refined {REFINEMENTS} times, its slope still leaves the face's tangent \
-                     plane by more than a microradian"
-                );
             }
             refined += 1;
             for section in &mut read {
@@ -581,18 +578,9 @@ pub fn make_sweep_surface_with_contacts(
             let at_start = start_face.columns(model, curve, start_corners[e], tol)?;
             let at_far = super::moved(curve, &far_motion, tol)?;
             let at_end = end_face.columns(model, &at_far, end_corners[e], tol)?;
-            let held = |c: &Option<Columns>| c.as_ref().is_none_or(|c| c.held);
-            if held(&at_start) && held(&at_end) {
+            if held(&at_start, &at_end, ("sweep", "profile", e), refined)? {
                 columns.push((at_start.map(|c| c.vectors), at_end.map(|c| c.vectors)));
                 break;
-            }
-            if refined == REFINEMENTS {
-                ogeom_bail!(
-                    Construction,
-                    "the sweep cannot be held tangent to its end face along profile edge {e}: \
-                     refined {REFINEMENTS} times, its slope still leaves the face's tangent \
-                     plane by more than a microradian"
-                );
             }
             refined += 1;
             section.edges[e].curve = halved(curve, tol)?;
@@ -1428,6 +1416,7 @@ enum Contact {
         which: &'static str,
         /// The operation the end belongs to, as messages name it.
         op: &'static str,
+        field: Box<Field>,
     },
 }
 
@@ -1437,11 +1426,57 @@ enum Contact {
 type Ends = (Option<Vector>, Option<Vector>);
 
 /// The derivatives a tangent end sets at one section edge's control
-/// columns, and whether they hold the face's tangent plane between its
-/// Greville points.
+/// columns, and whether they hold the face's tangent plane along it.
 struct Columns {
     vectors: Vec<Vector>,
-    held: bool,
+    slope: Slope,
+}
+
+/// Whether both ends' slopes along edge `e` of the `op`'s `what` (a
+/// section or a profile) are held, the edge refined `refined` times;
+/// refused by name, as leaving the face's tangent plane or as not shown
+/// to hold it, once it has been refined [`REFINEMENTS`] times and is not.
+fn held(
+    start: &Option<Columns>,
+    end: &Option<Columns>,
+    (op, what, e): (&str, &str, usize),
+    refined: usize,
+) -> OgeomResult<bool> {
+    let slope = |c: &Option<Columns>| c.as_ref().map_or(Slope::Held, |c| c.slope);
+    let (at, leaves) = match (slope(start), slope(end)) {
+        (Slope::Held, Slope::Held) => return Ok(true),
+        (Slope::Leaves(at), _) | (_, Slope::Leaves(at)) => (at, true),
+        (Slope::Unsure(at), _) | (_, Slope::Unsure(at)) => (at, false),
+    };
+    if refined < REFINEMENTS {
+        return Ok(false);
+    }
+    if leaves {
+        ogeom_bail!(
+            Construction,
+            "the {op} cannot be held tangent to its end face along {what} edge {e}: refined \
+             {REFINEMENTS} times, its slope still leaves the face's tangent plane by more than \
+             a microradian near {at:?}"
+        );
+    }
+    ogeom_bail!(
+        Construction,
+        "the {op} cannot be shown to be held tangent to its end face along {what} edge {e}: \
+         refined {REFINEMENTS} times, its slope near {at:?} cannot be bounded within a \
+         microradian of the face's tangent plane"
+    )
+}
+
+/// How a tangent end's slope along a section edge was found to sit
+/// against the face's tangent plane.
+#[derive(Clone, Copy)]
+enum Slope {
+    /// Proved within [`TANGENT_HOLD`] all along the edge.
+    Held,
+    /// Off it by more at this point of the edge.
+    Leaves(Point),
+    /// Not proved within it near this point.
+    Unsure(Point),
 }
 
 impl Contact {
@@ -1477,12 +1512,15 @@ impl Contact {
                          must be finite and positive"
                     );
                 }
+                let reader = FaceReader::of(model, face, which, op)?;
+                let field = Field::of(reader.surface, reader.local, which, tol)?;
                 Self::Tangent {
                     face: face.clone(),
                     scale: magnitude * length,
                     away: first,
                     which,
                     op,
+                    field: Box::new(field),
                 }
             }
         })
@@ -1665,12 +1703,12 @@ impl Contact {
         tol: Tolerances,
     ) -> OgeomResult<Option<Columns>> {
         let count = curve.control_points().len();
-        let (face, scale, away, which, op) = match self {
+        let (face, scale, away, which, op, field) = match self {
             Self::Free => return Ok(None),
             Self::Uniform(v) => {
                 return Ok(Some(Columns {
                     vectors: vec![*v; count],
-                    held: true,
+                    slope: Slope::Held,
                 }));
             }
             Self::Tangent {
@@ -1679,7 +1717,8 @@ impl Contact {
                 away,
                 which,
                 op,
-            } => (face, *scale, *away, *which, *op),
+                field,
+            } => (face, *scale, *away, *which, *op, field),
         };
         let reader = FaceReader::of(model, face, which, op)?;
         let knots = curve.knots();
@@ -1766,10 +1805,11 @@ impl Contact {
                     .fold(Vector::new(0.0, 0.0, 0.0), |sum, (a, v)| sum + *v * *a)
             })
             .collect();
-        // Between the sites: the blended slope against the face's plane.
-        let mut held = true;
+        // Between the sites: the blended slope against the face's plane,
+        // first at each span's quarter points, where a slope that leaves
+        // it is found cheaply, then bounded over every span.
         let ends = knots.knots();
-        'spans: for pair in ends.windows(2) {
+        for pair in ends.windows(2) {
             if pair[1] - pair[0] <= 0.0 {
                 continue;
             }
@@ -1780,15 +1820,28 @@ impl Contact {
                     .iter()
                     .zip(&vectors)
                     .fold(Vector::new(0.0, 0.0, 0.0), |sum, (a, v)| sum + *v * *a);
-                let normal = reader.normal(curve.point_at(t, tol)?, tol)?;
+                let p = curve.point_at(t, tol)?;
+                let normal = reader.normal(p, tol)?;
                 let size = slope.magnitude();
                 if size <= 0.0 || normal.dot(slope).abs() > TANGENT_HOLD * size {
-                    held = false;
-                    break 'spans;
+                    return Ok(Some(Columns {
+                        vectors,
+                        slope: Slope::Leaves(p),
+                    }));
                 }
             }
         }
-        Ok(Some(Columns { vectors, held }))
+        let slope = match hold::hold(field, curve, &vectors, TANGENT_HOLD, tol)? {
+            Hold::Held => Slope::Held,
+            Hold::Unsure(at) => Slope::Unsure(at),
+            Hold::Off(at, distance) => ogeom_bail!(
+                Construction,
+                "the {which} section lies {distance} off the face the {op} is to be tangent \
+                 to near {at:?}, more than a confusion: the face's tangent plane under it \
+                 cannot be read to bound the loft's slope against"
+            ),
+        };
+        Ok(Some(Columns { vectors, slope }))
     }
 }
 
