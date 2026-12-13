@@ -17,7 +17,9 @@ use ogeom_geom::{PlaneSurface, SurfaceGeometry};
 use ogeom_math::Plane;
 use ogeom_topo::{Filter, Location, Model, NodeData, Shape, ShapeType, TShapeId, explore};
 
-use crate::sheet::{LoftEnds, make_loft_surface, make_loft_surface_with_ends};
+use crate::sheet::{
+    LoftContact, LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_contacts,
+};
 
 /// Loft a solid through closed sections, in order, its ends capped by the
 /// first and last sections' planes.
@@ -92,19 +94,41 @@ pub fn make_loft_solid(
 }
 
 /// [`make_loft_solid`] smooth and unguided, the skin meeting its end
-/// sections as `ends` asks ([`make_loft_surface_with_ends`]), capped by the
-/// end sections' planes. With both ends free this is [`make_loft_solid`].
+/// sections as `ends` asks
+/// ([`make_loft_surface_with_ends`](crate::make_loft_surface_with_ends)),
+/// capped by the end sections' planes. With both ends free this is
+/// [`make_loft_solid`].
 ///
 /// # Errors
 ///
-/// As [`make_loft_solid`] and [`make_loft_surface_with_ends`].
+/// As [`make_loft_solid`] and
+/// [`make_loft_surface_with_ends`](crate::make_loft_surface_with_ends).
 pub fn make_loft_solid_with_ends(
     model: &mut Model,
     sections: &[Shape],
     ends: LoftEnds,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    if ends == LoftEnds::default() {
+    make_loft_solid_with_contacts(model, sections, &ends.start.into(), &ends.end.into(), tol)
+}
+
+/// [`make_loft_solid_with_ends`] with the conditions that read a face
+/// ([`make_loft_surface_with_contacts`]): a loft that leaves its first
+/// section tangent to a face it grows from, or runs into its last tangent
+/// to one, capped by the end sections' planes.
+///
+/// # Errors
+///
+/// As [`make_loft_solid`] and [`make_loft_surface_with_contacts`].
+pub fn make_loft_solid_with_contacts(
+    model: &mut Model,
+    sections: &[Shape],
+    start: &LoftContact,
+    end: &LoftContact,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let free = LoftContact::End(LoftEnd::Free);
+    if *start == free && *end == free {
         return make_loft_solid(model, sections, &[], false, tol);
     }
     for (k, section) in sections.iter().enumerate() {
@@ -116,7 +140,7 @@ pub fn make_loft_solid_with_ends(
             );
         }
     }
-    let sheet = make_loft_surface_with_ends(model, sections, ends, tol)?.shape;
+    let sheet = make_loft_surface_with_contacts(model, sections, start, end, tol)?.shape;
     capped(model, &sheet, sections, &[], tol)
 }
 
