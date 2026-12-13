@@ -27,6 +27,15 @@ pub mod unfold;
 mod vanishing;
 pub mod wire2d;
 
+/// `f` run, with how many corners its offsets moved along two nearly
+/// tangent seats' mean normal, the move a fitted round's meeting with its
+/// wall takes where the exact rebuild refuses.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn counting_near_tangent_corners<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    shape::counting_near_tangent_corners(f)
+}
+
 pub use draft::{DraftOptions, apply_draft, apply_draft_with};
 pub use feature::{Feature, feature_prism, feature_revol, feature_rib, feature_slot};
 pub use fill::{FillBoundary, FillSide, Filled, make_filling, make_filling_n};

@@ -652,6 +652,7 @@ dependencies = [
  "ogeom-intersect",
  "ogeom-math",
  "ogeom-mesh",
+ "ogeom-offset",
  "ogeom-topo",
  "proptest",
 ]
