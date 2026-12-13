@@ -148,6 +148,7 @@ mod step_geometry_kinds;
 mod step_surface_curves;
 mod step_unseamed_faces;
 mod surface_lofts;
+mod sweep_ends;
 mod sweep_orientation;
 mod sweep_profile_pcurves;
 mod thick_sheet_self_check;

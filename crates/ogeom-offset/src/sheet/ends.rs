@@ -16,17 +16,18 @@ use ogeom_geom::{
     TrimmedCurve, project_on_surface,
 };
 use ogeom_intersect::{CurveCurveOptions, intersect_curves};
-use ogeom_math::{KnotVector, Point, Vector, Weighted};
+use ogeom_math::bspline::{Blend, elevate_degree, insert_knot, to_bezier_segments};
+use ogeom_math::{KnotVector, Point, Transform, Vector, Weighted};
 use ogeom_mesh::Deflection;
-use ogeom_topo::{Model, NodeData, Shape, ShapeType, explore_unique};
-
-use crate::sweep::spine_curve_of;
+use ogeom_topo::{Model, NodeData, Orientation, Shape, ShapeType, explore_unique};
 
 use super::clear::{self, Meeting};
 use super::{
-    Section, combined, interpolated, inverted, make_loft_surface, matched_sections, section_chord,
-    sheet, surface_of, unit_params,
+    Net, Placements, Section, combined, interpolated, inverted, make_loft_surface,
+    make_sweep_surface, matched_sections, placed_section, read_section, section_chord, sheet,
+    surface_of, sweep_built, sweep_motions, swept_skin, unit_params,
 };
+use crate::sweep::{PipeLaw, spine_curve_of};
 
 /// How a smooth loft meets one of its end sections.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -184,8 +185,30 @@ pub fn make_loft_surface_with_contacts(
         chords.push(section_chord(&read[k], &read[k + 1], k, tol)?);
     }
     let length: f64 = chords.iter().sum();
-    let start_face = Contact::of(model, start, &read[0], &read[1], length, true, tol)?;
-    let end_face = Contact::of(model, end, &read[n - 1], &read[n - 2], length, false, tol)?;
+    let start_face = Contact::of(
+        model,
+        start,
+        &read[0],
+        &read[1],
+        length,
+        At {
+            first: true,
+            op: "loft",
+        },
+        tol,
+    )?;
+    let end_face = Contact::of(
+        model,
+        end,
+        &read[n - 1],
+        &read[n - 2],
+        length,
+        At {
+            first: false,
+            op: "loft",
+        },
+        tol,
+    )?;
     let params = unit_params(&chords);
     let count = read[0].edges.len();
     let tangent =
@@ -243,7 +266,7 @@ pub fn make_loft_surface_with_contacts(
         if tangent {
             let (free_knots, free_net) = interpolated(&rows, &params, tol)?;
             let free = surface_of(u_knots, free_knots.clone(), &free_net, tol)?;
-            runs_forward(
+            let skins = (
                 Skin {
                     surface: &skin,
                     u: u_knots,
@@ -256,9 +279,8 @@ pub fn make_loft_surface_with_contacts(
                     v: &free_knots,
                     net: &free_net,
                 },
-                e,
-                tol,
-            )?;
+            );
+            runs_forward(skins.0, skins.1, Fold::Along, e, "loft", tol)?;
         }
         surfaces.push(vec![skin]);
     }
@@ -284,25 +306,30 @@ fn refuse_meeting(
     op: &'static str,
     tol: Tolerances,
 ) -> OgeomResult<()> {
+    // A sweep's rigid part may pass through itself on its own; the
+    // message does not blame the end conditions for it.
+    let whose = if op == "sweep" {
+        "the sweep's skin (its run-ins or the rigid sweep they join)"
+    } else {
+        "the loft's skin, held to its end conditions,"
+    };
     match clear::meeting(surfaces, closed, tol)? {
         None => Ok(()),
         Some(Meeting::Crossing(at)) => ogeom_bail!(
             Construction,
-            "the {op}'s skin, held to its end conditions, passes through itself at {at:?}: \
-             walls the conditions lean collide (a slot or notch narrower than the walls lean \
-             in over); lower the magnitude or widen the opening"
+            "{whose} passes through itself at {at:?}: two of its walls collide (a slot or \
+             notch narrower than the walls lean in over, or a spine turning back on itself); \
+             lower the magnitude or widen the opening"
         ),
         Some(Meeting::Unsure(at, apart)) => ogeom_bail!(
             Construction,
-            "the {op}'s skin, held to its end conditions, cannot be shown not to pass through \
-             itself near {at:?}: two walls come within {apart:e} of each other there; lower \
-             the magnitude or widen the opening"
+            "{whose} cannot be shown not to pass through itself near {at:?}: two walls come \
+             within {apart:e} of each other there; lower the magnitude or widen the opening"
         ),
         Some(Meeting::Unjoined(at)) => ogeom_bail!(
             Construction,
-            "the {op}'s skin, held to its end conditions, cannot be shown not to pass through \
-             itself: two of its faces do not share their edge near {at:?} as one curve, so \
-             they cannot be read as one surface"
+            "{whose} cannot be shown not to pass through itself: two of its faces do not \
+             share their edge near {at:?} as one curve, so they cannot be read as one surface"
         ),
     }
 }
@@ -354,28 +381,849 @@ impl Skin<'_> {
     }
 }
 
+/// Which way [`runs_forward`] reads a skin: along its sections, where a
+/// fold is an edge running backwards, or across them, where it is the
+/// skin running back against the way it is lofted or swept.
+#[derive(Clone, Copy)]
+enum Fold {
+    Along,
+    Across,
+}
+
 /// How many times [`runs_forward`] quarters a patch it cannot certify
 /// before it refuses the loft as uncertified.
 const FOLD_DEPTH: usize = 8;
 
-/// Refuse a tangent end's wall where a slice of it, a curve across the
-/// wall at one height, runs backwards: against the way the same slice of
-/// the skin without end conditions runs. That is the wall folding over
-/// itself, an edge between two inward corners collapsing as its
-/// neighbours lean in over it.
+/// [`make_sweep_surface`] meeting its first section as `start` asks and
+/// its far section as `end` asks: the skin leaves the profile, or arrives
+/// at the far copy, along the condition's slope, and runs in to the rigid
+/// sweep over a stretch of the spine, the run-in.
+///
+/// The magnitude sets the run-in's length as a fraction of the spine's,
+/// taken to a spine vertex within ten confusions of one:
+/// [`LoftEnd::Normal`]'s and [`LoftContact::Tangent`]'s magnitude, and
+/// [`LoftEnd::Direction`]'s vector's length. The slope at the end section
+/// is the condition's unit direction times the run-in's length: square to
+/// the profile in the sense the spine runs there, along the vector, or
+/// (tangent) the face's direction square
+/// to the section in its tangent plane, away from the face's material at
+/// the profile and into it at the far copy, solved at the section's
+/// Greville points and refined as [`make_loft_surface_with_contacts`]
+/// does, mitred at the profile's corners.
+///
+/// A run-in is a face of its own on each spine edge it covers: the rigid
+/// sweep over its stretch plus a cubic Hermite correction across, in the
+/// run-in's fraction `s` of its length along the spine, `h10(s) (d0 -
+/// R_s(u, 0)) + h11(s) (d1 - R_s(u, 1))`. It vanishes on both end
+/// copies and sets the derivative across to the condition's slope at the
+/// end section and, at the joining copy, to the rigid sweep's derivative
+/// across there times one ratio for all columns, so the run-in meets the
+/// sweep C1 after a linear change of its parameter and they share their
+/// tangent plane along it. The run-in follows the spine, turns included,
+/// and departs from the rigid sweep only by the difference between the
+/// condition's slope and the sweep's. Where it crosses a spine vertex at
+/// which the rigid sweep's speed across jumps (a change of curvature), a
+/// correction leaving the tangent plane there would crease the skin: the
+/// angle between the tangent planes either side is bounded on every span
+/// of the vertex's copy from Bernstein coefficients, halving spans as
+/// needed, and a crease that cannot be kept within twice the rigid
+/// sweep's own crease there (read at points of each piece) plus a
+/// microradian is refused. With both ends free this is [`make_sweep_surface`].
+///
+/// # Errors
+///
+/// As [`make_sweep_surface`];
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, if a magnitude is not finite and positive, a run-in is shorter
+/// than ten confusions, the run-ins together leave under ten confusions
+/// of the spine or no copy of the profile between them, a run-in creases
+/// at a spine vertex it crosses, and for each
+/// condition as [`make_loft_surface_with_contacts`] reads it: a
+/// [`LoftEnd::Normal`] end on a profile that is not planar, a
+/// [`LoftEnd::Direction`] in the profile's plane, a tangent face that is
+/// not a face, that the end section strays from or does not border along
+/// its whole length on one side, that cannot be held within a
+/// microradian at the checked points, or with a corner sharper than about
+/// 11.5 degrees. A run-in whose slices run backwards (the profile pinched
+/// through itself), that runs back against the spine, or whose walls pass
+/// through themselves or the rigid sweep is refused, as for the loft.
+pub fn make_sweep_surface_with_contacts(
+    model: &mut Model,
+    profile: &Shape,
+    spine: &Shape,
+    law: &PipeLaw<'_>,
+    start: &LoftContact,
+    end: &LoftContact,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let reach = |contact: &LoftContact, which: &str| -> OgeomResult<Option<f64>> {
+        let magnitude = match contact {
+            LoftContact::End(LoftEnd::Free) => return Ok(None),
+            LoftContact::End(LoftEnd::Normal(m)) | LoftContact::Tangent { magnitude: m, .. } => *m,
+            LoftContact::End(LoftEnd::Direction(v)) => v.magnitude(),
+        };
+        if !magnitude.is_finite() || magnitude <= 0.0 {
+            ogeom_bail!(
+                Construction,
+                "the sweep's {which} condition has magnitude {magnitude}; it must be finite and \
+                 positive"
+            );
+        }
+        Ok(Some(magnitude))
+    };
+    let (at_start, at_end) = (reach(start, "start")?, reach(end, "end")?);
+    if at_start.is_none() && at_end.is_none() {
+        return make_sweep_surface(model, profile, spine, law, tol);
+    }
+    let (edge_lengths, heading) = spine_lengths(model, spine, tol)?;
+    let length: f64 = edge_lengths.iter().sum();
+    // A cut within ten confusions of a spine vertex is taken at the
+    // vertex: nearer, it would leave a sliver of an edge to a piece.
+    let vertices: Vec<f64> = edge_lengths
+        .iter()
+        .scan(0.0, |walked, l| {
+            *walked += l;
+            Some(*walked)
+        })
+        .collect();
+    let snapped = |arc: f64| {
+        vertices
+            .iter()
+            .copied()
+            .find(|v| (v - arc).abs() <= 10.0 * tol.confusion())
+            .unwrap_or(arc)
+    };
+    let (first_run, last_run) = (
+        at_start.map_or(0.0, |m| snapped(m * length)),
+        at_end.map_or(0.0, |m| length - snapped(length - m * length)),
+    );
+    if first_run + last_run >= length - 10.0 * tol.confusion() {
+        ogeom_bail!(
+            Construction,
+            "the sweep's run-ins, {first_run} and {last_run} long, leave under ten confusions of \
+             its {length} long spine to the rigid sweep"
+        );
+    }
+    // A run-in under ten confusions would put its join within reach of
+    // the spine's end, where the stations cannot tell the two apart.
+    for (run, which) in [(at_start, first_run, "start"), (at_end, last_run, "end")]
+        .into_iter()
+        .filter_map(|(m, run, which)| m.map(|_| (run, which)))
+    {
+        if run < 10.0 * tol.confusion() {
+            ogeom_bail!(
+                Construction,
+                "the sweep's {which} run-in is {run} long, under ten confusions ({}); raise \
+                 its magnitude",
+                10.0 * tol.confusion()
+            );
+        }
+    }
+    let run_ins = (
+        at_start.map(|_| first_run),
+        at_end.map(|_| length - last_run),
+    );
+    let target = tol.confusion() * 10.0;
+    let mut section = read_section(model, profile, "sweep profile", tol)?;
+    let placed = sweep_motions(model, spine, law, 1, run_ins, target, tol)?;
+    apart(&placed, run_ins)?;
+    let far_motion = placed.motions[placed.motions.len() - 1];
+    let far = placed_section(&section, &far_motion, tol)?;
+    // The way the sweep runs at each end is the spine's tangent there: a
+    // copy of the end section moved along it stands in for the neighbour
+    // a loft reads [`LoftEnd::Normal`]'s sense from.
+    let ahead = Transform::translation(heading.0);
+    let behind = Transform::translation(-heading.1);
+    let start_face = match placed.joins.0 {
+        Some(_) => Contact::of(
+            model,
+            start,
+            &section,
+            &placed_section(&section, &ahead, tol)?,
+            length,
+            At {
+                first: true,
+                op: "sweep",
+            },
+            tol,
+        )?,
+        None => Contact::Free,
+    };
+    let end_face = match placed.joins.1 {
+        Some(_) => Contact::of(
+            model,
+            end,
+            &far,
+            &placed_section(&far, &behind, tol)?,
+            length,
+            At {
+                first: false,
+                op: "sweep",
+            },
+            tol,
+        )?,
+        None => Contact::Free,
+    };
+    start_face.borders(model, &section, &exact_curves(model, &section, tol)?, tol)?;
+    let mut far_exact = exact_curves(model, &section, tol)?;
+    for piece in far_exact.iter_mut().flatten() {
+        piece.0 = piece.0.transformed(&far_motion, tol)?;
+    }
+    end_face.borders(model, &far, &far_exact, tol)?;
+    let start_corners = start_face.corners(model, &section, tol)?;
+    let end_corners = end_face.corners(model, &far, tol)?;
+    let count = section.edges.len();
+    let mut columns = Vec::with_capacity(count);
+    for e in 0..count {
+        let mut refined = 0;
+        loop {
+            let curve = &section.edges[e].curve;
+            let at_start = start_face.columns(model, curve, start_corners[e], tol)?;
+            let at_far = super::moved(curve, &far_motion, tol)?;
+            let at_end = end_face.columns(model, &at_far, end_corners[e], tol)?;
+            let held = |c: &Option<Columns>| c.as_ref().is_none_or(|c| c.held);
+            if held(&at_start) && held(&at_end) {
+                columns.push((at_start.map(|c| c.vectors), at_end.map(|c| c.vectors)));
+                break;
+            }
+            if refined == REFINEMENTS {
+                ogeom_bail!(
+                    Construction,
+                    "the sweep cannot be held tangent to its end face along profile edge {e}: \
+                     refined {REFINEMENTS} times, its slope still leaves the face's tangent \
+                     plane by more than a microradian"
+                );
+            }
+            refined += 1;
+            section.edges[e].curve = halved(curve, tol)?;
+        }
+    }
+    let motions = |model: &Model, density: usize| {
+        let placed = sweep_motions(model, spine, law, density, run_ins, target, tol)?;
+        apart(&placed, run_ins)?;
+        Ok(placed)
+    };
+    let skin = swept_skin(model, &section, motions, target, tol)?;
+    // The pieces each run-in covers: those before the start's joining copy
+    // and those after the end's, pieces of the spine's own edges.
+    let starting: Vec<usize> = match skin.joins.0 {
+        Some(j) => (0..skin.spans.len())
+            .filter(|&k| skin.spans[k].1 <= j)
+            .collect(),
+        None => Vec::new(),
+    };
+    let ending: Vec<usize> = match skin.joins.1 {
+        Some(j) => (0..skin.spans.len())
+            .filter(|&k| skin.spans[k].0 >= j)
+            .collect(),
+        None => Vec::new(),
+    };
+    if starting.len() + ending.len() >= skin.spans.len()
+        || (at_start.is_some() && starting.is_empty())
+        || (at_end.is_some() && ending.is_empty())
+    {
+        ogeom_bail!(
+            Construction,
+            "the sweep's run-ins leave no copy of the profile to the rigid sweep between them"
+        );
+    }
+    let mut surfaces = skin.surfaces.clone();
+    let mut sections = skin.sections.clone();
+    for (e, (from_start, from_end)) in columns.iter().enumerate() {
+        let u_knots = section.edges[e].curve.knots();
+        let nets = &skin.nets[e];
+        let mut runs = Vec::with_capacity(2);
+        if let Some(slopes) = from_start {
+            let after = starting[starting.len() - 1] + 1;
+            runs.push((&starting, slopes.clone(), Some(after), None));
+        }
+        if let Some(slopes) = from_end {
+            runs.push((&ending, slopes.clone(), None, Some(ending[0] - 1)));
+        }
+        for (pieces, slopes, after, before) in runs {
+            // The run-in's fraction `s` runs over its pieces by the spine's
+            // arc, a piece to a spine edge, the run-in's own length cut
+            // from the edge it ends on; derivatives below are per unit of
+            // `s`.
+            let n = pieces.len();
+            let (run, arcs): (f64, Vec<f64>) = if after.is_some() {
+                let whole = &edge_lengths[..n - 1];
+                let mut arcs = whole.to_vec();
+                arcs.push(first_run - whole.iter().sum::<f64>());
+                (first_run, arcs)
+            } else {
+                let whole = &edge_lengths[edge_lengths.len() + 1 - n..];
+                let mut arcs = vec![last_run - whole.iter().sum::<f64>()];
+                arcs.extend_from_slice(whole);
+                (last_run, arcs)
+            };
+            if arcs.iter().any(|a| *a <= tol.confusion()) {
+                ogeom_bail!(
+                    Construction,
+                    "the sweep's run-in does not fall into pieces along its spine's edges"
+                );
+            }
+            let (first, last) = (pieces[0], pieces[n - 1]);
+            let at_ends = (
+                leaving(&nets[first].0, &nets[first].1, true, run / arcs[0]),
+                leaving(&nets[last].0, &nets[last].1, false, run / arcs[n - 1]),
+            );
+            // Where the run-in joins the rigid sweep it takes the rigid
+            // skin's derivative across there, scaled by one ratio for all
+            // columns, the mean of the run-in's own pace to the sweep's:
+            // the run-in then meets the sweep C1 after a linear change of
+            // its parameter, so G1 along the whole joining copy.
+            let paced = |rigid: Vec<Vector>, own: &[Vector]| -> Vec<Vector> {
+                #[allow(clippy::cast_precision_loss)]
+                let ratio = rigid
+                    .iter()
+                    .zip(own)
+                    .map(|(r, o)| o.magnitude() / r.magnitude())
+                    .sum::<f64>()
+                    / rigid.len() as f64;
+                rigid.iter().map(|r| *r * ratio).collect()
+            };
+            let (d0, d1) = match (after, before) {
+                (Some(next), _) => {
+                    let (v_knots, net) = &nets[next];
+                    (slopes, paced(leaving(v_knots, net, true, 1.0), &at_ends.1))
+                }
+                (_, Some(previous)) => {
+                    let (v_knots, net) = &nets[previous];
+                    (paced(leaving(v_knots, net, false, 1.0), &at_ends.0), slopes)
+                }
+                _ => unreachable!("a run-in joins the rigid sweep at one end"),
+            };
+            let corrections: Vec<(Vector, Vector)> = (0..d0.len())
+                .map(|i| (d0[i] - at_ends.0[i], d1[i] - at_ends.1[i]))
+                .collect();
+            let mut from = 0.0;
+            // The previous piece's corrected and rigid surfaces, met at
+            // the spine vertex between them.
+            let mut before_vertex: Option<(Net, Net)> = None;
+            for (piece, &k) in pieces.iter().enumerate() {
+                let to = from + arcs[piece] / run;
+                let (rigid, bent) = run_in_net(&nets[k], (from, to), &corrections, tol)?;
+                from = to;
+                let surface = surface_of(u_knots, bent.0.clone(), &bent.1, tol)?;
+                let free = surface_of(u_knots, rigid.0.clone(), &rigid.1, tol)?;
+                let skins = (
+                    Skin {
+                        surface: &surface,
+                        u: u_knots,
+                        v: &bent.0,
+                        net: &bent.1,
+                    },
+                    Skin {
+                        surface: &free,
+                        u: u_knots,
+                        v: &rigid.0,
+                        net: &rigid.1,
+                    },
+                );
+                runs_forward(skins.0, skins.1, Fold::Along, e, "sweep", tol)?;
+                runs_forward(skins.0, skins.1, Fold::Across, e, "sweep", tol)?;
+                // At a spine vertex inside the run-in the rigid sweep is
+                // G1 within its fit but its speed across can jump, as at a
+                // change of curvature; the correction then creases the
+                // skin wherever its derivative leaves the tangent plane.
+                // A crease within twice the rigid sweep's own there, plus
+                // a microradian, passes; [`crease`] proves it.
+                if let Some((bent_before, rigid_before)) = before_vertex.take() {
+                    let which = if after.is_some() { "start" } else { "end" };
+                    match crease(u_knots, (&bent_before, &bent), (&rigid_before, &rigid), tol)? {
+                        None => {}
+                        Some((at, angle, true)) => ogeom_bail!(
+                            Construction,
+                            "the sweep's {which} run-in creases where it crosses the spine's \
+                             vertex near {at:?}: its wall on profile edge {e} turns by {angle} \
+                             rad there, past twice the rigid sweep's own crease and a microradian; \
+                             end the run-in before the vertex, or meet the face along the \
+                             spine's own direction"
+                        ),
+                        Some((at, angle, false)) => ogeom_bail!(
+                            Construction,
+                            "the sweep's {which} run-in cannot be shown not to crease where it \
+                             crosses the spine's vertex near {at:?}: its wall on profile edge \
+                             {e} turns by {angle} rad there, too near twice the rigid sweep's \
+                             own crease and a microradian to tell after {CREASE_DEPTH} halvings"
+                        ),
+                    }
+                }
+                if piece + 1 < pieces.len() {
+                    before_vertex = Some((bent.clone(), rigid.clone()));
+                }
+                surfaces[e][k] = surface;
+                // A copy between two pieces moves with the correction,
+                // the pieces' shared edge.
+                if piece + 1 < pieces.len() {
+                    let row = bent.1[bent.1.len() - 1].clone();
+                    sections[skin.spans[k].1].edges[e].curve =
+                        BSplineCurve::rational(u_knots.clone(), row)?;
+                }
+            }
+        }
+    }
+    let shape = sheet(model, &sections, &surfaces, &skin.spans, false, false, tol)?;
+    refuse_meeting(&surfaces, section.closed, "sweep", tol)?;
+    sweep_built(model, shape, profile, spine, law, target, tol)
+}
+
+/// How many times [`crease`] halves a span of the copy it cannot certify
+/// before it refuses the run-in.
+const CREASE_DEPTH: usize = 16;
+
+/// Where a run-in's two pieces meet on the copy at a spine vertex,
+/// whether they meet G1: the sine of the angle between their tangent
+/// planes, bounded on every span of the copy and every piece the span is
+/// halved into, against the rigid sweep's own crease there. A piece
+/// passes where the run-in's bound is within twice the largest sine of
+/// the rigid sweep's crease at the piece's ends, quarters and middle,
+/// plus a microradian: a sample never overstates the rigid sweep's
+/// crease, so the bound under it is a proof. Returns `None` where every piece
+/// passes, and otherwise the point the first piece that cannot be made
+/// to pass in [`CREASE_DEPTH`] halvings is centred on, the sine there, and
+/// whether that sine itself is past the allowance (a crease) or only its
+/// bound (one that cannot be ruled out).
+///
+/// The bound is a proof. With `T` the copy's derivative along itself and
+/// `X`, `Y` the two pieces' derivatives across it,
+/// `sin = |T| |det(T, X, Y)| / (|T x X| |T x Y|)`, unchanged by scaling
+/// any of the three by a positive factor, so each is taken as its
+/// homogeneous numerator, a polynomial on each span: `a_u w - a w_u` and
+/// `a_v w - a w_v`. The determinant and `T` are bounded above by their
+/// largest Bernstein coefficients, and `|T x X|`, `|T x Y|` below by the
+/// smallest coefficient of their dot with `T x X` at the piece's middle,
+/// unit, which must be positive for both: the pieces then also leave the
+/// copy on one side, not folded back over each other.
+fn crease(
+    u_knots: &KnotVector,
+    (before, after): (&Net, &Net),
+    (rigid_before, rigid_after): (&Net, &Net),
+    tol: Tolerances,
+) -> OgeomResult<Option<(Point, f64, bool)>> {
+    let bent = Seam::of(u_knots, before, after, tol)?;
+    let rigid = Seam::of(u_knots, rigid_before, rigid_after, tol)?;
+    let p = u_knots.degree();
+    let mut matrices = Vec::new();
+    for d in [2 * p, 4 * p, 6 * p] {
+        #[allow(clippy::cast_precision_loss)]
+        let nodes: Vec<f64> = (0..=d).map(|k| k as f64 / d as f64).collect();
+        let m = inverted(
+            nodes
+                .iter()
+                .map(|&x| (0..=d).map(|j| bernstein(d, j, x)).collect())
+                .collect(),
+        )?;
+        matrices.push((d, nodes, m));
+    }
+    let mut pieces: Vec<(usize, f64, f64, usize)> =
+        (0..bent.spans.len()).map(|k| (k, 0.0, 1.0, 0)).collect();
+    while let Some((k, s0, s1, depth)) = pieces.pop() {
+        // The rigid sweep's own crease, read at points of the piece: never
+        // more than its largest there, so the run-in's bound held under
+        // it proves the run-in no worse than the rigid sweep.
+        let allowed = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .iter()
+            .map(|&x| rigid.sine(k, s0 + (s1 - s0) * x).1)
+            .fold(0.0, f64::max);
+        let allowance = 2.0 * allowed + 1e-6;
+        if bent
+            .bound(k, (s0, s1), &matrices)
+            .is_some_and(|b| b <= allowance)
+        {
+            continue;
+        }
+        if depth < CREASE_DEPTH {
+            let mid = f64::midpoint(s0, s1);
+            pieces.push((k, s0, mid, depth + 1));
+            pieces.push((k, mid, s1, depth + 1));
+            continue;
+        }
+        let mid = f64::midpoint(s0, s1);
+        let (at, sine) = bent.sine(k, mid);
+        return Ok(Some((at, sine.min(1.0).asin(), sine > allowance)));
+    }
+    Ok(None)
+}
+
+/// A copy shared by two pieces of a skin, cut into the Bezier spans of
+/// its `u` knots: per span, the copy's homogeneous points and weights,
+/// and the differences across to the next copy inward on each side, in
+/// the sense of `v`.
+struct Seam {
+    spans: Vec<SeamSpan>,
+}
+
+struct SeamSpan {
+    a: Vec<Vector>,
+    w: Vec<f64>,
+    before: (Vec<Vector>, Vec<f64>),
+    after: (Vec<Vector>, Vec<f64>),
+}
+
+impl Seam {
+    fn of(u_knots: &KnotVector, before: &Net, after: &Net, tol: Tolerances) -> OgeomResult<Self> {
+        let n = before.1.len();
+        let homogeneous = |row: &[Weighted<Point>]| -> (Vec<Vector>, Vec<f64>) {
+            (
+                row.iter().map(|h| h.scaled - Point::ORIGIN).collect(),
+                row.iter().map(|h| h.weight).collect(),
+            )
+        };
+        let across = |from: &[Weighted<Point>], to: &[Weighted<Point>]| {
+            let (a0, w0) = homogeneous(from);
+            let (a1, w1) = homogeneous(to);
+            (
+                a1.iter().zip(&a0).map(|(x, y)| *x - *y).collect::<Vec<_>>(),
+                w1.iter().zip(&w0).map(|(x, y)| x - y).collect::<Vec<_>>(),
+            )
+        };
+        let (a, w) = homogeneous(&before.1[n - 1]);
+        let before_across = across(&before.1[n - 2], &before.1[n - 1]);
+        let after_across = across(&after.1[0], &after.1[1]);
+        let cut_v = |line: &[Vector]| to_bezier_segments(u_knots, line, tol);
+        let cut_f = |line: &[f64]| to_bezier_segments(u_knots, line, tol);
+        let (sa, sw) = (cut_v(&a)?, cut_f(&w)?);
+        let (ba, bw) = (cut_v(&before_across.0)?, cut_f(&before_across.1)?);
+        let (aa, aw) = (cut_v(&after_across.0)?, cut_f(&after_across.1)?);
+        let spans = (0..sa.len())
+            .map(|k| SeamSpan {
+                a: sa[k].1.clone(),
+                w: sw[k].1.clone(),
+                before: (ba[k].1.clone(), bw[k].1.clone()),
+                after: (aa[k].1.clone(), aw[k].1.clone()),
+            })
+            .collect();
+        Ok(Self { spans })
+    }
+
+    /// `T`, `X`, `Y` at `s` of span `k`, and the copy's point there.
+    fn derivatives(&self, k: usize, s: f64) -> (Vector, Vector, Vector, Point) {
+        let span = &self.spans[k];
+        let (a, a_s) = bezier(&span.a, s);
+        let (w, w_s) = bezier(&span.w, s);
+        let (da, _) = bezier(&span.before.0, s);
+        let (dw, _) = bezier(&span.before.1, s);
+        let (ea, _) = bezier(&span.after.0, s);
+        let (ew, _) = bezier(&span.after.1, s);
+        (
+            a_s * w - a * w_s,
+            da * w - a * dw,
+            ea * w - a * ew,
+            Point::ORIGIN + a / w,
+        )
+    }
+
+    /// The sine of the angle between the two tangent planes at `s` of span
+    /// `k`, and the point.
+    fn sine(&self, k: usize, s: f64) -> (Point, f64) {
+        let (t, x, y, at) = self.derivatives(k, s);
+        let sine = t.magnitude() * t.dot(x.cross(y)).abs()
+            / (t.cross(x).magnitude() * t.cross(y).magnitude());
+        (at, if sine.is_nan() { 1.0 } else { sine })
+    }
+
+    /// The bound on the sine over `(s0, s1)` of span `k`, `None` where the
+    /// pieces' normals cannot be shown apart from zero and on one side.
+    fn bound(&self, k: usize, (s0, s1): (f64, f64), matrices: &[Restatement]) -> Option<f64> {
+        let (tm, xm, _, _) = self.derivatives(k, f64::midpoint(s0, s1));
+        let normal = tm.cross(xm);
+        let size = normal.magnitude();
+        if !size.is_finite() || size <= 0.0 {
+            return None;
+        }
+        let e = normal / size;
+        let reach = |m: &[Vec<f64>]| {
+            m.iter()
+                .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
+                .fold(0.0, f64::max)
+        };
+        // Coefficients of a quantity read at a degree's nodes, and what
+        // rounding can move them by.
+        let coefficients =
+            |which: usize, value: &dyn Fn(Vector, Vector, Vector) -> (Vector, f64)| {
+                let (_, nodes, m) = &matrices[which];
+                let mut values = Vec::with_capacity(nodes.len());
+                let mut largest = 0.0_f64;
+                for &x in nodes {
+                    let (t, xx, y, _) = self.derivatives(k, s0 + (s1 - s0) * x);
+                    let (v, scale) = value(t, xx, y);
+                    largest = largest.max(scale);
+                    values.push(v);
+                }
+                let out: Vec<Vector> = m
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .zip(&values)
+                            .fold(Vector::ZERO, |sum, (c, v)| sum + *v * *c)
+                    })
+                    .collect();
+                (out, ROUNDING * 10.0 * reach(m) * largest)
+            };
+        let (t, t_margin) = coefficients(0, &|t, _, _| (t, t.magnitude()));
+        let t_most = t.iter().map(|c| c.magnitude()).fold(0.0, f64::max) + t_margin;
+        let (det, det_margin) = coefficients(2, &|t, x, y| {
+            (
+                Vector::new(t.dot(x.cross(y)), 0.0, 0.0),
+                t.magnitude() * x.magnitude() * y.magnitude(),
+            )
+        });
+        let det_most = det.iter().map(|c| c.x.abs()).fold(0.0, f64::max) + det_margin;
+        let least = |side: &dyn Fn(Vector, Vector, Vector) -> Vector| {
+            let (c, margin) = coefficients(1, &|t, x, y| {
+                let other = side(t, x, y);
+                (
+                    Vector::new(e.dot(t.cross(other)), 0.0, 0.0),
+                    t.magnitude() * other.magnitude(),
+                )
+            });
+            c.iter().map(|c| c.x).fold(f64::INFINITY, f64::min) - margin
+        };
+        let (lx, ly) = (least(&|_, x, _| x), least(&|_, _, y| y));
+        if lx <= 0.0 || ly <= 0.0 {
+            return None;
+        }
+        Some(t_most * det_most / (lx * ly))
+    }
+}
+
+/// A degree's nodes on the unit interval and the inverse of its Bernstein
+/// basis read there: values at the nodes to Bernstein coefficients.
+type Restatement = (usize, Vec<f64>, Vec<Vec<f64>>);
+
+/// A Bezier piece and its derivative at `s`.
+fn bezier<P: Blend>(control: &[P], s: f64) -> (P, P) {
+    let d = control.len() - 1;
+    let mut value = P::zero();
+    let mut slope = P::zero();
+    for (j, c) in control.iter().enumerate() {
+        value = value.add(c.scale(bernstein(d, j, s)));
+        if d > 0 {
+            let before = if j > 0 {
+                bernstein(d - 1, j - 1, s)
+            } else {
+                0.0
+            };
+            let after = if j < d { bernstein(d - 1, j, s) } else { 0.0 };
+            #[allow(clippy::cast_precision_loss)]
+            let k = d as f64 * (before - after);
+            slope = slope.add(c.scale(k));
+        }
+    }
+    (value, slope)
+}
+
+/// Refuse by name placements whose run-ins do not stand clear of the
+/// sweep's ends: a join must fall strictly inside the run of motions, so
+/// each run-in is a piece of its own and leaves the rigid sweep a piece.
+fn apart(placed: &Placements, run_ins: (Option<f64>, Option<f64>)) -> OgeomResult<()> {
+    let last = placed.motions.len() - 1;
+    let inside = |j: Option<usize>, asked: Option<f64>| {
+        asked.is_none() || j.is_some_and(|j| 0 < j && j < last)
+    };
+    let joins = placed.joins;
+    if !inside(joins.0, run_ins.0)
+        || !inside(joins.1, run_ins.1)
+        || joins.0.zip(joins.1).is_some_and(|(a, b)| a >= b)
+    {
+        ogeom_bail!(
+            Construction,
+            "the sweep's run-ins do not each leave a placement of the profile between them and \
+             the spine's ends; lengthen them or the spine"
+        );
+    }
+    Ok(())
+}
+
+/// The lengths of a sweep's spine's edges, in order, and the spine's
+/// tangent at its start and at its end, in the sense it runs.
+fn spine_lengths(
+    model: &Model,
+    spine: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<(Vec<f64>, (Vector, Vector))> {
+    let edges = match model.kind_of(spine)? {
+        ShapeType::Edge => vec![spine.clone()],
+        ShapeType::Wire => model.ordered_children_of(spine)?,
+        other => ogeom_bail!(
+            Construction,
+            "a sweep runs along an edge or a wire, not a {other:?}"
+        ),
+    };
+    let mut out = Vec::with_capacity(edges.len());
+    let mut heading = (Vector::ZERO, Vector::ZERO);
+    let last = edges.len() - 1;
+    for (k, edge) in edges.iter().enumerate() {
+        let (curve, range) = spine_curve_of(model, edge)?;
+        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        out.push(ogeom_algo::curve_length(&curve, range, tol)?);
+        let (first, end, sense) = if edge.orientation() == Orientation::Reversed {
+            (range.1, range.0, -1.0)
+        } else {
+            (range.0, range.1, 1.0)
+        };
+        if k == 0 {
+            heading.0 = curve.d1_at(first, tol)? * sense;
+        }
+        if k == last {
+            heading.1 = curve.d1_at(end, tol)? * sense;
+        }
+    }
+    Ok((out, heading))
+}
+
+/// A clamped skin's derivative across, column by column, times `scale`,
+/// at its first row (`first`) or its last, in the sense of its parameter:
+/// from the end leg of its polygon. Weights stand still across a swept
+/// skin, every copy carrying the profile's own.
+fn leaving(
+    knots: &KnotVector,
+    net: &[Vec<Weighted<Point>>],
+    first: bool,
+    scale: f64,
+) -> Vec<Vector> {
+    let values = knots.knots();
+    let p = knots.degree();
+    let n = net.len();
+    let (span, from, to) = if first {
+        (values[p + 1] - values[0], &net[0], &net[1])
+    } else {
+        (values[n + p] - values[n - 1], &net[n - 2], &net[n - 1])
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let leg = p as f64 / span * scale;
+    from.iter()
+        .zip(to)
+        .map(|(a, b)| (unweighted(*b) - unweighted(*a)) * leg)
+        .collect()
+}
+
+/// The Cartesian point a homogeneous one stands for.
+fn unweighted(w: Weighted<Point>) -> Point {
+    Point::new(
+        w.scaled.x / w.weight,
+        w.scaled.y / w.weight,
+        w.scaled.z / w.weight,
+    )
+}
+
+/// One piece of a run-in: the rigid skin `rigid` over the piece, raised
+/// to cubic across, plus the run-in's Hermite correction
+/// `h10(s) a + h11(s) b` over the piece's stretch `(from, to)` of the
+/// run-in's fraction `s`, with `h10 = s (1 - s)^2`, `h11 = -s^2 (1 - s)`
+/// and `(a, b)` per column from `corrections`. The correction is zero at
+/// both ends of the run-in, where its derivative in `s` is `a` and `b`:
+/// the difference between the slope asked for there and the rigid
+/// sweep's own. Across the piece it is a cubic in the piece's parameter,
+/// written on the rigid skin's knots by knot insertion, so the sum is
+/// exact. The rigid skin's weights stand still across, so the correction
+/// is added to the Cartesian points under each column's weight. Returns
+/// the rigid net, raised, and the corrected one.
+fn run_in_net(
+    rigid: &Net,
+    (from, to): (f64, f64),
+    corrections: &[(Vector, Vector)],
+    tol: Tolerances,
+) -> OgeomResult<(Net, Net)> {
+    let (mut knots, mut net) = rigid.clone();
+    let count = net[0].len();
+    while knots.degree() < 3 {
+        let mut raised: Vec<Vec<Weighted<Point>>> = Vec::new();
+        let mut raised_knots = knots.clone();
+        for i in 0..count {
+            let column: Vec<Weighted<Point>> = net.iter().map(|row| row[i]).collect();
+            let (k, c) = elevate_degree(&knots, &column, tol)?;
+            raised.resize(c.len(), Vec::with_capacity(count));
+            for (row, w) in raised.iter_mut().zip(c) {
+                row.push(w);
+            }
+            raised_knots = k;
+        }
+        knots = raised_knots;
+        net = raised;
+    }
+    let (lo, hi) = knots.domain();
+    // Each blend as a cubic over the piece: read at four points and
+    // restated in Bernstein form, then on the rigid skin's knots.
+    let h10 = |s: f64| s * (1.0 - s) * (1.0 - s);
+    let h11 = |s: f64| -s * s * (1.0 - s);
+    let nodes = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+    let matrix = nodes
+        .iter()
+        .map(|&t| (0..4).map(|j| bernstein(3, j, t)).collect())
+        .collect();
+    let inverse = inverted(matrix)?;
+    let bezier = KnotVector::new(vec![lo, lo, lo, lo, hi, hi, hi, hi], 3)?;
+    let mut blends = Vec::with_capacity(2);
+    for h in [&h10 as &dyn Fn(f64) -> f64, &h11] {
+        let values: Vec<f64> = nodes.iter().map(|&t| h(from + (to - from) * t)).collect();
+        let coefficients: Vec<f64> = inverse
+            .iter()
+            .map(|row| row.iter().zip(&values).map(|(m, y)| m * y).sum())
+            .collect();
+        let mut spline = (bezier.clone(), coefficients);
+        let values = knots.knots();
+        for &k in &values[4..values.len() - 4] {
+            spline = insert_knot(&spline.0, &spline.1, k, 1, tol)?;
+        }
+        if spline.1.len() != net.len() {
+            ogeom_bail!(
+                Construction,
+                "the sweep's run-in correction did not land on the rigid skin's knots"
+            );
+        }
+        blends.push(spline.1);
+    }
+    let bent: Vec<Vec<Weighted<Point>>> = net
+        .iter()
+        .enumerate()
+        .map(|(j, row)| {
+            row.iter()
+                .zip(corrections)
+                .map(|(w, (a, b))| {
+                    let p = unweighted(*w) + *a * blends[0][j] + *b * blends[1][j];
+                    Weighted {
+                        scaled: Point::new(p.x * w.weight, p.y * w.weight, p.z * w.weight),
+                        weight: w.weight,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    Ok(((knots.clone(), net), (knots, bent)))
+}
+
+/// Refuse an end's wall where a slice of it, a curve across the wall at
+/// one height, runs backwards ([`Fold::Along`]): against the way the same
+/// slice of the skin without end conditions (the free loft, the rigid
+/// sweep) runs. That is the wall folding over itself, an edge between two
+/// inward corners collapsing as its neighbours lean in over it, or a
+/// profile pinched through itself. [`Fold::Across`] reads the derivative
+/// across instead: a run-in running back against the way the rigid sweep
+/// runs.
 ///
 /// The check is a proof, not a sampling. With `S` the skin, `F` the free
-/// skin and `w`, `f` their weights, `w^2 f^2 (S_u . F_u)` is a polynomial
-/// on each patch between the two skins' knots, of degree at most
-/// `4p - 2` along and `2(q_S + q_F)` across. It is read at that many
-/// points each way and restated in Bernstein form; every coefficient
-/// positive beyond what rounding can move it ([`ROUNDING`]) proves the
-/// slices run forward over the patch, a value at a
-/// read point not positive is a fold, refused by name, and a patch with
-/// neither is quartered and read again, [`FOLD_DEPTH`] times at most
-/// before the loft is refused as one whose walls cannot be shown not to
-/// fold.
-fn runs_forward(skin: Skin<'_>, free: Skin<'_>, edge: usize, tol: Tolerances) -> OgeomResult<()> {
+/// skin and `w`, `f` their weights, `w^2 f^2 (S_x . F_x)` is a polynomial
+/// on each patch between the two skins' knots, of degree at most `4p - 2`
+/// along (`4p` for the derivative across) and `2(q_S + q_F)` across. It
+/// is read at that many points each way and restated in Bernstein form;
+/// every coefficient positive beyond what rounding can move it
+/// ([`ROUNDING`]) proves the skin runs forward over the patch, a value at
+/// a read point not positive is a fold, refused by name, and a patch with
+/// neither is quartered and read again,
+/// [`FOLD_DEPTH`] times at most before the skin is refused as one that
+/// cannot be shown not to fold. Across, zero within what rounding can
+/// move a coefficient passes, for a run-in leaving square to the spine.
+fn runs_forward(
+    skin: Skin<'_>,
+    free: Skin<'_>,
+    fold: Fold,
+    edge: usize,
+    op: &'static str,
+    tol: Tolerances,
+) -> OgeomResult<()> {
     let distinct = |values: &[f64]| {
         let mut out: Vec<f64> = values.to_vec();
         out.dedup_by(|a, b| (*a - *b).abs() <= 0.0);
@@ -387,7 +1235,10 @@ fn runs_forward(skin: Skin<'_>, free: Skin<'_>, edge: usize, tol: Tolerances) ->
     vs.sort_by(f64::total_cmp);
     vs.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
     let p = skin.u.degree();
-    let along = 4 * p.max(1) - 2;
+    let along = match fold {
+        Fold::Along => 4 * p.max(1) - 2,
+        Fold::Across => 4 * p.max(1),
+    };
     let across = 2 * (skin.v.degree() + free.v.degree());
     let nodes = |d: usize| -> Vec<f64> {
         #[allow(clippy::cast_precision_loss)]
@@ -411,13 +1262,26 @@ fn runs_forward(skin: Skin<'_>, free: Skin<'_>, edge: usize, tol: Tolerances) ->
             .fold(0.0, f64::max)
     };
     let margin = ROUNDING * reach(&mu) * reach(&mv);
-    // The product and its size.
+    // The product and its size, `w^2 f^2 |S_x| |F_x|`, against which
+    // rounding is read.
     let value = |u: f64, v: f64| -> OgeomResult<(f64, f64)> {
-        let a = skin.surface.d1_at(u, v, tol)?.0;
-        let b = free.surface.d1_at(u, v, tol)?.0;
+        let pick = |d: (Vector, Vector)| match fold {
+            Fold::Along => d.0,
+            Fold::Across => d.1,
+        };
+        let a = pick(skin.surface.d1_at(u, v, tol)?);
+        let b = pick(free.surface.d1_at(u, v, tol)?);
         let (ws, wf) = (skin.weight(u, v, tol)?, free.weight(u, v, tol)?);
         let k = ws * ws * wf * wf;
         Ok((k * a.dot(b), k * a.magnitude() * b.magnitude()))
+    };
+    // Along, an edge collapsed to a point is a fold, so zero is refused
+    // and a coefficient must clear rounding to certify. Across, a run-in
+    // may leave square to the spine (a flare in the profile's plane), its
+    // product zero along that row: zero within rounding passes there.
+    let floor = match fold {
+        Fold::Along => margin,
+        Fold::Across => -margin,
     };
     let mut patches: Vec<Patch> = Vec::new();
     for pu in us.windows(2) {
@@ -434,18 +1298,27 @@ fn runs_forward(skin: Skin<'_>, free: Skin<'_>, edge: usize, tol: Tolerances) ->
             for (l, y) in nv.iter().enumerate() {
                 let (u, v) = (u0 + (u1 - u0) * x, v0 + (v1 - v0) * y);
                 let (g, scale) = value(u, v)?;
-                size = size.max(scale);
-                if g <= 0.0 {
-                    ogeom_bail!(
-                        Construction,
-                        "the loft's wall on section edge {edge}, held tangent to its end \
-                         face, runs backwards across itself at {:?}: its edge collapses as \
-                         the walls beside it lean in over it; lower the magnitude or \
-                         lengthen the edge",
-                        skin.surface.point_at(u, v, tol)?
-                    );
+                if g <= floor.min(0.0) * scale {
+                    let at = skin.surface.point_at(u, v, tol)?;
+                    match fold {
+                        Fold::Along => ogeom_bail!(
+                            Construction,
+                            "the {op}'s wall on section edge {edge}, leaning in to its end \
+                             condition, runs backwards across itself at {at:?}: its edge \
+                             collapses as the walls beside it lean in over it; lower the \
+                             magnitude or lengthen the edge"
+                        ),
+                        Fold::Across => ogeom_bail!(
+                            Construction,
+                            "the {op}'s wall on profile edge {edge} runs back against its spine \
+                             at {at:?}: its end condition points against the way the {op} runs, \
+                             so the run-in folds back over itself; turn the condition or lower \
+                             its magnitude"
+                        ),
+                    }
                 }
                 read[k][l] = g;
+                size = size.max(scale);
             }
         }
         // The Bernstein coefficients: the inverse collocation each way.
@@ -458,7 +1331,7 @@ fn runs_forward(skin: Skin<'_>, free: Skin<'_>, edge: usize, tol: Tolerances) ->
                         c += along[k] * across[l] * g;
                     }
                 }
-                if c <= margin * size {
+                if c <= floor * size {
                     certified = false;
                     break 'rows;
                 }
@@ -470,9 +1343,9 @@ fn runs_forward(skin: Skin<'_>, free: Skin<'_>, edge: usize, tol: Tolerances) ->
         if depth == FOLD_DEPTH {
             ogeom_bail!(
                 Construction,
-                "the loft's wall on section edge {edge}, held tangent to its end face, cannot \
-                 be shown not to fold near {:?}: its slices come within rounding of running \
-                 backwards",
+                "the {op}'s wall on section edge {edge}, leaning in to its end condition, \
+                 cannot be shown not to fold near {:?}: its slices come within rounding of \
+                 running backwards",
                 skin.surface
                     .point_at(0.5 * (u0 + u1), 0.5 * (v0 + v1), tol)?
             );
@@ -531,6 +1404,14 @@ const MITRE_LIMIT: f64 = 10.0;
 /// times the sections' own spans.
 const REFINEMENTS: usize = 6;
 
+/// The end a condition is read at, the first section's or the last's, and
+/// the operation it belongs to, as messages name it.
+#[derive(Clone, Copy)]
+struct At {
+    first: bool,
+    op: &'static str,
+}
+
 /// One end's condition, read against its section.
 enum Contact {
     /// No condition.
@@ -545,6 +1426,8 @@ enum Contact {
         scale: f64,
         away: bool,
         which: &'static str,
+        /// The operation the end belongs to, as messages name it.
+        op: &'static str,
     },
 }
 
@@ -568,13 +1451,13 @@ impl Contact {
         section: &Section,
         neighbour: &Section,
         length: f64,
-        first: bool,
+        At { first, op }: At,
         tol: Tolerances,
     ) -> OgeomResult<Self> {
         let which = if first { "first" } else { "last" };
         Ok(match contact {
             LoftContact::End(end) => {
-                match end_vector(*end, section, neighbour, length, first, tol)? {
+                match end_vector(*end, section, neighbour, length, first, op, tol)? {
                     Some(v) => Self::Uniform(v),
                     None => Self::Free,
                 }
@@ -583,14 +1466,14 @@ impl Contact {
                 if model.kind_of(face)? != ShapeType::Face {
                     ogeom_bail!(
                         Construction,
-                        "the {which} section's loft is to be tangent to a shape that is not a \
+                        "the {which} section's {op} is to be tangent to a shape that is not a \
                          face"
                     );
                 }
                 if !magnitude.is_finite() || *magnitude <= 0.0 {
                     ogeom_bail!(
                         Construction,
-                        "the {which} section's loft condition has magnitude {magnitude}; it \
+                        "the {which} section's {op} condition has magnitude {magnitude}; it \
                          must be finite and positive"
                     );
                 }
@@ -599,6 +1482,7 @@ impl Contact {
                     scale: magnitude * length,
                     away: first,
                     which,
+                    op,
                 }
             }
         })
@@ -620,10 +1504,13 @@ impl Contact {
         exact: &[Option<Exact>],
         tol: Tolerances,
     ) -> OgeomResult<()> {
-        let Self::Tangent { face, which, .. } = self else {
+        let Self::Tangent {
+            face, which, op, ..
+        } = self
+        else {
             return Ok(());
         };
-        let reader = FaceReader::of(model, face, which)?;
+        let reader = FaceReader::of(model, face, which, op)?;
         let bounding = explore_unique(model, face, ShapeType::Edge)?;
         let mut placed = Vec::with_capacity(bounding.len());
         for edge in &bounding {
@@ -680,7 +1567,7 @@ impl Contact {
             if reached < range.1 - slack {
                 ogeom_bail!(
                     Construction,
-                    "the face the loft is to be tangent to does not border all of the {which} \
+                    "the face the {op} is to be tangent to does not border all of the {which} \
                      section's edge {e}: {:.6} of the way along it, the edge leaves the face's \
                      boundary",
                     (reached - range.0) / (range.1 - range.0)
@@ -706,7 +1593,7 @@ impl Contact {
                 if b - a > slack && side_at(curve.point_at(f64::midpoint(a, b), tol)?)? != side {
                     ogeom_bail!(
                         Construction,
-                        "the face the loft is to be tangent to lies on both sides of the \
+                        "the face the {op} is to be tangent to lies on both sides of the \
                          {which} section's edge {e}"
                     );
                 }
@@ -730,12 +1617,16 @@ impl Contact {
         let count = section.edges.len();
         let mut out: Vec<Ends> = vec![(None, None); count];
         let Self::Tangent {
-            face, away, which, ..
+            face,
+            away,
+            which,
+            op,
+            ..
         } = self
         else {
             return Ok(out);
         };
-        let reader = FaceReader::of(model, face, which)?;
+        let reader = FaceReader::of(model, face, which, op)?;
         let mut ends = Vec::with_capacity(count);
         for edge in &section.edges {
             let curve = &edge.curve;
@@ -774,7 +1665,7 @@ impl Contact {
         tol: Tolerances,
     ) -> OgeomResult<Option<Columns>> {
         let count = curve.control_points().len();
-        let (face, scale, away, which) = match self {
+        let (face, scale, away, which, op) = match self {
             Self::Free => return Ok(None),
             Self::Uniform(v) => {
                 return Ok(Some(Columns {
@@ -787,9 +1678,10 @@ impl Contact {
                 scale,
                 away,
                 which,
-            } => (face, *scale, *away, *which),
+                op,
+            } => (face, *scale, *away, *which, *op),
         };
-        let reader = FaceReader::of(model, face, which)?;
+        let reader = FaceReader::of(model, face, which, op)?;
         let knots = curve.knots();
         let sites = greville(knots);
         // Which side of the section the face's material lies on, probed
@@ -887,10 +1779,16 @@ struct FaceReader<'m> {
     local: ogeom_math::Transform,
     reach: f64,
     which: &'static str,
+    op: &'static str,
 }
 
 impl<'m> FaceReader<'m> {
-    fn of(model: &'m Model, face: &'m Shape, which: &'static str) -> OgeomResult<Self> {
+    fn of(
+        model: &'m Model,
+        face: &'m Shape,
+        which: &'static str,
+        op: &'static str,
+    ) -> OgeomResult<Self> {
         let Some(node) = model.node(face) else {
             ogeom_bail!(
                 Dangling,
@@ -917,6 +1815,7 @@ impl<'m> FaceReader<'m> {
             placement,
             reach: data.tolerance.get(),
             which,
+            op,
         })
     }
 
@@ -928,9 +1827,10 @@ impl<'m> FaceReader<'m> {
         if found.distance > reach {
             ogeom_bail!(
                 Construction,
-                "the {} section strays {} from the face the loft is to be tangent to",
+                "the {} section strays {} from the face the {} is to be tangent to",
                 self.which,
-                found.distance
+                found.distance,
+                self.op
             );
         }
         Ok(found.parameters)
@@ -959,8 +1859,9 @@ impl<'m> FaceReader<'m> {
         if size <= tol.angular() * tangent.magnitude() || size <= 0.0 {
             ogeom_bail!(
                 Construction,
-                "the {} section runs square to the face the loft is to be tangent to",
-                self.which
+                "the {} section runs square to the face the {} is to be tangent to",
+                self.which,
+                self.op
             );
         }
         Ok((p, side / size))
@@ -1016,7 +1917,8 @@ impl<'m> FaceReader<'m> {
             [false, true] => Ok(false),
             _ => ogeom_bail!(
                 Construction,
-                "the face the loft is to be tangent to does not border the {} section",
+                "the face the {} is to be tangent to does not border the {} section",
+                self.op,
                 self.which
             ),
         }
@@ -1091,6 +1993,7 @@ fn end_vector(
     neighbour: &Section,
     length: f64,
     first: bool,
+    op: &'static str,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vector>> {
     let which = if first { "first" } else { "last" };
@@ -1100,7 +2003,7 @@ fn end_vector(
             let Some(normal) = plane_normal(section, tol) else {
                 ogeom_bail!(
                     Construction,
-                    "a loft square to its {which} section needs that section planar"
+                    "a {op} square to its {which} section needs that section planar"
                 );
             };
             // The way the loft runs at this end: from the first section on
@@ -1124,7 +2027,7 @@ fn end_vector(
             if !magnitude.is_finite() || magnitude <= tol.confusion() {
                 ogeom_bail!(
                     Construction,
-                    "the {which} section's loft direction has no length"
+                    "the {which} section's {op} direction has no length"
                 );
             }
             let unit = v / magnitude;
@@ -1133,7 +2036,7 @@ fn end_vector(
             {
                 ogeom_bail!(
                     Construction,
-                    "the {which} section's loft direction lies in the section's plane; the skin \
+                    "the {which} section's {op} direction lies in the section's plane; the skin \
                      would not leave it"
                 );
             }
@@ -1143,7 +2046,7 @@ fn end_vector(
     if !magnitude.is_finite() || magnitude <= 0.0 {
         ogeom_bail!(
             Construction,
-            "the {which} section's loft condition has magnitude {magnitude}; it must be finite \
+            "the {which} section's {op} condition has magnitude {magnitude}; it must be finite \
              and positive"
         );
     }
@@ -1268,4 +2171,54 @@ fn interpolated_with_ends(
     }
     let inverse = inverted(matrix)?;
     Ok((knots, combined(&inverse, &right)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: Tolerances = Tolerances::millimetres();
+    /// The two sides of a copy along the x axis, one cubic span: before
+    /// it the plane z = 0, after it the plane through the axis turned up
+    /// by `angle` radians, so the two meet in a crease of exactly that.
+    fn sides(angle: f64) -> OgeomResult<(Net, Net)> {
+        let copy: Vec<Point> = (0..4)
+            .map(|i| Point::new(f64::from(i) / 3.0, 0.0, 0.0))
+            .collect();
+        let row = |shift: Vector| -> OgeomResult<Vec<Weighted<Point>>> {
+            copy.iter()
+                .map(|p| Weighted::new(*p + shift, 1.0, T))
+                .collect()
+        };
+        let v = KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1)?;
+        let (s, c) = angle.sin_cos();
+        let before = (
+            v.clone(),
+            vec![row(Vector::new(0.0, -0.1, 0.0))?, row(Vector::ZERO)?],
+        );
+        let after = (
+            v,
+            vec![row(Vector::ZERO)?, row(Vector::new(0.0, c, s) * 0.1)?],
+        );
+        Ok((before, after))
+    }
+
+    #[test]
+    fn a_run_in_crease_is_held_to_twice_the_rigid_sweeps_own() -> OgeomResult<()> {
+        // The rigid sweep creased by a ten-thousandth of a radian: a run-in
+        // creased by half as much again passes, one creased five times as
+        // much is refused as a crease.
+        let u = KnotVector::new(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 3)?;
+        let rigid = sides(1e-4)?;
+        let rigid = (&rigid.0, &rigid.1);
+        let near = sides(1.5e-4)?;
+        assert!(crease(&u, (&near.0, &near.1), rigid, T)?.is_none());
+        let far = sides(5e-4)?;
+        let found = crease(&u, (&far.0, &far.1), rigid, T)?;
+        assert!(
+            found.is_some_and(|(_, angle, past)| past && (angle - 5e-4).abs() < 1e-9),
+            "{found:?}"
+        );
+        Ok(())
+    }
 }
