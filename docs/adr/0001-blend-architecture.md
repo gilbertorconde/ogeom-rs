@@ -1614,10 +1614,113 @@ here.
     edge. Rounded on the copy, the round would run along that edge too,
     which was not asked, so this route hands the seam back. A slit floor
     whose far edge leaves the seam at its end is of this kind; its round
-    is the next layer's.
+    is the next item's.
+- **A slit floor (#1237).** A seam between `F1` and a narrow face `F2`,
+  the floor of a slit no ball enters. The face `G` past one of `F2`'s
+  sides already meets `F1` along a concave edge out of the seam's end
+  `V`. The ball touching `G` comes down on the crease where `F1`'s plane
+  meets `G`'s, past `V` buried under `F2`.
+  - `F2` is a triangle on the seam whose two other sides are straight
+    and meet at `Q`. The faces past them are the slit's mouths: planes,
+    the end faces at the seam's ends, meeting each other along an edge
+    out of `Q`. `F2` is narrower than the ball's setback across the seam.
+  - The slit is the tetrahedron on `V`, `W`, `Q` and the point `X` where
+    `F1`'s plane meets both mouths'. A proved run closes it only where the
+    slit is one no ball enters, by the next two items, and the run's end
+    past it is proved, by the item on the end plane. Any other slit is
+    handed back to the routes after this one, which build it or refuse
+    it by name.
+  - No other edge of the solid meets the slit but at `V`, `W` or `Q` or
+    along `Q X`. A straight edge is clipped to it exactly. A curved
+    edge, or a face that is not a plane, must stand
+    wholly outside one of its planes by its guaranteed bound. A plane
+    crosses it only through `F1` or `F2`, so only along an edge.
+  - No ball pokes through a mouth. Across a mouth's foot, the mouth is
+    the segment from `F1` up to `Q`'s height `h`, at air angle `beta`
+    with `F1`, of length `L = h / sin beta`. A ball pokes through it only
+    with its centre within a radius in front of it: in the rectangle
+    `[0, L] x [0, r)` of the mouth's own coordinates, over the stretch of
+    the foot under the mouth. Centred `d` past that stretch, it reaches
+    the mouth only within `sqrt(r^2 - d^2)`. In each slice `F1` holds a
+    band of width `w` in front of the foot, found by clipping `F1`'s
+    straight edges to the slices exactly and bounding its curved ones.
+    A ball off the solid lies at least a radius from that band. The
+    distance to the band is convex, so its most over the rectangle is at
+    a corner. The mouth is shut where every corner lies nearer the band
+    than a radius, in the slices under the mouth and in eighths of a
+    radius past either end, each by its narrowest band and its widest
+    reach. Where `G` leans out over `F1`, `F1` must also reach under the
+    mouth's top. Over a floor without end this is `h <= r (1 + cos beta)`
+    for `beta` past 90 degrees and `h <= r` for a square mouth, and that
+    bound is also checked on its own. A floor ending 0.05 of a radius in
+    front of a square mouth open 0.9 of the radius, or of a mouth leaning
+    back 110 degrees open 0.65 of it, leaves a ball resting on the
+    floor's end reaching into the slit. Both are handed back. The
+    rectangle stops where the other mouth crosses the foot, so it holds
+    every reaching centre only where that mouth stands square to the
+    foot; the check is claimed for those only, which are all the end's
+    proof below admits. An `F1` edge on the foot's line is passed over
+    only where `F1` lies in front of it; a band that cannot be read is
+    taken as none.
+  - Either end of the seam can be `V`. Where both read so, the run is
+    the one whose crease runs nearer the seam's direction, and none
+    where the two run alike, so the reading does not hang on which side
+    a probe meets first.
+  - Its run is that crease's, from the plane square to it through `V` to
+    the end face's plane at the seam's other end, both caps flush.
+  - Past `V` the crease is the edge `F1` and `G` already meet along. It
+    is not asked, and it stays sharp. The fill subtracts the run's balls
+    centred past `V`, but a ball centred just past `V` off the run's path
+    can still reach a sliver next to `V`: 0.0007 within 0.022 of `V` on
+    one measured part. That excess over the rolling-ball closing is the
+    flush cap's, as on any round stopped flush mid-crease, and is
+    accepted. On the tested part a rolling-ball closing finds none.
+  - Past the end plane nothing walls the crease: the end face stands
+    behind `G`'s plane. The run is closed only where `G` stands square to
+    `F1`, the end plane square to the crease, and `F1` holds a band a
+    radius wide, found as for the mouths, in front of `G` from `X` to a
+    radius past it and in front of the end mouth over its last radius
+    before `X`. A ball centred past the end plane within reach of the
+    fill is centred over one of those bands, so at least a radius over
+    `F1`. Take `t` past the end plane, `s` in front of `G` and heights
+    over `F1`. A point of the fill has `t <= 0`, `u` in front of `G` with
+    `0 <= u <= r`, and `w >= 0` under the run's centre in its slice;
+    clear of the run's ball, `u^2 + w^2 >= 2 r u`. The squared distance
+    is at least `t^2 + s^2 - 2 u s + u^2 + w^2`, so at least
+    `t^2 + s^2 + 2 u (r - s)`. With `s >= 2 r` it is over
+    `(s - u)^2 >= r^2`; with `r <= s <= 2 r`, as `u <= r`, it is at least
+    `(s - r)^2 + r^2`. A centre with `s < r` clears the vertical line
+    where `G` meets the end plane: below `Q` it opens the slit, which no
+    ball reaches, and from `Q` up it is the solid's edge as far as the
+    last station's touch on `G`, which the run's proof finds on `G`. So
+    `t^2 + s^2 >= r^2` and the bound is `r^2 + 2 u (r - s) >= r^2`. Each
+    of the four conditions is checked exactly and a slit failing one is
+    handed back.
+  - Without them the premise fails. Where `F1` ends at a convex edge
+    near `X`, a ball resting on that edge past the end plane sits lower
+    than a radius over `F1`. Where `G` leans or the end plane stands
+    oblique, the line where they meet leans and the bound on `t` above
+    no longer follows. The sampled parts all fall here: `G` at 96, 130
+    and 144 degrees to `F1`, the end planes 3 to 9 degrees off square to
+    the crease, and on one of them `F1` narrowing from 0.53 of a radius
+    at `V` to 0.28 a radius past `X`. They are handed back.
+  - Where `F1` beside the crease is as wide as the setback the ball
+    touches `F1`. Where narrower it rests on `F1`'s far edge, a convex
+    straight edge with a plane past it; a curved face past it is handed
+    back. Off the crease by a few degrees that
+    edge puts the centres on an ellipse and the fill is fitted.
+  - The fill is fused with the slit closed up to `G`'s plane: the
+    tetrahedron.
+  - Checked on a slit under a prism on a slab, its mouths square and
+    their feet square at `X`, open 0.95 of the radius: the fill is the
+    slit's tetrahedron plus the round's quarter-disc corner along the
+    crease, to 1e-6. Floors ending near either mouth, a leaning `G`, an
+    oblique end plane, a mouth open past the radius and a hole up through
+    the floor are each handed back.
 - **Not yet built.** Each of these is handed to the current path until its
   own layer: a ball carried across a change of support past the narrow
-  face, an end met by other than one plane, two such seams meeting. A
+  face, an end met by other than one plane, two such seams meeting, a slit
+  floor whose ball's contact runs off `G` before the seam's other end. A
   ball on a vertex is amendment "a round rolling round a vertex". A seam
   whose ball rests on a far edge and that meets a convex round of the
   same request at a vertex is refused by name: that corner, of both kinds
