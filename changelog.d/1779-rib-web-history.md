@@ -1,0 +1,4 @@
+- **Added: a rib's web says which of the chain's edges each face grew from** (#1779).
+  - `make_rib_with_web` returned the web with no history, so a caller naming the web's faces after the chain's segments had to find them by where they lie. `Rib` now carries `web_history`: each chain edge generates the faces its band sweeps, including those of an end carried on into a wall; each end vertex generates the face closing the web there, and an inner vertex the face a corner joins round. The chain itself generates the faces the band's own face sweeps, which every edge shares (an in-plane web's two sides, a web along the normal's top). Faces lying on the solid's own faces have no record. Composed with `rib.solid.history`, it carries the faces into the result.
+  - With a web in several pieces, `rib.solid.history` now covers every fuse of a piece onto the solid, not only the last.
+  - `Rib` has a new public field, so code building a `Rib` literal must set it.
