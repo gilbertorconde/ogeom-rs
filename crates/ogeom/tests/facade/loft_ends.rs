@@ -1332,18 +1332,63 @@ fn d_shape(model: &mut Model, z: f64) -> Shape {
 }
 
 #[test]
-fn a_d_hole_whose_arc_wall_loses_its_slope_at_the_top_is_refused_by_name() {
-    // The D of radius 2 tangent to the plate with magnitude 0.56. Each
-    // corner is square, its mitre (-1, 1) or (1, 1), so the arc's lean off
-    // its own inward direction is (0, 1) at both its ends, carried across
-    // it: at the arc's top it cancels the inward direction (0, -1), and
-    // the wall's slope there is nothing. The wall stands up from the
-    // plate instead of leaving it level, the check on the walls' own
-    // surfaces cannot read a tangent plane there, and the loft is refused
-    // rather than built on a proof it does not have.
-    let refused = hole_refused(d_shape, 0.56);
-    assert!(
-        refused.contains("cannot be shown not to pass through itself"),
-        "{refused}"
-    );
+fn a_d_hole_lofted_tangent_to_its_plate_leaves_it_level_all_round_its_arc() {
+    // The D of radius 2 tangent to the plate with magnitude 0.3. Each
+    // corner is square, its mitre (-1, 1) or (1, 1): along the arc the
+    // corners' lean runs along the arc, turning with it, so at the arc's
+    // top, (0, 2), the wall still leaves the plate inward, along (0, -1).
+    // (Near twice that magnitude the arc's wall, drawn in and pulled
+    // together along itself by the lean, runs backwards across itself,
+    // and is refused as such.)
+    // Oracle: the plate is z = 0, so every wall's normal along the rim is
+    // the z axis, and at the top the wall's slope across is level and
+    // points down y into the hole.
+    let mut model = Model::new();
+    let top = holed_top(&mut model, d_shape);
+    let rim = d_shape(&mut model, 0.0);
+    let far = d_shape(&mut model, 10.0);
+    let solid = make_loft_solid_with_contacts(
+        &mut model,
+        &[rim, far],
+        &tangent(&top, 0.3),
+        &LoftContact::End(LoftEnd::Free),
+        T,
+    )
+    .unwrap()
+    .shape;
+    // A valid solid, and (the walls' own fold check reads one wall's
+    // normal against its middle's, which the half turn of the arc's wall
+    // defeats) every wall's normal along the rim the z axis.
+    let diagnosis = check(&model, &solid, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    let mut seen = false;
+    for (_, surface) in faces(&model, &solid) {
+        let SurfaceGeometry::BSpline(skin) = surface else {
+            continue;
+        };
+        let ((u0, u1), (v0, v1)) = skin.domain();
+        let v = if skin.point_at(u0, v0, T).unwrap().z < 5.0 {
+            v0
+        } else {
+            v1
+        };
+        for i in 0..=256 {
+            let u = u0 + (u1 - u0) * f64::from(i) / 256.0;
+            let p = skin.point_at(u, v, T).unwrap();
+            let n = skin.normal_at(u, v, T).unwrap().vector();
+            assert!(
+                n.x.hypot(n.y) <= 1e-6,
+                "the wall leans off the plate at {p:?}"
+            );
+            if p.x.abs() < 5e-2 && p.y > 1.9 {
+                let slope = skin.d1_at(u, v, T).unwrap().1 * if v == v0 { 1.0 } else { -1.0 };
+                assert!(
+                    slope.y < 0.0 && slope.z.abs() <= 1e-6 * slope.magnitude(),
+                    "at {p:?} the wall leaves along {slope:?}"
+                );
+                seen = true;
+            }
+        }
+    }
+    assert!(seen, "no wall reached the arc's top");
 }

@@ -1689,15 +1689,37 @@ impl Contact {
         let sign = reader.sign(model, curve, away, tol)?;
         // At a corner shared with a neighbouring edge both edges take the
         // corner's mitre. The difference from the edge's own direction is
-        // carried from each corner across the whole edge, falling off
-        // linearly in its parameter, and laid into the face's tangent
-        // plane at each point: on a straight edge of a plane, the slope
-        // runs linearly from mitre to mitre, the rim's mitred offset.
-        let zero = Vector::new(0.0, 0.0, 0.0);
-        let (_, own_first) = reader.across(curve, 0.0, tol)?;
-        let (_, own_last) = reader.across(curve, 1.0, tol)?;
-        let lean_first = first.map_or(zero, |m| m - own_first * sign);
-        let lean_last = last.map_or(zero, |m| m - own_last * sign);
+        // read in the edge's own frame there (across it in the face's
+        // tangent plane, and along it) and carried across the whole edge
+        // in that frame, falling off linearly: on a straight edge of a
+        // plane the frame stands still and the slope runs linearly from
+        // mitre to mitre, the rim's mitred offset; on a curved edge the
+        // lean turns with the edge, so it never cancels the edge's own
+        // direction across. The mitre's part across is the edge's own
+        // (`m . a = 1`), so the lean runs along the edge alone.
+        let frame = |t: f64| -> OgeomResult<(Point, Vector, Vector)> {
+            let (p, across) = reader.across(curve, t, tol)?;
+            let along = curve.d1_at(t, tol)?;
+            let size = along.magnitude();
+            if size <= 0.0 {
+                ogeom_bail!(
+                    Construction,
+                    "the {which} section's edge stands still at {p:?}, with no direction \
+                     along it"
+                );
+            }
+            Ok((p, across * sign, along / size))
+        };
+        let in_frame = |corner: Option<Vector>, t: f64| -> OgeomResult<(f64, f64)> {
+            let Some(m) = corner else {
+                return Ok((0.0, 0.0));
+            };
+            let (_, own, along) = frame(t)?;
+            let lean = m - own;
+            Ok((lean.dot(own), lean.dot(along)))
+        };
+        let lean_first = in_frame(first, 0.0)?;
+        let lean_last = in_frame(last, 1.0)?;
         // Blended by the share of the edge's length, not its parameter: an
         // edge that runs slowly near a corner would otherwise carry the
         // corner's lean on past its own corner column and fold back.
@@ -1705,16 +1727,15 @@ impl Contact {
         let length = ogeom_algo::curve_length(&whole, (0.0, 1.0), tol)?;
         let mut targets = Vec::with_capacity(count);
         for &t in &sites {
-            let (p, across) = reader.across(curve, t, tol)?;
+            let (_, own, along) = frame(t)?;
             let f = if length > 0.0 {
                 (ogeom_algo::curve_length(&whole, (0.0, t), tol)? / length).clamp(0.0, 1.0)
             } else {
                 t
             };
-            let lean = lean_first * (1.0 - f) + lean_last * f;
-            let normal = reader.normal(p, tol)?;
-            let lean = lean - normal * normal.dot(lean);
-            targets.push((across * sign + lean) * scale);
+            let across = lean_first.0 * (1.0 - f) + lean_last.0 * f;
+            let forward = lean_first.1 * (1.0 - f) + lean_last.1 * f;
+            targets.push((own * (1.0 + across) + along * forward) * scale);
         }
         // The rational blend of the columns at each site is its target.
         let weights: Vec<f64> = curve.control_points().iter().map(|w| w.weight).collect();

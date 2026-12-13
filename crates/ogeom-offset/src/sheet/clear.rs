@@ -197,6 +197,31 @@ impl Patch {
     fn middle(&self) -> Point {
         self.jet(0.5, 0.5).point()
     }
+
+    /// This patch moved so its middle is the origin: the derivatives the
+    /// same, the coefficients they are formed from as small as the patch,
+    /// so rounding in them scales with the patch and not with how far it
+    /// lies from the origin.
+    fn centred(&self) -> Self {
+        let shift = self.middle() - Point::ORIGIN;
+        let net = self
+            .net
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|w| Weighted {
+                        scaled: w.scaled - shift * w.weight,
+                        weight: w.weight,
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            net,
+            u: self.u,
+            v: self.v,
+        }
+    }
 }
 
 /// The Bernstein basis of degree `d` at `x` and its derivatives.
@@ -485,6 +510,7 @@ fn fitted(pieces: &[Patch]) -> Option<[Vector; 2]> {
 /// it is where the diagonals' least coefficients do and their product
 /// beats the square of the sum's largest, by a margin for rounding.
 fn monotone_on(piece: &Patch, l: [Vector; 2]) -> bool {
+    let piece = &piece.centred();
     let (p, q) = (piece.net.len() - 1, piece.net[0].len() - 1);
     let (du, dv) = (2 * p, 2 * q);
     let widths = (piece.u.1 - piece.u.0, piece.v.1 - piece.v.0);
@@ -692,14 +718,16 @@ pub(super) fn meeting(
     };
     let gap = tol.confusion();
     let leaf = 100.0 * tol.confusion();
+    // Each pair of the chart's patches is read in turn, and only its own
+    // subdivision is held at once.
+    let count = chart.patches.len();
+    let mut tops = (0..count).flat_map(|i| (i..count).map(move |j| (i, j)));
     let mut pairs: Vec<(Patch, Patch, usize)> = Vec::new();
-    for (i, a) in chart.patches.iter().enumerate() {
-        for b in &chart.patches[i..] {
-            pairs.push((a.clone(), b.clone(), 0));
-        }
-    }
     let mut read = 0;
-    while let Some((a, b, depth)) = pairs.pop() {
+    while let Some((a, b, depth)) = pairs.pop().or_else(|| {
+        tops.next()
+            .map(|(i, j)| (chart.patches[i].clone(), chart.patches[j].clone(), 0))
+    }) {
         read += 1;
         let (sa, sb) = (a.size(), b.size());
         let unsure = |a: &Patch, b: &Patch| {
