@@ -1025,3 +1025,163 @@ fn removing_a_rebate_round_a_drums_rim_restores_the_drum() {
         "the drum, exactly: {measured} against {want}"
     );
 }
+
+/// A feature on a drum of radius 10 and height 40 (or a frustum narrowing
+/// from 10 to 6 over 40), its faces removed: what was cut or fused is
+/// `tool`, standing across the wall's seam, which a primitive puts at its
+/// frame's x axis. The rim crosses the seam, so it is no inner loop of the
+/// wall but runs between two pieces of the seam in the wall's outer wire.
+/// The pieces join again and the wall grows over the wound: the drum or
+/// frustum back to its closed-form volume, three faces, valid, drawing
+/// closed, and the wall seamed by one edge.
+fn removing_across_the_seam(
+    top: f64,
+    tool: impl Fn(&mut Model) -> Shape,
+    fused: bool,
+    named: usize,
+) {
+    use core::f64::consts::PI;
+    let (radius, height) = (10.0, 40.0);
+    let mut model = Model::new();
+    let body = if top == radius {
+        ogeom::algo::make_cylinder(&mut model, Frame::WORLD, radius, height, T)
+    } else {
+        ogeom::algo::make_cone(&mut model, Frame::WORLD, radius, top, height, T)
+    }
+    .unwrap()
+    .shape;
+    let feature_tool = tool(&mut model);
+    let featured = if fused {
+        ogeom::boolean::fuse(&mut model, &body, &feature_tool, T)
+    } else {
+        ogeom::boolean::cut(&mut model, &body, &feature_tool, T)
+    }
+    .unwrap()
+    .shape;
+    let on_the_body = |s: &SurfaceGeometry| match s {
+        SurfaceGeometry::Cylinder(c) => (c.cylinder().radius() - radius).abs() <= 1e-9,
+        SurfaceGeometry::Cone(_) => true,
+        SurfaceGeometry::Plane(p) => {
+            let n = p.plane().normal().vector();
+            let z = p.plane().frame().origin().z;
+            n.z.abs() >= 1.0 - 1e-12 && (z.abs() <= 1e-9 || (z - height).abs() <= 1e-9)
+        }
+        _ => false,
+    };
+    let feature = faces_where(&model, &featured, |s| !on_the_body(s));
+    assert_eq!(feature.len(), named, "the feature's own faces");
+    let built = ogeom::boolean::remove_faces(&mut model, &featured, &feature, T).unwrap();
+    let healed = built.shape;
+    let diagnosis = ogeom::algo::check(&model, &healed, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    assert_eq!(walks::edges_walked_one_way(&model, &healed), 0);
+    let mesh = ogeom::mesh::triangulate(&model, &healed, Deflection::default(), T).unwrap();
+    assert!(mesh.is_closed(), "the body draws closed");
+    let faces = explore_unique(&model, &healed, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 3, "a wall and two discs");
+    for face in feature {
+        assert!(built.history.is_deleted(&face));
+    }
+    let walls = faces_where(&model, &healed, |s| {
+        matches!(s, SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_))
+    });
+    let [wall] = walls.as_slice() else {
+        panic!("one wall, not {}", walls.len());
+    };
+    let mut walked: Vec<Shape> = Vec::new();
+    for wire in model
+        .ordered_children_of(&wall.oriented(Orientation::Forward))
+        .unwrap()
+    {
+        walked.extend(model.ordered_children_of(&wire).unwrap());
+    }
+    let seams = walked
+        .iter()
+        .filter(|e| walked.iter().filter(|o| o.node() == e.node()).count() == 2)
+        .count();
+    assert_eq!(seams, 2, "one seam edge, walked up and down");
+    let want = PI * height / 3.0 * (radius * radius + radius * top + top * top);
+    let measured = volume(&model, &healed);
+    assert!(
+        (measured - want).abs() < want * 1e-12,
+        "the body, exactly: {measured} against {want}"
+    );
+}
+
+/// The frame of a cylinder standing at `at` along `axis`.
+fn standing(at: Point, axis: Direction) -> Frame {
+    let across = if axis == Direction::Z {
+        Direction::X
+    } else {
+        Direction::Z
+    };
+    Frame::new(at, axis, across, T).unwrap()
+}
+
+/// A cross hole of radius 2 right through the drum along its seam's
+/// radius: one rim across the seam, the other an inner loop opposite.
+#[test]
+fn removing_a_cross_hole_across_a_drums_seam_restores_the_drum() {
+    removing_across_the_seam(
+        10.0,
+        |m| {
+            let at = standing(Point::new(-12.0, 0.0, 20.0), Direction::X);
+            ogeom::algo::make_cylinder(m, at, 2.0, 24.0, T)
+                .unwrap()
+                .shape
+        },
+        false,
+        1,
+    );
+}
+
+/// A blind hole of radius 2 drilled 5 deep into the drum across its seam:
+/// its wall and its floor.
+#[test]
+fn removing_a_blind_hole_across_a_drums_seam_restores_the_drum() {
+    removing_across_the_seam(
+        10.0,
+        |m| {
+            let at = standing(Point::new(5.0, 0.0, 20.0), Direction::X);
+            ogeom::algo::make_cylinder(m, at, 2.0, 10.0, T)
+                .unwrap()
+                .shape
+        },
+        false,
+        2,
+    );
+}
+
+/// A boss of radius 3 fused on the drum's side across its seam: its wall
+/// and its cap.
+#[test]
+fn removing_a_boss_across_a_drums_seam_restores_the_drum() {
+    removing_across_the_seam(
+        10.0,
+        |m| {
+            let at = standing(Point::new(5.0, 0.0, 20.0), Direction::X);
+            ogeom::algo::make_cylinder(m, at, 3.0, 10.0, T)
+                .unwrap()
+                .shape
+        },
+        true,
+        2,
+    );
+}
+
+/// A cross hole right through a frustum across its seam: the seam is a
+/// ruling of the cone, and the frustum comes back exactly.
+#[test]
+fn removing_a_cross_hole_across_a_frustums_seam_restores_it() {
+    removing_across_the_seam(
+        6.0,
+        |m| {
+            let at = standing(Point::new(-12.0, 0.0, 20.0), Direction::X);
+            ogeom::algo::make_cylinder(m, at, 2.0, 24.0, T)
+                .unwrap()
+                .shape
+        },
+        false,
+        1,
+    );
+}

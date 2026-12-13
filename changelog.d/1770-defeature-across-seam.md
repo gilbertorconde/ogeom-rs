@@ -1,0 +1,2 @@
+- **Fixed: a hole or boss across a drum's seam can be removed** (#1770).
+  - `remove_faces` refused a feature on a cylinder or cone whose rim crossed the face's seam ("closing it needs a neighbour to meet itself"). The same feature a quarter turn away removed exactly. The rim is now dropped and the seam pieces either side are joined into one seam edge, so the face grows over the wound as it does off the seam: cross holes, blind holes and bosses come back to the body's exact volume.

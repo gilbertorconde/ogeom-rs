@@ -10,6 +10,10 @@
 //! whose boundary is already right except for that loop. The cure is wire
 //! surgery: the surviving face is rebuilt without the rim wire, edges,
 //! pcurves and all, and nothing is re-intersected because nothing new meets.
+//! On a closed surface the rim may cross the face's seam (a hole or a boss
+//! across a drum's join). Then it stands in the face's outer wire between
+//! two pieces of the seam rather than in a loop of its own, and the same
+//! surgery drops it and joins the pieces into one seam edge again.
 //!
 //! A feature that **interrupts** its neighbours' outer boundaries (a fillet
 //! band or a chamfer along an edge) leaves a gap no surviving boundary
@@ -192,6 +196,9 @@ fn remove_faces_own(
         partial: bool,
         /// And the outer wire is one of the whole ones.
         outer: bool,
+        /// Some wire's rim runs all stand on the face's own seam, and the
+        /// wire is kept, rewritten over them.
+        reseamed: bool,
     }
     let mut untouched: Vec<Shape> = Vec::new();
     let mut touched: Vec<Touched> = Vec::new();
@@ -200,7 +207,7 @@ fn remove_faces_own(
         // one's sense on top of them.
         let wires = model.ordered_children_of(&face.oriented(ogeom_topo::Orientation::Forward))?;
         let mut kept = Vec::new();
-        let (mut whole, mut partial, mut outer) = (false, false, false);
+        let (mut whole, mut partial, mut outer, mut reseamed) = (false, false, false, false);
         for (index, wire) in wires.iter().enumerate() {
             let edges = model.ordered_children_of(wire)?;
             let ring_count = edges.iter().filter(|e| is_ring(e)).count();
@@ -209,17 +216,22 @@ fn remove_faces_own(
             } else if ring_count == edges.len() {
                 whole = true;
                 outer |= index == 0;
+            } else if let Some(wire) = close_over_seam(model, face, &wires, &edges, &is_ring, tol)?
+            {
+                kept.push(wire);
+                reseamed = true;
             } else {
                 partial = true;
             }
         }
-        if whole || partial {
+        if whole || partial || reseamed {
             touched.push(Touched {
                 face: face.clone(),
                 kept,
                 whole,
                 partial,
                 outer,
+                reseamed,
             });
         } else {
             untouched.push(face.clone());
@@ -232,7 +244,8 @@ fn remove_faces_own(
     // do not meet at all it is simply dropped and the face grows over what
     // the feature stood in.
     let sides: Vec<Shape> = touched.iter().map(|t| t.face.clone()).collect();
-    let recovers = touched.iter().any(|t| t.whole) && wound_recovers(model, faces, &sides, tol)?;
+    let recovers =
+        touched.iter().any(|t| t.whole || t.reseamed) && wound_recovers(model, faces, &sides, tol)?;
     let mut rim_surgery: Vec<(Shape, Vec<Shape>)> = Vec::new(); // face, kept wires
     let mut interrupted: Vec<Shape> = Vec::new();
     for entry in touched {
@@ -325,6 +338,241 @@ fn remove_faces_own(
     let mut solid_history = history.then(&sewn.history);
     solid_history.modify(solid, built.shape.clone());
     Ok(Built::new(built.shape, solid_history))
+}
+
+/// A wire of `face` whose every rim run stands between two pieces of the
+/// face's own seam, rewritten without the rim: each chain of seam pieces
+/// the rim runs part becomes one seam edge over the pieces' whole span.
+///
+/// A feature on a closed surface's seam (a hole or a boss across a drum's
+/// join) leaves its rim in the face's outer wire rather than as an inner
+/// loop of its own: the seam was cut where the rim crosses it, and the rim
+/// arcs stand between the pieces. Dropping the arcs and joining the pieces
+/// is the inner loop's closure. The joined edge keeps the pieces' own
+/// curve and seam pcurves over the range from the lowest piece's start to
+/// the highest's end, so the seam is the line it was, and the face grows
+/// over the wound on its own surface.
+///
+/// `None` where any rim run has an edge either side that is not a seam
+/// piece of this face, or the two pieces either side run opposite ways,
+/// or the pieces do not carry one curve and one pair of seam pcurves on
+/// the face's surface, equal as values: such a wire stays interrupted.
+fn close_over_seam(
+    model: &mut Model,
+    face: &Shape,
+    wires: &[Shape],
+    edges: &[Shape],
+    is_ring: &dyn Fn(&Shape) -> bool,
+    tol: Tolerances,
+) -> OgeomResult<Option<Shape>> {
+    use ogeom_topo::{EdgeData, EdgeRepr};
+    let Some(surface) = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .map(|d| d.surface)
+    else {
+        ogeom_bail!(Dangling, "face is not in this model");
+    };
+    // The face's seam edges: walked twice by the face, once each way.
+    let mut walks: FastMap<TShapeId, Vec<ogeom_topo::Orientation>> = FastMap::default();
+    for wire in wires {
+        for edge in model.ordered_children_of(wire)? {
+            walks
+                .entry(edge.node())
+                .or_default()
+                .push(edge.orientation());
+        }
+    }
+    let is_seam = |edge: &Shape| {
+        walks
+            .get(&edge.node())
+            .is_some_and(|w| w.len() == 2 && w[0] != w[1])
+    };
+
+    // Each rim run's two neighbours join; a chain of joins is one edge.
+    let n = edges.len();
+    let mut join: FastMap<TShapeId, TShapeId> = FastMap::default();
+    let root = |join: &FastMap<TShapeId, TShapeId>, mut at: TShapeId| {
+        while let Some(&up) = join.get(&at) {
+            at = up;
+        }
+        at
+    };
+    for i in 0..n {
+        let before = &edges[(i + n - 1) % n];
+        if !is_ring(&edges[i]) || is_ring(before) {
+            continue;
+        }
+        let mut j = i;
+        while is_ring(&edges[j % n]) {
+            j += 1;
+        }
+        let after = &edges[j % n];
+        if !is_seam(before)
+            || !is_seam(after)
+            || before.node() == after.node()
+            || before.orientation() != after.orientation()
+        {
+            return Ok(None);
+        }
+        let (a, b) = (root(&join, before.node()), root(&join, after.node()));
+        if a != b {
+            join.insert(a, b);
+        }
+    }
+
+    // One edge per chain: the pieces' curve and seam pcurves over their
+    // whole span, its ends the outermost pieces' outer vertices.
+    let mut chains: FastMap<TShapeId, Vec<Shape>> = FastMap::default();
+    for edge in edges {
+        if is_ring(edge) || !is_seam(edge) {
+            continue;
+        }
+        let key = root(&join, edge.node());
+        let chain = chains.entry(key).or_default();
+        if !chain.iter().any(|e| e.node() == edge.node()) {
+            chain.push(edge.clone());
+        }
+    }
+    let mut joined: FastMap<TShapeId, Shape> = FastMap::default();
+    for (key, pieces) in &chains {
+        if pieces.len() < 2 {
+            continue;
+        }
+        let datas: Vec<EdgeData> = pieces
+            .iter()
+            .map(|e| {
+                model
+                    .node(e)
+                    .and_then(|nd| nd.data().as_edge())
+                    .cloned()
+                    .ok_or_else(|| ogeom_err!(Dangling, "edge is not in this model"))
+            })
+            .collect::<OgeomResult<_>>()?;
+        let first = &datas[0];
+        let (
+            Some(EdgeRepr::Curve3d {
+                curve, location, ..
+            }),
+            Some(EdgeRepr::Seam {
+                forward,
+                reversed,
+                surface: on,
+                location: placed,
+                ..
+            }),
+        ) = (first.curve3d(), first.pcurve_on(surface))
+        else {
+            return Ok(None);
+        };
+        if *on != surface {
+            return Ok(None);
+        }
+        // Every piece on the same curve and the same seam pcurves, equal
+        // as values if not as entries, its ranges increasing: then the
+        // span is one range of each, the parameters agreeing exactly.
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut seam_low, mut seam_high) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut start, mut end) = (None, None);
+        let mut widest = first.tolerance;
+        for (piece, data) in pieces.iter().zip(&datas) {
+            let (
+                Some(EdgeRepr::Curve3d {
+                    curve: c,
+                    location: l,
+                    range,
+                }),
+                Some(EdgeRepr::Seam {
+                    forward: f,
+                    reversed: r,
+                    location: pl,
+                    range: seam,
+                    ..
+                }),
+            ) = (data.curve3d(), data.pcurve_on(surface))
+            else {
+                return Ok(None);
+            };
+            let geometry = model.geometry();
+            let same = l == location
+                && pl == placed
+                && geometry.curve(*c) == geometry.curve(*curve)
+                && geometry.pcurve(*f) == geometry.pcurve(*forward)
+                && geometry.pcurve(*r) == geometry.pcurve(*reversed);
+            if !same {
+                return Ok(None);
+            }
+            if range.0 >= range.1 || seam.0 >= seam.1 || data.degenerate {
+                return Ok(None);
+            }
+            let bounds = model.children_of(&piece.oriented(ogeom_topo::Orientation::Forward))?;
+            let (Some(from), Some(to)) = (bounds.first(), bounds.last()) else {
+                return Ok(None);
+            };
+            if range.0 < low {
+                low = range.0;
+                start = Some(from.clone());
+            }
+            if range.1 > high {
+                high = range.1;
+                end = Some(to.clone());
+            }
+            seam_low = seam_low.min(seam.0);
+            seam_high = seam_high.max(seam.1);
+            widest = widest.widen(data.tolerance);
+        }
+        let (Some(start), Some(end)) = (start, end) else {
+            return Ok(None);
+        };
+        let mut data = EdgeData::on_curve_in(*curve, location.clone(), (low, high), tol);
+        data.add(EdgeRepr::Seam {
+            forward: *forward,
+            reversed: *reversed,
+            surface,
+            location: placed.clone(),
+            range: (seam_low, seam_high),
+        });
+        data.tolerance = widest;
+        data.assert_same_parameter(datas.iter().all(EdgeData::same_parameter));
+        let edge = model.add_edge(data, &[start, end])?;
+        joined.insert(*key, edge);
+    }
+
+    // The wire spliced in its own order: rim runs out, each chain's pieces
+    // one occurrence of its edge, walked the way the pieces were.
+    let kept: Vec<&Shape> = edges.iter().filter(|e| !is_ring(e)).collect();
+    let chain_of = |edge: &Shape| {
+        is_seam(edge)
+            .then(|| root(&join, edge.node()))
+            .filter(|key| joined.contains_key(key))
+    };
+    let m = kept.len();
+    let Some(begin) = (0..m).find(|&i| {
+        let here = chain_of(kept[i]);
+        here.is_none()
+            || here != chain_of(kept[(i + m - 1) % m])
+            || kept[i].orientation() != kept[(i + m - 1) % m].orientation()
+    }) else {
+        return Ok(None);
+    };
+    let mut spliced: Vec<Shape> = Vec::new();
+    let mut last: Option<(TShapeId, ogeom_topo::Orientation)> = None;
+    for step in 0..m {
+        let edge = kept[(begin + step) % m];
+        match chain_of(edge) {
+            Some(key) => {
+                if last != Some((key, edge.orientation())) {
+                    spliced.push(joined[&key].oriented(edge.orientation()));
+                }
+                last = Some((key, edge.orientation()));
+            }
+            None => {
+                spliced.push(edge.clone());
+                last = None;
+            }
+        }
+    }
+    Ok(Some(ogeom_algo::make_wire(model, &spliced, tol)?.shape))
 }
 
 /// A face's surface, carried into space by the face's own placement.
