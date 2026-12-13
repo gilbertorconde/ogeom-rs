@@ -1,0 +1,2 @@
+- **Changed: a concave round on a far edge meeting a convex round is refused by name**.
+  - Where a concave edge's ball rests on the far edge of the narrow face beside it, and the same request rounds a convex edge meeting it at a vertex, the refusal said only that the band sets back across a face that does not reach so far. It now names the corner: a round on a far edge meeting a convex round at a vertex, which is not built.

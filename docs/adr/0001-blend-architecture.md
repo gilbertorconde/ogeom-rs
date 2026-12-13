@@ -1618,7 +1618,11 @@ here.
 - **Not yet built.** Each of these is handed to the current path until its
   own layer: a ball carried across a change of support past the narrow
   face, an end met by other than one plane, two such seams meeting. A
-  ball on a vertex is amendment "a round rolling round a vertex".
+  ball on a vertex is amendment "a round rolling round a vertex". A seam
+  whose ball rests on a far edge and that meets a convex round of the
+  same request at a vertex is refused by name: that corner, of both kinds
+  past a narrow face, has no layer yet, and the request's own check would
+  only name the band's setback across the narrow face. (#1237)
 
 ### Amendment: M5e, rounds carried on through an inside corner (#902)
 
