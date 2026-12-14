@@ -363,6 +363,8 @@ impl Mesh {
 pub(crate) struct Slabs {
     /// One slab per moved face.
     pub solids: Vec<Shape>,
+    /// The face each of `solids` sweeps.
+    pub faces: Vec<Shape>,
     /// Each moved face with its slab's face on the moved plane.
     pub tops: Vec<(Shape, Shape)>,
 }
@@ -373,14 +375,55 @@ pub(crate) fn slabs(
     amount: &dyn Fn(&Shape) -> f64,
     tol: Tolerances,
 ) -> OgeomResult<Option<Slabs>> {
+    slabs_with(model, solid, amount, Neighbours::Moving, tol)
+}
+
+/// How a slab meets a neighbour that does not move.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Neighbours {
+    /// Every face moves, or a face left in place is an opening: a slab
+    /// leaning in over a neighbour is cut square, the neighbour's own slab
+    /// or the opening taking the rest.
+    Moving,
+    /// A face left in place stays where it is: a slab beside it is bounded
+    /// by its plane, leaning in or out, and nothing else covers the rest.
+    /// Two faces meeting along an edge must then move alike.
+    Fixed,
+}
+
+/// [`slabs`], a face left in place read as `neighbours` says.
+pub(crate) fn slabs_with(
+    model: &mut Model,
+    solid: &Shape,
+    amount: &dyn Fn(&Shape) -> f64,
+    neighbours: Neighbours,
+    tol: Tolerances,
+) -> OgeomResult<Option<Slabs>> {
     let Some(flats) = flats(model, solid, tol)? else {
         return Ok(None);
     };
     let moves: Vec<f64> = flats.iter().map(|f| amount(&f.face)).collect();
     let mut out = Slabs {
         solids: Vec::new(),
+        faces: Vec::new(),
         tops: Vec::new(),
     };
+    if neighbours == Neighbours::Fixed {
+        for (i, flat) in flats.iter().enumerate() {
+            let d = moves[i];
+            let unlike = flat.rings.iter().flat_map(|r| &r.across).any(|&j| {
+                let theirs = moves[j];
+                theirs.abs() > tol.confusion() && (theirs - d).abs() > tol.confusion()
+            });
+            if d.abs() > tol.confusion() && unlike {
+                ogeom_bail!(
+                    Construction,
+                    "two faces moved past their neighbours by different \
+                     amounts meet along an edge; their slabs are not built"
+                );
+            }
+        }
+    }
     for (i, flat) in flats.iter().enumerate() {
         let d = moves[i];
         if d.abs() <= tol.confusion() {
@@ -403,15 +446,26 @@ pub(crate) fn slabs(
                         if along.abs() <= 1e-9 {
                             return 0.0;
                         }
-                        let s = (moves[ring.across[k]] - d * other.normal.dot(flat.normal)) / along;
-                        s.max(0.0)
+                        let theirs = moves[ring.across[k]];
+                        let s = (theirs - d * other.normal.dot(flat.normal)) / along;
+                        if neighbours == Neighbours::Fixed && theirs.abs() <= tol.confusion() {
+                            s
+                        } else {
+                            s.max(0.0)
+                        }
                     })
                     .collect()
             })
             .collect();
         // The slab starts a little behind the face, so that it meets the
         // solid's face across a volume rather than in its plane.
-        let back = d.abs() / 4.0;
+        // A face moved past fixed neighbours sweeps from its own plane: a
+        // slab started behind it could reach material the move never
+        // passes.
+        let back = match neighbours {
+            Neighbours::Moving => d.abs() / 4.0,
+            Neighbours::Fixed => 0.0,
+        };
         let built = slab(model, flat, d, back, &reach, tol)?;
         let top = explore_unique(model, &built, ShapeType::Face)?
             .into_iter()
@@ -426,6 +480,7 @@ pub(crate) fn slabs(
             out.tops.push((flat.face.clone(), top));
         }
         out.solids.push(built);
+        out.faces.push(flat.face.clone());
     }
     Ok(Some(out))
 }

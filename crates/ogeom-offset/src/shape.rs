@@ -448,15 +448,50 @@ fn right_side_out(model: &Model, built: Built, tol: Tolerances) -> OgeomResult<B
 /// following: a plane moves parallel, a cylinder, cone, sphere or torus
 /// changes radius about its own axis or centre, and each neighbour stays on
 /// its own surface, its edges re-derived where the moved faces now meet it.
-/// The topology is kept one for one, so the history maps every face to the
-/// face it became.
+/// Where it can, the topology is kept one for one, so the history maps
+/// every face to the face it became.
+///
+/// A move that takes a face past a neighbour (a boss top pushed down to
+/// the base or below it, a pocket floor pushed up past the top, a side
+/// pushed in to a chamfer's far edge) changes the topology. The moved planar faces
+/// then sweep slabs, each bounded by its neighbours' surfaces, and the
+/// result is the solid less the slabs (moved in) or joined with them
+/// (moved out). A slab is built only where it is exactly the region swept:
+///
+/// - every neighbour of a moved face contains the direction it moves in
+///   (a plane square to it, a cylinder or an extrusion along it), or
+/// - every face of the solid is planar, and each neighbour that does not
+///   contain the move is a four-sided face the moved plane stops at or
+///   short of, so its strip of the slab is the part the move passes.
+///
+/// The sweep runs only where the move reaches past a neighbour: a moved
+/// face's plane reaches or passes a corner of a face beside it. A face
+/// moves through empty space or through material, never from one into
+/// the other: moved out, its slab must not overlap the solid; moved in, no
+/// face of the solid strictly inside its slab may face against the move.
+/// A face moved in past the far side of the solid opens a hole through it.
+/// A slab's face left on a plane the solid already has (a boss pushed
+/// flush) stays a face of its own. History: each moved face maps to what
+/// is left of its moved copy, or is deleted where nothing is; the other
+/// faces follow the boolean.
 ///
 /// # Errors
 ///
 /// As [`offset_shape`], and additionally if `distance` moves nothing or a
-/// face is not a face of `solid`. A move that would need a face the solid
-/// does not have (a step where a moved face runs past a neighbour) or would
-/// collapse one fails by name, as the rebuild's vertices and edges do.
+/// face is not a face of `solid`. A move past a neighbour where no slab is
+/// exact keeps the rebuild's refusal. A sweep is refused by name where:
+///
+/// - the moved faces go both into and out of the solid;
+/// - two moved faces meeting along an edge move by different amounts on
+///   an all-planar solid;
+/// - a moved outline crosses itself;
+/// - a neighbour that does not contain the move is passed, whole or in
+///   part, or is not a four-sided face meeting one other face at each of
+///   the moved face's corners on it;
+/// - a face moved out runs into the solid, or one moved in crosses a gap;
+/// - the solid has an inner void;
+/// - the result is not one sound solid of one shell (nothing left, cut
+///   apart, or crossing itself).
 pub fn offset_faces(
     model: &mut Model,
     solid: &Shape,
@@ -474,20 +509,21 @@ pub fn offset_faces(
         return Ok(out);
     }
     let chosen = chosen_faces(model, solid, faces)?;
-    let built = rebuilt(
-        model,
-        solid,
-        &|face| {
-            if chosen.contains(&face.node()) {
-                distance
-            } else {
-                0.0
-            }
-        },
-        &|_| None,
-        tol,
-    )?;
-    still_sound(model, solid, &chosen, built, tol)
+    let amount = |face: &Shape| {
+        if chosen.contains(&face.node()) {
+            distance
+        } else {
+            0.0
+        }
+    };
+    match rebuilt(model, solid, &amount, &|_| None, tol)
+        .and_then(|built| still_sound(model, solid, &chosen, built, tol))
+    {
+        Err(refused @ ogeom_core::OgeomError::Construction(_)) => {
+            crate::past::moved_past(model, solid, &amount, refused, tol)
+        }
+        other => other,
+    }
 }
 
 /// Move some faces of a solid rigidly by `transform` (a translation or a
@@ -499,6 +535,11 @@ pub fn offset_faces(
 ///
 /// As [`offset_faces`], and if `transform` is not a rigid motion: a scale
 /// or a reflection changes the faces themselves, not where they stand.
+/// Past a neighbour, a translation moves each planar face as an offset by
+/// its part along the face's normal does, and leaves a curved face where it
+/// is only if it runs along the face's surface (a cylinder along its axis).
+/// A curved face moved any other way, or a rotation, keeps the rebuild's
+/// refusal.
 pub fn move_faces(
     model: &mut Model,
     solid: &Shape,
@@ -545,14 +586,53 @@ pub fn move_faces(
         let local = placement.inverse()? * *transform * placement;
         moved.insert(face.node(), surface.transformed(&local, tol)?);
     }
-    let built = rebuilt(
+    let refused = match rebuilt(
         model,
         solid,
         &|_| 0.0,
         &|face| moved.get(&face.node()).cloned(),
         tol,
-    )?;
-    still_sound(model, solid, &chosen, built, tol)
+    )
+    .and_then(|built| still_sound(model, solid, &chosen, built, tol))
+    {
+        Err(refused @ ogeom_core::OgeomError::Construction(_)) => refused,
+        other => return other,
+    };
+    // Past a neighbour, a translated plane stands where an offset by the
+    // translation's part along its normal puts it; the part along the
+    // plane moves nothing its neighbours do not re-derive. A curved face
+    // stands still only where the translation runs along its surface (a
+    // cylinder along its axis); moved any other way, no slab is exact and
+    // the rebuild's refusal stands.
+    if transform.kind() != TransformKind::Translation {
+        return Err(refused);
+    }
+    let shift = transform.apply(Point::ORIGIN) - Point::ORIGIN;
+    let mut amounts: FastMap<TShapeId, f64> = FastMap::default();
+    for face in explore(model, solid, Filter::OfType(ShapeType::Face))? {
+        if !chosen.contains(&face.node()) || amounts.contains_key(&face.node()) {
+            continue;
+        }
+        let planar = matches!(
+            crate::past::surface_of(model, &face),
+            Some(SurfaceGeometry::Plane(_))
+        );
+        let amount = if planar {
+            ogeom_algo::face_normal(model, &face, tol)?.1.dot(shift)
+        } else if crate::past::holds(model, &face, shift, tol)? {
+            0.0
+        } else {
+            return Err(refused);
+        };
+        amounts.insert(face.node(), amount);
+    }
+    crate::past::moved_past(
+        model,
+        solid,
+        &|face| amounts.get(&face.node()).copied().unwrap_or(0.0),
+        refused,
+        tol,
+    )
 }
 
 /// The edited solid, unless the edit ran a face through the rest of it.
@@ -562,7 +642,7 @@ pub fn move_faces(
 /// Driven past the faces across from it, a moved face turns the solid
 /// inside out there; driven into them, it crosses them.
 fn still_sound(
-    model: &Model,
+    model: &mut Model,
     solid: &Shape,
     chosen: &ogeom_core::FastSet<TShapeId>,
     built: Built,
@@ -599,7 +679,149 @@ fn still_sound(
              make it cross itself"
         );
     }
+    if touched.iter().try_fold(false, |out, face| {
+        Ok::<_, ogeom_core::OgeomError>(out || hole_left_outside(model, face, tol)?)
+    })? {
+        ogeom_bail!(
+            Construction,
+            "a moved face leaves a hole of a face outside its outline; the \
+             face no longer holds it"
+        );
+    }
     Ok(built)
+}
+
+/// Whether a hole of `face` stands outside its outline. The rebuild trims
+/// a neighbour's outline where a moved face meets it and carries its holes
+/// as they were, so an outline moved past a hole leaves it outside, whole
+/// or in part.
+///
+/// A hole edge that meets an outline edge anywhere, crossing or touching,
+/// counts as outside. With no such contact each hole's wire, being
+/// connected, lies wholly inside the outline or wholly outside it, and one
+/// corner says which; a corner not proven inside counts as outside.
+fn hole_left_outside(model: &mut Model, face: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    // Only a plane's first wire is surely its outline: a curved band can
+    // be bounded by two rings, neither outside the other.
+    if !matches!(
+        crate::past::surface_of(model, face),
+        Some(SurfaceGeometry::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    let Some(outer) = model.outer_wire(face)? else {
+        return Ok(false);
+    };
+    let holes: Vec<Shape> = model
+        .children_of(face)?
+        .into_iter()
+        .filter(|w| !w.is_same(&outer))
+        .collect();
+    if holes.is_empty() {
+        return Ok(false);
+    }
+    let rim = placed_edges(model, &outer, tol)?;
+    let Some(surface) = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .map(|d| d.surface)
+    else {
+        ogeom_bail!(Construction, "face node holds no face data");
+    };
+    let outline =
+        ogeom_algo::make_face_on(model, surface, std::slice::from_ref(&outer), tol)?.shape;
+    let outline = outline.located(face.location().clone());
+    for hole in &holes {
+        let edges = placed_edges(model, hole, tol)?;
+        for a in &edges {
+            for b in &rim {
+                if edges_meet(model, a, b, tol)? {
+                    return Ok(true);
+                }
+            }
+        }
+        let Some((_, curve, (lo, _))) = edges.first() else {
+            continue;
+        };
+        let p = curve.point_at(*lo, tol)?;
+        let at = ogeom_algo::classify_on_face(
+            model,
+            &outline,
+            p,
+            ogeom_mesh::Deflection::default(),
+            tol,
+        )?;
+        // On is within the outline's mesh band, not proven inside.
+        if at != ogeom_algo::Containment::In {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// An edge with its placed curve and parameter range.
+type PlacedEdge = (Shape, Curve, (f64, f64));
+
+/// A wire's edges with their placed curves and parameter ranges.
+fn placed_edges(model: &Model, wire: &Shape, tol: Tolerances) -> OgeomResult<Vec<PlacedEdge>> {
+    let mut edges = Vec::new();
+    for e in explore_unique(model, wire, ShapeType::Edge)? {
+        let Some((curve, range)) = ogeom_algo::placed_edge_curve(model, &e, tol)? else {
+            ogeom_bail!(Construction, "a face's edge holds no curve");
+        };
+        edges.push((e, curve, range));
+    }
+    Ok(edges)
+}
+
+/// Whether two edges cross or touch within their ranges. Edges whose
+/// bounds are apart do not; otherwise both must be lines or conics, whose
+/// meeting is solved in closed form, or the move is refused.
+fn edges_meet(
+    model: &Model,
+    (a, curve_a, range_a): &PlacedEdge,
+    (b, curve_b, range_b): &PlacedEdge,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let bounds_a = ogeom_algo::shape_bounds(model, a, tol)?;
+    if !bounds_a.intersects(&ogeom_algo::shape_bounds(model, b, tol)?) {
+        return Ok(false);
+    }
+    if !(closed_form(curve_a) && closed_form(curve_b)) {
+        ogeom_bail!(
+            Construction,
+            "a moved face's hole runs near its outline along a curve that is \
+             not a line or conic; whether the outline leaves it is not read \
+             exactly, and the move is not built"
+        );
+    }
+    let found = ogeom_intersect::intersect_curves(
+        curve_a,
+        curve_b,
+        ogeom_intersect::CurveCurveOptions::for_tolerances(tol),
+        tol,
+    )?;
+    let slack = tol.parametric();
+    let within = |t: f64, (lo, hi): (f64, f64)| t >= lo - slack && t <= hi + slack;
+    let shared =
+        |(p, q): (f64, f64), (lo, hi): (f64, f64)| p.min(q) <= hi + slack && p.max(q) >= lo - slack;
+    Ok(found
+        .crossings
+        .iter()
+        .any(|c| within(c.on_a, *range_a) && within(c.on_b, *range_b))
+        || found
+            .overlaps
+            .iter()
+            .any(|o| shared(o.on_a, *range_a) && shared(o.on_b, *range_b)))
+}
+
+/// Whether a curve is a line, circle or ellipse, trimmed or not.
+fn closed_form(curve: &Curve) -> bool {
+    match curve {
+        Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_) => true,
+        Curve::Trimmed(t) => closed_form(t.basis()),
+        _ => false,
+    }
 }
 
 /// The faces named, each checked to be one of the solid's.

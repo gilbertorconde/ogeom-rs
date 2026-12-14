@@ -199,15 +199,15 @@ fn a_ball_offset_is_a_larger_ball() {
     sound(&model, grown, 4.0 / 3.0 * PI * 64.0, 1, "grown");
 }
 
-/// A face driven past the one across from it, or into the rest of the
-/// solid, is refused by name, and so is a motion that is not rigid.
+/// A face driven through the whole solid, or into the rest of it, is
+/// refused by name, and so is a motion that is not rigid.
 #[test]
 fn an_edit_that_breaks_the_solid_is_refused() {
     let mut model = Model::new();
     let block = block(&mut model);
     let top = faces_where(&model, &block, |p, n| (p.z - 5.0).abs() < 1e-9 && n.z > 0.5);
     let through = offset_faces(&mut model, &block, &top, -6.0, T).unwrap_err();
-    assert!(through.to_string().contains("inside out"), "{through}");
+    assert!(through.to_string().contains("leave nothing"), "{through}");
 
     let seat = Frame::new(Point::new(10.0, 5.0, 5.0), Direction::Z, Direction::X, T).unwrap();
     let post = make_cylinder(&mut model, seat, 2.0, 3.0, T).unwrap().shape;

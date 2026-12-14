@@ -15,6 +15,7 @@ mod freeform;
 pub mod loft;
 pub mod middle;
 pub mod open_chain;
+mod past;
 mod prism_until;
 pub mod project;
 pub mod shape;

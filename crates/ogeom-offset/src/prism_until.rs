@@ -544,7 +544,11 @@ fn point_of(model: &Model, vertex: &Shape) -> OgeomResult<Point> {
 }
 
 /// A face's surface, placed.
-fn placed_surface(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<SurfaceGeometry> {
+pub(crate) fn placed_surface(
+    model: &Model,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<SurfaceGeometry> {
     use ogeom_geom::Transformable as _;
     let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
         ogeom_bail!(Construction, "a face node holds no face data");
