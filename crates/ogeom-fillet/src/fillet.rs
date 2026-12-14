@@ -73,6 +73,7 @@ fn refused_as_checked(
     solid: &Shape,
     edges: &[Shape],
     radii: &[f64],
+    overflow: Overflow,
     tol: Tolerances,
 ) -> OgeomResult<()> {
     if let [edge] = edges {
@@ -99,8 +100,78 @@ fn refused_as_checked(
     if let Err(blocked) = fits {
         if matches!(blocked.error, OgeomError::Construction(_)) {
             far_edge_at_convex(model, solid, &edges, &radii, tol)?;
+            failing_alone(model, solid, &edges, &radii, &blocked, overflow, tol)?;
         }
         return Err(blocked.error);
+    }
+    Ok(())
+}
+
+/// The refusal for a request whose check blames an edge that is refused
+/// when asked alone, by name and in other words than the request's (not
+/// the generic refusal of a round no route builds). That edge's own
+/// refusal says why its band does not hold, where the request's words name
+/// only its setback across a face.
+///
+/// The edge is asked alone as the request is built: [`rounds`] on a copy
+/// of the model, at the `overflow` the request is built with and the
+/// setback corner (both entries that reach here build with that corner;
+/// rolling corners go elsewhere). Dropping seams first changes nothing for
+/// it: an edge the check reads has a corner of its own, which keeps it
+/// asked alone as well. The check blames at most two edges (one band that
+/// does not fit, or two bands that overlap), so this is at most two
+/// builds, and only once the check has failed; none while a search probes
+/// builds ([`probing`]).
+/// A build failing other than by a refusal or a cancel leaves the
+/// request's own refusal.
+///
+/// # Errors
+///
+/// The refusal, or [`OgeomError::Cancelled`].
+fn failing_alone(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    radii: &[f64],
+    blocked: &crate::support::Blamed,
+    overflow: Overflow,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    if PROBING.with(core::cell::Cell::get) {
+        return Ok(());
+    }
+    let OgeomError::Construction(request) = &blocked.error else {
+        return Ok(());
+    };
+    let generic = declined().to_string();
+    for &i in &blocked.edges {
+        let (Some(edge), Some(radius)) = (edges.get(i), radii.get(i)) else {
+            continue;
+        };
+        let mut scratch = model.clone();
+        let alone = probing(|| {
+            rounds(
+                &mut scratch,
+                solid,
+                std::slice::from_ref(edge),
+                *radius,
+                overflow,
+                tol,
+            )
+        });
+        match alone {
+            Err(OgeomError::Construction(why))
+                if why.to_string() != request.to_string()
+                    && OgeomError::Construction(why.clone()).to_string() != generic =>
+            {
+                ogeom_bail!(
+                    Construction,
+                    "an edge of the request is refused when asked alone: {why}"
+                );
+            }
+            Err(OgeomError::Cancelled) => return Err(OgeomError::Cancelled),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -672,7 +743,7 @@ pub(crate) fn rounds(
     if let Some(built) = before_trim_through(model, solid, edges, radius, overflow, tol)? {
         return Ok(built);
     }
-    let built = rounded_as_today(model, solid, edges, radius, tol);
+    let built = rounded_as_today(model, solid, edges, radius, overflow, tol);
     trimmed_through(model, solid, &asked, built, overflow, tol)
 }
 
@@ -892,6 +963,7 @@ fn rounded_as_today(
     solid: &Shape,
     edges: &[Shape],
     radius: f64,
+    overflow: Overflow,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     let asked: Vec<(Shape, f64)> = edges.iter().map(|e| (e.clone(), radius)).collect();
@@ -899,7 +971,7 @@ fn rounded_as_today(
         return Ok(built);
     }
     let radii = vec![radius; edges.len()];
-    refused_as_checked(model, solid, edges, &radii, tol)?;
+    refused_as_checked(model, solid, edges, &radii, overflow, tol)?;
     // Concave rounds the engine declines on the solid's side are the
     // void's convex rounds, which it may build.
     if let Some(built) = crate::engine::void_side_rounds(model, solid, &asked, tol)? {
@@ -1075,7 +1147,7 @@ pub(crate) fn rounds_with(
     if let Some(built) = rounds_by_engine(model, solid, edges, tol)? {
         return Ok(built);
     }
-    refused_as_checked(model, solid, &shapes, &radii, tol)?;
+    refused_as_checked(model, solid, &shapes, &radii, Overflow::default(), tol)?;
     refused_as_declined(model, solid, &shapes, &radii, tol)?;
     Err(declined())
 }

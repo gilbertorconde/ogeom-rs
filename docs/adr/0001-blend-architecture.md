@@ -632,8 +632,15 @@ replaced #1003's refusal):
   (`request_fits` through `fillet_edges`, the ball on its two faces through
   `fillet_edge`). One failing is refused in that check's own words, or,
   where the ball rests on a narrow face's far edge, in the words the
-  engine's reading of that run gives for why it does not hold; one passing
-  is refused as a round the engine does not build. With M6 there is no
+  engine's reading of that run gives for why it does not hold. Where the
+  check of a request of two edges or more blames an edge, that edge is
+  built alone on a copy, at the overflow and corner the request is built
+  with (#1237). If that build is refused by name, in words other than the
+  request's and other than the generic refusal of a round no route
+  builds, the request is refused in the edge's words: they say why its
+  band does not hold, where the request's words name only its setback
+  across a face. One passing is refused as a round the engine does not
+  build. With M6 there is no
   other construction to hand it to. A request of two edges or more that
   passes and that no route builds is first read for why (#1237): where a
   convex and a concave round of it meet at a vertex of three edges, the
