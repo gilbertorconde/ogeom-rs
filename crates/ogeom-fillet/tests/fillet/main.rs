@@ -39,6 +39,7 @@ mod chamfer_sphere_rim;
 mod chamfer_torus_groove;
 mod chamfer_torus_rim;
 mod checked_overflow;
+mod closed_contact_stretch;
 mod closed_edge_fillets;
 mod compound_blend;
 mod concave;
