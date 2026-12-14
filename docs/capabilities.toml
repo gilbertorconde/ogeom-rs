@@ -3802,6 +3802,59 @@ tests = [
 ]
 
 [[capability]]
+id = "io.3mf-document"
+title = "A document written as 3MF, each placed solid an object with its solid's and faces' colours; a 3MF package read into a document, each part object rebuilt as a solid with its faces' colours"
+crate = "ogeom-io"
+verdict = "partial"
+restriction = """Writing meshes each solid of each placed part where its
+occurrence places it (a part placed twice is written twice, not as one
+object and two items), names the object after the solid, else the
+occurrence's path, writes the colour the occurrence shows as a base
+material, and, where a face shows another, every triangle's face colour
+as a colour group, the materials extension then required; a triangle
+with no colour is light grey, and a solid with no colour takes that grey
+as a default named `ogeom:uncoloured`, which reads back as none. Faces
+that bound no solid go to one surface object of the part. Reading
+(feature `threemf-document`, on by default in `ogeom`) rebuilds each part
+object by the fill rule: each piece of each part volume rebuilt on its
+own, its regions kept apart by triangle colour; pieces wound inward cut
+from the one outward piece of their volume whose box holds them, and the
+object dropped where no single one does; overlapping pieces fused;
+negative volumes cut from what they overlap; modifiers and support
+volumes left out with a warning; pieces that do not close, and surface
+objects, kept as shells. A rebuilt face takes the colour nine in ten of
+up to 64 points sampled in it find on their nearest source triangle.
+Objects whose coordinates are not finite numbers are dropped, named. A
+model requiring an extension other than materials and production, a
+resource id defined twice, a part name held twice, a build placing more
+than a million meshes or fifty million triangles, and a package past the
+default limits are refused, named. Textures are not carried to faces."""
+symbols = [
+    "ogeom_io::write_3mf_document", "ogeom_io::read_3mf_document",
+    "ogeom_io::ThreeMfDocumentImport",
+]
+tests = [
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_coloured_box_writes_one_base_material_its_object_names",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_face_coloured_apart_names_its_colour_from_its_triangles_only",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_part_placed_twice_writes_two_objects_each_where_and_as_placed",
+    "crates/ogeom-io/tests/io/threemf_document.rs::written_packages_keep_the_core_rules",
+    "crates/ogeom-io/tests/io/threemf_document.rs::each_face_keeps_its_colour_through_a_round_trip",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_modifier_is_dropped_and_an_open_mesh_is_kept_as_a_shell",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_part_with_no_colour_but_a_face_reads_back_with_none",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_sheet_beside_a_solid_is_written_as_a_surface",
+    "crates/ogeom-io/src/threemf_document.rs::triangle_colours_with_no_object_default_read_per_face",
+    "crates/ogeom-io/src/threemf_document.rs::a_small_face_coloured_apart_on_a_plane_stays_its_own",
+    "crates/ogeom-io/src/threemf_document.rs::a_modifier_volume_is_left_out_and_said_so_once",
+    "crates/ogeom-io/src/threemf_document.rs::a_box_inside_another_both_outward_is_material",
+    "crates/ogeom-io/src/threemf_document.rs::a_box_inside_another_wound_inward_is_a_cavity",
+    "crates/ogeom-io/src/threemf_document.rs::components_fanning_out_past_the_bytes_are_refused",
+    "crates/ogeom-io/src/threemf_document.rs::an_unknown_required_extension_is_refused_by_name",
+    "crates/ogeom-io/src/threemf_document.rs::an_object_with_a_coordinate_not_a_number_is_dropped_alone",
+    "crates/ogeom-io/src/threemf_document.rs::a_resource_id_defined_twice_is_refused",
+    "crates/ogeom-io/src/threemf_document.rs::a_colour_named_past_its_group_reads_as_none_with_a_warning",
+]
+
+[[capability]]
 id = "doc.colour-values"
 title = "Colour values and their names"
 crate = "ogeom-doc"

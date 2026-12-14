@@ -42,6 +42,7 @@ mod ply;
 pub mod step;
 pub mod stl;
 pub mod threemf;
+mod threemf_document;
 pub mod vrml;
 pub(crate) mod xml;
 
@@ -58,7 +59,12 @@ pub use mesh_formats::{
 pub use step::{StepImport, StepReport, UntrimmedFace, WarningSummary, read_step, write_step};
 pub use stl::{Encoding, StlMesh, read, read_with_quantum, write};
 pub use threemf::{
-    ObjectRole, ObjectType, ThreeMfImport, ThreeMfObject, ThreeMfTexture, ThreeMfVolume, TileStyle,
-    read_3mf, write_3mf,
+    ObjectRole, ObjectType, ThreeMfImport, ThreeMfLimits, ThreeMfObject, ThreeMfTexture,
+    ThreeMfVolume, TileStyle, read_3mf, read_3mf_within, write_3mf,
 };
+pub use threemf_document::{
+    ThreeMfDocumentExport, write_3mf_document, write_3mf_document_reported,
+};
+#[cfg(feature = "threemf-document")]
+pub use threemf_document::{ThreeMfDocumentImport, read_3mf_document, read_3mf_document_within};
 pub use vrml::read_vrml;
