@@ -8,4 +8,3 @@
     - a magnitude other than one (the guides set the speed);
     - curvature through guides;
     - guide speeds so far apart that the blended speed cannot be shown to stay above a millionth of its largest.
-  - The tangent loft's fold proof, with or without guides, now reads its skin at points inside each patch. A patch side that is a knot where the skin is only continuous no longer contributes the next piece's derivative. The proof stays exact for any distinct points.

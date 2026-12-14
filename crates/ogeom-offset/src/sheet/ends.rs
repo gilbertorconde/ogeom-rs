@@ -22,6 +22,7 @@ use ogeom_mesh::Deflection;
 use ogeom_topo::{Model, NodeData, Orientation, Shape, ShapeType, explore_unique};
 
 use super::clear::{self, Meeting};
+use super::fold::{self, Verdict};
 use super::hold::{self, Field, Hold};
 use super::{
     Net, Placements, Section, combined, interpolated, inverted, make_loft_surface,
@@ -617,21 +618,6 @@ struct Skin<'a> {
     u: &'a KnotVector,
     v: &'a KnotVector,
     net: &'a [Vec<Weighted<Point>>],
-}
-
-impl Skin<'_> {
-    /// The skin's weight at `(u, v)`.
-    fn weight(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<f64> {
-        let (su, sv) = (self.u.span(u, tol)?, self.v.span(v, tol)?);
-        let (p, q) = (self.u.degree(), self.v.degree());
-        let mut w = 0.0;
-        for (bv, j) in self.v.basis(sv, v).iter().zip(sv - q..=sv) {
-            for (bu, i) in self.u.basis(su, u).iter().zip(su - p..=su) {
-                w += bu * bv * self.net[j][i].weight;
-            }
-        }
-        Ok(w)
-    }
 }
 
 /// Which way [`runs_forward`] reads a skin: along its sections, where a
@@ -1453,19 +1439,16 @@ fn run_in_net(
 /// across instead: a run-in running back against the way the rigid sweep
 /// runs.
 ///
-/// The check is a proof, not a sampling. With `S` the skin, `F` the free
-/// skin and `w`, `f` their weights, `w^2 f^2 (S_x . F_x)` is a polynomial
-/// on each patch between the two skins' knots, of degree at most `4p - 2`
-/// along (`4p` for the derivative across) and `2(q_S + q_F)` across. It
-/// is read at that many points each way, inside the patch, and restated
-/// in Bernstein form;
-/// every coefficient positive beyond what rounding can move it
-/// ([`ROUNDING`]) proves the skin runs forward over the patch, a value at
-/// a read point not positive is a fold, refused by name, and a patch with
-/// neither is quartered and read again,
-/// [`FOLD_DEPTH`] times at most before the skin is refused as one that
-/// cannot be shown not to fold. Across, zero within what rounding can
-/// move a coefficient passes, for a run-in leaving square to the spine.
+/// The check is a proof, not a sampling ([`fold::read`]): `S_x . F_x`,
+/// with `S` the skin and `F` the free skin, has the sign of a polynomial
+/// on each Bezier patch between the two skins' knots, whose Bernstein
+/// coefficients are taken from the nets by knot insertion with every
+/// rounding bounded. Every coefficient positive beyond its bound proves
+/// the skin runs forward over the patch, a corner shown not positive is
+/// a fold, refused by name, and a patch with neither is quartered and
+/// read again, [`FOLD_DEPTH`] times at most before the skin is refused as
+/// one that cannot be shown not to fold. Across, zero within its bound
+/// passes, for a run-in leaving square to the spine.
 fn runs_forward(
     skin: Skin<'_>,
     free: Skin<'_>,
@@ -1474,159 +1457,50 @@ fn runs_forward(
     op: &'static str,
     tol: Tolerances,
 ) -> OgeomResult<()> {
-    let distinct = |values: &[f64]| {
-        let mut out: Vec<f64> = values.to_vec();
-        out.dedup_by(|a, b| (*a - *b).abs() <= 0.0);
-        out
-    };
-    let us = distinct(skin.u.knots());
-    let mut vs = distinct(skin.v.knots());
-    vs.extend(distinct(free.v.knots()));
-    vs.sort_by(f64::total_cmp);
-    vs.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
-    let p = skin.u.degree();
-    let along = match fold {
-        Fold::Along => 4 * p.max(1) - 2,
-        Fold::Across => 4 * p.max(1),
-    };
-    let across = 2 * (skin.v.degree() + free.v.degree());
-    // Chebyshev points inside the patch, none on its sides: a side may
-    // be a knot where the skin is only continuous (a paced section's
-    // guide crossing), and a read there would take the next piece's
-    // derivative.
-    let nodes = |d: usize| -> Vec<f64> {
-        #[allow(clippy::cast_precision_loss)]
-        (0..=d)
-            .map(|k| {
-                let angle = core::f64::consts::PI * (2 * k + 1) as f64 / (2 * (d + 1)) as f64;
-                0.5 * (1.0 - angle.cos())
-            })
-            .collect()
-    };
-    let (nu, nv) = (nodes(along), nodes(across));
-    let to_bernstein = |at: &[f64]| -> OgeomResult<Vec<Vec<f64>>> {
-        let d = at.len() - 1;
-        let matrix = at
-            .iter()
-            .map(|&x| (0..=d).map(|j| bernstein(d, j, x)).collect())
-            .collect();
-        inverted(matrix)
-    };
-    let (mu, mv) = (to_bernstein(&nu)?, to_bernstein(&nv)?);
-    let reach = |m: &[Vec<f64>]| {
-        m.iter()
-            .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
-            .fold(0.0, f64::max)
-    };
-    let margin = ROUNDING * reach(&mu) * reach(&mv);
-    // The product and its size, `w^2 f^2 |S_x| |F_x|`, against which
-    // rounding is read.
-    let value = |u: f64, v: f64| -> OgeomResult<(f64, f64)> {
-        let pick = |d: (Vector, Vector)| match fold {
-            Fold::Along => d.0,
-            Fold::Across => d.1,
-        };
-        let a = pick(skin.surface.d1_at(u, v, tol)?);
-        let b = pick(free.surface.d1_at(u, v, tol)?);
-        let (ws, wf) = (skin.weight(u, v, tol)?, free.weight(u, v, tol)?);
-        let k = ws * ws * wf * wf;
-        Ok((k * a.dot(b), k * a.magnitude() * b.magnitude()))
-    };
-    // Along, an edge collapsed to a point is a fold, so zero is refused
-    // and a coefficient must clear rounding to certify. Across, a run-in
-    // may leave square to the spine (a flare in the profile's plane), its
-    // product zero along that row: zero within rounding passes there.
-    let floor = match fold {
-        Fold::Along => margin,
-        Fold::Across => -margin,
-    };
-    let mut patches: Vec<Patch> = Vec::new();
-    for pu in us.windows(2) {
-        for pv in vs.windows(2) {
-            if pu[1] > pu[0] && pv[1] > pv[0] {
-                patches.push(((pu[0], pu[1]), (pv[0], pv[1]), 0));
-            }
+    fn sheet(s: Skin<'_>) -> fold::Sheet<'_> {
+        fold::Sheet {
+            u: s.u,
+            v: s.v,
+            net: s.net,
         }
     }
-    while let Some(((u0, u1), (v0, v1), depth)) = patches.pop() {
-        let mut read = vec![vec![0.0; nv.len()]; nu.len()];
-        let mut size: f64 = 0.0;
-        for (k, x) in nu.iter().enumerate() {
-            for (l, y) in nv.iter().enumerate() {
-                let (u, v) = (u0 + (u1 - u0) * x, v0 + (v1 - v0) * y);
-                let (g, scale) = value(u, v)?;
-                if g <= floor.min(0.0) * scale {
-                    let at = skin.surface.point_at(u, v, tol)?;
-                    match fold {
-                        Fold::Along => ogeom_bail!(
-                            Construction,
-                            "the {op}'s wall on section edge {edge}, leaning in to its end \
-                             condition, runs backwards across itself at {at:?}: its edge \
-                             collapses as the walls beside it lean in over it; lower the \
-                             magnitude or lengthen the edge"
-                        ),
-                        Fold::Across => ogeom_bail!(
-                            Construction,
-                            "the {op}'s wall on profile edge {edge} runs back against its spine \
-                             at {at:?}: its end condition points against the way the {op} runs, \
-                             so the run-in folds back over itself; turn the condition or lower \
-                             its magnitude"
-                        ),
-                    }
-                }
-                read[k][l] = g;
-                size = size.max(scale);
+    let across = matches!(fold, Fold::Across);
+    match fold::read(sheet(skin), sheet(free), across, FOLD_DEPTH)? {
+        Verdict::Forward => Ok(()),
+        Verdict::Fold(u, v) => {
+            let at = skin.surface.point_at(u, v, tol)?;
+            match fold {
+                Fold::Along => ogeom_bail!(
+                    Construction,
+                    "the {op}'s wall on section edge {edge}, leaning in to its end \
+                     condition, runs backwards across itself at {at:?}: its edge \
+                     collapses as the walls beside it lean in over it; lower the \
+                     magnitude or lengthen the edge"
+                ),
+                Fold::Across => ogeom_bail!(
+                    Construction,
+                    "the {op}'s wall on profile edge {edge} runs back against its spine \
+                     at {at:?}: its end condition points against the way the {op} runs, \
+                     so the run-in folds back over itself; turn the condition or lower \
+                     its magnitude"
+                ),
             }
         }
-        // The Bernstein coefficients: the inverse collocation each way.
-        let mut certified = true;
-        'rows: for along in &mu {
-            for across in &mv {
-                let mut c = 0.0;
-                for (k, row) in read.iter().enumerate() {
-                    for (l, g) in row.iter().enumerate() {
-                        c += along[k] * across[l] * g;
-                    }
-                }
-                if c <= floor * size {
-                    certified = false;
-                    break 'rows;
-                }
-            }
-        }
-        if certified {
-            continue;
-        }
-        if depth == FOLD_DEPTH {
-            ogeom_bail!(
-                Construction,
-                "the {op}'s wall on section edge {edge}, leaning in to its end condition, \
-                 cannot be shown not to fold near {:?}: its slices come within rounding of \
-                 running backwards",
-                skin.surface
-                    .point_at(0.5 * (u0 + u1), 0.5 * (v0 + v1), tol)?
-            );
-        }
-        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-        for su in [(u0, um), (um, u1)] {
-            for sv in [(v0, vm), (vm, v1)] {
-                patches.push((su, sv, depth + 1));
-            }
-        }
+        Verdict::Unproven(u, v) => ogeom_bail!(
+            Construction,
+            "the {op}'s wall on section edge {edge}, leaning in to its end condition, \
+             cannot be shown not to fold near {:?}: its slices come within rounding of \
+             running backwards",
+            skin.surface.point_at(u, v, tol)?
+        ),
     }
-    Ok(())
 }
 
-/// The relative error allowed each value [`runs_forward`] reads, against
-/// the size of the product it is (`w^2 f^2 |S_u| |F_u|`): some fifty
-/// roundings. A Bernstein coefficient must clear it times the inverse
-/// collocation's largest row sums each way, the most that error can move
-/// a coefficient.
+/// The relative error [`crease`] allows each value it reads, against the
+/// size of the quantity read: some fifty roundings. A Bernstein
+/// coefficient must clear ten times it times the inverse collocation's
+/// largest row sum.
 const ROUNDING: f64 = 1e-14;
-
-/// A patch [`runs_forward`] reads: its `u` and `v` ranges and how many
-/// times it has been quartered.
-type Patch = ((f64, f64), (f64, f64), usize);
 
 /// A section edge's exact curve, placed, with its range.
 type Exact = (Curve, (f64, f64));

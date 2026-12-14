@@ -49,6 +49,7 @@ use crate::sweep::{PipeLaw, SpineStation, law_normals, spine_curve_of, station_f
 
 mod clear;
 mod ends;
+mod fold;
 mod guided;
 mod hold;
 

@@ -502,8 +502,10 @@ fn guides_through_three_circles_hold_the_skin_square_at_both_ends() {
         let turn = worst_turn(&slopes(&skins[0], at_end), |_| Vector::new(0.0, 0.0, 1.0));
         assert!(turn <= 1e-9, "the skin leans {turn:.3e} off the normal");
     }
-    // The middle circle lies on the skin, read by projection to within
-    // what the guided loft without conditions holds it to (2e-9 here).
+    // The skin passes through every section exactly by construction, so
+    // the middle circle is off it only by the projection that reads it,
+    // whose seed is within a hundredth of the confusion (1e-9) of the
+    // nearest point: ten times that leaves its Newton polish room.
     let middle: Vec<Point> = (0..48)
         .map(|i| {
             let a = f64::from(i) * PI / 24.0;
@@ -658,11 +660,12 @@ fn level_face(model: &Model, shape: &Shape, z: f64) -> Shape {
 }
 
 #[test]
-fn guides_leaning_a_holes_walls_in_over_each_other_are_refused_by_name() {
+fn guides_leaning_a_holes_walls_in_over_each_other_are_refused_by_the_fold_proof() {
     // A plate's square hole over [0.5, 1.5]^2, its top at z = 0: tangent
     // to the plate the walls leave the rim inwards. Guides through the
     // hole's corners run level far past its middle before rising to a
-    // small square above, so the walls lean in over one another.
+    // small square above, so the walls lean in over one another and
+    // the proof that each wall runs the way the free skin's does fails.
     let mut model = Model::new();
     let outline = [
         Point::new(-2.0, -2.0, -1.0),
@@ -717,10 +720,5 @@ fn guides_leaning_a_holes_walls_in_over_each_other_are_refused_by_name() {
     )
     .unwrap_err()
     .to_string();
-    assert!(
-        refused.contains("runs backwards across itself")
-            || refused.contains("passes through itself")
-            || refused.contains("cannot be shown not to"),
-        "{refused}"
-    );
+    assert!(refused.contains("cannot be shown not to fold"), "{refused}");
 }
