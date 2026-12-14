@@ -38,9 +38,11 @@ use super::{
     Built, DOUBLED_BACK, Leg, LegKind, fuse_in_order, realized_profile_wound, spine_curve_of,
 };
 
-/// The pipe of the disc `profile` down the open spine of `legs`, its sharp
-/// corners turning in the planes of the arcs beside them. `None` where the
-/// profile is not a disc centred on the spine's start, the spine closes, a
+/// The pipe of the disc `profile` down the spine of `legs`, its sharp
+/// corners turning in the planes of the arcs beside them. Round a spine
+/// that closes on itself the corner where it closes is one more such
+/// corner: a disc comes back onto itself however the corners turn it.
+/// `None` where the profile is not a disc centred on the spine's start, a
 /// corner turns an arc out of its plane or all but doubles back, the disc
 /// is as wide as an arc bends, or a rim point inside a turn finds no
 /// crossing, or finds it past the middle of a leg.
@@ -58,9 +60,7 @@ pub(super) fn mitred_arcs(
         return Ok(None);
     };
     let end_of = |leg: &Leg| leg.motion.apply(leg.start);
-    if first.start.distance(end_of(last)) <= tol.confusion() * 100.0 {
-        return Ok(None);
-    }
+    let ring = first.start.distance(end_of(last)) <= tol.confusion() * 10.0;
     let unit = |v: Vector| v / v.magnitude();
     // Each arc's centre, radius and angle.
     let arc_of = |leg: &Leg| match leg.along {
@@ -88,8 +88,12 @@ pub(super) fn mitred_arcs(
         axis: Vector,
         angle: f64,
     }
-    let mut corners: Vec<Option<Corner>> = Vec::with_capacity(legs.len() - 1);
-    for pair in legs.windows(2) {
+    // Round a ring, the last corner is where the last leg runs into the
+    // first.
+    let count = if ring { legs.len() } else { legs.len() - 1 };
+    let mut corners: Vec<Option<Corner>> = Vec::with_capacity(count);
+    for i in 0..count {
+        let pair = [&legs[i], &legs[(i + 1) % legs.len()]];
         let (d, n) = (unit(pair[0].heading.1), unit(pair[1].heading.0));
         let turn = d.cross(n);
         if turn.magnitude() <= tol.angular() && d.dot(n) > 0.0 {
@@ -100,7 +104,7 @@ pub(super) fn mitred_arcs(
             return Ok(None);
         }
         let up = unit(turn);
-        let arcs = [&pair[0], &pair[1]].map(arc_of);
+        let arcs = pair.map(arc_of);
         if arcs
             .iter()
             .flatten()
@@ -130,7 +134,7 @@ pub(super) fn mitred_arcs(
         };
         // Each leg's share the crossing takes, at most half of it, as the
         // general sweep asks.
-        for (leg, heading) in [(&pair[0], -d), (&pair[1], n)] {
+        for (leg, heading) in [(pair[0], -d), (pair[1], n)] {
             let depth = (crossing - at).dot(heading);
             if depth < 0.0 {
                 return Ok(None);
