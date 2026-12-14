@@ -2561,6 +2561,7 @@ tests = [
     "crates/ogeom-offset/tests/offset/shell_past_rounds.rs",
     "crates/ogeom-offset/tests/offset/cut_torus.rs",
     "crates/ogeom/tests/facade/shell_varying.rs",
+    "crates/ogeom/tests/facade/face_past_neighbour.rs",
 ]
 
 [[capability]]
