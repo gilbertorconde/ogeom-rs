@@ -1303,9 +1303,10 @@ fn removing_a_cross_hole_across_a_balls_seam_restores_the_ball() {
 /// A hole across the drum's seam at its bottom rim: the wound also takes a
 /// notch out of the bottom disc, so the wall's rim runs end on the bottom
 /// circle as well as on the seam. That is no rim closed over the seam: the
-/// removal goes to the band and extension paths, which refuse it by name.
+/// extension closes the bottom circle across the notch, cut where the seam
+/// reaches it, and the drum comes back exactly.
 #[test]
-fn a_hole_across_a_drums_seam_at_its_rim_is_refused_by_name() {
+fn removing_a_hole_across_a_drums_seam_at_its_rim_restores_it() {
     let mut model = Model::new();
     let drum = ogeom::algo::make_cylinder(&mut model, Frame::WORLD, 10.0, 40.0, T)
         .unwrap()
@@ -1320,10 +1321,196 @@ fn a_hole_across_a_drums_seam_at_its_rim_is_refused_by_name() {
         _ => false,
     });
     assert_eq!(hole.len(), 2, "the hole's wall and floor");
-    let err = ogeom::boolean::remove_faces(&mut model, &drilled, &hole, T).unwrap_err();
+    removing_restores_the_shaft(&mut model, &drilled, &hole);
+}
+
+/// A shaft of radius 10 and height 40 with a 5 x 5 keyway cut along it
+/// from `z0` to `z1`, its middle at angle `at` from the x axis, where the
+/// wall's seam stands.
+fn keyed_shaft(model: &mut Model, at: f64, z: (f64, f64)) -> Shape {
+    let shaft = ogeom::algo::make_cylinder(model, Frame::WORLD, 10.0, 40.0, T)
+        .unwrap()
+        .shape;
+    let (c, s) = (at.cos(), at.sin());
+    let frame = Frame::new(
+        Point::new(7.0 * c - 2.5 * s, 7.0 * s + 2.5 * c, z.0),
+        Direction::Z,
+        Direction::new(Vector::new(s, -c, 0.0), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let key = ogeom::algo::make_box(model, frame, (5.0, 5.0, z.1 - z.0), T)
+        .unwrap()
+        .shape;
+    ogeom::boolean::cut(model, &shaft, &key, T).unwrap().shape
+}
+
+/// The keyway's own faces: every face of `keyed` off the shaft's wall and
+/// its two ends.
+fn keyway_faces(model: &Model, keyed: &Shape) -> Vec<Shape> {
+    faces_where(model, keyed, |s| match s {
+        SurfaceGeometry::Cylinder(c) => (c.cylinder().radius() - 10.0).abs() > 1e-9,
+        SurfaceGeometry::Plane(p) => {
+            let z = p.plane().frame().origin().z;
+            p.plane().normal().vector().z.abs() < 0.5 || (z.abs() > 1e-9 && (z - 40.0).abs() > 1e-9)
+        }
+        _ => true,
+    })
+}
+
+/// A keyway at angle `at` from `z.0` to `z.1` removed: the shaft back,
+/// valid, drawing closed, a wall and two ends, the wall seamed by one edge,
+/// and 4000 pi as its volume within 1e-12 relative.
+fn removing_a_keyway_restores_the_shaft(at: f64, z: (f64, f64), named: usize) {
+    let mut model = Model::new();
+    let keyed = keyed_shaft(&mut model, at, z);
+    let feature = keyway_faces(&model, &keyed);
+    assert_eq!(feature.len(), named, "the keyway's own faces");
+    removing_restores_the_shaft(&mut model, &keyed, &feature);
+}
+
+/// The feature cut from the shaft of radius 10 and height 40, its faces
+/// removed: the shaft back, valid, drawing closed, a wall and two ends,
+/// the wall seamed by one edge, and 4000 pi as its volume within 1e-12
+/// relative.
+fn removing_restores_the_shaft(model: &mut Model, keyed: &Shape, feature: &[Shape]) {
+    use core::f64::consts::PI;
+    let healed = ogeom::boolean::remove_faces(model, keyed, feature, T)
+        .unwrap()
+        .shape;
+    let diagnosis = ogeom::algo::check(model, &healed, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    assert_eq!(walks::edges_walked_one_way(model, &healed), 0);
+    let mesh = ogeom::mesh::triangulate(model, &healed, Deflection::default(), T).unwrap();
+    assert!(mesh.is_closed(), "the shaft draws closed");
+    let faces = explore_unique(model, &healed, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 3, "a wall and two ends");
+    let walls = faces_where(model, &healed, |s| {
+        matches!(s, SurfaceGeometry::Cylinder(_))
+    });
+    let [wall] = walls.as_slice() else {
+        panic!("one wall, not {}", walls.len());
+    };
+    let mut walked: Vec<Shape> = Vec::new();
+    for wire in model
+        .ordered_children_of(&wall.oriented(Orientation::Forward))
+        .unwrap()
+    {
+        walked.extend(model.ordered_children_of(&wire).unwrap());
+    }
+    let seams = walked
+        .iter()
+        .filter(|e| walked.iter().filter(|o| o.node() == e.node()).count() == 2)
+        .count();
+    assert_eq!(seams, 2, "one seam edge, walked up and down");
+    let want = PI * 100.0 * 40.0;
+    let measured = volume(model, &healed);
+    assert!(
+        (measured - want).abs() < want * 1e-12,
+        "the shaft, exactly: {measured} against {want}"
+    );
+}
+
+/// A keyway along the shaft's whole length, a quarter turn from the wall's
+/// seam: the wall meets itself across the slot and grows back over it as a
+/// band between its two rings, and each end's notch closes with the arc of
+/// its circle between the slot's sides.
+#[test]
+fn removing_a_keyway_along_a_whole_shaft_restores_it() {
+    removing_a_keyway_restores_the_shaft(core::f64::consts::FRAC_PI_2, (-1.0, 41.0), 3);
+}
+
+/// The same keyway over the wall's seam: the wall has no seam left, and the
+/// band grows back with one of its own.
+#[test]
+fn removing_a_keyway_along_a_whole_shaft_over_its_seam_restores_it() {
+    removing_a_keyway_restores_the_shaft(0.0, (-1.0, 41.0), 3);
+}
+
+/// A keyway open at the top end only, stopping 10 short of the bottom: its
+/// sides, floor and end. The wall's run is bridged by the top circle's arc
+/// across the slot, the same arc that closes the top's notch.
+#[test]
+fn removing_a_keyway_open_at_one_end_restores_the_shaft() {
+    removing_a_keyway_restores_the_shaft(core::f64::consts::FRAC_PI_2, (10.0, 41.0), 4);
+}
+
+/// The same, over the wall's seam.
+#[test]
+fn removing_a_keyway_open_at_one_end_over_the_seam_restores_the_shaft() {
+    removing_a_keyway_restores_the_shaft(0.0, (10.0, 41.0), 4);
+}
+
+/// A keyway along the whole shaft with a hole drilled into the wall
+/// elsewhere, the keyway alone removed: the wall to grow back as a band
+/// holds the hole's rim as a second wire, which the band is not built
+/// with, and the removal is refused by name.
+#[test]
+fn a_whole_keyway_beside_a_hole_in_the_wall_is_refused_by_name() {
+    let mut model = Model::new();
+    let keyed = keyed_shaft(&mut model, core::f64::consts::FRAC_PI_2, (-1.0, 41.0));
+    let feature = keyway_faces(&model, &keyed);
+    let at = Frame::new(
+        Point::new(0.0, -5.0, 20.0),
+        Direction::new(Vector::new(0.0, -1.0, 0.0), T).unwrap(),
+        Direction::X,
+        T,
+    )
+    .unwrap();
+    let drill = ogeom::algo::make_cylinder(&mut model, at, 2.0, 10.0, T)
+        .unwrap()
+        .shape;
+    let drilled = ogeom::boolean::cut(&mut model, &keyed, &drill, T)
+        .unwrap()
+        .shape;
+    let mut kept = Vec::new();
+    for face in keyway_faces(&model, &drilled) {
+        let bounds = ogeom::algo::shape_bounds(&model, &face, T).unwrap();
+        if bounds.high().unwrap().y > 0.0 {
+            kept.push(face);
+        }
+    }
+    assert_eq!(kept.len(), feature.len(), "the keyway's faces");
+    let err = ogeom::boolean::remove_faces(&mut model, &drilled, &kept, T).unwrap_err();
     assert!(
         err.to_string()
-            .contains("do not reach across the wound's rim"),
+            .contains("cut right across holds 1 more wires"),
         "{err}"
     );
+}
+
+/// A keyway along the whole shaft at 45 degrees from the wall's seam.
+#[test]
+fn removing_a_keyway_along_a_whole_shaft_at_an_angle_restores_it() {
+    removing_a_keyway_restores_the_shaft(core::f64::consts::FRAC_PI_4, (-1.0, 41.0), 3);
+}
+
+/// A screwdriver slot 3 wide and 4 deep right across the shaft's top end,
+/// along y and then along x, over the wall's seam: the top comes back as
+/// one disc through both halves' arcs and the two recovered across the
+/// slot, the wall's two notches bridged by those arcs, and the seam run on
+/// to the cut where it reaches one of them.
+#[test]
+fn removing_a_slot_across_a_shafts_end_restores_it() {
+    for along_x in [false, true] {
+        let mut model = Model::new();
+        let shaft = ogeom::algo::make_cylinder(&mut model, Frame::WORLD, 10.0, 40.0, T)
+            .unwrap()
+            .shape;
+        let (at, size) = if along_x {
+            (Point::new(-11.0, -1.5, 36.0), (22.0, 3.0, 5.0))
+        } else {
+            (Point::new(-1.5, -11.0, 36.0), (3.0, 22.0, 5.0))
+        };
+        let frame = Frame::new(at, Direction::Z, Direction::X, T).unwrap();
+        let tool = ogeom::algo::make_box(&mut model, frame, size, T)
+            .unwrap()
+            .shape;
+        let slotted = ogeom::boolean::cut(&mut model, &shaft, &tool, T)
+            .unwrap()
+            .shape;
+        let feature = keyway_faces(&model, &slotted);
+        assert_eq!(feature.len(), 3, "the slot's own faces");
+        removing_restores_the_shaft(&mut model, &slotted, &feature);
+    }
 }
