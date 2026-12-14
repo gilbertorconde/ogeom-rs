@@ -1,0 +1,5 @@
+- **Added: a loft end can continue a face's curvature (G2) (#1741)**.
+  - `LoftContact::Curvature { face, magnitude }` is tangent to the face as `LoftContact::Tangent` is and also matches the face's normal curvature across the end section. `make_loft_surface_with_contacts` and `make_loft_solid_with_contacts` take it at either end or both.
+  - It is built only where the construction holds it exactly along the whole section: on a plane, on a cylinder or cone met along one circle about its axis, on a sphere met along one circle, and on a torus met along one circle about its axis. Any other face, any other section on those faces, a section edge cut to match the other sections (it keeps no exact curve), and a sweep surface with a curvature end are refused by name.
+  - A tangent end on a face with a pole, such as a sphere cut by a plane, no longer fails on the pole's edge.
+  - `LoftContact` is `#[non_exhaustive]`, so the new variant does not break code that matches on it.
