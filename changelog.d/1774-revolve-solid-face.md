@@ -1,0 +1,2 @@
+- **Fixed: a solid's side face can be revolved or extruded** (#1774).
+  - `make_revolution` and `make_prism` refused a face whose boundary holds one edge at two placements, such as a prism's side face, whose top edge is its bottom edge moved ("edge 1 ends where edge 2 does not begin"). Each vertex now sweeps its own rail at each place it stands, so the face turns or extrudes as a fresh face with the same boundary does, and each of its edges generates the wall it sweeps.
