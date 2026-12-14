@@ -7,6 +7,8 @@
 //! leg is a cylinder cut on planes through its axis's ends.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+use crate::walks;
+
 use ogeom::algo::{
     check, find_plane, make_edge, make_edge_between, make_face, make_polygon, make_vertex,
     make_wire, surface_properties, volume_properties,
@@ -330,16 +332,41 @@ enum Step {
 
 /// The wire `steps` draw.
 fn planar_path(model: &mut Model, steps: &[Step]) -> Shape {
+    drawn(model, steps, false)
+}
+
+/// The closed wire `steps` draw, back to the origin: its last edge ends on
+/// its first vertex.
+fn planar_ring(model: &mut Model, steps: &[Step]) -> Shape {
+    drawn(model, steps, true)
+}
+
+fn drawn(model: &mut Model, steps: &[Step], closed: bool) -> Shape {
+    let last_edge = steps
+        .iter()
+        .rposition(|s| !matches!(s, Step::Turn(_)))
+        .unwrap();
     let mut at = Point::ORIGIN;
     let mut heading = 0.0_f64;
     let mut from = make_vertex(model, at).shape;
+    let origin = from.clone();
     let mut edges = Vec::new();
-    for step in steps {
+    for (i, step) in steps.iter().enumerate() {
+        // The end vertex of the edge drawn to `to`: the origin's, closing
+        // the ring.
+        let end_at = |model: &mut Model, to: Point| {
+            if closed && i == last_edge {
+                assert!(to.distance(Point::ORIGIN) < 1e-9, "the ring closes");
+                origin.clone()
+            } else {
+                make_vertex(model, to).shape
+            }
+        };
         match *step {
             Step::Turn(angle) => heading += angle,
             Step::Line(length) => {
                 let to = at + Vector::new(heading.cos(), heading.sin(), 0.0) * length;
-                let end = make_vertex(model, to).shape;
+                let end = end_at(model, to);
                 let segment = LineCurve::segment(at, to, T).unwrap();
                 let range = segment.domain();
                 edges.push(
@@ -361,7 +388,7 @@ fn planar_path(model: &mut Model, steps: &[Step]) -> Shape {
                     Frame::new(centre, axis, Direction::new(at - centre, T).unwrap(), T).unwrap();
                 let arc = CircleCurve::new(Circle::new(frame, radius, T).unwrap());
                 let to = arc.point_at(angle.abs(), T).unwrap();
-                let end = make_vertex(model, to).shape;
+                let end = end_at(model, to);
                 edges.push(
                     make_edge_between(model, arc.into(), (0.0, angle.abs()), &from, &end, T)
                         .unwrap()
@@ -470,9 +497,12 @@ fn offset_length(steps: &[Step], rho: f64) -> f64 {
                 if inside <= 0.0 {
                     2.0 * inside.abs() * (turn.abs() / 2.0).tan()
                 } else {
+                    // Round a ring the corner where it closes has the last
+                    // leg before it and the first after it.
+                    let n = steps.len();
                     let (a, b) = crossing_inside(
-                        mirrored(steps[i - 1]),
-                        mirrored(steps[i + 1]),
+                        mirrored(steps[(i + n - 1) % n]),
+                        mirrored(steps[(i + 1) % n]),
                         turn.abs(),
                         inside,
                     );
@@ -1351,4 +1381,48 @@ fn correction_refuses_a_profile_it_cannot_turn_by_name() {
     let along = disc(&mut model, Point::ORIGIN, Direction::X, 0.5);
     let err = piped(&mut model, &along, &spine, PipeContact::Correction).unwrap_err();
     assert!(err.to_string().contains("quarter turn"), "{err}");
+}
+
+/// Closed paths of lines and arcs with sharp corners turning in the arcs'
+/// planes, the corner where each closes included: a D (a diameter and the
+/// half circle on it) and a teardrop (two lines tangent to a circle of
+/// radius 5 from a point 8 from its centre, where the path closes). The
+/// pipe is its cylinders and tori, mitred at every corner, and its volume
+/// the generators' (see [`generators_volume`]), the corner where the path
+/// closes counted as any other.
+#[test]
+fn a_pipe_round_a_closed_path_of_lines_and_arcs_with_corners_is_exact() {
+    use Step::{Arc, Line, Turn};
+    let r = 0.5;
+    let (radius, apex) = (5.0_f64, 8.0_f64);
+    let tangent = (apex * apex - radius * radius).sqrt();
+    let half = (radius / apex).asin();
+    let rings: [&[Step]; 2] = [
+        &[Line(20.0), Turn(PI / 2.0), Arc(10.0, PI), Turn(PI / 2.0)],
+        &[
+            Line(tangent),
+            Arc(radius, PI + 2.0 * half),
+            Line(tangent),
+            Turn(PI - 2.0 * half),
+        ],
+    ];
+    for steps in rings {
+        let mut model = Model::new();
+        let spine = planar_ring(&mut model, steps);
+        let pipe = make_pipe(&mut model, &spine, r, T)
+            .unwrap_or_else(|e| panic!("{steps:?}: {e}"))
+            .shape;
+        let found = check(&model, &pipe, T).unwrap();
+        assert!(found.is_valid(), "{steps:?}: {found}");
+        assert_eq!(walks::edges_walked_one_way(&model, &pipe), 0, "{steps:?}");
+        assert!(analytic_only(&model, &pipe), "{steps:?}");
+        let v = volume_properties(&model, &pipe, Deflection::default(), T)
+            .unwrap()
+            .mass;
+        let want = generators_volume(steps, r);
+        assert!(
+            (v - want).abs() < want * 1e-9,
+            "{steps:?}: {v} against {want}"
+        );
+    }
 }

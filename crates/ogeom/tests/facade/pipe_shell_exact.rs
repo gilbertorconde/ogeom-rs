@@ -9,9 +9,9 @@ use crate::walks;
 use ogeom::algo::{make_edge, make_face, make_polygon, make_wire, volume_properties};
 use ogeom::core::Tolerances;
 use ogeom::geom::{CircleCurve, Curve, Curve3d as _, LineCurve, PlaneSurface, SurfaceGeometry};
-use ogeom::math::{Circle, Direction, Frame, Plane, Point};
+use ogeom::math::{Circle, Direction, Frame, Plane, Point, Transform, Vector};
 use ogeom::mesh::Deflection;
-use ogeom::topo::{Model, NodeData, Shape, ShapeType, explore_unique};
+use ogeom::topo::{Location, Model, NodeData, Shape, ShapeType, explore_unique};
 
 const T: Tolerances = Tolerances::millimetres();
 
@@ -528,4 +528,262 @@ fn a_square_round_a_corner_between_curved_legs_walks_each_edge_once_each_way() {
     };
     let v = volume_properties(&model, &pipe, fine, T).unwrap().mass;
     assert!((v - want).abs() < want * 5e-3, "{v} against {want}");
+}
+
+/// Whether every face of `shape` stands on a plane or a drum.
+fn planes_and_drums_only(model: &Model, shape: &Shape) -> bool {
+    explore_unique(model, shape, ShapeType::Face)
+        .unwrap()
+        .iter()
+        .all(|f| {
+            let NodeData::Face(data) = model.node(f).unwrap().data() else {
+                return false;
+            };
+            matches!(
+                model.geometry().surface(data.surface),
+                Some(SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_))
+            )
+        })
+}
+
+/// Closed paths of straight legs, flat and skew: a rectangle, an
+/// equilateral triangle and a ring of six legs climbing round a cube,
+/// round each of which the least turns at the corners compose to no turn;
+/// and a skew pentagon round which they leave a turn of about 8 degrees
+/// about the first leg.
+fn closed_polylines() -> [(&'static str, Vec<Point>); 4] {
+    let h = 20.0 * 3.0_f64.sqrt() / 2.0;
+    [
+        (
+            "rectangle",
+            vec![
+                Point::ORIGIN,
+                Point::new(20.0, 0.0, 0.0),
+                Point::new(20.0, 10.0, 0.0),
+                Point::new(0.0, 10.0, 0.0),
+            ],
+        ),
+        (
+            "triangle",
+            vec![
+                Point::ORIGIN,
+                Point::new(20.0, 0.0, 0.0),
+                Point::new(10.0, h, 0.0),
+            ],
+        ),
+        (
+            "skew ring",
+            vec![
+                Point::ORIGIN,
+                Point::new(10.0, 0.0, 0.0),
+                Point::new(10.0, 10.0, 0.0),
+                Point::new(10.0, 10.0, 10.0),
+                Point::new(0.0, 10.0, 10.0),
+                Point::new(0.0, 0.0, 10.0),
+            ],
+        ),
+        (
+            "skew pentagon",
+            vec![
+                Point::ORIGIN,
+                Point::new(12.0, 0.0, 0.0),
+                Point::new(12.0, 10.0, 0.0),
+                Point::new(0.0, 10.0, 7.0),
+                Point::new(-3.0, 4.0, 9.0),
+            ],
+        ),
+    ]
+}
+
+fn ring_length(points: &[Point]) -> f64 {
+    (0..points.len())
+        .map(|i| points[i].distance(points[(i + 1) % points.len()]))
+        .sum()
+}
+
+/// The pipe shell of `profile` round the closed polyline `points`, checked
+/// valid and walked once each way.
+fn ring_pipe(model: &mut Model, name: &str, points: &[Point], profile: &Shape) -> Shape {
+    let spine = make_polygon(model, points, true, T).unwrap().shape;
+    let pipe = ogeom::offset::make_pipe_shell(model, profile, &spine, false, 1e-3, T)
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+        .shape;
+    let diagnosis = ogeom::algo::check(model, &pipe, T).unwrap();
+    assert!(diagnosis.is_valid(), "{name}: {:?}", diagnosis.problems);
+    assert_eq!(walks::edges_walked_one_way(model, &pipe), 0, "{name}");
+    pipe
+}
+
+/// The frame square to the first leg of `points` at its start.
+fn start_frame(points: &[Point]) -> Frame {
+    Frame::about(points[0], Direction::new(points[1] - points[0], T).unwrap())
+}
+
+/// An annulus of radii one and a half on `frame`.
+fn annulus(model: &mut Model, frame: Frame) -> Shape {
+    let ring = |model: &mut Model, radius: f64| {
+        let circle = CircleCurve::new(Circle::new(frame, radius, T).unwrap());
+        let edge = make_edge(model, circle.into(), (0.0, core::f64::consts::TAU), T)
+            .unwrap()
+            .shape;
+        make_wire(model, &[edge], T).unwrap().shape
+    };
+    let (outer, inner) = (ring(model, 1.0), ring(model, 0.5));
+    let plane = PlaneSurface::new(Plane::new(frame));
+    make_face(model, plane.into(), &[outer, inner.reversed()], T)
+        .unwrap()
+        .shape
+}
+
+/// `shape` placed by a translation through `by`.
+fn placed(model: &mut Model, shape: &Shape, by: Vector) -> Shape {
+    let datum = model.add_datum(Transform::translation(by));
+    shape.located(Location::of(datum))
+}
+
+/// A tube of radius one round a closed path of straight legs: every
+/// corner mitred, the one where the path closes too, so each leg's wall
+/// is a drum and the volume is pi r^2 times the path's length exactly.
+/// A disc comes back onto itself however the corners turn it, so this
+/// holds round the pentagon too.
+#[test]
+fn a_pipe_round_a_closed_polyline_is_mitred_exactly() {
+    for (name, points) in closed_polylines() {
+        let mut model = Model::new();
+        let spine = make_polygon(&mut model, &points, true, T).unwrap().shape;
+        let pipe = ogeom::offset::make_pipe(&mut model, &spine, 1.0, T)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .shape;
+        let diagnosis = ogeom::algo::check(&model, &pipe, T).unwrap();
+        assert!(diagnosis.is_valid(), "{name}: {:?}", diagnosis.problems);
+        assert_eq!(walks::edges_walked_one_way(&model, &pipe), 0, "{name}");
+        assert!(
+            planes_and_drums_only(&model, &pipe),
+            "{name}: a fitted wall"
+        );
+        let (v, exact) = measure(&model, &pipe);
+        let want = core::f64::consts::PI * ring_length(&points);
+        assert!(exact, "{name}: measured from a mesh");
+        assert!((v - want).abs() < want * 1e-9, "{name}: {v} against {want}");
+    }
+}
+
+/// A ring section, radii one and a half, round the same closed paths as a
+/// pipe shell, built where it stands and built elsewhere and placed onto
+/// the spine's start: mitred exactly at every corner, to pi (1 - 1/4)
+/// times the length.
+#[test]
+fn an_annulus_round_a_closed_polyline_is_mitred_exactly() {
+    for (name, points) in closed_polylines() {
+        for moved in [false, true] {
+            let mut model = Model::new();
+            let frame = start_frame(&points);
+            let profile = if moved {
+                let off = Vector::new(3.0, -2.0, 5.0);
+                let built = annulus(&mut model, Frame::about(points[0] + off, frame.z()));
+                placed(&mut model, &built, -off)
+            } else {
+                annulus(&mut model, frame)
+            };
+            let name = format!("{name}, placed {moved}");
+            let pipe = ring_pipe(&mut model, &name, &points, &profile);
+            assert!(
+                planes_and_drums_only(&model, &pipe),
+                "{name}: a fitted wall"
+            );
+            let (v, exact) = measure(&model, &pipe);
+            let want = core::f64::consts::PI * 0.75 * ring_length(&points);
+            assert!(exact, "{name}: measured from a mesh");
+            assert!((v - want).abs() < want * 1e-9, "{name}: {v} against {want}");
+        }
+    }
+}
+
+/// A square section round the closed paths whose corners turn it by
+/// nothing in total is mitred exactly: planes only, its area times the
+/// length. Round the pentagon it would come back turned, so it is not
+/// mitred shut there: the general sweep spreads the turn along the ring
+/// and its walls are fitted, not planes.
+#[test]
+fn a_square_round_a_closed_polyline_is_mitred_only_where_it_comes_home() {
+    for (name, points) in closed_polylines() {
+        let mut model = Model::new();
+        let frame = start_frame(&points);
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .map(|(x, y)| points[0] + frame.x().vector() * x + frame.y().vector() * y);
+        let wire = make_polygon(&mut model, &corners, true, T).unwrap().shape;
+        let plane = PlaneSurface::new(Plane::new(frame));
+        let profile = make_face(&mut model, plane.into(), &[wire], T)
+            .unwrap()
+            .shape;
+        let pipe = ring_pipe(&mut model, name, &points, &profile);
+        if name == "skew pentagon" {
+            assert!(!planes_only(&model, &pipe), "{name}: mitred shut turned");
+            continue;
+        }
+        assert!(planes_only(&model, &pipe), "{name}: a fitted wall");
+        let (v, exact) = measure(&model, &pipe);
+        let want = 4.0 * ring_length(&points);
+        assert!(exact, "{name}: measured from a mesh");
+        assert!((v - want).abs() < want * 1e-9, "{name}: {v} against {want}");
+    }
+}
+
+/// An annulus whose stored circles stand on the pentagon's start but which
+/// is placed off it, along its own plane: where it stands it is off
+/// centre, so a turn about the spine moves it and it is not mitred shut.
+#[test]
+fn an_annulus_placed_off_the_spine_is_not_mitred_shut() {
+    let (name, points) = closed_polylines()[3].clone();
+    let mut model = Model::new();
+    let frame = start_frame(&points);
+    let built = annulus(&mut model, frame);
+    let profile = placed(&mut model, &built, frame.x().vector() * 0.2);
+    let pipe = ring_pipe(&mut model, name, &points, &profile);
+    assert!(
+        !planes_and_drums_only(&model, &pipe),
+        "{name}: mitred shut off centre"
+    );
+}
+
+/// A ring drawn from the middle of a leg: the corner where it closes is
+/// straight on, and the leg it splits joins on the section there.
+#[test]
+fn a_pipe_round_a_ring_started_mid_leg_is_exact() {
+    let mut model = Model::new();
+    let points = [
+        Point::new(10.0, 0.0, 0.0),
+        Point::new(20.0, 0.0, 0.0),
+        Point::new(20.0, 10.0, 0.0),
+        Point::new(0.0, 10.0, 0.0),
+        Point::ORIGIN,
+    ];
+    let spine = make_polygon(&mut model, &points, true, T).unwrap().shape;
+    let pipe = ogeom::offset::make_pipe(&mut model, &spine, 1.0, T)
+        .unwrap()
+        .shape;
+    let diagnosis = ogeom::algo::check(&model, &pipe, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    assert_eq!(walks::edges_walked_one_way(&model, &pipe), 0);
+    assert!(planes_and_drums_only(&model, &pipe), "a fitted wall");
+    let (v, exact) = measure(&model, &pipe);
+    let want = core::f64::consts::PI * 60.0;
+    assert!(exact, "measured from a mesh");
+    assert!((v - want).abs() < want * 1e-9, "{v} against {want}");
+}
+
+/// A triangle drawn from its sharpest corner, which turns past the
+/// doubling-back limit (cosine -0.8) where the ring closes: refused by
+/// name, as the same corner is inside an open path.
+#[test]
+fn a_ring_doubling_back_where_it_closes_is_refused_by_name() {
+    let mut model = Model::new();
+    let points = [
+        Point::new(20.0, 0.0, 0.0),
+        Point::new(0.0, 15.0, 0.0),
+        Point::ORIGIN,
+    ];
+    let spine = make_polygon(&mut model, &points, true, T).unwrap().shape;
+    let err = ogeom::offset::make_pipe(&mut model, &spine, 1.0, T).unwrap_err();
+    assert!(err.to_string().contains("not swept exactly"), "{err}");
 }

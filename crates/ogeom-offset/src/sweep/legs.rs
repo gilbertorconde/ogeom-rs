@@ -98,10 +98,18 @@ pub(super) fn exact_legs(
     // exactly below, or a face turns corners in the planes of the arcs
     // beside them, a disc as its legs' union and any other face as its
     // walls; any other corner is mitred by the general path.
-    let cornered = legs.windows(2).any(|pair| {
-        let (x, y) = (pair[0].heading.1, pair[1].heading.0);
+    let sharp = |x: Vector, y: Vector| {
         x.cross(y).magnitude() > tol.angular() * x.magnitude() * y.magnitude() || x.dot(y) <= 0.0
-    });
+    };
+    // Round a ring, where the last leg runs into the first is a corner too.
+    let (first, last) = (&legs[0], &legs[legs.len() - 1]);
+    let closes_sharp = first.start.distance(last.motion.apply(last.start))
+        <= tol.confusion() * 10.0
+        && sharp(last.heading.1, first.heading.0);
+    let cornered = closes_sharp
+        || legs
+            .windows(2)
+            .any(|pair| sharp(pair[0].heading.1, pair[1].heading.0));
     if cornered {
         let lines: Option<Vec<(Point, Vector)>> = legs
             .iter()
@@ -164,10 +172,15 @@ pub(super) fn exact_legs(
 /// heading to the next's, as the rotation-minimizing frame does, and every
 /// wall is the closed form its profile edge sweeps along a line.
 ///
-/// `None` where the spine closes on itself (a ring's section may come back
-/// turned, which the general construction settles), a corner all but
-/// doubles back, or a leg is too short for the corners at its ends to trim
-/// it apart.
+/// Round a spine that closes on itself the corner where it closes is
+/// mitred too and there are no caps. That holds only where the section
+/// comes back onto itself: the legs and corners carry it home unturned, or
+/// every edge of the profile is a whole circle about the spine's start, which
+/// any turn about the spine leaves where it is.
+///
+/// `None` where a ring's section would come back turned (the general
+/// construction settles that), a corner all but doubles back, or a leg is
+/// too short for the corners at its ends to trim it apart.
 fn mitred_lines(
     model: &mut Model,
     profile: &Shape,
@@ -175,11 +188,10 @@ fn mitred_lines(
     legs: &[(Point, Vector)],
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
-    if let (Some(first), Some(last)) = (legs.first(), legs.last())
-        && first.0.distance(last.0 + last.1) <= tol.confusion() * 100.0
-    {
-        return Ok(None);
-    }
+    let ring = match (legs.first(), legs.last()) {
+        (Some(first), Some(last)) => first.0.distance(last.0 + last.1) <= tol.confusion() * 10.0,
+        _ => false,
+    };
     let bounds = ogeom_algo::shape_bounds(model, profile, tol)?;
     let (Some(low), Some(high)) = (bounds.low(), bounds.high()) else {
         return Ok(None);
@@ -188,31 +200,49 @@ fn mitred_lines(
     let unit = |v: Vector| v / v.magnitude();
     // Each corner's mitre: its point and the normal of the plane halving it,
     // pointing on along the next leg.
-    let mut mitres: Vec<(Point, Vector)> = Vec::with_capacity(legs.len().saturating_sub(1));
-    for pair in legs.windows(2) {
-        let (d0, d1) = (unit(pair[0].1), unit(pair[1].1));
+    // Round a ring, the last corner is where the last leg runs into the
+    // first.
+    let n = legs.len();
+    let corner_count = if ring { n } else { n.saturating_sub(1) };
+    let mut mitres: Vec<(Point, Vector)> = Vec::with_capacity(corner_count);
+    for i in 0..corner_count {
+        let next = (i + 1) % n;
+        let (d0, d1) = (unit(legs[i].1), unit(legs[next].1));
         // A corner turning past a right angle and a half reaches too far
         // along its legs for the mitre to stay on them.
         if d0.dot(d1) < DOUBLED_BACK {
             return Ok(None);
         }
-        mitres.push((pair[1].0, unit(d0 + d1)));
+        mitres.push((legs[next].0, unit(d0 + d1)));
     }
+    // The mitres either side of leg `i`: the corner it leaves and the one
+    // it runs into.
+    let before_of = |i: usize| -> Option<usize> {
+        if i > 0 {
+            Some(i - 1)
+        } else {
+            ring.then(|| n - 1)
+        }
+    };
+    let after_of = |i: usize| -> Option<usize> { (ring || i + 1 < n).then_some(i) };
     // How far a section reaches along its leg from a corner's mitre.
     let reach = width * 2.0;
     for (i, (_, v)) in legs.iter().enumerate() {
-        let corners = f64::from(u8::from(i > 0) + u8::from(i + 1 < legs.len()));
+        let corners = f64::from(u8::from(before_of(i).is_some()) + u8::from(after_of(i).is_some()));
         if v.magnitude() <= reach * corners * 0.5 {
             return Ok(None);
         }
+    }
+    if ring && !comes_home(model, profile, legs, width, tol)? {
+        return Ok(None);
     }
 
     let mut carried = Transform::IDENTITY;
     let mut joined: Vec<Shape> = Vec::new();
     for (i, &(_, v)) in legs.iter().enumerate() {
         let d = unit(v);
-        let before = if i > 0 { reach } else { 0.0 };
-        let after = if i + 1 < legs.len() { reach } else { 0.0 };
+        let before = if before_of(i).is_some() { reach } else { 0.0 };
+        let after = if after_of(i).is_some() { reach } else { 0.0 };
         let section = realized_profile_wound(
             model,
             profile,
@@ -224,8 +254,8 @@ fn mitred_lines(
             ogeom_algo::make_prism(model, &section, v + d * (before + after), tol)?.shape;
         // Trimmed back to the mitres at either end.
         for (at, normal, keep_ahead) in [
-            (i > 0).then(|| (mitres[i - 1].0, mitres[i - 1].1, true)),
-            (i + 1 < legs.len()).then(|| (mitres[i].0, mitres[i].1, false)),
+            before_of(i).map(|k| (mitres[k].0, mitres[k].1, true)),
+            after_of(i).map(|k| (mitres[k].0, mitres[k].1, false)),
         ]
         .into_iter()
         .flatten()
@@ -251,7 +281,7 @@ fn mitred_lines(
             let n = unit(next);
             let axis = d.cross(n);
             if axis.magnitude() > tol.angular() {
-                let angle = d.dot(n).clamp(-1.0, 1.0).acos();
+                let angle = axis.magnitude().atan2(d.dot(n));
                 let rotation = Transform::rotation(
                     ogeom_math::Axis {
                         location: corner,
@@ -271,6 +301,78 @@ fn mitred_lines(
         history.generate(profile, shape.clone());
         Built::new(shape, history)
     }))
+}
+
+/// Whether a section carried round the ring of straight `legs`, turned at
+/// each corner by the least rotation between the headings as
+/// [`mitred_lines`] turns it, lands on itself back at the start: the turns
+/// compose to no turn a section `width` across would show (both directions
+/// square to the first leg come back within a confusion at its rim), or
+/// every edge of `profile`, where it stands, is a whole circle centred on
+/// the start in the plane square to the first leg.
+fn comes_home(
+    model: &Model,
+    profile: &Shape,
+    legs: &[(Point, Vector)],
+    width: f64,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_geom::Curve;
+    let unit = |v: Vector| v / v.magnitude();
+    let start = legs[0].0;
+    let first = unit(legs[0].1);
+    // The turns alone: the legs' displacements sum to nothing round a ring.
+    let mut turned = Transform::IDENTITY;
+    for i in 0..legs.len() {
+        let (d, next) = (unit(legs[i].1), unit(legs[(i + 1) % legs.len()].1));
+        let axis = d.cross(next);
+        if axis.magnitude() > tol.angular() {
+            let rotation = Transform::rotation(
+                ogeom_math::Axis {
+                    location: Point::ORIGIN,
+                    direction: Direction::new(axis, tol)?,
+                },
+                axis.magnitude().atan2(d.dot(next)),
+            );
+            turned = rotation * turned;
+        }
+    }
+    // The turns take the first heading back to itself; what is left is a
+    // turn about it, read off both directions square to it.
+    let frame = Frame::about(start, Direction::new(first, tol)?);
+    let allowed = tol.confusion() / width.max(tol.confusion());
+    let mut home = true;
+    for across in [frame.x().vector(), frame.y().vector()] {
+        let back = turned.apply_vector(across);
+        if across.cross(back).magnitude().atan2(across.dot(back)) > allowed {
+            home = false;
+        }
+    }
+    if home {
+        return Ok(true);
+    }
+    let edges = ogeom_topo::explore_unique(model, profile, ShapeType::Edge)?;
+    for edge in &edges {
+        let Some((curve, range)) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+            return Ok(false);
+        };
+        let basis = match &curve {
+            Curve::Trimmed(t) => t.basis().clone(),
+            other => other.clone(),
+        };
+        let Curve::Circle(c) = basis else {
+            return Ok(false);
+        };
+        let circle = c.circle().frame();
+        let whole = (range.1 - range.0).abs() >= core::f64::consts::TAU - tol.parametric();
+        if !whole
+            || circle.origin().distance(start) > tol.confusion()
+            || circle.z().vector().cross(first).magnitude() > tol.angular()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!edges.is_empty())
 }
 
 /// The legs of a spine made only of straight edges, in order, each as its
