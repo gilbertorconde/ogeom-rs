@@ -11,6 +11,41 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-14
+
+A minor release with one API break: `Rib` gains the public field `web_history` and is now `#[non_exhaustive]` (see #1779 below for the migration). A rib's web says which of the chain's edges each face grew from (#1791), and sheet lofts and two-rail sweeps name each face's section edges in their history (#1785). Defeaturing removes a keyway cut along a shaft or a slot across its end (#1788), slots on one edge joined behind it (#1798), and a slot or step across a drum's end, now under test (#1780). A solid's side face can be revolved or extruded (#1789), a pipe round a closed path with sharp corners is mitred exactly, the closing corner too (#1799), and rounds the engine does not build now say why: two refusals name their cause (#1795), and a request holding an edge that is refused alone is refused in that edge's words (#1800).
+
+- **Fixed: a pipe round a closed path with sharp corners is mitred exactly** (#1797).
+  - `make_pipe` refused a closed wire of lines and arcs with a sharp corner. It now mitres every corner, the one where the path closes too, as on an open path, and its walls are drums, tori and planes.
+  - `make_pipe_shell` round a closed path of straight legs now mitres a section exactly wherever it comes back onto itself: the corners turn it by nothing in total, or every profile edge is a whole circle centred on the spine where the section stands. Round a closed path of lines and arcs only a disc section is mitred exactly; other sections keep the fitted sweep.
+
+- **Fixed: removing slots on one edge, joined behind it, gives the block back** (#1787).
+  - `remove_faces` closed the edge two faces meet along between the stops either side of the removed faces' centre, without checking that the stretch was the wound's. Two slots across one edge, joined into one feature by a groove behind it, put the centre on the surviving stretch of the edge between them: the closure ran over that edge and was refused ("no recovered edge bridges the wound's rim"). Where an edge both faces keep runs through the middle of that stretch and every stop is a dangling end, the stretches between the ends are now read each as held or open: the open ones must alternate with held ones, and the first and last must be open. Each slot then closes on its own, and the block comes back exactly. Where any stop is a piercing, a held stretch at the centre is refused by name instead of built over the surviving edge. Where the stretch at the centre is open, nothing changes.
+
+- **Added: a rib's web says which of the chain's edges each face grew from** (#1779).
+  - `make_rib_with_web` returned the web with no history, so a caller naming the web's faces after the chain's segments had to find them by where they lie. `Rib` now carries `web_history`: each chain edge generates the faces its band sweeps, including those of an end carried on into a wall, and each end vertex generates the face closing the web there. The chain itself generates the faces the band's own face sweeps, which every edge shares (an in-plane web's two sides, a web along the normal's top), including where that face lies on a face of the solid. The web's other faces on the solid's faces have no record. Composed with `rib.solid.history`, it carries the faces into the result. Two cases fall outside one record per face: coplanar faces of two edges that the booleans merge carry both edges' records, and an in-plane web closed on both sides of the chain loses each edge's own face inside the fuse of its halves.
+  - With a web in several pieces, `rib.solid.history` now covers every fuse of a piece onto the solid, not only the last.
+  - **Breaking:** `Rib` has a new public field and is now `#[non_exhaustive]`, so a `Rib` literal or an exhaustive pattern (`let Rib { solid, web } = rib;`) no longer compiles outside the crate. To migrate, read the fields (`rib.solid`, `rib.web`) or end the pattern with `..` (`let Rib { solid, web, .. } = rib;`), and take a `Rib` from `make_rib_with_web` rather than building one. Later fields will not break it again.
+
+- **Fixed: sheet lofts and two-rail sweeps name each face's section edges in their history** (#1778).
+  - `make_loft_surface` (smooth, ruled, guided, and so `make_ruled`), `make_loft_surface_with_ends` and `make_sweep_two_rails` recorded only each whole input as generating the whole sheet. Each section or profile edge now also generates the faces skinned through it: one face per edge, or one per span either side of it when ruled. An edge cut to match another section's breaks generates the faces through its pieces.
+
+- **Tested: a slot or step across a drum's end removes and the drum comes back** (#1777).
+  - Square to x and at 45 degrees, centred, off centre and through the wall's seam, each checked against the drum's closed-form end area and volume.
+
+- **Fixed: a solid's side face can be revolved or extruded** (#1774).
+  - `make_revolution` and `make_prism` refused a face whose boundary holds one edge at two placements, such as a prism's side face, whose top edge is its bottom edge moved ("edge 1 ends where edge 2 does not begin"). Each vertex now sweeps its own rail at each place it stands, so the face turns or extrudes as a fresh face with the same boundary does, and each of its edges generates the wall it sweeps.
+
+- **Fixed: a keyway cut along a shaft, or a slot across its end, can be removed** (#1771).
+  - `remove_faces` refused a keyway running out of a shaft's end ("the band's side surfaces do not meet along a curve"), whether it ran the whole length or stopped short of one end, on the wall's seam or off it, and a slot cut right across the end or a hole drilled across the seam at the rim. Each notched end now closes with the arcs of its circle that no surviving edge holds, cut where the wall's seam reaches them, and a wall a keyway cut right along grows back over it as a band between its two rings. The shaft comes back to its exact volume. Where the surviving edges do not settle which arcs the feature took, or the wall also holds another feature's rim, the removal is refused by name, and a refusal now gives the extension's reason as well as the band's.
+
+- **Changed: a request holding an edge refused alone is refused in that edge's words (#1237)**.
+  - Where the check of a request of rounds blames an edge that is refused when asked alone, at the request's own options (its ball resting on the far edge of a narrow face, say), the refusal now reads "an edge of the request is refused when asked alone: " followed by that edge's own refusal. It used to say only that the band sets back across a face that does not reach so far. An edge that builds alone is not named this way, and neither is one whose own refusal is the request's or the generic one.
+
+- **Changed: two refusals of rounds the engine does not build now say why (#1237)**.
+  - Where a convex and a concave round of one request meet at a vertex of three edges, the third left sharp, and the setbacks take a face there past one of its sides or the concave round's contact runs off its face, the refusal names that corner and the check that fails. It used to say only that the engine builds no round of this kind.
+  - A request holding an edge that fails, asked alone, the check of a request of one edge is now refused in that check's words.
+
 ## [0.25.0] - 2026-12-14
 
 A minor release with one API break: `ThreadForm` gains the public field `crest_radius` (see #1727 below for the migration). Offsets and drafts reach further: a loft can leave or meet its end section tangent to a face (#1743) and a sweep surface can start or end along a direction or tangent to a face (#1753), with a tangent end's slope bounded against its face over every span (#1766) and a tangent loft's corner lean carried in each edge's own frame (#1772). `ThreadForm::crest_radius` rounds a thread's crest into its flanks (#1752), and a thread's groove runs on through a chamfer past its face (#1723). `apply_draft` drafts a B-spline face that stops short of the neutral plane (#1739), and `find_rounds` finds rounds on free-form surfaces (#1730). Rounds close a narrow slit's floor (#1756), take the narrower strip off whole (#1749), keep a drum-shaved corner's rim arc to its own corner (#1776), and hold a closed band to its seats when its tool refuses (#1740). Holes and bosses across a closed face's seam can be removed (#1775), the volume of a shape of several solids is the sum of its solids' (#1733), and a tapered prism's history names its own walls and caps (#1784). Rounded tees offset and shell where their band was fitted tighter or their offset is small (#1755, #1763, #1767), and an inward offset past half the branch's radius is now under test (#1768).
@@ -16639,7 +16674,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.3...v0.25.0
 [0.24.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.2...v0.24.3
 [0.24.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.1...v0.24.2

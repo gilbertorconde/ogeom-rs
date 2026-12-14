@@ -1,3 +1,0 @@
-- **Fixed: a pipe round a closed path with sharp corners is mitred exactly** (#1797).
-  - `make_pipe` refused a closed wire of lines and arcs with a sharp corner. It now mitres every corner, the one where the path closes too, as on an open path, and its walls are drums, tori and planes.
-  - `make_pipe_shell` round a closed path of straight legs now mitres a section exactly wherever it comes back onto itself: the corners turn it by nothing in total, or every profile edge is a whole circle centred on the spine where the section stands. Round a closed path of lines and arcs only a disc section is mitred exactly; other sections keep the fitted sweep.
