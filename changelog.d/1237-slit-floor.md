@@ -1,4 +1,0 @@
-- **Added: a round at the floor of a narrow slit**.
-  - A concave edge at the floor of a slit too narrow for a ball to enter now rounds where the slit's mouths stand square to its floor and to each other and the floor runs on a radius past them. The round fills the slit up to the plane of the face past its floor, and rounds the crease where that plane meets the floor's other face. Before, it was refused.
-  - The edge those faces already meet along past the slit stays sharp.
-  - A slit that holds other parts of the solid, whose mouth a ball can reach into, or whose round's end is not proved is not closed, and the edge is refused as before. That includes a ball resting on the edge where the floor ends just in front of the mouth.

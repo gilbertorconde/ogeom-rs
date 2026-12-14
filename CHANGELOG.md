@@ -11,6 +11,92 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-14
+
+A minor release with one API break: `ThreadForm` gains the public field `crest_radius` (see #1727 below for the migration). Offsets and drafts reach further: a loft can leave or meet its end section tangent to a face (#1743) and a sweep surface can start or end along a direction or tangent to a face (#1753), with a tangent end's slope bounded against its face over every span (#1766) and a tangent loft's corner lean carried in each edge's own frame (#1772). `ThreadForm::crest_radius` rounds a thread's crest into its flanks (#1752), and a thread's groove runs on through a chamfer past its face (#1723). `apply_draft` drafts a B-spline face that stops short of the neutral plane (#1739), and `find_rounds` finds rounds on free-form surfaces (#1730). Rounds close a narrow slit's floor (#1756), take the narrower strip off whole (#1749), keep a drum-shaved corner's rim arc to its own corner (#1776), and hold a closed band to its seats when its tool refuses (#1740). Holes and bosses across a closed face's seam can be removed (#1775), the volume of a shape of several solids is the sum of its solids' (#1733), and a tapered prism's history names its own walls and caps (#1784). Rounded tees offset and shell where their band was fitted tighter or their offset is small (#1755, #1763, #1767), and an inward offset past half the branch's radius is now under test (#1768).
+
+- **Fixed: a tapered prism's history names its own walls and caps** (#1783).
+  - `make_prism_tapered` recorded each profile edge's wall, and the caps' roles, on the faces it built before sewing them into the solid, so the walls the history named were not faces of the solid. The history now runs on through the sewing, and each wall and cap of the solid keeps its role and source, as `make_prism`'s do.
+
+- **Fixed: a hole or boss across a closed face's seam can be removed** (#1770).
+  - `remove_faces` refused a feature on a cylinder, cone or sphere whose rim crossed the face's seam ("closing it needs a neighbour to meet itself"). The same feature a quarter turn away removed exactly. The rim is now dropped and the seam pieces either side are joined into one seam edge, so the face grows over the wound as it does off the seam: cross holes, blind holes and bosses come back to the body's exact volume. A seam whose curve is not a line or a circle is left to the other closures as before.
+  - Separate features named in one call are each found in the result of the removals before them. A later feature whose face the earlier sewing rebuilt was refused as "not a face of this solid".
+
+- **Fixed: a small offset of a rounded leaning tee was refused** (#1759).
+  - An edge where a round meets a wall nearly tangent is moved along the two faces' mean normal and fitted. The fit was held to a thousandth of the move. For a small move, that is tighter than the old edge itself met its faces, so the offset was refused, with the exact rebuild's message about a seam's iso-curve.
+  - The moved edge may now stand off the moved faces by the old edge's measured distance from its own faces, capped at a fitted support's target, plus that thousandth. It may also stand as far off as either corner already does, within that corner's tolerance.
+  - The samples carried onto the corners are set back between their feet on the two moved faces, and a fit that misses its target is not used.
+  - How far the fitted edge stands off the faces is now bounded over the whole edge, not only at samples. Between samples, the bound uses the curve's and the surfaces' second derivatives, read from their control points, or the curve's speed where those give no bound: across a crease of a spline face, where it is only C1. That bound is the edge's tolerance.
+  - Where no bound is found within the allowance, the moved faces' own intersection is used, as before.
+
+- **Added: a loft can leave or meet its end section tangent to a face** (#1741).
+  - `make_loft_surface_with_contacts` and `make_loft_solid_with_contacts` take a `LoftContact` at each end: one of the `LoftEnd` conditions, or `LoftContact::Tangent { face, magnitude }`. The skin continues the face across the section with G1 continuity, leaving it at the first section and running into it at the last, its slope's length set by the magnitude as for `LoftEnd::Normal`.
+  - Exact where the face meets the section along a circle or a line (planes, cylinders, cones, spheres, tori); elsewhere the sections are refined until the skin's slope is proved to hold the face's tangent plane within a microradian all along the section, or the loft is refused by name. The proof bounds the angle over every knot span in Bernstein form (#1757), against the gradient of the face's implicit equation on the analytic faces (less its turn off a cone or torus, bounded from the section's distance to the face over each piece) and against the normal of its exact spline form on the others (less its turn by the face's curvature between the point read and the section's foot); a section more than a confusion off a free-form face, and an offset of a free-form face, which has no spline form, are refused by name. At a corner of the section both edges take one slope, the mitre of their own directions, and each edge blends from its corner slopes to its own square slope, so adjacent walls meet along one curve at outside and inside corners alike. The blend runs by arc length in the edge's own frame (across and along it), so an edge's pace does not bend its wall and a curved edge's lean turns with it: round a D-shaped hole the arc's wall leaves its face inward all along (#1764). A wall that would run backwards across itself (certified per patch from Bernstein coefficients), or a skin passing through itself, walls colliding across a slot narrower than they lean in or one wall's sides across a waist (the skin proved one to one, each wall against itself and its neighbours too, or found crossing at any angle, on the walls' own surfaces), are refused by name, as is a section edge whose curve stands still at an end. A corner sharper than about 11.5 degrees (a mitre past ten times the slope) is refused by name, as is a section off the face or not on its boundary.
+
+- **Added: a sweep surface can leave its profile, or reach its far end, along a chosen direction or tangent to a face** (#1741).
+  - `make_sweep_surface_with_contacts` takes a `LoftContact` at each end: square to the profile, along a vector, or tangent to a face the end section borders. The skin leaves the end section along that slope and runs in to the rigid sweep over a stretch of the spine as long as the magnitude times the spine's length.
+  - Each run-in is a face of its own on each spine edge it covers: the rigid sweep over its stretch plus a cubic Hermite correction across, so it follows the spine through its turns. It meets the rigid sweep on the joining copy of the profile with one tangent plane on both sides, and may run past spine edges.
+  - A run-in square to its profile leaves in the sense the spine runs there. A run-in ending within ten confusions of a spine vertex ends at the vertex.
+  - Refused by name: the loft's conditions (a fold, walls passing through themselves, a face not bordering the section), a run-in shorter than ten confusions or running back against the spine, run-ins that together leave under ten confusions of the spine, and a run-in that creases where it crosses a spine vertex at which the spine's curvature jumps (the angle between the two sides' tangent planes bounded on every span of the copy from Bernstein coefficients, and allowed no more than twice the rigid sweep's own crease there, read at points of each piece, plus a microradian).
+
+- **Fixed: a rounded tee whose round band was fitted tighter could not be offset or shelled** (#1735).
+  - Where a corner sits on two nearly tangent faces, such as the end of a round's seam on the wall the round meets, the offset now moves it along the two faces' mean normal before trying the seam's crossing with the other face. That crossing is at a hair's angle, and a fit's least deviation slid it far along the edge, so the moved faces were refused as "no longer meet along the edge they shared".
+  - Offsets that already built are unchanged: the new order applies only on the retry that reads nearly tangent meetings, after the exact rebuild refuses.
+
+- **Changed: `apply_draft` drafts a B-spline face that stops short of the neutral plane** (#1734).
+  - The face's patch is continued past its side facing the plane, as the polynomial of its last span, until it crosses the plane, and the face turns about that crossing, as planes, cylinders and cones already did. It was refused with "the neutral plane meets neither the drafted face nor its surface". Refused by name: a patch none of whose sides heads towards the plane, one that would run more than ten times its own size to reach it, and one whose continuation pinches to a point (a skinned cone past its apex, or rows that touch the axis between the steps walked and open again), turns over, folds back or cannot be evaluated (a weight through naught) before it reaches the plane.
+
+- **Added: `find_rounds` finds rounds on free-form surfaces** (#1728).
+  - A face on a spline, revolution, extrusion or offset surface that meets two or more faces tangent is a round when its radius of curvature is within the bound everywhere on it, and its largest radius is its size; a face flat anywhere, such as a lid flat in the middle and rounded into its walls, is not. Variable rounds and blends imported as B-spline patches are now found, so `remove_faces` can take them off.
+
+- **Added: `ThreadForm::crest_radius` rounds a thread's crest into its flanks** (#1727).
+  - Each corner between the land left on the face and a flank is rounded by an arc tangent to both, on cylinders and cones (where the arc is an exact elliptical arc), for external and internal threads. The arcs must leave part of the land flat, and must not meet the root's arcs on a flank; either is refused by name. A run-out ending on the face's own end, with no shoulder there, is refused by name with a rounded crest: the land would fade out on the face's rim.
+  - **Breaking:** `ThreadForm` gains the public field `crest_radius`, so a struct literal that names every field no longer compiles. To migrate, add `crest_radius: 0.0`, which keeps the crest's corners sharp as before, or fill the rest of the literal with `..ThreadForm::metric(pitch)`.
+  - A rounded crest is refused by name where a hole, a flat or any other face of the solid crosses the band under the threaded stretch, since the teeth put back would fill it, however small the feature. Pieces of the threaded face on its own cylinder or cone (a face split along it, its pieces agreeing over the threaded stretch to within their tolerance) count as the face for this check. A shoulder is kept. Where the groove runs on over a chamfer already turned on the face's end, the teeth under it are rounded too, as a die leaves them.
+  - The land left between the grooves of a rounded crest is a fitted surface, swept with the tooth, not the face's own cylinder or cone.
+  - A rounded crest takes longer than a sharp one: the teeth's tops are swept and fused back after the groove is cut.
+
+- **Fixed: a round whose contact runs under a feature fused onto its face keeps its surface** (#1721).
+  - A straight edge between planes whose face reaches out beside the edge but is covered short of the ball's contact (a ledge or boss against the face, a block's corner standing on it) was refused ("sets back ... across a face that does not reach so far"). The round now keeps its surface and the spandrel is cut from under the feature, as ADR 0001 amendment "M5c" sets, the feature's face left meeting the round tangent along a zero-angle sliver; with trim through off it is refused by name.
+  - Where the edge itself is buried at a station (it runs into the material at its end), the round is left to the end's rules as before.
+
+- **Fixed: the volume of a shape holding several solids is the sum of their own volumes** (#1714).
+  - The closed forms measured such a shape whole or not at all. One face of one solid they could not take (a face turned against its neighbours, asked as flagged, or a cone face beside a loose apex) sent every solid to the mesh, and a solid's mesh can stand off its planes by as much as a loose vertex on its outline does: a block beside a wedge came out 0.06 short. A solid whose faces meet only within a loose vertex also closes only to within it, so its share moved with the point the whole shape was measured about.
+  - A shape whose faces all belong to its solids, two or more, is now measured solid by solid, each about a point of its own, and the results summed about their joint centre. `volume_properties` and `volume_as_flagged` both do so. Results for such shapes can change by rounding.
+  - A solid wound inward among them is now refused as `MassProperties` documents ("the boundary is wound inward"), where before a shape holding a solid and a smaller one turned inside out could measure the first less the second without an error.
+
+- **Fixed: `fillet_faces` names a ball smaller than the round already on the crease** (#1559).
+  - Where the two faces' fronts meet in a corner that a round already fills, a ball smaller than that round touches the faces only where the round took them off. The refusal now says so and gives the round's radius, rather than naming whichever later check failed first (a contact-line convergence miss, or a face beyond the contact). A ball matching the round within the scatter of its radius as read is said to match it.
+  - Only the message changes: a round built before is built the same way, and naming the refusal adds nothing to the model.
+
+- **Fixed: a drill tangent to the plane of a torus's seam refused with "the kept pieces did not close into a shell"** (#1557, the corpus case).
+  - A closed section's piece that runs past the curve's own start is split there in two. Each half was placed in the face's chart by itself, and a half lying along the face's seam could land on the far copy of the seam from the other half. The region between the section and the seam then never closed.
+  - The later half now continues from the earlier one's end, unless that would carry it out of the face.
+
+- **Fixed: rounds on a pipe-and-branch crease took up to minutes to refuse** (#1505).
+  - A closed round band is fitted to its target. Beside the band's seam the fit could stand past a wall by most of that target, so the band crossed the wall at a hair's angle and the tool boolean refused with "the kept pieces did not close into a shell" after several retries.
+  - Where the tool boolean refuses and a closed band stood past a wall by more than a quarter of its target, the bands are now fitted again at a tenth of it and applied once more. A round asked of one edge first tries taking off a strip beside it whole, as before; the refit runs only where no strip comes off. These rounds build in a few seconds. Bands whose boolean builds are fitted as before.
+
+- **Fixed: a round wider than both faces beside its edge takes the narrower off**.
+  - Where a sharp edge's two faces are both narrower than the round's setback, the round took off whichever face it read first. It now takes off the narrower one, and the corner of material that face's neighbours close past (out of the ball's reach) goes with it.
+  - A narrow face whose neighbours already meet along an edge from the seam's end is no longer taken off this way, since the round would also run along that edge, which was not asked.
+  - A narrow face is taken off this way only where the ball cannot reach the material that goes with it: each corner of the face lies within the setback of the crease its neighbours close in, and that crease's ball stays clear of the face. Elsewhere the round is handled as before.
+
+- **Fixed: a rim arc at a drum-shaved corner no longer rounds the drum's other corners**.
+  - Rounding one top arc of a cube cut down by a coaxial drum, wider than the drum stands off the sides, rounded all of the drum's corner arcs and took a sliver off the top of every side. That arc's round is now its own band, ended in the planes through the axis at its vertices.
+  - Such an arc asked with other edges of the cube, which was refused, now rounds.
+
+- **Added: a round at the floor of a narrow slit**.
+  - A concave edge at the floor of a slit too narrow for a ball to enter now rounds where the slit's mouths stand square to its floor and to each other and the floor runs on a radius past them. The round fills the slit up to the plane of the face past its floor, and rounds the crease where that plane meets the floor's other face. Before, it was refused.
+  - The edge those faces already meet along past the slit stays sharp.
+  - A slit that holds other parts of the solid, whose mouth a ball can reach into, or whose round's end is not proved is not closed, and the edge is refused as before. That includes a ball resting on the edge where the floor ends just in front of the mouth.
+
+- **Changed: a concave round on a far edge meeting a convex round is refused by name**.
+  - Where a concave edge's ball rests on the far edge of the narrow face beside it, and the same request rounds a convex edge meeting it at a vertex, the refusal said only that the band sets back across a face that does not reach so far. It now names the corner: a round on a far edge meeting a convex round at a vertex, which is not built.
+
+- **Changed: a thread runs on through a chamfer past its face's end**.
+  - A thread cut over a cylindrical or conical face whose solid carries on past the face's end inside the face's surface run on (a chamfered tip, a tip tapering in) ended square where the face ended, leaving the chamfer unthreaded. The groove now runs on through it and out of the solid's end, as a die cuts it. Anything standing over the face's surface run on past the end, anywhere round the axis (a shoulder, a collar, a lug), or a face past the end on the face's own cylinder or cone or a hair under it (a shank flush with the face, even past an undercut), still stops the groove square in the end's plane.
+
 ## [0.24.3] - 2026-12-10
 
 A patch release with no API break; nothing public changes shape. Booleans on solids with many curved walls are faster: a slab sunk into a cone checks the cone's own row first (#1720), and each edge is boxed once when a solid's faces are read (#1724), so fourteen letters raised on a cone fuse in about 13% less processor time and cut into it in about 20% less. The self-intersection check proves coaxial cylinder and cone pieces apart by their distance from the axis, with the same answers (#1703). A drill grazing a part's corner keeps its crossing (#1701), a loose apex stays on its pole when a section ends just beyond it (#1719), and a square-to-circle loft open at its circle shells (#1712). A twisted square-to-circle loft is refused, by name, a wall past its radius of curvature, now under test (#1715).
@@ -16553,7 +16639,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.3...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.3...v0.25.0
 [0.24.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.2...v0.24.3
 [0.24.2]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.0...v0.24.1
