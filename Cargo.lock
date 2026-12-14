@@ -644,6 +644,8 @@ name = "ogeom-offset"
 version = "0.26.0"
 dependencies = [
  "approx",
+ "num-bigint",
+ "num-rational",
  "ogeom-algo",
  "ogeom-bool",
  "ogeom-core",

@@ -22,6 +22,7 @@ use ogeom_mesh::Deflection;
 use ogeom_topo::{Model, NodeData, Orientation, Shape, ShapeType, explore_unique};
 
 use super::clear::{self, Meeting};
+use super::fold::{self, Verdict};
 use super::hold::{self, Field, Hold};
 use super::{
     Net, Placements, Section, combined, interpolated, inverted, make_loft_surface,
@@ -345,6 +346,212 @@ pub fn make_loft_surface_with_contacts(
     Ok(Built { shape, history })
 }
 
+/// [`make_loft_surface_with_contacts`] through `guides`: the guided loft
+/// of [`make_loft_surface`], its skin leaving its first section, or
+/// arriving at its last, along the end conditions.
+///
+/// The skin contains its guides, so at a conditioned end its slope at
+/// each guide's crossing is the guide's own: each guide must leave the
+/// section along the condition there (square to the section's plane,
+/// along the given direction, or along the face's direction across the
+/// section, the corner's mitre where the guide runs through a corner),
+/// and the skin's speed across the section is the guides' own, blended
+/// between them. A magnitude other than one, which would set that speed
+/// too, is refused by name.
+///
+/// Built as the guided loft's Gordon sum with a Hermite interpolation
+/// across the sections: each section's function leaves the end level, one
+/// more function carries the slope, and each guide's departure is taken
+/// from its crossings and its own slope at the end, so it leaves the end
+/// level too. The skin's slope across the end section is then, at every
+/// point of it, the condition's direction there times the blended speed,
+/// so it is along the condition exactly where the condition's direction
+/// is exact: always square to the plane or along the direction, and for
+/// a tangent end wherever [`make_loft_surface_with_contacts`] holds it
+/// exactly, with the same refinement and proof elsewhere (a positive
+/// speed does not turn the slope). The sections stay exact and the guides
+/// are followed as [`make_loft_surface`] follows them.
+///
+/// # Errors
+///
+/// As [`make_loft_surface`] with guides and
+/// [`make_loft_surface_with_contacts`];
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, if a condition's magnitude is not one, if an end is to hold a
+/// face's curvature, if a guide does not leave a conditioned end along the
+/// condition, or if the blended speed cannot be shown to stay positive
+/// along the section.
+pub fn make_guided_loft_surface_with_contacts(
+    model: &mut Model,
+    sections: &[Shape],
+    guides: &[Shape],
+    start: &LoftContact,
+    end: &LoftContact,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if guides.is_empty() {
+        return make_loft_surface_with_contacts(model, sections, start, end, tol);
+    }
+    for (contact, which) in [(start, "first"), (end, "last")] {
+        let magnitude = match contact {
+            LoftContact::End(LoftEnd::Free) => continue,
+            LoftContact::End(LoftEnd::Normal(m)) | LoftContact::Tangent { magnitude: m, .. } => *m,
+            LoftContact::End(LoftEnd::Direction(v)) => v.magnitude(),
+            LoftContact::Curvature { .. } => ogeom_bail!(
+                Construction,
+                "the {which} section's loft end is to hold a face's curvature; a loft through \
+                 guides takes tangency to a face, not curvature"
+            ),
+        };
+        // One as the caller states it: a unit vector's length or a typed
+        // one, within a few thousand roundings of it. Not a tolerance on
+        // the geometry; any other magnitude is asking for a speed the
+        // guides already set.
+        if (magnitude - 1.0).abs() > 1e-12 {
+            ogeom_bail!(
+                Construction,
+                "the {which} section's loft end has magnitude {magnitude}; through guides the \
+                 skin's speed at its end is the guides' own, so the magnitude must be one"
+            );
+        }
+    }
+    let mut conditions = GuidedEnds {
+        start,
+        end,
+        read: Vec::new(),
+        corners: Vec::new(),
+    };
+    super::guided::guided_loft_with_ends(
+        model,
+        sections,
+        false,
+        guides,
+        false,
+        Some(&mut conditions),
+        tol,
+    )
+}
+
+/// A guided loft's end conditions, read against its end sections: each
+/// end's condition, and the slopes it sets at its section's corners.
+struct GuidedEnds<'c> {
+    start: &'c LoftContact,
+    end: &'c LoftContact,
+    read: Vec<Contact>,
+    corners: Vec<Vec<Ends>>,
+}
+
+impl super::guided::EndConditions for GuidedEnds<'_> {
+    fn read(&mut self, model: &Model, sections: &[Section], tol: Tolerances) -> OgeomResult<()> {
+        let n = sections.len();
+        let mut length = 0.0;
+        for k in 0..n - 1 {
+            length += section_chord(&sections[k], &sections[k + 1], k, tol)?;
+        }
+        self.read.clear();
+        for (contact, first) in [(self.start, true), (self.end, false)] {
+            let (k, neighbour) = if first { (0, 1) } else { (n - 1, n - 2) };
+            let section = &sections[k];
+            let condition = Contact::of(
+                model,
+                contact,
+                section,
+                &sections[neighbour],
+                length,
+                At { first, op: "loft" },
+                tol,
+            )?;
+            condition.borders(model, section, &exact_curves(model, section, tol)?, tol)?;
+            if matches!(condition, Contact::Tangent { .. }) {
+                stands_still(core::slice::from_ref(section), tol)?;
+            }
+            self.read.push(condition);
+        }
+        Ok(())
+    }
+
+    fn corners(&mut self, model: &Model, sections: &[Section], tol: Tolerances) -> OgeomResult<()> {
+        let n = sections.len();
+        self.corners.clear();
+        for (condition, k) in self.read.iter().zip([0, n - 1]) {
+            self.corners
+                .push(condition.corners(model, &sections[k], tol)?);
+        }
+        Ok(())
+    }
+
+    fn columns(
+        &self,
+        model: &Model,
+        first: bool,
+        e: usize,
+        curve: &BSplineCurve,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<(BSplineCurve, Vec<Vector>)>> {
+        let end = usize::from(!first);
+        let (Some(condition), Some(corners)) = (self.read.get(end), self.corners.get(end)) else {
+            return Ok(None);
+        };
+        let mut curve = curve.clone();
+        let mut refined = 0;
+        loop {
+            let Some(columns) = condition.columns(model, &curve, corners[e], tol)? else {
+                return Ok(None);
+            };
+            let columns = Some(columns);
+            if held(&columns, &None, ("loft", "section", e), refined)? {
+                return Ok(columns.map(|c| (curve, c.vectors)));
+            }
+            refined += 1;
+            curve = halved(&curve, tol)?;
+        }
+    }
+
+    /// A tangent end's direction is proved within [`TANGENT_HOLD`] of the
+    /// face's tangent plane where it is not exact, so a guide is read
+    /// against it to that; a direction or a section's normal is exact, read
+    /// to the angular tolerance.
+    fn lean(&self, first: bool, tol: Tolerances) -> f64 {
+        match self.read.get(usize::from(!first)) {
+            Some(Contact::Tangent { .. }) => TANGENT_HOLD,
+            _ => tol.angular(),
+        }
+    }
+
+    fn guarded(&self) -> bool {
+        self.read
+            .iter()
+            .any(|c| matches!(c, Contact::Tangent { .. }))
+    }
+
+    fn runs_forward(
+        &self,
+        e: usize,
+        skin: &super::guided::Patch,
+        free: &super::guided::Patch,
+        tol: Tolerances,
+    ) -> OgeomResult<()> {
+        fn view(p: &super::guided::Patch) -> Skin<'_> {
+            Skin {
+                surface: &p.surface,
+                u: &p.u,
+                v: &p.v,
+                net: &p.net,
+            }
+        }
+        runs_forward(view(skin), view(free), Fold::Along, e, "loft", tol)
+    }
+
+    fn clear(
+        &self,
+        surfaces: &[Vec<BSplineSurface>],
+        closed: bool,
+        tol: Tolerances,
+    ) -> OgeomResult<()> {
+        refuse_meeting(surfaces, closed, "loft", tol)
+    }
+}
+
 /// Refuse by name a skin whose walls meet, or come so near each other
 /// that [`clear::meeting`] cannot show them apart.
 fn refuse_meeting(
@@ -411,21 +618,6 @@ struct Skin<'a> {
     u: &'a KnotVector,
     v: &'a KnotVector,
     net: &'a [Vec<Weighted<Point>>],
-}
-
-impl Skin<'_> {
-    /// The skin's weight at `(u, v)`.
-    fn weight(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<f64> {
-        let (su, sv) = (self.u.span(u, tol)?, self.v.span(v, tol)?);
-        let (p, q) = (self.u.degree(), self.v.degree());
-        let mut w = 0.0;
-        for (bv, j) in self.v.basis(sv, v).iter().zip(sv - q..=sv) {
-            for (bu, i) in self.u.basis(su, u).iter().zip(su - p..=su) {
-                w += bu * bv * self.net[j][i].weight;
-            }
-        }
-        Ok(w)
-    }
 }
 
 /// Which way [`runs_forward`] reads a skin: along its sections, where a
@@ -1247,18 +1439,18 @@ fn run_in_net(
 /// across instead: a run-in running back against the way the rigid sweep
 /// runs.
 ///
-/// The check is a proof, not a sampling. With `S` the skin, `F` the free
-/// skin and `w`, `f` their weights, `w^2 f^2 (S_x . F_x)` is a polynomial
-/// on each patch between the two skins' knots, of degree at most `4p - 2`
-/// along (`4p` for the derivative across) and `2(q_S + q_F)` across. It
-/// is read at that many points each way and restated in Bernstein form;
-/// every coefficient positive beyond what rounding can move it
-/// ([`ROUNDING`]) proves the skin runs forward over the patch, a value at
-/// a read point not positive is a fold, refused by name, and a patch with
-/// neither is quartered and read again,
-/// [`FOLD_DEPTH`] times at most before the skin is refused as one that
-/// cannot be shown not to fold. Across, zero within what rounding can
-/// move a coefficient passes, for a run-in leaving square to the spine.
+/// The check is a proof, not a sampling ([`fold::read`]): `S_x . F_x`,
+/// with `S` the skin and `F` the free skin, has the sign of a polynomial
+/// on each Bezier patch between the two skins' knots, whose Bernstein
+/// coefficients are taken from the nets by knot insertion with every
+/// rounding bounded. Every coefficient positive beyond its bound proves
+/// the skin runs forward over the patch, a corner shown not positive is
+/// a fold, refused by name, and a patch with neither is quartered and
+/// read again, [`FOLD_DEPTH`] times at most before the skin is refused as
+/// one that cannot be shown not to fold. Across, the check is a
+/// tolerance, not a proof: a product a hair below zero passes, for a
+/// run-in leaving square to the spine, so a run-in turning back by at
+/// most the closed form at [`fold::read`]'s tolerance passes too.
 fn runs_forward(
     skin: Skin<'_>,
     free: Skin<'_>,
@@ -1267,152 +1459,50 @@ fn runs_forward(
     op: &'static str,
     tol: Tolerances,
 ) -> OgeomResult<()> {
-    let distinct = |values: &[f64]| {
-        let mut out: Vec<f64> = values.to_vec();
-        out.dedup_by(|a, b| (*a - *b).abs() <= 0.0);
-        out
-    };
-    let us = distinct(skin.u.knots());
-    let mut vs = distinct(skin.v.knots());
-    vs.extend(distinct(free.v.knots()));
-    vs.sort_by(f64::total_cmp);
-    vs.dedup_by(|a, b| (*a - *b).abs() <= 1e-15);
-    let p = skin.u.degree();
-    let along = match fold {
-        Fold::Along => 4 * p.max(1) - 2,
-        Fold::Across => 4 * p.max(1),
-    };
-    let across = 2 * (skin.v.degree() + free.v.degree());
-    let nodes = |d: usize| -> Vec<f64> {
-        #[allow(clippy::cast_precision_loss)]
-        (0..=d)
-            .map(|k| 0.5 * (1.0 - (core::f64::consts::PI * k as f64 / d as f64).cos()))
-            .collect()
-    };
-    let (nu, nv) = (nodes(along), nodes(across));
-    let to_bernstein = |at: &[f64]| -> OgeomResult<Vec<Vec<f64>>> {
-        let d = at.len() - 1;
-        let matrix = at
-            .iter()
-            .map(|&x| (0..=d).map(|j| bernstein(d, j, x)).collect())
-            .collect();
-        inverted(matrix)
-    };
-    let (mu, mv) = (to_bernstein(&nu)?, to_bernstein(&nv)?);
-    let reach = |m: &[Vec<f64>]| {
-        m.iter()
-            .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
-            .fold(0.0, f64::max)
-    };
-    let margin = ROUNDING * reach(&mu) * reach(&mv);
-    // The product and its size, `w^2 f^2 |S_x| |F_x|`, against which
-    // rounding is read.
-    let value = |u: f64, v: f64| -> OgeomResult<(f64, f64)> {
-        let pick = |d: (Vector, Vector)| match fold {
-            Fold::Along => d.0,
-            Fold::Across => d.1,
-        };
-        let a = pick(skin.surface.d1_at(u, v, tol)?);
-        let b = pick(free.surface.d1_at(u, v, tol)?);
-        let (ws, wf) = (skin.weight(u, v, tol)?, free.weight(u, v, tol)?);
-        let k = ws * ws * wf * wf;
-        Ok((k * a.dot(b), k * a.magnitude() * b.magnitude()))
-    };
-    // Along, an edge collapsed to a point is a fold, so zero is refused
-    // and a coefficient must clear rounding to certify. Across, a run-in
-    // may leave square to the spine (a flare in the profile's plane), its
-    // product zero along that row: zero within rounding passes there.
-    let floor = match fold {
-        Fold::Along => margin,
-        Fold::Across => -margin,
-    };
-    let mut patches: Vec<Patch> = Vec::new();
-    for pu in us.windows(2) {
-        for pv in vs.windows(2) {
-            if pu[1] > pu[0] && pv[1] > pv[0] {
-                patches.push(((pu[0], pu[1]), (pv[0], pv[1]), 0));
-            }
+    fn sheet(s: Skin<'_>) -> fold::Sheet<'_> {
+        fold::Sheet {
+            u: s.u,
+            v: s.v,
+            net: s.net,
         }
     }
-    while let Some(((u0, u1), (v0, v1), depth)) = patches.pop() {
-        let mut read = vec![vec![0.0; nv.len()]; nu.len()];
-        let mut size: f64 = 0.0;
-        for (k, x) in nu.iter().enumerate() {
-            for (l, y) in nv.iter().enumerate() {
-                let (u, v) = (u0 + (u1 - u0) * x, v0 + (v1 - v0) * y);
-                let (g, scale) = value(u, v)?;
-                if g <= floor.min(0.0) * scale {
-                    let at = skin.surface.point_at(u, v, tol)?;
-                    match fold {
-                        Fold::Along => ogeom_bail!(
-                            Construction,
-                            "the {op}'s wall on section edge {edge}, leaning in to its end \
-                             condition, runs backwards across itself at {at:?}: its edge \
-                             collapses as the walls beside it lean in over it; lower the \
-                             magnitude or lengthen the edge"
-                        ),
-                        Fold::Across => ogeom_bail!(
-                            Construction,
-                            "the {op}'s wall on profile edge {edge} runs back against its spine \
-                             at {at:?}: its end condition points against the way the {op} runs, \
-                             so the run-in folds back over itself; turn the condition or lower \
-                             its magnitude"
-                        ),
-                    }
-                }
-                read[k][l] = g;
-                size = size.max(scale);
+    let across = matches!(fold, Fold::Across);
+    match fold::read(sheet(skin), sheet(free), across, FOLD_DEPTH)? {
+        Verdict::Forward => Ok(()),
+        Verdict::Fold(u, v) => {
+            let at = skin.surface.point_at(u, v, tol)?;
+            match fold {
+                Fold::Along => ogeom_bail!(
+                    Construction,
+                    "the {op}'s wall on section edge {edge}, leaning in to its end \
+                     condition, runs backwards across itself at {at:?}: its edge \
+                     collapses as the walls beside it lean in over it; lower the \
+                     magnitude or lengthen the edge"
+                ),
+                Fold::Across => ogeom_bail!(
+                    Construction,
+                    "the {op}'s wall on profile edge {edge} runs back against its spine \
+                     at {at:?}: its end condition points against the way the {op} runs, \
+                     so the run-in folds back over itself; turn the condition or lower \
+                     its magnitude"
+                ),
             }
         }
-        // The Bernstein coefficients: the inverse collocation each way.
-        let mut certified = true;
-        'rows: for along in &mu {
-            for across in &mv {
-                let mut c = 0.0;
-                for (k, row) in read.iter().enumerate() {
-                    for (l, g) in row.iter().enumerate() {
-                        c += along[k] * across[l] * g;
-                    }
-                }
-                if c <= floor * size {
-                    certified = false;
-                    break 'rows;
-                }
-            }
-        }
-        if certified {
-            continue;
-        }
-        if depth == FOLD_DEPTH {
-            ogeom_bail!(
-                Construction,
-                "the {op}'s wall on section edge {edge}, leaning in to its end condition, \
-                 cannot be shown not to fold near {:?}: its slices come within rounding of \
-                 running backwards",
-                skin.surface
-                    .point_at(0.5 * (u0 + u1), 0.5 * (v0 + v1), tol)?
-            );
-        }
-        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-        for su in [(u0, um), (um, u1)] {
-            for sv in [(v0, vm), (vm, v1)] {
-                patches.push((su, sv, depth + 1));
-            }
-        }
+        Verdict::Unproven(u, v) => ogeom_bail!(
+            Construction,
+            "the {op}'s wall on section edge {edge}, leaning in to its end condition, \
+             cannot be shown not to fold near {:?}: its slices come within rounding of \
+             running backwards",
+            skin.surface.point_at(u, v, tol)?
+        ),
     }
-    Ok(())
 }
 
-/// The relative error allowed each value [`runs_forward`] reads, against
-/// the size of the product it is (`w^2 f^2 |S_u| |F_u|`): some fifty
-/// roundings. A Bernstein coefficient must clear it times the inverse
-/// collocation's largest row sums each way, the most that error can move
-/// a coefficient.
+/// The relative error [`crease`] allows each value it reads, against the
+/// size of the quantity read: some fifty roundings. A Bernstein
+/// coefficient must clear ten times it times the inverse collocation's
+/// largest row sum.
 const ROUNDING: f64 = 1e-14;
-
-/// A patch [`runs_forward`] reads: its `u` and `v` ranges and how many
-/// times it has been quartered.
-type Patch = ((f64, f64), (f64, f64), usize);
 
 /// A section edge's exact curve, placed, with its range.
 type Exact = (Curve, (f64, f64));

@@ -40,7 +40,10 @@ pub fn counting_near_tangent_corners<T>(f: impl FnOnce() -> T) -> (T, usize) {
 pub use draft::{DraftOptions, apply_draft, apply_draft_with};
 pub use feature::{Feature, feature_prism, feature_revol, feature_rib, feature_slot};
 pub use fill::{FillBoundary, FillSide, Filled, make_filling, make_filling_n};
-pub use loft::{make_loft_solid, make_loft_solid_with_contacts, make_loft_solid_with_ends};
+pub use loft::{
+    make_guided_loft_solid_with_contacts, make_loft_solid, make_loft_solid_with_contacts,
+    make_loft_solid_with_ends,
+};
 pub use middle::{MiddlePath, middle_path};
 pub use open_chain::{Cap, Rib, make_rib, make_rib_with_web, thicken_open_wire};
 pub use prism_until::{make_prism_until, make_prism_until_tapered};
@@ -50,9 +53,9 @@ pub use shape::{
     make_thick_solid_with, move_faces, offset_faces, offset_shape, offset_shape_with,
 };
 pub use sheet::{
-    LoftContact, LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_contacts,
-    make_loft_surface_with_ends, make_ruled, make_sweep_surface, make_sweep_surface_with_contacts,
-    make_sweep_two_rails,
+    LoftContact, LoftEnd, LoftEnds, make_guided_loft_surface_with_contacts, make_loft_surface,
+    make_loft_surface_with_contacts, make_loft_surface_with_ends, make_ruled, make_sweep_surface,
+    make_sweep_surface_with_contacts, make_sweep_two_rails,
 };
 pub use sweep::{
     PipeContact, PipeCorners, PipeEvolution, PipeLaw, PipeLaws, PipePlacement, SpineFunction,
