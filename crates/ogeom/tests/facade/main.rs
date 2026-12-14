@@ -151,6 +151,7 @@ mod surface_lofts;
 mod sweep_ends;
 mod sweep_orientation;
 mod sweep_profile_pcurves;
+mod sweep_solid_face;
 mod thick_sheet_self_check;
 mod thickness_own_faces;
 mod thread_groove;

@@ -30,7 +30,7 @@ use core::f64::consts::TAU;
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve3d, ExtrusionSurface, Line2d, PlanarCurve, Transformable};
 use ogeom_math::{Axis, Circle, Direction, Frame, Point, Point2, Transform, Vector};
-use ogeom_topo::{EdgeRepr, Location, Model, NodeData, Orientation, Shape, ShapeType, TShapeId};
+use ogeom_topo::{EdgeRepr, Location, Model, NodeData, Orientation, SameKey, Shape, ShapeType};
 
 use crate::build::{
     edges_turn, make_face_on, make_shell, make_solid, make_wire, walked_back, wire_turn,
@@ -1813,7 +1813,7 @@ fn revolved_rail(
         );
     };
     let base = if at_end { end } else { start };
-    if let Some(existing) = rails.get(&base.node()) {
+    if let Some(existing) = rails.get(&SameKey(base.clone())) {
         return Ok(existing.clone());
     }
 
@@ -1862,7 +1862,7 @@ fn revolved_rail(
     };
 
     model.set_derived(&built, std::slice::from_ref(&base), roles::SWEEP_RAIL)?;
-    rails.insert(base.node(), built.clone());
+    rails.insert(SameKey(base.clone()), built.clone());
     Ok(built)
 }
 
@@ -2042,7 +2042,7 @@ fn rail(
     // A rail between the same two vertices already exists if a neighbouring
     // edge swept it. Reusing it is not an optimization: two rails between one
     // pair of vertices would leave each used once, and the shell open.
-    if let Some(existing) = rails.get(&base.node()) {
+    if let Some(existing) = rails.get(&SameKey(base.clone())) {
         return Ok(existing.clone());
     }
 
@@ -2068,7 +2068,7 @@ fn rail(
         crate::build::make_edge_between(model, line.into(), (0.0, travel), &base, &raised, tol)?;
     model.widen(&built.shape, doubt)?;
     model.set_derived(&built.shape, std::slice::from_ref(&base), roles::SWEEP_RAIL)?;
-    rails.insert(base.node(), built.shape.clone());
+    rails.insert(SameKey(base.clone()), built.shape.clone());
     Ok(built.shape)
 }
 
@@ -2077,7 +2077,11 @@ fn rail(
 /// Threaded through rather than looked up in the model, because "is there
 /// already an edge between these two vertices" is a question the model cannot
 /// answer without a search, and the answer is only ever about *this* sweep.
-type Rails = FastMap<TShapeId, Shape>;
+///
+/// Keyed by the vertex as placed, not by its node: a prism's far edges are
+/// its near edges' nodes moved, so one node stands at both ends of a side
+/// face, and each place sweeps its own rail.
+type Rails = FastMap<SameKey, Shape>;
 
 /// Attach a seam edge's two pcurves, one for each side of the rectangle it
 /// bounds twice, keyed by the occurrence's own placement as [`pcurve`]
