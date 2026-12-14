@@ -1,0 +1,2 @@
+- **Tested: a slot or step across a drum's end removes and the drum comes back** (#1777).
+  - Square to x and at 45 degrees, centred, off centre and through the wall's seam, each checked against the drum's closed-form end area and volume.
