@@ -259,6 +259,9 @@ pub fn make_prism_tapered(
 
     let mut history = History::new();
     let mut faces: Vec<Shape> = Vec::new();
+    // Each face's role and what it came from, put back on the face sewing
+    // rebuilds it into.
+    let mut roles_of: Vec<(Shape, Shape, ogeom_core::Role)> = Vec::new();
     let mut near_wires: Vec<Shape> = Vec::new();
     let mut far_wires: Vec<Shape> = Vec::new();
     for wire in model.children_of(profile)? {
@@ -313,6 +316,7 @@ pub fn make_prism_tapered(
             let wall = if sigma > 0.0 { band } else { band.reversed() };
             model.set_derived(&wall, std::slice::from_ref(&edges[0]), roles::SWEEP_SIDE)?;
             history.generate(&edges[0], wall.clone());
+            roles_of.push((wall.clone(), edges[0].clone(), roles::SWEEP_SIDE));
             faces.push(wall);
             // Both circles turn about the travel; round a hole the caps walk
             // them the other way, keeping the material on their left.
@@ -482,6 +486,7 @@ pub fn make_prism_tapered(
             let wall = crate::build::make_face_with_pcurves(model, surface, &[ring], tol)?.shape;
             model.set_derived(&wall, std::slice::from_ref(edge), roles::SWEEP_SIDE)?;
             history.generate(edge, wall.clone());
+            roles_of.push((wall.clone(), edge.clone(), roles::SWEEP_SIDE));
             faces.push(wall);
         }
         // The caps keep the material on the left of each ring about the
@@ -516,6 +521,8 @@ pub fn make_prism_tapered(
     model.set_derived(&bottom, std::slice::from_ref(profile), roles::SWEEP_BOTTOM)?;
     model.set_derived(&top, std::slice::from_ref(profile), roles::SWEEP_TOP)?;
     history.generate(profile, top.clone());
+    roles_of.push((bottom.clone(), profile.clone(), roles::SWEEP_BOTTOM));
+    roles_of.push((top.clone(), profile.clone(), roles::SWEEP_TOP));
     faces.push(bottom);
     faces.push(top);
 
@@ -523,6 +530,15 @@ pub fn make_prism_tapered(
     if sewn.shells.len() != 1 || !crate::build::is_shell_closed(model, &sewn.shells[0])? {
         ogeom_bail!(Construction, "the tapered prism did not close");
     }
+    // Sewing rebuilds every face it joins: each wall and cap the solid
+    // holds keeps the role and source it was built with, and the history
+    // runs on to it.
+    for (built, from, role) in &roles_of {
+        for sewn_face in sewn.history.modified(built) {
+            model.set_derived(sewn_face, std::slice::from_ref(from), *role)?;
+        }
+    }
+    let mut history = history.then(&sewn.history);
     let solid = make_solid(model, std::slice::from_ref(&sewn.shells[0]))?.shape;
     history.generate(profile, solid.clone());
     Ok(Built::new(solid, history))

@@ -1,0 +1,2 @@
+- **Fixed: a tapered prism's history names its own walls and caps** (#1783).
+  - `make_prism_tapered` recorded each profile edge's wall, and the caps' roles, on the faces it built before sewing them into the solid, so the walls the history named were not faces of the solid. The history now runs on through the sewing, and each wall and cap of the solid keeps its role and source, as `make_prism`'s do.
