@@ -18,6 +18,7 @@ mod placed_spine;
 mod prism_until;
 mod reversed_section;
 mod shape;
+mod sheet_section_history;
 mod shell_past_rounds;
 mod shell_side_boss;
 mod shell_twisted_loft;

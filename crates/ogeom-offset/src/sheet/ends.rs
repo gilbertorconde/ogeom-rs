@@ -25,8 +25,8 @@ use super::clear::{self, Meeting};
 use super::hold::{self, Field, Hold};
 use super::{
     Net, Placements, Section, combined, interpolated, inverted, make_loft_surface,
-    make_sweep_surface, matched_sections, placed_section, read_section, section_chord, sheet,
-    surface_of, sweep_built, sweep_motions, swept_skin, unit_params,
+    make_sweep_surface, matched_sections, placed_section, read_section, record_edges,
+    section_chord, sheet, surface_of, sweep_built, sweep_motions, swept_skin, unit_params,
 };
 use crate::sweep::{PipeLaw, spine_curve_of};
 
@@ -281,7 +281,7 @@ pub fn make_loft_surface_with_contacts(
         }
         surfaces.push(vec![skin]);
     }
-    let shape = sheet(model, &read, &surfaces, &[(0, n - 1)], false, false, tol)?;
+    let (shape, faces) = sheet(model, &read, &surfaces, &[(0, n - 1)], false, false, tol)?;
     // Walls that collide without folding (two walls leaning towards each
     // other across a gap, or one wall's two sides across a waist) are
     // found on the walls' own surfaces.
@@ -292,6 +292,7 @@ pub fn make_loft_surface_with_contacts(
     for section in sections {
         history.generate(section, shape.clone());
     }
+    record_edges(&mut history, &read, &[(0, n - 1)], &faces);
     Ok(Built { shape, history })
 }
 
@@ -752,7 +753,7 @@ pub fn make_sweep_surface_with_contacts(
             }
         }
     }
-    let shape = sheet(model, &sections, &surfaces, &skin.spans, false, false, tol)?;
+    let (shape, _) = sheet(model, &sections, &surfaces, &skin.spans, false, false, tol)?;
     refuse_meeting(&surfaces, section.closed, "sweep", tol)?;
     sweep_built(model, shape, profile, spine, law, target, tol)
 }
