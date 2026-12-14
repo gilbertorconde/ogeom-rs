@@ -18,7 +18,8 @@ use ogeom_math::Plane;
 use ogeom_topo::{Filter, Location, Model, NodeData, Shape, ShapeType, TShapeId, explore};
 
 use crate::sheet::{
-    LoftContact, LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_contacts,
+    LoftContact, LoftEnd, LoftEnds, make_guided_loft_surface_with_contacts, make_loft_surface,
+    make_loft_surface_with_contacts,
 };
 
 /// Loft a solid through closed sections, in order, its ends capped by the
@@ -142,6 +143,34 @@ pub fn make_loft_solid_with_contacts(
     }
     let sheet = make_loft_surface_with_contacts(model, sections, start, end, tol)?.shape;
     capped(model, &sheet, sections, &[], tol)
+}
+
+/// [`make_guided_loft_surface_with_contacts`] closed into a solid by caps
+/// on its end sections' planes.
+///
+/// # Errors
+///
+/// As [`make_loft_solid`] and [`make_guided_loft_surface_with_contacts`].
+pub fn make_guided_loft_solid_with_contacts(
+    model: &mut Model,
+    sections: &[Shape],
+    guides: &[Shape],
+    start: &LoftContact,
+    end: &LoftContact,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    for (k, section) in sections.iter().enumerate() {
+        if !is_closed_section(model, section, tol)? {
+            ogeom_bail!(
+                Construction,
+                "a solid loft runs through closed sections; section {k} is not a closed edge or \
+                 wire"
+            );
+        }
+    }
+    let sheet =
+        make_guided_loft_surface_with_contacts(model, sections, guides, start, end, tol)?.shape;
+    capped(model, &sheet, sections, guides, tol)
 }
 
 /// The loft sheet through `sections` closed into a solid by caps on its

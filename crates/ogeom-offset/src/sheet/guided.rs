@@ -18,6 +18,19 @@
 //! vanish on every section, and the skin passes through every section
 //! exactly and along every guide to within the distance by which the guide
 //! misses the sections. Both are measured on the skin.
+//!
+//! An end condition makes the sum's interpolation across the sections a
+//! Hermite one: a derivative row at that end, so each section's function
+//! leaves the end level and one more function carries the slope, the
+//! condition's slope along the section. Each guide's departure is then
+//! taken from the skin's interpolation of its crossings and of its own
+//! slope at that end, so the departures leave the end level too, and the
+//! skin's slope across the end section is the condition's at every point
+//! of it. On a guide the skin is the guide wherever the condition's slope
+//! at its crossing is the guide's own: each guide must leave along the
+//! condition, and the condition's speed along the section is the spline
+//! that takes each guide's speed at its crossing, blended between them by
+//! the functions that interpolate across the guides.
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
@@ -25,7 +38,7 @@ use ogeom_geom::Curve3d as _;
 use ogeom_geom::Surface as _;
 use ogeom_geom::{BSplineCurve, BSplineSurface};
 use ogeom_math::bspline::{self, Spline};
-use ogeom_math::{Blend, KnotVector, Point, Weighted};
+use ogeom_math::{Blend, KnotVector, Point, Vector, Weighted};
 use ogeom_topo::{Model, Shape};
 
 use super::{
@@ -37,6 +50,11 @@ use super::{
 /// domain, are one parameter.
 const ONE_PARAMETER: f64 = 1e-8;
 
+/// The least a conditioned end's blended speed may fall to, as a share of
+/// its largest coefficient: below it the skin all but stands still across
+/// the section, its tangent plane there barely set, and is refused.
+const SPEED_FLOOR: f64 = 1e-6;
+
 /// Points per curve at which the skin is measured against its sections
 /// and guides.
 const MEASURED: u32 = 256;
@@ -44,6 +62,91 @@ const MEASURED: u32 = 256;
 /// A homogeneous spline: a rational curve's control points multiplied
 /// through by their weights.
 type Homogeneous = Spline<Weighted<Point>>;
+
+/// One Gordon patch: its surface, with the knots and homogeneous net it
+/// was built from, rows across the sections.
+pub(super) struct Patch {
+    pub(super) surface: BSplineSurface,
+    pub(super) u: KnotVector,
+    pub(super) v: KnotVector,
+    pub(super) net: Vec<Vec<Weighted<Point>>>,
+}
+
+/// The end conditions a guided loft holds at its first and last sections.
+pub(super) trait EndConditions {
+    /// Read the conditions against `sections`, as the skin will pass
+    /// through them, refusing by name what they cannot hold.
+    ///
+    /// # Errors
+    ///
+    /// As the conditions refuse.
+    fn read(&mut self, model: &Model, sections: &[Section], tol: Tolerances) -> OgeomResult<()>;
+
+    /// Settle the slopes the conditions set at the corners of `sections`,
+    /// the sections as the skin will run along them: a closed section cut
+    /// open at a guide has its one corner there.
+    ///
+    /// # Errors
+    ///
+    /// As the conditions refuse.
+    fn corners(&mut self, model: &Model, sections: &[Section], tol: Tolerances) -> OgeomResult<()>;
+
+    /// The slope across the first (`first`) or last section the condition
+    /// sets at each control point of `curve`, the section's edge `e` as
+    /// the skin is paced along it: each column's vector, so their rational
+    /// blend with the curve's weights is the slope at every point of it.
+    /// Returns `curve` refined as the condition needed, unchanged in
+    /// place and pace, with its vectors; `None` where that end is free.
+    ///
+    /// # Errors
+    ///
+    /// As the conditions refuse.
+    fn columns(
+        &self,
+        model: &Model,
+        first: bool,
+        e: usize,
+        curve: &BSplineCurve,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<(BSplineCurve, Vec<Vector>)>>;
+
+    /// How far, in radians, a guide may leave the first (`first`) or last
+    /// section off the condition's direction there and still be taken as
+    /// leaving along it: no more than the direction is known to.
+    fn lean(&self, first: bool, tol: Tolerances) -> f64;
+
+    /// Whether the skin must be shown not to fold or meet itself, as a
+    /// tangent end's is.
+    fn guarded(&self) -> bool;
+
+    /// Refuse by name the patch on the sections' edge `e` where it runs
+    /// backwards along the sections against `free`, the same patch built
+    /// without the conditions.
+    ///
+    /// # Errors
+    ///
+    /// As the check refuses.
+    fn runs_forward(
+        &self,
+        e: usize,
+        skin: &Patch,
+        free: &Patch,
+        tol: Tolerances,
+    ) -> OgeomResult<()>;
+
+    /// Refuse by name a skin, its patches per section edge, whose walls
+    /// meet or cannot be shown apart.
+    ///
+    /// # Errors
+    ///
+    /// As the check refuses.
+    fn clear(
+        &self,
+        surfaces: &[Vec<BSplineSurface>],
+        closed: bool,
+        tol: Tolerances,
+    ) -> OgeomResult<()>;
+}
 
 /// The guided loft through `sections` following `guides`; see
 /// [`make_loft_surface`](super::make_loft_surface).
@@ -53,6 +156,19 @@ pub(super) fn guided_loft(
     closed: bool,
     guides: &[Shape],
     ruled: bool,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    guided_loft_with_ends(model, sections, closed, guides, ruled, None, tol)
+}
+
+/// [`guided_loft`] holding `ends` at its first and last sections.
+pub(super) fn guided_loft_with_ends(
+    model: &mut Model,
+    sections: &[Shape],
+    closed: bool,
+    guides: &[Shape],
+    ruled: bool,
+    ends: Option<&mut dyn EndConditions>,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     if ruled {
@@ -98,9 +214,9 @@ pub(super) fn guided_loft(
     }
     let n = read.len();
     let (shape, faces, read) = if read.iter().all(|s| s.edges.len() == 1) {
-        one_face(model, read, rails, tol)?
+        one_face(model, read, rails, ends, tol)?
     } else {
-        walls(model, read, rails, tol)?
+        walls(model, read, rails, ends, tol)?
     };
     let mut history = History::new();
     for input in sections.iter().chain(guides) {
@@ -117,11 +233,18 @@ fn one_face(
     model: &mut Model,
     mut read: Vec<Section>,
     mut rails: Vec<BSplineCurve>,
+    ends: Option<&mut dyn EndConditions>,
     tol: Tolerances,
 ) -> OgeomResult<(Shape, Vec<Shape>, Vec<Section>)> {
     let closed_u = read[0].closed;
     let near = tol.confusion() * 10.0;
     let (m, n) = (rails.len(), read.len());
+    // The end conditions read the caller's own sections against their
+    // faces, and their corners where the skin runs along them.
+    let mut ends = ends;
+    if let Some(ends) = ends.as_deref_mut() {
+        ends.read(model, &read, tol)?;
+    }
 
     // Closed sections are cut open where the first guide crosses them.
     if closed_u {
@@ -133,6 +256,13 @@ fn one_face(
             }
         }
     }
+    let ends: Option<&dyn EndConditions> = match ends {
+        Some(ends) => {
+            ends.corners(model, &read, tol)?;
+            Some(ends)
+        }
+        None => None,
+    };
 
     // Where each guide crosses each section: `(u, t)`, the section's
     // parameter and the guide's.
@@ -180,7 +310,32 @@ fn one_face(
         })
         .collect::<OgeomResult<_>>()?;
     let mut edges: Vec<SectionEdge> = read.iter().map(|s| s.edges[0].clone()).collect();
-    let surface = gordon(&mut edges, &crossed, &v_at, closed_u, tol)?;
+    let free = match ends {
+        Some(ends) if ends.guarded() => Some(gordon(
+            model,
+            &mut edges.clone(),
+            &crossed,
+            &v_at,
+            closed_u,
+            None,
+            tol,
+        )?),
+        _ => None,
+    };
+    let patch = gordon(
+        model,
+        &mut edges,
+        &crossed,
+        &v_at,
+        closed_u,
+        ends.map(|ends| (ends, 0)),
+        tol,
+    )?;
+    if let (Some(ends), Some(free)) = (ends, &free) {
+        ends.runs_forward(0, &patch, free, tol)?;
+        ends.clear(&[vec![patch.surface.clone()]], closed_u, tol)?;
+    }
+    let surface = patch.surface;
     for (s, e) in read.iter_mut().zip(edges) {
         s.edges[0] = e;
     }
@@ -218,6 +373,7 @@ fn walls(
     model: &mut Model,
     mut read: Vec<Section>,
     mut rails: Vec<BSplineCurve>,
+    ends: Option<&mut dyn EndConditions>,
     tol: Tolerances,
 ) -> OgeomResult<(Shape, Vec<Shape>, Vec<Section>)> {
     let closed_u = read[0].closed;
@@ -230,6 +386,14 @@ fn walls(
             read[k].edges.len()
         );
     }
+    let ends: Option<&dyn EndConditions> = match ends {
+        Some(ends) => {
+            ends.read(model, &read, tol)?;
+            ends.corners(model, &read, tol)?;
+            Some(ends)
+        }
+        None => None,
+    };
     let near = tol.confusion() * 10.0;
     let (m, n) = (rails.len(), read.len());
     let corner = |e: usize| if closed_u { e % count } else { e };
@@ -341,11 +505,40 @@ fn walls(
             })
             .collect();
         let mut edges: Vec<SectionEdge> = read.iter().map(|s| s.edges[e].clone()).collect();
-        let surface = gordon(&mut edges, &crossed, &v_at, false, tol)?;
+        let free = match ends {
+            Some(ends) if ends.guarded() => Some(gordon(
+                model,
+                &mut edges.clone(),
+                &crossed,
+                &v_at,
+                false,
+                None,
+                tol,
+            )?),
+            _ => None,
+        };
+        let patch = gordon(
+            model,
+            &mut edges,
+            &crossed,
+            &v_at,
+            false,
+            ends.map(|ends| (ends, e)),
+            tol,
+        )?;
+        if let (Some(ends), Some(free)) = (ends, &free) {
+            ends.runs_forward(e, &patch, free, tol)?;
+        }
+        let surface = patch.surface;
         for (s, edge) in read.iter_mut().zip(edges) {
             s.edges[e] = edge;
         }
         surfaces.push(vec![surface]);
+    }
+    if let Some(ends) = ends
+        && ends.guarded()
+    {
+        ends.clear(&surfaces, closed_u, tol)?;
     }
     let (shape, faces) = sheet(model, &read, &surfaces, &[(0, n - 1)], false, false, tol)?;
     Ok((shape, faces, read))
@@ -438,16 +631,19 @@ struct Crossed {
 /// in their order along the edges, the sections at `v_at` across. Each
 /// edge is paced in place so every guide crosses it at one common
 /// parameter. With `closed_u` the edges close on themselves and the first
-/// guide stands at both ends. The patch is measured against every edge
-/// and every guide.
+/// guide stands at both ends. `ends`, with the edges' index in their
+/// sections, are the conditions held at the first and last edges. The
+/// patch is measured against every edge and every guide.
 #[allow(clippy::too_many_lines, reason = "one construction, spelled out")]
 fn gordon(
+    model: &Model,
     edges: &mut [SectionEdge],
     guides: &[Crossed],
     v_at: &[f64],
     closed_u: bool,
+    ends: Option<(&dyn EndConditions, usize)>,
     tol: Tolerances,
-) -> OgeomResult<BSplineSurface> {
+) -> OgeomResult<Patch> {
     let n = edges.len();
     // The common parameters along the sections: each guide's mean.
     #[allow(clippy::cast_precision_loss)]
@@ -479,6 +675,19 @@ fn gordon(
             edge.paced = false;
         }
     }
+    // Each end's slope, column by column along its paced edge.
+    let mut slopes: [Option<Vec<Vector>>; 2] = [None, None];
+    if let Some((conditions, e)) = ends {
+        for (slot, first) in slopes.iter_mut().zip([true, false]) {
+            let k = if first { 0 } else { n - 1 };
+            if let Some((curve, vectors)) =
+                conditions.columns(model, first, e, &edges[k].curve, tol)?
+            {
+                edges[k].curve = curve;
+                *slot = Some(vectors);
+            }
+        }
+    }
     let mut paced_rails: Vec<BSplineCurve> = guides.iter().map(|g| g.rail.clone()).collect();
     let mut names: Vec<usize> = guides.iter().map(|g| g.name).collect();
     // Through closed sections the seam's guide stands at both ends.
@@ -489,7 +698,8 @@ fn gordon(
     }
 
     let (u_knots, u_cardinals) = cardinals(&u_at, tol)?;
-    let (v_knots, v_cardinals) = cardinals(v_at, tol)?;
+    let (v_knots, v_cardinals, v_slopes) =
+        cardinals_with_ends(v_at, slopes[0].is_some(), slopes[1].is_some(), tol)?;
     let curves: Vec<Homogeneous> = edges
         .iter()
         .map(|e| (e.curve.knots().clone(), e.curve.control_points().to_vec()))
@@ -527,10 +737,38 @@ fn gordon(
         corners.push(at);
     }
 
+    // Each guide's own homogeneous slope at each conditioned end, and the
+    // condition's slope along that end's edge, homogeneous.
+    let mut guide_slopes: Vec<[Weighted<Point>; 2]> =
+        vec![[Weighted::<Point>::zero(); 2]; weighted.len()];
+    let mut end_slopes: [Option<Homogeneous>; 2] = [None, None];
+    for (i, first) in [(0usize, true), (1, false)] {
+        let Some(vectors) = &slopes[i] else {
+            continue;
+        };
+        for (slope, guide) in guide_slopes.iter_mut().zip(&weighted) {
+            slope[i] = end_derivative(guide, first);
+        }
+        let k = if first { 0 } else { n - 1 };
+        let names_at: Vec<(usize, f64)> = names.iter().copied().zip(u_at.iter().copied()).collect();
+        end_slopes[i] = Some(end_slope(
+            conditions_lean(ends, first, tol),
+            &curves[k],
+            vectors,
+            &names_at,
+            &corners.iter().map(|c| c[k]).collect::<Vec<_>>(),
+            &guide_slopes.iter().map(|g| g[i]).collect::<Vec<_>>(),
+            (&u_knots, &u_cardinals),
+            first,
+            tol,
+        )?);
+    }
+
     // Everything in one space along the sections and one across them.
     let along: Vec<&KnotVector> = curves
         .iter()
         .map(|c| &c.0)
+        .chain(end_slopes.iter().flatten().map(|t| &t.0))
         .chain(core::iter::once(&u_knots))
         .collect();
     let (u_degree, u_inner) = common_space(&along);
@@ -543,6 +781,18 @@ fn gordon(
     let mut c = Vec::with_capacity(n);
     for curve in &curves {
         c.push(into_space(curve, u_degree, &u_inner, tol)?);
+    }
+    let mut t: [Option<Vec<Weighted<Point>>>; 2] = [None, None];
+    for (slot, slope) in t.iter_mut().zip(&end_slopes) {
+        if let Some(slope) = slope {
+            *slot = Some(into_space(slope, u_degree, &u_inner, tol)?.1);
+        }
+    }
+    let mut hv: [Option<Vec<f64>>; 2] = [None, None];
+    for (slot, f) in hv.iter_mut().zip(&v_slopes) {
+        if let Some(f) = f {
+            *slot = Some(into_space(&(v_knots.clone(), f.clone()), v_degree, &v_inner, tol)?.1);
+        }
     }
     let mut mu = Vec::with_capacity(u_cardinals.len());
     for f in &u_cardinals {
@@ -557,11 +807,13 @@ fn gordon(
         g.push(into_space(guide, v_degree, &v_inner, tol)?.1);
     }
     let (net_u, net_v) = (c[0].1.len(), lv[0].len());
-    // Each guide's departure from the skin's interpolation of its corners.
+    // Each guide's departure from the skin's interpolation of its corners
+    // and of its own slopes at the conditioned ends.
     let departures: Vec<Vec<Weighted<Point>>> = g
         .iter()
         .zip(&corners)
-        .map(|(guide, at)| {
+        .zip(&guide_slopes)
+        .map(|((guide, at), own)| {
             (0..net_v)
                 .map(|l| {
                     let across = at
@@ -570,6 +822,11 @@ fn gordon(
                         .fold(Weighted::<Point>::zero(), |acc, (p, f)| {
                             acc.add(p.scale(f[l]))
                         });
+                    let across = own
+                        .iter()
+                        .zip(&hv)
+                        .filter_map(|(d, f)| f.as_ref().map(|f| d.scale(f[l])))
+                        .fold(across, Weighted::add);
                     guide[l].sub(across)
                 })
                 .collect()
@@ -585,6 +842,11 @@ fn gordon(
                         .fold(Weighted::<Point>::zero(), |acc, (s, f)| {
                             acc.add(s.1[i].scale(f[l]))
                         });
+                    let skin = t
+                        .iter()
+                        .zip(&hv)
+                        .filter_map(|(t, f)| Some(t.as_ref()?[i].scale(f.as_ref()?[l])))
+                        .fold(skin, Weighted::add);
                     departures
                         .iter()
                         .zip(&mu)
@@ -594,7 +856,7 @@ fn gordon(
         })
         .collect();
     let v_space = KnotVector::new(space_knots(v_degree, &v_inner), v_degree)?;
-    let surface = surface_of(&c[0].0, v_space, &rows, tol)?;
+    let surface = surface_of(&c[0].0, v_space.clone(), &rows, tol)?;
 
     // Measured: every section on its row, every guide on its column.
     let target = tol.confusion() * 10.0;
@@ -624,7 +886,240 @@ fn gordon(
             );
         }
     }
-    Ok(surface)
+    Ok(Patch {
+        surface,
+        u: c[0].0.clone(),
+        v: v_space,
+        net: rows,
+    })
+}
+
+/// How far a guide may leave off the condition at the given end, the
+/// angular tolerance where no conditions are given.
+fn conditions_lean(ends: Option<(&dyn EndConditions, usize)>, first: bool, tol: Tolerances) -> f64 {
+    ends.map_or(tol.angular(), |(ends, _)| ends.lean(first, tol))
+}
+
+/// A clamped homogeneous spline's derivative at its first (`first`) or
+/// last end: its degree over the end span's length times its end leg.
+fn end_derivative(spline: &Homogeneous, first: bool) -> Weighted<Point> {
+    let (knots, control) = spline;
+    let p = knots.degree();
+    let k = knots.knots();
+    let m = control.len();
+    #[allow(clippy::cast_precision_loss)]
+    let degree = p as f64;
+    if first {
+        control[1].sub(control[0]).scale(degree / (k[p + 1] - k[0]))
+    } else {
+        control[m - 1]
+            .sub(control[m - 2])
+            .scale(degree / (k[m + p] - k[m - 1]))
+    }
+}
+
+/// The homogeneous slope a conditioned end sets along `curve`, its edge:
+/// the condition's direction, `vectors` per column, at the speed each
+/// guide leaves the edge with, blended between the guides by `along`
+/// (the functions interpolating across them at their parameters
+/// `crossings`), and with the weight's own slope the guides' blended the
+/// same way. At each guide it is that guide's slope `own`, but for the
+/// distance between the guide's crossing `at` and the edge; between them
+/// it leans as the condition does. Refused by name where a guide leaves
+/// backwards or more than `lean` radians off the condition, or where the
+/// blended speed is not shown to stay above [`SPEED_FLOOR`] of its
+/// largest.
+#[allow(clippy::too_many_arguments, reason = "one end of one patch")]
+fn end_slope(
+    lean: f64,
+    curve: &Homogeneous,
+    vectors: &[Vector],
+    crossings: &[(usize, f64)],
+    at: &[Weighted<Point>],
+    own: &[Weighted<Point>],
+    along: (&KnotVector, &[Vec<f64>]),
+    first: bool,
+    tol: Tolerances,
+) -> OgeomResult<Homogeneous> {
+    let which = if first { "first" } else { "last" };
+    // The condition's slope, homogeneous with no weight: each column's
+    // vector scaled by its weight, so blended and divided by the curve's
+    // weight it is the slope itself.
+    let direction: Homogeneous = (
+        curve.0.clone(),
+        curve
+            .1
+            .iter()
+            .zip(vectors)
+            .map(|(w, v)| Weighted {
+                scaled: Point::ORIGIN + *v * w.weight,
+                weight: 0.0,
+            })
+            .collect(),
+    );
+    let mut speeds = Vec::with_capacity(crossings.len());
+    let mut weights = Vec::with_capacity(crossings.len());
+    for ((&(name, u), point), slope) in crossings.iter().zip(at).zip(own) {
+        let on = bspline::evaluate(&curve.0, &curve.1, u, tol)?;
+        let d = (bspline::evaluate(&direction.0, &direction.1, u, tol)?.scaled - Point::ORIGIN)
+            / on.weight;
+        // The guide's own slope, out of its homogeneous form.
+        let place = point.scaled - Point::ORIGIN;
+        let s =
+            ((slope.scaled - Point::ORIGIN) - place * (slope.weight / point.weight)) / point.weight;
+        let (sd, dd) = (s.dot(d), d.dot(d));
+        let off = s.cross(d).magnitude();
+        if sd <= 0.0 {
+            ogeom_bail!(
+                Construction,
+                "guide {name} leaves the {which} section backwards, along {s:?} against the end \
+                 condition's {d:?} there; through guides each guide must leave a conditioned \
+                 end along the condition"
+            );
+        }
+        if off > lean * s.magnitude() * dd.sqrt() {
+            ogeom_bail!(
+                Construction,
+                "guide {name} leaves the {which} section along {s:?}, not along the end \
+                 condition's {d:?} there; through guides each guide must leave a conditioned \
+                 end along the condition"
+            );
+        }
+        speeds.push(sd / dd);
+        weights.push(slope.weight / on.weight);
+    }
+    let (knots, functions) = along;
+    let blended = |values: &[f64]| -> Spline<f64> {
+        let width = functions[0].len();
+        (
+            knots.clone(),
+            (0..width)
+                .map(|l| functions.iter().zip(values).map(|(f, v)| f[l] * v).sum())
+                .collect(),
+        )
+    };
+    let speed = blended(&speeds);
+    if !forward(&speed, tol)? {
+        ogeom_bail!(
+            Construction,
+            "the skin's speed across the {which} section, blended between the speeds its \
+             guides leave it with, cannot be shown to stay forward all along it, above \
+             {SPEED_FLOOR:e} of its largest; guides leaving at speeds this far apart are refused"
+        );
+    }
+    let leaning = product(&speed, &direction, tol)?;
+    let weighing = product(&blended(&weights), curve, tol)?;
+    let (degree, inner) = common_space(&[&leaning.0, &weighing.0]);
+    let a = into_space(&leaning, degree, &inner, tol)?;
+    let b = into_space(&weighing, degree, &inner, tol)?;
+    Ok((a.0, a.1.iter().zip(&b.1).map(|(x, y)| x.add(*y)).collect()))
+}
+
+/// Whether a blended speed is shown to stay above [`SPEED_FLOOR`] of its
+/// largest coefficient over its whole domain: every coefficient above
+/// that, after halving its spans up to eight times. A spline lies within
+/// its coefficients' hull, so that bounds it everywhere. The floor is far
+/// above what rounding can move a coefficient (the blend's few products
+/// and sums of numbers of that size, near 1e-15 of it), so a speed shown
+/// above it is not rounding's.
+fn forward(spline: &Spline<f64>, tol: Tolerances) -> OgeomResult<bool> {
+    let (mut knots, mut control) = spline.clone();
+    let largest = control.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+    let floor = SPEED_FLOOR * largest;
+    if floor.is_nan() || floor <= 0.0 {
+        return Ok(false);
+    }
+    for _ in 0..8 {
+        if control.iter().all(|c| *c > floor) {
+            return Ok(true);
+        }
+        let middles: Vec<f64> = knots
+            .knots()
+            .windows(2)
+            .filter(|w| w[1] > w[0])
+            .map(|w| f64::midpoint(w[0], w[1]))
+            .collect();
+        for x in middles {
+            (knots, control) = bspline::insert_knot(&knots, &control, x, 1, tol)?;
+        }
+    }
+    Ok(control.iter().all(|c| *c > floor))
+}
+
+/// A space over `[0, 1]`, the coefficients in it of the functions that
+/// interpolate at given parameters, and of those that carry a slope at
+/// the start and the end where one is set.
+type HermiteCardinals = (KnotVector, Vec<Vec<f64>>, [Option<Vec<f64>>; 2]);
+
+/// [`cardinals`] with a first-derivative condition at the start and the
+/// end where asked: the functions interpolating at `params` level at each
+/// such end, and for each end one more function, naught at every
+/// parameter, level at the other end and with slope one at its own. Their
+/// space is cubic from four conditions up, its knots averaged from the
+/// parameters with each conditioned end's repeated once.
+fn cardinals_with_ends(
+    params: &[f64],
+    start: bool,
+    end: bool,
+    tol: Tolerances,
+) -> OgeomResult<HermiteCardinals> {
+    if !start && !end {
+        let (knots, functions) = cardinals(params, tol)?;
+        return Ok((knots, functions, [None, None]));
+    }
+    let n = params.len();
+    let count = n + usize::from(start) + usize::from(end);
+    let degree = (count - 1).min(3);
+    let mut repeated = Vec::with_capacity(count);
+    repeated.push(params[0]);
+    if start {
+        repeated.push(params[0]);
+    }
+    repeated.extend_from_slice(&params[1..n - 1]);
+    if end {
+        repeated.push(params[n - 1]);
+    }
+    repeated.push(params[n - 1]);
+    let mut values = vec![params[0]; degree + 1];
+    #[allow(clippy::cast_precision_loss)]
+    for j in 1..count - degree {
+        values.push(repeated[j..j + degree].iter().sum::<f64>() / degree as f64);
+    }
+    values.extend(core::iter::repeat_n(params[n - 1], degree + 1));
+    let knots = KnotVector::new(values.clone(), degree)?;
+    #[allow(clippy::cast_precision_loss)]
+    let p = degree as f64;
+    let mut matrix = Vec::with_capacity(count);
+    for &x in params {
+        let mut line = vec![0.0; count];
+        let span = knots.span(x, tol)?;
+        for (b, j) in knots.basis(span, x).iter().zip(span - degree..=span) {
+            line[j] = *b;
+        }
+        matrix.push(line);
+    }
+    if start {
+        let f = p / (values[degree + 1] - values[0]);
+        let mut line = vec![0.0; count];
+        line[0] = -f;
+        line[1] = f;
+        matrix.push(line);
+    }
+    if end {
+        let f = p / (values[count + degree] - values[count - 1]);
+        let mut line = vec![0.0; count];
+        line[count - 2] = -f;
+        line[count - 1] = f;
+        matrix.push(line);
+    }
+    let inverse = inverted(matrix)?;
+    let column = |j: usize| -> Vec<f64> { inverse.iter().map(|row| row[j]).collect() };
+    let functions = (0..n).map(column).collect();
+    let slopes = [
+        start.then(|| column(n)),
+        end.then(|| column(n + usize::from(start))),
+    ];
+    Ok((knots, functions, slopes))
 }
 
 /// A parameter on the unit domain, an end where it is within

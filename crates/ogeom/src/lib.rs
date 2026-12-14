@@ -265,6 +265,7 @@ pub mod offset {
         PipePlacement, Projected, Rib, SpineFunction, SpineLaw, ThreadForm, Unfolded, UnfoldedBend,
         Walls, apply_draft, apply_draft_with, draft, feature, feature_prism, feature_revol,
         feature_rib, feature_slot, fill, loft, make_evolved, make_filling, make_filling_n,
+        make_guided_loft_solid_with_contacts, make_guided_loft_surface_with_contacts,
         make_helical_sweep, make_loft, make_loft_skinned, make_loft_skinned_aligned,
         make_loft_skinned_closed, make_loft_solid, make_loft_solid_with_contacts,
         make_loft_solid_with_ends, make_loft_surface, make_loft_surface_with_contacts,
