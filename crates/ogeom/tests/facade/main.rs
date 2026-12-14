@@ -85,6 +85,7 @@ mod iges_surface_decks;
 mod instanced;
 mod local_boolean;
 mod loft;
+mod loft_curvature;
 mod loft_ends;
 mod loft_exact;
 mod loft_solid;
