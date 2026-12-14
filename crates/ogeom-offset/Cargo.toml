@@ -28,7 +28,7 @@ ogeom-fillet.workspace = true
 test-hooks = []
 
 [dev-dependencies]
-ogeom-offset = { workspace = true, features = ["test-hooks"] }
+ogeom-offset = { path = ".", features = ["test-hooks"] }
 ogeom-fillet = { workspace = true, features = ["test-hooks"] }
 approx.workspace = true
 proptest.workspace = true
