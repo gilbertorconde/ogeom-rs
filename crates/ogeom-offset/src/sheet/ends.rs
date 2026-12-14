@@ -345,6 +345,164 @@ pub fn make_loft_surface_with_contacts(
     Ok(Built { shape, history })
 }
 
+/// [`make_loft_surface_with_contacts`] through `guides`: the guided loft
+/// of [`make_loft_surface`], its skin leaving its first section, or
+/// arriving at its last, along the end conditions.
+///
+/// The skin contains its guides, so at a conditioned end its slope at
+/// each guide's crossing is the guide's own: each guide must leave the
+/// section along the condition there (square to the section's plane,
+/// along the given direction, or along the face's direction across the
+/// section, the corner's mitre where the guide runs through a corner),
+/// and the skin's speed across the section is the guides' own, blended
+/// between them. A magnitude other than one, which would set that speed
+/// too, is refused by name.
+///
+/// Built as the guided loft's Gordon sum with a Hermite interpolation
+/// across the sections: each section's function leaves the end level, one
+/// more function carries the slope, and each guide's departure is taken
+/// from its crossings and its own slope at the end, so it leaves the end
+/// level too. The skin's slope across the end section is then, at every
+/// point of it, the condition's direction there times the blended speed,
+/// so it is along the condition exactly where the condition's direction
+/// is exact: always square to the plane or along the direction, and for
+/// a tangent end wherever [`make_loft_surface_with_contacts`] holds it
+/// exactly, with the same refinement and proof elsewhere (a positive
+/// speed does not turn the slope). The sections stay exact and the guides
+/// are followed as [`make_loft_surface`] follows them.
+///
+/// # Errors
+///
+/// As [`make_loft_surface`] with guides and
+/// [`make_loft_surface_with_contacts`];
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, if a condition's magnitude is not one, if an end is to hold a
+/// face's curvature, if a guide does not leave a conditioned end along the
+/// condition, or if the blended speed cannot be shown to stay positive
+/// along the section.
+pub fn make_guided_loft_surface_with_contacts(
+    model: &mut Model,
+    sections: &[Shape],
+    guides: &[Shape],
+    start: &LoftContact,
+    end: &LoftContact,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if guides.is_empty() {
+        return make_loft_surface_with_contacts(model, sections, start, end, tol);
+    }
+    for (contact, which) in [(start, "first"), (end, "last")] {
+        let magnitude = match contact {
+            LoftContact::End(LoftEnd::Free) => continue,
+            LoftContact::End(LoftEnd::Normal(m)) | LoftContact::Tangent { magnitude: m, .. } => *m,
+            LoftContact::End(LoftEnd::Direction(v)) => v.magnitude(),
+            LoftContact::Curvature { .. } => ogeom_bail!(
+                Construction,
+                "the {which} section's loft end is to hold a face's curvature; a loft through \
+                 guides takes tangency to a face, not curvature"
+            ),
+        };
+        if (magnitude - 1.0).abs() > 1e-12 {
+            ogeom_bail!(
+                Construction,
+                "the {which} section's loft end has magnitude {magnitude}; through guides the \
+                 skin's speed at its end is the guides' own, so the magnitude must be one"
+            );
+        }
+    }
+    let mut conditions = GuidedEnds {
+        start,
+        end,
+        read: Vec::new(),
+        corners: Vec::new(),
+    };
+    super::guided::guided_loft_with_ends(
+        model,
+        sections,
+        false,
+        guides,
+        false,
+        Some(&mut conditions),
+        tol,
+    )
+}
+
+/// A guided loft's end conditions, read against its end sections: each
+/// end's condition, and the slopes it sets at its section's corners.
+struct GuidedEnds<'c> {
+    start: &'c LoftContact,
+    end: &'c LoftContact,
+    read: Vec<Contact>,
+    corners: Vec<Vec<Ends>>,
+}
+
+impl super::guided::EndConditions for GuidedEnds<'_> {
+    fn read(&mut self, model: &Model, sections: &[Section], tol: Tolerances) -> OgeomResult<()> {
+        let n = sections.len();
+        let mut length = 0.0;
+        for k in 0..n - 1 {
+            length += section_chord(&sections[k], &sections[k + 1], k, tol)?;
+        }
+        self.read.clear();
+        for (contact, first) in [(self.start, true), (self.end, false)] {
+            let (k, neighbour) = if first { (0, 1) } else { (n - 1, n - 2) };
+            let section = &sections[k];
+            let condition = Contact::of(
+                model,
+                contact,
+                section,
+                &sections[neighbour],
+                length,
+                At { first, op: "loft" },
+                tol,
+            )?;
+            condition.borders(model, section, &exact_curves(model, section, tol)?, tol)?;
+            if matches!(condition, Contact::Tangent { .. }) {
+                stands_still(core::slice::from_ref(section), tol)?;
+            }
+            self.read.push(condition);
+        }
+        Ok(())
+    }
+
+    fn corners(&mut self, model: &Model, sections: &[Section], tol: Tolerances) -> OgeomResult<()> {
+        let n = sections.len();
+        self.corners.clear();
+        for (condition, k) in self.read.iter().zip([0, n - 1]) {
+            self.corners
+                .push(condition.corners(model, &sections[k], tol)?);
+        }
+        Ok(())
+    }
+
+    fn columns(
+        &self,
+        model: &Model,
+        first: bool,
+        e: usize,
+        curve: &BSplineCurve,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<(BSplineCurve, Vec<Vector>)>> {
+        let end = usize::from(!first);
+        let (Some(condition), Some(corners)) = (self.read.get(end), self.corners.get(end)) else {
+            return Ok(None);
+        };
+        let mut curve = curve.clone();
+        let mut refined = 0;
+        loop {
+            let Some(columns) = condition.columns(model, &curve, corners[e], tol)? else {
+                return Ok(None);
+            };
+            let columns = Some(columns);
+            if held(&columns, &None, ("loft", "section", e), refined)? {
+                return Ok(columns.map(|c| (curve, c.vectors)));
+            }
+            refined += 1;
+            curve = halved(&curve, tol)?;
+        }
+    }
+}
+
 /// Refuse by name a skin whose walls meet, or come so near each other
 /// that [`clear::meeting`] cannot show them apart.
 fn refuse_meeting(

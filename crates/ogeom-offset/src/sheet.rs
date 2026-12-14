@@ -53,8 +53,8 @@ mod guided;
 mod hold;
 
 pub use ends::{
-    LoftContact, LoftEnd, LoftEnds, make_loft_surface_with_contacts, make_loft_surface_with_ends,
-    make_sweep_surface_with_contacts,
+    LoftContact, LoftEnd, LoftEnds, make_guided_loft_surface_with_contacts,
+    make_loft_surface_with_contacts, make_loft_surface_with_ends, make_sweep_surface_with_contacts,
 };
 
 /// Knots closer than this, on the unit domain every section is restated

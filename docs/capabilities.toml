@@ -2894,7 +2894,18 @@ column, and the face's bend there being a constant times an affine image \
 of the section, the interpolation holds it at every point of the \
 section. Other faces and sections, a section edge cut to match the \
 other sections (it keeps no exact curve), and a sweep with a curvature \
-end are refused by name. Closed and guided lofts take no end conditions. \
+end are refused by name. Closed lofts take no end conditions. \
+`make_guided_loft_surface_with_contacts` and \
+`make_guided_loft_solid_with_contacts` hold the normal, direction and \
+tangent conditions through guides: the Gordon sum's interpolation \
+across the sections is made Hermite at a conditioned end and each \
+guide's departure is taken from its own slope there, so the skin's \
+slope across the end section is the condition's direction at every \
+point, at the guides' own speeds blended between them (shown positive \
+from the blend's coefficients, refined), while the sections stay exact \
+and the guides are followed. A guide not leaving along the condition (the \
+mitre at a corner), a magnitude other than one, and curvature through \
+guides are refused by name. \
 `make_sweep_surface_with_contacts` takes the same conditions at a sweep \
 surface's ends, the magnitude the run-in's length as a fraction of the \
 spine's: the skin leaves the end section along the condition's slope and \
@@ -2952,6 +2963,7 @@ tests = [
     "crates/ogeom/tests/facade/loft_solid.rs",
     "crates/ogeom/tests/facade/loft_ends.rs",
     "crates/ogeom/tests/facade/loft_curvature.rs",
+    "crates/ogeom/tests/facade/guided_loft_ends.rs",
     "crates/ogeom/tests/facade/sweep_ends.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
 ]

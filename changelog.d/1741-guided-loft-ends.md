@@ -1,0 +1,4 @@
+- **Added: end conditions on guided lofts (#1741)**.
+  - `make_guided_loft_surface_with_contacts` and `make_guided_loft_solid_with_contacts` take the same `LoftContact` ends as the unguided loft (square to the section, along a direction, tangent to a face) on a loft through guide curves.
+  - The skin's slope across a conditioned end section is the condition's direction at every point of it. Its speed is the guides' own, blended between them. The sections stay exact and the guides are followed as before. A tangent end is held to the face as it is without guides.
+  - The skin contains its guides, so each guide must leave a conditioned end along the condition (along the mitre where it runs through a corner). A guide that does not is refused by name, as are a magnitude other than one (the guides set the speed), curvature through guides, and guide speeds so far apart that the blended speed cannot be shown to stay positive.
