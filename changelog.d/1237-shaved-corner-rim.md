@@ -1,3 +1,0 @@
-- **Fixed: a rim arc at a drum-shaved corner no longer rounds the drum's other corners**.
-  - Rounding one top arc of a cube cut down by a coaxial drum, wider than the drum stands off the sides, rounded all of the drum's corner arcs and took a sliver off the top of every side. That arc's round is now its own band, ended in the planes through the axis at its vertices.
-  - Such an arc asked with other edges of the cube, which was refused, now rounds.
