@@ -75,6 +75,39 @@ pub enum LoftContact {
         /// its sections.
         magnitude: f64,
     },
+    /// Tangent to `face` as [`LoftContact::Tangent`] is, and curving as
+    /// it does across the section: the skin's normal curvature in the
+    /// direction it leaves the section along is the face's in that
+    /// direction (G2).
+    ///
+    /// Built only where that holds by construction: on a plane; on a
+    /// cylinder or a cone met along one circle about its axis, leaving
+    /// along the axis or the rulings, where the face does not curve; on a
+    /// sphere met along one circle; and on a torus met along one of its
+    /// equators, leaving along the tube. Refused by name elsewhere.
+    ///
+    /// The skin's second derivative across the section is set at each
+    /// column of control points, as the first is for a tangent end, by
+    /// interpolating at the section's Greville sites. In each of those
+    /// cases the derivative wanted is zero or a constant times an affine
+    /// image of the section's point: toward a sphere's centre over its
+    /// radius squared, or toward a torus's tube centre over the tube's
+    /// radius squared, which on an equator is the point scaled about the
+    /// axis; times the slope's length squared, which is constant along the
+    /// one circle. The section is the rational blend of its control
+    /// points, so columns that are the same image of the control points
+    /// blend to the wanted derivative at every point of it, and being
+    /// right at the sites they are those columns. The skin therefore holds
+    /// the face's normal curvature across the whole section, not only at
+    /// the sites, and with the face's tangent plane along it, its second
+    /// fundamental form there is the face's.
+    Curvature {
+        /// The face the skin continues.
+        face: Shape,
+        /// The derivative's length, one being the loft's length through
+        /// its sections.
+        magnitude: f64,
+    },
 }
 
 impl From<LoftEnd> for LoftContact {
@@ -217,15 +250,19 @@ pub fn make_loft_surface_with_contacts(
     )?;
     let params = unit_params(&chords);
     let count = read[0].edges.len();
-    let tangent =
-        matches!(start, LoftContact::Tangent { .. }) || matches!(end, LoftContact::Tangent { .. });
-    start_face.borders(model, &read[0], &exact_curves(model, &read[0], tol)?, tol)?;
-    end_face.borders(
-        model,
-        &read[n - 1],
-        &exact_curves(model, &read[n - 1], tol)?,
-        tol,
-    )?;
+    let reads_face = |c: &LoftContact| {
+        matches!(
+            c,
+            LoftContact::Tangent { .. } | LoftContact::Curvature { .. }
+        )
+    };
+    let tangent = reads_face(start) || reads_face(end);
+    let start_exact = exact_curves(model, &read[0], tol)?;
+    let end_exact = exact_curves(model, &read[n - 1], tol)?;
+    start_face.borders(model, &read[0], &start_exact, tol)?;
+    end_face.borders(model, &read[n - 1], &end_exact, tol)?;
+    start_face.curves_exactly(&start_exact, tol)?;
+    end_face.curves_exactly(&end_exact, tol)?;
     if tangent {
         stands_still(&read, tol)?;
     }
@@ -240,7 +277,8 @@ pub fn make_loft_surface_with_contacts(
             let at_end =
                 end_face.columns(model, &read[n - 1].edges[e].curve, end_corners[e], tol)?;
             if held(&at_start, &at_end, ("loft", "section", e), refined)? {
-                break (at_start.map(|c| c.vectors), at_end.map(|c| c.vectors));
+                let derivatives = |c: Columns| (c.vectors, c.second);
+                break (at_start.map(derivatives), at_end.map(derivatives));
             }
             refined += 1;
             for section in &mut read {
@@ -251,11 +289,15 @@ pub fn make_loft_surface_with_contacts(
             .iter()
             .map(|s| s.edges[e].curve.control_points().to_vec())
             .collect();
+        fn given(c: &Option<(Vec<Vector>, Option<Vec<Vector>>)>) -> Option<EndDerivatives<'_>> {
+            c.as_ref()
+                .map(|(first, second)| (first.as_slice(), second.as_deref()))
+        }
         let (v_knots, net) = interpolated_with_ends(
             &rows,
             &params,
-            start_columns.as_deref(),
-            end_columns.as_deref(),
+            given(&start_columns),
+            given(&end_columns),
             tol,
         )?;
         let u_knots = read[0].edges[e].curve.knots();
@@ -459,6 +501,11 @@ pub fn make_sweep_surface_with_contacts(
             LoftContact::End(LoftEnd::Free) => return Ok(None),
             LoftContact::End(LoftEnd::Normal(m)) | LoftContact::Tangent { magnitude: m, .. } => *m,
             LoftContact::End(LoftEnd::Direction(v)) => v.magnitude(),
+            LoftContact::Curvature { .. } => ogeom_bail!(
+                Construction,
+                "the sweep's {which} end is to hold a face's curvature; a sweep's end takes \
+                 tangency to a face, not curvature"
+            ),
         };
         if !magnitude.is_finite() || magnitude <= 0.0 {
             ogeom_bail!(
@@ -1418,7 +1465,174 @@ enum Contact {
         /// The operation the end belongs to, as messages name it.
         op: &'static str,
         field: Box<Field>,
+        /// For a curvature end, how the face curves across the section.
+        bend: Option<Bend>,
     },
+}
+
+/// How a curvature end's face curves across the section, read in the
+/// face's placed frame: the skin's second derivative across the section
+/// at a point `p` of it is [`Bend::at`] times the slope's length squared.
+/// Each holds along the sections [`Bend::admits`] lets through and no
+/// others.
+#[derive(Clone, Copy)]
+enum Bend {
+    /// A plane: no curvature.
+    Flat,
+    /// A cylinder or a cone, its axis; left along the axis or the rulings
+    /// from a circle about it, where the face does not curve.
+    Axial(ogeom_math::Axis),
+    /// A sphere: normal curvature one over the radius every way, toward
+    /// the centre.
+    Sphere { centre: Point, radius: f64 },
+    /// A torus, its axis and radii; left along the tube from an equator,
+    /// where it curves by one over the minor radius toward the tube's
+    /// centre circle.
+    Torus {
+        axis: ogeom_math::Axis,
+        major: f64,
+        minor: f64,
+    },
+}
+
+impl Bend {
+    /// The face's bend for a curvature end, its surface placed by
+    /// `placement`; refused by name on any other kind of surface.
+    fn of(
+        surface: &ogeom_geom::SurfaceGeometry,
+        placement: &Transform,
+        which: &str,
+        op: &str,
+        tol: Tolerances,
+    ) -> OgeomResult<Self> {
+        use ogeom_geom::SurfaceGeometry as S;
+        Ok(match surface {
+            S::Plane(_) => Self::Flat,
+            S::Cylinder(c) => Self::Axial(c.cylinder().transformed(placement, tol)?.axis()),
+            S::Cone(c) => Self::Axial(c.cone().transformed(placement, tol)?.axis()),
+            S::Sphere(s) => {
+                let sphere = s.sphere().transformed(placement, tol)?;
+                Self::Sphere {
+                    centre: sphere.centre(),
+                    radius: sphere.radius(),
+                }
+            }
+            S::Torus(t) => {
+                let torus = t.torus().transformed(placement, tol)?;
+                Self::Torus {
+                    axis: torus.axis(),
+                    major: torus.major_radius(),
+                    minor: torus.minor_radius(),
+                }
+            }
+            _ => ogeom_bail!(
+                Construction,
+                "the {which} section's {op} is to hold the curvature of a face that is not a \
+                 plane, cylinder, cone, sphere or torus; a curvature end is built only on those"
+            ),
+        })
+    }
+
+    /// The second derivative across the section at `p`, per unit of the
+    /// slope's length squared.
+    fn at(self, p: Point) -> Vector {
+        match self {
+            Self::Flat | Self::Axial(_) => Vector::new(0.0, 0.0, 0.0),
+            Self::Sphere { centre, radius } => (centre - p) / (radius * radius),
+            Self::Torus { axis, major, minor } => {
+                let from = p - axis.location;
+                let up = axis.direction.vector();
+                let out = from - up * from.dot(up);
+                let size = out.magnitude();
+                if size <= 0.0 {
+                    return Vector::new(0.0, 0.0, 0.0);
+                }
+                let core = axis.location + out * (major / size);
+                (core - p) / (minor * minor)
+            }
+        }
+    }
+
+    /// Refuse by name a section this bend does not hold along: any on a
+    /// plane is held; elsewhere every edge must lie on one circle, given
+    /// as each edge's exact curve, about the axis on a cylinder or cone,
+    /// anywhere on a sphere, and an equator (about the axis, in the plane
+    /// of the tube's centre circle) on a torus.
+    fn admits(self, exact: &[Option<Exact>], which: &str, tol: Tolerances) -> OgeomResult<()> {
+        let (kind, wanted) = match self {
+            Self::Flat => return Ok(()),
+            Self::Axial(_) => (
+                "a cylinder or cone",
+                "one circle about the face's axis, square to it",
+            ),
+            Self::Sphere { .. } => ("a sphere", "one circle"),
+            Self::Torus { .. } => ("a torus", "one of the torus's two equators"),
+        };
+        let refuse = |e: usize| {
+            ogeom_core::ogeom_err!(
+                Construction,
+                "the {which} section's edge {e} is not on {wanted}: a curvature end on {kind} \
+                 is built only along {wanted}, where the face's curvature across the section \
+                 is held exactly"
+            )
+        };
+        let mut first: Option<ogeom_math::Circle> = None;
+        for (e, piece) in exact.iter().enumerate() {
+            let circle = match piece {
+                Some((curve, _)) => circle_of(curve),
+                None => None,
+            };
+            let Some(circle) = circle else {
+                return Err(refuse(e));
+            };
+            let same = |a: &ogeom_math::Circle| {
+                a.centre().distance(circle.centre()) <= tol.confusion()
+                    && (a.radius() - circle.radius()).abs() <= tol.confusion()
+                    && a.frame()
+                        .z()
+                        .vector()
+                        .cross(circle.frame().z().vector())
+                        .magnitude()
+                        <= tol.angular()
+            };
+            match &first {
+                Some(f) if !same(f) => return Err(refuse(e)),
+                Some(_) => {}
+                None => first = Some(circle),
+            }
+            let normal = circle.frame().z().vector();
+            let about = |axis: ogeom_math::Axis| {
+                let up = axis.direction.vector();
+                let off = circle.centre() - axis.location;
+                normal.cross(up).magnitude() <= tol.angular()
+                    && (off - up * off.dot(up)).magnitude() <= tol.confusion()
+            };
+            let fits = match self {
+                Self::Flat | Self::Sphere { .. } => true,
+                Self::Axial(axis) => about(axis),
+                Self::Torus { axis, major, minor } => {
+                    let off = circle.centre() - axis.location;
+                    about(axis)
+                        && off.magnitude() <= tol.confusion()
+                        && ((circle.radius() - (major + minor)).abs() <= tol.confusion()
+                            || (circle.radius() - (major - minor)).abs() <= tol.confusion())
+                }
+            };
+            if !fits {
+                return Err(refuse(e));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The circle `curve` runs along, through any trims.
+fn circle_of(curve: &Curve) -> Option<ogeom_math::Circle> {
+    match curve {
+        Curve::Circle(c) => Some(c.circle()),
+        Curve::Trimmed(t) => circle_of(t.basis()),
+        _ => None,
+    }
 }
 
 /// The directions (unit lengths of slope, a mitre longer than one) a
@@ -1430,6 +1644,8 @@ type Ends = (Option<Vector>, Option<Vector>);
 /// columns, and whether they hold the face's tangent plane along it.
 struct Columns {
     vectors: Vec<Vector>,
+    /// For a curvature end, the second derivatives across at the columns.
+    second: Option<Vec<Vector>>,
     slope: Slope,
 }
 
@@ -1498,7 +1714,8 @@ impl Contact {
                     None => Self::Free,
                 }
             }
-            LoftContact::Tangent { face, magnitude } => {
+            LoftContact::Tangent { face, magnitude }
+            | LoftContact::Curvature { face, magnitude } => {
                 if model.kind_of(face)? != ShapeType::Face {
                     ogeom_bail!(
                         Construction,
@@ -1515,6 +1732,11 @@ impl Contact {
                 }
                 let reader = FaceReader::of(model, face, which, op)?;
                 let field = Field::of(reader.surface, reader.local, which, tol)?;
+                let bend = if matches!(contact, LoftContact::Curvature { .. }) {
+                    Some(Bend::of(reader.surface, &reader.placement, which, op, tol)?)
+                } else {
+                    None
+                };
                 Self::Tangent {
                     face: face.clone(),
                     scale: magnitude * length,
@@ -1522,9 +1744,24 @@ impl Contact {
                     which,
                     op,
                     field: Box::new(field),
+                    bend,
                 }
             }
         })
+    }
+
+    /// Refuse by name a curvature end whose section its face's bend does
+    /// not hold along ([`Bend::admits`]); `exact` is the section's edges'
+    /// exact curves. No condition for other ends.
+    fn curves_exactly(&self, exact: &[Option<Exact>], tol: Tolerances) -> OgeomResult<()> {
+        match self {
+            Self::Tangent {
+                bend: Some(bend),
+                which,
+                ..
+            } => bend.admits(exact, which, tol),
+            _ => Ok(()),
+        }
     }
 
     /// Refuse by name a tangent end whose face does not border every
@@ -1553,6 +1790,14 @@ impl Contact {
         let bounding = explore_unique(model, face, ShapeType::Edge)?;
         let mut placed = Vec::with_capacity(bounding.len());
         for edge in &bounding {
+            // A sphere's or a cone's pole bounds the face over no length,
+            // so no section edge runs along it.
+            if model
+                .node(edge)
+                .is_some_and(|n| n.data().as_edge().is_some_and(|d| d.degenerate))
+            {
+                continue;
+            }
             let (curve, range) = spine_curve_of(model, edge)?;
             let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
             if range.1 - range.0 > tol.parametric() {
@@ -1704,11 +1949,12 @@ impl Contact {
         tol: Tolerances,
     ) -> OgeomResult<Option<Columns>> {
         let count = curve.control_points().len();
-        let (face, scale, away, which, op, field) = match self {
+        let (face, scale, away, which, op, field, bend) = match self {
             Self::Free => return Ok(None),
             Self::Uniform(v) => {
                 return Ok(Some(Columns {
                     vectors: vec![*v; count],
+                    second: None,
                     slope: Slope::Held,
                 }));
             }
@@ -1719,7 +1965,8 @@ impl Contact {
                 which,
                 op,
                 field,
-            } => (face, *scale, *away, *which, *op, field),
+                bend,
+            } => (face, *scale, *away, *which, *op, field, *bend),
         };
         let reader = FaceReader::of(model, face, which, op)?;
         let knots = curve.knots();
@@ -1798,14 +2045,38 @@ impl Contact {
             matrix.push(blend(t)?);
         }
         let inverse = inverted(matrix)?;
-        let vectors: Vec<Vector> = inverse
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .zip(&targets)
-                    .fold(Vector::new(0.0, 0.0, 0.0), |sum, (a, v)| sum + *v * *a)
-            })
-            .collect();
+        let solve = |targets: &[Vector]| -> Vec<Vector> {
+            inverse
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .zip(targets)
+                        .fold(Vector::new(0.0, 0.0, 0.0), |sum, (a, v)| sum + *v * *a)
+                })
+                .collect()
+        };
+        let vectors = solve(&targets);
+        // A curvature end's second derivative across, the face's bend at
+        // each site times the slope's length squared. The sections the
+        // bend admits are one circle, along which the slope is the face's
+        // own direction across times `scale`, with no corner to lean it,
+        // and the bend is zero or a constant times an affine image of the
+        // point (toward a sphere's centre, or a torus's tube centre, which
+        // on an equator is the point scaled about the axis). The section
+        // is the columns' rational blend, so the columns that image of
+        // the control points blend to the target at every point of it,
+        // not only at the sites: the skin holds the face's curvature
+        // along the whole section by construction.
+        let second = match bend {
+            Some(bend) => {
+                let mut wanted = Vec::with_capacity(count);
+                for &t in &sites {
+                    wanted.push(bend.at(curve.point_at(t, tol)?) * (scale * scale));
+                }
+                Some(solve(&wanted))
+            }
+            None => None,
+        };
         // Between the sites: the blended slope against the face's plane,
         // first at each span's quarter points, where a slope that leaves
         // it is found cheaply, then bounded over every span.
@@ -1827,6 +2098,7 @@ impl Contact {
                 if size <= 0.0 || normal.dot(slope).abs() > TANGENT_HOLD * size {
                     return Ok(Some(Columns {
                         vectors,
+                        second,
                         slope: Slope::Leaves(p),
                     }));
                 }
@@ -1842,7 +2114,11 @@ impl Contact {
                  cannot be read to bound the loft's slope against"
             ),
         };
-        Ok(Some(Columns { vectors, slope }))
+        Ok(Some(Columns {
+            vectors,
+            second,
+            slope,
+        }))
     }
 }
 
@@ -2168,32 +2444,40 @@ fn centroid(section: &Section) -> Point {
     Point::ORIGIN + sum / count
 }
 
+/// The derivatives across set at one end's columns: the first, and the
+/// second where given.
+type EndDerivatives<'a> = (&'a [Vector], Option<&'a [Vector]>);
+
 /// The rows interpolated across at `params` as [`super::interpolated`]
 /// does, with the first derivative across set at each column to `start`'s
-/// vector for it at the first row and `end`'s at the last where given: cubic from four conditions up, over
-/// knots averaged from the parameters with each end's repeated once for
-/// its derivative. Each derivative row is homogeneous, the vector scaled
-/// by its column's weight at that end and the weight's own derivative
-/// naught, so the rational skin's derivative there is the vector itself.
+/// vector for it at the first row and `end`'s at the last where given,
+/// and the second derivative too where that end gives it: cubic from four
+/// conditions up, over knots averaged from the parameters with each end's
+/// repeated once for each derivative it sets. Each derivative row is
+/// homogeneous, the vector scaled by its column's weight at that end and
+/// the weight's own derivatives naught, so the rational skin's
+/// derivatives there are the vectors themselves.
 fn interpolated_with_ends(
     rows: &[Vec<Weighted<Point>>],
     params: &[f64],
-    start: Option<&[Vector]>,
-    end: Option<&[Vector]>,
+    start: Option<EndDerivatives<'_>>,
+    end: Option<EndDerivatives<'_>>,
     tol: Tolerances,
 ) -> OgeomResult<(KnotVector, Vec<Vec<Weighted<Point>>>)> {
     let n = rows.len();
-    let count = n + usize::from(start.is_some()) + usize::from(end.is_some());
+    let sets = |e: &Option<EndDerivatives<'_>>| match e {
+        None => 0,
+        Some((_, None)) => 1,
+        Some((_, Some(_))) => 2,
+    };
+    let (at_start, at_end) = (sets(&start), sets(&end));
+    let count = n + at_start + at_end;
     let degree = (count - 1).min(3);
     let mut repeated = Vec::with_capacity(count);
     repeated.push(params[0]);
-    if start.is_some() {
-        repeated.push(params[0]);
-    }
+    repeated.extend(core::iter::repeat_n(params[0], at_start));
     repeated.extend_from_slice(&params[1..n - 1]);
-    if end.is_some() {
-        repeated.push(params[n - 1]);
-    }
+    repeated.extend(core::iter::repeat_n(params[n - 1], at_end));
     repeated.push(params[n - 1]);
     let mut values = Vec::with_capacity(count + degree + 1);
     values.extend(core::iter::repeat_n(params[0], degree + 1));
@@ -2226,23 +2510,49 @@ fn interpolated_with_ends(
         matrix.push(line);
         right.push(rows[k].clone());
     }
-    if let Some(d) = start {
+    if let Some((d, second)) = start {
         // A clamped spline leaves its first control point along
         // p / u[p + 1] times the first leg of its polygon.
+        let a = values[degree + 1] - values[0];
         let mut line = vec![0.0; count];
-        let f = p / (values[degree + 1] - values[0]);
+        let f = p / a;
         line[0] = -f;
         line[1] = f;
         matrix.push(line);
         right.push(derivative_row(d, &rows[0]));
+        if let Some(dd) = second {
+            // And bends there by (p - 1) / a times the difference of its
+            // first two legs' derivatives, p / b and p / a times the legs,
+            // with b = u[p + 2] - u[0].
+            let b = values[degree + 2] - values[0];
+            let g = p * (p - 1.0) / a;
+            let mut line = vec![0.0; count];
+            line[0] = g / a;
+            line[1] = -g * (1.0 / a + 1.0 / b);
+            line[2] = g / b;
+            matrix.push(line);
+            right.push(derivative_row(dd, &rows[0]));
+        }
     }
-    if let Some(d) = end {
+    if let Some((d, second)) = end {
+        let last = values[count + degree];
+        let a = last - values[count - 1];
         let mut line = vec![0.0; count];
-        let f = p / (values[count + degree] - values[count - 1]);
+        let f = p / a;
         line[count - 2] = -f;
         line[count - 1] = f;
         matrix.push(line);
         right.push(derivative_row(d, &rows[n - 1]));
+        if let Some(dd) = second {
+            let b = last - values[count - 2];
+            let g = p * (p - 1.0) / a;
+            let mut line = vec![0.0; count];
+            line[count - 1] = g / a;
+            line[count - 2] = -g * (1.0 / a + 1.0 / b);
+            line[count - 3] = g / b;
+            matrix.push(line);
+            right.push(derivative_row(dd, &rows[n - 1]));
+        }
     }
     let inverse = inverted(matrix)?;
     Ok((knots, combined(&inverse, &right)))

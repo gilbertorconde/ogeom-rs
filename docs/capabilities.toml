@@ -2883,8 +2883,15 @@ proved one to one on its own surfaces by subdivision, each wall against \
 itself and its neighbours too, at any crossing angle, and a skin within \
 a hundred confusions of itself is refused as not shown clear). A \
 section edge standing still at an end is refused by name. A section off \
-its face or not on its boundary is refused by name. Curvature (G2) to a \
-face is not offered. Closed and guided lofts take no end conditions. \
+its face or not on its boundary is refused by name. \
+`LoftContact::Curvature` adds curvature (G2) to a face, built only where \
+it holds by construction: on a plane, a cylinder or cone met along one \
+circle about its axis, a sphere met along one circle, or a torus met \
+along an equator; the skin's second derivative across is set at each \
+column, and the face's bend there being a constant times an affine image \
+of the section, the interpolation holds it at every point of the \
+section. Other faces and sections, and a sweep with a curvature end, are \
+refused by name. Closed and guided lofts take no end conditions. \
 `make_sweep_surface_with_contacts` takes the same conditions at a sweep \
 surface's ends, the magnitude the run-in's length as a fraction of the \
 spine's: the skin leaves the end section along the condition's slope and \
@@ -2941,6 +2948,7 @@ tests = [
     "crates/ogeom/tests/facade/loft.rs",
     "crates/ogeom/tests/facade/loft_solid.rs",
     "crates/ogeom/tests/facade/loft_ends.rs",
+    "crates/ogeom/tests/facade/loft_curvature.rs",
     "crates/ogeom/tests/facade/sweep_ends.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
 ]
