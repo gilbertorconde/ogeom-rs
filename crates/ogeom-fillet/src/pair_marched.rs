@@ -1958,7 +1958,39 @@ fn contact_cut(
             span[k] = project_on_curve(&line, p, 512, tol)?.parameter;
             closing[k] = looped && p.distance(ends.0) <= target.max(tol.confusion());
         }
-        if closing[0] != closing[1] {
+        if closing[0] && closing[1] {
+            // An edge closed on the line's opening point, its one vertex
+            // there by that vertex's tolerance: the whole line where the
+            // split kept it on the line's own curve over all of its domain
+            // (the face holds the ball the whole run round), which is
+            // decided by the edge's curve and range, not by any point on
+            // it. Any other edge closing there is not read.
+            let [vertex] = &explore_unique(model, &edge, ShapeType::Vertex)?[..] else {
+                ogeom_bail!(
+                    Construction,
+                    "the line the ball touches a face along is cut there by an edge that starts \
+                     and ends where the loop is opened without closing on itself"
+                );
+            };
+            let reach = model
+                .tolerance_of(vertex)?
+                .map_or(tol.confusion(), |t| t.get().max(tol.confusion()));
+            let Some(data) = model.node(vertex).and_then(|n| n.data().as_vertex()) else {
+                ogeom_bail!(Dangling, "vertex is not in this model");
+            };
+            let at = vertex.transform(model.datums())?.apply(data.point);
+            let whole = cut_curve == line
+                && (cut_range.0 - domain.0).abs() <= tol.parametric()
+                && (cut_range.1 - domain.1).abs() <= tol.parametric();
+            if at.distance(ends.0) > reach || !whole {
+                ogeom_bail!(
+                    Construction,
+                    "the line the ball touches a face along closes on itself on the face over \
+                     less than the whole run round the loop"
+                );
+            }
+            span = [domain.0, domain.1];
+        } else if closing[0] != closing[1] {
             let middle = cut_curve.point_at(f64::midpoint(cut_range.0, cut_range.1), tol)?;
             let middle = project_on_curve(&line, middle, 512, tol)?.parameter;
             let (k, other) = if closing[0] {
