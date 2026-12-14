@@ -137,6 +137,7 @@ mod sheet_inverse;
 mod sheet_offset;
 mod sheet_parallels;
 mod sheet_wrap;
+mod shell_varying;
 mod sphere_exchange;
 mod sphere_pole_trim;
 mod spline_measure;

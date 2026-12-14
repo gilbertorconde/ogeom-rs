@@ -2547,6 +2547,7 @@ symbols = [
     "ogeom_offset::offset_sheet",
     "ogeom_offset::make_thick_sheet",
     "ogeom_offset::make_thick_solid_sided",
+    "ogeom_offset::make_thick_solid_varying",
     "ogeom_offset::make_thick_sheet_sided",
     "ogeom_offset::Walls",
 ]
@@ -2559,6 +2560,7 @@ tests = [
     "crates/ogeom-offset/tests/offset/twice_rounded.rs",
     "crates/ogeom-offset/tests/offset/shell_past_rounds.rs",
     "crates/ogeom-offset/tests/offset/cut_torus.rs",
+    "crates/ogeom/tests/facade/shell_varying.rs",
 ]
 
 [[capability]]

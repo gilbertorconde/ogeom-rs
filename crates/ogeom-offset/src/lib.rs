@@ -45,8 +45,8 @@ pub use open_chain::{Cap, Rib, make_rib, make_rib_with_web, thicken_open_wire};
 pub use prism_until::{make_prism_until, make_prism_until_tapered};
 pub use project::{Projected, normal_projection};
 pub use shape::{
-    Walls, make_thick_solid, make_thick_solid_sided, make_thick_solid_with, move_faces,
-    offset_faces, offset_shape, offset_shape_with,
+    Walls, make_thick_solid, make_thick_solid_sided, make_thick_solid_varying,
+    make_thick_solid_with, move_faces, offset_faces, offset_shape, offset_shape_with,
 };
 pub use sheet::{
     LoftContact, LoftEnd, LoftEnds, make_loft_surface, make_loft_surface_with_contacts,
