@@ -1608,3 +1608,108 @@ fn a_slot_or_step_across_a_drums_end_removes_and_the_drum_comes_back() {
         );
     }
 }
+
+/// A block 20 x 10 x 10 with slots 2 wide and 1 deep down its front face
+/// from the top edge to z = 5, one at each of `slots` along x, joined by a
+/// groove 2 tall along the front face at their feet: one feature. With
+/// `kept`, a notch 1 wide and 1 deep across the top edge at that x, apart
+/// from the slots and not removed. Gives the part and the feature's faces,
+/// every face off the block's own six planes and off the kept notch; there
+/// must be `named` of them.
+fn slotted_block(
+    model: &mut Model,
+    slots: &[f64],
+    kept: Option<f64>,
+    named: usize,
+) -> (Shape, Vec<Shape>) {
+    let block = |model: &mut Model, at: (f64, f64, f64), size: (f64, f64, f64)| {
+        let frame =
+            Frame::new(Point::new(at.0, at.1, at.2), Direction::Z, Direction::X, T).unwrap();
+        ogeom::algo::make_box(model, frame, size, T).unwrap().shape
+    };
+    let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
+        panic!("no slots");
+    };
+    let body = block(model, (0.0, 0.0, 0.0), (20.0, 10.0, 10.0));
+    let mut tool = block(model, (*first, -1.0, 5.0), (last + 2.0 - first, 2.0, 2.0));
+    for at in slots {
+        let slot = block(model, (*at, -1.0, 5.0), (2.0, 2.0, 6.0));
+        tool = ogeom::boolean::fuse(model, &tool, &slot, T).unwrap().shape;
+    }
+    let mut part = ogeom::boolean::cut(model, &body, &tool, T).unwrap().shape;
+    if let Some(x) = kept {
+        let notch = block(model, (x, -1.0, 9.0), (1.0, 2.0, 2.0));
+        part = ogeom::boolean::cut(model, &part, &notch, T).unwrap().shape;
+    }
+    let feature: Vec<Shape> = faces_where(model, &part, |s| {
+        let SurfaceGeometry::Plane(p) = s else {
+            return false;
+        };
+        let n = p.plane().normal().vector();
+        let o = p.plane().origin();
+        let off = |c: f64, hi: f64| c.abs() > 1e-9 && (c - hi).abs() > 1e-9;
+        if n.x.abs() > 0.5 {
+            off(o.x, 20.0)
+        } else if n.y.abs() > 0.5 {
+            off(o.y, 10.0)
+        } else {
+            off(o.z, 10.0)
+        }
+    })
+    .into_iter()
+    .filter(|f| {
+        let at = ogeom::algo::face_normal(model, f, T).unwrap().0;
+        !kept.is_some_and(|x| at.x >= x - 1e-9 && at.x <= x + 1.0 + 1e-9 && at.z >= 9.0 - 1e-9)
+    })
+    .collect();
+    assert_eq!(
+        feature.len(),
+        named,
+        "the feature's faces as the cuts leave them"
+    );
+    (part, feature)
+}
+
+#[test]
+fn removing_slots_on_an_edge_joined_by_a_groove_restores_the_block() {
+    // The faces' centre falls at x = 10 on the surviving stretch of the
+    // top edge between the slots, and at x = 5 on the short stretch
+    // between two slots off to one side. Three slots leave two surviving
+    // stretches between them. Each slot closes on its own: the block
+    // back, six faces and 2000 exactly.
+    for (slots, named) in [
+        (&[2.0, 16.0][..], 15),
+        (&[2.0, 6.0][..], 15),
+        (&[2.0, 6.0, 16.0][..], 23),
+    ] {
+        let mut model = Model::new();
+        let (part, feature) = slotted_block(&mut model, slots, None, named);
+        removes_to(&mut model, &part, &feature, 6, 2000.0);
+    }
+}
+
+#[test]
+fn removing_two_slots_beside_a_kept_notch_on_their_edge_keeps_the_notch() {
+    // A notch across the top edge at x 5..6, between the slots and not
+    // removed, breaks the surviving stretch of the edge into two edges.
+    // The slots close and the notch stays: ten faces, 2000 less the notch.
+    let mut model = Model::new();
+    let (part, feature) = slotted_block(&mut model, &[2.0, 16.0], Some(5.0), 15);
+    removes_to(&mut model, &part, &feature, 10, 1999.0);
+}
+
+#[test]
+fn slots_beside_a_kept_notch_at_a_held_stretchs_middle_are_refused_by_name() {
+    // Slots at 2, 12 and 16 and a kept notch at x 14.5..15.5, right at the
+    // middle of the surviving stretch 14..16: that stretch reads open next
+    // to the open stretch 16..18, so which stretches the wound took is not
+    // determined, and the removal is refused rather than built over what
+    // survived.
+    let mut model = Model::new();
+    let (part, feature) = slotted_block(&mut model, &[2.0, 12.0, 16.0], Some(14.5), 23);
+    let err = ogeom::boolean::remove_faces(&mut model, &part, &feature, T).unwrap_err();
+    assert!(
+        err.to_string().contains("4 of its 5 stretches open"),
+        "{err}"
+    );
+}
