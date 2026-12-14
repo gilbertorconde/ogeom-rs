@@ -32,6 +32,8 @@ ogeom-offset = { path = ".", features = ["test-hooks"] }
 ogeom-fillet = { workspace = true, features = ["test-hooks"] }
 approx.workspace = true
 proptest.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
 
 [lints]
 workspace = true
