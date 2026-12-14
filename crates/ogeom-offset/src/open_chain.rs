@@ -18,7 +18,7 @@ use ogeom_algo::{Built, History, SolidBoundary, edge_vertices, make_prism};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::{Frame, Plane, Point, Point2, Transform, Vector, Vector2};
-use ogeom_topo::{Filter, Model, Shape, ShapeType, explore};
+use ogeom_topo::{Filter, Model, Shape, ShapeType, explore, explore_unique};
 
 use crate::wire2d::{
     Join, Piece, at_angle, build_ring, crossings, extended_to_meeting, lies_inside,
@@ -433,29 +433,89 @@ pub fn thicken_open_wire(
     let (outline, edges) = build_ring(model, &chain.frame, &ring, tol)?;
 
     let mut history = History::new();
-    let count = chain.edges.len();
     for ((_, origin), edge) in ring.iter().zip(edges) {
-        match origin {
-            Origin::Side(i) => history.generate(&chain.edges[*i], edge),
-            Origin::Corner(i) => {
-                if let Some((_, vertex)) = edge_vertices(model, &chain.edges[*i])? {
-                    history.generate(&vertex, edge);
-                }
-            }
-            Origin::Cap(at_end) => {
-                let (index, end) = if *at_end {
-                    (count - 1, true)
-                } else {
-                    (0, false)
-                };
-                if let Some((first, last)) = edge_vertices(model, &chain.edges[index])? {
-                    history.generate(if end { &last } else { &first }, edge);
-                }
-            }
+        if let Some(source) = origin_shape(model, &chain, *origin)? {
+            history.generate(&source, edge);
         }
     }
     history.generate(wire, outline.clone());
     Ok(Built::new(outline, history))
+}
+
+/// The shape of the chain a piece of a band's outline grew from: the edge
+/// a side offsets, the vertex a corner joins round, or the end vertex a
+/// cap closes. `None` for an edge or vertex with no bounding vertices.
+fn origin_shape(model: &Model, chain: &Chain, origin: Origin) -> OgeomResult<Option<Shape>> {
+    Ok(match origin {
+        Origin::Side(i) => chain.edges.get(i).cloned(),
+        Origin::Corner(i) => match chain.edges.get(i) {
+            Some(edge) => edge_vertices(model, edge)?.map(|(_, end)| end),
+            None => None,
+        },
+        Origin::Cap(at_end) => {
+            let edge = if at_end {
+                chain.edges.last()
+            } else {
+                chain.edges.first()
+            };
+            match edge {
+                Some(edge) => edge_vertices(model, edge)?
+                    .map(|(first, last)| if at_end { last } else { first }),
+                None => None,
+            }
+        }
+    })
+}
+
+/// `origin`, read off a band's pieces, as the chain's own: `sources` names
+/// the chain edge each piece grew from. A corner between two pieces of
+/// one edge (its end carried on) is that edge's.
+fn on_chain(origin: Origin, sources: &[usize]) -> Origin {
+    match origin {
+        Origin::Side(i) => Origin::Side(sources[i]),
+        Origin::Corner(i) => {
+            if sources.get(i + 1) == Some(&sources[i]) {
+                Origin::Side(sources[i])
+            } else {
+                Origin::Corner(sources[i])
+            }
+        }
+        Origin::Cap(at_end) => Origin::Cap(at_end),
+    }
+}
+
+/// What of the chain each face of a band swept into `tool` grew from: the
+/// walls each outline edge sweeps from that edge's origin, the rest (the
+/// band's own face and its far copy) from the chain itself. `edges` are
+/// the outline's edges as the swept face holds them, `origins` theirs.
+fn grown_faces(
+    model: &Model,
+    read: &Chain,
+    chain: &Shape,
+    origins: &[Origin],
+    edges: &[Shape],
+    tool: &Built,
+) -> OgeomResult<History> {
+    let mut grown = History::new();
+    let mut walls: Vec<Shape> = Vec::new();
+    for (origin, edge) in origins.iter().zip(edges) {
+        let source = origin_shape(model, read, *origin)?;
+        for made in tool.history.generated(edge) {
+            if model.kind_of(made)? != ShapeType::Face {
+                continue;
+            }
+            walls.push(made.clone());
+            if let Some(source) = &source {
+                grown.generate(source, made.clone());
+            }
+        }
+    }
+    for face in explore_unique(model, &tool.shape, ShapeType::Face)? {
+        if !walls.iter().any(|w| w.is_same(&face)) {
+            grown.generate(chain, face);
+        }
+    }
+    Ok(grown)
 }
 
 /// Where a ray from `from` along `along` first meets the solid, within
@@ -558,6 +618,7 @@ pub fn make_rib(
 
 /// A rib, and the web that was fused on to make it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Rib {
     /// The solid with the web fused on, as [`make_rib`] gives it.
     pub solid: Built,
@@ -565,6 +626,21 @@ pub struct Rib {
     /// solid stops it, every way it closes, before the fuse (a compound
     /// where it comes in pieces). Its faces on the solid lie on the solid's own faces.
     pub web: Shape,
+    /// What of the chain each face of [`Rib::web`] grew from: each edge
+    /// generates the faces its band sweeps (an end carried on is its end
+    /// edge's), each end vertex the face that closes the web there, and
+    /// the chain itself the faces the band's own face sweeps, which every
+    /// edge shares. The band's sides meet where the edges do, so an inner
+    /// vertex generates nothing.
+    ///
+    /// The web's other faces on the solid's faces have no record; the
+    /// band's own face keeps its record where it lies on one (a chain
+    /// drawn on a face of the solid). Where the booleans merge coplanar
+    /// faces that two edges generated, the merged face is in both edges'
+    /// records. An in-plane web closed both sides of the chain loses the
+    /// face standing on each edge inside the fuse of its two halves, and
+    /// such an edge generates only its carried-on ends' faces.
+    pub web_history: History,
 }
 
 /// [`make_rib`], and the web on its own: for a caller that copies the web
@@ -620,6 +696,10 @@ pub fn make_rib_with_web(
         ogeom_bail!(Construction, "the chain has no edges");
     };
     let mut pieces = read.pieces.clone();
+    // The chain edge each piece grew from: an end carried on is its end
+    // edge's.
+    let last_edge = read.pieces.len() - 1;
+    let mut sources: Vec<usize> = (0..pieces.len()).collect();
     // Whether each end met a wall along its tangent.
     let (mut start_met, mut end_met) = (false, false);
     let start = first.start_point();
@@ -642,6 +722,7 @@ pub fn make_rib_with_web(
                     to: start,
                 },
             );
+            sources.insert(0, 0);
         }
     }
     let end = last.end_point();
@@ -661,19 +742,26 @@ pub fn make_rib_with_web(
                 from: end,
                 to: end + ahead * to,
             });
+            sources.push(last_edge);
         }
     }
 
-    // The ways the web may grow, each with the band it sweeps.
-    let mut ways: Vec<(Vector, Shape)> = Vec::with_capacity(2);
+    // The ways the web may grow, each with the band it sweeps and what of
+    // the chain each of the band's faces grew from.
+    let mut ways: Vec<(Vector, Shape, History)> = Vec::with_capacity(2);
     if along_normal {
         let ring = band_ring(&pieces, t0, -t1, Cap::Flat, Join::Intersection, tol)?;
-        let (outline, _) = build_ring(model, &read.frame, &ring, tol)?;
+        let origins: Vec<Origin> = ring
+            .iter()
+            .map(|(_, origin)| on_chain(*origin, &sources))
+            .collect();
+        let (outline, edges) = build_ring(model, &read.frame, &ring, tol)?;
         let face = planar_face(model, &read, &outline, tol)?;
         for sign in [1.0, -1.0] {
             let d = normal * sign;
-            let tool = make_prism(model, &face, d * reach, tol)?.shape;
-            ways.push((d, tool));
+            let tool = make_prism(model, &face, d * reach, tol)?;
+            let grown = grown_faces(model, &read, chain, &origins, &edges, &tool)?;
+            ways.push((d, tool.shape, grown));
         }
     } else {
         let (Some(head), Some(tail)) = (pieces.first(), pieces.last()) else {
@@ -703,6 +791,7 @@ pub fn make_rib_with_web(
             let shift = d2 * reach;
             // Each end that met no wall carried on over nearer material.
             let mut pieces = pieces.clone();
+            let mut sources = sources.clone();
             let ends = [
                 (!start_met, -head_tangent, head.start_point()),
                 (!end_met, tail_tangent, tail.end_point()),
@@ -720,23 +809,29 @@ pub fn make_rib_with_web(
                 let far = at + along * by;
                 if k == 0 {
                     pieces.insert(0, Piece::Seg { from: far, to: at });
+                    sources.insert(0, 0);
                 } else {
                     pieces.push(Piece::Seg { from: at, to: far });
+                    sources.push(last_edge);
                 }
             }
             let (Some(head), Some(tail)) = (pieces.first(), pieces.last()) else {
                 ogeom_bail!(Construction, "the chain has no edges");
             };
-            let mut ring: Vec<(Piece, ())> = pieces.iter().map(|p| (p.clone(), ())).collect();
+            let mut ring: Vec<(Piece, Origin)> = pieces
+                .iter()
+                .zip(&sources)
+                .map(|(p, i)| (p.clone(), Origin::Side(*i)))
+                .collect();
             let (a, b) = (head.start_point(), tail.end_point());
             ring.push((
                 Piece::Seg {
                     from: b,
                     to: b + shift,
                 },
-                (),
+                Origin::Cap(true),
             ));
-            for p in pieces.iter().rev() {
+            for (p, i) in pieces.iter().zip(&sources).rev() {
                 let moved = match reversed(p) {
                     Piece::Seg { from, to } => Piece::Seg {
                         from: from + shift,
@@ -754,30 +849,43 @@ pub fn make_rib_with_web(
                         end,
                     },
                 };
-                ring.push((moved, ()));
+                ring.push((moved, Origin::Side(*i)));
             }
             ring.push((
                 Piece::Seg {
                     from: a + shift,
                     to: a,
                 },
-                (),
+                Origin::Cap(false),
             ));
-            let (outline, _) = build_ring(model, &read.frame, &ring, tol)?;
+            let (outline, edges) = build_ring(model, &read.frame, &ring, tol)?;
             let face = planar_face(model, &read, &outline, tol)?;
             let lowered =
-                ogeom_algo::transformed(model, &face, Transform::translation(-normal * t1))?.shape;
-            let tool = make_prism(model, &lowered, normal * (t0 + t1), tol)?.shape;
-            ways.push((read.lift_vector(d2), tool));
+                ogeom_algo::transformed(model, &face, Transform::translation(-normal * t1))?;
+            let edges: Vec<Shape> = edges
+                .iter()
+                .map(|e| {
+                    lowered
+                        .history
+                        .trace(e)
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| e.clone())
+                })
+                .collect();
+            let origins: Vec<Origin> = ring.iter().map(|(_, origin)| *origin).collect();
+            let tool = make_prism(model, &lowered.shape, normal * (t0 + t1), tol)?;
+            let grown = grown_faces(model, &read, chain, &origins, &edges, &tool)?;
+            ways.push((read.lift_vector(d2), tool.shape, grown));
         }
     }
 
     // Probes just off the chain toward each way's growth, at the middle of
     // the web's thickness: the web is the piece of the cut that holds them.
     let nudge = (tol.confusion() * 1e4).max(reach * 1e-7);
-    let mut webs: Vec<Vec<Shape>> = Vec::new();
+    let mut webs: Vec<(Vec<Shape>, History)> = Vec::new();
     let mut inside_everywhere = true;
-    for (d, tool) in &ways {
+    for (d, tool, grown) in &ways {
         let mut probes: Vec<Point> = Vec::new();
         for piece in &read.pieces {
             for k in 1..4 {
@@ -791,8 +899,8 @@ pub fn make_rib_with_web(
                 probes.push(read.lift(p) + across + *d * nudge);
             }
         }
-        let cut = ogeom_bool::cut(model, tool, solid, tol)?.shape;
-        let pieces_of_cut = explore(model, &cut, Filter::OfType(ShapeType::Solid))?;
+        let cut = ogeom_bool::cut(model, tool, solid, tol)?;
+        let pieces_of_cut = explore(model, &cut.shape, Filter::OfType(ShapeType::Solid))?;
         let mut kept: Vec<Shape> = Vec::new();
         let mut leaks = false;
         for piece in pieces_of_cut {
@@ -825,7 +933,7 @@ pub fn make_rib_with_web(
         if leaks || kept.is_empty() {
             continue;
         }
-        webs.push(kept);
+        webs.push((kept, grown.then(&cut.history)));
     }
     if webs.is_empty() {
         if inside_everywhere {
@@ -842,12 +950,18 @@ pub fn make_rib_with_web(
     }
     // Every way the solid closes is kept: the webs either side of the chain
     // meet on its band and fuse into one.
-    let pieces: Vec<Shape> = webs.into_iter().flatten().collect();
+    let mut traced = History::new();
+    let mut pieces: Vec<Shape> = Vec::new();
+    for (kept, history) in webs {
+        pieces.extend(kept);
+        traced = traced.joined(history);
+    }
     let web = match pieces.as_slice() {
         [one] => vec![one.clone()],
         _ => {
-            let joined = ogeom_bool::fuse_all(model, &pieces, tol)?.shape;
-            explore(model, &joined, Filter::OfType(ShapeType::Solid))?
+            let joined = ogeom_bool::fuse_all(model, &pieces, tol)?;
+            traced = traced.then(&joined.history);
+            explore(model, &joined.shape, Filter::OfType(ShapeType::Solid))?
         }
     };
     let Some((first_piece, more_pieces)) = web.split_first() else {
@@ -856,14 +970,44 @@ pub fn make_rib_with_web(
     let mut result = ogeom_bool::fuse(model, solid, first_piece, tol)?;
     for more in more_pieces {
         let next = ogeom_bool::fuse(model, &result.shape, more, tol)?;
-        result = next;
+        result = Built::new(next.shape, result.history.then(&next.history));
     }
     result.history.generate(chain, result.shape.clone());
+
+    // What of the chain each face of the web grew from, and nothing else.
+    let mut faces: Vec<Shape> = Vec::new();
+    for piece in &web {
+        faces.extend(explore_unique(model, piece, ShapeType::Face)?);
+    }
+    let mut grew_from: Vec<Shape> = vec![chain.clone()];
+    for edge in &read.edges {
+        grew_from.push(edge.clone());
+        if let Some((first, last)) = edge_vertices(model, edge)? {
+            grew_from.extend([first, last]);
+        }
+    }
+    let mut web_history = History::new();
+    for source in &grew_from {
+        for made in traced.generated(source) {
+            let on_web = faces.iter().any(|f| f.is_same(made));
+            let known = web_history
+                .generated(source)
+                .iter()
+                .any(|g| g.is_same(made));
+            if on_web && !known {
+                web_history.generate(source, made.clone());
+            }
+        }
+    }
     let web = match web.as_slice() {
         [one] => one.clone(),
         _ => ogeom_algo::make_compound(model, &web)?.shape,
     };
-    Ok(Rib { solid: result, web })
+    Ok(Rib {
+        solid: result,
+        web,
+        web_history,
+    })
 }
 
 /// How far an in-plane web's end at `at` carries on along `along` (a unit
