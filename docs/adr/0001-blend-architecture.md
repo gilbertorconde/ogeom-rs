@@ -634,7 +634,22 @@ replaced #1003's refusal):
   where the ball rests on a narrow face's far edge, in the words the
   engine's reading of that run gives for why it does not hold; one passing
   is refused as a round the engine does not build. With M6 there is no
-  other construction to hand it to.
+  other construction to hand it to. A request of two edges or more that
+  passes and that no route builds is first read for why (#1237): where a
+  convex and a concave round of it meet at a vertex of three edges, the
+  third left sharp, and the planar engine's own reading of the setbacks
+  takes a face at that vertex past one of its sides there, or the concave
+  round's contact runs off one of its faces across a side (cut off), the
+  refusal names that corner and that check. The corner needs the signed
+  patch closing over a cut-off strip, with each edge's own end route, as
+  tools of one boolean; until that layer, it is refused (#1796). Failing
+  that, an edge of the request that fails, asked alone, the check of a
+  request of one edge is named, in that check's words: the check alone,
+  not a build of that edge, so the words say only that it fails it. Both
+  readings run only on the refusal a caller is given, not on the builds a
+  partial build, a blame or a largest-size reading probes, and a reading
+  that fails other than by a refusal or a cancel leaves the generic
+  refusal as it was.
 - **Chamfers past what the part holds** (bevels whose setbacks on one face
   cross, taking it past one of its own sides: a plate 6 thick bevelled 4.9
   on every edge) are refused by name where no route builds them, the

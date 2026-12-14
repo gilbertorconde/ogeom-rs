@@ -1,0 +1,3 @@
+- **Changed: two refusals of rounds the engine does not build now say why (#1237)**.
+  - Where a convex and a concave round of one request meet at a vertex of three edges, the third left sharp, and the setbacks take a face there past one of its sides or the concave round's contact runs off its face, the refusal names that corner and the check that fails. It used to say only that the engine builds no round of this kind.
+  - A request holding an edge that fails, asked alone, the check of a request of one edge is now refused in that check's words.

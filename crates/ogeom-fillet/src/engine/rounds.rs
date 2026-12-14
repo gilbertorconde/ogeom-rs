@@ -195,7 +195,7 @@ pub(crate) fn assemble(
                 let kept = corners[&(fi, w)] - corners[&(fi, v)];
                 if kept.magnitude() <= reach {
                     collapsed = true;
-                } else if kept.dot(side) <= reach * side.magnitude() {
+                } else if set_back_past(kept, side, reach) {
                     return Ok(None);
                 }
             }
@@ -2151,6 +2151,13 @@ fn station_span(
 
 fn section_length(planar: &Planar, seat: &Seat) -> f64 {
     planar.points[&seat.ends.0].distance(planar.points[&seat.ends.1])
+}
+
+/// Whether a face's setback corners at the two ends of one of its sides,
+/// `kept` apart where the side runs `side`, stand past it: apart by more
+/// than `reach`, and not on along the side by more than `reach`.
+pub(super) fn set_back_past(kept: Vector, side: Vector, reach: f64) -> bool {
+    kept.magnitude() > reach && kept.dot(side) <= reach * side.magnitude()
 }
 
 /// Whether `p`, a point of face `fi`'s plane, lies within the face's
