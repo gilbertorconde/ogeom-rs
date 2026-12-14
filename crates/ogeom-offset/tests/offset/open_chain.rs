@@ -10,7 +10,7 @@ use ogeom_geom::Curve3d as _;
 use ogeom_math::{Direction, Frame, Plane, Point};
 use ogeom_mesh::Deflection;
 use ogeom_offset::{Cap, Join, make_rib, make_rib_with_web, thicken_open_wire};
-use ogeom_topo::{Filter, Model, Shape, ShapeType, explore};
+use ogeom_topo::{Filter, Model, Shape, ShapeType, explore, explore_unique};
 
 const T: Tolerances = Tolerances::millimetres();
 
@@ -722,4 +722,331 @@ fn a_rib_between_two_plates_reaches_both() {
             1
         );
     }
+}
+
+/// The surface ids of `faces`, sorted and each once.
+fn surface_ids(model: &Model, faces: &[Shape]) -> Vec<ogeom_topo::SurfaceId> {
+    let mut ids: Vec<ogeom_topo::SurfaceId> = faces
+        .iter()
+        .map(|f| model.node(f).unwrap().data().as_face().unwrap().surface)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+#[test]
+fn a_ribs_web_faces_grow_from_the_chains_edges() {
+    // A chain of two lines across a U channel (walls 20 tall), each end
+    // pointing at a wall, so both ends carry on into the walls and the web
+    // grows down to the floor.
+    // Along the normal: on the plane z = 12, the band 1 each side of each
+    // line, so each line generates the two planes 1 off it, standing on
+    // the floor; the band's own face (the web's top, z = 12) comes from
+    // the chain as a whole.
+    // In the plane y = 10: each line generates the face standing on it
+    // across the plane, and the two faces 1 either side of the plane come
+    // from the chain as a whole. Faces on the floor and the walls have no
+    // record.
+    // Under a lid, along the normal, the web grows both ways and its two
+    // halves fuse: the band's own face is inside, and nothing is left of
+    // it.
+    for (along_normal, lidded) in [(true, false), (false, false), (true, true)] {
+        let mut model = Model::new();
+        let solid = if lidded {
+            lidded_box(&mut model)
+        } else {
+            u_channel(&mut model, (0.0, 20.0), 20.0)
+        };
+        let (points, frame) = if along_normal {
+            (
+                [(6.0, 10.0, 12.0), (10.0, 13.0, 12.0), (14.0, 10.0, 12.0)],
+                Frame::new(Point::new(0.0, 0.0, 12.0), Direction::Z, Direction::X, T).unwrap(),
+            )
+        } else {
+            (
+                [(6.0, 10.0, 12.0), (10.0, 10.0, 14.0), (14.0, 10.0, 12.0)],
+                Frame::new(Point::new(0.0, 10.0, 0.0), -Direction::Y, Direction::X, T).unwrap(),
+            )
+        };
+        let points = points.map(|(x, y, z)| Point::new(x, y, z));
+        let chain = ogeom_algo::make_polygon(&mut model, &points, false, T)
+            .unwrap()
+            .shape;
+        let rib = make_rib_with_web(
+            &mut model,
+            &solid,
+            &chain,
+            Plane::new(frame),
+            (1.0, 1.0),
+            along_normal,
+            T,
+        )
+        .unwrap();
+        let history = &rib.web_history;
+        let boundary =
+            ogeom_algo::SolidBoundary::of(&model, &solid, T.confusion() * 1e4, T).unwrap();
+        let faces = explore_unique(&model, &rib.web, ShapeType::Face).unwrap();
+        let on_solid = |f: &Shape| {
+            let at = ogeom_algo::face_normal(&model, f, T).unwrap().0;
+            boundary.holds(&model, at, T).unwrap() == ogeom_algo::Containment::On
+        };
+        // The web's faces off the solid on the plane through `through`
+        // with normal `n`.
+        let on_plane = |through: Point, n: ogeom_math::Vector| -> Vec<Shape> {
+            faces
+                .iter()
+                .filter(|f| {
+                    let (at, normal) = ogeom_algo::face_normal(&model, f, T).unwrap();
+                    let normal = normal / normal.magnitude();
+                    !on_solid(f)
+                        && normal.dot(n).abs() >= 1.0 - 1e-9
+                        && (at - through).dot(n).abs() <= 1e-9
+                })
+                .cloned()
+                .collect()
+        };
+        let up = frame.z().vector();
+        let edges = model.ordered_children_of(&chain).unwrap();
+        assert_eq!(edges.len(), 2);
+        for (k, edge) in edges.iter().enumerate() {
+            let (a, b) = (points[k], points[k + 1]);
+            let along = (b - a) / (b - a).magnitude();
+            let mid = a.midpoint(b);
+            let mut expected: Vec<Shape> = Vec::new();
+            if along_normal {
+                let n = up.cross(along);
+                for side in [1.0, -1.0] {
+                    let wall = on_plane(mid + n * side, n);
+                    assert!(!wall.is_empty(), "{along_normal}: edge {k}, side {side}");
+                    expected.extend(wall);
+                }
+            } else {
+                let n = along.cross(up);
+                expected = on_plane(mid, n / n.magnitude());
+                assert!(!expected.is_empty(), "{along_normal}: edge {k}");
+            }
+            assert_eq!(
+                surface_ids(&model, history.generated(edge)),
+                surface_ids(&model, &expected),
+                "{along_normal}: edge {k} generates the faces its band sweeps"
+            );
+        }
+        let mut across: Vec<Shape> = Vec::new();
+        let sides: &[f64] = if along_normal { &[0.0] } else { &[1.0, -1.0] };
+        for side in sides {
+            across.extend(on_plane(points[0] + up * *side, up));
+        }
+        assert_eq!(
+            across.len(),
+            if lidded { 0 } else { sides.len() },
+            "{along_normal}"
+        );
+        assert_eq!(
+            surface_ids(&model, history.generated(&chain)),
+            surface_ids(&model, &across),
+            "{along_normal}: the band's own face comes from the chain"
+        );
+        // Every face off the solid has exactly one record, and none on it.
+        let mut sources: Vec<Shape> = vec![chain.clone()];
+        sources.extend(edges.iter().cloned());
+        sources.extend(explore_unique(&model, &chain, ShapeType::Vertex).unwrap());
+        for face in &faces {
+            let records = sources
+                .iter()
+                .filter(|s| history.generated(s).iter().any(|g| g.is_same(face)))
+                .count();
+            let want = usize::from(!on_solid(face));
+            assert_eq!(
+                records, want,
+                "{along_normal}: one record per face off the solid"
+            );
+        }
+        // Composed with the fuse, each edge's faces are faces of the result,
+        // each on the plane of one of the web's faces the edge generated
+        // (the fuse builds its faces on surfaces of its own).
+        let composed = history.then(&rib.solid.history);
+        let result = explore_unique(&model, &rib.solid.shape, ShapeType::Face).unwrap();
+        let plane_of = |f: &Shape| {
+            let (at, normal) = ogeom_algo::face_normal(&model, f, T).unwrap();
+            (at, normal / normal.magnitude())
+        };
+        for edge in &edges {
+            let carried = composed.generated(edge);
+            assert!(!carried.is_empty(), "{along_normal}");
+            for face in carried {
+                assert!(result.iter().any(|f| f.is_same(face)), "{along_normal}");
+                let (at, normal) = plane_of(face);
+                assert!(
+                    history.generated(edge).iter().any(|w| {
+                        let (on, n) = plane_of(w);
+                        n.dot(normal).abs() >= 1.0 - 1e-9 && (at - on).dot(n).abs() <= 1e-9
+                    }),
+                    "{along_normal}: a carried face off its web face's plane"
+                );
+            }
+        }
+    }
+}
+
+/// The faces of `shape` on the plane through `through` with normal `n`.
+fn faces_on_plane(
+    model: &Model,
+    shape: &Shape,
+    through: Point,
+    n: ogeom_math::Vector,
+) -> Vec<Shape> {
+    explore_unique(model, shape, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| {
+            let (at, normal) = ogeom_algo::face_normal(model, f, T).unwrap();
+            let normal = normal / normal.magnitude();
+            normal.dot(n).abs() >= 1.0 - 1e-9 && (at - through).dot(n).abs() <= 1e-9
+        })
+        .collect()
+}
+
+#[test]
+fn a_rib_drawn_on_a_floor_records_its_ends_and_its_foot() {
+    // A line x = 6, y 4..16 drawn on the floor (z = 2) of a box open at
+    // both ends in y, grown along the normal up to the lid. Neither end
+    // points at a wall, so each closes flat where the line ends: the face
+    // on y = 4 grows from the start vertex, the one on y = 16 from the end
+    // vertex. The line generates the two faces 1 either side of it. The
+    // band's own face lies on the floor, and it grew from the chain: the
+    // chain generates it, though it lies on a face of the solid. The face
+    // on the lid has no record.
+    let mut model = Model::new();
+    let solid = lidded_box(&mut model);
+    let chain = ogeom_algo::make_polygon(
+        &mut model,
+        &[Point::new(6.0, 4.0, 2.0), Point::new(6.0, 16.0, 2.0)],
+        false,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let frame = Frame::new(Point::new(0.0, 0.0, 2.0), Direction::Z, Direction::X, T).unwrap();
+    let rib = make_rib_with_web(
+        &mut model,
+        &solid,
+        &chain,
+        Plane::new(frame),
+        (1.0, 1.0),
+        true,
+        T,
+    )
+    .unwrap();
+    let history = &rib.web_history;
+    let edges = model.ordered_children_of(&chain).unwrap();
+    let [edge] = edges.as_slice() else {
+        panic!("one edge, not {}", edges.len());
+    };
+    let (start, end) = ogeom_algo::edge_vertices(&model, edge).unwrap().unwrap();
+    let on = |through: Point, n: ogeom_math::Vector| faces_on_plane(&model, &rib.web, through, n);
+    let (x, y, z) = (
+        ogeom_math::Vector::new(1.0, 0.0, 0.0),
+        ogeom_math::Vector::new(0.0, 1.0, 0.0),
+        ogeom_math::Vector::new(0.0, 0.0, 1.0),
+    );
+    let mut sides = on(Point::new(5.0, 0.0, 0.0), x);
+    sides.extend(on(Point::new(7.0, 0.0, 0.0), x));
+    assert_eq!(sides.len(), 2);
+    for (source, want, what) in [
+        (
+            &start,
+            on(Point::new(0.0, 4.0, 0.0), y),
+            "the start vertex closes y = 4",
+        ),
+        (
+            &end,
+            on(Point::new(0.0, 16.0, 0.0), y),
+            "the end vertex closes y = 16",
+        ),
+        (edge, sides, "the line generates its two sides"),
+        (
+            &chain,
+            on(Point::new(0.0, 0.0, 2.0), z),
+            "the chain generates the foot",
+        ),
+    ] {
+        assert!(!want.is_empty(), "{what}");
+        assert_eq!(
+            surface_ids(&model, history.generated(source)),
+            surface_ids(&model, &want),
+            "{what}"
+        );
+    }
+    let lid = on(Point::new(0.0, 0.0, 20.0), z);
+    assert_eq!(lid.len(), 1);
+    for source in [&chain, edge, &start, &end] {
+        assert!(!history.generated(source).iter().any(|g| g.is_same(&lid[0])));
+    }
+}
+
+#[test]
+fn a_rib_web_in_two_pieces_is_carried_through_both_fuses() {
+    // A U channel with a middle wall (x 9..11, 20 tall) splits the web of
+    // a line x 6..14 at z = 12, grown down along the normal, into two
+    // pieces either side of it, each fused onto the solid in turn. The
+    // web's history composed with the solid's takes the line's sides in
+    // both pieces to faces of the result.
+    let mut model = Model::new();
+    let solid = u_channel(&mut model, (0.0, 20.0), 20.0);
+    let middle = cuboid(&mut model, Point::new(9.0, 0.0, 0.0), (2.0, 20.0, 20.0));
+    let solid = ogeom_bool::fuse(&mut model, &solid, &middle, T)
+        .unwrap()
+        .shape;
+    let solid = explore(&model, &solid, Filter::OfType(ShapeType::Solid)).unwrap()[0].clone();
+    let chain = ogeom_algo::make_polygon(
+        &mut model,
+        &[Point::new(6.0, 10.0, 12.0), Point::new(14.0, 10.0, 12.0)],
+        false,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let frame = Frame::new(Point::new(0.0, 0.0, 12.0), Direction::Z, Direction::X, T).unwrap();
+    let rib = make_rib_with_web(
+        &mut model,
+        &solid,
+        &chain,
+        Plane::new(frame),
+        (1.0, 1.0),
+        true,
+        T,
+    )
+    .unwrap();
+    assert_eq!(
+        explore(&model, &rib.web, Filter::OfType(ShapeType::Solid))
+            .unwrap()
+            .len(),
+        2,
+        "the web in two pieces"
+    );
+    let edge = model.ordered_children_of(&chain).unwrap()[0].clone();
+    let composed = rib.web_history.then(&rib.solid.history);
+    let result = explore_unique(&model, &rib.solid.shape, ShapeType::Face).unwrap();
+    let carried = composed.generated(&edge);
+    let y = ogeom_math::Vector::new(0.0, 1.0, 0.0);
+    let (mut left, mut right) = (0, 0);
+    for face in carried {
+        assert!(
+            result.iter().any(|f| f.is_same(face)),
+            "every carried face is a face of the result"
+        );
+        let (at, normal) = ogeom_algo::face_normal(&model, face, T).unwrap();
+        let normal = normal / normal.magnitude();
+        assert!(normal.dot(y).abs() >= 1.0 - 1e-9, "a side of the line");
+        if at.x < 9.0 {
+            left += 1;
+        } else if at.x > 11.0 {
+            right += 1;
+        }
+    }
+    assert!(
+        left >= 2 && right >= 2,
+        "both sides in both pieces: {left}, {right}"
+    );
 }
