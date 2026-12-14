@@ -107,6 +107,10 @@ pub fn make_ruled(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> O
 /// sheet, and where they are edges of the model, not split to match, they
 /// are those edges.
 ///
+/// The history records each section as generating the sheet, and each
+/// section edge as generating the faces skinned through it: every face
+/// of its column, one per span it bounds when ruled.
+///
 /// With `guides` the sheet also follows each guide, an edge or a wire
 /// crossing every section once, in the same order along every section and
 /// in the sections' order along itself. The guided sheet is built as a
@@ -220,11 +224,12 @@ pub fn make_loft_surface(
         }
         (vec![(0, n - 1)], surfaces, false)
     };
-    let shape = sheet(model, &read, &surfaces, &spans, seam_v, ruled, tol)?;
+    let (shape, faces) = sheet(model, &read, &surfaces, &spans, seam_v, ruled, tol)?;
     let mut history = History::new();
     for section in sections {
         history.generate(section, shape.clone());
     }
+    record_edges(&mut history, &read, &spans, &faces);
     Ok(Built { shape, history })
 }
 
@@ -351,7 +356,7 @@ pub fn make_sweep_surface(
         sweep_motions(model, spine, law, density, (None, None), target, tol)
     };
     let skin = swept_skin(model, &section, motions, target, tol)?;
-    let shape = sheet(
+    let (shape, _) = sheet(
         model,
         &skin.sections,
         &skin.surfaces,
@@ -468,6 +473,9 @@ fn sweep_motions(
 /// rails between them, measured halfway between each pair of copies. The
 /// long edges are the skin's own, built on the rails' line.
 ///
+/// The history records the profile and each rail as generating the sheet,
+/// and each profile edge its face.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
@@ -554,7 +562,7 @@ pub fn make_sweep_two_rails(
         })
     };
     let skin = swept_skin(model, &section, motions, target, tol)?;
-    let shape = sheet(
+    let (shape, faces) = sheet(
         model,
         &skin.sections,
         &skin.surfaces,
@@ -567,6 +575,7 @@ pub fn make_sweep_two_rails(
     for input in [profile, rail_a, rail_b] {
         history.generate(input, shape.clone());
     }
+    record_edges(&mut history, &skin.sections, &skin.spans, &faces);
     Ok(Built { shape, history })
 }
 
@@ -581,6 +590,9 @@ struct SectionEdge {
     curve: BSplineCurve,
     /// Whether `curve`'s parameter is the edge's own, mapped affinely.
     paced: bool,
+    /// The caller's edge this one was read from, kept through cuts and
+    /// placements: the edge the history names as making its faces.
+    source: Option<Shape>,
 }
 
 /// A section as the skin reads it: its edges in traversal order.
@@ -625,6 +637,7 @@ fn read_section(model: &Model, shape: &Shape, what: &str, tol: Tolerances) -> Og
             edge: Some(edge.clone()),
             curve: standard(&exact)?,
             paced: true,
+            source: Some(edge.clone()),
         });
     }
     let head = out[0].curve.point_at(0.0, tol)?;
@@ -776,6 +789,7 @@ fn matched_by_length(sections: &mut [Section], tol: Tolerances) -> OgeomResult<(
                     edge: None,
                     curve: BSplineCurve::rational(knots.reparameterized(0.0, 1.0)?, control)?,
                     paced: false,
+                    source: edge.source.clone(),
                 })
             };
             for t in at {
@@ -1145,7 +1159,8 @@ struct Side {
 
 /// The faces of a sheet over its surfaces, `surfaces[e][s]` the skin of
 /// section edge `e` over span `s`, bounded by section edges and rails, the
-/// faces chained into a shell where there are several.
+/// faces chained into a shell where there are several. The faces are
+/// returned too, `surfaces`' order flattened: edge by edge, span by span.
 ///
 /// `seam_v` marks a skin closed across, whose single span's first section
 /// bounds the face on both sides of its chart.
@@ -1158,7 +1173,7 @@ fn sheet(
     seam_v: bool,
     ruled: bool,
     tol: Tolerances,
-) -> OgeomResult<Shape> {
+) -> OgeomResult<(Shape, Vec<Shape>)> {
     let count = sections[0].edges.len();
     let closed_u = sections[0].closed;
     let joints = if closed_u { count } else { count + 1 };
@@ -1402,9 +1417,42 @@ fn sheet(
         }
     }
     if faces.len() == 1 {
-        return Ok(faces.swap_remove(0));
+        return Ok((faces[0].clone(), faces));
     }
-    Ok(make_shell(model, &faces)?.shape)
+    Ok((make_shell(model, &faces)?.shape, faces))
+}
+
+/// Record each section edge as generating the faces skinned through it:
+/// `faces` as [`sheet`] returns them over `spans`, a span's face made by
+/// the edges it pairs up in every section it passes through (between its
+/// two sections when it runs back to the first, every section when it is
+/// closed on itself).
+fn record_edges(
+    history: &mut History,
+    sections: &[Section],
+    spans: &[(usize, usize)],
+    faces: &[Shape],
+) {
+    let count = sections[0].edges.len();
+    for e in 0..count {
+        for (s, &(lo, hi)) in spans.iter().enumerate() {
+            let through: Vec<usize> = match lo.cmp(&hi) {
+                core::cmp::Ordering::Less => (lo..=hi).collect(),
+                core::cmp::Ordering::Equal => (0..sections.len()).collect(),
+                core::cmp::Ordering::Greater => vec![lo, hi],
+            };
+            let face = &faces[e * spans.len() + s];
+            let mut made: Vec<&Shape> = Vec::new();
+            for k in through {
+                if let Some(source) = &sections[k].edges[e].source
+                    && !made.iter().any(|m| m.is_same(source))
+                {
+                    made.push(source);
+                    history.generate(source, face.clone());
+                }
+            }
+        }
+    }
 }
 
 /// The plane a ruled span between two straight segments lies in, framed so
@@ -1805,6 +1853,7 @@ fn placed_section(profile: &Section, motion: &Transform, tol: Tolerances) -> Oge
             edge: None,
             curve: moved(&piece.curve, motion, tol)?,
             paced: piece.paced,
+            source: piece.source.clone(),
         });
     }
     Ok(Section {

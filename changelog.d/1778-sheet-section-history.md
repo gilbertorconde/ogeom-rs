@@ -1,0 +1,2 @@
+- **Fixed: sheet lofts and two-rail sweeps name each face's section edges in their history** (#1778).
+  - `make_loft_surface` (smooth, ruled, guided, and so `make_ruled`), `make_loft_surface_with_ends` and `make_sweep_two_rails` recorded only each whole input as generating the whole sheet. Each section or profile edge now also generates the faces skinned through it: one face per edge, or one per span either side of it when ruled. An edge cut to match another section's breaks generates the faces through its pieces.

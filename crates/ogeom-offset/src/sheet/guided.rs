@@ -28,7 +28,10 @@ use ogeom_math::bspline::{self, Spline};
 use ogeom_math::{Blend, KnotVector, Point, Weighted};
 use ogeom_topo::{Model, Shape};
 
-use super::{KNOT_SAME, Section, SectionEdge, inverted, read_section, sheet, standard, surface_of};
+use super::{
+    KNOT_SAME, Section, SectionEdge, inverted, read_section, record_edges, sheet, standard,
+    surface_of,
+};
 
 /// Parameters closer than this to each other, or to an end of the unit
 /// domain, are one parameter.
@@ -93,7 +96,8 @@ pub(super) fn guided_loft(
             tol,
         )?);
     }
-    let shape = if read.iter().all(|s| s.edges.len() == 1) {
+    let n = read.len();
+    let (shape, faces, read) = if read.iter().all(|s| s.edges.len() == 1) {
         one_face(model, read, rails, tol)?
     } else {
         walls(model, read, rails, tol)?
@@ -102,16 +106,19 @@ pub(super) fn guided_loft(
     for input in sections.iter().chain(guides) {
         history.generate(input, shape.clone());
     }
+    record_edges(&mut history, &read, &[(0, n - 1)], &faces);
     Ok(Built { shape, history })
 }
 
 /// The guided sheet through sections of one edge each: one Gordon face.
+/// Returns the sheet, its faces and the sections as the faces were built
+/// through them.
 fn one_face(
     model: &mut Model,
     mut read: Vec<Section>,
     mut rails: Vec<BSplineCurve>,
     tol: Tolerances,
-) -> OgeomResult<Shape> {
+) -> OgeomResult<(Shape, Vec<Shape>, Vec<Section>)> {
     let closed_u = read[0].closed;
     let near = tol.confusion() * 10.0;
     let (m, n) = (rails.len(), read.len());
@@ -177,7 +184,7 @@ fn one_face(
     for (s, e) in read.iter_mut().zip(edges) {
         s.edges[0] = e;
     }
-    sheet(
+    let (shape, faces) = sheet(
         model,
         &read,
         &[vec![surface]],
@@ -185,7 +192,8 @@ fn one_face(
         false,
         false,
         tol,
-    )
+    )?;
+    Ok((shape, faces, read))
 }
 
 /// Where a guide crosses a section of several edges.
@@ -203,13 +211,15 @@ enum Place {
 /// that cross it inside. A guide runs through every corner where two
 /// edges meet, so each face's sides along the guides are those guides,
 /// shared with its neighbours.
+/// Returns the sheet, its faces and the sections as the faces were built
+/// through them.
 #[allow(clippy::too_many_lines, reason = "one construction, spelled out")]
 fn walls(
     model: &mut Model,
     mut read: Vec<Section>,
     mut rails: Vec<BSplineCurve>,
     tol: Tolerances,
-) -> OgeomResult<Shape> {
+) -> OgeomResult<(Shape, Vec<Shape>, Vec<Section>)> {
     let closed_u = read[0].closed;
     let count = read[0].edges.len();
     if let Some(k) = read.iter().position(|s| s.edges.len() != count) {
@@ -337,7 +347,8 @@ fn walls(
         }
         surfaces.push(vec![surface]);
     }
-    sheet(model, &read, &surfaces, &[(0, n - 1)], false, false, tol)
+    let (shape, faces) = sheet(model, &read, &surfaces, &[(0, n - 1)], false, false, tol)?;
+    Ok((shape, faces, read))
 }
 
 /// A guide turned to run from the first section to the last, refused
