@@ -140,7 +140,9 @@ pub(crate) fn rounds_checked(
         };
     let build = |model: &mut Model, set: &[usize]| {
         let picked: Vec<Shape> = set.iter().map(|&i| edges[i].clone()).collect();
-        crate::fillet::rounds_corner(model, solid, &picked, radius, corner, overflow, tol)
+        crate::fillet::probing(|| {
+            crate::fillet::rounds_corner(model, solid, &picked, radius, corner, overflow, tol)
+        })
     };
     let removal = refused_in_order(model, solid, edges, error, build);
     if removal.edges.is_empty() {
@@ -253,7 +255,9 @@ pub(crate) fn rounds_partial(
         solid,
         edges,
         |model, set| {
-            crate::fillet::rounds(model, solid, &pick(set), radius, Overflow::default(), tol)
+            crate::fillet::probing(|| {
+                crate::fillet::rounds(model, solid, &pick(set), radius, Overflow::default(), tol)
+            })
         },
         |model, set| {
             if set.len() < 2 {

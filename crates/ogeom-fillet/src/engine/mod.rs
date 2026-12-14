@@ -327,6 +327,127 @@ pub(crate) fn set_back_past_a_side(
     Ok(false)
 }
 
+/// Why rounds of `edges` at `radii` do not fit where a convex and a
+/// concave round of them meet at a vertex of three edges, the third left
+/// sharp, read as [`run`] reads their setbacks (P1 and P2) and in its own
+/// two checks: the setbacks take a face at the vertex past one of its
+/// sides there, or the concave round's contact runs off one of its faces
+/// across a side, cut off before its end. `None` where neither holds at
+/// such a vertex, or the solid or the request lies outside that reading.
+///
+/// # Errors
+///
+/// As reading the solid and its setbacks.
+pub(crate) fn mixed_corner_unfit(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    radii: &[f64],
+    tol: Tolerances,
+) -> OgeomResult<Option<String>> {
+    let Some(planar) = classify::read_planar(model, solid, tol)? else {
+        return Ok(None);
+    };
+    let Some(seats) = planar.seats() else {
+        return Ok(None);
+    };
+    let mut setback: FastMap<(Id, Id), f64> = FastMap::default();
+    let mut asked: FastSet<Id> = FastSet::default();
+    for seat in seats.values() {
+        let Some(k) = edges.iter().position(|e| id(e) == seat.edge) else {
+            continue;
+        };
+        let section = Section::Round { radius: radii[k] };
+        let d = sections::law(&section).setbacks(seat, &planar)?;
+        for (j, face) in seat.faces.iter().enumerate() {
+            setback.insert((id(&planar.faces[*face].shape), seat.edge), d[j]);
+        }
+        asked.insert(seat.edge);
+    }
+    // Every edge asked read as a seat; one asked twice is one seat.
+    if asked.len() != edges.iter().map(id).collect::<FastSet<Id>>().len() {
+        return Ok(None);
+    }
+    let mut steps = FastMap::default();
+    let Some(corners) = setbacks::setback_corners(&planar, &setback, &mut steps, tol)? else {
+        return Ok(None);
+    };
+    let reach = tol.confusion() * 100.0;
+    let mut around: FastMap<Id, Vec<&classify::Seat>> = FastMap::default();
+    for seat in seats.values() {
+        for v in [seat.ends.0, seat.ends.1] {
+            around.entry(v).or_default().push(seat);
+        }
+    }
+    let mut vertices: Vec<Id> = around.keys().copied().collect();
+    vertices.sort_unstable();
+    for v in vertices {
+        let here = &around[&v];
+        if here.len() != 3 {
+            continue;
+        }
+        let rounded: Vec<&classify::Seat> = here
+            .iter()
+            .copied()
+            .filter(|s| asked.contains(&s.edge))
+            .collect();
+        let [a, b] = rounded[..] else {
+            continue;
+        };
+        if a.convex == b.convex {
+            continue;
+        }
+        let p = planar.points[&v];
+        let named = |why: String| {
+            format!(
+                "a convex and a concave round of the request meet at ({:.6}, {:.6}, {:.6}) \
+                 beside an edge left sharp, and {why}: a corner of both kinds not built; \
+                 see docs/CAPABILITIES.md, fillet.edge-blends",
+                p.x, p.y, p.z
+            )
+        };
+        // The faces round the vertex, each side of each there.
+        let mut faces: Vec<usize> = here.iter().flat_map(|s| s.faces).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        for &fi in &faces {
+            let Some((before, after)) = planar.faces[fi].beside(v) else {
+                continue;
+            };
+            for (x, y) in [(before, v), (v, after)] {
+                let (Some(cx), Some(cy)) = (corners.get(&(fi, x)), corners.get(&(fi, y))) else {
+                    continue;
+                };
+                let side = planar.points[&y] - planar.points[&x];
+                let kept = *cy - *cx;
+                if rounds::set_back_past(kept, side, reach) {
+                    return Ok(Some(named(format!(
+                        "the setbacks take a face there past its side of length {:.6}",
+                        side.magnitude()
+                    ))));
+                }
+            }
+        }
+        let concave = if a.convex { b } else { a };
+        for fi in concave.faces {
+            let (Some(c0), Some(c1)) = (
+                corners.get(&(fi, concave.ends.0)),
+                corners.get(&(fi, concave.ends.1)),
+            ) else {
+                continue;
+            };
+            if !fallback::contact_on_face(&planar, fi, *c0, *c1, reach) {
+                return Ok(Some(named(
+                    "the concave round's contact runs off a face across one of its sides, \
+                     cut off before the round's end"
+                        .to_owned(),
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The blend of `request` on `solid`, or `None` where the solid or the
 /// request lies outside the engine's classes (for now: a solid bounded by
 /// planes, each face one ring of straight edges and a ring per hole (rounds:

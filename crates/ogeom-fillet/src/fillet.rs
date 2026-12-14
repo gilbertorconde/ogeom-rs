@@ -164,6 +164,77 @@ fn far_edge_at_convex(
     Ok(())
 }
 
+/// A request of two edges or more that passed its check and that no route
+/// built, refused by name where its reading says why: a convex and a
+/// concave round meeting beside an edge left sharp whose setbacks do not
+/// fit there ([`crate::engine::mixed_corner_unfit`]), or an edge of it
+/// failing, asked alone, the check of a request of one edge
+/// ([`refused_alone`]), in that check's words. Not read while a search
+/// probes builds ([`probing`]), whose refusals no one reads; a reading
+/// that fails other than by a refusal or a cancel leaves the request to
+/// the generic refusal.
+///
+/// # Errors
+///
+/// The refusal, or [`OgeomError::Cancelled`].
+fn refused_as_declined(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    radii: &[f64],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    if PROBING.with(core::cell::Cell::get) {
+        return Ok(());
+    }
+    let mut asked: Vec<(Shape, f64)> = Vec::with_capacity(edges.len());
+    for (edge, radius) in edges.iter().zip(radii) {
+        if !asked.iter().any(|(e, _)| e.is_same(edge)) {
+            asked.push((edge.clone(), *radius));
+        }
+    }
+    if asked.len() < 2 {
+        return Ok(());
+    }
+    let (edges, radii): (Vec<Shape>, Vec<f64>) = asked.into_iter().unzip();
+    match crate::engine::mixed_corner_unfit(model, solid, &edges, &radii, tol) {
+        Ok(Some(why)) => ogeom_bail!(Construction, "{why}"),
+        Err(OgeomError::Cancelled) => return Err(OgeomError::Cancelled),
+        Ok(None) | Err(_) => {}
+    }
+    for (edge, radius) in edges.iter().zip(&radii) {
+        match refused_alone(model, solid, edge, *radius, Check::Request, tol) {
+            Err(OgeomError::Construction(why)) => ogeom_bail!(
+                Construction,
+                "an edge of the request fails the check of a request of one edge: {why}"
+            ),
+            Err(OgeomError::Cancelled) => return Err(OgeomError::Cancelled),
+            Ok(()) | Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Whether a search probing builds ([`probing`]) is running on this
+    /// thread.
+    static PROBING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Run `f`, a build a search probes (a partial build, a blame or a
+/// largest-size reading), without [`refused_as_declined`]'s reading of
+/// its refusal.
+pub(crate) fn probing<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROBING.with(|p| p.set(self.0));
+        }
+    }
+    let _restore = Restore(PROBING.with(|p| p.replace(true)));
+    f()
+}
+
 /// Which check a request of one edge the engine does not build meets:
 /// [`crate::engine::request_fits`] (a request of rounds of one radius), or
 /// the ball on its two faces alone.
@@ -834,6 +905,7 @@ fn rounded_as_today(
     if let Some(built) = crate::engine::void_side_rounds(model, solid, &asked, tol)? {
         return crate::engine::merged(model, solid, built, tol);
     }
+    refused_as_declined(model, solid, edges, &radii, tol)?;
     Err(declined())
 }
 
@@ -1004,6 +1076,7 @@ pub(crate) fn rounds_with(
         return Ok(built);
     }
     refused_as_checked(model, solid, &shapes, &radii, tol)?;
+    refused_as_declined(model, solid, &shapes, &radii, tol)?;
     Err(declined())
 }
 

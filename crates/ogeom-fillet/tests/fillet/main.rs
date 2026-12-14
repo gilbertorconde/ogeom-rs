@@ -87,6 +87,7 @@ mod non_local_straight;
 mod notch_under_feature;
 mod overflow;
 mod periodic_pad;
+mod pierced_corner;
 mod polyhedral_chamfer;
 mod radius_per_edge;
 mod refit_round;

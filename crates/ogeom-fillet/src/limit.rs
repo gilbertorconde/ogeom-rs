@@ -442,100 +442,110 @@ fn probe(
     size: f64,
     tol: Tolerances,
 ) -> bool {
-    let mut scratch = model.clone();
-    match *sizing {
-        BlendSizing::Rounds { edges, corner } => crate::fillet::rounds_corner(
-            &mut scratch,
-            solid,
-            edges,
-            size,
-            corner,
-            Overflow::default(),
-            tol,
-        )
-        .is_ok(),
-        BlendSizing::RoundsCornerOverflow {
-            edges,
-            corner,
-            overflow,
-        } => crate::fillet::rounds_corner(&mut scratch, solid, edges, size, corner, overflow, tol)
-            .is_ok(),
-        BlendSizing::RoundDistances {
-            edge,
-            face,
-            on_face,
-            on_other,
-            profile,
-        } => crate::asym::distance_round(
-            &mut scratch,
-            solid,
-            edge,
-            face,
-            size * on_face,
-            size * on_other,
-            profile,
-            Overflow::default(),
-            tol,
-        )
-        .is_ok(),
-        BlendSizing::RoundDistancesOverflow {
-            edge,
-            face,
-            on_face,
-            on_other,
-            profile,
-            overflow,
-        } => crate::asym::distance_round(
-            &mut scratch,
-            solid,
-            edge,
-            face,
-            size * on_face,
-            size * on_other,
-            profile,
-            overflow,
-            tol,
-        )
-        .is_ok(),
-        BlendSizing::Chamfer { edge, spec, corner } => {
-            let specs = [(edge.clone(), scaled(spec, size))];
-            crate::chamfer_overflow::bevels_overflow(
+    crate::fillet::probing(|| {
+        let mut scratch = model.clone();
+        match *sizing {
+            BlendSizing::Rounds { edges, corner } => crate::fillet::rounds_corner(
                 &mut scratch,
                 solid,
-                &specs,
+                edges,
+                size,
                 corner,
                 Overflow::default(),
                 tol,
             )
-            .is_ok()
-        }
-        BlendSizing::RoundsOverflow { edges, overflow } => {
-            crate::fillet::rounds(&mut scratch, solid, edges, size, overflow, tol).is_ok()
-        }
-        BlendSizing::Chamfers {
-            specs,
-            corner,
-            overflow,
-        } => {
-            let specs: Vec<(Shape, Chamfer)> = specs
-                .iter()
-                .map(|(edge, spec)| (edge.clone(), scaled(spec, size)))
-                .collect();
-            crate::chamfer_overflow::bevels_overflow(
+            .is_ok(),
+            BlendSizing::RoundsCornerOverflow {
+                edges,
+                corner,
+                overflow,
+            } => crate::fillet::rounds_corner(
                 &mut scratch,
                 solid,
-                &specs,
+                edges,
+                size,
                 corner,
                 overflow,
                 tol,
             )
-            .is_ok()
+            .is_ok(),
+            BlendSizing::RoundDistances {
+                edge,
+                face,
+                on_face,
+                on_other,
+                profile,
+            } => crate::asym::distance_round(
+                &mut scratch,
+                solid,
+                edge,
+                face,
+                size * on_face,
+                size * on_other,
+                profile,
+                Overflow::default(),
+                tol,
+            )
+            .is_ok(),
+            BlendSizing::RoundDistancesOverflow {
+                edge,
+                face,
+                on_face,
+                on_other,
+                profile,
+                overflow,
+            } => crate::asym::distance_round(
+                &mut scratch,
+                solid,
+                edge,
+                face,
+                size * on_face,
+                size * on_other,
+                profile,
+                overflow,
+                tol,
+            )
+            .is_ok(),
+            BlendSizing::Chamfer { edge, spec, corner } => {
+                let specs = [(edge.clone(), scaled(spec, size))];
+                crate::chamfer_overflow::bevels_overflow(
+                    &mut scratch,
+                    solid,
+                    &specs,
+                    corner,
+                    Overflow::default(),
+                    tol,
+                )
+                .is_ok()
+            }
+            BlendSizing::RoundsOverflow { edges, overflow } => {
+                crate::fillet::rounds(&mut scratch, solid, edges, size, overflow, tol).is_ok()
+            }
+            BlendSizing::Chamfers {
+                specs,
+                corner,
+                overflow,
+            } => {
+                let specs: Vec<(Shape, Chamfer)> = specs
+                    .iter()
+                    .map(|(edge, spec)| (edge.clone(), scaled(spec, size)))
+                    .collect();
+                crate::chamfer_overflow::bevels_overflow(
+                    &mut scratch,
+                    solid,
+                    &specs,
+                    corner,
+                    overflow,
+                    tol,
+                )
+                .is_ok()
+            }
+            // Read by `law_seat_reading`, which probes them itself.
+            BlendSizing::RoundLaw { .. }
+            | BlendSizing::RoundLawOverflow { .. }
+            | BlendSizing::DistanceLaws { .. } => false,
         }
-        // Read by `law_seat_reading`, which probes them itself.
-        BlendSizing::RoundLaw { .. }
-        | BlendSizing::RoundLawOverflow { .. }
-        | BlendSizing::DistanceLaws { .. } => false,
-    }
+    })
 }
 
 /// `spec` at the measure `size`: the distance, the scale of both distances, or the distance at the
@@ -878,7 +888,9 @@ fn round_law_reading<R>(
     let seat = round_law_seat(model, solid, chain, closed, &laws, &at, up_to, tol);
     let builds = |v: f64| {
         let mut scratch = model.clone();
-        crate::fillet::law_rounds(&mut scratch, solid, chain, &at(v), overflow, tol).is_ok()
+        crate::fillet::probing(|| {
+            crate::fillet::law_rounds(&mut scratch, solid, chain, &at(v), overflow, tol).is_ok()
+        })
     };
     then(seat, law_floor(&laws, conf), &mut counted(builds))
 }
