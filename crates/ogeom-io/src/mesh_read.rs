@@ -66,6 +66,54 @@ impl MeshColours {
         }
         Self::PerCorner(corners)
     }
+
+    /// As [`MeshColours::from_corners`], each triangle's corners named by
+    /// its entry of `index` into `table`, and laid out one by one only
+    /// where the corners differ. `None` where an entry is past the table.
+    pub(crate) fn from_table(
+        triangles: &[[u32; 3]],
+        vertex_count: usize,
+        index: &[u32],
+        table: &[[[f64; 4]; 3]],
+    ) -> Option<Self> {
+        let corners = |k: usize| index.get(k).and_then(|&i| table.get(i as usize));
+        if (0..index.len()).any(|k| corners(k).is_none()) {
+            return None;
+        }
+        let mut per_vertex: Vec<Option<[f64; 4]>> = vec![None; vertex_count];
+        let mut agree = true;
+        'corners: for (k, triangle) in triangles.iter().enumerate().take(index.len()) {
+            for (&v, colour) in triangle.iter().zip(corners(k)?) {
+                match per_vertex.get_mut(v as usize) {
+                    Some(slot @ None) => *slot = Some(*colour),
+                    Some(Some(held)) if held == colour => {}
+                    _ => {
+                        agree = false;
+                        break 'corners;
+                    }
+                }
+            }
+        }
+        if agree && let Some(vertex) = per_vertex.into_iter().collect::<Option<Vec<_>>>() {
+            return Some(Self::PerVertex(vertex));
+        }
+        let mut used = vec![false; table.len()];
+        for &i in index {
+            used[i as usize] = true;
+        }
+        if table
+            .iter()
+            .zip(&used)
+            .all(|([a, b, c], &used)| !used || (a == b && b == c))
+        {
+            return Some(Self::PerTriangle(
+                index.iter().map(|&i| table[i as usize][0]).collect(),
+            ));
+        }
+        Some(Self::PerCorner(
+            index.iter().map(|&i| table[i as usize]).collect(),
+        ))
+    }
 }
 
 /// Whether a normal slot is still waiting to be accumulated into.

@@ -32,17 +32,26 @@ ogeom-algo.workspace = true
 ogeom-intersect.workspace = true
 # A void's orientation is read off its meshed signed volume.
 ogeom-mesh.workspace = true
-# An IGES boolean tree reads as the booleans it names (feature `iges-csg`).
+# An IGES boolean tree reads as the booleans it names (feature `iges-csg`),
+# and a 3MF object's overlapping pieces are fused (`threemf-document`).
 ogeom-bool = { workspace = true, optional = true }
+# A 3MF object read into a document is rebuilt as a solid from its mesh
+# (feature `threemf-document`).
+ogeom-recon = { workspace = true, optional = true }
 # Textures an OBJ or a 3MF colours its mesh with may be JPEG.
 zune-jpeg.workspace = true
 
 [features]
-default = ["iges-csg"]
+default = ["iges-csg", "threemf-document"]
 # Evaluate IGES boolean trees (entity 180). Without it a tree is refused with a
 # warning and the reader does not depend on the booleans; every other
 # constructive solid still reads.
 iges-csg = ["dep:ogeom-bool"]
+# Read a 3MF package into a document, each part object rebuilt as solids
+# with its faces' colours (`read_3mf_document`). Without it the package
+# still reads as meshes; the rebuild pulls in the mesh-to-solid converter
+# and the booleans that fuse overlapping pieces and cut cavities.
+threemf-document = ["dep:ogeom-recon", "dep:ogeom-bool"]
 
 [dev-dependencies]
 # The round trip is only worth testing against shapes something really built,

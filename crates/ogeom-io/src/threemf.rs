@@ -15,11 +15,12 @@
 //! directory, where the sizes are, since a streamed entry leaves them out
 //! of its local header.
 
-use ogeom_core::FastMap;
+use ogeom_core::{FastMap, FastSet};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_math::{Point, Vector};
 use ogeom_topo::Triangulation;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use crate::image::{Image, Wrap};
 use crate::mesh_read::MeshColours;
@@ -351,6 +352,28 @@ impl Palette {
 /// PNG, whose coordinates are not three per triangle, or one of whose
 /// coordinates is not finite.
 pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
+    write_3mf_with(objects, &[])
+}
+
+/// What [`write_3mf_with`] writes of an object past [`Object`]: its type,
+/// and whether its colour is a default that stands for none, written as a
+/// base material named [`UNSET`]. Where it is, `bare` marks the triangles
+/// of no colour, the only ones written without a property of their own: a
+/// triangle really of the default's colour names it in the group.
+#[derive(Clone)]
+pub(crate) struct Extra {
+    pub(crate) object_type: ObjectType,
+    pub(crate) unset: bool,
+    pub(crate) bare: Vec<bool>,
+}
+
+/// The key a base material standing for no colour is kept under, apart
+/// from a base of the same colour that is one.
+const UNSET_KEY: &str = " unset";
+
+/// [`write_3mf`], each object written as `extras` says where it says
+/// anything; past its end, a part with its colour as given.
+pub(crate) fn write_3mf_with(objects: &[Object<'_>], extras: &[Extra]) -> OgeomResult<Vec<u8>> {
     let textured_any = objects.iter().any(|o| o.texture.is_some());
     let content_types = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -424,7 +447,14 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
         }
         let mut group = Palette::default();
         let (default, own) = match (colour, &triangles, &texture) {
-            (Some(colour), _, _) => (Some((base_id, bases.index_of(&colour))), colour),
+            (Some(colour), _, _) => {
+                let key = if extras.get(i).is_some_and(|e| e.unset) {
+                    format!("{colour}{UNSET_KEY}")
+                } else {
+                    colour.clone()
+                };
+                (Some((base_id, bases.index_of(&key))), colour)
+            }
             (None, Some(t), _) => (Some((next_group, group.index_of(&t[0]))), t[0].clone()),
             // The format gives an object whose triangles name a group a
             // default property: the texture's first coordinate.
@@ -432,9 +462,14 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
             (None, None, None) => (None, String::new()),
         };
         textured.push(texture);
+        let bare = extras.get(i).filter(|e| e.unset).map(|e| e.bare.as_slice());
         let triangles = triangles.map_or_else(Vec::new, |t| {
             t.iter()
-                .map(|c| (*c != own).then(|| group.index_of(c)))
+                .enumerate()
+                .map(|(k, c)| {
+                    let inherits = bare.map_or(*c == own, |b| b.get(k).copied().unwrap_or(false));
+                    (!inherits).then(|| group.index_of(c))
+                })
                 .collect()
         });
         let group = (!group.colours.is_empty()).then(|| {
@@ -454,16 +489,22 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
          xml:lang=\"en-US\" \
          xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"",
     );
+    // A triangle naming a colour group names a resource only the
+    // materials extension defines; a consumer without it must not read the
+    // model as if it had none.
     if grouped {
-        let _ = write!(model, " xmlns:m=\"{MATERIAL}\"");
+        let _ = write!(model, " xmlns:m=\"{MATERIAL}\" requiredextensions=\"m\"");
     }
     model.push_str(">\n  <resources>\n");
     if !bases.colours.is_empty() {
         let _ = writeln!(model, "    <basematerials id=\"{base_id}\">");
-        for colour in &bases.colours {
+        for key in &bases.colours {
+            let (name, colour) = key
+                .strip_suffix(UNSET_KEY)
+                .map_or((key.as_str(), key.as_str()), |colour| (UNSET, colour));
             let _ = writeln!(
                 model,
-                "      <base name=\"{colour}\" displaycolor=\"{colour}\"/>"
+                "      <base name=\"{name}\" displaycolor=\"{colour}\"/>"
             );
         }
         model.push_str("    </basematerials>\n");
@@ -505,7 +546,14 @@ pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
             }
             model.push_str("    </m:colorgroup>\n");
         }
-        let _ = write!(model, "    <object id=\"{id}\" type=\"model\"");
+        let kind = match extras.get(i).map_or(ObjectType::Model, |e| e.object_type) {
+            ObjectType::Model => "model",
+            ObjectType::SolidSupport => "solidsupport",
+            ObjectType::Support => "support",
+            ObjectType::Surface => "surface",
+            ObjectType::Other => "other",
+        };
+        let _ = write!(model, "    <object id=\"{id}\" type=\"{kind}\"");
         if let Some(name) = &object.name {
             let _ = write!(model, " name=\"{}\"", escaped(name));
         }
@@ -614,7 +662,7 @@ fn escaped(text: &str) -> String {
 /// field the format requires and none it does not: no data descriptors (the
 /// sizes are known before writing), no ZIP64 (a 3MF over four gigabytes is
 /// a different problem), no extra fields.
-fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut directory: Vec<u8> = Vec::new();
     let mut count = 0_u16;
@@ -812,7 +860,8 @@ fn directory(bytes: &[u8]) -> OgeomResult<Vec<Entry>> {
             let Some(extra) = extra_field(bytes, at + 46 + name_len, extra_len, 0x0001) else {
                 ogeom_bail!(
                     Construction,
-                    "the entry {name} has a saturated field and no ZIP64 extra"
+                    "the entry {name} has a saturated field and no ZIP64 extra",
+                    name = xml::clip(&name)
                 );
             };
             let mut read = 0;
@@ -860,7 +909,9 @@ fn disjoint(entries: &[Entry]) -> OgeomResult<()> {
         if start < end {
             ogeom_bail!(
                 Construction,
-                "the entries {first} and {second} overlap in the archive"
+                "the entries {} and {} overlap in the archive",
+                xml::clip(first),
+                xml::clip(second)
             );
         }
     }
@@ -912,17 +963,30 @@ fn extra_field(bytes: &[u8], at: usize, len: usize, id: u16) -> Option<&[u8]> {
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many entries [`contents`] has inflated on this thread.
+    static INFLATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An entry's bytes: stored ones as they are, deflated ones inflated, and
 /// either checked against the checksum the archive gives.
 fn contents(bytes: &[u8], entry: &Entry) -> OgeomResult<Vec<u8>> {
+    #[cfg(test)]
+    INFLATED.with(|n| n.set(n.get() + 1));
     let name = &entry.name;
     if entry.flags & 1 != 0 {
-        ogeom_bail!(Construction, "the entry {name} is encrypted");
+        ogeom_bail!(
+            Construction,
+            "the entry {name} is encrypted",
+            name = xml::clip(name)
+        );
     }
     if u32_at(bytes, entry.header)? != 0x0403_4b50 {
         ogeom_bail!(
             Construction,
-            "the entry {name} has no local header where the directory puts it"
+            "the entry {name} has no local header where the directory puts it",
+            name = xml::clip(name)
         );
     }
     let name_len = usize::from(u16_at(bytes, entry.header + 26)?);
@@ -934,7 +998,8 @@ fn contents(bytes: &[u8], entry: &Entry) -> OgeomResult<Vec<u8>> {
     else {
         ogeom_bail!(
             Construction,
-            "the entry {name} runs past the end of the file"
+            "the entry {name} runs past the end of the file",
+            name = xml::clip(name)
         );
     };
     let out = match entry.method {
@@ -942,11 +1007,16 @@ fn contents(bytes: &[u8], entry: &Entry) -> OgeomResult<Vec<u8>> {
         8 => crate::inflate::inflate(data, entry.size)?,
         method => ogeom_bail!(
             Construction,
-            "the entry {name} is compressed with method {method}; only stored and deflated entries are read"
+            "the entry {name} is compressed with method {method}; only stored and deflated entries are read",
+            name = xml::clip(name)
         ),
     };
     if out.len() != entry.size || crc32(&out) != entry.crc {
-        ogeom_bail!(Construction, "the entry {name} does not match its checksum");
+        ogeom_bail!(
+            Construction,
+            "the entry {name} does not match its checksum",
+            name = xml::clip(name)
+        );
     }
     Ok(out)
 }
@@ -1013,6 +1083,226 @@ impl Default for PackageLimits {
     }
 }
 
+/// How much a 3MF read may hold: the package, as [`PackageLimits`] says,
+/// what one XML element and one string may hold, and one budget of bytes
+/// for everything the read keeps.
+///
+/// The budget is charged before each allocation it covers:
+/// - each part's inflated text (the relationships, the model parts, the
+///   configuration parts and each texture file, once however many
+///   textures name it), for as long as the part is read, refused before
+///   the part is inflated where it would not fit;
+/// - each element of a model or configuration part as it is parsed, at an
+///   estimate of what it is parsed to;
+/// - each mesh as the build places it, components' copies counted (a few
+///   kilobytes of components that each place the one before twice name
+///   more copies than any memory holds): its triangles, points and
+///   distinct corner colours, and each volume's and build item's name and
+///   role three times over, for the copies the import and the document
+///   reader keep.
+///
+/// Every string is at most `text` bytes and every tag at most `tag` bytes
+/// with at most `attributes` attributes, refused before what they hold is
+/// built, so one element's own lists are a few megabytes at most and are
+/// dropped before the next. At most `warnings` warnings are kept, each
+/// quoting at most 128 bytes of any name, and the rest are counted in one
+/// more. A read then holds at most about `bytes`, plus one element's
+/// lists, plus the namespaces declared in the part being parsed (at most
+/// its text again), plus the archive's directory (its entries' names as
+/// read and as looked up, at most about six times the archive's own
+/// bytes), plus the warnings, plus the decoded textures, which have their
+/// own budget. The B-rep the document reader rebuilds from the meshes is
+/// not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ThreeMfLimits {
+    /// The package's entries and inflated size.
+    pub package: PackageLimits,
+    /// The most meshes the build may place.
+    pub meshes: usize,
+    /// The most bytes the read may hold.
+    pub bytes: u64,
+    /// How deep a part's XML elements may nest.
+    pub nesting: usize,
+    /// How many attributes one element may carry.
+    pub attributes: usize,
+    /// How many bytes one tag may span.
+    pub tag: usize,
+    /// How many bytes one string may hold: a name, a metadata value, a
+    /// role, a namespace, any attribute's value.
+    pub text: usize,
+    /// How many warnings the import keeps; past them it counts the rest in
+    /// one more.
+    pub warnings: usize,
+}
+
+impl ThreeMfLimits {
+    /// [`PackageLimits::DEFAULT`], a million meshes, 2 GiB, elements nested
+    /// 256 deep with at most 4096 attributes in a tag of at most 1 MiB,
+    /// strings of at most 64 KiB, and 256 warnings: what [`read_3mf`] holds
+    /// a read to. The
+    /// bytes hold about four million triangles, parsed and placed once,
+    /// with their points.
+    pub const DEFAULT: Self = Self {
+        package: PackageLimits::DEFAULT,
+        meshes: 1_000_000,
+        bytes: 2 << 30,
+        nesting: xml::Limits::DEFAULT.nesting,
+        attributes: xml::Limits::DEFAULT.attributes,
+        tag: xml::Limits::DEFAULT.tag,
+        text: xml::Limits::DEFAULT.text,
+        warnings: 256,
+    };
+
+    /// These limits with `bytes` for the read.
+    #[must_use]
+    pub const fn with_bytes(self, bytes: u64) -> Self {
+        Self { bytes, ..self }
+    }
+
+    /// These limits with `meshes` for the build.
+    #[must_use]
+    pub const fn with_meshes(self, meshes: usize) -> Self {
+        Self { meshes, ..self }
+    }
+
+    /// These limits with elements nested at most `nesting` deep.
+    #[must_use]
+    pub const fn with_nesting(self, nesting: usize) -> Self {
+        Self { nesting, ..self }
+    }
+
+    /// These limits with at most `attributes` attributes in a tag of at
+    /// most `tag` bytes.
+    #[must_use]
+    pub const fn with_tags(self, attributes: usize, tag: usize) -> Self {
+        Self {
+            attributes,
+            tag,
+            ..self
+        }
+    }
+
+    /// These limits with at most `warnings` warnings kept.
+    #[must_use]
+    pub const fn with_warnings(self, warnings: usize) -> Self {
+        Self { warnings, ..self }
+    }
+
+    /// These limits with strings of at most `text` bytes.
+    #[must_use]
+    pub const fn with_text(self, text: usize) -> Self {
+        Self { text, ..self }
+    }
+
+    const fn xml(&self) -> xml::Limits {
+        xml::Limits {
+            nesting: self.nesting,
+            attributes: self.attributes,
+            tag: self.tag,
+            text: self.text,
+        }
+    }
+}
+
+impl Default for ThreeMfLimits {
+    /// [`ThreeMfLimits::DEFAULT`].
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// What one placed triangle costs while a read holds it: its placed copy,
+/// its welded copy, its volume and colour indices in both, and its three
+/// corner colours where the import lays them out, each with a vector's
+/// slack, rounded up.
+const TRIANGLE_BYTES: u64 = 256;
+/// What one placed point costs: its placed copy, its welding index and
+/// grid cell, its welded copy and normal, and its colour, rounded up.
+const POINT_BYTES: u64 = 256;
+/// What one distinct triple of corner colours costs: its entry in the
+/// table and in the index that finds it, a map's slack included.
+const CORNER_BYTES: u64 = 512;
+/// What one volume of a placed mesh, or one build item, costs beside its
+/// name and role, each charged three times (see [`ThreeMfLimits`]).
+const VOLUME_BYTES: u64 = 64;
+/// What one parsed vertex and one parsed triangle cost, with a vector's
+/// slack.
+const VERTEX_PARSED: u64 = 48;
+const TRIANGLE_PARSED: u64 = 64;
+/// What any other element costs parsed, beside twice its attributes' text:
+/// the largest, a component, holds a transform of twelve numbers.
+const ELEMENT_PARSED: u64 = 256;
+
+/// What a read holds so far against its byte budget.
+struct Held {
+    used: u64,
+    limit: u64,
+}
+
+impl Held {
+    /// Charge `bytes`, refusing where they pass the budget: `what` names
+    /// what asked for them.
+    fn charge(&mut self, bytes: u64, what: impl FnOnce() -> String) -> OgeomResult<()> {
+        self.used = self.used.saturating_add(bytes);
+        if self.used > self.limit {
+            ogeom_bail!(
+                Construction,
+                "{} past the {} bytes the read may hold",
+                what(),
+                self.limit
+            );
+        }
+        Ok(())
+    }
+
+    /// Charge a part's inflated text, refusing it before it is inflated
+    /// where it would not fit; [`Held::release`] gives it back once the
+    /// part is parsed.
+    fn hold(&mut self, size: usize, name: &str) -> OgeomResult<()> {
+        let size = size as u64;
+        if self.used.saturating_add(size) > self.limit {
+            ogeom_bail!(
+                Construction,
+                "the part {name} inflates to {size} bytes, past the {} bytes the read may hold",
+                self.limit,
+                name = xml::clip(name)
+            );
+        }
+        self.used += size;
+        Ok(())
+    }
+
+    fn release(&mut self, size: usize) {
+        self.used = self.used.saturating_sub(size as u64);
+    }
+}
+
+/// The bytes of a name and of a role's own text.
+fn named(name: Option<&str>, role: &ObjectRole) -> usize {
+    name.map_or(0, str::len)
+        + match role {
+            ObjectRole::Other(other) => other.len(),
+            _ => 0,
+        }
+}
+
+/// What an element costs parsed, by its name and its attributes' text.
+fn parsed_cost(start: &xml::Start<'_>) -> u64 {
+    match start.local {
+        "vertex" => VERTEX_PARSED,
+        "triangle" => TRIANGLE_PARSED,
+        _ => {
+            let text: usize = start
+                .attributes
+                .iter()
+                .map(|(_, k, v)| k.len() + v.len())
+                .sum();
+            ELEMENT_PARSED.saturating_add(2 * text as u64)
+        }
+    }
+}
+
 /// [`read_package`], refusing a package past `limits` before reading any
 /// entry.
 ///
@@ -1026,6 +1316,17 @@ pub fn read_package_within(
     limits: PackageLimits,
 ) -> OgeomResult<Vec<(String, Vec<u8>)>> {
     let entries = directory(bytes)?;
+    within(&entries, limits)?;
+    entries
+        .iter()
+        .filter(|e| !e.name.ends_with('/'))
+        .map(|e| Ok((e.name.clone(), contents(bytes, e)?)))
+        .collect()
+}
+
+/// Refuse a package whose entries are more, or inflate to more, than
+/// `limits` allow.
+fn within(entries: &[Entry], limits: PackageLimits) -> OgeomResult<()> {
     let files: Vec<&Entry> = entries.iter().filter(|e| !e.name.ends_with('/')).collect();
     if files.len() > limits.entries {
         ogeom_bail!(
@@ -1046,10 +1347,24 @@ pub fn read_package_within(
             limits.bytes
         );
     }
-    files
-        .into_iter()
-        .map(|e| Ok((e.name.clone(), contents(bytes, e)?)))
-        .collect()
+    Ok(())
+}
+
+/// Refuse a package past `limits`, or one holding two parts of one name:
+/// part names are unique, compared without case.
+fn check_package(entries: &[Entry], limits: PackageLimits) -> OgeomResult<()> {
+    within(entries, limits)?;
+    let mut names: FastSet<String> = FastSet::default();
+    for entry in entries.iter().filter(|e| !e.name.ends_with('/')) {
+        if !names.insert(part_key(&entry.name)) {
+            ogeom_bail!(
+                Construction,
+                "the package holds the part {} twice",
+                xml::clip(&entry.name)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// What a 3MF object is for, as its `type` attribute says.
@@ -1127,14 +1442,14 @@ pub enum ObjectRole {
 }
 
 impl ObjectRole {
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             Self::Model => "a part".to_owned(),
             Self::Modifier => "a modifier".to_owned(),
             Self::SupportBlocker => "a support blocker".to_owned(),
             Self::SupportEnforcer => "a support enforcer".to_owned(),
             Self::NegativeVolume => "a negative volume".to_owned(),
-            Self::Other(role) => format!("of role {role}"),
+            Self::Other(role) => format!("of role {}", xml::clip(role)),
         }
     }
 }
@@ -1154,11 +1469,11 @@ pub struct ThreeMfVolume {
 /// What [`read_3mf`] found.
 #[derive(Debug, Clone)]
 pub struct ThreeMfImport {
-    /// One object per build item, in build order.
+    /// One object per build item, in build order, but for the items
+    /// skipped (see [`read_3mf`]).
     pub objects: Vec<ThreeMfObject>,
-    /// What was read with a caveat, or skipped: required extensions this
-    /// reader does not know, per-triangle colours dropped, objects that are
-    /// not parts.
+    /// What was read with a caveat, or skipped: build items skipped,
+    /// per-triangle colours dropped, objects that are not parts.
     pub warnings: Vec<String>,
 }
 
@@ -1166,9 +1481,9 @@ const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const MATERIAL: &str = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02";
 const PRODUCTION: &str = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
 const MODEL_RELATIONSHIP: &str = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
-/// The extensions whose required use changes nothing this reader returns:
-/// production (read; it is how multi-part packages reference their
-/// objects), materials (read as far as colour), and the slicers' own.
+/// The extensions a model may require and still be read: production (read;
+/// it is how multi-part packages reference their objects) and materials
+/// (read as far as colour).
 const UNDERSTOOD: [&str; 2] = [PRODUCTION, MATERIAL];
 
 /// Read a 3MF package into placed meshes.
@@ -1202,24 +1517,147 @@ const UNDERSTOOD: [&str; 2] = [PRODUCTION, MATERIAL];
 /// says which of its triangles each volume is. A configuration part that
 /// cannot be read is a warning.
 ///
+/// A build item whose vertices or transforms place a point that is not a
+/// finite number is skipped, with a warning naming it. A triangle naming a
+/// colour past the end of its group reads without one, with a warning.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
-/// archive cannot be read (see [`read_package`]), a model part is not
-/// well-formed, a reference names an object that is not there or contains
-/// itself, a triangle names a vertex that is not there, or the model
-/// requires the secure-content extension.
+/// archive cannot be read (see [`read_package`]) or is past
+/// [`ThreeMfLimits::DEFAULT`], it holds two parts of one name, a model part
+/// is not well-formed, nests elements or holds a tag, attribute or string
+/// past the limits, is not UTF-8 or defines one resource id twice, a reference names an object that is not there or
+/// contains itself, the parts parsed and the build placed (every
+/// component's copies counted) pass the limits' meshes or bytes, a
+/// triangle names a vertex that is not there, or the model requires an
+/// extension other than materials and production (the secure-content
+/// extension among them), each named.
 pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
+    read_3mf_within(bytes, tol, ThreeMfLimits::DEFAULT)
+}
+
+/// [`read_3mf`] under `limits` rather than [`ThreeMfLimits::DEFAULT`].
+///
+/// # Errors
+///
+/// As [`read_3mf`], the package and the build held to `limits`.
+pub fn read_3mf_within(
+    bytes: &[u8],
+    tol: Tolerances,
+    limits: ThreeMfLimits,
+) -> OgeomResult<ThreeMfImport> {
+    let Read {
+        mut import,
+        mut warnings,
+        dropped,
+        ..
+    } = read_3mf_with(bytes, tol, false, limits)?;
+    for d in dropped {
+        warnings.push(format!("{d}; it is skipped"));
+    }
+    import.warnings = warnings.finish();
+    Ok(import)
+}
+
+/// The warnings of a read: at most a limit of them kept, the rest counted.
+pub(crate) struct Warnings {
+    kept: Vec<String>,
+    limit: usize,
+    more: usize,
+}
+
+impl Warnings {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            kept: Vec::new(),
+            limit,
+            more: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, warning: String) {
+        if self.kept.len() < self.limit {
+            self.kept.push(warning);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    /// The warnings kept, and one counting the rest.
+    pub(crate) fn finish(mut self) -> Vec<String> {
+        if self.more > 0 {
+            self.kept.push(format!("and {} more warnings", self.more));
+        }
+        self.kept
+    }
+}
+
+/// The name this crate's writer gives the base material an object takes as
+/// its default where it has no colour of its own and some of its triangles
+/// do: the format gives such an object a default, and this one stands for
+/// none.
+pub(crate) const UNSET: &str = "ogeom:uncoloured";
+
+/// What [`read_3mf_with`] read: the import, the build items not read and
+/// why, and, for each object, whether its default colour is [`UNSET`].
+pub(crate) struct Read {
+    /// The import, its warnings left in [`Read::warnings`].
+    pub(crate) import: ThreeMfImport,
+    pub(crate) warnings: Warnings,
+    pub(crate) dropped: Vec<String>,
+    #[cfg_attr(
+        not(feature = "threemf-document"),
+        allow(dead_code, reason = "read by the document reader")
+    )]
+    pub(crate) unset: Vec<bool>,
+    /// Each object's triangles whose colour is a base standing for none.
+    #[cfg_attr(
+        not(feature = "threemf-document"),
+        allow(dead_code, reason = "read by the document reader")
+    )]
+    pub(crate) bare: Vec<Vec<bool>>,
+}
+
+/// [`read_3mf`], the build items it cannot read (a vertex or a transform
+/// that is not a finite number) set apart rather than warned of. With
+/// `quiet_volumes`, a volume that is not a part is not warned of: the
+/// caller says what it does with it.
+pub(crate) fn read_3mf_with(
+    bytes: &[u8],
+    tol: Tolerances,
+    quiet_volumes: bool,
+    limits: ThreeMfLimits,
+) -> OgeomResult<Read> {
     let entries = directory(bytes)?;
-    let find = |path: &str| -> Option<&Entry> {
-        let wanted = part_key(path);
-        entries.iter().find(|e| part_key(&e.name) == wanted)
+    check_package(&entries, limits.package)?;
+    // Each part by its name, worked out once: a part name held twice is
+    // refused above. Directories are no parts.
+    let by_key: FastMap<String, &Entry> = entries
+        .iter()
+        .filter(|e| !e.name.ends_with('/'))
+        .map(|e| (part_key(&e.name), e))
+        .collect();
+    let find = |path: &str| -> Option<&Entry> { by_key.get(&part_key(path)).copied() };
+    let mut warnings = Warnings::new(limits.warnings);
+    let mut held = Held {
+        used: 0,
+        limit: limits.bytes,
     };
-    let mut warnings = Vec::new();
     let start = match find("_rels/.rels") {
         Some(rels) => {
-            let text = String::from_utf8_lossy(&contents(bytes, rels)?).into_owned();
-            start_part(&text)?
+            held.hold(rels.size, &rels.name)?;
+            let raw = contents(bytes, rels)?;
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                ogeom_bail!(
+                    Construction,
+                    "the part {} is not UTF-8",
+                    xml::clip(&rels.name)
+                );
+            };
+            let start = start_part(text, limits.xml())?;
+            held.release(rels.size);
+            start
         }
         None => None,
     }
@@ -1233,32 +1671,66 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
             continue;
         }
         let Some(entry) = find(&path) else {
-            ogeom_bail!(Construction, "the package has no model part {path}");
+            ogeom_bail!(
+                Construction,
+                "the package has no model part {path}",
+                path = xml::clip(&path)
+            );
         };
+        held.hold(entry.size, &path)?;
         let raw = contents(bytes, entry)?;
         let Ok(text) = std::str::from_utf8(&raw) else {
-            ogeom_bail!(Construction, "the model part {path} is not UTF-8");
+            ogeom_bail!(
+                Construction,
+                "the model part {path} is not UTF-8",
+                path = xml::clip(&path)
+            );
         };
-        let part = parse_part(text, &path, &mut warnings)?;
+        let part = parse_part(text, &path, &mut held, limits.xml())?;
+        drop(raw);
+        held.release(entry.size);
         pending.extend(part.referenced());
         parts.insert(key, part);
     }
 
-    // Textures, each decoded once; one that cannot be is a warning, and
-    // the triangles it colours go without.
+    // Textures, each file inflated and decoded once however many
+    // textures name it; one that cannot be is a warning, and the triangles
+    // it colours go without.
     let mut budget = crate::image::Budget::new();
+    let mut decoded: FastMap<String, Option<Rc<Image>>> = FastMap::default();
     for part in parts.values_mut() {
         for def in part.textures.values_mut() {
-            let decoded = match find(&def.path) {
-                None => Err(format!("the package has no texture part {}", def.path)),
-                Some(entry) => contents(bytes, entry)
-                    .and_then(|raw| budget.decode(&raw))
-                    .map_err(|e| format!("the texture {} could not be decoded: {e}", def.path)),
-            };
-            match decoded {
-                Ok(image) => def.image = Some(image),
-                Err(warning) => warnings.push(warning),
+            let key = part_key(&def.path);
+            if let Some(image) = decoded.get(&key) {
+                def.image.clone_from(image);
+                continue;
             }
+            let read = match find(&def.path) {
+                None => Err(format!(
+                    "the package has no texture part {}",
+                    xml::clip(&def.path)
+                )),
+                Some(entry) => {
+                    held.hold(entry.size, &entry.name)?;
+                    let read = contents(bytes, entry).and_then(|raw| budget.decode(&raw));
+                    held.release(entry.size);
+                    read.map_err(|e| {
+                        format!(
+                            "the texture {} could not be decoded: {e}",
+                            xml::clip(&def.path)
+                        )
+                    })
+                }
+            };
+            let image = match read {
+                Ok(image) => Some(Rc::new(image)),
+                Err(warning) => {
+                    warnings.push(warning);
+                    None
+                }
+            };
+            def.image.clone_from(&image);
+            decoded.insert(key, image);
         }
     }
     // The configuration parts a writer keeps beside the model: read for the
@@ -1269,41 +1741,72 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
         if !(key.starts_with("metadata/") && key.ends_with(".config")) {
             continue;
         }
+        held.hold(entry.size, &entry.name)?;
+        let before = held.used;
         let read = contents(bytes, entry).and_then(|raw| match std::str::from_utf8(&raw) {
-            Ok(text) => parse_config(text),
+            Ok(text) => parse_config(text, &mut held, limits.xml()),
             Err(_) => ogeom_bail!(Construction, "it is not UTF-8"),
         });
+        // A malformed configuration is a warning; one past the budget is
+        // not.
+        if held.used > held.limit {
+            held.charge(0, || {
+                format!("reading the configuration part {}", xml::clip(&entry.name))
+            })?;
+        }
+        if read.is_err() {
+            held.used = before;
+        }
+        held.release(entry.size);
         match read {
             Ok(objects) => {
                 for (id, object) in objects {
-                    let held = config.entry(id).or_default();
-                    held.pairs.extend(object.pairs);
-                    held.volumes.extend(object.volumes);
+                    let kept = config.entry(id).or_default();
+                    kept.pairs.extend(object.pairs);
+                    kept.volumes.extend(object.volumes);
                 }
             }
             Err(e) => warnings.push(format!(
                 "the configuration part {} could not be read: {e}",
-                entry.name
+                xml::clip(&entry.name)
             )),
         }
     }
 
+    // Each configured object's role and its volumes' names and roles,
+    // read once, not on every placement.
+    for object in config.values_mut() {
+        object.settle();
+    }
     let context = Context {
         parts: &parts,
         start: part_key(&start),
         config: &config,
+        expanded: std::cell::Cell::new((0, held.used)),
+        limits,
+        item: std::cell::Cell::new(0),
+        runs: std::cell::RefCell::new(FastMap::default()),
     };
     let root = &parts[&part_key(&start)];
     let scale = root.scale;
     let mut objects = Vec::with_capacity(root.build.len());
+    let mut dropped = Vec::new();
+    let mut unset = Vec::with_capacity(root.build.len());
+    let mut bare = Vec::with_capacity(root.build.len());
     for item in &root.build {
         let path = item.path.clone().unwrap_or_else(|| start.clone());
         let top = object(&parts, &path, item.object)?;
         let outer = Tag {
             name: None,
-            role: ObjectRole::Model,
+            role: Rc::new(ObjectRole::Model),
         };
         let role = context.tag(&path, item.object, top, &outer).role;
+        context.item.set(item.object);
+        // The item's name and role are copied into the import and the
+        // document, however few triangles it places.
+        context
+            .charge(VOLUME_BYTES.saturating_add(3 * (named(top.name.as_deref(), &role) as u64)))?;
+        let role = (*role).clone();
         let mut flat = Flat::default();
         flatten(
             &context,
@@ -1314,10 +1817,17 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
             0,
             &outer,
         )?;
-        let name = top.name.clone();
-        let label = name
-            .clone()
-            .unwrap_or_else(|| format!("object {}", item.object));
+        let name = top.name.as_deref().map(str::to_owned);
+        let label = name.as_deref().map_or_else(
+            || format!("object {}", item.object),
+            |name| xml::clip(name).to_owned(),
+        );
+        if flat.non_finite {
+            dropped.push(format!(
+                "{label}: a vertex or a transform is not a finite number"
+            ));
+            continue;
+        }
         match top.object_type {
             ObjectType::Model | ObjectType::SolidSupport => {}
             ObjectType::Support => warnings.push(format!("{label} is a support structure")),
@@ -1344,6 +1854,13 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
             [only] => *only,
             _ => resolve_colour(parts.get(&part_key(&path)), top.pid, top.pindex),
         };
+        if flat.out_of_range > 0 {
+            warnings.push(format!(
+                "{label}: {} triangles name a colour past the end of its group; they are read \
+                 without one",
+                flat.out_of_range
+            ));
+        }
         if flat.degenerate > 0 {
             warnings.push(format!(
                 "{label}: {} triangles repeat a vertex and were dropped",
@@ -1353,16 +1870,27 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
         let Welded {
             mesh,
             corners,
+            corner_table,
+            bare: bare_triangles,
             volumes,
         } = flat.into_mesh(scale, tol.confusion());
         let coloured = corners.iter().filter(|c| c.is_some()).count();
-        let colours = match corners.into_iter().collect::<Option<Vec<_>>>() {
-            Some(corners) if !corners.is_empty() => Some(MeshColours::from_corners(
-                &mesh.triangles,
-                mesh.positions.len(),
-                corners,
-            )),
-            _ => {
+        // Laid out corner by corner only where a triangle's corners differ:
+        // a part of one colour holds one colour a triangle.
+        let colours = match corners
+            .into_iter()
+            .collect::<Option<Vec<u32>>>()
+            .filter(|index| !index.is_empty())
+            .and_then(|index| {
+                MeshColours::from_table(
+                    &mesh.triangles,
+                    mesh.positions.len(),
+                    &index,
+                    &corner_table,
+                )
+            }) {
+            Some(colours) => Some(colours),
+            None => {
                 if coloured > 0 || several {
                     warnings.push(format!(
                         "{label} carries several colours and not every triangle has one; the per-triangle colours are dropped"
@@ -1372,17 +1900,24 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
             }
         };
         for volume in &volumes {
-            if volume.role != ObjectRole::Model && volume.role != role {
+            if !quiet_volumes && volume.role != ObjectRole::Model && volume.role != role {
                 let named = volume
                     .name
                     .as_ref()
-                    .map_or_else(String::new, |n| format!(" {n}"));
+                    .map_or_else(String::new, |n| format!(" {}", xml::clip(n)));
                 warnings.push(format!(
                     "{label} holds the volume{named}, {}; its triangles are in the mesh",
                     volume.role.describe()
                 ));
             }
         }
+        unset.push(
+            parts
+                .get(&part_key(&path))
+                .zip(top.pid.zip(top.pindex))
+                .is_some_and(|(part, (pid, index))| part.unset.contains(&(pid, index as usize))),
+        );
+        bare.push(bare_triangles);
         objects.push(ThreeMfObject {
             name,
             object_type: top.object_type,
@@ -1393,13 +1928,30 @@ pub fn read_3mf(bytes: &[u8], tol: Tolerances) -> OgeomResult<ThreeMfImport> {
             volumes,
         });
     }
-    Ok(ThreeMfImport { objects, warnings })
+    Ok(Read {
+        import: ThreeMfImport {
+            objects,
+            warnings: Vec::new(),
+        },
+        warnings,
+        dropped,
+        unset,
+        bare,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many part names [`part_key`] has worked out on this thread.
+    static KEYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A part name as the archive and every reference compare it: without the
 /// leading slash, percent escapes decoded, and case folded, as the package
 /// conventions make part names case-insensitive.
 fn part_key(path: &str) -> String {
+    #[cfg(test)]
+    KEYED.with(|n| n.set(n.get() + 1));
     let path = path.trim_start_matches('/');
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1420,8 +1972,8 @@ fn part_key(path: &str) -> String {
 }
 
 /// The target of the package's 3D-model relationship.
-fn start_part(rels: &str) -> OgeomResult<Option<String>> {
-    let mut reader = xml::Reader::new(rels);
+fn start_part(rels: &str, limits: xml::Limits) -> OgeomResult<Option<String>> {
+    let mut reader = xml::Reader::within(rels, limits);
     while let Some(event) = reader.next()? {
         if let xml::Event::Start(start) = event
             && start.local == "Relationship"
@@ -1453,9 +2005,19 @@ impl Affine {
             .split_ascii_whitespace()
             .map(str::parse)
             .collect::<Result<_, _>>()
-            .or_else(|_| ogeom_bail!(Construction, "the transform {text} is not twelve numbers"))?;
+            .or_else(|_| {
+                ogeom_bail!(
+                    Construction,
+                    "the transform {text} is not twelve numbers",
+                    text = xml::clip(text)
+                )
+            })?;
         let [a, b, c, d, e, f, g, h, i, x, y, z] = values[..] else {
-            ogeom_bail!(Construction, "the transform {text} is not twelve numbers");
+            ogeom_bail!(
+                Construction,
+                "the transform {text} is not twelve numbers",
+                text = xml::clip(text)
+            );
         };
         Ok(Self {
             axes: [
@@ -1508,13 +2070,16 @@ enum Content {
 }
 
 struct ObjectDef {
-    name: Option<String>,
+    /// Shared with every volume it names, however often it is placed.
+    name: Option<Rc<str>>,
     object_type: ObjectType,
     pid: Option<u32>,
     pindex: Option<u32>,
     content: Content,
     /// The `(name, value)` pairs of the object's metadata group.
     metadata: Vec<(String, String)>,
+    /// The role the metadata names, read once the object closes.
+    role: Option<Rc<ObjectRole>>,
 }
 
 /// A property group of a model part.
@@ -1538,7 +2103,7 @@ enum Group {
 struct TextureDef {
     path: String,
     wrap: [Wrap; 2],
-    image: Option<Image>,
+    image: Option<Rc<Image>>,
 }
 
 /// One model part: its objects, property groups and build.
@@ -1549,6 +2114,9 @@ struct Part {
     groups: FastMap<u32, Group>,
     textures: FastMap<u32, TextureDef>,
     build: Vec<Reference>,
+    /// The base materials, by group and index, that this crate's writer
+    /// names [`UNSET`]: an object's default that stands for no colour.
+    unset: FastSet<(u32, usize)>,
 }
 
 impl Part {
@@ -1573,7 +2141,9 @@ fn number<T: std::str::FromStr>(start: &xml::Start<'_>, name: &str) -> OgeomResu
             Err(_) => ogeom_bail!(
                 Construction,
                 "the {} attribute {name}=\"{text}\" is not a number",
-                start.local
+                start.local,
+                name = xml::clip(name),
+                text = xml::clip(text)
             ),
         },
     }
@@ -1582,18 +2152,24 @@ fn number<T: std::str::FromStr>(start: &xml::Start<'_>, name: &str) -> OgeomResu
 fn required<T: std::str::FromStr>(start: &xml::Start<'_>, name: &str) -> OgeomResult<T> {
     match number(start, name)? {
         Some(v) => Ok(v),
-        None => ogeom_bail!(Construction, "a {} has no {name}", start.local),
+        None => ogeom_bail!(
+            Construction,
+            "a {} has no {name}",
+            start.local,
+            name = xml::clip(name)
+        ),
     }
 }
 
-fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult<Part> {
-    let mut reader = xml::Reader::new(text);
+fn parse_part(text: &str, path: &str, held: &mut Held, limits: xml::Limits) -> OgeomResult<Part> {
+    let mut reader = xml::Reader::within(text, limits);
     let mut part = Part {
         scale: 1.0,
         objects: FastMap::default(),
         groups: FastMap::default(),
         textures: FastMap::default(),
         build: Vec::new(),
+        unset: FastSet::default(),
     };
     // Where the reader is: the element names from the model down.
     let mut stack: Vec<(bool, String)> = Vec::new();
@@ -1604,13 +2180,28 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
     let mut mixed: Option<Vec<[f64; 4]>> = None;
     let mut layer: Option<usize> = None;
     let mut layers: Vec<u32> = Vec::new();
+    // Every resource's id, objects, property groups and textures alike:
+    // one id space, each id defined once.
+    let mut ids: FastSet<u32> = FastSet::default();
+    let mut define = |id: u32| -> OgeomResult<()> {
+        if !ids.insert(id) {
+            ogeom_bail!(
+                Construction,
+                "the model {path} defines the resource {id} twice",
+                path = xml::clip(path)
+            );
+        }
+        Ok(())
+    };
     while let Some(event) = reader.next()? {
         let start = match event {
             xml::Event::End => {
                 if let Some((core, name)) = stack.pop() {
                     match (core, name.as_str()) {
                         (true, "object") => {
-                            if let Some((id, def)) = current.take() {
+                            if let Some((id, mut def)) = current.take() {
+                                def.role = role_of(&def.metadata).map(Rc::new);
+                                define(id)?;
                                 part.objects.insert(id, def);
                             }
                         }
@@ -1620,6 +2211,7 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                             | "compositematerials" | "multiproperties",
                         ) => {
                             if let Some((id, g)) = group.take() {
+                                define(id)?;
                                 part.groups.insert(id, g);
                             }
                         }
@@ -1630,31 +2222,71 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
             }
             xml::Event::Start(start) => start,
         };
+        held.charge(parsed_cost(&start), || {
+            format!("reading the model part {path}", path = xml::clip(path))
+        })?;
         let ns = start.namespace.as_ref();
         let core = ns == CORE;
         match (ns, start.local, stack.len()) {
             (CORE, "model", 0) => {
                 part.scale = unit_scale(start.get("unit").unwrap_or("millimeter"))?;
+                // A consumer must not process a model that requires an
+                // extension it does not support: what that extension holds
+                // (booleans, beams, slices, displacement) is part of the
+                // model, and reading around it returns something else.
+                // Each prefix once, resolved where the model element
+                // declares it; at most eight are named.
+                let mut prefixes = FastSet::default();
+                let mut uris: FastSet<Rc<str>> = FastSet::default();
+                let mut unknown: Vec<String> = Vec::new();
+                let mut more = 0_usize;
+                let mut name = |what: String| {
+                    if unknown.len() < 8 {
+                        unknown.push(what);
+                    } else {
+                        more += 1;
+                    }
+                };
                 for prefix in start
                     .get("requiredextensions")
                     .unwrap_or("")
                     .split_whitespace()
                 {
-                    let uri = namespace_of(text, prefix);
+                    if !prefixes.insert(prefix) {
+                        continue;
+                    }
+                    let Some(uri) = reader.namespace(prefix) else {
+                        name(format!("the undeclared prefix {}", xml::clip(prefix)));
+                        continue;
+                    };
                     if uri.contains("securecontent") {
                         ogeom_bail!(
                             Construction,
-                            "the model {path} requires the secure-content extension; its meshes are encrypted"
+                            "the model {path} requires the secure-content extension; its meshes are encrypted",
+                            path = xml::clip(path)
                         );
                     }
-                    if !UNDERSTOOD.contains(&uri.as_str()) {
-                        warnings.push(format!(
-                            "the model {path} requires the extension {uri}, which is not read"
-                        ));
+                    if !UNDERSTOOD.contains(&&*uri) && uris.insert(Rc::clone(&uri)) {
+                        name(xml::clip(&uri).to_owned());
                     }
                 }
+                if more > 0 {
+                    unknown.push(format!("and {more} more"));
+                }
+                if !unknown.is_empty() {
+                    ogeom_bail!(
+                        Construction,
+                        "the model {path} requires extensions this reader does not support: {}",
+                        unknown.join(", "),
+                        path = xml::clip(path)
+                    );
+                }
             }
-            (_, _, 0) => ogeom_bail!(Construction, "the part {path} is not a 3MF model"),
+            (_, _, 0) => ogeom_bail!(
+                Construction,
+                "the part {path} is not a 3MF model",
+                path = xml::clip(path)
+            ),
             (CORE, "object", _) => {
                 let id = required(&start, "id")?;
                 let object_type = match start.get("type").unwrap_or("model") {
@@ -1667,12 +2299,13 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                 current = Some((
                     id,
                     ObjectDef {
-                        name: start.get("name").map(str::to_owned),
+                        name: start.get("name").map(Rc::from),
                         object_type,
                         pid: number(&start, "pid")?,
                         pindex: number(&start, "pindex")?,
                         content: Content::Components(Vec::new()),
                         metadata: Vec::new(),
+                        role: None,
                     },
                 ));
             }
@@ -1739,7 +2372,10 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                 group = Some((required(&start, "id")?, Group::Colours(Vec::new())));
             }
             (CORE, "base", _) => {
-                if let Some((_, Group::Colours(colours))) = group.as_mut() {
+                if let Some((id, Group::Colours(colours))) = group.as_mut() {
+                    if start.get("name") == Some(UNSET) {
+                        part.unset.insert((*id, colours.len()));
+                    }
                     colours.push(parse_colour(
                         start.get("displaycolor").unwrap_or("#FFFFFF"),
                     )?);
@@ -1757,6 +2393,7 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                     _ => Wrap::Repeat,
                 };
                 if let Some(id) = number::<u32>(&start, "id")? {
+                    define(id)?;
                     part.textures.insert(
                         id,
                         TextureDef {
@@ -1924,7 +2561,10 @@ fn parse_part(text: &str, path: &str, warnings: &mut Vec<String>) -> OgeomResult
                         .is_some_and(|(c, n)| *c && n == "metadatagroup") =>
             {
                 let name = start.get("name").unwrap_or("").to_owned();
-                let value = reader.text().into_owned();
+                let value = reader.text()?.into_owned();
+                held.charge(2 * value.len() as u64, || {
+                    format!("reading the model part {path}", path = xml::clip(path))
+                })?;
                 if let Some((_, def)) = current.as_mut() {
                     def.metadata.push((name, value));
                 }
@@ -1956,20 +2596,6 @@ fn reference(start: &xml::Start<'_>) -> OgeomResult<Reference> {
     })
 }
 
-/// The URI a prefix is declared as on the model element, for naming a
-/// required extension.
-fn namespace_of(text: &str, prefix: &str) -> String {
-    let declaration = format!("xmlns:{prefix}=");
-    text.find(&declaration)
-        .and_then(|i| {
-            let rest = &text[i + declaration.len()..];
-            let quote = rest.chars().next()?;
-            let rest = &rest[1..];
-            rest.find(quote).map(|end| rest[..end].to_owned())
-        })
-        .unwrap_or_else(|| prefix.to_owned())
-}
-
 fn unit_scale(unit: &str) -> OgeomResult<f64> {
     Ok(match unit {
         "micron" => 1e-3,
@@ -1978,7 +2604,11 @@ fn unit_scale(unit: &str) -> OgeomResult<f64> {
         "inch" => 25.4,
         "foot" => 304.8,
         "meter" => 1000.0,
-        _ => ogeom_bail!(Construction, "the model unit {unit} is not one 3MF defines"),
+        _ => ogeom_bail!(
+            Construction,
+            "the model unit {} is not one 3MF defines",
+            xml::clip(unit)
+        ),
     })
 }
 
@@ -1994,7 +2624,8 @@ fn parse_colour(text: &str) -> OgeomResult<[f64; 4]> {
         (8, Some(r), Some(g), Some(b)) => Ok([r, g, b, channel(6).unwrap_or(1.0)]),
         _ => ogeom_bail!(
             Construction,
-            "the colour {text} is not #RRGGBB or #RRGGBBAA"
+            "the colour {text} is not #RRGGBB or #RRGGBBAA",
+            text = xml::clip(text)
         ),
     }
 }
@@ -2002,7 +2633,11 @@ fn parse_colour(text: &str) -> OgeomResult<[f64; 4]> {
 fn object<'p>(parts: &'p FastMap<String, Part>, path: &str, id: u32) -> OgeomResult<&'p ObjectDef> {
     match parts.get(&part_key(path)).and_then(|p| p.objects.get(&id)) {
         Some(def) => Ok(def),
-        None => ogeom_bail!(Construction, "the model {path} has no object {id}"),
+        None => ogeom_bail!(
+            Construction,
+            "the model {path} has no object {id}",
+            path = xml::clip(path)
+        ),
     }
 }
 
@@ -2021,13 +2656,27 @@ struct Flat {
     positions: Vec<Point>,
     triangles: Vec<[u32; 3]>,
     /// Every distinct colour a triangle's first corner carries, `None`
-    /// among them for a triangle that carries none.
+    /// among them for a triangle that carries none, in the order first
+    /// met, and the same by their bits for looking one up.
     colours: Vec<Option<[f64; 4]>>,
-    /// Each triangle's colour at its three corners, where it has one.
-    corners: Vec<Option<[[f64; 4]; 3]>>,
+    seen: FastSet<Option<[u64; 4]>>,
+    /// Whether a vertex or a transform placed a point that is not a finite
+    /// number.
+    non_finite: bool,
+    /// Triangles naming a colour past the end of its group.
+    out_of_range: usize,
+    /// Each triangle's colours at its three corners, where it has them, as
+    /// an index into `corner_table`: a mesh names few distinct triples, and
+    /// a triangle copied a million times holds four bytes, not ninety-six.
+    corners: Vec<Option<u32>>,
+    /// The distinct corner colour triples, and each one's index by its bits.
+    corner_table: Vec<[[f64; 4]; 3]>,
+    corner_index: FastMap<[[u64; 4]; 3], u32>,
+    /// Whether each triangle's colour is a base standing for none.
+    bare: Vec<bool>,
     /// Each triangle's volume, an index into `volumes`.
     volume_of: Vec<usize>,
-    volumes: Vec<(Option<String>, ObjectRole)>,
+    volumes: Vec<(Option<Rc<str>>, Rc<ObjectRole>)>,
     skipped_properties: bool,
     /// Textures a triangle names that could not be decoded.
     undecoded: bool,
@@ -2043,6 +2692,75 @@ const DEPTH: usize = 64;
 struct ConfigObject {
     pairs: Vec<(String, String)>,
     volumes: Vec<ConfigVolume>,
+    /// Read from the pairs by [`ConfigObject::settle`]: the object's role,
+    /// and the first volume naming each component's object.
+    role: Option<Rc<ObjectRole>>,
+    by_object: FastMap<u32, usize>,
+}
+
+impl ConfigObject {
+    /// Read the roles and names the pairs give, once.
+    fn settle(&mut self) {
+        self.role = role_of(&self.pairs).map(Rc::new);
+        self.by_object.clear();
+        for (k, volume) in self.volumes.iter_mut().enumerate() {
+            volume.name = value_of(&volume.pairs, "name").map(Rc::from);
+            volume.role = role_of(&volume.pairs).map(Rc::new);
+            if let Some(object) = volume.object {
+                self.by_object.entry(object).or_insert(k);
+            }
+        }
+    }
+
+    /// Each run of a mesh of `count` triangles the volumes cover: the
+    /// triangle it starts at and the first volume, in the order given,
+    /// whose range holds it, if any. One run starts at triangle 0, and
+    /// every run starts at a triangle of the mesh, so a mesh has at most
+    /// one per triangle, however many volumes the configuration lists.
+    fn runs(&self, count: usize) -> Runs {
+        let mut starts: Vec<(usize, usize)> = Vec::new();
+        let mut ends: Vec<(usize, usize)> = Vec::new();
+        for (k, volume) in self.volumes.iter().enumerate() {
+            if let Some((a, b)) = volume.triangles
+                && a <= b
+                && a < count
+            {
+                starts.push((a, k));
+                ends.push((b.min(count - 1) + 1, k));
+            }
+        }
+        starts.sort_unstable();
+        ends.sort_unstable();
+        let mut open = std::collections::BTreeSet::new();
+        let mut runs: Runs = vec![(0, None)];
+        let (mut s, mut e) = (0, 0);
+        loop {
+            let at = match (starts.get(s), ends.get(e)) {
+                (Some(&(a, _)), Some(&(b, _))) => a.min(b),
+                (Some(&(a, _)), None) => a,
+                (None, Some(&(b, _))) => b,
+                (None, None) => break,
+            };
+            while let Some(&(_, k)) = ends.get(e).filter(|&&(b, _)| b == at) {
+                open.remove(&k);
+                e += 1;
+            }
+            while let Some(&(_, k)) = starts.get(s).filter(|&&(a, _)| a == at) {
+                open.insert(k);
+                s += 1;
+            }
+            if at >= count {
+                break;
+            }
+            let first = open.first().copied();
+            match runs.last_mut() {
+                Some(last) if last.0 == at => last.1 = first,
+                Some(last) if last.1 == first => {}
+                _ => runs.push((at, first)),
+            }
+        }
+        runs
+    }
 }
 
 /// A volume a configuration part describes: a range of the object's mesh
@@ -2052,23 +2770,25 @@ struct ConfigVolume {
     triangles: Option<(usize, usize)>,
     object: Option<u32>,
     pairs: Vec<(String, String)>,
+    /// Read from the pairs by [`ConfigObject::settle`].
+    name: Option<Rc<str>>,
+    role: Option<Rc<ObjectRole>>,
 }
 
-/// The role and name a volume carries down from what encloses it.
+/// The role and name a volume carries down from what encloses it, shared
+/// by every placement rather than copied into each.
 #[derive(Clone)]
 struct Tag {
-    name: Option<String>,
-    role: ObjectRole,
+    name: Option<Rc<str>>,
+    role: Rc<ObjectRole>,
 }
 
 impl Tag {
-    /// This tag, overridden by what `pairs` say.
-    fn with(&self, pairs: &[(String, String)]) -> Self {
+    /// This tag, overridden by what a configured volume says.
+    fn with(&self, volume: &ConfigVolume) -> Self {
         Self {
-            name: value_of(pairs, "name")
-                .map(str::to_owned)
-                .or_else(|| self.name.clone()),
-            role: role_of(pairs).unwrap_or_else(|| self.role.clone()),
+            name: volume.name.clone().or_else(|| self.name.clone()),
+            role: volume.role.clone().unwrap_or_else(|| self.role.clone()),
         }
     }
 }
@@ -2125,8 +2845,12 @@ fn role_of(pairs: &[(String, String)]) -> Option<ObjectRole> {
 /// Read a configuration part: its `object` elements by id, each with the
 /// `key`/`value` metadata it holds and the `volume` or `part` elements in
 /// it, whose own attributes count as pairs too.
-fn parse_config(text: &str) -> OgeomResult<FastMap<u32, ConfigObject>> {
-    let mut reader = xml::Reader::new(text);
+fn parse_config(
+    text: &str,
+    held: &mut Held,
+    limits: xml::Limits,
+) -> OgeomResult<FastMap<u32, ConfigObject>> {
+    let mut reader = xml::Reader::within(text, limits);
     let mut objects: FastMap<u32, ConfigObject> = FastMap::default();
     let mut depth = 0_usize;
     // The open object, the depth it opened at, and its open volume.
@@ -2152,6 +2876,9 @@ fn parse_config(text: &str) -> OgeomResult<FastMap<u32, ConfigObject>> {
             }
             xml::Event::Start(start) => start,
         };
+        held.charge(parsed_cost(&start), || {
+            "reading a configuration part".to_owned()
+        })?;
         depth += 1;
         let pairs = |start: &xml::Start<'_>| -> Vec<(String, String)> {
             start
@@ -2175,6 +2902,7 @@ fn parse_config(text: &str) -> OgeomResult<FastMap<u32, ConfigObject>> {
                         triangles: first.zip(last),
                         object: number(&start, "id")?,
                         pairs: pairs(&start),
+                        ..ConfigVolume::default()
                     },
                 ));
             }
@@ -2182,8 +2910,11 @@ fn parse_config(text: &str) -> OgeomResult<FastMap<u32, ConfigObject>> {
                 let key = start.get("key").or_else(|| start.get("name"));
                 let value = match start.get("value") {
                     Some(v) => v.to_owned(),
-                    None => reader.text().into_owned(),
+                    None => reader.text()?.into_owned(),
                 };
+                held.charge(2 * value.len() as u64, || {
+                    "reading a configuration part".to_owned()
+                })?;
                 if let Some(key) = key {
                     let pair = (key.to_owned(), value);
                     match (volume.as_mut(), object.as_mut()) {
@@ -2199,12 +2930,27 @@ fn parse_config(text: &str) -> OgeomResult<FastMap<u32, ConfigObject>> {
     Ok(objects)
 }
 
+/// Runs of a mesh's triangles by configured volume (see
+/// [`ConfigObject::runs`]).
+type Runs = Vec<(usize, Option<usize>)>;
+
 /// What flattening reads besides the parts: the package's configuration of
 /// the start part's objects.
 struct Context<'p> {
     parts: &'p FastMap<String, Part>,
     start: String,
     config: &'p FastMap<u32, ConfigObject>,
+    /// The meshes placed and the bytes their copies cost so far, across
+    /// every build item: components fanning out without a cycle multiply,
+    /// and a few kilobytes of doubling components name more copies than
+    /// any memory holds.
+    expanded: std::cell::Cell<(usize, u64)>,
+    limits: ThreeMfLimits,
+    /// The object of the build item being placed.
+    item: std::cell::Cell<u32>,
+    /// Each configured mesh object's runs of volumes, by its id, worked
+    /// out on its first placement.
+    runs: std::cell::RefCell<FastMap<u32, Rc<Runs>>>,
 }
 
 impl Context<'_> {
@@ -2219,13 +2965,30 @@ impl Context<'_> {
     /// The tag of the object `id` at `path`, under `inherited`.
     fn tag(&self, path: &str, id: u32, def: &ObjectDef, inherited: &Tag) -> Tag {
         let mut tag = inherited.clone();
-        if let Some(config) = self.config(path, id) {
-            tag.role = role_of(&config.pairs).unwrap_or(tag.role);
+        if let Some(role) = self.config(path, id).and_then(|c| c.role.clone()) {
+            tag.role = role;
         }
-        if let Some(role) = role_of(&def.metadata) {
+        if let Some(role) = def.role.clone() {
             tag.role = role;
         }
         tag
+    }
+
+    /// Charge `bytes` to the build, naming the item where they do not fit.
+    fn charge(&self, bytes: u64) -> OgeomResult<()> {
+        let (meshes, used) = self.expanded.get();
+        let used = used.saturating_add(bytes);
+        if used > self.limits.bytes {
+            ogeom_bail!(
+                Construction,
+                "the build of object {} holds more than the {} bytes the read may, its \
+                 components' copies counted",
+                self.item.get(),
+                self.limits.bytes
+            );
+        }
+        self.expanded.set((meshes, used));
+        Ok(())
     }
 }
 
@@ -2278,11 +3041,38 @@ fn flatten(
     inherited: &Tag,
 ) -> OgeomResult<()> {
     if depth > DEPTH {
-        ogeom_bail!(Construction, "the object {id} in {path} contains itself");
+        ogeom_bail!(
+            Construction,
+            "the object {id} in {path} contains itself",
+            path = xml::clip(path)
+        );
     }
     let parts = context.parts;
     let def = object(parts, path, id)?;
     let part = parts.get(&part_key(path));
+    let (placed_meshes, placed_bytes) = context.expanded.get();
+    // A mesh's points are copied on every placement, whatever its
+    // triangles use.
+    let cost = match &def.content {
+        Content::Mesh {
+            triangles,
+            positions,
+            ..
+        } => (triangles.len() as u64)
+            .saturating_mul(TRIANGLE_BYTES)
+            .saturating_add((positions.len() as u64).saturating_mul(POINT_BYTES)),
+        Content::Components(_) => 0,
+    };
+    if placed_meshes >= context.limits.meshes {
+        ogeom_bail!(
+            Construction,
+            "the build of object {} places more than {} meshes, its components' copies counted",
+            context.item.get(),
+            context.limits.meshes
+        );
+    }
+    context.expanded.set((placed_meshes + 1, placed_bytes));
+    context.charge(cost)?;
     let tag = context.tag(path, id, def, inherited);
     let config = context.config(path, id);
     match &def.content {
@@ -2290,8 +3080,12 @@ fn flatten(
             for c in components {
                 let inner = c.path.as_deref().unwrap_or(path);
                 let child = config
-                    .and_then(|cfg| cfg.volumes.iter().find(|v| v.object == Some(c.object)))
-                    .map_or_else(|| tag.clone(), |v| tag.with(&v.pairs));
+                    .and_then(|cfg| {
+                        cfg.by_object
+                            .get(&c.object)
+                            .and_then(|&k| cfg.volumes.get(k))
+                    })
+                    .map_or_else(|| tag.clone(), |v| tag.with(v));
                 flatten(
                     context,
                     inner,
@@ -2308,26 +3102,44 @@ fn flatten(
             triangles,
             properties,
         } => {
-            let base = u32::try_from(flat.positions.len()).unwrap_or(u32::MAX);
             let count = positions.len();
+            let Some(base) = u32::try_from(flat.positions.len()).ok().filter(|&b| {
+                u32::try_from(count)
+                    .ok()
+                    .is_some_and(|c| c.checked_add(b).is_some())
+            }) else {
+                ogeom_bail!(
+                    Construction,
+                    "the build places more points than 32 bits number"
+                );
+            };
             flat.positions
                 .extend(positions.iter().map(|p| placed.point(*p)));
+            flat.non_finite |= flat.positions[base as usize..]
+                .iter()
+                .any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()));
             let mirrored = placed.mirrors();
-            let ranges: Vec<(usize, usize, Tag)> = config
-                .map(|cfg| {
-                    cfg.volumes
-                        .iter()
-                        .filter_map(|v| v.triangles.map(|(a, b)| (a, b, tag.with(&v.pairs))))
-                        .collect()
-                })
-                .unwrap_or_default();
-            // The volume the last triangle went to, by range, in this mesh.
+            let runs = match config {
+                Some(cfg) => {
+                    let mut cached = context.runs.borrow_mut();
+                    Rc::clone(
+                        cached
+                            .entry(id)
+                            .or_insert_with(|| Rc::new(cfg.runs(triangles.len()))),
+                    )
+                }
+                None => Rc::new(vec![(0, None)]),
+            };
+            // The run the triangles have reached, and the volume the last
+            // triangle went to, by run, in this mesh.
+            let mut run = 0;
             let mut open: Option<Option<usize>> = None;
             for (k, (triangle, property)) in triangles.iter().zip(properties).enumerate() {
                 if triangle.iter().any(|&v| v as usize >= count) {
                     ogeom_bail!(
                         Construction,
-                        "a triangle of object {id} in {path} names a vertex past the {count} it has"
+                        "a triangle of object {id} in {path} names a vertex past the {count} it has",
+                        path = xml::clip(path)
                     );
                 }
                 let [a, b, c] = *triangle;
@@ -2336,20 +3148,36 @@ fn flatten(
                     continue;
                 }
                 let triangle = if mirrored { [a, c, b] } else { [a, b, c] };
+                // In range: `v` is under `count`, and `base + count` fits.
                 flat.triangles.push(triangle.map(|v| base + v));
-                let range = ranges.iter().position(|(a, b, _)| (*a..=*b).contains(&k));
+                while runs.get(run + 1).is_some_and(|&(at, _)| at <= k) {
+                    run += 1;
+                }
+                let range = runs.get(run).and_then(|&(_, v)| v);
                 if open != Some(range) {
-                    let volume = range.map_or(&tag, |r| &ranges[r].2);
-                    flat.volumes.push((
-                        volume.name.clone().or_else(|| def.name.clone()),
-                        volume.role.clone(),
-                    ));
+                    let volume = match range.and_then(|r| config.and_then(|c| c.volumes.get(r))) {
+                        Some(v) => tag.with(v),
+                        None => tag.clone(),
+                    };
+                    let name = volume.name.or_else(|| def.name.clone());
+                    // The import, its warnings and the document each hold a
+                    // copy of the volume's name and role.
+                    context.charge(
+                        VOLUME_BYTES
+                            .saturating_add(3 * (named(name.as_deref(), &volume.role) as u64)),
+                    )?;
+                    flat.volumes.push((name, volume.role));
                     open = Some(range);
                 }
                 flat.volume_of.push(flat.volumes.len() - 1);
                 let colour = match property {
                     Some((pid, index)) => match part.and_then(|p| p.groups.get(pid)) {
-                        Some(Group::Colours(group)) => group.get(index[0] as usize).copied(),
+                        Some(Group::Colours(group)) => {
+                            if index.iter().any(|&i| i as usize >= group.len()) {
+                                flat.out_of_range += 1;
+                            }
+                            group.get(index[0] as usize).copied()
+                        }
                         Some(Group::Unread) => {
                             flat.skipped_properties = true;
                             None
@@ -2358,7 +3186,7 @@ fn flatten(
                     },
                     None => None,
                 };
-                if !flat.colours.contains(&colour) {
+                if flat.seen.insert(colour.map(|c| c.map(f64::to_bits))) {
                     flat.colours.push(colour);
                 }
                 let corners = match property {
@@ -2372,8 +3200,29 @@ fn flatten(
                     None => None,
                 };
                 // A mirrored triangle is rewound; its corners go with it.
-                flat.corners
-                    .push(corners.map(|[p, q, r]| if mirrored { [p, r, q] } else { [p, q, r] }));
+                let corners = corners.map(|[p, q, r]| if mirrored { [p, r, q] } else { [p, q, r] });
+                let index = match corners {
+                    Some(triple) => {
+                        let bits = triple.map(|c| c.map(f64::to_bits));
+                        let next = u32::try_from(flat.corner_table.len()).ok();
+                        match flat.corner_index.get(&bits) {
+                            Some(&k) => Some(k),
+                            None => {
+                                context.charge(CORNER_BYTES)?;
+                                next.inspect(|&k| {
+                                    flat.corner_index.insert(bits, k);
+                                    flat.corner_table.push(triple);
+                                })
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                flat.corners.push(index);
+                flat.bare
+                    .push(property.as_ref().is_some_and(|(pid, index)| {
+                        part.is_some_and(|p| p.unset.contains(&(*pid, index[0] as usize)))
+                    }));
             }
         }
     }
@@ -2384,7 +3233,9 @@ fn flatten(
 /// its volumes as runs of the kept triangles.
 struct Welded {
     mesh: Triangulation,
-    corners: Vec<Option<[[f64; 4]; 3]>>,
+    corners: Vec<Option<u32>>,
+    corner_table: Vec<[[f64; 4]; 3]>,
+    bare: Vec<bool>,
     volumes: Vec<ThreeMfVolume>,
 }
 
@@ -2442,12 +3293,14 @@ impl Flat {
         }
         let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(self.triangles.len());
         let mut corners = Vec::with_capacity(self.triangles.len());
+        let mut bare = Vec::with_capacity(self.triangles.len());
         let mut volume_of = Vec::with_capacity(self.triangles.len());
         for (k, t) in self.triangles.iter().enumerate() {
             let [a, b, c] = t.map(|v| remap[v as usize]);
             if a != b && b != c && c != a {
                 triangles.push([a, b, c]);
                 corners.push(self.corners[k]);
+                bare.push(self.bare[k]);
                 volume_of.push(self.volume_of[k]);
             }
         }
@@ -2462,8 +3315,8 @@ impl Flat {
                     cursor += 1;
                 }
                 ThreeMfVolume {
-                    name,
-                    role,
+                    name: name.as_deref().map(str::to_owned),
+                    role: (*role).clone(),
                     triangles: start..cursor,
                 }
             })
@@ -2486,6 +3339,8 @@ impl Flat {
         Welded {
             mesh: crate::mesh_read::imported(kept, normals, triangles, true),
             corners,
+            corner_table: self.corner_table,
+            bare,
             volumes,
         }
     }
@@ -2501,6 +3356,48 @@ mod tests {
     use super::*;
 
     const T: Tolerances = Tolerances::millimetres();
+
+    /// The runs of configured volumes over a mesh name, for every
+    /// triangle, the first volume in the order given whose range holds it,
+    /// as a scan of every range would; ranges that overlap, run past the
+    /// mesh, or name nothing in it among them.
+    #[test]
+    fn volume_runs_name_the_first_range_holding_each_triangle() {
+        let ranges = [
+            (3, 7),
+            (5, 12),
+            (0, 1),
+            (20, 30),
+            (9, 9),
+            (6, 4),
+            (40, 50),
+            (11, 15),
+            (0, 0),
+        ];
+        let object = ConfigObject {
+            volumes: ranges
+                .iter()
+                .map(|&r| ConfigVolume {
+                    triangles: Some(r),
+                    ..ConfigVolume::default()
+                })
+                .collect(),
+            ..ConfigObject::default()
+        };
+        for count in [1, 5, 13, 25, 45] {
+            let runs = object.runs(count);
+            assert_eq!(runs[0].0, 0);
+            let mut run = 0;
+            for k in 0..count {
+                while runs.get(run + 1).is_some_and(|&(at, _)| at <= k) {
+                    run += 1;
+                }
+                let scanned = ranges.iter().position(|&(a, b)| (a..=b).contains(&k));
+                assert_eq!(runs[run].1, scanned, "triangle {k} of {count}");
+            }
+            assert!(runs.len() <= count, "{} runs for {count}", runs.len());
+        }
+    }
 
     const TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
     const RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="r0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
@@ -3395,6 +4292,56 @@ mod tests {
                 assert_eq!(got, texel(uv), "triangle {t} corner {k} at {uv:?}");
             }
         }
+
+        // A second texture naming the same file: the file is inflated
+        // once for both.
+        let inflated = |bytes: &[u8]| {
+            INFLATED.with(|n| n.set(0));
+            read_3mf(bytes, T).unwrap();
+            INFLATED.with(std::cell::Cell::get)
+        };
+        let declared = text.find("<m:texture2d ").unwrap();
+        let end = declared + text[declared..].find("/>").unwrap() + 2;
+        let twice = text[declared..end].replacen(" id=\"", " id=\"9", 1);
+        let doubled = format!("{}{twice}{}", &text[..end], &text[end..]);
+        assert_eq!(doubled.matches("<m:texture2d ").count(), 2);
+        let parts: Vec<(String, Vec<u8>)> = parts
+            .into_iter()
+            .map(|(n, b)| {
+                let b = if n == "3D/3dmodel.model" {
+                    doubled.clone().into_bytes()
+                } else {
+                    b
+                };
+                (n, b)
+            })
+            .collect();
+        let named: Vec<(&str, &[u8])> = parts
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        assert_eq!(inflated(&archive(&named)), inflated(&bytes));
+
+        // Parts are found by a map of the entries' names, not by scanning
+        // them for each one: a hundred more entries cost each a constant
+        // number of names worked out, however many parts are looked up.
+        let keyed = |named: &[(&str, &[u8])]| {
+            KEYED.with(|n| n.set(0));
+            read_3mf(&archive(named), T).unwrap();
+            KEYED.with(std::cell::Cell::get)
+        };
+        let padding: Vec<String> = (0..100).map(|k| format!("Metadata/pad{k}.txt")).collect();
+        // Ahead of the parts, so a scan for any part passes them all.
+        let mut padded: Vec<(&str, &[u8])> =
+            padding.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        padded.extend(named.iter().copied());
+        let extra = keyed(&padded) - keyed(&named);
+        // Once each to check the package, to map it, and to look for
+        // configuration parts.
+        assert!(
+            extra <= 3 * padding.len(),
+            "{extra} names worked out for 100 entries"
+        );
     }
 
     #[test]
