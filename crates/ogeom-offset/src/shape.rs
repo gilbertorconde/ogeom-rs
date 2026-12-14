@@ -861,6 +861,308 @@ pub fn make_thick_solid_with(
     Ok(result)
 }
 
+/// Hollow a solid as [`make_thick_solid_with`] does, the walls of some
+/// faces of their own thickness.
+///
+/// Every kept face's wall is `thickness` thick except each face named in
+/// `overrides`, whose wall is the thickness given with it. `thickness`
+/// sets the side as in [`make_thick_solid`]: positive hollows inward,
+/// negative walls the solid round its outside. An override is a positive
+/// thickness standing on that same side. The cavity, inward, is the solid
+/// with each kept face moved in by its own wall's thickness, the faces
+/// around it re-derived where the moved faces now meet; outward, the solid
+/// is the cavity of its faces each moved out so. A corner where walls of
+/// different thickness meet is where their moved faces meet.
+///
+/// An override equal to `thickness` (within the confusion distance) is no
+/// override: where every override is, this is [`make_thick_solid_with`],
+/// history included.
+///
+/// Where walls differ, the cavity is one rebuild of the solid with the
+/// topology kept one for one, so none of the plain shell's fallbacks
+/// apply: no tangent opening, no arc join, no wall or step thinner than
+/// its wall left solid, no round dropped from the cavity. Each of these is
+/// refused rather than built another way. So is a rebuild where a moved
+/// face runs past a neighbour: an edge the rebuild collapses, a straight
+/// edge that would turn end for end, faces that would run through each
+/// other, or a result that is not one sound solid. A curved edge is held
+/// only by the last two checks.
+///
+/// History: where walls differ, each kept face is modified into its two
+/// walls (the face itself and its moved face behind or ahead of it), each
+/// kept edge likewise as the cut keeps it, and each removed face is
+/// deleted, as [`make_thick_solid_sided`] records them. This is not the
+/// plain shell's history: a face of the plain shell maps only to the faces
+/// its own construction leaves.
+///
+/// # Errors
+///
+/// As [`make_thick_solid_with`], and
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if an
+/// override is not a positive length, names a face that is not a face of
+/// `solid` or is removed, or names one face twice. Where walls differ,
+/// also if a removed face is not a face of `solid`, the join is
+/// [`Join::Arc`], an opening has a tangent neighbour, two faces meeting
+/// tangentially have different walls, or the walls leave the cavity no
+/// room as above, each with the reason the rebuild or check gives.
+pub fn make_thick_solid_varying(
+    model: &mut Model,
+    solid: &Shape,
+    removed: &[Shape],
+    thickness: f64,
+    overrides: &[(Shape, f64)],
+    join: Join,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if !thickness.is_finite() || thickness.abs() <= tol.confusion() {
+        ogeom_bail!(Construction, "a wall of {thickness} holds nothing");
+    }
+    for (_, wall) in overrides {
+        if !wall.is_finite() || *wall <= tol.confusion() {
+            ogeom_bail!(
+                Construction,
+                "a face's wall of {wall} is not a thickness; an override is \
+                 a positive length, on the side the default thickness sets"
+            );
+        }
+    }
+    let own: Vec<TShapeId> = explore(model, solid, Filter::OfType(ShapeType::Face))?
+        .iter()
+        .map(Shape::node)
+        .collect();
+    for (k, (face, _)) in overrides.iter().enumerate() {
+        if !own.contains(&face.node()) {
+            ogeom_bail!(
+                Construction,
+                "a face given its own wall is not a face of the solid"
+            );
+        }
+        if removed.iter().any(|r| r.node() == face.node()) {
+            ogeom_bail!(
+                Construction,
+                "a face given its own wall is removed; an opening has no wall"
+            );
+        }
+        if overrides[..k].iter().any(|(f, _)| f.node() == face.node()) {
+            ogeom_bail!(Construction, "a face is given its own wall twice");
+        }
+    }
+    let reach = thickness.abs();
+    let differing: Vec<(Shape, f64)> = overrides
+        .iter()
+        .filter(|(_, wall)| (wall - reach).abs() > tol.confusion())
+        .cloned()
+        .collect();
+    if differing.is_empty() {
+        return make_thick_solid_with(model, solid, removed, thickness, join, tol);
+    }
+    for face in removed {
+        if !own.contains(&face.node()) {
+            ogeom_bail!(Construction, "a removed face is not a face of the solid");
+        }
+    }
+
+    let handles: Vec<Shape> = removed
+        .iter()
+        .chain(differing.iter().map(|(f, _)| f))
+        .cloned()
+        .collect();
+    let (canonical, mapped, prefix) = canonical_input(model, solid, &handles, tol)?;
+    if let Some(prefix) = prefix {
+        let (removed, faces) = mapped.split_at(removed.len());
+        let overrides: Vec<(Shape, f64)> = faces
+            .iter()
+            .cloned()
+            .zip(differing.iter().map(|(_, wall)| *wall))
+            .collect();
+        let mut out =
+            make_thick_solid_varying(model, &canonical, removed, thickness, &overrides, join, tol)?;
+        out.history = prefix.then(&out.history);
+        return Ok(out);
+    }
+    let skip: Vec<TShapeId> = removed.iter().map(Shape::node).collect();
+    let wall_of = |node: TShapeId| {
+        differing
+            .iter()
+            .find(|(f, _)| f.node() == node)
+            .map_or(reach, |(_, wall)| *wall)
+    };
+    if join == Join::Arc {
+        ogeom_bail!(
+            Construction,
+            "walls of different thickness are built with the intersection \
+             join; the arc join is not yet"
+        );
+    }
+    for face in removed {
+        if has_tangent_neighbour(model, solid, face, tol)? {
+            ogeom_bail!(
+                Construction,
+                "walls of different thickness are built where every opening \
+                 meets its neighbours across a corner; an opening with a \
+                 tangent neighbour is not yet"
+            );
+        }
+    }
+    // Two kept faces meeting tangentially (a round on a wall) stay tangent
+    // only when their walls agree: walls of different thickness there
+    // would step across the smooth edge.
+    for face in explore_unique(model, solid, ShapeType::Face)? {
+        if skip.contains(&face.node()) {
+            continue;
+        }
+        for other in tangent_neighbours(model, solid, &face, tol)? {
+            if !skip.contains(&other)
+                && (wall_of(face.node()) - wall_of(other)).abs() > tol.confusion()
+            {
+                ogeom_bail!(
+                    Construction,
+                    "two faces meeting tangentially are given walls of \
+                     different thickness; their walls would step across the \
+                     smooth edge, which a varying shell does not build"
+                );
+            }
+        }
+    }
+
+    let outward_walls = thickness < 0.0;
+    let amount_of = |face: &Shape| {
+        if skip.contains(&face.node()) {
+            return 0.0;
+        }
+        let wall = wall_of(face.node());
+        if outward_walls { wall } else { -wall }
+    };
+    let moved = rebuilt(model, solid, &amount_of, &|_| None, tol)?;
+    let moved = right_side_out(model, moved, tol)?;
+    kept_one_for_one(model, solid, &moved, tol)?;
+    if !ogeom_algo::check_self_intersection(model, &moved.shape, tol)?.is_empty() {
+        ogeom_bail!(
+            Construction,
+            "the walls of different thickness run into each other; the cavity \
+             would cross itself"
+        );
+    }
+    let cut = if outward_walls {
+        ogeom_bool::cut(model, &moved.shape, solid, tol)?
+    } else {
+        ogeom_bool::cut(model, solid, &moved.shape, tol)?
+    };
+    // Each kept face becomes its two walls: the solid's own face where the
+    // cut keeps it, and its moved copy where the cut keeps that.
+    let mut originals: ogeom_core::FastSet<TShapeId> = ogeom_core::FastSet::default();
+    for kind in [ShapeType::Face, ShapeType::Edge, ShapeType::Vertex] {
+        for s in explore(model, solid, Filter::OfType(kind))? {
+            originals.insert(s.node());
+        }
+    }
+    let ours = |s: &Shape| originals.contains(&s.node());
+    let behind = moved.history.then(&cut.history).only_for(ours);
+    let mut history = cut
+        .history
+        .only_for(ours)
+        .joined(behind)
+        .without_repeated_images();
+    for face in removed {
+        history.delete(face);
+    }
+    let solids = explore(model, &cut.shape, Filter::OfType(ShapeType::Solid))?;
+    if solids.len() != 1 {
+        ogeom_bail!(
+            Construction,
+            "the walls of different thickness came out as {} solids, not one",
+            solids.len()
+        );
+    }
+    if !ogeom_algo::check(model, &cut.shape, tol)?.is_valid() {
+        ogeom_bail!(
+            Construction,
+            "the walls of different thickness do not close into a sound solid"
+        );
+    }
+    Ok(Built::new(cut.shape, history))
+}
+
+/// Refuse a rebuild that changed the solid's topology in all but name: a
+/// straight edge whose two vertices' images meet (a face vanishing) or
+/// trade places along it (two faces crossed over where it stood).
+fn kept_one_for_one(
+    model: &Model,
+    solid: &Shape,
+    moved: &Built,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let point = |v: &Shape| -> OgeomResult<Option<Point>> {
+        let Some(data) = model.node(v).and_then(|n| n.data().as_vertex()) else {
+            return Ok(None);
+        };
+        Ok(Some(v.transform(model.datums())?.apply(data.point)))
+    };
+    // The rebuild keeps no vertex history: a vertex's image is the one
+    // vertex the images of all its edges share.
+    let edges = explore_unique(model, solid, ShapeType::Edge)?;
+    let mut ends: FastMap<TShapeId, Vec<Vec<Shape>>> = FastMap::default();
+    for edge in &edges {
+        let [image] = moved.history.modified(edge) else {
+            continue;
+        };
+        let image_ends = explore_unique(model, image, ShapeType::Vertex)?;
+        for v in explore_unique(model, edge, ShapeType::Vertex)? {
+            ends.entry(v.node()).or_default().push(image_ends.clone());
+        }
+    }
+    let image = |v: &Shape| -> OgeomResult<Option<Point>> {
+        let Some(lists) = ends.get(&v.node()) else {
+            return Ok(None);
+        };
+        if lists.len() < 2 {
+            return Ok(None);
+        }
+        let shared: Vec<&Shape> = lists[0]
+            .iter()
+            .filter(|c| {
+                lists[1..]
+                    .iter()
+                    .all(|l| l.iter().any(|o| o.node() == c.node()))
+            })
+            .collect();
+        match shared.as_slice() {
+            [one] => point(one),
+            _ => Ok(None),
+        }
+    };
+    for edge in edges {
+        let Some((curve, _)) = ogeom_algo::placed_edge_curve(model, &edge, tol)? else {
+            continue;
+        };
+        let straight = match &curve {
+            ogeom_geom::Curve::Line(_) => true,
+            ogeom_geom::Curve::Trimmed(t) => matches!(t.basis(), ogeom_geom::Curve::Line(_)),
+            _ => false,
+        };
+        let vertices = explore_unique(model, &edge, ShapeType::Vertex)?;
+        let [a, b] = vertices.as_slice() else {
+            continue;
+        };
+        if !straight {
+            continue;
+        }
+        let (Some(a0), Some(b0), Some(a1), Some(b1)) = (point(a)?, point(b)?, image(a)?, image(b)?)
+        else {
+            continue;
+        };
+        if (b1 - a1).dot(b0 - a0) < 0.0 {
+            ogeom_bail!(
+                Construction,
+                "a wall of its own thickness turns an edge of the solid end for \
+                 end; its faces would cross over, which a varying shell does \
+                 not build"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// How far a wall stands to each side of the faces it thickens.
 ///
 /// `ahead` is along each face's outward normal as the face is oriented
@@ -1114,8 +1416,20 @@ fn has_tangent_neighbour(
     face: &Shape,
     tol: Tolerances,
 ) -> OgeomResult<bool> {
+    Ok(!tangent_neighbours(model, solid, face, tol)?.is_empty())
+}
+
+/// The neighbours of `face` in `solid` that meet it tangentially along a
+/// shared edge.
+fn tangent_neighbours(
+    model: &Model,
+    solid: &Shape,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Vec<TShapeId>> {
     use ogeom_geom::Surface as _;
 
+    let mut found: Vec<TShapeId> = Vec::new();
     let own_edges: Vec<TShapeId> = explore(model, face, Filter::OfType(ShapeType::Edge))?
         .iter()
         .map(Shape::node)
@@ -1163,11 +1477,14 @@ fn has_tangent_neighbour(
                 continue;
             };
             if a.cross(b).magnitude() <= 1e-6 {
-                return Ok(true);
+                if !found.contains(&other.node()) {
+                    found.push(other.node());
+                }
+                break;
             }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// A face prepared for the rebuild.
