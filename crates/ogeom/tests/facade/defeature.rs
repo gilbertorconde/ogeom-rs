@@ -1514,3 +1514,57 @@ fn removing_a_slot_across_a_shafts_end_restores_it() {
         removing_restores_the_shaft(&mut model, &slotted, &feature);
     }
 }
+
+/// A block 20 x 10 x 10 with two slots 2 wide and 1 deep down its front
+/// face from the top edge to z = 5, at `a` and `b` along x, joined by a
+/// groove 2 tall along the front face at their feet: one feature, whose
+/// faces' centre falls on the stretch of the top edge between the slots,
+/// which survives. Removing the feature closes the top edge across each
+/// slot and gives the block back: six faces and 2000 exactly.
+fn removing_two_slots_joined_by_a_groove_restores_the_block(a: f64, b: f64) {
+    let mut model = Model::new();
+    let block = |model: &mut Model, at: (f64, f64, f64), size: (f64, f64, f64)| {
+        let frame =
+            Frame::new(Point::new(at.0, at.1, at.2), Direction::Z, Direction::X, T).unwrap();
+        ogeom::algo::make_box(model, frame, size, T).unwrap().shape
+    };
+    let body = block(&mut model, (0.0, 0.0, 0.0), (20.0, 10.0, 10.0));
+    let first = block(&mut model, (a, -1.0, 5.0), (2.0, 2.0, 6.0));
+    let second = block(&mut model, (b, -1.0, 5.0), (2.0, 2.0, 6.0));
+    let groove = block(&mut model, (a, -1.0, 5.0), (b + 2.0 - a, 2.0, 2.0));
+    let tool = ogeom::boolean::fuse(&mut model, &first, &second, T)
+        .unwrap()
+        .shape;
+    let tool = ogeom::boolean::fuse(&mut model, &tool, &groove, T)
+        .unwrap()
+        .shape;
+    let cut = ogeom::boolean::cut(&mut model, &body, &tool, T)
+        .unwrap()
+        .shape;
+    // The feature's faces: every face off the block's own six planes.
+    let feature = faces_where(&model, &cut, |s| {
+        let SurfaceGeometry::Plane(p) = s else {
+            return false;
+        };
+        let n = p.plane().normal().vector();
+        let o = p.plane().origin();
+        let off = |c: f64, hi: f64| c.abs() > 1e-9 && (c - hi).abs() > 1e-9;
+        if n.x.abs() > 0.5 {
+            off(o.x, 20.0)
+        } else if n.y.abs() > 0.5 {
+            off(o.y, 10.0)
+        } else {
+            off(o.z, 10.0)
+        }
+    });
+    assert!(!feature.is_empty());
+    removes_to(&mut model, &cut, &feature, 6, 2000.0);
+}
+
+#[test]
+fn removing_two_slots_on_an_edge_joined_by_a_groove_restores_the_block() {
+    // Symmetric, the centre at x = 10 between the slots; and off to one
+    // side, the centre at x = 5 on the short stretch between them.
+    removing_two_slots_joined_by_a_groove_restores_the_block(2.0, 16.0);
+    removing_two_slots_joined_by_a_groove_restores_the_block(2.0, 6.0);
+}

@@ -80,6 +80,13 @@
 //! and it grows back over the slot as a band between its two rings with a
 //! seam of its own.
 //!
+//! Elsewhere the stretch a curve closes is the one between the stops either
+//! side of the wound's centre. Where an edge both neighbours keep runs
+//! through that stretch's middle, the centre fell on what survived (two
+//! slots on one edge, joined behind it): the stretches are then read as on
+//! a closed curve when every stop is a dangling end, and the removal is
+//! refused by name otherwise.
+//!
 //! What this does not yet close is refused by name: a wound whose sides
 //! do not meet in a curve and lie on no one surface, a removal that would
 //! leave a face with no boundary and no edge to grow to, and a gap the
@@ -1530,44 +1537,6 @@ fn close_by_extension(
                     let t = unwrapped(&curve, parameter_near(&curve, *p, tol)?, anchor);
                     stops.push((t, *p, true));
                 }
-                // Only dangling ends on a closed curve (a keyway's notches
-                // in a shaft's end, their sides on one circle): the
-                // stretches between neighbouring ends are either held by a
-                // surviving edge the pair's faces share or open, and the open
-                // ones, alternating with held ones, are what the wound
-                // took. Each is an edge of its own between the ends'
-                // vertices, cut where a side's edge dangling at the rim
-                // reaches it (a wall's seam the keyway cut short), which
-                // extends to the cut as to any corner. The box's centre
-                // has no say in which.
-                if curve.is_periodic() && stops.len() >= 2 && stops.iter().all(|s| s.2) {
-                    let sides: Vec<Shape> = interrupted
-                        .iter()
-                        .filter(|f| pair.contains(&rep_of(f.node())))
-                        .cloned()
-                        .collect();
-                    let closed = close_open_stretches(
-                        model,
-                        &curve,
-                        &stops,
-                        &sides,
-                        &dangling,
-                        pair,
-                        &|edge: &Shape| {
-                            users.get(&edge.node()).is_some_and(|fs| {
-                                fs.iter().any(|f| rep_of(f.node()) == pair[0])
-                                    && fs.iter().any(|f| rep_of(f.node()) == pair[1])
-                            })
-                        },
-                        is_ring,
-                        &mut vertex_at,
-                        tol,
-                    )?;
-                    new_edges.extend(closed.edges.into_iter().map(|e| (e, pair)));
-                    corners.extend(closed.cuts);
-                    met.extend(closed.met);
-                    continue;
-                }
                 let below = stops
                     .iter()
                     .filter(|s| s.0 < anchor)
@@ -1578,6 +1547,70 @@ fn close_by_extension(
                     .filter(|s| s.0 > anchor)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .copied();
+                let sides: Vec<Shape> = interrupted
+                    .iter()
+                    .filter(|f| pair.contains(&rep_of(f.node())))
+                    .cloned()
+                    .collect();
+                let shared_by = |edge: &Shape| {
+                    users.get(&edge.node()).is_some_and(|fs| {
+                        fs.iter().any(|f| rep_of(f.node()) == pair[0])
+                            && fs.iter().any(|f| rep_of(f.node()) == pair[1])
+                    })
+                };
+                // The stops either side of the box's centre bound the
+                // stretch the wound took only where no edge both faces keep
+                // runs through its middle. Where one does, the centre fell
+                // on what survived (two notches on one crease, joined
+                // behind it), and that stretch is not the wound's.
+                let anchor_held = match (below, above) {
+                    (Some(lo), Some(hi)) => {
+                        SharedEdges::of(model, &sides, &shared_by, is_ring, tol)?
+                            .hold(curve.point_at(f64::midpoint(lo.0, hi.0), tol)?, tol)?
+                    }
+                    _ => false,
+                };
+                // Only dangling ends, on a closed curve (a keyway's notches
+                // in a shaft's end, their sides on one circle) or on an
+                // open one whose centre fell on what survived: the
+                // stretches between neighbouring ends are either held by a
+                // surviving edge the pair's faces share or open, and the
+                // open ones, alternating with held ones, are what the
+                // wound took. Each is an edge of its own between the ends'
+                // vertices, cut where a side's edge dangling at the rim
+                // reaches it (a wall's seam the keyway cut short), which
+                // extends to the cut as to any corner. The box's centre
+                // has no say in which.
+                if stops.len() >= 2
+                    && stops.iter().all(|s| s.2)
+                    && (curve.is_periodic() || anchor_held)
+                {
+                    let closed = close_open_stretches(
+                        model,
+                        &curve,
+                        &stops,
+                        &sides,
+                        &dangling,
+                        pair,
+                        &shared_by,
+                        is_ring,
+                        &mut vertex_at,
+                        tol,
+                    )?;
+                    new_edges.extend(closed.edges.into_iter().map(|e| (e, pair)));
+                    corners.extend(closed.cuts);
+                    met.extend(closed.met);
+                    continue;
+                }
+                if anchor_held {
+                    ogeom_bail!(
+                        Construction,
+                        "the stretch between the stops either side of the \
+                         wound's centre, on a curve two neighbours meet \
+                         along, is held by an edge both keep; which stretch \
+                         the wound took is not determined"
+                    );
+                }
                 if stops.is_empty() {
                     let sides = [first.clone(), second.clone()];
                     let (edges, cut) =
@@ -1674,17 +1707,20 @@ struct Stretches {
     met: Vec<Shape>,
 }
 
-/// The stretches of a closed `curve` between neighbouring `stops`, all of
-/// them dangling ends of edges the pair shares, that no surviving edge
-/// the pair shares holds: each recovered as an edge between the ends' own
+/// The stretches of `curve` between neighbouring `stops`, all of them
+/// dangling ends of edges the pair shares, that no surviving edge the
+/// pair shares holds: each recovered as an edge between the ends' own
 /// vertices, cut where a side's edge dangling at the rim reaches it.
 /// `shared_by` tells an edge both faces of the pair hold.
 ///
 /// A stretch is held where its midpoint lies on a surviving edge both
-/// faces of the pair hold. The open ones must alternate with held ones, each end
-/// then having its own edge on one side and the wound on the other, and
-/// there must be at least one of each: otherwise which stretches the wound
-/// took is not determined, and the closure is refused by name.
+/// faces of the pair hold. The open ones must alternate with held ones,
+/// each end then having its own edge on one side and the wound on the
+/// other: otherwise which stretches the wound took is not determined, and
+/// the closure is refused by name. On a closed curve the stretches run
+/// round, and there must be at least one of each. On an open curve only
+/// the stretches between the ends count, and the first and the last must
+/// be open, the curve past each outer end being that end's own edge.
 #[allow(
     clippy::too_many_arguments,
     reason = "the extension's state, passed through"
@@ -1712,54 +1748,19 @@ fn close_open_stretches(
     if count < 2 {
         ogeom_bail!(
             Construction,
-            "a closed curve two neighbours meet along carries one dangling \
-             end; the stretch the wound took is not determined"
+            "a curve two neighbours meet along carries one dangling end; \
+             the stretch the wound took is not determined"
         );
     }
 
-    // The surviving edges both faces of the pair hold, with their curves
-    // and ranges. An edge of only one face says nothing about the curve
-    // they meet along.
-    let mut held: Vec<(Curve, (f64, f64))> = Vec::new();
-    let mut seen: FastSet<TShapeId> = FastSet::default();
-    for side in sides {
-        for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
-            if is_ring(&edge) || !shared_by(&edge) || !seen.insert(edge.node()) {
-                continue;
-            }
-            let range = model
-                .node(&edge)
-                .and_then(|n| n.data().as_edge())
-                .and_then(|d| match d.curve3d()? {
-                    ogeom_topo::EdgeRepr::Curve3d { range, .. } => Some(*range),
-                    _ => None,
-                });
-            if let (Some(geometry), Some(range)) = (edge_geometry(model, &edge, tol)?, range) {
-                held.push((geometry, range));
-            }
-        }
-    }
-    let holds = |p: Point| -> OgeomResult<bool> {
-        for (geometry, range) in &held {
-            if nearest_distance(geometry, p, tol) > near {
-                continue;
-            }
-            let mut t = parameter_near(geometry, p, tol)?;
-            if geometry.is_periodic() {
-                let (lo, hi) = geometry.domain();
-                t = range.0 + (t - range.0).rem_euclid(hi - lo);
-            }
-            if t >= range.0 - margin
-                && t <= range.1 + margin
-                && geometry.point_at(t, tol)?.distance(p) <= near
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    let mut open: Vec<bool> = Vec::with_capacity(count);
-    for k in 0..count {
+    let shared = SharedEdges::of(model, sides, shared_by, is_ring, tol)?;
+    let holds = |p: Point| shared.hold(p, tol);
+    // A closed curve has a stretch from each end to the next, the last
+    // round to the first; an open one only those between its ends.
+    let closed = curve.is_periodic();
+    let stretches = if closed { count } else { count - 1 };
+    let mut open: Vec<bool> = Vec::with_capacity(stretches);
+    for k in 0..stretches {
         let (t0, t1) = (
             ends[k].0,
             if k + 1 < count {
@@ -1771,13 +1772,21 @@ fn close_open_stretches(
         open.push(!holds(curve.point_at(f64::midpoint(t0, t1), tol)?)?);
     }
     let opens = open.iter().filter(|o| **o).count();
-    let alternating = (0..count).all(|k| !(open[k] && open[(k + 1) % count]));
-    if opens == 0 || opens == count || !alternating {
+    // On an open curve the parts past the first and the last end are
+    // their ends' own edges: held, so the stretches next to them are open.
+    let alternating = if closed {
+        (0..count).all(|k| !(open[k] && open[(k + 1) % count]))
+    } else {
+        open.first() == Some(&true)
+            && open.last() == Some(&true)
+            && open.windows(2).all(|w| w[0] != w[1])
+    };
+    if opens == 0 || (closed && opens == count) || !alternating {
         ogeom_bail!(
             Construction,
-            "dangling ends on a closed curve two neighbours meet along leave \
-             {opens} of its {count} stretches open; which the wound took is \
-             not determined"
+            "dangling ends on a curve two neighbours meet along leave \
+             {opens} of its {stretches} stretches open; which the wound took \
+             is not determined"
         );
     }
 
@@ -1796,7 +1805,7 @@ fn close_open_stretches(
         cuts: Vec::new(),
         met: Vec::new(),
     };
-    for k in (0..count).filter(|k| open[*k]) {
+    for k in (0..stretches).filter(|k| open[*k]) {
         let (t0, p0) = ends[k];
         let (t1, p1) = if k + 1 < count {
             ends[k + 1]
@@ -1811,7 +1820,11 @@ fn close_open_stretches(
             .collect();
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|a, b| (*a - *b).abs() <= margin);
-        let turns = ((t0 - dlo) / period).floor() * period;
+        let turns = if closed {
+            ((t0 - dlo) / period).floor() * period
+        } else {
+            0.0
+        };
         let mut at = (t0, v0.clone());
         for t in cuts {
             let cut = vertex_at(model, curve.point_at(t, tol)?);
@@ -1856,6 +1869,68 @@ fn close_open_stretches(
         }
     }
     Ok(out)
+}
+
+/// The surviving edges both faces of a pair hold, with their curves and
+/// ranges: what of the curve the two meet along survived. An edge of only
+/// one face says nothing about that curve.
+struct SharedEdges {
+    held: Vec<(Curve, (f64, f64))>,
+}
+
+impl SharedEdges {
+    fn of(
+        model: &Model,
+        sides: &[Shape],
+        shared_by: &dyn Fn(&Shape) -> bool,
+        is_ring: &dyn Fn(&Shape) -> bool,
+        tol: Tolerances,
+    ) -> OgeomResult<Self> {
+        let mut held: Vec<(Curve, (f64, f64))> = Vec::new();
+        let mut seen: FastSet<TShapeId> = FastSet::default();
+        for side in sides {
+            for edge in explore(model, side, Filter::OfType(ShapeType::Edge))? {
+                if is_ring(&edge) || !shared_by(&edge) || !seen.insert(edge.node()) {
+                    continue;
+                }
+                let range =
+                    model
+                        .node(&edge)
+                        .and_then(|n| n.data().as_edge())
+                        .and_then(|d| match d.curve3d()? {
+                            ogeom_topo::EdgeRepr::Curve3d { range, .. } => Some(*range),
+                            _ => None,
+                        });
+                if let (Some(geometry), Some(range)) = (edge_geometry(model, &edge, tol)?, range) {
+                    held.push((geometry, range));
+                }
+            }
+        }
+        Ok(Self { held })
+    }
+
+    /// Whether one of the edges runs through `p`.
+    fn hold(&self, p: Point, tol: Tolerances) -> OgeomResult<bool> {
+        let near = tol.confusion() * 1e3;
+        let margin = tol.parametric().max(1e-9);
+        for (geometry, range) in &self.held {
+            if nearest_distance(geometry, p, tol) > near {
+                continue;
+            }
+            let mut t = parameter_near(geometry, p, tol)?;
+            if geometry.is_periodic() {
+                let (lo, hi) = geometry.domain();
+                t = range.0 + (t - range.0).rem_euclid(hi - lo);
+            }
+            if t >= range.0 - margin
+                && t <= range.1 + margin
+                && geometry.point_at(t, tol)?.distance(p) <= near
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The connected components of the removal set: faces joined by shared
