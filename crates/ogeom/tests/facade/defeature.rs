@@ -1514,3 +1514,97 @@ fn removing_a_slot_across_a_shafts_end_restores_it() {
         removing_restores_the_shaft(&mut model, &slotted, &feature);
     }
 }
+
+/// A drum r = 10, h = 20 with a cut 3 deep across its end, the cut's
+/// faces picked off the drum: the slab of the end standing `lo..hi` along
+/// the horizontal `u` at `degrees` from x, running right across.
+fn drum_cut_across_its_end(
+    model: &mut Model,
+    degrees: f64,
+    (lo, hi): (f64, f64),
+) -> (Shape, Vec<Shape>) {
+    let (radius, height, depth) = (10.0, 20.0, 3.0);
+    let drum = ogeom::algo::make_cylinder(model, Frame::WORLD, radius, height, T)
+        .unwrap()
+        .shape;
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let u = Vector::new(cos, sin, 0.0);
+    let across = Vector::new(-sin, cos, 0.0);
+    let corner = Point::new(0.0, 0.0, height - depth) + u * lo - across * (radius + 2.0);
+    let at = Frame::new(corner, Direction::Z, Direction::new(u, T).unwrap(), T).unwrap();
+    let tool = ogeom::algo::make_box(model, at, (hi - lo, 2.0 * radius + 4.0, 5.0), T)
+        .unwrap()
+        .shape;
+    let cut = ogeom::boolean::cut(model, &drum, &tool, T).unwrap().shape;
+    let on_the_drum = |s: &SurfaceGeometry| match s {
+        SurfaceGeometry::Cylinder(c) => (c.cylinder().radius() - radius).abs() <= 1e-9,
+        SurfaceGeometry::Plane(p) => {
+            let z = p.plane().frame().origin().z;
+            p.plane().normal().vector().z.abs() > 1.0 - 1e-12
+                && (z.abs() <= 1e-9 || (z - height).abs() <= 1e-9)
+        }
+        _ => false,
+    };
+    let feature = faces_where(model, &cut, |s| !on_the_drum(s));
+    (cut, feature)
+}
+
+/// A slot or a step cut right across a drum's end removed:
+/// the end's circle crosses the wound on both sides of the drum for a
+/// slot, once the long way round for a step, each stretch the wound took
+/// closes, and the drum comes back whole, its end one disc of area pi r^2
+/// and its volume pi r^2 h. Square to x and at 45 degrees, centred and
+/// off centre, and through the wall's seam at x = 10.
+#[test]
+fn a_slot_or_step_across_a_drums_end_removes_and_the_drum_comes_back() {
+    let (radius, height) = (10.0, 20.0);
+    let cases = [
+        (0.0, (-2.0, 2.0), 3),
+        (0.0, (3.0, 6.0), 3),
+        (45.0, (-2.0, 2.0), 3),
+        (45.0, (3.0, 6.0), 3),
+        (45.0, (-12.0, 3.0), 2),
+        (90.0, (-2.0, 2.0), 3),
+    ];
+    for (degrees, span, faces_cut) in cases {
+        let mut model = Model::new();
+        let (cut, feature) = drum_cut_across_its_end(&mut model, degrees, span);
+        assert_eq!(
+            feature.len(),
+            faces_cut,
+            "{degrees} {span:?}: the cut's own faces"
+        );
+        let healed = ogeom::boolean::remove_faces(&mut model, &cut, &feature, T)
+            .unwrap()
+            .shape;
+        let diagnosis = ogeom::algo::check(&model, &healed, T).unwrap();
+        assert!(diagnosis.is_valid(), "{degrees} {span:?}: {diagnosis}");
+        assert_eq!(walks::edges_walked_one_way(&model, &healed), 0);
+        let faces = explore_unique(&model, &healed, ShapeType::Face).unwrap();
+        assert_eq!(faces.len(), 3, "{degrees} {span:?}: a wall and two discs");
+        let ends = faces_where(
+            &model,
+            &healed,
+            |s| matches!(s, SurfaceGeometry::Plane(p) if (p.plane().frame().origin().z - height).abs() <= 1e-9),
+        );
+        assert_eq!(
+            ends.len(),
+            1,
+            "{degrees} {span:?}: the end is one disc again"
+        );
+        let area = ogeom::algo::surface_properties(&model, &ends[0], Deflection::default(), T)
+            .unwrap()
+            .mass;
+        let disc = core::f64::consts::PI * radius * radius;
+        assert!(
+            (area - disc).abs() < disc * 1e-9,
+            "{degrees} {span:?}: the end's disc, {area} against {disc}"
+        );
+        let want = disc * height;
+        let measured = volume(&model, &healed);
+        assert!(
+            (measured - want).abs() < want * 1e-12,
+            "{degrees} {span:?}: the drum, exactly: {measured} against {want}"
+        );
+    }
+}
