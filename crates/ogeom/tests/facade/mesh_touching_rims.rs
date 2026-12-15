@@ -226,6 +226,28 @@ fn a_spline_running_along_a_circle_to_their_vertex_meshes_closed() {
     }
 }
 
+/// The face between the circle and the spline runs out along the spline
+/// past the circle and back along it, a hair apart in space: the strip
+/// drawn along that stretch faces against the face, and its mesh names
+/// those triangles, as many as the exact sign of each finds. No other
+/// face has one.
+#[test]
+fn the_strip_where_the_ring_runs_back_is_named_turned_against_the_face() {
+    let mut model = Model::new();
+    let (solid, [between, ..]) = sector(&mut model);
+    for chord in [0.1, 0.01] {
+        let deflection = Deflection::with_chord(chord).unwrap();
+        let (_, _, faces) =
+            triangulate_with_face_meshes(&model, &solid, deflection, None, T).unwrap();
+        for (face, mesh) in &faces {
+            let mesh = mesh.as_ref().unwrap();
+            let found = crate::turned::against(&model, face, mesh, T);
+            assert_eq!(found, crate::turned::named(mesh), "at chord {chord}");
+            assert_eq!(found > 0, face.is_same(&between), "at chord {chord}");
+        }
+    }
+}
+
 /// The face whose ring crosses itself asks for its edges to be drawn
 /// finer, and a cache kept across models hands that ask back to the same
 /// sector built again, where its edges take other handles: the meshes

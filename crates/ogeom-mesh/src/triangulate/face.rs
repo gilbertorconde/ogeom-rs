@@ -453,10 +453,9 @@ fn triangulate_reporting_from(
         // edges walked, at the points its neighbours share along those
         // edges, so the whole mesh still closes over it.
         let reversed = face.orientation() == Orientation::Reversed;
-        return Ok((
-            sliver_fan(&walked, surface, &placement, reversed, tol),
-            Verdict::Whole,
-        ));
+        let mut fan = sliver_fan(&walked, surface, &placement, reversed, tol);
+        name_turned(&mut fan, surface, &placement, reversed, tol)?;
+        return Ok((fan, Verdict::Whole));
     }
     let phase = Instant::now();
     let rows = rim_holds(model, face, deflection, tol)?;
@@ -680,6 +679,7 @@ fn triangulate_reporting_from(
             point: placement.apply(surface.point_at(at.0, at.1, tol)?),
         });
     }
+    name_turned(&mut mesh, surface, &placement, reversed, tol)?;
     Ok((
         mesh,
         match turned {
@@ -688,6 +688,70 @@ fn triangulate_reporting_from(
             None => Verdict::Whole,
         },
     ))
+}
+
+/// The triangles of `mesh` that face against the face, named: each read by
+/// the exact sign of its corners against the face's normal at its middle
+/// in the chart, the normal turned with the face (`reversed`) and placed
+/// with it. A triangle where the surface has no normal at its middle is
+/// not read. The point a unit normal above the first corner is rounded
+/// where it is formed; the sign is exact for that rounded point, which
+/// stands within a few units of rounding of the exact one, far below the
+/// size of any triangle the mesher draws.
+fn name_turned(
+    mesh: &mut Triangulation,
+    surface: &SurfaceGeometry,
+    placement: &ogeom_math::Transform,
+    reversed: bool,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    use ogeom_core::{Exact, Predicates as _, Sign};
+    let side = if reversed { -1.0 } else { 1.0 };
+    let plane = matches!(surface, SurfaceGeometry::Plane(_));
+    // A plane's normal is the same at every finite point, so it is read
+    // once and reused bit for bit.
+    let mut plane_normal = None;
+    let mut first = None;
+    let mut triangles = 0;
+    for (i, t) in mesh.triangles.iter().enumerate() {
+        let Some(uv) = mesh.triangle_parameters(i) else {
+            continue;
+        };
+        let middle = (
+            (uv[0].0 + uv[1].0 + uv[2].0) / 3.0,
+            (uv[0].1 + uv[1].1 + uv[2].1) / 3.0,
+        );
+        let normal = match plane_normal {
+            Some(n) if middle.0.is_finite() && middle.1.is_finite() => n,
+            _ => {
+                let Ok(n) = surface.normal_at(middle.0, middle.1, tol) else {
+                    continue;
+                };
+                let n = placement.apply_vector(n.vector());
+                if plane {
+                    plane_normal = Some(n);
+                }
+                n
+            }
+        };
+        let [a, b, c] = t.map(|q| mesh.positions[q as usize]);
+        let above = a + normal * side;
+        let p = |q: Point| [q.x, q.y, q.z];
+        // Positive where `above` sees the corners turn clockwise: the
+        // triangle faces away from it.
+        if Exact::orient3d(p(a), p(b), p(c), p(above)) == Sign::Positive {
+            triangles += 1;
+            first.get_or_insert(middle);
+        }
+    }
+    if let Some(at) = first {
+        mesh.findings.push(MeshFinding::TurnedAgainst {
+            at,
+            point: placement.apply(surface.point_at(at.0, at.1, tol)?),
+            triangles,
+        });
+    }
+    Ok(())
 }
 
 /// How nearly parallel a surface's two tangents may be, the sine of the
