@@ -1413,10 +1413,11 @@ pub(crate) fn round_sheet_edge(
 
     // The faces' boundaries at the ends: the edge leading in and the edge
     // leading out of the rounded one in each face's loop, cut where the
-    // ball touches them.
+    // ball touches them, with the sides whose loops hold it.
     struct Cut {
         old: Shape,
         surface: SurfaceId,
+        sides: Vec<usize>,
         start: Option<(usize, usize)>,
         end: Option<(usize, usize)>,
     }
@@ -1462,12 +1463,16 @@ pub(crate) fn round_sheet_edge(
                     cuts.push(Cut {
                         old: forward.clone(),
                         surface: side.surface_id,
+                        sides: Vec::new(),
                         start: None,
                         end: None,
                     });
                     cuts.len() - 1
                 }
             };
+            if !cuts[slot].sides.contains(&f) {
+                cuts[slot].sides.push(f);
+            }
             if at_start {
                 cuts[slot].start = Some((f, k));
             } else {
@@ -1734,7 +1739,13 @@ pub(crate) fn round_sheet_edge(
     }
     let mut replaced = Vec::with_capacity(2);
     for (f, side) in sides.iter().enumerate() {
-        let mut swap = swaps.clone();
+        // Each face takes the cuts of its own loop only.
+        let mut swap: Vec<(Shape, Vec<Shape>)> = cuts
+            .iter()
+            .zip(&swaps)
+            .filter(|(cut, _)| cut.sides.contains(&f))
+            .map(|(_, swap)| swap.clone())
+            .collect();
         swap.push((
             edge.oriented(Orientation::Forward),
             vec![along_edge[f].clone()],
