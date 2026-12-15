@@ -50,6 +50,21 @@ pub fn apply_draft(
     angle: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
+    let pulls = vec![pull; faces.len()];
+    apply_draft_each(model, solid, faces, &pulls, neutral, angle, tol)
+}
+
+/// [`apply_draft`] with each face drafted along its own pull, `pulls[k]`
+/// for `faces[k]`, in one rebuild.
+fn apply_draft_each(
+    model: &mut Model,
+    solid: &Shape,
+    faces: &[Shape],
+    pulls: &[Direction],
+    neutral: Plane,
+    angle: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
     if !angle.is_finite() || angle.abs() >= core::f64::consts::FRAC_PI_2 {
         ogeom_bail!(
             Construction,
@@ -58,7 +73,7 @@ pub fn apply_draft(
     }
     let (canonical, mapped, prefix) = crate::shape::canonical_input(model, solid, faces, tol)?;
     if let Some(prefix) = prefix {
-        let mut out = apply_draft(model, &canonical, &mapped, neutral, pull, angle, tol)?;
+        let mut out = apply_draft_each(model, &canonical, &mapped, pulls, neutral, angle, tol)?;
         out.history = prefix.then(&out.history);
         return Ok(out);
     }
@@ -82,7 +97,7 @@ pub fn apply_draft(
     // rebuild, so a face that cannot be drafted says so here rather than
     // half-way through a solid.
     let mut turned: Vec<(TShapeId, SurfaceGeometry)> = Vec::with_capacity(faces.len());
-    for face in faces {
+    for (face, &pull) in faces.iter().zip(pulls) {
         let Some(used) = own.iter().find(|f| f.node() == face.node()).cloned() else {
             ogeom_bail!(Construction, "a drafted face is not a face of the solid");
         };
@@ -365,6 +380,176 @@ pub fn apply_draft_with(
         tol,
     )?;
     apply_draft(model, solid, &chosen, neutral, pull, angle, tol)
+}
+
+/// Draft the named faces away from a parting line, on both sides of it.
+///
+/// Where the box round a named face reaches past the neutral plane on
+/// both sides, the solid is split along the plane first (its halves either side, joined again), so every face
+/// the plane crosses, named or not, comes back in two along it; an
+/// unnamed one keeps its surface. Each piece of a named face, and each
+/// named face lying wholly to one side of the plane,
+/// then takes its side from a point inside it and turns about where it
+/// meets the plane by `angle` as [`apply_draft`]
+/// turns it: those on the side `pull` points to with `pull`, the rest
+/// with the opposite pull. A positive angle narrows the solid away from
+/// the parting line both ways, as a part leaving a mould that parts there
+/// must; the line itself stays put, a ridge round the drafted faces.
+///
+/// The history takes each named face to its drafted pieces.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// no face is named, a named face lies in the neutral plane (it has no
+/// side to draft away from), or a piece has no point inside it off the
+/// plane to read its side by; plus whatever the booleans splitting the
+/// solid or [`apply_draft`] refuse.
+pub fn apply_parting_draft(
+    model: &mut Model,
+    solid: &Shape,
+    faces: &[Shape],
+    neutral: Plane,
+    pull: Direction,
+    angle: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if faces.is_empty() {
+        ogeom_bail!(Construction, "a draft of no faces drafts nothing");
+    }
+    let up = pull.vector();
+    let origin = neutral.frame().origin();
+    // How far a face reaches along the pull either side of the plane, read
+    // from the corners of a box holding it, less the tolerances the box is
+    // grown by: never less than the face's own reach, so a crossing is
+    // never missed, and a face the box overstates is split only where the
+    // plane really cuts the solid.
+    let reach = |model: &Model, face: &Shape| -> OgeomResult<(f64, f64)> {
+        let bounds = ogeom_algo::shape_bounds(model, face, tol)?;
+        let (Some(lo), Some(hi)) = (bounds.low(), bounds.high()) else {
+            ogeom_bail!(Construction, "a drafted face has no extent");
+        };
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    let h = (Point::new(x, y, z) - origin).dot(up);
+                    low = low.min(h);
+                    high = high.max(h);
+                }
+            }
+        }
+        let mut grown = 0.0_f64;
+        for kind in [ShapeType::Vertex, ShapeType::Edge] {
+            for s in ogeom_topo::explore_unique(model, face, kind)? {
+                if let Some(t) = model.tolerance_of(&s)? {
+                    grown = grown.max(t.get());
+                }
+            }
+        }
+        // A corner of the box sits at most `grown` off the face along each
+        // axis, so at most `grown` times root 3 off it along the pull.
+        let grown = grown * 3.0_f64.sqrt();
+        Ok((low + grown, high - grown))
+    };
+    let slack = tol.confusion();
+    let mut crossed = false;
+    for face in faces {
+        let (low, high) = reach(model, face)?;
+        crossed |= low < -slack && high > slack;
+    }
+    // Split the solid along the plane where it may cross a named face: its
+    // halves either side, joined again, every face the plane cuts then in
+    // two along it.
+    let mut current = solid.clone();
+    let mut steps: Vec<ogeom_algo::History> = Vec::new();
+    let mut groups: Vec<Vec<Shape>> = faces.iter().map(|f| vec![f.clone()]).collect();
+    if crossed {
+        let ground = ogeom_algo::make_natural_face(model, PlaneSurface::new(neutral).into())?.shape;
+        // The point naming each half's side only has to stand off the
+        // plane: the side is read where the plane comes nearest it, and
+        // the plane is unbounded.
+        let off = 1.0 / tol.scale();
+        let mut halves = Vec::with_capacity(2);
+        let mut history = ogeom_algo::History::new();
+        for way in [1.0, -1.0] {
+            let space =
+                ogeom_algo::make_half_space(model, &ground, origin + up * (way * off), tol)?.shape;
+            let half = ogeom_bool::common(model, solid, &space, tol)?;
+            halves.push(half.shape);
+            history = history.joined(half.history);
+        }
+        // A box overstating a face can name a crossing where the plane
+        // misses the solid: one half is then empty and nothing is split.
+        let mut missed = false;
+        for half in &halves {
+            missed |= ogeom_topo::explore_unique(model, half, ShapeType::Solid)?.is_empty();
+        }
+        if !missed {
+            let joined = ogeom_bool::fuse(model, &halves[0], &halves[1], tol)?;
+            let history = history.then(&joined.history);
+            current = joined.shape;
+            for group in &mut groups {
+                let mut pieces: Vec<Shape> = Vec::new();
+                for f in group.iter() {
+                    for image in history.trace(f) {
+                        if !pieces.iter().any(|p| p.node() == image.node()) {
+                            pieces.push(image.clone());
+                        }
+                    }
+                }
+                *group = pieces;
+            }
+            steps.push(history);
+        }
+    }
+    // Each piece's side, read from points of its own: after the split no
+    // piece crosses the plane, so any of them off it names the side.
+    let (mut above, mut below): (Vec<Shape>, Vec<Shape>) = (Vec::new(), Vec::new());
+    for piece in groups.iter().flatten() {
+        if let Some(SurfaceGeometry::Plane(p)) = crate::past::surface_of(model, piece) {
+            let plane = p.plane();
+            let square = plane.normal().vector().cross(up).magnitude() <= tol.angular();
+            if square && (plane.frame().origin() - origin).dot(up).abs() <= slack {
+                ogeom_bail!(
+                    Construction,
+                    "a face lying in the neutral plane has no side to draft away from"
+                );
+            }
+        }
+        let Some((low, high)) = heights(model, piece, origin, up, tol)? else {
+            ogeom_bail!(
+                Construction,
+                "a drafted face has no point of its own to read its side by"
+            );
+        };
+        if low < -slack && high > slack {
+            ogeom_bail!(
+                Construction,
+                "a piece of a face split along the neutral plane still crosses it; \
+                 there is no one side to draft it away from"
+            );
+        }
+        let h = if high > -low { high } else { low };
+        if h > slack {
+            above.push(piece.clone());
+        } else if h < -slack {
+            below.push(piece.clone());
+        } else {
+            ogeom_bail!(
+                Construction,
+                "a piece of a drafted face lies along the neutral plane; \
+                 there is no one side to draft it away from"
+            );
+        }
+    }
+    let mut pulls = vec![pull; above.len()];
+    pulls.resize(above.len() + below.len(), -pull);
+    above.extend(below);
+    let drafted = apply_draft_each(model, &current, &above, &pulls, neutral, angle, tol)?;
+    current = drafted.shape;
+    steps.push(drafted.history);
+    Ok(Built::new(current, ogeom_algo::History::chain(&steps)))
 }
 
 /// One millimetre in model units: the margin a drafted window grows by
@@ -2032,6 +2217,36 @@ fn meet(a: Plane, b: Plane, along: Vector, tol: Tolerances) -> OgeomResult<Point
             + rows[2].cross(rows[0]) * rhs[1]
             + rows[0].cross(rows[1]) * rhs[2])
             / det)
+}
+
+/// The lowest and highest heights along `up` above `origin` of points of
+/// `face`: the parameter middles of its mesh triangles, taken onto the
+/// surface, that the face does not classify as outside. `None` where none
+/// is.
+fn heights(
+    model: &Model,
+    face: &Shape,
+    origin: Point,
+    up: Vector,
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, f64)>> {
+    let mesh = ogeom_mesh::triangulate_face(model, face, ogeom_mesh::Deflection::default(), tol)?;
+    let surface = crate::prism_until::placed_surface(model, face, tol)?;
+    let mut seen: Option<(f64, f64)> = None;
+    for i in 0..mesh.triangles.len() {
+        let Some([p, q, r]) = mesh.triangle_parameters(i) else {
+            continue;
+        };
+        let at = surface.point_at((p.0 + q.0 + r.0) / 3.0, (p.1 + q.1 + r.1) / 3.0, tol)?;
+        if ogeom_algo::classify_on_face(model, face, at, ogeom_mesh::Deflection::default(), tol)?
+            == ogeom_algo::Containment::Out
+        {
+            continue;
+        }
+        let h = (at - origin).dot(up);
+        seen = Some(seen.map_or((h, h), |(lo, hi)| (lo.min(h), hi.max(h))));
+    }
+    Ok(seen)
 }
 
 #[cfg(test)]
