@@ -18,9 +18,16 @@
 //!   `L DS` is positive definite everywhere on `B`, then for any two
 //!   points `x != y` of `B`, `(L S(x) - L S(y)) . (x - y) > 0`, so
 //!   `S(x) != S(y)`. The bound is a proof: `L DS` times `w^2` is a
-//!   polynomial on each patch, restated in Bernstein form, whose
-//!   coefficients bound it. `L` is fitted to `DS` on both sides of any
+//!   polynomial on each patch, whose Bernstein coefficients are formed
+//!   from the net and bound it. `L` is fitted to `DS` on both sides of any
 //!   crease in `B`, so walls meeting at a corner are taken in stride.
+//!
+//! Every patch's net is carried with a bound on how far it lies from the
+//! exact restriction of the skin's own net to its box (its drift): taken
+//! from the skin by knot insertion and cut down by de Casteljau's
+//! construction, every rounding bounded ([`Bounded`]). The coefficients
+//! above are formed from it the same way, and the parting plane allows
+//! for it, so neither test rests on a rounding it does not count.
 //!
 //! A pair neither test settles is halved, the larger box across its longer
 //! side, until it is settled, Newton's method on `S(x) = S(y)` from two
@@ -30,10 +37,12 @@
 
 use ogeom_core::{OgeomResult, Tolerances};
 use ogeom_geom::{BSplineSurface, Surface as _};
-use ogeom_math::bspline::{BezierSegment, to_bezier_segments};
 use ogeom_math::{KnotVector, Point, Vector, Weighted};
 
-use super::inverted;
+use super::bounded::{
+    Bounded, Grid, Point4, Scaled, breaks, dotted, numerator, patches, raised, segment, settled,
+    standard, summed, transposed,
+};
 
 /// How a skin's faces were found to stand.
 pub(super) enum Meeting {
@@ -51,19 +60,16 @@ pub(super) enum Meeting {
 /// reports the skin as not shown clear.
 const MOST_PAIRS: usize = 2_000_000;
 
-/// What rounding can move one term of a value read at a node by,
-/// relative to the term's size, with room for the few operations that
-/// make it.
-const ROUNDING: f64 = 1e-13;
-
 /// A box of the skin's rectangle inside one Bezier patch, with that
 /// patch's control net restricted to it: `net[i][j]`, `i` along `u` and
-/// `j` along `v`, homogeneous.
+/// `j` along `v`, homogeneous, each coordinate within `drift` of the
+/// exact restriction of the skin's own net to the box.
 #[derive(Clone)]
 struct Patch {
     net: Vec<Vec<Weighted<Point>>>,
     u: (f64, f64),
     v: (f64, f64),
+    drift: f64,
 }
 
 /// A patch's homogeneous point `a`, weight `w` and their derivatives in
@@ -125,22 +131,63 @@ impl Patch {
     }
 
     /// The patch over the box `u x v` inside its own, by de Casteljau's
-    /// construction on the homogeneous points.
+    /// construction on the homogeneous points, its rounding bounded.
     fn restricted(&self, u: (f64, f64), v: (f64, f64)) -> Self {
-        let local = |x: f64, (a, b): (f64, f64)| (x - a) / (b - a);
-        let (s0, s1) = (local(u.0, self.u), local(u.1, self.u));
-        let (t0, t1) = (local(v.0, self.v), local(v.1, self.v));
-        let rows = self.net.len();
-        let cols = self.net[0].len();
-        let mut net = vec![Vec::with_capacity(cols); rows];
-        for j in 0..cols {
-            let line: Vec<_> = self.net.iter().map(|row| row[j]).collect();
-            for (i, w) in segment(&line, s0, s1).into_iter().enumerate() {
-                net[i].push(w);
+        let local = |x: f64, (a, b): (f64, f64)| {
+            Bounded::exact(x)
+                .sub(Bounded::exact(a))
+                .div(Bounded::exact(b).sub(Bounded::exact(a)))
+        };
+        let along = segment(&self.grid(), local(u.0, self.u), local(u.1, self.u));
+        let across = segment(&transposed(&along), local(v.0, self.v), local(v.1, self.v));
+        Self::of(&transposed(&across), u, v)
+    }
+
+    /// The net as bounded numbers, each within the patch's drift.
+    fn grid(&self) -> Grid {
+        self.net
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|w| {
+                        [w.scaled.x, w.scaled.y, w.scaled.z, w.weight]
+                            .map(|x| Bounded::within(x, self.drift))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The patch over `u x v` with a bounded net.
+    fn of(grid: &Grid, u: (f64, f64), v: (f64, f64)) -> Self {
+        let (points, drift) = settled(grid);
+        let net = points
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|p| Weighted {
+                        scaled: Point::new(p[0], p[1], p[2]),
+                        weight: p[3],
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { net, u, v, drift }
+    }
+
+    /// How far any Cartesian control point may lie from its exact place:
+    /// a homogeneous coordinate off by `d` moves its Cartesian one `x` by
+    /// at most `d (1 + |x|) / (w - d)`, and `sqrt(3)` that in all three.
+    fn cartesian_drift(&self) -> f64 {
+        let d = self.drift;
+        self.net.iter().flatten().fold(0.0_f64, |most, h| {
+            let room = h.weight - d;
+            if room <= 0.0 {
+                return f64::INFINITY;
             }
-        }
-        let net = net.iter().map(|row| segment(row, t0, t1)).collect();
-        Self { net, u, v }
+            let p = h.point() - Point::ORIGIN;
+            most.max(1.8 * d * (1.0 + p.magnitude()) / room)
+        })
     }
 
     /// Which way the patch is longer: across `u` (true) or `v`.
@@ -197,31 +244,6 @@ impl Patch {
     fn middle(&self) -> Point {
         self.jet(0.5, 0.5).point()
     }
-
-    /// This patch moved so its middle is the origin: the derivatives the
-    /// same, the coefficients they are formed from as small as the patch,
-    /// so rounding in them scales with the patch and not with how far it
-    /// lies from the origin.
-    fn centred(&self) -> Self {
-        let shift = self.middle() - Point::ORIGIN;
-        let net = self
-            .net
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|w| Weighted {
-                        scaled: w.scaled - shift * w.weight,
-                        weight: w.weight,
-                    })
-                    .collect()
-            })
-            .collect();
-        Self {
-            net,
-            u: self.u,
-            v: self.v,
-        }
-    }
 }
 
 /// The Bernstein basis of degree `d` at `x` and its derivatives.
@@ -259,51 +281,6 @@ fn bernstein(d: usize, j: usize, x: f64) -> f64 {
     }
 }
 
-fn lerp(a: Weighted<Point>, b: Weighted<Point>, x: f64) -> Weighted<Point> {
-    let m = |p: f64, q: f64| p + (q - p) * x;
-    Weighted {
-        scaled: Point::new(
-            m(a.scaled.x, b.scaled.x),
-            m(a.scaled.y, b.scaled.y),
-            m(a.scaled.z, b.scaled.z),
-        ),
-        weight: m(a.weight, b.weight),
-    }
-}
-
-/// A Bezier line split at `x` by de Casteljau's construction.
-fn split(line: &[Weighted<Point>], x: f64) -> (Vec<Weighted<Point>>, Vec<Weighted<Point>>) {
-    let mut work = line.to_vec();
-    let n = work.len();
-    let mut left = Vec::with_capacity(n);
-    let mut right = Vec::with_capacity(n);
-    left.push(work[0]);
-    right.push(work[n - 1]);
-    for level in 1..n {
-        for k in 0..n - level {
-            work[k] = lerp(work[k], work[k + 1], x);
-        }
-        left.push(work[0]);
-        right.push(work[n - 1 - level]);
-    }
-    right.reverse();
-    (left, right)
-}
-
-/// A Bezier line over `[a, b]` of its parameter.
-fn segment(line: &[Weighted<Point>], a: f64, b: f64) -> Vec<Weighted<Point>> {
-    let upper = if b < 1.0 {
-        split(line, b).0
-    } else {
-        line.to_vec()
-    };
-    if a > 0.0 {
-        split(&upper, a / b).1
-    } else {
-        upper
-    }
-}
-
 fn bounds(points: impl Iterator<Item = Point>) -> (Point, Point) {
     let mut lo = Point::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut hi = Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -315,8 +292,17 @@ fn bounds(points: impl Iterator<Item = Point>) -> (Point, Point) {
 }
 
 /// Whether some plane, read along a few directions, keeps the two
-/// patches' control points more than `gap` apart.
+/// patches' control points more than `gap` apart, beyond what their
+/// drift and the rounding of the reading can move them.
 fn parted(a: &Patch, b: &Patch, gap: f64) -> bool {
+    let drifts = a.cartesian_drift() + b.cartesian_drift();
+    if !drifts.is_finite() {
+        return false;
+    }
+    let reach_most = |p: &Patch| {
+        p.points()
+            .fold(0.0_f64, |m, q| m.max((q - Point::ORIGIN).magnitude()))
+    };
     let (alo, ahi) = bounds(a.points());
     let (blo, bhi) = bounds(b.points());
     let centre = |lo: Point, hi: Point| {
@@ -349,7 +335,12 @@ fn parted(a: &Patch, b: &Patch, gap: f64) -> bool {
         };
         let (a0, a1) = reach(a);
         let (b0, b1) = reach(b);
-        a1 + gap < b0 || b1 + gap < a0
+        // The true nets' points lie within each patch's Cartesian drift
+        // of the stored ones, and each dot rounds by at most `4u` of
+        // `|n| |q|` (three products and two sums, `|n|` within `2u` of one).
+        let far = [a0, a1, b0, b1].iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let slack = drifts + 8.0 * f64::EPSILON * (far + reach_most(a).max(reach_most(b)));
+        a1 + gap + slack < b0 || b1 + gap + slack < a0
     })
 }
 
@@ -502,79 +493,78 @@ fn fitted(pieces: &[Patch]) -> Option<[Vector; 2]> {
 
 /// Whether the symmetric part of `L DS` is positive definite over the
 /// whole patch, `DS` taken in the rectangle's parameters. Times `w^2`, the
-/// entries of `L DS` are the polynomials `L (a_s w - a w_s) / width` and
-/// `L (a_t w - a w_t) / height` of degree `2p` by `2q`; they are read at
-/// that many points and restated in Bernstein form, which bound them. The
-/// form is positive definite where both diagonal entries are positive
-/// and their product beats the square of half the off-diagonal sum, so
-/// it is where the diagonals' least coefficients do and their product
-/// beats the square of the sum's largest, by a margin for rounding.
+/// entries of `L DS` are `L (a_s w - a w_s) p / width` and
+/// `L (a_t w - a w_t) q / height`, polynomials of degree `2p - 1` by `2q`
+/// and `2p` by `2q - 1`; they are formed in scaled Bernstein form from the
+/// net, each raised to `2p` by `2q`, with every rounding bounded, and
+/// their standard coefficients bound them. The patch is first moved so
+/// its middle is the origin, which leaves the derivatives as they are and
+/// keeps the terms as small as the patch. The form is positive definite
+/// where both diagonal entries are positive and their product beats the
+/// square of half the off-diagonal sum, so it is where the diagonals'
+/// least coefficients, less their bounds, do and their product beats the
+/// square of the sum's largest, plus its bound.
 fn monotone_on(piece: &Patch, l: [Vector; 2]) -> bool {
-    let piece = &piece.centred();
     let (p, q) = (piece.net.len() - 1, piece.net[0].len() - 1);
-    let (du, dv) = (2 * p, 2 * q);
-    let widths = (piece.u.1 - piece.u.0, piece.v.1 - piece.v.0);
-    #[allow(clippy::cast_precision_loss)]
-    let nodes = |d: usize| -> Vec<f64> { (0..=d).map(|k| k as f64 / d as f64).collect() };
-    let (su, sv) = (nodes(du), nodes(dv));
-    // The diagonal entries and half the off-diagonal sum of w^2 L DS at
-    // each node.
-    let mut values = vec![vec![[0.0; 3]; sv.len()]; su.len()];
-    let mut largest = 0.0_f64;
-    for (i, &s) in su.iter().enumerate() {
-        for (j, &t) in sv.iter().enumerate() {
-            let jet = piece.jet(s, t);
-            let cu = (jet.a_s * jet.w - jet.a * jet.w_s) / widths.0;
-            let cv = (jet.a_t * jet.w - jet.a * jet.w_t) / widths.1;
-            let entry = [
-                l[0].dot(cu),
-                l[1].dot(cv),
-                0.5 * (l[1].dot(cu) + l[0].dot(cv)),
-            ];
-            let scale = (l[0].magnitude() + l[1].magnitude()) * (cu.magnitude() + cv.magnitude());
-            largest = largest.max(scale);
-            values[i][j] = entry;
-        }
-    }
-    let matrix = |nodes: &[f64], d: usize| -> Option<Vec<Vec<f64>>> {
-        inverted(
-            nodes
-                .iter()
-                .map(|&x| (0..=d).map(|k| bernstein(d, k, x)).collect())
-                .collect(),
-        )
-        .ok()
-    };
-    let (Some(mu), Some(mv)) = (matrix(&su, du), matrix(&sv, dv)) else {
+    if p == 0 || q == 0 {
         return false;
-    };
-    let reach = |m: &[Vec<f64>]| {
-        m.iter()
-            .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
-            .fold(0.0, f64::max)
-    };
-    // What rounding in the values and the restatement can move a
-    // coefficient by.
-    let margin = ROUNDING * reach(&mu) * reach(&mv) * largest;
-    let mut low = [f64::INFINITY; 2];
-    let mut off = 0.0_f64;
-    for along_u in &mu {
-        for along_v in &mv {
-            let mut c = [0.0; 3];
-            for (i, row) in values.iter().enumerate() {
-                for (j, entry) in row.iter().enumerate() {
-                    let k = along_u[i] * along_v[j];
-                    for (x, e) in c.iter_mut().zip(entry) {
-                        *x += k * e;
-                    }
-                }
-            }
-            low[0] = low[0].min(c[0] - margin);
-            low[1] = low[1].min(c[1] - margin);
-            off = off.max(c[2].abs() + margin);
-        }
     }
-    low[0] > 0.0 && low[1] > 0.0 && low[0] * low[1] > off * off
+    let shift = piece.middle() - Point::ORIGIN;
+    let shift = [shift.x, shift.y, shift.z];
+    let grid: Grid = piece
+        .grid()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|h: &Point4| {
+                    core::array::from_fn(|c| {
+                        if c == 3 {
+                            h[3]
+                        } else {
+                            h[c].sub(Bounded::exact(shift[c]).mul(h[3]))
+                        }
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let rate = |n: usize, (a, b): (f64, f64)| {
+        Bounded::count(n).div(Bounded::exact(b).sub(Bounded::exact(a)))
+    };
+    let (ru, rv) = (rate(p, piece.u), rate(q, piece.v));
+    // The numerator along u is of degree 2p - 1 along u and the one
+    // along v of 2q - 1 along v: each raised by one there.
+    let along_u = numerator(&grid).map(|n| raised(&n, true));
+    let along_v = numerator(&transposed(&grid)).map(|n| raised(&transposed(&n), false));
+    let entry = |k: Vector, n: &[Scaled; 3], rate: Bounded| -> Scaled {
+        dotted([k.x, k.y, k.z], n)
+            .iter()
+            .map(|r| r.iter().map(|x| x.mul(rate)).collect())
+            .collect()
+    };
+    let (du, dv) = (entry(l[0], &along_u, ru), entry(l[1], &along_v, rv));
+    let (cu, cv) = (entry(l[1], &along_u, ru), entry(l[0], &along_v, rv));
+    let half = Bounded::exact(0.5);
+    let off: Scaled = summed(&cu, &cv)
+        .iter()
+        .map(|r| r.iter().map(|x| x.mul(half)).collect())
+        .collect();
+    let least = |e: &Scaled| {
+        standard(e)
+            .iter()
+            .flatten()
+            .fold(f64::INFINITY, |m, c| m.min(c.v - c.bound()))
+    };
+    let (low_u, low_v) = (least(&du), least(&dv));
+    let most = standard(&off)
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, c| m.max(c.v.abs() + c.bound()));
+    // The last product and square each round by at most `u` of
+    // themselves.
+    low_u > 0.0
+        && low_v > 0.0
+        && low_u * low_v * (1.0 - f64::EPSILON) > most * most * (1.0 + f64::EPSILON)
 }
 
 /// Whether two control lines on their knots are one curve: the same
@@ -661,7 +651,7 @@ fn chart(
             }
         }
     }
-    let mut patches = Vec::new();
+    let mut patches_out = Vec::new();
     for (e, faces) in surfaces.iter().enumerate() {
         for (k, surface) in faces.iter().enumerate() {
             let ((u0, u1), (v0, v1)) = surface.domain();
@@ -671,32 +661,33 @@ fn chart(
             let at_v = |x: f64| kv + (x - v0) / (v1 - v0);
             let grid = surface.grid();
             let (nu, nv) = (grid.u_count(), grid.v_count());
-            // Along u for each row of v, then along v for each piece.
-            let mut by_u: Vec<Vec<BezierSegment<Weighted<Point>>>> = Vec::with_capacity(nv);
-            for j in 0..nv {
-                let line: Vec<Weighted<Point>> = (0..nu).filter_map(|i| grid.get(i, j)).collect();
-                by_u.push(to_bezier_segments(surface.u_knots(), &line, tol)?);
-            }
-            for (piece, (u_range, first)) in by_u[0].iter().enumerate() {
-                let mut columns = Vec::with_capacity(first.len());
-                for i in 0..first.len() {
-                    let line: Vec<Weighted<Point>> =
-                        by_u.iter().map(|row| row[piece].1[i]).collect();
-                    columns.push(to_bezier_segments(surface.v_knots(), &line, tol)?);
-                }
-                for (along, (v_range, _)) in columns[0].iter().enumerate() {
-                    patches.push(Patch {
-                        net: columns.iter().map(|c| c[along].1.clone()).collect(),
-                        u: (at_u(u_range.0), at_u(u_range.1)),
-                        v: (at_v(v_range.0), at_v(v_range.1)),
-                    });
+            let net: Grid = (0..nu)
+                .map(|i| {
+                    (0..nv)
+                        .filter_map(|j| grid.get(i, j))
+                        .map(|w| [w.scaled.x, w.scaled.y, w.scaled.z, w.weight].map(Bounded::exact))
+                        .collect()
+                })
+                .collect();
+            let (ku, kv) = (surface.u_knots(), surface.v_knots());
+            let (bu, bv) = (breaks(ku, ku), breaks(kv, kv));
+            for (a, row) in patches(ku, kv, net, &bu, &bv).iter().enumerate() {
+                for (b, piece) in row.iter().enumerate() {
+                    patches_out.push(Patch::of(
+                        piece,
+                        (at_u(bu[a]), at_u(bu[a + 1])),
+                        (at_v(bv[b]), at_v(bv[b + 1])),
+                    ));
                 }
             }
         }
     }
     #[allow(clippy::cast_precision_loss)]
     let period = closed.then_some(count as f64);
-    Ok(Ok(Chart { patches, period }))
+    Ok(Ok(Chart {
+        patches: patches_out,
+        period,
+    }))
 }
 
 /// The first place a skin's faces, `surfaces[e][k]` the face of section
@@ -785,4 +776,73 @@ pub(super) fn meeting(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The patch `(x, y) = (u + bend u (1 - u), v)` on the unit square,
+    /// raised to degree `p` along `u` and `q` along `v`, every homogeneous
+    /// point weighted `weight`: one to one exactly where `bend` is below
+    /// one, where `x` keeps rising along `u`.
+    #[allow(clippy::cast_precision_loss)]
+    fn bent(p: usize, q: usize, bend: f64, weight: f64) -> Patch {
+        // `u + bend u (1 - u)` in Bernstein form of degree `p`: the
+        // coefficients of `u` and `u (1 - u)` are `i / p` and
+        // `i (p - i) / (p (p - 1))`.
+        let x = |i: usize| {
+            let (i, p) = (i as f64, p as f64);
+            i / p + bend * i * (p - i) / (p * (p - 1.0))
+        };
+        let net = (0..=p)
+            .map(|i| {
+                (0..=q)
+                    .map(|j| Weighted {
+                        scaled: Point::new(x(i) * weight, j as f64 / q as f64 * weight, 0.0),
+                        weight,
+                    })
+                    .collect()
+            })
+            .collect();
+        Patch {
+            net,
+            u: (0.0, 1.0),
+            v: (0.0, 1.0),
+            drift: 0.0,
+        }
+    }
+
+    const PLANE: [Vector; 2] = [Vector::new(1.0, 0.0, 0.0), Vector::new(0.0, 1.0, 0.0)];
+
+    #[test]
+    fn a_patch_rising_along_both_ways_is_shown_one_to_one_at_degree_nine_by_eight() {
+        // x' = 1 + 0.9 (1 - 2u) stays above 0.1: the entries are of degree
+        // 18 by 16, with weights of three.
+        assert!(monotone_on(&bent(9, 8, 0.9, 3.0), PLANE));
+    }
+
+    #[test]
+    fn a_patch_turning_back_along_u_is_not_shown_one_to_one() {
+        // x' = 1 + 1.5 (1 - 2u) is negative past u = 5/6.
+        assert!(!monotone_on(&bent(9, 8, 1.5, 3.0), PLANE));
+    }
+
+    #[test]
+    fn a_patch_halved_thirty_times_each_way_keeps_its_drift_near_one_rounding() {
+        // Each restriction blends points with weights summing to one, so
+        // the bound adds a few roundings of the points a step (sixty steps
+        // of some forty blends on points up to three: about 4e-12) and
+        // does not grow by a factor.
+        // Thirty halvings leave a box a billionth wide, far finer than the
+        // hundred confusions the check stops at, and still a width the
+        // parameters hold.
+        let mut patch = bent(9, 8, 0.9, 3.0);
+        for _ in 0..30 {
+            patch = patch.halved(true).1;
+            patch = patch.halved(false).0;
+        }
+        assert!(patch.drift < 1e-10, "drift {:e}", patch.drift);
+        assert!(monotone_on(&patch, PLANE));
+    }
 }
