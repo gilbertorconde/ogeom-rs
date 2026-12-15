@@ -133,10 +133,18 @@ impl Patch {
     /// The patch over the box `u x v` inside its own, by de Casteljau's
     /// construction on the homogeneous points, its rounding bounded.
     fn restricted(&self, u: (f64, f64), v: (f64, f64)) -> Self {
+        // A box side on the patch's own reads exactly 0 or 1, so the
+        // split there is skipped.
         let local = |x: f64, (a, b): (f64, f64)| {
-            Bounded::exact(x)
-                .sub(Bounded::exact(a))
-                .div(Bounded::exact(b).sub(Bounded::exact(a)))
+            if x == a {
+                Bounded::exact(0.0)
+            } else if x == b {
+                Bounded::exact(1.0)
+            } else {
+                Bounded::exact(x)
+                    .sub(Bounded::exact(a))
+                    .div(Bounded::exact(b).sub(Bounded::exact(a)))
+            }
         };
         let along = segment(&self.grid(), local(u.0, self.u), local(u.1, self.u));
         let across = segment(&transposed(&along), local(v.0, self.v), local(v.1, self.v));
@@ -503,10 +511,15 @@ fn fitted(pieces: &[Patch]) -> Option<[Vector; 2]> {
 /// where both diagonal entries are positive and their product beats the
 /// square of half the off-diagonal sum, so it is where the diagonals'
 /// least coefficients, less their bounds, do and their product beats the
-/// square of the sum's largest, plus its bound.
+/// square of the sum's largest, plus its bound. The weights must be
+/// positive: a patch with a weight within its drift of zero is not
+/// shown one to one.
 fn monotone_on(piece: &Patch, l: [Vector; 2]) -> bool {
     let (p, q) = (piece.net.len() - 1, piece.net[0].len() - 1);
-    if p == 0 || q == 0 {
+    // The form's sign is `L DS`'s only where the weight is not zero: every
+    // weight above the drift keeps the true weights positive, and so the
+    // weight over the patch, by the convex hull.
+    if p == 0 || q == 0 || piece.net.iter().flatten().any(|h| h.weight <= piece.drift) {
         return false;
     }
     let shift = piece.middle() - Point::ORIGIN;
@@ -560,11 +573,18 @@ fn monotone_on(piece: &Patch, l: [Vector; 2]) -> bool {
         .iter()
         .flatten()
         .fold(0.0_f64, |m, c| m.max(c.v.abs() + c.bound()));
-    // The last product and square each round by at most `u` of
-    // themselves.
-    low_u > 0.0
-        && low_v > 0.0
-        && low_u * low_v * (1.0 - f64::EPSILON) > most * most * (1.0 + f64::EPSILON)
+    // `low` and `most` are each one rounding (`u`) from the exact
+    // `c - bound` and `|c| + bound`, the product and the square one more
+    // each, and the two margins one more each: `4 EPSILON` (`8u`) a side
+    // covers all of them. The operands are kept above the square root of
+    // the least normal, so neither product underflows, where a relative
+    // rounding would not hold.
+    let up = 1.0 + 4.0 * f64::EPSILON;
+    let normal = f64::MIN_POSITIVE.sqrt();
+    low_u > normal
+        && low_v > normal
+        && (most == 0.0 || most > normal)
+        && low_u * low_v / up > most * most * up
 }
 
 /// Whether two control lines on their knots are one curve: the same
@@ -844,5 +864,151 @@ mod tests {
         }
         assert!(patch.drift < 1e-10, "drift {:e}", patch.drift);
         assert!(monotone_on(&patch, PLANE));
+    }
+
+    use num_rational::BigRational;
+
+    fn rational(x: f64) -> BigRational {
+        BigRational::from_float(x).unwrap_or_default()
+    }
+
+    /// A line of exact homogeneous points cut to `[a, b]` of its parameter
+    /// by de Casteljau's construction in exact arithmetic.
+    fn cut_exactly(
+        line: &[[BigRational; 4]],
+        a: &BigRational,
+        b: &BigRational,
+    ) -> Vec<[BigRational; 4]> {
+        let split = |line: &[[BigRational; 4]], t: &BigRational, left: bool| {
+            let mut work = line.to_vec();
+            let n = work.len();
+            let mut out = vec![work[if left { 0 } else { n - 1 }].clone()];
+            for r in 1..n {
+                for i in 0..n - r {
+                    work[i] =
+                        core::array::from_fn(|c| &work[i][c] + (&work[i + 1][c] - &work[i][c]) * t);
+                }
+                out.push(work[if left { 0 } else { n - 1 - r }].clone());
+            }
+            if !left {
+                out.reverse();
+            }
+            out
+        };
+        let upper = split(line, b, true);
+        split(&upper, &(a / b), false)
+    }
+
+    #[test]
+    fn a_net_restricted_twice_lies_within_its_drift_of_the_exact_restriction() {
+        // A rational patch of degree 4 by 3 cut to (0.1, 0.7) x (0.25, 0.9)
+        // and then to (0.2, 0.5) x (0.3, 0.45) of the same labels: against
+        // the exact cut of the first net to (0.2, 0.5) x (0.3, 0.45).
+        #[allow(clippy::cast_precision_loss)]
+        let net: Vec<Vec<Weighted<Point>>> = (0..5)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let (x, y) = (i as f64, j as f64);
+                        let w = 1.0 + 0.3 * x - 0.2 * y + 0.1 * x * y;
+                        Weighted {
+                            scaled: Point::new(
+                                (x / 3.0 + 7.1) * w,
+                                (y * y / 7.0 - 2.3) * w,
+                                (x * y / 11.0) * w,
+                            ),
+                            weight: w,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let patch = Patch {
+            net: net.clone(),
+            u: (0.0, 1.0),
+            v: (0.0, 1.0),
+            drift: 0.0,
+        };
+        let cut = patch
+            .restricted((0.1, 0.7), (0.25, 0.9))
+            .restricted((0.2, 0.5), (0.3, 0.45));
+        let exact: Vec<Vec<[BigRational; 4]>> = net
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|h| [h.scaled.x, h.scaled.y, h.scaled.z, h.weight].map(rational))
+                    .collect()
+            })
+            .collect();
+        let (ua, ub, va, vb) = (rational(0.2), rational(0.5), rational(0.3), rational(0.45));
+        // Along u for each column, then along v for each row.
+        let columns: Vec<Vec<[BigRational; 4]>> = (0..4)
+            .map(|j| {
+                let line: Vec<_> = exact.iter().map(|row| row[j].clone()).collect();
+                cut_exactly(&line, &ua, &ub)
+            })
+            .collect();
+        let drift = rational(cut.drift);
+        let mut moved = false;
+        for i in 0..5 {
+            let row: Vec<_> = columns.iter().map(|c| c[i].clone()).collect();
+            let truth = cut_exactly(&row, &va, &vb);
+            for (j, t) in truth.iter().enumerate() {
+                let h = cut.net[i][j];
+                for (c, got) in [h.scaled.x, h.scaled.y, h.scaled.z, h.weight]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let error = rational(got) - &t[c];
+                    assert!(
+                        -drift.clone() <= error && error <= drift,
+                        "point {i} {j} coordinate {c}"
+                    );
+                    moved |= error != rational(0.0);
+                }
+            }
+        }
+        assert!(moved, "the cut rounded nowhere");
+    }
+
+    #[test]
+    fn patches_apart_by_more_than_the_gap_are_parted_until_their_drift_closes_it() {
+        // Two unit squares, z = 0 and z = 1e-6, weights two; a gap of 1e-7.
+        let square = |z: f64, drift: f64| Patch {
+            net: vec![
+                vec![
+                    Weighted {
+                        scaled: Point::new(0.0, 0.0, 2.0 * z),
+                        weight: 2.0,
+                    },
+                    Weighted {
+                        scaled: Point::new(0.0, 2.0, 2.0 * z),
+                        weight: 2.0,
+                    },
+                ],
+                vec![
+                    Weighted {
+                        scaled: Point::new(2.0, 0.0, 2.0 * z),
+                        weight: 2.0,
+                    },
+                    Weighted {
+                        scaled: Point::new(2.0, 2.0, 2.0 * z),
+                        weight: 2.0,
+                    },
+                ],
+            ],
+            u: (0.0, 1.0),
+            v: (0.0, 1.0),
+            drift,
+        };
+        assert!(parted(&square(0.0, 0.0), &square(1e-6, 0.0), 1e-7));
+        // A drift of 6e-7 moves a Cartesian point by up to
+        // 1.8 * 6e-7 * (1 + |x|) / (2 - 6e-7), 1.3e-6 at the far corner,
+        // past the 9e-7 the gap leaves.
+        let drifting = square(1e-6, 6e-7);
+        assert!(drifting.cartesian_drift() > 9e-7);
+        assert!(!parted(&square(0.0, 0.0), &drifting, 1e-7));
+        // A weight within its drift of zero cannot be parted at all.
+        assert!(square(1e-6, 2.0).cartesian_drift().is_infinite());
     }
 }

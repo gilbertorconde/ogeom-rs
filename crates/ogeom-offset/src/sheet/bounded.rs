@@ -557,4 +557,59 @@ mod tests {
         }
         assert!(rounded, "the chain rounded nowhere");
     }
+
+    #[test]
+    fn bezier_pieces_by_knot_insertion_lie_within_their_bounds_of_the_exact_ones() {
+        use num_rational::BigRational;
+        let exact = |x: f64| BigRational::from_float(x).unwrap_or_default();
+        // A quadratic line on knots 0.37 and 0.81, cut into its three
+        // Bezier pieces, against Boehm's insertion in exact arithmetic.
+        let knots = [0.0, 0.0, 0.0, 0.37, 0.81, 1.0, 1.0, 1.0];
+        let points = [0.3, -1.7, 2.9, 0.1, 5.3];
+        let grid: Grid = points
+            .iter()
+            .map(|&x| vec![[x, 2.0 * x, -x, 1.0 + x * x].map(Bounded::exact)])
+            .collect();
+        let vector = KnotVector::new(knots.to_vec(), 2).unwrap_or_else(|e| panic!("{e}"));
+        let got = pieces(&vector, grid, &breaks(&vector, &vector));
+        let mut u: Vec<BigRational> = knots.iter().map(|&k| exact(k)).collect();
+        let mut line: Vec<[BigRational; 4]> = points
+            .iter()
+            .map(|&x| [x, 2.0 * x, -x, 1.0 + x * x].map(exact))
+            .collect();
+        for t in [0.37, 0.81] {
+            let t = exact(t);
+            let k = u.iter().rposition(|x| *x <= t).unwrap_or(0);
+            let mut out = Vec::with_capacity(line.len() + 1);
+            for i in 0..=line.len() {
+                if i + 2 <= k {
+                    out.push(line[i].clone());
+                } else if i > k - 1 {
+                    out.push(line[i - 1].clone());
+                } else {
+                    let a = (&t - &u[i]) / (&u[i + 2] - &u[i]);
+                    out.push(core::array::from_fn(|c| {
+                        &line[i][c] * &a + &line[i - 1][c] * (exact(1.0) - &a)
+                    }));
+                }
+            }
+            u.insert(k + 1, t);
+            line = out;
+        }
+        let mut moved = false;
+        for (k, piece) in got.iter().enumerate() {
+            for (i, point) in piece.iter().enumerate() {
+                for (c, x) in point[0].iter().enumerate() {
+                    let error = exact(x.v) - &line[2 * k + i][c];
+                    let room = exact(x.bound());
+                    assert!(
+                        -room.clone() <= error && error <= room,
+                        "piece {k} point {i}"
+                    );
+                    moved |= error != exact(0.0);
+                }
+            }
+        }
+        assert!(moved, "the insertion rounded nowhere");
+    }
 }

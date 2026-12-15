@@ -1018,8 +1018,9 @@ const CREASE_DEPTH: usize = 16;
 /// halved into, against the rigid sweep's own crease there. A piece
 /// passes where the run-in's bound is within twice the largest sine of
 /// the rigid sweep's crease at the piece's ends, quarters and middle,
-/// plus a microradian: a sample never overstates the rigid sweep's
-/// crease, so the bound under it is a proof. Returns `None` where every piece
+/// plus a microradian. The rigid sweep's crease there is read at points in
+/// floating point: it sets the allowance, and what is proved is that the
+/// run-in's sine stays under the allowance so read. Returns `None` where every piece
 /// passes, and otherwise the point the first piece that cannot be made
 /// to pass in [`CREASE_DEPTH`] halvings is centred on, the sine there, and
 /// whether that sine itself is past the allowance (a crease) or only its
