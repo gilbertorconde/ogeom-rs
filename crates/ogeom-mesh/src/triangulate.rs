@@ -108,7 +108,15 @@ pub fn triangulate_face(
     if verdict != Verdict::Short {
         return Ok(mesh);
     }
-    triangulate_with(model, face, deflection, None, None, tol)
+    triangulate_with(
+        model,
+        face,
+        deflection,
+        None,
+        &Unstepped::default(),
+        None,
+        tol,
+    )
 }
 
 /// As [`triangulate_face`], taking the face from `kept` where it drew this
@@ -130,6 +138,7 @@ pub fn triangulate_face_kept(
         face,
         deflection,
         Some(&nothing),
+        &Unstepped::default(),
         None,
         Some(kept),
         Pass::Agreeing,
@@ -138,7 +147,15 @@ pub fn triangulate_face_kept(
     if verdict != Verdict::Short {
         return Ok(mesh);
     }
-    triangulate_with(model, face, deflection, None, Some(kept), tol)
+    triangulate_with(
+        model,
+        face,
+        deflection,
+        None,
+        &Unstepped::default(),
+        Some(kept),
+        tol,
+    )
 }
 
 /// Face meshes kept by what each face is, for a caller that meshes a run of
@@ -233,7 +250,9 @@ pub fn triangulate_with_chords(
 
 /// As [`triangulate_with_chords`], with every face's own mesh beside the
 /// welded whole: each face below `shape` in exploration order, and what
-/// [`triangulate_face_with`] answers for it with the returned chords. The
+/// [`triangulate_face_with`] answers for it with the returned chords, or
+/// beside a loose vertex drawn without its edges' steps, what
+/// [`triangulate_face_agreed`] answers with [`edge_agreement_for`]'s. The
 /// whole is welded from those same meshes, so they are drawn once. A face
 /// `kept` has drawn before to the same chords is taken from it.
 ///
@@ -269,6 +288,9 @@ pub struct WeldedMesh {
     pub triangle_faces: Vec<u32>,
     /// The edge chords the faces agreed on.
     pub chords: EdgeChords,
+    /// What the faces were drawn to, for [`triangulate_face_agreed`]: each
+    /// face of [`Self::faces`] is what it answers for that face.
+    pub agreement: EdgeAgreement,
     /// Every face below the shape in exploration order, with its own mesh.
     pub faces: Vec<FaceMesh>,
 }
@@ -292,7 +314,7 @@ pub fn triangulate_with_faces(
     // sequentially in face order. The split is what keeps the answer
     // bit-identical at any thread count: scheduling decides only who does
     // which face, never where its triangles land.
-    let (faces, chords) = face_meshes_with_chords(model, shape, deflection, kept, tol)?;
+    let (faces, chords, agreement) = face_meshes_with_chords(model, shape, deflection, kept, tol)?;
 
     let mut mesh = Triangulation::new();
     let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(faces.len());
@@ -348,8 +370,8 @@ pub fn triangulate_with_faces(
     let faces = faces
         .into_iter()
         .map(|(face, piece)| {
-            let piece =
-                piece.and_then(|piece| own_answer(model, &face, piece, deflection, &chords, tol));
+            let piece = piece
+                .and_then(|piece| own_answer(model, &face, piece, deflection, &agreement, tol));
             (face, piece)
         })
         .collect();
@@ -358,6 +380,7 @@ pub fn triangulate_with_faces(
         triangle_faces: follow(&triangle_faces, &sources),
         mesh,
         chords,
+        agreement,
         faces,
     })
 }
@@ -367,8 +390,10 @@ pub type FaceMesh = (Shape, OgeomResult<Triangulation>);
 
 /// Every face below `shape` in exploration order, each with what
 /// [`triangulate_face_with`] answers for it with the chords the faces agree
-/// on (what [`edge_chords_for`] answers), and those chords: the agreement
-/// and the meshes drawn in one pass. A face `kept` has drawn before to the
+/// on (what [`edge_chords_for`] answers; beside a loose vertex drawn
+/// without its edges' steps, what [`triangulate_face_agreed`] answers with
+/// [`edge_agreement_for`]'s), and those chords: the agreement and the
+/// meshes drawn in one pass. A face `kept` has drawn before to the
 /// same chords is taken from it.
 ///
 /// # Errors
@@ -383,16 +408,35 @@ pub fn face_meshes_for(
     tol: Tolerances,
 ) -> OgeomResult<(Vec<FaceMesh>, EdgeChords)> {
     deflection.validate()?;
-    let (faces, chords) = face_meshes_with_chords(model, shape, deflection, kept, tol)?;
+    let (faces, chords, _) = face_meshes_agreed_for(model, shape, deflection, kept, tol)?;
+    Ok((faces, chords))
+}
+
+/// As [`face_meshes_for`], with the agreement the faces were drawn to:
+/// each face's mesh is what [`triangulate_face_agreed`] answers for it with
+/// that agreement, beside a loose vertex too.
+///
+/// # Errors
+///
+/// As [`face_meshes_for`].
+pub fn face_meshes_agreed_for(
+    model: &Model,
+    shape: &Shape,
+    deflection: Deflection,
+    kept: Option<&FaceMeshCache>,
+    tol: Tolerances,
+) -> OgeomResult<(Vec<FaceMesh>, EdgeChords, EdgeAgreement)> {
+    deflection.validate()?;
+    let (faces, chords, agreement) = face_meshes_with_chords(model, shape, deflection, kept, tol)?;
     let faces = faces
         .into_iter()
         .map(|(face, piece)| {
-            let piece =
-                piece.and_then(|piece| own_answer(model, &face, piece, deflection, &chords, tol));
+            let piece = piece
+                .and_then(|piece| own_answer(model, &face, piece, deflection, &agreement, tol));
             (face, piece)
         })
         .collect();
-    Ok((faces, chords))
+    Ok((faces, chords, agreement))
 }
 
 /// The faces below `shape` paired with [`face_meshes`]' answers for them.
@@ -402,14 +446,14 @@ fn face_meshes_with_chords(
     deflection: Deflection,
     kept: Option<&FaceMeshCache>,
     tol: Tolerances,
-) -> OgeomResult<(Vec<FaceMesh>, EdgeChords)> {
+) -> OgeomResult<(Vec<FaceMesh>, EdgeChords, EdgeAgreement)> {
     let faces: Vec<Shape> =
         ogeom_topo::explore(model, shape, ogeom_topo::Filter::OfType(ShapeType::Face))?;
-    let (computed, chords) = face_meshes(model, &faces, deflection, kept, tol)?;
-    Ok((faces.into_iter().zip(computed).collect(), chords))
+    let (computed, chords, agreement) = face_meshes(model, &faces, deflection, kept, tol)?;
+    Ok((faces.into_iter().zip(computed).collect(), chords, agreement))
 }
 
-/// A face's mesh from the shape-wide pass as [`triangulate_face_with`]
+/// A face's mesh from the shape-wide pass as [`triangulate_face_agreed`]
 /// answers it: the pass keeps a face that drew nothing, where the face
 /// asked alone is refused, so such a face is asked again.
 fn own_answer(
@@ -417,11 +461,11 @@ fn own_answer(
     face: &Shape,
     piece: Triangulation,
     deflection: Deflection,
-    chords: &EdgeChords,
+    agreement: &EdgeAgreement,
     tol: Tolerances,
 ) -> OgeomResult<Triangulation> {
     if piece.triangles.is_empty() {
-        triangulate_face_with(model, face, deflection, chords, tol)
+        triangulate_face_agreed(model, face, deflection, agreement, tol)
     } else {
         Ok(piece)
     }
@@ -443,7 +487,7 @@ pub(crate) fn face_meshes(
     deflection: Deflection,
     kept: Option<&FaceMeshCache>,
     tol: Tolerances,
-) -> OgeomResult<(Vec<OgeomResult<Triangulation>>, EdgeChords)> {
+) -> OgeomResult<(Vec<OgeomResult<Triangulation>>, EdgeChords, EdgeAgreement)> {
     let FirstPass {
         mut finer,
         mut computed,
@@ -483,6 +527,7 @@ pub(crate) fn face_meshes(
                     &faces[index],
                     deflection,
                     Some(&finer),
+                    &Unstepped::default(),
                     None,
                     kept,
                     Pass::Agreeing,
@@ -523,18 +568,121 @@ pub(crate) fn face_meshes(
                 &faces[index],
                 deflection,
                 Some(&drawn),
+                &Unstepped::default(),
                 None,
                 kept,
                 Pass::Last,
                 tol,
             )
         });
+    // A last pass that fails leaves the settling round's mesh standing; one
+    // that turns a triangle against the face sends it to be drawn unstepped.
+    let mut turned: Vec<usize> = Vec::new();
     for (index, one) in last.into_iter().zip(redone) {
-        if let Ok((mesh, Verdict::Whole)) = one {
-            computed[index] = Ok(mesh);
+        match one {
+            Ok((mesh, Verdict::Whole)) => computed[index] = Ok(mesh),
+            Ok((_, Verdict::Short)) | Err(_) => {}
+            Ok((_, Verdict::Turned(_))) => turned.push(index),
         }
     }
-    Ok((computed, finer))
+    let unstepped = if turned.is_empty() {
+        Unstepped::default()
+    } else {
+        unstep(
+            read_model,
+            faces,
+            (&turned, &still),
+            deflection,
+            &drawn,
+            kept,
+            &mut computed,
+            tol,
+        )?
+    };
+    let agreement = EdgeAgreement {
+        chords: drawn,
+        unstepped,
+    };
+    Ok((computed, finer, agreement))
+}
+
+/// The faces whose last pass turned a triangle against them beside a loose
+/// vertex, drawn again with their vertices [`Unstepped`], and with them
+/// every face holding one of those vertices, so the edges at each are
+/// drawn alike in every face along them. A face that still turns one is
+/// refused.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pass's settings, each passed through once"
+)]
+fn unstep(
+    read_model: &Model,
+    faces: &[Shape],
+    (turned, short): (&[usize], &[bool]),
+    deflection: Deflection,
+    drawn: &EdgeChords,
+    kept: Option<&FaceMeshCache>,
+    computed: &mut [OgeomResult<Triangulation>],
+    tol: Tolerances,
+) -> OgeomResult<Unstepped> {
+    let vertices_of = |face: &Shape| -> OgeomResult<Vec<u32>> {
+        Ok(ogeom_topo::explore(
+            read_model,
+            face,
+            ogeom_topo::Filter::OfType(ShapeType::Vertex),
+        )?
+        .iter()
+        .map(|v| v.node().index())
+        .collect())
+    };
+    let mut unstepped = Unstepped::default();
+    for &index in turned {
+        unstepped.extend(vertices_of(&faces[index])?);
+    }
+    let mut again: Vec<usize> = Vec::new();
+    for (index, face) in faces.iter().enumerate() {
+        if vertices_of(face)?.iter().any(|v| unstepped.contains(v)) {
+            again.push(index);
+        }
+    }
+    let redone: Vec<OgeomResult<(Triangulation, Verdict)>> =
+        ogeom_core::parallel::map_ordered(&again, |_, &index| {
+            ogeom_core::progress::checkpoint()?;
+            reporting_kept(
+                read_model,
+                &faces[index],
+                deflection,
+                Some(drawn),
+                &unstepped,
+                None,
+                kept,
+                Pass::Last,
+                tol,
+            )
+        });
+    // Every face here takes this pass's mesh: its edges at those vertices
+    // are drawn without their steps now, and its earlier mesh would no
+    // longer meet its neighbours. A face short before is still taken where
+    // it drew anything, as its earlier pass was. A face whole before that
+    // comes out short has had its outline crossed by dropping the steps,
+    // and is refused rather than kept in pieces.
+    for (index, one) in again.into_iter().zip(redone) {
+        computed[index] = match one {
+            Ok((mesh, Verdict::Short)) if mesh.triangles.is_empty() => Err(ogeom_core::ogeom_err!(
+                NotDone,
+                "the face's boundary enclosed no triangulable region"
+            )),
+            Ok((_, Verdict::Short)) if !short[index] => Err(ogeom_core::ogeom_err!(
+                NotDone,
+                "the face's boundary crosses itself once drawn without its edges' steps \
+                 beside a loose vertex"
+            )),
+            Ok((mesh, Verdict::Whole | Verdict::Short)) => Ok(mesh),
+            Ok((_, Verdict::Turned(at))) => Err(face::turned_against(at)),
+            Err(e) => Err(e),
+        };
+    }
+    Ok(unstepped)
 }
 
 /// The chords the faces below `shape` agree to draw their shared edges to.
@@ -551,6 +699,11 @@ pub(crate) fn face_meshes(
 /// boundary is only known to cross itself once it is triangulated; a
 /// caller meshing face by face pays that draw twice over, and one that
 /// wants only the welded whole should ask [`triangulate`] instead.
+///
+/// The chords alone do not say which loose vertices the faces round them
+/// must draw without their edges' steps, so a face can be refused here
+/// that [`triangulate`] draws. [`edge_agreement_for`] answers that too,
+/// for [`triangulate_face_agreed`].
 ///
 /// # Errors
 ///
@@ -579,6 +732,11 @@ pub fn edge_chords_for(
 /// chord, as [`triangulate_face`] would, is what the neighbours cannot
 /// follow.
 ///
+/// A face whose triangles turn against it beside a loose vertex is refused
+/// here, where [`triangulate`] draws the faces round that vertex without
+/// their edges' steps; [`triangulate_face_agreed`] draws it as
+/// [`triangulate`] does.
+///
 /// # Errors
 ///
 /// As [`triangulate_face`].
@@ -589,7 +747,79 @@ pub fn triangulate_face_with(
     chords: &EdgeChords,
     tol: Tolerances,
 ) -> OgeomResult<Triangulation> {
-    triangulate_with(model, face, deflection, Some(chords), None, tol)
+    triangulate_with(
+        model,
+        face,
+        deflection,
+        Some(chords),
+        &Unstepped::default(),
+        None,
+        tol,
+    )
+}
+
+/// What the faces below a shape agree on to be meshed one at a time and
+/// still meet: the chord each shared edge is drawn to, and the loose
+/// vertices whose edges take no step in beside them.
+///
+/// What [`edge_agreement_for`] answers, for [`triangulate_face_agreed`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct EdgeAgreement {
+    /// The chord each edge is drawn to: the chords the faces settled on in
+    /// drawing the welded mesh, which can be finer than [`edge_chords_for`]'s
+    /// first answer.
+    pub chords: EdgeChords,
+    unstepped: Unstepped,
+}
+
+/// The agreement the faces below `shape` draw to, as [`triangulate`] draws
+/// them: the chords the faces were drawn to in the welded mesh, and the
+/// loose vertices the faces round them draw without
+/// their edges' steps where a step turns a triangle against a face.
+///
+/// It costs a draw of the whole shape, as [`triangulate`] does.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
+/// deflection is unusable; a face that will not draw asks for nothing
+/// rather than failing the shape.
+pub fn edge_agreement_for(
+    model: &Model,
+    shape: &Shape,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<EdgeAgreement> {
+    deflection.validate()?;
+    let faces: Vec<Shape> =
+        ogeom_topo::explore(model, shape, ogeom_topo::Filter::OfType(ShapeType::Face))?;
+    Ok(face_meshes(model, &faces, deflection, None, tol)?.2)
+}
+
+/// As [`triangulate_face_with`], to the agreement [`edge_agreement_for`]
+/// answers, so the face is drawn as [`triangulate`] draws it, beside a
+/// loose vertex too.
+///
+/// # Errors
+///
+/// As [`triangulate_face`].
+pub fn triangulate_face_agreed(
+    model: &Model,
+    face: &Shape,
+    deflection: Deflection,
+    agreement: &EdgeAgreement,
+    tol: Tolerances,
+) -> OgeomResult<Triangulation> {
+    triangulate_with(
+        model,
+        face,
+        deflection,
+        Some(&agreement.chords),
+        &agreement.unstepped,
+        None,
+        tol,
+    )
 }
 
 /// A face's trimming boundary, in its surface's parameter space.
@@ -695,6 +925,7 @@ fn drawn_trimming(
         surface,
         deflection,
         &EdgeChords::new(),
+        &Unstepped::default(),
         in_chart,
         tol,
     )
@@ -711,6 +942,16 @@ fn drawn_trimming(
     reason = "public type; a std map keeps the API"
 )]
 pub type EdgeChords = std::collections::HashMap<u32, f64>;
+
+/// The vertices, by node index, whose edges take no step in beside them.
+///
+/// An edge steps in from a loose vertex so the faces round it stay on
+/// their surfaces. Where the step still folds a face's outline, so that a
+/// triangle beside the vertex turns against the face on its last pass,
+/// every face holding the vertex is drawn again without it: each edge's
+/// end then runs straight to the vertex, the same in every face along it,
+/// and the faces tilt toward the vertex within its tolerance instead.
+pub(crate) type Unstepped = ogeom_core::FastSet<u32>;
 
 /// One wire's trimming ring on a face whose chart neither repeats nor
 /// closes on itself, as [`face_boundary_in_chart`] draws it among the
@@ -760,6 +1001,7 @@ pub fn open_chart_ring(
         data.surface,
         deflection,
         &EdgeChords::new(),
+        &Unstepped::default(),
         true,
         tol,
     )?;
@@ -767,10 +1009,10 @@ pub fn open_chart_ring(
         return Ok(None);
     }
     close_wound_ring(&mut ring, &mut anchors, surface, tol);
-    collapse_close_points(&mut ring, &mut anchors);
+    collapse_close_points(&mut ring, &mut anchors, tol.confusion());
     let reach = chart_reach(&ring);
-    merge_near_duplicates(&mut ring, &mut anchors, reach);
-    remove_spikes(&mut ring, &mut anchors, reach);
+    merge_near_duplicates(&mut ring, &mut anchors, reach, tol.confusion());
+    remove_spikes(&mut ring, &mut anchors, reach, tol.confusion());
     if ring.len() < 3 || anchors.len() < 3 || (!largest && is_slit(model, wire, &anchors, tol)?) {
         return Ok(None);
     }

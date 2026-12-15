@@ -655,15 +655,24 @@ fn triangulate_region_inner(
         // measured in ulps, a centroid *on* the boundary that even-odd
         // counting places wherever rounding falls, and a lifted sliver that
         // spans the run in one spurious stroke. It bounds nothing; drop it.
-        let area = {
+        // Small is not enough: a vertex between the two steps beside it
+        // along a curved outline makes a corner triangle whose area is the
+        // cube of the step over the radius, far below the face's floor, and
+        // whose neighbour across the edge draws it. A hair is thin for its
+        // own length as well, its height a few ulps of its coordinates.
+        let (area, longest) = {
             let [a, b, c] = [
                 vertices[0].position(),
                 vertices[1].position(),
                 vertices[2].position(),
             ];
-            ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0
+            let side = |p: SpadePoint<f64>, q: SpadePoint<f64>| (q.x - p.x).hypot(q.y - p.y);
+            (
+                ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0,
+                side(a, b).max(side(b, c)).max(side(c, a)),
+            )
         };
-        if area < degenerate_area {
+        if area < degenerate_area && area < longest * longest * 1e-10 {
             dbg_degenerate += 1;
             continue;
         }

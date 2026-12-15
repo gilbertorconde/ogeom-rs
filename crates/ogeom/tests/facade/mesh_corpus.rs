@@ -40,12 +40,12 @@ fn curved(model: &Model, shape: &Shape) -> usize {
 /// the chart's row lifts to the apex) covers nothing and is not counted.
 fn unmatched_face_edges(model: &Model, shape: &Shape) -> usize {
     let deflection = Deflection::default();
-    let chords = ogeom::mesh::edge_chords_for(model, shape, deflection, T).unwrap();
+    let agreement = ogeom::mesh::edge_agreement_for(model, shape, deflection, T).unwrap();
     let key = |p: &ogeom::math::Point| (p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
     let mut uses: ogeom::core::FastMap<_, usize> = ogeom::core::FastMap::default();
     for face in explore_unique(model, shape, ShapeType::Face).unwrap() {
         let mesh =
-            ogeom::mesh::triangulate_face_with(model, &face, deflection, &chords, T).unwrap();
+            ogeom::mesh::triangulate_face_agreed(model, &face, deflection, &agreement, T).unwrap();
         for t in &mesh.triangles {
             let [p, q, r] = t.map(|i| key(&mesh.positions[i as usize]));
             if p == q || q == r || r == p {

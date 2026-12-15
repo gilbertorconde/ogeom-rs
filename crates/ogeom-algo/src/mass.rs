@@ -535,9 +535,9 @@ fn probed_mesh_volume(
             None,
         )?);
     }
-    let chords = ogeom_mesh::edge_chords_for(model, shape, deflection, tol)?;
+    let agreement = ogeom_mesh::edge_agreement_for(model, shape, deflection, tol)?;
     let meshes = ogeom_core::parallel::map_ordered(&faces, |_, (face, at)| {
-        let mesh = ogeom_mesh::triangulate_face_with(model, face, deflection, &chords, tol)?;
+        let mesh = ogeom_mesh::triangulate_face_agreed(model, face, deflection, &agreement, tol)?;
         let boundary = at.and_then(|at| boundaries[at].as_ref());
         let inward = match boundary {
             Some(boundary) => {

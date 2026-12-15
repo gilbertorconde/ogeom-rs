@@ -133,6 +133,7 @@ pub(super) fn first_pass(
                 face,
                 deflection,
                 Some(&finer),
+                &Unstepped::default(),
                 trim,
                 cache,
                 Pass::Agreeing,
@@ -148,6 +149,8 @@ pub(super) fn first_pass(
                 computed.push(Ok(mesh));
             }
             Ok((mesh, Verdict::Whole)) => computed.push(Ok(mesh)),
+            // Only a last pass turns a face; this one is not.
+            Ok((_, Verdict::Turned(at))) => computed.push(Err(face::turned_against(at))),
             Err(e) => computed.push(Err(e)),
         }
     }
@@ -209,6 +212,7 @@ fn walk_for_chords(
                 surface,
                 deflection,
                 &nothing,
+                &Unstepped::default(),
                 false,
                 tol,
             )?;
@@ -278,7 +282,15 @@ fn face_chords_kept(
     };
     let (Some(kept), Some(key), Some(walk)) = (
         kept,
-        mesh_key(model, face, deflection, Some(held), Pass::Agreeing, tol),
+        mesh_key(
+            model,
+            face,
+            deflection,
+            Some(held),
+            &Unstepped::default(),
+            Pass::Agreeing,
+            tol,
+        ),
         walked(),
     ) else {
         return face_chords(model, face, id, surface, deflection, held, tol);
@@ -346,15 +358,22 @@ pub(super) fn face_chords(
         }
     };
     let mut chord = deflection.chord;
+    let none = Unstepped::default();
     // A face narrower than a few chords first: its edges drawn to a
     // fraction of its width, so the boundary's sag is small against it.
-    let first = trimming_rings(model, face, id, surface, deflection, &finer, false, tol)?.rings;
+    let first = trimming_rings(
+        model, face, id, surface, deflection, &finer, &none, false, tol,
+    )?
+    .rings;
     if let Some(want) = narrow_chord(surface, &first, deflection, tol) {
         chord = want;
         lower(&mut finer, chord);
     }
     for _ in 0..=REFINEMENTS {
-        let rings = trimming_rings(model, face, id, surface, deflection, &finer, false, tol)?.rings;
+        let rings = trimming_rings(
+            model, face, id, surface, deflection, &finer, &none, false, tol,
+        )?
+        .rings;
         // Only the verdict is read: where the rings crossed, the mesh
         // inside them is not drawn.
         let planar = region_mesh(

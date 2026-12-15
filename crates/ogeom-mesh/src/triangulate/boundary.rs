@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// How far a vertex stands off a face, against the chord, before the mesh
+/// keeps the face on its surface beside it: a tenth. Under that the tilt
+/// it gives a face is within what the chord allows anyway, and a point
+/// added nearer than that only crowds the mesh with slivers.
+pub(super) const LOOSE_SHARE: f64 = 0.1;
+
+/// The least step in from a loose vertex an edge takes, against the edge's
+/// length.
+const STEP_FLOOR: f64 = 1e-5;
+
 /// The boundary of one wire, in the face's parameter space.
 ///
 /// Each edge is drawn at its own polyline's points ([`edge_polyline`]) and
@@ -10,12 +20,18 @@ use super::*;
 /// With `in_chart`, each edge's samples are also refined until its chords
 /// keep to its pcurve in the chart ([`refine_in_chart`]): a ring to place
 /// points against rather than to weld a mesh along.
+/// No edge steps in beside a vertex in `unstepped` (see [`Unstepped`]).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the walk's settings, each read once"
+)]
 pub(super) fn boundary_ring(
     model: &Model,
     wire: &Shape,
     surface: ogeom_topo::SurfaceId,
     deflection: Deflection,
     finer: &EdgeChords,
+    unstepped: &Unstepped,
     in_chart: bool,
     tol: Tolerances,
 ) -> OgeomResult<WalkedRing> {
@@ -32,6 +48,9 @@ pub(super) fn boundary_ring(
     // Whether the ring's first and last points are vertices drawn one step
     // past their curves' ends.
     let mut stepped_ring = [false; 2];
+    // Stepped vertices drawn at their feet, by their place in the ring, with
+    // the curve's end each would stand at instead.
+    let mut at_feet: Vec<(usize, Point2)> = Vec::new();
     // Whether each chart direction comes back on itself: periodic, or
     // closed without repeating. Asked once here: closure on a spline is a
     // walk down a control column, too costly to repeat at every edge of
@@ -163,6 +182,9 @@ pub(super) fn boundary_ring(
         // Whether the edge's start and end are vertices drawn one step past
         // its curve's ends, in the curve's direction.
         let mut stepped_ends = [false; 2];
+        // This edge's points moved to their feet, by index, with the
+        // curve's end.
+        let mut feet: Vec<(usize, Point2)> = Vec::new();
         let samples =
             match super::samples::edge_samples(model, edge.node().index(), data, along, tol)? {
                 Some((parameters, edge_met)) => {
@@ -202,39 +224,55 @@ pub(super) fn boundary_ring(
                         // vertex itself, every face round it meets at one
                         // point.
                         //
-                        // Moved onto a vertex further off than the chord, an
-                        // end takes the edge's last segment off its faces by
-                        // that much along the whole segment: a straight edge
-                        // is one segment, and a face bounded by such edges
-                        // alone is drawn wholly beside its surface. The edge
-                        // then takes one more point on its curve, as far in
-                        // from the end as the vertex stands off it, and only
-                        // the step from there to the vertex leaves the curve.
+                        // Moved onto a vertex off its curve's end, an end
+                        // takes the edge's last segment off its faces by that
+                        // much along the whole segment: a straight edge is one
+                        // segment, and a face bounded by such edges alone is
+                        // drawn wholly tilted toward the vertex. Under the
+                        // chord too: every point then stands within the chord
+                        // of the face, but all on one side, and a volume or an
+                        // area read off the mesh takes the tilt over the whole
+                        // face. The edge then takes one more point on its
+                        // curve, as far in from the end as the vertex stands
+                        // off it, and only the step from there to the vertex
+                        // leaves the curve.
                         // The point is the edge's own, so every face along the
                         // edge draws it, and every face round the vertex still
-                        // meets there. In the chart the vertex keeps the
-                        // curve's end: solved onto the vertex, it can stand
-                        // inside the face, where the triangulation joins it
-                        // across the face and takes the face off its surface
-                        // again.
-                        let chord = along.chord * edge_placement.scale_factor().abs();
-                        let corners: Vec<(Point, f64)> = model
+                        // meets there. In the chart the vertex stands at its
+                        // own foot on the surface, stepped or not: kept at the
+                        // curve's end, a vertex moved along the face (inward
+                        // on a top, toward the axis) would be drawn where it
+                        // is not, and the triangles beside it would turn over.
+                        // Where the foot folds the outline across an edge
+                        // meeting this one all but tangentially, the curve's
+                        // end stands instead (see `unfold_feet`).
+                        let corners: Vec<(Point, f64, bool)> = model
                             .ordered_children_of(&edge)?
                             .iter()
                             .filter_map(|v| {
                                 let data = model.node(v)?.data().as_vertex()?;
                                 let at = v.transform(model.datums()).ok()?.apply(data.point);
-                                Some((at, data.tolerance.get()))
+                                Some((
+                                    at,
+                                    data.tolerance.get(),
+                                    unstepped.contains(&v.node().index()),
+                                ))
                             })
                             .collect();
                         let reach = data.tolerance.get();
                         // The end last, so the start's index still holds.
                         let mut snapped = [false; 2];
+                        // The edge's length as drawn, the same for every
+                        // face along it.
+                        let length: f64 = edge_anchors
+                            .windows(2)
+                            .filter_map(|w| Some(w[0]?.distance(w[1]?)))
+                            .sum();
                         for i in [edge_anchors.len().saturating_sub(1), 0] {
                             let Some(Some(end)) = edge_anchors.get(i).copied() else {
                                 continue;
                             };
-                            let Some(&(at, within)) = corners
+                            let Some(&(at, within, unstep)) = corners
                                 .iter()
                                 .min_by(|a, b| a.0.distance(end).total_cmp(&b.0.distance(end)))
                             else {
@@ -245,28 +283,41 @@ pub(super) fn boundary_ring(
                                 continue;
                             }
                             let next = if i == 0 { 1 } else { i - 1 };
+                            let chord = along.chord * edge_placement.scale_factor().abs();
                             let mut stepped = false;
-                            if off > chord
+                            // A vertex moved along its edge's own line stands
+                            // off the end but not the curve: the step would
+                            // land on it and draw a side of no length.
+                            //
+                            // And a step a hundred-thousandth of the edge or
+                            // less is a step a face as wide as the edge reads
+                            // as no step in its chart (a full turn of a large
+                            // drum's side, where a millionth is a point): one
+                            // face would keep it and the other draw the
+                            // corner without it. The edge decides, so every
+                            // face along it draws the same.
+                            if !unstep
+                                && off > chord * LOOSE_SHARE
+                                && off > length * STEP_FLOOR
                                 && let (Some(&from), Some(&to)) =
                                     (parameters.get(i), parameters.get(next))
                                 && let Some(Some(inner)) = edge_anchors.get(next).copied()
                                 && inner.distance(end) > 2.0 * off
+                                && let t = from + (to - from) * off / inner.distance(end)
+                                && let Some(point) = geometry
+                                    .point_at(t, tol)
+                                    .ok()
+                                    .map(|p| edge_placement.apply(p))
+                                && point.distance(at) > 0.5 * off
                             {
-                                let t = from + (to - from) * off / inner.distance(end);
                                 let step = if i == 0 { 1 } else { i };
                                 parameters.insert(step, t);
-                                edge_anchors.insert(
-                                    step,
-                                    geometry
-                                        .point_at(t, tol)
-                                        .ok()
-                                        .map(|p| edge_placement.apply(p)),
-                                );
+                                edge_anchors.insert(step, Some(point));
                                 stepped = true;
                             }
                             let i = if i == 0 { 0 } else { edge_anchors.len() - 1 };
                             edge_anchors[i] = Some(at);
-                            snapped[usize::from(i != 0)] = !stepped;
+                            snapped[usize::from(i != 0)] = true;
                             stepped_ends[usize::from(i != 0)] = stepped;
                         }
                         if snapped[0] {
@@ -347,6 +398,35 @@ pub(super) fn boundary_ring(
                         uv.y - (a * gv - b * gu) / det,
                     );
                 }
+                // Beside a degenerate row (a cone's apex, a sphere's pole)
+                // the surface barely moves along it, and a step there runs
+                // the parameter any number of periods off. A periodic
+                // direction comes back on itself, so the copy nearest the
+                // start is the same point of the surface. Where the surface
+                // refuses the point, the solve has left it. A plane's window
+                // is only where its face was built, and a face merged from
+                // two keeps one's: the plane is asked, not its window.
+                {
+                    let ((ua, ub), (va, vb)) = geometry.domain();
+                    let periodic = [geometry.is_periodic_u(), geometry.is_periodic_v()];
+                    let near = |x: f64, from: f64, lo: f64, hi: f64, periodic: bool| {
+                        if periodic && hi > lo {
+                            x - ((x - from) / (hi - lo)).round() * (hi - lo)
+                        } else {
+                            x
+                        }
+                    };
+                    uv = Point2::new(
+                        near(uv.x, start.x, ua, ub, periodic[0]),
+                        near(uv.y, start.y, va, vb, periodic[1]),
+                    );
+                    if !uv.x.is_finite()
+                        || !uv.y.is_finite()
+                        || geometry.point_at(uv.x, uv.y, tol).is_err()
+                    {
+                        continue;
+                    }
+                }
                 // Short of the vertex, the point that came nearest it.
                 if !solved
                     && let Ok(p) = geometry.point_at(uv.x, uv.y, tol)
@@ -355,11 +435,17 @@ pub(super) fn boundary_ring(
                     solved = p.distance(target) < q.distance(target);
                 }
                 if solved && let Some(slot) = points.get_mut(i) {
+                    if stepped_ends[usize::from(i != 0)] {
+                        feet.push((i, *slot));
+                    }
                     *slot = uv;
                 }
             }
         }
         if edge.orientation() == Orientation::Reversed {
+            for (i, _) in &mut feet {
+                *i = points.len() - 1 - *i;
+            }
             points.reverse();
             edge_anchors.reverse();
             stepped_ends.reverse();
@@ -510,6 +596,10 @@ pub(super) fn boundary_ring(
                     p.x += shift.x;
                     p.y += shift.y;
                 }
+                for (_, p) in &mut feet {
+                    p.x += shift.x;
+                    p.y += shift.y;
+                }
             }
         }
         if seam.is_some()
@@ -563,10 +653,16 @@ pub(super) fn boundary_ring(
         } else {
             false
         };
-        if !ring.is_empty() && !points.is_empty() && !keep_gap {
+        let dropped = usize::from(!ring.is_empty() && !points.is_empty() && !keep_gap);
+        if dropped == 1 {
             points.remove(0);
             edge_anchors.remove(0);
         }
+        at_feet.extend(
+            feet.into_iter()
+                .filter(|&(i, _)| i >= dropped)
+                .map(|(i, end)| (ring.len() + i - dropped, end)),
+        );
         if ring.is_empty() {
             stepped_ring[0] = stepped_ends[0];
         }
@@ -611,11 +707,22 @@ pub(super) fn boundary_ring(
                 (Some(Some(a)), Some(Some(b))) => a.distance(*b) <= tol.confusion() * 1e5,
                 _ => false,
             };
-        // A vertex drawn one step past both the last edge's curve and the
-        // first's stands at each curve's end in the chart: two points for
-        // one vertex, closed as the walk closes between any two edges. Ends
-        // a whole period apart lift to one point and stay to be wound.
-        let stepped = stepped_ring == [true, true]
+        // A vertex drawn one step past the last edge's curve or the first's
+        // stands at that curve's end in the chart, and where the other edge
+        // reaches it unstepped, at its own foot on the surface: two points
+        // for one vertex, closed as the walk closes between any two edges.
+        // Ends a whole period apart stay to be wound: a rim closing on its
+        // own vertex a turn round, stepped at one end only, lifts its ends
+        // the step apart and is still the one rim, its first point the
+        // vertex the band is paired through.
+        let wound = model.geometry().surface(surface).is_some_and(|geometry| {
+            use ogeom_geom::Surface as _;
+            let ((ua, ub), (va, vb)) = geometry.domain();
+            (wraps_u && (first.x - last.x).abs() > (ub - ua) * 0.5)
+                || (wraps_v && (first.y - last.y).abs() > (vb - va) * 0.5)
+        });
+        let stepped = stepped_ring.contains(&true)
+            && !wound
             && match (anchors.first(), anchors.last()) {
                 (Some(Some(a)), Some(Some(b))) => a.distance(*b) <= tol.confusion(),
                 _ => false,
@@ -635,7 +742,55 @@ pub(super) fn boundary_ring(
             anchors.pop();
         }
     }
+    unfold_feet(&mut ring, &at_feet);
     Ok((ring, anchors, met, folds, ties))
+}
+
+/// Put back at its curve's end each stepped vertex whose foot folds the
+/// ring: a side to or from the foot crossing another side of the ring.
+///
+/// The foot stands within the vertex's offset of the curve's end, but where
+/// two edges meet all but tangentially a side a long way along the next
+/// edge turns by that offset across the first edge's own sides. The
+/// outline then encloses some of the face twice. At the curve's end the
+/// sides run along the edges' own curves, as they did before the step.
+///
+/// The test is in floating point. The face's triangles beside the vertex
+/// are checked once drawn, whatever this decides (`wound_against`), and a
+/// fold this misses is drawn again finer or refused there.
+fn unfold_feet(ring: &mut [Point2], at_feet: &[(usize, Point2)]) {
+    let n = ring.len();
+    if n < 4 {
+        return;
+    }
+    let turn = |o: Point2, a: Point2, b: Point2| {
+        (a.x - o.x).mul_add(b.y - o.y, -((a.y - o.y) * (b.x - o.x)))
+    };
+    // Whether `a b` and `p q` cross at a point inside both.
+    let cross = |a: Point2, b: Point2, p: Point2, q: Point2| {
+        let (d1, d2) = (turn(p, q, a), turn(p, q, b));
+        let (d3, d4) = (turn(a, b, p), turn(a, b, q));
+        d1 * d2 < 0.0 && d3 * d4 < 0.0
+    };
+    for &(i, end) in at_feet {
+        if i >= n {
+            continue;
+        }
+        let (before, after) = ((i + n - 1) % n, (i + 1) % n);
+        let folds = (0..n).any(|k| {
+            let (p, q) = (ring[k], ring[(k + 1) % n]);
+            [(before, i), (i, after)].iter().any(|&(a, b)| {
+                k != a
+                    && k != b
+                    && (k + 1) % n != a
+                    && (k + 1) % n != b
+                    && cross(ring[a], ring[b], p, q)
+            })
+        });
+        if folds {
+            ring[i] = end;
+        }
+    }
 }
 
 /// Close a ring that winds a periodic direction of its chart and found no

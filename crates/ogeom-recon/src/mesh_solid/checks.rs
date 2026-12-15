@@ -432,13 +432,14 @@ pub(super) fn crossed_seams(
     }
     let deflection = ogeom_mesh::Deflection::default();
     let fine = ogeom_mesh::Deflection::with_chord(deflection.chord * 1e-2)?;
-    let (drawn, chords) = ogeom_mesh::face_meshes_for(model, shape, deflection, Some(kept), tol)?;
+    let (drawn, _, agreement) =
+        ogeom_mesh::face_meshes_agreed_for(model, shape, deflection, Some(kept), tol)?;
     let faces: Vec<(usize, &Shape)> = built
         .iter()
         .enumerate()
         .filter_map(|(g, b)| b.as_ref().map(|f| (g, f)))
         .collect();
-    let meshes = own_meshes(model, &faces, drawn, &chords, deflection, tol);
+    let meshes = own_meshes(model, &faces, drawn, &agreement, deflection, tol);
     // The faces' points welded within the confusion distance: a shared
     // edge's points come from the same chords, and a seam's two columns
     // land a rounding apart.
@@ -1281,8 +1282,8 @@ pub(super) fn unmatched_faces(
     let deflection = ogeom_mesh::Deflection::default();
     // What the solid is drawn as decides: a crack between two faces' own
     // meshes that the drawing welds shut costs nothing.
-    let (drawn, chords, each) =
-        ogeom_mesh::triangulate_with_face_meshes(model, shape, deflection, Some(kept), tol)?;
+    let welded = ogeom_mesh::triangulate_with_faces(model, shape, deflection, Some(kept), tol)?;
+    let (drawn, agreement, each) = (welded.mesh, welded.agreement, welded.faces);
     if drawn.is_closed() {
         return Ok(Vec::new());
     }
@@ -1291,7 +1292,7 @@ pub(super) fn unmatched_faces(
         .enumerate()
         .filter_map(|(g, b)| b.as_ref().map(|f| (g, f)))
         .collect();
-    let meshes = own_meshes(model, &faces, each, &chords, deflection, tol);
+    let meshes = own_meshes(model, &faces, each, &agreement, deflection, tol);
     // The faces' points welded within the confusion distance: a shared
     // edge's points come from the same chords, but a seam drawn from either
     // side of a closed chart lands a rounding apart.

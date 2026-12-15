@@ -1,5 +1,6 @@
 //! One face drawn: its passes and verdicts, drums and cones between rims, surface folds.
 
+use super::boundary::LOOSE_SHARE;
 use super::*;
 
 /// [`triangulate_reporting_from`], through `kept` where there is one.
@@ -12,21 +13,26 @@ pub(super) fn reporting_kept(
     face: &Shape,
     deflection: Deflection,
     finer: Option<&EdgeChords>,
+    unstepped: &Unstepped,
     prepared: Option<Trimming>,
     kept: Option<&FaceMeshCache>,
     pass: Pass,
     tol: Tolerances,
 ) -> OgeomResult<(Triangulation, Verdict)> {
     let Some(kept) = kept else {
-        return triangulate_reporting_from(model, face, deflection, finer, prepared, pass, tol);
+        return triangulate_reporting_from(
+            model, face, deflection, finer, unstepped, prepared, pass, tol,
+        );
     };
-    let key = mesh_key(model, face, deflection, finer, pass, tol);
+    let key = mesh_key(model, face, deflection, finer, unstepped, pass, tol);
     if let Some(key) = &key
         && let Some(found) = kept.get(key)
     {
         return Ok(found);
     }
-    let found = triangulate_reporting_from(model, face, deflection, finer, prepared, pass, tol)?;
+    let found = triangulate_reporting_from(
+        model, face, deflection, finer, unstepped, prepared, pass, tol,
+    )?;
     if let Some(key) = key {
         kept.put(key, found.clone());
     }
@@ -34,13 +40,39 @@ pub(super) fn reporting_kept(
 }
 
 /// What one pass over a face found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Verdict {
     /// The boundary enclosed a region and it was drawn.
     Whole,
     /// The boundary crossed itself: what came back is fragments, or nothing.
     /// The edges want drawing finer.
     Short,
+    /// On its last pass, a triangle beside a loose vertex still turned
+    /// against the face, at this point: drawn again with the face's
+    /// vertices [`Unstepped`] where every face holding them can be, and
+    /// refused where not.
+    Turned(Point),
+}
+
+impl Verdict {
+    /// The refusal of a face whose triangles turned against it.
+    pub(super) fn refuse_turned(self) -> OgeomResult<()> {
+        match self {
+            Self::Turned(point) => Err(turned_against(point)),
+            Self::Whole | Self::Short => Ok(()),
+        }
+    }
+}
+
+/// The refusal of a face whose triangles turn against it at `point`.
+pub(super) fn turned_against(point: Point) -> ogeom_core::OgeomError {
+    ogeom_core::ogeom_err!(
+        NotDone,
+        "the face's triangles beside a loose vertex turn against its surface at ({}, {}, {})",
+        point.x,
+        point.y,
+        point.z
+    )
 }
 
 /// Whether a pass over a face is the last it gets.
@@ -57,17 +89,49 @@ pub(super) enum Pass {
 /// One face, with the finer edge chords the whole shape agreed on.
 ///
 /// `None` means this face is being meshed on its own and may work out its
-/// own: alone it has no neighbour to disagree with.
+/// own: alone it has no neighbour to disagree with. The vertices in
+/// `unstepped` are drawn without their edges' steps.
 pub(super) fn triangulate_with(
     model: &Model,
     face: &Shape,
     deflection: Deflection,
     finer: Option<&EdgeChords>,
+    unstepped: &Unstepped,
     kept: Option<&FaceMeshCache>,
     tol: Tolerances,
 ) -> OgeomResult<Triangulation> {
-    let (mesh, verdict) =
-        reporting_kept(model, face, deflection, finer, None, kept, Pass::Last, tol)?;
+    let (mut mesh, mut verdict) = reporting_kept(
+        model,
+        face,
+        deflection,
+        finer,
+        unstepped,
+        None,
+        kept,
+        Pass::Last,
+        tol,
+    )?;
+    // Alone, the face has no neighbour to draw its edges alike with, and
+    // drops every step of its own.
+    if finer.is_none() && matches!(verdict, Verdict::Turned(_)) {
+        let unstepped: Unstepped =
+            ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Vertex))?
+                .iter()
+                .map(|v| v.node().index())
+                .collect();
+        (mesh, verdict) = reporting_kept(
+            model,
+            face,
+            deflection,
+            None,
+            &unstepped,
+            None,
+            kept,
+            Pass::Last,
+            tol,
+        )?;
+    }
+    verdict.refuse_turned()?;
     if verdict == Verdict::Short && mesh.triangles.is_empty() {
         ogeom_bail!(
             NotDone,
@@ -133,7 +197,16 @@ pub(super) fn triangulate_reporting(
     finer: Option<&EdgeChords>,
     tol: Tolerances,
 ) -> OgeomResult<(Triangulation, Verdict)> {
-    triangulate_reporting_from(model, face, deflection, finer, None, Pass::Agreeing, tol)
+    triangulate_reporting_from(
+        model,
+        face,
+        deflection,
+        finer,
+        &Unstepped::default(),
+        None,
+        Pass::Agreeing,
+        tol,
+    )
 }
 
 /// A face's rings walked ahead of drawing, and the chord its edges want
@@ -307,11 +380,16 @@ pub(super) fn in_own_frame(model: &Model, face: &Shape, deflection: Deflection) 
 /// [`triangulate_reporting`] with the rings already walked, where the
 /// caller has them and none of the face's edges were told to draw finer
 /// since; the rings depend on nothing else.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pass's settings, each passed through once"
+)]
 fn triangulate_reporting_from(
     model: &Model,
     face: &Shape,
     deflection: Deflection,
     finer: Option<&EdgeChords>,
+    unstepped: &Unstepped,
     prepared: Option<Trimming>,
     pass: Pass,
     tol: Tolerances,
@@ -363,6 +441,7 @@ fn triangulate_reporting_from(
             surface,
             deflection,
             finer,
+            unstepped,
             false,
             tol,
         )?,
@@ -433,7 +512,8 @@ fn triangulate_reporting_from(
     let boundary: usize = drawn.iter().map(Vec::len).sum();
     let narrow = narrow_chord(surface, drawn, deflection, tol)
         .is_some_and(|want| !edges_already_at(model, face, finer, want));
-    let crossed = narrow || planar.crossed || planar.triangles.len() < planar.boundary_triangles;
+    let mut crossed =
+        narrow || planar.crossed || planar.triangles.len() < planar.boundary_triangles;
     ogeom_core::diag!(
         Channel::Mesh,
         "SHORT {} triangles against {boundary} boundary points in {} rings: crossed {crossed} (boundary pass {})",
@@ -468,11 +548,16 @@ fn triangulate_reporting_from(
     // The vertices where the surface has no normal of its own: a cone's
     // apex, a sphere's pole, a patch's collapsed side.
     let mut degenerate = Vec::with_capacity(planar.parameters.len());
+    // The nodes drawn from their edges' points: a vertex is one of these.
+    let mut on_outline: Vec<usize> = Vec::new();
     for (u, v) in planar.parameters {
         // Anchors are already in world coordinates (their edges' own
         // placements applied), where surface lifts still need the face's.
         let point = match anchored.get(&(u.to_bits(), v.to_bits())) {
-            Some(anchor) => *anchor,
+            Some(anchor) => {
+                on_outline.push(mesh.positions.len());
+                *anchor
+            }
             None => placement.apply(surface.point_at(u, v, tol)?),
         };
         let exact = surface.normal_at(u, v, tol).ok().map(|n| n.vector());
@@ -498,16 +583,47 @@ fn triangulate_reporting_from(
         .into_iter()
         .map(|t| if flip { [t[0], t[2], t[1]] } else { t })
         .collect();
+    let corners = ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Vertex))?
+        .iter()
+        .filter_map(|v| {
+            let data = model.node(v)?.data().as_vertex()?;
+            let at = v.transform(model.datums()).ok()?.apply(data.point);
+            Some((at, data.tolerance.get()))
+        })
+        .collect::<Vec<_>>();
+    let loose = confine_loose_nodes(
+        &mut mesh,
+        (&corners, &on_outline),
+        &mut parameters,
+        &mut degenerate,
+        (
+            surface,
+            &placement,
+            deflection.chord * placement.scale_factor().abs() * LOOSE_SHARE,
+        ),
+        reversed,
+        tol,
+    )?;
+    let against = wound_against(
+        &mesh,
+        &parameters,
+        &loose,
+        (surface, &placement),
+        (reversed, flip),
+        tol,
+    );
+    // A triangle beside a loose vertex turned against the face is a
+    // failure of the face's drawing: drawn again with its edges finer, and
+    // refused where its last pass still turns one.
+    let mut turned = None;
+    if let Some(at) = against {
+        if pass == Pass::Last {
+            turned = Some(placement.apply(surface.point_at(at.0, at.1, tol)?));
+        } else {
+            crossed = true;
+        }
+    }
     if !matches!(surface.kind(), ogeom_geom::SurfaceKind::Plane) {
-        let corners =
-            ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Vertex))?
-                .iter()
-                .filter_map(|v| {
-                    let data = model.node(v)?.data().as_vertex()?;
-                    let at = v.transform(model.datums()).ok()?.apply(data.point);
-                    Some((at, data.tolerance.get()))
-                })
-                .collect::<Vec<_>>();
         open_edge_ears(&mut mesh, &parameters, &corners, tol);
     }
     split_flat_triangles(&mut mesh, tol);
@@ -566,10 +682,10 @@ fn triangulate_reporting_from(
     }
     Ok((
         mesh,
-        if crossed {
-            Verdict::Short
-        } else {
-            Verdict::Whole
+        match turned {
+            Some(at) => Verdict::Turned(at),
+            None if crossed => Verdict::Short,
+            None => Verdict::Whole,
         },
     ))
 }
@@ -581,6 +697,277 @@ const FOLD_SINE: f64 = 1e-6;
 /// How much shorter than the other a tangent at a fold may be: shorter,
 /// the side collapses to a point, a pole or an apex, which is not a fold.
 const FOLD_TANGENTS: f64 = 1e-6;
+
+/// A point of a triangle's outline as [`confine_loose_nodes`] splits it:
+/// the mesh node, the triangle's sides it lies on (a corner on two), and,
+/// for a split point, the corner it was split beside.
+#[derive(Clone, Copy)]
+struct Rim {
+    at: u32,
+    sides: [Option<(u32, u32)>; 2],
+    owner: Option<u32>,
+}
+
+/// Splits each side from a node at one of the face's `corners` (among the
+/// nodes `on_outline`) that stands off the surface, a loose vertex the
+/// face's outline is drawn through, where it leaves the node's own offset
+/// behind, at a point on the surface: only the triangles beside the node
+/// then leave the face.
+///
+/// A loose vertex may stand off a face by up to its tolerance, and every
+/// face round it is drawn through it so that they meet there. Joined across
+/// the face to points on the surface, it tilts every triangle it is a
+/// corner of. Only sides inside the face are split, used by two of its
+/// triangles: a side along the outline is the edge's, which every face
+/// along it draws alike, and splitting it would open the weld.
+fn confine_loose_nodes(
+    mesh: &mut Triangulation,
+    (corners, on_outline): (&[(Point, f64)], &[usize]),
+    parameters: &mut Vec<(f64, f64)>,
+    degenerate: &mut Vec<bool>,
+    (surface, placement, floor): (&SurfaceGeometry, &ogeom_math::Transform, f64),
+    reversed: bool,
+    tol: Tolerances,
+) -> OgeomResult<Vec<bool>> {
+    // How far each node stands off the surface at its own chart point.
+    let mut off = vec![0.0_f64; mesh.positions.len()];
+    let mut any = false;
+    // The corners by cell of a grid as fine as the confusion distance: a
+    // node is looked up among the few in its cell and those beside it, not
+    // against every corner of a face with many holes.
+    let cell = tol.confusion() * 2.0;
+    let key = |p: Point| {
+        [p.x, p.y, p.z].map(|c| {
+            #[allow(clippy::cast_possible_truncation, reason = "a grid cell's index")]
+            let k = (c / cell).floor() as i64;
+            k
+        })
+    };
+    let mut grid: ogeom_core::FastMap<[i64; 3], Vec<Point>> = ogeom_core::FastMap::default();
+    for &(p, _) in corners {
+        grid.entry(key(p)).or_default().push(p);
+    }
+    let at_corner = |at: Point| {
+        let [x, y, z] = key(at);
+        (-1..=1).any(|dx| {
+            (-1..=1).any(|dy| {
+                (-1..=1).any(|dz| {
+                    grid.get(&[x + dx, y + dy, z + dz])
+                        .is_some_and(|ps| ps.iter().any(|p| p.distance(at) <= tol.confusion()))
+                })
+            })
+        })
+    };
+    for &i in on_outline {
+        let (u, v) = parameters[i];
+        let at = mesh.positions[i];
+        if degenerate[i] || !at_corner(at) {
+            continue;
+        }
+        let on = placement.apply(surface.point_at(u, v, tol)?);
+        off[i] = on.distance(mesh.positions[i]);
+        if off[i] <= floor.max(tol.confusion()) {
+            off[i] = 0.0;
+        }
+        any |= off[i] > 0.0;
+    }
+    if !any {
+        return Ok(Vec::new());
+    }
+    let mut uses: ogeom_core::FastMap<(u32, u32), u32> = ogeom_core::FastMap::default();
+    for t in &mesh.triangles {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    // Each side inside the face is split once beside each end that stands
+    // off, at the distance that end stands off, so the two triangles beside
+    // it split it alike: decided per triangle, one could split a side its
+    // neighbour keeps whole and leave a point on the other's side, a crack
+    // inside the face. A side between two such ends is split beside both:
+    // split beside one alone, the other still joins the far split across
+    // the face and tilts it. Each split stands within less than half the
+    // side from its own end, so the two never pass each other.
+    let mut splits: ogeom_core::FastMap<(u32, u32), Vec<(u32, u32)>> =
+        ogeom_core::FastMap::default();
+    let mut sides: Vec<(u32, u32)> = uses
+        .iter()
+        .filter(|&(_, &n)| n == 2)
+        .map(|(&key, _)| key)
+        .filter(|&(a, b)| off[a as usize] > 0.0 || off[b as usize] > 0.0)
+        .collect();
+    sides.sort_unstable();
+    for key in sides {
+        for (node, far) in [key, (key.1, key.0)] {
+            let reach = off[node as usize];
+            if reach <= 0.0 {
+                continue;
+            }
+            let (from, to) = (parameters[node as usize], parameters[far as usize]);
+            let foot = placement.apply(surface.point_at(from.0, from.1, tol)?);
+            let length = foot.distance(mesh.positions[far as usize]);
+            if length <= 2.0 * reach {
+                continue;
+            }
+            let share = reach / length;
+            let (u, v) = (
+                (to.0 - from.0).mul_add(share, from.0),
+                (to.1 - from.1).mul_add(share, from.1),
+            );
+            let normal = surface
+                .normal_at(u, v, tol)
+                .ok()
+                .map(|n| n.vector())
+                .or_else(|| limit_normal(surface, u, v, tol))
+                .map_or(Vector::ZERO, |n| placement.apply_vector(n));
+            let Ok(at) = u32::try_from(mesh.positions.len()) else {
+                ogeom_bail!(
+                    Construction,
+                    "a face mesh with more points than it can index"
+                );
+            };
+            mesh.positions
+                .push(placement.apply(surface.point_at(u, v, tol)?));
+            mesh.normals.push(if reversed { -normal } else { normal });
+            parameters.push((u, v));
+            degenerate.push(false);
+            splits.entry(key).or_default().push((node, at));
+        }
+    }
+    let mut loose: Vec<bool> = off.iter().map(|&o| o > 0.0).collect();
+    loose.resize(mesh.positions.len(), true);
+    if splits.is_empty() {
+        return Ok(loose);
+    }
+    let mut triangles = Vec::with_capacity(mesh.triangles.len() + 3 * splits.len());
+    for t in std::mem::take(&mut mesh.triangles) {
+        // The triangle's outline, each split side's points between its
+        // ends in order along it; each point with the sides of `t` it lies
+        // on (a corner on two) and, for a split, the corner it belongs to.
+        let side = |k: usize| {
+            let (a, b) = (t[k % 3], t[(k + 1) % 3]);
+            (a.min(b), a.max(b))
+        };
+        let mut ring: Vec<Rim> = Vec::with_capacity(9);
+        for (k, &a) in t.iter().enumerate() {
+            ring.push(Rim {
+                at: a,
+                sides: [Some(side(k + 2)), Some(side(k))],
+                owner: None,
+            });
+            if let Some(points) = splits.get(&side(k)) {
+                let mut points = points.clone();
+                points.sort_by_key(|&(node, _)| node != a);
+                for (node, p) in points {
+                    ring.push(Rim {
+                        at: p,
+                        sides: [Some(side(k)), None],
+                        owner: Some(node),
+                    });
+                }
+            }
+        }
+        if ring.len() == 3 {
+            triangles.push(t);
+            continue;
+        }
+        // A corner between two points split beside it is cut off on its
+        // own, so a corner that stands off joins only the points beside it.
+        let mut left: Vec<Rim> = Vec::with_capacity(9);
+        let n = ring.len();
+        for i in 0..n {
+            let (prev, here, next) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+            if here.owner.is_none() && prev.owner == Some(here.at) && next.owner == Some(here.at) {
+                triangles.push([prev.at, here.at, next.at]);
+            } else {
+                left.push(here);
+            }
+        }
+        // What is left lies in order on the outline of `t`, so it is convex
+        // in the chart, and a fan from any of its points covers it. A fan
+        // triangle whose three points lie on one side of `t` has no area
+        // and leaves a point of that side inside another triangle's side:
+        // the apex is the first point no fan triangle of which does that.
+        let on_one_side = |p: &Rim, q: &Rim, r: &Rim| {
+            p.sides
+                .iter()
+                .flatten()
+                .any(|s| q.sides.contains(&Some(*s)) && r.sides.contains(&Some(*s)))
+        };
+        let m = left.len();
+        let apex = (0..m)
+            .find(|&a| {
+                (1..m.saturating_sub(1)).all(|w| {
+                    let (p, q, r) = (left[a], left[(a + w) % m], left[(a + w + 1) % m]);
+                    !on_one_side(&p, &q, &r)
+                })
+            })
+            .or_else(|| left.iter().position(|p| p.owner.is_some()));
+        let Some(apex) = apex else {
+            triangles.push(t);
+            continue;
+        };
+        left.rotate_left(apex);
+        for w in 1..m.saturating_sub(1) {
+            triangles.push([left[0].at, left[w].at, left[w + 1].at]);
+        }
+    }
+    mesh.triangles = triangles;
+    Ok(loose)
+}
+
+/// The chart point of the first triangle beside a node marked `loose`
+/// that is wound against the face, or has no area: in the chart by the
+/// exact sign of its corners' turn, and in space against the face's normal
+/// at its middle.
+///
+/// Feet, steps and splits beside a loose vertex are placed by rules that
+/// keep the outline and the triangles beside it the right way round in
+/// every case met so far; this is what says they did.
+fn wound_against(
+    mesh: &Triangulation,
+    parameters: &[(f64, f64)],
+    loose: &[bool],
+    (surface, placement): (&SurfaceGeometry, &ogeom_math::Transform),
+    (reversed, flip): (bool, bool),
+    tol: Tolerances,
+) -> Option<(f64, f64)> {
+    use ogeom_core::{Exact, Predicates as _, Sign};
+    if loose.is_empty() {
+        return None;
+    }
+    let want = if flip { Sign::Negative } else { Sign::Positive };
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(|i| i as usize);
+        if ![a, b, c]
+            .iter()
+            .any(|&i| loose.get(i).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        let (ua, ub, uc) = (parameters[a], parameters[b], parameters[c]);
+        let middle = ((ua.0 + ub.0 + uc.0) / 3.0, (ua.1 + ub.1 + uc.1) / 3.0);
+        if Exact::orient2d([ua.0, ua.1], [ub.0, ub.1], [uc.0, uc.1]) != want {
+            return Some(middle);
+        }
+        let (pa, pb, pc) = (mesh.positions[a], mesh.positions[b], mesh.positions[c]);
+        let Some(normal) = surface
+            .normal_at(middle.0, middle.1, tol)
+            .ok()
+            .map(|n| n.vector())
+            .or_else(|| limit_normal(surface, middle.0, middle.1, tol))
+        else {
+            continue;
+        };
+        let normal = placement.apply_vector(normal);
+        let normal = if reversed { -normal } else { normal };
+        if (pb - pa).cross(pc - pa).dot(normal) <= 0.0 {
+            return Some(middle);
+        }
+    }
+    None
+}
 
 /// Where the surface under `mesh` folds, if a triangle of it is wound
 /// against the surface there.
