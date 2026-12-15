@@ -30,6 +30,10 @@
 //!   they bound the column; the column must not run into the rest of the
 //!   solid. Any other neighbour passed whole or in part is refused.
 //!
+//! Faces moved by different amounts (into and out of the solid at once,
+//! or two beside each other) move one amount at a time, and stand only
+//! where every order of the amounts gives the one solid.
+//!
 //! A face moves through empty space or through material, never from one
 //! into the other. Moved out, its slab must not overlap the solid. Moved
 //! in, no face of the solid strictly inside the slab may face against the
@@ -85,13 +89,6 @@ pub(crate) fn moved_past(
     let Some(first) = moved.first().map(|m| m.d) else {
         return Err(refused);
     };
-    if moved.iter().any(|m| m.d.signum() != first.signum()) {
-        ogeom_bail!(
-            Construction,
-            "faces moved past their neighbours both into and out of the \
-             solid at once are not built"
-        );
-    }
     if !reaches_a_neighbour(model, &faces, &moved, tol)? {
         return Err(refused);
     }
@@ -101,6 +98,13 @@ pub(crate) fn moved_past(
             "a solid with an inner void is not swept past its faces' \
              neighbours"
         );
+    }
+    let groups = amounts(&moved, tol)?;
+    if groups.len() > 1
+        && (moved.iter().any(|m| m.d.signum() != first.signum())
+            || unequal_neighbours(model, &faces, &moved, &groups)?)
+    {
+        return in_turn(model, solid, &faces, &moved, &groups, tol);
     }
     let mut columned = false;
     let solids = match prisms(model, &faces, &moved, tol)? {
@@ -182,6 +186,536 @@ pub(crate) fn moved_past(
         .only_for(|s| ours.contains(&s.node()) && !gone.contains(&s.node()));
     let history = traced(model, &slabs, &through, &result.shape, history)?;
     Ok(Built::new(result.shape, history))
+}
+
+/// Whether two moved faces sharing an edge are in different `groups`.
+fn unequal_neighbours(
+    model: &Model,
+    faces: &[Shape],
+    moved: &[Move],
+    groups: &[(f64, Vec<Shape>)],
+) -> OgeomResult<bool> {
+    let group_of = |face: &Shape| {
+        groups
+            .iter()
+            .position(|(_, list)| list.iter().any(|f| f.node() == face.node()))
+    };
+    for m in moved {
+        for n in neighbours(model, faces, &m.face)? {
+            if let Some(other) = group_of(&n)
+                && Some(other) != group_of(&m.face)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The moved faces grouped by amount, each group's amount the middle of
+/// its members', in increasing order. Amounts within the confusion
+/// distance of the next are one group; a group whose amounts spread
+/// further, or two groups within twice the confusion distance, are
+/// refused: the faces cannot be told to move alike or apart.
+fn amounts(moved: &[Move], tol: Tolerances) -> OgeomResult<Vec<(f64, Vec<Shape>)>> {
+    let mut sorted: Vec<&Move> = moved.iter().collect();
+    sorted.sort_by(|a, b| a.d.total_cmp(&b.d));
+    let mut runs: Vec<Vec<&Move>> = Vec::new();
+    for m in sorted {
+        match runs.last_mut() {
+            Some(run) if m.d - run[run.len() - 1].d <= tol.confusion() => run.push(m),
+            _ => runs.push(vec![m]),
+        }
+    }
+    let close = || -> OgeomResult<Vec<(f64, Vec<Shape>)>> {
+        ogeom_bail!(
+            Construction,
+            "faces moved past their neighbours by amounts within twice the \
+             confusion distance of each other cannot be told to move alike or \
+             apart"
+        )
+    };
+    let mut out: Vec<(f64, Vec<Shape>)> = Vec::new();
+    for run in &runs {
+        let (low, high) = (run[0].d, run[run.len() - 1].d);
+        if high - low > tol.confusion() {
+            return close();
+        }
+        if let Some((last, _)) = out.last()
+            && low - last <= 2.0 * tol.confusion()
+        {
+            return close();
+        }
+        out.push((
+            f64::midpoint(low, high),
+            run.iter().map(|m| m.face.clone()).collect(),
+        ));
+    }
+    Ok(out)
+}
+
+/// The most different amounts [`in_turn`] moves faces by: every order of
+/// them is built, 6 for 3 amounts and 24 for 4.
+const MOST_AMOUNTS: usize = 3;
+
+/// Faces moved by several amounts (into and out of the solid at once, or
+/// two beside each other by different amounts), built one amount at a
+/// time: each turn offsets the faces of one amount, as they stand after
+/// the turns before, as one exact offset. A face an earlier turn took
+/// away has nothing left to move.
+///
+/// What is checked, and so what the result stands for. Each order is an
+/// exact run of one-amount offsets. Where no turn makes a face appear,
+/// vanish or split, every face keeps its neighbours, its edges' lines move
+/// with their planes, and offsets of planes with fixed neighbours commute:
+/// every order is then the move of all faces at once. Where faces appear,
+/// vanish or split, no such equality is claimed. The contract is only that
+/// every order gives the same solid, face by face, and that every face no
+/// order keeps is proved gone in closed form: its own plane and its
+/// neighbours', moved as asked, leave it no area. The checks:
+///
+/// - every face of the solid is planar;
+/// - every order builds;
+/// - every order gives the same faces: on the same planes, facing the same
+///   way, with the same edges, to within the confusion distance;
+/// - every face of the result lies on a plane of an unmoved face or on the
+///   plane a moved face asked for, and every image of a moved face lies on
+///   its asked plane, facing the same way;
+/// - every face of the solid, moved or not, that the result does not keep
+///   is proved gone by its planes ([`proved_gone`]).
+///
+/// Anything else is refused by name.
+fn in_turn(
+    model: &mut Model,
+    solid: &Shape,
+    faces: &[Shape],
+    moved: &[Move],
+    groups: &[(f64, Vec<Shape>)],
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if groups.len() > MOST_AMOUNTS {
+        ogeom_bail!(
+            Construction,
+            "faces moved past their neighbours by more than {MOST_AMOUNTS} \
+             different amounts are not built"
+        );
+    }
+    let mut planes: Vec<(Point, Vector)> = Vec::new();
+    for face in faces {
+        if !matches!(surface_of(model, face), Some(SurfaceGeometry::Plane(_))) {
+            ogeom_bail!(
+                Construction,
+                "faces moved past their neighbours by different amounts are \
+                 built only on a solid whose every face is planar"
+            );
+        }
+        if !moved.iter().any(|m| m.face.node() == face.node()) {
+            planes.push(face_normal(model, face, tol)?);
+        }
+    }
+    for m in moved {
+        planes.push((m.at + m.normal * m.d, m.normal));
+    }
+    let mut built: Vec<Built> = Vec::new();
+    let mut failed: Option<OgeomError> = None;
+    for order in orders(groups.len()) {
+        match turns(model, solid, groups, &order, tol) {
+            Ok(b) => built.push(b),
+            Err(e @ OgeomError::Construction(_)) => {
+                failed.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(e) = failed {
+        if built.is_empty() {
+            ogeom_bail!(
+                Construction,
+                "faces moved past their neighbours by different amounts, \
+                 one amount at a time, build in no order: {e}"
+            );
+        }
+        ogeom_bail!(
+            Construction,
+            "faces moved past their neighbours by different amounts cannot \
+             be built in every order, one amount at a time: {e}"
+        );
+    }
+    let mut outlines = Vec::new();
+    for b in &built {
+        outlines.push(outlines_of(model, &b.shape, tol)?);
+    }
+    if outlines[1..].iter().any(|o| !alike(&outlines[0], o, tol)) {
+        return depends();
+    }
+    // Every order gives the same faces. The first built is returned, with
+    // its history: which faces another order would record as moved, split
+    // or deleted may differ, but not the faces left.
+    let Some(built) = built.into_iter().next() else {
+        ogeom_bail!(Construction, "faces moved in turn built nothing");
+    };
+    on_asked_planes(model, &built, &planes, moved, tol)?;
+    for face in faces {
+        if images_of(model, &built, face)?.is_empty()
+            && !proved_gone(model, faces, face, moved, tol)?
+        {
+            ogeom_bail!(
+                Construction,
+                "faces moved past their neighbours by different amounts leave \
+                 a face that vanishes in every order, and the planes it is \
+                 bounded by do not prove it gone"
+            );
+        }
+    }
+    Ok(built)
+}
+
+/// The refusal of results that differ between orders.
+fn depends() -> OgeomResult<Built> {
+    ogeom_bail!(
+        Construction,
+        "faces moved past their neighbours by different amounts give \
+         different faces in different orders: the solid depends on the order \
+         they move in"
+    )
+}
+
+/// The faces `face` became in `built`.
+fn images_of(model: &Model, built: &Built, face: &Shape) -> OgeomResult<Vec<Shape>> {
+    let present: FastSet<TShapeId> = explore_unique(model, &built.shape, ShapeType::Face)?
+        .iter()
+        .map(Shape::node)
+        .collect();
+    Ok(built
+        .history
+        .trace(face)
+        .iter()
+        .filter(|f| present.contains(&f.node()))
+        .cloned()
+        .collect())
+}
+
+/// Refuse a result with a face off every plane in `planes` (unmoved faces'
+/// planes and moved faces' asked-for ones), or an image of a moved face
+/// off its own asked-for plane or facing the other way.
+fn on_asked_planes(
+    model: &Model,
+    built: &Built,
+    planes: &[(Point, Vector)],
+    moved: &[Move],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let on = |p: Point, n: Vector, plane: &(Point, Vector)| {
+        n.cross(plane.1).magnitude() <= tol.angular()
+            && (p - plane.0).dot(plane.1).abs() <= tol.confusion()
+    };
+    for face in explore_unique(model, &built.shape, ShapeType::Face)? {
+        let (p, n) = face_normal(model, &face, tol)?;
+        if !planes.iter().any(|plane| on(p, n, plane)) {
+            ogeom_bail!(
+                Construction,
+                "faces moved past their neighbours by different amounts leave \
+                 a face on a plane no face stands on or was moved to"
+            );
+        }
+    }
+    for m in moved {
+        let asked = (m.at + m.normal * m.d, m.normal);
+        for image in images_of(model, built, &m.face)? {
+            let (p, n) = face_normal(model, &image, tol)?;
+            if !on(p, n, &asked) || n.dot(m.normal) <= 0.0 {
+                ogeom_bail!(
+                    Construction,
+                    "faces moved past their neighbours by different amounts \
+                     leave a moved face off the plane it was moved to"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `edge` runs along a straight line.
+fn is_line(model: &Model, edge: &Shape) -> bool {
+    let Some(ogeom_topo::EdgeRepr::Curve3d { curve, .. }) = model
+        .node(edge)
+        .and_then(|n| n.data().as_edge())
+        .and_then(|d| d.curve3d())
+    else {
+        return false;
+    };
+    let mut curve = model.geometry().curve(*curve);
+    while let Some(ogeom_geom::Curve::Trimmed(t)) = curve {
+        curve = Some(t.basis());
+    }
+    matches!(curve, Some(ogeom_geom::Curve::Line(_)))
+}
+
+/// A planar face of a result as the orders are compared by: its outward
+/// normal, its plane's offset along it, and its edges' ends.
+struct Outline {
+    normal: Vector,
+    offset: f64,
+    edges: Vec<(Point, Point)>,
+}
+
+/// The outlines of `shape`'s faces; refused where a face is not planar or
+/// an edge is not a segment between two vertices.
+fn outlines_of(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<Outline>> {
+    let point = |v: &Shape| -> OgeomResult<Point> {
+        let Some(data) = model.node(v).and_then(|x| x.data().as_vertex()) else {
+            ogeom_bail!(Construction, "vertex node holds no vertex data");
+        };
+        Ok(v.transform(model.datums())?.apply(data.point))
+    };
+    let mut out = Vec::new();
+    for face in explore_unique(model, shape, ShapeType::Face)? {
+        if !matches!(surface_of(model, &face), Some(SurfaceGeometry::Plane(_))) {
+            ogeom_bail!(
+                Construction,
+                "faces moved past their neighbours by different amounts leave \
+                 a face that is not planar"
+            );
+        }
+        let (p, normal) = face_normal(model, &face, tol)?;
+        let mut edges = Vec::new();
+        for e in explore_unique(model, &face, ShapeType::Edge)? {
+            let ends = explore_unique(model, &e, ShapeType::Vertex)?;
+            let ([a, b], true) = (&ends[..], is_line(model, &e)) else {
+                ogeom_bail!(
+                    Construction,
+                    "faces moved past their neighbours by different amounts \
+                     leave an edge that is not a segment to compare"
+                );
+            };
+            edges.push((point(a)?, point(b)?));
+        }
+        out.push(Outline {
+            normal,
+            offset: normal.dot(p - Point::ORIGIN),
+            edges,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether two results have the same faces: each face of one matched to
+/// its own face of the other, facing the same way on the same plane, with
+/// the same edges end for end, all to within the confusion distance. The
+/// normals are compared to the angular tolerance, far tighter than the
+/// confusion distance over a face: it can refuse faces that are alike,
+/// never pass faces that differ.
+fn alike(one: &[Outline], other: &[Outline], tol: Tolerances) -> bool {
+    let near = |p: Point, q: Point| (p - q).magnitude() <= tol.confusion();
+    let same_edges = |a: &[(Point, Point)], b: &[(Point, Point)]| {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut used = vec![false; b.len()];
+        a.iter().all(|&(p, q)| {
+            let found = b.iter().enumerate().position(|(i, &(r, s))| {
+                !used[i] && ((near(p, r) && near(q, s)) || (near(p, s) && near(q, r)))
+            });
+            found.is_some_and(|i| {
+                used[i] = true;
+                true
+            })
+        })
+    };
+    if one.len() != other.len() {
+        return false;
+    }
+    let mut used = vec![false; other.len()];
+    one.iter().all(|f| {
+        let found = other.iter().enumerate().position(|(i, g)| {
+            !used[i]
+                && (f.normal - g.normal).magnitude() <= tol.angular()
+                && (f.offset - g.offset).abs() <= tol.confusion()
+                && same_edges(&f.edges, &g.edges)
+        });
+        found.is_some_and(|i| {
+            used[i] = true;
+            true
+        })
+    })
+}
+
+/// Whether `face`, planar and convex, has nothing left once its own plane
+/// and its neighbours' stand where the move asks (each moved face's plane
+/// shifted by its amount, the others where they are).
+///
+/// A convex face is the part of its plane on the inner side of each
+/// neighbour's plane, read from its own corners. The planes move parallel
+/// to themselves, so the region they cut out stays bounded; if it is not
+/// empty it is the hull of its corners, each where two of the neighbours'
+/// planes meet the face's, inside every other. No such corner, or corners
+/// all on one line, prove the face gone (no area left) at the asked
+/// planes. Anything else, including a face with a hole or a corner not on
+/// the inner side of its neighbours (a face that is not convex), is not
+/// proved.
+fn proved_gone(
+    model: &Model,
+    faces: &[Shape],
+    face: &Shape,
+    moved: &[Move],
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    if !matches!(surface_of(model, face), Some(SurfaceGeometry::Plane(_)))
+        || explore_unique(model, face, ShapeType::Wire)?.len() != 1
+    {
+        return Ok(false);
+    }
+    let asked = |model: &Model, f: &Shape| -> OgeomResult<(Point, Point, Vector)> {
+        let (p, n) = face_normal(model, f, tol)?;
+        let shift = moved
+            .iter()
+            .find(|m| m.face.node() == f.node())
+            .map_or(0.0, |m| m.d);
+        Ok((p, p + n * shift, n))
+    };
+    let mut corners = Vec::new();
+    for v in explore_unique(model, face, ShapeType::Vertex)? {
+        let Some(data) = model.node(&v).and_then(|x| x.data().as_vertex()) else {
+            ogeom_bail!(Construction, "vertex node holds no vertex data");
+        };
+        corners.push(v.transform(model.datums())?.apply(data.point));
+    }
+    let Ok(count) = u32::try_from(corners.len()) else {
+        return Ok(false);
+    };
+    if count < 3 {
+        return Ok(false);
+    }
+    let centre = corners.iter().fold(Point::ORIGIN, |c, p| {
+        c + (*p - Point::ORIGIN) / f64::from(count)
+    });
+    // Each neighbour's plane as it will stand, signed so the face's inner
+    // side reads positive.
+    let mut sides: Vec<(Point, Vector)> = Vec::new();
+    for n in neighbours(model, faces, face)? {
+        if !matches!(surface_of(model, &n), Some(SurfaceGeometry::Plane(_))) {
+            return Ok(false);
+        }
+        let (was, at, normal) = asked(model, &n)?;
+        let inner = (centre - was).dot(normal);
+        if inner.abs() <= tol.confusion() {
+            return Ok(false);
+        }
+        let normal = normal * inner.signum();
+        if corners
+            .iter()
+            .any(|c| (*c - was).dot(normal) < -tol.confusion())
+        {
+            return Ok(false);
+        }
+        sides.push((at, normal));
+    }
+    let (_, own_at, own) = asked(model, face)?;
+    let mut met = false;
+    let mut inside: Vec<Point> = Vec::new();
+    for i in 0..sides.len() {
+        for j in i + 1..sides.len() {
+            let rows = [own, sides[i].1, sides[j].1];
+            let rhs = [
+                own.dot(own_at - Point::ORIGIN),
+                sides[i].1.dot(sides[i].0 - Point::ORIGIN),
+                sides[j].1.dot(sides[j].0 - Point::ORIGIN),
+            ];
+            let det = rows[0].dot(rows[1].cross(rows[2]));
+            if det.abs() <= tol.angular() {
+                continue;
+            }
+            let x = (rows[1].cross(rows[2]) * rhs[0]
+                + rows[2].cross(rows[0]) * rhs[1]
+                + rows[0].cross(rows[1]) * rhs[2])
+                / det;
+            met = true;
+            let p = Point::ORIGIN + x;
+            if sides
+                .iter()
+                .all(|(at, n)| (p - *at).dot(*n) >= -tol.confusion())
+            {
+                inside.push(p);
+            }
+        }
+    }
+    // The region left is the hull of the corners inside every side: gone
+    // where there are none, or where they all lie on one line (no area
+    // left, a face pushed to meet the neighbour across it).
+    let mut far = (0.0, 0, 0);
+    for (i, a) in inside.iter().enumerate() {
+        for (j, b) in inside.iter().enumerate() {
+            let d = (*b - *a).magnitude();
+            if d > far.0 {
+                far = (d, i, j);
+            }
+        }
+    }
+    if far.0 <= tol.confusion() {
+        return Ok(met);
+    }
+    let (a, b) = (inside[far.1], inside[far.2]);
+    let line = (b - a) / far.0;
+    Ok(inside.iter().all(|p| {
+        let q = *p - a;
+        (q - line * q.dot(line)).magnitude() <= tol.confusion()
+    }))
+}
+
+/// Every order of `n` things.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for rest in orders(n - 1) {
+        for at in 0..=rest.len() {
+            let mut order = rest.clone();
+            order.insert(at, n - 1);
+            out.push(order);
+        }
+    }
+    out
+}
+
+/// `solid` with each group's faces offset by its amount, one group at a
+/// time in `order`.
+fn turns(
+    model: &mut Model,
+    solid: &Shape,
+    groups: &[(f64, Vec<Shape>)],
+    order: &[usize],
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let mut current = solid.clone();
+    let mut images: Vec<Vec<Shape>> = groups.iter().map(|(_, f)| f.clone()).collect();
+    let mut steps: Vec<ogeom_algo::History> = Vec::new();
+    for &g in order {
+        if images[g].is_empty() {
+            continue;
+        }
+        let step = crate::shape::offset_faces(model, &current, &images[g], groups[g].0, tol)?;
+        let present: FastSet<TShapeId> = explore_unique(model, &step.shape, ShapeType::Face)?
+            .iter()
+            .map(Shape::node)
+            .collect();
+        for list in &mut images {
+            let mut next: Vec<Shape> = Vec::new();
+            for f in list.iter() {
+                for image in step.history.trace(f) {
+                    if present.contains(&image.node())
+                        && !next.iter().any(|n| n.node() == image.node())
+                    {
+                        next.push(image.clone());
+                    }
+                }
+            }
+            *list = next;
+        }
+        current = step.shape;
+        steps.push(step.history);
+    }
+    Ok(Built::new(current, ogeom_algo::History::chain(&steps)))
 }
 
 /// Refuse slabs that take a face from empty space into material. Moved
@@ -665,4 +1199,51 @@ pub(crate) fn holds(model: &Model, face: &Shape, by: Vector, tol: Tolerances) ->
         _ => return Ok(false),
     };
     Ok(off <= tol.confusion())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test code")]
+
+    use super::*;
+    use ogeom_math::{Direction, Frame};
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// A cube 10 on a side, its top moved down by `d`, and one of its sides:
+    /// pushed down 10, the top meets the bottom and the side has no area
+    /// left; pushed down 5 it keeps half.
+    #[test]
+    fn a_side_left_no_area_is_proved_gone_and_one_left_some_is_not() {
+        for (d, gone) in [(-10.0, true), (-5.0, false), (-12.0, true)] {
+            let mut model = Model::new();
+            let frame =
+                Frame::new(Point::new(0.0, 0.0, 0.0), Direction::Z, Direction::X, T).unwrap();
+            let cube = ogeom_algo::make_box(&mut model, frame, (10.0, 10.0, 10.0), T)
+                .unwrap()
+                .shape;
+            let faces = explore_unique(&model, &cube, ShapeType::Face).unwrap();
+            let pick = |want: Vector| {
+                faces
+                    .iter()
+                    .find(|f| face_normal(&model, f, T).unwrap().1.dot(want) > 0.99)
+                    .unwrap()
+                    .clone()
+            };
+            let top = pick(Vector::new(0.0, 0.0, 1.0));
+            let side = pick(Vector::new(1.0, 0.0, 0.0));
+            let (at, normal) = face_normal(&model, &top, T).unwrap();
+            let moved = [Move {
+                face: top,
+                d,
+                normal,
+                at,
+            }];
+            assert_eq!(
+                proved_gone(&model, &faces, &side, &moved, T).unwrap(),
+                gone,
+                "pushed {d}"
+            );
+        }
+    }
 }

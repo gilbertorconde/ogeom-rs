@@ -470,6 +470,14 @@ fn right_side_out(model: &Model, built: Built, tol: Tolerances) -> OgeomResult<B
 /// the other: moved out, its slab must not overlap the solid; moved in, no
 /// face of the solid strictly inside its slab may face against the move.
 /// A face moved in past the far side of the solid opens a hole through it.
+/// Faces moved by different amounts past their neighbours, into and out of
+/// the solid at once or two beside each other, move one amount at a time,
+/// each as one offset, on a solid whose every face is planar. Every order
+/// of the amounts must build and give the same faces: on the same planes,
+/// facing the same way, with the same edges to within the confusion
+/// distance. Every face must lie on a plane an unmoved face stands on or a
+/// moved face was asked to, and a face no order keeps must be proved gone
+/// by its own and its neighbours' planes as asked.
 /// A slab's face left on a plane the solid already has (a boss pushed
 /// flush) stays a face of its own. History: each moved face maps to what
 /// is left of its moved copy, or is deleted where nothing is; the other
@@ -481,9 +489,13 @@ fn right_side_out(model: &Model, built: Built, tol: Tolerances) -> OgeomResult<B
 /// face is not a face of `solid`. A move past a neighbour where no slab is
 /// exact keeps the rebuild's refusal. A sweep is refused by name where:
 ///
-/// - the moved faces go both into and out of the solid;
-/// - two moved faces meeting along an edge move by different amounts on
-///   an all-planar solid;
+/// - faces moved by different amounts (into and out of the solid at once,
+///   or two meeting along an edge) give different faces in different
+///   orders, build in some orders and not others, leave a face on a plane
+///   no face stands on or was moved to, take away a face whose planes do
+///   not prove it gone, are on a solid with a face that is not planar, or
+///   are more than three amounts, or two amounts within twice the
+///   confusion distance;
 /// - a moved outline crosses itself;
 /// - a neighbour that does not contain the move is passed, whole or in
 ///   part, or is not a four-sided face meeting one other face at each of

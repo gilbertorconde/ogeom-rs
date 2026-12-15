@@ -290,17 +290,6 @@ fn moves_past_the_neighbours_that_are_not_built_are_refused_by_name() {
         .to_string();
     assert!(err.contains("cut the solid apart"), "{err}");
 
-    // The boss top and the block's bottom translated down together: the
-    // top moves into the solid, the bottom out of it.
-    let mut model = Model::new();
-    let (solid, top) = bossed(&mut model);
-    let bottom = face_where(&model, &solid, |_, n| n.z < -0.99);
-    let by = Transform::translation(Vector::new(0.0, 0.0, -5.0));
-    let err = move_faces(&mut model, &solid, &[top, bottom], &by, T)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("both into and out of"), "{err}");
-
     // A side pushed past a round whose axis runs across the move: no slab
     // is exact (the round neither holds the move nor is a plane), and the
     // rebuild's own refusal stands.
@@ -853,4 +842,365 @@ fn a_side_pushed_across_part_of_a_round_boss_is_refused_by_name() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("cross itself"), "{err}");
+}
+
+/// The boss top and the block's bottom translated down 5 together: the top
+/// moves 5 into the solid, the bottom 5 out of it. Either first, the boss
+/// is a pocket 2 deep and the block 5 deeper: 4300 - 500 + 2000 = 5800,
+/// the top the pocket's floor at z = 8 and the bottom at z = -5.
+#[test]
+fn a_top_moved_in_and_the_bottom_out_at_once_build_in_either_order() {
+    let mut model = Model::new();
+    let (solid, top) = bossed(&mut model);
+    let bottom = face_where(&model, &solid, |_, n| n.z < -0.99);
+    let by = Transform::translation(Vector::new(0.0, 0.0, -5.0));
+    let built = move_faces(&mut model, &solid, &[top.clone(), bottom.clone()], &by, T).unwrap();
+    sound(&model, &built.shape, 5800.0, "in and out");
+    let (p, n) = image(&model, &built, &top);
+    assert!((p.z - 8.0).abs() < 1e-9 && n.z > 0.99, "{p:?}");
+    let (p, n) = image(&model, &built, &bottom);
+    assert!((p.z + 5.0).abs() < 1e-9 && n.z < -0.99, "{p:?}");
+}
+
+/// A block `w` x `w` x `h` with a boss 10 x 10 x 3 on its top from (5, 5),
+/// with the boss's top and its +x side.
+fn bossed_on(model: &mut Model, w: f64, h: f64) -> (Shape, Shape, Shape) {
+    let block = make_box(model, at(0.0, 0.0, 0.0), (w, w, h), T)
+        .unwrap()
+        .shape;
+    let boss = make_box(model, at(5.0, 5.0, h), (10.0, 10.0, 3.0), T)
+        .unwrap()
+        .shape;
+    let solid = ogeom::boolean::fuse(model, &block, &boss, T).unwrap().shape;
+    let top = face_where(model, &solid, |p, n| {
+        n.z > 0.99 && (p.z - (h + 3.0)).abs() < 1e-9
+    });
+    let side = face_where(model, &solid, |p, n| {
+        n.x > 0.99 && (p.x - 15.0).abs() < 1e-9
+    });
+    (solid, top, side)
+}
+
+/// Whether some face of `shape` lies on the plane `x = c` (`axis` 0) or
+/// `z = c` (`axis` 2).
+fn a_face_on(model: &Model, shape: &Shape, axis: usize, c: f64) -> bool {
+    explore_unique(model, shape, ShapeType::Face)
+        .unwrap()
+        .iter()
+        .any(|f| {
+            let (p, n) = face_normal(model, f, T).unwrap();
+            let (along, at) = if axis == 0 { (n.x, p.x) } else { (n.z, p.z) };
+            along.abs() > 0.99 && (at - c).abs() < 1e-9
+        })
+}
+
+/// The boss top and its +x side moved by (-2, 0, -3): the top 3 down, the
+/// side 2 in. Every order pushes the boss flush, but each leaves the slab's
+/// face on the block's top as a face of its own: 8 x 10 with the side in
+/// first, 10 x 10 with the top first. The orders' faces differ, and are
+/// compared as they are: refused.
+#[test]
+fn a_boss_top_pushed_flush_as_its_side_moves_in_is_refused() {
+    let mut model = Model::new();
+    let (solid, top, side) = bossed_on(&mut model, 20.0, 10.0);
+    let by = Transform::translation(Vector::new(-2.0, 0.0, -3.0));
+    let err = move_faces(&mut model, &solid, &[top, side], &by, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("different faces in different orders"), "{err}");
+}
+
+/// A box 20 x 10 x 10 with a chamfer 1 under its +x side.
+fn chamfered(model: &mut Model) -> Shape {
+    let block = make_box(model, at(0.0, 0.0, 0.0), (20.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let edge = explore_unique(model, &block, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .find(|e| {
+            explore_unique(model, e, ShapeType::Vertex)
+                .unwrap()
+                .iter()
+                .all(|v| {
+                    let p = model.node(v).unwrap().data().as_vertex().unwrap().point;
+                    (p.x - 20.0).abs() < 1e-9 && p.z.abs() < 1e-9
+                })
+        })
+        .unwrap();
+    ogeom::fillet::BlendRequest::new()
+        .chamfer([edge], 1.0)
+        .build(model, &block, T)
+        .unwrap()
+        .shape
+}
+
+/// The chamfered box's +x side and top moved by (-2, 0, -1): the side 2 in,
+/// past the chamfer whole, the top 1 in beside it. The side's turn passes
+/// the tilted chamfer, the floor beyond it holding the move. Either order
+/// is the box 18 x 10 x 9, 1620, each face on its asked plane and none on
+/// the old ones.
+#[test]
+fn a_side_moved_past_a_chamfer_as_the_top_beside_it_moves_less() {
+    let mut model = Model::new();
+    let solid = chamfered(&mut model);
+    let side = face_where(&model, &solid, |_, n| n.x > 0.99);
+    let top = face_where(&model, &solid, |_, n| n.z > 0.99);
+    let by = Transform::translation(Vector::new(-2.0, 0.0, -1.0));
+    let built = move_faces(&mut model, &solid, &[side.clone(), top.clone()], &by, T).unwrap();
+    sound(&model, &built.shape, 1620.0, "past the chamfer");
+    assert_eq!(faces(&model, &built.shape), 6);
+    let (p, n) = image(&model, &built, &side);
+    assert!((p.x - 18.0).abs() < 1e-9 && n.x > 0.99, "{p:?}");
+    let (p, n) = image(&model, &built, &top);
+    assert!((p.z - 9.0).abs() < 1e-9 && n.z > 0.99, "{p:?}");
+    assert!(
+        !a_face_on(&model, &built.shape, 0, 20.0),
+        "a face on the old side"
+    );
+    assert!(
+        !a_face_on(&model, &built.shape, 2, 10.0),
+        "a face on the old top"
+    );
+}
+
+/// The chamfered box's +x side, -x side and top moved by (-2, 0, -1): the
+/// +x side 2 in past the chamfer, the -x side 2 out, the top 1 in, three
+/// amounts and six orders. Every order is the box from x = -2 to 18 and 9
+/// high, 1800.
+#[test]
+fn a_chamfered_box_moved_by_three_amounts_builds_in_every_order() {
+    let mut model = Model::new();
+    let solid = chamfered(&mut model);
+    let side = face_where(&model, &solid, |_, n| n.x > 0.99);
+    let back = face_where(&model, &solid, |_, n| n.x < -0.99);
+    let top = face_where(&model, &solid, |_, n| n.z > 0.99);
+    let by = Transform::translation(Vector::new(-2.0, 0.0, -1.0));
+    let built = move_faces(
+        &mut model,
+        &solid,
+        &[side.clone(), back.clone(), top],
+        &by,
+        T,
+    )
+    .unwrap();
+    sound(&model, &built.shape, 1800.0, "three amounts");
+    let (p, n) = image(&model, &built, &side);
+    assert!((p.x - 18.0).abs() < 1e-9 && n.x > 0.99, "{p:?}");
+    let (p, n) = image(&model, &built, &back);
+    assert!((p.x + 2.0).abs() < 1e-9 && n.x < -0.99, "{p:?}");
+    for (axis, c) in [(0, 20.0), (0, 0.0), (2, 10.0)] {
+        assert!(!a_face_on(&model, &built.shape, axis, c), "a face on {c}");
+    }
+}
+
+/// Two bosses 10 x 10 x 3 on a block 40 x 20 x 10, at x = 5 and x = 25:
+/// the first's top and its -x side moved by (-2, 0, -5), the top 5 down
+/// past the base, the side 2 out. The first boss's top shares its plane,
+/// z = 13, with the second's, so a face left there is on a plane a face
+/// stands on. The top first leaves a pocket 10 wide and no side; the side
+/// first, one 12 wide: refused as different.
+#[test]
+fn a_moved_top_on_the_plane_of_an_unmoved_one_is_compared_face_by_face() {
+    let mut model = Model::new();
+    let block = make_box(&mut model, at(0.0, 0.0, 0.0), (40.0, 20.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let mut solid = block;
+    for x in [5.0, 25.0] {
+        let boss = make_box(&mut model, at(x, 5.0, 10.0), (10.0, 10.0, 3.0), T)
+            .unwrap()
+            .shape;
+        solid = ogeom::boolean::fuse(&mut model, &solid, &boss, T)
+            .unwrap()
+            .shape;
+    }
+    let top = face_where(&model, &solid, |p, n| {
+        n.z > 0.99 && (p.z - 13.0).abs() < 1e-9 && p.x < 20.0
+    });
+    let side = face_where(&model, &solid, |p, n| {
+        n.x < -0.99 && (p.x - 5.0).abs() < 1e-9
+    });
+    let by = Transform::translation(Vector::new(-2.0, 0.0, -5.0));
+    let err = move_faces(&mut model, &solid, &[top, side], &by, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("different faces in different orders"), "{err}");
+}
+
+/// A step: a block 20 x 10 x 10 less x 0 .. 10 above z = 5, its riser at
+/// x = 10 facing -x. The high tread and the +x side moved by (1, 0, -8):
+/// the tread 8 down past the low one, the side 1 out. In either order the
+/// riser's plane is kept, its face now facing +x from z = 2 to 5: the
+/// blocks 10 x 10 x 5 and 11 x 10 x 2, 720.
+#[test]
+fn a_tread_pushed_below_the_other_turns_the_riser_round() {
+    let mut model = Model::new();
+    let block = make_box(&mut model, at(0.0, 0.0, 0.0), (20.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let notch = make_box(&mut model, at(0.0, 0.0, 5.0), (10.0, 10.0, 5.0), T)
+        .unwrap()
+        .shape;
+    let solid = ogeom::boolean::cut(&mut model, &block, &notch, T)
+        .unwrap()
+        .shape;
+    let tread = face_where(&model, &solid, |p, n| {
+        n.z > 0.99 && (p.z - 10.0).abs() < 1e-9
+    });
+    let side = face_where(&model, &solid, |p, n| {
+        n.x > 0.99 && (p.x - 20.0).abs() < 1e-9
+    });
+    let by = Transform::translation(Vector::new(1.0, 0.0, -8.0));
+    let built = move_faces(&mut model, &solid, &[tread.clone(), side], &by, T).unwrap();
+    sound(&model, &built.shape, 720.0, "step");
+    let (p, n) = image(&model, &built, &tread);
+    assert!((p.z - 2.0).abs() < 1e-9 && n.z > 0.99, "{p:?}");
+    let riser = face_where(&model, &built.shape, |p, n| {
+        (p.x - 10.0).abs() < 1e-9 && n.x.abs() > 0.99
+    });
+    let (p, n) = face_normal(&model, &riser, T).unwrap();
+    assert!(n.x > 0.99 && p.z > 2.0 && p.z < 5.0, "{p:?} {n:?}");
+}
+
+/// The boss top and the block's bottom moved by (0, 0, -3): the top 3
+/// down, flush with the block, the bottom 3 out, two amounts. Every order
+/// leaves the boss's sides nothing between the top's asked plane and the
+/// block's top, which proves them gone: the block 20 x 20 x 13 from
+/// z = -3, 5200, the top's image the patch it leaves at z = 10.
+#[test]
+fn a_boss_pushed_flush_as_the_bottom_moves_out_proves_its_sides_gone() {
+    let mut model = Model::new();
+    let (solid, top, _) = bossed_on(&mut model, 20.0, 10.0);
+    let bottom = face_where(&model, &solid, |_, n| n.z < -0.99);
+    let by = Transform::translation(Vector::new(0.0, 0.0, -3.0));
+    let built = move_faces(&mut model, &solid, &[top.clone(), bottom.clone()], &by, T).unwrap();
+    sound(&model, &built.shape, 5200.0, "flush");
+    let (p, n) = image(&model, &built, &top);
+    assert!((p.z - 10.0).abs() < 1e-9 && n.z > 0.99, "{p:?}");
+    let (p, n) = image(&model, &built, &bottom);
+    assert!((p.z + 3.0).abs() < 1e-9 && n.z < -0.99, "{p:?}");
+    for (axis, c) in [(2, 13.0), (0, 15.0), (0, 5.0)] {
+        assert!(!a_face_on(&model, &built.shape, axis, c), "a face on {c}");
+    }
+}
+
+/// The boss top, both x sides and the +y side moved by (-2, -1, -3): four
+/// amounts, refused by name.
+#[test]
+fn a_boss_moved_by_four_amounts_is_refused() {
+    let mut model = Model::new();
+    let (solid, top, side) = bossed_on(&mut model, 20.0, 10.0);
+    let back = face_where(&model, &solid, |p, n| {
+        n.x < -0.99 && (p.x - 5.0).abs() < 1e-9
+    });
+    let far = face_where(&model, &solid, |p, n| {
+        n.y > 0.99 && (p.y - 15.0).abs() < 1e-9
+    });
+    let by = Transform::translation(Vector::new(-2.0, -1.0, -3.0));
+    let err = move_faces(&mut model, &solid, &[top, side, back, far], &by, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("more than 3"), "{err}");
+}
+
+/// The boss top and its +x side moved by (-a, 0, -b) with a and b a
+/// whisker either side of 3: amounts 1.8e-7 apart, too close to tell to
+/// move alike or apart. Refused by name.
+#[test]
+fn amounts_within_twice_the_confusion_distance_are_refused() {
+    let mut model = Model::new();
+    let (solid, top, side) = bossed_on(&mut model, 20.0, 10.0);
+    let by = Transform::translation(Vector::new(-(3.0 + 0.9e-7), 0.0, -(3.0 - 0.9e-7)));
+    let err = move_faces(&mut model, &solid, &[top, side], &by, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot be told"), "{err}");
+}
+
+/// The boss's two x sides moved by (12, 0, 0) on a block 40 x 40 x 10:
+/// the -x side 12 in, the +x side 12 out, past each other's old planes.
+/// Together they carry the boss whole to x = 17 .. 27, which the
+/// one-for-one rebuild builds: 16000 + 300 = 16300.
+#[test]
+fn both_sides_of_a_boss_moved_past_each_other_carry_it_along() {
+    let mut model = Model::new();
+    let (solid, _, side) = bossed_on(&mut model, 40.0, 10.0);
+    let back = face_where(&model, &solid, |p, n| {
+        n.x < -0.99 && (p.x - 5.0).abs() < 1e-9
+    });
+    let by = Transform::translation(Vector::new(12.0, 0.0, 0.0));
+    let built = move_faces(&mut model, &solid, &[side.clone(), back.clone()], &by, T).unwrap();
+    sound(&model, &built.shape, 16300.0, "carried");
+    let (p, _) = image(&model, &built, &side);
+    assert!((p.x - 27.0).abs() < 1e-9, "{p:?}");
+    let (p, _) = image(&model, &built, &back);
+    assert!((p.x - 17.0).abs() < 1e-9, "{p:?}");
+}
+
+/// A box 20 x 10 x 10 with a chamfer 1 under its +x side, both x sides
+/// moved by (-2, 0, 0): the +x side 2 in past the chamfer, the -x side 2
+/// out. The box from x = -2 to 18, 2000, each side on its asked plane.
+#[test]
+fn a_side_moved_in_past_a_chamfer_as_the_other_moves_out() {
+    let mut model = Model::new();
+    let solid = chamfered(&mut model);
+    let side = face_where(&model, &solid, |_, n| n.x > 0.99);
+    let back = face_where(&model, &solid, |_, n| n.x < -0.99);
+    let by = Transform::translation(Vector::new(-2.0, 0.0, 0.0));
+    let built = move_faces(&mut model, &solid, &[side.clone(), back.clone()], &by, T).unwrap();
+    sound(&model, &built.shape, 2000.0, "in and out");
+    let (p, n) = image(&model, &built, &side);
+    assert!((p.x - 18.0).abs() < 1e-9 && n.x > 0.99, "{p:?}");
+    let (p, n) = image(&model, &built, &back);
+    assert!((p.x + 2.0).abs() < 1e-9 && n.x < -0.99, "{p:?}");
+}
+
+/// The boss top and its +x side moved by (-0.02, 0, -5) on a block
+/// 1000 x 1000 x 500: the top 5 down past the base, the side 0.02 in. The
+/// side first leaves a pocket 9.98 wide; the top first one 10 wide, its
+/// wall on the side's old plane. The two differ by 0.4 against a block of
+/// 5e8: refused by name all the same.
+#[test]
+fn a_whisker_of_side_move_under_a_top_pushed_past_the_base_is_refused_on_a_large_block() {
+    let mut model = Model::new();
+    let (solid, top, side) = bossed_on(&mut model, 1000.0, 500.0);
+    let by = Transform::translation(Vector::new(-0.02, 0.0, -5.0));
+    let err = move_faces(&mut model, &solid, &[top, side], &by, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("different faces in different orders"), "{err}");
+}
+
+/// The boss top and its +x side moved by (-2, 0, -5): the top 5 down past
+/// the base, the side 2 in. The side in first leaves a pocket 8 wide,
+/// 4000 - 160 = 3840; the top first leaves one 10 wide, 3800, and no side
+/// to move. The result depends on the order: refused by name.
+#[test]
+fn a_boss_top_pushed_past_the_base_as_its_side_moves_in_is_refused() {
+    let mut model = Model::new();
+    let (solid, top, side) = bossed_on(&mut model, 20.0, 10.0);
+    let by = Transform::translation(Vector::new(-2.0, 0.0, -5.0));
+    let err = move_faces(&mut model, &solid, &[top, side], &by, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("different faces in different orders"), "{err}");
+}
+
+/// The C's arm underside and its floor's top moved by (0, 0, -10): the
+/// underside 10 out, down into the gap 4 high, the floor's top 10 in, past
+/// the floor's own bottom. The floor first opens the floor through and
+/// then builds; the underside first runs into the floor and does not.
+/// Refused by name for the order that does not build.
+#[test]
+fn faces_that_build_in_one_order_and_not_another_are_refused() {
+    let mut model = Model::new();
+    let c = c_shape(&mut model);
+    let under = face_where(&model, &c, |p, n| n.z < -0.99 && (p.z - 12.0).abs() < 1e-9);
+    let floor = face_where(&model, &c, |p, n| n.z > 0.99 && (p.z - 8.0).abs() < 1e-9);
+    let by = Transform::translation(Vector::new(0.0, 0.0, -10.0));
+    let err = move_faces(&mut model, &c, &[under, floor], &by, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot be built in every order"), "{err}");
 }
