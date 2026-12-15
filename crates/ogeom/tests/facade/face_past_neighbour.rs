@@ -324,8 +324,9 @@ fn moves_past_the_neighbours_that_are_not_built_are_refused_by_name() {
 
 /// The round boss's top and its wall moved together: down its axis the
 /// wall stands still and the top is pushed down 5, 4000 - 18 pi. Moved
-/// sideways as well, the wall would move: no slab is exact, and the
-/// rebuild's refusal stands rather than the sideways part being dropped.
+/// sideways as well, the wall would move off its own surface: no slab is
+/// exact, and the move is refused by name rather than the sideways part
+/// being dropped.
 #[test]
 fn a_curved_face_moves_past_its_neighbours_only_along_its_surface() {
     for (by, want) in [
@@ -359,6 +360,7 @@ fn a_curved_face_moves_past_its_neighbours_only_along_its_surface() {
             Some(want) => sound(&model, &moved.unwrap().shape, want, "along the axis"),
             None => {
                 let err = moved.unwrap_err().to_string();
+                assert!(err.contains("moved off its own surface"), "{err}");
                 assert!(err.contains("no longer meet along the edge"), "{err}");
             }
         }

@@ -28,7 +28,11 @@
 //!   along the move to the moved plane. Each such neighbour must face
 //!   along the move, and the faces beyond it must contain the move, so
 //!   they bound the column; the column must not run into the rest of the
-//!   solid. Any other neighbour passed whole or in part is refused.
+//!   solid. Any other neighbour passed whole or in part is refused;
+//! - for one cylinder face offset along its radius, alone: the region
+//!   between its old radius and its new one, over its band of heights and
+//!   its angles, where every neighbour is a plane square to the axis or
+//!   through it ([`round_slab`]).
 //!
 //! Faces moved by different amounts (into and out of the solid at once,
 //! or two beside each other) move one amount at a time, and stand only
@@ -46,16 +50,34 @@ use crate::vanishing::{Neighbours, Slabs, slabs_with, traced};
 use ogeom_algo::{Built, face_normal};
 use ogeom_core::{FastSet, OgeomError, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::SurfaceGeometry;
-use ogeom_math::{Point, Vector};
+use ogeom_math::{Axis, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, TShapeId, explore_unique};
 
 /// A face to move: the face, how far along its outward normal, the normal,
-/// and a point of the face.
+/// and a point of the face. A cylinder face also carries its axis and
+/// which way along its radius its outward normal points (+1 away from the
+/// axis): its normal is then the one at `at` only.
 struct Move {
     face: Shape,
     d: f64,
     normal: Vector,
     at: Point,
+    radial: Option<(Axis, f64)>,
+}
+
+impl Move {
+    /// The unit direction the move carries the face at `p`.
+    fn along(&self, p: Point) -> Vector {
+        match self.radial {
+            None => self.normal * self.d.signum(),
+            Some((axis, out)) => {
+                let a = axis.direction.vector();
+                let q = p - axis.location;
+                let r = q - a * q.dot(a);
+                r / r.magnitude() * (out * self.d.signum())
+            }
+        }
+    }
 }
 
 /// `solid` with each face moved by `amount` along its outward normal (zero
@@ -75,20 +97,55 @@ pub(crate) fn moved_past(
         if d.abs() <= tol.confusion() {
             continue;
         }
-        if !matches!(surface_of(model, face), Some(SurfaceGeometry::Plane(_))) {
-            return Err(refused);
-        }
         let (at, normal) = face_normal(model, face, tol)?;
+        let radial = match surface_of(model, face) {
+            Some(SurfaceGeometry::Plane(_)) => None,
+            Some(SurfaceGeometry::Cylinder(_)) => {
+                let axis = cylinder_axis(model, face, tol)?.0;
+                let q = at - axis.location;
+                let a = axis.direction.vector();
+                Some((axis, (q - a * q.dot(a)).dot(normal).signum()))
+            }
+            _ => ogeom_bail!(
+                Construction,
+                "a curved face other than a cylinder is not moved past its \
+                 neighbours ({refused})"
+            ),
+        };
         moved.push(Move {
             face: face.clone(),
             d,
             normal,
             at,
+            radial,
         });
     }
     let Some(first) = moved.first().map(|m| m.d) else {
         return Err(refused);
     };
+    if moved.iter().any(|m| m.radial.is_some()) {
+        if moved.len() != 1 {
+            ogeom_bail!(
+                Construction,
+                "a cylinder face is moved past its neighbours only alone, \
+                 not with other faces ({refused})"
+            );
+        }
+        if explore_unique(model, solid, ShapeType::Shell)?.len() != 1 {
+            ogeom_bail!(
+                Construction,
+                "a solid with an inner void is not swept past its faces' \
+                 neighbours ({refused})"
+            );
+        }
+        let (slab, top) = round_slab(model, &faces, &moved[0], tol).map_err(|e| match e {
+            OgeomError::Construction(_) => {
+                ogeom_core::ogeom_err!(Construction, "{e} ({refused})")
+            }
+            other => other,
+        })?;
+        return swept(model, solid, moved, vec![slab], vec![top], false, tol);
+    }
     if !reaches_a_neighbour(model, &faces, &moved, tol)? {
         return Err(refused);
     }
@@ -123,15 +180,31 @@ pub(crate) fn moved_past(
             },
         },
     };
-    let mut slabs = Slabs {
-        solids,
-        faces: moved.iter().map(|m| m.face.clone()).collect(),
-        tops: Vec::new(),
-    };
-    for (m, slab) in moved.iter().zip(&slabs.solids) {
-        let top = top_of(model, slab, m, tol)?;
-        slabs.tops.push((m.face.clone(), top));
+    let mut tops = Vec::new();
+    for (m, slab) in moved.iter().zip(&solids) {
+        tops.push(top_of(model, slab, m, tol)?);
     }
+    swept(model, solid, moved, solids, tops, columned, tol)
+}
+
+/// `solid` less the slabs `solids` of the faces `moved` in, or joined with
+/// those moved out, each slab's face `tops` the image of its moved face;
+/// refused where the result is not one sound solid.
+fn swept(
+    model: &mut Model,
+    solid: &Shape,
+    moved: Vec<Move>,
+    solids: Vec<Shape>,
+    tops: Vec<Shape>,
+    columned: bool,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let first = moved[0].d;
+    let slabs = Slabs {
+        faces: moved.iter().map(|m| m.face.clone()).collect(),
+        tops: moved.iter().map(|m| m.face.clone()).zip(tops).collect(),
+        solids,
+    };
     let union = ogeom_bool::fuse_all(model, &slabs.solids, tol)?;
     clear_of_the_rest(model, solid, &union.shape, &moved, tol)?;
     let result = if first < 0.0 {
@@ -776,13 +849,18 @@ fn clear_of_the_rest(
                 continue;
             }
             let planar = matches!(surface_of(model, piece), Some(SurfaceGeometry::Plane(_)));
+            if planar {
+                tilted_in_a_radial_slab(model, piece, moved, tol)?;
+            }
             let against = planar && {
                 let (_, n) = face_normal(model, piece, tol)?;
-                moved.iter().any(|m| n.dot(-m.normal) < -tol.angular())
+                moved.iter().any(|m| n.dot(m.along(p)) < -tol.angular())
             };
+            // A curved face inside a cylinder face's slab is not read: no one
+            // direction says what the radial move does along it.
             let mut still = true;
             for m in moved {
-                still &= holds(model, piece, m.normal * m.d, tol)?;
+                still &= m.radial.is_none() && holds(model, piece, m.normal * m.d, tol)?;
             }
             if against || (!planar && !still) {
                 ogeom_bail!(
@@ -791,6 +869,49 @@ fn clear_of_the_rest(
                      material beyond it"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a planar `piece` inside a cylinder face's slab that is neither
+/// square to the axis nor along it. Moved along the radius, the slab meets
+/// such a plane on the side facing its move at some points and on the
+/// other side at others (the sign of its normal's part along the radius
+/// turns over the plane through the axis), so no one point reads it. A
+/// plane square to the axis meets every radial move edge on, and one
+/// along it meets every point on one side; each is read at one point
+/// exactly. Square and along are judged by the angle times the piece's
+/// reach from the axis's origin, against the confusion distance.
+fn tilted_in_a_radial_slab(
+    model: &Model,
+    piece: &Shape,
+    moved: &[Move],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    for m in moved {
+        let Some((axis, _)) = m.radial else {
+            continue;
+        };
+        let a = axis.direction.vector();
+        let (_, n) = face_normal(model, piece, tol)?;
+        let mut reach: f64 = 0.0;
+        for v in explore_unique(model, piece, ShapeType::Vertex)? {
+            let Some(data) = model.node(&v).and_then(|x| x.data().as_vertex()) else {
+                ogeom_bail!(Construction, "vertex node holds no vertex data");
+            };
+            let p = v.transform(model.datums())?.apply(data.point);
+            reach = reach.max((p - axis.location).magnitude());
+        }
+        let square = n.cross(a).magnitude() * reach <= tol.confusion();
+        let along = n.dot(a).abs() * reach <= tol.confusion();
+        if !square && !along {
+            ogeom_bail!(
+                Construction,
+                "a flat face tilted to a cylinder face's axis lies inside the \
+                 slab it is offset through; the move would meet it from both \
+                 sides, which is not read"
+            );
         }
     }
     Ok(())
@@ -1201,6 +1322,303 @@ pub(crate) fn holds(model: &Model, face: &Shape, by: Vector, tol: Tolerances) ->
     Ok(off <= tol.confusion())
 }
 
+/// A cylinder face's axis and radius, placed where the face stands, and
+/// the placed frame's `x` and `y` that angles about the axis are read by.
+fn cylinder_axis(
+    model: &Model,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<(Axis, f64, Vector, Vector)> {
+    let Some(SurfaceGeometry::Cylinder(c)) = surface_of(model, face) else {
+        ogeom_bail!(Construction, "a cylinder face has no cylinder");
+    };
+    let c = c.cylinder();
+    let frame = c.frame();
+    let placement = face.transform(model.datums())?;
+    let axis = Axis {
+        location: placement.apply(frame.origin()),
+        direction: placement.apply_direction(frame.z(), tol)?,
+    };
+    let x = placement.apply_direction(frame.x(), tol)?.vector();
+    let y = axis.direction.vector().cross(x);
+    Ok((axis, c.radius() * placement.scale_factor().abs(), x, y))
+}
+
+/// The slab a cylinder face sweeps offset along its radius, and the slab's
+/// face on the moved radius.
+///
+/// The slab is the region swept exactly where every neighbour stands still
+/// under the move: a plane square to the axis (a cap, holding every radial
+/// direction) or a plane through it (holding the radial direction along
+/// it). Each edge the face shares with a neighbour then lies on that
+/// plane, an arc at one height or a line along the axis at one angle, and
+/// a seam is such a line. If every corner stands at the lowest or highest
+/// height and the lines stand at no more than two angles, the face's
+/// boundary lies on the boundary of one rectangle in angle and height, so
+/// the face is that rectangle: a whole band, or the part of one between the
+/// two angles. Its slab is the rectangle's profile from the old radius to
+/// the new, turned about the axis through the face's angle.
+fn round_slab(
+    model: &mut Model,
+    faces: &[Shape],
+    m: &Move,
+    tol: Tolerances,
+) -> OgeomResult<(Shape, Shape)> {
+    use core::f64::consts::TAU;
+    let (axis, r, x, y) = cylinder_axis(model, &m.face, tol)?;
+    let Some((_, out)) = m.radial else {
+        ogeom_bail!(Construction, "a cylinder face's move has no axis");
+    };
+    let to = r + out * m.d;
+    if to <= tol.confusion() {
+        ogeom_bail!(
+            Construction,
+            "a cylinder face offset to its axis or past it has no radius left \
+             to move to"
+        );
+    }
+    let a = axis.direction.vector();
+    let o = axis.location;
+    let read = |model: &Model, v: &Shape| -> OgeomResult<(f64, f64)> {
+        let Some(data) = model.node(v).and_then(|x| x.data().as_vertex()) else {
+            ogeom_bail!(Construction, "vertex node holds no vertex data");
+        };
+        let p = v.transform(model.datums())?.apply(data.point);
+        Ok(read_point(p, o, a, x, y))
+    };
+    let mut heights = Vec::new();
+    for v in explore_unique(model, &m.face, ShapeType::Vertex)? {
+        heights.push(read(model, &v)?.1);
+    }
+    let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    // The slab's caps and sides are exact; a neighbour turned by an angle
+    // leaves them by that angle times this far at most.
+    let reach = r.max(to).max(high - low);
+    for n in neighbours(model, faces, &m.face)? {
+        if let Some(SurfaceGeometry::Cylinder(_)) = surface_of(model, &n) {
+            let (other, radius, _, _) = cylinder_axis(model, &n, tol)?;
+            let q = other.location - o;
+            if other.direction.vector().cross(a).magnitude() * reach <= tol.confusion()
+                && (q - a * q.dot(a)).magnitude() <= tol.confusion()
+                && (radius - r).abs() <= tol.confusion()
+            {
+                ogeom_bail!(
+                    Construction,
+                    "a cylinder wall split into several faces is offset past its \
+                     neighbours only as one face"
+                );
+            }
+        }
+        let held = matches!(surface_of(model, &n), Some(SurfaceGeometry::Plane(_))) && {
+            let (p, normal) = face_normal(model, &n, tol)?;
+            normal.cross(a).magnitude() * reach <= tol.confusion()
+                || (normal.dot(a).abs() * reach <= tol.confusion()
+                    && (p - o).dot(normal).abs() <= tol.confusion())
+        };
+        if !held {
+            ogeom_bail!(
+                Construction,
+                "a cylinder face is offset past its neighbours only where each \
+                 is a plane square to its axis or through it; another neighbour \
+                 would not bound the slab"
+            );
+        }
+    }
+    let wires = explore_unique(model, &m.face, ShapeType::Wire)?.len();
+    let seamless = wires == 2
+        && explore_unique(model, &m.face, ShapeType::Edge)?
+            .iter()
+            .all(|e| !is_line(model, e));
+    if seamless {
+        ogeom_bail!(
+            Construction,
+            "a cylinder band bounded by two circles with no seam between them \
+             is not offset past its neighbours"
+        );
+    }
+    if wires != 1 {
+        ogeom_bail!(
+            Construction,
+            "a cylinder face with a hole in it is not offset past its \
+             neighbours"
+        );
+    }
+    let stepped = || {
+        ogeom_core::ogeom_err!(
+            Construction,
+            "a cylinder face offset past its neighbours must span one band of \
+             heights between at most two angles; a stepped face is not built"
+        )
+    };
+    if high - low <= tol.confusion() {
+        return Err(stepped());
+    }
+    if heights
+        .iter()
+        .any(|&h| (h - low).abs() > tol.confusion() && (h - high).abs() > tol.confusion())
+    {
+        return Err(stepped());
+    }
+    // Lines along the axis, met once by the face (a seam is met twice).
+    let mut met: Vec<(TShapeId, usize)> = Vec::new();
+    for e in ogeom_topo::explore(model, &m.face, ogeom_topo::Filter::OfType(ShapeType::Edge))? {
+        match met.iter_mut().find(|(id, _)| *id == e.node()) {
+            Some((_, k)) => *k += 1,
+            None => met.push((e.node(), 1)),
+        }
+    }
+    let mut angles: Vec<f64> = Vec::new();
+    for e in explore_unique(model, &m.face, ShapeType::Edge)? {
+        if met.iter().any(|(id, k)| *id == e.node() && *k > 1) {
+            continue;
+        }
+        let ends = explore_unique(model, &e, ShapeType::Vertex)?;
+        let mut read_ends = Vec::new();
+        for v in &ends {
+            read_ends.push(read(model, v)?);
+        }
+        let [(t0, h0), (t1, h1)] = read_ends[..] else {
+            continue;
+        };
+        if (h1 - h0).abs() <= tol.confusion() {
+            continue;
+        }
+        if r * angle_between(t0, t1) > tol.confusion() {
+            return Err(stepped());
+        }
+        if !angles
+            .iter()
+            .any(|&t| r * angle_between(t, t0) <= tol.confusion())
+        {
+            angles.push(t0);
+        }
+    }
+    let (start, turn) = match angles[..] {
+        [] => (0.0, TAU),
+        [t0, t1] => {
+            let ccw = |from: f64, to: f64| (to - from).rem_euclid(TAU);
+            let Some(within) = inner_point(model, &m.face, tol)? else {
+                ogeom_bail!(
+                    Construction,
+                    "a cylinder face has no point clear of its edges to read \
+                     its angle by"
+                );
+            };
+            let (inside, _) = read_point(within, o, a, x, y);
+            if ccw(t0, inside) < ccw(t0, t1) {
+                (t0, ccw(t0, t1))
+            } else {
+                (t1, ccw(t1, t0))
+            }
+        }
+        _ => return Err(stepped()),
+    };
+    // The lines and heights fix the rectangle's corners; the arcs must run
+    // its whole width at both heights, and no further, for the face to be
+    // that rectangle and not one winding round past it.
+    let mut spans = [0.0, 0.0];
+    for e in explore_unique(model, &m.face, ShapeType::Edge)? {
+        if met.iter().any(|(id, k)| *id == e.node() && *k > 1) || is_line(model, &e) {
+            continue;
+        }
+        let Some((range, end)) = arc_of(model, &e)? else {
+            ogeom_bail!(
+                Construction,
+                "a cylinder face's edge at one height is not an arc of a circle"
+            );
+        };
+        let h = read(model, &end)?.1;
+        spans[usize::from((h - high).abs() <= tol.confusion())] += range;
+    }
+    if spans.iter().any(|s| r * (s - turn).abs() > tol.confusion()) {
+        ogeom_bail!(
+            Construction,
+            "a cylinder face's arcs do not span the angle between its lines at \
+             both heights"
+        );
+    }
+    let u = x * start.cos() + y * start.sin();
+    let (inner, outer) = (r.min(to), r.max(to));
+    let corners = [
+        o + a * low + u * inner,
+        o + a * low + u * outer,
+        o + a * high + u * outer,
+        o + a * high + u * inner,
+    ];
+    let wire = ogeom_algo::make_polygon(model, &corners, true, tol)?.shape;
+    let plane = Plane::new(Frame::new(
+        corners[0],
+        ogeom_math::Direction::new(a.cross(u), tol)?,
+        ogeom_math::Direction::new(u, tol)?,
+        tol,
+    )?);
+    let profile = ogeom_algo::make_face(
+        model,
+        ogeom_geom::PlaneSurface::new(plane).into(),
+        &[wire],
+        tol,
+    )?
+    .shape;
+    let slab = ogeom_algo::make_revolution(model, &profile, axis, turn, tol)?.shape;
+    let mut top = None;
+    for f in explore_unique(model, &slab, ShapeType::Face)? {
+        if matches!(surface_of(model, &f), Some(SurfaceGeometry::Cylinder(_)))
+            && (cylinder_axis(model, &f, tol)?.1 - to).abs() <= tol.confusion()
+        {
+            top = Some(f);
+        }
+    }
+    let Some(top) = top else {
+        ogeom_bail!(
+            Construction,
+            "a cylinder face's slab has no face on its moved radius"
+        );
+    };
+    Ok((slab, top))
+}
+
+/// The angle `edge` turns through, read from its circle's parameter, and
+/// one of its ends; `None` where it is not an arc of a circle.
+fn arc_of(model: &Model, edge: &Shape) -> OgeomResult<Option<(f64, Shape)>> {
+    let Some(ogeom_topo::EdgeRepr::Curve3d { curve, range, .. }) = model
+        .node(edge)
+        .and_then(|n| n.data().as_edge())
+        .and_then(|d| d.curve3d())
+    else {
+        return Ok(None);
+    };
+    let mut curve = model.geometry().curve(*curve);
+    while let Some(ogeom_geom::Curve::Trimmed(t)) = curve {
+        curve = Some(t.basis());
+    }
+    if !matches!(curve, Some(ogeom_geom::Curve::Circle(_))) {
+        return Ok(None);
+    }
+    let Some(end) = explore_unique(model, edge, ShapeType::Vertex)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(((range.1 - range.0).abs(), end)))
+}
+
+/// The unsigned angle between two angles about an axis, at most a half
+/// turn.
+fn angle_between(t0: f64, t1: f64) -> f64 {
+    use core::f64::consts::{PI, TAU};
+    let d = (t1 - t0).rem_euclid(TAU);
+    if d > PI { TAU - d } else { d }
+}
+
+/// The angle and height of `p` about the axis through `o` along `a`, read
+/// in the frame `x`, `y`.
+fn read_point(p: Point, o: Point, a: Vector, x: Vector, y: Vector) -> (f64, f64) {
+    let q = p - o;
+    (q.dot(y).atan2(q.dot(x)), q.dot(a))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test code")]
@@ -1238,6 +1656,7 @@ mod tests {
                 d,
                 normal,
                 at,
+                radial: None,
             }];
             assert_eq!(
                 proved_gone(&model, &faces, &side, &moved, T).unwrap(),
