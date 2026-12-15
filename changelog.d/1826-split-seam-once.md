@@ -1,0 +1,2 @@
+- **Fixed: `split_face` along a closed curve round a closed surface cuts its seam once (#1826)**.
+  - A ring round a drum, cone or sphere reached the seam's two sides a hair apart, and the seam was cut at both: a stray vertex 6e-8 off the ring, a seam piece that short, and the ring left open between them. A draft of a band so split was refused as meeting a tangent face. Cuts on one edge whose points stand within the path's reach of each other are now one cut, made where the edge's point stands nearest the path.
