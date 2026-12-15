@@ -47,6 +47,7 @@ use ogeom_topo::{Location, Model, Orientation, Shape, ShapeType};
 
 use crate::sweep::{PipeLaw, SpineStation, law_normals, spine_curve_of, station_frame};
 
+mod bounded;
 mod clear;
 mod ends;
 mod fold;

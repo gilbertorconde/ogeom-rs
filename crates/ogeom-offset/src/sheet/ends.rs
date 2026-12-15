@@ -16,11 +16,15 @@ use ogeom_geom::{
     TrimmedCurve, project_on_surface,
 };
 use ogeom_intersect::{CurveCurveOptions, intersect_curves};
-use ogeom_math::bspline::{Blend, elevate_degree, insert_knot, to_bezier_segments};
+use ogeom_math::bspline::{Blend, elevate_degree, insert_knot};
 use ogeom_math::{KnotVector, Point, Transform, Vector, Weighted};
 use ogeom_mesh::Deflection;
 use ogeom_topo::{Model, NodeData, Orientation, Shape, ShapeType, explore_unique};
 
+use super::bounded::{
+    Bounded, Grid, Point4, Scaled, breaks, crossed, dot, dotted, leaning, numerator, pieces,
+    segment, standard,
+};
 use super::clear::{self, Meeting};
 use super::fold::{self, Verdict};
 use super::hold::{self, Field, Hold};
@@ -966,7 +970,7 @@ pub fn make_sweep_surface_with_contacts(
                 // a microradian, passes; [`crease`] proves it.
                 if let Some((bent_before, rigid_before)) = before_vertex.take() {
                     let which = if after.is_some() { "start" } else { "end" };
-                    match crease(u_knots, (&bent_before, &bent), (&rigid_before, &rigid), tol)? {
+                    match crease(u_knots, (&bent_before, &bent), (&rigid_before, &rigid)) {
                         None => {}
                         Some((at, angle, true)) => ogeom_bail!(
                             Construction,
@@ -1014,8 +1018,9 @@ const CREASE_DEPTH: usize = 16;
 /// halved into, against the rigid sweep's own crease there. A piece
 /// passes where the run-in's bound is within twice the largest sine of
 /// the rigid sweep's crease at the piece's ends, quarters and middle,
-/// plus a microradian: a sample never overstates the rigid sweep's
-/// crease, so the bound under it is a proof. Returns `None` where every piece
+/// plus a microradian. The rigid sweep's crease there is read at points in
+/// floating point: it sets the allowance, and what is proved is that the
+/// run-in's sine stays under the allowance so read. Returns `None` where every piece
 /// passes, and otherwise the point the first piece that cannot be made
 /// to pass in [`CREASE_DEPTH`] halvings is centred on, the sine there, and
 /// whether that sine itself is past the allowance (a crease) or only its
@@ -1030,28 +1035,18 @@ const CREASE_DEPTH: usize = 16;
 /// largest Bernstein coefficients, and `|T x X|`, `|T x Y|` below by the
 /// smallest coefficient of their dot with `T x X` at the piece's middle,
 /// unit, which must be positive for both: the pieces then also leave the
-/// copy on one side, not folded back over each other.
+/// copy on one side, not folded back over each other. The coefficients
+/// are formed from the nets, cut to the piece, with every rounding
+/// bounded, and each is widened by its bound. The rigid sweep's crease
+/// is read in floating point at points of the piece: it sets the
+/// allowance, and is not part of the proof.
 fn crease(
     u_knots: &KnotVector,
     (before, after): (&Net, &Net),
     (rigid_before, rigid_after): (&Net, &Net),
-    tol: Tolerances,
-) -> OgeomResult<Option<(Point, f64, bool)>> {
-    let bent = Seam::of(u_knots, before, after, tol)?;
-    let rigid = Seam::of(u_knots, rigid_before, rigid_after, tol)?;
-    let p = u_knots.degree();
-    let mut matrices = Vec::new();
-    for d in [2 * p, 4 * p, 6 * p] {
-        #[allow(clippy::cast_precision_loss)]
-        let nodes: Vec<f64> = (0..=d).map(|k| k as f64 / d as f64).collect();
-        let m = inverted(
-            nodes
-                .iter()
-                .map(|&x| (0..=d).map(|j| bernstein(d, j, x)).collect())
-                .collect(),
-        )?;
-        matrices.push((d, nodes, m));
-    }
+) -> Option<(Point, f64, bool)> {
+    let bent = Seam::of(u_knots, before, after);
+    let rigid = Seam::of(u_knots, rigid_before, rigid_after);
     let mut pieces: Vec<(usize, f64, f64, usize)> =
         (0..bent.spans.len()).map(|k| (k, 0.0, 1.0, 0)).collect();
     while let Some((k, s0, s1, depth)) = pieces.pop() {
@@ -1063,10 +1058,7 @@ fn crease(
             .map(|&x| rigid.sine(k, s0 + (s1 - s0) * x).1)
             .fold(0.0, f64::max);
         let allowance = 2.0 * allowed + 1e-6;
-        if bent
-            .bound(k, (s0, s1), &matrices)
-            .is_some_and(|b| b <= allowance)
-        {
+        if bent.bound(k, (s0, s1)).is_some_and(|b| b <= allowance) {
             continue;
         }
         if depth < CREASE_DEPTH {
@@ -1077,71 +1069,94 @@ fn crease(
         }
         let mid = f64::midpoint(s0, s1);
         let (at, sine) = bent.sine(k, mid);
-        return Ok(Some((at, sine.min(1.0).asin(), sine > allowance)));
+        return Some((at, sine.min(1.0).asin(), sine > allowance));
     }
-    Ok(None)
+    None
 }
 
 /// A copy shared by two pieces of a skin, cut into the Bezier spans of
-/// its `u` knots: per span, the copy's homogeneous points and weights,
-/// and the differences across to the next copy inward on each side, in
-/// the sense of `v`.
+/// its `u` knots: per span, the copy's homogeneous points, and the
+/// differences across to the next copy inward on each side, in the sense
+/// of `v`, carried with their rounding; and the same as floats, to read.
 struct Seam {
     spans: Vec<SeamSpan>,
 }
 
 struct SeamSpan {
+    copy: Vec<Point4>,
+    before: Vec<Point4>,
+    after: Vec<Point4>,
     a: Vec<Vector>,
     w: Vec<f64>,
-    before: (Vec<Vector>, Vec<f64>),
-    after: (Vec<Vector>, Vec<f64>),
+    da: (Vec<Vector>, Vec<f64>),
+    ea: (Vec<Vector>, Vec<f64>),
 }
 
 impl Seam {
-    fn of(u_knots: &KnotVector, before: &Net, after: &Net, tol: Tolerances) -> OgeomResult<Self> {
+    fn of(u_knots: &KnotVector, before: &Net, after: &Net) -> Self {
         let n = before.1.len();
-        let homogeneous = |row: &[Weighted<Point>]| -> (Vec<Vector>, Vec<f64>) {
+        let exact = |h: &Weighted<Point>| -> Point4 {
+            [h.scaled.x, h.scaled.y, h.scaled.z, h.weight].map(Bounded::exact)
+        };
+        let line =
+            |row: &[Weighted<Point>]| -> Grid { row.iter().map(|h| vec![exact(h)]).collect() };
+        let across = |from: &[Weighted<Point>], to: &[Weighted<Point>]| -> Grid {
+            from.iter()
+                .zip(to)
+                .map(|(a, b)| {
+                    let (a, b) = (exact(a), exact(b));
+                    vec![core::array::from_fn(|c| b[c].sub(a[c]))]
+                })
+                .collect()
+        };
+        let cuts = breaks(u_knots, u_knots);
+        let cut = |grid: Grid| -> Vec<Vec<Point4>> {
+            pieces(u_knots, grid, &cuts)
+                .into_iter()
+                .map(|piece| piece.into_iter().map(|row| row[0]).collect())
+                .collect()
+        };
+        let copies = cut(line(&before.1[n - 1]));
+        let befores = cut(across(&before.1[n - 2], &before.1[n - 1]));
+        let afters = cut(across(&after.1[0], &after.1[1]));
+        let floats = |line: &[Point4]| -> (Vec<Vector>, Vec<f64>) {
             (
-                row.iter().map(|h| h.scaled - Point::ORIGIN).collect(),
-                row.iter().map(|h| h.weight).collect(),
+                line.iter()
+                    .map(|p| Vector::new(p[0].v, p[1].v, p[2].v))
+                    .collect(),
+                line.iter().map(|p| p[3].v).collect(),
             )
         };
-        let across = |from: &[Weighted<Point>], to: &[Weighted<Point>]| {
-            let (a0, w0) = homogeneous(from);
-            let (a1, w1) = homogeneous(to);
-            (
-                a1.iter().zip(&a0).map(|(x, y)| *x - *y).collect::<Vec<_>>(),
-                w1.iter().zip(&w0).map(|(x, y)| x - y).collect::<Vec<_>>(),
-            )
-        };
-        let (a, w) = homogeneous(&before.1[n - 1]);
-        let before_across = across(&before.1[n - 2], &before.1[n - 1]);
-        let after_across = across(&after.1[0], &after.1[1]);
-        let cut_v = |line: &[Vector]| to_bezier_segments(u_knots, line, tol);
-        let cut_f = |line: &[f64]| to_bezier_segments(u_knots, line, tol);
-        let (sa, sw) = (cut_v(&a)?, cut_f(&w)?);
-        let (ba, bw) = (cut_v(&before_across.0)?, cut_f(&before_across.1)?);
-        let (aa, aw) = (cut_v(&after_across.0)?, cut_f(&after_across.1)?);
-        let spans = (0..sa.len())
-            .map(|k| SeamSpan {
-                a: sa[k].1.clone(),
-                w: sw[k].1.clone(),
-                before: (ba[k].1.clone(), bw[k].1.clone()),
-                after: (aa[k].1.clone(), aw[k].1.clone()),
+        let spans = copies
+            .into_iter()
+            .zip(befores)
+            .zip(afters)
+            .map(|((copy, before), after)| {
+                let (a, w) = floats(&copy);
+                SeamSpan {
+                    da: floats(&before),
+                    ea: floats(&after),
+                    copy,
+                    before,
+                    after,
+                    a,
+                    w,
+                }
             })
             .collect();
-        Ok(Self { spans })
+        Self { spans }
     }
 
-    /// `T`, `X`, `Y` at `s` of span `k`, and the copy's point there.
+    /// `T`, `X`, `Y` at `s` of span `k`, and the copy's point there, read
+    /// in floating point.
     fn derivatives(&self, k: usize, s: f64) -> (Vector, Vector, Vector, Point) {
         let span = &self.spans[k];
         let (a, a_s) = bezier(&span.a, s);
         let (w, w_s) = bezier(&span.w, s);
-        let (da, _) = bezier(&span.before.0, s);
-        let (dw, _) = bezier(&span.before.1, s);
-        let (ea, _) = bezier(&span.after.0, s);
-        let (ew, _) = bezier(&span.after.1, s);
+        let (da, _) = bezier(&span.da.0, s);
+        let (dw, _) = bezier(&span.da.1, s);
+        let (ea, _) = bezier(&span.ea.0, s);
+        let (ew, _) = bezier(&span.ea.1, s);
         (
             a_s * w - a * w_s,
             da * w - a * dw,
@@ -1161,7 +1176,11 @@ impl Seam {
 
     /// The bound on the sine over `(s0, s1)` of span `k`, `None` where the
     /// pieces' normals cannot be shown apart from zero and on one side.
-    fn bound(&self, k: usize, (s0, s1): (f64, f64), matrices: &[Restatement]) -> Option<f64> {
+    /// The span's lines are cut to the piece, and `T`, `X`, `Y`, the
+    /// determinant and the two dots formed from them in scaled Bernstein
+    /// form, every rounding bounded; their standard coefficients, widened
+    /// by their bounds, bound them.
+    fn bound(&self, k: usize, (s0, s1): (f64, f64)) -> Option<f64> {
         let (tm, xm, _, _) = self.derivatives(k, f64::midpoint(s0, s1));
         let normal = tm.cross(xm);
         let size = normal.magnitude();
@@ -1169,64 +1188,56 @@ impl Seam {
             return None;
         }
         let e = normal / size;
-        let reach = |m: &[Vec<f64>]| {
-            m.iter()
-                .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
-                .fold(0.0, f64::max)
+        let span = &self.spans[k];
+        let piece = |line: &[Point4]| -> Vec<Point4> {
+            let grid: Grid = line.iter().map(|p| vec![*p]).collect();
+            segment(&grid, Bounded::exact(s0), Bounded::exact(s1))
+                .into_iter()
+                .map(|row| row[0])
+                .collect()
         };
-        // Coefficients of a quantity read at a degree's nodes, and what
-        // rounding can move them by.
-        let coefficients =
-            |which: usize, value: &dyn Fn(Vector, Vector, Vector) -> (Vector, f64)| {
-                let (_, nodes, m) = &matrices[which];
-                let mut values = Vec::with_capacity(nodes.len());
-                let mut largest = 0.0_f64;
-                for &x in nodes {
-                    let (t, xx, y, _) = self.derivatives(k, s0 + (s1 - s0) * x);
-                    let (v, scale) = value(t, xx, y);
-                    largest = largest.max(scale);
-                    values.push(v);
-                }
-                let out: Vec<Vector> = m
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .zip(&values)
-                            .fold(Vector::ZERO, |sum, (c, v)| sum + *v * *c)
+        let copy = piece(&span.copy);
+        let grid: Grid = copy.iter().map(|p| vec![*p]).collect();
+        let t = numerator(&grid);
+        let x = leaning(&copy, &piece(&span.before));
+        let y = leaning(&copy, &piece(&span.after));
+        // Each last product, sum or root rounds by at most `u` of itself:
+        // `EPSILON` per step covers it with room.
+        let up = 1.0 + 4.0 * f64::EPSILON;
+        let standard_t = t.clone().map(|c| standard(&c));
+        let t_most = (0..standard_t[0].len())
+            .map(|i| {
+                (0..3)
+                    .map(|c| {
+                        let x = standard_t[c][i][0];
+                        let r = x.v.abs() + x.bound();
+                        r * r
                     })
-                    .collect();
-                (out, ROUNDING * 10.0 * reach(m) * largest)
-            };
-        let (t, t_margin) = coefficients(0, &|t, _, _| (t, t.magnitude()));
-        let t_most = t.iter().map(|c| c.magnitude()).fold(0.0, f64::max) + t_margin;
-        let (det, det_margin) = coefficients(2, &|t, x, y| {
-            (
-                Vector::new(t.dot(x.cross(y)), 0.0, 0.0),
-                t.magnitude() * x.magnitude() * y.magnitude(),
-            )
-        });
-        let det_most = det.iter().map(|c| c.x.abs()).fold(0.0, f64::max) + det_margin;
-        let least = |side: &dyn Fn(Vector, Vector, Vector) -> Vector| {
-            let (c, margin) = coefficients(1, &|t, x, y| {
-                let other = side(t, x, y);
-                (
-                    Vector::new(e.dot(t.cross(other)), 0.0, 0.0),
-                    t.magnitude() * other.magnitude(),
-                )
-            });
-            c.iter().map(|c| c.x).fold(f64::INFINITY, f64::min) - margin
+                    .sum::<f64>()
+                    .sqrt()
+                    * up
+            })
+            .fold(0.0, f64::max);
+        let det_most = standard(&dot(&t, &crossed(&x, &y)))
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |m, c| m.max(c.v.abs() + c.bound()));
+        let e_size = e.magnitude() * up;
+        let least = |side: &[Scaled; 3]| {
+            standard(&dotted([e.x, e.y, e.z], &crossed(&t, side)))
+                .iter()
+                .flatten()
+                .fold(f64::INFINITY, |m, c| m.min(c.v - c.bound()))
+                / e_size
         };
-        let (lx, ly) = (least(&|_, x, _| x), least(&|_, _, y| y));
-        if lx <= 0.0 || ly <= 0.0 {
+        let (lx, ly) = (least(&x), least(&y));
+        if !(lx > 0.0 && ly > 0.0) {
             return None;
         }
-        Some(t_most * det_most / (lx * ly))
+        let bound = t_most * det_most / (lx * ly) * up * up;
+        bound.is_finite().then_some(bound)
     }
 }
-
-/// A degree's nodes on the unit interval and the inverse of its Bernstein
-/// basis read there: values at the nodes to Bernstein coefficients.
-type Restatement = (usize, Vec<f64>, Vec<Vec<f64>>);
 
 /// A Bezier piece and its derivative at `s`.
 fn bezier<P: Blend>(control: &[P], s: f64) -> (P, P) {
@@ -1497,12 +1508,6 @@ fn runs_forward(
         ),
     }
 }
-
-/// The relative error [`crease`] allows each value it reads, against the
-/// size of the quantity read: some fifty roundings. A Bernstein
-/// coefficient must clear ten times it times the inverse collocation's
-/// largest row sum.
-const ROUNDING: f64 = 1e-14;
 
 /// A section edge's exact curve, placed, with its range.
 type Exact = (Curve, (f64, f64));
@@ -2665,12 +2670,18 @@ mod tests {
     /// it the plane z = 0, after it the plane through the axis turned up
     /// by `angle` radians, so the two meet in a crease of exactly that.
     fn sides(angle: f64) -> OgeomResult<(Net, Net)> {
-        let copy: Vec<Point> = (0..4)
-            .map(|i| Point::new(f64::from(i) / 3.0, 0.0, 0.0))
+        sides_of(angle, 3, 1.0)
+    }
+
+    /// [`sides`] with the copy of degree `degree` along, every point
+    /// weighted `weight`.
+    fn sides_of(angle: f64, degree: u32, weight: f64) -> OgeomResult<(Net, Net)> {
+        let copy: Vec<Point> = (0..=degree)
+            .map(|i| Point::new(f64::from(i) / f64::from(degree), 0.0, 0.0))
             .collect();
         let row = |shift: Vector| -> OgeomResult<Vec<Weighted<Point>>> {
             copy.iter()
-                .map(|p| Weighted::new(*p + shift, 1.0, T))
+                .map(|p| Weighted::new(*p + shift, weight, T))
                 .collect()
         };
         let v = KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1)?;
@@ -2695,9 +2706,30 @@ mod tests {
         let rigid = sides(1e-4)?;
         let rigid = (&rigid.0, &rigid.1);
         let near = sides(1.5e-4)?;
-        assert!(crease(&u, (&near.0, &near.1), rigid, T)?.is_none());
+        assert!(crease(&u, (&near.0, &near.1), rigid).is_none());
         let far = sides(5e-4)?;
-        let found = crease(&u, (&far.0, &far.1), rigid, T)?;
+        let found = crease(&u, (&far.0, &far.1), rigid);
+        assert!(
+            found.is_some_and(|(_, angle, past)| past && (angle - 5e-4).abs() < 1e-9),
+            "{found:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_in_crease_is_held_the_same_at_degree_nine_with_weights() -> OgeomResult<()> {
+        // The same sides at degree nine along, every point weighted three:
+        // T is of degree 17 and the determinant of degree 53, read with
+        // every rounding bounded.
+        let mut knots = vec![0.0; 10];
+        knots.extend([1.0; 10]);
+        let u = KnotVector::new(knots, 9)?;
+        let rigid = sides_of(1e-4, 9, 3.0)?;
+        let rigid = (&rigid.0, &rigid.1);
+        let near = sides_of(1.5e-4, 9, 3.0)?;
+        assert!(crease(&u, (&near.0, &near.1), rigid).is_none());
+        let far = sides_of(5e-4, 9, 3.0)?;
+        let found = crease(&u, (&far.0, &far.1), rigid);
         assert!(
             found.is_some_and(|(_, angle, past)| past && (angle - 5e-4).abs() < 1e-9),
             "{found:?}"
