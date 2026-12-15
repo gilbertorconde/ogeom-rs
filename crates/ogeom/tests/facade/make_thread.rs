@@ -1751,7 +1751,7 @@ fn crest_arcs_that_take_the_whole_land_or_meet_the_roots_are_refused_by_name() {
     let refused = make_thread(&mut model, &shaft, &side, &whole, T)
         .unwrap_err()
         .to_string();
-    assert!(refused.contains("leaving none of its"), "{refused}");
+    assert!(refused.contains("along the land, past its"), "{refused}");
     // A wide land and a wide floor on a shallow groove: each pair of arcs
     // fits its own flat, but together they take more than the flank.
     let shallow = ThreadForm {
@@ -2323,4 +2323,292 @@ fn a_low_spherical_boss_past_the_face_stops_the_thread() {
         }
     }
     assert!(inside(&model, &threaded, at(4.005, PI / 2.0, 8.0)));
+}
+
+/// A Whitworth form, its 55 degree flanks rounded at crest and root by
+/// arcs of `0.137329 p`, which take the whole land and floor: the arcs
+/// leave less than a micrometre of either, narrower than the walls are
+/// fitted to, and each pair is drawn as one arc ([`one_arc`]). The rounded teeth put
+/// back on the turned-down band meet the end plane square to the axis,
+/// and measure the closed form, the crest's corners taken away and the
+/// root's left standing.
+#[test]
+#[ignore = "heavy"]
+fn a_whitworth_form_rounds_its_whole_crest_and_root() {
+    let (radius, length) = (6.35, 4.0);
+    let (pitch, lean) = (1.27, 27.5f64.to_radians());
+    let depth = 0.640_327 * pitch;
+    // The crest and the root share what the flanks leave of the pitch.
+    let flat = 2.0f64.mul_add(-depth * lean.tan(), pitch) / 2.0;
+    let form = ThreadForm {
+        pitch,
+        depth,
+        flank_angle: lean,
+        far_flank_angle: None,
+        crest: flat,
+        root: flat,
+        root_radius: 0.137_329 * pitch,
+        crest_radius: 0.137_329 * pitch,
+        left_handed: false,
+        starts: 1,
+        length: None,
+        from_far_end: false,
+        run_out: 0.0,
+        chamfer: false,
+    };
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, radius, length, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, radius);
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let crest = root_sliver(one_arc(flat, lean, lean), lean, radius, -1.0);
+    let root = root_sliver(one_arc(flat, lean, lean), lean, radius - form.depth, 1.0);
+    let want = removed(&form, radius, length, true) + TAU / pitch * length * 2.0 * (crest - root);
+    let got = PI * radius * radius * length - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// The radius of the one circle tangent to a flat `width` wide and to the
+/// two flanks leaning `a` and `b` off square to it: from each corner the
+/// two tangent points stand `r tan(pi/4 - lean/2)` along the flat, and the
+/// two reaches meet.
+fn one_arc(width: f64, a: f64, b: f64) -> f64 {
+    let per = |lean: f64| (core::f64::consts::FRAC_PI_4 - lean / 2.0).tan();
+    width / (per(a) + per(b))
+}
+
+/// The radius whose arcs, rounding a flat `width` wide into flanks leaning
+/// `a` and `b`, leave `left` of it flat.
+fn leaving(width: f64, left: f64, a: f64, b: f64) -> f64 {
+    one_arc(width - left, a, b)
+}
+
+/// A buttress form, its near flank leaning 3 degrees and its far one 45,
+/// rounded at crest and root by arcs that leave five thousandths of a
+/// micrometre of each flat, under the walls' fit: each pair is drawn as
+/// the one arc tangent to the flat and both flanks, and the solid is
+/// valid and measures the closed form, each corner by its own flank.
+#[test]
+#[ignore = "heavy"]
+fn a_buttress_form_draws_arcs_that_nearly_take_their_flats_as_one() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let (pitch, depth, crest) = (1.5, 0.8, 0.35);
+    let (near, far) = (3.0_f64.to_radians(), 45.0_f64.to_radians());
+    let root = pitch - crest - depth * (near.tan() + far.tan());
+    let form = ThreadForm {
+        depth,
+        flank_angle: near,
+        far_flank_angle: Some(far),
+        crest,
+        root,
+        crest_radius: leaving(crest, 5e-6, near, far),
+        root_radius: leaving(root, 5e-6, near, far),
+        ..ThreadForm::metric(pitch)
+    };
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let (rc, rr) = (one_arc(crest, near, far), one_arc(root, near, far));
+    let floor = 4.0 - depth;
+    let corners = [near, far]
+        .iter()
+        .map(|&lean| root_sliver(rc, lean, 4.0, -1.0) - root_sliver(rr, lean, floor, 1.0))
+        .sum::<f64>();
+    let want = removed(&form, 4.0, 6.0, true) + TAU / pitch * 6.0 * corners;
+    let got = PI * 16.0 * 6.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+    assert_walls_smooth(&model, &threaded, 2);
+}
+
+/// On a tapered shaft, crest arcs leaving five thousandths of a micrometre
+/// of the land are one arc, sheared along the cone as the others are: the
+/// solid is valid and measures the closed form at the mid-height radius.
+#[test]
+#[ignore = "heavy"]
+fn a_tapered_crest_whose_arcs_nearly_take_the_land_is_one_arc() {
+    let mut model = Model::new();
+    let (r0, h) = (8.0, 12.0);
+    let r1 = r0 - TAPER * h;
+    let frustum = make_cone(&mut model, Frame::WORLD, r0, r1, h, T)
+        .unwrap()
+        .shape;
+    let side = conical_face(&model, &frustum);
+    let metric = ThreadForm::metric(1.5);
+    let lean = metric.flank_angle;
+    let form = ThreadForm {
+        crest_radius: leaving(metric.crest, 5e-6, lean, lean),
+        ..metric
+    };
+    let threaded = make_thread(&mut model, &frustum, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let middle = f64::midpoint(r0, r1);
+    let sliver = root_sliver(one_arc(form.crest, lean, lean), lean, middle, -1.0);
+    let want = removed(&form, middle, h, true) + TAU / form.pitch * h * 2.0 * sliver;
+    let whole = PI * h / 3.0 * (r0 * r0 + r0 * r1 + r1 * r1);
+    let got = whole - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// Crest arcs that nearly take the land, on a shaft chamfered before it is
+/// threaded: the teeth are put back as one arc each under the chamfer's
+/// cone too, and the solid matches the closed form.
+#[test]
+#[ignore = "heavy"]
+fn a_crest_whose_arcs_nearly_take_the_land_runs_on_under_a_chamfer() {
+    let mut model = Model::new();
+    let metric = ThreadForm::metric(1.25);
+    let lean = metric.flank_angle;
+    let form = ThreadForm {
+        from_far_end: true,
+        crest_radius: leaving(metric.crest, 5e-6, lean, lean),
+        ..metric
+    };
+    let (r, h) = (4.0_f64, form.depth);
+    let pin = make_cylinder(&mut model, Frame::WORLD, r, 5.0 - h, T)
+        .unwrap()
+        .shape;
+    let top = make_cone(
+        &mut model,
+        Frame::about(Point::new(0.0, 0.0, 5.0 - h), Direction::Z),
+        r,
+        r - h,
+        h,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let shaft = ogeom::boolean::fuse(&mut model, &pin, &top, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, r);
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let drawn = ThreadForm {
+        crest_radius: one_arc(form.crest, lean, lean),
+        ..form
+    };
+    let cone = PI * (r * r * h - (r.powi(3) - (r - h).powi(3)) / 3.0);
+    let (_, g1) = moments(&form, r - h, 1.0);
+    let corners = crest_corners(&drawn, r, -1.0, |m0, m1| (5.0 - h) * m0 + m1);
+    let want = removed(&form, r, 5.0, true) - TAU / form.pitch * g1 + corners;
+    let got = PI * r * r * 5.0 - cone - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
+}
+
+/// A flat milled deeper than the band the teeth are turned down over but
+/// within the depth they are put back to: the teeth put back would fill
+/// it, so it is refused by name.
+#[test]
+fn a_rounded_crest_over_a_flat_under_the_turned_down_band_is_refused_by_name() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let form = rounded_crest(1.25);
+    // The teeth are turned down halfway from the crest arcs' ends to the
+    // floor, and put back halfway on from there.
+    let reach = form.crest_radius * (core::f64::consts::FRAC_PI_4 - form.flank_angle / 2.0).tan();
+    let crest_drop = reach * form.flank_angle.cos();
+    let under = f64::midpoint(crest_drop, form.depth);
+    let deep = f64::midpoint(under, f64::midpoint(under, form.depth));
+    let cutter = make_box(
+        &mut model,
+        Frame::new(
+            Point::new(4.0 - deep, -5.0, 2.0),
+            Direction::Z,
+            Direction::X,
+            T,
+        )
+        .unwrap(),
+        (2.0, 10.0, 2.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let milled = ogeom::boolean::cut(&mut model, &shaft, &cutter, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &milled, 4.0);
+    let err = make_thread(&mut model, &milled, &side, &form, T)
+        .expect_err("a rounded crest over a flat under the band");
+    assert!(
+        err.to_string().contains("plain stretch of the face"),
+        "{err}"
+    );
+}
+
+/// A shallow wide groove, its crest and root rounded by arcs of nearly
+/// its depth, so the straight flank left between them is about a tenth
+/// of a micrometre: under sixteen times the walls' fit it is refused by
+/// name; a little over, it builds valid, measuring the closed form.
+#[test]
+#[ignore = "heavy"]
+fn a_straight_flank_shorter_than_sixteen_fits_is_refused_and_one_longer_builds() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let (pitch, depth) = (2.0, 0.3);
+    let flat = (pitch - 2.0 * depth * FRAC_PI_6.tan()) / 2.0;
+    // Each arc ends `r cos(30) tan(30)` = `r / 2` off its flat along the
+    // flank's height, so two of radius `depth - left` leave `left`.
+    let with_left = |left: f64| ThreadForm {
+        pitch,
+        depth,
+        crest: flat,
+        root: flat,
+        crest_radius: depth - left,
+        root_radius: depth - left,
+        ..ThreadForm::metric(pitch)
+    };
+    let fit = 100.0 * T.confusion();
+    let refused = make_thread(&mut model, &shaft, &side, &with_left(15.9 * fit), T)
+        .expect_err("a straight flank under sixteen fits")
+        .to_string();
+    assert!(refused.contains("of straight flank"), "{refused}");
+    let form = with_left(16.5 * fit);
+    let threaded = make_thread(&mut model, &shaft, &side, &form, T)
+        .unwrap()
+        .shape;
+    let diagnosis = check(&model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let lean = form.flank_angle;
+    let sliver = root_sliver(form.crest_radius, lean, 4.0, -1.0)
+        - root_sliver(form.root_radius, lean, 4.0 - depth, 1.0);
+    let want = removed(&form, 4.0, 6.0, true) + TAU / pitch * 6.0 * 2.0 * sliver;
+    let got = PI * 16.0 * 6.0 - volume(&model, &threaded);
+    assert!(
+        (got - want).abs() < want * VOLUME,
+        "removed {got} against {want}"
+    );
 }

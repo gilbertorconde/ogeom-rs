@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// What a helical sweep fits each of its walls to: a hundred times the
+/// confusion, which a quarter turn's strip reaches.
+pub(crate) fn helical_fit_target(tol: Tolerances) -> f64 {
+    tol.confusion() * 100.0
+}
+
 /// Sweep a planar profile along a helix about `axis`: a screw motion,
 /// every point of the profile running its own helix. The thread and spring
 /// operation, with the profile in a plane through the axis; a profile in
@@ -222,7 +228,7 @@ pub fn make_helical_sweep(
     if turns > 1.0 {
         clears_a_turn_on(model, &loops, axis, pitch, taper_per_turn, tol)?;
     }
-    let tolerance = tol.confusion() * 100.0;
+    let tolerance = helical_fit_target(tol);
     // The walls in quarter turns, each a strip of its own sharing its
     // borders with the next: one fit down many turns of a helix cannot
     // reach the tolerance, a quarter turn's can. The borders stand an

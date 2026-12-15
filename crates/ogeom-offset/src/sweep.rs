@@ -51,6 +51,7 @@ mod skin;
 mod skinned_loft;
 pub(crate) mod traced;
 
+pub(crate) use about_axis::helical_fit_target;
 pub use about_axis::{make_helical_sweep, make_revolution_until};
 pub use evolved::make_evolved;
 use evolved::{fuse_in_order, wire_ends};
