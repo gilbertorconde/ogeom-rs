@@ -15,7 +15,11 @@
 //!   them at most the bound;
 //! - a hole or a boss is the ring of coaxial cylinder and cone faces that
 //!   one face holds as an inner loop, its diameter at most the bound, with
-//!   any face that only those walls bound (a floor, or a boss's top).
+//!   any face that only those walls bound (a floor, or a boss's top);
+//! - a slot or keyway is two parallel planar walls facing each other across
+//!   empty space no wider than the bound, with the faces joining them (a
+//!   floor, flat or round ends), the whole set meeting the rest of the
+//!   solid only along convex edges.
 
 use ogeom_core::{FastMap, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, Curve3d as _, Surface as _, SurfaceGeometry, Transformable as _};
@@ -30,8 +34,8 @@ use ogeom_topo::{
 pub struct FoundFeature {
     /// The feature's faces, in the order the solid lists them.
     pub faces: Vec<Shape>,
-    /// A round's largest radius, a chamfer's width, or a hole's or boss's
-    /// largest diameter.
+    /// A round's largest radius, a chamfer's width, a hole's or boss's
+    /// largest diameter, or a slot's width.
     pub size: f64,
 }
 
@@ -255,6 +259,113 @@ pub fn find_holes(
             members.sort_unstable();
             found.push(faces.feature(&members, 2.0 * radius));
         }
+    }
+    Ok(found)
+}
+
+/// The slots and keyways of `solid` no wider than `max_width`.
+///
+/// A slot's walls are two planar faces whose outward normals are opposite
+/// and point at each other, so that empty space lies between them; its
+/// width is the distance between their planes. The faces joining the walls
+/// (every face that shares an edge with both) are its floor and closed
+/// ends, and there must be at least one:
+///
+/// - a plane square to the walls, meeting both on an inside corner: a flat
+///   floor or a flat end;
+/// - a cylinder whose axis is square to the walls' normal, of radius half
+///   the width and its axis midway between them: a round end, tangent to
+///   both walls, as a milled keyway or a racetrack slot has;
+/// - a cylinder whose axis is square to the walls' normal, meeting both on
+///   an inside corner: a keyway's floor on a round.
+///
+/// An end where the slot runs out of the part is open, and a slot through
+/// a plate has no floor. Every edge between the slot's faces and the rest
+/// of the solid must be convex: the slot's mouth on the face it is cut
+/// into, and the rim of an open end. A step has one wall, and a dovetail's
+/// walls are not parallel; neither is a slot. A floor split into several
+/// faces on one plane (as a fuse of cutters can leave it) is not read as
+/// one, and such a slot is not found. Candidates are taken narrowest
+/// first, and a face found in one slot is not used in another, so a
+/// pocket square in plan is found once.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `max_width` is not a positive length or `solid` holds no face.
+pub fn find_slots(
+    model: &Model,
+    solid: &Shape,
+    max_width: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<FoundFeature>> {
+    bound(max_width, "slot width")?;
+    let faces = Faces::of(model, solid, tol)?;
+    let square = TANGENT.sin();
+    let planes: Vec<(usize, Point, Vector)> = (0..faces.len())
+        .filter_map(|k| match faces.basis(k)? {
+            SurfaceGeometry::Plane(_) => Some(k),
+            _ => None,
+        })
+        .map(|k| faces.flat(k).map(|f| f.map(|(p, n)| (k, p, n))))
+        .collect::<OgeomResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut candidates: Vec<(f64, Vec<usize>)> = Vec::new();
+    for (i, &(a, pa, na)) in planes.iter().enumerate() {
+        for &(b, pb, nb) in &planes[i + 1..] {
+            if na.dot(nb) > -TANGENT.cos() {
+                continue;
+            }
+            let width = (pb - pa).dot(na);
+            if width <= tol.confusion() || width > max_width + tol.confusion() {
+                continue;
+            }
+            // The faces beside both walls that join them; any other beside
+            // both (the face the slot is cut into, round its mouth, or a
+            // face wrapped round an open end) is outside the slot, and
+            // must meet it convex.
+            let mut joining: Vec<usize> = Vec::new();
+            for (_, o) in faces.across(a) {
+                if o != b
+                    && !joining.contains(&o)
+                    && faces.across(b).any(|(_, x)| x == o)
+                    && faces.joins(o, (a, b), (pa, na), width, square)?
+                {
+                    joining.push(o);
+                }
+            }
+            if joining.is_empty() {
+                continue;
+            }
+            let mut members = vec![a, b];
+            members.extend(&joining);
+            let mut outside_convex = true;
+            for &m in &members {
+                for (edge, other) in faces.across(m) {
+                    if !members.contains(&other) {
+                        outside_convex &= faces.convex(edge, m, other)? == Some(true);
+                    }
+                }
+            }
+            if outside_convex {
+                members.sort_unstable();
+                candidates.push((width, members));
+            }
+        }
+    }
+    candidates.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut claimed = vec![false; faces.len()];
+    let mut found = Vec::new();
+    for (width, members) in candidates {
+        if members.iter().any(|&m| claimed[m]) {
+            continue;
+        }
+        for &m in &members {
+            claimed[m] = true;
+        }
+        found.push(faces.feature(&members, width));
     }
     Ok(found)
 }
@@ -533,6 +644,132 @@ impl<'m> Faces<'m> {
             }
         }
         Ok((r <= bound).then_some(r))
+    }
+
+    /// Planar face `k`'s plane, as a point on it and its outward normal.
+    fn flat(&self, k: usize) -> OgeomResult<Option<(Point, Vector)>> {
+        let Some(SurfaceGeometry::Plane(plane)) = self.basis(k) else {
+            return Ok(None);
+        };
+        let frame = plane.plane().frame();
+        let normal = frame.z().vector();
+        Ok(Some((
+            frame.origin(),
+            if self.unique[k].orientation() == Orientation::Reversed {
+                -normal
+            } else {
+                normal
+            },
+        )))
+    }
+
+    /// Whether face `j`, beside both slot walls `a` and `b`, joins them,
+    /// wall `a` on the plane through `at` with outward normal `n` and
+    /// `width` across: a plane square to the walls, or a cylinder whose
+    /// axis is square to them, meeting both walls on an inside corner; or
+    /// a cylinder of radius half the width about an axis midway between
+    /// them.
+    fn joins(
+        &self,
+        j: usize,
+        (a, b): (usize, usize),
+        (at, n): (Point, Vector),
+        width: f64,
+        square: f64,
+    ) -> OgeomResult<bool> {
+        match self.basis(j) {
+            Some(SurfaceGeometry::Plane(_)) => {
+                let Some((_, m)) = self.flat(j)? else {
+                    return Ok(false);
+                };
+                if m.dot(n).abs() > square {
+                    return Ok(false);
+                }
+            }
+            Some(SurfaceGeometry::Cylinder(c)) => {
+                let axis = c.cylinder().axis();
+                if axis.direction.vector().dot(n).abs() > square {
+                    return Ok(false);
+                }
+                let middle = (axis.location - at).dot(n) - width / 2.0;
+                if (c.cylinder().radius() - width / 2.0).abs() <= self.tol.confusion()
+                    && middle.abs() <= self.tol.confusion()
+                {
+                    return Ok(true);
+                }
+            }
+            _ => return Ok(false),
+        }
+        for wall in [a, b] {
+            let mut inside = false;
+            for (edge, other) in self.across(j) {
+                if other == wall {
+                    if self.convex(edge, wall, j)? != Some(false) {
+                        return Ok(false);
+                    }
+                    inside = true;
+                }
+            }
+            if !inside {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// How faces `a` and `b` meet along `edge`, read at its middle:
+    /// `Some(true)` where `b` turns away behind `a`'s tangent plane (an
+    /// outside corner), `Some(false)` where it rises in front of it (an
+    /// inside corner), `None` where they meet tangent or it cannot be read.
+    /// The way into `b` is the direction square to the edge in `b`'s tangent
+    /// plane whose short step, taken onto `b`'s surface, lies inside `b`.
+    fn convex(&self, edge: &Shape, a: usize, b: usize) -> OgeomResult<Option<bool>> {
+        let Some((curve, (s, t))) = placed_curve(self.model, edge, self.tol)? else {
+            return Ok(None);
+        };
+        let middle = f64::midpoint(s, t);
+        let p = curve.point_at(middle, self.tol)?;
+        let along = curve.d1_at(middle, self.tol)?;
+        let (Some(na), Some(nb)) = (self.outward(a, p)?, self.outward(b, p)?) else {
+            return Ok(None);
+        };
+        if na.dot(nb) >= TANGENT.cos() {
+            return Ok(None);
+        }
+        let Ok(into) = nb.cross(along).normalized(self.tol) else {
+            return Ok(None);
+        };
+        let Some(surface) = self.surfaces[b].as_ref() else {
+            return Ok(None);
+        };
+        // Steps from a quarter of the edge's length down: the one where
+        // exactly one way lands inside `b` tells the way into it.
+        let mut step = along.magnitude() * (t - s).abs() / 4.0;
+        while step > self.tol.confusion() * 1e2 {
+            let mut inside = Vec::with_capacity(2);
+            for way in [into, -into] {
+                let foot = ogeom_geom::project_on_surface(surface, p + way * step, 24, self.tol)?;
+                let at = ogeom_algo::classify_on_face(
+                    self.model,
+                    &self.unique[b],
+                    foot.point,
+                    ogeom_mesh::Deflection::default(),
+                    self.tol,
+                )?;
+                if at == ogeom_algo::Containment::In {
+                    inside.push(way);
+                }
+            }
+            if let [way] = inside[..] {
+                let lean = way.dot(na);
+                if lean.abs() <= TANGENT.sin() {
+                    return Ok(None);
+                }
+                return Ok(Some(lean < 0.0));
+            }
+            step /= 4.0;
+        }
+        Ok(None)
     }
 
     /// The axis of face `k`'s cylinder or cone.

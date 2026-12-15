@@ -289,7 +289,7 @@ tests = ["crates/ogeom/tests/facade/defeature.rs"]
 
 [[capability]]
 id = "heal.feature-recognition"
-title = "Rounds, chamfers, holes and bosses found by size, as face sets for defeaturing"
+title = "Rounds, chamfers, holes, bosses and slots found by size, as face sets for defeaturing"
 crate = "ogeom-heal"
 verdict = "partial"
 restriction = """Read-only finders over a solid's exact surfaces. A round is
@@ -302,11 +302,17 @@ read, as a patch with a degenerate corner), meeting two or more faces tangent, r
 its rails, its width between them at most the bound. A hole or boss is the
 ring of coaxial cylinder and cone faces held by one face's inner loop, its
 diameter at most the bound, with the faces only its walls bound (a floor, a
-boss's top). Chamfers on spline surfaces are not recognised, nor holes
-whose walls are splines."""
+boss's top). A slot or keyway is two parallel planar walls facing each
+other across empty space, their planes' distance at most the bound, with
+the faces joining both (a square plane or a cylinder meeting them on an
+inside corner, or a round end of radius half the width midway between
+them), meeting the rest only along convex edges; ends may be open and a
+slot through a plate has no floor. Chamfers on spline surfaces are not
+recognised, nor holes whose walls are splines, nor slots with leaning
+(dovetail) or curved walls."""
 symbols = [
     "ogeom_heal::find_rounds", "ogeom_heal::find_chamfers", "ogeom_heal::find_holes",
-    "ogeom_heal::FoundFeature",
+    "ogeom_heal::find_slots", "ogeom_heal::FoundFeature",
 ]
 tests = [
     "crates/ogeom/tests/facade/feature_recognition.rs::rounds_and_a_hole_are_found_by_size_and_removed",
@@ -315,6 +321,12 @@ tests = [
     "crates/ogeom/tests/facade/feature_recognition.rs::a_variable_round_on_a_spline_band_is_found_by_its_largest_radius_and_removed",
     "crates/ogeom/tests/facade/feature_recognition.rs::a_lid_flat_in_the_middle_and_rounded_into_its_walls_is_no_round",
     "crates/ogeom/tests/facade/feature_recognition.rs::a_variable_rounds_size_is_its_peak_between_the_readings",
+    "crates/ogeom/tests/facade/slot_recognition.rs::a_closed_keyway_with_round_ends_is_found_and_removed",
+    "crates/ogeom/tests/facade/slot_recognition.rs::an_end_keyway_open_at_one_end_is_found_and_removed",
+    "crates/ogeom/tests/facade/slot_recognition.rs::a_through_groove_in_a_plate_is_found_by_its_width_and_removed",
+    "crates/ogeom/tests/facade/slot_recognition.rs::a_racetrack_slot_through_a_plate_is_found_and_removed",
+    "crates/ogeom/tests/facade/slot_recognition.rs::a_pocket_square_in_plan_is_found_once",
+    "crates/ogeom/tests/facade/slot_recognition.rs::a_step_and_a_dovetail_are_not_slots",
 ]
 
 [[capability]]
