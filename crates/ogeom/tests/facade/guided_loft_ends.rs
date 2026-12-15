@@ -411,6 +411,58 @@ fn a_guide_leaving_off_the_condition_is_refused_by_name() {
 }
 
 #[test]
+fn a_guide_leaning_off_a_tangent_end_within_its_hold_strays_by_no_more_than_its_closed_form() {
+    // Each guide leaves the rim outwards, as in the flaring loft, but far
+    // out and dipping by `lean`, within the microradian a tangent end
+    // holds: the skin leaves level and parts from the guide by more than
+    // ten confusions. The refusal states what the guide's lean accounts
+    // for, the closed form `W |s x d| / |d|` times the slope-carrying
+    // function's largest coefficient over the guide's least weight, and
+    // that bounds what the skin is proved to stray.
+    for lean in [9e-7, 5e-7] {
+        let mut model = Model::new();
+        let disc = disc(&mut model);
+        let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 0.5, -1.0)];
+        let (_, guides) = four(
+            &mut model,
+            &[
+                Point::new(1.0, 0.0, 0.0),
+                Point::new(7.0, 0.0, -6.0 * lean),
+                Point::new(1.1, 0.0, -1.0),
+                Point::new(0.5, 0.0, -1.0),
+            ],
+        );
+        let refused = make_guided_loft_surface_with_contacts(
+            &mut model,
+            &sections,
+            &guides,
+            &tangent(&disc, 1.0),
+            &FREE,
+            T,
+        )
+        .unwrap_err()
+        .to_string();
+        let number = |after: &str| -> f64 {
+            let (_, rest) = refused.split_once(after).expect(&refused);
+            rest.split([' ', ';', ','])
+                .next()
+                .and_then(|x| x.parse().ok())
+                .expect(&refused)
+        };
+        let (strays, bound) = (number("strays at least "), number("accounts for up to "));
+        // `strays <= bound` is the soundness the closed form claims. The
+        // factor two is a window on how loose it is here, not part of
+        // that claim: the skin's own miss is the lean times `h` at its
+        // largest, which this guide reaches near the coefficient that
+        // bounds it.
+        assert!(
+            1e-6 < strays && strays <= bound && bound <= 2.0 * strays,
+            "lean {lean}: {refused}"
+        );
+    }
+}
+
+#[test]
 fn a_magnitude_or_curvature_through_guides_is_refused_by_name() {
     let mut model = Model::new();
     let disc = disc(&mut model);

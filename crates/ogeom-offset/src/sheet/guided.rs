@@ -17,7 +17,8 @@
 //! term and the section's are then one homogeneous point, the corrections
 //! vanish on every section, and the skin passes through every section
 //! exactly and along every guide to within the distance by which the guide
-//! misses the sections. Both are measured on the skin.
+//! misses the sections. Both are proved on the skin's net to within ten
+//! confusions ([`follow`]).
 //!
 //! An end condition makes the sum's interpolation across the sections a
 //! Hermite one: a derivative row at that end, so each section's function
@@ -35,12 +36,13 @@
 use ogeom_algo::{Built, History};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d as _;
-use ogeom_geom::Surface as _;
 use ogeom_geom::{BSplineCurve, BSplineSurface};
 use ogeom_math::bspline::{self, Spline};
 use ogeom_math::{Blend, KnotVector, Point, Vector, Weighted};
 use ogeom_topo::{Model, Shape};
 
+use super::bounded::transposed;
+use super::follow::{self, Verdict};
 use super::{
     KNOT_SAME, Section, SectionEdge, inverted, read_section, record_edges, sheet, standard,
     surface_of,
@@ -54,10 +56,6 @@ const ONE_PARAMETER: f64 = 1e-8;
 /// its largest coefficient: below it the skin all but stands still across
 /// the section, its tangent plane there barely set, and is refused.
 const SPEED_FLOOR: f64 = 1e-6;
-
-/// Points per curve at which the skin is measured against its sections
-/// and guides.
-const MEASURED: u32 = 256;
 
 /// A homogeneous spline: a rational curve's control points multiplied
 /// through by their weights.
@@ -633,7 +631,7 @@ struct Crossed {
 /// parameter. With `closed_u` the edges close on themselves and the first
 /// guide stands at both ends. `ends`, with the edges' index in their
 /// sections, are the conditions held at the first and last edges. The
-/// patch is measured against every edge and every guide.
+/// patch is proved within ten confusions of every edge and every guide.
 #[allow(clippy::too_many_lines, reason = "one construction, spelled out")]
 fn gordon(
     model: &Model,
@@ -742,6 +740,7 @@ fn gordon(
     let mut guide_slopes: Vec<[Weighted<Point>; 2]> =
         vec![[Weighted::<Point>::zero(); 2]; weighted.len()];
     let mut end_slopes: [Option<Homogeneous>; 2] = [None, None];
+    let mut reaches: [Option<Vec<f64>>; 2] = [None, None];
     for (i, first) in [(0usize, true), (1, false)] {
         let Some(vectors) = &slopes[i] else {
             continue;
@@ -751,7 +750,7 @@ fn gordon(
         }
         let k = if first { 0 } else { n - 1 };
         let names_at: Vec<(usize, f64)> = names.iter().copied().zip(u_at.iter().copied()).collect();
-        end_slopes[i] = Some(end_slope(
+        let (slope, reach) = end_slope(
             conditions_lean(ends, first, tol),
             &curves[k],
             vectors,
@@ -761,7 +760,9 @@ fn gordon(
             (&u_knots, &u_cardinals),
             first,
             tol,
-        )?);
+        )?;
+        end_slopes[i] = Some(slope);
+        reaches[i] = Some(reach);
     }
 
     // Everything in one space along the sections and one across them.
@@ -806,6 +807,33 @@ fn gordon(
     for guide in &weighted {
         g.push(into_space(guide, v_degree, &v_inner, tol)?.1);
     }
+    // How far each guide's lean off its conditions moves the skin from
+    // it: on the guide's column the skin is the guide plus, per
+    // conditioned end, the reach off the condition times that end's
+    // slope-carrying function `h`, within its largest coefficient, over
+    // the column's weight, at least its smallest.
+    let leans: Vec<f64> = g
+        .iter()
+        .enumerate()
+        .map(|(j, guide)| {
+            let low = guide.iter().fold(f64::INFINITY, |m, p| m.min(p.weight));
+            let reach: f64 = reaches
+                .iter()
+                .zip(&hv)
+                .filter_map(|(r, h)| {
+                    let h = h.as_ref()?.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+                    Some(r.as_ref()?[j] * h)
+                })
+                .sum();
+            if reach == 0.0 {
+                0.0
+            } else if low > 0.0 {
+                reach / low
+            } else {
+                f64::INFINITY
+            }
+        })
+        .collect();
     let (net_u, net_v) = (c[0].1.len(), lv[0].len());
     // Each guide's departure from the skin's interpolation of its corners
     // and of its own slopes at the conditioned ends.
@@ -858,32 +886,63 @@ fn gordon(
     let v_space = KnotVector::new(space_knots(v_degree, &v_inner), v_degree)?;
     let surface = surface_of(&c[0].0, v_space.clone(), &rows, tol)?;
 
-    // Measured: every section on its row, every guide on its column.
+    // Every section on its row and every guide on its column, proved
+    // within ten confusions.
     let target = tol.confusion() * 10.0;
+    let net = follow::exact(&rows);
     for (k, (e, &v)) in edges.iter().zip(v_at).enumerate() {
-        let worst = strays(|f| {
-            Ok(surface
-                .point_at(f, v, tol)?
-                .distance(e.curve.point_at(f, tol)?))
-        })?;
-        if worst > target {
-            ogeom_bail!(
+        let row = follow::row_at(&v_space, net.clone(), v);
+        let edge = follow::points(e.curve.control_points());
+        let what = format!("section {k}");
+        match follow::within((&c[0].0, row), (e.curve.knots(), edge), target, &what)? {
+            Verdict::Within => {}
+            Verdict::Apart(f, d) => ogeom_bail!(
                 NotDone,
-                "the guided skin strays {worst:.3e} from section {k}"
-            );
+                "the guided skin strays at least {} from section {k} at {:?}, farther than \
+                 {target:.1e}",
+                down(d),
+                e.curve.point_at(f, tol)?
+            ),
+            Verdict::Unproven(f) => ogeom_bail!(
+                NotDone,
+                "the guided skin cannot be shown to follow section {k} within {target:.1e} \
+                 near {:?}",
+                e.curve.point_at(f, tol)?
+            ),
         }
     }
-    for ((rail, &u), &j) in paced_rails.iter().zip(&u_at).zip(&names) {
-        let worst = strays(|f| {
-            Ok(surface
-                .point_at(u, f, tol)?
-                .distance(rail.point_at(f, tol)?))
-        })?;
-        if worst > target {
-            ogeom_bail!(
+    let columns = transposed(&net);
+    for (((rail, &u), &j), &lean) in paced_rails.iter().zip(&u_at).zip(&names).zip(&leans) {
+        let leaning = if lean == 0.0 {
+            String::new()
+        } else if lean.is_finite() {
+            format!(
+                "; its lean off the end conditions accounts for up to {}",
+                up(lean)
+            )
+        } else {
+            "; its lean off the end conditions has no closed form, the guide's weights not \
+             all positive"
+                .to_owned()
+        };
+        let column = follow::row_at(&c[0].0, columns.clone(), u);
+        let guide = follow::points(rail.control_points());
+        let what = format!("guide {j}");
+        match follow::within((&v_space, column), (rail.knots(), guide), target, &what)? {
+            Verdict::Within => {}
+            Verdict::Apart(f, d) => ogeom_bail!(
                 NotDone,
-                "the guided skin strays {worst:.3e} from guide {j}, farther than {target:.1e}"
-            );
+                "the guided skin strays at least {} from guide {j} at {:?}, farther than \
+                 {target:.1e}{leaning}",
+                down(d),
+                rail.point_at(f, tol)?
+            ),
+            Verdict::Unproven(f) => ogeom_bail!(
+                NotDone,
+                "the guided skin cannot be shown to follow guide {j} within {target:.1e} \
+                 near {:?}{leaning}",
+                rail.point_at(f, tol)?
+            ),
         }
     }
     Ok(Patch {
@@ -892,6 +951,28 @@ fn gordon(
         v: v_space,
         net: rows,
     })
+}
+
+/// `x` to two significant figures, rounded up: an upper bound as printed.
+fn up(x: f64) -> String {
+    rounded(x, f64::ceil)
+}
+
+/// `x` to two significant figures, rounded down: a lower bound as printed.
+fn down(x: f64) -> String {
+    rounded(x, f64::floor)
+}
+
+/// `x`, positive, to two significant figures by `round` on the second,
+/// past the rounding of the scaling itself, in exponent form.
+fn rounded(x: f64, round: fn(f64) -> f64) -> String {
+    let step = 10_f64.powf(x.log10().floor() - 1.0);
+    let nudge = if round(0.5) > 0.5 {
+        1.0 + 1e-12
+    } else {
+        1.0 - 1e-12
+    };
+    format!("{:.1e}", round(x / step * nudge) * step)
 }
 
 /// How far a guide may leave off the condition at the given end, the
@@ -928,7 +1009,10 @@ fn end_derivative(spline: &Homogeneous, first: bool) -> Weighted<Point> {
 /// it leans as the condition does. Refused by name where a guide leaves
 /// backwards or more than `lean` radians off the condition, or where the
 /// blended speed is not shown to stay above [`SPEED_FLOOR`] of its
-/// largest.
+/// largest. With the slope, each guide's reach off the condition: its
+/// homogeneous slope's part across the condition's direction,
+/// `W |s x d| / |d|`, at most `lean W |s|`, `W` the weight at the
+/// crossing.
 #[allow(clippy::too_many_arguments, reason = "one end of one patch")]
 fn end_slope(
     lean: f64,
@@ -940,7 +1024,7 @@ fn end_slope(
     along: (&KnotVector, &[Vec<f64>]),
     first: bool,
     tol: Tolerances,
-) -> OgeomResult<Homogeneous> {
+) -> OgeomResult<(Homogeneous, Vec<f64>)> {
     let which = if first { "first" } else { "last" };
     // The condition's slope, homogeneous with no weight: each column's
     // vector scaled by its weight, so blended and divided by the curve's
@@ -959,6 +1043,7 @@ fn end_slope(
     );
     let mut speeds = Vec::with_capacity(crossings.len());
     let mut weights = Vec::with_capacity(crossings.len());
+    let mut reach = Vec::with_capacity(crossings.len());
     for ((&(name, u), point), slope) in crossings.iter().zip(at).zip(own) {
         let on = bspline::evaluate(&curve.0, &curve.1, u, tol)?;
         let d = (bspline::evaluate(&direction.0, &direction.1, u, tol)?.scaled - Point::ORIGIN)
@@ -987,6 +1072,7 @@ fn end_slope(
         }
         speeds.push(sd / dd);
         weights.push(slope.weight / on.weight);
+        reach.push(point.weight * off / dd.sqrt());
     }
     let (knots, functions) = along;
     let blended = |values: &[f64]| -> Spline<f64> {
@@ -1012,7 +1098,10 @@ fn end_slope(
     let (degree, inner) = common_space(&[&leaning.0, &weighing.0]);
     let a = into_space(&leaning, degree, &inner, tol)?;
     let b = into_space(&weighing, degree, &inner, tol)?;
-    Ok((a.0, a.1.iter().zip(&b.1).map(|(x, y)| x.add(*y)).collect()))
+    Ok((
+        (a.0, a.1.iter().zip(&b.1).map(|(x, y)| x.add(*y)).collect()),
+        reach,
+    ))
 }
 
 /// Whether a blended speed is shown to stay above [`SPEED_FLOOR`] of its
@@ -1132,15 +1221,6 @@ fn at_ends(t: f64) -> f64 {
     } else {
         t
     }
-}
-
-/// The largest of `distance` at [`MEASURED`] steps over the unit domain.
-fn strays(distance: impl Fn(f64) -> OgeomResult<f64>) -> OgeomResult<f64> {
-    let mut worst: f64 = 0.0;
-    for i in 0..=MEASURED {
-        worst = worst.max(distance(f64::from(i) / f64::from(MEASURED))?);
-    }
-    Ok(worst)
 }
 
 /// A section's edges as one curve over `[0, 1]`, each edge raised to the
