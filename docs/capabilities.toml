@@ -3107,10 +3107,12 @@ two flanks may lean differently (a buttress form), its floor optionally \
 rounded into the flanks by tangent arcs (a rounded root; on a cone the \
 shear along the taper makes each arc an exact elliptical arc, still \
 tangent to the flanks), and the land on the face rounded into the flanks \
-the same way (a rounded crest), leaving part of the land flat; crest arcs \
-that take the whole land, or meet the root's on a flank, are refused by \
-name, as is a rounded crest's run-out ending on the face's end with no \
-shoulder there, and a rounded crest where the solid is not plain over the \
+the same way (a rounded crest); arcs leaving no more of the land or \
+floor than the walls' fit (a Whitworth form) are the one arc tangent to \
+the flat and both flanks; crest arcs reaching past the land, meeting the \
+root's on a flank, or leaving less straight flank between them than \
+sixteen fits, are refused by name, as is a rounded crest's run-out \
+ending on the face's end with no shoulder there, and a rounded crest where the solid is not plain over the \
 threaded stretch (a hole or another feature across it); for that \
 check only, pieces of the face on its own drum or cone (halves split \
 along it) count as the face; a cut round the face is still the end of \
