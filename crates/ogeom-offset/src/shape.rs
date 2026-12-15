@@ -462,10 +462,16 @@ fn right_side_out(model: &Model, built: Built, tol: Tolerances) -> OgeomResult<B
 ///   (a plane square to it, a cylinder or an extrusion along it), or
 /// - every face of the solid is planar, and each neighbour that does not
 ///   contain the move is a four-sided face the moved plane stops at or
-///   short of, so its strip of the slab is the part the move passes.
+///   short of, so its strip of the slab is the part the move passes, or
+/// - one cylinder face is offset alone, every neighbour a plane square to
+///   its axis or through it, the face one band of heights between at most
+///   two angles: its slab lies between the two radii (a round boss grown
+///   to hang over the block, a round pocket opened out through its sides).
 ///
-/// The sweep runs only where the move reaches past a neighbour: a moved
-/// face's plane reaches or passes a corner of a face beside it. A face
+/// A planar face's sweep runs only where the move reaches past a
+/// neighbour: a moved face's plane reaches or passes a corner of a face
+/// beside it. A cylinder face's runs wherever the rebuild refuses, its
+/// refusals carrying the rebuild's reason. A face
 /// moves through empty space or through material, never from one into
 /// the other: moved out, its slab must not overlap the solid; moved in, no
 /// face of the solid strictly inside its slab may face against the move.
@@ -496,6 +502,9 @@ fn right_side_out(model: &Model, built: Built, tol: Tolerances) -> OgeomResult<B
 ///   not prove it gone, are on a solid with a face that is not planar, or
 ///   are more than three amounts, or two amounts within twice the
 ///   confusion distance;
+/// - a cylinder face is offset to its axis or past it, with other faces,
+///   beside a neighbour that is not a plane square to its axis or through
+///   it, or is stepped or holed;
 /// - a moved outline crosses itself;
 /// - a neighbour that does not contain the move is passed, whole or in
 ///   part, or is not a four-sided face meeting one other face at each of
@@ -550,8 +559,8 @@ pub fn offset_faces(
 /// Past a neighbour, a translation moves each planar face as an offset by
 /// its part along the face's normal does, and leaves a curved face where it
 /// is only if it runs along the face's surface (a cylinder along its axis).
-/// A curved face moved any other way, or a rotation, keeps the rebuild's
-/// refusal.
+/// A curved face moved any other way is refused by name; a rotation keeps
+/// the rebuild's refusal.
 pub fn move_faces(
     model: &mut Model,
     solid: &Shape,
@@ -615,7 +624,7 @@ pub fn move_faces(
     // plane moves nothing its neighbours do not re-derive. A curved face
     // stands still only where the translation runs along its surface (a
     // cylinder along its axis); moved any other way, no slab is exact and
-    // the rebuild's refusal stands.
+    // the move is refused by name.
     if transform.kind() != TransformKind::Translation {
         return Err(refused);
     }
@@ -634,7 +643,11 @@ pub fn move_faces(
         } else if crate::past::holds(model, &face, shift, tol)? {
             0.0
         } else {
-            return Err(refused);
+            ogeom_bail!(
+                Construction,
+                "a curved face moved off its own surface past its neighbours \
+                 is not built: no slab is exact for it ({refused})"
+            );
         };
         amounts.insert(face.node(), amount);
     }

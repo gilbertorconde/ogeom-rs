@@ -54,6 +54,7 @@ mod canonical;
 mod check_orientation;
 mod classify_curved_seam;
 mod classify_loose_rims;
+mod curved_past_neighbour;
 mod cut_by_mesh_region;
 mod defeature;
 mod direct_edit;
