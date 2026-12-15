@@ -21,8 +21,14 @@
 //!   does not contain the move must stand whole past the moved plane or
 //!   end on it, a four-sided face meeting the moved face's corners with one
 //!   other face each: its strip of the slab is then the part of it the
-//!   move passes. A neighbour the move passes whole, or in part, would need
-//!   the faces beyond it to bound the slab there, and is refused.
+//!   move passes;
+//! - for one face moved in past a planar neighbour that does not contain
+//!   the move, passed whole short of the moved plane (a chamfer, a lip):
+//!   the face's prism with the column behind each such neighbour, back
+//!   along the move to the moved plane. Each such neighbour must face
+//!   along the move, and the faces beyond it must contain the move, so
+//!   they bound the column; the column must not run into the rest of the
+//!   solid. Any other neighbour passed whole or in part is refused.
 //!
 //! A face moves through empty space or through material, never from one
 //! into the other. Moved out, its slab must not overlap the solid. Moved
@@ -96,14 +102,21 @@ pub(crate) fn moved_past(
              neighbours"
         );
     }
+    let mut columned = false;
     let solids = match prisms(model, &faces, &moved, tol)? {
         Some(solids) => solids,
-        None => match slabs_with(model, solid, amount, Neighbours::Fixed, tol)? {
-            Some(slabs) => {
-                planar_neighbours_hold(model, &faces, &moved, tol)?;
-                ordered(&moved, slabs)?
+        None => match columns(model, &faces, &moved, tol)? {
+            Some(solids) => {
+                columned = true;
+                solids
             }
-            None => return Err(refused),
+            None => match slabs_with(model, solid, amount, Neighbours::Fixed, tol)? {
+                Some(slabs) => {
+                    planar_neighbours_hold(model, &faces, &moved, tol)?;
+                    ordered(&moved, slabs)?
+                }
+                None => return Err(refused),
+            },
         },
     };
     let mut slabs = Slabs {
@@ -151,6 +164,10 @@ pub(crate) fn moved_past(
              solid"
         );
     }
+    let through = union.history.then(&result.history);
+    if columned {
+        unnotched(model, &slabs.solids, &through, &result.shape, &moved, tol)?;
+    }
     // Faces are left as the boolean makes them: a slab's face on a plane the
     // solid already has (a boss pushed flush) stays its own face, the moved
     // face's image, rather than merged into faces the input kept apart.
@@ -159,7 +176,6 @@ pub(crate) fn moved_past(
         ours.extend(explore_unique(model, solid, kind)?.iter().map(Shape::node));
     }
     let gone: FastSet<TShapeId> = moved.iter().map(|m| m.face.node()).collect();
-    let through = union.history.then(&result.history);
     let history = result
         .history
         .clone()
@@ -438,20 +454,182 @@ fn prisms(
     Ok(Some(out))
 }
 
+/// The slab of one face moved into the solid past planar neighbours that
+/// do not hold the move, at least one of them passed whole, its far edge
+/// short of the moved plane; `None` where the move is not that.
+///
+/// Each such neighbour must face along the move, so the material behind
+/// it runs back to the moved plane, and every face beside it (but the
+/// moved face and the other such neighbours) must hold the move, so the
+/// column swept back from it is bounded on those faces' own planes. The
+/// slab is then the moved face's prism with the column behind each such
+/// neighbour, back along the move, cut off at the moved plane: exactly the
+/// material between the faces the move passes and the moved plane.
+fn columns(
+    model: &mut Model,
+    faces: &[Shape],
+    moved: &[Move],
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<Shape>>> {
+    let [m] = moved else {
+        return Ok(None);
+    };
+    if m.d >= 0.0 {
+        return Ok(None);
+    }
+    let reach = -m.d;
+    let mut tilted: Vec<(Shape, f64)> = Vec::new();
+    let mut whole = false;
+    for n in neighbours(model, faces, &m.face)? {
+        if holds(model, &n, m.normal * m.d, tol)? {
+            continue;
+        }
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for v in explore_unique(model, &n, ShapeType::Vertex)? {
+            let depth = depth_of(model, &v, m)?;
+            low = low.min(depth);
+            high = high.max(depth);
+        }
+        // Its far edge short of the moved plane: ending on the plane, the
+        // neighbour is the planar slab's own side.
+        whole |= high < reach - tol.confusion();
+        // Every such neighbour must lie between the face's plane and the
+        // moved one, reaching past the face's plane: one standing on that
+        // plane (a coplanar part of the face's side left unmoved) or
+        // leaning out behind it (a lip over the face) is not passed, and
+        // its column would take material the move does not sweep.
+        if low < -tol.confusion() || high <= tol.confusion() {
+            return Ok(None);
+        }
+        tilted.push((n, low));
+    }
+    if !whole {
+        return Ok(None);
+    }
+    if tilted
+        .iter()
+        .any(|(n, _)| !matches!(surface_of(model, n), Some(SurfaceGeometry::Plane(_))))
+    {
+        return Ok(None);
+    }
+    for (n, _) in &tilted {
+        let (_, normal) = face_normal(model, n, tol)?;
+        // Failing `holds` already keeps the normal's part along the move
+        // clear of zero; the angular tolerance only widens the refusal.
+        if normal.dot(m.normal) <= tol.angular() {
+            ogeom_bail!(
+                Construction,
+                "a moved face passes a neighbour that does not hold the move \
+                 and faces against it; the space beyond it would be swept"
+            );
+        }
+        for beyond in neighbours(model, faces, n)? {
+            let ours = beyond.node() == m.face.node()
+                || tilted.iter().any(|(t, _)| t.node() == beyond.node());
+            if !ours && !holds(model, &beyond, m.normal * m.d, tol)? {
+                ogeom_bail!(
+                    Construction,
+                    "a moved face passes a neighbour that does not hold the \
+                     move, and a face beyond it does not hold the move either; \
+                     the faces beyond would not bound the slab"
+                );
+            }
+        }
+    }
+    let copy = ogeom_algo::copied(model, &m.face)?.shape;
+    let mut pieces = vec![ogeom_algo::make_prism(model, &copy, m.normal * m.d, tol)?.shape];
+    for (n, low) in &tilted {
+        // Run back past the moved plane, then cut off at it: the farthest
+        // point of the neighbour stands `reach - low` from the plane.
+        let run = 2.0 * reach - low;
+        let copy = ogeom_algo::copied(model, n)?.shape;
+        pieces.push(ogeom_algo::make_prism(model, &copy, m.normal * -run, tol)?.shape);
+    }
+    let joined = ogeom_bool::fuse_all(model, &pieces, tol)?.shape;
+    let Ok(up) = ogeom_math::Direction::new(m.normal, tol) else {
+        ogeom_bail!(Construction, "a moved face has no normal to move along");
+    };
+    let plane = ogeom_math::Plane::through(m.at + m.normal * m.d, up);
+    let ground =
+        ogeom_algo::make_natural_face(model, ogeom_geom::PlaneSurface::new(plane).into())?.shape;
+    let near = ogeom_algo::make_half_space(model, &ground, m.at + m.normal * (0.5 * m.d), tol)?;
+    let slab = ogeom_bool::common(model, &joined, &near.shape, tol)?.shape;
+    // The prism's and the columns' faces on one plane (the moved plane,
+    // a side on a face beyond) made one, so each is one face of the result.
+    let slab = ogeom_algo::unify_same_domain(model, &slab, tol)?.0.shape;
+    if explore_unique(model, &slab, ShapeType::Solid)?.len() != 1 {
+        ogeom_bail!(
+            Construction,
+            "a moved face's slab past its neighbours is not one solid"
+        );
+    }
+    Ok(Some(vec![slab]))
+}
+
+/// Refuse a column slab a side of which (one holding the move) gives a
+/// face of the result: there the faces beyond the passed neighbour do not
+/// bound the slab, whether material stands over it (a boss) or the solid
+/// runs on past it (a shelf, a step out).
+fn unnotched(
+    model: &Model,
+    slabs: &[Shape],
+    through: &ogeom_algo::History,
+    result: &Shape,
+    moved: &[Move],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let kept: FastSet<TShapeId> = explore_unique(model, result, ShapeType::Face)?
+        .iter()
+        .map(Shape::node)
+        .collect();
+    for (slab, m) in slabs.iter().zip(moved) {
+        for side in explore_unique(model, slab, ShapeType::Face)? {
+            if !holds(model, &side, m.normal * m.d, tol)? {
+                continue;
+            }
+            if through
+                .trace(&side)
+                .iter()
+                .any(|f| kept.contains(&f.node()))
+            {
+                ogeom_bail!(
+                    Construction,
+                    "a moved face passes a neighbour that does not hold the \
+                     move, and a side of the slab behind it would stand as a \
+                     face of the result; the faces beyond the neighbour do not \
+                     bound the slab there"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The face of `slab` on `m`'s moved plane.
 fn top_of(model: &Model, slab: &Shape, m: &Move, tol: Tolerances) -> OgeomResult<Shape> {
+    let mut found: Option<Shape> = None;
     for f in explore_unique(model, slab, ShapeType::Face)? {
         let (p, n) = face_normal(model, &f, tol)?;
         if n.cross(m.normal).magnitude() <= 1e-9
             && ((p - m.at).dot(m.normal) - m.d).abs() <= 10.0 * tol.confusion()
         {
-            return Ok(f);
+            if found.is_some() {
+                ogeom_bail!(
+                    Construction,
+                    "a moved face's slab has more than one face on its moved \
+                     plane"
+                );
+            }
+            found = Some(f);
         }
     }
-    ogeom_bail!(
-        Construction,
-        "a moved face's slab has no face on its moved plane"
-    )
+    let Some(top) = found else {
+        ogeom_bail!(
+            Construction,
+            "a moved face's slab has no face on its moved plane"
+        );
+    };
+    Ok(top)
 }
 
 /// Whether `face`'s surface contains the motion `by`: a plane square to
