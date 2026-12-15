@@ -45,7 +45,7 @@ use ogeom_topo::{
 
 use crate::march::{BlendStop, MarchedBlend, Sides, march_blend_seeded, seat_section};
 use crate::marched::{band_fit_target, fit_open_band};
-use crate::sheet_curved::{Marched, cut_to_runs, marched_round, unplaced_face};
+use crate::sheet_curved::{Marched, cut_chain_to_runs, cut_to_runs, marched_round, unplaced_face};
 use crate::support::edge_curve;
 
 /// The two faces' surfaces as the ball rolls on them, carried on past the
@@ -2697,7 +2697,10 @@ pub(crate) fn fillet_faces(
             let round = marched_round(
                 model,
                 marched,
-                &[rails[0].clone(), rails[1].clone()],
+                [
+                    core::slice::from_ref(&rails[0]),
+                    core::slice::from_ref(&rails[1]),
+                ],
                 &[corners[0].clone(), corners[1].clone()],
                 true,
                 false,
@@ -2725,7 +2728,7 @@ pub(crate) fn fillet_faces(
         None => w,
     };
     let mut kept: Vec<Vec<Shape>> = Vec::with_capacity(2);
-    let mut rails: Vec<Vec<Shape>> = vec![Vec::with_capacity(2); marched.len()];
+    let mut rails: Vec<Vec<Vec<Shape>>> = vec![Vec::with_capacity(2); marched.len()];
     let mut corners: Vec<Vec<[Shape; 2]>> = vec![Vec::with_capacity(2); marched.len()];
     for stretch in &*stretches {
         // The runs along each stretch of the line across the face: a run
@@ -2759,42 +2762,55 @@ pub(crate) fn fillet_faces(
                  does not reach; cut there, the face would keep a piece no round meets"
             );
         }
-        if stretch.cuts.iter().any(|cut| cut.edges.len() > 1) {
-            ogeom_bail!(
-                Construction,
-                "the line the ball touches a face along crosses the face's seam, so the face \
-                 would be cut along it in more than one edge; trimming it is owed"
-            );
-        }
         let mut pieces = stretch.pieces.clone();
         for (cut, runs) in stretch.cuts.iter().zip(along) {
             let piece = pieces[cut.piece].clone();
             // The piece's own surface, which the cut edge's image is on: the
             // split may restate a face's surface as a fresh one.
             let (surface_id, _, tolerance) = unplaced_face(model, &piece)?;
-            let mut ends = Vec::with_capacity(runs.len());
+            let mut spans = Vec::with_capacity(runs.len());
             for &k in &runs {
                 let at = &marched[k].blend.along;
                 let (w0, w1) = (at[0], at[at.len() - 1]);
-                ends.push([
-                    stretch.line.point_at(on_stretch(w0, cut.span), tol)?,
-                    stretch.line.point_at(on_stretch(w1, cut.span), tol)?,
-                ]);
+                spans.push((on_stretch(w0, cut.span), on_stretch(w1, cut.span)));
             }
-            let (piece, cut_rails) = cut_to_runs(
-                model,
-                &piece,
-                &cut.edges[0],
-                surface_id,
-                tolerance,
-                &ends,
-                tol,
-            )?;
+            // A line crossing the face's seam is cut into several edges
+            // end to end, each run's rail running along as many of them as
+            // its stretch takes.
+            let (piece, cut_rails) = if let [edge] = cut.edges.as_slice() {
+                let mut ends = Vec::with_capacity(spans.len());
+                for &(t0, t1) in &spans {
+                    ends.push([
+                        stretch.line.point_at(t0, tol)?,
+                        stretch.line.point_at(t1, tol)?,
+                    ]);
+                }
+                let (piece, cut_rails) =
+                    cut_to_runs(model, &piece, edge, surface_id, tolerance, &ends, tol)?;
+                let cut_rails: Vec<(Vec<Shape>, [Shape; 2])> = cut_rails
+                    .into_iter()
+                    .map(|(rail, ends)| (vec![rail], ends))
+                    .collect();
+                (piece, cut_rails)
+            } else {
+                cut_chain_to_runs(
+                    model,
+                    &piece,
+                    &cut.edges,
+                    &stretch.line,
+                    surface_id,
+                    tolerance,
+                    &spans,
+                    tol,
+                )?
+            };
             pieces[cut.piece] = piece;
             // Each rail's image on its band is fitted; it and its ends hold
             // the band's own fit.
             for (&k, (rail, ends)) in runs.iter().zip(cut_rails) {
-                model.widen(&rail, widened)?;
+                for edge in &rail {
+                    model.widen(edge, widened)?;
+                }
                 for v in &ends {
                     model.widen(v, widened)?;
                 }
@@ -2809,7 +2825,7 @@ pub(crate) fn fillet_faces(
         rounds.push(marched_round(
             model,
             marched,
-            &[rails[k][0].clone(), rails[k][1].clone()],
+            [&rails[k][0], &rails[k][1]],
             &[corners[k][0].clone(), corners[k][1].clone()],
             false,
             false,

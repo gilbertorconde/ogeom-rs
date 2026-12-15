@@ -51,6 +51,10 @@ GAP = [
     r"crosses the face's seam, so the face would be cut",
     r"does not stay on the face all the way round",
     r"reach the round over stretches of the corner that do not overlap",
+    r"closes on itself on the face over less than the whole run",
+    r"was cut into do not run end to end",
+    r"is not an edge of the piece of the face kept beside it",
+    r"kept beside it does not run on from one to the other",
 ]
 
 
