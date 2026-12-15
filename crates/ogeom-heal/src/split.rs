@@ -74,8 +74,9 @@ pub enum Projection {
 /// running along each other, the one cut first divides the face. The
 /// pieces share the new edges, and the boundary edges a cut ends on are
 /// cut there in every face that holds them. A region a seam of the face
-/// runs through is one piece, its boundary crossing the seam. A face given on its own comes back as a
-/// shell of its pieces.
+/// runs through is one piece, its boundary crossing the seam; a closed
+/// curve round the face cuts the seam once, where it crosses it. A face
+/// given on its own comes back as a shell of its pieces.
 ///
 /// The history records `face` modified into its pieces and each edge in
 /// `edges` generating the edges cut along it.
@@ -1882,6 +1883,11 @@ fn unwrap(chart: &mut [Point2], surface: &SurfaceGeometry, tol: Tolerances) {
     }
 }
 
+/// A stretch's end inside a boundary edge: its fraction along the edge,
+/// the path's point there, and how far the edge's point at the fraction
+/// stands off it.
+type EndAt = (f64, Point, f64);
+
 // --- where a path meets a face -----------------------------------------------
 
 /// Where a path meets a face's boundary.
@@ -2735,26 +2741,62 @@ fn cut(
         Stretch::Open(a, b) => vec![a.clone(), b.clone()],
         Stretch::Loop => Vec::new(),
     };
-    let mut fractions: Vec<(Shape, Vec<f64>)> = Vec::new();
+    let mut fractions: Vec<(Shape, Vec<EndAt>)> = Vec::new();
     for m in &ends {
         if let On::Inside(edge, s) = &m.on {
+            let at = cutter.point(m.t, tol)?;
+            let Some(surface) = model.geometry().surface(data.surface) else {
+                ogeom_bail!(Dangling, "a face names a surface not in this model");
+            };
+            let Some(o) = chart
+                .rings
+                .iter()
+                .flatten()
+                .find(|o| o.edge.node() == edge.node())
+            else {
+                ogeom_bail!(Construction, "a cut edge is not on the face's boundary");
+            };
+            let uv = o.at(if o.reversed() { 1.0 - *s } else { *s }, tol)?;
+            let off = surface.point_at(uv.x, uv.y, tol)?.distance(at);
             match fractions.iter_mut().find(|(e, _)| e.node() == edge.node()) {
-                Some((_, list)) => list.push(*s),
-                None => fractions.push((edge.clone(), vec![*s])),
+                Some((_, list)) => list.push((*s, at, off)),
+                None => fractions.push((edge.clone(), vec![(*s, at, off)])),
             }
         }
     }
+    let reach = cutter.tolerance() + tol.confusion();
     let mut pieces_of: Vec<(TShapeId, Parts)> = Vec::new();
     let mut vertex_at: Vec<((TShapeId, u64), Shape)> = Vec::new();
     for (edge, mut given) in fractions {
-        given.sort_by(f64::total_cmp);
-        // Fractions a whisker apart are one cut, made once; each fraction
-        // given keeps the vertex of the cut it joined.
+        given.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A degenerate edge (a pole's row) is one point all along, so its
+        // fractions alone tell its cuts apart.
+        let point_apart = !edge_data(model, &edge)?.degenerate;
+        // Fractions a whisker apart, or off a pole whose points stand
+        // within the path's reach of each other, are one cut, made once, where the
+        // chart meeting stands nearest the path; each fraction given keeps
+        // the vertex of the cut it joined. A closed path's two ends on a
+        // seam it crosses stand that close, its trace reaching the seam's
+        // two sides a hair apart.
         let mut list: Vec<f64> = Vec::with_capacity(given.len());
+        let mut held: Vec<(Point, f64)> = Vec::with_capacity(given.len());
         let mut joined: Vec<(f64, usize)> = Vec::with_capacity(given.len());
-        for &s in &given {
-            if list.last().is_none_or(|last| (s - last).abs() > 1e-12) {
-                list.push(s);
+        for &(s, at, off) in &given {
+            let last = list.len().checked_sub(1);
+            let together = last.is_some_and(|k| {
+                (s - list[k]).abs() <= 1e-12 || (point_apart && held[k].0.distance(at) <= reach)
+            });
+            match last {
+                Some(k) if together => {
+                    if off < held[k].1 {
+                        list[k] = s;
+                        held[k].1 = off;
+                    }
+                }
+                _ => {
+                    list.push(s);
+                    held.push((at, off));
+                }
             }
             joined.push((s, list.len() - 1));
         }
