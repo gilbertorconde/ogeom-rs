@@ -1663,6 +1663,9 @@ pub(super) struct SkinnedStrip {
     pub(super) rail0: Shape,
     /// The rail along the profile edge's end, from `corners.1` to `corners.3`.
     pub(super) rail1: Shape,
+    /// The surface fitted for the strip and the error it holds to; `None`
+    /// where the strip is a plane.
+    pub(super) fitted: Option<(ogeom_geom::BSplineSurface, f64)>,
 }
 
 /// Skin an open grid of samples (stations by profile-edge samples) into
@@ -1682,7 +1685,6 @@ pub(super) fn skinned_strip(
     tolerance: f64,
     tol: Tolerances,
 ) -> OgeomResult<SkinnedStrip> {
-    use ogeom_geom::Surface as _;
     let rows = &skin.rows;
     // A strip whose every row lies in one plane (a straight profile edge
     // down a straight run, a flat face of the profile along a planar
@@ -1714,6 +1716,35 @@ pub(super) fn skinned_strip(
     }
     let error = fitted.error.max(tol.confusion());
     let surface = fitted.curve;
+    let mut strip = strip_on_surface(
+        model,
+        surface.clone(),
+        error,
+        corners,
+        shared,
+        outward_hint,
+        hole,
+        tol,
+    )?;
+    strip.fitted = Some((surface, error));
+    Ok(strip)
+}
+
+/// A strip on a surface already fitted to within `error` (see
+/// [`skinned_strip`]): its borders the surface's own rows and columns, or
+/// those of `shared` a neighbouring strip built, adopted.
+#[allow(clippy::too_many_arguments, reason = "one strip, spelled out")]
+pub(super) fn strip_on_surface(
+    model: &mut Model,
+    surface: ogeom_geom::BSplineSurface,
+    error: f64,
+    corners: (&Shape, &Shape, &Shape, &Shape),
+    shared: [Option<&Shape>; 4],
+    outward_hint: Point,
+    hole: bool,
+    tol: Tolerances,
+) -> OgeomResult<SkinnedStrip> {
+    use ogeom_geom::Surface as _;
     let (u_knots, v_knots) = (surface.u_knots().clone(), surface.v_knots().clone());
     let (k, l, net) = {
         let grid = surface.grid();
@@ -1852,6 +1883,7 @@ pub(super) fn skinned_strip(
         top,
         rail0,
         rail1,
+        fitted: None,
     })
 }
 
@@ -2024,5 +2056,6 @@ fn planar_strip(
         top,
         rail0,
         rail1,
+        fitted: None,
     })
 }

@@ -1365,6 +1365,7 @@ fn a_two_start_left_hand_rounded_crest_thread_measures_its_closed_form() {
         .shape;
     let diagnosis = check(&model, &threaded, T).unwrap();
     assert!(diagnosis.is_valid(), "{diagnosis}");
+    assert_flanks_shared(&model, &threaded);
     let corners = crest_corners(&form, 4.0, -1.0, |m0, _| 5.0 * m0);
     let want = removed(&form, 4.0, 5.0, true) + corners;
     let got = PI * 16.0 * 5.0 - volume(&model, &threaded);
@@ -1635,6 +1636,33 @@ fn a_tapered_rounded_root_thread_measures_its_closed_form_and_is_smooth() {
 
 /// An ISO metric 1.5 pitch form whose land is rounded into each flank by
 /// an arc of radius `0.1`, leaving part of the land flat.
+/// That a rounded crest's put-back teeth took the grooves' flank surfaces:
+/// some of `solid`'s faces lie on a spline surface equal, to the bit, to
+/// another face's. Two fits of one wall are never equal to the bit, so
+/// with each sweep fitting its own walls there are none.
+fn assert_flanks_shared(model: &Model, solid: &Shape) {
+    let splines: Vec<_> = explore_unique(model, solid, ShapeType::Face)
+        .unwrap()
+        .iter()
+        .filter_map(|face| {
+            let data = model.node(face).unwrap().data().as_face().unwrap();
+            let mut surface = model.geometry().surface(data.surface).unwrap();
+            while let SurfaceGeometry::Trimmed(t) = surface {
+                surface = t.basis();
+            }
+            match surface {
+                SurfaceGeometry::BSpline(spline) => Some((data.surface, spline.clone())),
+                _ => None,
+            }
+        })
+        .collect();
+    let shared = splines
+        .iter()
+        .filter(|(id, spline)| splines.iter().any(|(other, s)| other != id && s == spline))
+        .count();
+    assert!(shared > 0, "no flank face on a surface the grooves share");
+}
+
 fn rounded_crest(pitch: f64) -> ThreadForm {
     ThreadForm {
         crest_radius: 0.1,
@@ -1660,6 +1688,7 @@ fn a_rounded_crest_thread_measures_its_closed_form_and_is_smooth() {
         .shape;
     let diagnosis = check(&model, &threaded, T).unwrap();
     assert!(diagnosis.is_valid(), "{diagnosis}");
+    assert_flanks_shared(&model, &threaded);
     let sliver = root_sliver(form.crest_radius, form.flank_angle, 4.0, -1.0);
     let want = removed(&form, 4.0, 6.0, true) + TAU / form.pitch * 6.0 * 2.0 * sliver;
     let got = PI * 16.0 * 6.0 - volume(&model, &threaded);
@@ -1841,6 +1870,7 @@ fn a_tapered_rounded_crest_thread_measures_its_closed_form_and_is_smooth() {
         .shape;
     let diagnosis = check(&model, &threaded, T).unwrap();
     assert!(diagnosis.is_valid(), "{diagnosis}");
+    assert_flanks_shared(&model, &threaded);
     let middle = f64::midpoint(r0, r1);
     let sliver = root_sliver(form.crest_radius, form.flank_angle, middle, -1.0);
     let want = removed(&form, middle, h, true) + TAU / form.pitch * h * 2.0 * sliver;
@@ -2567,12 +2597,12 @@ fn a_rounded_crest_over_a_flat_under_the_turned_down_band_is_refused_by_name() {
 }
 
 /// A shallow wide groove, its crest and root rounded by arcs of nearly
-/// its depth, so the straight flank left between them is about a tenth
-/// of a micrometre: under sixteen times the walls' fit it is refused by
+/// its depth, so the straight flank left between them is under a
+/// micrometre: under sixty-four times the walls' fit it is refused by
 /// name; a little over, it builds valid, measuring the closed form.
 #[test]
 #[ignore = "heavy"]
-fn a_straight_flank_shorter_than_sixteen_fits_is_refused_and_one_longer_builds() {
+fn a_straight_flank_shorter_than_sixty_four_fits_is_refused_and_one_longer_builds() {
     let mut model = Model::new();
     let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
         .unwrap()
@@ -2592,11 +2622,11 @@ fn a_straight_flank_shorter_than_sixteen_fits_is_refused_and_one_longer_builds()
         ..ThreadForm::metric(pitch)
     };
     let fit = 100.0 * T.confusion();
-    let refused = make_thread(&mut model, &shaft, &side, &with_left(15.9 * fit), T)
-        .expect_err("a straight flank under sixteen fits")
+    let refused = make_thread(&mut model, &shaft, &side, &with_left(63.9 * fit), T)
+        .expect_err("a straight flank under sixty-four fits")
         .to_string();
     assert!(refused.contains("of straight flank"), "{refused}");
-    let form = with_left(16.5 * fit);
+    let form = with_left(66.0 * fit);
     let threaded = make_thread(&mut model, &shaft, &side, &form, T)
         .unwrap()
         .shape;
@@ -2611,4 +2641,99 @@ fn a_straight_flank_shorter_than_sixteen_fits_is_refused_and_one_longer_builds()
         (got - want).abs() < want * VOLUME,
         "removed {got} against {want}"
     );
+}
+
+/// `base` with crest and root arcs of one radius, sized so the straight
+/// flank left between them on the steeper flank is `left`: an arc tangent
+/// to a flat and a flank leaning `a` ends `r (1 - sin a)` off the flat
+/// along the depth.
+fn with_straight_flank(base: ThreadForm, left: f64) -> ThreadForm {
+    let lean = base
+        .flank_angle
+        .min(base.far_flank_angle.unwrap_or(base.flank_angle));
+    let radius = (base.depth - left) / (2.0 * (1.0 - lean.sin()));
+    ThreadForm {
+        crest_radius: radius,
+        root_radius: radius,
+        ..base
+    }
+}
+
+/// A rounded crest on `base` over `side` of `solid`, its straight flank
+/// just under sixty-four fits, refused by name; just over, one valid solid.
+fn assert_straight_flank_bound(model: &mut Model, solid: &Shape, side: &Shape, base: ThreadForm) {
+    let fit = 100.0 * T.confusion();
+    let refused = make_thread(
+        model,
+        solid,
+        side,
+        &with_straight_flank(base, 63.9 * fit),
+        T,
+    )
+    .expect_err("a straight flank under sixty-four fits")
+    .to_string();
+    assert!(refused.contains("of straight flank"), "{refused}");
+    let threaded = make_thread(
+        model,
+        solid,
+        side,
+        &with_straight_flank(base, 66.0 * fit),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let diagnosis = check(model, &threaded, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    assert_eq!(
+        explore_unique(model, &threaded, ShapeType::Solid)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// A shallow buttress form, its near flank leaning 3 degrees and its far
+/// one 45, the straight flank on the near one at the bound.
+#[test]
+#[ignore = "heavy"]
+fn a_buttress_straight_flank_at_sixty_four_fits_is_refused_under_and_builds_over() {
+    let mut model = Model::new();
+    let shaft = make_cylinder(&mut model, Frame::WORLD, 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let side = cylindrical_face(&model, &shaft, 4.0);
+    let (pitch, depth) = (2.0, 0.3);
+    let (near, far) = (3.0_f64.to_radians(), 45.0_f64.to_radians());
+    let flat = (pitch - depth * (near.tan() + far.tan())) / 2.0;
+    let base = ThreadForm {
+        depth,
+        flank_angle: near,
+        far_flank_angle: Some(far),
+        crest: flat,
+        root: flat,
+        ..ThreadForm::metric(pitch)
+    };
+    assert_straight_flank_bound(&mut model, &shaft, &side, base);
+}
+
+/// The metric form's shallow wide groove over a frustum, the straight
+/// flank at the bound.
+#[test]
+#[ignore = "heavy"]
+fn a_tapered_straight_flank_at_sixty_four_fits_is_refused_under_and_builds_over() {
+    let mut model = Model::new();
+    let (r0, h) = (4.0, 6.0);
+    let frustum = make_cone(&mut model, Frame::WORLD, r0, r0 - TAPER * h, h, T)
+        .unwrap()
+        .shape;
+    let side = conical_face(&model, &frustum);
+    let (pitch, depth) = (2.0, 0.3);
+    let flat = (pitch - 2.0 * depth * FRAC_PI_6.tan()) / 2.0;
+    let base = ThreadForm {
+        depth,
+        crest: flat,
+        root: flat,
+        ..ThreadForm::metric(pitch)
+    };
+    assert_straight_flank_bound(&mut model, &frustum, &side, base);
 }
