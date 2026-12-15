@@ -1554,14 +1554,6 @@ fn curved_rounds_refuse_by_name() {
     let said = refusal(fillet_sheet_edges(&mut model, &sheet, &[corner], 6.0, T));
     assert!(said.contains("does not fit inside"), "{said}");
 
-    // A tube and a separate plane tilted across it, the tube's seam
-    // inside the run: trimming the tube along a line of contact that
-    // crosses its seam is owed.
-    let mut model = Model::new();
-    let (side, a) = tube_across_a_tilted_plane(&mut model, Direction::X);
-    let said = refusal(fillet_faces(&mut model, &side, &a, 1.0, true, T));
-    assert!(said.contains("crosses the face's seam"), "{said}");
-
     // A floor short of where the ball beside the drum touches it (x = 4),
     // on either side.
     let mut model = Model::new();
@@ -3017,6 +3009,19 @@ fn tube_across_a_tilted_plane(model: &mut Model, seam: Direction) -> (Shape, Sha
 /// ball's arc swept over the turn, integrated apart.
 #[test]
 fn a_round_whose_line_crosses_the_drum_s_seam_stands_untrimmed() {
+    seam_moves_nothing(false);
+}
+
+/// As [`a_round_whose_line_crosses_the_drum_s_seam_stands_untrimmed`],
+/// trimmed: the drum is cut along its line of contact across the seam, and
+/// the round in the trimmed shell is the same with the seam inside the run
+/// or behind the drum.
+#[test]
+fn a_trimmed_round_whose_line_crosses_the_drum_s_seam_is_the_same_round() {
+    seam_moves_nothing(true);
+}
+
+fn seam_moves_nothing(trimmed: bool) {
     let seat = leaning_seat(30.0, 3.0, 1.0);
     let want = seat.run_area(-PI / 6.0, PI / 2.0);
     let slack = 2e-4 * 4.0 * (2.0 * PI / 3.0);
@@ -3025,10 +3030,23 @@ fn a_round_whose_line_crosses_the_drum_s_seam_stands_untrimmed() {
     for seam in [Direction::X, behind] {
         let mut model = Model::new();
         let (side, a) = tube_across_a_tilted_plane(&mut model, seam);
-        let built = fillet_faces(&mut model, &side, &a, 1.0, false, T).unwrap();
-        assert_eq!(model.kind_of(&built.shape).unwrap(), ShapeType::Face);
+        let built = fillet_faces(&mut model, &side, &a, 1.0, trimmed, T).unwrap();
         usable(&model, &built.shape);
-        let area = area(&model, &built.shape);
+        let round = if trimmed {
+            let mut rounds = faces(&model, &built.shape).into_iter().filter(|f| {
+                !matches!(
+                    surface_of(&model, f),
+                    SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_)
+                )
+            });
+            let round = rounds.next().expect("the round");
+            assert!(rounds.next().is_none(), "one round");
+            round
+        } else {
+            assert_eq!(model.kind_of(&built.shape).unwrap(), ShapeType::Face);
+            built.shape.clone()
+        };
+        let area = area(&model, &round);
         assert!(
             (area - want).abs() < slack,
             "the round's area {area}, not {want}"
