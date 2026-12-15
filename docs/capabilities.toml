@@ -3034,9 +3034,15 @@ profile curled tighter than the draft's reach) is refused by name, as is \
 a face the neutral plane crosses in two runs: a region beside both would \
 turn about two hinges, and the face would split where the two turned \
 supports meet, which a draft (the same faces on turned supports) does \
-not do."""
+not do. `apply_parting_draft` drafts away from a parting line on both \
+sides: where the neutral plane crosses a named face the solid is split \
+along the plane (its halves joined again, every face the plane crosses \
+then in two), and each piece, as each named face wholly to one side, \
+turns as `apply_draft` turns it along the pull on its own side, all in \
+one rebuild."""
 symbols = [
     "ogeom_offset::apply_draft", "ogeom_offset::apply_draft_with", "ogeom_offset::DraftOptions",
+    "ogeom_offset::apply_parting_draft",
     "ogeom_fillet::tangent_faces", "ogeom_fillet::tangent_faces_with",
 ]
 tests = [
@@ -3051,6 +3057,7 @@ tests = [
     "crates/ogeom-offset/tests/offset/draft.rs::a_skinned_barrel_drafts_about_its_curved_continuation",
     "crates/ogeom-offset/tests/offset/draft.rs::a_continuation_that_pinches_before_the_neutral_plane_is_refused_by_name",
     "crates/ogeom-offset/tests/offset/draft.rs::a_continuation_that_touches_its_axis_between_steps_is_refused_by_name",
+    "crates/ogeom/tests/facade/parting_draft.rs",
 ]
 
 [[capability]]

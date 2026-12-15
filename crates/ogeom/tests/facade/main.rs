@@ -117,6 +117,7 @@ mod near_closed_torus;
 mod network;
 mod nonmanifold;
 mod offset_solid;
+mod parting_draft;
 mod pipe_corners;
 mod pipe_evolving;
 mod pipe_laws;
