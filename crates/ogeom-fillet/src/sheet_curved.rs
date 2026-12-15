@@ -1076,7 +1076,8 @@ pub(crate) fn attach_image_at(
 
 /// A face again on its own surface, every edge of `swap` replaced by its
 /// pieces (forward edges, in the replaced edge's stored order), each
-/// occurrence keeping its orientation.
+/// occurrence keeping its orientation. An edge of `swap` not on the face's
+/// boundary is an [`OgeomError::Invariant`](ogeom_core::OgeomError::Invariant).
 pub(crate) fn rebuilt_face(
     model: &mut Model,
     face: &Shape,
@@ -1087,13 +1088,16 @@ pub(crate) fn rebuilt_face(
 ) -> OgeomResult<Shape> {
     let wires = model.children_of(&face.oriented(Orientation::Forward))?;
     let mut rebuilt = Vec::with_capacity(wires.len());
+    let mut found = vec![false; swap.len()];
     for wire in &wires {
         let ring = model.children_of(&wire.oriented(Orientation::Forward))?;
         let mut edges = Vec::with_capacity(ring.len() + 2);
         let mut touched = false;
         for edge in ring {
-            match swap.iter().find(|(old, _)| old.is_same(&edge)) {
-                Some((_, pieces)) => {
+            match swap.iter().position(|(old, _)| old.is_same(&edge)) {
+                Some(k) => {
+                    let pieces = &swap[k].1;
+                    found[k] = true;
                     touched = true;
                     if edge.orientation() == Orientation::Reversed {
                         edges.extend(pieces.iter().rev().map(Shape::reversed));
@@ -1113,6 +1117,12 @@ pub(crate) fn rebuilt_face(
         } else {
             rebuilt.push(wire.clone());
         }
+    }
+    if found.contains(&false) {
+        ogeom_bail!(
+            Invariant,
+            "an edge to be replaced by its pieces is not on the face's boundary"
+        );
     }
     let mut data = FaceData::new_in(surface_id, Location::identity(), tol);
     data.tolerance = tolerance;
@@ -1689,7 +1699,18 @@ pub(crate) fn round_sheet_edge(
                 exact_open_round(model, exact, run, &rails, &ordered, away, tol)?
             }
         }
-        Seat::Marched(marched) => marched_round(model, marched, &rails, &corners, true, away, tol)?,
+        Seat::Marched(marched) => marched_round(
+            model,
+            marched,
+            [
+                core::slice::from_ref(&rails[0]),
+                core::slice::from_ref(&rails[1]),
+            ],
+            &corners,
+            true,
+            away,
+            tol,
+        )?,
     };
 
     let mut history = History::new();
@@ -1963,7 +1984,7 @@ fn marched_strip_width(
 pub(crate) fn marched_round(
     model: &mut Model,
     marched: &Marched,
-    rails: &[Shape; 2],
+    rails: [&[Shape]; 2],
     corners: &[[Shape; 2]; 2],
     on_borders: bool,
     away: bool,
@@ -1985,17 +2006,27 @@ pub(crate) fn marched_round(
     };
     for (f, u) in [(0, u_dom.0), (1, u_dom.1)] {
         if on_borders {
+            // A rail on the band's border runs its whole length.
+            let [rail] = rails[f] else {
+                ogeom_bail!(
+                    Invariant,
+                    "a rail on the band's border is one edge, not {}",
+                    rails[f].len()
+                );
+            };
             attach_pcurve(
                 model,
-                &rails[f],
+                rail,
                 iso(Point2::new(u, 0.0), Direction2::Y, v_dom.0, v_dom.1)?,
                 band_id,
                 Location::identity(),
                 v_dom,
             )?;
         } else {
-            let rail = rails[f].oriented(Orientation::Forward);
-            attach_image(model, &rail, band_id, &band, None, tol)?;
+            for rail in rails[f] {
+                let rail = rail.oriented(Orientation::Forward);
+                attach_image(model, &rail, band_id, &band, None, tol)?;
+            }
         }
     }
     for (k, v) in [(0, v_dom.0), (1, v_dom.1)] {
@@ -2008,17 +2039,11 @@ pub(crate) fn marched_round(
             u_dom,
         )?;
     }
-    let wire = make_wire(
-        model,
-        &[
-            arcs[0].clone(),
-            rails[1].clone(),
-            arcs[1].reversed(),
-            rails[0].reversed(),
-        ],
-        tol,
-    )?
-    .shape;
+    let mut ring = vec![arcs[0].clone()];
+    ring.extend(rails[1].iter().cloned());
+    ring.push(arcs[1].reversed());
+    ring.extend(rails[0].iter().rev().map(Shape::reversed));
+    let wire = make_wire(model, &ring, tol)?.shape;
     let face = make_face_on(model, band_id, std::slice::from_ref(&wire), tol)?.shape;
     let spine = marched.blend.spine.clone();
     oriented_round(model, face, away, |q| touching_ball(&spine, q), tol)
@@ -3502,6 +3527,255 @@ pub(crate) fn cut_to_runs(
         });
     }
     let out = out.into_iter().flatten().collect();
+    Ok((piece, out))
+}
+
+/// [`cut_to_runs`] where the line of contact crosses the piece as several
+/// edges end to end (it crosses the face's seam): `chain`, each an edge of
+/// `piece` on `line`'s own curve over its stretch of it, each two that
+/// meet following one another in a ring of `piece`, and each run given by `line`'s parameters at
+/// its two ends, rising along it. A run's end within a vertex's tolerance
+/// of one of the chain's vertices is taken at that vertex, so no sliver of
+/// an edge is left beside it. Every edge a run ends inside is cut there and
+/// the piece rebuilt around the pieces. Back come the piece and, for each
+/// run in the order given, its rail as the edges from its first end to its
+/// second, end to end, and the vertices at its start and end.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, where an edge of the chain is not one of `piece`'s, two edges meet
+/// at two vertices at one point or where `piece`'s rings do not run on from
+/// one to the other, or two runs meet
+/// or overlap. [`OgeomError::Invariant`](ogeom_core::OgeomError::Invariant)
+/// where an edge is off `line`'s curve or a run falls or runs past the
+/// chain's ends.
+#[allow(
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    reason = "the piece and each run's rail and ends; one cut, all its data"
+)]
+pub(crate) fn cut_chain_to_runs(
+    model: &mut Model,
+    piece: &Shape,
+    chain: &[Shape],
+    line: &Curve,
+    surface_id: SurfaceId,
+    tolerance: Tolerance,
+    runs: &[(f64, f64)],
+    tol: Tolerances,
+) -> OgeomResult<(Shape, Vec<(Vec<Shape>, [Shape; 2])>)> {
+    let close = |a: f64, b: f64| (a - b).abs() <= tol.parametric();
+    let own = explore_unique(model, piece, ShapeType::Edge)?;
+    // Each edge with its stretch of the line and its end vertices, in
+    // order along the line.
+    let mut links = Vec::with_capacity(chain.len());
+    for edge in chain {
+        if !own.iter().any(|e| e.is_same(edge)) {
+            ogeom_bail!(
+                Construction,
+                "an edge the line the ball touches a face along was cut into is not an edge of \
+                 the piece of the face kept beside it; the line runs along the face's boundary \
+                 there"
+            );
+        }
+        let edge = edge.oriented(Orientation::Forward);
+        let (curve, range) = edge_curve(model, &edge, tol)?;
+        if curve != *line {
+            ogeom_bail!(
+                Invariant,
+                "an edge the line the ball touches a face along was cut into does not lie on \
+                 that line's own curve"
+            );
+        }
+        let Some((s, e)) = edge_vertices(model, &edge)? else {
+            ogeom_bail!(Construction, "a line of contact has no vertices");
+        };
+        links.push((edge, range, s, e));
+    }
+    links.sort_by(|x, y| x.1.0.total_cmp(&y.1.0));
+    // The piece's rings, to read which edges follow one another.
+    let mut rings: Vec<Vec<Shape>> = Vec::new();
+    for wire in model.children_of(&piece.oriented(Orientation::Forward))? {
+        rings.push(model.children_of(&wire.oriented(Orientation::Forward))?);
+    }
+    for w in links.windows(2) {
+        if !close(w[0].1.1, w[1].1.0) {
+            ogeom_bail!(
+                Construction,
+                "the edges the line the ball touches a face along was cut into do not run end \
+                 to end"
+            );
+        }
+        if !w[0].3.is_same(&w[1].2) {
+            // Two vertices where one edge ends and the next starts, at the
+            // line's one point there: no rail runs on across it.
+            ogeom_bail!(
+                Construction,
+                "the line the ball touches a face along crosses the face's seam, so the face \
+                 would be cut along it in more than one edge, and the cut leaves two vertices \
+                 where it crosses; trimming it there is owed"
+            );
+        }
+        // The rail runs on through the vertex along the piece's own
+        // boundary: in a ring of it, the two edges follow one another, or
+        // between them the ring runs out along an edge it walks twice (the
+        // face's seam, ending at the vertex) and back along that edge.
+        let follows = rings.iter().any(|ring| {
+            let n = ring.len();
+            let twice = |e: &Shape| ring.iter().filter(|x| x.is_same(e)).count() == 2;
+            let after = |x: &Shape, y: &Shape| {
+                (0..n).any(|k| {
+                    if !ring[k].is_same(x) {
+                        return false;
+                    }
+                    let next = &ring[(k + 1) % n];
+                    if next.is_same(y) {
+                        return true;
+                    }
+                    twice(next)
+                        && (0..n).any(|j| {
+                            j != (k + 1) % n
+                                && ring[j].is_same(next)
+                                && ring[(j + 1) % n].is_same(y)
+                        })
+                })
+            };
+            after(&w[0].0, &w[1].0) || after(&w[1].0, &w[0].0)
+        });
+        if !follows {
+            ogeom_bail!(
+                Construction,
+                "the edges the line the ball touches a face along was cut into meet where the \
+                 piece of the face kept beside it does not run on from one to the other"
+            );
+        }
+    }
+    let (Some(first), Some(last)) = (links.first(), links.last()) else {
+        ogeom_bail!(Construction, "a line of contact has no edges");
+    };
+    let whole = (first.1.0, last.1.1);
+    // Each run's ends, taken at a vertex of the chain within that vertex's
+    // tolerance of it.
+    let mut ends: Vec<(f64, Shape)> = Vec::new();
+    for (_, range, s, e) in &links {
+        ends.push((range.0, s.clone()));
+        ends.push((range.1, e.clone()));
+    }
+    let mut snapped = Vec::with_capacity(runs.len());
+    for &(lo, hi) in runs {
+        if hi <= lo {
+            ogeom_bail!(
+                Invariant,
+                "a run of the round runs against its line of contact"
+            );
+        }
+        if lo < whole.0 - tol.parametric() || hi > whole.1 + tol.parametric() {
+            ogeom_bail!(
+                Invariant,
+                "a run of the round runs past the ends of its line of contact"
+            );
+        }
+        let mut pair = [(lo, None), (hi, None)];
+        for (t, vertex) in &mut pair {
+            let p = line.point_at(*t, tol)?;
+            for (at, v) in &ends {
+                let Some(data) = model.node(v).and_then(|n| n.data().as_vertex()) else {
+                    ogeom_bail!(Dangling, "vertex is not in this model");
+                };
+                let reach = model
+                    .tolerance_of(v)?
+                    .map_or(tol.confusion(), |r| r.get().max(tol.confusion()));
+                if v.transform(model.datums())?.apply(data.point).distance(p) <= reach {
+                    *t = *at;
+                    *vertex = Some(v.clone());
+                    break;
+                }
+            }
+        }
+        snapped.push(pair);
+    }
+    let mut order: Vec<usize> = (0..snapped.len()).collect();
+    order.sort_by(|&x, &y| snapped[x][0].0.total_cmp(&snapped[y][0].0));
+    if order
+        .windows(2)
+        .any(|w| snapped[w[1]][0].0 <= snapped[w[0]][1].0 + tol.parametric())
+        || snapped.iter().any(|[a, b]| b.0 <= a.0 + tol.parametric())
+    {
+        ogeom_bail!(
+            Construction,
+            "two runs of the round meet or overlap along one line of contact"
+        );
+    }
+    // A new vertex at every run's end that is no vertex of the chain.
+    let mut at: Vec<(f64, Shape)> = Vec::with_capacity(2 * snapped.len());
+    for pair in &mut snapped {
+        for (t, vertex) in pair.iter_mut() {
+            let v = match vertex {
+                Some(v) => v.clone(),
+                None => {
+                    let v = make_vertex(model, line.point_at(*t, tol)?).shape;
+                    *vertex = Some(v.clone());
+                    v
+                }
+            };
+            at.push((*t, v));
+        }
+    }
+    // Each edge cut at the run ends inside it; the pieces along the line,
+    // each with its stretch.
+    let mut swap = Vec::new();
+    let mut segments: Vec<(f64, f64, Shape)> = Vec::new();
+    for (edge, range, s, e) in &links {
+        let mut cuts = vec![(range.0, s.clone())];
+        let mut inside: Vec<(f64, Shape)> = at
+            .iter()
+            .filter(|(t, _)| *t > range.0 + tol.parametric() && *t < range.1 - tol.parametric())
+            .cloned()
+            .collect();
+        inside.sort_by(|x, y| x.0.total_cmp(&y.0));
+        cuts.extend(inside);
+        cuts.push((range.1, e.clone()));
+        if cuts.len() == 2 {
+            segments.push((range.0, range.1, edge.clone()));
+            continue;
+        }
+        let mut pieces = Vec::with_capacity(cuts.len() - 1);
+        for w in cuts.windows(2) {
+            let made = piece_of(
+                model,
+                edge,
+                surface_id,
+                (w[0].0, w[1].0),
+                &w[0].1,
+                &w[1].1,
+                tol,
+            )?;
+            segments.push((w[0].0, w[1].0, made.clone()));
+            pieces.push(made);
+        }
+        swap.push((edge.clone(), pieces));
+    }
+    let piece = if swap.is_empty() {
+        piece.clone()
+    } else {
+        rebuilt_face(model, piece, surface_id, tolerance, &swap, tol)?
+    };
+    let mut out = Vec::with_capacity(snapped.len());
+    for [(lo, v_lo), (hi, v_hi)] in snapped {
+        let rail: Vec<Shape> = segments
+            .iter()
+            .filter(|(a, b, _)| *a >= lo - tol.parametric() && *b <= hi + tol.parametric())
+            .map(|(_, _, edge)| edge.clone())
+            .collect();
+        let (Some(v_lo), Some(v_hi)) = (v_lo, v_hi) else {
+            ogeom_bail!(Invariant, "a run's end lost its vertex");
+        };
+        if rail.is_empty() {
+            ogeom_bail!(Invariant, "the run's stretch of a line of contact was lost");
+        }
+        out.push((rail, [v_lo, v_hi]));
+    }
     Ok((piece, out))
 }
 
