@@ -626,11 +626,13 @@ struct Skin<'a> {
 
 /// Which way [`runs_forward`] reads a skin: along its sections, where a
 /// fold is an edge running backwards, or across them, where it is the
-/// skin running back against the way it is lofted or swept.
+/// skin running back against the way it is lofted or swept. Across, the
+/// row a run-in leaves its condition on, if the skin reaches it, may read
+/// a hair below zero ([`fold::read`]).
 #[derive(Clone, Copy)]
 enum Fold {
     Along,
-    Across,
+    Across(Option<fold::Row>),
 }
 
 /// How many times [`runs_forward`] quarters a patch it cannot certify
@@ -961,7 +963,14 @@ pub fn make_sweep_surface_with_contacts(
                     },
                 );
                 runs_forward(skins.0, skins.1, Fold::Along, e, "sweep", tol)?;
-                runs_forward(skins.0, skins.1, Fold::Across, e, "sweep", tol)?;
+                // The run-in leaves its condition on the first row of the
+                // first piece or the last row of the last.
+                let flush = match (after, before) {
+                    (Some(_), _) if piece == 0 => Some(fold::Row::First),
+                    (None, Some(_)) if piece + 1 == pieces.len() => Some(fold::Row::Last),
+                    _ => None,
+                };
+                runs_forward(skins.0, skins.1, Fold::Across(flush), e, "sweep", tol)?;
                 // At a spine vertex inside the run-in the rigid sweep is
                 // G1 within its fit but its speed across can jump, as at a
                 // change of curvature; the correction then creases the
@@ -1458,10 +1467,11 @@ fn run_in_net(
 /// the skin runs forward over the patch, a corner shown not positive is
 /// a fold, refused by name, and a patch with neither is quartered and
 /// read again, [`FOLD_DEPTH`] times at most before the skin is refused as
-/// one that cannot be shown not to fold. Across, the check is a
-/// tolerance, not a proof: a product a hair below zero passes, for a
-/// run-in leaving square to the spine, so a run-in turning back by at
-/// most the closed form at [`fold::read`]'s tolerance passes too.
+/// one that cannot be shown not to fold. On the row a run-in leaves its
+/// condition from, the check is a tolerance, not a proof: a product a
+/// hair below zero passes there, for a run-in leaving square to the
+/// spine, so a run-in leaning back past square by at most the closed form
+/// at [`fold::read`]'s tolerance passes too.
 fn runs_forward(
     skin: Skin<'_>,
     free: Skin<'_>,
@@ -1477,8 +1487,11 @@ fn runs_forward(
             net: s.net,
         }
     }
-    let across = matches!(fold, Fold::Across);
-    match fold::read(sheet(skin), sheet(free), across, FOLD_DEPTH)? {
+    let (across, flush) = match fold {
+        Fold::Along => (false, None),
+        Fold::Across(flush) => (true, flush),
+    };
+    match fold::read(sheet(skin), sheet(free), across, flush, FOLD_DEPTH)? {
         Verdict::Forward => Ok(()),
         Verdict::Fold(u, v) => {
             let at = skin.surface.point_at(u, v, tol)?;
@@ -1490,7 +1503,7 @@ fn runs_forward(
                      collapses as the walls beside it lean in over it; lower the \
                      magnitude or lengthen the edge"
                 ),
-                Fold::Across => ogeom_bail!(
+                Fold::Across(_) => ogeom_bail!(
                     Construction,
                     "the {op}'s wall on profile edge {edge} runs back against its spine \
                      at {at:?}: its end condition points against the way the {op} runs, \
