@@ -97,6 +97,7 @@ mod refusal_culprits;
 mod rim_arc_sharp_vertex;
 mod rim_bounds;
 mod rim_past_half_radius;
+mod rolled_meets_convex;
 mod rolling_corner;
 mod rolling_curved;
 mod round_end_reach;
