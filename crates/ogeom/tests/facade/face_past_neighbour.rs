@@ -179,11 +179,11 @@ fn a_round_boss_pushed_past_the_base_is_a_round_pocket() {
 
 /// A box 20 x 10 x 10 with a chamfer 1 across the edge under its +x side,
 /// the side pushed in: by 1 the chamfer shrinks away exactly, the box 19
-/// long at 1900 with six faces. By 2 the chamfer is passed whole, and the
-/// floor beyond it would have to bound the slab: refused by name.
+/// long at 1900 with six faces. By 2 the chamfer is passed whole, the
+/// floor beyond it holding the move: the box 18 long, 1800.
 #[test]
-fn a_side_pushed_to_a_chamfers_far_edge_leaves_a_plain_box() {
-    for (d, want) in [(-1.0, Some(1900.0)), (-2.0, None)] {
+fn a_side_pushed_to_a_chamfers_far_edge_and_past_it_leaves_a_plain_box() {
+    for (d, want) in [(-1.0, 1900.0), (-2.0, 1800.0)] {
         let mut model = Model::new();
         let block = make_box(&mut model, at(0.0, 0.0, 0.0), (20.0, 10.0, 10.0), T)
             .unwrap()
@@ -209,11 +209,6 @@ fn a_side_pushed_to_a_chamfers_far_edge_leaves_a_plain_box() {
         let side = face_where(&model, &solid, |_, n| n.x > 0.99);
         let moved = offset_faces(&mut model, &solid, std::slice::from_ref(&side), d, T);
         let label = format!("in {}", -d);
-        let Some(want) = want else {
-            let err = moved.unwrap_err().to_string();
-            assert!(err.contains("passes a neighbour"), "{label}: {err}");
-            continue;
-        };
         let built = moved.unwrap();
         sound(&model, &built.shape, want, &label);
         assert_eq!(faces(&model, &built.shape), 6, "{label}");
@@ -383,8 +378,8 @@ fn a_curved_face_moves_past_its_neighbours_only_along_its_surface() {
 
 /// A box 20 x 10 x 10 with a chamfer 1 across the edge over its +x side
 /// and a boss 2 x 2 x 2 on its top from x = 16.5, the side pushed in 2:
-/// the chamfer is passed whole, its plane run on would notch the boss, and
-/// the move is refused by name.
+/// the chamfer is passed whole, and the slab behind it would notch the
+/// boss standing over x = 18: refused by name.
 #[test]
 fn a_side_pushed_past_a_top_chamfer_beside_a_boss_is_refused() {
     let mut model = Model::new();
@@ -421,13 +416,46 @@ fn a_side_pushed_past_a_top_chamfer_beside_a_boss_is_refused() {
     let err = offset_faces(&mut model, &solid, std::slice::from_ref(&side), -2.0, T)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("passes a neighbour"), "{err}");
+    assert!(err.contains("would stand as a face of the result"), "{err}");
 }
 
-/// A bar 10 deep on the profile (0, 0) (20, 0) (20, 9) (19, 8) (0, 8): a
-/// lip over its +x side leaning back to the top, 160.5 x 10 = 1605. The
-/// side pushed in 2 passes the lip's face whole: refused by name rather
-/// than left a sliver.
+/// A bar 10 deep on the profile `xz` in the plane y = 0, its +x side the
+/// face at x = 20 between the first two points' heights.
+fn bar(model: &mut Model, xz: &[(f64, f64)]) -> Shape {
+    let corners: Vec<Point> = xz.iter().map(|&(x, z)| Point::new(x, 0.0, z)).collect();
+    let wire = ogeom::algo::make_polygon(model, &corners, true, T)
+        .unwrap()
+        .shape;
+    let profile = ogeom::algo::make_face(
+        model,
+        ogeom::geom::PlaneSurface::new(ogeom::math::Plane::new(
+            Frame::new(Point::ORIGIN, Direction::Y, Direction::X, T).unwrap(),
+        ))
+        .into(),
+        &[wire],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let bar = ogeom::algo::make_prism(model, &profile, Vector::new(0.0, 10.0, 0.0), T)
+        .unwrap()
+        .shape;
+    if volume_properties(model, &bar, Deflection::default(), T)
+        .unwrap()
+        .mass
+        < 0.0
+    {
+        bar.reversed()
+    } else {
+        bar
+    }
+}
+
+/// A bar on the profile (0, 0) (20, 0) (20, 9) (19, 8) (0, 8): a lip over
+/// its +x side leaning back to the top, 160.5 x 10 = 1605. The side pushed
+/// in 2 passes the lip's face whole, and the lip faces against the move:
+/// the space beyond it would be swept. Refused by name rather than left a
+/// sliver.
 #[test]
 fn a_side_pushed_past_a_dovetail_lip_is_refused() {
     let mut model = Model::new();
@@ -469,14 +497,15 @@ fn a_side_pushed_past_a_dovetail_lip_is_refused() {
     let err = offset_faces(&mut model, &bar, &[side], -2.0, T)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("passes a neighbour"), "{err}");
+    assert!(err.contains("faces against it"), "{err}");
 }
 
 /// A box 20 x 10 x 10 cut back to x = 18 over y 0 .. 5, a chamfer 1 under
 /// its +x side over y 5 .. 10 only. That side pushed in 2 passes the
-/// chamfer whole: refused by name, not cut along the step's wall.
+/// chamfer whole, the floor, the back and the step's wall beyond it all
+/// holding the move: the box 18 long, 1800, the step gone.
 #[test]
-fn a_side_pushed_past_a_chamfer_beside_a_step_is_refused() {
+fn a_side_pushed_past_a_chamfer_beside_a_step_meets_the_step() {
     let mut model = Model::new();
     let block = make_box(&mut model, at(0.0, 0.0, 0.0), (20.0, 10.0, 10.0), T)
         .unwrap()
@@ -508,10 +537,157 @@ fn a_side_pushed_past_a_chamfer_beside_a_step_is_refused() {
     let side = face_where(&model, &solid, |p, n| {
         n.x > 0.99 && (p.x - 20.0).abs() < 1e-9
     });
-    let err = offset_faces(&mut model, &solid, &[side], -2.0, T)
+    let built = offset_faces(&mut model, &solid, &[side], -2.0, T).unwrap();
+    sound(&model, &built.shape, 1800.0, "in 2");
+}
+
+/// The wedge under the line x - z = 19, from `y` over `long`: cut from a
+/// box 20 long, a chamfer 1 under its +x end.
+fn wedge_under(model: &mut Model, y: f64, long: f64) -> Shape {
+    let corners = [
+        Point::new(19.0, y, 0.0),
+        Point::new(21.0, y, 2.0),
+        Point::new(21.0, y, -2.0),
+    ];
+    let wire = ogeom::algo::make_polygon(model, &corners, true, T)
+        .unwrap()
+        .shape;
+    let face = ogeom::algo::make_face(
+        model,
+        ogeom::geom::PlaneSurface::new(ogeom::math::Plane::new(
+            Frame::new(Point::new(0.0, y, 0.0), Direction::Y, Direction::X, T).unwrap(),
+        ))
+        .into(),
+        &[wire],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let prism = ogeom::algo::make_prism(model, &face, Vector::new(0.0, long, 0.0), T)
+        .unwrap()
+        .shape;
+    if volume_properties(model, &prism, Deflection::default(), T)
+        .unwrap()
+        .mass
+        < 0.0
+    {
+        prism.reversed()
+    } else {
+        prism
+    }
+}
+
+/// A box 20 x 10 x 10 with a chamfer 1 under its +x side over y 0 .. 5
+/// only, ending on a triangle at y = 5: 2000 - 0.5 x 5 = 1997.5. The side
+/// pushed in 2 passes the chamfer whole and the triangle with it: the box
+/// 18 long, 1800, with six faces.
+#[test]
+fn a_side_pushed_past_a_chamfer_along_part_of_its_edge_leaves_a_plain_box() {
+    let mut model = Model::new();
+    let block = make_box(&mut model, at(0.0, 0.0, 0.0), (20.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let wedge = wedge_under(&mut model, -1.0, 6.0);
+    let solid = ogeom::boolean::cut(&mut model, &block, &wedge, T)
+        .unwrap()
+        .shape;
+    sound(&model, &solid, 1997.5, "chamfered over part");
+    let side = face_where(&model, &solid, |p, n| {
+        n.x > 0.99 && (p.x - 20.0).abs() < 1e-9
+    });
+    let built = offset_faces(&mut model, &solid, std::slice::from_ref(&side), -2.0, T).unwrap();
+    sound(&model, &built.shape, 1800.0, "in 2");
+    assert_eq!(faces(&model, &built.shape), 6);
+    let (p, n) = image(&model, &built, &side);
+    assert!((p.x - 18.0).abs() < 1e-9 && n.x > 0.99, "{p:?}");
+}
+
+/// A side split in two on one plane, a chamfer 1 under both halves: two
+/// boxes 20 x 5 x 10 side by side, fused, less the wedge under the line
+/// x - z = 19 across both, 2000 - 0.5 x 10 = 1995. One half pushed in 2
+/// would leave the other where it stands, on the plane the move starts
+/// from: it is not passed, and the move is refused rather than taking the
+/// other half with it.
+#[test]
+fn a_half_of_a_split_side_pushed_past_its_chamfer_is_refused() {
+    let mut model = Model::new();
+    let near = make_box(&mut model, at(0.0, 0.0, 0.0), (20.0, 5.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let far = make_box(&mut model, at(0.0, 5.0, 0.0), (20.0, 5.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let block = ogeom::boolean::fuse(&mut model, &near, &far, T)
+        .unwrap()
+        .shape;
+    let wedge = wedge_under(&mut model, -1.0, 12.0);
+    let solid = ogeom::boolean::cut(&mut model, &block, &wedge, T)
+        .unwrap()
+        .shape;
+    sound(&model, &solid, 1995.0, "chamfered");
+    let half = face_where(&model, &solid, |p, n| {
+        n.x > 0.99 && (p.x - 20.0).abs() < 1e-9 && p.y < 5.0
+    });
+    let err = offset_faces(&mut model, &solid, &[half], -2.0, T)
         .unwrap_err()
         .to_string();
     assert!(err.contains("passes a neighbour"), "{err}");
+}
+
+/// A bar on the profile (0, 0) (20, 0) (20, 8) (30, 18) (5, 18) (5, 20)
+/// (0, 20): a lip leaning out over its +x side, 420 x 10 = 4200. The side
+/// pushed in 15 runs the lip's plane down past the floor, and the lip
+/// stands behind the side's own plane: it is not passed, and no column is
+/// swept behind it to take the overhang the move does not sweep. The run
+/// on lip crosses the side's outline, and the move is refused by name.
+#[test]
+fn a_side_pushed_in_under_a_lip_leaning_out_is_refused() {
+    let mut model = Model::new();
+    let bar = bar(
+        &mut model,
+        &[
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 8.0),
+            (30.0, 18.0),
+            (5.0, 18.0),
+            (5.0, 20.0),
+            (0.0, 20.0),
+        ],
+    );
+    sound(&model, &bar, 4200.0, "the bar");
+    let side = face_where(&model, &bar, |p, n| n.x > 0.99 && (p.x - 20.0).abs() < 1e-9);
+    let err = offset_faces(&mut model, &bar, &[side], -15.0, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("outline crosses itself"), "{err}");
+}
+
+/// A block 20 x 10 x 10 with a ridge on its top, 4 wide at its foot and 2
+/// at its crown, 2 high, running its whole depth. The crown pushed down 4
+/// passes the ridge's walls whole, and the block's top beyond them does
+/// not hold the move: refused by name.
+#[test]
+fn a_crown_pushed_past_its_drafted_walls_into_the_block_is_refused() {
+    let mut model = Model::new();
+    let block = make_box(&mut model, at(0.0, 0.0, 0.0), (20.0, 10.0, 10.0), T)
+        .unwrap()
+        .shape;
+    let ridge = bar(
+        &mut model,
+        &[(8.0, 10.0), (12.0, 10.0), (11.0, 12.0), (9.0, 12.0)],
+    );
+    let solid = ogeom::boolean::fuse(&mut model, &block, &ridge, T)
+        .unwrap()
+        .shape;
+    sound(&model, &solid, 2060.0, "ridged");
+    let crown = face_where(&model, &solid, |p, n| {
+        n.z > 0.99 && (p.z - 12.0).abs() < 1e-9
+    });
+    let err = offset_faces(&mut model, &solid, &[crown], -4.0, T)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("a face beyond it does not hold"), "{err}");
 }
 
 /// A C open to +x: a floor 20 x 10 x 8, a back 5 wide up to z = 18 and an
