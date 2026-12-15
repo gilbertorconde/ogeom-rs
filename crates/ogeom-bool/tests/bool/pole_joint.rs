@@ -353,3 +353,74 @@ fn a_loose_apex_off_the_cone_s_own_stays_where_it_stands() {
         );
     }
 }
+
+#[test]
+fn the_block_beside_a_loose_apex_meshes_to_its_own_volume() {
+    // The fuse of the tip block with the wedge whose apex stands 1e-4 off
+    // the cone's: two solids meeting within the apex vertex, of radius
+    // 0.116 after the fuse. The block's foot and its side at x = 0.09 run
+    // through that vertex, 0.07 above the foot's plane and 0.09 beside the
+    // side's. Drawn through it, each face leaves its plane only beside the
+    // vertex: the block's mesh encloses its volume of 2.18 but for what the
+    // vertex's ball holds.
+    let mut model = Model::new();
+    let wedge = cone_wedge(&mut model, 0.05);
+    let apex = vertex_at(&model, &wedge, Point::new(0.0, 0.0, 1.0));
+    model.widen(&apex, Tolerance::new(0.1).unwrap()).unwrap();
+    let apex_at = Point::new(1e-4, 0.0, 1.0);
+    if let Some(node) = model.node_mut(&apex)
+        && let ogeom_topo::NodeData::Vertex(data) = node.data_mut()
+    {
+        data.point = apex_at;
+    }
+    let block = ogeom_algo::make_box(
+        &mut model,
+        Frame::new(Point::new(-1.0, -1.0, 0.93), Direction::Z, Direction::X, T).unwrap(),
+        (1.09, 2.0, 1.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let done = ogeom_bool::fuse(&mut model, &wedge, &block, T).unwrap();
+    let (_, radius) = nearest_vertex(&model, &done.shape, apex_at);
+    let solids = ogeom_topo::explore_unique(&model, &done.shape, ShapeType::Solid).unwrap();
+    assert_eq!(solids.len(), 2, "the wedge and the block");
+    // The block is the solid holding the box's far corner, which the fuse
+    // leaves as it was.
+    let corner = Point::new(-1.0, -1.0, 1.93);
+    let block = solids
+        .iter()
+        .find(|solid| {
+            ogeom_topo::explore_unique(&model, solid, ShapeType::Vertex)
+                .unwrap()
+                .iter()
+                .any(|v| {
+                    let data = model.node(v).unwrap().data().as_vertex().unwrap();
+                    let at = v.transform(model.datums()).unwrap().apply(data.point);
+                    at.distance(corner) <= 1e-9
+                })
+        })
+        .expect("the block");
+    for solid in &solids {
+        let mesh =
+            ogeom_mesh::triangulate(&model, solid, ogeom_mesh::Deflection::default(), T).unwrap();
+        assert!(mesh.is_closed(), "a solid's mesh is open");
+    }
+    let mesh =
+        ogeom_mesh::triangulate(&model, block, ogeom_mesh::Deflection::default(), T).unwrap();
+    let o = mesh.positions[0];
+    let volume: f64 = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+            (a - o).dot((b - o).cross(c - o)) / 6.0
+        })
+        .sum();
+    // Within the cube of the vertex's radius (1.6e-3); drawn tilted
+    // across the whole foot, it was 0.062 short.
+    assert!(
+        (volume - 2.18).abs() <= radius.powi(3),
+        "{volume} for 2.18 (radius {radius})"
+    );
+}

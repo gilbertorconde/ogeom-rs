@@ -68,10 +68,11 @@ pub use thicken::{Thicken, Thickened, thicken};
 #[doc(hidden)]
 pub use triangulate::EdgeSamples;
 pub use triangulate::{
-    EdgeChords, FaceMesh, FaceMeshCache, FaceMeshCacheStats, WeldedMesh, edge_chords_for,
-    face_boundary, face_boundary_in_chart, face_boundary_in_chart_met, face_meshes_for,
-    inside_boundary, inside_boundary_with, open_chart_ring, polyline_of_edge, triangulate,
-    triangulate_face, triangulate_face_kept, triangulate_face_with, triangulate_with_chords,
+    EdgeAgreement, EdgeChords, FaceMesh, FaceMeshCache, FaceMeshCacheStats, WeldedMesh,
+    edge_agreement_for, edge_chords_for, face_boundary, face_boundary_in_chart,
+    face_boundary_in_chart_met, face_meshes_agreed_for, face_meshes_for, inside_boundary,
+    inside_boundary_with, open_chart_ring, polyline_of_edge, triangulate, triangulate_face,
+    triangulate_face_agreed, triangulate_face_kept, triangulate_face_with, triangulate_with_chords,
     triangulate_with_face_meshes, triangulate_with_faces,
 };
 #[doc(hidden)]

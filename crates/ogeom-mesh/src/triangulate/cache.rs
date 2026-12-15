@@ -344,6 +344,7 @@ pub(super) fn mesh_key(
     face: &Shape,
     deflection: Deflection,
     finer: Option<&EdgeChords>,
+    unstepped: &Unstepped,
     pass: Pass,
     tol: Tolerances,
 ) -> Option<MeshKey> {
@@ -364,6 +365,16 @@ pub(super) fn mesh_key(
                     }
                 }
             }
+        }
+    }
+    // The vertices drawn without their edges' steps, in the face's own
+    // order: none for almost every face.
+    if !unstepped.is_empty() {
+        key.push(b'u');
+        for vertex in
+            ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Vertex)).ok()?
+        {
+            key.push(u8::from(unstepped.contains(&vertex.node().index())));
         }
     }
     Some(MeshKey {

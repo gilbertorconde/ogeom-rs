@@ -102,6 +102,7 @@ mod mesh_chord_rims;
 mod mesh_corners_off_vertices;
 mod mesh_corpus;
 mod mesh_editable;
+mod mesh_loose_vertex_fold;
 mod mesh_offset;
 mod mesh_section;
 mod mesh_shadow;

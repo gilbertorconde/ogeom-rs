@@ -21,8 +21,14 @@ Adjacent face meshes must use the same points along every shared edge, or
 cracks appear (for example where a narrow face samples its edges more
 finely than requested).
 
-1. Call `edge_chords_for` once per shape to fix the shared edge points.
-2. Call `triangulate_face_with` for each face using those points.
+1. Call `edge_agreement_for` once per shape to fix the shared edge points.
+2. Call `triangulate_face_agreed` for each face using that agreement.
+
+Each face then comes out as `triangulate` draws it. That includes the faces
+round a vertex that stands off them within its tolerance, where `triangulate`
+may drop the extra edge points beside the vertex in every face that holds it.
+The older pair, `edge_chords_for` and `triangulate_face_with`, knows only the
+chords and refuses such a face.
 
 `tessellate` stores its faces the same way.
 

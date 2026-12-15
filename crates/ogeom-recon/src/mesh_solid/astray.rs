@@ -9,14 +9,14 @@ use ogeom_topo::{EdgeRepr, Model, Shape, Triangulation};
 
 use super::{Carrier, Groups};
 
-/// Each built face's mesh drawn to the shape's agreed `chords`, taken from
+/// Each built face's mesh drawn to the shape's `agreement`, taken from
 /// the shape-wide pass's meshes (`drawn`) where it holds the face, and drawn
 /// on its own where it does not; `None` for a face that does not draw.
 pub(super) fn own_meshes(
     model: &Model,
     faces: &[(usize, &Shape)],
     drawn: Vec<ogeom_mesh::FaceMesh>,
-    chords: &ogeom_mesh::EdgeChords,
+    agreement: &ogeom_mesh::EdgeAgreement,
     deflection: ogeom_mesh::Deflection,
     tol: Tolerances,
 ) -> Vec<Option<Triangulation>> {
@@ -30,7 +30,7 @@ pub(super) fn own_meshes(
         .filter(|&i| !by_face.contains_key(&key(faces[i].1)))
         .collect();
     let mut own = ogeom_core::parallel::map_ordered(&missing, |_, &i| {
-        ogeom_mesh::triangulate_face_with(model, faces[i].1, deflection, chords, tol).ok()
+        ogeom_mesh::triangulate_face_agreed(model, faces[i].1, deflection, agreement, tol).ok()
     })
     .into_iter();
     faces
