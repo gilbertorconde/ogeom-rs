@@ -87,6 +87,19 @@ pub enum MeshFinding {
         /// That point on the surface, placed where the face is.
         point: Point,
     },
+    /// Triangles of the mesh face against the face's surface: each read by
+    /// the exact sign of its corners against the face's normal at its
+    /// middle in the chart. Where the face's outline runs back on itself
+    /// in space within its edges' and vertices' tolerances, or the surface
+    /// folds, no flat triangle there faces the way the face does.
+    TurnedAgainst {
+        /// The surface parameters of the first such triangle's middle.
+        at: (f64, f64),
+        /// That point on the surface, placed where the face is.
+        point: Point,
+        /// How many triangles face against the surface.
+        triangles: usize,
+    },
 }
 
 impl Triangulation {

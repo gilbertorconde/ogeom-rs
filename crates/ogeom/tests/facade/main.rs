@@ -13,6 +13,9 @@ mod pcurves;
 #[path = "../support/truth.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 mod truth;
+#[path = "../support/turned.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod turned;
 #[path = "../support/walks.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 mod walks;

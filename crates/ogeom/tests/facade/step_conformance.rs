@@ -710,6 +710,57 @@ fn every_triangle_is_wound_with_its_face() {
     );
 }
 
+/// No triangle of any conformance part's face meshes faces against its
+/// face unnamed: the triangles the exact sign of each against the face's
+/// normal finds turned are the ones the face's mesh names, as many, and a
+/// face with none names none.
+#[test]
+#[ignore = "heavy: every conformance part at two chords"]
+fn no_triangle_faces_against_its_face_unnamed() {
+    let mut names: Vec<String> = Vec::new();
+    for dir in ["", "generated/"] {
+        for e in std::fs::read_dir(corpus(dir)).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            if name.ends_with(".step") {
+                names.push(format!("{dir}{name}"));
+            }
+        }
+    }
+    names.sort();
+    let mut unnamed = Vec::new();
+    let mut turned = 0;
+    for name in &names {
+        let text = std::fs::read_to_string(corpus(name)).unwrap();
+        let import = ogeom::io::read_step(&text, T).unwrap();
+        let model = import.document.model();
+        for chord in [0.1, 1.0] {
+            let deflection = Deflection {
+                chord,
+                ..Deflection::default()
+            };
+            for body in import.solids.iter().chain(&import.shells) {
+                let (faces, _) =
+                    ogeom::mesh::face_meshes_for(model, body, deflection, None, T).unwrap();
+                for (n, (face, mesh)) in faces.iter().enumerate() {
+                    let mesh = mesh.as_ref().unwrap();
+                    let (found, named) = (
+                        crate::turned::against(model, face, mesh, T),
+                        crate::turned::named(mesh),
+                    );
+                    turned += found;
+                    if found != named {
+                        unnamed.push(format!(
+                            "{name} at chord {chord}, face {n}: {found} turned, {named} named"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(turned > 0, "no part has a face that folds");
+    assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
+}
+
 /// The sides of `mesh` not used exactly once each way: where it is open,
 /// or where more than two triangles meet.
 fn not_manifold(mesh: &Triangulation) -> Vec<(Point, Point, usize, usize)> {

@@ -1,0 +1,3 @@
+- **Fixed: a face mesh names the triangles that face against its face (#1781)**.
+  - Where a face's outline runs back on itself in space within its edges' and vertices' tolerances, or its surface folds, no flat triangle there can face the way the face does. Those triangles were drawn without a word, except beside a loose vertex, where the face was refused.
+  - Every triangle of every face mesh is now read by the exact sign of its corners against the face's normal at its middle. A mesh with any facing against its face carries `MeshFinding::TurnedAgainst`, with where and how many.
