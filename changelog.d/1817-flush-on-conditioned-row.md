@@ -1,0 +1,3 @@
+- **Fixed: a sweep's run-in check allows rounding only where the run-in leaves its end condition, scaled to its own slopes (#1817)**.
+  - The check that a run-in does not run back against the rigid sweep let every product across read a hair below zero, by a share of the patch's largest coefficient. That allowance was wider where the skin ran fast elsewhere on the patch, and it applied to every row.
+  - Now only the row where the run-in leaves its condition may read below zero, and only by rounding of the two slopes there: at most about `6e-14` radians past square. Every other row must clear zero by its rounding bound. The allowance is still a tolerance for the net's construction, not a proof.

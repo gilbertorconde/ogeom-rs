@@ -21,27 +21,35 @@
 use ogeom_core::{OgeomResult, ogeom_bail};
 use ogeom_math::{KnotVector, Point, Weighted};
 
-use super::bounded::{Bounded, Grid, breaks, dot, numerator, patches, quarters};
+use super::bounded::{Bounded, Grid, Scaled, breaks, dot, numerator, patches, quarters};
 
-/// How far below zero the product across may read and pass, as a share
-/// of the patch's largest scaled coefficient `M`. This is a tolerance for
-/// the net's own construction, not a proof: a run-in leaving square to
-/// the spine has the product zero along that row in exact geometry, and
-/// its net, built in floating point, reads about `1e-19 M` there.
+/// How far below zero a coefficient on the flush row may read and pass,
+/// in units of the same coefficient formed from the two numerators'
+/// lengths. This is a tolerance for the net's own construction, not a
+/// proof: a run-in leaving square to the spine has the product zero along
+/// its end row in exact geometry, and its net, built in floating point,
+/// reads up to about 31 units of rounding below zero there; this allows
+/// 256.
 ///
-/// What passes: every coefficient of a passing patch is exactly at least
-/// `-(FLUSH M + 2E)`, `E` the largest rounding bound on the patch, and the
-/// scaled basis sums to at most one, so the product is at least that over
-/// the whole patch. With `S_x = (p / D) N_S / W^2`, `p` the skin's degree
-/// across, `D` the patch's width and `W` the skin's weight, and the same
-/// for the rigid skin `F`, the run-in's slope along the rigid sweep's
-/// direction is at least `-(FLUSH M + 2E) p / (D W^2 |N_F|)`. Over the
-/// patch it turns back along the sweep by at most
-/// `(FLUSH M + 2E) p / min(W^2 |N_F|)`. `M` grows with the binomials of
-/// the product's degree, so on a patch whose numerators are large
-/// against their dot product (a run-in leaving obliquely) this can refuse
-/// more than the run-in's own rounding.
-const FLUSH: f64 = 1e-14;
+/// What passes: with `N_S` and `N_F` the two numerators, a coefficient on
+/// the flush row passes when it is at least `-FLUSH (|N_S| |N_F|)` beyond
+/// its rounding bound, `|N_S| |N_F|` the product formed from each
+/// coefficient's length. At the row's two corners a coefficient is the
+/// value there, so the run-in's slope there makes an angle with the rigid
+/// skin's of at most a right angle plus `asin(FLUSH)`, about `6e-14`,
+/// plus the rounding bound over `|N_S| |N_F|`. Between the corners the
+/// product along the row is at least
+/// `-(FLUSH max(|N_S| |N_F|) + 2E)`, `E` the largest rounding bound. Every
+/// coefficient off the flush row must clear zero by its bound.
+const FLUSH: f64 = 256.0 * f64::EPSILON / 2.0;
+
+/// The row across, at the start or the end of the parameter read, that
+/// may read a hair below zero: where a run-in leaves its end condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Row {
+    First,
+    Last,
+}
 
 /// A skin as [`read`] takes it: its knots and its homogeneous net, rows
 /// along `v`, `net[j][i]` over `u`'s `i`-th and `v`'s `j`-th basis.
@@ -66,22 +74,22 @@ impl<'a> Sheet<'a> {
 /// What [`read`] found.
 #[derive(Debug, PartialEq)]
 pub(super) enum Verdict {
-    /// The product is proved positive everywhere along; across, every
-    /// patch passes [`FLUSH`]'s tolerance.
+    /// The product is proved positive everywhere, save on the flush row,
+    /// which passes [`FLUSH`]'s tolerance.
     Forward,
-    /// The product is shown not positive at `(u, v)` (across: below zero by
-    /// more than [`FLUSH`]).
+    /// The product is shown not positive at `(u, v)` (on the flush row:
+    /// below zero by more than [`FLUSH`]'s tolerance).
     Fold(f64, f64),
     /// Neither could be shown on the patch around `(u, v)`.
     Unproven(f64, f64),
 }
 
 /// Whether `skin` runs the way `free` does along `u` (`across` false) or
-/// along `v` (`across` true). Along, the product of the two derivatives
-/// is proved positive over the whole skin. Across, each patch passes
-/// [`FLUSH`]'s tolerance, which bounds how far a run-in may turn back. A
-/// patch that neither passes nor is shown to fold at a corner is halved
-/// each way and read again, `depth` times at most.
+/// along `v` (`across` true): the product of the two derivatives is
+/// proved positive over the whole skin, save on the row across at the
+/// end `flush` names, which passes [`FLUSH`]'s tolerance. A patch that
+/// neither passes nor is shown to fold at a corner is quartered and read
+/// again, `depth` times at most.
 ///
 /// # Errors
 ///
@@ -91,6 +99,7 @@ pub(super) fn read(
     skin: Sheet<'_>,
     free: Sheet<'_>,
     across: bool,
+    flush: Option<Row>,
     depth: usize,
 ) -> OgeomResult<Verdict> {
     let ((sx, sy), (fx, fy)) = (skin.axes(across), free.axes(across));
@@ -138,28 +147,40 @@ pub(super) fn read(
             stack.push((s, f, (bx[a], bx[a + 1]), (by[b], by[b + 1]), 0));
         }
     }
+    let (first, last) = (bx[0], bx[bx.len() - 1]);
     while let Some((s, f, (x0, x1), (y0, y1), level)) = stack.pop() {
-        let g = dot(&numerator(&s), &numerator(&f));
-        // Across, the net's own rounding may leave a row that is zero
-        // in exact geometry a hair below it: that much passes.
-        let flush = if across {
-            FLUSH * g.iter().flatten().fold(0.0_f64, |m, c| m.max(c.v.abs()))
-        } else {
-            0.0
+        let (ns, nf) = (numerator(&s), numerator(&f));
+        let g = dot(&ns, &nf);
+        let (nx, ny) = (g.len() - 1, g[0].len() - 1);
+        // The index of the flush row along this patch, when the patch
+        // reaches it, and the allowance of each coefficient on it.
+        let row = match flush {
+            Some(Row::First) if x0 == first => Some(0),
+            Some(Row::Last) if x1 == last => Some(nx),
+            _ => None,
         };
-        let clears = |c: &Bounded| {
-            let room = c.bound();
-            if across {
-                c.v + room + flush >= 0.0
-            } else {
-                c.v - room > 0.0
-            }
-        };
-        if g.iter().flatten().all(clears) {
+        let size: Vec<f64> = row
+            .map(|i| {
+                magnitude(&ns, &nf, i)
+                    .into_iter()
+                    .map(|m| FLUSH * m)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let slack = |i: usize, j: usize| if row == Some(i) { size[j] } else { 0.0 };
+        let clears = g.iter().enumerate().all(|(i, r)| {
+            r.iter().enumerate().all(|(j, c)| {
+                if row == Some(i) {
+                    c.v + c.bound() + slack(i, j) >= 0.0
+                } else {
+                    c.v - c.bound() > 0.0
+                }
+            })
+        });
+        if clears {
             continue;
         }
         // A corner's coefficient is the product's value there.
-        let (nx, ny) = (g.len() - 1, g[0].len() - 1);
         for (i, j, x, y) in [
             (0, 0, x0, y0),
             (nx, 0, x1, y0),
@@ -167,8 +188,8 @@ pub(super) fn read(
             (nx, ny, x1, y1),
         ] {
             let c = g[i][j];
-            let top = c.v + c.bound() + flush;
-            if top < 0.0 || (!across && top <= 0.0) {
+            let top = c.v + c.bound() + slack(i, j);
+            if top < 0.0 || (row != Some(i) && top <= 0.0) {
                 let (u, v) = at(x, y);
                 return Ok(Verdict::Fold(u, v));
             }
@@ -189,6 +210,34 @@ pub(super) fn read(
         }
     }
     Ok(Verdict::Forward)
+}
+
+/// Row `i` of `|a| |b|`: the product of the two numerators formed from
+/// each coefficient's length instead of the coefficient, in floating
+/// point.
+fn magnitude(a: &[Scaled; 3], b: &[Scaled; 3], i: usize) -> Vec<f64> {
+    let lengths = |n: &[Scaled; 3]| -> Vec<Vec<f64>> {
+        (0..n[0].len())
+            .map(|k| {
+                (0..n[0][0].len())
+                    .map(|l| n.iter().map(|c| c[k][l].v.powi(2)).sum::<f64>().sqrt())
+                    .collect()
+            })
+            .collect()
+    };
+    let (a, b) = (lengths(a), lengths(b));
+    let mut out = vec![0.0; a[0].len() + b[0].len() - 1];
+    for (k, ra) in a.iter().enumerate() {
+        let Some(rb) = i.checked_sub(k).and_then(|l| b.get(l)) else {
+            continue;
+        };
+        for (j, x) in ra.iter().enumerate() {
+            for (l, y) in rb.iter().enumerate() {
+                out[j + l] += x * y;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -235,7 +284,7 @@ mod tests {
     fn verdict(p: usize, b: f64, c: f64) -> OgeomResult<Verdict> {
         let (u, v, [skin, free]) = pair(p, b, c)?;
         let sheet = |net| Sheet { u: &u, v: &v, net };
-        read(sheet(&skin), sheet(&free), false, 8)
+        read(sheet(&skin), sheet(&free), false, None, 8)
     }
 
     #[test]
@@ -320,6 +369,7 @@ mod tests {
                 net: &free,
             },
             false,
+            None,
             8,
         )
     }
@@ -342,6 +392,66 @@ mod tests {
             Verdict::Fold(u, _) => assert!(u >= 0.5, "fold read at u = {u}"),
             other => panic!("expected a fold past the corner, got {other:?}"),
         }
+        Ok(())
+    }
+
+    /// The skin `(u + v, k v^2 - lean v, 0)` read across against the free
+    /// skin `(u, v, 0)`: the product of their slopes across is
+    /// `2 k v - lean`, below zero by `lean` on the row `v = 0`, where the
+    /// skin's slope `(1, -lean, 0)` leans back past square to the free
+    /// skin's `(0, 1, 0)` by `lean` radians, and positive past
+    /// `v = lean / 2k`.
+    fn lean_back(k: f64, lean: f64, flush: Option<Row>) -> OgeomResult<Verdict> {
+        let u = KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1)?;
+        let (v2, v1) = (
+            KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2)?,
+            KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1)?,
+        );
+        let at = |x: f64, y: f64| Weighted {
+            scaled: Point::new(x, y, 0.0),
+            weight: 1.0,
+        };
+        let skin: Net = [(0.0, 0.0), (0.5, -0.5 * lean), (1.0, k - lean)]
+            .iter()
+            .map(|&(x, y)| vec![at(x, y), at(x + 1.0, y)])
+            .collect();
+        let free: Net = (0..2)
+            .map(|j| (0..2).map(|i| at(f64::from(i), f64::from(j))).collect())
+            .collect();
+        read(
+            Sheet {
+                u: &u,
+                v: &v2,
+                net: &skin,
+            },
+            Sheet {
+                u: &u,
+                v: &v1,
+                net: &free,
+            },
+            true,
+            flush,
+            8,
+        )
+    }
+
+    #[test]
+    fn only_the_flush_row_may_lean_back_and_only_by_rounding_of_its_own_slopes() -> OgeomResult<()>
+    {
+        let fold_on_first_row =
+            |verdict: Verdict| matches!(verdict, Verdict::Fold(_, v) if v == 0.0);
+        // A lean of about 90 units of rounding, on a skin running fast
+        // across away from the row (k large): passes on the flush row,
+        // and is a fold on the same row when another row is the flush one
+        // or none is.
+        let k = 1e4;
+        assert_eq!(lean_back(k, 1e-14, Some(Row::First))?, Verdict::Forward);
+        assert!(fold_on_first_row(lean_back(k, 1e-14, Some(Row::Last))?));
+        assert!(fold_on_first_row(lean_back(k, 1e-14, None)?));
+        // A lean of a picoradian is beyond rounding of the row's own
+        // slopes, unit long, however large the product grows elsewhere on
+        // the patch.
+        assert!(fold_on_first_row(lean_back(k, 1e-12, Some(Row::First))?));
         Ok(())
     }
 }
