@@ -36,14 +36,14 @@ use ogeom_algo::{
     Built, Containment, History, check, classify_in_solid_exact, extent_along, face_normal,
     make_edge_between, make_face, make_polygon, make_revolution, make_vertex, make_wire,
 };
-use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
+use ogeom_core::{OgeomResult, Tolerances, ogeom_bail, ogeom_err};
 use ogeom_geom::{
     BSplineCurve, CircleCurve, Curve, LineCurve, PlaneSurface, Surface as _, SurfaceGeometry,
 };
 use ogeom_math::{Axis, Circle, Direction, Frame, KnotVector, Plane, Point, Vector, Weighted};
 use ogeom_topo::{Model, SameKey, Shape, ShapeType, explore_unique};
 
-use crate::sweep::{helical_fit_target, make_helical_sweep};
+use crate::sweep::{SharedStrips, helical_fit_target, make_helical_sweep_sharing};
 
 /// The form of a thread: its section, its hand and starts, and where it
 /// runs on the face.
@@ -93,7 +93,8 @@ pub struct ThreadForm {
     /// corners sharp. Where the two arcs leave no more of the land than the
     /// walls are fitted to, they are one arc, tangent to the face and both
     /// flanks, as the root's. The straight flank left between the crest's
-    /// arcs and the root's must be at least sixteen times that fit. On a cone
+    /// arcs and the root's must be at least sixty-four times that fit, a
+    /// margin measured on the boolean rather than derived. On a cone
     /// the arc is an elliptical arc, as the root's.
     pub crest_radius: f64,
     /// A left-hand thread: its grooves wind anticlockwise as they advance,
@@ -365,15 +366,19 @@ impl ThreadForm {
             // The teeth are turned down halfway along the straight flank
             // left between the arcs, and put back reaching three quarters
             // of the way: the put-back teeth's floor stands a quarter of
-            // the flank from the band's floor and from the root's arcs.
-            // Each of the two is fitted on its own and may stand up to a
-            // fit from where it is drawn, so two meant a quarter apart may
-            // come two fits closer. Sixteen fits of flank leave four in
-            // each quarter, twice what the two fits can take away, so they
-            // stay at least two fits apart.
+            // the flank from the band's floor and from the root's arcs, and
+            // the grooves' flanks are split there, the last quarter a strip
+            // of its own along the whole helix. The clip cuts each such
+            // strip across at the thread's ends. Sixty-four fits, sixteen
+            // in each quarter, is a measured margin, not a derived bound:
+            // on a metric form strips four and eight fits wide left pieces
+            // the boolean did not close, and sixteen built. A step that
+            // fails above it is refused by name ([`crest_named`]). The
+            // floor and the band's floor, each fitted on its own and up to
+            // a fit from where it is drawn, stay well apart.
             let (drop, rise) = self.straight_flank(tol);
             let left = self.depth - drop - rise;
-            let least = 16.0 * helical_fit_target(tol);
+            let least = 64.0 * helical_fit_target(tol);
             if left < least {
                 ogeom_bail!(
                     Construction,
@@ -588,6 +593,49 @@ enum Piece {
     Line((f64, f64)),
     /// An arc about `centre`, turning through less than a half turn.
     Arc { centre: (f64, f64), to: (f64, f64) },
+}
+
+/// Where the groove whose floor starts at `s` has its flanks split, as
+/// `(t, s)` in the section: on the far flank, then the near one, the point
+/// `floor` below the face and the point where the crest's arc meets the
+/// flank. The teeth put back over a rounded crest run along the flanks
+/// between the two, and both sweeps take those walls on one surface (see
+/// [`SharedStrips`]).
+fn flank_splits(form: &ThreadForm, s: f64, floor: f64, tol: Tolerances) -> [[(f64, f64); 2]; 2] {
+    let depth = form.depth;
+    let (a, b) = (form.flank_angle, form.far_flank());
+    let Arcs { near, far, .. } = form.drawn_arcs(form.crest_radius, form.crest, tol);
+    let corner_far = s + form.root + depth * b.tan();
+    let corner_near = s - depth * a.tan();
+    [
+        [
+            (-floor, s + form.root + (depth - floor) * b.tan()),
+            (-far * b.cos(), corner_far - far * b.sin()),
+        ],
+        [
+            (-floor, s - (depth - floor) * a.tan()),
+            (-near * a.cos(), corner_near + near * a.sin()),
+        ],
+    ]
+}
+
+/// [`groove_section`], its flanks split at `splits` ([`flank_splits`])
+/// where given.
+fn split_groove_section(
+    form: &ThreadForm,
+    s: f64,
+    e: f64,
+    splits: Option<[[(f64, f64); 2]; 2]>,
+    tol: Tolerances,
+) -> Vec<Piece> {
+    let mut pieces = groove_section(form, s, e, tol);
+    if let Some([far, near]) = splits {
+        // Down the far flank after its top, and up the near one at the
+        // section's end.
+        pieces.splice(2..2, [Piece::Line(far[1]), Piece::Line(far[0])]);
+        pieces.extend([Piece::Line(near[0]), Piece::Line(near[1])]);
+    }
+    pieces
 }
 
 /// The groove's section for the start at `s`: its floor from `s` to
@@ -1120,16 +1168,18 @@ pub fn make_thread(
         // floor, the two would cross back and forth. The ridge reaches down
         // to `floor` instead, halfway on to the root's arcs, so its floor
         // lies inside the teeth's material. Its flanks below `under` then
-        // lie along the groove's: the two are fits of the same screw
-        // surface, each within a fit of it, and nothing exact ties them
-        // together. Whichever of the two the fuse keeps over that band, the
-        // result's flank stands within a fit of the true one, as every
-        // swept wall does: keeping the other cannot move the geometry past
-        // the fit. What it can do is leave the topology broken, a shell
-        // left open or a sliver kept, and the fused result is checked for
-        // that ([`fused_cleanly`]). Running the ridge in off the flanks
-        // below `under` instead leaves them touching along the `under`
-        // helix alone, an edge the fuse resolves less often.
+        // lie along the groove's. The groove's section splits each flank at
+        // `floor` and where the crest's arc meets it, and the ridge's flank
+        // is that very piece: both sweeps build its wall on one surface,
+        // its rails that surface's own borders ([`SharedStrips`]), so the
+        // fuse meets the two flanks on one chart rather than on two fits.
+        // Two stretches of the ridge's near flank have no groove wall a turn
+        // back to take and are fitted on their own, both outside the clip:
+        // past the grooves' last whole quarter, at least three quarters of
+        // a lead past the clip's far end, and the first eighth turn, whose
+        // quarters are set off from the grooves' by an eighth, at least
+        // seven eighths of a lead before the clip's start. The fused
+        // result is checked all the same ([`fused_cleanly`]).
         let floor = f64::midpoint(under, depth - root_rise);
         let blocked = end == Past::Stops && length >= span - tol.confusion();
         let band_to = |low: f64| {
@@ -1248,27 +1298,47 @@ pub fn make_thread(
         crest_radius: 0.0,
         ..*form
     };
+    // Where a rounded crest's teeth are put back, each groove's flanks
+    // between `floor` and the crest's arcs are walls the teeth share: the
+    // grooves' sweeps fit them and the teeth's take them on the same
+    // surfaces.
+    let floor = crest.as_ref().map(|c| c.0);
+    let named = match floor {
+        Some(floor) => (0..form.starts)
+            .flat_map(|k| {
+                let at = s_lo + pitch * f64::from(k) - form.root / 2.0;
+                flank_splits(form, at, floor, tol)
+                    .map(|[low, high]| [section.point(low.0, low.1), section.point(high.0, high.1)])
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut shared = SharedStrips::new(named);
+    let screw_of = (lead, turns, form.left_handed, slope * lead);
     for k in 0..form.starts {
         let s = s_lo + pitch * f64::from(k);
-        let pieces = groove_section(&sharp, s - form.root / 2.0, e, tol);
+        let at = s - form.root / 2.0;
+        let splits = floor.map(|floor| flank_splits(form, at, floor, tol));
+        let pieces = split_groove_section(&sharp, at, e, splits, tol);
         let profile = section.rounded_face(model, &pieces, tol)?;
         let screw = Axis {
             location: section.start,
             direction: Direction::new(along, tol)?,
         };
-        let groove = make_helical_sweep(
-            model,
-            &profile,
-            screw,
-            lead,
-            turns,
-            form.left_handed,
-            slope * lead,
-            tol,
-        )?
-        .shape;
-        let held = ogeom_bool::common(model, &groove, &clip, tol)?.shape;
-        let mut cut = ogeom_bool::cut(model, &current, &held, tol)?;
+        let groove =
+            make_helical_sweep_sharing(model, &profile, screw, screw_of, &mut shared, tol)?.shape;
+        let held = ogeom_bool::common(model, &groove, &clip, tol);
+        let cut = held.and_then(|held| {
+            if crest.is_some() && !one_clean_solid(model, &held.shape, tol)? {
+                ogeom_bail!(NotDone, "the clipped groove is not one clean solid");
+            }
+            ogeom_bool::cut(model, &current, &held.shape, tol)
+        });
+        let mut cut = if crest.is_some() {
+            crest_named(form, cut, "grooves did not cut", tol)?
+        } else {
+            cut?
+        };
         cut.history.generate(face, cut.shape.clone());
         current = cut.shape;
         steps.push(cut.history);
@@ -1290,19 +1360,13 @@ pub fn make_thread(
                 location: section.start,
                 direction: Direction::new(along, tol)?,
             };
-            let ridge = make_helical_sweep(
-                model,
-                &profile,
-                screw,
-                lead,
-                turns,
-                form.left_handed,
-                slope * lead,
-                tol,
-            )?
-            .shape;
-            let held = ogeom_bool::common(model, &ridge, &ridge_clip, tol)?.shape;
-            let mut fused = ogeom_bool::fuse(model, &current, &held, tol)?;
+            let ridge =
+                make_helical_sweep_sharing(model, &profile, screw, screw_of, &mut shared, tol)?
+                    .shape;
+            let held = ogeom_bool::common(model, &ridge, &ridge_clip, tol);
+            let held = crest_named(form, held, "teeth did not fuse", tol)?.shape;
+            let fused = ogeom_bool::fuse(model, &current, &held, tol);
+            let mut fused = crest_named(form, fused, "teeth did not fuse", tol)?;
             fused.history.generate(face, fused.shape.clone());
             current = fused.shape;
             steps.push(fused.history);
@@ -1319,19 +1383,47 @@ pub fn make_thread(
 }
 
 /// Refuses by name a rounded crest's result that is not one closed, valid
-/// solid: the teeth put back meet the groove's flanks on two fits of one
-/// surface, which can leave the fuse's topology broken where its geometry
-/// is within the fit.
+/// solid: a guard on the fuse that puts the teeth back, whose flanks meet
+/// the grooves' on shared surfaces.
 fn fused_cleanly(model: &Model, solid: &Shape, tol: Tolerances) -> OgeomResult<()> {
-    let one = explore_unique(model, solid, ShapeType::Solid)?.len() == 1
-        && explore_unique(model, solid, ShapeType::Shell)?.len() == 1;
-    if !one || !check(model, solid, tol)?.is_valid() {
+    if !one_clean_solid(model, solid, tol)? {
         ogeom_bail!(
             Construction,
             "the rounded crest's teeth did not fuse cleanly; see #1834"
         );
     }
     Ok(())
+}
+
+/// Whether `solid` is one closed, valid solid of one shell.
+fn one_clean_solid(model: &Model, solid: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    Ok(explore_unique(model, solid, ShapeType::Solid)?.len() == 1
+        && explore_unique(model, solid, ShapeType::Shell)?.len() == 1
+        && check(model, solid, tol)?.is_valid())
+}
+
+/// A rounded crest's boolean step, a failure the boolean could not
+/// resolve refused by name: the step cuts across the strips the grooves'
+/// flanks are split into, the narrowest a quarter of the straight flank,
+/// and the straight flank's least length is measured, not derived.
+/// Other errors pass as they are.
+fn crest_named<T>(
+    form: &ThreadForm,
+    step: OgeomResult<T>,
+    what: &str,
+    tol: Tolerances,
+) -> OgeomResult<T> {
+    step.map_err(|e| {
+        if !e.is_tolerance_sensitive() {
+            return e;
+        }
+        let (drop, rise) = form.straight_flank(tol);
+        ogeom_err!(
+            Construction,
+            "the rounded crest's {what} cleanly across {} of straight flank ({e}); see #1834",
+            form.depth - drop - rise
+        )
+    })
 }
 
 /// What of `solid`, other than `face`, bounds its material within
@@ -1445,7 +1537,6 @@ fn same_support(a: (Axis, f64, f64), b: (Axis, f64, f64), band: [Point; 2], with
 /// and back along `under`. Arcs leaving no more of the land than the walls
 /// are fitted to are one arc ([`ThreadForm::drawn_arcs`]).
 fn ridge_section(form: &ThreadForm, s: f64, under: f64, tol: Tolerances) -> Vec<Piece> {
-    let depth = form.depth;
     let (a, b) = (form.flank_angle, form.far_flank());
     let Arcs {
         radius: r,
@@ -1454,14 +1545,15 @@ fn ridge_section(form: &ThreadForm, s: f64, under: f64, tol: Tolerances) -> Vec<
         one,
     } = form.drawn_arcs(form.crest_radius, form.crest, tol);
     let next = s + form.pitch;
-    let corner_far = s + form.root + depth * b.tan();
-    let corner_near = next - depth * a.tan();
+    // Along the far flank of the groove at `s` and the near flank of the
+    // one at `next`, from `under` to the crest's arcs: the very pieces the
+    // grooves' sections split their flanks into.
+    let [far_flank, _] = flank_splits(form, s, under, tol);
+    let [_, near_flank] = flank_splits(form, next, under, tol);
+    let corner_far = s + form.root + form.depth * b.tan();
+    let corner_near = next - form.depth * a.tan();
     let (land_far, land_near) = (corner_far + far, corner_near - near);
-    let on_near_flank = (-near * a.cos(), corner_near + near * a.sin());
-    let mut pieces = vec![
-        Piece::Line((-under, s + form.root + (depth - under) * b.tan())),
-        Piece::Line((-far * b.cos(), corner_far - far * b.sin())),
-    ];
+    let mut pieces = vec![Piece::Line(far_flank[0]), Piece::Line(far_flank[1])];
     if !one {
         pieces.push(Piece::Arc {
             centre: (-r, land_far),
@@ -1470,22 +1562,118 @@ fn ridge_section(form: &ThreadForm, s: f64, under: f64, tol: Tolerances) -> Vec<
         pieces.push(Piece::Line((0.0, land_near)));
         pieces.push(Piece::Arc {
             centre: (-r, land_near),
-            to: on_near_flank,
+            to: near_flank[1],
         });
     } else {
         // One arc: its two reaches meet on the face.
         pieces.push(Piece::Arc {
             centre: (-r, land_far),
-            to: on_near_flank,
+            to: near_flank[1],
         });
     }
-    pieces.push(Piece::Line((-under, next - (depth - under) * a.tan())));
+    pieces.push(Piece::Line(near_flank[0]));
     pieces
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The spline surfaces of `solid`'s faces.
+    fn splines(model: &Model, solid: &Shape) -> OgeomResult<Vec<ogeom_geom::BSplineSurface>> {
+        let mut found = Vec::new();
+        for face in explore_unique(model, solid, ShapeType::Face)? {
+            let id = model
+                .node(&face)
+                .and_then(|n| n.data().as_face())
+                .map(|d| d.surface);
+            if let Some(SurfaceGeometry::BSpline(spline)) =
+                id.and_then(|id| model.geometry().surface(id))
+            {
+                found.push(spline.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    /// Sweeps two profiles in one plane through the axis, the first by a
+    /// right-hand screw of lead 2 over three turns and the second by
+    /// `screw`, sharing the first's slanted edge where `named`, and counts
+    /// the second's spline walls that are the first's, to the bit.
+    fn walls_shared(
+        second: [(f64, f64); 4],
+        screw: (f64, f64, bool, f64),
+        named: bool,
+    ) -> OgeomResult<usize> {
+        let tol = Tolerances::millimetres();
+        let axis = Axis {
+            location: Point::ORIGIN,
+            direction: Direction::Z,
+        };
+        let plane = Plane::new(Frame::new(Point::ORIGIN, Direction::Y, Direction::X, tol)?);
+        let profile = |model: &mut Model, corners: &[(f64, f64)]| -> OgeomResult<Shape> {
+            let points: Vec<Point> = corners
+                .iter()
+                .map(|&(x, z)| Point::new(x, 0.0, z))
+                .collect();
+            let wire = make_polygon(model, &points, true, tol)?.shape;
+            Ok(make_face(model, PlaneSurface::new(plane).into(), &[wire], tol)?.shape)
+        };
+        let first = [(3.0, 0.0), (4.0, 0.1), (4.2, 0.9), (3.0, 1.0)];
+        let edge = [Point::new(4.0, 0.0, 0.1), Point::new(4.2, 0.0, 0.9)];
+        let mut model = Model::new();
+        let mut shared = SharedStrips::new(if named { vec![edge] } else { Vec::new() });
+        let a = profile(&mut model, &first)?;
+        let b = profile(&mut model, &second)?;
+        let a = make_helical_sweep_sharing(
+            &mut model,
+            &a,
+            axis,
+            (2.0, 3.0, false, 0.0),
+            &mut shared,
+            tol,
+        )?
+        .shape;
+        let b = make_helical_sweep_sharing(&mut model, &b, axis, screw, &mut shared, tol)?.shape;
+        for solid in [&a, &b] {
+            assert!(check(&model, solid, tol)?.is_valid());
+        }
+        let ours = splines(&model, &a)?;
+        let theirs = splines(&model, &b)?;
+        Ok(theirs.iter().filter(|s| ours.contains(s)).count())
+    }
+
+    /// The second profile holding the first's slanted edge a turn on: swept
+    /// sharing that edge by the same screw, its wall along it lies on the
+    /// first's very surfaces wherever the first swept the same stretch of
+    /// the turn; swept apart, on none of them.
+    #[test]
+    fn a_shared_edge_a_turn_on_sweeps_onto_the_same_surfaces() -> OgeomResult<()> {
+        let second = [(4.0, 2.1), (5.0, 2.0), (5.0, 3.0), (4.2, 2.9)];
+        let screw = (2.0, 3.0, false, 0.0);
+        // Three turns in quarters set off by an eighth: the second's whole
+        // quarters a turn short of the first's end, seven of them.
+        assert_eq!(walls_shared(second, screw, true)?, 7);
+        assert_eq!(walls_shared(second, screw, false)?, 0);
+        Ok(())
+    }
+
+    /// No wall is shared with an edge a half turn on, with one twice the
+    /// confusion off the named edge's turn, or a turn on under another
+    /// screw: a left-hand one, whose whole turn lands the edge's ends where
+    /// the right-hand one's does.
+    #[test]
+    fn an_edge_off_by_a_half_turn_a_little_or_another_screw_shares_no_wall() -> OgeomResult<()> {
+        let screw = (2.0, 3.0, false, 0.0);
+        let half_turn = [(4.0, 1.1), (5.0, 1.0), (5.0, 2.0), (4.2, 1.9)];
+        assert_eq!(walls_shared(half_turn, screw, true)?, 0);
+        let off = 2.0 * Tolerances::millimetres().confusion();
+        let nudged = [(4.0 + off, 2.1), (5.0, 2.0), (5.0, 3.0), (4.2, 2.9)];
+        assert_eq!(walls_shared(nudged, screw, true)?, 0);
+        let second = [(4.0, 2.1), (5.0, 2.0), (5.0, 3.0), (4.2, 2.9)];
+        assert_eq!(walls_shared(second, (2.0, 3.0, true, 0.0), true)?, 0);
+        Ok(())
+    }
 
     #[test]
     fn a_rounded_crest_result_in_two_pieces_is_refused_by_name() -> OgeomResult<()> {

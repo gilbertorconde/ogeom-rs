@@ -217,6 +217,15 @@ fn sectioned(
         );
     }
 
+    // Two equal spline patches are one surface. Deciding that by identity
+    // keeps it exact: the sampled measure further down would also call
+    // two fits within its tolerance of each other the same.
+    if let (SurfaceGeometry::BSpline(x), SurfaceGeometry::BSpline(y)) = (a, b)
+        && x == y
+    {
+        return Ok(SurfaceIntersection::Same);
+    }
+
     // A plane all but along a drum's axis meets it in an ellipse
     // kilometres long, whose parameter is too coarse a ruler for the few
     // millimetres of it the drum's height holds: a crossing solved on it

@@ -8,6 +8,50 @@ pub(crate) fn helical_fit_target(tol: Tolerances) -> f64 {
     tol.confusion() * 100.0
 }
 
+/// Straight profile edges two helical sweeps share, and the walls fitted
+/// for them: a sweep whose profile holds one of the named edges, or one a
+/// whole number of turns on from it, builds that edge's wall on the very
+/// surface an earlier sweep fitted for it, where it has one for the same
+/// stretch of the turn under the same screw: the same axis, pitch, hand
+/// and taper, to the bit. Two solids then meet along that wall on one
+/// surface, to the bit, rather than on two fits of it a fit apart.
+pub(crate) struct SharedStrips {
+    named: Vec<[Point; 2]>,
+    fitted: Vec<SharedStrip>,
+}
+
+/// One wall a sweep fitted for a named edge: the screw that swept it; the
+/// edge's ends in the profile, the wall's run from first to second end;
+/// the stretch of the turn it spans; its surface and the error that holds
+/// to.
+struct SharedStrip {
+    screw: Screw,
+    ends: [Point; 2],
+    span: (f64, f64),
+    surface: ogeom_geom::BSplineSurface,
+    error: f64,
+}
+
+/// A helical sweep's motion: its axis, and its pitch, hand and taper per
+/// turn.
+#[derive(Clone, Copy, PartialEq)]
+struct Screw {
+    axis: ogeom_math::Axis,
+    pitch: f64,
+    left_handed: bool,
+    taper_per_turn: f64,
+}
+
+impl SharedStrips {
+    /// The straight profile edges, each by its two ends, to be shared.
+    pub(crate) fn new(named: Vec<[Point; 2]>) -> Self {
+        Self {
+            named,
+            fitted: Vec::new(),
+        }
+    }
+}
+
 /// Sweep a planar profile along a helix about `axis`: a screw motion,
 /// every point of the profile running its own helix. The thread and spring
 /// operation, with the profile in a plane through the axis; a profile in
@@ -49,7 +93,7 @@ pub(crate) fn helical_fit_target(tol: Tolerances) -> f64 {
 /// `pitch` is negative, or both `pitch` and the taper are zero.
 /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if a wall
 /// cannot be fitted.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn make_helical_sweep(
     model: &mut Model,
     profile: &Shape,
@@ -58,6 +102,29 @@ pub fn make_helical_sweep(
     turns: f64,
     left_handed: bool,
     taper_per_turn: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    make_helical_sweep_sharing(
+        model,
+        profile,
+        axis,
+        (pitch, turns, left_handed, taper_per_turn),
+        &mut SharedStrips::new(Vec::new()),
+        tol,
+    )
+}
+
+/// [`make_helical_sweep`], the walls of `shared`'s named edges built on
+/// the surfaces an earlier sweep with the same screw fitted for them, and
+/// those it fits itself kept for the next. The screw is `(pitch, turns,
+/// left_handed, taper_per_turn)`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn make_helical_sweep_sharing(
+    model: &mut Model,
+    profile: &Shape,
+    axis: ogeom_math::Axis,
+    (pitch, turns, left_handed, taper_per_turn): (f64, f64, bool, f64),
+    shared: &mut SharedStrips,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     if !(pitch.is_finite() && pitch >= 0.0) || !(turns.is_finite() && turns > 0.0) {
@@ -87,14 +154,12 @@ pub fn make_helical_sweep(
             faces_clear_each_other(model, profile, axis, pitch, turns, taper_per_turn, tol)?;
         }
         return ogeom_algo::sweep_each_face(model, profile, Some(axis), tol, |model, face| {
-            make_helical_sweep(
+            make_helical_sweep_sharing(
                 model,
                 face,
                 axis,
-                pitch,
-                turns,
-                left_handed,
-                taper_per_turn,
+                (pitch, turns, left_handed, taper_per_turn),
+                shared,
                 tol,
             )
         });
@@ -314,13 +379,56 @@ pub fn make_helical_sweep(
                 24
             }
         };
-        // A piece's strip over one segment: the piece's points screwed
-        // through the segment, the station index (an even step of the
-        // turn) its parameter across, known between the stations as at
-        // them.
-        let skin_of = |pi: usize, seg: usize| -> OgeomResult<Skin<'_>> {
+        // Whether the piece `q` (its two ends) is `p` screwed a whole
+        // number of turns on, and if so how many, whether it runs from
+        // `p`'s second end to its first, and how far its ends stand from
+        // the screwed ones.
+        let turned_from = |q: [Point; 2], p: [Point; 2]| -> OgeomResult<Option<(f64, bool, f64)>> {
+            if pitch <= tol.confusion() {
+                return Ok(None);
+            }
+            for against in [false, true] {
+                let (a, b) = if against { (p[1], p[0]) } else { (p[0], p[1]) };
+                let k = ((q[0] - a).dot(z) / pitch).round();
+                let angle = core::f64::consts::TAU * k;
+                let gap = screw(a, angle)?
+                    .distance(q[0])
+                    .max(screw(b, angle)?.distance(q[1]));
+                if gap <= tol.confusion() {
+                    return Ok(Some((k, against, gap)));
+                }
+            }
+            Ok(None)
+        };
+        let this_screw = Screw {
+            axis,
+            pitch,
+            left_handed,
+            taper_per_turn,
+        };
+        // The pieces that are named edges of `shared`, each run whose way:
+        // against the ring where it runs from the named edge's second end.
+        let mut named: Vec<Option<bool>> = vec![None; count];
+        for (pi, role) in named.iter_mut().enumerate() {
+            if !matches!(pieces[pi].0, ogeom_geom::Curve::Line(_)) {
+                continue;
+            }
+            let ends = [starts[pi], starts[(pi + 1) % count]];
+            for edge in &shared.named {
+                if let Some((_, against, _)) = turned_from(ends, *edge)? {
+                    *role = Some(against);
+                    break;
+                }
+            }
+        }
+        // A piece's strip over one segment, its parameter along the piece
+        // running from its start, or from its end where `against`.
+        let skin_of = |pi: usize, seg: usize, against: bool| -> OgeomResult<Skin<'_>> {
             Skin::swept(
-                move |f, s| screw(piece_at(pi, f)?, theta_at(seg, s)),
+                move |f, s| {
+                    let f = if against { 1.0 - f } else { f };
+                    screw(piece_at(pi, f)?, theta_at(seg, s))
+                },
                 fractions(along_of(pi)),
                 (0, PER_SEGMENT),
                 false,
@@ -341,54 +449,114 @@ pub fn make_helical_sweep(
             }
             corners.push(set);
         }
-        let mut bottoms = Vec::with_capacity(count);
-        let mut tops = Vec::with_capacity(count);
+        let mut bottoms: Vec<Option<Shape>> = vec![None; count];
+        let mut tops: Vec<Option<Shape>> = vec![None; count];
         // Per edge, the previous segment's top border, for the next to
         // start on.
         let mut held_tops: Vec<Option<Shape>> = vec![None; count];
+        // The named pieces first, so each fits or takes its own rails and
+        // the others take them from it; the rest in ring order, each
+        // taking a rail a strip before it built.
+        let order: Vec<usize> = (0..count)
+            .filter(|&pi| named[pi].is_some())
+            .chain((0..count).filter(|&pi| named[pi].is_none()))
+            .collect();
         for seg in 0..segments {
             #[allow(clippy::cast_precision_loss)]
             let hint = screw(centre, theta_at(seg, (PER_SEGMENT / 2) as f64))?;
-            let mut first_rail: Option<Shape> = None;
-            let mut prev_rail: Option<Shape> = None;
-            for ei in 0..count {
-                let skin = skin_of(ei, seg)?;
-                let next = (ei + 1) % count;
-                let last_rail = if ei + 1 == count {
-                    first_rail.clone()
+            let span = (
+                theta_at(seg, 0.0),
+                if seg + 1 == segments {
+                    total
                 } else {
-                    None
-                };
+                    theta_at(seg + 1, 0.0)
+                },
+            );
+            // Each profile vertex's rail over this segment, once built.
+            let mut rails: Vec<Option<Shape>> = vec![None; count];
+            for &ei in &order {
+                let next = (ei + 1) % count;
+                let against = named[ei] == Some(true);
+                let (first, second) = if against { (next, ei) } else { (ei, next) };
                 let (from, to) = (&corners[seg], &corners[seg + 1]);
-                let strip = skinned_strip(
-                    model,
-                    &skin,
-                    (&from[ei], &from[next], &to[ei], &to[next]),
-                    [
-                        held_tops[ei].as_ref(),
-                        None,
-                        prev_rail.as_ref(),
-                        last_rail.as_ref(),
-                    ],
-                    hint,
-                    hole,
-                    tolerance,
-                    tol,
-                )?;
-                if ei == 0 {
-                    first_rail = Some(strip.rail0.clone());
+                let ends = [starts[first], starts[second]];
+                let corners_of = (&from[first], &from[second], &to[first], &to[second]);
+                let given = [
+                    held_tops[ei].as_ref(),
+                    None,
+                    rails[first].as_ref(),
+                    rails[second].as_ref(),
+                ];
+                // A named piece's wall an earlier sweep with this screw
+                // fitted over the same stretch of the turn, a whole number
+                // of turns on. The segments' borders are sums of a few
+                // eighths of a turn, so a border whole turns on differs from
+                // this one plus those turns by rounding alone; the wall
+                // holds to its fit plus how far the ends were matched.
+                let mut earlier = None;
+                if named[ei].is_some() {
+                    for strip in shared.fitted.iter().filter(|f| f.screw == this_screw) {
+                        if let Some((k, false, gap)) = turned_from(ends, strip.ends)? {
+                            let on = core::f64::consts::TAU * k;
+                            let rounding =
+                                16.0 * f64::EPSILON * (span.1.abs() + strip.span.1.abs());
+                            if (strip.span.0 - span.0 - on).abs() <= rounding
+                                && (strip.span.1 - span.1 - on).abs() <= rounding
+                            {
+                                earlier = Some((strip.surface.clone(), strip.error + gap));
+                                break;
+                            }
+                        }
+                    }
                 }
-                prev_rail = Some(strip.rail1.clone());
+                let strip = match earlier {
+                    Some((surface, error)) => {
+                        strip_on_surface(model, surface, error, corners_of, given, hint, hole, tol)?
+                    }
+                    None => skinned_strip(
+                        model,
+                        &skin_of(ei, seg, against)?,
+                        corners_of,
+                        given,
+                        hint,
+                        hole,
+                        tolerance,
+                        tol,
+                    )?,
+                };
+                if named[ei].is_some()
+                    && let Some((surface, error)) = &strip.fitted
+                {
+                    shared.fitted.push(SharedStrip {
+                        screw: this_screw,
+                        ends,
+                        span,
+                        surface: surface.clone(),
+                        error: *error,
+                    });
+                }
+                rails[first] = Some(strip.rail0.clone());
+                rails[second] = Some(strip.rail1.clone());
                 faces.push(strip.face.clone());
+                // The caps' rings run each border the ring's way.
+                let ring_way = |edge: &Shape| {
+                    if against {
+                        edge.reversed()
+                    } else {
+                        edge.clone()
+                    }
+                };
                 if seg == 0 {
-                    bottoms.push(strip.bottom.clone());
+                    bottoms[ei] = Some(ring_way(&strip.bottom));
                 }
                 if seg + 1 == segments {
-                    tops.push(strip.top.clone());
+                    tops[ei] = Some(ring_way(&strip.top));
                 }
                 held_tops[ei] = Some(strip.top);
             }
         }
+        let bottoms: Vec<Shape> = bottoms.into_iter().flatten().collect();
+        let tops: Vec<Shape> = tops.into_iter().flatten().collect();
         cap_loops[0].push(bottoms);
         cap_loops[1].push(tops);
     }
