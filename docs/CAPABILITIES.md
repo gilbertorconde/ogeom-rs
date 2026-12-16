@@ -12,11 +12,11 @@ per module. Each verdict cites the symbols and tests that back it, and
 
 | verdict | capabilities |
 |---|---|
-| `covered` | 111 |
+| `covered` | 112 |
 | `partial` | 21 |
 | `divergent` | 6 |
 
-138 capabilities. Ratchet: `unreviewed_max = 0`.
+139 capabilities. Ratchet: `unreviewed_max = 0`.
 
 ## Capabilities
 
@@ -213,6 +213,7 @@ recognised, nor holes whose walls are splines, nor slots with leaning
 
 ### ogeom-io
 
+- **io.3mf-build**: 3MF build items with transforms, shared objects, part numbers and model metadata, written and read · `covered`
 - **io.3mf-colours-and-roles**: 3MF colours from colour groups, base materials, composites, multi-properties and textures, and the roles of objects and volumes; colours, roles and volumes written · `partial`
   - *restriction:* Colour groups, base materials and texture groups read at
 each triangle's corners, textures (PNG or JPEG parts) sampled by the
@@ -425,4 +426,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 10da4635f0b25882 -->
+<!-- ledger-checksum: f3c00b102e06cfe2 -->

@@ -17,7 +17,7 @@
 
 use ogeom_core::{FastMap, FastSet};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
-use ogeom_math::{Point, Vector};
+use ogeom_math::{GeneralTransform, Matrix3, Point, Vector};
 use ogeom_topo::Triangulation;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -60,6 +60,10 @@ pub struct Object<'a> {
     /// group of the materials extension. An object carries either this or
     /// [`Object::colours`], not both.
     pub texture: Option<ThreeMfTexture<'a>>,
+    /// Where the build places the object: one build item for each, its
+    /// transform written as the item's, the mesh written once. Empty
+    /// places the object once, where its mesh lies.
+    pub placements: Vec<GeneralTransform>,
 }
 
 impl<'a> Object<'a> {
@@ -74,6 +78,7 @@ impl<'a> Object<'a> {
             role: ObjectRole::Model,
             volumes: Vec::new(),
             texture: None,
+            placements: Vec::new(),
         }
     }
 }
@@ -332,9 +337,12 @@ impl Palette {
 
 /// Write meshes as a 3MF package.
 ///
-/// One object per mesh, one item per object, all in millimetres, the
-/// format's own default unit and this kernel's. Objects without colours
-/// are written with no material at all.
+/// One object per mesh, all in millimetres, the format's own default unit
+/// and this kernel's: placed by one build item for each of its
+/// [`Object::placements`], each item's transform the placement, or by one
+/// item and no transform where it has none. Objects without colours are
+/// written with no material at all. [`write_3mf_with_metadata`] also
+/// writes the model's metadata.
 ///
 /// An object's role and volumes, where it has them, go to a configuration
 /// part, `Metadata/model.config`: each object by its id, with its name and
@@ -353,6 +361,93 @@ impl Palette {
 /// coordinates is not finite.
 pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
     write_3mf_with(objects, &[])
+}
+
+/// The names of model metadata the core specification defines. Any other
+/// name must be qualified by a namespace the model declares.
+pub const METADATA_NAMES: [&str; 9] = [
+    "Title",
+    "Designer",
+    "Description",
+    "Copyright",
+    "LicenseTerms",
+    "Rating",
+    "CreationDate",
+    "ModificationDate",
+    "Application",
+];
+
+/// Write meshes as [`write_3mf`] does, with the model's metadata: each
+/// `(name, value)` pair a `metadata` element of the model, in the order
+/// given.
+///
+/// # Errors
+///
+/// As [`write_3mf`]; a name that is not one of [`METADATA_NAMES`] (any
+/// other would need a namespace this writer does not declare), a name
+/// given twice, or a value holding a character XML cannot hold (a control
+/// character but tab, line feed and carriage return, U+FFFE or U+FFFF).
+pub fn write_3mf_with_metadata(
+    objects: &[Object<'_>],
+    metadata: &[(&str, &str)],
+) -> OgeomResult<Vec<u8>> {
+    let mut seen: Vec<&str> = Vec::with_capacity(metadata.len());
+    for (name, _) in metadata {
+        if !METADATA_NAMES.contains(name) {
+            ogeom_bail!(
+                Construction,
+                "the metadata name {} is not one the 3MF core specification defines",
+                xml::clip(name)
+            );
+        }
+        if seen.contains(name) {
+            ogeom_bail!(Construction, "the metadata name {name} is given twice");
+        }
+        seen.push(name);
+    }
+    for (name, value) in metadata {
+        check_xml_text(value, || format!("the metadata value of {name}"))?;
+    }
+    write_3mf_full(objects, &[], metadata)
+}
+
+/// A placement as a build item's `transform`: the image of each axis, then
+/// the translation, twelve numbers a point is carried by as a row vector.
+fn item_transform(placement: &GeneralTransform, object: usize) -> OgeomResult<String> {
+    let m = placement.linear.rows;
+    let t = placement.translation;
+    let values = [
+        m[0][0], m[1][0], m[2][0], m[0][1], m[1][1], m[2][1], m[0][2], m[1][2], m[2][2], t.x, t.y,
+        t.z,
+    ];
+    if values.iter().any(|v| !v.is_finite()) {
+        ogeom_bail!(
+            Construction,
+            "object {object} is placed by a transform that is not finite"
+        );
+    }
+    // The determinant is at most the product of the column lengths
+    // (Hadamard), and its evaluation is off by under four roundings of the
+    // sum of its six terms' magnitudes, itself at most √27 times that
+    // product. Within 32 roundings of the product its sign is not known:
+    // the image is flat to rounding, at any scale.
+    let lengths: f64 = (0..3)
+        .map(|j| m.iter().map(|row| row[j] * row[j]).sum::<f64>().sqrt())
+        .product();
+    if placement.linear.determinant().abs() <= 32.0 * f64::EPSILON * lengths {
+        ogeom_bail!(
+            Construction,
+            "object {object} is placed by a transform that collapses it flat"
+        );
+    }
+    let mut out = String::new();
+    for (k, v) in values.iter().enumerate() {
+        if k > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{v}");
+    }
+    Ok(out)
 }
 
 /// What [`write_3mf_with`] writes of an object past [`Object`]: its type,
@@ -374,6 +469,15 @@ const UNSET_KEY: &str = " unset";
 /// [`write_3mf`], each object written as `extras` says where it says
 /// anything; past its end, a part with its colour as given.
 pub(crate) fn write_3mf_with(objects: &[Object<'_>], extras: &[Extra]) -> OgeomResult<Vec<u8>> {
+    write_3mf_full(objects, extras, &[])
+}
+
+/// [`write_3mf_with`], with the model's metadata, its names checked.
+fn write_3mf_full(
+    objects: &[Object<'_>],
+    extras: &[Extra],
+    metadata: &[(&str, &str)],
+) -> OgeomResult<Vec<u8>> {
     let textured_any = objects.iter().any(|o| o.texture.is_some());
     let content_types = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -495,7 +599,15 @@ pub(crate) fn write_3mf_with(objects: &[Object<'_>], extras: &[Extra]) -> OgeomR
     if grouped {
         let _ = write!(model, " xmlns:m=\"{MATERIAL}\" requiredextensions=\"m\"");
     }
-    model.push_str(">\n  <resources>\n");
+    model.push_str(">\n");
+    for (name, value) in metadata {
+        let _ = writeln!(
+            model,
+            "  <metadata name=\"{name}\">{}</metadata>",
+            escaped(value)
+        );
+    }
+    model.push_str("  <resources>\n");
     if !bases.colours.is_empty() {
         let _ = writeln!(model, "    <basematerials id=\"{base_id}\">");
         for key in &bases.colours {
@@ -590,7 +702,16 @@ pub(crate) fn write_3mf_with(objects: &[Object<'_>], extras: &[Extra]) -> OgeomR
             model.push_str("/>\n");
         }
         model.push_str("        </triangles>\n      </mesh>\n    </object>\n");
-        let _ = writeln!(items, "    <item objectid=\"{id}\"/>");
+        if object.placements.is_empty() {
+            let _ = writeln!(items, "    <item objectid=\"{id}\"/>");
+        }
+        for placement in &object.placements {
+            let _ = writeln!(
+                items,
+                "    <item objectid=\"{id}\" transform=\"{}\"/>",
+                item_transform(placement, id)?
+            );
+        }
     }
     model.push_str("  </resources>\n  <build>\n");
     model.push_str(&items);
@@ -647,13 +768,34 @@ pub(crate) fn write_3mf_with(objects: &[Object<'_>], extras: &[Extra]) -> OgeomR
 /// looks for one.
 const CONFIGURATION: &str = "Metadata/model.config";
 
-/// The XML text escapes, which are the five the specification names.
+/// The XML text escapes, which are the five the specification names, and
+/// the whitespace a reader would otherwise normalise: a carriage return
+/// in text or attribute, a tab or line feed in an attribute.
 fn escaped(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+        .replace('\r', "&#13;")
+        .replace('\n', "&#10;")
+        .replace('\t', "&#9;")
+}
+
+/// Refuse a string XML cannot hold even escaped: a control character but
+/// tab, line feed and carriage return, or U+FFFE or U+FFFF.
+fn check_xml_text(text: &str, what: impl Fn() -> String) -> OgeomResult<()> {
+    if let Some(c) = text.chars().find(|&c| {
+        (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+    }) {
+        ogeom_bail!(
+            Construction,
+            "{} holds the character U+{:04X}, which XML cannot hold",
+            what(),
+            u32::from(c)
+        );
+    }
+    Ok(())
 }
 
 /// A ZIP archive of stored (uncompressed) entries.
@@ -1408,6 +1550,19 @@ pub struct ThreeMfObject {
     /// triangle range the package's metadata divides a mesh into. Together
     /// they cover every triangle of [`ThreeMfObject::mesh`].
     pub volumes: Vec<ThreeMfVolume>,
+    /// The build item's transform, in millimetres: the mesh is the
+    /// object's own, its components flattened and scaled to millimetres,
+    /// carried by this. The identity where the item gives none.
+    pub placement: GeneralTransform,
+    /// The first object of the import read from a build item placing the
+    /// same object as this one's item, where that is another. Both meshes
+    /// are that object's, each carried by its own placement: they cover
+    /// the same surface moved from one placement to the other, to
+    /// rounding, but are not moves of each other vertex for vertex, since
+    /// each is welded once placed and a mirrored one is rewound.
+    pub instance_of: Option<usize>,
+    /// The build item's part number, where it gives one.
+    pub part_number: Option<String>,
 }
 
 /// What a volume is for, as the metadata a package's writer keeps names
@@ -1475,6 +1630,12 @@ pub struct ThreeMfImport {
     /// What was read with a caveat, or skipped: build items skipped,
     /// per-triangle colours dropped, objects that are not parts.
     pub warnings: Vec<String>,
+    /// The model's metadata, `(name, value)` in the order the start model
+    /// part writes it. Each name is as written: a namespaced one keeps its
+    /// prefix (`vendor:Version`), not the namespace URI the prefix is
+    /// bound to. Each value is the element's text as written, untrimmed,
+    /// comments dropped and CDATA sections kept.
+    pub metadata: Vec<(String, String)>,
 }
 
 const CORE: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
@@ -1497,6 +1658,11 @@ const UNDERSTOOD: [&str; 2] = [PRODUCTION, MATERIAL];
 /// model's unit to millimetres. A transform that mirrors has its triangles
 /// rewound, so every mesh keeps its outward winding. Vertices the
 /// flattening brings together within the confusion tolerance are welded.
+/// Each object keeps where its item places it
+/// ([`ThreeMfObject::placement`]), the item's part number, and which
+/// earlier object its item places the same object as
+/// ([`ThreeMfObject::instance_of`]); the import keeps the model's metadata
+/// ([`ThreeMfImport::metadata`]).
 ///
 /// A uniform object colour is kept, from a base material or a colour
 /// group. Colours that vary across the triangles are read into
@@ -1793,6 +1959,9 @@ pub(crate) fn read_3mf_with(
     let mut dropped = Vec::new();
     let mut unset = Vec::with_capacity(root.build.len());
     let mut bare = Vec::with_capacity(root.build.len());
+    // The first object read from an item placing each object, by its part
+    // and id.
+    let mut first: FastMap<(String, u32), usize> = FastMap::default();
     for item in &root.build {
         let path = item.path.clone().unwrap_or_else(|| start.clone());
         let top = object(&parts, &path, item.object)?;
@@ -1918,6 +2087,11 @@ pub(crate) fn read_3mf_with(
                 .is_some_and(|(part, (pid, index))| part.unset.contains(&(pid, index as usize))),
         );
         bare.push(bare_triangles);
+        let placed = (part_key(&path), item.object);
+        let instance_of = first.get(&placed).copied();
+        if instance_of.is_none() {
+            first.insert(placed, objects.len());
+        }
         objects.push(ThreeMfObject {
             name,
             object_type: top.object_type,
@@ -1926,12 +2100,16 @@ pub(crate) fn read_3mf_with(
             role,
             colours,
             volumes,
+            placement: item.transform.in_millimetres(scale),
+            instance_of,
+            part_number: item.part_number.clone(),
         });
     }
     Ok(Read {
         import: ThreeMfImport {
             objects,
             warnings: Vec::new(),
+            metadata: root.metadata.clone(),
         },
         warnings,
         dropped,
@@ -2045,6 +2223,19 @@ impl Affine {
         }
     }
 
+    /// This transform of a model in a unit `scale` millimetres long, as a
+    /// transform of the model in millimetres: the same axes, the
+    /// translation scaled.
+    fn in_millimetres(self, scale: f64) -> GeneralTransform {
+        let [x, y, z] = self.axes;
+        GeneralTransform::new(
+            Matrix3 {
+                rows: [[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]],
+            },
+            self.translation * scale,
+        )
+    }
+
     fn mirrors(self) -> bool {
         self.axes[0].dot(self.axes[1].cross(self.axes[2])) < 0.0
     }
@@ -2056,6 +2247,8 @@ struct Reference {
     path: Option<String>,
     object: u32,
     transform: Affine,
+    /// The item's part number, where it gives one.
+    part_number: Option<String>,
 }
 
 enum Content {
@@ -2114,6 +2307,8 @@ struct Part {
     groups: FastMap<u32, Group>,
     textures: FastMap<u32, TextureDef>,
     build: Vec<Reference>,
+    /// The model's own metadata, `(name, value)` in order.
+    metadata: Vec<(String, String)>,
     /// The base materials, by group and index, that this crate's writer
     /// names [`UNSET`]: an object's default that stands for no colour.
     unset: FastSet<(u32, usize)>,
@@ -2169,6 +2364,7 @@ fn parse_part(text: &str, path: &str, held: &mut Held, limits: xml::Limits) -> O
         groups: FastMap::default(),
         textures: FastMap::default(),
         build: Vec::new(),
+        metadata: Vec::new(),
         unset: FastSet::default(),
     };
     // Where the reader is: the element names from the model down.
@@ -2561,13 +2757,27 @@ fn parse_part(text: &str, path: &str, held: &mut Held, limits: xml::Limits) -> O
                         .is_some_and(|(c, n)| *c && n == "metadatagroup") =>
             {
                 let name = start.get("name").unwrap_or("").to_owned();
-                let value = reader.text()?.into_owned();
+                let value = reader.text()?.trim().to_owned();
                 held.charge(2 * value.len() as u64, || {
                     format!("reading the model part {path}", path = xml::clip(path))
                 })?;
                 if let Some((_, def)) = current.as_mut() {
                     def.metadata.push((name, value));
                 }
+                if !start.empty {
+                    reader.skip()?;
+                    continue;
+                }
+            }
+            (CORE, "metadata", 1)
+                if current.is_none() && stack.last().is_some_and(|(c, n)| *c && n == "model") =>
+            {
+                let name = start.get("name").unwrap_or("").to_owned();
+                let value = reader.text()?;
+                held.charge(2 * (name.len() + value.len()) as u64, || {
+                    format!("reading the model part {path}", path = xml::clip(path))
+                })?;
+                part.metadata.push((name, value));
                 if !start.empty {
                     reader.skip()?;
                     continue;
@@ -2593,6 +2803,7 @@ fn reference(start: &xml::Start<'_>) -> OgeomResult<Reference> {
             Some(text) => Affine::parse(text)?,
             None => Affine::IDENTITY,
         },
+        part_number: start.get("partnumber").map(str::to_owned),
     })
 }
 
@@ -2910,7 +3121,7 @@ fn parse_config(
                 let key = start.get("key").or_else(|| start.get("name"));
                 let value = match start.get("value") {
                     Some(v) => v.to_owned(),
-                    None => reader.text()?.into_owned(),
+                    None => reader.text()?.trim().to_owned(),
                 };
                 held.charge(2 * value.len() as u64, || {
                     "reading a configuration part".to_owned()
@@ -4453,5 +4664,290 @@ mod tests {
         assert!(model_text(&bytes).contains("displaycolor=\"#FF0080\""));
         let back = read_3mf(&bytes, T).unwrap().objects[0].colour.unwrap();
         assert!(close(back, [1.0, 0.0, 0.5, 1.0]));
+    }
+
+    /// The placements' transforms, `(axes, translation)` as a 3MF item
+    /// writes them.
+    fn placed(axes: [[f64; 3]; 3], translation: [f64; 3]) -> GeneralTransform {
+        let [x, y, z] = axes;
+        GeneralTransform::new(
+            Matrix3 {
+                rows: [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]],
+            },
+            Vector::new(translation[0], translation[1], translation[2]),
+        )
+    }
+
+    /// Six times the volume a closed mesh bounds: positive where it is
+    /// wound outward.
+    fn signed_volume(mesh: &Triangulation) -> f64 {
+        mesh.triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| mesh.positions[i as usize] - Point::ORIGIN);
+                a.dot(b.cross(c))
+            })
+            .sum()
+    }
+
+    /// Whether each of `want` is within `within` of a point of `got`, the
+    /// two the same size.
+    fn same_points(got: &[Point], want: &[Point], within: f64) -> bool {
+        got.len() == want.len()
+            && want
+                .iter()
+                .all(|w| got.iter().any(|g| g.distance(*w) <= within))
+    }
+
+    /// A mesh placed twice is written once with two items, each with its
+    /// transform, and read back as two objects, the second an instance of
+    /// the first, each carried by its placement exactly as written; a
+    /// mirroring placement keeps the mesh wound outward. The model's
+    /// metadata comes back in order, its markup escaped and unescaped.
+    #[test]
+    fn placements_and_metadata_round_trip() {
+        let cube = cube_mesh(0.0);
+        let other = cube_mesh(5.0);
+        let turned = placed(
+            [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            [10.0, 0.5, -2.25],
+        );
+        let mirrored = placed(
+            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.1, 20.0, 0.0],
+        );
+        let objects = [
+            Object {
+                name: Some("cube".into()),
+                placements: vec![turned, mirrored],
+                ..Object::new(&cube)
+            },
+            Object::new(&other),
+        ];
+        let metadata = [
+            ("Title", "Two <cubes> & one"),
+            ("Designer", "someone \"quoted\""),
+            ("Description", "  two\r\nlines,\ta lone \r return  "),
+            ("Application", "ogeom"),
+        ];
+        let bytes = write_3mf_with_metadata(&objects, &metadata).unwrap();
+        let text = model_text(&bytes);
+        // The mesh once, placed twice; the other once, where it lies.
+        assert_eq!(text.matches("<object ").count(), 2);
+        assert_eq!(text.matches("<item ").count(), 3);
+        assert!(
+            text.contains("<item objectid=\"1\" transform=\"0 1 0 -1 0 0 0 0 1 10 0.5 -2.25\"/>")
+        );
+        assert!(text.contains("<item objectid=\"2\"/>"));
+
+        let import = read_3mf(&bytes, T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        let read: Vec<(Option<usize>, GeneralTransform)> = import
+            .objects
+            .iter()
+            .map(|o| (o.instance_of, o.placement))
+            .collect();
+        let identity = GeneralTransform::IDENTITY;
+        assert_eq!(
+            read,
+            vec![(None, turned), (Some(0), mirrored), (None, identity)]
+        );
+        for (object, placement) in import.objects.iter().zip([turned, mirrored, identity]) {
+            let source = if object.instance_of.is_some() || placement != identity {
+                &cube
+            } else {
+                &other
+            };
+            let want: Vec<Point> = source
+                .positions
+                .iter()
+                .map(|p| placement.apply(*p))
+                .collect();
+            assert!(same_points(&object.mesh.positions, &want, 1e-12));
+            assert!(signed_volume(&object.mesh) > 0.0, "wound outward");
+            assert_eq!(object.part_number, None);
+        }
+        let metadata: Vec<(String, String)> = metadata
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect();
+        assert_eq!(import.metadata, metadata);
+    }
+
+    /// A transform that is not finite or flattens the object, a metadata
+    /// name the core specification does not list, and one given twice are
+    /// refused by name.
+    #[test]
+    fn placements_and_metadata_that_cannot_be_written_are_refused() {
+        let cube = cube_mesh(0.0);
+        let refused = |placement: GeneralTransform| {
+            write_3mf(&[Object {
+                placements: vec![placement],
+                ..Object::new(&cube)
+            }])
+            .unwrap_err()
+            .to_string()
+        };
+        let infinite = placed(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [f64::INFINITY, 0.0, 0.0],
+        );
+        assert!(refused(infinite).contains("not finite"));
+        let flat = placed(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
+            [0.0, 0.0, 0.0],
+        );
+        assert!(refused(flat).contains("collapses it flat"));
+        // Flat to rounding, though its determinant is not zero.
+        let nearly = placed(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1e-16]],
+            [0.0, 0.0, 0.0],
+        );
+        assert!(refused(nearly).contains("collapses it flat"));
+        // A tiny scale is no flattening: its determinant is tiny too.
+        let tiny = placed(
+            [[1e-7, 0.0, 0.0], [0.0, 1e-7, 0.0], [0.0, 0.0, 1e-7]],
+            [0.0, 0.0, 0.0],
+        );
+        write_3mf(&[Object {
+            placements: vec![tiny],
+            ..Object::new(&cube)
+        }])
+        .unwrap();
+        let objects = [Object::new(&cube)];
+        let error = write_3mf_with_metadata(&objects, &[("Colour", "red")]).unwrap_err();
+        assert!(error.to_string().contains("Colour"), "{error}");
+        let error =
+            write_3mf_with_metadata(&objects, &[("Title", "a"), ("Title", "b")]).unwrap_err();
+        assert!(error.to_string().contains("given twice"), "{error}");
+        for bad in ["a\u{1}b", "a\u{fffe}"] {
+            let error = write_3mf_with_metadata(&objects, &[("Title", bad)]).unwrap_err();
+            assert!(error.to_string().contains("Title"), "{error}");
+        }
+    }
+
+    /// A package as printing tools write one: in inches, one object placed
+    /// by two items with transforms and part numbers, an assembly placing
+    /// it again through a component, an object of the same id in another
+    /// part, and metadata with a name of the producer's own namespace.
+    #[test]
+    fn a_hand_written_build_reads_its_placements_instances_and_metadata() {
+        let root = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="inch" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:vendor="http://example.com/vendor/2024" requiredextensions="p">
+ <metadata name="Title">Plate &amp; parts</metadata>
+ <metadata name="vendor:Version">3</metadata>
+ <metadata name="Application"/>
+ <metadata name="Description">  a <!-- dropped -->b<![CDATA[ <c> & d ]]>{crlf}</metadata>
+ <resources>
+  <object id="1" type="model" name="peg">{}</object>
+  <object id="2" type="model" name="pair"><components><component objectid="1" transform="0 1 0 -1 0 0 0 0 1 2 0 0"/></components></object>
+ </resources>
+ <build>
+  <item objectid="1" transform="0 1 0 -1 0 0 0 0 1 1 2 3" partnumber="peg-a"/>
+  <item objectid="1" transform="1 0 0 0 1 0 0 0 1 4 0 0" partnumber="peg-b"/>
+  <item objectid="2" transform="1 0 0 0 0 1 0 -1 0 0 0 5"/>
+  <item p:path="/3D/Objects/other.model" objectid="1"/>
+ </build>
+</model>"#,
+            cube(0.0, |_| String::new()),
+            crlf = "\r\n",
+        );
+        let other = model(
+            &format!(
+                r#"<object id="1" type="model">{}</object>"#,
+                cube(7.0, |_| String::new())
+            ),
+            "",
+        );
+        let bytes = package(&[
+            ("3D/3dmodel.model", root.as_bytes()),
+            ("3D/Objects/other.model", other.as_bytes()),
+        ]);
+        let import = read_3mf(&bytes, T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        assert_eq!(
+            import.metadata,
+            vec![
+                ("Title".to_owned(), "Plate & parts".to_owned()),
+                ("vendor:Version".to_owned(), "3".to_owned()),
+                ("Application".to_owned(), String::new()),
+                ("Description".to_owned(), "  a b <c> & d \n".to_owned()),
+            ]
+        );
+        let objects = &import.objects;
+        assert_eq!(objects.len(), 4);
+        let summary: Vec<(Option<usize>, Option<&str>)> = objects
+            .iter()
+            .map(|o| (o.instance_of, o.part_number.as_deref()))
+            .collect();
+        // The assembly places the peg too, but is an object of its own;
+        // the other part's object 1 is another object.
+        assert_eq!(
+            summary,
+            vec![
+                (None, Some("peg-a")),
+                (Some(0), Some("peg-b")),
+                (None, None),
+                (None, None),
+            ]
+        );
+        let inch = 25.4;
+        let turned = placed(
+            [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            [inch, 2.0 * inch, 3.0 * inch],
+        );
+        assert_eq!(objects[0].placement, turned);
+        let unit: Vec<Point> = cube_mesh(0.0)
+            .positions
+            .iter()
+            .map(|p| Point::ORIGIN + (*p - Point::ORIGIN) * inch)
+            .collect();
+        let carried = |placement: GeneralTransform, shift: Vector| -> Vec<Point> {
+            unit.iter().map(|p| placement.apply(*p + shift)).collect()
+        };
+        assert!(same_points(
+            &objects[0].mesh.positions,
+            &carried(turned, Vector::ZERO),
+            1e-9
+        ));
+        let along = placed(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [4.0 * inch, 0.0, 0.0],
+        );
+        assert_eq!(objects[1].placement, along);
+        assert!(same_points(
+            &objects[1].mesh.positions,
+            &carried(along, Vector::ZERO),
+            1e-9
+        ));
+        // The component's own transform is in the mesh, not the placement,
+        // and applies first: the two turn about different axes, so the
+        // other order lands elsewhere.
+        let up = placed(
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+            [0.0, 0.0, 5.0 * inch],
+        );
+        let component = placed(
+            [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            [2.0 * inch, 0.0, 0.0],
+        );
+        assert_eq!(objects[2].placement, up);
+        let composed = |first: GeneralTransform, then: GeneralTransform| -> Vec<Point> {
+            unit.iter().map(|p| then.apply(first.apply(*p))).collect()
+        };
+        assert!(same_points(
+            &objects[2].mesh.positions,
+            &composed(component, up),
+            1e-9
+        ));
+        assert!(!same_points(
+            &objects[2].mesh.positions,
+            &composed(up, component),
+            1e-9
+        ));
+        for object in objects {
+            assert!(signed_volume(&object.mesh) > 0.0);
+        }
     }
 }

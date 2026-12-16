@@ -10,3 +10,4 @@ mod step_colour;
 mod step_construction;
 mod step_face_ids;
 mod threemf_document;
+mod threemf_items;
