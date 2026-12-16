@@ -2928,6 +2928,23 @@ curvature across the section is zero at every point of it. Curvature \
 through guides on a sphere or torus, which curves across the section, \
 and a guide whose part along the normal would move the skin more than a \
 confusion off it, are refused by name. \
+`make_guided_loft_surface_with_rails` holds a `RailContact` along a side \
+rail of open sections (the guide through every section's first or last \
+point): tangency to a plane, cylinder, cone or sphere whose boundary \
+holds the guide, the Gordon sum made Hermite across the guides with a \
+slope row along the rail built from fields linear in the rail's \
+homogeneous points that span the face's tangent plane, so the skin's \
+slope across the rail lies in it at every point (on a cone to within \
+the face's tolerance); and curvature on a plane, or on a cylinder or \
+cone crossed along the axis or the rulings. The sections are held \
+within a confusion, the parts taken out where they cross off the \
+tangent plane summed, and the guides followed. The slope across is \
+proved to stay on one side of the rail by the Bernstein coefficients \
+of a determinant along it, rounding bounded. Refused by name: an \
+interior guide, closed sections, a rail with an end condition, a torus \
+or free-form face, curvature on a sphere, a section crossing square to \
+the face or into its material, and sections crossing off the tangent \
+plane by more than would move the skin a confusion. \
 `make_sweep_surface_with_contacts` takes the same conditions at a sweep \
 surface's ends, the magnitude the run-in's length as a fraction of the \
 spine's: the skin leaves the end section along the condition's slope and \
@@ -2976,6 +2993,7 @@ symbols = [
     "ogeom_offset::LoftEnd", "ogeom_offset::LoftEnds", "ogeom_offset::LoftContact",
     "ogeom_offset::make_loft_surface_with_contacts", "ogeom_offset::make_loft_solid_with_contacts",
     "ogeom_offset::make_sweep_surface_with_contacts",
+    "ogeom_offset::make_guided_loft_surface_with_rails", "ogeom_offset::RailContact",
 ]
 tests = [
     "crates/ogeom/tests/facade/surface_lofts.rs",
@@ -2986,6 +3004,7 @@ tests = [
     "crates/ogeom/tests/facade/loft_ends.rs",
     "crates/ogeom/tests/facade/loft_curvature.rs",
     "crates/ogeom/tests/facade/guided_loft_ends.rs",
+    "crates/ogeom/tests/facade/guided_loft_rails.rs",
     "crates/ogeom/tests/facade/sweep_ends.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
 ]
