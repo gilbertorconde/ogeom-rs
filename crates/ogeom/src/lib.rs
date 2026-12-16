@@ -213,8 +213,9 @@ pub mod io {
         read_gltf, read_iges, read_iges_file, read_obj, read_obj_file, read_obj_with_materials,
         read_ply, read_ply_bytes, read_pts, read_step, read_vrml, read_with_quantum, read_xyz,
         step, stl, threemf, vrml, write, write_3mf, write_3mf_document,
-        write_3mf_document_reported, write_glb, write_iges, write_iges_reported, write_iges_with,
-        write_obj, write_ply, write_ply_binary, write_step, write_xyz,
+        write_3mf_document_reported, write_3mf_with_metadata, write_glb, write_iges,
+        write_iges_reported, write_iges_with, write_obj, write_ply, write_ply_binary, write_step,
+        write_xyz,
     };
 }
 

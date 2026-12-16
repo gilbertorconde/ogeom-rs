@@ -3858,6 +3858,22 @@ tests = [
 ]
 
 [[capability]]
+id = "io.3mf-build"
+title = "3MF build items with transforms, shared objects, part numbers and model metadata, written and read"
+crate = "ogeom-io"
+verdict = "covered"
+symbols = [
+    "ogeom_io::write_3mf", "ogeom_io::write_3mf_with_metadata", "ogeom_io::read_3mf",
+    "ogeom_io::ThreeMfObject", "ogeom_io::ThreeMfImport",
+]
+tests = [
+    "crates/ogeom-io/src/threemf.rs::placements_and_metadata_round_trip",
+    "crates/ogeom-io/src/threemf.rs::placements_and_metadata_that_cannot_be_written_are_refused",
+    "crates/ogeom-io/src/threemf.rs::a_hand_written_build_reads_its_placements_instances_and_metadata",
+    "crates/ogeom-io/tests/io/threemf_items.rs::placed_meshes_and_metadata_keep_the_core_rules",
+]
+
+[[capability]]
 id = "io.3mf-document"
 title = "A document written as 3MF, each placed solid an object with its solid's and faces' colours; a 3MF package read into a document, each part object rebuilt as a solid with its faces' colours"
 crate = "ogeom-io"

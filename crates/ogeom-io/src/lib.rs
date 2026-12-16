@@ -60,7 +60,7 @@ pub use step::{StepImport, StepReport, UntrimmedFace, WarningSummary, read_step,
 pub use stl::{Encoding, StlMesh, read, read_with_quantum, write};
 pub use threemf::{
     ObjectRole, ObjectType, ThreeMfImport, ThreeMfLimits, ThreeMfObject, ThreeMfTexture,
-    ThreeMfVolume, TileStyle, read_3mf, read_3mf_within, write_3mf,
+    ThreeMfVolume, TileStyle, read_3mf, read_3mf_within, write_3mf, write_3mf_with_metadata,
 };
 pub use threemf_document::{
     ThreeMfDocumentExport, write_3mf_document, write_3mf_document_reported,

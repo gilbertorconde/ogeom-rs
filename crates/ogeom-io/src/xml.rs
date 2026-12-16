@@ -7,8 +7,8 @@
 //! names and tell them apart only by namespace. This reads exactly that
 //! (start and end tags, attributes with their entity escapes resolved,
 //! namespace prefixes resolved to their URIs) and skips text, comments,
-//! processing instructions, CDATA and the document type, none of which a
-//! model part carries meaning in.
+//! processing instructions, CDATA and the document type, but for the text
+//! of an element whose caller asks for it.
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -186,24 +186,53 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// The character data that follows the element just opened, up to the
-    /// next tag, trimmed and with its entity escapes resolved; refused past
-    /// the limit on a string.
-    pub(crate) fn text(&self) -> OgeomResult<Cow<'a, str>> {
+    /// The character data that follows the element just opened, up to its
+    /// first child or its end: as written, not trimmed, its entity escapes
+    /// resolved and its line ends normalised as XML does, CDATA sections
+    /// kept as they stand and comments and processing instructions
+    /// dropped; refused past the limit on a string. The reader stays where
+    /// it is.
+    pub(crate) fn text(&self) -> OgeomResult<String> {
+        let mut out = String::new();
         if self.owed_end {
-            return Ok(Cow::Borrowed(""));
+            return Ok(out);
         }
-        let rest = &self.text[self.at..];
-        let end = memchr(b'<', rest.as_bytes()).unwrap_or(rest.len());
-        let text = rest[..end].trim();
-        if text.len() > self.limits.text {
+        let mut rest = &self.text[self.at..];
+        loop {
+            let end = memchr(b'<', rest.as_bytes()).unwrap_or(rest.len());
+            out.push_str(&unescape(&line_ends(&rest[..end])));
+            rest = &rest[end..];
+            let (marker, kept) = if let Some(after) = rest.strip_prefix("<![CDATA[") {
+                rest = after;
+                ("]]>", true)
+            } else if let Some(after) = rest.strip_prefix("<!--") {
+                rest = after;
+                ("-->", false)
+            } else if let Some(after) = rest.strip_prefix("<?") {
+                rest = after;
+                ("?>", false)
+            } else {
+                break;
+            };
+            let Some(close) = rest.find(marker) else {
+                ogeom_bail!(Construction, "the XML ends inside a {marker} construct");
+            };
+            if kept {
+                out.push_str(&line_ends(&rest[..close]));
+            }
+            rest = &rest[close + marker.len()..];
+            if out.len() > self.limits.text {
+                break;
+            }
+        }
+        if out.len() > self.limits.text {
             ogeom_bail!(
                 Construction,
                 "the XML holds a text of more than {} bytes",
                 self.limits.text
             );
         }
-        Ok(unescape(text))
+        Ok(out)
     }
 
     fn skip_past(&mut self, marker: &str) -> OgeomResult<()> {
@@ -406,6 +435,16 @@ fn split(name: &str) -> (&str, &str) {
 
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Line ends as XML reads them: a carriage return and line feed, or a
+/// carriage return alone, become one line feed.
+fn line_ends(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 fn memchr(needle: u8, haystack: &[u8]) -> Option<usize> {

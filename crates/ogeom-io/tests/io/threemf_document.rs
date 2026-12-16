@@ -162,7 +162,7 @@ fn an_uncoloured_box_writes_no_material() {
 /// within its group, colours in `#RRGGBB` or `#RRGGBBAA`, triangles of
 /// three distinct vertices that exist, build items naming model objects,
 /// and the materials namespace declared where it is used.
-fn check_core_rules(bytes: &[u8]) {
+pub(super) fn check_core_rules(bytes: &[u8]) {
     let parts = ogeom_io::threemf::read_package(bytes).unwrap();
     let names: Vec<&str> = parts.iter().map(|(n, _)| n.as_str()).collect();
     for required in ["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"] {
@@ -307,6 +307,40 @@ fn check_core_rules(bytes: &[u8]) {
     for item in items {
         let id: usize = attribute(item, "objectid").unwrap().parse().unwrap();
         assert!(objects.contains(&id), "{item}");
+        // A transform is twelve finite numbers, its axes' images spanning
+        // space.
+        if let Some(transform) = attribute(item, "transform") {
+            let m: Vec<f64> = transform
+                .split(' ')
+                .map(|v| v.parse::<f64>().unwrap())
+                .collect();
+            assert_eq!(m.len(), 12, "{item}");
+            assert!(m.iter().all(|v| v.is_finite()), "{item}");
+            let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
+                + m[2] * (m[3] * m[7] - m[4] * m[6]);
+            assert!(det != 0.0, "{item}");
+        }
+    }
+    // The model's metadata comes before its resources, each name one the
+    // core specification lists (none is namespaced here) and given once.
+    let before = &text[..text.find("<resources>").unwrap()];
+    let after = &text[text.find("<resources>").unwrap()..];
+    let names: Vec<&str> = tags(before, "metadata")
+        .iter()
+        .map(|m| attribute(m, "name").unwrap())
+        .collect();
+    for name in &names {
+        assert!(ogeom_io::threemf::METADATA_NAMES.contains(name), "{name}");
+    }
+    let mut unique = names.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "metadata names are unique");
+    // Metadata past the resources is an object's, in its group.
+    for at in after.match_indices("<metadata ").map(|(at, _)| at) {
+        let open = after[..at].rfind("<metadatagroup>");
+        let close = after[..at].rfind("</metadatagroup>");
+        assert!(open > close, "metadata in the resources sits in a group");
     }
 }
 
