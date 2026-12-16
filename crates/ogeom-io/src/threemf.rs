@@ -64,6 +64,16 @@ pub struct Object<'a> {
     /// transform written as the item's, the mesh written once. Empty
     /// places the object once, where its mesh lies.
     pub placements: Vec<GeneralTransform>,
+    /// The name of the base material the object is made of: written as
+    /// the `name` of the base material its [`Object::colour`] is written
+    /// as, or of a light grey one (`#C0C0C0`) where the object has no
+    /// colour, which then reads back as its colour. Objects of one colour
+    /// and name share one base material. An object whose triangles carry
+    /// their own colours or a texture shows no single colour, and names
+    /// the materials of its volumes instead ([`ThreeMfVolume::material`]).
+    /// Where the object's colour is written as standing for none (an
+    /// uncoloured part of a written document), no name is written.
+    pub material: Option<String>,
 }
 
 impl<'a> Object<'a> {
@@ -79,6 +89,7 @@ impl<'a> Object<'a> {
             volumes: Vec::new(),
             texture: None,
             placements: Vec::new(),
+            material: None,
         }
     }
 }
@@ -314,7 +325,55 @@ struct Painted {
     /// Each triangle's index into the group, where its colour is not the
     /// object's.
     triangles: Vec<Option<usize>>,
+    /// Each triangle's index into the base materials, where it lies in a
+    /// volume made of a named material; empty where none is.
+    based: Vec<Option<usize>>,
 }
+
+/// The key a base material of a name is kept under in the palette: its
+/// colour, then the name, apart from the unnamed base of that colour.
+/// Names hold no control character, so the separator is no name's.
+fn named_key(colour: &str, name: &str) -> String {
+    format!("{colour}\u{1}{name}")
+}
+
+/// Refuse a material name that would not read back as itself: empty,
+/// holding a character XML cannot hold, the name standing for no colour,
+/// or a code of its own colour, which a base takes as its name where it
+/// has none.
+fn check_material(name: &str, colour: &str, what: &str) -> OgeomResult<()> {
+    if name.is_empty() {
+        ogeom_bail!(Construction, "{what} names a material with an empty name");
+    }
+    check_xml_text(name, || {
+        format!(
+            "{what}'s material name {}",
+            xml::clip(&name.escape_debug().to_string())
+        )
+    })?;
+    if name == UNSET || names_its_colour(name, colour) {
+        ogeom_bail!(
+            Construction,
+            "{what} names the material {}, which reads back as no name",
+            xml::clip(name)
+        );
+    }
+    Ok(())
+}
+
+/// Whether a base material's name is a code of its own display colour, as
+/// an unnamed base is written: compared as colours, so case, alpha written
+/// or not and surrounding space do not matter.
+fn names_its_colour(name: &str, colour: &str) -> bool {
+    match (parse_colour(name), parse_colour(colour)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The display colour of a base material named for an object or volume
+/// that shows no colour: light grey.
+const GREY: &str = "#C0C0C0";
 
 /// Distinct colours in the order first met, each with its index.
 #[derive(Default)]
@@ -478,6 +537,19 @@ fn write_3mf_full(
     extras: &[Extra],
     metadata: &[(&str, &str)],
 ) -> OgeomResult<Vec<u8>> {
+    for (i, object) in objects.iter().enumerate() {
+        let names = object
+            .name
+            .iter()
+            .chain(object.volumes.iter().flat_map(|v| &v.name));
+        for name in names {
+            check_xml_text(name, || {
+                format!("object {}'s name {}", i + 1, xml::clip(name))
+            })?;
+        }
+    }
+    // The volumes checked first: the materials below index by them.
+    let config = configuration(objects)?;
     let textured_any = objects.iter().any(|o| o.texture.is_some());
     let content_types = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -549,13 +621,72 @@ fn write_3mf_full(
             textured.push(None);
             continue;
         }
+        let what = format!("object {}", i + 1);
+        if let Some(name) = &object.material
+            && colour.is_none()
+            && (triangles.is_some() || texture.is_some())
+        {
+            ogeom_bail!(
+                Construction,
+                "{what} names the material {} but shows no single colour, its triangles \
+                 coloured or textured; name the materials of its volumes instead",
+                xml::clip(name)
+            );
+        }
+        // An object of no colour that names materials still needs a
+        // default for its base: light grey, standing for no colour where
+        // only its volumes name one.
+        let grey = colour.is_none()
+            && triangles.is_none()
+            && texture.is_none()
+            && (object.material.is_some() || object.volumes.iter().any(|v| v.material.is_some()));
+        let colour = if grey { Some(GREY.to_owned()) } else { colour };
+        // Each volume made of a named material: its base's key, its colour
+        // the one its triangles show, else its object's.
+        let mut volume_bases: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for volume in &object.volumes {
+            let Some(name) = &volume.material else {
+                continue;
+            };
+            if texture.is_some() {
+                ogeom_bail!(
+                    Construction,
+                    "{what} is textured and its volume {} names a material; a triangle names \
+                     one property group",
+                    xml::clip(name)
+                );
+            }
+            let shown = match (&triangles, &colour) {
+                (Some(t), _) => {
+                    let mut shown = t[volume.triangles.clone()].iter();
+                    let first = shown.next().cloned();
+                    if shown.any(|c| Some(c) != first.as_ref()) {
+                        ogeom_bail!(
+                            Construction,
+                            "{what}'s volume of the material {} shows several colours; a base \
+                             material has one",
+                            xml::clip(name)
+                        );
+                    }
+                    first.or_else(|| colour.clone())
+                }
+                (None, c) => c.clone(),
+            };
+            let shown = shown.unwrap_or_else(|| GREY.to_owned());
+            check_material(name, &shown, &what)?;
+            volume_bases.push((volume.triangles.clone(), named_key(&shown, name)));
+        }
+        if let (Some(name), Some(colour)) = (&object.material, &colour) {
+            check_material(name, colour, &what)?;
+        }
         let mut group = Palette::default();
         let (default, own) = match (colour, &triangles, &texture) {
             (Some(colour), _, _) => {
-                let key = if extras.get(i).is_some_and(|e| e.unset) {
-                    format!("{colour}{UNSET_KEY}")
-                } else {
-                    colour.clone()
+                let key = match &object.material {
+                    _ if extras.get(i).is_some_and(|e| e.unset) => format!("{colour}{UNSET_KEY}"),
+                    Some(name) => named_key(&colour, name),
+                    None if grey => format!("{colour}{UNSET_KEY}"),
+                    None => colour.clone(),
                 };
                 (Some((base_id, bases.index_of(&key))), colour)
             }
@@ -565,6 +696,16 @@ fn write_3mf_full(
             (None, None, Some(t)) => (Some((t.group, t.triangles[0][0])), String::new()),
             (None, None, None) => (None, String::new()),
         };
+        let mut based = Vec::new();
+        if !volume_bases.is_empty() {
+            based = vec![None; object.mesh.triangles.len()];
+            for (range, key) in &volume_bases {
+                let index = bases.index_of(key);
+                for b in &mut based[range.clone()] {
+                    *b = Some(index);
+                }
+            }
+        }
         textured.push(texture);
         let bare = extras.get(i).filter(|e| e.unset).map(|e| e.bare.as_slice());
         let triangles = triangles.map_or_else(Vec::new, |t| {
@@ -584,6 +725,7 @@ fn write_3mf_full(
             default,
             group,
             triangles,
+            based,
         }));
     }
     let grouped = painted.iter().flatten().any(|p| p.group.is_some()) || textured_any;
@@ -611,9 +753,11 @@ fn write_3mf_full(
     if !bases.colours.is_empty() {
         let _ = writeln!(model, "    <basematerials id=\"{base_id}\">");
         for key in &bases.colours {
-            let (name, colour) = key
-                .strip_suffix(UNSET_KEY)
-                .map_or((key.as_str(), key.as_str()), |colour| (UNSET, colour));
+            let (name, colour) = match (key.split_once('\u{1}'), key.strip_suffix(UNSET_KEY)) {
+                (Some((colour, name)), _) => (escaped(name), colour),
+                (None, Some(colour)) => (UNSET.to_owned(), colour),
+                (None, None) => (key.clone(), key.as_str()),
+            };
             let _ = writeln!(
                 model,
                 "      <base name=\"{name}\" displaycolor=\"{colour}\"/>"
@@ -686,7 +830,9 @@ fn write_3mf_full(
                 model,
                 "          <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\""
             );
-            if let (Some((group_id, _)), Some(Some(p1))) =
+            if let Some(Some(p1)) = painted.based.get(t) {
+                let _ = write!(model, " pid=\"{base_id}\" p1=\"{p1}\"");
+            } else if let (Some((group_id, _)), Some(Some(p1))) =
                 (&painted.group, painted.triangles.get(t))
             {
                 let _ = write!(model, " pid=\"{group_id}\" p1=\"{p1}\"");
@@ -717,7 +863,6 @@ fn write_3mf_full(
     model.push_str(&items);
     model.push_str("  </build>\n</model>\n");
 
-    let config = configuration(objects)?;
     let content_types = if config.is_some() {
         content_types.replace(
             "</Types>",
@@ -1538,6 +1683,14 @@ pub struct ThreeMfObject {
     /// The object's colour as the file writes it (sRGB, RGBA in `[0, 1]`),
     /// where every triangle carries the same one.
     pub colour: Option<[f64; 4]>,
+    /// The name of the base material the object's own `pid` and `pindex`
+    /// name, where that base material is named. A name that is a code of
+    /// its base's display colour (as an unnamed base is written, and as
+    /// some writers name every base) is taken for none: the name is
+    /// dropped and the colour kept. Triangles naming other materials keep
+    /// this; their volumes say theirs ([`ThreeMfVolume::material`]). An
+    /// assembly, whose object names no property of its own, has none.
+    pub material: Option<String>,
     /// What the object is for, as the metadata of the package names its
     /// role; [`ObjectRole::Model`] where nothing does.
     pub role: ObjectRole,
@@ -1619,6 +1772,17 @@ pub struct ThreeMfVolume {
     pub role: ObjectRole,
     /// Its triangles, as indices into the object's mesh.
     pub triangles: std::ops::Range<usize>,
+    /// The name of the base material its triangles are made of. Written,
+    /// each triangle of the volume names a base material of that name
+    /// whose display colour is the triangles' one colour, else the
+    /// object's, else light grey (`#C0C0C0`); the other triangles of an
+    /// object of no colour and no material then name a grey default that
+    /// reads as no colour where a document is read. Read where every
+    /// triangle of
+    /// the volume names the same named base material, by its own property
+    /// or by its object's: a volume naming none is read with its object's,
+    /// so writing what was read is not the same package again.
+    pub material: Option<String>,
 }
 
 /// What [`read_3mf`] found.
@@ -2092,11 +2256,17 @@ pub(crate) fn read_3mf_with(
         if instance_of.is_none() {
             first.insert(placed, objects.len());
         }
+        let material = parts
+            .get(&part_key(&path))
+            .zip(top.pid.zip(top.pindex))
+            .and_then(|(part, (pid, index))| part.base_names.get(&(pid, index as usize)))
+            .map(|name| name.to_string());
         objects.push(ThreeMfObject {
             name,
             object_type: top.object_type,
             mesh,
             colour,
+            material,
             role,
             colours,
             volumes,
@@ -2312,6 +2482,10 @@ struct Part {
     /// The base materials, by group and index, that this crate's writer
     /// names [`UNSET`]: an object's default that stands for no colour.
     unset: FastSet<(u32, usize)>,
+    /// The names of base materials, by group and index, where one is
+    /// named: not [`UNSET`], nor its own display colour, as an unnamed
+    /// base is written.
+    base_names: FastMap<(u32, usize), Rc<str>>,
 }
 
 impl Part {
@@ -2366,6 +2540,7 @@ fn parse_part(text: &str, path: &str, held: &mut Held, limits: xml::Limits) -> O
         build: Vec::new(),
         metadata: Vec::new(),
         unset: FastSet::default(),
+        base_names: FastMap::default(),
     };
     // Where the reader is: the element names from the model down.
     let mut stack: Vec<(bool, String)> = Vec::new();
@@ -2569,12 +2744,20 @@ fn parse_part(text: &str, path: &str, held: &mut Held, limits: xml::Limits) -> O
             }
             (CORE, "base", _) => {
                 if let Some((id, Group::Colours(colours))) = group.as_mut() {
-                    if start.get("name") == Some(UNSET) {
-                        part.unset.insert((*id, colours.len()));
+                    let shown = start.get("displaycolor").unwrap_or("#FFFFFF");
+                    match start.get("name") {
+                        Some(UNSET) => {
+                            part.unset.insert((*id, colours.len()));
+                        }
+                        Some(name) if !name.is_empty() && !names_its_colour(name, shown) => {
+                            held.charge(2 * name.len() as u64, || {
+                                format!("reading the model part {path}", path = xml::clip(path))
+                            })?;
+                            part.base_names.insert((*id, colours.len()), Rc::from(name));
+                        }
+                        _ => {}
                     }
-                    colours.push(parse_colour(
-                        start.get("displaycolor").unwrap_or("#FFFFFF"),
-                    )?);
+                    colours.push(parse_colour(shown)?);
                 }
             }
             (MATERIAL, "color", _) => {
@@ -2885,6 +3068,9 @@ struct Flat {
     corner_index: FastMap<[[u64; 4]; 3], u32>,
     /// Whether each triangle's colour is a base standing for none.
     bare: Vec<bool>,
+    /// The name of the base material each triangle names, where it is a
+    /// named one.
+    materials: Vec<Option<Rc<str>>>,
     /// Each triangle's volume, an index into `volumes`.
     volume_of: Vec<usize>,
     volumes: Vec<(Option<Rc<str>>, Rc<ObjectRole>)>,
@@ -3434,6 +3620,10 @@ fn flatten(
                     .push(property.as_ref().is_some_and(|(pid, index)| {
                         part.is_some_and(|p| p.unset.contains(&(*pid, index[0] as usize)))
                     }));
+                flat.materials
+                    .push(property.as_ref().and_then(|(pid, index)| {
+                        part?.base_names.get(&(*pid, index[0] as usize)).cloned()
+                    }));
             }
         }
     }
@@ -3506,6 +3696,7 @@ impl Flat {
         let mut corners = Vec::with_capacity(self.triangles.len());
         let mut bare = Vec::with_capacity(self.triangles.len());
         let mut volume_of = Vec::with_capacity(self.triangles.len());
+        let mut materials = Vec::with_capacity(self.triangles.len());
         for (k, t) in self.triangles.iter().enumerate() {
             let [a, b, c] = t.map(|v| remap[v as usize]);
             if a != b && b != c && c != a {
@@ -3513,6 +3704,7 @@ impl Flat {
                 corners.push(self.corners[k]);
                 bare.push(self.bare[k]);
                 volume_of.push(self.volume_of[k]);
+                materials.push(self.materials[k].clone());
             }
         }
         let mut cursor = 0;
@@ -3525,9 +3717,18 @@ impl Flat {
                 while volume_of.get(cursor) == Some(&v) {
                     cursor += 1;
                 }
+                // One name only where every triangle names it.
+                let named = &materials[start..cursor];
+                let material = match named.first() {
+                    Some(Some(first)) if named.iter().all(|m| m.as_ref() == Some(first)) => {
+                        Some(first.to_string())
+                    }
+                    _ => None,
+                };
                 ThreeMfVolume {
                     name: name.as_deref().map(str::to_owned),
                     role: (*role).clone(),
+                    material,
                     triangles: start..cursor,
                 }
             })
@@ -3699,11 +3900,13 @@ mod tests {
                 ThreeMfVolume {
                     name: Some("body".into()),
                     role: ObjectRole::Model,
+                    material: None,
                     triangles: 0..12,
                 },
                 ThreeMfVolume {
                     name: Some("denser".into()),
                     role: ObjectRole::Modifier,
+                    material: None,
                     triangles: 12..24,
                 },
             ]
@@ -3902,11 +4105,13 @@ mod tests {
             ThreeMfVolume {
                 name: Some("body".into()),
                 role: ObjectRole::Model,
+                material: None,
                 triangles: 0..12,
             },
             ThreeMfVolume {
                 name: Some("denser".into()),
                 role: ObjectRole::Modifier,
+                material: None,
                 triangles: 12..24,
             },
         ];
@@ -3948,6 +4153,7 @@ mod tests {
             volumes: vec![ThreeMfVolume {
                 name: None,
                 role: ObjectRole::Modifier,
+                material: None,
                 triangles: 0..6,
             }],
             ..Object::new(&mesh)
@@ -3959,11 +4165,13 @@ mod tests {
                 ThreeMfVolume {
                     name: None,
                     role: ObjectRole::Model,
+                    material: None,
                     triangles: 6..12,
                 },
                 ThreeMfVolume {
                     name: None,
                     role: ObjectRole::Modifier,
+                    material: None,
                     triangles: 0..6,
                 },
             ],
@@ -4949,5 +5157,261 @@ mod tests {
         for object in objects {
             assert!(signed_volume(&object.mesh) > 0.0);
         }
+    }
+
+    /// Two cubes in one mesh, triangles 0..12 and 12..24.
+    fn two_cubes() -> Triangulation {
+        let mut mesh = cube_mesh(0.0);
+        let second = cube_mesh(5.0);
+        let base = u32::try_from(mesh.positions.len()).unwrap();
+        mesh.positions.extend_from_slice(&second.positions);
+        mesh.triangles
+            .extend(second.triangles.iter().map(|t| t.map(|v| v + base)));
+        mesh
+    }
+
+    fn volume(triangles: std::ops::Range<usize>, material: Option<&str>) -> ThreeMfVolume {
+        ThreeMfVolume {
+            name: None,
+            role: ObjectRole::Model,
+            material: material.map(str::to_owned),
+            triangles,
+        }
+    }
+
+    /// Material names written as base materials come back per object and
+    /// per volume: one name shared by two objects of its colour, two names
+    /// on one colour kept apart, a volume showing per-triangle colours,
+    /// and a volume naming none made of its object's material.
+    #[test]
+    fn material_names_round_trip() {
+        let cube = cube_mesh(0.0);
+        let pair = two_cubes();
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let (blue, green) = ([0.0, 0.0, 1.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
+        let mut shades = vec![blue; 12];
+        shades.extend([green; 12]);
+        let objects = [
+            Object {
+                colour: Some(red),
+                material: Some("PLA Red".into()),
+                ..Object::new(&cube)
+            },
+            Object {
+                colour: Some(white),
+                material: Some("PLA White".into()),
+                volumes: vec![volume(0..12, None), volume(12..24, Some("TPU <95A>"))],
+                ..Object::new(&pair)
+            },
+            Object {
+                colours: Some(shades),
+                volumes: vec![
+                    volume(0..12, Some("PETG Blue")),
+                    volume(12..24, Some("PETG Green")),
+                ],
+                ..Object::new(&pair)
+            },
+            Object {
+                colour: Some(red),
+                material: Some("PLA Red".into()),
+                ..Object::new(&cube)
+            },
+            Object {
+                colour: Some(red),
+                ..Object::new(&cube)
+            },
+        ];
+        let bytes = write_3mf(&objects).unwrap();
+        let text = model_text(&bytes);
+        for base in [
+            r##"<base name="PLA Red" displaycolor="#FF0000"/>"##,
+            r##"<base name="PLA White" displaycolor="#FFFFFF"/>"##,
+            r##"<base name="TPU &lt;95A&gt;" displaycolor="#FFFFFF"/>"##,
+            r##"<base name="PETG Blue" displaycolor="#0000FF"/>"##,
+            r##"<base name="PETG Green" displaycolor="#00FF00"/>"##,
+            r##"<base name="#FF0000" displaycolor="#FF0000"/>"##,
+        ] {
+            assert_eq!(text.matches(base).count(), 1, "{base} in {text}");
+        }
+
+        let import = read_3mf(&bytes, T).unwrap();
+        assert!(import.warnings.is_empty(), "{:?}", import.warnings);
+        let read: Vec<(Option<&str>, Vec<Option<&str>>)> = import
+            .objects
+            .iter()
+            .map(|o| {
+                (
+                    o.material.as_deref(),
+                    o.volumes.iter().map(|v| v.material.as_deref()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                (Some("PLA Red"), vec![Some("PLA Red")]),
+                (
+                    Some("PLA White"),
+                    vec![Some("PLA White"), Some("TPU <95A>")]
+                ),
+                (None, vec![Some("PETG Blue"), Some("PETG Green")]),
+                (Some("PLA Red"), vec![Some("PLA Red")]),
+                (None, vec![None]),
+            ]
+        );
+        // The colours are as before the names.
+        assert_eq!(import.objects[0].colour, Some(red));
+        assert_eq!(import.objects[1].colour, Some(white));
+        assert_eq!(import.objects[4].colour, Some(red));
+        let shaded = &import.objects[2];
+        let read = shaded.colours.as_ref().unwrap();
+        for t in 0..24 {
+            let want = if t < 12 { blue } else { green };
+            assert!(
+                close(read.at(&shaded.mesh, t, 0).unwrap(), want),
+                "triangle {t}"
+            );
+        }
+    }
+
+    /// What cannot be written as a named base material is refused by name.
+    #[test]
+    fn material_names_that_cannot_be_written_are_refused() {
+        let cube = cube_mesh(0.0);
+        let pair = two_cubes();
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let refused = |object: Object<'_>| write_3mf(&[object]).unwrap_err().to_string();
+        let named = |name: &str| Object {
+            colour: Some(red),
+            material: Some(name.into()),
+            ..Object::new(&cube)
+        };
+        assert!(refused(named("")).contains("empty name"));
+        for name in ["a\u{7}b", "a\u{fffe}"] {
+            let error = refused(named(name));
+            assert!(error.contains("XML cannot hold"), "{error}");
+        }
+        // A code of its own colour however written, and the name standing
+        // for no colour, read back as no name.
+        for name in ["#ff0000", " #FF0000FF ", UNSET] {
+            let error = refused(named(name));
+            assert!(error.contains("reads back as no name"), "{error}");
+        }
+        let error = refused(Object {
+            name: Some("a\u{1}".into()),
+            ..Object::new(&cube)
+        });
+        assert!(error.contains("XML cannot hold"), "{error}");
+        // Coloured per triangle, an object shows no one colour to name.
+        let error = refused(Object {
+            colours: Some(vec![red; 12]),
+            material: Some("PLA".into()),
+            ..Object::new(&cube)
+        });
+        assert!(
+            error.contains("PLA") && error.contains("no single colour"),
+            "{error}"
+        );
+        let mut two = vec![[0.0, 0.0, 1.0, 1.0]; 6];
+        two.extend([[0.0, 1.0, 0.0, 1.0]; 18]);
+        let error = refused(Object {
+            colours: Some(two),
+            volumes: vec![volume(0..12, Some("PETG")), volume(12..24, None)],
+            ..Object::new(&pair)
+        });
+        assert!(
+            error.contains("PETG") && error.contains("several colours"),
+            "{error}"
+        );
+        let png = crate::image::encode_png(1, 1, &[[0, 0, 0, 255]]);
+        let error = refused(Object {
+            texture: Some(ThreeMfTexture::new(&png, vec![[[0.0, 0.0]; 3]; 24])),
+            volumes: vec![volume(0..12, Some("PLA")), volume(12..24, None)],
+            ..Object::new(&pair)
+        });
+        assert!(
+            error.contains("PLA") && error.contains("textured"),
+            "{error}"
+        );
+        let error = refused(Object {
+            colour: Some(red),
+            volumes: vec![volume(0..12, Some("TPU")), volume(12..30, None)],
+            ..Object::new(&pair)
+        });
+        assert!(error.contains("object 1"), "{error}");
+    }
+
+    /// An object or volume of no colour that names a material is written
+    /// over a light grey base of that name; triangles of the object
+    /// outside a named volume name a grey default that a document reads
+    /// as no colour.
+    #[test]
+    fn material_names_on_uncoloured_objects_are_written_grey() {
+        let cube = cube_mesh(0.0);
+        let pair = two_cubes();
+        let objects = [
+            Object {
+                material: Some("PLA".into()),
+                ..Object::new(&cube)
+            },
+            Object {
+                volumes: vec![volume(0..12, None), volume(12..24, Some("TPU"))],
+                ..Object::new(&pair)
+            },
+        ];
+        let bytes = write_3mf(&objects).unwrap();
+        let text = model_text(&bytes);
+        assert!(text.contains(r##"<base name="PLA" displaycolor="#C0C0C0"/>"##));
+        assert!(text.contains(r##"<base name="TPU" displaycolor="#C0C0C0"/>"##));
+        assert!(text.contains(&format!(
+            r##"<base name="{UNSET}" displaycolor="#C0C0C0"/>"##
+        )));
+        let import = read_3mf(&bytes, T).unwrap();
+        let grey = parse_colour(GREY).unwrap();
+        assert_eq!(import.objects[0].material.as_deref(), Some("PLA"));
+        assert_eq!(import.objects[0].colour, Some(grey));
+        let materials: Vec<Option<&str>> = import.objects[1]
+            .volumes
+            .iter()
+            .map(|v| v.material.as_deref())
+            .collect();
+        assert_eq!(materials, vec![None, Some("TPU")]);
+        assert_eq!(import.objects[1].material, None);
+    }
+
+    /// A package as printing tools write one: base materials named for
+    /// their filament, an object made of one with half its triangles
+    /// naming another, and an assembly whose two parts name a material
+    /// each, one by a name that is only its colour's code.
+    #[test]
+    fn hand_written_material_names_read_per_object_and_volume() {
+        let resources = format!(
+            r##"<basematerials id="1"><base name="PLA Red" displaycolor="#FF0000FF"/><base name="TPU 95A" displaycolor="#202020"/><base name="#00ff00" displaycolor="#00FF00"/></basematerials>
+<object id="2" type="model" name="grip" pid="1" pindex="0">{}</object>
+<object id="4" type="model" pid="1" pindex="1">{}</object>
+<object id="5" type="model" pid="1" pindex="2">{}</object>
+<object id="3" type="model" name="pair"><components><component objectid="4"/><component objectid="5"/></components></object>"##,
+            cube(0.0, |t| if t >= 6 {
+                r#"pid="1" p1="1""#.to_owned()
+            } else {
+                String::new()
+            }),
+            cube(3.0, |_| String::new()),
+            cube(6.0, |_| String::new()),
+        );
+        let text = model(&resources, r#"<item objectid="2"/><item objectid="3"/>"#);
+        let bytes = package(&[("3D/3dmodel.model", text.as_bytes())]);
+        let import = read_3mf(&bytes, T).unwrap();
+        let grip = &import.objects[0];
+        assert_eq!(grip.material.as_deref(), Some("PLA Red"));
+        // Its one volume names two materials, so no one name.
+        assert_eq!(grip.volumes.len(), 1);
+        assert_eq!(grip.volumes[0].material, None);
+        let pair = &import.objects[1];
+        assert_eq!(pair.material, None);
+        let materials: Vec<Option<&str>> =
+            pair.volumes.iter().map(|v| v.material.as_deref()).collect();
+        assert_eq!(materials, vec![Some("TPU 95A"), None]);
     }
 }

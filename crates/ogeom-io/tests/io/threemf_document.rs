@@ -238,7 +238,10 @@ pub(super) fn check_core_rules(bytes: &[u8]) {
             let body = close("basematerials");
             let bases = tags(body, "base");
             for base in &bases {
-                assert!(attribute(base, "name").is_some());
+                assert!(
+                    attribute(base, "name").is_some_and(|n| !n.is_empty()),
+                    "{base}"
+                );
                 assert!(hex(attribute(base, "displaycolor").unwrap()), "{base}");
             }
             groups.push((id(), bases.len()));
@@ -281,6 +284,9 @@ pub(super) fn check_core_rules(bytes: &[u8]) {
                 assert!(v.iter().all(|&i| i < vertices), "{t}");
                 assert!(v[0] != v[1] && v[1] != v[2] && v[0] != v[2], "{t}");
                 if let Some(pid) = attribute(t, "pid") {
+                    // A triangle's property overrides its object's, which
+                    // it then needs.
+                    assert!(attribute(tag, "pid").is_some(), "{t} in {tag}");
                     let n = size(pid.parse().unwrap());
                     for p in ["p1", "p2", "p3"] {
                         if let Some(p) = attribute(t, p) {

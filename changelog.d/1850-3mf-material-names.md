@@ -1,0 +1,12 @@
+- **Added: 3MF base material names per object and per volume** (#1850).
+  - `threemf::Object::material` names the base material an object is made of. It is written as the `name` of the base material its colour is written as, or of a light grey one (`#C0C0C0`) where the object has no colour, which then reads back as its colour.
+  - `ThreeMfVolume::material` names a volume's material. Each of its triangles names a base material of that name through `pid` and `p1`. Its display colour is the volume's one triangle colour, else its object's, else light grey.
+  - Objects or volumes of one colour and name share one base material; two names on one colour are two.
+  - `read_3mf` reads them back. `ThreeMfObject::material` comes from the object's own `pid` and `pindex`; an assembly's is `None`. `ThreeMfVolume::material` is read where every triangle of the volume names the same named base material, so a volume naming none reads with its object's, and writing what was read is not byte for byte the same package.
+  - A base named with a code of its own display colour (compared as colours) reads as unnamed: the name is dropped and the colour kept.
+  - Refused by name:
+    - a name on an object coloured per triangle or textured (name its volumes' materials instead);
+    - a volume of several colours, or of a textured object;
+    - an empty name, one holding a character XML cannot hold, `ogeom:uncoloured`, or a code of its own colour.
+  - Object and volume names holding a character XML cannot hold are now refused by name too.
+  - **Breaking:** `threemf::Object`, `ThreeMfObject` and `ThreeMfVolume` gain the public field `material`, so a struct literal that names every field no longer compiles. To migrate, add `material: None` or fill an `Object` literal with `..Object::new(&mesh)`.

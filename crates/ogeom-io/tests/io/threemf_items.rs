@@ -2,7 +2,8 @@
 //! core specification's rules.
 #![allow(clippy::unwrap_used, reason = "test code")]
 
-use ogeom_io::threemf::{Object, write_3mf, write_3mf_with_metadata};
+use ogeom_io::ThreeMfVolume;
+use ogeom_io::threemf::{Object, ObjectRole, write_3mf, write_3mf_with_metadata};
 use ogeom_math::{GeneralTransform, Matrix3, Point, Vector};
 use ogeom_topo::Triangulation;
 
@@ -59,4 +60,50 @@ fn placed_meshes_and_metadata_keep_the_core_rules() {
         ("Application", "ogeom"),
     ];
     check_core_rules(&write_3mf_with_metadata(&both, &metadata).unwrap());
+}
+
+/// Base materials named per object and per volume keep the core rules:
+/// every base has a name and a display colour, and every `pindex` and
+/// `p1` falls in its group.
+#[test]
+fn material_names_keep_the_core_rules() {
+    let mesh = tetrahedron();
+    let mut pair = tetrahedron();
+    pair.positions.extend(
+        mesh.positions
+            .iter()
+            .map(|p| *p + Vector::new(3.0, 0.0, 0.0)),
+    );
+    pair.triangles
+        .extend(mesh.triangles.iter().map(|t| t.map(|v| v + 4)));
+    let volume = |triangles: std::ops::Range<usize>, material: Option<&str>| ThreeMfVolume {
+        name: None,
+        role: ObjectRole::Model,
+        material: material.map(str::to_owned),
+        triangles,
+    };
+    let mut colours = vec![[0.0, 0.0, 1.0, 1.0]; 4];
+    colours.extend([[0.0, 1.0, 0.0, 1.0]; 4]);
+    let objects = [
+        Object {
+            colour: Some([1.0, 0.0, 0.0, 1.0]),
+            material: Some("PLA \"Red\" & co".into()),
+            ..Object::new(&mesh)
+        },
+        Object {
+            colour: Some([1.0, 1.0, 1.0, 1.0]),
+            material: Some("PLA White".into()),
+            volumes: vec![volume(0..4, None), volume(4..8, Some("TPU"))],
+            ..Object::new(&pair)
+        },
+        Object {
+            colours: Some(colours),
+            volumes: vec![
+                volume(0..4, Some("PETG Blue")),
+                volume(4..8, Some("PETG Green")),
+            ],
+            ..Object::new(&pair)
+        },
+    ];
+    check_core_rules(&write_3mf(&objects).unwrap());
 }
