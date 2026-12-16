@@ -1,0 +1,1 @@
+- **Fixed: `remove_faces` refuses a removal that grows a face over a dropped ring where a surviving face passes through, instead of building a solid that pierces itself (#1846)**.

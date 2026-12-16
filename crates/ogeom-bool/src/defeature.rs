@@ -89,8 +89,10 @@
 //!
 //! What this does not yet close is refused by name: a wound whose sides
 //! do not meet in a curve and lie on no one surface, a removal that would
-//! leave a face with no boundary and no edge to grow to, and a gap the
-//! recovered edges do not bridge.
+//! leave a face with no boundary and no edge to grow to, a gap the
+//! recovered edges do not bridge, and a face grown over a ring that a
+//! surviving face passes through (a post between two faces with a bore
+//! through all three).
 
 use crate::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_algo::{Built, History, make_edge_between, make_solid, make_vertex, sew};
@@ -119,8 +121,9 @@ use ogeom_topo::{Filter, Model, NodeData, Shape, ShapeType, TShapeId, explore};
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, when the removal is not one this operation closes: no face named,
 /// every face named, a named shape that is not a face of the solid, a wound
-/// whose side surfaces do not meet in a single curve, more than one band, or
-/// geometry whose pcurves have no closed form to rebuild with.
+/// whose side surfaces do not meet in a single curve, more than one band,
+/// geometry whose pcurves have no closed form to rebuild with, or a face
+/// grown over a removed ring that a surviving face then passes through.
 pub fn remove_faces(
     model: &mut Model,
     solid: &Shape,
@@ -293,6 +296,9 @@ fn remove_faces_own(
     }
 
     let mut rebuilt: Vec<Shape> = untouched;
+    // The faces grown over a dropped ring: what they now cover the feature
+    // stood in, and nothing else may stand there.
+    let mut grown: Vec<Shape> = Vec::new();
     for (face, kept_wires) in rim_surgery {
         let new_face = {
             let Some(data) = model.node(&face).and_then(|n| match n.data() {
@@ -307,6 +313,7 @@ fn remove_faces_own(
             orient_like(&face, built)
         };
         history.modify(&face, new_face.clone());
+        grown.push(new_face.clone());
         rebuilt.push(new_face);
     }
 
@@ -374,6 +381,27 @@ fn remove_faces_own(
         );
     }
     let built = make_solid(model, std::slice::from_ref(shell))?;
+    // A face grown over a ring covers what the feature stood in. Where a
+    // face that survived passes through there (a bore through a post
+    // standing between two faces, both grown over the post's foot), the
+    // shell closes and the solid pierces itself: refused.
+    if !grown.is_empty() {
+        let grown: Vec<Shape> = grown
+            .iter()
+            .flat_map(|face| sewn.history.trace(face).to_vec())
+            .collect();
+        let is_grown = |face: &Shape| grown.iter().any(|g| g.is_same(face));
+        if let Some(crossing) = ogeom_algo::self_crossings(model, &built.shape, tol)?
+            .into_iter()
+            .find(|c| is_grown(&c.face) || is_grown(&c.other))
+        {
+            ogeom_bail!(
+                Construction,
+                "a face grown over the removed feature's rim is crossed by a face                  the removal keeps, near {:?}: the solid would pass through itself",
+                crossing.at
+            );
+        }
+    }
     // Sewing rebuilds every face it joins: the faces trace on to the ones
     // the solid holds.
     let mut solid_history = history.then(&sewn.history);

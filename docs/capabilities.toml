@@ -311,12 +311,17 @@ slot through a plate has no floor. Chamfers on spline surfaces are not
 recognised, nor holes whose walls are splines, nor slots with leaning
 (dovetail) or curved walls. A loop feature (a pocket, cut-out, hole or pad
 of any outline, its walls on any surfaces) is the set of faces reached from
-a face's inner loop without crossing another face's inner loop, its size the
-diagonal of its tight box, at most the bound: a sound upper bound on its
-extent, not a diameter. A cut whose rim lies in a face's outer wire (open
-at a side, or across a closed face's seam) is held by no inner loop and not
-found, nor a set reaching back to the face it starts from or holding an
-edge with more than two faces."""
+a hole in a face, never entering a face across one of its own holes, its
+size the diagonal of its tight box, at most the bound: a sound upper bound
+on its extent, not a diameter. A hole is a wire closing in the face's chart
+without winding round it, other than its outer boundary; a band's rims are
+none. A set held by several faces is found only where it meets each on an
+outside corner (a through hole), so a post or hub between two faces is
+not. A cut whose rim lies in a face's outer wire (open at a side, or across
+a closed face's seam) is not found, nor a set reaching back to the face it
+starts from or holding an edge with more than two faces; an open shell is
+refused by name. `remove_faces` refuses a face grown over a removed ring
+that a surviving face then passes through."""
 symbols = [
     "ogeom_heal::find_rounds", "ogeom_heal::find_chamfers", "ogeom_heal::find_holes",
     "ogeom_heal::find_slots", "ogeom_heal::find_loop_features", "ogeom_heal::FoundFeature",
@@ -328,6 +333,15 @@ tests = [
     "crates/ogeom/tests/facade/feature_recognition.rs::a_variable_round_on_a_spline_band_is_found_by_its_largest_radius_and_removed",
     "crates/ogeom/tests/facade/feature_recognition.rs::a_lid_flat_in_the_middle_and_rounded_into_its_walls_is_no_round",
     "crates/ogeom/tests/facade/feature_recognition.rs::a_variable_rounds_size_is_its_peak_between_the_readings",
+    "crates/ogeom/tests/facade/loop_features.rs::a_pocket_a_hexagonal_hole_and_a_pad_are_found_by_size_and_removed",
+    "crates/ogeom/tests/facade/loop_features.rs::a_hole_in_a_pads_top_is_found_alone_and_with_the_pad",
+    "crates/ogeom/tests/facade/loop_features.rs::a_cross_hole_through_a_drum_is_found_and_removed",
+    "crates/ogeom/tests/facade/loop_features.rs::a_bored_spools_hub_is_no_feature_and_its_bore_is",
+    "crates/ogeom/tests/facade/loop_features.rs::a_spools_hub_is_no_feature",
+    "crates/ogeom/tests/facade/loop_features.rs::a_notch_open_at_a_side_is_no_loop_feature",
+    "crates/ogeom/tests/facade/loop_features.rs::a_hole_leaving_through_an_edge_reaches_back_to_its_face",
+    "crates/ogeom/tests/facade/loop_features.rs::an_open_shell_is_refused",
+    "crates/ogeom/tests/facade/loop_features.rs::a_bands_two_rims_hold_no_feature",
     "crates/ogeom/tests/facade/slot_recognition.rs::a_closed_keyway_with_round_ends_is_found_and_removed",
     "crates/ogeom/tests/facade/slot_recognition.rs::an_end_keyway_open_at_one_end_is_found_and_removed",
     "crates/ogeom/tests/facade/slot_recognition.rs::a_through_groove_in_a_plate_is_found_by_its_width_and_removed",

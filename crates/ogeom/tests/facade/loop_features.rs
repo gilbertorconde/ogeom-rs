@@ -210,3 +210,188 @@ fn a_cross_hole_through_a_drum_is_found_and_removed() {
     let got = volume(&model, &left.shape);
     assert!((got - PI * 100.0 * 20.0).abs() < 1e-6, "{got}");
 }
+
+/// The side face of `solid` on a cylinder of `radius`.
+fn wall(model: &Model, solid: &Shape, radius: f64) -> Shape {
+    ogeom::topo::explore_unique(model, solid, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            let data = model.node(f).unwrap().data().as_face().unwrap();
+            matches!(
+                model.geometry().surface(data.surface).unwrap(),
+                ogeom::geom::SurfaceGeometry::Cylinder(c)
+                    if (c.cylinder().radius() - radius).abs() < 1e-9
+            )
+        })
+        .expect("a wall of that radius")
+}
+
+/// A spool: two flanges of radius 10 and thickness 2, 10 apart overall,
+/// joined by a hub of radius 4, with a bore of radius 2 through all three
+/// where `bored`.
+fn spool(model: &mut Model, bored: bool) -> Shape {
+    let at = |z: f64| Frame::new(Point::new(0.0, 0.0, z), Direction::Z, Direction::X, T).unwrap();
+    let low = ogeom::algo::make_cylinder(model, at(0.0), 10.0, 2.0, T)
+        .unwrap()
+        .shape;
+    let hub = ogeom::algo::make_cylinder(model, at(2.0), 4.0, 6.0, T)
+        .unwrap()
+        .shape;
+    let high = ogeom::algo::make_cylinder(model, at(8.0), 10.0, 2.0, T)
+        .unwrap()
+        .shape;
+    let part = ogeom::boolean::fuse(model, &low, &hub, T).unwrap().shape;
+    let part = ogeom::boolean::fuse(model, &part, &high, T).unwrap().shape;
+    if !bored {
+        return part;
+    }
+    let bore = ogeom::algo::make_cylinder(model, at(-1.0), 2.0, 12.0, T)
+        .unwrap()
+        .shape;
+    ogeom::boolean::cut(model, &part, &bore, T).unwrap().shape
+}
+
+/// The spool's flanges and hub, `pi (100 2 2 + 16 6)`, and its bore,
+/// `pi 4 10`.
+const SPOOL: f64 = PI * 496.0;
+const BORE: f64 = PI * 40.0;
+
+/// The bore through a spool meets both flanges' outer faces on outside
+/// corners: found, and its removal gives back the solid spool. The hub
+/// stands between the flanges' inner faces on inside corners: not found,
+/// and removing it is refused, since both flanges would grow over its
+/// foot and the bore would pass through them.
+#[test]
+fn a_bored_spools_hub_is_no_feature_and_its_bore_is() {
+    let mut model = Model::new();
+    let part = spool(&mut model, true);
+    assert!((volume(&model, &part) - (SPOOL - BORE)).abs() < 1e-6);
+
+    let found = find_loop_features(&model, &part, 50.0, T).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        (found[0].size - 132.0_f64.sqrt()).abs() < 1e-6,
+        "{}",
+        found[0].size
+    );
+    let filled = ogeom::boolean::remove_faces(&mut model, &part, &found[0].faces, T).unwrap();
+    let got = volume(&model, &filled.shape);
+    assert!((got - SPOOL).abs() < 1e-6, "{got}");
+
+    let hub = wall(&model, &part, 4.0);
+    let refused = ogeom::boolean::remove_faces(&mut model, &part, &[hub], T).unwrap_err();
+    assert!(
+        refused.to_string().contains("pass through itself"),
+        "{refused}"
+    );
+}
+
+/// Without the bore, the hub is still no feature: removing it would leave
+/// the flanges apart, which `remove_faces` refuses.
+#[test]
+fn a_spools_hub_is_no_feature() {
+    let mut model = Model::new();
+    let part = spool(&mut model, false);
+    assert!((volume(&model, &part) - SPOOL).abs() < 1e-6);
+    assert!(
+        find_loop_features(&model, &part, 50.0, T)
+            .unwrap()
+            .is_empty()
+    );
+    let hub = wall(&model, &part, 4.0);
+    let refused = ogeom::boolean::remove_faces(&mut model, &part, &[hub], T).unwrap_err();
+    assert!(refused.to_string().contains("shells"), "{refused}");
+}
+
+/// A hole drilled from the lid at 45 degrees out through the block's
+/// bottom edge: its far rim runs across the side and the base, in their
+/// outer wires, and the walls reach the lid again round the side: no
+/// feature.
+#[test]
+fn a_hole_leaving_through_an_edge_reaches_back_to_its_face() {
+    let mut model = Model::new();
+    let block = boxed(&mut model, Point::ORIGIN, (20.0, 20.0, 10.0));
+    let along = Direction::new(Vector::new(1.0, 0.0, -1.0), T).unwrap();
+    let at = Frame::new(Point::new(5.0, 10.0, 15.0), along, Direction::Y, T).unwrap();
+    let drill = ogeom::algo::make_cylinder(&mut model, at, 2.0, 30.0, T)
+        .unwrap()
+        .shape;
+    let part = ogeom::boolean::cut(&mut model, &block, &drill, T)
+        .unwrap()
+        .shape;
+    assert!(volume(&model, &part) < 4000.0);
+    assert!(
+        find_loop_features(&model, &part, 100.0, T)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A box's shell with its lid left out has edges one face bounds: refused.
+#[test]
+fn an_open_shell_is_refused() {
+    let mut model = Model::new();
+    let block = boxed(&mut model, Point::ORIGIN, (20.0, 20.0, 10.0));
+    let mut faces = ogeom::topo::explore_unique(&model, &block, ShapeType::Face).unwrap();
+    faces.pop();
+    let shell = model.add_shell(&faces).unwrap();
+    let refused = find_loop_features(&model, &shell, 100.0, T).unwrap_err();
+    assert!(refused.to_string().contains("open shell"), "{refused}");
+}
+
+/// A drum whose wall is a band bounded by its two rims and no seam: both
+/// rims wind round the wall's chart and are its outer boundary together,
+/// no hole, so neither the floor nor the roof is a feature.
+#[test]
+fn a_bands_two_rims_hold_no_feature() {
+    use ogeom::geom::{CircleCurve, Curve, CylinderSurface, PlaneSurface};
+    let mut model = Model::new();
+    let ring = |model: &mut Model, z: f64| {
+        let at = Frame::new(Point::new(0.0, 0.0, z), Direction::Z, Direction::X, T).unwrap();
+        let circle = ogeom::math::Circle::new(at, 10.0, T).unwrap();
+        ogeom::algo::make_edge(
+            model,
+            Curve::Circle(CircleCurve::new(circle)),
+            (0.0, 2.0 * PI),
+            T,
+        )
+        .unwrap()
+        .shape
+    };
+    let (bottom, top) = (ring(&mut model, 0.0), ring(&mut model, 30.0));
+    let cylinder = ogeom::math::Cylinder::new(Frame::WORLD, 10.0, T).unwrap();
+    let wall = CylinderSurface::new(cylinder, (0.0, 30.0)).unwrap();
+    let band = ogeom::algo::make_face_with_pcurves(
+        &mut model,
+        wall.into(),
+        &[vec![bottom.clone()], vec![top.reversed()]],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let plane = |z: f64| PlaneSurface::new(Plane::through(Point::new(0.0, 0.0, z), Direction::Z));
+    let base = ogeom::algo::make_face_with_pcurves(
+        &mut model,
+        plane(0.0).into(),
+        &[vec![bottom.reversed()]],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let roof = ogeom::algo::make_face_with_pcurves(&mut model, plane(30.0).into(), &[vec![top]], T)
+        .unwrap()
+        .shape;
+    assert_eq!(model.children_of(&band).unwrap().len(), 2, "a two-rim band");
+    let shell = model.add_shell(&[band, base, roof]).unwrap();
+    assert!(
+        find_loop_features(&model, &shell, 1000.0, T)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        ogeom::heal::find_holes(&model, &shell, 1000.0, T)
+            .unwrap()
+            .is_empty()
+    );
+}
