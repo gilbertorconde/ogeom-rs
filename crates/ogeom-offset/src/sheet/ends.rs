@@ -27,7 +27,7 @@ use super::bounded::{
 };
 use super::clear::{self, Meeting};
 use super::fold::{self, Verdict};
-use super::guided::Curving;
+use super::guided::{Curving, Rail, Tangency};
 use super::hold::{self, Field, Hold};
 use super::{
     Net, Placements, Section, combined, interpolated, inverted, make_loft_surface,
@@ -458,6 +458,7 @@ pub fn make_guided_loft_surface_with_contacts(
         guides,
         false,
         Some(&mut conditions),
+        None,
         tol,
     )
 }
@@ -608,6 +609,267 @@ impl super::guided::EndConditions for GuidedEnds<'_> {
         tol: Tolerances,
     ) -> OgeomResult<()> {
         refuse_meeting(surfaces, closed, "loft", tol)
+    }
+}
+
+/// How a guided loft meets a face along one of its side rails.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
+pub enum RailContact {
+    /// No condition: the skin's interpolation chooses its own slope.
+    #[default]
+    Free,
+    /// Tangent to this face, whose boundary holds the guide: the skin's
+    /// slope across the rail lies in the face's tangent plane at every
+    /// point of the rail, the sections setting its speed.
+    Tangent(Shape),
+    /// Tangent to this face as [`RailContact::Tangent`] is, and curving
+    /// as it does across the rail (G2).
+    Curvature(Shape),
+}
+
+/// [`make_guided_loft_surface_with_contacts`] holding conditions along
+/// its side rails too: `rails[0]` along the first guide, the one through
+/// every section's first point, and `rails[1]` along the last, through
+/// every section's last point. Sections must be open. Where a rail holds
+/// a condition, `start` and `end` must both be [`LoftEnd::Free`]: an end
+/// section meets each side rail at a corner of the skin, where the two
+/// conditions would need a matching twist, which is not built.
+///
+/// A [`RailContact::Tangent`] rail holds the skin tangent to its face
+/// along the guide, which the face's boundary must hold: the skin's slope
+/// across the rail (along the sections) lies in the face's tangent plane
+/// at every point of the rail, between the sections as on them, pointing
+/// away from the face's material at the first guide and into it at the
+/// last. Built on a plane, a cylinder, a cone and a sphere. The fields
+/// that hold it are read at the guide's own points, which the face's
+/// boundary holds to within the face's tolerance: on a plane, a cylinder
+/// or a sphere the tangent plane there is the one at the foot on the
+/// face, on a cone it may tilt by that tolerance over the distance to the
+/// apex. A [`RailContact::Curvature`] rail holds the face's normal
+/// curvature across the rail too, built where the face does not curve
+/// across: on a plane, and on a cylinder or a cone with the sections
+/// crossing the rail along the axis or the rulings. A rail's speed
+/// across is the sections', so it takes no magnitude.
+///
+/// Built as the Gordon sum with a Hermite interpolation across the
+/// guides: each guide's function leaves a conditioned rail level, and one
+/// more function carries a slope row along the rail, `alpha (A, W) +
+/// sum s_m e_m`, `(A, W)` the guide's homogeneous point and `e_m` fields
+/// linear in it that span the face's tangent plane at every point of it
+/// (a plane's two axes; round a cylinder's or a cone's axis and along it
+/// or the ruling; a sphere's three rotations). The scalars are blended
+/// across the sections from each section's own slope where it crosses
+/// the rail. The row's departure from the sections' own slopes is carried
+/// by that function, so the skin's slope across the rail is the row at
+/// every point, in the tangent plane. A curvature rail adds a second
+/// derivative row of the same form. Each section must cross the rail
+/// within the face's tangent plane (and, for curvature, curving within
+/// it, along the axis or the rulings on a cylinder or a cone): the parts
+/// off it are taken out, and together, over both rails and both rows,
+/// must move the skin no more than a confusion off the section. The
+/// sections are held within that bound and the guides followed as
+/// [`make_loft_surface`] follows them, both proved on the finished net
+/// within ten confusions.
+///
+/// The skin is shown not to turn over the rail: the determinant of the
+/// face's normal, the rail's tangent and the slope across, a polynomial
+/// on the skin's net along the rail, is proved of one sign by its
+/// Bernstein coefficients with their rounding bounded, refined. Each
+/// section is read leaving the face's material at the first guide, or
+/// reaching into it at the last, where it crosses the rail.
+///
+/// With both rails free this is
+/// [`make_guided_loft_surface_with_contacts`]. Sections are open, so no
+/// solid is closed from such a loft.
+///
+/// # Errors
+///
+/// As [`make_guided_loft_surface_with_contacts`];
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, if a rail condition is given with no guides, with closed
+/// sections, with an end condition other than [`LoftEnd::Free`], or where
+/// no guide runs through the sections' first or last points; if its face
+/// is a torus or has no fields linear in the point (a free-form or offset
+/// face), or a sphere for curvature; if the face does not border the
+/// guide along its whole length; if a section crosses the rail square to
+/// the face, into the face's material at the first guide (out of it at
+/// the last), or off the face's tangent plane by more than the bound
+/// above; if a curvature rail on a cylinder or a cone is crossed off the
+/// axis or the rulings by more; if a crossing is within a confusion of a
+/// cylinder's or a cone's axis or apex; if the skin's slope across the
+/// rail cannot be shown to stay on one side of it.
+pub fn make_guided_loft_surface_with_rails(
+    model: &mut Model,
+    sections: &[Shape],
+    guides: &[Shape],
+    start: &LoftContact,
+    end: &LoftContact,
+    rails: [&RailContact; 2],
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let free = LoftContact::End(LoftEnd::Free);
+    if rails.iter().all(|r| **r == RailContact::Free) {
+        return make_guided_loft_surface_with_contacts(model, sections, guides, start, end, tol);
+    }
+    if guides.is_empty() {
+        ogeom_bail!(
+            Construction,
+            "a loft with a rail condition needs guides, the rails the conditions hold along"
+        );
+    }
+    if *start != free || *end != free {
+        ogeom_bail!(
+            Construction,
+            "a guided loft holding both an end condition and a rail condition meets them at a \
+             corner of its skin, where an end section meets a side rail and the two need a \
+             matching twist; that is not built, so give one or the other"
+        );
+    }
+    let conditions = GuidedRails { rails };
+    super::guided::guided_loft_with_ends(
+        model,
+        sections,
+        false,
+        guides,
+        false,
+        None,
+        Some(&conditions),
+        tol,
+    )
+}
+
+/// A guided loft's rail conditions, the first guide's and the last's.
+struct GuidedRails<'c> {
+    rails: [&'c RailContact; 2],
+}
+
+impl super::guided::RailConditions for GuidedRails<'_> {
+    fn asked(&self, start: bool) -> bool {
+        *self.rails[usize::from(!start)] != RailContact::Free
+    }
+
+    fn read(
+        &self,
+        model: &Model,
+        start: bool,
+        name: usize,
+        guide: &Section,
+        sections: &[Section],
+        tol: Tolerances,
+    ) -> OgeomResult<Rail> {
+        use ogeom_geom::SurfaceGeometry as S;
+        let which = if start { "first" } else { "last" };
+        let (face, curving) = match self.rails[usize::from(!start)] {
+            RailContact::Tangent(face) => (face, false),
+            RailContact::Curvature(face) => (face, true),
+            RailContact::Free => ogeom_bail!(
+                Construction,
+                "the {which} guide's rail condition reads no face"
+            ),
+        };
+        if model.kind_of(face)? != ShapeType::Face {
+            ogeom_bail!(
+                Construction,
+                "the {which} guide's rail condition is to be tangent to a shape that is not a \
+                 face"
+            );
+        }
+        let reader = FaceReader::of(model, face, which, "loft")?.meeting("guide");
+        let placement = &reader.placement;
+        let tangency = match reader.surface {
+            S::Plane(p) => Tangency::Flat(p.plane().transformed(placement, tol)?),
+            S::Cylinder(c) => Tangency::Axial {
+                axis: c.cylinder().transformed(placement, tol)?.axis(),
+                apex: None,
+            },
+            S::Cone(c) => {
+                let cone = c.cone().transformed(placement, tol)?;
+                Tangency::Axial {
+                    axis: cone.axis(),
+                    apex: Some(cone.apex()),
+                }
+            }
+            S::Sphere(s) => Tangency::Round {
+                centre: s.sphere().transformed(placement, tol)?.centre(),
+            },
+            S::Torus(_) => ogeom_bail!(
+                Construction,
+                "the {which} guide's rail condition is on a torus, whose tangent plane no field \
+                 linear in the point spans; a rail condition is built on a plane, a cylinder, a \
+                 cone or a sphere"
+            ),
+            _ => ogeom_bail!(
+                Construction,
+                "the {which} guide's rail condition is on a face that is not a plane, cylinder, \
+                 cone or sphere, whose tangent plane has no exact fields to hold the skin's \
+                 slope in; a rail condition is built on those only"
+            ),
+        };
+        if curving && matches!(tangency, Tangency::Round { .. }) {
+            ogeom_bail!(
+                Construction,
+                "the {which} guide's rail condition is to hold the curvature of a sphere, which \
+                 curves across the rail; a curvature rail is built only on a plane, a cylinder \
+                 or a cone, where the face does not curve across"
+            );
+        }
+        let exact = exact_curves(model, guide, tol)?;
+        borders(model, &reader, guide, &exact, tol)?;
+        // Each section leaves the face's material at the first guide and
+        // reaches into it at the last, read where it crosses the rail
+        // along its own direction there, in the face's tangent plane.
+        for (k, section) in sections.iter().enumerate() {
+            let (curve, t) = if start {
+                (&section.edges[0].curve, 0.0)
+            } else {
+                (&section.edges[section.edges.len() - 1].curve, 1.0)
+            };
+            let p = curve.point_at(t, tol)?;
+            let d = curve.d1_at(t, tol)?;
+            // A crossing the kernel cannot tell from a cylinder's axis or a
+            // cone's apex meets the face where it has no tangent plane.
+            if let Tangency::Axial { axis, apex } = tangency {
+                let off_axis = axis.direction.vector().cross(p - axis.location).magnitude();
+                let off_apex = apex.map_or(f64::INFINITY, |k| p.distance(k));
+                if off_axis < tol.confusion() || off_apex < tol.confusion() {
+                    ogeom_bail!(
+                        Construction,
+                        "guide {name} meets its face's axis or apex where section {k} crosses \
+                         it, at {p:?}, where the face has no tangent plane to hold the skin's \
+                         slope in"
+                    );
+                }
+            }
+            let n = reader.normal(p, tol)?;
+            let flat = d - n * n.dot(d);
+            let size = flat.magnitude();
+            if size <= tol.angular() * d.magnitude() || size <= 0.0 {
+                ogeom_bail!(
+                    Construction,
+                    "section {k} crosses the {which} guide (guide {name}) square to the face its \
+                     rail condition is tangent to"
+                );
+            }
+            let into = reader.material_side(model, curve, t, flat / size, tol)?;
+            if into == start {
+                let (way, wanted) = if start {
+                    ("leaves the first guide into", "away from")
+                } else {
+                    ("reaches the last guide from inside", "into")
+                };
+                ogeom_bail!(
+                    Construction,
+                    "section {k} {way} the face's material at {p:?}; along a rail condition the \
+                     skin continues the face, leaving it {wanted} its material at the first \
+                     guide and running into it at the last"
+                );
+            }
+        }
+        Ok(Rail {
+            face: tangency,
+            curving,
+        })
     }
 }
 
@@ -1956,14 +2218,8 @@ impl Contact {
     }
 
     /// Refuse by name a tangent end whose face does not border every
-    /// edge of `section` along its whole length, on one side. An edge that
-    /// is one of the face's own edges borders it. Any other is matched,
-    /// stretch by stretch, against the face's boundary edges by the
-    /// curve-overlap finder, on its exact curve where `exact` gives one
-    /// (the finder matches lines and conics on one support exactly) and on
-    /// its B-spline otherwise, and the stretches must cover it end to end.
-    /// The face's material is then read on each stretch, and all must find
-    /// it on the side the edge's middle does. No condition for other ends.
+    /// edge of `section` along its whole length, on one side
+    /// ([`borders`]). No condition for other ends.
     fn borders(
         &self,
         model: &Model,
@@ -1977,104 +2233,13 @@ impl Contact {
         else {
             return Ok(());
         };
-        let reader = FaceReader::of(model, face, which, op)?;
-        let bounding = explore_unique(model, face, ShapeType::Edge)?;
-        let mut placed = Vec::with_capacity(bounding.len());
-        for edge in &bounding {
-            // A sphere's or a cone's pole bounds the face over no length,
-            // so no section edge runs along it.
-            if model
-                .node(edge)
-                .is_some_and(|n| n.data().as_edge().is_some_and(|d| d.degenerate))
-            {
-                continue;
-            }
-            let (curve, range) = spine_curve_of(model, edge)?;
-            let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
-            if range.1 - range.0 > tol.parametric() {
-                placed.push(trimmed(curve, range, tol)?);
-            }
-        }
-        let reach = tol.confusion().max(reader.reach);
-        let options = CurveCurveOptions {
-            gap: reach,
-            ..CurveCurveOptions::for_tolerances(tol)
-        };
-        for (e, piece) in section.edges.iter().enumerate() {
-            let spline = &piece.curve;
-            if let Some(own) = &piece.edge
-                && bounding.iter().any(|b| b.node() == own.node())
-            {
-                continue;
-            }
-            // A section off the face altogether strays from it, before it
-            // fails to border it.
-            for t in [0.0, 0.5, 1.0] {
-                reader.foot(spline.point_at(t, tol)?, tol)?;
-            }
-            let (curve, range) = match exact.get(e) {
-                Some(Some((curve, range))) => (trimmed(curve.clone(), *range, tol)?, *range),
-                _ => (Curve::BSpline(spline.clone()), (0.0, 1.0)),
-            };
-            let length = ogeom_algo::curve_length(&curve, range, tol)?;
-            // A gap the overlaps may leave between them: ten confusions
-            // along the edge.
-            let slack = if length > 0.0 {
-                10.0 * reach / length * (range.1 - range.0)
-            } else {
-                range.1 - range.0
-            };
-            let mut stretches = Vec::new();
-            for other in &placed {
-                for overlap in intersect_curves(&curve, other, options, tol)?.overlaps {
-                    let (a, b) = overlap.on_a;
-                    stretches.push((a.min(b), a.max(b)));
-                }
-            }
-            stretches.sort_by(|x, y| x.0.total_cmp(&y.0));
-            let mut reached = range.0;
-            for &(a, b) in &stretches {
-                if a > reached + slack {
-                    break;
-                }
-                reached = reached.max(b);
-            }
-            if reached < range.1 - slack {
-                ogeom_bail!(
-                    Construction,
-                    "the face the {op} is to be tangent to does not border all of the {which} \
-                     section's edge {e}: {:.6} of the way along it, the edge leaves the face's \
-                     boundary",
-                    (reached - range.0) / (range.1 - range.0)
-                );
-            }
-            // The material's side on each stretch, read at the point of
-            // the section's own curve under the stretch's middle.
-            let side_at = |p: Point| -> OgeomResult<bool> {
-                let mut guess = (f64::INFINITY, 0.0);
-                for i in 0..=64 {
-                    let t = f64::from(i) / 64.0;
-                    let d = spline.point_at(t, tol)?.distance(p);
-                    if d < guess.0 {
-                        guess = (d, t);
-                    }
-                }
-                let t = super::foot_on(spline, p, guess.1, tol)?;
-                let (_, across) = reader.across(spline, t, tol)?;
-                reader.material_side(model, spline, t, across, tol)
-            };
-            let side = side_at(spline.point_at(0.5, tol)?)?;
-            for &(a, b) in &stretches {
-                if b - a > slack && side_at(curve.point_at(f64::midpoint(a, b), tol)?)? != side {
-                    ogeom_bail!(
-                        Construction,
-                        "the face the {op} is to be tangent to lies on both sides of the \
-                         {which} section's edge {e}"
-                    );
-                }
-            }
-        }
-        Ok(())
+        borders(
+            model,
+            &FaceReader::of(model, face, which, op)?,
+            section,
+            exact,
+            tol,
+        )
     }
 
     /// For each edge of `section`, the directions a tangent end takes at
@@ -2306,6 +2471,122 @@ impl Contact {
     }
 }
 
+/// Refuse by name a face, read by `reader`, that does not border every
+/// edge of `section` along its whole length, on one side. An edge that
+/// is one of the face's own edges borders it. Any other is matched,
+/// stretch by stretch, against the face's boundary edges by the
+/// curve-overlap finder, on its exact curve where `exact` gives one (the
+/// finder matches lines and conics on one support exactly) and on its
+/// B-spline otherwise, and the stretches must cover it end to end. The
+/// face's material is then read on each stretch, and all must find it on
+/// the side the edge's middle does.
+fn borders(
+    model: &Model,
+    reader: &FaceReader<'_>,
+    section: &Section,
+    exact: &[Option<Exact>],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let (face, which, what, op) = (reader.face, reader.which, reader.what, reader.op);
+    let bounding = explore_unique(model, face, ShapeType::Edge)?;
+    let mut placed = Vec::with_capacity(bounding.len());
+    for edge in &bounding {
+        // A sphere's or a cone's pole bounds the face over no length,
+        // so no section edge runs along it.
+        if model
+            .node(edge)
+            .is_some_and(|n| n.data().as_edge().is_some_and(|d| d.degenerate))
+        {
+            continue;
+        }
+        let (curve, range) = spine_curve_of(model, edge)?;
+        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        if range.1 - range.0 > tol.parametric() {
+            placed.push(trimmed(curve, range, tol)?);
+        }
+    }
+    let reach = tol.confusion().max(reader.reach);
+    let options = CurveCurveOptions {
+        gap: reach,
+        ..CurveCurveOptions::for_tolerances(tol)
+    };
+    for (e, piece) in section.edges.iter().enumerate() {
+        let spline = &piece.curve;
+        if let Some(own) = &piece.edge
+            && bounding.iter().any(|b| b.node() == own.node())
+        {
+            continue;
+        }
+        // A section off the face altogether strays from it, before it
+        // fails to border it.
+        for t in [0.0, 0.5, 1.0] {
+            reader.foot(spline.point_at(t, tol)?, tol)?;
+        }
+        let (curve, range) = match exact.get(e) {
+            Some(Some((curve, range))) => (trimmed(curve.clone(), *range, tol)?, *range),
+            _ => (Curve::BSpline(spline.clone()), (0.0, 1.0)),
+        };
+        let length = ogeom_algo::curve_length(&curve, range, tol)?;
+        // A gap the overlaps may leave between them: ten confusions
+        // along the edge.
+        let slack = if length > 0.0 {
+            10.0 * reach / length * (range.1 - range.0)
+        } else {
+            range.1 - range.0
+        };
+        let mut stretches = Vec::new();
+        for other in &placed {
+            for overlap in intersect_curves(&curve, other, options, tol)?.overlaps {
+                let (a, b) = overlap.on_a;
+                stretches.push((a.min(b), a.max(b)));
+            }
+        }
+        stretches.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut reached = range.0;
+        for &(a, b) in &stretches {
+            if a > reached + slack {
+                break;
+            }
+            reached = reached.max(b);
+        }
+        if reached < range.1 - slack {
+            ogeom_bail!(
+                Construction,
+                "the face the {op} is to be tangent to does not border all of the {which} \
+                 {what}'s edge {e}: {:.6} of the way along it, the edge leaves the face's \
+                 boundary",
+                (reached - range.0) / (range.1 - range.0)
+            );
+        }
+        // The material's side on each stretch, read at the point of
+        // the section's own curve under the stretch's middle.
+        let side_at = |p: Point| -> OgeomResult<bool> {
+            let mut guess = (f64::INFINITY, 0.0);
+            for i in 0..=64 {
+                let t = f64::from(i) / 64.0;
+                let d = spline.point_at(t, tol)?.distance(p);
+                if d < guess.0 {
+                    guess = (d, t);
+                }
+            }
+            let t = super::foot_on(spline, p, guess.1, tol)?;
+            let (_, across) = reader.across(spline, t, tol)?;
+            reader.material_side(model, spline, t, across, tol)
+        };
+        let side = side_at(spline.point_at(0.5, tol)?)?;
+        for &(a, b) in &stretches {
+            if b - a > slack && side_at(curve.point_at(f64::midpoint(a, b), tol)?)? != side {
+                ogeom_bail!(
+                    Construction,
+                    "the face the {op} is to be tangent to lies on both sides of the \
+                     {which} {what}'s edge {e}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A face read for its tangent planes at points of a section on it.
 struct FaceReader<'m> {
     face: &'m Shape,
@@ -2314,6 +2595,8 @@ struct FaceReader<'m> {
     local: ogeom_math::Transform,
     reach: f64,
     which: &'static str,
+    /// What the face meets, as messages name it: a section or a guide.
+    what: &'static str,
     op: &'static str,
 }
 
@@ -2350,8 +2633,14 @@ impl<'m> FaceReader<'m> {
             placement,
             reach: data.tolerance.get(),
             which,
+            what: "section",
             op,
         })
+    }
+
+    /// The same reader naming what the face meets `what`.
+    const fn meeting(self, what: &'static str) -> Self {
+        Self { what, ..self }
     }
 
     /// The face's foot under `p`, in the face's own frame, refused by name
@@ -2362,8 +2651,9 @@ impl<'m> FaceReader<'m> {
         if found.distance > reach {
             ogeom_bail!(
                 Construction,
-                "the {} section strays {} from the face the {} is to be tangent to",
+                "the {} {} strays {} from the face the {} is to be tangent to",
                 self.which,
+                self.what,
                 found.distance,
                 self.op
             );
@@ -2394,8 +2684,9 @@ impl<'m> FaceReader<'m> {
         if size <= tol.angular() * tangent.magnitude() || size <= 0.0 {
             ogeom_bail!(
                 Construction,
-                "the {} section runs square to the face the {} is to be tangent to",
+                "the {} {} runs square to the face the {} is to be tangent to",
                 self.which,
+                self.what,
                 self.op
             );
         }
@@ -2452,9 +2743,10 @@ impl<'m> FaceReader<'m> {
             [false, true] => Ok(false),
             _ => ogeom_bail!(
                 Construction,
-                "the face the {} is to be tangent to does not border the {} section",
+                "the face the {} is to be tangent to does not border the {} {}",
                 self.op,
-                self.which
+                self.which,
+                self.what
             ),
         }
     }
