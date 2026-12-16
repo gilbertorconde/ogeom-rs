@@ -1596,6 +1596,52 @@ mod tests {
         Ok(found)
     }
 
+    /// A slanted edge split in three along its line sweeps as one wall
+    /// cut in three: each segment's three walls on it are cut out of one
+    /// fit. An edge whole is no run.
+    #[test]
+    fn an_edge_split_along_its_line_sweeps_as_one_wall_cut_in_three() -> OgeomResult<()> {
+        let tol = Tolerances::millimetres();
+        let axis = Axis {
+            location: Point::ORIGIN,
+            direction: Direction::Z,
+        };
+        let plane = Plane::new(Frame::new(Point::ORIGIN, Direction::Y, Direction::X, tol)?);
+        let swept = |corners: &[(f64, f64)]| -> OgeomResult<usize> {
+            let points: Vec<Point> = corners
+                .iter()
+                .map(|&(x, z)| Point::new(x, 0.0, z))
+                .collect();
+            let mut model = Model::new();
+            let wire = make_polygon(&mut model, &points, true, tol)?.shape;
+            let face = make_face(&mut model, PlaneSurface::new(plane).into(), &[wire], tol)?.shape;
+            let mut shared = SharedStrips::new(Vec::new());
+            let screw = (2.0, 1.0, false, 0.0);
+            let (solid, cut) = crate::sweep::counting_run_walls(|| {
+                make_helical_sweep_sharing(&mut model, &face, axis, screw, &mut shared, tol)
+            });
+            assert!(check(&model, &solid?.shape, tol)?.is_valid());
+            Ok(cut)
+        };
+        // The slanted edge from (4, 0.1) to (4.2, 0.9), at a quarter and
+        // three quarters of the way along.
+        let split = [
+            (3.0, 0.0),
+            (4.0, 0.1),
+            (4.05, 0.3),
+            (4.15, 0.7),
+            (4.2, 0.9),
+            (3.0, 1.0),
+        ];
+        let whole = [(3.0, 0.0), (4.0, 0.1), (4.2, 0.9), (3.0, 1.0)];
+        // One turn in quarters.
+        // One turn sweeps in five segments (an eighth, three quarters, an
+        // eighth), three walls on the split edge in each.
+        assert_eq!(swept(&split)?, 3 * 5);
+        assert_eq!(swept(&whole)?, 0);
+        Ok(())
+    }
+
     /// Sweeps two profiles in one plane through the axis, the first by a
     /// right-hand screw of lead 2 over three turns and the second by
     /// `screw`, sharing the first's slanted edge where `named`, and counts

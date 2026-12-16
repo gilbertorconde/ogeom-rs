@@ -114,6 +114,28 @@ pub fn make_helical_sweep(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many walls this thread's helical sweeps cut out of a run's one
+    /// fit.
+    static RUN_WALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// `f` run, with how many walls its helical sweeps cut out of a run's one
+/// fit.
+#[cfg(test)]
+pub(crate) fn counting_run_walls<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RUN_WALLS.with(|count| count.set(self.0));
+        }
+    }
+    let _restore = Restore(RUN_WALLS.with(|count| count.replace(0)));
+    let out = f();
+    (out, RUN_WALLS.with(core::cell::Cell::get))
+}
+
 /// [`make_helical_sweep`], the walls of `shared`'s named edges built on
 /// the surfaces an earlier sweep with the same screw fitted for them, and
 /// those it fits itself kept for the next. The screw is `(pitch, turns,
@@ -435,6 +457,92 @@ pub(crate) fn make_helical_sweep_sharing(
             )
         };
 
+        // Runs of straight pieces along one line (a flank split where
+        // another sweep's walls end), each in ring order, the run wrapping
+        // round the ring's end where it does: each run's walls over a
+        // segment are one fit, each piece's wall cut out of it.
+        let straight = |pi: usize| matches!(pieces[pi].0, ogeom_geom::Curve::Line(_));
+        let follows = |pi: usize| -> bool {
+            // Whether the piece after `pi` carries on along its line.
+            let next = (pi + 1) % count;
+            if !(straight(pi) && straight(next)) {
+                return false;
+            }
+            let (a, b, c) = (starts[pi], starts[next], starts[(next + 1) % count]);
+            let (ab, bc) = (b - a, c - b);
+            ab.dot(bc) > 0.0 && ab.cross(bc).magnitude() <= tol.confusion() * bc.magnitude()
+        };
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        if pitch > tol.confusion() && count > 2 && !(0..count).all(follows) {
+            // Start each run at a piece the one before does not lead into.
+            for first in (0..count).filter(|&pi| straight(pi) && !follows((pi + count - 1) % count))
+            {
+                let mut run = vec![first];
+                while follows(run[run.len() - 1]) {
+                    run.push((run[run.len() - 1] + 1) % count);
+                }
+                if run.len() > 1 {
+                    runs.push(run);
+                }
+            }
+        }
+        // Each piece's run and place in it, and each run's parameter at
+        // its pieces' ends, from zero to one by length.
+        let mut in_run: Vec<Option<(usize, usize)>> = vec![None; count];
+        let mut run_breaks: Vec<Vec<f64>> = Vec::with_capacity(runs.len());
+        for (r, run) in runs.iter().enumerate() {
+            let lengths: Vec<f64> = run
+                .iter()
+                .map(|&pi| starts[pi].distance(starts[(pi + 1) % count]))
+                .collect();
+            let whole: f64 = lengths.iter().sum();
+            let mut breaks = vec![0.0];
+            let mut gone = 0.0;
+            for length in &lengths[..lengths.len() - 1] {
+                gone += length;
+                breaks.push(gone / whole);
+            }
+            breaks.push(1.0);
+            for (k, &pi) in run.iter().enumerate() {
+                in_run[pi] = Some((r, k));
+            }
+            run_breaks.push(breaks);
+        }
+        // A run's walls over one segment, one fit: at the run's parameter
+        // `F` between a piece's breaks, that piece's own point at the
+        // matching fraction of it, so the fit is measured against each
+        // piece's own geometry.
+        let run_skin = |r: usize, seg: usize| -> OgeomResult<Skin<'_>> {
+            let (run, breaks) = (&runs[r], &run_breaks[r]);
+            // Every break is a sample; an even sample all but on one gives
+            // way to it.
+            let mut us = breaks.clone();
+            us.extend(
+                fractions(along_of(run[0]))
+                    .into_iter()
+                    .filter(|f| breaks.iter().all(|b| (f - b).abs() > 1e-9)),
+            );
+            us.sort_by(f64::total_cmp);
+            Skin::swept(
+                move |f, s| {
+                    let k = breaks[1..breaks.len() - 1]
+                        .partition_point(|b| *b <= f)
+                        .min(run.len() - 1);
+                    let (lo, hi) = (breaks[k], breaks[k + 1]);
+                    let along = ((f - lo) / (hi - lo)).clamp(0.0, 1.0);
+                    screw(piece_at(run[k], along)?, theta_at(seg, s))
+                },
+                us,
+                (0, PER_SEGMENT),
+                false,
+            )
+        };
+
+        // A run's fit is over the parameters its skin was sampled at, zero
+        // to one; one that is not could not be cut at the run's breaks.
+        let over_unit =
+            |surface: &ogeom_geom::BSplineSurface| surface.u_knots().domain() == (0.0, 1.0);
+
         // A vertex set at every segment boundary.
         let mut corners: Vec<Vec<Shape>> = Vec::with_capacity(segments + 1);
         for b in 0..=segments {
@@ -474,6 +582,12 @@ pub(crate) fn make_helical_sweep_sharing(
             );
             // Each profile vertex's rail over this segment, once built.
             let mut rails: Vec<Option<Shape>> = vec![None; count];
+            // Each run's fit over this segment, once made, cut into its
+            // pieces' walls: `None` inside where it is a plane, misses, or
+            // is not over the run's parameters, its pieces then fitted one
+            // by one.
+            type RunPieces = Option<(Vec<ogeom_geom::BSplineSurface>, f64)>;
+            let mut run_fits: Vec<Option<RunPieces>> = vec![None; runs.len()];
             for &ei in &order {
                 let next = (ei + 1) % count;
                 let against = named[ei] == Some(true);
@@ -509,9 +623,54 @@ pub(crate) fn make_helical_sweep_sharing(
                         }
                     }
                 }
+                // Otherwise a piece of a run, cut out of the run's one fit.
+                let shared_earlier = earlier.is_some();
+                if earlier.is_none()
+                    && let Some((r, k)) = in_run[ei]
+                {
+                    if run_fits[r].is_none() {
+                        // A run fit or cut that fails is a miss like any
+                        // other: its edges are fitted one by one, each
+                        // standing or failing on its own.
+                        let breaks = &run_breaks[r][1..run_breaks[r].len() - 1];
+                        let pieces = run_skin(r, seg)
+                            .and_then(|skin| fitted_patch(&skin, tolerance, tol))
+                            .ok()
+                            .flatten()
+                            .filter(|(surface, _)| over_unit(surface))
+                            .and_then(|(surface, error)| {
+                                let pieces = pieces_of_patch(&surface, breaks, tol).ok()?;
+                                Some((pieces, error))
+                            });
+                        run_fits[r] = Some(pieces);
+                    }
+                    if let Some(Some((pieces, error))) = &run_fits[r] {
+                        let piece = if against {
+                            reversed_in_u(&pieces[k])?
+                        } else {
+                            pieces[k].clone()
+                        };
+                        earlier = Some((piece, *error));
+                        #[cfg(test)]
+                        RUN_WALLS.with(|count| count.set(count.get() + 1));
+                    }
+                }
                 let strip = match earlier {
                     Some((surface, error)) => {
-                        strip_on_surface(model, surface, error, corners_of, given, hint, hole, tol)?
+                        let mut strip = strip_on_surface(
+                            model,
+                            surface.clone(),
+                            error,
+                            corners_of,
+                            given,
+                            hint,
+                            hole,
+                            tol,
+                        )?;
+                        if !shared_earlier {
+                            strip.fitted = Some((surface, error));
+                        }
+                        strip
                     }
                     None => skinned_strip(
                         model,

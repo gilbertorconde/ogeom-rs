@@ -51,6 +51,8 @@ mod skin;
 mod skinned_loft;
 pub(crate) mod traced;
 
+#[cfg(test)]
+pub(crate) use about_axis::counting_run_walls;
 pub(crate) use about_axis::{SharedStrips, helical_fit_target, make_helical_sweep_sharing};
 pub use about_axis::{make_helical_sweep, make_revolution_until};
 pub use evolved::make_evolved;
@@ -92,8 +94,9 @@ use section_samples::{
 };
 use skin::{
     AROUND_SECTION, ArcLoop, Carried, EndCap, Section, Skin, Traced, closed_skinned_shell,
-    closed_skinned_solid, fractions, skinned_ring_strip, skinned_solid, skinned_solid_to_apex,
-    skinned_strip, skinned_wall, state_new_gaps, strip_on_surface, wound_alike,
+    closed_skinned_solid, fitted_patch, fractions, pieces_of_patch, reversed_in_u,
+    skinned_ring_strip, skinned_solid, skinned_solid_to_apex, skinned_strip, skinned_wall,
+    state_new_gaps, strip_on_surface, wound_alike,
 };
 pub(crate) use skinned_loft::traced_loft;
 use skinned_loft::{
