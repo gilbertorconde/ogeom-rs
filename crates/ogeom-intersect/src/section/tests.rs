@@ -2514,3 +2514,51 @@ fn a_small_drum_across_a_large_one_s_wall_is_found_in_either_order() {
         );
     }
 }
+
+/// A spline patch in the plane `x = 2`, against the drum of radius 2 about
+/// `z`, touches it along the line `x = 2, y = 0`: within any margin of the
+/// drum, so the pair is marched, and the touch comes back as one
+/// tangential section along that line.
+#[test]
+fn a_spline_patch_tangent_to_a_drum_is_marched_to_its_line_of_contact() {
+    let corners = [
+        [2.0, -1.0, -1.0],
+        [2.0, -1.0, 1.0],
+        [2.0, 1.0, -1.0],
+        [2.0, 1.0, 1.0],
+    ];
+    let patch: SurfaceGeometry = ogeom_geom::BSplineSurface::new(
+        ogeom_math::KnotVector::clamped_uniform(1, 2).unwrap(),
+        ogeom_math::KnotVector::clamped_uniform(1, 2).unwrap(),
+        &ogeom_math::ControlGrid::new(corners.map(|[x, y, z]| Point::new(x, y, z)).to_vec(), 2, 2)
+            .unwrap(),
+        T,
+    )
+    .unwrap()
+    .into();
+    let drum: SurfaceGeometry =
+        CylinderSurface::new(Cylinder::new(Frame::WORLD, 2.0, T).unwrap(), (-4.0, 4.0))
+            .unwrap()
+            .into();
+    for (a, b) in [(&patch, &drum), (&drum, &patch)] {
+        let met = intersect_surfaces(a, b, IntersectOptions::default(), T).unwrap();
+        let SurfaceIntersection::Along(sections) = met else {
+            panic!("the patch rests on the drum along a line, got {met:?}");
+        };
+        assert!(
+            !sections.is_empty() && sections.iter().all(|s| s.tangential),
+            "{sections:?}"
+        );
+        for section in &sections {
+            let (lo, hi) = section.curve.domain();
+            for i in 0..=8 {
+                let p = section
+                    .curve
+                    .point_at(lo + (hi - lo) * f64::from(i) / 8.0, T)
+                    .unwrap();
+                let off = (p.x - 2.0).abs().max(p.y.abs());
+                assert!(off <= section.tolerance + T.confusion(), "{p:?}");
+            }
+        }
+    }
+}
