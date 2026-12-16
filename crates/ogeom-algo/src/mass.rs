@@ -888,12 +888,14 @@ fn exact_volume_properties(
         // whole-shape mesh welds and seals across openings narrower than
         // its chord, and asked of one face it closes a sliver thinner than
         // that across its rims. A face that draws nothing alone leaves the
-        // whole shape to the mesh.
-        let Some(mesh) = or_mesh(
-            ogeom_mesh::triangulate_face(model, &faces[at], finer, tol).map(Some),
-            None,
-        )?
-        else {
+        // whole shape to the mesh. A kept mesh answers as a fresh one.
+        let drawn = match kept {
+            Some(kept) => {
+                ogeom_mesh::triangulate_face_kept(model, &faces[at], finer, kept.meshes(), tol)
+            }
+            None => ogeom_mesh::triangulate_face(model, &faces[at], finer, tol),
+        };
+        let Some(mesh) = or_mesh(drawn.map(Some), None)? else {
             return Ok(None);
         };
         // The same fluxes the closed forms sum, over the face's triangles.

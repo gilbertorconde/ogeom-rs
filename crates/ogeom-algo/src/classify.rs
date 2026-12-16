@@ -652,7 +652,15 @@ struct PreparedFace {
     /// time a point comes near the face; `None` inside for any other
     /// surface, or a spline without them.
     seeds: std::sync::OnceLock<Option<ogeom_geom::SurfaceSeeds>>,
+    /// The middles of the face's own mesh at the rings' deflection, in
+    /// space and in the chart, in triangle order: drawn the first time a
+    /// point off every face asks for a face's point near it. Empty where
+    /// the face draws nothing or its mesh holds no parameters.
+    middles: std::sync::OnceLock<(Deflection, Tolerances, Vec<Middle>)>,
 }
+
+/// A triangle's middle, in space and in the face's chart.
+type Middle = (Point, (f64, f64));
 
 /// The seed samples a point asking a face projects with.
 const PROJECTION_SAMPLES: usize = 32;
@@ -926,6 +934,45 @@ impl PreparedFace {
             Ok(placed) => Ok(placed),
             Err(e) => Err(e.clone()),
         }
+    }
+
+    /// The middles of the face's own mesh at `deflection`, drawn once:
+    /// each triangle's in space and in the chart, in triangle order, none
+    /// where the face draws nothing or its mesh holds no parameters. A
+    /// boundary asks at one deflection and tolerance, the ones its rings
+    /// are drawn to; the first asked are the ones kept. Only the middles
+    /// are kept, not the mesh.
+    fn middles(&self, model: &Model, deflection: Deflection, tol: Tolerances) -> &[Middle] {
+        let (drawn, at, middles) = self.middles.get_or_init(|| {
+            let Ok(mesh) = ogeom_mesh::triangulate_face(model, &self.face, deflection, tol) else {
+                return (deflection, tol, Vec::new());
+            };
+            if !mesh.has_parameters() {
+                return (deflection, tol, Vec::new());
+            }
+            let middles = mesh
+                .triangles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| Some((t, mesh.triangle_parameters(i)?)))
+                .map(|(t, [pa, pb, pc])| {
+                    let [a, b, c] = t.map(|i| i as usize);
+                    let uv = ((pa.0 + pb.0 + pc.0) / 3.0, (pa.1 + pb.1 + pc.1) / 3.0);
+                    let at = Point::new(
+                        (mesh.positions[a].x + mesh.positions[b].x + mesh.positions[c].x) / 3.0,
+                        (mesh.positions[a].y + mesh.positions[b].y + mesh.positions[c].y) / 3.0,
+                        (mesh.positions[a].z + mesh.positions[b].z + mesh.positions[c].z) / 3.0,
+                    );
+                    (at, uv)
+                })
+                .collect();
+            (deflection, tol, middles)
+        });
+        debug_assert!(
+            *drawn == deflection && *at == tol,
+            "a face's middles are kept for one deflection and tolerance"
+        );
+        middles
     }
 
     /// The face's trimming rings at `deflection`, drawn once.
@@ -1328,6 +1375,7 @@ impl SolidBoundary {
                 reach: tol.confusion().max(data.tolerance.get()),
                 rim: std::sync::OnceLock::new(),
                 seeds: std::sync::OnceLock::new(),
+                middles: std::sync::OnceLock::new(),
             }))
         };
         // Where every face keeps its box, preparing is a read per face. A
@@ -1938,29 +1986,13 @@ impl SolidBoundary {
             if let Ok(found) = project_on_surface(surface, local, 16, tol) {
                 aims.push(found.parameters);
             }
-            if let Ok(mesh) =
-                ogeom_mesh::triangulate_face(model, &prepared.face, ring_deflection, tol)
-                && mesh.has_parameters()
-            {
-                let mut middles: Vec<(f64, (f64, f64))> = mesh
-                    .triangles
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, t)| Some((t, mesh.triangle_parameters(i)?)))
-                    .map(|(t, [pa, pb, pc])| {
-                        let [a, b, c] = t.map(|i| i as usize);
-                        let uv = ((pa.0 + pb.0 + pc.0) / 3.0, (pa.1 + pb.1 + pc.1) / 3.0);
-                        let at = Point::new(
-                            (mesh.positions[a].x + mesh.positions[b].x + mesh.positions[c].x) / 3.0,
-                            (mesh.positions[a].y + mesh.positions[b].y + mesh.positions[c].y) / 3.0,
-                            (mesh.positions[a].z + mesh.positions[b].z + mesh.positions[c].z) / 3.0,
-                        );
-                        (at.distance(point), uv)
-                    })
-                    .collect();
-                middles.sort_by(|a, b| a.0.total_cmp(&b.0));
-                aims.extend(middles.into_iter().take(AIMS_PER_FACE).map(|(_, uv)| uv));
-            }
+            let mut middles: Vec<(f64, (f64, f64))> = prepared
+                .middles(model, ring_deflection, tol)
+                .iter()
+                .map(|&(at, uv)| (at.distance(point), uv))
+                .collect();
+            middles.sort_by(|a, b| a.0.total_cmp(&b.0));
+            aims.extend(middles.into_iter().take(AIMS_PER_FACE).map(|(_, uv)| uv));
             let rings = prepared.rings(model, ring_deflection, tol)?;
             for (u, v) in aims {
                 let Ok((du, dv)) = surface.d1_at(u, v, tol) else {
@@ -2147,7 +2179,7 @@ impl Prepared {
 ///
 /// Kept by what each answer reads: a mesh by the face's content (see
 /// [`ogeom_mesh::FaceMeshCache`]), a ray by its two ends to the bit and the
-/// surface it was cast against, compared whole. An answer read back is the
+/// surface it was cast against, compared whole and to the bit. An answer read back is the
 /// one asking again gives, so one cache serves probes of a model before and
 /// after it is mended, and only what the mend left alone is read back.
 /// Clones share what is kept.
@@ -2164,6 +2196,10 @@ struct Kept {
 #[derive(Debug)]
 struct KeptSurface {
     readied: ogeom_intersect::PreparedSurface,
+    /// The surface's debug text, which writes every coordinate so that it
+    /// reads back to the bit, `-0.0` apart from `0.0`: the surface asked
+    /// about again is this one only where its text is the same.
+    content: String,
     tol: Tolerances,
     answers:
         std::sync::Mutex<ogeom_core::FastMap<[u64; 6], ogeom_intersect::CurveSurfaceIntersection>>,
@@ -2203,15 +2239,17 @@ impl ProbeCache {
             .rays
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let content = format!("{surface:?}");
         if let Some(kept) = rays.get(&id)
             && kept.tol == tol
-            && kept.readied.surface() == surface
+            && kept.content == content
         {
             return Some(kept.clone());
         }
         let options = ogeom_intersect::CurveSurfaceOptions::default();
         let kept = std::sync::Arc::new(KeptSurface {
             readied: ogeom_intersect::PreparedSurface::new(surface.clone(), options, tol),
+            content,
             tol,
             answers: std::sync::Mutex::default(),
         });

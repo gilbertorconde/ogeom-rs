@@ -128,11 +128,13 @@ pub(super) fn unbuilt_culprits(
 /// The groups to withdraw when a step after the build fails on the built
 /// faces: those whose face cannot be meshed on its own, or whose area
 /// cannot be measured, and where none is found, every recognized region
-/// (with nothing built, every one).
+/// (with nothing built, every one). Meshes and areas come from `kept`,
+/// which answer as fresh ones: most faces recur unchanged across builds.
 pub(super) fn failing_faces(
     model: &Model,
     groups: &Groups,
     built: &[Option<Shape>],
+    (meshes, areas): (&ogeom_mesh::FaceMeshCache, &AreaCache),
     tol: Tolerances,
 ) -> Vec<usize> {
     let faces: Vec<(usize, &Shape)> = built
@@ -142,10 +144,17 @@ pub(super) fn failing_faces(
         .collect();
     let fine = ogeom_mesh::Deflection::with_chord(ogeom_mesh::Deflection::default().chord * 1e-2);
     let failing = ogeom_core::parallel::map_ordered(&faces, |_, &(_, face)| {
-        ogeom_mesh::triangulate_face(model, face, ogeom_mesh::Deflection::default(), tol).is_err()
+        ogeom_mesh::triangulate_face_kept(
+            model,
+            face,
+            ogeom_mesh::Deflection::default(),
+            meshes,
+            tol,
+        )
+        .is_err()
             || fine
                 .as_ref()
-                .is_ok_and(|&fine| ogeom_algo::surface_properties(model, face, fine, tol).is_err())
+                .is_ok_and(|&fine| areas.area(model, face, fine, tol).is_err())
     });
     let found: Vec<usize> = faces
         .iter()

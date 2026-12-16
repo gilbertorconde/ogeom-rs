@@ -931,7 +931,7 @@ fn build_from(
                         Err(error) => {
                             step_error = Some(error);
                             break $label(
-                                failing_faces(model, &groups, $built, tol),
+                                failing_faces(model, &groups, $built, (kept.meshes(), &areas), tol),
                                 FallbackReason::BuildFailed,
                             );
                         }
@@ -942,7 +942,7 @@ fn build_from(
                 Err(error) => {
                     step_error = Some(error);
                     (
-                        failing_faces(model, &groups, &[], tol),
+                        failing_faces(model, &groups, &[], (kept.meshes(), &areas), tol),
                         FallbackReason::BuildFailed,
                     )
                 }
