@@ -289,7 +289,7 @@ tests = ["crates/ogeom/tests/facade/defeature.rs"]
 
 [[capability]]
 id = "heal.feature-recognition"
-title = "Rounds, chamfers, holes, bosses and slots found by size, as face sets for defeaturing"
+title = "Rounds, chamfers, holes, bosses, slots and loop-held features found by size, as face sets for defeaturing"
 crate = "ogeom-heal"
 verdict = "partial"
 restriction = """Read-only finders over a solid's exact surfaces. A round is
@@ -309,10 +309,17 @@ inside corner, or a round end of radius half the width midway between
 them), meeting the rest only along convex edges; ends may be open and a
 slot through a plate has no floor. Chamfers on spline surfaces are not
 recognised, nor holes whose walls are splines, nor slots with leaning
-(dovetail) or curved walls."""
+(dovetail) or curved walls. A loop feature (a pocket, cut-out, hole or pad
+of any outline, its walls on any surfaces) is the set of faces reached from
+a face's inner loop without crossing another face's inner loop, its size the
+diagonal of its tight box, at most the bound: a sound upper bound on its
+extent, not a diameter. A cut whose rim lies in a face's outer wire (open
+at a side, or across a closed face's seam) is held by no inner loop and not
+found, nor a set reaching back to the face it starts from or holding an
+edge with more than two faces."""
 symbols = [
     "ogeom_heal::find_rounds", "ogeom_heal::find_chamfers", "ogeom_heal::find_holes",
-    "ogeom_heal::find_slots", "ogeom_heal::FoundFeature",
+    "ogeom_heal::find_slots", "ogeom_heal::find_loop_features", "ogeom_heal::FoundFeature",
 ]
 tests = [
     "crates/ogeom/tests/facade/feature_recognition.rs::rounds_and_a_hole_are_found_by_size_and_removed",

@@ -19,7 +19,10 @@
 //! - a slot or keyway is two parallel planar walls facing each other across
 //!   empty space no wider than the bound, with the faces joining them (a
 //!   floor, flat or round ends), the whole set meeting the rest of the
-//!   solid only along convex edges.
+//!   solid only along convex edges;
+//! - a loop feature (a pocket, cut-out, hole or pad of any outline) is the
+//!   faces reached from a face's inner loop without crossing another
+//!   face's inner loop, its size its tight box's diagonal.
 
 use ogeom_core::{FastMap, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, Curve3d as _, Surface as _, SurfaceGeometry, Transformable as _};
@@ -370,6 +373,104 @@ pub fn find_slots(
     Ok(found)
 }
 
+/// The features of `solid` held by a face's inner loops, of any shape,
+/// whose size is at most `max_size`: pockets, cut-outs and holes of any
+/// outline, and pads and bosses standing on a face, whatever surfaces
+/// their walls lie on.
+///
+/// A feature starts at an inner wire of a face, with the faces across its
+/// edges, and takes in every face reached from those across an edge. A
+/// face reached across an edge of one of its own inner wires is not taken
+/// in: it holds the feature too, as the far face of a through hole does.
+/// So every edge between a feature and the rest of the solid lies on an
+/// inner wire of a face that holds it, and taking the feature's faces out
+/// leaves each holding face whole within its outer wire.
+///
+/// A feature is not found where its faces reach the face it started
+/// from, or hold an edge with more than two faces. A cut whose rim stands
+/// in a face's outer wire (open at an edge of the face, or running across
+/// a closed face's seam) is held by no inner loop and is not found here.
+///
+/// A feature's size is the diagonal of its faces' tight box: no two of
+/// its points stand farther apart, so a feature found is no larger than
+/// the bound. It is not the feature's diameter, and reads larger than it
+/// for a feature at an angle to the axes. A feature reached from several
+/// wires (a through hole, from either end) is found once; one held inside
+/// another (a hole in a pad's top) is found on its own and among the
+/// faces of the larger one too.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `max_size` is not a positive length or `solid` holds no face; as
+/// [`ogeom_algo::tight_bounds`] reports for a face it cannot bound.
+pub fn find_loop_features(
+    model: &Model,
+    solid: &Shape,
+    max_size: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<FoundFeature>> {
+    bound(max_size, "feature size")?;
+    let faces = Faces::of(model, solid, tol)?;
+    // Each face's inner wires' edges.
+    let mut inner: Vec<Vec<Shape>> = Vec::with_capacity(faces.len());
+    for face in &faces.unique {
+        let mut edges = Vec::new();
+        for wire in model.children_of(face)?.iter().skip(1) {
+            edges.extend(explore(model, wire, Filter::OfType(ShapeType::Edge))?);
+        }
+        inner.push(edges);
+    }
+    let on_inner = |k: usize, edge: &Shape| inner[k].iter().any(|e| e.is_same(edge));
+    let mut found: Vec<FoundFeature> = Vec::new();
+    let mut seen: Vec<Vec<usize>> = Vec::new();
+    for k in 0..faces.len() {
+        for wire in model.children_of(&faces.unique[k])?.iter().skip(1) {
+            let mut members: Vec<usize> = Vec::new();
+            for edge in explore(model, wire, Filter::OfType(ShapeType::Edge))? {
+                if let Some(other) = faces.other(&edge, k)
+                    && !members.contains(&other)
+                {
+                    members.push(other);
+                }
+            }
+            if members.is_empty() {
+                continue;
+            }
+            let mut next = 0;
+            let mut held = true;
+            while held && next < members.len() {
+                let m = members[next];
+                next += 1;
+                held &= !faces.crowded[m];
+                for (edge, other) in faces.across(m) {
+                    if !members.contains(&other) && !on_inner(other, edge) {
+                        members.push(other);
+                    }
+                }
+            }
+            if !held || members.contains(&k) {
+                continue;
+            }
+            members.sort_unstable();
+            if seen.contains(&members) {
+                continue;
+            }
+            let mut extent: Option<ogeom_math::Aabb> = None;
+            for &m in &members {
+                let own = ogeom_algo::tight_bounds(model, &faces.unique[m], tol)?;
+                extent = Some(extent.map_or(own, |e| e.union(&own)));
+            }
+            let size = extent.map_or(0.0, |e| e.diagonal());
+            if size <= max_size + tol.confusion() {
+                found.push(faces.feature(&members, size));
+            }
+            seen.push(members);
+        }
+    }
+    Ok(found)
+}
+
 fn bound(value: f64, what: &str) -> OgeomResult<()> {
     if !(value.is_finite() && value > 0.0) {
         ogeom_bail!(Construction, "a {what} bound of {value} is not a length");
@@ -402,6 +503,8 @@ struct Faces<'m> {
     /// The edges of each face, each once, with the face across: `None`
     /// where the edge is the face's own seam or held by more than two.
     edges: Vec<Vec<(Shape, Option<usize>)>>,
+    /// Whether each face holds an edge with more than two faces.
+    crowded: Vec<bool>,
 }
 
 impl<'m> Faces<'m> {
@@ -432,6 +535,16 @@ impl<'m> Faces<'m> {
             }
             own.push(edges);
         }
+        let crowded = own
+            .iter()
+            .map(|list| {
+                list.iter().any(|e| {
+                    holders
+                        .get(&SameKey(e.clone()))
+                        .is_some_and(|h| h.len() > 2)
+                })
+            })
+            .collect();
         let edges = own
             .into_iter()
             .enumerate()
@@ -457,6 +570,7 @@ impl<'m> Faces<'m> {
             unique,
             surfaces,
             edges,
+            crowded,
         })
     }
 

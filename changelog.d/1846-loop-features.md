@@ -1,0 +1,3 @@
+- **Added: `find_loop_features` finds pockets, cut-outs, holes and pads of any outline held by a face's inner loops (#1846)**.
+  - A feature is every face reached from a face's inner loop without crossing another face's inner loop, so its walls may lie on any surfaces. Its size is the diagonal of its faces' tight box, a sound upper bound on its extent; features up to the bound are returned as face sets for `remove_faces`.
+  - A cut whose rim lies in a face's outer wire (open at a side, or across a closed face's seam) is not found, nor a set that reaches back to the face it starts from or holds an edge with more than two faces.

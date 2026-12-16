@@ -96,6 +96,7 @@ mod loft_ends;
 mod loft_exact;
 mod loft_solid;
 mod loft_to_point;
+mod loop_features;
 mod make_thread;
 mod mangled_files;
 mod mass_chart;
