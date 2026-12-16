@@ -13,10 +13,10 @@ per module. Each verdict cites the symbols and tests that back it, and
 | verdict | capabilities |
 |---|---|
 | `covered` | 112 |
-| `partial` | 21 |
+| `partial` | 22 |
 | `divergent` | 6 |
 
-139 capabilities. Ratchet: `unreviewed_max = 0`.
+140 capabilities. Ratchet: `unreviewed_max = 0`.
 
 ## Capabilities
 
@@ -257,6 +257,18 @@ model requiring an extension other than materials and production, a
 resource id defined twice, a part name held twice, a build placing more
 than a million meshes or fifty million triangles, and a package past the
 default limits are refused, named. Textures are not carried to faces.
+- **io.3mf-material-names**: 3MF base material names per object and per volume, written and read · `partial`
+  - *restriction:* A name is written as a core base material whose display colour
+is the colour the object or volume shows: an object's own colour, or a
+volume's one triangle colour, else its object's, else light grey, which
+then reads back as the object's colour. An object coloured per triangle
+or textured, a volume of several colours or of a textured object, an
+empty name, one XML cannot hold, `ogeom:uncoloured` and a code of the
+name's own colour are refused by name. Read, an object's name is the one
+its own `pid` and `pindex` name (an assembly has none), and a volume's
+the one every triangle of it names, by its own property or its
+object's, so a volume naming none reads with its object's; a base named
+with a code of its own colour reads as unnamed.
 - **io.dxf**: DXF drawings, both directions: lines, arcs, circles, ellipses, bulged polylines, splines and text, with units and layers · `covered`
 - **io.iges**: IGES, both directions: solids as manifold B-rep, sheets as trimmed surfaces, surface files sewn, units converted · `partial`
   - *restriction:* The core entity set reads and writes, and eight round-trip cases hold it to measured volumes: planes, a periodic
@@ -426,4 +438,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: e9284e2a1ffde509 -->
+<!-- ledger-checksum: d05632672eaa898f -->

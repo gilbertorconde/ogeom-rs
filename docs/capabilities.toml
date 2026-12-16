@@ -3893,6 +3893,34 @@ tests = [
 ]
 
 [[capability]]
+id = "io.3mf-material-names"
+title = "3MF base material names per object and per volume, written and read"
+crate = "ogeom-io"
+verdict = "partial"
+restriction = """A name is written as a core base material whose display colour
+is the colour the object or volume shows: an object's own colour, or a
+volume's one triangle colour, else its object's, else light grey, which
+then reads back as the object's colour. An object coloured per triangle
+or textured, a volume of several colours or of a textured object, an
+empty name, one XML cannot hold, `ogeom:uncoloured` and a code of the
+name's own colour are refused by name. Read, an object's name is the one
+its own `pid` and `pindex` name (an assembly has none), and a volume's
+the one every triangle of it names, by its own property or its
+object's, so a volume naming none reads with its object's; a base named
+with a code of its own colour reads as unnamed."""
+symbols = [
+    "ogeom_io::write_3mf", "ogeom_io::read_3mf",
+    "ogeom_io::ThreeMfObject", "ogeom_io::ThreeMfVolume",
+]
+tests = [
+    "crates/ogeom-io/src/threemf.rs::material_names_round_trip",
+    "crates/ogeom-io/src/threemf.rs::material_names_that_cannot_be_written_are_refused",
+    "crates/ogeom-io/src/threemf.rs::material_names_on_uncoloured_objects_are_written_grey",
+    "crates/ogeom-io/src/threemf.rs::hand_written_material_names_read_per_object_and_volume",
+    "crates/ogeom-io/tests/io/threemf_items.rs::material_names_keep_the_core_rules",
+]
+
+[[capability]]
 id = "io.3mf-document"
 title = "A document written as 3MF, each placed solid an object with its solid's and faces' colours; a 3MF package read into a document, each part object rebuilt as a solid with its faces' colours"
 crate = "ogeom-io"
