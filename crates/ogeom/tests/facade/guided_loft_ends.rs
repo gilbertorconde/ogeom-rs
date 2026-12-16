@@ -10,7 +10,7 @@ use ogeom::geom::{
     BSplineCurve, BSplineSurface, CircleCurve, Curve, Curve3d as _, PlaneSurface, Surface as _,
     SurfaceGeometry, project_on_surface,
 };
-use ogeom::math::{Circle, Direction, Frame, KnotVector, Plane, Point, Vector};
+use ogeom::math::{Circle, Direction, Frame, KnotVector, Plane, Point, Vector, Weighted};
 use ogeom::mesh::Deflection;
 use ogeom::offset::{
     LoftContact, LoftEnd, make_guided_loft_solid_with_contacts,
@@ -243,6 +243,27 @@ fn disc(model: &mut Model) -> Shape {
         .unwrap()
 }
 
+/// The side of a unit cylinder standing on `z = 0`, its rim there the
+/// unit circle.
+fn side(model: &mut Model) -> Shape {
+    let drum = make_cylinder(model, Frame::WORLD, 1.0, 1.0, T)
+        .unwrap()
+        .shape;
+    explore_unique(model, &drum, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            let NodeData::Face(d) = model.node(f).unwrap().data() else {
+                return false;
+            };
+            matches!(
+                model.geometry().surface(d.surface),
+                Some(SurfaceGeometry::Cylinder(_))
+            )
+        })
+        .unwrap()
+}
+
 fn tangent(face: &Shape, magnitude: f64) -> LoftContact {
     LoftContact::Tangent {
         face: face.clone(),
@@ -463,9 +484,8 @@ fn a_guide_leaning_off_a_tangent_end_within_its_hold_strays_by_no_more_than_its_
 }
 
 #[test]
-fn a_magnitude_or_curvature_through_guides_is_refused_by_name() {
+fn a_magnitude_or_curvature_through_guides_on_a_curved_face_is_refused_by_name() {
     let mut model = Model::new();
-    let disc = disc(&mut model);
     let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 1.0, 2.0)];
     let (_, guides) = four(
         &mut model,
@@ -482,10 +502,10 @@ fn a_magnitude_or_curvature_through_guides_is_refused_by_name() {
         ),
         (
             LoftContact::Curvature {
-                face: disc.clone(),
+                face: side(&mut model),
                 magnitude: 1.0,
             },
-            "takes tangency to a face, not curvature",
+            "through guides a curvature end is built only on a plane",
         ),
     ] {
         let refused = make_guided_loft_surface_with_contacts(
@@ -773,4 +793,435 @@ fn guides_leaning_a_holes_walls_in_over_each_other_are_refused_by_the_fold_proof
     .unwrap_err()
     .to_string();
     assert!(refused.contains("cannot be shown not to fold"), "{refused}");
+}
+
+fn curvature(face: &Shape) -> LoftContact {
+    LoftContact::Curvature {
+        face: face.clone(),
+        magnitude: 1.0,
+    }
+}
+
+/// A flange's guide in the `xz` plane: it leaves the unit circle at
+/// `z = 0` outwards along the radius, its first three control points in
+/// that plane (so it leaves curving within it, its second derivative
+/// `6 (P2 - 2 P1 + P0)` along the radius), and ends on the circle of
+/// radius 2 at `z = 1`.
+const FLANGE: [Point; 4] = [
+    Point::new(1.0, 0.0, 0.0),
+    Point::new(1.5, 0.0, 0.0),
+    Point::new(2.1, 0.0, 0.0),
+    Point::new(2.0, 0.0, 1.0),
+];
+
+/// The flange off the disc's rim through [`FLANGE`]'s four guides, its
+/// first section held to `start`: the skin and the guides' curves.
+fn flange(start: impl Fn(&Shape) -> LoftContact) -> (BSplineSurface, Vec<BSplineCurve>) {
+    let mut model = Model::new();
+    let disc = disc(&mut model);
+    let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 2.0, 1.0)];
+    let (curves, guides) = four(&mut model, &FLANGE);
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &start(&disc),
+        &FREE,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    assert_eq!(skins.len(), 1);
+    (skins[0].clone(), curves)
+}
+
+/// At 97 points along the skin's first (`at_end` false) or last section:
+/// the point, the first and second derivatives across it and the skin's
+/// unit normal.
+fn across(skin: &BSplineSurface, at_end: bool) -> Vec<(Point, Vector, Vector, Vector)> {
+    let ((u0, u1), (v0, v1)) = skin.domain();
+    let v = if at_end { v1 } else { v0 };
+    (0..=96)
+        .map(|i| {
+            let u = u0 + (u1 - u0) * f64::from(i) / 96.0;
+            let p = skin.point_at(u, v, T).unwrap();
+            let (su, sv) = skin.d1_at(u, v, T).unwrap();
+            let (_, _, svv) = skin.d2_at(u, v, T).unwrap();
+            let n = su.cross(sv);
+            (p, sv, svv, n / n.magnitude())
+        })
+        .collect()
+}
+
+/// The skin's normal curvature across a section, `n . S_vv / |S_v|^2`,
+/// at a point read by [`across`].
+fn bend((_, sv, svv, n): &(Point, Vector, Vector, Vector)) -> f64 {
+    n.dot(*svv) / sv.dot(*sv)
+}
+
+/// The skin continues the level plane `z` across its first (`at_end`
+/// false) or last section, a circle of radius `radius` there, to second
+/// order at every point read round it, most of them between the guides:
+/// its normal is the plane's, its slope across is along the radius,
+/// outwards where `outwards`, and its normal curvature across is zero.
+/// The curvature is in reciprocal length and the flanges here are about
+/// one long, so `1e-9` is relative: far above the roundings of the
+/// construction, far below the `1e-3` a tangent end leaves.
+fn holds_level(skin: &BSplineSurface, at_end: bool, z: f64, radius: f64, outwards: bool) {
+    let sign = if outwards { 1.0 } else { -1.0 };
+    for read in across(skin, at_end) {
+        let (p, sv, _, n) = read;
+        assert!(
+            (p.z - z).abs() <= 1e-12 && (p.x.hypot(p.y) - radius).abs() <= 1e-9,
+            "{p:?}"
+        );
+        let radial = Vector::new(p.x, p.y, 0.0) * sign;
+        assert!(
+            sv.dot(radial) > 0.0 && sv.cross(radial).magnitude() <= 1e-9 * sv.magnitude(),
+            "the skin leaves {p:?} along {sv:?}, off the radius"
+        );
+        assert!(
+            n.x.hypot(n.y) <= 1e-9,
+            "the skin's normal at {p:?} is {n:?}"
+        );
+        let b = bend(&read);
+        assert!(
+            b.abs() <= 1e-9,
+            "the skin curves {b:.3e} off the plane at {p:?}"
+        );
+    }
+}
+
+/// Four guides through `profile`, rational with `weights`, turned to each
+/// quarter about the `z` axis from `seat`, with their curves.
+fn quarters(
+    model: &mut Model,
+    profile: &[Point],
+    weights: &[f64],
+    seat: f64,
+) -> (Vec<BSplineCurve>, Vec<Shape>) {
+    let degree = profile.len() - 1;
+    let mut knots = vec![0.0; degree + 1];
+    knots.extend(vec![1.0; degree + 1]);
+    (0..4)
+        .map(|q| {
+            let control = turned(profile, seat + f64::from(q) * PI / 2.0)
+                .into_iter()
+                .zip(weights)
+                .map(|(p, &w)| Weighted::new(p, w, T).unwrap())
+                .collect();
+            let curve =
+                BSplineCurve::rational(KnotVector::new(knots.clone(), degree).unwrap(), control)
+                    .unwrap();
+            let edge = make_edge(model, Curve::BSpline(curve.clone()), (0.0, 1.0), T)
+                .unwrap()
+                .shape;
+            (curve, edge)
+        })
+        .unzip()
+}
+
+#[test]
+fn guides_curving_level_off_a_disc_hold_the_flange_flat_to_second_order_round_its_rim() {
+    // The disc z = 0 is flat, so a skin continuing its curvature across
+    // the rim leaves every point of it level, curving level and with
+    // normal +-z.
+    let (skin, curves) = flange(curvature);
+    holds_level(&skin, false, 0.0, 1.0, true);
+    let walls = [skin];
+    for guide in &curves {
+        let off = guide_off(&walls, guide);
+        assert!(off <= 1e-6, "a guide is {off:.3e} off the skin");
+    }
+    // Held only tangent, the same skin curves off the plane between the
+    // guides, so the reading above is the curvature end's own.
+    let (tangent_only, _) = flange(|d| tangent(d, 1.0));
+    let off_plane = across(&tangent_only, false)
+        .iter()
+        .map(|r| bend(r).abs())
+        .fold(0.0, f64::max);
+    assert!(off_plane > 1e-3, "{off_plane:.3e}");
+}
+
+#[test]
+fn rational_guides_curving_level_off_a_disc_hold_the_flange_flat_to_second_order() {
+    // The flange's guides with weights that change at the rim, the end's
+    // own weight one or not. A rational curve is an affine blend of its
+    // control points whose last one's share starts as t^3, so with the
+    // first three in z = 0 the guide leaves the disc curving within it
+    // whatever the weights: the skin holds the plane to second order, its
+    // row read from the guides' homogeneous second derivatives.
+    for weights in [[1.0, 2.0, 1.0, 1.0], [2.0, 3.0, 0.5, 1.0]] {
+        let mut model = Model::new();
+        let disc = disc(&mut model);
+        let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 2.0, 1.0)];
+        let (curves, guides) = quarters(&mut model, &FLANGE, &weights, 0.3);
+        let sheet = make_guided_loft_surface_with_contacts(
+            &mut model,
+            &sections,
+            &guides,
+            &curvature(&disc),
+            &FREE,
+            T,
+        )
+        .unwrap()
+        .shape;
+        let skins = walls(&model, &sheet);
+        holds_level(&skins[0], false, 0.0, 1.0, true);
+        for guide in &curves {
+            let off = guide_off(&skins, guide);
+            assert!(
+                off <= 1e-6,
+                "{weights:?}: a guide is {off:.3e} off the skin"
+            );
+        }
+    }
+}
+
+#[test]
+fn guides_reaching_a_disc_level_hold_the_flange_flat_to_second_order_at_the_last_section() {
+    // The flange run backwards: from the circle of radius 2 at z = 1 down
+    // to the disc's rim, which the guides reach curving within its plane,
+    // and the skin arrives inwards along the radius, curving level.
+    let mut model = Model::new();
+    let disc = disc(&mut model);
+    let sections = [circle(&mut model, 2.0, 1.0), circle(&mut model, 1.0, 0.0)];
+    let mut backwards = FLANGE;
+    backwards.reverse();
+    let (curves, guides) = four(&mut model, &backwards);
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &FREE,
+        &curvature(&disc),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    holds_level(&skins[0], true, 0.0, 1.0, false);
+    for guide in &curves {
+        let off = guide_off(&skins, guide);
+        assert!(off <= 1e-6, "a guide is {off:.3e} off the skin");
+    }
+}
+
+/// The disc closing a unit cylinder standing on `z = 0` at `z = 1`: its
+/// rim is the unit circle there and its material lies below.
+fn lid(model: &mut Model) -> Shape {
+    let drum = make_cylinder(model, Frame::WORLD, 1.0, 1.0, T)
+        .unwrap()
+        .shape;
+    level_face(model, &drum, 1.0)
+}
+
+#[test]
+fn guides_curving_level_at_both_ends_hold_a_ring_flat_to_second_order_on_both_discs() {
+    // A ring from the bottom disc's rim out and up and back to the top
+    // disc's rim: each quintic guide's first three control points lie in
+    // z = 0 and its last three in z = 1, so it curves within each plane at
+    // each end. The skin leaves the first outwards and reaches the last
+    // inwards, flat to second order on both.
+    let mut model = Model::new();
+    let (bottom, top) = (disc(&mut model), lid(&mut model));
+    let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 1.0, 1.0)];
+    let (curves, guides) = four(
+        &mut model,
+        &[
+            Point::new(1.0, 0.0, 0.0),
+            Point::new(1.5, 0.0, 0.0),
+            Point::new(2.1, 0.0, 0.0),
+            Point::new(2.1, 0.0, 1.0),
+            Point::new(1.5, 0.0, 1.0),
+            Point::new(1.0, 0.0, 1.0),
+        ],
+    );
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &curvature(&bottom),
+        &curvature(&top),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    holds_level(&skins[0], false, 0.0, 1.0, true);
+    holds_level(&skins[0], true, 1.0, 1.0, false);
+    for guide in &curves {
+        let off = guide_off(&skins, guide);
+        assert!(off <= 1e-6, "a guide is {off:.3e} off the skin");
+    }
+}
+
+#[test]
+fn a_guide_on_the_sections_seam_curving_level_holds_the_flange_flat_to_second_order() {
+    // One guide runs through the closed sections' seam, where it stands
+    // at both ends of the Gordon sum's row: the row closes there and the
+    // skin holds the plane to second order all round.
+    let mut model = Model::new();
+    let disc = disc(&mut model);
+    let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 2.0, 1.0)];
+    let (curves, guides) = quarters(&mut model, &FLANGE, &[1.0; 4], 0.0);
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &curvature(&disc),
+        &FREE,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    holds_level(&skins[0], false, 0.0, 1.0, true);
+    for guide in &curves {
+        let off = guide_off(&skins, guide);
+        assert!(off <= 1e-6, "a guide is {off:.3e} off the skin");
+    }
+}
+
+#[test]
+fn guides_through_a_boxs_top_corners_curving_level_hold_every_wall_flat_to_second_order() {
+    // The box's top, z = 1 over [0, 2]^2, out to the square over
+    // [-0.5, 2.5]^2 at z = 2, a guide through each corner leaving along
+    // its outward diagonal with its first three control points in z = 1:
+    // each of the four walls leaves the rim level, normal +-z, its normal
+    // curvature across zero at every point read along its edge.
+    let mut model = Model::new();
+    let block = make_box(&mut model, Frame::WORLD, (2.0, 2.0, 1.0), T)
+        .unwrap()
+        .shape;
+    let top = level_face(&model, &block, 1.0);
+    let sections = [
+        square(&mut model, 0.0, 2.0, 1.0),
+        square(&mut model, -0.5, 2.5, 2.0),
+    ];
+    let mut curves = Vec::new();
+    let mut guides = Vec::new();
+    for (cx, cy) in [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)] {
+        let (ox, oy) = (
+            if cx > 1.0 { 1.0 } else { -1.0 },
+            if cy > 1.0 { 1.0 } else { -1.0 },
+        );
+        let (curve, edge) = bezier(
+            &mut model,
+            &[
+                Point::new(cx, cy, 1.0),
+                Point::new(cx + ox * 0.3, cy + oy * 0.3, 1.0),
+                Point::new(cx + ox * 0.7, cy + oy * 0.7, 1.0),
+                Point::new(cx + ox * 0.5, cy + oy * 0.5, 2.0),
+            ],
+        );
+        curves.push(curve);
+        guides.push(edge);
+    }
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &curvature(&top),
+        &FREE,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    assert_eq!(skins.len(), 4);
+    for skin in &skins {
+        for read in across(skin, false) {
+            let (p, sv, _, n) = read;
+            assert!((p.z - 1.0).abs() <= 1e-12, "{p:?}");
+            assert!(sv.z.abs() <= 1e-9 * sv.magnitude(), "{p:?}: {sv:?}");
+            assert!(n.x.hypot(n.y) <= 1e-9, "a wall's normal at {p:?} is {n:?}");
+            let b = bend(&read);
+            assert!(
+                b.abs() <= 1e-9,
+                "a wall curves {b:.3e} off the top at {p:?}"
+            );
+        }
+    }
+    for guide in &curves {
+        let off = guide_off(&skins, guide);
+        assert!(off <= 1e-6, "a guide is {off:.3e} off the skin");
+    }
+}
+
+#[test]
+fn a_guide_curving_just_under_a_confusion_off_the_plane_is_built_and_just_over_refused() {
+    // The flange's guides with their third control point lifted by `h`.
+    // Each cubic guide runs from section to section over the skin's whole
+    // span across, so its second derivative at the rim, `6 (P2 - 2 P1 +
+    // P0)`, has `6 h` off the plane, and the function carrying the row is
+    // the cubic with Bezier coefficients `(0, 0, 1/6, 0)`: naught at both
+    // sections, level at the rim with second derivative one there. The
+    // part taken out moves the skin off the guide by `6 h / 6 = h` at
+    // most, so lifts of 0.95 and 1.05 confusions are built and refused.
+    let attempt = |h: f64| {
+        let mut model = Model::new();
+        let disc = disc(&mut model);
+        let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 2.0, 1.0)];
+        let mut lifted = FLANGE;
+        lifted[2].z = h;
+        let (curves, guides) = four(&mut model, &lifted);
+        make_guided_loft_surface_with_contacts(
+            &mut model,
+            &sections,
+            &guides,
+            &curvature(&disc),
+            &FREE,
+            T,
+        )
+        .map(|built| (walls(&model, &built.shape), curves))
+        .map_err(|e| e.to_string())
+    };
+    let confusion = T.confusion();
+    let (skins, curves) = attempt(0.95 * confusion).unwrap();
+    for read in across(&skins[0], false) {
+        let b = bend(&read);
+        assert!(
+            b.abs() <= 1e-9,
+            "the skin curves {b:.3e} off the plane at {:?}",
+            read.0
+        );
+    }
+    for guide in &curves {
+        let off = guide_off(&skins, guide);
+        assert!(off <= 1e-6, "a guide is {off:.3e} off the skin");
+    }
+    let refused = attempt(1.05 * confusion).unwrap_err();
+    assert!(
+        refused.contains("up to 1.1e-7 off the guide, more than a confusion"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_guide_curving_off_the_plane_of_a_curvature_end_is_refused_by_name() {
+    // The guides leave the rim level, but their third control point is
+    // lifted: each leaves curving up out of the disc's plane, and the skin,
+    // which contains them, cannot curve within it.
+    let mut model = Model::new();
+    let disc = disc(&mut model);
+    let sections = [circle(&mut model, 1.0, 0.0), circle(&mut model, 2.0, 1.0)];
+    let mut lifted = FLANGE;
+    lifted[2].z = 0.3;
+    let (_, guides) = four(&mut model, &lifted);
+    let refused = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &curvature(&disc),
+        &FREE,
+        T,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("does not leave the first section curving within the face's plane"),
+        "{refused}"
+    );
 }

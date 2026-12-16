@@ -32,13 +32,23 @@
 //! condition, and the condition's speed along the section is the spline
 //! that takes each guide's speed at its crossing, blended between them by
 //! the functions that interpolate across the guides.
+//!
+//! An end that holds a plane's curvature adds a second derivative row: the
+//! section's functions and the departures leave the end level to second
+//! order, and one more function carries the row, each guide's homogeneous
+//! second derivative with its part off the plane taken out, blended between
+//! the guides by the same functions. The plane's equation is linear in
+//! homogeneous points and reads naught on every vector blended, so it
+//! reads naught on the skin and on its first two derivatives across the
+//! end: the skin's second derivative there lies in the plane at every
+//! point of the section.
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d as _;
 use ogeom_geom::{BSplineCurve, BSplineSurface};
 use ogeom_math::bspline::{self, Spline};
-use ogeom_math::{Blend, KnotVector, Point, Vector, Weighted};
+use ogeom_math::{Blend, KnotVector, Plane, Point, Vector, Weighted};
 use ogeom_topo::{Model, Shape};
 
 use super::bounded::transposed;
@@ -116,6 +126,11 @@ pub(super) trait EndConditions {
     /// Whether the skin must be shown not to fold or meet itself, as a
     /// tangent end's is.
     fn guarded(&self) -> bool;
+
+    /// The plane the first (`first`) or last section's condition holds the
+    /// skin's second derivative across that section in, placed; `None`
+    /// where the end holds no curvature.
+    fn flat(&self, first: bool) -> Option<Plane>;
 
     /// Refuse by name the patch on the sections' edge `e` where it runs
     /// backwards along the sections against `free`, the same patch built
@@ -686,6 +701,16 @@ fn gordon(
             }
         }
     }
+    // The plane each conditioned end holds the skin's second derivative
+    // across in, where it holds a face's curvature.
+    let mut planes: [Option<Plane>; 2] = [None, None];
+    if let Some((conditions, _)) = ends {
+        for ((slot, slope), first) in planes.iter_mut().zip(&slopes).zip([true, false]) {
+            if slope.is_some() {
+                *slot = conditions.flat(first);
+            }
+        }
+    }
     let mut paced_rails: Vec<BSplineCurve> = guides.iter().map(|g| g.rail.clone()).collect();
     let mut names: Vec<usize> = guides.iter().map(|g| g.name).collect();
     // Through closed sections the seam's guide stands at both ends.
@@ -696,8 +721,13 @@ fn gordon(
     }
 
     let (u_knots, u_cardinals) = cardinals(&u_at, tol)?;
-    let (v_knots, v_cardinals, v_slopes) =
-        cardinals_with_ends(v_at, slopes[0].is_some(), slopes[1].is_some(), tol)?;
+    let (v_knots, v_cardinals, v_slopes, v_seconds) = cardinals_with_ends(
+        v_at,
+        slopes[0].is_some(),
+        slopes[1].is_some(),
+        [planes[0].is_some(), planes[1].is_some()],
+        tol,
+    )?;
     let curves: Vec<Homogeneous> = edges
         .iter()
         .map(|e| (e.curve.knots().clone(), e.curve.control_points().to_vec()))
@@ -765,11 +795,51 @@ fn gordon(
         reaches[i] = Some(reach);
     }
 
+    // Each guide's own homogeneous second derivative at each curvature
+    // end, and the row that end's second derivative carries along its
+    // edge: the guides' own with their parts off the plane taken out,
+    // blended between them.
+    let mut guide_seconds: Vec<[Weighted<Point>; 2]> =
+        vec![[Weighted::<Point>::zero(); 2]; weighted.len()];
+    let mut end_seconds: [Option<Homogeneous>; 2] = [None, None];
+    let mut bows: [Option<Vec<f64>>; 2] = [None, None];
+    for (i, first) in [(0usize, true), (1, false)] {
+        let (Some(plane), Some(carrier)) = (planes[i], &v_seconds[i]) else {
+            continue;
+        };
+        let (row, bow) = end_bend(
+            plane,
+            &weighted,
+            &names,
+            carrier,
+            &mut guide_seconds,
+            i,
+            first,
+            tol,
+        )?;
+        let width = u_cardinals[0].len();
+        end_seconds[i] = Some((
+            u_knots.clone(),
+            (0..width)
+                .map(|l| {
+                    u_cardinals
+                        .iter()
+                        .zip(&row)
+                        .fold(Weighted::<Point>::zero(), |acc, (f, q)| {
+                            acc.add(q.scale(f[l]))
+                        })
+                })
+                .collect(),
+        ));
+        bows[i] = Some(bow);
+    }
+
     // Everything in one space along the sections and one across them.
     let along: Vec<&KnotVector> = curves
         .iter()
         .map(|c| &c.0)
         .chain(end_slopes.iter().flatten().map(|t| &t.0))
+        .chain(end_seconds.iter().flatten().map(|r| &r.0))
         .chain(core::iter::once(&u_knots))
         .collect();
     let (u_degree, u_inner) = common_space(&along);
@@ -789,8 +859,20 @@ fn gordon(
             *slot = Some(into_space(slope, u_degree, &u_inner, tol)?.1);
         }
     }
+    let mut r: [Option<Vec<Weighted<Point>>>; 2] = [None, None];
+    for (slot, row) in r.iter_mut().zip(&end_seconds) {
+        if let Some(row) = row {
+            *slot = Some(into_space(row, u_degree, &u_inner, tol)?.1);
+        }
+    }
     let mut hv: [Option<Vec<f64>>; 2] = [None, None];
     for (slot, f) in hv.iter_mut().zip(&v_slopes) {
+        if let Some(f) = f {
+            *slot = Some(into_space(&(v_knots.clone(), f.clone()), v_degree, &v_inner, tol)?.1);
+        }
+    }
+    let mut kv: [Option<Vec<f64>>; 2] = [None, None];
+    for (slot, f) in kv.iter_mut().zip(&v_seconds) {
         if let Some(f) = f {
             *slot = Some(into_space(&(v_knots.clone(), f.clone()), v_degree, &v_inner, tol)?.1);
         }
@@ -820,6 +902,7 @@ fn gordon(
             let reach: f64 = reaches
                 .iter()
                 .zip(&hv)
+                .chain(bows.iter().zip(&kv))
                 .filter_map(|(r, h)| {
                     let h = h.as_ref()?.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
                     Some(r.as_ref()?[j] * h)
@@ -836,12 +919,13 @@ fn gordon(
         .collect();
     let (net_u, net_v) = (c[0].1.len(), lv[0].len());
     // Each guide's departure from the skin's interpolation of its corners
-    // and of its own slopes at the conditioned ends.
+    // and of its own slopes and second derivatives at the conditioned ends.
     let departures: Vec<Vec<Weighted<Point>>> = g
         .iter()
         .zip(&corners)
         .zip(&guide_slopes)
-        .map(|((guide, at), own)| {
+        .zip(&guide_seconds)
+        .map(|(((guide, at), own), bend)| {
             (0..net_v)
                 .map(|l| {
                     let across = at
@@ -853,6 +937,7 @@ fn gordon(
                     let across = own
                         .iter()
                         .zip(&hv)
+                        .chain(bend.iter().zip(&kv))
                         .filter_map(|(d, f)| f.as_ref().map(|f| d.scale(f[l])))
                         .fold(across, Weighted::add);
                     guide[l].sub(across)
@@ -873,6 +958,7 @@ fn gordon(
                     let skin = t
                         .iter()
                         .zip(&hv)
+                        .chain(r.iter().zip(&kv))
                         .filter_map(|(t, f)| Some(t.as_ref()?[i].scale(f.as_ref()?[l])))
                         .fold(skin, Weighted::add);
                     departures
@@ -997,6 +1083,98 @@ fn end_derivative(spline: &Homogeneous, first: bool) -> Weighted<Point> {
             .sub(control[m - 2])
             .scale(degree / (k[m + p] - k[m - 1]))
     }
+}
+
+/// The second derivatives a curvature end on `plane` sets at the crossings
+/// of `guides` (named `names`), homogeneous: each guide's own, which is
+/// written to `own[j][slot]`, less its part off the plane, the plane's
+/// equation `n . A - c w` read on it (`n` the unit normal, `c` the
+/// plane's offset) taken off along `n`, so the equation reads naught on
+/// what is left. With them, each guide's bow: that part's size, which on
+/// the guide's column moves the skin off the guide by it times `carrier`,
+/// the function that carries the row, over the column's weight.
+///
+/// Refused by name where the part taken out would move the skin off the
+/// guide by more than a confusion: the guide's height off the plane is
+/// `h = n . x - c`, naught at the crossing, so the part is
+/// `(w h)'' = w h'' + 2 w' h'`, the guide's own second derivative off the
+/// plane (as a point's, not homogeneous) times its weight, and its slope's
+/// lean off the plane, which [`end_slope`] lets through, times twice the
+/// weight's rate. It moves the skin by at most its size times `carrier`'s
+/// largest coefficient over the guide's least weight. The check is scaled
+/// to the confusion, the distance below which the kernel takes two points
+/// as one, so it is free of the guide's pace across the sections; it reads
+/// the guide at its crossing only and proves nothing of the guide past it,
+/// which [`follow`] reads on the finished net.
+#[allow(clippy::too_many_arguments, reason = "one end of one patch")]
+fn end_bend(
+    plane: Plane,
+    guides: &[Homogeneous],
+    names: &[usize],
+    carrier: &[f64],
+    own: &mut [[Weighted<Point>; 2]],
+    slot: usize,
+    first: bool,
+    tol: Tolerances,
+) -> OgeomResult<(Vec<Weighted<Point>>, Vec<f64>)> {
+    let which = if first { "first" } else { "last" };
+    let n = plane.normal().vector();
+    let c = n.dot(plane.origin() - Point::ORIGIN);
+    let largest = carrier.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let mut row = Vec::with_capacity(guides.len());
+    let mut bows = Vec::with_capacity(guides.len());
+    for ((guide, &name), own) in guides.iter().zip(names).zip(own.iter_mut()) {
+        let control = &guide.1;
+        let point = if first {
+            control[0]
+        } else {
+            control[control.len() - 1]
+        };
+        let slope = end_derivative(guide, first);
+        let second = end_second(guide, first);
+        own[slot] = second;
+        // The guide as a point's curve: its place, slope and second
+        // derivative out of the homogeneous ones.
+        let w = point.weight;
+        let x = (point.scaled - Point::ORIGIN) / w;
+        let x1 = ((slope.scaled - Point::ORIGIN) - x * slope.weight) / w;
+        let x2 =
+            ((second.scaled - Point::ORIGIN) - x1 * (2.0 * slope.weight) - x * second.weight) / w;
+        let lift = n.dot(x2);
+        let lean = n.dot(x1);
+        let part = n.dot(second.scaled - Point::ORIGIN) - c * second.weight;
+        let low = control.iter().fold(f64::INFINITY, |m, p| m.min(p.weight));
+        let stray = if part == 0.0 {
+            0.0
+        } else if low > 0.0 {
+            part.abs() * largest / low
+        } else {
+            f64::INFINITY
+        };
+        if stray > tol.confusion() {
+            let held = if stray.is_finite() {
+                up(stray)
+            } else {
+                "a distance with no closed form, the guide's weights not all positive".to_owned()
+            };
+            ogeom_bail!(
+                Construction,
+                "guide {name} does not leave the {which} section curving within the face's \
+                 plane: its second derivative there, {x2:?}, has {lift:.3e} along the plane's \
+                 normal and its slope {lean:.3e}, at weight {w:.3e} changing at {rate:.3e}, \
+                 which would hold the skin up to {held} off the guide, more than a \
+                 confusion; through guides a curvature end on a plane needs each guide to \
+                 leave it curving within the plane",
+                rate = slope.weight
+            );
+        }
+        row.push(Weighted {
+            scaled: second.scaled - n * part,
+            weight: second.weight,
+        });
+        bows.push(part.abs());
+    }
+    Ok((row, bows))
 }
 
 /// The homogeneous slope a conditioned end sets along `curve`, its edge:
@@ -1136,35 +1314,56 @@ fn forward(spline: &Spline<f64>, tol: Tolerances) -> OgeomResult<bool> {
 }
 
 /// A space over `[0, 1]`, the coefficients in it of the functions that
-/// interpolate at given parameters, and of those that carry a slope at
-/// the start and the end where one is set.
-type HermiteCardinals = (KnotVector, Vec<Vec<f64>>, [Option<Vec<f64>>; 2]);
+/// interpolate at given parameters, of those that carry a slope at the
+/// start and the end where one is set, and of those that carry a second
+/// derivative there where one is set.
+type HermiteCardinals = (
+    KnotVector,
+    Vec<Vec<f64>>,
+    [Option<Vec<f64>>; 2],
+    [Option<Vec<f64>>; 2],
+);
 
 /// [`cardinals`] with a first-derivative condition at the start and the
-/// end where asked: the functions interpolating at `params` level at each
-/// such end, and for each end one more function, naught at every
-/// parameter, level at the other end and with slope one at its own. Their
-/// space is cubic from four conditions up, its knots averaged from the
-/// parameters with each conditioned end's repeated once.
+/// end where asked, and a second-derivative one where `second` asks too
+/// (`[start, end]`, each only with its first): the functions
+/// interpolating at `params` level at each such end, to second order
+/// where asked, and for each end one more function, naught at every
+/// parameter, level at the other end and with slope one and second
+/// derivative naught at its own; for each second-order end one more
+/// again, naught at every parameter, level at the other end, and with
+/// slope naught and second derivative one at its own. Their space is
+/// cubic from four conditions up, its knots averaged from the parameters
+/// with each conditioned end's repeated once per derivative.
 fn cardinals_with_ends(
     params: &[f64],
     start: bool,
     end: bool,
+    second: [bool; 2],
     tol: Tolerances,
 ) -> OgeomResult<HermiteCardinals> {
     if !start && !end {
         let (knots, functions) = cardinals(params, tol)?;
-        return Ok((knots, functions, [None, None]));
+        return Ok((knots, functions, [None, None], [None, None]));
     }
+    let start_two = start && second[0];
+    let end_two = end && second[1];
     let n = params.len();
-    let count = n + usize::from(start) + usize::from(end);
+    let count =
+        n + usize::from(start) + usize::from(end) + usize::from(start_two) + usize::from(end_two);
     let degree = (count - 1).min(3);
     let mut repeated = Vec::with_capacity(count);
     repeated.push(params[0]);
     if start {
         repeated.push(params[0]);
     }
+    if start_two {
+        repeated.push(params[0]);
+    }
     repeated.extend_from_slice(&params[1..n - 1]);
+    if end_two {
+        repeated.push(params[n - 1]);
+    }
     if end {
         repeated.push(params[n - 1]);
     }
@@ -1201,14 +1400,62 @@ fn cardinals_with_ends(
         line[count - 1] = f;
         matrix.push(line);
     }
+    for (asked, first) in [(start_two, true), (end_two, false)] {
+        if asked {
+            let mut line = vec![0.0; count];
+            for (j, c) in second_row(&values, degree, count, first) {
+                line[j] = c;
+            }
+            matrix.push(line);
+        }
+    }
     let inverse = inverted(matrix)?;
     let column = |j: usize| -> Vec<f64> { inverse.iter().map(|row| row[j]).collect() };
     let functions = (0..n).map(column).collect();
+    let after_slopes = n + usize::from(start) + usize::from(end);
     let slopes = [
         start.then(|| column(n)),
         end.then(|| column(n + usize::from(start))),
     ];
-    Ok((knots, functions, slopes))
+    let seconds = [
+        start_two.then(|| column(after_slopes)),
+        end_two.then(|| column(after_slopes + usize::from(start_two))),
+    ];
+    Ok((knots, functions, slopes, seconds))
+}
+
+/// The second derivative of a clamped spline of `degree` over `knots`,
+/// with `count` coefficients, at its first (`first`) or last end, as a
+/// combination of its three end coefficients: the second difference of
+/// its derivative's legs. Degree two at least.
+fn second_row(knots: &[f64], degree: usize, count: usize, first: bool) -> [(usize, f64); 3] {
+    let (k, p, m) = (knots, degree, count);
+    #[allow(clippy::cast_precision_loss)]
+    let (d, e) = (p as f64, (p - 1) as f64);
+    if first {
+        let (q0, q1) = (d / (k[p + 1] - k[1]), d / (k[p + 2] - k[2]));
+        let r = e / (k[p + 1] - k[2]);
+        [(0, r * q0), (1, -r * (q0 + q1)), (2, r * q1)]
+    } else {
+        let (qa, qb) = (d / (k[m + p - 1] - k[m - 1]), d / (k[m + p - 2] - k[m - 2]));
+        let r = e / (k[m + p - 2] - k[m - 1]);
+        [(m - 1, r * qa), (m - 2, -r * (qa + qb)), (m - 3, r * qb)]
+    }
+}
+
+/// A clamped homogeneous spline's second derivative at its first
+/// (`first`) or last end; naught below degree two.
+fn end_second(spline: &Homogeneous, first: bool) -> Weighted<Point> {
+    let (knots, control) = spline;
+    let p = knots.degree();
+    if p < 2 {
+        return Weighted::<Point>::zero();
+    }
+    second_row(knots.knots(), p, control.len(), first)
+        .iter()
+        .fold(Weighted::<Point>::zero(), |acc, &(j, c)| {
+            acc.add(control[j].scale(c))
+        })
 }
 
 /// A parameter on the unit domain, an end where it is within

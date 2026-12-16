@@ -91,7 +91,9 @@ pub enum LoftContact {
     /// sphere met along one circle; and on a torus met along one circle
     /// about its axis, leaving along the tube. Refused by name elsewhere,
     /// as is a section edge cut or placed apart from the caller's edge,
-    /// which keeps no exact curve to show it on such a circle.
+    /// which keeps no exact curve to show it on such a circle. Through
+    /// guides it is built on a plane only, as
+    /// [`make_guided_loft_surface_with_contacts`] describes.
     ///
     /// The skin's second derivative across the section is set at each
     /// column of control points, as the first is for a tangent end, by
@@ -376,15 +378,31 @@ pub fn make_loft_surface_with_contacts(
 /// speed does not turn the slope). The sections stay exact and the guides
 /// are followed as [`make_loft_surface`] follows them.
 ///
+/// A [`LoftContact::Curvature`] end is built on a plane only. Its
+/// condition is that the skin's second derivative across the section has
+/// no part along the plane's normal, its tangent end's slope lying in the
+/// plane already. The skin's second derivative across the end at each
+/// guide is the guide's own at its crossing less its part off the plane,
+/// so each guide must leave the section curving within the plane, that
+/// part too small to move the skin a confusion off the guide. The Hermite interpolation takes a second
+/// derivative row too: each section's function and each guide's departure
+/// leave the end level to second order, and one more function carries the
+/// row, the guides' second derivatives (homogeneous, their part off the
+/// plane taken out) blended between them by the functions that interpolate
+/// across the guides. A blend of vectors in the plane is in it, so the
+/// skin's normal curvature across the section is zero at every point of
+/// it, between the guides as on them.
+///
 /// # Errors
 ///
 /// As [`make_loft_surface`] with guides and
 /// [`make_loft_surface_with_contacts`];
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
-/// name, if a condition's magnitude is not one, if an end is to hold a
-/// face's curvature, if a guide does not leave a conditioned end along the
-/// condition, or if the blended speed cannot be shown to stay positive
-/// along the section.
+/// name, if a condition's magnitude is not one, if an end is to hold the
+/// curvature of a face that is not a plane, if a guide does not leave a
+/// conditioned end along the condition, if a guide leaves a curvature end
+/// curving off the plane, or if the blended speed cannot be shown to stay
+/// positive along the section.
 pub fn make_guided_loft_surface_with_contacts(
     model: &mut Model,
     sections: &[Shape],
@@ -399,13 +417,10 @@ pub fn make_guided_loft_surface_with_contacts(
     for (contact, which) in [(start, "first"), (end, "last")] {
         let magnitude = match contact {
             LoftContact::End(LoftEnd::Free) => continue,
-            LoftContact::End(LoftEnd::Normal(m)) | LoftContact::Tangent { magnitude: m, .. } => *m,
+            LoftContact::End(LoftEnd::Normal(m))
+            | LoftContact::Tangent { magnitude: m, .. }
+            | LoftContact::Curvature { magnitude: m, .. } => *m,
             LoftContact::End(LoftEnd::Direction(v)) => v.magnitude(),
-            LoftContact::Curvature { .. } => ogeom_bail!(
-                Construction,
-                "the {which} section's loft end is to hold a face's curvature; a loft through \
-                 guides takes tangency to a face, not curvature"
-            ),
         };
         // One as the caller states it: a unit vector's length or a typed
         // one, within a few thousand roundings of it. Not a tolerance on
@@ -465,6 +480,19 @@ impl super::guided::EndConditions for GuidedEnds<'_> {
                 At { first, op: "loft" },
                 tol,
             )?;
+            if let Contact::Tangent {
+                bend: Some(bend),
+                which,
+                ..
+            } = &condition
+                && !matches!(bend, Bend::Flat(_))
+            {
+                ogeom_bail!(
+                    Construction,
+                    "the {which} section's loft end is to hold the curvature of a face that is \
+                     not a plane; through guides a curvature end is built only on a plane"
+                );
+            }
             condition.borders(model, section, &exact_curves(model, section, tol)?, tol)?;
             if matches!(condition, Contact::Tangent { .. }) {
                 stands_still(core::slice::from_ref(section), tol)?;
@@ -526,6 +554,16 @@ impl super::guided::EndConditions for GuidedEnds<'_> {
         self.read
             .iter()
             .any(|c| matches!(c, Contact::Tangent { .. }))
+    }
+
+    fn flat(&self, first: bool) -> Option<ogeom_math::Plane> {
+        match self.read.get(usize::from(!first)) {
+            Some(Contact::Tangent {
+                bend: Some(Bend::Flat(plane)),
+                ..
+            }) => Some(*plane),
+            _ => None,
+        }
     }
 
     fn runs_forward(
@@ -1592,8 +1630,8 @@ enum Contact {
 /// others.
 #[derive(Clone, Copy)]
 enum Bend {
-    /// A plane: no curvature.
-    Flat,
+    /// A plane, placed: no curvature.
+    Flat(ogeom_math::Plane),
     /// A cylinder or a cone, its axis; left along the axis or the rulings
     /// from a circle about it, where the face does not curve.
     Axial(ogeom_math::Axis),
@@ -1622,7 +1660,7 @@ impl Bend {
     ) -> OgeomResult<Self> {
         use ogeom_geom::SurfaceGeometry as S;
         Ok(match surface {
-            S::Plane(_) => Self::Flat,
+            S::Plane(p) => Self::Flat(p.plane().transformed(placement, tol)?),
             S::Cylinder(c) => Self::Axial(c.cylinder().transformed(placement, tol)?.axis()),
             S::Cone(c) => Self::Axial(c.cone().transformed(placement, tol)?.axis()),
             S::Sphere(s) => {
@@ -1652,7 +1690,7 @@ impl Bend {
     /// slope's length squared.
     fn at(self, p: Point) -> Vector {
         match self {
-            Self::Flat | Self::Axial(_) => Vector::new(0.0, 0.0, 0.0),
+            Self::Flat(_) | Self::Axial(_) => Vector::new(0.0, 0.0, 0.0),
             Self::Sphere { centre, radius } => (centre - p) / (radius * radius),
             Self::Torus { axis, major, minor } => {
                 let from = p - axis.location;
@@ -1681,7 +1719,7 @@ impl Bend {
     /// length squared.
     fn admits(self, exact: &[Option<Exact>], which: &str, tol: Tolerances) -> OgeomResult<()> {
         let (kind, wanted) = match self {
-            Self::Flat => return Ok(()),
+            Self::Flat(_) => return Ok(()),
             Self::Axial(_) => (
                 "a cylinder or cone",
                 "one circle about the face's axis, square to it",
@@ -1738,7 +1776,7 @@ impl Bend {
             // check stands for the bend's own condition. On a torus a
             // meridian or a Villarceau circle is not.
             let fits = match self {
-                Self::Flat | Self::Sphere { .. } => true,
+                Self::Flat(_) | Self::Sphere { .. } => true,
                 Self::Axial(axis) | Self::Torus { axis, .. } => about(axis),
             };
             if !fits {
