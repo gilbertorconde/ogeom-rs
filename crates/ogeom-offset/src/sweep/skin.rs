@@ -1730,6 +1730,87 @@ pub(super) fn skinned_strip(
     Ok(strip)
 }
 
+/// The surface [`skinned_strip`] would fit `skin` to, and the error it
+/// holds to: `None` where the skin's rows lie in one plane (the strip is
+/// that plane, not a fit) or the fit misses `tolerance`.
+pub(super) fn fitted_patch(
+    skin: &Skin<'_>,
+    tolerance: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<(ogeom_geom::BSplineSurface, f64)>> {
+    if plane_of_rows(&skin.rows, tol).is_some() {
+        return Ok(None);
+    }
+    let fitted = skin.fit(false, tolerance, tol)?;
+    Ok(fitted
+        .met
+        .then(|| (fitted.curve, fitted.error.max(tol.confusion()))))
+}
+
+/// `surface` cut across `u` at each of `breaks` (rising, inside its `u`
+/// domain), one piece per gap, each piece's `u` mapped onto `[0, 1]`. The
+/// cuts are knot insertions made one after another along `u`, so each
+/// piece is `surface` over its gap exactly, and two neighbouring pieces'
+/// border rows are the one row their cut made, the same to the bit.
+pub(super) fn pieces_of_patch(
+    surface: &ogeom_geom::BSplineSurface,
+    breaks: &[f64],
+    tol: Tolerances,
+) -> OgeomResult<Vec<ogeom_geom::BSplineSurface>> {
+    let grid = surface.grid();
+    let (nu, nv) = (grid.u_count(), grid.v_count());
+    // Each column's pieces, in order along `u`.
+    let mut columns: Vec<Vec<ogeom_geom::BSplineCurve>> = Vec::with_capacity(nv);
+    for j in 0..nv {
+        let column = (0..nu).map(|i| grid.points()[i * nv + j]).collect();
+        let mut rest = ogeom_geom::BSplineCurve::rational(surface.u_knots().clone(), column)?;
+        let mut parts = Vec::with_capacity(breaks.len() + 1);
+        for &at in breaks {
+            let (before, after) = rest.split_at(at, tol)?;
+            parts.push(before);
+            rest = after;
+        }
+        parts.push(rest);
+        columns.push(parts);
+    }
+    (0..=breaks.len())
+        .map(|k| {
+            let knots = columns[0][k].knots();
+            let mu = knots.control_point_count();
+            let net = (0..mu)
+                .flat_map(|i| {
+                    columns
+                        .iter()
+                        .map(move |parts| parts[k].control_points()[i])
+                })
+                .collect();
+            ogeom_geom::BSplineSurface::rational(
+                knots.reparameterized(0.0, 1.0)?,
+                surface.v_knots().clone(),
+                ogeom_math::ControlGrid::new(net, mu, nv)?,
+            )
+        })
+        .collect()
+}
+
+/// `surface` run the other way along `u`: the same points, its `u` mirrored
+/// within its domain.
+pub(super) fn reversed_in_u(
+    surface: &ogeom_geom::BSplineSurface,
+) -> OgeomResult<ogeom_geom::BSplineSurface> {
+    let grid = surface.grid();
+    let (nu, nv) = (grid.u_count(), grid.v_count());
+    let rows = (0..nu)
+        .rev()
+        .flat_map(|i| grid.points()[i * nv..(i + 1) * nv].iter().copied())
+        .collect();
+    ogeom_geom::BSplineSurface::rational(
+        surface.u_knots().reversed(),
+        surface.v_knots().clone(),
+        ogeom_math::ControlGrid::new(rows, nu, nv)?,
+    )
+}
+
 /// A strip on a surface already fitted to within `error` (see
 /// [`skinned_strip`]): its borders the surface's own rows and columns, or
 /// those of `shared` a neighbouring strip built, adopted.
@@ -2058,4 +2139,67 @@ fn planar_strip(
         rail1,
         fitted: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogeom_geom::Surface as _;
+    use ogeom_math::{ControlGrid, KnotVector, Weighted};
+
+    /// A rational patch, cubic across `u` with knots inside, quadratic
+    /// along `v`, its net and weights uneven.
+    fn patch(tol: Tolerances) -> OgeomResult<ogeom_geom::BSplineSurface> {
+        let (nu, nv) = (7_u32, 4_u32);
+        let net = (0..nu)
+            .flat_map(|i| {
+                (0..nv).map(move |j| {
+                    let (x, y) = (f64::from(i), f64::from(j));
+                    let point = Point::new(x, y, (0.7 * x).sin() * (1.3 * y).cos() + 0.1 * x * y);
+                    Weighted::new(point, 1.0 + 0.3 * (x + 2.0 * y).sin().abs(), tol)
+                })
+            })
+            .collect::<OgeomResult<Vec<_>>>()?;
+        let (nu, nv) = (nu as usize, nv as usize);
+        ogeom_geom::BSplineSurface::rational(
+            KnotVector::clamped_uniform(3, nu)?,
+            KnotVector::clamped_uniform(2, nv)?,
+            ControlGrid::new(net, nu, nv)?,
+        )
+    }
+
+    #[test]
+    fn pieces_of_a_patch_are_it_over_their_gaps_and_share_their_borders_exactly() -> OgeomResult<()>
+    {
+        let tol = Tolerances::millimetres();
+        let surface = patch(tol)?;
+        // A break at one of the patch's own knots (0.5) and two between.
+        let ends = [0.0, 0.23, 0.5, 0.61, 1.0];
+        let pieces = pieces_of_patch(&surface, &ends[1..4], tol)?;
+        assert_eq!(pieces.len(), 4);
+        let at = |n: u32| (0..=n).map(move |k| f64::from(k) / f64::from(n));
+        for (k, piece) in pieces.iter().enumerate() {
+            assert_eq!(piece.u_knots().domain(), (0.0, 1.0));
+            let (lo, hi) = (ends[k], ends[k + 1]);
+            let back = reversed_in_u(piece)?;
+            for a in at(16) {
+                for v in at(6) {
+                    let want = surface.point_at(lo + a * (hi - lo), v, tol)?;
+                    let got = piece.point_at(a, v, tol)?;
+                    assert!(got.distance(want) <= 1e-12, "piece {k} at ({a}, {v})");
+                    let turned = back.point_at(1.0 - a, v, tol)?;
+                    assert!(turned.distance(want) <= 1e-12, "reversed {k} at ({a}, {v})");
+                }
+            }
+        }
+        // Neighbours' border rows are the same control points to the bit,
+        // the middle pieces' far borders included.
+        for pair in pieces.windows(2) {
+            let (left, right) = (pair[0].grid(), pair[1].grid());
+            let nv = left.v_count();
+            let last = &left.points()[(left.u_count() - 1) * nv..];
+            assert_eq!(last, &right.points()[..nv]);
+        }
+        Ok(())
+    }
 }
