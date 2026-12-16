@@ -6860,6 +6860,106 @@ annulus and the wall's band, within 1e-9.
 this way, all a chamfered rim blended at 0.55 to 0.6 of the drum's
 radius, build to the oracle.
 
+### Amendment: a convex round carried round a rolled fill's end (#1237)
+
+A concave edge whose ball rests on the far edge of the narrow face beside
+it is filled by a cylinder or a fitted band tangent to its wide face `F1`.
+A convex edge of `F1` and a side face `G`, ending where the concave edge
+ends, then runs on tangent into the arc where the fill meets `G`. A request
+of the two was refused, and rounding them in turn is wrong: the convex
+band and the fill touch at one point only, both tangent to `F1` from
+either side, so the band either runs on under the fill as a notch or
+stops in a wall square to the edge with the fill's end arc left sharp.
+
+**Rule.**
+
+- The convex round is carried round the fill's end: the ball rolls
+  between `G` and `F1` along the edge, then between `G` and the fill round
+  the arc. Where the fill is a cylinder of radius `rs` about an axis square
+  to `G`, that is the torus on the fill's axis, of major radius `rs + rc`
+  and minor radius `rc`, tangent to `G` along its circle of radius
+  `rs + rc` and to the fill along its circle of radius `rs` a distance
+  `rc` in from `G`. Where the fill touches `F1` its section is the convex
+  band's own, so the two join tangent there. Past the narrow face's far
+  edge it runs on until the face beyond trims it, as a round ending at an
+  edge left sharp does.
+- It is built from three rounds the engine builds alone: the concave edge;
+  the arc on what that built, which leaves a planar wall in the section
+  square to the convex edge where the arc begins, the band's own section;
+  and the convex edge on the solid, its band taken on the near side of
+  that section and cut from the second. The edge's pieces are read by
+  their faces' planes, not by history, and must be one piece from its far
+  end to the arc. The history has the convex edge generate the band and
+  the torus.
+- Before any step is built, and again on what the concave round built,
+  the ball must touch its faces all the way, read exactly: along the edge
+  its contact lines lie in the faces on `F1`'s and `G`'s planes facing
+  their way, round the arc its contact circles lie in those on `G`'s plane
+  and in the fill. On `G` the circle is read past `q` to where it leaves
+  through the plane of the face beyond the far edge, which trims the
+  torus; the fill must touch `F1` at the arc's start. A contact lies in
+  its faces, closed, when no stretch of it stands outside. The outline is
+  carried onto the surface's chart (a plane's coordinates, a cylinder's
+  arc length and height), each edge where it falls on the surface, and
+  every meeting is solved there in closed form: a line against a line or
+  an ellipse, a circle against a circle. The slack is the largest of the
+  faces', edges' and vertices' tolerances over the confusion, on a
+  cylinder stretched by `2 r asin(s / (2 (r - s))) / s`, the most arc
+  length two points `s` apart within `s` of it span. An edge's end need
+  only stand within its vertex's tolerance of the vertex, so the outline
+  closes within the slack: every point of a gap or an overrun at a vertex
+  stands within it of an edge's end. The contact is cut wherever an
+  edge crosses it or an edge's end comes within the slack of it, so each
+  stretch between cuts stands on one side of the outline. The middle of
+  each stretch is read by the parity of a ray's crossings: a ray grazing
+  an edge within the slack, or passing within it of an edge's end
+  ahead, is cast again another way. A middle within the slack of an edge
+  (or of an arc's end) is on the outline only where the stretch runs
+  along that edge end to end within the edge's own tolerance (and the
+  faces'), bounded in closed form: a segment along a segment, an arc
+  along a segment, a segment along a circle, an arc along a circle about
+  its centre, at an arc's end within the tolerance across and along it
+  (so up to √2 times it off the arc). A stretch read neither inside nor
+  out is refused as not read. Refused by name too: a vertex a hundred
+  times looser than its edge, a cylinder narrower than twice its slack,
+  and an outline the chart does not read (an edge neither a line, a
+  circle nor an ellipse, a circle of contact against an ellipse, an
+  ellipse on a cylinder, an edge with no curve or on a reversed trim, a
+  face closed on itself along a seam).
+- The result must be valid, with no face near the arc's start in that
+  section's plane (the band and the arc's round met whole), and the
+  corner's point outside it.
+- Refused by name, the refusal saying which of these failed: a request of
+  other edges or of an edge at two radii (the request refuses the latter
+  first); faces that are not planes; a
+  fill that is not a cylinder of the concave radius square to `G` (a
+  fitted fill, or one oblique to `G`, whose round about the arc is not
+  this torus); a contact leaving its face (a side face shorter than the
+  radius); a step refused; a wall left in the section (a narrow face
+  leaning into the convex band before it reaches the section); the corner
+  left; and a reading that fails, with its cause.
+
+**Oracle.** `tests/fillet/wrap_round_fill.rs`: a 10 by 10 by 2 block, a
+slab leaning 15 degrees fused across it and flush with its side, its front
+0.25 wide, the seam at 0.6 with the convex edge at 0.6 and at 0.4. Along
+the edge the round takes `(1 - pi/4) rc^2` a unit length; in a wedge about
+the fill's axis it takes `(1 - pi/4) rc^2 (rs + rc (10 - 3 pi) / (3 (4 -
+pi))) phi` (Pappus), both within 1e-9 from closed-form volumes; no face
+lies in the section's plane, no edge joins `G` and the fill, a face lies
+on the torus of that axis and those radii, and the convex edge generates
+the band and the torus. Leaning 30 degrees, the slab's front cuts into the
+band 0.01 before the section and the request is refused for the wall.
+Refused by name, each by its words: `G` reaching 0.05 short of the
+contact a radius under `F1` all along the edge, parallel to its lower
+edge; `G` notched under the circle round the fill's end; a pocket in `F1`
+across the contact line there; a slab 0.05 shorter than the convex radius
+along the block's top, so the fill ends short of its contact circle; `G`
+turned 10 degrees from square to the fill; an edge besides the two. A
+step's riser foot with its floor's side edge, the side 10 tall, is
+refused at 10.01 as its contact leaves the side face, and
+`tests/fillet/exact_limits.rs` reads its largest radius as 10, the side's
+height.
+
 ## 12. Acceptance corpus
 
 From #902:

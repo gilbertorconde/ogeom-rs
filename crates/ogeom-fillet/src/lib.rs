@@ -20,6 +20,7 @@ mod chamfer_marched;
 mod chamfer_overflow;
 mod chamfer_sphere;
 mod compound;
+mod contact_region;
 pub mod corner2d;
 mod cusp;
 mod engine;
@@ -48,6 +49,7 @@ mod sheet_curved;
 mod support;
 mod tangent_chain;
 mod turned_pole;
+mod wrap;
 
 /// `f` run with every closed round band it fits held to its seats, as a
 /// band is fitted again where its tool boolean refuses one that stands past
