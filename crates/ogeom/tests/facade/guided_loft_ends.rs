@@ -3,8 +3,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom::algo::{
-    make_box, make_cylinder, make_edge, make_face, make_polygon, make_prism, volume_properties,
+    make_box, make_cone, make_cylinder, make_edge, make_face, make_polygon, make_prism,
+    make_sphere, make_torus, make_wire_welded, volume_properties,
 };
+use ogeom::boolean::cut;
 use ogeom::core::Tolerances;
 use ogeom::geom::{
     BSplineCurve, BSplineSurface, CircleCurve, Curve, Curve3d as _, PlaneSurface, Surface as _,
@@ -243,8 +245,8 @@ fn disc(model: &mut Model) -> Shape {
         .unwrap()
 }
 
-/// The side of a unit cylinder standing on `z = 0`, its rim there the
-/// unit circle.
+/// The side of a unit cylinder standing on `z = 0`, its rims the unit
+/// circles at `z = 0` and `z = 1`.
 fn side(model: &mut Model) -> Shape {
     let drum = make_cylinder(model, Frame::WORLD, 1.0, 1.0, T)
         .unwrap()
@@ -262,6 +264,34 @@ fn side(model: &mut Model) -> Shape {
             )
         })
         .unwrap()
+}
+
+/// The one face of `shape` whose surface `pick` accepts.
+fn face_where(model: &Model, shape: &Shape, pick: impl Fn(&SurfaceGeometry) -> bool) -> Shape {
+    let found: Vec<Shape> = explore_unique(model, shape, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| {
+            let NodeData::Face(d) = model.node(f).unwrap().data() else {
+                return false;
+            };
+            pick(model.geometry().surface(d.surface).unwrap())
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one face picked");
+    found.into_iter().next().unwrap()
+}
+
+/// The unit sphere's face.
+fn ball(model: &mut Model) -> Shape {
+    let sphere = make_sphere(model, Frame::WORLD, 1.0, T).unwrap().shape;
+    face_where(model, &sphere, |s| matches!(s, SurfaceGeometry::Sphere(_)))
+}
+
+/// The face of the torus about the `z` axis of radii 2 and 0.5.
+fn ring(model: &mut Model) -> Shape {
+    let torus = make_torus(model, Frame::WORLD, 2.0, 0.5, T).unwrap().shape;
+    face_where(model, &torus, |s| matches!(s, SurfaceGeometry::Torus(_)))
 }
 
 fn tangent(face: &Shape, magnitude: f64) -> LoftContact {
@@ -502,10 +532,17 @@ fn a_magnitude_or_curvature_through_guides_on_a_curved_face_is_refused_by_name()
         ),
         (
             LoftContact::Curvature {
-                face: side(&mut model),
+                face: ball(&mut model),
                 magnitude: 1.0,
             },
-            "through guides a curvature end is built only on a plane",
+            "through guides a curvature end is built only on a plane, a cylinder or a cone",
+        ),
+        (
+            LoftContact::Curvature {
+                face: ring(&mut model),
+                magnitude: 1.0,
+            },
+            "through guides a curvature end is built only on a plane, a cylinder or a cone",
         ),
     ] {
         let refused = make_guided_loft_surface_with_contacts(
@@ -1221,7 +1258,492 @@ fn a_guide_curving_off_the_plane_of_a_curvature_end_is_refused_by_name() {
     .unwrap_err()
     .to_string();
     assert!(
-        refused.contains("does not leave the first section curving within the face's plane"),
+        refused
+            .contains("does not leave the first section curving within the face's tangent plane"),
+        "{refused}"
+    );
+}
+
+/// A sleeve's guide off the top rim of [`side`], the unit circle at
+/// `z = 1`, starting in the `xz` plane: its first two control points on
+/// the cylinder's ruling through its start, so it leaves along the axis,
+/// and its third in the cylinder's tangent plane `x = 1` there but off the
+/// ruling, so its second derivative `6 (P2 - 2 P1 + P0) = (0, 0.9, 0.6)`
+/// lies in the tangent plane with a part along the circle. It ends on the
+/// circle of radius 2 at `z = 3`.
+const SLEEVE: [Point; 4] = [
+    Point::new(1.0, 0.0, 1.0),
+    Point::new(1.0, 0.0, 1.5),
+    Point::new(1.0, 0.15, 2.1),
+    Point::new(2.0, 0.0, 3.0),
+];
+
+/// A funnel's guide off the top rim of [`funnel`], the circle of radius 2
+/// at `z = 1`, starting in the `xz` plane: its first two control points on
+/// the cone's ruling through its start, so it leaves along the ruling, and
+/// its third moved off the ruling along the circle's tangent `y`, so its
+/// second derivative lies in the cone's tangent plane there with a part
+/// along the circle. It ends on the circle of radius 3 at `z = 3`.
+const FUNNEL: [Point; 4] = [
+    Point::new(2.0, 0.0, 1.0),
+    Point::new(2.3, 0.0, 1.3),
+    Point::new(2.7, 0.15, 1.7),
+    Point::new(3.0, 0.0, 3.0),
+];
+
+/// The side of a cone standing on `z = 0`, widening from radius 1 there
+/// to 2 at `z = 1`: its rulings rise at 45 degrees and its apex is at
+/// `z = -1`.
+fn funnel(model: &mut Model) -> Shape {
+    let cone = make_cone(model, Frame::WORLD, 1.0, 2.0, 1.0, T)
+        .unwrap()
+        .shape;
+    face_where(model, &cone, |s| matches!(s, SurfaceGeometry::Cone(_)))
+}
+
+/// The side of the cylinder of radius 2 standing on `z = 3`, one high: its
+/// lower rim is the circle of radius 2 there and its material lies above.
+fn collar(model: &mut Model) -> Shape {
+    let frame = Frame::new(Point::new(0.0, 0.0, 3.0), Direction::Z, Direction::X, T).unwrap();
+    let drum = make_cylinder(model, frame, 2.0, 1.0, T).unwrap().shape;
+    face_where(model, &drum, |s| matches!(s, SurfaceGeometry::Cylinder(_)))
+}
+
+/// A closed wire of `count` equal arcs of the circle of `radius` about the
+/// `z` axis at height `z`, the first starting on `+x`.
+fn arcs(model: &mut Model, radius: f64, z: f64, count: usize) -> Shape {
+    let frame = Frame::new(Point::new(0.0, 0.0, z), Direction::Z, Direction::X, T).unwrap();
+    let circle = Circle::new(frame, radius, T).unwrap();
+    #[allow(clippy::cast_precision_loss)]
+    let step = 2.0 * PI / count as f64;
+    let pieces: Vec<Shape> = (0..count)
+        .map(|k| {
+            #[allow(clippy::cast_precision_loss)]
+            let from = step * k as f64;
+            make_edge(
+                model,
+                CircleCurve::new(circle).into(),
+                (from, from + step),
+                T,
+            )
+            .unwrap()
+            .shape
+        })
+        .collect();
+    make_wire_welded(model, &pieces, 1e-9, T).unwrap().shape
+}
+
+/// The guided loft off `face`'s top rim, the circle of `radius` at
+/// `z = 1`, to the circle of `far` at `z = 3` through the guides `guides`
+/// makes, its first section held to `start`: the skin and the guides'
+/// curves, or the refusal.
+fn off_rim(
+    face: fn(&mut Model) -> Shape,
+    radius: f64,
+    far: f64,
+    guides: impl Fn(&mut Model) -> (Vec<BSplineCurve>, Vec<Shape>),
+    start: impl Fn(&Shape) -> LoftContact,
+) -> Result<(BSplineSurface, Vec<BSplineCurve>), String> {
+    let mut model = Model::new();
+    let face = face(&mut model);
+    let sections = [
+        circle(&mut model, radius, 1.0),
+        circle(&mut model, far, 3.0),
+    ];
+    let (curves, guides) = guides(&mut model);
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &start(&face),
+        &FREE,
+        T,
+    )
+    .map_err(|e| e.to_string())?
+    .shape;
+    let skins = walls(&model, &sheet);
+    assert_eq!(skins.len(), 1);
+    Ok((skins[0].clone(), curves))
+}
+
+/// The skin continues a face of revolution about the `z` axis across its
+/// first (`at_end` false) or last section, at height `z`, to first order
+/// at every point read round it, most of them between the guides: its
+/// normal is `normal(p)`, the face's, and its slope across is along
+/// `leaving(p)`, the face's axis or ruling. Returns the largest normal
+/// curvature across read, which a curvature end holds at the face's along
+/// that direction, zero. The curvature is in reciprocal length and the
+/// skins here are about one long, so `1e-9` on it is relative: far above
+/// the roundings of the construction, far below the `1e-3` a tangent end
+/// leaves.
+fn holds_ruled(
+    skin: &BSplineSurface,
+    at_end: bool,
+    z: f64,
+    normal: impl Fn(Point) -> Vector,
+    leaving: impl Fn(Point) -> Vector,
+) -> f64 {
+    let mut worst = 0.0_f64;
+    for read in across(skin, at_end) {
+        let (p, sv, _, n) = read;
+        assert!((p.z - z).abs() <= 1e-12, "{p:?}");
+        let along = leaving(p);
+        assert!(
+            sv.dot(along) > 0.0 && sv.cross(along).magnitude() <= 1e-9 * sv.magnitude(),
+            "the skin crosses {p:?} along {sv:?}, not {along:?}"
+        );
+        assert!(
+            n.cross(normal(p)).magnitude() <= 1e-9,
+            "the skin's normal at {p:?} is {n:?}"
+        );
+        worst = worst.max(bend(&read).abs());
+    }
+    worst
+}
+
+/// The unit outward normal of a face of revolution about the `z` axis
+/// at `p`, its meridian rising at `rise` (`dr/dz`): `(r_hat, -rise)`
+/// normalised.
+fn revolved_normal(p: Point, rise: f64) -> Vector {
+    let r = p.x.hypot(p.y);
+    let n = Vector::new(p.x / r, p.y / r, -rise);
+    n / n.magnitude()
+}
+
+/// The cylinder's normal and its axis upwards, at a point of it.
+fn radial(p: Point) -> Vector {
+    revolved_normal(p, 0.0)
+}
+
+fn up(_: Point) -> Vector {
+    Vector::new(0.0, 0.0, 1.0)
+}
+
+fn down(_: Point) -> Vector {
+    Vector::new(0.0, 0.0, -1.0)
+}
+
+/// [`funnel`]'s normal and its ruling outwards, at a point of it.
+fn conical(p: Point) -> Vector {
+    revolved_normal(p, 1.0)
+}
+
+fn ruling(p: Point) -> Vector {
+    let r = p.x.hypot(p.y);
+    Vector::new(p.x / r, p.y / r, 1.0)
+}
+
+/// Every guide within a micrometre of the skin.
+fn followed(skins: &[BSplineSurface], curves: &[BSplineCurve]) {
+    for guide in curves {
+        let off = guide_off(skins, guide);
+        assert!(off <= 1e-6, "a guide is {off:.3e} off the skin");
+    }
+}
+
+#[test]
+fn guides_curving_along_a_cylinders_rulings_hold_the_sleeve_to_its_curvature_round_its_rim() {
+    // The cylinder does not curve along its axis, so a skin continuing its
+    // curvature across the rim leaves every point of it straight up, its
+    // normal radial and its normal curvature across zero. The guides curve
+    // sideways within the tangent plane, so the row carries a part along
+    // the circle.
+    let guides = |m: &mut Model| four(m, &SLEEVE);
+    let (skin, curves) = off_rim(side, 1.0, 2.0, guides, curvature).unwrap();
+    let worst = holds_ruled(&skin, false, 1.0, radial, up);
+    assert!(
+        worst <= 1e-9,
+        "the skin curves {worst:.3e} off the cylinder"
+    );
+    followed(&[skin], &curves);
+    // Held only tangent, the same skin curves off the cylinder's tangent
+    // plane between the guides, so the reading above is the curvature
+    // end's own.
+    let (tangent_only, _) = off_rim(side, 1.0, 2.0, guides, |f| tangent(f, 1.0)).unwrap();
+    let loose = holds_ruled(&tangent_only, false, 1.0, radial, up);
+    assert!(loose > 1e-3, "{loose:.3e}");
+}
+
+#[test]
+fn guides_curving_along_a_cones_rulings_hold_the_funnel_to_its_curvature_round_its_rim() {
+    // The cone does not curve along its rulings, so a skin continuing its
+    // curvature across the rim leaves every point of it along the ruling
+    // there, rising at 45 degrees outwards, with the cone's normal and
+    // normal curvature across zero.
+    let guides = |m: &mut Model| four(m, &FUNNEL);
+    let (skin, curves) = off_rim(funnel, 2.0, 3.0, guides, curvature).unwrap();
+    let worst = holds_ruled(&skin, false, 1.0, conical, ruling);
+    assert!(worst <= 1e-9, "the skin curves {worst:.3e} off the cone");
+    followed(&[skin], &curves);
+    let (tangent_only, _) = off_rim(funnel, 2.0, 3.0, guides, |f| tangent(f, 1.0)).unwrap();
+    let loose = holds_ruled(&tangent_only, false, 1.0, conical, ruling);
+    assert!(loose > 1e-3, "{loose:.3e}");
+}
+
+#[test]
+fn rational_guides_curving_within_a_cylinders_or_cones_tangent_plane_hold_its_curvature() {
+    // [`SLEEVE`] and [`FUNNEL`] with weights that change at the rim: a
+    // rational curve is an affine blend of its control points whose last
+    // one's share starts as t^3, so the guides still leave along the
+    // ruling curving within the tangent plane, while their homogeneous
+    // second derivatives carry a weight part, which the row's share of the
+    // section's own point takes up.
+    for weights in [[1.0, 2.0, 1.0, 1.0], [2.0, 3.0, 0.5, 1.0]] {
+        let guides = |m: &mut Model| quarters(m, &SLEEVE, &weights, 0.3);
+        let (skin, curves) = off_rim(side, 1.0, 2.0, guides, curvature).unwrap();
+        let worst = holds_ruled(&skin, false, 1.0, radial, up);
+        assert!(worst <= 1e-9, "{weights:?}: the sleeve curves {worst:.3e}");
+        followed(&[skin], &curves);
+        let guides = |m: &mut Model| quarters(m, &FUNNEL, &weights, 0.3);
+        let (skin, curves) = off_rim(funnel, 2.0, 3.0, guides, curvature).unwrap();
+        let worst = holds_ruled(&skin, false, 1.0, conical, ruling);
+        assert!(worst <= 1e-9, "{weights:?}: the funnel curves {worst:.3e}");
+        followed(&[skin], &curves);
+    }
+}
+
+#[test]
+fn a_guide_on_the_sections_seam_curving_sideways_holds_the_sleeve_to_its_curvature() {
+    // One guide runs through the closed sections' seam, where it stands at
+    // both ends of the row, which carries a part along the circle there:
+    // the row closes and the skin holds the cylinder's curvature all round.
+    let guides = |m: &mut Model| quarters(m, &SLEEVE, &[1.0; 4], 0.0);
+    let (skin, curves) = off_rim(side, 1.0, 2.0, guides, curvature).unwrap();
+    let worst = holds_ruled(&skin, false, 1.0, radial, up);
+    assert!(
+        worst <= 1e-9,
+        "the skin curves {worst:.3e} off the cylinder"
+    );
+    followed(&[skin], &curves);
+}
+
+#[test]
+fn guides_reaching_a_cylinders_rim_along_its_rulings_hold_the_sleeve_to_its_curvature_there() {
+    // The sleeve run backwards: from the circle of radius 2 at z = 3 down
+    // to the cylinder's top rim, which the guides reach along its rulings,
+    // curving within its tangent plane. The skin arrives straight down,
+    // its normal radial and its normal curvature across the cylinder's,
+    // zero; held only tangent, it is not.
+    let build = |end: fn(&Shape) -> LoftContact| {
+        let mut model = Model::new();
+        let side = side(&mut model);
+        let sections = [circle(&mut model, 2.0, 3.0), circle(&mut model, 1.0, 1.0)];
+        let mut backwards = SLEEVE;
+        backwards.reverse();
+        let (curves, guides) = four(&mut model, &backwards);
+        let sheet = make_guided_loft_surface_with_contacts(
+            &mut model,
+            &sections,
+            &guides,
+            &FREE,
+            &end(&side),
+            T,
+        )
+        .unwrap()
+        .shape;
+        (walls(&model, &sheet), curves)
+    };
+    let (skins, curves) = build(curvature);
+    let worst = holds_ruled(&skins[0], true, 1.0, radial, down);
+    assert!(
+        worst <= 1e-9,
+        "the skin curves {worst:.3e} off the cylinder"
+    );
+    followed(&skins, &curves);
+    let (tangent_only, _) = build(|f| tangent(f, 1.0));
+    let loose = holds_ruled(&tangent_only[0], true, 1.0, radial, down);
+    assert!(loose > 1e-3, "{loose:.3e}");
+}
+
+#[test]
+fn guides_reaching_a_cones_rim_along_its_rulings_hold_the_funnel_to_its_curvature_there() {
+    // The funnel run backwards: the skin arrives at the cone's top rim
+    // down and in along its rulings, with the cone's normal and normal
+    // curvature across zero.
+    let mut model = Model::new();
+    let cone = funnel(&mut model);
+    let sections = [circle(&mut model, 3.0, 3.0), circle(&mut model, 2.0, 1.0)];
+    let mut backwards = FUNNEL;
+    backwards.reverse();
+    let (curves, guides) = four(&mut model, &backwards);
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &FREE,
+        &curvature(&cone),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    let worst = holds_ruled(&skins[0], true, 1.0, conical, |p| ruling(p) * -1.0);
+    assert!(worst <= 1e-9, "the skin curves {worst:.3e} off the cone");
+    followed(&skins, &curves);
+}
+
+#[test]
+fn guides_curving_along_the_rulings_at_both_ends_hold_a_sleeve_between_two_cylinders() {
+    // From the unit cylinder's top rim at z = 1 to the bottom rim of the
+    // cylinder of radius 2 standing on z = 3: each quintic guide's first
+    // three control points lie in the lower cylinder's tangent plane at its
+    // start and its last three in the upper one's at its end, the first two
+    // and the last two on the rulings. The skin leaves the first straight
+    // up and reaches the second straight up, holding each cylinder's
+    // curvature across.
+    let mut model = Model::new();
+    let (lower, upper) = (side(&mut model), collar(&mut model));
+    let sections = [circle(&mut model, 1.0, 1.0), circle(&mut model, 2.0, 3.0)];
+    let (curves, guides) = four(
+        &mut model,
+        &[
+            Point::new(1.0, 0.0, 1.0),
+            Point::new(1.0, 0.0, 1.4),
+            Point::new(1.0, 0.1, 1.8),
+            Point::new(2.0, -0.1, 2.2),
+            Point::new(2.0, 0.0, 2.6),
+            Point::new(2.0, 0.0, 3.0),
+        ],
+    );
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &curvature(&lower),
+        &curvature(&upper),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    let first = holds_ruled(&skins[0], false, 1.0, radial, up);
+    let last = holds_ruled(&skins[0], true, 3.0, radial, up);
+    assert!(
+        first <= 1e-9 && last <= 1e-9,
+        "the skin curves {first:.3e} and {last:.3e} off the cylinders"
+    );
+    followed(&skins, &curves);
+}
+
+#[test]
+fn a_rim_of_four_arcs_with_guides_through_its_corners_holds_the_cylinders_curvature() {
+    // The cylinder's top rim given as four quarter arcs, a guide through
+    // each corner: each of the four walls leaves its arc straight up,
+    // holding the cylinder's curvature across.
+    let mut model = Model::new();
+    let side = side(&mut model);
+    let sections = [arcs(&mut model, 1.0, 1.0, 4), arcs(&mut model, 2.0, 3.0, 4)];
+    let (curves, guides) = quarters(&mut model, &SLEEVE, &[1.0; 4], 0.0);
+    let sheet = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &curvature(&side),
+        &FREE,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let skins = walls(&model, &sheet);
+    assert_eq!(skins.len(), 4);
+    for skin in &skins {
+        let worst = holds_ruled(skin, false, 1.0, radial, up);
+        assert!(worst <= 1e-9, "a wall curves {worst:.3e} off the cylinder");
+    }
+    followed(&skins, &curves);
+}
+
+#[test]
+fn a_guide_curving_off_a_cylinders_tangent_plane_is_refused_by_name() {
+    // The guides leave the rim straight up, but their third control point
+    // is pushed out along the radius: each curves off the cylinder, and
+    // the skin, which contains them, cannot hold its curvature across.
+    let mut pushed = SLEEVE;
+    pushed[2].x = 1.2;
+    let refused = off_rim(side, 1.0, 2.0, |m| four(m, &pushed), curvature).unwrap_err();
+    assert!(
+        refused
+            .contains("does not leave the first section curving within the face's tangent plane"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_guide_curving_off_a_cones_tangent_plane_is_refused_by_name() {
+    // The guides leave the rim along the ruling, but their third control
+    // point is pushed out along the cone's normal at the start, `(1, 0,
+    // -1)`: each curves off the cone.
+    let mut pushed = FUNNEL;
+    pushed[2].x += 0.1;
+    pushed[2].z -= 0.1;
+    let refused = off_rim(funnel, 2.0, 3.0, |m| four(m, &pushed), curvature).unwrap_err();
+    assert!(
+        refused
+            .contains("does not leave the first section curving within the face's tangent plane"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_curvature_end_through_guides_off_a_cylinders_axis_circles_is_refused_by_name() {
+    // The drum's side, cut by a leaning box, is bounded above by an
+    // ellipse: no circle about the axis, along which alone the face does
+    // not curve across the section.
+    let mut model = Model::new();
+    let drum = make_cylinder(&mut model, Frame::WORLD, 1.0, 2.0, T)
+        .unwrap()
+        .shape;
+    let leaning = Frame::new(
+        Point::new(0.0, 0.0, 1.0),
+        Direction::new(Vector::new(0.3, 0.0, 1.0), T).unwrap(),
+        Direction::Y,
+        T,
+    )
+    .unwrap();
+    let corner =
+        Point::new(0.0, 0.0, 1.0) - leaning.x().vector() * 3.0 - leaning.y().vector() * 3.0;
+    let frame = Frame::new(corner, leaning.z(), leaning.x(), T).unwrap();
+    let lid = make_box(&mut model, frame, (6.0, 6.0, 3.0), T)
+        .unwrap()
+        .shape;
+    let cut = cut(&mut model, &drum, &lid, T).unwrap().shape;
+    let side = face_where(&model, &cut, |s| matches!(s, SurfaceGeometry::Cylinder(_)));
+    let rim: Vec<Shape> = explore_unique(&model, &side, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            let data = model.node(e).unwrap().data().as_edge().unwrap();
+            let Some(ogeom::topo::EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+                return false;
+            };
+            let at = model
+                .geometry()
+                .curve(*curve)
+                .unwrap()
+                .point_at(f64::midpoint(range.0, range.1), T)
+                .unwrap();
+            e.transform(model.datums()).unwrap().apply(at).z > 0.5
+        })
+        .collect();
+    let count = rim.len();
+    let section = make_wire_welded(&mut model, &rim, 1e-6, T).unwrap().shape;
+    let sections = [section, arcs(&mut model, 0.6, 3.0, count)];
+    let (_, guides) = four(
+        &mut model,
+        &[Point::new(1.0, 0.0, 1.0), Point::new(0.6, 0.0, 3.0)],
+    );
+    let refused = make_guided_loft_surface_with_contacts(
+        &mut model,
+        &sections,
+        &guides,
+        &curvature(&side),
+        &FREE,
+        T,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("is not on one circle about the face's axis"),
         "{refused}"
     );
 }

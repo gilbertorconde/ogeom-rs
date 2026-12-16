@@ -33,22 +33,26 @@
 //! that takes each guide's speed at its crossing, blended between them by
 //! the functions that interpolate across the guides.
 //!
-//! An end that holds a plane's curvature adds a second derivative row: the
+//! An end that holds a face's curvature adds a second derivative row: the
 //! section's functions and the departures leave the end level to second
 //! order, and one more function carries the row, each guide's homogeneous
-//! second derivative with its part off the plane taken out, blended between
-//! the guides by the same functions. The plane's equation is linear in
-//! homogeneous points and reads naught on every vector blended, so it
-//! reads naught on the skin and on its first two derivatives across the
-//! end: the skin's second derivative there lies in the plane at every
-//! point of the section.
+//! second derivative with its part along the face's normal taken out,
+//! blended between the guides by the same functions. On a plane the
+//! plane's equation is linear in homogeneous points and reads naught on
+//! every vector blended, so it reads naught on the skin and on its first
+//! two derivatives across the end. On a cylinder or a cone met along a
+//! circle about its axis the row is the section's homogeneous point and two
+//! fields in the face's tangent plane, linear in it, each times a blended
+//! scalar ([`end_bend`]). Either way the skin's second derivative across
+//! the end has no part along the face's normal at every point of the
+//! section.
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d as _;
 use ogeom_geom::{BSplineCurve, BSplineSurface};
 use ogeom_math::bspline::{self, Spline};
-use ogeom_math::{Blend, KnotVector, Plane, Point, Vector, Weighted};
+use ogeom_math::{Axis, Blend, KnotVector, Plane, Point, Vector, Weighted};
 use ogeom_topo::{Model, Shape};
 
 use super::bounded::transposed;
@@ -70,6 +74,18 @@ const SPEED_FLOOR: f64 = 1e-6;
 /// A homogeneous spline: a rational curve's control points multiplied
 /// through by their weights.
 type Homogeneous = Spline<Weighted<Point>>;
+
+/// A face a guided loft's curvature end continues, placed: one that does
+/// not curve across the section, so the skin's second derivative across
+/// it has no part along the face's normal.
+#[derive(Clone, Copy)]
+pub(super) enum Curving {
+    /// A plane.
+    Flat(Plane),
+    /// A cylinder (no apex) or a cone, its axis and apex, met along one
+    /// circle about the axis and left along the axis or the rulings.
+    Axial { axis: Axis, apex: Option<Point> },
+}
 
 /// One Gordon patch: its surface, with the knots and homogeneous net it
 /// was built from, rows across the sections.
@@ -127,10 +143,10 @@ pub(super) trait EndConditions {
     /// tangent end's is.
     fn guarded(&self) -> bool;
 
-    /// The plane the first (`first`) or last section's condition holds the
-    /// skin's second derivative across that section in, placed; `None`
-    /// where the end holds no curvature.
-    fn flat(&self, first: bool) -> Option<Plane>;
+    /// The face whose curvature the first (`first`) or last section's
+    /// condition holds across that section, placed; `None` where the end
+    /// holds no curvature.
+    fn curving(&self, first: bool) -> Option<Curving>;
 
     /// Refuse by name the patch on the sections' edge `e` where it runs
     /// backwards along the sections against `free`, the same patch built
@@ -701,13 +717,13 @@ fn gordon(
             }
         }
     }
-    // The plane each conditioned end holds the skin's second derivative
-    // across in, where it holds a face's curvature.
-    let mut planes: [Option<Plane>; 2] = [None, None];
+    // The face whose curvature each conditioned end holds, where it holds
+    // one.
+    let mut curvings: [Option<Curving>; 2] = [None, None];
     if let Some((conditions, _)) = ends {
-        for ((slot, slope), first) in planes.iter_mut().zip(&slopes).zip([true, false]) {
+        for ((slot, slope), first) in curvings.iter_mut().zip(&slopes).zip([true, false]) {
             if slope.is_some() {
-                *slot = conditions.flat(first);
+                *slot = conditions.curving(first);
             }
         }
     }
@@ -725,7 +741,7 @@ fn gordon(
         v_at,
         slopes[0].is_some(),
         slopes[1].is_some(),
-        [planes[0].is_some(), planes[1].is_some()],
+        [curvings[0].is_some(), curvings[1].is_some()],
         tol,
     )?;
     let curves: Vec<Homogeneous> = edges
@@ -767,6 +783,7 @@ fn gordon(
 
     // Each guide's own homogeneous slope at each conditioned end, and the
     // condition's slope along that end's edge, homogeneous.
+    let names_at: Vec<(usize, f64)> = names.iter().copied().zip(u_at.iter().copied()).collect();
     let mut guide_slopes: Vec<[Weighted<Point>; 2]> =
         vec![[Weighted::<Point>::zero(); 2]; weighted.len()];
     let mut end_slopes: [Option<Homogeneous>; 2] = [None, None];
@@ -779,7 +796,6 @@ fn gordon(
             slope[i] = end_derivative(guide, first);
         }
         let k = if first { 0 } else { n - 1 };
-        let names_at: Vec<(usize, f64)> = names.iter().copied().zip(u_at.iter().copied()).collect();
         let (slope, reach) = end_slope(
             conditions_lean(ends, first, tol),
             &curves[k],
@@ -797,40 +813,29 @@ fn gordon(
 
     // Each guide's own homogeneous second derivative at each curvature
     // end, and the row that end's second derivative carries along its
-    // edge: the guides' own with their parts off the plane taken out,
-    // blended between them.
+    // edge: the guides' own with their parts along the face's normal taken
+    // out, blended between them.
     let mut guide_seconds: Vec<[Weighted<Point>; 2]> =
         vec![[Weighted::<Point>::zero(); 2]; weighted.len()];
     let mut end_seconds: [Option<Homogeneous>; 2] = [None, None];
     let mut bows: [Option<Vec<f64>>; 2] = [None, None];
     for (i, first) in [(0usize, true), (1, false)] {
-        let (Some(plane), Some(carrier)) = (planes[i], &v_seconds[i]) else {
+        let (Some(curving), Some(carrier)) = (curvings[i], &v_seconds[i]) else {
             continue;
         };
+        let k = if first { 0 } else { n - 1 };
         let (row, bow) = end_bend(
-            plane,
+            curving,
+            &curves[k],
             &weighted,
-            &names,
+            &names_at,
+            (&u_knots, &u_cardinals),
             carrier,
             &mut guide_seconds,
-            i,
-            first,
+            (i, first),
             tol,
         )?;
-        let width = u_cardinals[0].len();
-        end_seconds[i] = Some((
-            u_knots.clone(),
-            (0..width)
-                .map(|l| {
-                    u_cardinals
-                        .iter()
-                        .zip(&row)
-                        .fold(Weighted::<Point>::zero(), |acc, (f, q)| {
-                            acc.add(q.scale(f[l]))
-                        })
-                })
-                .collect(),
-        ));
+        end_seconds[i] = Some(row);
         bows[i] = Some(bow);
     }
 
@@ -1085,45 +1090,107 @@ fn end_derivative(spline: &Homogeneous, first: bool) -> Weighted<Point> {
     }
 }
 
-/// The second derivatives a curvature end on `plane` sets at the crossings
-/// of `guides` (named `names`), homogeneous: each guide's own, which is
-/// written to `own[j][slot]`, less its part off the plane, the plane's
-/// equation `n . A - c w` read on it (`n` the unit normal, `c` the
-/// plane's offset) taken off along `n`, so the equation reads naught on
-/// what is left. With them, each guide's bow: that part's size, which on
-/// the guide's column moves the skin off the guide by it times `carrier`,
-/// the function that carries the row, over the column's weight.
+/// The row a curvature end on the face `curving` sets along `edge`, its
+/// section's edge, homogeneous: the skin's second derivative across the
+/// section at every point of it. Each guide's own second derivative at its
+/// crossing (`crossings`, each guide's name and parameter along the edge)
+/// is written to `own[j][slot]`, and the row is the guides' own with their
+/// parts along the face's normal taken out, blended between them by
+/// `along`, the functions that interpolate across the guides. With it,
+/// each guide's bow: the size of the part taken out, which on the guide's
+/// column moves the skin off the guide by it times `carrier`, the function
+/// that carries the row, over the column's weight.
+///
+/// On a plane the part taken out is the plane's equation `n . A - c w`
+/// read on the guide's second derivative (`n` the unit normal, `c` the
+/// plane's offset), taken off along `n`; the equation, linear in
+/// homogeneous points, reads naught on every blend of what is left.
+///
+/// On a cylinder or a cone met along a circle about its axis the face's
+/// tangent plane turns along the section, so the row is built from fields
+/// linear in the edge's homogeneous points `(A, W)`: `e1 = a x (A - W o)`
+/// along the circle (`a` the axis's unit direction, `o` a point on it),
+/// and `e2` across it, `a` on a cylinder and `A - W k` on a cone (`k` its
+/// apex), both with no weight. The row is `alpha (A, W) + s e1 + tau e2`,
+/// `alpha`, `s` and `tau` scalar splines blended between the guides. At a
+/// point `x = A / W` of the section `A'' - x W''` is then `s e1 + tau e2`,
+/// in the face's tangent plane, and with the slope across in it already,
+/// the skin's second derivative across, `(A'' - 2 x' W' - x W'') / W`, has
+/// no part along the face's normal: the skin's normal curvature across is
+/// the face's, naught, at every point of the section, between the guides
+/// as on them. At guide `j`, its homogeneous second derivative `(q, m)` and
+/// the edge's point there `(A, W)`, `alpha = m / W` matches the weight's,
+/// and `s`, `tau` are `r = q - alpha A` read along `e1` and `e2`, which
+/// are square to each other; the part taken out is the rest of `r`, along
+/// the normal.
 ///
 /// Refused by name where the part taken out would move the skin off the
-/// guide by more than a confusion: the guide's height off the plane is
-/// `h = n . x - c`, naught at the crossing, so the part is
-/// `(w h)'' = w h'' + 2 w' h'`, the guide's own second derivative off the
-/// plane (as a point's, not homogeneous) times its weight, and its slope's
-/// lean off the plane, which [`end_slope`] lets through, times twice the
-/// weight's rate. It moves the skin by at most its size times `carrier`'s
-/// largest coefficient over the guide's least weight. The check is scaled
-/// to the confusion, the distance below which the kernel takes two points
-/// as one, so it is free of the guide's pace across the sections; it reads
-/// the guide at its crossing only and proves nothing of the guide past it,
-/// which [`follow`] reads on the finished net.
+/// guide by more than a confusion. With `n` the face's unit normal at the
+/// crossing, the guide's height `h = n . (x - x0)` off the face's tangent
+/// plane there, and `w` its weight, the part is `(w h)'' = w h'' + 2 w' h'`
+/// (and on a plane the guide's distance off it times `m`, on a cylinder or
+/// cone the distance between the guide's crossing and the edge times
+/// `alpha`, both within rounding of naught): the guide's own second
+/// derivative off the tangent plane (as a point's, not homogeneous) times
+/// its weight, and its slope's lean off it, which [`end_slope`] lets
+/// through, times twice the weight's rate. It moves the skin by at most its
+/// size times `carrier`'s largest coefficient over the guide's least
+/// weight. The check is scaled to the confusion, the distance below which
+/// the kernel takes two points as one, so it is free of the guide's pace
+/// across the sections; it reads the guide at its crossing only and proves
+/// nothing of the guide past it, which [`follow`] reads on the finished
+/// net.
 #[allow(clippy::too_many_arguments, reason = "one end of one patch")]
+#[allow(clippy::too_many_lines, reason = "one row, both kinds of face")]
 fn end_bend(
-    plane: Plane,
+    curving: Curving,
+    edge: &Homogeneous,
     guides: &[Homogeneous],
-    names: &[usize],
+    crossings: &[(usize, f64)],
+    along: (&KnotVector, &[Vec<f64>]),
     carrier: &[f64],
     own: &mut [[Weighted<Point>; 2]],
-    slot: usize,
-    first: bool,
+    (slot, first): (usize, bool),
     tol: Tolerances,
-) -> OgeomResult<(Vec<Weighted<Point>>, Vec<f64>)> {
+) -> OgeomResult<(Homogeneous, Vec<f64>)> {
     let which = if first { "first" } else { "last" };
-    let n = plane.normal().vector();
-    let c = n.dot(plane.origin() - Point::ORIGIN);
     let largest = carrier.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let mut row = Vec::with_capacity(guides.len());
+    let vector = |v: Vector| Weighted {
+        scaled: Point::ORIGIN + v,
+        weight: 0.0,
+    };
+    // The face's tangent plane along the edge: a plane's own, or on a
+    // cylinder or a cone the fields along the circle and across it.
+    let fields: Result<Plane, (Homogeneous, Homogeneous, bool)> = match curving {
+        Curving::Flat(plane) => Ok(plane),
+        Curving::Axial { axis, apex } => {
+            let a = axis.direction.vector();
+            let o = axis.location - Point::ORIGIN;
+            let round: Vec<Weighted<Point>> = edge
+                .1
+                .iter()
+                .map(|p| vector(a.cross((p.scaled - Point::ORIGIN) - o * p.weight)))
+                .collect();
+            let out: Vec<Weighted<Point>> = edge
+                .1
+                .iter()
+                .map(|p| {
+                    vector(apex.map_or(a, |k| {
+                        (p.scaled - Point::ORIGIN) - (k - Point::ORIGIN) * p.weight
+                    }))
+                })
+                .collect();
+            Err((
+                (edge.0.clone(), round),
+                (edge.0.clone(), out),
+                apex.is_some(),
+            ))
+        }
+    };
+    let mut kept = Vec::with_capacity(guides.len());
+    let mut shares: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut bows = Vec::with_capacity(guides.len());
-    for ((guide, &name), own) in guides.iter().zip(names).zip(own.iter_mut()) {
+    for ((guide, &(name, u)), own) in guides.iter().zip(crossings).zip(own.iter_mut()) {
         let control = &guide.1;
         let point = if first {
             control[0]
@@ -1133,21 +1200,67 @@ fn end_bend(
         let slope = end_derivative(guide, first);
         let second = end_second(guide, first);
         own[slot] = second;
+        let q = second.scaled - Point::ORIGIN;
+        // The face's unit normal at the crossing and the part of the
+        // guide's second derivative taken out along it.
+        let (n, taken) = match &fields {
+            Ok(plane) => {
+                let n = plane.normal().vector();
+                let c = n.dot(plane.origin() - Point::ORIGIN);
+                let part = n.dot(q) - c * second.weight;
+                kept.push(Weighted {
+                    scaled: second.scaled - n * part,
+                    weight: second.weight,
+                });
+                (n, n * part)
+            }
+            Err((round, out, cone)) => {
+                let on = bspline::evaluate(&edge.0, &edge.1, u, tol)?;
+                let e1 = bspline::evaluate(&round.0, &round.1, u, tol)?.scaled - Point::ORIGIN;
+                let e2 = bspline::evaluate(&out.0, &out.1, u, tol)?.scaled - Point::ORIGIN;
+                // `e1` is `W` times the point's distance from the axis
+                // long, and on a cone `e2` is `W` times its distance from
+                // the apex; the two are square to each other, so where
+                // both distances are a confusion or more their cross
+                // product is the product of their lengths, to rounding,
+                // and gives the face's normal. Nearer, the kernel cannot
+                // tell the point from the axis or the apex, where the face
+                // has no tangent plane.
+                let w = on.weight;
+                let apart = |v: Vector| w > 0.0 && v.magnitude() / w >= tol.confusion();
+                if !apart(e1) || (*cone && !apart(e2)) {
+                    ogeom_bail!(
+                        Construction,
+                        "the {which} section meets its face's axis or apex where guide {name} \
+                         crosses it, where the face has no tangent plane to hold the skin's \
+                         curvature in"
+                    );
+                }
+                let alpha = second.weight / on.weight;
+                let r = q - (on.scaled - Point::ORIGIN) * alpha;
+                let s = r.dot(e1) / e1.dot(e1);
+                let tau = r.dot(e2) / e2.dot(e2);
+                shares[0].push(alpha);
+                shares[1].push(s);
+                shares[2].push(tau);
+                let normal = e1.cross(e2);
+                (normal / normal.magnitude(), r - e1 * s - e2 * tau)
+            }
+        };
         // The guide as a point's curve: its place, slope and second
         // derivative out of the homogeneous ones.
         let w = point.weight;
         let x = (point.scaled - Point::ORIGIN) / w;
         let x1 = ((slope.scaled - Point::ORIGIN) - x * slope.weight) / w;
-        let x2 =
-            ((second.scaled - Point::ORIGIN) - x1 * (2.0 * slope.weight) - x * second.weight) / w;
+        let x2 = (q - x1 * (2.0 * slope.weight) - x * second.weight) / w;
         let lift = n.dot(x2);
         let lean = n.dot(x1);
-        let part = n.dot(second.scaled - Point::ORIGIN) - c * second.weight;
+        let part = taken.magnitude();
         let low = control.iter().fold(f64::INFINITY, |m, p| m.min(p.weight));
         let stray = if part == 0.0 {
             0.0
         } else if low > 0.0 {
-            part.abs() * largest / low
+            part * largest / low
         } else {
             f64::INFINITY
         };
@@ -1160,21 +1273,52 @@ fn end_bend(
             ogeom_bail!(
                 Construction,
                 "guide {name} does not leave the {which} section curving within the face's \
-                 plane: its second derivative there, {x2:?}, has {lift:.3e} along the plane's \
-                 normal and its slope {lean:.3e}, at weight {w:.3e} changing at {rate:.3e}, \
-                 which would hold the skin up to {held} off the guide, more than a \
-                 confusion; through guides a curvature end on a plane needs each guide to \
-                 leave it curving within the plane",
+                 tangent plane: its second derivative there, {x2:?}, has {lift:.3e} along the \
+                 face's normal and its slope {lean:.3e}, at weight {w:.3e} changing at \
+                 {rate:.3e}, which would hold the skin up to {held} off the guide, more than a \
+                 confusion; through guides a curvature end needs each guide to leave the \
+                 section curving within the face's tangent plane",
                 rate = slope.weight
             );
         }
-        row.push(Weighted {
-            scaled: second.scaled - n * part,
-            weight: second.weight,
-        });
-        bows.push(part.abs());
+        bows.push(part);
     }
-    Ok((row, bows))
+    let Err((round, out, _)) = fields else {
+        return Ok((blended(along, &kept), bows));
+    };
+    let [alpha, s, tau] = shares;
+    let terms = [
+        product(&blended(along, &alpha), edge, tol)?,
+        product(&blended(along, &s), &round, tol)?,
+        product(&blended(along, &tau), &out, tol)?,
+    ];
+    let spaces: Vec<&KnotVector> = terms.iter().map(|t| &t.0).collect();
+    let (degree, inner) = common_space(&spaces);
+    let (knots, mut row) = into_space(&terms[0], degree, &inner, tol)?;
+    for term in &terms[1..] {
+        let (_, control) = into_space(term, degree, &inner, tol)?;
+        for (total, c) in row.iter_mut().zip(&control) {
+            *total = total.add(*c);
+        }
+    }
+    Ok(((knots, row), bows))
+}
+
+/// The spline that takes `values` at the guides' crossings, blended
+/// between them by `along`, the functions that interpolate across them.
+fn blended<P: Blend>((knots, functions): (&KnotVector, &[Vec<f64>]), values: &[P]) -> Spline<P> {
+    let width = functions[0].len();
+    (
+        knots.clone(),
+        (0..width)
+            .map(|l| {
+                functions
+                    .iter()
+                    .zip(values)
+                    .fold(P::zero(), |acc, (f, v)| acc.add(v.scale(f[l])))
+            })
+            .collect(),
+    )
 }
 
 /// The homogeneous slope a conditioned end sets along `curve`, its edge:
@@ -1252,17 +1396,7 @@ fn end_slope(
         weights.push(slope.weight / on.weight);
         reach.push(point.weight * off / dd.sqrt());
     }
-    let (knots, functions) = along;
-    let blended = |values: &[f64]| -> Spline<f64> {
-        let width = functions[0].len();
-        (
-            knots.clone(),
-            (0..width)
-                .map(|l| functions.iter().zip(values).map(|(f, v)| f[l] * v).sum())
-                .collect(),
-        )
-    };
-    let speed = blended(&speeds);
+    let speed = blended(along, &speeds);
     if !forward(&speed, tol)? {
         ogeom_bail!(
             Construction,
@@ -1272,7 +1406,7 @@ fn end_slope(
         );
     }
     let leaning = product(&speed, &direction, tol)?;
-    let weighing = product(&blended(&weights), curve, tol)?;
+    let weighing = product(&blended(along, &weights), curve, tol)?;
     let (degree, inner) = common_space(&[&leaning.0, &weighing.0]);
     let a = into_space(&leaning, degree, &inner, tol)?;
     let b = into_space(&weighing, degree, &inner, tol)?;
