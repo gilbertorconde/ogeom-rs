@@ -129,6 +129,7 @@ mod pipe_laws;
 mod pipe_placed;
 mod pipe_rings;
 mod pipe_shell_exact;
+mod probe_cache;
 mod project_plane;
 mod refine_exact;
 mod remodel;
