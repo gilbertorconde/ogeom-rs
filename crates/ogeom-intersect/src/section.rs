@@ -33,6 +33,7 @@ use crate::contact::trace_tangential;
 use crate::march::{Marching, TANGENTIAL_SINE, branches_from_touches, leaves_at_an_angle};
 use crate::surface::{Meeting, surface_surface};
 
+mod apart;
 mod coincide;
 mod drums;
 mod exact;
@@ -254,10 +255,28 @@ fn sectioned(
                 SurfaceIntersection::Along(sections)
             })
         }
-        // No closed form for this pair. Coincidence is measured first: the
-        // marcher seeds on sign changes, and a pair that never separates
-        // has none, so what it would trace over a coincident pair is noise
-        // under a section's name, and costs seconds to produce.
+        // No closed form for this pair. A pair the control net holds far
+        // apart is apart: the marcher only starts where the surfaces cross
+        // or come within the confusion distance of each other, and a pair
+        // more than sixteen times the largest of its chord, the asked
+        // tolerance and the confusion distance apart everywhere gives it
+        // no such start ([`apart::proved_apart`]).
+        Err(_)
+            if apart::proved_apart(
+                a,
+                b,
+                16.0 * options
+                    .tolerance
+                    .max(options.marching.chord)
+                    .max(tol.confusion()),
+            ) =>
+        {
+            Ok(SurfaceIntersection::Apart)
+        }
+        // Coincidence is measured next: the marcher seeds on sign changes,
+        // and a pair that never separates has none, so what it would trace
+        // over a coincident pair is noise under a section's name, and costs
+        // seconds to produce.
         Err(_) if surfaces_coincide(a, b, options.tolerance, tol) => Ok(SurfaceIntersection::Same),
         // Otherwise the marcher, unless the pair is two drums all but
         // parallel.

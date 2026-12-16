@@ -1,0 +1,3 @@
+- **Changed: surface pairs the control net holds apart are not marched** (#1829).
+  - Surface intersection takes two spline patches as apart, without marching them, where no span's control-point box comes near a span box of the other; and a spline patch and a drum, where each span's control points lie wholly inside or wholly outside the drum. Each span lies in the hull of its control points, so this holds exactly. The margin is sixteen times the largest of the marcher's chord, the asked tolerance and the confusion distance.
+  - `make_thread` gets faster: on a 55 degree form with a rounded root, a sharp crest and a rounded crest each cut most of the time they spent marching groove walls against the clip's drums and the teeth against the grooves.
