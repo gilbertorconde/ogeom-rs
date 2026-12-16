@@ -2918,13 +2918,16 @@ point, at the guides' own speeds blended between them (shown positive \
 from the blend's coefficients, refined), while the sections stay exact \
 and the guides are followed. A guide not leaving along the condition (the \
 mitre at a corner) and a magnitude other than one are refused by name. \
-A curvature end through guides is built on a plane: the interpolation \
-takes a second derivative row too, each guide's homogeneous second \
-derivative less its part off the plane, blended between the guides, so \
-the skin's normal curvature across the section is zero at every point of \
-it. Curvature through guides on another face, and a guide whose part off \
-the plane would move the skin more than a confusion off it, are refused \
-by name. \
+A curvature end through guides is built on a plane, and on a cylinder \
+or cone met along one circle about its axis: the interpolation takes a \
+second derivative row too, each guide's homogeneous second derivative \
+less its part along the face's normal, blended between the guides (on a \
+cylinder or cone as scalars times the section's homogeneous point and \
+two fields in the tangent plane, linear in it), so the skin's normal \
+curvature across the section is zero at every point of it. Curvature \
+through guides on a sphere or torus, which curves across the section, \
+and a guide whose part along the normal would move the skin more than a \
+confusion off it, are refused by name. \
 `make_sweep_surface_with_contacts` takes the same conditions at a sweep \
 surface's ends, the magnitude the run-in's length as a fraction of the \
 spine's: the skin leaves the end section along the condition's slope and \

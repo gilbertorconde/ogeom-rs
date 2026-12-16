@@ -1,4 +1,4 @@
 - **Added: a guided loft end can continue a plane's curvature (G2) (#1741)**.
   - `make_guided_loft_surface_with_contacts` and `make_guided_loft_solid_with_contacts` take `LoftContact::Curvature` on a plane face: the skin leaves the section tangent to the plane, as a tangent end does, and its second derivative across the section has no part along the plane's normal at every point of it, between the guides as on them.
   - The skin contains its guides, so each guide must leave the section curving within the plane. The guides' second derivatives there, blended between them, set the skin's.
-  - Refused by name: curvature through guides on a face that is not a plane, and a guide whose second derivative at the end, with its slope's lean on a rational guide, leaves the plane by more than would move the skin a confusion off it.
+  - Refused by name: a guide whose second derivative at the end, with its slope's lean on a rational guide, leaves the plane by more than would move the skin a confusion off it.

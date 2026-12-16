@@ -6,5 +6,5 @@
     - a guide that leaves off the condition (to the angular tolerance, or to a microradian at a tangent end);
     - a guide that leaves backwards;
     - a magnitude other than one (the guides set the speed);
-    - curvature through guides on a face other than a plane;
+    - curvature through guides on a sphere or a torus;
     - guide speeds so far apart that the blended speed cannot be shown to stay above a millionth of its largest.
