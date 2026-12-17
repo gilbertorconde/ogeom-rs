@@ -1366,9 +1366,17 @@ fn gordon(
             rail_turns_not(rail.face, i == 0, *name, &surface, &v_space, &rows, tol)?;
         }
     }
+    // Each edge restated in the patch's space along the sections, the same
+    // curve, so the sections handed on share one degree and one knot
+    // vector with each other and with the patch's rows, as the unguided
+    // loft's do.
+    let u_space = c[0].0.clone();
+    for (edge, (knots, control)) in edges.iter_mut().zip(c) {
+        edge.curve = BSplineCurve::rational(knots, control)?;
+    }
     Ok(Patch {
         surface,
-        u: c[0].0.clone(),
+        u: u_space,
         v: v_space,
         net: rows,
     })

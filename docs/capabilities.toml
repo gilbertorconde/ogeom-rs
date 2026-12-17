@@ -2987,7 +2987,9 @@ guided Gordon sheet, capped by the end sections' planes, holding every \
 section exactly and every guide to ten confusions. Guided sections of \
 several edges share one edge count and a guide runs through every corner \
 where two edges meet; each edge's wall is the Gordon patch between the \
-guides through its two corners. \
+guides through its two corners. Guided sections may differ in degree, \
+control point count and rationality: each is raised and refined into the \
+patch's one space, exactly. \
 The skinned \
 loft holds its sections exactly where they are exact: through two sections \
 it is the ruled loft; through more with matching corners, one strip per \
@@ -3015,6 +3017,7 @@ tests = [
     "crates/ogeom/tests/facade/loft_ends.rs",
     "crates/ogeom/tests/facade/loft_curvature.rs",
     "crates/ogeom/tests/facade/guided_loft_ends.rs",
+    "crates/ogeom/tests/facade/guided_loft_mixed_sections.rs",
     "crates/ogeom/tests/facade/guided_loft_rails.rs",
     "crates/ogeom/tests/facade/sweep_ends.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
