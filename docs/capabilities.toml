@@ -2952,8 +2952,10 @@ proved to stay on one side of the rail by the Bernstein coefficients \
 of a determinant along it, rounding bounded. Refused by name: an \
 interior guide, closed sections, a rail with an end condition, a torus \
 or free-form face, curvature on a sphere, a section crossing square to \
-the face or into its material, and sections crossing off the tangent \
-plane by more than would move the skin a confusion. \
+the face, along the rail or into its material, and sections crossing off \
+the tangent plane by more than would move the skin a confusion. The \
+guide may run part of the face's bordering edges or all of them, its \
+ends at the face's corners. \
 `make_sweep_surface_with_contacts` takes the same conditions at a sweep \
 surface's ends, the magnitude the run-in's length as a fraction of the \
 spine's: the skin leaves the end section along the condition's slope and \

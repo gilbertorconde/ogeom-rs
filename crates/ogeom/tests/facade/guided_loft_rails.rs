@@ -1189,3 +1189,98 @@ fn sections_square_to_the_face_or_crossing_on_a_cones_apex_are_refused_by_name()
         "{message}"
     );
 }
+
+/// A loft leaving the `y = 0` face of a box over `x` in `[-10, 0]` and
+/// `z` in `[0, 10]`, its material toward `-x` from its edge on `x = 0`:
+/// quartic sections at heights `z0` and `z1` leaving `(x, 0, z)` along
+/// `+x` and level, straight guides joining their first points and their
+/// last, `rail` of the face held on the first guide. Returns the skin and
+/// the curves of the sections and guides, or the refusal.
+#[allow(clippy::type_complexity)]
+fn off_a_box_side(
+    x: f64,
+    (z0, z1): (f64, f64),
+    rail: impl Fn(&Shape) -> RailContact,
+) -> Result<(BSplineSurface, Vec<BSplineCurve>), String> {
+    let mut model = Model::new();
+    let block = make_box(
+        &mut model,
+        at(Point::new(-10.0, -1.0, 0.0)),
+        (10.0, 1.0, 10.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let side = plane_face(&model, &block, Point::ORIGIN, Vector::Y);
+    let section = |z: f64| {
+        [
+            Point::new(x, 0.0, z),
+            Point::new(x + 3.0, 0.0, z),
+            Point::new(x + 6.0, 0.0, z),
+            Point::new(x + 10.0, 7.0, z),
+            Point::new(x + 10.0, 10.0, z),
+        ]
+    };
+    let (first, last) = (section(z0), section(z1));
+    let (s0, e0) = bezier(&mut model, &first);
+    let (s1, e1) = bezier(&mut model, &last);
+    let (g0, r0) = bezier(&mut model, &[first[0], last[0]]);
+    let (g1, r1) = bezier(&mut model, &[first[4], last[4]]);
+    let condition = rail(&side);
+    let sheet = make_guided_loft_surface_with_rails(
+        &mut model,
+        &[e0, e1],
+        &[r0, r1],
+        &FREE,
+        &FREE,
+        [&condition, &NONE],
+        T,
+    )
+    .map_err(|e| e.to_string())?
+    .shape;
+    let skins = walls(&model, &sheet);
+    assert_eq!(skins.len(), 1);
+    Ok((skins[0].clone(), vec![s0, s1, g0, g1]))
+}
+
+#[test]
+fn a_guide_running_a_faces_whole_edge_corner_to_corner_holds_the_skin_tangent() {
+    let (skin, curves) = off_a_box_side(0.0, (0.0, 10.0), tangent).unwrap();
+    follows(&skin, &curves);
+    let reads = along(&skin, false);
+    // The rail's ends are the face's corners.
+    assert!(reads[0].p.distance(Point::ORIGIN) <= 1e-9);
+    assert!(reads[96].p.distance(Point::new(0.0, 0.0, 10.0)) <= 1e-9);
+    let lean = worst_lean(&reads, |_| Vector::Y);
+    assert!(lean <= 1e-9, "{lean:.3e}");
+    assert!(reads.iter().all(|r| r.su.x > 0.0), "away from the material");
+}
+
+#[test]
+fn a_guide_running_a_faces_whole_edge_holds_the_curvature_across_naught() {
+    let (skin, curves) = off_a_box_side(0.0, (0.0, 10.0), curvature).unwrap();
+    follows(&skin, &curves);
+    let reads = along(&skin, false);
+    assert!(worst_lean(&reads, |_| Vector::Y) <= 1e-9);
+    let bend = reads.iter().map(|r| r.bend.abs()).fold(0.0, f64::max);
+    assert!(bend <= 1e-9, "{bend:.3e}");
+}
+
+#[test]
+fn guides_past_a_faces_corner_or_inside_it_are_refused_and_part_of_its_edge_builds() {
+    let (skin, _) = off_a_box_side(0.0, (2.0, 8.0), tangent).unwrap();
+    let lean = worst_lean(&along(&skin, false), |_| Vector::Y);
+    assert!(lean <= 1e-9, "{lean:.3e}");
+    // Past the corner at `(0, 0, 10)`, off the face's boundary.
+    let message = off_a_box_side(0.0, (0.0, 12.0), tangent).expect_err("refused");
+    assert!(
+        message.contains("does not border all of the first guide's edge"),
+        "{message}"
+    );
+    // On `x = -5`, across the face's inside.
+    let message = off_a_box_side(-5.0, (0.0, 10.0), tangent).expect_err("refused");
+    assert!(
+        message.contains("does not border all of the first guide's edge"),
+        "{message}"
+    );
+}
