@@ -15,6 +15,10 @@ use super::*;
 /// sharp corners mitred: each line and arc leg swept exactly where that
 /// path sweeps it so, the rest held to `tolerance`.
 ///
+/// History as [`make_pipe`]'s: each spine edge generates the walls swept
+/// along it and their seams, each spine vertex the edges where its
+/// edges' walls meet, and the spine's end vertices the caps.
+///
 /// # Errors
 ///
 /// As [`make_pipe`], plus [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if
@@ -27,20 +31,33 @@ pub fn make_pipe_skinned(
     tolerance: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
+    let built = pipe_skinned_of_radius(model, spine, radius, tolerance, tol)?;
+    let placed = placed_path(model, spine, tol)?;
+    traced::traced_tube(model, built, &placed, spine, radius, tolerance, tol)
+}
+
+/// [`make_pipe_skinned`] with its records as the construction made them.
+fn pipe_skinned_of_radius(
+    model: &mut Model,
+    spine: &Shape,
+    radius: f64,
+    tolerance: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
     if !radius.is_finite() || radius <= tol.confusion() {
         ogeom_bail!(Construction, "a pipe of radius {radius} holds nothing");
     }
     // The spine is swept where it stands.
     let placed = placed_path(model, spine, tol)?;
     if placed != *spine {
-        let mut built = make_pipe_skinned(model, &placed, radius, tolerance, tol)?;
+        let mut built = pipe_skinned_of_radius(model, &placed, radius, tolerance, tol)?;
         built.history.generate(spine, built.shape.clone());
         return Ok(built);
     }
     if model.kind_of(spine)? == ShapeType::Wire {
         let edges = model.ordered_children_of(spine)?;
         if let [edge] = edges.as_slice() {
-            let mut built = make_pipe_skinned(model, edge, radius, tolerance, tol)?;
+            let mut built = pipe_skinned_of_radius(model, edge, radius, tolerance, tol)?;
             built.history.generate(spine, built.shape.clone());
             return Ok(built);
         }

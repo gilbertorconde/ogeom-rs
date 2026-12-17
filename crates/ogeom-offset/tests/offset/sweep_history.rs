@@ -2471,3 +2471,576 @@ fn a_multisection_pipe_tapering_through_a_curvature_jump_keeps_a_wall_per_edge()
         }
     }
 }
+
+/// The identities `shapes` name, as a provenance lists its inputs.
+fn ids(model: &Model, shapes: &[&Shape]) -> Vec<ogeom_core::EntityId> {
+    shapes.iter().filter_map(|s| model.identity_of(s)).collect()
+}
+
+/// The edges among `generated`.
+fn edges_in(model: &Model, generated: &[Shape]) -> Vec<Shape> {
+    generated
+        .iter()
+        .filter(|g| model.kind_of(g).unwrap() == ShapeType::Edge)
+        .cloned()
+        .collect()
+}
+
+/// Where `vertex` stands.
+fn point_of(model: &Model, vertex: &Shape) -> Point {
+    let raw = model
+        .node(vertex)
+        .unwrap()
+        .data()
+        .as_vertex()
+        .unwrap()
+        .point;
+    vertex.transform(model.datums()).unwrap().apply(raw)
+}
+
+/// The point halfway along `edge`'s range.
+fn edge_middle(model: &Model, edge: &Shape) -> Point {
+    use ogeom_geom::Curve3d as _;
+    let (curve, range) = ogeom_algo::placed_edge_curve(model, edge, T)
+        .unwrap()
+        .unwrap();
+    curve.point_at(f64::midpoint(range.0, range.1), T).unwrap()
+}
+
+/// The distance from `p` to the circle of `radius` about `centre` in the
+/// plane square to `axis`.
+fn to_circle(p: Point, centre: Point, axis: Vector, radius: f64) -> f64 {
+    let q = p - centre;
+    let h = q.dot(axis);
+    let rho = (q - axis * h).magnitude();
+    (rho - radius).hypot(h)
+}
+
+/// A spine up the z axis for 4, then round a quarter arc of radius 3
+/// about (3, 0, 4) to (3, 0, 7), tangent where the two meet: the wire, its
+/// line and arc, and its foot, joint and tip.
+fn line_then_arc(model: &mut Model) -> (Shape, [Shape; 2], [Shape; 3]) {
+    let foot = ogeom_algo::make_vertex(model, Point::ORIGIN).shape;
+    let joint = ogeom_algo::make_vertex(model, Point::new(0.0, 0.0, 4.0)).shape;
+    let tip = ogeom_algo::make_vertex(model, Point::new(3.0, 0.0, 7.0)).shape;
+    let line = {
+        use ogeom_geom::Curve3d as _;
+        let curve: ogeom_geom::Curve =
+            ogeom_geom::LineCurve::segment(Point::ORIGIN, Point::new(0.0, 0.0, 4.0), T)
+                .unwrap()
+                .into();
+        let range = curve.domain();
+        ogeom_algo::make_edge_between(model, curve, range, &foot, &joint, T)
+            .unwrap()
+            .shape
+    };
+    let frame =
+        ogeom_math::Frame::new(Point::new(3.0, 0.0, 4.0), Direction::Y, -Direction::X, T).unwrap();
+    let arc = ogeom_algo::make_edge_between(
+        model,
+        ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(frame, 3.0, T).unwrap()).into(),
+        (0.0, core::f64::consts::FRAC_PI_2),
+        &joint,
+        &tip,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let spine = ogeom_algo::make_wire(model, &[line.clone(), arc.clone()], T)
+        .unwrap()
+        .shape;
+    (spine, [line, arc], [foot, joint, tip])
+}
+
+#[test]
+fn a_pipe_of_a_radius_traces_each_wall_to_its_spine_edge() {
+    let mut model = Model::new();
+    let (spine, [line, arc], [foot, joint, tip]) = line_then_arc(&mut model);
+    let r = 0.5;
+    let built = ogeom_offset::make_pipe(&mut model, &spine, r, T).unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    let line_walls = faces_in(&model, built.history.generated(&line));
+    let arc_walls = faces_in(&model, built.history.generated(&arc));
+    // One cylinder about the line and one torus about the arc.
+    assert_eq!(
+        line_walls.len(),
+        1,
+        "the line generates {}",
+        line_walls.len()
+    );
+    assert_eq!(arc_walls.len(), 1, "the arc generates {}", arc_walls.len());
+    assert!(!line_walls[0].is_same(&arc_walls[0]));
+    let on_cylinder = |p: Point| to_segment(p, Point::ORIGIN, Point::new(0.0, 0.0, 4.0)) - r;
+    let on_torus = |p: Point| to_circle(p, Point::new(3.0, 0.0, 4.0), Vector::Y, 3.0) - r;
+    let worst = |walls: &[Shape], gap: &dyn Fn(Point) -> f64| {
+        walls
+            .iter()
+            .flat_map(|w| samples(&model, w))
+            .map(|p| gap(p).abs())
+            .fold(0.0, f64::max)
+    };
+    let (off_line, off_arc) = (
+        worst(&line_walls, &on_cylinder),
+        worst(&arc_walls, &on_torus),
+    );
+    eprintln!("pipe of a radius: walls within {off_line:e} and {off_arc:e} of their surfaces");
+    assert!(off_line < 1e-6 && off_arc < 1e-6);
+    for (walls, edge) in [(&line_walls, &line), (&arc_walls, &arc)] {
+        let (role, from) = role_of(&model, &walls[0]).unwrap();
+        assert_eq!(role, roles::SWEEP_SIDE);
+        assert_eq!(from, ids(&model, &[edge]));
+        // The seams along the wall: paths at the radius, named by the edge.
+        let seams = edges_in(&model, built.history.generated(edge));
+        assert!(!seams.is_empty(), "a spine edge generates no seam");
+        for seam in &seams {
+            let (role, from) = role_of(&model, seam).unwrap();
+            assert_eq!(role, roles::SWEEP_RAIL);
+            assert_eq!(from, ids(&model, &[edge]));
+            let p = edge_middle(&model, seam);
+            let gap = if edge.is_same(&line) {
+                on_cylinder(p)
+            } else {
+                on_torus(p)
+            };
+            assert!(gap.abs() < 1e-6, "a seam stands {gap} off its wall");
+        }
+    }
+    // The caps: square to the spine at its ends, named after the spine,
+    // each generated by the vertex it stands at.
+    let spine_id = ids(&model, &[&spine]);
+    let mut caps = Vec::new();
+    for (role, vertex, plane) in [
+        (
+            roles::SWEEP_BOTTOM,
+            &foot,
+            Plane::through(Point::ORIGIN, Direction::Z),
+        ),
+        (
+            roles::SWEEP_TOP,
+            &tip,
+            Plane::through(Point::new(3.0, 0.0, 7.0), Direction::X),
+        ),
+    ] {
+        let named: Vec<&Shape> = faces
+            .iter()
+            .filter(|f| role_of(&model, f).is_some_and(|(r, _)| r == role))
+            .collect();
+        assert_eq!(named.len(), 1, "{} faces carry {role:?}", named.len());
+        assert_eq!(role_of(&model, named[0]).unwrap().1, spine_id);
+        assert_eq!(
+            faces_in(&model, built.history.generated(vertex)),
+            vec![named[0].clone()]
+        );
+        let off = samples(&model, named[0])
+            .iter()
+            .map(|p| plane.distance_to(*p))
+            .fold(0.0, f64::max);
+        assert!(off < 1e-9, "a cap stands {off} off its plane");
+        caps.push(named[0].clone());
+    }
+    assert_eq!(faces.len(), 4);
+    // The joint: the circle the two walls meet on, in the plane z = 4.
+    let joints = edges_in(&model, built.history.generated(&joint));
+    assert!(!joints.is_empty(), "the joint vertex generates no edge");
+    for edge in &joints {
+        let p = edge_middle(&model, edge);
+        assert!((p.z - 4.0).abs() < 1e-9 && (p.x.hypot(p.y) - r).abs() < 1e-9);
+    }
+    // Control: no spine edge generates every face any longer.
+    for edge in [&line, &arc] {
+        let mine = faces_in(&model, built.history.generated(edge));
+        assert!(mine.len() < faces.len());
+        assert!(caps.iter().all(|c| !mine.iter().any(|m| m.is_same(c))));
+    }
+}
+
+#[test]
+fn a_skinned_pipe_of_a_radius_traces_its_walls_to_its_spine() {
+    // One cubic: every wall is the spine's, at the radius from it.
+    use ogeom_geom::Curve3d as _;
+    let mut model = Model::new();
+    let curve = ogeom_geom::Curve::BSpline(
+        ogeom_geom::BSplineCurve::new(
+            ogeom_math::KnotVector::new(vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 3).unwrap(),
+            vec![
+                Point::ORIGIN,
+                Point::new(0.0, 0.0, 4.0),
+                Point::new(4.0, 0.0, 4.0),
+                Point::new(4.0, 0.0, 8.0),
+            ],
+            T,
+        )
+        .unwrap(),
+    );
+    let range = curve.domain();
+    let spine = ogeom_algo::make_edge(&mut model, curve.clone(), range, T)
+        .unwrap()
+        .shape;
+    let (r, tolerance) = (0.3, 1e-3);
+    let built = ogeom_offset::make_pipe_skinned(&mut model, &spine, r, tolerance, T).unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    let walls = faces_in(&model, built.history.generated(&spine));
+    let caps: Vec<&Shape> = faces
+        .iter()
+        .filter(|f| {
+            role_of(&model, f)
+                .is_some_and(|(r, _)| r == roles::SWEEP_BOTTOM || r == roles::SWEEP_TOP)
+        })
+        .collect();
+    assert_eq!(caps.len(), 2);
+    let sides: Vec<&Shape> = faces
+        .iter()
+        .filter(|f| !caps.iter().any(|c| c.is_same(f)))
+        .collect();
+    assert!(!sides.is_empty());
+    let mut worst = 0.0_f64;
+    for side in &sides {
+        assert!(
+            walls.iter().any(|w| w.is_same(side)),
+            "a wall is not the spine's"
+        );
+        let (role, from) = role_of(&model, side).unwrap();
+        assert_eq!(role, roles::SWEEP_SIDE);
+        assert_eq!(from, ids(&model, &[&spine]));
+        for p in samples(&model, side) {
+            let d = ogeom_algo::project_on_curve(&curve, p, 32, T)
+                .unwrap()
+                .distance;
+            worst = worst.max((d - r).abs());
+        }
+    }
+    eprintln!("skinned pipe of a radius: walls within {worst:e} of the tube");
+    assert!(worst < tolerance * 2.0);
+    // The end vertices generate their caps, and the spine's own edge no
+    // cap.
+    let (a, b) = ogeom_algo::edge_vertices(&model, &spine).unwrap().unwrap();
+    for (vertex, role) in [(&a, roles::SWEEP_BOTTOM), (&b, roles::SWEEP_TOP)] {
+        let mine = faces_in(&model, built.history.generated(vertex));
+        assert_eq!(mine.len(), 1);
+        assert_eq!(role_of(&model, &mine[0]).unwrap().0, role);
+        assert!(!walls.iter().any(|w| w.is_same(&mine[0])));
+    }
+}
+
+#[test]
+fn a_two_rail_sweep_traces_each_wall_path_and_side_to_its_input() {
+    // Four edges from (0, 0, 0) to (2, 0, 0) in the plane z = 0, between
+    // rails running apart from the apex (1, 0, -10): each placed profile is
+    // the first scaled about the apex, so each edge sweeps the plane
+    // through the apex and itself, and each vertex the line through the
+    // apex and itself.
+    let mut model = Model::new();
+    let corners = [
+        Point::ORIGIN,
+        Point::new(0.0, 1.0, 0.0),
+        Point::new(1.0, 2.0, 0.0),
+        Point::new(2.0, 1.0, 0.0),
+        Point::new(2.0, 0.0, 0.0),
+    ];
+    let profile = path(&mut model, &corners);
+    let rail_a = path(&mut model, &[Point::ORIGIN, Point::new(-1.0, 0.0, 10.0)]);
+    let rail_b = path(
+        &mut model,
+        &[Point::new(2.0, 0.0, 0.0), Point::new(3.0, 0.0, 10.0)],
+    );
+    let built =
+        ogeom_offset::make_sweep_two_rails(&mut model, &profile, &rail_a, &rail_b, T).unwrap();
+    let apex = Point::new(1.0, 0.0, -10.0);
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 4);
+    let mut walls: Vec<Shape> = Vec::new();
+    for edge in explore_unique(&model, &profile, ShapeType::Edge).unwrap() {
+        let mine = faces_in(&model, built.history.generated(&edge));
+        assert_eq!(mine.len(), 1, "an edge generates {} faces", mine.len());
+        let (role, from) = role_of(&model, &mine[0]).unwrap();
+        assert_eq!(role, roles::SWEEP_SIDE);
+        assert_eq!(from, ids(&model, &[&edge]));
+        let (a, b) = ends_of(&model, &edge);
+        let n = (a - apex).cross(b - apex);
+        let n = n / n.magnitude();
+        let off = samples(&model, &mine[0])
+            .iter()
+            .map(|p| (*p - apex).dot(n).abs())
+            .fold(0.0, f64::max);
+        assert!(off < 1e-6, "a wall stands {off} off its edge's plane");
+        assert!(!walls.iter().any(|w| w.is_same(&mine[0])));
+        walls.push(mine[0].clone());
+    }
+    // Each vertex's path runs on the line through the apex and itself.
+    for vertex in explore_unique(&model, &profile, ShapeType::Vertex).unwrap() {
+        let at = point_of(&model, &vertex);
+        let paths = edges_in(&model, built.history.generated(&vertex));
+        assert!(!paths.is_empty(), "a profile vertex generates no path");
+        for edge in &paths {
+            let (role, from) = role_of(&model, edge).unwrap();
+            assert_eq!(role, roles::SWEEP_RAIL);
+            assert_eq!(from, ids(&model, &[&vertex]));
+            let p = edge_middle(&model, edge);
+            let d = (at - apex).cross(p - apex).magnitude() / (at - apex).magnitude();
+            assert!(d < 1e-6, "a path stands {d} off its line");
+        }
+        // The end vertices' paths are the rails' side edges.
+        for (rail, end) in [(&rail_a, corners[0]), (&rail_b, corners[4])] {
+            let sides = edges_in(&model, built.history.generated(rail));
+            if at.distance(end) < 1e-9 {
+                assert_eq!(sides.len(), paths.len());
+                assert!(paths.iter().all(|p| sides.iter().any(|s| s.is_same(p))));
+            }
+        }
+    }
+    // Control: no profile edge generates every face, and no rail a face.
+    for edge in explore_unique(&model, &profile, ShapeType::Edge).unwrap() {
+        assert!(faces_in(&model, built.history.generated(&edge)).len() < faces.len());
+    }
+    for rail in [&rail_a, &rail_b] {
+        assert!(faces_in(&model, built.history.generated(rail)).is_empty());
+    }
+}
+
+#[test]
+fn a_multisection_pipe_traces_each_tunnel_wall_and_path_to_its_hole() {
+    // A square of half-width 4 to 3 less a square hole of half-width 2 to
+    // 1, up the z axis from 0 to 20: each tunnel wall is the plane through
+    // its hole edge and that edge's image.
+    let mut model = Model::new();
+    let (x, y) = (Vector::new(1.0, 0.0, 0.0), Vector::new(0.0, 1.0, 0.0));
+    let section = |model: &mut Model, z: f64, outer: f64, inner: f64| -> Shape {
+        let centre = Point::new(0.0, 0.0, z);
+        let rings: Vec<Shape> = [outer, inner]
+            .iter()
+            .map(|&half| {
+                ogeom_algo::make_polygon(model, &square_corners(centre, x, y, half), true, T)
+                    .unwrap()
+                    .shape
+            })
+            .collect();
+        ogeom_algo::faces_from_planar_wires(model, Plane::through(centre, Direction::Z), &rings, T)
+            .unwrap()
+            .faces
+            .remove(0)
+    };
+    let a = section(&mut model, 0.0, 4.0, 2.0);
+    let b = section(&mut model, 20.0, 3.0, 1.0);
+    let spine = path(&mut model, &[Point::ORIGIN, Point::new(0.0, 0.0, 20.0)]);
+    let built =
+        ogeom_offset::make_pipe_sections(&mut model, &[a.clone(), b], &spine, false, 1e-3, T)
+            .unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 10);
+    let hole = model.ordered_children_of(&a).unwrap()[1].clone();
+    let outer = model.ordered_children_of(&a).unwrap()[0].clone();
+    let outer_walls: Vec<Shape> = explore_unique(&model, &outer, ShapeType::Edge)
+        .unwrap()
+        .iter()
+        .flat_map(|e| faces_in(&model, built.history.generated(e)))
+        .collect();
+    let mut tunnel: Vec<Shape> = Vec::new();
+    for edge in explore_unique(&model, &hole, ShapeType::Edge).unwrap() {
+        let mine = faces_in(&model, built.history.generated(&edge));
+        assert_eq!(mine.len(), 1, "a hole edge generates {} faces", mine.len());
+        let (role, from) = role_of(&model, &mine[0]).unwrap();
+        assert_eq!(role, roles::SWEEP_SIDE);
+        assert_eq!(from, ids(&model, &[&edge]));
+        // The wall through the edge, its half-width 2 shrinking to 1.
+        let (p, q) = ends_of(&model, &edge);
+        let m = p + (q - p) * 0.5;
+        let n = Vector::new(m.x, m.y, 0.0) / 2.0;
+        let off = samples(&model, &mine[0])
+            .iter()
+            .map(|s| (Vector::new(s.x, s.y, 0.0).dot(n) - (2.0 - s.z / 20.0)).abs())
+            .fold(0.0, f64::max);
+        assert!(off < 1e-3, "a tunnel wall stands {off} off its plane");
+        assert!(!tunnel.iter().any(|t| t.is_same(&mine[0])));
+        assert!(!outer_walls.iter().any(|w| w.is_same(&mine[0])));
+        // Its images on the two caps.
+        let images = edges_in(&model, built.history.generated(&edge));
+        for z in [0.0, 20.0] {
+            assert!(
+                images
+                    .iter()
+                    .any(|i| (edge_middle(&model, i).z - z).abs() < 1e-6),
+                "a hole edge has no image at z = {z}"
+            );
+        }
+        tunnel.push(mine[0].clone());
+    }
+    assert_eq!(tunnel.len(), 4);
+    // Each hole corner's path: the line from (±2, ±2, 0) to (±1, ±1, 20).
+    for vertex in explore_unique(&model, &hole, ShapeType::Vertex).unwrap() {
+        let at = point_of(&model, &vertex);
+        let paths = edges_in(&model, built.history.generated(&vertex));
+        assert!(!paths.is_empty(), "a hole corner generates no path");
+        for edge in &paths {
+            let (role, from) = role_of(&model, edge).unwrap();
+            assert_eq!(role, roles::SWEEP_RAIL);
+            assert_eq!(from, ids(&model, &[&vertex]));
+            let far = Point::new(at.x / 2.0, at.y / 2.0, 20.0);
+            let d = to_segment(edge_middle(&model, edge), at, far);
+            assert!(d < 1e-3, "a hole path stands {d} off its line");
+        }
+    }
+    // Control: a hole edge no longer generates every face.
+    for edge in explore_unique(&model, &hole, ShapeType::Edge).unwrap() {
+        assert_eq!(faces_in(&model, built.history.generated(&edge)).len(), 1);
+    }
+}
+
+#[test]
+fn an_aligned_skinned_loft_traces_its_wall_to_every_section_edge() {
+    // Two squares of side 2 a corner apart in their traversals, hinted to
+    // the same corner: the prism over [0, 2]² from z = 0 to 3, its wall
+    // one fitted face round the loop.
+    let square = |model: &mut Model, rotate: usize, z: f64| -> Shape {
+        let corners = [
+            Point::new(0.0, 0.0, z),
+            Point::new(2.0, 0.0, z),
+            Point::new(2.0, 2.0, z),
+            Point::new(0.0, 2.0, z),
+        ];
+        let rotated: Vec<Point> = (0..4).map(|i| corners[(i + rotate) % 4]).collect();
+        ogeom_algo::make_polygon(model, &rotated, true, T)
+            .unwrap()
+            .shape
+    };
+    let mut model = Model::new();
+    let bottom = square(&mut model, 0, 0.0);
+    let top = square(&mut model, 1, 3.0);
+    let hints = [Point::ORIGIN, Point::new(0.0, 0.0, 3.0)];
+    let tolerance = 5e-2;
+    let built = ogeom_offset::make_loft_skinned_aligned(
+        &mut model,
+        &[bottom.clone(), top.clone()],
+        &hints,
+        tolerance,
+        T,
+    )
+    .unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 3);
+    let mut caps = Vec::new();
+    for (role, section, z) in [
+        (roles::SWEEP_BOTTOM, &bottom, 0.0),
+        (roles::SWEEP_TOP, &top, 3.0),
+    ] {
+        let named: Vec<&Shape> = faces
+            .iter()
+            .filter(|f| role_of(&model, f).is_some_and(|(r, _)| r == role))
+            .collect();
+        assert_eq!(named.len(), 1, "{} faces carry {role:?}", named.len());
+        assert_eq!(
+            role_of(&model, named[0]).unwrap().1,
+            ids(&model, &[section])
+        );
+        let off = samples(&model, named[0])
+            .iter()
+            .map(|p| (p.z - z).abs())
+            .fold(0.0, f64::max);
+        assert!(off < 1e-6);
+        caps.push(named[0].clone());
+    }
+    let wall = faces
+        .iter()
+        .find(|f| !caps.iter().any(|c| c.is_same(f)))
+        .unwrap()
+        .clone();
+    // The wall on the prism's sides, within the skin's tolerance.
+    let off = samples(&model, &wall)
+        .iter()
+        .map(|p| ((p.x - 1.0).abs().max((p.y - 1.0).abs()) - 1.0).abs())
+        .fold(0.0, f64::max);
+    eprintln!("aligned loft: wall within {off:e} of the prism");
+    assert!(off < tolerance * 2.0, "the wall stands {off} off the prism");
+    let (role, from) = role_of(&model, &wall).unwrap();
+    assert_eq!(role, roles::SWEEP_SIDE);
+    let bottom_edges = explore_unique(&model, &bottom, ShapeType::Edge).unwrap();
+    assert_eq!(from.len(), bottom_edges.len());
+    for edge in &bottom_edges {
+        assert!(from.contains(&model.identity_of(edge).unwrap()));
+    }
+    for section in [&bottom, &top] {
+        for edge in explore_unique(&model, section, ShapeType::Edge).unwrap() {
+            // Control: an edge generates the wall, and no cap any longer.
+            assert_eq!(
+                faces_in(&model, built.history.generated(&edge)),
+                vec![wall.clone()]
+            );
+        }
+    }
+    // The wall's seam runs up from the hinted corner: that corner's path.
+    let corner = explore_unique(&model, &bottom, ShapeType::Vertex)
+        .unwrap()
+        .into_iter()
+        .find(|v| point_of(&model, v).distance(Point::ORIGIN) < 1e-9)
+        .unwrap();
+    let paths = edges_in(&model, built.history.generated(&corner));
+    assert_eq!(paths.len(), 1);
+    assert_eq!(role_of(&model, &paths[0]).unwrap().0, roles::SWEEP_RAIL);
+    let p = edge_middle(&model, &paths[0]);
+    assert!(
+        p.x.hypot(p.y) < tolerance * 2.0,
+        "the seam runs off the corner: {p:?}"
+    );
+}
+
+#[test]
+fn a_closed_skinned_loft_traces_its_face_to_every_section() {
+    // Sixteen unit circles stood square round a ring of radius 10: the one
+    // face lies on the torus they sample.
+    let mut model = Model::new();
+    let ring_r = 10.0;
+    let mut sections = Vec::new();
+    for i in 0..16 {
+        let angle = core::f64::consts::TAU / 16.0 * f64::from(i);
+        let centre = Point::new(ring_r * angle.cos(), ring_r * angle.sin(), 0.0);
+        let normal = Direction::new(Vector::new(-angle.sin(), angle.cos(), 0.0), T).unwrap();
+        let frame = ogeom_math::Frame::new(centre, normal, Direction::Z, T).unwrap();
+        let edge = ogeom_algo::make_edge(
+            &mut model,
+            ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(frame, 1.0, T).unwrap()).into(),
+            (0.0, core::f64::consts::TAU),
+            T,
+        )
+        .unwrap()
+        .shape;
+        sections.push(
+            ogeom_algo::make_wire(&mut model, std::slice::from_ref(&edge), T)
+                .unwrap()
+                .shape,
+        );
+    }
+    let tolerance = 2e-2;
+    let built =
+        ogeom_offset::make_loft_skinned_closed(&mut model, &sections, tolerance, T).unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 1);
+    let face = &faces[0];
+    let off = samples(&model, face)
+        .iter()
+        .map(|p| (to_circle(*p, Point::ORIGIN, Vector::Z, ring_r) - 1.0).abs())
+        .fold(0.0, f64::max);
+    eprintln!("closed loft: face within {off:e} of the torus");
+    assert!(off < 0.05, "the face stands {off} off the torus");
+    let (role, from) = role_of(&model, face).unwrap();
+    assert_eq!(role, roles::SWEEP_SIDE);
+    let first = explore_unique(&model, &sections[0], ShapeType::Edge).unwrap();
+    assert_eq!(from, ids(&model, &[&first[0]]));
+    for section in &sections {
+        for edge in explore_unique(&model, section, ShapeType::Edge).unwrap() {
+            assert_eq!(
+                faces_in(&model, built.history.generated(&edge)),
+                vec![face.clone()]
+            );
+        }
+    }
+    // No caps; the first circle's start runs the seam round the loop, and
+    // the seam on the first circle itself is no path.
+    let start = explore_unique(&model, &sections[0], ShapeType::Vertex).unwrap();
+    let paths = edges_in(&model, built.history.generated(&start[0]));
+    assert_eq!(paths.len(), 1);
+    assert_eq!(role_of(&model, &paths[0]).unwrap().0, roles::SWEEP_RAIL);
+    let p = edge_middle(&model, &paths[0]);
+    assert!(
+        p.distance(point_of(&model, &start[0])) > 5.0,
+        "the path does not run round the loop"
+    );
+}

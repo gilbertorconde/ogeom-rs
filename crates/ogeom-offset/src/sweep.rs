@@ -115,7 +115,15 @@ pub use skinned_loft::{make_loft_skinned, make_loft_skinned_aligned, make_loft_s
 /// on the planes halving their corners, and a corner between two lines or
 /// turning in the plane of the arcs beside it is the legs' union with
 /// their straight run-ons outside the turn, cut on the plane halving it.
-/// The history generates the solid from the spine.
+/// History: the circle is the builder's own and no input, so the spine
+/// names the result. Each spine edge generates the walls swept along it
+/// (every piece, a run-on past a corner included), which carry
+/// `SWEEP_SIDE` derived from it, and the seams running along them, which
+/// carry `SWEEP_RAIL` derived from it; each spine vertex where two edges
+/// meet generates the edges where the walls either side meet; the caps
+/// carry `SWEEP_BOTTOM` and `SWEEP_TOP` derived from the spine and are
+/// generated, rims included, by its first and last vertex. The spine also
+/// generates the whole solid.
 ///
 /// # Errors
 ///
@@ -131,20 +139,32 @@ pub fn make_pipe(
     radius: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
+    let built = pipe_of_radius(model, spine, radius, tol)?;
+    let placed = placed_path(model, spine, tol)?;
+    traced::traced_tube(model, built, &placed, spine, radius, tol.confusion(), tol)
+}
+
+/// [`make_pipe`] with its records as the construction made them.
+fn pipe_of_radius(
+    model: &mut Model,
+    spine: &Shape,
+    radius: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
     if !radius.is_finite() || radius <= tol.confusion() {
         ogeom_bail!(Construction, "a pipe of radius {radius} holds nothing");
     }
     // The spine is swept where it stands.
     let placed = placed_path(model, spine, tol)?;
     if placed != *spine {
-        let mut built = make_pipe(model, &placed, radius, tol)?;
+        let mut built = pipe_of_radius(model, &placed, radius, tol)?;
         built.history.generate(spine, built.shape.clone());
         return Ok(built);
     }
     if model.kind_of(spine)? == ShapeType::Wire {
         let edges = model.ordered_children_of(spine)?;
         if let [edge] = edges.as_slice() {
-            let mut built = make_pipe(model, edge, radius, tol)?;
+            let mut built = pipe_of_radius(model, edge, radius, tol)?;
             built.history.generate(spine, built.shape.clone());
             return Ok(built);
         }
