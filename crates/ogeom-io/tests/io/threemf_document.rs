@@ -462,7 +462,46 @@ fn a_modifier_is_dropped_and_an_open_mesh_is_kept_as_a_shell() {
     assert_eq!(names, ["closed", "open"]);
 }
 
-/// A part placed twice writes two objects, each meshed where its instance
+/// A part placed again as its own mirror image is meshed again rather
+/// than placed by a transform that mirrors it: a mirroring item would
+/// turn its triangles inside out. Both objects then wind outward.
+#[test]
+fn a_part_placed_mirrored_is_meshed_again_not_mirrored_by_its_item() {
+    use ogeom_math::{Direction, Transform};
+    let (mut document, _) = box_document();
+    let part = document.roots()[0];
+    let assembly = document.add_assembly("pair");
+    let mirror = Transform::plane_mirror(Point::new(-1.0, 0.0, 0.0), Direction::X);
+    for t in [Transform::IDENTITY, mirror] {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    check_core_rules(&bytes);
+    let text = model_text(&bytes);
+    assert_eq!(tags(&text, "object").len(), 2, "{text}");
+    assert!(
+        tags(&text, "item")
+            .iter()
+            .all(|i| attribute(i, "transform").is_none()),
+        "{text}"
+    );
+    for k in 0..2 {
+        let (vertices, triangles) = object_mesh(&text, k);
+        // Six times the signed volume the triangles enclose, by the
+        // divergence theorem: positive where they wind outward.
+        let six_volume: f64 = triangles
+            .iter()
+            .map(|(t, _)| {
+                let [a, b, c] = t.map(|i| vertices[i]);
+                a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x)
+                    + a.z * (b.x * c.y - b.y * c.x)
+            })
+            .sum();
+        assert!((six_volume - 36.0).abs() < 1e-6, "object {k}: {six_volume}");
+    }
+}
+
+/// A part placed twice in two colours writes two objects, each meshed where its instance
 /// places it and coloured as that instance shows it: the second instance's
 /// colour over the part's.
 #[test]
@@ -505,6 +544,159 @@ fn a_part_placed_twice_writes_two_objects_each_where_and_as_placed() {
         assert!(
             (lo - x).abs() < 1e-9 && (hi - x - 1.0).abs() < 1e-9,
             "object {k}: {lo}..{hi}"
+        );
+    }
+}
+
+/// The three placements of a part placed three times: moved along x,
+/// moved further, and turned a quarter about z and moved along y.
+fn three_placements() -> [ogeom_math::Transform; 3] {
+    use ogeom_math::{Axis, Direction, Transform, Vector};
+    let quarter = Transform::rotation(
+        Axis::new(Point::ORIGIN, Direction::Z),
+        std::f64::consts::FRAC_PI_2,
+    );
+    [
+        Transform::translation(Vector::new(5.0, 0.0, 0.0)),
+        Transform::translation(Vector::new(15.0, 0.0, 0.0)),
+        Transform::translation(Vector::new(0.0, 20.0, 0.0)) * quarter,
+    ]
+}
+
+/// The box `[0, 1] x [0, 2] x [0, 3]` carried by `t`, as the corners of
+/// its bounding box.
+fn placed_box(t: &ogeom_math::Transform) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    for k in 0..8 {
+        let corner = Point::new(
+            f64::from(k & 1),
+            2.0 * f64::from(k >> 1 & 1),
+            3.0 * f64::from(k >> 2 & 1),
+        );
+        let p = t.apply(corner);
+        for (axis, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[axis] = lo[axis].min(c);
+            hi[axis] = hi[axis].max(c);
+        }
+    }
+    (lo, hi)
+}
+
+/// The twelve numbers of an item's transform, a point carried as a row
+/// vector: the image of each axis, then the translation.
+fn item_transform(item: &str) -> [f64; 12] {
+    let numbers: Vec<f64> = attribute(item, "transform")
+        .map_or("1 0 0 0 1 0 0 0 1 0 0 0", |t| t)
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    numbers.try_into().unwrap()
+}
+
+/// A red part placed three times, moved and turned, writes one object and
+/// three build items: the object's mesh lies where the first instance
+/// places the part, and each item carries it to where its instance does,
+/// as the placements themselves carry the box.
+#[test]
+fn a_part_placed_three_times_writes_one_object_and_three_items() {
+    let (mut document, solid) = box_document();
+    let part = document.roots()[0];
+    document.set_colour(&solid, RED);
+    let assembly = document.add_assembly("plate");
+    for t in three_placements() {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    check_core_rules(&bytes);
+    let text = model_text(&bytes);
+    assert_eq!(tags(&text, "object").len(), 1, "{text}");
+    let items = tags(&text, "item");
+    assert_eq!(items.len(), 3, "{text}");
+    assert_eq!(
+        item_transform(items[0]),
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    );
+    let (vertices, _) = object_mesh(&text, 0);
+    for (item, placement) in items.iter().zip(three_placements()) {
+        let m = item_transform(item);
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for v in &vertices {
+            let p = [
+                v.x * m[0] + v.y * m[3] + v.z * m[6] + m[9],
+                v.x * m[1] + v.y * m[4] + v.z * m[7] + m[10],
+                v.x * m[2] + v.y * m[5] + v.z * m[8] + m[11],
+            ];
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let (want_lo, want_hi) = placed_box(&placement);
+        for axis in 0..3 {
+            assert!((lo[axis] - want_lo[axis]).abs() < 1e-9, "{item}: {lo:?}");
+            assert!((hi[axis] - want_hi[axis]).abs() < 1e-9, "{item}: {hi:?}");
+        }
+    }
+}
+
+/// Read back, the plate of three is one part, rebuilt once, placed three
+/// times under one assembly: each occurrence where its placement puts the
+/// box, with the box's volume and the part's colour.
+#[cfg(feature = "threemf-document")]
+#[test]
+fn a_part_placed_three_times_reads_back_as_one_part_placed_three_times() {
+    let (mut document, solid) = box_document();
+    let part = document.roots()[0];
+    document.set_colour(&solid, RED);
+    let assembly = document.add_assembly("plate");
+    for t in three_placements() {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    let read = ogeom_io::read_3mf_document(&bytes, T).unwrap();
+    assert_eq!(read.solids.len(), 1, "rebuilt once");
+    let back = &read.document;
+    let roots = back.roots();
+    assert_eq!(roots.len(), 1);
+    let occurrences = back.occurrences_of(roots[0]).unwrap();
+    assert_eq!(occurrences.len(), 3);
+    let mut seen: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for occurrence in &occurrences {
+        assert_eq!(occurrence.part, occurrences[0].part);
+        let volume = ogeom_algo::volume_properties(
+            back.model(),
+            &occurrence.shape,
+            Deflection::default(),
+            T,
+        )
+        .unwrap()
+        .mass;
+        assert!((volume - 6.0).abs() < 1e-9, "{volume}");
+        let colour = back
+            .resolved_occurrence_colour(occurrence, &occurrence.shape)
+            .unwrap();
+        assert!((colour.r - 1.0).abs() < 1e-9 && colour.g.abs() < 1e-9);
+        let mesh =
+            ogeom_mesh::triangulate(back.model(), &occurrence.shape, Deflection::default(), T)
+                .unwrap();
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for p in &mesh.positions {
+            for (axis, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                lo[axis] = lo[axis].min(c);
+                hi[axis] = hi[axis].max(c);
+            }
+        }
+        seen.push((lo, hi));
+    }
+    for placement in three_placements() {
+        let (want_lo, want_hi) = placed_box(&placement);
+        assert!(
+            seen.iter().any(|(lo, hi)| (0..3)
+                .all(|a| (lo[a] - want_lo[a]).abs() < 1e-9 && (hi[a] - want_hi[a]).abs() < 1e-9)),
+            "{want_lo:?}..{want_hi:?} in {seen:?}"
         );
     }
 }
