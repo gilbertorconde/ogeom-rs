@@ -234,12 +234,11 @@ the configuration part `Metadata/model.config` by triangle range, which
 the reader reads back; a tool keeping volumes under a part of another name
 does not see them.
 - **io.3mf-document**: A document written as 3MF, each placed solid an object with its solid's and faces' colours; a 3MF package read into a document, each part object rebuilt as a solid with its faces' colours · `partial`
-  - *restriction:* Writing meshes each solid of each placed part where its
-first occurrence places it, and writes each later occurrence in the same
-colour as one more build item of those objects, transformed by the motion
-between the two placements (in another colour, or mirrored, as objects
-of its own);
-it names the object after the solid, else the
+  - *restriction:* Writing groups build items by object. For each part,
+colour and handedness it meshes each solid at its first placement. Later
+occurrences reuse those objects with a rotation and translation; scaled
+copies get their own meshes. Mirrored copies share a separate mesh so no
+item reverses the winding. The writer names the object after the solid, else the
 occurrence's path, writes the colour the occurrence shows as a base
 material, and, where a face shows another, every triangle's face colour
 as a colour group, the materials extension then required; a triangle
@@ -254,10 +253,12 @@ object dropped where no single one does; overlapping pieces fused;
 negative volumes cut from what they overlap; modifiers and support
 volumes left out with a warning; pieces that do not close, and surface
 objects, kept as shells. Build items sharing an object read as one part:
-a later item whose placement differs from the first's by a rotation and a
-translation (to 1e-6) places the part again, the part then a root
-assembly of its occurrences; one placing it mirrored, scaled or sheared is
-rebuilt as a part of its own, with a warning. A rebuilt face takes the colour nine in ten of
+each rigid motion from the first placement adds an occurrence under a
+root assembly. The reader allows 1e-6 for rounding in a rotation;
+at 250 mm from the origin, rounding of that order can shift a point by
+about 0.00025 mm. A mirror, scale or shear outside tolerance gives a
+separate part and a warning naming both build items. A rebuilt face takes
+the colour nine in ten of
 up to 64 points sampled in it find on their nearest source triangle.
 Objects whose coordinates are not finite numbers are dropped, named. A
 model requiring an extension other than materials and production, a
@@ -456,4 +457,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 9cf1e9fd3161ff72 -->
+<!-- ledger-checksum: 3ce9351c68d0bfb9 -->

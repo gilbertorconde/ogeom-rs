@@ -71,10 +71,11 @@ fn tags<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+type Triangle = ([usize; 3], Option<(usize, usize)>);
+
 /// The vertices and triangles of the `k`th object in `text`, with each
 /// triangle's `(pid, p1)` where it names a property.
-#[allow(clippy::type_complexity, reason = "test code")]
-fn object_mesh(text: &str, k: usize) -> (Vec<Point>, Vec<([usize; 3], Option<(usize, usize)>)>) {
+fn object_mesh(text: &str, k: usize) -> (Vec<Point>, Vec<Triangle>) {
     let object = text.split("<object ").nth(k + 1).unwrap();
     let object = &object[..object.find("</object>").unwrap()];
     let number = |tag: &str, name: &str| attribute(tag, name).unwrap().parse::<f64>().unwrap();
@@ -462,43 +463,100 @@ fn a_modifier_is_dropped_and_an_open_mesh_is_kept_as_a_shell() {
     assert_eq!(names, ["closed", "open"]);
 }
 
-/// A part placed again as its own mirror image is meshed again rather
-/// than placed by a transform that mirrors it: a mirroring item would
-/// turn its triangles inside out. Both objects then wind outward.
+/// Six times the volume a mesh's triangles enclose, by the divergence
+/// theorem: positive where they wind outward.
+fn six_volume(vertices: &[Point], triangles: &[Triangle]) -> f64 {
+    triangles
+        .iter()
+        .map(|(t, _)| {
+            let [a, b, c] = t.map(|i| vertices[i]);
+            a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x)
+                + a.z * (b.x * c.y - b.y * c.x)
+        })
+        .sum()
+}
+
+/// A part placed as it is and twice as its mirror image writes two
+/// objects: the mirror images share one, placed by an item that moves
+/// it, since a mirroring item would turn its triangles inside out. Both
+/// objects wind outward, and no item's transform mirrors.
 #[test]
 fn a_part_placed_mirrored_is_meshed_again_not_mirrored_by_its_item() {
-    use ogeom_math::{Direction, Transform};
+    use ogeom_math::{Direction, Transform, Vector};
     let (mut document, _) = box_document();
     let part = document.roots()[0];
     let assembly = document.add_assembly("pair");
     let mirror = Transform::plane_mirror(Point::new(-1.0, 0.0, 0.0), Direction::X);
-    for t in [Transform::IDENTITY, mirror] {
+    let moved = Transform::translation(Vector::new(0.0, 10.0, 0.0)) * mirror;
+    for t in [Transform::IDENTITY, mirror, moved] {
         document.add_instance(assembly, part, t, None).unwrap();
     }
     let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
     check_core_rules(&bytes);
     let text = model_text(&bytes);
     assert_eq!(tags(&text, "object").len(), 2, "{text}");
-    assert!(
-        tags(&text, "item")
-            .iter()
-            .all(|i| attribute(i, "transform").is_none()),
-        "{text}"
+    let items = tags(&text, "item");
+    assert_eq!(items.len(), 3, "{text}");
+    // Reflections in x cancel exactly; only the 10 mm move remains.
+    assert_ne!(
+        attribute(items[0], "objectid"),
+        attribute(items[1], "objectid")
     );
+    assert_eq!(
+        attribute(items[1], "objectid"),
+        attribute(items[2], "objectid")
+    );
+    assert_eq!(
+        item_transform(items[2]),
+        [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 10., 0.]
+    );
+    for item in &items[..2] {
+        assert_eq!(
+            item_transform(item),
+            [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.]
+        );
+    }
     for k in 0..2 {
         let (vertices, triangles) = object_mesh(&text, k);
-        // Six times the signed volume the triangles enclose, by the
-        // divergence theorem: positive where they wind outward.
-        let six_volume: f64 = triangles
-            .iter()
-            .map(|(t, _)| {
-                let [a, b, c] = t.map(|i| vertices[i]);
-                a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x)
-                    + a.z * (b.x * c.y - b.y * c.x)
-            })
-            .sum();
-        assert!((six_volume - 36.0).abs() < 1e-6, "object {k}: {six_volume}");
+        let v = six_volume(&vertices, &triangles);
+        assert!((v - 36.0).abs() < 1e-6, "object {k}: {v}");
     }
+}
+
+/// A part placed again at twice its size is meshed again at that size,
+/// rather than placed by an item that scales the first mesh and its
+/// deviation from the surface with it: two objects, one eight times the
+/// other's volume, and no item transformed.
+#[test]
+fn a_part_placed_scaled_is_meshed_again_at_its_size() {
+    use ogeom_math::Transform;
+    let (mut document, _) = box_document();
+    let part = document.roots()[0];
+    let assembly = document.add_assembly("pair");
+    let twice = Transform::scaling(Point::new(5.0, 0.0, 0.0), 2.0, T).unwrap();
+    for t in [Transform::IDENTITY, twice] {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    check_core_rules(&bytes);
+    let text = model_text(&bytes);
+    assert_eq!(tags(&text, "object").len(), 2, "{text}");
+    let items = tags(&text, "item");
+    assert!(
+        items.iter().all(|i| attribute(i, "transform").is_none()),
+        "{text}"
+    );
+    let mut volumes: Vec<f64> = (0..2)
+        .map(|k| {
+            let (vertices, triangles) = object_mesh(&text, k);
+            six_volume(&vertices, &triangles) / 6.0
+        })
+        .collect();
+    volumes.sort_by(f64::total_cmp);
+    assert!(
+        (volumes[0] - 6.0).abs() < 1e-6 && (volumes[1] - 48.0).abs() < 1e-6,
+        "{volumes:?}"
+    );
 }
 
 /// A part placed twice in two colours writes two objects, each meshed where its instance
@@ -860,7 +918,7 @@ fn a_sheet_beside_a_solid_is_written_as_a_surface() {
 }
 
 /// A solid whose one face is the whole of a plane window 1e-200 across:
-/// it meshes to no triangles, and is left out by name.
+/// each occurrence meshes to no triangles and is left out by name.
 #[cfg(feature = "threemf-document")]
 #[test]
 fn a_solid_meshing_to_nothing_is_named_as_left_out() {
@@ -879,11 +937,25 @@ fn a_solid_meshing_to_nothing_is_named_as_left_out() {
     let shell = model.add_shell(&[face]).unwrap();
     let solid = model.add_solid(&[shell]).unwrap();
     let mut document = Document::over(model);
-    document.add_part("part", solid);
+    let part = document.add_part("part", solid);
+    let pair = document.add_assembly("pair");
+    for name in ["first", "second"] {
+        document
+            .add_instance(
+                pair,
+                part,
+                ogeom_math::Transform::IDENTITY,
+                Some(name.into()),
+            )
+            .unwrap();
+    }
     let export =
         ogeom_io::write_3mf_document_reported(&document, Deflection::default(), T).unwrap();
     assert_eq!(
         export.warnings,
-        ["part: the solid meshes to no triangles and is left out"]
+        [
+            "pair/first: the solid meshes to no triangles and is left out",
+            "pair/second: the solid meshes to no triangles and is left out",
+        ]
     );
 }

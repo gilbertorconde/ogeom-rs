@@ -43,21 +43,25 @@ struct Body {
     placements: Vec<GeneralTransform>,
 }
 
-/// A part and the colour an occurrence gives it, by its bits: the key of
-/// the first occurrence of each, whose placement and the body each of its
-/// solids became, if any, later occurrences are written against.
-type Placed = (ProductId, Option<[u64; 4]>);
+/// Occurrences can share a mesh only within a part, colour and handedness.
+type Placed = (ProductId, Option<[u64; 4]>, bool);
+
+/// How far the determinant of a motion between two placements may stray
+/// from one and the motion still be taken for a rotation and a
+/// translation: a rotation written to six decimals is off by about this
+/// much.
+const RIGID: f64 = 1e-6;
 
 /// Write a document's parts as a 3MF package: one object per solid of each
 /// placed part, meshed to `deflection` where its first occurrence places
 /// it, and one surface object of each placed part's faces that bound no
 /// solid, per occurrence.
 ///
-/// A part occurring again in the same colour is not meshed again: each of
-/// its objects gets one more build item, whose transform carries the
-/// first occurrence's mesh to where this one places it. A part occurring
-/// in another colour, or as a mirror image of its first occurrence, gets
-/// objects of its own.
+/// Occurrences of the same part in the same colour and handedness share
+/// the first occurrence's mesh when a rotation and translation carry it
+/// to the new placement. Scaled copies are meshed at their own size.
+/// Mirrored copies share a separate mesh so no item reverses the winding.
+/// Items are grouped by object, in occurrence order within each group.
 ///
 /// An object's colour is its solid's as the document resolves it in that
 /// occurrence (the instance's, else the solid's own, else the part's), and
@@ -113,11 +117,12 @@ pub fn write_3mf_document_reported(
     let mut placed: FastMap<Placed, (GeneralTransform, Vec<Option<usize>>)> = FastMap::default();
     for root in document.roots() {
         for occurrence in document.occurrences_of(root)? {
+            let here = GeneralTransform::from(occurrence.shape.transform(model.datums())?);
             let key = (
                 occurrence.part,
                 occurrence.colour.map(|c| rgba(c).map(f64::to_bits)),
+                here.linear.determinant() < 0.0,
             );
-            let here = GeneralTransform::from(occurrence.shape.transform(model.datums())?);
             let in_faces = |kind: ShapeType| -> OgeomResult<FastSet<ogeom_topo::TShapeId>> {
                 let mut held = FastSet::default();
                 for face in ogeom_topo::explore_unique(model, &occurrence.shape, ShapeType::Face)? {
@@ -167,28 +172,8 @@ pub fn write_3mf_document_reported(
                 }
             }
             let several = solids.len() > 1;
-            let mut again = false;
-            if let Some((first, slots)) = placed.get(&key) {
-                // The part, in this colour, is meshed already: its objects
-                // are placed again, carried from the first occurrence here,
-                // unless that carry is a mirror, which would turn the
-                // triangles inside out; a mirror image is meshed where it
-                // lies.
-                let carry = here * first.inverse()?;
-                if carry.linear.determinant() > 0.0 {
-                    again = true;
-                    for &slot in slots.iter().flatten() {
-                        if let Some(body) = bodies.get_mut(slot) {
-                            body.placements.push(carry);
-                        }
-                    }
-                }
-            }
-            let mut slots = Vec::with_capacity(solids.len());
-            for (k, solid) in solids.iter().enumerate().filter(|_| !again) {
-                let welded =
-                    ogeom_mesh::triangulate_with_faces(model, solid, deflection, None, tol)?;
-                let name = document.name_of(solid).map_or_else(
+            let name_of = |k: usize, solid: &Shape| {
+                document.name_of(solid).map_or_else(
                     || {
                         if several {
                             format!("{}/{}", occurrence.path, k + 1)
@@ -197,11 +182,41 @@ pub fn write_3mf_document_reported(
                         }
                     },
                     str::to_owned,
-                );
+                )
+            };
+            let empty =
+                |name: &str| format!("{name}: the solid meshes to no triangles and is left out");
+            // Scaling a mesh would scale its deviation from the surface too.
+            let shared = placed.get(&key).and_then(|(first, slots)| {
+                let inverse = match first.inverse() {
+                    Ok(inverse) => inverse,
+                    Err(e) => {
+                        warnings.push(format!(
+                            "{}: cannot invert the first placement ({e}); meshed separately",
+                            occurrence.path
+                        ));
+                        return None;
+                    }
+                };
+                let carry = here * inverse;
+                ((carry.linear.determinant() - 1.0).abs() <= RIGID).then_some((carry, slots))
+            });
+            let mut slots = Vec::new();
+            for (k, solid) in solids.iter().enumerate() {
+                if let Some((carry, previous)) = shared {
+                    // The same part has the same solids, including any
+                    // that produced no triangles at the first placement.
+                    match previous[k] {
+                        Some(slot) => bodies[slot].placements.push(carry),
+                        None => warnings.push(empty(&name_of(k, solid))),
+                    }
+                    continue;
+                }
+                let welded =
+                    ogeom_mesh::triangulate_with_faces(model, solid, deflection, None, tol)?;
+                let name = name_of(k, solid);
                 if welded.mesh.triangles.is_empty() {
-                    warnings.push(format!(
-                        "{name}: the solid meshes to no triangles and is left out"
-                    ));
+                    warnings.push(empty(&name));
                     slots.push(None);
                     continue;
                 }
@@ -229,7 +244,9 @@ pub fn write_3mf_document_reported(
                     ObjectType::Model,
                 ));
             }
-            placed.entry(key).or_insert((here, slots));
+            if !slots.is_empty() {
+                placed.entry(key).or_insert((here, slots));
+            }
             // Faces that bound no solid: a sheet beside the solids, or a
             // part that is only a shell. They are not material, so they go
             // to one object of the type for meshes that are not.
@@ -373,6 +390,7 @@ mod read {
     use ogeom_recon::{MeshRegions, MeshSolidOptions, RegionId};
     use ogeom_topo::{Filter, Model, Shape, ShapeType, Triangulation};
 
+    use super::RIGID;
     use crate::mesh_read::MeshColours;
     use crate::threemf::{
         ObjectRole, ObjectType, Read, ThreeMfLimits, ThreeMfObject, read_3mf_with,
@@ -413,15 +431,10 @@ mod read {
         pub warnings: Vec<String>,
     }
 
-    /// How far a motion between two build items' placements may stray
-    /// from a rotation and a translation and still be taken for one: a
-    /// rotation written to six decimals is off by about this much.
-    const RIGID: f64 = 1e-6;
-
     /// The motion carrying the mesh `first` places onto where `then`
     /// places it, `then` after the inverse of `first`, where it is a
-    /// rotation and a translation to within [`RIGID`]: no mirror, scale or
-    /// shear.
+    /// rotation and a translation to within [`RIGID`]: no mirror, scale
+    /// or shear beyond the rounding of a six-decimal rotation.
     fn rigid_motion(first: &GeneralTransform, then: &GeneralTransform) -> Option<Transform> {
         let carry = *then * first.inverse().ok()?;
         let unit = (carry.linear.determinant() - 1.0).abs() <= RIGID;
@@ -1141,14 +1154,13 @@ mod read {
             import,
             mut warnings,
             mut dropped,
-            unset,
-            bare,
+            items,
         } = read_3mf_with(bytes, tol, true, limits)?;
         let mut model = Model::new();
         let mut parts: Vec<(Rebuilt, Vec<Transform>)> = Vec::new();
         // The part each object was rebuilt as, by the object's index.
-        let mut part_of: Vec<Option<usize>> = Vec::with_capacity(import.objects.len());
-        for (i, object) in import.objects.iter().enumerate() {
+        let mut part_of: Vec<Option<usize>> = vec![None; import.objects.len()];
+        for (i, (object, item)) in import.objects.iter().zip(&items).enumerate() {
             let name = object
                 .name
                 .clone()
@@ -1164,13 +1176,13 @@ mod read {
                 match rigid_motion(&import.objects[j].placement, &object.placement) {
                     Some(motion) => {
                         parts[part].1.push(motion);
-                        part_of.push(Some(part));
+                        part_of[i] = Some(part);
                         continue;
                     }
                     None => warnings.push(format!(
-                        "{label}: its build item places the object of item {} by a mirror, a \
-                         scale or a shear of that one's placement; rebuilt as a part of its own",
-                        j + 1
+                        "{label}: build item {} differs from item {} by a mirror, a scale or a \
+                         shear; rebuilt as a part of its own",
+                        item.number, items[j].number
                     )),
                 }
             }
@@ -1188,21 +1200,15 @@ mod read {
                 &mut model,
                 object,
                 &name,
-                (
-                    unset.get(i).copied().unwrap_or(false),
-                    bare.get(i).map_or(&[][..], Vec::as_slice),
-                ),
+                (item.unset, &item.bare),
                 &mut warnings,
                 tol,
             )? {
                 Outcome::Rebuilt(part) => {
-                    part_of.push(Some(parts.len()));
+                    part_of[i] = Some(parts.len());
                     parts.push((*part, Vec::new()));
                 }
-                Outcome::Dropped(why) => {
-                    part_of.push(None);
-                    dropped.push(why);
-                }
+                Outcome::Dropped(why) => dropped.push(why),
             }
         }
         let mut solids = Vec::new();
@@ -1364,8 +1370,8 @@ mod fixtures {
         (lo, hi)
     }
 
-    /// One object placed by three items, as a printing tool writes a plate
-    /// of copies: where it lies, turned a quarter about z and moved, and
+    /// After a non-finite placement, three items place the same object
+    /// where it lies, turned a quarter about z and moved, and
     /// mirrored in x. The first two are one part placed twice under an
     /// assembly, each where its item puts the box; the mirrored copy is
     /// rebuilt as a part of its own, named in a warning.
@@ -1376,14 +1382,19 @@ mod fixtures {
             r#"name="peg""#,
             &[cube([0.0; 3], [1.0, 2.0, 3.0], false, &none)],
         );
-        let build = r#"<item objectid="1"/><item objectid="1" transform="0 1 0 -1 0 0 0 0 1 10 0 0"/><item objectid="1" transform="-1 0 0 0 1 0 0 0 1 -5 0 0"/>"#;
+        let build = r#"<item objectid="1" transform="1 0 0 0 1 0 0 0 1 NaN 0 0"/>
+            <item objectid="1"/>
+            <item objectid="1" transform="0 1 0 -1 0 0 0 0 1 10 0 0"/>
+            <item objectid="1" transform="-1 0 0 0 1 0 0 0 1 -5 0 0"/>"#;
         let bytes = package(&model("", &resources, build), None);
         let read = read_3mf_document(&bytes, T).unwrap();
+        assert_eq!(read.dropped.len(), 1);
+        assert!(read.dropped[0].contains("finite"));
         assert_eq!(read.solids.len(), 2, "{:?}", read.warnings);
         assert_eq!(
             read.warnings
                 .iter()
-                .filter(|w| w.starts_with("peg: ") && w.contains("mirror"))
+                .filter(|w| w.starts_with("peg: build item 4") && w.contains("item 2 by a mirror"))
                 .count(),
             1,
             "{:?}",
@@ -1414,6 +1425,70 @@ mod fixtures {
             .filter(|(_, p)| matches!(p.kind, ogeom_doc::ProductKind::Part { .. }))
             .count();
         assert_eq!(parts, 2, "the turned copy shares its part");
+    }
+
+    /// A support placed ahead of two parts, the first placed twice: the
+    /// support is dropped, and the second item of the first part places
+    /// that part again, not the part read after it. Each occurrence is
+    /// named by its part and found where its item puts its box.
+    #[test]
+    fn a_support_ahead_of_a_repeated_object_leaves_each_item_its_own_part() {
+        let support = object(
+            9,
+            r#"name="prop""#,
+            &[cube([0.0; 3], [1.0; 3], false, &none)],
+        )
+        .replace(r#"type="model""#, r#"type="support""#);
+        let resources = [
+            support,
+            object(
+                1,
+                r#"name="a""#,
+                &[cube([0.0; 3], [1.0, 2.0, 3.0], false, &none)],
+            ),
+            object(
+                2,
+                r#"name="b""#,
+                &[cube([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], false, &none)],
+            ),
+        ]
+        .concat();
+        let build = r#"<item objectid="9"/><item objectid="1"/><item objectid="2"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 20 0 0"/>"#;
+        let bytes = package(&model("", &resources, build), None);
+        let read = read_3mf_document(&bytes, T).unwrap();
+        assert!(
+            read.warnings.iter().all(|w| !w.contains("mirror")),
+            "{:?}",
+            read.warnings
+        );
+        assert_eq!(read.dropped.len(), 1, "{:?}", read.dropped);
+        assert!(read.dropped[0].starts_with("prop: "), "{:?}", read.dropped);
+        assert_eq!(read.solids.len(), 2, "A shares its solid");
+        let document = &read.document;
+        let names: ogeom_core::FastMap<_, _> = document
+            .products()
+            .map(|(id, p)| (id, p.name.clone()))
+            .collect();
+        let mut placed: Vec<(String, [f64; 3], [f64; 3])> = Vec::new();
+        for root in document.roots() {
+            for occurrence in document.occurrences_of(root).unwrap() {
+                let (lo, hi) = extent(document.model(), &occurrence.shape);
+                placed.push((
+                    names[&occurrence.part].clone(),
+                    lo.map(|c| c.round()),
+                    hi.map(|c| c.round()),
+                ));
+            }
+        }
+        placed.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        assert_eq!(
+            placed,
+            [
+                ("a".to_owned(), [0.0, 0.0, 0.0], [1.0, 2.0, 3.0]),
+                ("b".to_owned(), [5.0, 0.0, 0.0], [6.0, 1.0, 1.0]),
+                ("a".to_owned(), [20.0, 0.0, 0.0], [21.0, 2.0, 3.0]),
+            ]
+        );
     }
 
     /// The middle of `face`'s mesh, and its area.
