@@ -78,6 +78,9 @@ impl<'a> Reader<'a> {
         let outer = self.face_de.replace(de);
         let face = self.assemble_face(surface, wires);
         self.face_de = outer;
+        if let (Ok(face), Some(owner)) = (&face, self.colour_owner) {
+            self.face_sources.push((de, face.clone(), Some(owner)));
+        }
         face
     }
 

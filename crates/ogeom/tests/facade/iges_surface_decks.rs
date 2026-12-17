@@ -14,7 +14,7 @@ const PI: f64 = core::f64::consts::PI;
 
 /// One entity of a deck: its type, form, whether another entity owns it
 /// (the subordinate switch), and its parameters after the type number.
-struct Item {
+pub(super) struct Item {
     kind: i64,
     form: i64,
     owned: bool,
@@ -26,10 +26,13 @@ struct Item {
     /// Whether the entity that owns it does so only logically (subordinate
     /// switch 02), not physically (01).
     logical: bool,
+    /// The colour field: a palette number, or a 314 entity's directory
+    /// entry negated.
+    colour: i64,
     params: String,
 }
 
-fn item(kind: i64, form: i64, owned: bool, params: &str) -> Item {
+pub(super) fn item(kind: i64, form: i64, owned: bool, params: &str) -> Item {
     Item {
         kind,
         form,
@@ -37,6 +40,7 @@ fn item(kind: i64, form: i64, owned: bool, params: &str) -> Item {
         placed: 0,
         used: 0,
         logical: false,
+        colour: 0,
         params: params.to_owned(),
     }
 }
@@ -49,6 +53,11 @@ impl Item {
 
     fn used_as(mut self, flag: u8) -> Self {
         self.used = flag;
+        self
+    }
+
+    pub(super) fn coloured(mut self, colour: i64) -> Self {
+        self.colour = colour;
         self
     }
 
@@ -65,7 +74,7 @@ fn record(body: &str, section: char, seq: usize) -> String {
 }
 
 /// A millimetre deck of `items`, the `i`th at directory entry `2 i + 1`.
-fn deck(items: &[Item]) -> String {
+pub(super) fn deck(items: &[Item]) -> String {
     deck_as("test.igs", "2,2HMM", items)
 }
 
@@ -124,7 +133,7 @@ fn deck_as(name: &str, units: &str, items: &[Item]) -> String {
         let second: String = [
             it.kind.to_string(),
             "0".into(),
-            "0".into(),
+            it.colour.to_string(),
             lines.len().to_string(),
             it.form.to_string(),
             String::new(),

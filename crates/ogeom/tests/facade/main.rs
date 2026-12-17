@@ -87,6 +87,7 @@ mod hatch;
 mod heal_trims;
 mod helical_sweep;
 mod helix;
+mod iges_face_colours;
 mod iges_roundtrip;
 mod iges_surface_decks;
 mod instanced;
