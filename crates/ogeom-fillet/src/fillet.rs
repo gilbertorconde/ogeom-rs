@@ -75,9 +75,10 @@ fn refused_as_checked(
     radii: &[f64],
     overflow: Overflow,
     tol: Tolerances,
-) -> OgeomResult<()> {
+) -> OgeomResult<Option<crate::wrap::RolledAtConvex>> {
     if let [edge] = edges {
-        return refused_alone(model, solid, edge, radii[0], Check::Request, tol);
+        refused_alone(model, solid, edge, radii[0], Check::Request, tol)?;
+        return Ok(None);
     }
     // The corners first, then the bands, in node order where a corner of
     // both kinds or a cusp is met.
@@ -99,12 +100,14 @@ fn refused_as_checked(
     });
     if let Err(blocked) = fits {
         if matches!(blocked.error, OgeomError::Construction(_)) {
-            far_edge_at_convex(model, solid, &edges, &radii, tol)?;
+            if let Some(rolled) = far_edge_at_convex(model, solid, &edges, &radii, tol)? {
+                return Ok(Some(rolled));
+            }
             failing_alone(model, solid, &edges, &radii, &blocked, overflow, tol)?;
         }
         return Err(blocked.error);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The refusal for a request whose check blames an edge that is refused
@@ -178,20 +181,22 @@ fn failing_alone(
 
 /// The refusal for a request whose concave round rests on the far edge of
 /// the narrow face beside it and meets a convex round of the request at a
-/// vertex: that corner, of both kinds past a narrow face, is not built.
-/// Read only once the request has failed its check, whose own words name
-/// the band's setback across the narrow face, not why.
+/// vertex, with the two edges and their radii: that corner, of both kinds
+/// past a narrow face, is built only as [`crate::wrap::wrapped`] carries
+/// the convex round round the fill's end. Read only once the request has
+/// failed its check, whose own words name the band's setback across the
+/// narrow face, not why.
 ///
 /// # Errors
 ///
-/// The refusal, and whatever reading the solid reports.
+/// Whatever reading the solid reports.
 fn far_edge_at_convex(
     model: &Model,
     solid: &Shape,
     edges: &[Shape],
     radii: &[f64],
     tol: Tolerances,
-) -> OgeomResult<()> {
+) -> OgeomResult<Option<crate::wrap::RolledAtConvex>> {
     let mut convex = Vec::with_capacity(edges.len());
     for (edge, radius) in edges.iter().zip(radii) {
         convex.push(crate::setback::edge_is_convex(
@@ -223,16 +228,18 @@ fn far_edge_at_convex(
             let (curve, (lo, hi)) = crate::support::edge_curve(model, edge, tol)?;
             let at = |u| ogeom_geom::Curve3d::point_at(&curve, u, tol);
             let mid = at(lo)?.midpoint(at(hi)?);
-            ogeom_bail!(
-                Construction,
-                "a blend of radius {radius} on the edge through {mid:?} rests on the far edge \
-                 of the narrow face beside it, and meets a convex round of the request at a \
-                 vertex, a corner of both kinds past a narrow face not built; see \
-                 docs/CAPABILITIES.md, fillet.edge-blends"
-            );
+            return Ok(Some(crate::wrap::RolledAtConvex {
+                seam: (edge.clone(), *radius),
+                convex: (other.clone(), radii[j]),
+                words: format!(
+                    "a blend of radius {radius} on the edge through {mid:?} rests on the far \
+                     edge of the narrow face beside it, and meets a convex round of the request \
+                     at a vertex, a corner of both kinds past a narrow face not built"
+                ),
+            }));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// A request of two edges or more that passed its check and that no route
@@ -971,7 +978,13 @@ fn rounded_as_today(
         return Ok(built);
     }
     let radii = vec![radius; edges.len()];
-    refused_as_checked(model, solid, edges, &radii, overflow, tol)?;
+    if let Some(rolled) = refused_as_checked(model, solid, edges, &radii, overflow, tol)? {
+        let round = |model: &mut Model, solid: &Shape, asked: &[(Shape, f64)]| {
+            let edges: Vec<Shape> = asked.iter().map(|(edge, _)| edge.clone()).collect();
+            rounds(model, solid, &edges, radius, overflow, tol)
+        };
+        return crate::wrap::wrapped(model, solid, &asked, &rolled, &round, tol);
+    }
     // Concave rounds the engine declines on the solid's side are the
     // void's convex rounds, which it may build.
     if let Some(built) = crate::engine::void_side_rounds(model, solid, &asked, tol)? {
@@ -1147,7 +1160,14 @@ pub(crate) fn rounds_with(
     if let Some(built) = rounds_by_engine(model, solid, edges, tol)? {
         return Ok(built);
     }
-    refused_as_checked(model, solid, &shapes, &radii, Overflow::default(), tol)?;
+    if let Some(rolled) =
+        refused_as_checked(model, solid, &shapes, &radii, Overflow::default(), tol)?
+    {
+        let round = |model: &mut Model, solid: &Shape, asked: &[(Shape, f64)]| {
+            rounds_with(model, solid, asked, tol)
+        };
+        return crate::wrap::wrapped(model, solid, edges, &rolled, &round, tol);
+    }
     refused_as_declined(model, solid, &shapes, &radii, tol)?;
     Err(declined())
 }

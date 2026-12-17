@@ -696,6 +696,11 @@ fn planar_limits_build_below_and_are_refused_above() {
     );
     assert!(why.contains("builds no round of this kind"), "{why}");
 
+    // The floor's side stands 10 under the floor: the convex round's ball
+    // touches it a radius down.
+    let (size, ..) = find(&found, "step foot and floor side round");
+    near("step foot and floor side round", size, 10.0);
+
     let (size, _, why) = find(&found, "step riser top chamfer");
     near("step riser top chamfer", size, 10.0);
     assert!(why.contains("concave edge"), "{why}");

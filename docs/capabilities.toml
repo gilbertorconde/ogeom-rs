@@ -1581,7 +1581,16 @@ piece. It is refused by name where the ball comes onto the face beyond \
 a far edge along the crease (it then rounds the corner between that face \
 and the one it touches, another seam's round), rests on far edges of \
 both faces at once, or leaves either face, and in a request where the \
-edge shares a face or a vertex with another of its edges. A ball whose \
+edge shares a face or a vertex with another of its edges, but for one \
+convex edge between the planar face the ball touches and a planar side \
+face, ending where the edge ends, where the fill there is a cylinder \
+square to the side face: its round runs along the edge, then round the \
+fill's end as the torus on the fill's axis, and on past the narrow face's \
+far edge until the face there trims it; refused by name, saying why, \
+where the ball's contacts leave their faces (a side face shorter than the \
+radius), the fill is fitted or oblique to the side face, the two rounds \
+do not meet whole where the fill touches the face (a narrow face leaning \
+into the convex band before it), or a step is not built. A ball whose \
 contact runs off a face along part of an edge, out of the solid, is cut \
 off there as alone, in a request too: where the edge shares a face or a \
 vertex with another of the request, or stands within the two setbacks' \
