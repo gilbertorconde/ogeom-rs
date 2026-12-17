@@ -80,6 +80,7 @@ mod fuse_all;
 mod gltf_reading;
 mod groove;
 mod guided_loft_ends;
+mod guided_loft_mixed_sections;
 mod guided_loft_rails;
 mod half_dome_sew;
 mod half_space_curved;
