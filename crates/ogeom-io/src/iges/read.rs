@@ -433,7 +433,10 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     for (done, de) in solid_des.into_iter().enumerate() {
         ogeom_core::progress::checkpoint()?;
         ogeom_core::progress::stage_at("iges: solid", done as u64 + 1, total);
-        match reader.manifold_solid(de) {
+        reader.colour_owner = Some(de);
+        let built = reader.manifold_solid(de);
+        reader.colour_owner = None;
+        match built {
             Ok(solid) => solids.push((de, solid)),
             Err(e) => reader
                 .report
@@ -468,6 +471,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         match reader.face(de) {
             Ok(face) => {
                 built_from.push((de, face.clone()));
+                reader.face_sources.push((de, face.clone(), None));
                 faces.push(face);
             }
             Err(e) => reader
@@ -495,6 +499,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         match reader.untrimmed_face(de) {
             Ok(face) => {
                 built_from.push((de, face.clone()));
+                reader.face_sources.push((de, face.clone(), None));
                 faces.push(face);
             }
             Err(e) => reader
@@ -506,6 +511,18 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     let mut sheets = Vec::new();
     if !faces.is_empty() {
         let sewn = sew(&mut reader.model, &faces, tol)?;
+        // The faces as sewn: a face the sewing copied or split is each of
+        // the faces it became.
+        reader.face_sources = std::mem::take(&mut reader.face_sources)
+            .into_iter()
+            .flat_map(|(de, face, owner)| {
+                sewn.history
+                    .trace(&face)
+                    .iter()
+                    .map(|image| (de, image.clone(), owner))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         for shell in &sewn.shells {
             // A face's seam sewn from two edges is one edge holding its
             // column as plain pcurves; it is made the seam it is.
@@ -677,7 +694,9 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     // The solids' long names, read before the count below so their Name
     // properties count as read.
     let names: Vec<Option<String>> = solids.iter().map(|(de, _)| reader.long_name(*de)).collect();
-    // Everything never visited, counted by type and form.
+    let mut document = reader.document(&solids, &names, &sheets, construction);
+    // Everything never visited, the colour definitions the document
+    // read included, counted by type and form.
     for (de, entity) in &file.entities {
         if !reader.visited.contains_key(de) {
             let key = if entity.form == 0 {
@@ -688,7 +707,6 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
             *reader.report.skipped.entry(key).or_default() += 1;
         }
     }
-    let mut document = reader.document(&solids, &names, &sheets, construction);
     {
         let pmi = document.pmi_mut();
         let base = pmi.dimensions.len();
@@ -745,6 +763,16 @@ struct Reader<'a> {
     images: FastMap<(i64, u64, u64), Vec<(Curve, DerivedImage)>>,
     /// The face (510) being built, whose prepared images apply.
     face_de: Option<i64>,
+    /// Each face of the file's own solids (186) and surfaces read for its
+    /// colour: by the face (510), trimmed or bounded surface (143, 144) or
+    /// untrimmed surface it was built from, and the solid owning a 510.
+    /// Faces built inside subfigure definitions, boolean trees and
+    /// external files are not.
+    face_sources: Vec<(i64, Shape, Option<i64>)>,
+    /// The solid (186) whose faces are being built for their colours.
+    colour_owner: Option<i64>,
+    /// The entities a colour warning has named, each named once.
+    colour_warned: ogeom_core::FastSet<i64>,
     /// How many curve, surface or shell builders are open on the stack.
     /// Entities refer to entities of their own kind (a composite curve to
     /// its pieces, an offset surface to its basis), so a file that refers
@@ -782,6 +810,9 @@ impl<'a> Reader<'a> {
             vertex_misses: (0, 0.0),
             images: FastMap::default(),
             face_de: None,
+            face_sources: Vec::new(),
+            colour_owner: None,
+            colour_warned: ogeom_core::FastSet::default(),
             depth: 0,
             tol,
         }
