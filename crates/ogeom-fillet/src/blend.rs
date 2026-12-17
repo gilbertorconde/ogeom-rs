@@ -121,6 +121,7 @@ pub(crate) fn mixed(
             model, solid, &bevels, corner, overflow, tol,
         );
     }
+    let held = rounds.clone();
     let built = blended_as_today(
         model,
         solid,
@@ -131,6 +132,7 @@ pub(crate) fn mixed(
         overflow,
         tol,
     );
+    crate::fillet::rounds_held_on_faces(model, solid, &held, &built, tol)?;
     crate::fillet::trimmed_through(model, solid, &sized, built, overflow, tol)
 }
 
