@@ -43,10 +43,41 @@ impl<'a> Reader<'a> {
         // body where there is none.
         let bare = (solids.is_empty() && sheets.is_empty() && !construction.is_empty())
             .then(|| ogeom_algo::make_compound(&mut self.model, &[]).map(|built| built.shape));
-        let colours: Vec<(Shape, ogeom_doc::Colour)> = solids
+        let mut colours: Vec<(Shape, ogeom_doc::Colour)> = Vec::new();
+        let bodies = solids
             .iter()
-            .filter_map(|(de, s)| self.colour_of(*de).map(|c| (s.clone(), c)))
-            .collect();
+            .map(|(de, s)| (*de, s))
+            .chain(sheets.iter().map(|s| (0, s)));
+        let face_colours = self.face_colours();
+        for (de, body) in bodies {
+            let own = if de == 0 { None } else { self.colour_of(de) };
+            let faces = ogeom_topo::explore(
+                &self.model,
+                body,
+                ogeom_topo::Filter::OfType(ogeom_topo::ShapeType::Face),
+            )
+            .unwrap_or_default();
+            let shown: Vec<Option<ogeom_doc::Colour>> = faces
+                .iter()
+                .map(|f| face_colours.get(&f.node()).copied())
+                .collect();
+            // A body of no colour of its own whose faces all show one
+            // shows that one.
+            let own = own.or_else(|| match shown.split_first() {
+                Some((Some(first), rest)) if rest.iter().all(|c| *c == Some(*first)) => {
+                    Some(*first)
+                }
+                _ => None,
+            });
+            if let Some(colour) = own {
+                colours.push((body.clone(), colour));
+            }
+            for (face, colour) in faces.iter().zip(shown) {
+                if let Some(colour) = colour.filter(|c| Some(*c) != own) {
+                    colours.push((face.clone(), colour));
+                }
+            }
+        }
         let mut document = ogeom_doc::Document::over(std::mem::take(&mut self.model));
         for (i, (de, solid)) in solids.iter().enumerate() {
             let label = names
@@ -90,22 +121,73 @@ impl<'a> Reader<'a> {
         document
     }
 
+    /// The colour each face built from an entity shows, by the face's node:
+    /// the entity's own; else, for a face of a solid (510), the solid's;
+    /// else the colour of the surface it lies on.
+    fn face_colours(&mut self) -> FastMap<ogeom_topo::TShapeId, ogeom_doc::Colour> {
+        let mut out = FastMap::default();
+        for (de, face, owner) in std::mem::take(&mut self.face_sources) {
+            let surface = self.file.entity(de).and_then(|e| match e.kind {
+                510 | 144 => Some(e.at(0).int()),
+                143 => Some(e.at(1).int()),
+                _ => None,
+            });
+            let colour = self
+                .colour_of(de)
+                .or_else(|| owner.and_then(|o| self.colour_of(o)))
+                .or_else(|| surface.and_then(|s| self.colour_of(s)));
+            if let Some(colour) = colour {
+                out.insert(face.node(), colour);
+            }
+        }
+        out
+    }
+
     /// The colour a directory entry states: a negated field points at a 314
-    /// entity's RGB percentages; a small positive names the fixed palette.
+    /// entity's RGB percentages; a positive one names the specification's
+    /// palette, 1 to 8. A pointer to anything but a colour definition, a
+    /// definition without three finite components from 0 to 100, and a
+    /// number past the palette give no colour, and a warning naming the
+    /// entity at fault, once.
     fn colour_of(&mut self, de: i64) -> Option<ogeom_doc::Colour> {
         let entity = self.file.entity(de)?;
         let c = entity.colour;
+        if c == 0 {
+            return None;
+        }
         if c < 0 {
-            let e = self.file.entity(-c)?;
-            self.visited.insert(-c, ());
-            if e.kind != 314 {
+            let Some(definition) = self.file.entity(-c).filter(|e| e.kind == 314) else {
+                self.colour_warning(
+                    de,
+                    format!("D{de}: its colour field {c} points at no colour definition (314); its colour is ignored"),
+                );
                 return None;
-            }
-            return Some(ogeom_doc::Colour::rgb(
-                (e.at(0).real() / 100.0).clamp(0.0, 1.0),
-                (e.at(1).real() / 100.0).clamp(0.0, 1.0),
-                (e.at(2).real() / 100.0).clamp(0.0, 1.0),
-            ));
+            };
+            self.visited.insert(-c, ());
+            let component = |i: usize| {
+                match definition.params.get(i) {
+                    Some(Value::Int(n)) => i32::try_from(*n).ok().map(f64::from),
+                    Some(Value::Real(x)) => Some(*x),
+                    _ => None,
+                }
+                .filter(|v| (0.0..=100.0).contains(v))
+            };
+            let Some([r, g, b]) = [component(0), component(1), component(2)]
+                .into_iter()
+                .collect::<Option<Vec<f64>>>()
+                .and_then(|v| <[f64; 3]>::try_from(v).ok())
+            else {
+                self.colour_warning(
+                    -c,
+                    format!(
+                        "D{}: the colour definition does not give three components from 0 to 100; \
+                         the colours pointing at it are ignored",
+                        -c
+                    ),
+                );
+                return None;
+            };
+            return Some(ogeom_doc::Colour::rgb(r / 100.0, g / 100.0, b / 100.0));
         }
         // 1 black, 2 red, 3 green, 4 blue, 5 yellow, 6 magenta, 7 cyan,
         // 8 white: the specification's own palette.
@@ -119,10 +201,24 @@ impl<'a> Reader<'a> {
             (0.0, 1.0, 1.0),
             (1.0, 1.0, 1.0),
         ];
-        let index = usize::try_from(c).ok()?.checked_sub(1)?;
-        palette
-            .get(index)
-            .map(|&(r, g, b)| ogeom_doc::Colour::rgb(r, g, b))
+        let found = usize::try_from(c - 1)
+            .ok()
+            .and_then(|i| palette.get(i))
+            .map(|&(r, g, b)| ogeom_doc::Colour::rgb(r, g, b));
+        if found.is_none() {
+            self.colour_warning(
+                de,
+                format!("D{de}: its colour number {c} is not in the palette (1 to 8); its colour is ignored"),
+            );
+        }
+        found
+    }
+
+    /// Push a warning about the colour `de` states, once per entity.
+    fn colour_warning(&mut self, de: i64, warning: String) {
+        if self.colour_warned.insert(de) {
+            self.report.warnings.push(warning);
+        }
     }
 }
 

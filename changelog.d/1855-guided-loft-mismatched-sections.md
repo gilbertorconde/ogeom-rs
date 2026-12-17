@@ -1,0 +1,3 @@
+- **Fixed: a guided loft through sections whose curves differ in control structure no longer panics (#1855)**.
+  - Sections of different degrees or control point counts, or a rational section beside a polynomial one (two quarter arcs of different radii, one a hair over a quarter turn and so of two spans; an arc beside a Bezier; a cubic beside a quintic), panicked with an index out of bounds while the sheet was bounded: one section's last control point was read by its index in another's curve.
+  - The Gordon patch hands each section edge back restated in the patch's own space along the sections, raised to its degree and refined to its knots, the same curve exactly. The sheet reads each section's weight at a joint from that section's own curve.

@@ -648,7 +648,7 @@ fn a_long_part_name_round_trips_through_its_name_property() {
 
 /// The bodies' directory entries of type `kind` in a deck: each entity
 /// takes two directory records, both opening with its type.
-fn entities_of(deck: &str, kind: i64) -> usize {
+pub(super) fn entities_of(deck: &str, kind: i64) -> usize {
     deck.lines()
         .filter(|l| l.len() == 80 && l.as_bytes()[72] == b'D')
         .filter(|l| l[..8].trim().parse::<i64>().ok() == Some(kind))
