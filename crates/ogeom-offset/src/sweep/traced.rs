@@ -662,6 +662,12 @@ pub(super) fn traced_tube(
             built.history.generate(given, face);
         }
     }
+    // Two legs round a closed spine share both vertices. The order of
+    // the incident faces cannot say which end of a leg a joint belongs to.
+    let paired = closed && spine_edges.len() == 2;
+    if paired && let Some((start, end)) = edge_vertices(model, head)? {
+        graph.joint_rings(model, &owner, [start, end], radius, tol, &mut built.history)?;
+    }
     for (e, edge) in graph.edges.iter().enumerate() {
         let (a, b) = match graph.edge_faces[e].as_slice() {
             [a] => (*a, *a),
@@ -673,6 +679,9 @@ pub(super) fn traced_tube(
         };
         // Where two edges' walls meet: the spine vertex they share.
         if i != j {
+            if paired {
+                continue;
+            }
             let follows = i + 1 == j || (closed && j == 0 && i + 1 == spine_edges.len());
             let (before, after) = if follows { (i, j) } else { (j, i) };
             if let (Some((_, end)), Some((start, _))) = (
@@ -835,6 +844,81 @@ impl Graph {
             vertex_edges,
             reach,
         })
+    }
+
+    /// A tangent joint retains the section circle. At a mitre the two
+    /// straight extensions meet on an ellipse centred at the joint, with
+    /// the tube radius as its minor radius. Follow the connected boundary
+    /// between the two walls to include the inside of the turn as well.
+    fn joint_rings(
+        &self,
+        model: &Model,
+        owner: &[Owner],
+        vertices: [Shape; 2],
+        radius: f64,
+        tol: Tolerances,
+        history: &mut ogeom_algo::History,
+    ) -> OgeomResult<()> {
+        let ends = [
+            point_of(model, &vertices[0])?,
+            point_of(model, &vertices[1])?,
+        ];
+        let mut pending: Vec<bool> = self
+            .edge_faces
+            .iter()
+            .map(|faces| {
+                matches!(faces.as_slice(), [a, b] if matches!(
+                    (owner[*a], owner[*b]), (Owner::Edge(i), Owner::Edge(j)) if i != j
+                ))
+            })
+            .collect();
+        let mut ring = Vec::new();
+        for seed in 0..pending.len() {
+            if !std::mem::take(&mut pending[seed]) {
+                continue;
+            }
+            ring.clear();
+            ring.push(seed);
+            let mut at = 0;
+            let mut holds = [false; 2];
+            while at < ring.len() {
+                let e = ring[at];
+                at += 1;
+                if let Some((a, b)) = self.ends[e] {
+                    for v in [a, b] {
+                        for &next in &self.vertex_edges[v] {
+                            if std::mem::take(&mut pending[next]) {
+                                ring.push(next);
+                            }
+                        }
+                    }
+                }
+                let Some((curve, _)) = placed_edge_curve(model, &self.edges[e], tol)? else {
+                    continue;
+                };
+                let basis = match &curve {
+                    Curve::Trimmed(t) => t.basis(),
+                    other => other,
+                };
+                let (centre, r) = match basis {
+                    Curve::Circle(c) => (c.circle().centre(), c.circle().radius()),
+                    Curve::Ellipse(c) => (c.ellipse().centre(), c.ellipse().minor_radius()),
+                    _ => continue,
+                };
+                if (r - radius).abs() <= self.reach {
+                    for (i, p) in ends.iter().enumerate() {
+                        holds[i] |= centre.distance(*p) <= self.reach;
+                    }
+                }
+            }
+            if holds[0] != holds[1] {
+                let vertex = &vertices[usize::from(holds[1])];
+                for &e in &ring {
+                    history.generate(vertex, self.edges[e].clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether `p` lies on face `fi` within the reach, and the face's

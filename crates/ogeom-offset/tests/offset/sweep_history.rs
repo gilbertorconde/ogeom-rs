@@ -2843,6 +2843,117 @@ fn two_rail_sweep_traced(swapped: bool) {
 }
 
 #[test]
+fn coplanar_two_rail_strips_are_walls_not_caps() {
+    let mut model = Model::new();
+    let corners = [
+        Point::ORIGIN,
+        Point::new(1.0, 1.0, 0.0),
+        Point::new(2.0, 0.0, 0.0),
+    ];
+    let delta = Vector::Y * 5.0;
+    let profile = path(&mut model, &corners);
+    let left = path(&mut model, &[corners[0], corners[0] + delta]);
+    let right = path(&mut model, &[corners[2], corners[2] + delta]);
+    let built = ogeom_offset::make_sweep_two_rails(&mut model, &profile, &left, &right, T).unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 2);
+    // Each strip spans one unit in x and keeps that interval through
+    // the translation. Allow the sheet builder's fitting tolerance.
+    let eps = 10.0 * T.confusion();
+    let edges = model.ordered_children_of(&profile).unwrap();
+    for (edge, lo) in edges.iter().zip([0.0, 1.0]) {
+        let walls = faces_in(&model, built.history.generated(edge));
+        assert_eq!(walls.len(), 1);
+        assert!(faces.iter().any(|f| f.is_same(&walls[0])));
+        assert_eq!(
+            role_of(&model, &walls[0]),
+            Some((roles::SWEEP_SIDE, ids(&model, &[edge])))
+        );
+        for p in samples(&model, &walls[0]) {
+            assert!(p.z.abs() <= eps && (lo - eps..=lo + 1.0 + eps).contains(&p.x));
+        }
+    }
+    for (rail, at) in [(&left, corners[0]), (&right, corners[2])] {
+        let sides = edges_in(&model, built.history.generated(rail));
+        assert_eq!(sides.len(), 1);
+        let vertex = explore_unique(&model, &profile, ShapeType::Vertex)
+            .unwrap()
+            .into_iter()
+            .find(|v| point_of(&model, v).distance(at) <= eps)
+            .unwrap();
+        assert_eq!(
+            role_of(&model, &sides[0]),
+            Some((roles::SWEEP_RAIL, ids(&model, &[&vertex])))
+        );
+        assert!(
+            built
+                .history
+                .generated(&vertex)
+                .iter()
+                .any(|e| e.is_same(&sides[0]))
+        );
+        let (a, b) = ends_of(&model, &sides[0]);
+        let (low, high) = if a.y < b.y { (a, b) } else { (b, a) };
+        assert!(low.distance(at) <= eps && high.distance(at + delta) <= eps);
+    }
+}
+
+#[test]
+fn a_pipe_of_two_semicircles_names_each_joint_at_its_own_vertex() {
+    use core::f64::consts::{PI, TAU};
+    let mut model = Model::new();
+    let a = ogeom_algo::make_vertex(&mut model, Point::new(3.0, 0.0, 0.0)).shape;
+    let b = ogeom_algo::make_vertex(&mut model, Point::new(-3.0, 0.0, 0.0)).shape;
+    let frame = ogeom_math::Frame::new(Point::ORIGIN, Direction::Z, Direction::X, T).unwrap();
+    let circle = ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(frame, 3.0, T).unwrap());
+    let top = ogeom_algo::make_edge_between(&mut model, circle.into(), (0.0, PI), &a, &b, T)
+        .unwrap()
+        .shape;
+    let bottom = ogeom_algo::make_edge_between(&mut model, circle.into(), (PI, TAU), &b, &a, T)
+        .unwrap()
+        .shape;
+    let spine = ogeom_algo::make_wire(&mut model, &[top, bottom], T)
+        .unwrap()
+        .shape;
+    let r = 0.5;
+    let built = ogeom_offset::make_pipe(&mut model, &spine, r, T).unwrap();
+    let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), 2);
+    let other = explore_unique(&model, &faces[1], ShapeType::Edge).unwrap();
+    let shared: Vec<_> = explore_unique(&model, &faces[0], ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .filter(|e| other.iter().any(|f| f.is_same(e)))
+        .collect();
+    for (vertex, opposite, x) in [(&a, &b, 3.0), (&b, &a, -3.0)] {
+        let mine = edges_in(&model, built.history.generated(vertex));
+        assert!(!mine.is_empty(), "no joint at x = {x}");
+        for edge in mine {
+            assert!(shared.iter().any(|e| e.is_same(&edge)));
+            assert!(
+                !built
+                    .history
+                    .generated(opposite)
+                    .iter()
+                    .any(|e| e.is_same(&edge))
+            );
+            // Both rings lie in y = 0. Their analytic meridians differ
+            // by the sign of the centre, well beyond model confusion.
+            let p = edge_middle(&model, &edge);
+            assert!(p.y.abs() <= T.confusion());
+            assert!(((p.x - x).hypot(p.z) - r).abs() <= T.confusion());
+        }
+    }
+    for edge in shared {
+        assert!(
+            [&a, &b]
+                .iter()
+                .any(|v| built.history.generated(v).iter().any(|e| e.is_same(&edge)))
+        );
+    }
+}
+
+#[test]
 fn a_multisection_pipe_traces_each_tunnel_wall_and_path_to_its_hole() {
     // A square of half-width 4 to 3 less a square hole of half-width 2 to
     // 1, up the z axis from 0 to 20: each tunnel wall is the plane through

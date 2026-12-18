@@ -588,7 +588,8 @@ pub fn make_sweep_two_rails(
     let held = Built { shape, history };
     let trace = |model: &mut Model| -> OgeomResult<Built> {
         let ends = crate::sweep::traced::SweepEnds {
-            start: ogeom_algo::find_plane(model, profile, tol)?,
+            // This sheet has no caps, even when it sweeps in its own plane.
+            start: None,
             far: None,
             caps: true,
             carried: Vec::new(),
