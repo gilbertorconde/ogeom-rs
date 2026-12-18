@@ -2680,12 +2680,15 @@ fn check_contact(
         ogeom_bail!(Construction, "a surviving edge near a fill has no 3D curve");
     };
     let check = |p: Point| -> OgeomResult<()> {
-        let deflection = ogeom_mesh::Deflection::default();
-        if ogeom_algo::classify_on_face(model, &patch.after, p, deflection, tol)?
-            == ogeom_algo::Containment::In
-            && ogeom_algo::classify_on_face(model, &patch.before, p, deflection, tol)?
-                != ogeom_algo::Containment::In
-        {
+        use ogeom_algo::Containment::{In, On, Out};
+        use ogeom_algo::classify::classify_on_face_precise;
+        let after = classify_on_face_precise(model, &patch.after, p, tol)?;
+        if after == Out {
+            return Ok(());
+        }
+        let before = classify_on_face_precise(model, &patch.before, p, tol)?;
+        // On both trims is an unchanged boundary, not newly covered.
+        if before == Out || (before == On && after == In) {
             ogeom_bail!(
                 Construction,
                 "a face grown over the removed feature's rim covers a surviving edge \

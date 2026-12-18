@@ -497,45 +497,78 @@ fn a_thin_annulus_holds_the_polygon_not_the_outer_wall() {
 /// and pad whole.
 #[test]
 fn a_pad_over_a_through_hole_is_refused_where_the_top_would_cover_its_floor() {
-    let mut model = Model::new();
-    let plate = boxed(&mut model, Point::ORIGIN, (40.0, 30.0, 5.0));
-    let at = Frame::new(Point::new(20.0, 15.0, -1.0), Direction::Z, Direction::X, T).unwrap();
-    let drill = ogeom::algo::make_cylinder(&mut model, at, 3.0, 7.0, T)
+    pad_over_hole(1.0, T);
+    pad_over_hole(0.001, Tolerances::metres());
+    // Same coordinates in millimetres: even a unit-scaled display chord
+    // exceeds the width of this entire part.
+    pad_over_hole(0.001, T);
+}
+
+fn pad_over_hole(s: f64, tol: Tolerances) {
+    let mut model = Model::with_tolerances(tol);
+    let frame = |x, y, z| {
+        Frame::new(
+            Point::new(x * s, y * s, z * s),
+            Direction::Z,
+            Direction::X,
+            tol,
+        )
+        .unwrap()
+    };
+    let plate = ogeom::algo::make_box(&mut model, Frame::WORLD, (40.0 * s, 30.0 * s, 5.0 * s), tol)
         .unwrap()
         .shape;
-    let part = ogeom::boolean::cut(&mut model, &plate, &drill, T)
+    let drill =
+        ogeom::algo::make_cylinder(&mut model, frame(20.0, 15.0, -1.0), 3.0 * s, 7.0 * s, tol)
+            .unwrap()
+            .shape;
+    let part = ogeom::boolean::cut(&mut model, &plate, &drill, tol)
         .unwrap()
         .shape;
-    let pad = boxed(&mut model, Point::new(15.0, 10.0, 5.0), (10.0, 10.0, 3.0));
-    let part = ogeom::boolean::fuse(&mut model, &part, &pad, T)
+    let pad = ogeom::algo::make_box(
+        &mut model,
+        frame(15.0, 10.0, 5.0),
+        (10.0 * s, 10.0 * s, 3.0 * s),
+        tol,
+    )
+    .unwrap()
+    .shape;
+    let part = ogeom::boolean::fuse(&mut model, &part, &pad, tol)
         .unwrap()
         .shape;
     let whole = 6000.0 + 300.0;
     let hole = PI * 9.0 * 5.0;
+    // Compare all three integrals in the reference part's cubic units.
+    let volume = |model: &Model, shape: &Shape| {
+        ogeom::algo::volume_properties(model, shape, Deflection::for_tolerances(tol), tol)
+            .unwrap()
+            .mass
+            / s.powi(3)
+    };
     assert!((volume(&model, &part) - (whole - hole)).abs() < 1e-6);
 
-    let found = find_loop_features(&model, &part, 50.0, T).unwrap();
+    let found = find_loop_features(&model, &part, 50.0 * s, tol).unwrap();
     assert_eq!(found.len(), 2, "{found:?}");
-    let pad_size = (100.0_f64 + 100.0 + 9.0).sqrt();
-    let hole_size = (36.0_f64 + 36.0 + 25.0).sqrt();
+    let pad_size = (100.0_f64 + 100.0 + 9.0).sqrt() * s;
+    let hole_size = (36.0_f64 + 36.0 + 25.0).sqrt() * s;
     let refused =
-        ogeom::boolean::remove_faces(&mut model, &part, &sized(&found, pad_size).faces, T)
+        ogeom::boolean::remove_faces(&mut model, &part, &sized(&found, pad_size).faces, tol)
             .unwrap_err();
     assert!(refused.to_string().contains("no thickness"), "{refused}");
 
     let drilled = sized(&found, hole_size);
     assert_eq!(drilled.faces.len(), 2, "wall and floor");
-    let filled = ogeom::boolean::remove_faces(&mut model, &part, &drilled.faces, T).unwrap();
+    let filled = ogeom::boolean::remove_faces(&mut model, &part, &drilled.faces, tol).unwrap();
     let got = volume(&model, &filled.shape);
     assert!((got - whole).abs() < 1e-6, "{got}");
-    let diagnosis = ogeom::algo::check(&model, &filled.shape, T).unwrap();
+    let diagnosis = ogeom::algo::check(&model, &filled.shape, tol).unwrap();
     assert!(diagnosis.is_valid(), "{diagnosis}");
 
     // The pad can go first if the same call also removes the floor.
     let mut both = sized(&found, pad_size).faces.clone();
     both.extend_from_slice(&drilled.faces);
-    let restored = ogeom::boolean::remove_faces(&mut model, &part, &both, T).unwrap();
-    let diagnosis = ogeom::algo::check(&model, &restored.shape, T).unwrap();
+    let restored = ogeom::boolean::remove_faces(&mut model, &part, &both, tol).unwrap();
+    let diagnosis = ogeom::algo::check(&model, &restored.shape, tol).unwrap();
     assert!(diagnosis.is_valid(), "{diagnosis}");
     let got = volume(&model, &restored.shape);
     // Only planar faces remain; allow roundoff in the volume integral.
