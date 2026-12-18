@@ -9,7 +9,7 @@
 //! along translated copies of the spine, which the side faces share, and
 //! the section and its copy at the spine's end cap the ends.
 
-use ogeom_core::FastMap;
+use ogeom_core::{Exact, FastMap, Predicates as _, Sign};
 
 use ogeom_algo::{Built, make_edge_between, make_face_on, make_shell, make_solid, make_vertex};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
@@ -252,6 +252,16 @@ fn crosses(c: &[Vector], normal: Vector, angular: f64, depth: u32) -> OgeomResul
     if c.iter().all(|v| v.dot(normal) <= 0.0) || c.iter().all(|&v| v == c[0]) {
         return Ok(false);
     }
+    // A cubic can stop at a non-dyadic parameter without reversing.
+    // Its projected quadratic is [1-t, t] M [1-t, t]ᵀ. A negative
+    // semidefinite M rules out a crossing even at a double root, where
+    // halving alone never separates the control polygon from zero.
+    if let [first, middle, last] = c {
+        let (a, b, d) = (first.dot(normal), middle.dot(normal), last.dot(normal));
+        if a <= 0.0 && d <= 0.0 && Exact::orient2d([0.0, 0.0], [a, b], [b, d]) != Sign::Negative {
+            return Ok(false);
+        }
+    }
     // For any unit e, v.e <= |v|. A linear bound on all coefficients
     // holds throughout their convex hull, including a grazing endpoint.
     let v = c[0];
@@ -299,7 +309,18 @@ fn crossing_along(spine: &BSplineCurve, normal: Vector, tol: Tolerances) -> Ogeo
         for (_, poles) in
             ogeom_math::bspline::to_bezier_segments(spine.knots(), spine.control_points(), tol)?
         {
-            let tangent: Vec<Vector> = if spine.is_rational() {
+            // Weights in geometric progression only change the parameter
+            // to rt/(1-t+rt), r their common ratio. Keep the lower degree
+            // tangent and its multiple roots rather than expanding it.
+            let polynomial = !spine.is_rational()
+                || poles.windows(3).all(|p| {
+                    Exact::are_collinear(
+                        [0.0, 0.0],
+                        [p[0].weight, p[1].weight],
+                        [p[1].weight, p[2].weight],
+                    )
+                });
+            let tangent: Vec<Vector> = if !polynomial {
                 // Let L and R be the homogeneous curves dropping the last
                 // and first pole. The quotient rule for (1-t)L + tR gives
                 // degree times (R.xyz L.w - L.xyz R.w) / weight².

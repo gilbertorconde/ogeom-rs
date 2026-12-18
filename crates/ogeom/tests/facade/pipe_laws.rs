@@ -556,11 +556,10 @@ fn a_fixed_pipe_refuses_a_fold_but_not_a_backwards_control_edge() {
 
     let mut model = Model::new();
     let profile = square(&mut model);
-    let mut sweep = |knots, heights: [f64; 4], ratio: f64| {
-        // Geometric weights reparameterize a cubic by rt/(1-t+rt).
+    let mut sweep = |knots, heights: [f64; 4], weights: [f64; 4]| {
         let poles = heights
             .into_iter()
-            .zip([1.0, ratio, ratio.powi(2), ratio.powi(3)])
+            .zip(weights)
             .map(|(y, w)| Weighted::new(Point::new(0.0, y, 0.0), w, T).unwrap())
             .collect();
         let curve = BSplineCurve::rational(knots, poles).unwrap();
@@ -586,16 +585,25 @@ fn a_fixed_pipe_refuses_a_fold_but_not_a_backwards_control_edge() {
         assert!(err.to_string().contains("sweep through itself"), "{err}");
     };
     let short = KnotVector::new(vec![0.0, 0.0, 0.01, 0.02, 1.0, 1.0], 1).unwrap();
-    folded(sweep(short, [0.0, 4.0, 2.0, 10.0], 1.0));
-    for ratio in [1.0, 2.0] {
-        let cubic = || KnotVector::clamped_uniform(3, 4).unwrap();
+    folded(sweep(short, [0.0, 4.0, 2.0, 10.0], [1.0; 4]));
+    let cubic = || KnotVector::clamped_uniform(3, 4).unwrap();
+    let fold = [0.0, 3.0, -250.0, 15625.0].map(|y| y / 2048.0);
+    // A rational cubic whose tangent numerator is positive at 0 and
+    // negative at 1/128 (Bernstein coefficients proportional to
+    // 18, -1500, 28214, 187464, 762000).
+    folded(sweep(cubic(), fold, [1.0, 2.0, 4.0, 4.0]));
+    // Geometric weights reparameterize a cubic by rt/(1-t+rt).
+    for weights in [[1.0; 4], [1.0, 2.0, 4.0, 8.0]] {
         // y' = 3(128t - 1)(128t - 3)/2048 before reparameterizing.
-        let fold = [0.0, 3.0, -250.0, 15625.0].map(|y| y / 2048.0);
-        folded(sweep(cubic(), fold, ratio));
+        folded(sweep(cubic(), fold, weights));
         // y' = 3(13t² - 10t + 4) > 0 despite the step from 4 to 3.
         // A 2 × 2 prism of height 10, to integration roundoff.
-        let v = sweep(cubic(), [0.0, 4.0, 3.0, 10.0], ratio).unwrap();
+        let v = sweep(cubic(), [0.0, 4.0, 3.0, 10.0], weights).unwrap();
         assert!((v - 40.0).abs() < 1e-9, "{v}");
+        // y' = 3(3t - 1)² vanishes without reversing. The same section
+        // travels 3; allow one confusion of travel in the volume integral.
+        let v = sweep(cubic(), [0.0, 1.0, -1.0, 3.0], weights).unwrap();
+        assert!((v - 12.0).abs() < 4.0 * T.confusion(), "{v}");
     }
 }
 
