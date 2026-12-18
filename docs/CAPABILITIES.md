@@ -437,4 +437,4 @@ the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 29e1a20b765e93d5 -->
+<!-- ledger-checksum: d88ff95e114fc0b6 -->

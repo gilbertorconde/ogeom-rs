@@ -35,6 +35,7 @@ pub(super) fn exact_legs(
     frenet: bool,
     tolerance: f64,
     tol: Tolerances,
+    mut walls: Option<&mut traced::TubeWalls>,
 ) -> OgeomResult<Option<Built>> {
     use ogeom_geom::{Curve, Curve3d as _};
     let edges: Vec<Shape> = match model.kind_of(spine)? {
@@ -119,9 +120,11 @@ pub(super) fn exact_legs(
             })
             .collect();
         return match lines {
-            Some(lines) if solid && !frenet => mitred_lines(model, profile, spine, &lines, tol),
+            Some(lines) if solid && !frenet => {
+                mitred_lines(model, profile, spine, &lines, tol, walls)
+            }
             None if solid && !frenet => {
-                match mitred_arcs::mitred_arcs(model, profile, spine, &legs, tol)? {
+                match mitred_arcs::mitred_arcs(model, profile, spine, &legs, tol, walls)? {
                     Some(built) => Ok(Some(built)),
                     None => open_lines::face_legs(model, profile, spine, tolerance, tol),
                 }
@@ -142,7 +145,7 @@ pub(super) fn exact_legs(
 
     let mut joined: Vec<Shape> = Vec::new();
     let mut carried = Transform::IDENTITY;
-    for leg in &legs {
+    for (i, leg) in legs.iter().enumerate() {
         // Rebuilt even where it stands: the caps are this face, and it
         // carries its trims on its own plane.
         let heading = carried.apply_vector(legs[0].heading.0);
@@ -154,6 +157,9 @@ pub(super) fn exact_legs(
             }
         };
         carried = leg.motion * carried;
+        if let Some(walls) = walls.as_deref_mut() {
+            walls.record(model, &piece, i);
+        }
         joined.push(piece);
     }
     let result = fuse_in_order(model, joined, tol)?;
@@ -187,6 +193,7 @@ fn mitred_lines(
     spine: &Shape,
     legs: &[(Point, Vector)],
     tol: Tolerances,
+    mut walls: Option<&mut traced::TubeWalls>,
 ) -> OgeomResult<Option<Built>> {
     let ring = match (legs.first(), legs.last()) {
         (Some(first), Some(last)) => first.0.distance(last.0 + last.1) <= tol.confusion() * 10.0,
@@ -291,6 +298,9 @@ fn mitred_lines(
                 );
                 carried = rotation * carried;
             }
+        }
+        if let Some(walls) = walls.as_deref_mut() {
+            walls.record(model, &piece, i);
         }
         joined.push(piece);
     }

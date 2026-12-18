@@ -613,6 +613,7 @@ fn traced_sections(
         caps: true,
         carried: Vec::new(),
         further,
+        images_on_earlier_caps: false,
     };
     traced::traced(model, built, &ring, first, &ends, tolerance, tol)
 }
@@ -644,6 +645,7 @@ fn traced_holes(
                 caps: false,
                 carried: Vec::new(),
                 further: Vec::new(),
+                images_on_earlier_caps: true,
             };
             built = traced::traced(model, built, hole, hole, &ends, tolerance, tol)?;
             for vertex in ogeom_topo::explore_unique(model, hole, ShapeType::Vertex)? {

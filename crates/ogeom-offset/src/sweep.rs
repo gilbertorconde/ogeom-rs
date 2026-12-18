@@ -115,15 +115,18 @@ pub use skinned_loft::{make_loft_skinned, make_loft_skinned_aligned, make_loft_s
 /// on the planes halving their corners, and a corner between two lines or
 /// turning in the plane of the arcs beside it is the legs' union with
 /// their straight run-ons outside the turn, cut on the plane halving it.
-/// History: the circle is the builder's own and no input, so the spine
-/// names the result. Each spine edge generates the walls swept along it
-/// (every piece, a run-on past a corner included), which carry
-/// `SWEEP_SIDE` derived from it, and the seams running along them, which
-/// carry `SWEEP_RAIL` derived from it; each spine vertex where two edges
-/// meet generates the edges where the walls either side meet; the caps
-/// carry `SWEEP_BOTTOM` and `SWEEP_TOP` derived from the spine and are
-/// generated, rims included, by its first and last vertex. The spine also
-/// generates the whole solid.
+/// History: the circle and its vertex are the builder's own and no
+/// input, so the spine names the result. Each spine edge generates the
+/// walls swept along it (every piece, a run-on past a corner included),
+/// placed by the surface it sweeps and carrying `SWEEP_SIDE` derived from
+/// it; the seams along them, the circle vertex's paths, carrying
+/// `SWEEP_RAIL` derived from it; and the circles across its own walls
+/// (where a run-on meets its arc, or where a closed spine's tube closes on
+/// itself). Each spine vertex where two edges meet generates the edges
+/// their walls meet on. The caps carry `SWEEP_BOTTOM` and `SWEEP_TOP`
+/// derived from the spine and are generated, rims included, by the
+/// vertex at their end. The spine also generates the whole solid, and
+/// any wall no one spine edge sweeps.
 ///
 /// # Errors
 ///
@@ -139,16 +142,15 @@ pub fn make_pipe(
     radius: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    let built = pipe_of_radius(model, spine, radius, tol)?;
-    let placed = placed_path(model, spine, tol)?;
-    traced::traced_tube(model, built, &placed, spine, radius, tol.confusion(), tol)
+    pipe_of_radius(model, spine, radius, None, tol)
 }
 
-/// [`make_pipe`] with its records as the construction made them.
+/// Both radius builders sweep the placed spine once and name the caller's edges.
 fn pipe_of_radius(
     model: &mut Model,
     spine: &Shape,
     radius: f64,
+    fitted: Option<f64>,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     if !radius.is_finite() || radius <= tol.confusion() {
@@ -156,20 +158,31 @@ fn pipe_of_radius(
     }
     // The spine is swept where it stands.
     let placed = placed_path(model, spine, tol)?;
-    if placed != *spine {
-        let mut built = pipe_of_radius(model, &placed, radius, tol)?;
+    let mut walls = traced::TubeWalls::default();
+    let edges = match model.kind_of(&placed)? {
+        ShapeType::Wire => model.ordered_children_of(&placed)?,
+        _ => vec![placed.clone()],
+    };
+    let mut built = match edges.as_slice() {
+        [edge] => match fitted {
+            Some(fit) => pipe_skinned::skinned_edge(model, edge, radius, fit, tol)?,
+            None => pipe_edge(model, edge, radius, tol)?,
+        },
+        _ => pipe_along_wire(model, &placed, &edges, radius, fitted, &mut walls, tol)?,
+    };
+    if model.kind_of(spine)? == ShapeType::Wire || placed != *spine {
         built.history.generate(spine, built.shape.clone());
-        return Ok(built);
     }
-    if model.kind_of(spine)? == ShapeType::Wire {
-        let edges = model.ordered_children_of(spine)?;
-        if let [edge] = edges.as_slice() {
-            let mut built = pipe_of_radius(model, edge, radius, tol)?;
-            built.history.generate(spine, built.shape.clone());
-            return Ok(built);
-        }
-        return pipe_along_wire(model, spine, &edges, radius, tol);
-    }
+    // A failed trace must not refuse a solid the builder already made.
+    let tube = traced::Tube {
+        radius,
+        fitted,
+        walls,
+    };
+    Ok(traced::traced_tube(model, built.clone(), &placed, spine, &tube, tol).unwrap_or(built))
+}
+
+fn pipe_edge(model: &mut Model, spine: &Shape, radius: f64, tol: Tolerances) -> OgeomResult<Built> {
     let (curve, range) = {
         let Some(data) = model.node(spine).and_then(|n| n.data().as_edge()) else {
             ogeom_bail!(Construction, "a pipe runs along an edge");
@@ -218,41 +231,39 @@ fn pipe_of_radius(
     Ok(built)
 }
 
-/// [`make_pipe`] along a wire of several edges: the disc square to the
-/// wire's start swept by the pipe shell, where that is exact.
+/// A disc on a placed wire follows the rotation-minimizing law with mitres.
 fn pipe_along_wire(
     model: &mut Model,
     spine: &Shape,
     edges: &[Shape],
     radius: f64,
+    fitted: Option<f64>,
+    walls: &mut traced::TubeWalls,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    for edge in edges {
-        let (curve, _) = spine_curve_of(model, edge)?;
-        let basis = match &curve {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
-        };
-        if !matches!(basis, Curve::Line(_) | Curve::Circle(_)) {
-            ogeom_bail!(
-                Construction,
-                "a pipe runs along lines and arcs; along a free-form spine it is \
-                 make_pipe_skinned's or make_pipe_shell's, to a stated tolerance"
-            );
-        }
-    }
-    let disc = disc_at_start(model, spine, edges, radius, tol)?;
-    // The exact legs and mitres ask nothing of the skin; one asked of it
-    // all the same is held to the model's own confusion, and a skin that
-    // misses it or a fitted face it leaves is refused below.
-    let built = match pipe_shell_plain(model, &disc, spine, tol.confusion(), tol) {
-        Err(ogeom_core::OgeomError::NotDone(_)) => ogeom_bail!(
+    let disc = disc_at_start(model, spine, edges, radius, fitted.is_none(), tol)?;
+    // The exact builder refuses any fitted wall, even at model confusion.
+    let built = match pipe_shell_law(
+        model,
+        &disc,
+        spine,
+        &PipeLaw::RotationMinimizing,
+        false,
+        fitted.unwrap_or(tol.confusion()),
+        tol,
+        Some(walls),
+    ) {
+        Err(ogeom_core::OgeomError::NotDone(_)) if fitted.is_none() => ogeom_bail!(
             Construction,
             "a pipe along this wire is not swept exactly; make_pipe_shell sweeps it \
              to a stated tolerance"
         ),
         built => built?,
     };
+    state_new_gaps(model, &[disc, spine.clone()], &built.shape, tol)?;
+    if fitted.is_some() {
+        return Ok(Built::new(built.shape, History::new()));
+    }
     for face in explore(model, &built.shape, Filter::OfType(ShapeType::Face))? {
         let Some(data) = model.node(&face).and_then(|n| n.data().as_face()) else {
             continue;
@@ -272,9 +283,7 @@ fn pipe_along_wire(
             );
         }
     }
-    let mut history = History::new();
-    history.generate(spine, built.shape.clone());
-    Ok(Built::new(built.shape, history))
+    Ok(Built::new(built.shape, History::new()))
 }
 
 /// The disc of `radius` centred on the start of the wire `spine` and
@@ -285,14 +294,22 @@ fn disc_at_start(
     spine: &Shape,
     edges: &[Shape],
     radius: f64,
+    exact: bool,
     tol: Tolerances,
 ) -> OgeomResult<Shape> {
     for edge in edges {
         let (curve, _) = spine_curve_of(model, edge)?;
         let basis = match &curve {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
+            Curve::Trimmed(t) => t.basis(),
+            other => other,
         };
+        if exact && !matches!(basis, Curve::Line(_) | Curve::Circle(_)) {
+            ogeom_bail!(
+                Construction,
+                "a pipe runs along lines and arcs; along a free-form spine it is \
+                 make_pipe_skinned's or make_pipe_shell's, to a stated tolerance"
+            );
+        }
         if let Curve::Circle(c) = basis
             && radius >= c.circle().radius() - tol.confusion()
         {

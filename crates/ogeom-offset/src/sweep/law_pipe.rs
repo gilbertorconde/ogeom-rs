@@ -3,7 +3,7 @@
 use super::*;
 
 /// The pipe shell under a frame law, mitred at corners.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn pipe_shell_law(
     model: &mut Model,
     profile: &Shape,
@@ -12,12 +12,15 @@ pub(super) fn pipe_shell_law(
     exact_ends: bool,
     tolerance: f64,
     tol: Tolerances,
+    walls: Option<&mut traced::TubeWalls>,
 ) -> OgeomResult<Built> {
     const AROUND: usize = 40;
     let frenet = matches!(law, PipeLaw::Frenet);
     let classic = matches!(law, PipeLaw::RotationMinimizing | PipeLaw::Frenet);
 
-    if classic && let Some(exact) = exact_legs(model, profile, spine, frenet, tolerance, tol)? {
+    if classic
+        && let Some(exact) = exact_legs(model, profile, spine, frenet, tolerance, tol, walls)?
+    {
         return Ok(exact);
     }
     let stations = frames::path_stations(model, spine, tol)?;

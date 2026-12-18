@@ -871,6 +871,7 @@ fn traced_rings(
             caps: k == 0,
             carried: Vec::new(),
             further: Vec::new(),
+            images_on_earlier_caps: false,
         };
         built = traced::traced(model, built, ring, ring, &ends, tolerance, tol)?;
     }

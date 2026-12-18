@@ -28,6 +28,7 @@
 //! the profile's; the end cap a plane face through the sweep's end that
 //! holds no rail.
 
+use ogeom_algo::frames::PathStation;
 use ogeom_algo::sweep::roles;
 use ogeom_algo::{Built, Containment, classify_on_face, edge_vertices, placed_edge_curve};
 use ogeom_core::{FastMap, OgeomResult, Tolerances};
@@ -60,6 +61,10 @@ pub(crate) struct SweepEnds {
     /// walls where the profile changes shape on the way, so no rigid
     /// motion carries it there (a leg of a lofted pipe past a mitre).
     pub further: Vec<Shape>,
+    /// Whether a wall's edges on the caps an earlier pass named are its
+    /// edge's images too: true for a hole's pass, whose loop runs from
+    /// cap to cap. A loft's later section stands on no such cap.
+    pub images_on_earlier_caps: bool,
 }
 
 /// `built` with each profile edge generating the walls it swept and the
@@ -189,7 +194,6 @@ pub(crate) fn traced(
     }
 
     // The rails, from where each profile vertex stands.
-    let profile_box = ogeom_algo::shape_bounds(model, profile, tol)?.expanded(reach);
     let mut rail = vec![false; graph.edges.len()];
     let mut rails_of: Vec<Vec<usize>> = vec![Vec::new(); profile_vertices.len()];
     for (vi, vertex) in profile_vertices.iter().enumerate() {
@@ -197,15 +201,7 @@ pub(crate) fn traced(
         let mut starts: Vec<(usize, Option<usize>)> = Vec::new();
         if let Some(u) = graph.vertex_at(at, reach) {
             for &e in &graph.vertex_edges[u] {
-                if !graph.lies_on_profile(
-                    model,
-                    e,
-                    ends.start,
-                    &profile_box,
-                    &curves,
-                    reach,
-                    tol,
-                )? {
+                if !graph.lies_on_profile(model, e, &curves, reach, tol)? {
                     starts.push((e, Some(u)));
                 }
             }
@@ -216,15 +212,7 @@ pub(crate) fn traced(
             // rail.
             for e in 0..graph.edges.len() {
                 if graph.passes(model, e, at, reach, tol)?
-                    && !graph.lies_on_profile(
-                        model,
-                        e,
-                        ends.start,
-                        &profile_box,
-                        &curves,
-                        reach,
-                        tol,
-                    )?
+                    && !graph.lies_on_profile(model, e, &curves, reach, tol)?
                 {
                     starts.push((e, None));
                 }
@@ -358,7 +346,7 @@ pub(crate) fn traced(
                 if !rail[e]
                     && graph.edge_faces[e]
                         .iter()
-                        .any(|&g| cap[g] || earlier_cap[g])
+                        .any(|&g| cap[g] || (ends.images_on_earlier_caps && earlier_cap[g]))
                 {
                     built
                         .history
@@ -403,36 +391,82 @@ pub(crate) fn traced(
     Ok(built)
 }
 
-/// A pipe of a radius's records traced per spine edge. Its circular
-/// profile is the builder's own, so the spine names the result: each
-/// spine edge generates the walls swept along it (every piece of them,
-/// run-ons past a corner included) with [`roles::SWEEP_SIDE`] derived
-/// from it, and the edges running along those walls (the circle's seams)
-/// with [`roles::SWEEP_RAIL`] derived from it; each spine vertex where
-/// two edges meet generates the edges on the plane the walls either side
-/// meet in (square to a tangent joint, halving a sharp corner); the caps
-/// carry [`roles::SWEEP_BOTTOM`] and [`roles::SWEEP_TOP`] derived from
-/// the spine and are generated, with their rims, by its end vertices. A
-/// wall two spine edges reach at once is left to the spine as a whole.
+/// Surface handles survive trimming and distinguish separate pieces of
+/// the same infinite cylinder or torus. Plane cuts are not swept walls.
+#[derive(Default)]
+pub(super) struct TubeWalls(FastMap<ogeom_topo::SurfaceId, Owner>);
+
+impl TubeWalls {
+    pub(super) fn record(&mut self, model: &Model, piece: &Shape, leg: usize) {
+        use ogeom_geom::SurfaceGeometry::{Cylinder, Torus};
+        let Ok(faces) = explore_unique(model, piece, ShapeType::Face) else {
+            return;
+        };
+        for face in faces {
+            let Some(data) = model.node(&face).and_then(|n| n.data().as_face()) else {
+                continue;
+            };
+            if matches!(
+                model.geometry().surface(data.surface),
+                Some(Cylinder(_) | Torus(_))
+            ) {
+                let owner = self.0.entry(data.surface).or_insert(Owner::Edge(leg));
+                if matches!(*owner, Owner::Edge(i) if i != leg) {
+                    *owner = Owner::Contested;
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Tube {
+    pub radius: f64,
+    pub fitted: Option<f64>,
+    pub walls: TubeWalls,
+}
+
+/// A pipe of a radius's records traced per spine edge. Its circle and the
+/// circle's vertex are the builder's own, no input a caller can name, so
+/// the spine names the result: each spine edge generates the walls swept
+/// along it (every piece of them, run-ons past a corner included) with
+/// [`roles::SWEEP_SIDE`] derived from it, and the seams running along
+/// those walls, the paths of the circle's vertex, with
+/// [`roles::SWEEP_RAIL`] derived from it; each spine vertex where two
+/// edges meet generates the edges the walls either side meet on; the caps
+/// carry [`roles::SWEEP_BOTTOM`] and [`roles::SWEEP_TOP`] derived from the
+/// spine and are generated, with their rims, by the vertex at their end.
+/// A spine edge also generates the circles across its own walls (where an
+/// arc's run-on meets the arc, or where a closed spine's tube closes on
+/// itself). A wall placed on no one spine edge is generated by the spine
+/// as a whole.
+///
+/// Walls are placed by construction: a line sweeps the cylinder of the
+/// radius about it, an arc the torus of the radius about its circle, and a
+/// run-on past an arc's end the cylinder about the arc's tangent there; a
+/// lone spine edge sweeps every wall. Only where `fitted` is given (the
+/// skin's tolerance, for a free-form leg) are the walls no exact surface
+/// places found from the tube's points.
 ///
 /// `placed` is the spine as swept; the records name `given`'s edges and
 /// vertices instead where the caller moved a copy of its spine there.
-/// `reach` is how far off a face a point of the tube may lie and still
-/// be on it: the walls' fitting tolerance.
 ///
 /// # Errors
 ///
 /// As the exploration and the geometry read off the shapes.
-pub(crate) fn traced_tube(
+#[allow(clippy::too_many_lines)]
+pub(super) fn traced_tube(
     model: &mut Model,
     mut built: Built,
     placed: &Shape,
     given: &Shape,
-    radius: f64,
-    reach: f64,
+    tube: &Tube,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    let reach = reach.max(tol.confusion() * 10.0);
+    let (radius, fitted) = (tube.radius, tube.fitted);
+    let near = tol.confusion() * 10.0;
+    // A fitted wall holds the tube within the skin's tolerance, so a point
+    // of the tube lies within it of the wall that sweeps it.
+    let reach = fitted.unwrap_or(0.0).max(near);
     let edges_of = |model: &Model, s: &Shape| -> OgeomResult<Vec<Shape>> {
         Ok(match model.kind_of(s)? {
             ShapeType::Edge => vec![s.clone()],
@@ -440,30 +474,20 @@ pub(crate) fn traced_tube(
         })
     };
     let spine_edges = edges_of(model, given)?;
-    let placed_vertices = explore_unique(model, placed, ShapeType::Vertex)?;
-    let given_vertices = explore_unique(model, given, ShapeType::Vertex)?;
-    if spine_edges.len() != edges_of(model, placed)?.len()
-        || placed_vertices.len() != given_vertices.len()
-    {
+    let Some((head, tail)) = spine_edges.first().zip(spine_edges.last()) else {
         return Ok(built);
-    }
-    let vertex_points = placed_vertices
-        .iter()
-        .map(|v| point_of(model, v))
-        .collect::<OgeomResult<Vec<Point>>>()?;
-    let vertex_at = |p: Point| -> Option<Shape> {
-        vertex_points
-            .iter()
-            .position(|q| q.distance(p) <= reach)
-            .map(|k| given_vertices[k].clone())
     };
     let graph = Graph::of(model, &built.shape, reach, tol)?;
     let n = graph.faces.len();
     let stations = ogeom_algo::frames::path_stations(model, placed, tol)?;
-    let (first, last) = (&stations[0], &stations[stations.len() - 1]);
-    let closed = first.at.distance(last.at) <= reach;
+    let Some((first, last)) = stations.first().zip(stations.last()) else {
+        return Ok(built);
+    };
+    let closed = first.at.distance(last.at) <= near;
 
-    // The caps: plane faces through the spine's ends, square to it there.
+    // The caps: plane faces square to the spine at an end, holding the
+    // end itself (a spine turned back on itself ends both caps in one
+    // plane).
     let mut cap: Vec<Option<bool>> = vec![None; n];
     if !closed {
         for (fi, face) in graph.faces.iter().enumerate() {
@@ -471,123 +495,134 @@ pub(crate) fn traced_tube(
                 continue;
             };
             let normal = plane.normal().vector();
-            for (start, station) in [(true, first), (false, last)] {
-                if plane.distance_to(station.at) <= reach
+            let holds = |station: &PathStation| -> OgeomResult<bool> {
+                Ok(plane.distance_to(station.at) <= near
                     && normal.dot(station.tangent).abs() > 1.0 - tol.angular()
-                {
-                    cap[fi] = Some(start);
-                }
+                    && graph.on_face(model, fi, station.at, tol)?.is_some())
+            };
+            let (bottom, top) = (holds(first)?, holds(last)?);
+            cap[fi] = (bottom != top).then_some(bottom);
+        }
+    }
+
+    let mut owner: Vec<Owner> = graph
+        .faces
+        .iter()
+        .zip(&cap)
+        .map(|(face, end)| {
+            if end.is_some() {
+                return Owner::Cap;
             }
-        }
-    }
-
-    // The joints: where two spine edges meet, the plane the walls either
-    // side meet in, and how far from the joint the tube reaches on it.
-    let mut joints: Vec<(Point, Vector, f64)> = Vec::new();
-    let mut ends: Vec<(
-        &ogeom_algo::frames::PathStation,
-        &ogeom_algo::frames::PathStation,
-    )> = stations
-        .windows(2)
-        .filter(|pair| pair[0].edge != pair[1].edge)
-        .map(|pair| (&pair[0], &pair[1]))
-        .collect();
-    if closed {
-        ends.push((last, first));
-    }
-    for (before, after) in ends {
-        let sum = before.tangent + after.tangent;
-        let m = sum.magnitude();
-        if m <= tol.angular() {
-            continue;
-        }
-        joints.push((after.at, sum / m, 2.0 * radius / m + reach));
-    }
-    let mut joint_of = vec![None; graph.edges.len()];
-    for (e, edge) in graph.edges.iter().enumerate() {
-        let Some((curve, range)) = placed_edge_curve(model, edge, tol)? else {
-            continue;
-        };
-        let mut points = Vec::with_capacity(3);
-        for share in [0.25, 0.5, 0.75] {
-            points.push(curve.point_at(range.0 + (range.1 - range.0) * share, tol)?);
-        }
-        joint_of[e] = joints.iter().position(|&(at, normal, bound)| {
-            points
-                .iter()
-                .all(|&p| (p - at).dot(normal).abs() <= reach && p.distance(at) <= bound)
-        });
-    }
-
-    // Each spine edge's first walls: those its tube crosses halfway along.
-    let mut seeded: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..spine_edges.len() {
-        let on_edge: Vec<&ogeom_algo::frames::PathStation> =
-            stations.iter().filter(|s| s.edge == i).collect();
-        let Some(middle) = on_edge.get(on_edge.len() / 2) else {
-            continue;
-        };
-        let u = ogeom_algo::frames::default_start_normal(middle.tangent);
-        let v = middle.tangent.cross(u);
-        for k in 0..8 {
-            let angle = core::f64::consts::TAU * f64::from(k) / 8.0;
-            let p = middle.at + (u * angle.cos() + v * angle.sin()) * radius;
-            for (fi, seeds) in seeded.iter_mut().enumerate() {
-                if cap[fi].is_none()
-                    && graph.on_face(model, fi, p, tol)?.is_some()
-                    && !seeds.contains(&i)
-                {
-                    seeds.push(i);
-                }
+            if spine_edges.len() == 1 {
+                return Owner::Edge(0);
             }
-        }
-    }
-
-    // The strips, grown from the first walls without crossing a joint.
-    let mut owner: Vec<Owner> = (0..n)
-        .map(|fi| match seeded[fi].as_slice() {
-            _ if cap[fi].is_some() => Owner::Cap,
-            [] => Owner::Free,
-            [one] => Owner::Edge(*one),
-            _ => Owner::Contested,
+            model
+                .node(face)
+                .and_then(|n| n.data().as_face())
+                .and_then(|data| tube.walls.0.get(&data.surface).copied())
+                .unwrap_or(Owner::Free)
         })
         .collect();
-    let mut frontier: Vec<usize> = (0..n)
-        .filter(|&fi| matches!(owner[fi], Owner::Edge(_)))
-        .collect();
-    while !frontier.is_empty() {
-        let mut claims: FastMap<usize, Vec<usize>> = FastMap::default();
-        for &fi in &frontier {
-            let Owner::Edge(i) = owner[fi] else {
+
+    // A fitted leg's walls: those its tube crosses halfway along, and
+    // from them the pieces reached without crossing the plane a joint's
+    // walls meet in.
+    if fitted.is_some() && tube.walls.0.is_empty() && owner.iter().any(|o| matches!(o, Owner::Free))
+    {
+        let mut joints: Vec<(Point, Vector, f64)> = Vec::new();
+        let mut ends: Vec<(&PathStation, &PathStation)> = stations
+            .windows(2)
+            .filter(|pair| pair[0].edge != pair[1].edge)
+            .map(|pair| (&pair[0], &pair[1]))
+            .collect();
+        if closed {
+            ends.push((last, first));
+        }
+        for (before, after) in ends {
+            let sum = before.tangent + after.tangent;
+            let m = sum.magnitude();
+            if m > tol.angular() {
+                joints.push((after.at, sum / m, 2.0 * radius / m + reach));
+            }
+        }
+        let mut across = vec![false; graph.edges.len()];
+        for (e, edge) in graph.edges.iter().enumerate() {
+            let Some((curve, range)) = placed_edge_curve(model, edge, tol)? else {
                 continue;
             };
-            for &e in &graph.face_edges[fi] {
-                if joint_of[e].is_some() {
-                    continue;
-                }
-                for &g in &graph.edge_faces[e] {
-                    if matches!(owner[g], Owner::Free) {
-                        push_once(claims.entry(g).or_default(), i);
+            let point = |s| curve.point_at(range.0 + (range.1 - range.0) * s, tol);
+            let points = [point(0.25)?, point(0.5)?, point(0.75)?];
+            across[e] = joints.iter().any(|&(at, normal, bound)| {
+                points
+                    .iter()
+                    .all(|&p| (p - at).dot(normal).abs() <= reach && p.distance(at) <= bound)
+            });
+        }
+        let mut seeded: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for i in 0..spine_edges.len() {
+            let on_edge: Vec<&PathStation> = stations.iter().filter(|s| s.edge == i).collect();
+            let Some(middle) = on_edge.get(on_edge.len() / 2) else {
+                continue;
+            };
+            let u = ogeom_algo::frames::default_start_normal(middle.tangent);
+            let v = middle.tangent.cross(u);
+            for k in 0..8 {
+                let angle = core::f64::consts::TAU * f64::from(k) / 8.0;
+                let p = middle.at + (u * angle.cos() + v * angle.sin()) * radius;
+                for fi in 0..n {
+                    if matches!(owner[fi], Owner::Free)
+                        && graph.on_face(model, fi, p, tol)?.is_some()
+                    {
+                        push_once(&mut seeded[fi], i);
                     }
                 }
             }
         }
-        let mut claimed: Vec<(usize, Vec<usize>)> = claims.into_iter().collect();
-        claimed.sort_unstable_by_key(|(g, _)| *g);
-        let mut next = Vec::new();
-        for (g, by) in claimed {
-            if let [one] = by.as_slice() {
-                owner[g] = Owner::Edge(*one);
-                next.push(g);
-            } else {
-                owner[g] = Owner::Contested;
+        for (fi, seeds) in seeded.iter().enumerate() {
+            match seeds.as_slice() {
+                [] => {}
+                [one] => owner[fi] = Owner::Edge(*one),
+                _ => owner[fi] = Owner::Contested,
             }
         }
-        frontier = next;
+        let mut frontier: Vec<usize> = (0..n)
+            .filter(|&fi| matches!(owner[fi], Owner::Edge(_)))
+            .collect();
+        while !frontier.is_empty() {
+            let mut claims: FastMap<usize, Vec<usize>> = FastMap::default();
+            for &fi in &frontier {
+                let Owner::Edge(i) = owner[fi] else {
+                    continue;
+                };
+                for &e in &graph.face_edges[fi] {
+                    if across[e] {
+                        continue;
+                    }
+                    for &g in &graph.edge_faces[e] {
+                        if matches!(owner[g], Owner::Free) {
+                            push_once(claims.entry(g).or_default(), i);
+                        }
+                    }
+                }
+            }
+            let mut claimed: Vec<(usize, Vec<usize>)> = claims.into_iter().collect();
+            claimed.sort_unstable_by_key(|(g, _)| *g);
+            let mut next = Vec::new();
+            for (g, by) in claimed {
+                if let [one] = by.as_slice() {
+                    owner[g] = Owner::Edge(*one);
+                    next.push(g);
+                } else {
+                    owner[g] = Owner::Contested;
+                }
+            }
+            frontier = next;
+        }
     }
 
     // The records.
-    let (start_vertex, end_vertex) = (vertex_at(first.at), vertex_at(last.at));
+    let start_vertex = edge_vertices(model, head)?.map(|(v, _)| v);
+    let end_vertex = edge_vertices(model, tail)?.map(|(_, v)| v);
     for fi in 0..n {
         let face = graph.faces[fi].clone();
         if let Owner::Edge(i) = owner[fi] {
@@ -606,27 +641,94 @@ pub(crate) fn traced_tube(
                     built.history.generate(vertex, graph.edges[e].clone());
                 }
             }
+        } else {
+            built.history.generate(given, face);
         }
     }
     for (e, edge) in graph.edges.iter().enumerate() {
-        if let Some(j) = joint_of[e] {
-            if let Some(vertex) = vertex_at(joints[j].0) {
-                built.history.generate(&vertex, edge.clone());
-            }
+        let (a, b) = match graph.edge_faces[e].as_slice() {
+            [a] => (*a, *a),
+            [a, b] => (*a, *b),
+            _ => continue,
+        };
+        let (Owner::Edge(i), Owner::Edge(j)) = (owner[a], owner[b]) else {
             continue;
-        }
-        let strips: Vec<Owner> = graph.edge_faces[e].iter().map(|&g| owner[g]).collect();
-        if let Some(Owner::Edge(i)) = strips.first().copied()
-            && strips
-                .iter()
-                .all(|o| matches!(o, Owner::Edge(k) if *k == i))
-        {
-            model.set_derived(edge, &spine_edges[i..=i], roles::SWEEP_RAIL)?;
+        };
+        // Where two edges' walls meet: the spine vertex they share.
+        if i != j {
+            let follows = i + 1 == j || (closed && j == 0 && i + 1 == spine_edges.len());
+            let (before, after) = if follows { (i, j) } else { (j, i) };
+            if let (Some((_, end)), Some((start, _))) = (
+                edge_vertices(model, &spine_edges[before])?,
+                edge_vertices(model, &spine_edges[after])?,
+            ) && end.is_same(&start)
+            {
+                built.history.generate(&end, edge.clone());
+            }
+        } else {
+            if !crosses(model, edge, &spine_edges[i], radius, closed, near, tol)? {
+                model.set_derived(edge, &spine_edges[i..=i], roles::SWEEP_RAIL)?;
+            }
             built.history.generate(&spine_edges[i], edge.clone());
         }
     }
     built.history = built.history.without_repeated_images();
     Ok(built)
+}
+
+/// A transverse circle has the tube radius and its centre on the spine.
+/// A fitted cross-section closes around an open spine.
+fn crosses(
+    model: &Model,
+    edge: &Shape,
+    spine: &Shape,
+    radius: f64,
+    closed: bool,
+    near: f64,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let Some((curve, range)) = placed_edge_curve(model, edge, tol)? else {
+        return Ok(false);
+    };
+    let basis = match &curve {
+        Curve::Trimmed(t) => t.basis(),
+        other => other,
+    };
+    Ok(match basis {
+        Curve::Line(_) => false,
+        Curve::Circle(c) => {
+            let circle = c.circle();
+            let centre = circle.frame().origin();
+            if (circle.radius() - radius).abs() > near {
+                return Ok(false);
+            }
+            let Some((axis, _)) = placed_edge_curve(model, spine, tol)? else {
+                return Ok(false);
+            };
+            let axis = match &axis {
+                Curve::Trimmed(t) => t.basis(),
+                other => other,
+            };
+            match axis {
+                Curve::Line(line) => line.axis().distance_to(centre) <= near,
+                Curve::Circle(c) => {
+                    let spine = c.circle();
+                    let q = centre - spine.frame().origin();
+                    let z = spine.frame().z().vector();
+                    let h = q.dot(z);
+                    h.abs() <= near && ((q - z * h).magnitude() - spine.radius()).abs() <= near
+                }
+                _ => false,
+            }
+        }
+        _ => {
+            !closed
+                && curve
+                    .point_at(range.0, tol)?
+                    .distance(curve.point_at(range.1, tol)?)
+                    <= near
+        }
+    })
 }
 
 /// Which strip a face belongs to.
@@ -763,15 +865,12 @@ impl Graph {
         self.points.iter().position(|p| p.distance(at) <= reach)
     }
 
-    /// Whether edge `e` lies on the profile: in its plane within the
-    /// profile's box `near`, or on one of its edges where it has no plane.
-    #[allow(clippy::too_many_arguments)]
+    /// Whether edge `e` lies on the profile: its middle within `reach` of
+    /// one of the profile's edges.
     fn lies_on_profile(
         &self,
         model: &Model,
         e: usize,
-        plane: Option<Plane>,
-        near: &ogeom_math::Aabb,
         curves: &[Option<(Curve, (f64, f64))>],
         reach: f64,
         tol: Tolerances,
@@ -780,9 +879,6 @@ impl Graph {
             return Ok(false);
         };
         let mid = curve.point_at(f64::midpoint(range.0, range.1), tol)?;
-        if let Some(plane) = plane {
-            return Ok(plane.distance_to(mid) <= reach && near.contains(mid));
-        }
         for (profile_curve, profile_range) in curves.iter().flatten() {
             let trimmed = Curve::Trimmed(Box::new(TrimmedCurve::new(
                 profile_curve.clone(),

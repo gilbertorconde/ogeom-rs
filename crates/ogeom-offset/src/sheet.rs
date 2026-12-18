@@ -396,6 +396,7 @@ fn sweep_built(
         caps: true,
         carried: Vec::new(),
         further: Vec::new(),
+        images_on_earlier_caps: false,
     };
     crate::sweep::traced::traced(
         model,
@@ -584,40 +585,44 @@ pub fn make_sweep_two_rails(
         history.generate(input, shape.clone());
     }
     record_edges(&mut history, &skin.sections, &skin.spans, &faces);
-    // A sheet has no caps: the profile is its first section.
-    let ends = crate::sweep::traced::SweepEnds {
-        start: ogeom_algo::find_plane(model, profile, tol)?,
-        far: None,
-        caps: true,
-        carried: Vec::new(),
-        further: Vec::new(),
-    };
-    let mut built = crate::sweep::traced::traced(
-        model,
-        Built { shape, history },
-        profile,
-        profile,
-        &ends,
-        target,
-        tol,
-    )?;
-    // Each rail makes the side edges its end of the profile swept.
-    let (at_start, at_end) = if swapped {
-        (rail_b, rail_a)
-    } else {
-        (rail_a, rail_b)
-    };
-    for vertex in ogeom_topo::explore_unique(model, profile, ShapeType::Vertex)? {
-        let p = crate::sweep::traced::point_of(model, &vertex)?;
-        for (rail, at) in [(at_start, start), (at_end, end)] {
-            if p.distance(at) <= near {
-                for edge in built.history.generated(&vertex).to_vec() {
-                    built.history.generate(rail, edge);
+    let held = Built { shape, history };
+    let trace = |model: &mut Model| -> OgeomResult<Built> {
+        let ends = crate::sweep::traced::SweepEnds {
+            start: ogeom_algo::find_plane(model, profile, tol)?,
+            far: None,
+            caps: true,
+            carried: Vec::new(),
+            further: Vec::new(),
+            images_on_earlier_caps: false,
+        };
+        let mut built = crate::sweep::traced::traced(
+            model,
+            held.clone(),
+            profile,
+            profile,
+            &ends,
+            target,
+            tol,
+        )?;
+        // Each rail makes the side edges its end of the profile swept.
+        let (at_start, at_end) = if swapped {
+            (rail_b, rail_a)
+        } else {
+            (rail_a, rail_b)
+        };
+        for vertex in ogeom_topo::explore_unique(model, profile, ShapeType::Vertex)? {
+            let p = crate::sweep::traced::point_of(model, &vertex)?;
+            for (rail, at) in [(at_start, start), (at_end, end)] {
+                if p.distance(at) <= near {
+                    for edge in built.history.generated(&vertex).to_vec() {
+                        built.history.generate(rail, edge);
+                    }
                 }
             }
         }
-    }
-    Ok(built)
+        Ok(built)
+    };
+    Ok(trace(model).unwrap_or(held))
 }
 
 /// One edge of a section: the caller's edge where the sheet may bound
