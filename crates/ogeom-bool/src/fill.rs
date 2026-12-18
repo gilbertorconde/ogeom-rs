@@ -1905,7 +1905,7 @@ pub(crate) fn fill(
                 })
             });
             #[allow(clippy::type_complexity)]
-            let edge_hits: Vec<(
+            let mut edge_hits: Vec<(
                 EdgeKey,
                 f64,
                 f64,
@@ -2025,8 +2025,8 @@ pub(crate) fn fill(
                     };
                     if let Some(edges) = apart_on {
                         let close = both.max(tol.confusion() * 1e2);
-                        let mut best: Option<(f64, f64)> = None;
-                        for (node, _, on_a, ..) in &edge_hits {
+                        let mut best: Option<(f64, usize)> = None;
+                        for (i, (node, _, on_a, ..)) in edge_hits.iter().enumerate() {
                             if !shared(edges, *node)
                                 || best.is_some_and(|(bd, _)| (on_a - at).abs() >= bd)
                             {
@@ -2046,11 +2046,33 @@ pub(crate) fn fill(
                                 }
                             }
                             if together {
-                                best = Some(((on_a - at).abs(), *on_a));
+                                best = Some(((on_a - at).abs(), i));
                             }
                         }
-                        if let Some((_, on_a)) = best {
-                            at = on_a;
+                        if let Some((_, i)) = best {
+                            let (_, _, on_a, _, across, ..) = &mut edge_hits[i];
+                            at = *on_a;
+                            // A crossing located independently by the exact
+                            // end of the neighbouring section is a rim stop,
+                            // not one end of a graze. The rim can stay within
+                            // confusion of the cutting plane all the way to
+                            // another such stop without following its chord.
+                            if at_rims
+                                && across.is_some()
+                                && section.tolerance == 0.0
+                                && other.tolerance == 0.0
+                                && !other.closed
+                            {
+                                let p = section
+                                    .curve
+                                    .point_at(at_param(at, domain, section.closed), tol)?;
+                                let (lo, hi) = other.curve.domain();
+                                if p.distance(other.curve.point_at(lo, tol)?) <= tol.confusion()
+                                    || p.distance(other.curve.point_at(hi, tol)?) <= tol.confusion()
+                                {
+                                    *across = None;
+                                }
+                            }
                         } else if let (Some(own), Some(beside)) = if other.face_a == section.face_a
                         {
                             (gb.faces.get(section.face_b), gb.faces.get(other.face_b))
