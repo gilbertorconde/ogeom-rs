@@ -29,6 +29,7 @@ mod fill_patch;
 pub mod frames;
 pub mod history;
 pub mod hit;
+mod hole_wires;
 pub mod length;
 pub mod mass;
 mod mass_chart;
@@ -137,9 +138,11 @@ pub use check::{check_wire, edge_spanned_past};
 #[doc(hidden)]
 pub use distance::{Pseudonormals, to_mesh_with};
 #[doc(hidden)]
+pub use hole_wires::hole_wires;
+#[doc(hidden)]
 pub use mass::{VolumeKept, volume_as_flagged};
 #[doc(hidden)]
-pub use self_cross::crossings as self_crossings_kept;
+pub use self_cross::{crossings as self_crossings_kept, crossings_of_faces};
 pub use sew::{
     Agreement, Sewn, agreeing_orientation, make_wire_unordered, make_wire_welded, order_edges, sew,
     sew_around, sew_around_within, sew_within,

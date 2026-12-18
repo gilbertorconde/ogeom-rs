@@ -395,3 +395,206 @@ fn a_bands_two_rims_hold_no_feature() {
             .is_empty()
     );
 }
+
+/// A pad fused over a hole through a plate: the hole keeps a floor, the
+/// pad's underside, in the plate's top plane. The pad is found, standing
+/// in one hole of the top, but taking it out would grow the top over that
+/// floor, a face of no thickness: refused by name. The hole and its floor
+/// are found from below, and their removal leaves a valid solid, the plate
+/// and pad whole.
+#[test]
+fn a_pad_over_a_through_hole_is_refused_where_the_top_would_cover_its_floor() {
+    let mut model = Model::new();
+    let plate = boxed(&mut model, Point::ORIGIN, (40.0, 30.0, 5.0));
+    let at = Frame::new(Point::new(20.0, 15.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let drill = ogeom::algo::make_cylinder(&mut model, at, 3.0, 7.0, T)
+        .unwrap()
+        .shape;
+    let part = ogeom::boolean::cut(&mut model, &plate, &drill, T)
+        .unwrap()
+        .shape;
+    let pad = boxed(&mut model, Point::new(15.0, 10.0, 5.0), (10.0, 10.0, 3.0));
+    let part = ogeom::boolean::fuse(&mut model, &part, &pad, T)
+        .unwrap()
+        .shape;
+    let whole = 6000.0 + 300.0;
+    let hole = PI * 9.0 * 5.0;
+    assert!((volume(&model, &part) - (whole - hole)).abs() < 1e-6);
+
+    let found = find_loop_features(&model, &part, 50.0, T).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    let pad_size = (100.0_f64 + 100.0 + 9.0).sqrt();
+    let hole_size = (36.0_f64 + 36.0 + 25.0).sqrt();
+    let refused =
+        ogeom::boolean::remove_faces(&mut model, &part, &sized(&found, pad_size).faces, T)
+            .unwrap_err();
+    assert!(refused.to_string().contains("no thickness"), "{refused}");
+
+    let drilled = sized(&found, hole_size);
+    assert_eq!(drilled.faces.len(), 2, "wall and floor");
+    let filled = ogeom::boolean::remove_faces(&mut model, &part, &drilled.faces, T).unwrap();
+    let got = volume(&model, &filled.shape);
+    assert!((got - whole).abs() < 1e-6, "{got}");
+    let diagnosis = ogeom::algo::check(&model, &filled.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+
+    // The pad can go first if the same call also removes the floor.
+    let mut both = sized(&found, pad_size).faces.clone();
+    both.extend_from_slice(&drilled.faces);
+    let restored = ogeom::boolean::remove_faces(&mut model, &part, &both, T).unwrap();
+    let diagnosis = ogeom::algo::check(&model, &restored.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let got = volume(&model, &restored.shape);
+    // Only planar faces remain; allow roundoff in the volume integral.
+    assert!((got - 6000.0).abs() < 1e-6, "{got}");
+}
+
+/// A pin across a tube's bore, both its feet in the bore's wall, with a
+/// cross bore through the tube and along the pin: the pin stands in two
+/// holes of one face and meets them on inside corners, so it is no
+/// feature on its own, and removing it is refused, the bore wall grown
+/// over both feet crossed by the cross bore. The bore with the pin in it
+/// is a hole through the tube, and taking it out leaves a valid solid.
+#[test]
+fn a_pin_across_a_tubes_bore_is_no_feature() {
+    let mut model = Model::new();
+    let at = |o: Point, z: Direction, x: Direction| Frame::new(o, z, x, T).unwrap();
+    let tube = ogeom::algo::make_cylinder(&mut model, Frame::WORLD, 10.0, 40.0, T)
+        .unwrap()
+        .shape;
+    let bore = ogeom::algo::make_cylinder(
+        &mut model,
+        // The seam must miss both feet, leaving two distinct inner wires.
+        at(Point::new(0.0, 0.0, -1.0), Direction::Z, Direction::Y),
+        6.0,
+        42.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let tube = ogeom::boolean::cut(&mut model, &tube, &bore, T)
+        .unwrap()
+        .shape;
+    let pin = ogeom::algo::make_cylinder(
+        &mut model,
+        at(Point::new(-8.0, 0.0, 20.0), Direction::X, Direction::Y),
+        2.0,
+        16.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = ogeom::boolean::fuse(&mut model, &tube, &pin, T)
+        .unwrap()
+        .shape;
+    let cross = ogeom::algo::make_cylinder(
+        &mut model,
+        at(Point::new(-12.0, 0.0, 20.0), Direction::X, Direction::Y),
+        1.0,
+        24.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = ogeom::boolean::cut(&mut model, &part, &cross, T)
+        .unwrap()
+        .shape;
+
+    // The pin is never a feature on its own: it stands in two holes of the
+    // bore's wall. The bore's wall with the pin in it is a hole through the
+    // tube, meeting the tube's ends on outside corners.
+    let pin = wall(&model, &part, 2.0);
+    let bore = wall(&model, &part, 6.0);
+    assert_eq!(model.children_of(&bore).unwrap().len(), 3, "two pin seats");
+    let found = find_loop_features(&model, &part, 100.0, T).unwrap();
+    assert!(
+        found
+            .iter()
+            .all(|f| !f.faces.iter().any(|g| g.is_same(&pin))
+                || f.faces.iter().any(|g| g.is_same(&bore))),
+        "{found:?}"
+    );
+    let filled = found
+        .iter()
+        .find(|f| f.faces.iter().any(|g| g.is_same(&bore)))
+        .expect("the bore with its pin");
+    let left = ogeom::boolean::remove_faces(&mut model, &part, &filled.faces, T).unwrap();
+    let diagnosis = ogeom::algo::check(&model, &left.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let refused = ogeom::boolean::remove_faces(&mut model, &part, &[pin], T).unwrap_err();
+    assert!(
+        refused.to_string().contains("pass through itself"),
+        "{refused}"
+    );
+}
+
+/// A drilled block whose lid stores its hole before its outer boundary:
+/// the hole is read from the lid's chart, where the outer boundary encloses
+/// the most, so it is still the one hole, found and removed.
+#[test]
+fn a_face_storing_its_hole_first_still_holds_the_hole() {
+    let mut model = Model::new();
+    let block = boxed(&mut model, Point::ORIGIN, (30.0, 20.0, 10.0));
+    let at = Frame::new(Point::new(15.0, 10.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let drill = ogeom::algo::make_cylinder(&mut model, at, 4.0, 12.0, T)
+        .unwrap()
+        .shape;
+    let part = ogeom::boolean::cut(&mut model, &block, &drill, T)
+        .unwrap()
+        .shape;
+    let faces = ogeom::topo::explore_unique(&model, &part, ShapeType::Face).unwrap();
+    let mut rebuilt = Vec::new();
+    let mut cap = None;
+    for face in faces {
+        let wires = model.children_of(&face).unwrap();
+        let data = model.node(&face).unwrap().data().as_face().unwrap().clone();
+        let lid = matches!(
+            model.geometry().surface(data.surface).unwrap(),
+            ogeom::geom::SurfaceGeometry::Plane(p) if (p.plane().frame().origin().z - 10.0).abs() < 1e-9
+        );
+        if lid && wires.len() == 2 {
+            let swapped = [wires[1].clone(), wires[0].clone()];
+            cap = Some((data.surface, swapped[0].reversed()));
+            let built = ogeom::algo::make_face_on(&mut model, data.surface, &swapped, T)
+                .unwrap()
+                .shape;
+            rebuilt.push(built.oriented(face.orientation()));
+        } else {
+            rebuilt.push(face);
+        }
+    }
+    let shell = model.add_shell(&rebuilt).unwrap();
+    let solid = model.add_solid(&[shell]).unwrap();
+    assert!((volume(&model, &solid) - (6000.0 - PI * 160.0)).abs() < 1e-6);
+
+    let found = find_loop_features(&model, &solid, 50.0, T).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        (found[0].size - 228.0_f64.sqrt()).abs() < 1e-6,
+        "{}",
+        found[0].size
+    );
+    assert_eq!(
+        ogeom::heal::find_holes(&model, &solid, 10.0, T)
+            .unwrap()
+            .len(),
+        1
+    );
+    let filled = ogeom::boolean::remove_faces(&mut model, &solid, &found[0].faces, T).unwrap();
+    let got = volume(&model, &filled.shape);
+    assert!((got - 6000.0).abs() < 1e-6, "{got}");
+
+    // A disc on the upper rim gives that edge three owners. The lower
+    // rim still starts a flood, but the wall is no longer a feature.
+    let (surface, wire) = cap.expect("a lid with the hole first");
+    let disc = ogeom::algo::make_face_on(&mut model, surface, &[wire], T)
+        .unwrap()
+        .shape;
+    rebuilt.push(disc);
+    let crowded = model.add_shell(&rebuilt).unwrap();
+    assert!(
+        find_loop_features(&model, &crowded, 50.0, T)
+            .unwrap()
+            .is_empty()
+    );
+}
