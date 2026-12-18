@@ -51,7 +51,8 @@ pub mod roles {
     pub const SWEEP_TOP: Role = Role::op_defined(21);
     /// A face swept out by one edge of the profile.
     pub const SWEEP_SIDE: Role = Role::op_defined(22);
-    /// An edge swept out by one vertex of the profile.
+    /// The path of a profile vertex. A pipe specified by radius builds
+    /// its own circle, so its seam is derived from the spine edge instead.
     pub const SWEEP_RAIL: Role = Role::op_defined(23);
     /// A face on the plane halving a sharp corner of the path, where the
     /// runs either side meet with different sections.

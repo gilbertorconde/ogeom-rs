@@ -812,6 +812,7 @@ pub(crate) fn make_helical_sweep_sharing(
         caps: true,
         carried: Vec::new(),
         further: Vec::new(),
+        images_on_earlier_caps: false,
     };
     traced::traced(
         model,
