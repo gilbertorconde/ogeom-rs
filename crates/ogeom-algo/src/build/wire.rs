@@ -392,20 +392,26 @@ fn curve_segment_turn(
     axis: ogeom_math::Vector,
     tol: Tolerances,
 ) -> OgeomResult<f64> {
-    let offset = |t| -> OgeomResult<_> { Ok(placement.apply_vector(curve.point_at(t, tol)? - p)) };
     let integrand = |t| {
-        let tangent = placement.apply_vector(curve.d1_at(t, tol)?);
-        Ok(offset(t)?.cross(tangent).dot(axis))
+        let (offset, tangent) = match curve {
+            Curve::BSpline(s) => spline_turn_vectors(s, t, p, tol)?,
+            _ => (curve.point_at(t, tol)? - p, curve.d1_at(t, tol)?),
+        };
+        Ok(placement
+            .apply_vector(offset)
+            .cross(placement.apply_vector(tangent))
+            .dot(axis))
     };
     let spline = match curve {
         Curve::BSpline(s) => Some((s.knots(), s.is_rational())),
         _ => None,
     };
     let scale = || {
+        let mid = curve.point_at(lo.midpoint(hi), tol)?;
         let span = placement
             .apply_vector(q - p)
             .square_magnitude()
-            .max(offset(lo.midpoint(hi))?.square_magnitude());
+            .max(placement.apply_vector(mid - p).square_magnitude());
         Ok(span * axis.magnitude())
     };
     let integrate = |range| crate::planar_faces::integrate_turn(range, spline, scale, integrand);
@@ -426,4 +432,41 @@ fn curve_segment_turn(
         }
     }
     integrate((lo, hi))
+}
+
+/// For a short trim, subtracting the chord start after evaluating the
+/// curve puts world-coordinate roundoff into every quadrature sample.
+/// Shift the homogeneous poles first. For the resulting offset A/W,
+/// the term in W' is parallel to A and drops out of the cross product.
+fn spline_turn_vectors(
+    spline: &ogeom_geom::BSplineCurve,
+    t: f64,
+    start: Point,
+    tol: Tolerances,
+) -> OgeomResult<(ogeom_math::Vector, ogeom_math::Vector)> {
+    use ogeom_math::Vector;
+
+    let t = spline.normalize_parameter(t, tol)?;
+    let knots = spline.knots();
+    let span = knots.span_unchecked(t);
+    let basis = knots.basis_derivatives(span, t, 1);
+    let poles = &spline.control_points()[span - knots.degree()..=span];
+    let mut a = Vector::ZERO;
+    let mut da = Vector::ZERO;
+    let mut w = 0.0;
+    for (i, pole) in poles.iter().enumerate() {
+        let shifted = Vector::new(
+            (-pole.weight).mul_add(start.x, pole.scaled.x),
+            (-pole.weight).mul_add(start.y, pole.scaled.y),
+            (-pole.weight).mul_add(start.z, pole.scaled.z),
+        );
+        a += shifted * basis[0][i];
+        da += shifted * basis[1][i];
+        w += pole.weight * basis[0][i];
+    }
+    if w.abs() <= tol.confusion() {
+        ogeom_bail!(Numeric, "rational evaluation produced a vanishing weight");
+    }
+    let inv = w.recip();
+    Ok((a * inv, da * inv))
 }
