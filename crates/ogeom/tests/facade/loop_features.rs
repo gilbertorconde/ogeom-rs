@@ -396,6 +396,99 @@ fn a_bands_two_rims_hold_no_feature() {
     );
 }
 
+/// A single circular edge surrounds 64 straight ones. The inscribed
+/// 16-gon of the outer circle has less area than the inner polygon.
+#[test]
+fn a_thin_annulus_holds_the_polygon_not_the_outer_wall() {
+    use ogeom::topo::explore_unique;
+
+    let mut model = Model::new();
+    let drum = ogeom::algo::make_cylinder(&mut model, Frame::WORLD, 10.0, 5.0, T)
+        .unwrap()
+        .shape;
+    let corners: Vec<_> = (0..64)
+        .map(|i| {
+            let angle = f64::from(i) * PI / 32.0;
+            Point::new(9.9 * angle.cos(), 9.9 * angle.sin(), 0.0)
+        })
+        .collect();
+    // Use the primitive's unsplit rims: a Boolean cut can split each
+    // circle at another seam, changing the geometry under test.
+    let bar = prism(&mut model, &corners, 5.0);
+    let bar = ogeom::algo::baked_shape(&mut model, &bar, T).unwrap().shape;
+    let outer = wall(&model, &drum, 10.0);
+    let mut walls = vec![outer.clone()];
+    let mut polygons = Vec::new();
+    for face in explore_unique(&model, &bar, ShapeType::Face).unwrap() {
+        let wire = model.children_of(&face).unwrap().remove(0);
+        if model.children_of(&wire).unwrap().len() == 64 {
+            let z = ogeom::algo::tight_bounds(&model, &wire, T)
+                .unwrap()
+                .low()
+                .unwrap()
+                .z;
+            polygons.push((z, wire.reversed()));
+        } else {
+            walls.push(face.reversed());
+        }
+    }
+    let mut caps = Vec::new();
+    for face in explore_unique(&model, &drum, ShapeType::Face).unwrap() {
+        if face.is_same(&outer) {
+            continue;
+        }
+        let id = model.node(&face).unwrap().data().as_face().unwrap().surface;
+        let surface = model.geometry().surface(id).unwrap().clone();
+        let z = ogeom::algo::tight_bounds(&model, &face, T)
+            .unwrap()
+            .low()
+            .unwrap()
+            .z;
+        let (_, polygon) = polygons
+            .iter()
+            .find(|(h, _)| (h - z).abs() < T.confusion())
+            .unwrap();
+        let rim = model.children_of(&face).unwrap().remove(0);
+        let circle = model.ordered_children_of(&rim).unwrap();
+        assert_eq!(circle.len(), 1);
+        let edges = [circle, model.ordered_children_of(polygon).unwrap()];
+        let cap = ogeom::algo::make_face_with_pcurves(&mut model, surface, &edges, T)
+            .unwrap()
+            .shape;
+        caps.push(cap);
+    }
+    assert_eq!(caps.len(), 2);
+    for hole_first in [false, true] {
+        let mut rebuilt = walls.clone();
+        for cap in &caps {
+            let mut wires = model.children_of(cap).unwrap();
+            let hole = wires[1].clone();
+            if hole_first {
+                wires.reverse();
+            }
+            let surface = model.node(cap).unwrap().data().as_face().unwrap().surface;
+            let lid = ogeom::algo::make_face_on(&mut model, surface, &wires, T)
+                .unwrap()
+                .shape;
+            let holes = ogeom_algo::hole_wires(&model, &lid, T).unwrap().unwrap();
+            assert_eq!(holes.len(), 1);
+            assert!(holes[0].is_same(&hole), "hole first: {hole_first}");
+            rebuilt.push(lid);
+        }
+        let shell = model.add_shell(&rebuilt).unwrap();
+        let solid = model.add_solid(&[shell]).unwrap();
+        let found = find_loop_features(&model, &solid, 40.0, T).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].faces.len(), 64);
+        assert!(!found[0].faces.iter().any(|f| f.is_same(&outer)));
+        let filled = ogeom::boolean::remove_faces(&mut model, &solid, &found[0].faces, T).unwrap();
+        // The restored cylinder has analytic caps and wall; allow integration roundoff.
+        assert!((volume(&model, &filled.shape) - 500.0 * PI).abs() < 1e-6);
+        let check = ogeom::algo::check(&model, &filled.shape, T).unwrap();
+        assert!(check.is_valid(), "{check}");
+    }
+}
+
 /// A pad fused over a hole through a plate: the hole keeps a floor, the
 /// pad's underside, in the plate's top plane. The pad is found, standing
 /// in one hole of the top, but taking it out would grow the top over that

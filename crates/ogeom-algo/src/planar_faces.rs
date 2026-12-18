@@ -364,7 +364,14 @@ fn ring_of(
         .unwrap_or(first.bound);
     let mut area = 0.0;
     for piece in &pieces {
-        let swept = swept_area(piece, anchor, bound.diagonal(), tol)?;
+        let swept = swept_area(
+            &piece.curve,
+            piece.range,
+            piece.ends,
+            anchor,
+            bound.diagonal(),
+            tol,
+        )?;
         area += if piece.reversed { -swept } else { swept };
     }
     Ok(Ring {
@@ -424,12 +431,17 @@ fn windowed(image: PlanarCurve, range: (f64, f64), tol: Tolerances) -> OgeomResu
     Ok(Trimmed2d::spanning(basis, range.0, range.1, tol)?.into())
 }
 
-/// Half the integral of `(P - anchor) x P'` along `piece` from `range.0` to
+/// Half the integral of `(P - anchor) x P'` along `curve` from `range.0` to
 /// `range.1`: the area the stretch sweeps about `anchor`, by Green's
 /// theorem.
-fn swept_area(piece: &Piece, anchor: Point2, scale: f64, tol: Tolerances) -> OgeomResult<f64> {
-    let curve = &piece.curve;
-    let (t0, t1) = piece.range;
+pub(crate) fn swept_area(
+    curve: &PlanarCurve,
+    (t0, t1): (f64, f64),
+    [p0, p1]: [Point2; 2],
+    anchor: Point2,
+    scale: f64,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
     let basis = match curve {
         PlanarCurve::Trimmed(t) if !t.is_reversed() => t.basis(),
         other => other,
@@ -437,13 +449,11 @@ fn swept_area(piece: &Piece, anchor: Point2, scale: f64, tol: Tolerances) -> Oge
     // A circle or an ellipse about its centre sweeps at a constant rate:
     // `(P - c) x P'` is the product of its radii, signed by the way it runs.
     let conic = |centre: Point2| -> OgeomResult<f64> {
-        let [p0, p1] = piece.ends;
         let rate = (p0 - centre).cross(curve.d1_at(t0, tol)?);
         Ok(0.5 * ((centre - anchor).cross(p1 - p0) + rate * (t1 - t0)))
     };
     match basis {
         PlanarCurve::Line(_) => {
-            let [p0, p1] = piece.ends;
             return Ok(0.5 * (p0 - anchor).cross(p1 - anchor));
         }
         PlanarCurve::Circle(c) => return conic(c.circle().centre()),
