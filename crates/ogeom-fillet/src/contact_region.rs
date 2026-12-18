@@ -87,6 +87,36 @@ pub(crate) fn lies_in(
     })
 }
 
+/// Whether no stretch of `path` stands in the region `faces` (at least
+/// one) of `solid` cover together, read as [`lies_in`] reads it: every
+/// stretch between its meetings with the outline is out, read so.
+/// `None` where the region is not read or the path holds no stretch.
+///
+/// # Errors
+///
+/// As reading the faces and their edges.
+pub(crate) fn stands_outside(
+    model: &Model,
+    solid: &Shape,
+    faces: &[Shape],
+    path: Path,
+    tol: Tolerances,
+) -> OgeomResult<Option<bool>> {
+    let Ok(read_as) = charted(model, solid, faces, path, tol)? else {
+        return Ok(None);
+    };
+    Ok(stretches(
+        &read_as.path,
+        &read_as.boundary,
+        &read_as.owns,
+        read_as.slack,
+        read_as.rays,
+    )
+    .ok()
+    .filter(|found| !found.is_empty())
+    .map(|found| found.iter().all(|s| *s == Some(false))))
+}
+
 /// A path and the outline of the region it is read against, on their
 /// chart, with the slack meetings are read within, each piece's own (its
 /// edge's tolerance and the faces'), within which a path runs along it,

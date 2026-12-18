@@ -435,7 +435,7 @@ fn cornered_by_engine(
         }
     }
     Ok(
-        crate::engine::run(model, &baked.shape, &request, tol)?.map(|built| Built {
+        crate::engine::run_on_faces(model, &baked.shape, &request, tol)?.map(|built| Built {
             shape: built.shape,
             history: baked.history.then(&built.history),
         }),

@@ -1590,7 +1590,17 @@ far edge until the face there trims it; refused by name, saying why, \
 where the ball's contacts leave their faces (a side face shorter than the \
 radius), the fill is fitted or oblique to the side face, the two rounds \
 do not meet whole where the fill touches the face (a narrow face leaning \
-into the convex band before it), or a step is not built. A ball whose \
+into the convex band before it), or a step is not built. \
+A circular round on a convex straight edge between planes is refused by \
+name, whatever the overflow settings, if its line of contact on either \
+plane lies wholly outside the faces on that plane after clipping at the \
+ends and corners. A line inside solid material (a block standing on the \
+face) may be trimmed through. This exception needs a clear interior \
+segment; a nearby curved boundary such as a root fillet can prevent that \
+proof. A strip taken off whole may instead leave a band tangent to both \
+outer faces with its contact lines on them. A bevel or draft at the foot \
+of a step, or a pocket in the side, does not alone provide a seat. \
+A ball whose \
 contact runs off a face along part of an edge, out of the solid, is cut \
 off there as alone, in a request too: where the edge shares a face or a \
 vertex with another of the request, or stands within the two setbacks' \
