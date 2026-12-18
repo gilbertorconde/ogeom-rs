@@ -2963,8 +2963,10 @@ proved to stay on one side of the rail by the Bernstein coefficients \
 of a determinant along it, rounding bounded. Refused by name: an \
 interior guide, closed sections, a rail with an end condition, a torus \
 or free-form face, curvature on a sphere, a section crossing square to \
-the face or into its material, and sections crossing off the tangent \
-plane by more than would move the skin a confusion. \
+the face, along the rail or into its material, and sections crossing off \
+the tangent plane by more than would move the skin a confusion. The \
+guide may run part of the face's bordering edges or all of them, its \
+ends at the face's corners. \
 `make_sweep_surface_with_contacts` takes the same conditions at a sweep \
 surface's ends, the magnitude the run-in's length as a fraction of the \
 spine's: the skin leaves the end section along the condition's slope and \
@@ -2996,7 +2998,9 @@ guided Gordon sheet, capped by the end sections' planes, holding every \
 section exactly and every guide to ten confusions. Guided sections of \
 several edges share one edge count and a guide runs through every corner \
 where two edges meet; each edge's wall is the Gordon patch between the \
-guides through its two corners. \
+guides through its two corners. Guided sections may differ in degree, \
+control point count and rationality: each is raised and refined into the \
+patch's one space, exactly. \
 The skinned \
 loft holds its sections exactly where they are exact: through two sections \
 it is the ruled loft; through more with matching corners, one strip per \
@@ -3024,6 +3028,7 @@ tests = [
     "crates/ogeom/tests/facade/loft_ends.rs",
     "crates/ogeom/tests/facade/loft_curvature.rs",
     "crates/ogeom/tests/facade/guided_loft_ends.rs",
+    "crates/ogeom/tests/facade/guided_loft_mixed_sections.rs",
     "crates/ogeom/tests/facade/guided_loft_rails.rs",
     "crates/ogeom/tests/facade/sweep_ends.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
@@ -3754,13 +3759,24 @@ form is left out and named in `write_iges_reported`'s warnings. The reader
 reads such entities back into the document's construction, a composite of
 several pieces and a surface trimmed by a boundary of its own excepted; a
 line reads back over its own length from its start, and a surface other
-than a plane or a B-spline over its patch's parameters. The writer writes
-each part's colour as a colour definition (314) its entities point to, a
-layer named `level N` as that level (several through a definition-levels
-property, 406 form 1) and any other layer as a group (402 form 7), all
-of which the reader reads back; `write_iges_with` can write solids as
-their trimmed faces (144) instead of manifold solids, for readers without
-the B-rep entities."""
+than a plane or a B-spline over its patch's parameters. A face of one of
+the deck's own solids (510) or surfaces (143, 144, untrimmed) reads the
+colour its entity states, else, a solid's face, its solid's, else its
+surface's: a palette number (1 to 8) or a colour definition (314), and a
+colour field naming neither, or a definition without three components
+from 0 to 100, is ignored with a warning naming the entity. Faces built
+in subfigure definitions, boolean trees and external files read no colour
+of their own. A body of no colour of its own whose faces all show one
+shows that one, and a face showing its body's colour keeps none of its
+own, so a written and read document shows each face in its colour though
+the colour may be kept on the body rather than the face, or the other way
+round. The writer writes each part's colour, and on a manifold solid's
+face (510) each face colour that differs from its body's, as a colour
+definition (314) its entities point to, a layer named `level N` as that
+level (several through a definition-levels property, 406 form 1) and any
+other layer as a group (402 form 7), all of which the reader reads back;
+`write_iges_with` can write solids as their trimmed faces (144) instead
+of manifold solids, for readers without the B-rep entities."""
 symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_iges", "ogeom_io::write_iges_reported", "ogeom_io::write_iges_with", "ogeom_io::IgesOptions", "ogeom_io::IgesExport", "ogeom_io::IgesImport", "ogeom_io::IgesReport"]
 tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
     "crates/ogeom-io/tests/io/iges_construction.rs",
@@ -3771,6 +3787,7 @@ tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
     "crates/ogeom-io/src/iges/read/tests.rs::copious_data_paths_read_as_their_polylines",
     "crates/ogeom-io/src/iges/read/tests.rs::a_parameter_space_trim_lifts_through_a_revolved_ellipse",
     "crates/ogeom/tests/facade/iges_surface_decks.rs",
+    "crates/ogeom/tests/facade/iges_face_colours.rs",
 ]
 
 [[capability]]

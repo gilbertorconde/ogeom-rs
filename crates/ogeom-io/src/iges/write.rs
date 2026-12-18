@@ -124,7 +124,12 @@ impl IgesOptions {
 /// (the name the reader gives a level) as level `N`, several such through
 /// a definition-levels property (406, form 1); and any other layer as a
 /// group (402, form 7) of its bodies, labelled with the layer's name, cut
-/// to the label's eight columns.
+/// to the label's eight columns. A face of a manifold solid whose own
+/// colour differs from its body's carries it on its face (510); written as
+/// faces, each trimmed surface (144) carries its face's colour, else its
+/// body's. Read back, each face shows the colour it showed, but the
+/// reader may keep it on the body where every face shows it, or on the
+/// faces where they differ.
 ///
 /// # Errors
 ///
@@ -172,8 +177,9 @@ pub fn write_iges_with(
                     writer.attribute(document, &[&face, solid, &part])?;
                 }
             } else {
-                writer.solid(solid, &label)?;
+                let faces = writer.solid(solid, &label)?;
                 writer.attribute(document, &[solid, &part])?;
+                writer.colour_faces(document, &faces, &[solid, &part]);
             }
         }
         for shell in &bodies.shells {
@@ -275,38 +281,7 @@ impl Writer<'_> {
             .iter()
             .filter_map(|id| document.layer(*id).map(|l| l.name.clone()))
             .collect();
-        let colour_field = match colour {
-            None => 0,
-            Some(c) => {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "a percentage in hundredths"
-                )]
-                let key = [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 10_000.0).round() as i64);
-                let entity = match self.colours.get(&key) {
-                    Some(&e) => e,
-                    None => {
-                        #[allow(clippy::cast_precision_loss, reason = "at most 10 000")]
-                        let params = key
-                            .iter()
-                            .map(|k| fmt(*k as f64 / 100.0))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let e = self.push(Pending {
-                            kind: 314,
-                            form: 0,
-                            transform: None,
-                            independent: true,
-                            label: String::new(),
-                            params,
-                        });
-                        self.colours.insert(key, e);
-                        e
-                    }
-                };
-                -self.de(entity)
-            }
-        };
+        let colour_field = colour.map_or(0, |c| self.colour_field(c));
         let mut levels = Vec::new();
         for name in layers {
             match name
@@ -376,7 +351,7 @@ impl Writer<'_> {
         2 * index as i64 + 1
     }
 
-    fn solid(&mut self, solid: &Shape, label: &str) -> OgeomResult<()> {
+    fn solid(&mut self, solid: &Shape, label: &str) -> OgeomResult<Vec<(usize, Shape)>> {
         // Fresh per-solid lists; their entities are created after the faces
         // so their contents are complete, and patched into the loops by a
         // placeholder scheme below.
@@ -394,11 +369,13 @@ impl Writer<'_> {
             ogeom_bail!(Construction, "a solid with no shell cannot be written");
         }
         let mut shell_faces = Vec::with_capacity(shells.len());
+        let mut written = Vec::new();
         for (k, shell) in shells.iter().enumerate() {
             let mut face_entities = Vec::new();
             for face in self.model.ordered_children_of(shell)? {
                 let face = if k == 0 { face } else { face.reversed() };
                 let (entity, turned) = self.face(&face)?;
+                written.push((entity, face.clone()));
                 let forward = face.orientation() != ogeom_topo::Orientation::Reversed;
                 face_entities.push((entity, forward != turned));
             }
@@ -483,7 +460,59 @@ impl Writer<'_> {
             label: label.chars().take(8).collect(),
             params,
         });
-        Ok(())
+        Ok(written)
+    }
+
+    /// Give each face (510) written for a solid the colour the document
+    /// sets on the face itself, where that differs from the colour the
+    /// first of `holders` that has one shows.
+    fn colour_faces(
+        &mut self,
+        document: &ogeom_doc::Document,
+        faces: &[(usize, Shape)],
+        holders: &[&Shape],
+    ) {
+        let body = holders.iter().find_map(|s| document.colour_of(s));
+        for (entity, face) in faces {
+            let Some(colour) = document.colour_of(face).filter(|c| Some(*c) != body) else {
+                continue;
+            };
+            let field = self.colour_field(colour);
+            self.attributes.entry(*entity).or_insert((0, 0)).0 = field;
+        }
+    }
+
+    /// The colour field of a directory entry showing `colour`: a pointer
+    /// to its colour definition (314, one per distinct colour, its
+    /// components in percent), written the first time.
+    fn colour_field(&mut self, c: ogeom_doc::Colour) -> i64 {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a percentage in hundredths"
+        )]
+        let key = [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 10_000.0).round() as i64);
+        let entity = match self.colours.get(&key) {
+            Some(&e) => e,
+            None => {
+                #[allow(clippy::cast_precision_loss, reason = "at most 10 000")]
+                let params = key
+                    .iter()
+                    .map(|k| fmt(*k as f64 / 100.0))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let e = self.push(Pending {
+                    kind: 314,
+                    form: 0,
+                    transform: None,
+                    independent: true,
+                    label: String::new(),
+                    params,
+                });
+                self.colours.insert(key, e);
+                e
+            }
+        };
+        -self.de(entity)
     }
 
     /// A Name property (406 form 15) holding `name`, or `None` for an empty
