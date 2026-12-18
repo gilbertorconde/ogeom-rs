@@ -546,6 +546,59 @@ fn a_fixed_section_is_carried_without_turning() {
     );
 }
 
+/// A fixed square covers the same slab three times wherever its spine
+/// doubles back along Y. A reversal can lie inside a single smooth span
+/// as well as occupy a whole short span between two knots.
+#[test]
+fn a_fixed_pipe_refuses_a_fold_but_not_a_backwards_control_edge() {
+    use ogeom::geom::BSplineCurve;
+    use ogeom::math::{KnotVector, Weighted};
+
+    let mut model = Model::new();
+    let profile = square(&mut model);
+    let mut sweep = |knots, heights: [f64; 4], ratio: f64| {
+        // Geometric weights reparameterize a cubic by rt/(1-t+rt).
+        let poles = heights
+            .into_iter()
+            .zip([1.0, ratio, ratio.powi(2), ratio.powi(3)])
+            .map(|(y, w)| Weighted::new(Point::new(0.0, y, 0.0), w, T).unwrap())
+            .collect();
+        let curve = BSplineCurve::rational(knots, poles).unwrap();
+        let spine = make_edge(&mut model, curve.into(), (0.0, 1.0), T)
+            .unwrap()
+            .shape;
+        // The fixed sweep is exact; the skin fitting budget is unused.
+        let built = make_pipe_shell_with(
+            &mut model,
+            &profile,
+            &spine,
+            &PipeLaw::Fixed,
+            PipeCorners::Mitre,
+            1e-3,
+            T,
+        )?;
+        let diagnosis = ogeom::algo::check(&model, &built.shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{diagnosis}");
+        Ok::<_, ogeom::core::OgeomError>(volume(&model, &built.shape))
+    };
+    let folded = |result: ogeom::core::OgeomResult<f64>| {
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("sweep through itself"), "{err}");
+    };
+    let short = KnotVector::new(vec![0.0, 0.0, 0.01, 0.02, 1.0, 1.0], 1).unwrap();
+    folded(sweep(short, [0.0, 4.0, 2.0, 10.0], 1.0));
+    for ratio in [1.0, 2.0] {
+        let cubic = || KnotVector::clamped_uniform(3, 4).unwrap();
+        // y' = 3(128t - 1)(128t - 3)/2048 before reparameterizing.
+        let fold = [0.0, 3.0, -250.0, 15625.0].map(|y| y / 2048.0);
+        folded(sweep(cubic(), fold, ratio));
+        // y' = 3(13t² - 10t + 4) > 0 despite the step from 4 to 3.
+        // A 2 × 2 prism of height 10, to integration roundoff.
+        let v = sweep(cubic(), [0.0, 4.0, 3.0, 10.0], ratio).unwrap();
+        assert!((v - 40.0).abs() < 1e-9, "{v}");
+    }
+}
+
 /// A one by a quarter rectangle up to 2e7 from the origin on a tilted
 /// plane, carried without turning along a straight spine of ten square to
 /// it: the section's normal is its own ring's vector area, so the solid is
