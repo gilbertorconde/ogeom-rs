@@ -56,8 +56,9 @@ mod guided;
 mod hold;
 
 pub use ends::{
-    LoftContact, LoftEnd, LoftEnds, make_guided_loft_surface_with_contacts,
-    make_loft_surface_with_contacts, make_loft_surface_with_ends, make_sweep_surface_with_contacts,
+    LoftContact, LoftEnd, LoftEnds, RailContact, make_guided_loft_surface_with_contacts,
+    make_guided_loft_surface_with_rails, make_loft_surface_with_contacts,
+    make_loft_surface_with_ends, make_sweep_surface_with_contacts,
 };
 
 /// Knots closer than this, on the unit domain every section is restated
@@ -1284,10 +1285,16 @@ fn sheet(
                 (count - 1, 1.0)
             };
             let surface = &surfaces[e][s];
-            let control = sections[lo].edges[e].curve.control_points();
-            let index = if u == 0.0 { 0 } else { control.len() - 1 };
-            let w_lo = control[index].weight;
-            let w_hi = sections[hi].edges[e].curve.control_points()[index].weight;
+            // Each section's own weight at the joint: its first or last.
+            let end_weight = |k: usize| {
+                let control = sections[k].edges[e].curve.control_points();
+                if u == 0.0 {
+                    control[0].weight
+                } else {
+                    control[control.len() - 1].weight
+                }
+            };
+            let (w_lo, w_hi) = (end_weight(lo), end_weight(hi));
             let (from, to) = (vertex(lo, j)?, vertex(hi, j)?);
             // A ruled rail between equal weights runs at an even pace: the
             // straight segment, its chart image the matching column.

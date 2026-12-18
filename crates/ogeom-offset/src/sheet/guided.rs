@@ -49,8 +49,8 @@
 
 use ogeom_algo::{Built, History};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
-use ogeom_geom::Curve3d as _;
 use ogeom_geom::{BSplineCurve, BSplineSurface};
+use ogeom_geom::{Curve3d as _, Surface as _};
 use ogeom_math::bspline::{self, Spline};
 use ogeom_math::{Axis, Blend, KnotVector, Plane, Point, Vector, Weighted};
 use ogeom_topo::{Model, Shape};
@@ -86,6 +86,58 @@ pub(super) enum Curving {
     /// circle about the axis and left along the axis or the rulings.
     Axial { axis: Axis, apex: Option<Point> },
 }
+
+/// A face a guided loft's side rail meets, placed: one with fields linear
+/// in a homogeneous point `(A, W)`, weight naught, that span its tangent
+/// plane at every point of it ([`rail_fields`]).
+#[derive(Clone, Copy)]
+pub(super) enum Tangency {
+    /// A plane.
+    Flat(Plane),
+    /// A cylinder (no apex) or a cone, its axis and apex.
+    Axial { axis: Axis, apex: Option<Point> },
+    /// A sphere, its centre.
+    Round { centre: Point },
+}
+
+/// A side rail's condition: the face the skin meets along the rail, and
+/// whether it holds the face's curvature across the rail too. A rail
+/// holding curvature is on a plane, a cylinder or a cone.
+#[derive(Clone, Copy)]
+pub(super) struct Rail {
+    pub(super) face: Tangency,
+    pub(super) curving: bool,
+}
+
+/// The conditions a guided loft holds along its side rails: the guides
+/// that run through the sections' first points (`start`) and last.
+pub(super) trait RailConditions {
+    /// Whether the side at the sections' start (`start`) or end holds a
+    /// condition.
+    fn asked(&self, start: bool) -> bool;
+
+    /// Read that side's condition against `guide`, the caller's guide
+    /// `name` running along it, and `sections`, refusing by name what it
+    /// cannot hold.
+    ///
+    /// # Errors
+    ///
+    /// As the condition refuses.
+    fn read(
+        &self,
+        model: &Model,
+        start: bool,
+        name: usize,
+        guide: &Section,
+        sections: &[Section],
+        tol: Tolerances,
+    ) -> OgeomResult<Rail>;
+}
+
+/// The condition each side of a Gordon patch holds, the side at the
+/// sections' start then the end, with the caller's name of the guide
+/// along it.
+type Sides = [Option<(Rail, usize)>; 2];
 
 /// One Gordon patch: its surface, with the knots and homogeneous net it
 /// was built from, rows across the sections.
@@ -187,10 +239,12 @@ pub(super) fn guided_loft(
     ruled: bool,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    guided_loft_with_ends(model, sections, closed, guides, ruled, None, tol)
+    guided_loft_with_ends(model, sections, closed, guides, ruled, None, None, tol)
 }
 
-/// [`guided_loft`] holding `ends` at its first and last sections.
+/// [`guided_loft`] holding `ends` at its first and last sections and
+/// `rails` along its side rails.
+#[allow(clippy::too_many_arguments, reason = "one loft and its conditions")]
 pub(super) fn guided_loft_with_ends(
     model: &mut Model,
     sections: &[Shape],
@@ -198,6 +252,7 @@ pub(super) fn guided_loft_with_ends(
     guides: &[Shape],
     ruled: bool,
     ends: Option<&mut dyn EndConditions>,
+    rails: Option<&dyn RailConditions>,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     if ruled {
@@ -234,18 +289,33 @@ pub(super) fn guided_loft_with_ends(
             );
         }
     }
-    let mut rails: Vec<BSplineCurve> = Vec::with_capacity(guides.len());
-    for shape in guides {
-        rails.push(joined(
-            &read_section(model, shape, "loft guide", tol)?,
-            tol,
-        )?);
+    if let Some(rails) = rails
+        && closed_u
+        && (rails.asked(true) || rails.asked(false))
+    {
+        ogeom_bail!(
+            Construction,
+            "a guided loft through closed sections has no side rails: a rail condition needs \
+             open sections, its guide along their first or last points"
+        );
     }
+    let mut along: Vec<Section> = Vec::with_capacity(guides.len());
+    let mut curves: Vec<BSplineCurve> = Vec::with_capacity(guides.len());
+    for shape in guides {
+        let guide = read_section(model, shape, "loft guide", tol)?;
+        curves.push(joined(&guide, tol)?);
+        along.push(guide);
+    }
+    let guided = Guides {
+        curves,
+        read: &along,
+        rails,
+    };
     let n = read.len();
     let (shape, faces, read) = if read.iter().all(|s| s.edges.len() == 1) {
-        one_face(model, read, rails, ends, tol)?
+        one_face(model, read, guided, ends, tol)?
     } else {
-        walls(model, read, rails, ends, tol)?
+        walls(model, read, guided, ends, tol)?
     };
     let mut history = History::new();
     for input in sections.iter().chain(guides) {
@@ -255,16 +325,64 @@ pub(super) fn guided_loft_with_ends(
     Ok(Built { shape, history })
 }
 
+/// A guided loft's guides: their curves, each joined into one, the
+/// guides as read, and the conditions along the side rails.
+struct Guides<'g> {
+    curves: Vec<BSplineCurve>,
+    read: &'g [Section],
+    rails: Option<&'g dyn RailConditions>,
+}
+
+impl Guides<'_> {
+    /// The conditions each side holds, `along` the caller's names of the
+    /// guides running through the sections' first and last points, where
+    /// one does; refused by name where a side asked for one has no guide.
+    fn sides(
+        &self,
+        model: &Model,
+        along: [Option<usize>; 2],
+        sections: &[Section],
+        tol: Tolerances,
+    ) -> OgeomResult<Sides> {
+        let mut sides: Sides = [None, None];
+        let Some(rails) = self.rails else {
+            return Ok(sides);
+        };
+        for ((slot, guide), start) in sides.iter_mut().zip(along).zip([true, false]) {
+            if !rails.asked(start) {
+                continue;
+            }
+            let (which, point) = if start {
+                ("first", "first")
+            } else {
+                ("last", "last")
+            };
+            let Some(name) = guide else {
+                ogeom_bail!(
+                    Construction,
+                    "the {which} guide's rail condition needs a guide along the sections' side, \
+                     through every section's {point} point; no guide runs there, the guides \
+                     cross the sections inside them"
+                );
+            };
+            let rail = rails.read(model, start, name, &self.read[name], sections, tol)?;
+            *slot = Some((rail, name));
+        }
+        Ok(sides)
+    }
+}
+
 /// The guided sheet through sections of one edge each: one Gordon face.
 /// Returns the sheet, its faces and the sections as the faces were built
 /// through them.
 fn one_face(
     model: &mut Model,
     mut read: Vec<Section>,
-    mut rails: Vec<BSplineCurve>,
+    guides: Guides<'_>,
     ends: Option<&mut dyn EndConditions>,
     tol: Tolerances,
 ) -> OgeomResult<(Shape, Vec<Shape>, Vec<Section>)> {
+    let mut rails = guides.curves.clone();
     let closed_u = read[0].closed;
     let near = tol.confusion() * 10.0;
     let (m, n) = (rails.len(), read.len());
@@ -327,6 +445,13 @@ fn one_face(
     }
     let names: Vec<usize> = (0..m).collect();
     let order = ordered(&names, &cross)?;
+    let side = |j: usize, end: f64| cross[j].iter().all(|c| c.0 == end).then_some(j);
+    let sides = guides.sides(
+        model,
+        [side(order[0], 0.0), side(order[m - 1], 1.0)],
+        &read,
+        tol,
+    )?;
     let v_at = common_v(&cross);
     let crossed: Vec<Crossed> = order
         .iter()
@@ -347,6 +472,7 @@ fn one_face(
             &v_at,
             closed_u,
             None,
+            [None, None],
             tol,
         )?),
         _ => None,
@@ -358,6 +484,7 @@ fn one_face(
         &v_at,
         closed_u,
         ends.map(|ends| (ends, 0)),
+        sides,
         tol,
     )?;
     if let (Some(ends), Some(free)) = (ends, &free) {
@@ -401,10 +528,11 @@ enum Place {
 fn walls(
     model: &mut Model,
     mut read: Vec<Section>,
-    mut rails: Vec<BSplineCurve>,
+    guides: Guides<'_>,
     ends: Option<&mut dyn EndConditions>,
     tol: Tolerances,
 ) -> OgeomResult<(Shape, Vec<Shape>, Vec<Section>)> {
+    let mut rails = guides.curves.clone();
     let closed_u = read[0].closed;
     let count = read[0].edges.len();
     if let Some(k) = read.iter().position(|s| s.edges.len() != count) {
@@ -497,6 +625,12 @@ fn walls(
         }
     }
 
+    let sides = guides.sides(
+        model,
+        [through[0], if closed_u { None } else { through[count] }],
+        &read,
+        tol,
+    )?;
     let v_at = common_v(&cross);
     let paced: Vec<BSplineCurve> = rails
         .iter()
@@ -542,10 +676,17 @@ fn walls(
                 &v_at,
                 false,
                 None,
+                [None, None],
                 tol,
             )?),
             _ => None,
         };
+        // The first edge's patch has the sections' start as its first
+        // side, the last edge's their end as its last.
+        let own = [
+            sides[0].filter(|_| e == 0),
+            sides[1].filter(|_| e + 1 == count),
+        ];
         let patch = gordon(
             model,
             &mut edges,
@@ -553,6 +694,7 @@ fn walls(
             &v_at,
             false,
             ends.map(|ends| (ends, e)),
+            own,
             tol,
         )?;
         if let (Some(ends), Some(free)) = (ends, &free) {
@@ -661,9 +803,25 @@ struct Crossed {
 /// edge is paced in place so every guide crosses it at one common
 /// parameter. With `closed_u` the edges close on themselves and the first
 /// guide stands at both ends. `ends`, with the edges' index in their
-/// sections, are the conditions held at the first and last edges. The
-/// patch is proved within ten confusions of every edge and every guide.
+/// sections, are the conditions held at the first and last edges, and
+/// `sides` those held along the first and last guides, which then run
+/// along the edges' first and last points. The patch is proved within ten
+/// confusions of every edge and every guide.
+///
+/// A side's condition makes the interpolation across the guides a
+/// Hermite one, as an end's does across the sections: each guide's
+/// function leaves that side level (to second order where the side holds
+/// curvature), and one more function `N` carries a slope row `T(v)`
+/// ([`rail_row`]), one more again `K` a second derivative row. The row's
+/// own departure, `T` less the sections' blended slopes at that side, is
+/// carried by `N`, so the skin's slope across the side is
+/// `S_u = P_u + (T - P_u) = T` at every `v`, `P` the sections blended
+/// across. On section `k` the departure is `T(v_k)` less the section's
+/// own slope, the part of it [`rail_row`] took out, which moves the skin
+/// off the section by at most its size times `N`'s largest coefficient
+/// over the section's least weight.
 #[allow(clippy::too_many_lines, reason = "one construction, spelled out")]
+#[allow(clippy::too_many_arguments, reason = "one patch and its conditions")]
 fn gordon(
     model: &Model,
     edges: &mut [SectionEdge],
@@ -671,6 +829,7 @@ fn gordon(
     v_at: &[f64],
     closed_u: bool,
     ends: Option<(&dyn EndConditions, usize)>,
+    sides: Sides,
     tol: Tolerances,
 ) -> OgeomResult<Patch> {
     let n = edges.len();
@@ -736,7 +895,36 @@ fn gordon(
         names.push(names[0]);
     }
 
-    let (u_knots, u_cardinals) = cardinals(&u_at, tol)?;
+    if ends.is_some() && sides.iter().any(Option::is_some) {
+        ogeom_bail!(
+            Construction,
+            "a guided loft holding both an end condition and a rail condition meets them at a \
+             corner of its skin, where they need a matching twist; that is not built"
+        );
+    }
+    for ((side, at), which) in sides
+        .iter()
+        .zip([u_at[0], u_at[u_at.len() - 1]])
+        .zip([0.0, 1.0])
+    {
+        if let Some((_, name)) = side
+            && at != which
+        {
+            ogeom_bail!(
+                Construction,
+                "guide {name} holds a rail condition but does not run along the side of the \
+                 sections' edges"
+            );
+        }
+    }
+    let curving_sides = sides.map(|s| s.is_some_and(|(rail, _)| rail.curving));
+    let (u_knots, u_cardinals, u_slopes, u_seconds) = cardinals_with_ends(
+        &u_at,
+        sides[0].is_some(),
+        sides[1].is_some(),
+        curving_sides,
+        tol,
+    )?;
     let (v_knots, v_cardinals, v_slopes, v_seconds) = cardinals_with_ends(
         v_at,
         slopes[0].is_some(),
@@ -839,6 +1027,99 @@ fn gordon(
         bows[i] = Some(bow);
     }
 
+    // Each side's slope row and, where it holds curvature, its second
+    // derivative row, along the guide there, with how far each takes the
+    // skin off each section.
+    let mut side_rows: [Vec<Homogeneous>; 2] = [Vec::new(), Vec::new()];
+    let mut strays = vec![0.0_f64; n];
+    // Per section, the part that moves it furthest: its stray, the guide's
+    // name, the row, the face and the part's size.
+    type Worst<'a> = Option<(f64, usize, &'a str, &'a str, f64)>;
+    let mut worst: Vec<Worst<'_>> = vec![None; n];
+    for (i, side) in sides.iter().enumerate() {
+        let Some((rail, name)) = side else {
+            continue;
+        };
+        let first = i == 0;
+        let guide = &weighted[if first { 0 } else { weighted.len() - 1 }];
+        let blend = (&v_knots, v_cardinals.as_slice());
+        let slopes: Vec<Weighted<Point>> =
+            curves.iter().map(|c| end_derivative(c, first)).collect();
+        let carriers = [u_slopes[i].as_deref(), u_seconds[i].as_deref()];
+        let mut data = vec![(slopes, "slope")];
+        if rail.curving {
+            data.push((
+                curves.iter().map(|c| end_second(c, first)).collect(),
+                "second derivative",
+            ));
+        }
+        for (row, ((values, what), carrier)) in data.into_iter().zip(carriers).enumerate() {
+            let Some(carrier) = carrier else {
+                continue;
+            };
+            // Across a cylinder or a cone the face does not curve along
+            // the axis or the rulings alone, so a curvature rail's slope
+            // keeps that field only.
+            let along_rulings =
+                row == 0 && rail.curving && matches!(rail.face, Tangency::Axial { .. });
+            let (built, parts) = rail_row(
+                rail.face,
+                along_rulings,
+                (guide, *name),
+                v_at,
+                &values,
+                blend,
+                tol,
+            )?;
+            let largest = carrier.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            for (k, (part, curve)) in parts.iter().zip(&curves).enumerate() {
+                let low = curve.1.iter().fold(f64::INFINITY, |m, p| m.min(p.weight));
+                let stray = if *part == 0.0 {
+                    0.0
+                } else if low > 0.0 {
+                    part * largest / low
+                } else {
+                    f64::INFINITY
+                };
+                strays[k] += stray;
+                // The largest part taken out of each section names it
+                // where the section is refused.
+                if worst[k].is_none_or(|(most, ..)| stray > most) {
+                    let face = match (rail.face, along_rulings) {
+                        (Tangency::Axial { .. }, true) => {
+                            "the face's axis or ruling, where it does not curve"
+                        }
+                        _ => "the face's tangent plane",
+                    };
+                    worst[k] = Some((stray, *name, what, face, *part));
+                }
+            }
+            side_rows[i].push(built);
+        }
+    }
+    // Each section is moved by every part taken out of it, over both
+    // sides and both rows.
+    for (k, (&stray, worst)) in strays.iter().zip(&worst).enumerate() {
+        let Some((_, name, what, face, part)) = *worst else {
+            continue;
+        };
+        if stray > tol.confusion() {
+            let held = if stray.is_finite() {
+                up(stray)
+            } else {
+                "a distance with no closed form, its weights not all positive".to_owned()
+            };
+            ogeom_bail!(
+                Construction,
+                "section {k} does not cross guide {name} with its {what} along {face}: the \
+                 part off it, {part:.3e} homogeneous, with any others taken out of the \
+                 section along its rails would hold the skin up to {held} off the section, \
+                 more than a confusion; along a rail condition each section must cross the \
+                 guide so"
+            );
+        }
+    }
+
     // Everything in one space along the sections and one across them.
     let along: Vec<&KnotVector> = curves
         .iter()
@@ -851,6 +1132,7 @@ fn gordon(
     let across: Vec<&KnotVector> = weighted
         .iter()
         .map(|g| &g.0)
+        .chain(side_rows.iter().flatten().map(|r| &r.0))
         .chain(core::iter::once(&v_knots))
         .collect();
     let (v_degree, v_inner) = common_space(&across);
@@ -886,13 +1168,41 @@ fn gordon(
     for f in &u_cardinals {
         mu.push(into_space(&(u_knots.clone(), f.clone()), u_degree, &u_inner, tol)?.1);
     }
+    let mut g = Vec::with_capacity(weighted.len());
+    for guide in &weighted {
+        g.push(into_space(guide, v_degree, &v_inner, tol)?.1);
+    }
     let mut lv = Vec::with_capacity(n);
     for f in &v_cardinals {
         lv.push(into_space(&(v_knots.clone(), f.clone()), v_degree, &v_inner, tol)?.1);
     }
-    let mut g = Vec::with_capacity(weighted.len());
-    for guide in &weighted {
-        g.push(into_space(guide, v_degree, &v_inner, tol)?.1);
+    // Each side row's departure from the sections' own slopes or second
+    // derivatives at that side, blended across them, with the function
+    // across the guides that carries it.
+    let mut side_departures: Vec<(Vec<Weighted<Point>>, Vec<f64>)> = Vec::new();
+    for (i, rows) in side_rows.iter().enumerate() {
+        let first = i == 0;
+        let carriers = [&u_slopes[i], &u_seconds[i]];
+        let owns: [fn(&Homogeneous, bool) -> Weighted<Point>; 2] = [end_derivative, end_second];
+        for ((row, carrier), own) in rows.iter().zip(carriers).zip(owns) {
+            let Some(carrier) = carrier else {
+                continue;
+            };
+            let row = into_space(row, v_degree, &v_inner, tol)?.1;
+            let own: Vec<Weighted<Point>> = curves.iter().map(|c| own(c, first)).collect();
+            let departure = row
+                .iter()
+                .enumerate()
+                .map(|(l, t)| {
+                    own.iter()
+                        .zip(&lv)
+                        .fold(*t, |acc, (d, f)| acc.sub(d.scale(f[l])))
+                })
+                .collect();
+            let carried =
+                into_space(&(u_knots.clone(), carrier.clone()), u_degree, &u_inner, tol)?.1;
+            side_departures.push((departure, carried));
+        }
     }
     // How far each guide's lean off its conditions moves the skin from
     // it: on the guide's column the skin is the guide plus, per
@@ -966,6 +1276,9 @@ fn gordon(
                         .chain(r.iter().zip(&kv))
                         .filter_map(|(t, f)| Some(t.as_ref()?[i].scale(f.as_ref()?[l])))
                         .fold(skin, Weighted::add);
+                    let skin = side_departures
+                        .iter()
+                        .fold(skin, |acc, (d, f)| acc.add(d[l].scale(f[i])));
                     departures
                         .iter()
                         .zip(&mu)
@@ -982,6 +1295,18 @@ fn gordon(
     let target = tol.confusion() * 10.0;
     let net = follow::exact(&rows);
     for (k, (e, &v)) in edges.iter().zip(v_at).enumerate() {
+        let leaning = if strays[k] == 0.0 {
+            String::new()
+        } else if strays[k].is_finite() {
+            format!(
+                "; its crossing off the rail conditions accounts for up to {}",
+                up(strays[k])
+            )
+        } else {
+            "; its crossing off the rail conditions has no closed form, the section's weights \
+             not all positive"
+                .to_owned()
+        };
         let row = follow::row_at(&v_space, net.clone(), v);
         let edge = follow::points(e.curve.control_points());
         let what = format!("section {k}");
@@ -990,14 +1315,14 @@ fn gordon(
             Verdict::Apart(f, d) => ogeom_bail!(
                 NotDone,
                 "the guided skin strays at least {} from section {k} at {:?}, farther than \
-                 {target:.1e}",
+                 {target:.1e}{leaning}",
                 down(d),
                 e.curve.point_at(f, tol)?
             ),
             Verdict::Unproven(f) => ogeom_bail!(
                 NotDone,
                 "the guided skin cannot be shown to follow section {k} within {target:.1e} \
-                 near {:?}",
+                 near {:?}{leaning}",
                 e.curve.point_at(f, tol)?
             ),
         }
@@ -1036,9 +1361,22 @@ fn gordon(
             ),
         }
     }
+    for (i, side) in sides.iter().enumerate() {
+        if let Some((rail, name)) = side {
+            rail_turns_not(rail.face, i == 0, *name, &surface, &v_space, &rows, tol)?;
+        }
+    }
+    // Each edge restated in the patch's space along the sections, the same
+    // curve, so the sections handed on share one degree and one knot
+    // vector with each other and with the patch's rows, as the unguided
+    // loft's do.
+    let u_space = c[0].0.clone();
+    for (edge, (knots, control)) in edges.iter_mut().zip(c) {
+        edge.curve = BSplineCurve::rational(knots, control)?;
+    }
     Ok(Patch {
         surface,
-        u: c[0].0.clone(),
+        u: u_space,
         v: v_space,
         net: rows,
     })
@@ -1302,6 +1640,319 @@ fn end_bend(
         }
     }
     Ok(((knots, row), bows))
+}
+
+/// The fields spanning `face`'s tangent plane along `guide`, homogeneous
+/// splines of weight naught on the guide's knots, each linear in the
+/// guide's homogeneous points `(A, W)` (or constant), so each is the same
+/// field of the guide's point at every parameter:
+///
+/// - a plane: its frame's two axes, square to each other;
+/// - a cylinder: `a x (A - W o)` round the axis and `a` along it (`a` the
+///   axis's unit direction, `o` a point on it), square to each other;
+/// - a cone: `a x (A - W k)` round the axis and `A - W k` along the
+///   ruling (`k` the apex), square to each other;
+/// - a sphere: `x^ x (A - W c)`, `y^ x (A - W c)` and `z^ x (A - W c)`
+///   (`c` the centre): `s x (A - W c)` for any vector `s`, every vector
+///   square to the radius.
+fn rail_fields(face: Tangency, guide: &Homogeneous) -> Vec<Homogeneous> {
+    let vector = |v: Vector| Weighted {
+        scaled: Point::ORIGIN + v,
+        weight: 0.0,
+    };
+    let field = |f: &dyn Fn(Vector, f64) -> Vector| -> Homogeneous {
+        (
+            guide.0.clone(),
+            guide
+                .1
+                .iter()
+                .map(|p| vector(f(p.scaled - Point::ORIGIN, p.weight)))
+                .collect(),
+        )
+    };
+    match face {
+        Tangency::Flat(plane) => {
+            let frame = plane.frame();
+            let (x, y) = (frame.x().vector(), frame.y().vector());
+            vec![field(&|_, _| x), field(&|_, _| y)]
+        }
+        Tangency::Axial { axis, apex } => {
+            let a = axis.direction.vector();
+            let o = axis.location - Point::ORIGIN;
+            vec![
+                field(&|p, w| a.cross(p - o * w)),
+                field(&|p, w| apex.map_or(a, |k| p - (k - Point::ORIGIN) * w)),
+            ]
+        }
+        Tangency::Round { centre } => {
+            let c = centre - Point::ORIGIN;
+            [Vector::X, Vector::Y, Vector::Z]
+                .into_iter()
+                .map(|e| field(&|p, w| e.cross(p - c * w)))
+                .collect()
+        }
+    }
+}
+
+/// The row a side rail sets along `guide` (its homogeneous spline and the
+/// caller's name of it), the skin's derivative across the rail at every
+/// point of it: `alpha (A, W) + sum s_m e_m`, `(A, W)` the guide's
+/// homogeneous point, `e_m` [`rail_fields`], and `alpha`, `s_m` scalar
+/// splines across the sections, blended by `across` (the functions that
+/// interpolate at the sections' parameters `v_at`) from each section's
+/// values. At a point `x = A / W` of the guide, `A_u - x W_u` is then
+/// `sum s_m e_m`, in the face's tangent plane at every parameter, between
+/// the sections as on them. The row is a slope or a second derivative as
+/// `data`, each section's own at the rail, homogeneous, is.
+///
+/// At section `k`'s crossing, its derivative `(c, g)` and the guide's
+/// point there `(A, W)`, `alpha = g / W` takes the weight's part, and
+/// `r = c - alpha A` is read along the fields: on each of a plane's,
+/// cylinder's or cone's, square to each other, `s_m = r . e_m / |e_m|^2`;
+/// on a sphere's, with `q = A - W c`, `s = q x r / |q|^2`, the least
+/// vector whose `s x q` is `r`'s part square to `q`. With `along_rulings`
+/// the first field (round the axis) is left out. What is left of `r`, the
+/// part no field holds, is the part taken out of the section's own: its
+/// length is returned per section.
+///
+/// Refused by name where a crossing on a cylinder or a cone is within a
+/// confusion of its axis or apex, where the face has no tangent plane.
+#[allow(clippy::too_many_arguments, reason = "one row of one rail")]
+fn rail_row(
+    face: Tangency,
+    along_rulings: bool,
+    (guide, name): (&Homogeneous, usize),
+    v_at: &[f64],
+    data: &[Weighted<Point>],
+    across: (&KnotVector, &[Vec<f64>]),
+    tol: Tolerances,
+) -> OgeomResult<(Homogeneous, Vec<f64>)> {
+    let fields = rail_fields(face, guide);
+    let mut alphas = Vec::with_capacity(data.len());
+    let mut shares: Vec<Vec<f64>> = vec![Vec::with_capacity(data.len()); fields.len()];
+    let mut parts = Vec::with_capacity(data.len());
+    for (k, (d, &v)) in data.iter().zip(v_at).enumerate() {
+        let on = bspline::evaluate(&guide.0, &guide.1, v, tol)?;
+        let e: Vec<Vector> = fields
+            .iter()
+            .map(|f| Ok(bspline::evaluate(&f.0, &f.1, v, tol)?.scaled - Point::ORIGIN))
+            .collect::<OgeomResult<_>>()?;
+        let w = on.weight;
+        let point = on.scaled - Point::ORIGIN;
+        if w <= 0.0 {
+            ogeom_bail!(
+                Construction,
+                "guide {name} has no positive weight where section {k} crosses it"
+            );
+        }
+        let alpha = d.weight / w;
+        let r = (d.scaled - Point::ORIGIN) - point * alpha;
+        let s: Vec<f64> = match face {
+            Tangency::Flat(_) => e.iter().map(|e| r.dot(*e)).collect(),
+            Tangency::Axial { apex, .. } => {
+                // `e1` is `W` times the point's distance from the axis
+                // long, and on a cone `e2` is `W` times its distance from
+                // the apex: nearer than a confusion, the kernel cannot
+                // tell the point from the axis or the apex.
+                let apart = |v: Vector| v.magnitude() / w >= tol.confusion();
+                if !apart(e[0]) || (apex.is_some() && !apart(e[1])) {
+                    ogeom_bail!(
+                        Construction,
+                        "guide {name} meets its face's axis or apex where section {k} crosses \
+                         it, where the face has no tangent plane to hold the skin's slope in"
+                    );
+                }
+                let round = if along_rulings {
+                    0.0
+                } else {
+                    r.dot(e[0]) / e[0].dot(e[0])
+                };
+                vec![round, r.dot(e[1]) / e[1].dot(e[1])]
+            }
+            Tangency::Round { centre } => {
+                let q = point - (centre - Point::ORIGIN) * w;
+                let qq = q.dot(q);
+                let square = r - q * (q.dot(r) / qq);
+                let s = q.cross(square) / qq;
+                vec![s.x, s.y, s.z]
+            }
+        };
+        let held = e
+            .iter()
+            .zip(&s)
+            .fold(Vector::new(0.0, 0.0, 0.0), |sum, (e, s)| sum + *e * *s);
+        parts.push((r - held).magnitude());
+        alphas.push(alpha);
+        for (share, value) in shares.iter_mut().zip(s) {
+            share.push(value);
+        }
+    }
+    let mut terms = vec![product(&blended(across, &alphas), guide, tol)?];
+    for (field, share) in fields.iter().zip(&shares) {
+        terms.push(product(&blended(across, share), field, tol)?);
+    }
+    let spaces: Vec<&KnotVector> = terms.iter().map(|t| &t.0).collect();
+    let (degree, inner) = common_space(&spaces);
+    let (knots, mut row) = into_space(&terms[0], degree, &inner, tol)?;
+    for term in &terms[1..] {
+        let (_, control) = into_space(term, degree, &inner, tol)?;
+        for (total, c) in row.iter_mut().zip(&control) {
+            *total = total.add(*c);
+        }
+    }
+    Ok(((knots, row), parts))
+}
+
+/// How many times [`rail_turns_not`] halves a piece of a rail it cannot
+/// settle before it refuses the skin.
+const TURN_DEPTH: usize = 8;
+
+/// Refuse by name a skin whose slope across its first (`first`) or last
+/// side, the rail along guide `name` on `face`, cannot be shown to stay on
+/// one side of the rail all along it: `S_u` must never turn along the
+/// rail, nor vanish, nor the rail stand still. The skin's net `rows`
+/// (rows across the sections, on `v_space`) gives the rail as its first
+/// or last column and the slope across as the difference to the next,
+/// so `det(N, W A_v - A W_v, W A_u - A W_u)`, `N` the face's normal field
+/// (a plane's normal, a sphere's `A - W c`, and on a cylinder or a cone
+/// the product of the two fields of [`rail_fields`]), is a polynomial on
+/// each piece of the rail between `v_space`'s knots. Its Bernstein
+/// coefficients, each carried with a bound on its rounding, all clearing
+/// zero on the side of the rail's first point prove it, a piece neither
+/// settled nor shown to turn halved again, [`TURN_DEPTH`] times at most.
+/// With `S_u` in the face's tangent plane the sign is which side of the
+/// rail the skin leaves to, and it stays the side the sections leave to
+/// where they cross, read against the face's material by the condition.
+fn rail_turns_not(
+    face: Tangency,
+    first: bool,
+    name: usize,
+    surface: &BSplineSurface,
+    v_space: &KnotVector,
+    rows: &[Vec<Weighted<Point>>],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    use super::bounded::{
+        Bounded, Grid, Point4, Scaled, breaks, crossed, dot, dotted, halved, leaning, numerator,
+        pieces,
+    };
+    let which = if first { "first" } else { "last" };
+    let four = |w: &Weighted<Point>| -> Point4 {
+        [
+            Bounded::exact(w.scaled.x),
+            Bounded::exact(w.scaled.y),
+            Bounded::exact(w.scaled.z),
+            Bounded::exact(w.weight),
+        ]
+    };
+    let last = rows[0].len() - 1;
+    let (rail, inner) = if first { (0, 1) } else { (last, last - 1) };
+    let grid: Grid = rows
+        .iter()
+        .map(|row| vec![four(&row[rail]), four(&row[inner])])
+        .collect();
+    let constant =
+        |k: Vector| -> [Scaled; 3] { [k.x, k.y, k.z].map(|c| vec![vec![Bounded::exact(c)]]) };
+    // `A - W k` for a fixed point `k`, in scaled Bernstein form.
+    let from = |line: &[Point4], k: Point| -> [Scaled; 3] {
+        let p = line.len() - 1;
+        let k = [k.x, k.y, k.z];
+        core::array::from_fn(|c| {
+            line.iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    vec![
+                        w[c].sub(w[3].mul(Bounded::exact(k[c])))
+                            .mul(super::bounded::choose(p, i)),
+                    ]
+                })
+                .collect()
+        })
+    };
+    let determinant = |piece: &Grid| -> Scaled {
+        let line: Vec<Point4> = piece.iter().map(|r| r[0]).collect();
+        let slope: Vec<Point4> = piece
+            .iter()
+            .map(|r| {
+                let (a, b) = if first { (r[1], r[0]) } else { (r[0], r[1]) };
+                core::array::from_fn(|c| a[c].sub(b[c]))
+            })
+            .collect();
+        let along = numerator(&line.iter().map(|p| vec![*p]).collect::<Grid>());
+        let turn = crossed(&along, &leaning(&line, &slope));
+        match face {
+            Tangency::Flat(plane) => {
+                let n = plane.normal().vector();
+                dotted([n.x, n.y, n.z], &turn)
+            }
+            Tangency::Round { centre } => dot(&from(&line, centre), &turn),
+            Tangency::Axial { axis, apex } => {
+                let a = constant(axis.direction.vector());
+                let round = crossed(&a, &from(&line, axis.location));
+                let out = match apex {
+                    Some(k) => from(&line, k),
+                    None => a,
+                };
+                dot(&crossed(&round, &out), &turn)
+            }
+        }
+    };
+    let at = |v: f64| surface.point_at(if first { 0.0 } else { 1.0 }, v, tol);
+    let cuts = breaks(v_space, v_space);
+    let mut stack: Vec<(Grid, (f64, f64), usize)> = pieces(v_space, grid, &cuts)
+        .into_iter()
+        .zip(cuts.windows(2))
+        .map(|(piece, w)| (piece, (w[0], w[1]), 0))
+        .collect();
+    stack.reverse();
+    let mut side: Option<f64> = None;
+    while let Some((piece, (v0, v1), level)) = stack.pop() {
+        let det = determinant(&piece);
+        let values: Vec<Bounded> = det.iter().map(|r| r[0]).collect();
+        let sign = match side {
+            Some(sign) => sign,
+            None => {
+                let c = values[0];
+                if c.v.abs() <= c.bound() {
+                    ogeom_bail!(
+                        Construction,
+                        "the skin's slope across the {which} guide (guide {name}) cannot be \
+                         shown to leave the rail at its start, {:?}: it lies along the rail or \
+                         vanishes there within rounding",
+                        at(v0)?
+                    );
+                }
+                side = Some(c.v.signum());
+                c.v.signum()
+            }
+        };
+        if values.iter().all(|c| sign * c.v - c.bound() > 0.0) {
+            continue;
+        }
+        for (c, v) in [(values[0], v0), (values[values.len() - 1], v1)] {
+            if sign * c.v + c.bound() <= 0.0 {
+                ogeom_bail!(
+                    Construction,
+                    "the skin's slope across the {which} guide (guide {name}) turns over the \
+                     rail at {:?}: it lies along the rail there or leaves to the other side",
+                    at(v)?
+                );
+            }
+        }
+        if level == TURN_DEPTH {
+            ogeom_bail!(
+                Construction,
+                "the skin's slope across the {which} guide (guide {name}) cannot be shown to \
+                 stay on one side of the rail near {:?}",
+                at(0.5 * (v0 + v1))?
+            );
+        }
+        let middle = 0.5 * (v0 + v1);
+        let (low, high) = halved(&piece);
+        stack.push((high, (middle, v1), level + 1));
+        stack.push((low, (v0, middle), level + 1));
+    }
+    Ok(())
 }
 
 /// The spline that takes `values` at the guides' crossings, blended
