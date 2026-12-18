@@ -2311,15 +2311,45 @@ pub(crate) fn ball_fits_within(
     Ok(contacts)
 }
 
-/// Whether the ball of a round of `radius` on a convex straight edge
-/// between planes would touch a face beside it nowhere: its line of
-/// contact on that face's plane, read exactly, stands wholly past the
-/// face.
+/// A convex band must have some contact on both sides. A band that
+/// replaces a strip instead rests on the two faces either side of it.
+pub(crate) fn check_round_contact(
+    model: &Model,
+    solid: &Shape,
+    edge: &Shape,
+    radius: f64,
+    built: Option<&ogeom_algo::Built>,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    if !convex_contact_nowhere(model, solid, edge, radius, tol)? {
+        return Ok(());
+    }
+    if let Some(built) = built
+        && crate::engine::seated_across(model, solid, edge, radius, built, tol)?
+    {
+        return Ok(());
+    }
+    let (curve, (lo, hi)) = edge_curve(model, edge, tol)?;
+    let mid = curve.point_at(0.5 * (lo + hi), tol)?;
+    ogeom_bail!(
+        Construction,
+        "a convex blend of radius {radius} on the edge through {mid:?} would touch the plane \
+         of a face beside it only along a line past that face, outside the solid; see \
+         docs/CAPABILITIES.md, fillet.edge-blends"
+    )
+}
+
+/// Whether a round of this radius on a convex straight edge between
+/// planes would touch a face beside it nowhere: its line of contact on
+/// that face's plane, read exactly, stands wholly past the face, and that
+/// line does not lie in the solid's material (where the round runs into
+/// other geometry, which trim through cuts it by). The band would hang
+/// over nothing, held on no face of its own.
 ///
 /// # Errors
 ///
-/// As reading the edge and its faces.
-pub(crate) fn convex_contact_nowhere(
+/// As reading the edge and its faces and classifying against the solid.
+fn convex_contact_nowhere(
     model: &Model,
     solid: &Shape,
     edge: &Shape,
@@ -2361,10 +2391,14 @@ pub(crate) fn convex_contact_nowhere(
     let into = |n: Vector, reversed: bool| n.cross(if reversed { -tangent } else { tangent });
     let (d0, d1) = (into(n0, *rev0), into(n1, *rev1));
     let turn = n0.dot(n1).clamp(-1.0, 1.0).acos();
-    if d0.dot(n1) >= 0.0 || turn <= tol.angular() * 1e3 {
+    // Faces meeting tangent within the angular tolerance hold no crease.
+    if d0.dot(n1) >= 0.0 || turn <= tol.angular() {
         return Ok(false);
     }
     let setback = radius * (turn * 0.5).tan();
+    if setback <= tol.confusion() {
+        return Ok(false);
+    }
     let mut overhangs = Vec::new();
     for (at, outward) in [(start, -tangent), (end, tangent)] {
         if let Some(plane) = overhang_at(model, solid, edge, [face0, face1], at, outward, tol)? {
@@ -2384,17 +2418,18 @@ pub(crate) fn convex_contact_nowhere(
     )
 }
 
-/// Whether the ball's line of contact on a face of a convex straight
+/// Whether the round's line of contact on a face of a convex straight
 /// crease between planes stands wholly off it, read exactly
-/// ([`crate::contact_region`]): along
-/// the crease from `ends.0` to `ends.1`, a setback out along each face's
-/// step into it, as far as the end planes trimming the band (`overhangs`,
-/// each a point and the normal a contact is cut off behind) and the face's
-/// corners at the crease's ends leave it. Not where a face's region is not
-/// read: there the stations alone hold the band.
+/// ([`crate::contact_region`]), and not in the solid's material
+/// ([`in_material`]): along the crease from `ends.0` to `ends.1`, each
+/// face's setback along its step into it, as far as the end planes
+/// trimming the band (`overhangs`, each a point and the normal a contact is
+/// cut off behind) and the face's corners at the crease's ends leave it.
+/// Not where a face's region is not read: there the stations alone hold
+/// the band.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the crease's faces, steps, setback and ends, and the planes trimming it"
+    reason = "the crease's faces, steps, setbacks and ends, and the planes trimming it"
 )]
 fn contact_off_face(
     model: &Model,
@@ -2408,14 +2443,14 @@ fn contact_off_face(
     tol: Tolerances,
 ) -> OgeomResult<bool> {
     use crate::contact_region::Path;
-    for (face, step) in faces.into_iter().zip(steps) {
+    'faces: for (face, step) in faces.into_iter().zip(steps) {
         let (a, b) = (ends.0 + step * setback, ends.1 + step * setback);
         // The stretch in front of every end plane.
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
         for (origin, normal) in overhangs {
             let (ha, hb) = ((a - *origin).dot(*normal), (b - *origin).dot(*normal));
             if ha < 0.0 && hb < 0.0 {
-                return Ok(false);
+                continue 'faces;
             }
             if (ha - hb).abs() > 0.0 {
                 let cross = ha / (ha - hb);
@@ -2440,77 +2475,101 @@ fn contact_off_face(
         }
         let (from, to) = (a + (b - a) * lo, a + (b - a) * hi);
         let path = Path::Segment(from, to);
-        let mut on_plane = Vec::new();
-        for other in explore(model, solid, Filter::OfType(ShapeType::Face))? {
-            if on_a_plane(model, &other) {
-                let (o, n) = ogeom_algo::face_normal(model, &other, tol)?;
-                if n.dot(normal) > 0.0
-                    && n.cross(normal).magnitude() <= tol.angular()
-                    && (o - origin).dot(normal).abs() <= tol.confusion()
-                {
-                    on_plane.push(other);
-                }
-            }
-        }
+        let on_plane = on_its_plane(model, solid, origin, normal, tol)?;
         if crate::contact_region::stands_outside(model, solid, &on_plane, path, tol)? == Some(true)
+            && !in_material(model, solid, (from, to), tol)?
         {
-            let other = if face.is_same(faces[0]) {
-                faces[1]
-            } else {
-                faces[0]
-            };
-            if !far_planes_meet(model, solid, face, edge, other, ends, tol)? {
-                return Ok(true);
-            }
+            return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Whether past a far edge of `strip` (an edge of it along the crease
-/// `ends`, other than `edge`) the round has something to run into or a
-/// corner to take: the edge is concave, a face standing on the strip's
-/// plane that trim through cuts under, or the plane of the face beyond
-/// meets the plane of `other`, the crease's other face, where a ball may
-/// touch both and the strip goes with the corner. Neither, the strip ends
-/// in open space and the ball rests on no face of its own.
-fn far_planes_meet(
+/// The faces of `solid` on the plane through `origin` facing `normal`.
+fn on_its_plane(
     model: &Model,
     solid: &Shape,
-    strip: &Shape,
-    edge: &Shape,
-    other: &Shape,
-    ends: (Point, Point),
+    origin: Point,
+    normal: Vector,
     tol: Tolerances,
-) -> OgeomResult<bool> {
-    let along = ends.1 - ends.0;
-    let (_, across) = ogeom_algo::face_normal(model, other, tol)?;
-    for far in explore(model, strip, Filter::OfType(ShapeType::Edge))? {
-        if same_occurrence(model, &far, edge, tol) {
-            continue;
-        }
-        let Ok((curve @ Curve::Line(_), range)) = edge_curve(model, &far, tol) else {
-            continue;
-        };
-        let (p, q) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
-        let run = q - p;
-        if run.cross(along).magnitude() > tol.angular() * along.magnitude() * run.magnitude() {
-            continue;
-        }
-        // From the far edge across the strip toward the crease.
-        let toward = ends.0 - p;
-        let inward = toward - along * (toward.dot(along) / along.dot(along));
-        for beyond in ogeom_topo::ancestors_of(model, solid, &far, ShapeType::Face)? {
-            if beyond.is_same(strip) || !on_a_plane(model, &beyond) {
-                continue;
-            }
-            let (_, normal) = ogeom_algo::face_normal(model, &beyond, tol)?;
-            if inward.dot(normal) > 0.0 || normal.cross(across).magnitude() > tol.angular() {
-                return Ok(true);
+) -> OgeomResult<Vec<Shape>> {
+    let mut found = Vec::new();
+    for other in explore(model, solid, Filter::OfType(ShapeType::Face))? {
+        if on_a_plane(model, &other) {
+            let (o, n) = ogeom_algo::face_normal(model, &other, tol)?;
+            if n.dot(normal) > 0.0
+                && n.cross(normal).magnitude() <= tol.angular()
+                && (o - origin).dot(normal).abs() <= tol.confusion()
+            {
+                found.push(other);
             }
         }
     }
-    Ok(false)
+    Ok(found)
+}
+
+/// Whether the segment `line` lies inside `solid`'s material, its ends
+/// perhaps on the boundary, shown so: no face of the solid meets it
+/// between its ends (a face whose bounds miss it does not; a planar face
+/// bounded by straight edges meets it where the segment crosses its plane
+/// strictly between its ends at a point the face holds, or lies in that
+/// plane), so all of it but its ends stands on one side of the boundary,
+/// and its midpoint classifies inside. A curved face or a curved edge near it,
+/// or a segment in a face's plane, is not read: `false`.
+///
+/// # Errors
+///
+/// As bounding and classifying against the solid.
+fn in_material(
+    model: &Model,
+    solid: &Shape,
+    (a, b): (Point, Point),
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let reach = ogeom_math::Aabb::of_corners(a, b).expanded(tol.confusion());
+    for face in ogeom_topo::explore_unique(model, solid, ShapeType::Face)? {
+        if !ogeom_algo::shape_bounds(model, &face, tol)?
+            .expanded(tol.confusion())
+            .intersects(&reach)
+        {
+            continue;
+        }
+        if !on_a_plane(model, &face) {
+            return Ok(false);
+        }
+        for e in explore(model, &face, Filter::OfType(ShapeType::Edge))? {
+            if !matches!(edge_curve(model, &e, tol), Ok((Curve::Line(_), _))) {
+                return Ok(false);
+            }
+        }
+        let (o, n) = ogeom_algo::face_normal(model, &face, tol)?;
+        let (ha, hb) = ((a - o).dot(n), (b - o).dot(n));
+        if ha.abs() <= tol.confusion() && hb.abs() <= tol.confusion() {
+            return Ok(false);
+        }
+        // A face the segment reaches only at an end leaves its inside
+        // on one side of the boundary.
+        if ha * hb >= 0.0 {
+            continue;
+        }
+        let fraction = ha / (ha - hb);
+        if fraction.min(1.0 - fraction) * a.distance(b) <= tol.confusion() {
+            continue;
+        }
+        let at = a + (b - a) * fraction;
+        let held =
+            ogeom_algo::classify_on_face(model, &face, at, ogeom_mesh::Deflection::default(), tol)?;
+        if held != ogeom_algo::Containment::Out {
+            return Ok(false);
+        }
+    }
+    // The default ring chord can mark a point just inside the foot of a
+    // step as On. Here only the modelling tolerance counts as contact.
+    let middle = a.midpoint(b);
+    Ok(
+        ogeom_algo::classify_in_solid_exact_banded(model, solid, middle, tol.confusion(), tol)?
+            == ogeom_algo::Containment::In,
+    )
 }
 
 /// The stretch `(from, to)` of the contact line `a` to `b` (as fractions

@@ -90,7 +90,7 @@ pub(crate) fn lies_in(
 /// Whether no stretch of `path` stands in the region `faces` (at least
 /// one) of `solid` cover together, read as [`lies_in`] reads it: every
 /// stretch between its meetings with the outline is out, read so.
-/// `None` where the region is not read.
+/// `None` where the region is not read or the path holds no stretch.
 ///
 /// # Errors
 ///
@@ -113,6 +113,7 @@ pub(crate) fn stands_outside(
         read_as.rays,
     )
     .ok()
+    .filter(|found| !found.is_empty())
     .map(|found| found.iter().all(|s| *s == Some(false))))
 }
 

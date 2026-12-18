@@ -1591,17 +1591,15 @@ where the ball's contacts leave their faces (a side face shorter than the \
 radius), the fill is fitted or oblique to the side face, the two rounds \
 do not meet whole where the fill touches the face (a narrow face leaning \
 into the convex band before it), or a step is not built. \
-A convex round on a straight edge between planes whose ball would touch \
-a face beside it nowhere is refused by name, whatever the overflow \
-behaviours, where the band built would reach past that face (what trim \
-through builds): its line of contact on that face's plane, read exactly \
-against the faces on that plane, short of any end face leaning over the \
-band and of the face's corners at the edge's ends, stands wholly past \
-the face, and each far edge of the face along the edge is convex with \
-the face beyond it parallel to the edge's other face (a step's side face \
-shorter than the radius over open space). A far edge that is concave (a \
-block standing on the face, cut under) or whose face beyond meets the \
-other face's plane (a strip taken off whole) keeps the behaviours above. \
+A circular round on a convex straight edge between planes is refused by \
+name, whatever the overflow settings, if its line of contact on either \
+plane lies wholly outside the faces on that plane after clipping at the \
+ends and corners. A line inside solid material (a block standing on the \
+face) may be trimmed through. This exception needs a clear interior \
+segment; a nearby curved boundary such as a root fillet can prevent that \
+proof. A strip taken off whole may instead leave a band tangent to both \
+outer faces with its contact lines on them. A bevel or draft at the foot \
+of a step, or a pocket in the side, does not alone provide a seat. \
 A ball whose \
 contact runs off a face along part of an edge, out of the solid, is cut \
 off there as alone, in a request too: where the edge shares a face or a \

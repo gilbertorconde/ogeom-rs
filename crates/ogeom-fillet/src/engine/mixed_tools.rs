@@ -106,6 +106,7 @@ pub(crate) fn blend(
     };
     let mut tools = Vec::new();
     for (e, radius) in rounds.iter().filter(|(e, _)| at_corner(e)) {
+        crate::support::check_round_contact(&scratch, solid, e, *radius, None, tol)?;
         if crate::support::planar_seat(&scratch, solid, e, tol).is_err()
             && let Some(a) = round_on_rim(&scratch, solid, e, *radius, tol)?
         {

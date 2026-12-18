@@ -751,47 +751,7 @@ pub(crate) fn rounds(
         return Ok(built);
     }
     let built = rounded_as_today(model, solid, edges, radius, overflow, tol);
-    rounds_held_on_faces(model, solid, &asked, &built, tol)?;
     trimmed_through(model, solid, &asked, built, overflow, tol)
-}
-
-/// Refuse `built`, the rounds `rounds` (each edge with its radius) on
-/// `solid`, where it holds what only trim through builds and the ball of a
-/// convex round on a straight edge between planes would touch a face
-/// beside it nowhere ([`crate::support::convex_contact_nowhere`]): the
-/// band is cut off by what lies past that face, the face the ball rests on
-/// not there. Trim through, on or off, is for a round running into other
-/// geometry, not for a ball off its own face.
-///
-/// # Errors
-///
-/// [`OgeomError::Construction`], by name, where such a round is built so;
-/// as reading the edges, their faces and the result.
-pub(crate) fn rounds_held_on_faces(
-    model: &Model,
-    solid: &Shape,
-    rounds: &[(Shape, f64)],
-    built: &OgeomResult<Built>,
-    tol: Tolerances,
-) -> OgeomResult<()> {
-    let Ok(built) = built else {
-        return Ok(());
-    };
-    for (edge, radius) in rounds {
-        if crate::support::convex_contact_nowhere(model, solid, edge, *radius, tol)?
-            && crate::engine::trims_through(model, solid, rounds, built, tol)?.is_some()
-        {
-            let (curve, (lo, hi)) = edge_curve(model, edge, tol)?;
-            let mid = ogeom_geom::Curve3d::point_at(&curve, 0.5 * (lo + hi), tol)?;
-            ogeom_bail!(
-                Construction,
-                "a convex blend of radius {radius} on the edge through {mid:?} would touch \
-                 the plane of a face beside it only along a line past that face, cut off by \
-                 what lies beyond; see docs/CAPABILITIES.md, fillet.edge-blends"
-            );
-        }
-    }
-    Ok(())
 }
 
 /// The behaviours of `overflow` tried before trim through on a round of
@@ -1508,7 +1468,14 @@ fn rounds_by_engine_unplaced(
     edges: &[(Shape, f64)],
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
-    crate::engine::remembering(|| rounds_by_engine_unplaced_routes(model, solid, edges, tol))
+    let built =
+        crate::engine::remembering(|| rounds_by_engine_unplaced_routes(model, solid, edges, tol))?;
+    if let Some(result) = &built {
+        for (edge, radius) in edges {
+            crate::support::check_round_contact(model, solid, edge, *radius, Some(result), tol)?;
+        }
+    }
+    Ok(built)
 }
 
 /// The routes [`rounds_by_engine_unplaced`] tries, in turn; where none
