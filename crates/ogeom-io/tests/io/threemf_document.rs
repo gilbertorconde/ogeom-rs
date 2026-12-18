@@ -71,10 +71,11 @@ fn tags<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+type Triangle = ([usize; 3], Option<(usize, usize)>);
+
 /// The vertices and triangles of the `k`th object in `text`, with each
 /// triangle's `(pid, p1)` where it names a property.
-#[allow(clippy::type_complexity, reason = "test code")]
-fn object_mesh(text: &str, k: usize) -> (Vec<Point>, Vec<([usize; 3], Option<(usize, usize)>)>) {
+fn object_mesh(text: &str, k: usize) -> (Vec<Point>, Vec<Triangle>) {
     let object = text.split("<object ").nth(k + 1).unwrap();
     let object = &object[..object.find("</object>").unwrap()];
     let number = |tag: &str, name: &str| attribute(tag, name).unwrap().parse::<f64>().unwrap();
@@ -462,7 +463,103 @@ fn a_modifier_is_dropped_and_an_open_mesh_is_kept_as_a_shell() {
     assert_eq!(names, ["closed", "open"]);
 }
 
-/// A part placed twice writes two objects, each meshed where its instance
+/// Six times the volume a mesh's triangles enclose, by the divergence
+/// theorem: positive where they wind outward.
+fn six_volume(vertices: &[Point], triangles: &[Triangle]) -> f64 {
+    triangles
+        .iter()
+        .map(|(t, _)| {
+            let [a, b, c] = t.map(|i| vertices[i]);
+            a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x)
+                + a.z * (b.x * c.y - b.y * c.x)
+        })
+        .sum()
+}
+
+/// A part placed as it is and twice as its mirror image writes two
+/// objects: the mirror images share one, placed by an item that moves
+/// it, since a mirroring item would turn its triangles inside out. Both
+/// objects wind outward, and no item's transform mirrors.
+#[test]
+fn a_part_placed_mirrored_is_meshed_again_not_mirrored_by_its_item() {
+    use ogeom_math::{Direction, Transform, Vector};
+    let (mut document, _) = box_document();
+    let part = document.roots()[0];
+    let assembly = document.add_assembly("pair");
+    let mirror = Transform::plane_mirror(Point::new(-1.0, 0.0, 0.0), Direction::X);
+    let moved = Transform::translation(Vector::new(0.0, 10.0, 0.0)) * mirror;
+    for t in [Transform::IDENTITY, mirror, moved] {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    check_core_rules(&bytes);
+    let text = model_text(&bytes);
+    assert_eq!(tags(&text, "object").len(), 2, "{text}");
+    let items = tags(&text, "item");
+    assert_eq!(items.len(), 3, "{text}");
+    // Reflections in x cancel exactly; only the 10 mm move remains.
+    assert_ne!(
+        attribute(items[0], "objectid"),
+        attribute(items[1], "objectid")
+    );
+    assert_eq!(
+        attribute(items[1], "objectid"),
+        attribute(items[2], "objectid")
+    );
+    assert_eq!(
+        item_transform(items[2]),
+        [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 10., 0.]
+    );
+    for item in &items[..2] {
+        assert_eq!(
+            item_transform(item),
+            [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.]
+        );
+    }
+    for k in 0..2 {
+        let (vertices, triangles) = object_mesh(&text, k);
+        let v = six_volume(&vertices, &triangles);
+        assert!((v - 36.0).abs() < 1e-6, "object {k}: {v}");
+    }
+}
+
+/// A part placed again at twice its size is meshed again at that size,
+/// rather than placed by an item that scales the first mesh and its
+/// deviation from the surface with it: two objects, one eight times the
+/// other's volume, and no item transformed.
+#[test]
+fn a_part_placed_scaled_is_meshed_again_at_its_size() {
+    use ogeom_math::Transform;
+    let (mut document, _) = box_document();
+    let part = document.roots()[0];
+    let assembly = document.add_assembly("pair");
+    let twice = Transform::scaling(Point::new(5.0, 0.0, 0.0), 2.0, T).unwrap();
+    for t in [Transform::IDENTITY, twice] {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    check_core_rules(&bytes);
+    let text = model_text(&bytes);
+    assert_eq!(tags(&text, "object").len(), 2, "{text}");
+    let items = tags(&text, "item");
+    assert!(
+        items.iter().all(|i| attribute(i, "transform").is_none()),
+        "{text}"
+    );
+    let mut volumes: Vec<f64> = (0..2)
+        .map(|k| {
+            let (vertices, triangles) = object_mesh(&text, k);
+            six_volume(&vertices, &triangles) / 6.0
+        })
+        .collect();
+    volumes.sort_by(f64::total_cmp);
+    assert!(
+        (volumes[0] - 6.0).abs() < 1e-6 && (volumes[1] - 48.0).abs() < 1e-6,
+        "{volumes:?}"
+    );
+}
+
+/// A part placed twice in two colours writes two objects, each meshed where its instance
 /// places it and coloured as that instance shows it: the second instance's
 /// colour over the part's.
 #[test]
@@ -505,6 +602,159 @@ fn a_part_placed_twice_writes_two_objects_each_where_and_as_placed() {
         assert!(
             (lo - x).abs() < 1e-9 && (hi - x - 1.0).abs() < 1e-9,
             "object {k}: {lo}..{hi}"
+        );
+    }
+}
+
+/// The three placements of a part placed three times: moved along x,
+/// moved further, and turned a quarter about z and moved along y.
+fn three_placements() -> [ogeom_math::Transform; 3] {
+    use ogeom_math::{Axis, Direction, Transform, Vector};
+    let quarter = Transform::rotation(
+        Axis::new(Point::ORIGIN, Direction::Z),
+        std::f64::consts::FRAC_PI_2,
+    );
+    [
+        Transform::translation(Vector::new(5.0, 0.0, 0.0)),
+        Transform::translation(Vector::new(15.0, 0.0, 0.0)),
+        Transform::translation(Vector::new(0.0, 20.0, 0.0)) * quarter,
+    ]
+}
+
+/// The box `[0, 1] x [0, 2] x [0, 3]` carried by `t`, as the corners of
+/// its bounding box.
+fn placed_box(t: &ogeom_math::Transform) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    for k in 0..8 {
+        let corner = Point::new(
+            f64::from(k & 1),
+            2.0 * f64::from(k >> 1 & 1),
+            3.0 * f64::from(k >> 2 & 1),
+        );
+        let p = t.apply(corner);
+        for (axis, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[axis] = lo[axis].min(c);
+            hi[axis] = hi[axis].max(c);
+        }
+    }
+    (lo, hi)
+}
+
+/// The twelve numbers of an item's transform, a point carried as a row
+/// vector: the image of each axis, then the translation.
+fn item_transform(item: &str) -> [f64; 12] {
+    let numbers: Vec<f64> = attribute(item, "transform")
+        .map_or("1 0 0 0 1 0 0 0 1 0 0 0", |t| t)
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    numbers.try_into().unwrap()
+}
+
+/// A red part placed three times, moved and turned, writes one object and
+/// three build items: the object's mesh lies where the first instance
+/// places the part, and each item carries it to where its instance does,
+/// as the placements themselves carry the box.
+#[test]
+fn a_part_placed_three_times_writes_one_object_and_three_items() {
+    let (mut document, solid) = box_document();
+    let part = document.roots()[0];
+    document.set_colour(&solid, RED);
+    let assembly = document.add_assembly("plate");
+    for t in three_placements() {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    check_core_rules(&bytes);
+    let text = model_text(&bytes);
+    assert_eq!(tags(&text, "object").len(), 1, "{text}");
+    let items = tags(&text, "item");
+    assert_eq!(items.len(), 3, "{text}");
+    assert_eq!(
+        item_transform(items[0]),
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    );
+    let (vertices, _) = object_mesh(&text, 0);
+    for (item, placement) in items.iter().zip(three_placements()) {
+        let m = item_transform(item);
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for v in &vertices {
+            let p = [
+                v.x * m[0] + v.y * m[3] + v.z * m[6] + m[9],
+                v.x * m[1] + v.y * m[4] + v.z * m[7] + m[10],
+                v.x * m[2] + v.y * m[5] + v.z * m[8] + m[11],
+            ];
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let (want_lo, want_hi) = placed_box(&placement);
+        for axis in 0..3 {
+            assert!((lo[axis] - want_lo[axis]).abs() < 1e-9, "{item}: {lo:?}");
+            assert!((hi[axis] - want_hi[axis]).abs() < 1e-9, "{item}: {hi:?}");
+        }
+    }
+}
+
+/// Read back, the plate of three is one part, rebuilt once, placed three
+/// times under one assembly: each occurrence where its placement puts the
+/// box, with the box's volume and the part's colour.
+#[cfg(feature = "threemf-document")]
+#[test]
+fn a_part_placed_three_times_reads_back_as_one_part_placed_three_times() {
+    let (mut document, solid) = box_document();
+    let part = document.roots()[0];
+    document.set_colour(&solid, RED);
+    let assembly = document.add_assembly("plate");
+    for t in three_placements() {
+        document.add_instance(assembly, part, t, None).unwrap();
+    }
+    let bytes = ogeom_io::write_3mf_document(&document, Deflection::default(), T).unwrap();
+    let read = ogeom_io::read_3mf_document(&bytes, T).unwrap();
+    assert_eq!(read.solids.len(), 1, "rebuilt once");
+    let back = &read.document;
+    let roots = back.roots();
+    assert_eq!(roots.len(), 1);
+    let occurrences = back.occurrences_of(roots[0]).unwrap();
+    assert_eq!(occurrences.len(), 3);
+    let mut seen: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for occurrence in &occurrences {
+        assert_eq!(occurrence.part, occurrences[0].part);
+        let volume = ogeom_algo::volume_properties(
+            back.model(),
+            &occurrence.shape,
+            Deflection::default(),
+            T,
+        )
+        .unwrap()
+        .mass;
+        assert!((volume - 6.0).abs() < 1e-9, "{volume}");
+        let colour = back
+            .resolved_occurrence_colour(occurrence, &occurrence.shape)
+            .unwrap();
+        assert!((colour.r - 1.0).abs() < 1e-9 && colour.g.abs() < 1e-9);
+        let mesh =
+            ogeom_mesh::triangulate(back.model(), &occurrence.shape, Deflection::default(), T)
+                .unwrap();
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for p in &mesh.positions {
+            for (axis, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                lo[axis] = lo[axis].min(c);
+                hi[axis] = hi[axis].max(c);
+            }
+        }
+        seen.push((lo, hi));
+    }
+    for placement in three_placements() {
+        let (want_lo, want_hi) = placed_box(&placement);
+        assert!(
+            seen.iter().any(|(lo, hi)| (0..3)
+                .all(|a| (lo[a] - want_lo[a]).abs() < 1e-9 && (hi[a] - want_hi[a]).abs() < 1e-9)),
+            "{want_lo:?}..{want_hi:?} in {seen:?}"
         );
     }
 }
@@ -668,7 +918,7 @@ fn a_sheet_beside_a_solid_is_written_as_a_surface() {
 }
 
 /// A solid whose one face is the whole of a plane window 1e-200 across:
-/// it meshes to no triangles, and is left out by name.
+/// each occurrence meshes to no triangles and is left out by name.
 #[cfg(feature = "threemf-document")]
 #[test]
 fn a_solid_meshing_to_nothing_is_named_as_left_out() {
@@ -687,11 +937,25 @@ fn a_solid_meshing_to_nothing_is_named_as_left_out() {
     let shell = model.add_shell(&[face]).unwrap();
     let solid = model.add_solid(&[shell]).unwrap();
     let mut document = Document::over(model);
-    document.add_part("part", solid);
+    let part = document.add_part("part", solid);
+    let pair = document.add_assembly("pair");
+    for name in ["first", "second"] {
+        document
+            .add_instance(
+                pair,
+                part,
+                ogeom_math::Transform::IDENTITY,
+                Some(name.into()),
+            )
+            .unwrap();
+    }
     let export =
         ogeom_io::write_3mf_document_reported(&document, Deflection::default(), T).unwrap();
     assert_eq!(
         export.warnings,
-        ["part: the solid meshes to no triangles and is left out"]
+        [
+            "pair/first: the solid meshes to no triangles and is left out",
+            "pair/second: the solid meshes to no triangles and is left out",
+        ]
     );
 }

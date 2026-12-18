@@ -1929,8 +1929,21 @@ impl Warnings {
 /// none.
 pub(crate) const UNSET: &str = "ogeom:uncoloured";
 
-/// What [`read_3mf_with`] read: the import, the build items not read and
-/// why, and, for each object, whether its default colour is [`UNSET`].
+/// Information for rebuilding one imported object in a document.
+#[cfg_attr(
+    not(feature = "threemf-document"),
+    allow(dead_code, reason = "document reader only")
+)]
+pub(crate) struct ReadItem {
+    /// One-based position in the build, counting skipped items too.
+    pub(crate) number: usize,
+    /// Whether the default colour is [`UNSET`].
+    pub(crate) unset: bool,
+    /// Triangles whose colour is a base standing for none.
+    pub(crate) bare: Vec<bool>,
+}
+
+/// The import and the build items not read, with the reason for each.
 pub(crate) struct Read {
     /// The import, its warnings left in [`Read::warnings`].
     pub(crate) import: ThreeMfImport,
@@ -1940,13 +1953,7 @@ pub(crate) struct Read {
         not(feature = "threemf-document"),
         allow(dead_code, reason = "read by the document reader")
     )]
-    pub(crate) unset: Vec<bool>,
-    /// Each object's triangles whose colour is a base standing for none.
-    #[cfg_attr(
-        not(feature = "threemf-document"),
-        allow(dead_code, reason = "read by the document reader")
-    )]
-    pub(crate) bare: Vec<Vec<bool>>,
+    pub(crate) items: Vec<ReadItem>,
 }
 
 /// [`read_3mf`], the build items it cannot read (a vertex or a transform
@@ -2121,12 +2128,11 @@ pub(crate) fn read_3mf_with(
     let scale = root.scale;
     let mut objects = Vec::with_capacity(root.build.len());
     let mut dropped = Vec::new();
-    let mut unset = Vec::with_capacity(root.build.len());
-    let mut bare = Vec::with_capacity(root.build.len());
+    let mut items = Vec::with_capacity(root.build.len());
     // The first object read from an item placing each object, by its part
     // and id.
     let mut first: FastMap<(String, u32), usize> = FastMap::default();
-    for item in &root.build {
+    for (i, item) in root.build.iter().enumerate() {
         let path = item.path.clone().unwrap_or_else(|| start.clone());
         let top = object(&parts, &path, item.object)?;
         let outer = Tag {
@@ -2244,13 +2250,14 @@ pub(crate) fn read_3mf_with(
                 ));
             }
         }
-        unset.push(
-            parts
+        items.push(ReadItem {
+            number: i + 1,
+            unset: parts
                 .get(&part_key(&path))
                 .zip(top.pid.zip(top.pindex))
                 .is_some_and(|(part, (pid, index))| part.unset.contains(&(pid, index as usize))),
-        );
-        bare.push(bare_triangles);
+            bare: bare_triangles,
+        });
         let placed = (part_key(&path), item.object);
         let instance_of = first.get(&placed).copied();
         if instance_of.is_none() {
@@ -2283,8 +2290,7 @@ pub(crate) fn read_3mf_with(
         },
         warnings,
         dropped,
-        unset,
-        bare,
+        items,
     })
 }
 
