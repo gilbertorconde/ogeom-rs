@@ -361,6 +361,7 @@ pub(crate) fn traced_pipe(
         caps: true,
         carried,
         further: Vec::new(),
+        images_on_earlier_caps: false,
     };
     traced::traced(model, built, profile, given, &ends, tolerance, tol)
 }
@@ -503,7 +504,7 @@ pub(crate) fn pipe_shell_ends(
             tol,
         );
     }
-    let built = pipe_shell_law(model, profile, spine, law, exact_ends, tolerance, tol)?;
+    let built = pipe_shell_law(model, profile, spine, law, exact_ends, tolerance, tol, None)?;
     state_new_gaps(model, &[profile.clone(), spine.clone()], &built.shape, tol)?;
     Ok(built)
 }

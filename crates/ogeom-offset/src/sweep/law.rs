@@ -285,7 +285,7 @@ pub(super) fn law_loft(
                 && centred_circle(model, ring, &stations[0], tol)?
             {
                 let disc = disc_of(model, profile, ring, &stations[0], tol)?;
-                exact_legs(model, &disc, spine, false, tolerance, tol)?
+                exact_legs(model, &disc, spine, false, tolerance, tol, None)?
             } else {
                 None
             };
