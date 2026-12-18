@@ -63,7 +63,7 @@ pub(crate) fn blend(
     if !free_rounds.is_empty() {
         let traced = free_rounds
             .iter()
-            .map(|(e, r)| Ok((one_edge(&built, e)?, *r)))
+            .map(|(e, r)| Ok((one_edge(&built, e)?.clone(), *r)))
             .collect::<OgeomResult<Vec<_>>>()?;
         let step = crate::fillet::rounds_by_engine(&mut scratch, &built.shape, &traced, tol)?
             .ok_or_else(|| {
@@ -106,7 +106,10 @@ pub(crate) fn blend(
     };
     let mut tools = Vec::new();
     for (e, radius) in rounds.iter().filter(|(e, _)| at_corner(e)) {
-        crate::support::check_round_contact(&scratch, solid, e, *radius, None, tol)?;
+        // The tools share the original corner frame, but the free blends
+        // may have removed the face under a contact.
+        let traced = one_edge(&built, e)?;
+        crate::support::check_round_contact(&scratch, &built.shape, traced, *radius, None, tol)?;
         if crate::support::planar_seat(&scratch, solid, e, tol).is_err()
             && let Some(a) = round_on_rim(&scratch, solid, e, *radius, tol)?
         {
@@ -186,14 +189,14 @@ pub(crate) fn blend(
     Ok(built)
 }
 
-fn one_edge(built: &Built, edge: &Shape) -> OgeomResult<Shape> {
+fn one_edge<'a>(built: &'a Built, edge: &'a Shape) -> OgeomResult<&'a Shape> {
     let [one] = built.history.trace(edge) else {
         ogeom_bail!(
             Construction,
             "a round's edge does not come through the bevels as one edge"
         );
     };
-    Ok(one.clone())
+    Ok(one)
 }
 
 fn bevel_tool(

@@ -365,6 +365,44 @@ fn a_contact_inside_a_block_on_the_face_is_not_refused() {
     assert!(ogeom_algo::check(&m, &built.shape, T).unwrap().is_valid());
 }
 
+/// The round meets the ellipse at one end, and the ellipse meets a bevel
+/// at the other. The independent foot bevel removes the round's contact
+/// at z = 10 - 9.75 = 0.25 along the entire end face.
+#[test]
+fn a_mixed_corner_loses_its_contact_to_a_free_bevel() {
+    let mut m = Model::new();
+    let solid = stepped(&mut m);
+    let side = floor_side(&m, &solid);
+    let foot = edge_between(
+        &m,
+        &solid,
+        Point::new(0.0, 0.0, 0.0),
+        Point::new(0.0, 30.0, 0.0),
+    );
+    let far = Point::new(25.0, 30.0, 10.0);
+    let across = edge_between(&m, &solid, Point::new(0.0, 30.0, 10.0), far);
+    let upright = edge_between(&m, &solid, far, Point::new(25.0, 30.0, 0.0));
+    let floor = ogeom_topo::ancestors_of(&m, &solid, &across, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| ogeom_algo::face_normal(&m, f, T).unwrap().1.dot(Vector::Z) > 0.5)
+        .expect("the floor");
+    let request = BlendRequest::new()
+        .chamfer([foot], 0.5)
+        .round([side], 9.75)
+        .edge(
+            across,
+            BlendSection::RoundDistances {
+                face: floor,
+                on_face: 0.5,
+                on_other: 1.0,
+                profile: RoundProfile::Elliptical,
+            },
+        )
+        .chamfer([upright], 0.5);
+    refused_off(&mut m, &solid, &request, "mixed corner above a bevel");
+}
+
 /// The face beside the edge ends on a bevel, or the base under it leans,
 /// or a pocket is cut into it: none holds the ball, which touches the end
 /// face's plane at `10 - 12 = -2`, under the base. Each is refused by name.
