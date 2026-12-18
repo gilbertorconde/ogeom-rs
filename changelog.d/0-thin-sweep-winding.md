@@ -1,0 +1,2 @@
+- **Fixed: prisms and revolutions keep their caps facing out on thin-walled profiles**.
+  - `edges_turn` measures signed projected area along the curves, so a circular outline can enclose a finely divided polygonal bore without being mistaken for the hole. Lines, circles and ellipses use closed forms; spline integration splits at the knots.
