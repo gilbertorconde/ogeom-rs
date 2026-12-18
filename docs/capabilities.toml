@@ -3977,9 +3977,11 @@ id = "io.3mf-document"
 title = "A document written as 3MF, each placed solid an object with its solid's and faces' colours; a 3MF package read into a document, each part object rebuilt as a solid with its faces' colours"
 crate = "ogeom-io"
 verdict = "partial"
-restriction = """Writing meshes each solid of each placed part where its
-occurrence places it (a part placed twice is written twice, not as one
-object and two items), names the object after the solid, else the
+restriction = """Writing groups build items by object. For each part,
+colour and handedness it meshes each solid at its first placement. Later
+occurrences reuse those objects with a rotation and translation; scaled
+copies get their own meshes. Mirrored copies share a separate mesh so no
+item reverses the winding. The writer names the object after the solid, else the
 occurrence's path, writes the colour the occurrence shows as a base
 material, and, where a face shows another, every triangle's face colour
 as a colour group, the materials extension then required; a triangle
@@ -3993,7 +3995,13 @@ from the one outward piece of their volume whose box holds them, and the
 object dropped where no single one does; overlapping pieces fused;
 negative volumes cut from what they overlap; modifiers and support
 volumes left out with a warning; pieces that do not close, and surface
-objects, kept as shells. A rebuilt face takes the colour nine in ten of
+objects, kept as shells. Build items sharing an object read as one part:
+each rigid motion from the first placement adds an occurrence under a
+root assembly. The reader allows 1e-6 for rounding in a rotation;
+at 250 mm from the origin, rounding of that order can shift a point by
+about 0.00025 mm. A mirror, scale or shear outside tolerance gives a
+separate part and a warning naming both build items. A rebuilt face takes
+the colour nine in ten of
 up to 64 points sampled in it find on their nearest source triangle.
 Objects whose coordinates are not finite numbers are dropped, named. A
 model requiring an extension other than materials and production, a
@@ -4008,6 +4016,12 @@ tests = [
     "crates/ogeom-io/tests/io/threemf_document.rs::a_coloured_box_writes_one_base_material_its_object_names",
     "crates/ogeom-io/tests/io/threemf_document.rs::a_face_coloured_apart_names_its_colour_from_its_triangles_only",
     "crates/ogeom-io/tests/io/threemf_document.rs::a_part_placed_twice_writes_two_objects_each_where_and_as_placed",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_part_placed_three_times_writes_one_object_and_three_items",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_part_placed_three_times_reads_back_as_one_part_placed_three_times",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_part_placed_mirrored_is_meshed_again_not_mirrored_by_its_item",
+    "crates/ogeom-io/tests/io/threemf_document.rs::a_part_placed_scaled_is_meshed_again_at_its_size",
+    "crates/ogeom-io/src/threemf_document.rs::a_support_ahead_of_a_repeated_object_leaves_each_item_its_own_part",
+    "crates/ogeom-io/src/threemf_document.rs::items_sharing_an_object_read_as_one_part_placed_where_rigid",
     "crates/ogeom-io/tests/io/threemf_document.rs::written_packages_keep_the_core_rules",
     "crates/ogeom-io/tests/io/threemf_document.rs::each_face_keeps_its_colour_through_a_round_trip",
     "crates/ogeom-io/tests/io/threemf_document.rs::a_modifier_is_dropped_and_an_open_mesh_is_kept_as_a_shell",
