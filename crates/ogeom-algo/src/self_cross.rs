@@ -101,7 +101,22 @@ pub fn crossings(
     tol: Tolerances,
 ) -> OgeomResult<Vec<SelfCrossing>> {
     let faces = explore_unique(model, solid, ShapeType::Face)?;
-    let meshed = ogeom_core::parallel::map_ordered(&faces, |_, face| {
+    crossings_of_faces(model, &faces, kept, tol)
+}
+
+/// Crossings among the given faces, without building a temporary compound.
+///
+/// # Errors
+///
+/// As [`self_crossings`].
+#[doc(hidden)]
+pub fn crossings_of_faces(
+    model: &Model,
+    faces: &[Shape],
+    kept: &ogeom_mesh::FaceMeshCache,
+    tol: Tolerances,
+) -> OgeomResult<Vec<SelfCrossing>> {
+    let meshed = ogeom_core::parallel::map_ordered(faces, |_, face| {
         ogeom_mesh::triangulate_face_kept(model, face, Deflection::default(), kept, tol).ok()
     });
     let mut sheets = Vec::with_capacity(faces.len());

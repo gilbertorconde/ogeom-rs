@@ -1,0 +1,4 @@
+- **Fixed: `remove_faces` refuses a fill that crosses a surviving face or covers a surviving edge (#1846)**.
+  - Removing a post around a bore can leave the bore piercing the fill. Removing a pad over a hole can leave the hole's floor coincident with the fill. Both are refused by name. Only nearby faces are checked, after all groups have been removed.
+  - Feature recognition and removal compare integrated chart areas, so splitting a wire into more edges does not make a hole look larger than its outer boundary. Ambiguous wires are not dropped.
+  - Contacts near a trim are resolved at model precision, so small parts and parts in metres get the same protection against coincident faces.

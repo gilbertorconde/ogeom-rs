@@ -36,6 +36,10 @@ INTERNAL: set[str] = {
     "ogeom_algo::merge_edges_at",
     "ogeom_algo::measure_edge",
     "ogeom_algo::carrier_chart_map",
+    # The feature finders and the remover share the chart's hole rule.
+    "ogeom_algo::hole_wires",
+    # The remover checks only faces near a filled patch.
+    "ogeom_algo::crossings_of_faces",
     # The core's steps the mesh conversion and the fitting reach from above.
     "ogeom_algo::check_wire",
     "ogeom_algo::edge_spanned_past",

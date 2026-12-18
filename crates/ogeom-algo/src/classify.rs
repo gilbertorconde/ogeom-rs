@@ -80,6 +80,32 @@ pub fn classify_on_face(
     tol: Tolerances,
 ) -> OgeomResult<Containment> {
     deflection.validate()?;
+    classify_point(model, face, point, Some(deflection), tol)
+}
+
+/// Like [`classify_on_face`], but refine a point in the chord band until
+/// only the face tolerance and the intersection accuracy remain.
+///
+/// # Errors
+///
+/// As [`classify_on_face`], or a trim that cannot meet the required chord.
+#[doc(hidden)]
+pub fn classify_on_face_precise(
+    model: &Model,
+    face: &Shape,
+    point: Point,
+    tol: Tolerances,
+) -> OgeomResult<Containment> {
+    classify_point(model, face, point, None, tol)
+}
+
+fn classify_point(
+    model: &Model,
+    face: &Shape,
+    point: Point,
+    requested: Option<Deflection>,
+    tol: Tolerances,
+) -> OgeomResult<Containment> {
     if model.kind_of(face)? != ShapeType::Face {
         ogeom_bail!(Construction, "expected a face");
     }
@@ -107,27 +133,41 @@ pub fn classify_on_face(
         return Ok(Containment::Out);
     }
 
-    // A plane's holes are drawn only near the point: a face with hundreds
-    // of holes is asked about beside a few of them.
-    let rings = Rings::of(model, face, surface, deflection, tol)?;
     let (u, v) = projection.parameters;
-    let at = rings.place(surface, Point2::new(u, v), tol);
-    // The uncertain band, converted from a distance in space into one in
-    // parameter units through the surface's own scale. A fixed parameter
-    // tolerance would be metres wide at a sphere's equator and nothing at its
-    // pole. The rings are polylines drawn at the caller's deflection, so the
-    // band carries that sag too: without it, a point between a tangent chord
-    // and its arc (inside the true trim, outside the sampled one) would
-    // read as Out when the honest answer at this resolution is On.
-    let band = parametric_band(surface, (u, v), reach + deflection.chord, tol);
-    if rings.within(model, face, deflection, at, band, tol)? {
-        return Ok(Containment::On);
+    let mut deflection = requested.unwrap_or_else(|| Deflection::for_tolerances(tol));
+    loop {
+        let rings = if requested.is_some() {
+            // A plane with many holes need only draw the nearby ones.
+            Rings::of(model, face, surface, deflection, tol)?
+        } else {
+            let Some(rings) = ogeom_mesh::face_boundary_in_chart_met(model, face, deflection, tol)?
+            else {
+                ogeom_bail!(
+                    Construction,
+                    "the face trim did not meet the chord needed to classify a contact"
+                );
+            };
+            Rings::All(rings)
+        };
+        let at = rings.place(surface, Point2::new(u, v), tol);
+        // A point between a chord and its arc is undecided at this
+        // resolution. Only a point outside that band has a definite side.
+        let band = parametric_band(surface, (u, v), reach + deflection.chord, tol);
+        if !rings.within(model, face, deflection, at, band, tol)? {
+            return Ok(if rings.inside(model, face, deflection, at, tol)? {
+                Containment::In
+            } else {
+                Containment::Out
+            });
+        }
+        if requested.is_some() || deflection.chord <= tol.intersection() {
+            return Ok(Containment::On);
+        }
+        // Sixteen times less sag takes about four times as many chords
+        // on an arc. Keep a hard ceiling and refuse an unmet deflection.
+        deflection.chord = (deflection.chord / 16.0).max(tol.intersection());
+        deflection.max_segments = (4 * deflection.max_segments).min(1 << 20);
     }
-    Ok(if rings.inside(model, face, deflection, at, tol)? {
-        Containment::In
-    } else {
-        Containment::Out
-    })
 }
 
 /// A face's trim drawn once, for asking where many chart points of it fall,

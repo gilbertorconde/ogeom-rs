@@ -1,0 +1,1 @@
+- **Fixed: `find_holes` reads a face's holes from its chart, so a band's two rims and a face whose outer wire is not stored first no longer give false holes (#1846)**.

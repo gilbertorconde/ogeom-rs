@@ -19,7 +19,11 @@
 //! - a slot or keyway is two parallel planar walls facing each other across
 //!   empty space no wider than the bound, with the faces joining them (a
 //!   floor, flat or round ends), the whole set meeting the rest of the
-//!   solid only along convex edges.
+//!   solid only along convex edges;
+//! - a loop feature (a pocket, cut-out, hole or pad of any outline) is the
+//!   faces reached from a hole in a face, never entering a face across one
+//!   of its own holes, held by one face or meeting every face holding it
+//!   on an outside corner; its size is its tight box's diagonal.
 
 use ogeom_core::{FastMap, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, Curve3d as _, Surface as _, SurfaceGeometry, Transformable as _};
@@ -35,7 +39,8 @@ pub struct FoundFeature {
     /// The feature's faces, in the order the solid lists them.
     pub faces: Vec<Shape>,
     /// A round's largest radius, a chamfer's width, a hole's or boss's
-    /// largest diameter, or a slot's width.
+    /// largest diameter, a slot's width, or a loop feature's tight box's
+    /// diagonal.
     pub size: f64,
 }
 
@@ -200,7 +205,7 @@ pub fn find_holes(
     let mut found: Vec<FoundFeature> = Vec::new();
     let mut claimed = vec![false; faces.len()];
     for k in 0..faces.len() {
-        for wire in model.children_of(&faces.unique[k])?.iter().skip(1) {
+        for wire in &ogeom_algo::hole_wires(model, &faces.unique[k], tol)?.unwrap_or_default() {
             let mut ring = Vec::new();
             for edge in explore(model, wire, Filter::OfType(ShapeType::Edge))? {
                 if let Some(other) = faces.other(&edge, k)
@@ -370,6 +375,145 @@ pub fn find_slots(
     Ok(found)
 }
 
+/// The features of `solid` held by a face's inner loops, of any shape,
+/// whose size is at most `max_size`: pockets, cut-outs and holes of any
+/// outline, and pads and bosses standing on a face, whatever surfaces
+/// their walls lie on.
+///
+/// A feature starts at a hole in a face, with the faces across the hole's
+/// edges, and takes in every face reached from those across an edge. A
+/// face is never entered across one of its own holes' edges: it holds the
+/// feature too, as the far face of a through hole does. So every edge
+/// between a feature and the rest of the solid lies on a hole of a face
+/// that holds it. A hole is a wire of the face that closes in its chart
+/// without winding round it and is not the face's outer boundary: the
+/// rims of a band round a drum, which wind round its chart, hold nothing.
+///
+/// A feature standing in one hole of one face (a pocket, a blind hole, a
+/// pad, a boss) is found, and so is one standing in several holes where
+/// it meets every one on an outside corner (a hole through a plate, or
+/// across a drum). One standing in several holes and meeting any on an
+/// inside corner (a post or hub between two faces, a pin across a tube's
+/// bore) is not found: taking its faces out would grow its holders over
+/// every foot, leaving the solid in two, or crossing whatever passes
+/// through the post. Where taking a feature found out would still leave
+/// a face over something that stays, `remove_faces` refuses it by name.
+///
+/// A feature is not found where its faces reach the face it started
+/// from, or hold an edge with more than two faces. A cut whose rim stands
+/// in a face's outer wire (open at an edge of the face, or running across
+/// a closed face's seam) is held by no hole and is not found here.
+///
+/// A feature's size is the diagonal of its faces' tight box: no two of
+/// its points stand farther apart, so a feature found is no larger than
+/// the bound. It is not the feature's diameter, and reads larger than it
+/// for a feature at an angle to the axes. A feature with a face that
+/// cannot be bounded is not found. A feature reached from several holes
+/// (a through hole, from either end) is found once; one held inside
+/// another (a hole in a pad's top) is found on its own and among the
+/// faces of the larger one too.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// `max_size` is not a positive length, `solid` holds no face, or an edge
+/// of it bounds one face only (an open shell, which holds no feature).
+pub fn find_loop_features(
+    model: &Model,
+    solid: &Shape,
+    max_size: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<FoundFeature>> {
+    bound(max_size, "feature size")?;
+    let faces = Faces::of(model, solid, tol)?;
+    if faces.open {
+        ogeom_bail!(
+            Construction,
+            "an edge of the shape bounds one face only: an open shell holds no feature"
+        );
+    }
+    // Each face's holes, and which hole each of their edges stands in.
+    let mut holes: Vec<Vec<Shape>> = Vec::with_capacity(faces.len());
+    let mut hole_edges: Vec<FastMap<SameKey, usize>> = Vec::with_capacity(faces.len());
+    for face in &faces.unique {
+        let wires = ogeom_algo::hole_wires(model, face, tol)?.unwrap_or_default();
+        let mut edges = FastMap::default();
+        for (at, wire) in wires.iter().enumerate() {
+            for edge in explore(model, wire, Filter::OfType(ShapeType::Edge))? {
+                edges.insert(SameKey(edge), at);
+            }
+        }
+        holes.push(wires);
+        hole_edges.push(edges);
+    }
+    let on_hole = |k: usize, edge: &Shape| hole_edges[k].contains_key(&SameKey(edge.clone()));
+    let hole_of = |k: usize, edge: &Shape| hole_edges[k].get(&SameKey(edge.clone())).copied();
+    // Each face's tight box, read once and only for a feature that needs it.
+    let mut boxes: Vec<Option<Option<ogeom_math::Aabb>>> = vec![None; faces.len()];
+    let mut found: Vec<FoundFeature> = Vec::new();
+    let mut seen: ogeom_core::FastSet<Vec<usize>> = ogeom_core::FastSet::default();
+    for (k, own) in holes.iter().enumerate() {
+        for wire in own {
+            let mut members: Vec<usize> = Vec::new();
+            let mut taken: ogeom_core::FastSet<usize> = ogeom_core::FastSet::default();
+            for edge in explore(model, wire, Filter::OfType(ShapeType::Edge))? {
+                if let Some(other) = faces.other(&edge, k)
+                    && taken.insert(other)
+                {
+                    members.push(other);
+                }
+            }
+            if members.is_empty() {
+                continue;
+            }
+            let mut next = 0;
+            let mut held = true;
+            while held && next < members.len() {
+                let m = members[next];
+                next += 1;
+                held &= !faces.crowded[m];
+                for (edge, other) in faces.across(m) {
+                    if !taken.contains(&other) && !on_hole(other, edge) {
+                        taken.insert(other);
+                        members.push(other);
+                    }
+                }
+            }
+            if !held || taken.contains(&k) {
+                continue;
+            }
+            members.sort_unstable();
+            if !seen.insert(members.clone()) {
+                continue;
+            }
+            let mut extent: Option<ogeom_math::Aabb> = None;
+            let mut bounded = true;
+            for &m in &members {
+                let own = *boxes[m].get_or_insert_with(|| {
+                    ogeom_algo::tight_bounds(model, &faces.unique[m], tol).ok()
+                });
+                let Some(own) = own else {
+                    bounded = false;
+                    break;
+                };
+                let union = extent.map_or(own, |e| e.union(&own));
+                extent = Some(union);
+                if union.diagonal() > max_size + tol.confusion() {
+                    bounded = false;
+                    break;
+                }
+            }
+            let Some(extent) = extent.filter(|_| bounded) else {
+                continue;
+            };
+            if faces.removable(&members, &taken, hole_of)? {
+                found.push(faces.feature(&members, extent.diagonal()));
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn bound(value: f64, what: &str) -> OgeomResult<()> {
     if !(value.is_finite() && value > 0.0) {
         ogeom_bail!(Construction, "a {what} bound of {value} is not a length");
@@ -402,6 +546,11 @@ struct Faces<'m> {
     /// The edges of each face, each once, with the face across: `None`
     /// where the edge is the face's own seam or held by more than two.
     edges: Vec<Vec<(Shape, Option<usize>)>>,
+    /// Whether each face holds an edge with more than two faces.
+    crowded: Vec<bool>,
+    /// Whether some edge, neither degenerate nor a face's own seam, bounds
+    /// one face only.
+    open: bool,
 }
 
 impl<'m> Faces<'m> {
@@ -419,6 +568,8 @@ impl<'m> Faces<'m> {
         }
         let mut holders: FastMap<SameKey, Vec<usize>> = FastMap::default();
         let mut own: Vec<Vec<Shape>> = Vec::with_capacity(unique.len());
+        // The edges a face holds twice: its seams.
+        let mut seams: ogeom_core::FastSet<SameKey> = ogeom_core::FastSet::default();
         for (k, face) in unique.iter().enumerate() {
             let mut edges: Vec<Shape> = Vec::new();
             for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
@@ -426,12 +577,34 @@ impl<'m> Faces<'m> {
                 if !held.contains(&k) {
                     held.push(k);
                 }
-                if !edges.iter().any(|e| e.is_same(&edge)) {
+                if edges.iter().any(|e| e.is_same(&edge)) {
+                    seams.insert(SameKey(edge));
+                } else {
                     edges.push(edge);
                 }
             }
             own.push(edges);
         }
+        let mut open = false;
+        for (key, held) in &holders {
+            if held.len() == 1 && !seams.contains(key) {
+                let degenerate = model
+                    .node(&key.0)
+                    .and_then(|n| n.data().as_edge())
+                    .is_some_and(|d| d.degenerate);
+                open |= !degenerate;
+            }
+        }
+        let crowded = own
+            .iter()
+            .map(|list| {
+                list.iter().any(|e| {
+                    holders
+                        .get(&SameKey(e.clone()))
+                        .is_some_and(|h| h.len() > 2)
+                })
+            })
+            .collect();
         let edges = own
             .into_iter()
             .enumerate()
@@ -457,11 +630,45 @@ impl<'m> Faces<'m> {
             unique,
             surfaces,
             edges,
+            crowded,
+            open,
         })
     }
 
     const fn len(&self) -> usize {
         self.unique.len()
+    }
+
+    /// A single seat can hold a pocket or a pad. With more than one seat,
+    /// even on the same face, only outside corners distinguish a through
+    /// hole from a post. This tests the rims, not clearance after removal.
+    fn removable(
+        &self,
+        members: &[usize],
+        taken: &ogeom_core::FastSet<usize>,
+        hole_of: impl Fn(usize, &Shape) -> Option<usize>,
+    ) -> OgeomResult<bool> {
+        let mut first = None;
+        let mut multiple = false;
+        for &m in members {
+            for (edge, other) in self.across(m) {
+                if !taken.contains(&other) {
+                    let seat = (other, hole_of(other, edge));
+                    multiple |= *first.get_or_insert(seat) != seat;
+                }
+            }
+        }
+        if !multiple {
+            return Ok(true);
+        }
+        for &m in members {
+            for (edge, holder) in self.across(m) {
+                if !taken.contains(&holder) && self.convex(edge, holder, m)? != Some(true) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Face `k`'s surface with any trim taken off.

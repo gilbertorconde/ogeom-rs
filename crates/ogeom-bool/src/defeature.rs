@@ -89,8 +89,12 @@
 //!
 //! What this does not yet close is refused by name: a wound whose sides
 //! do not meet in a curve and lie on no one surface, a removal that would
-//! leave a face with no boundary and no edge to grow to, and a gap the
-//! recovered edges do not bridge.
+//! leave a face with no boundary and no edge to grow to, a gap the
+//! recovered edges do not bridge, and a face grown over a ring where
+//! something that stays stands: a surviving face passing through it (a
+//! post between two faces with a bore through all three), or an edge lying
+//! on it (a pad's underside left as the floor of a hole the pad stood
+//! over).
 
 use crate::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_algo::{Built, History, make_edge_between, make_solid, make_vertex, sew};
@@ -106,7 +110,7 @@ use ogeom_intersect::{
     intersect_surfaces,
 };
 use ogeom_math::Point;
-use ogeom_topo::{Filter, Model, NodeData, Shape, ShapeType, TShapeId, explore};
+use ogeom_topo::{Filter, Model, Shape, ShapeType, TShapeId, explore};
 
 /// Remove `faces` from `solid` and close the openings from the neighbours'
 /// own geometry.
@@ -119,8 +123,10 @@ use ogeom_topo::{Filter, Model, NodeData, Shape, ShapeType, TShapeId, explore};
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
 /// name, when the removal is not one this operation closes: no face named,
 /// every face named, a named shape that is not a face of the solid, a wound
-/// whose side surfaces do not meet in a single curve, more than one band, or
-/// geometry whose pcurves have no closed form to rebuild with.
+/// whose side surfaces do not meet in a single curve, more than one band,
+/// geometry whose pcurves have no closed form to rebuild with, or a face
+/// grown over a removed ring where a surviving face passes through it or a
+/// surviving edge lies on it.
 pub fn remove_faces(
     model: &mut Model,
     solid: &Shape,
@@ -128,8 +134,20 @@ pub fn remove_faces(
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     ogeom_algo::on_own_nodes(model, solid, faces, |model, solid, parts| {
-        remove_faces_own(model, solid, parts, tol)
+        let mut grown = Vec::new();
+        let built = remove_faces_own(model, solid, parts, &mut grown, tol)?;
+        if !grown.is_empty() {
+            refuse_covered(model, &built.shape, &grown, tol)?;
+        }
+        Ok(built)
     })
+}
+
+/// One fill, traced through the sewing of every subsequent feature group.
+struct Growth {
+    before: Shape,
+    after: Shape,
+    reach: ogeom_math::Aabb,
 }
 
 /// [`remove_faces`] on a shape every node below which is its own.
@@ -137,6 +155,7 @@ fn remove_faces_own(
     model: &mut Model,
     solid: &Shape,
     faces: &[Shape],
+    grown: &mut Vec<Growth>,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     if faces.is_empty() {
@@ -145,10 +164,8 @@ fn remove_faces_own(
     // Separate features remove separately. Two bores named in one call are
     // two wounds. Classifying their ring edges together declares the two
     // longest interrupted faces "the sides" across both and recovers a
-    // nonsense edge. Faces group into features by shared edges, and each
-    // feature runs the whole machinery on the previous feature's result,
-    // sequential exactly as a caller would have called it, so one call
-    // means what N calls mean, in the order given.
+    // nonsense edge. Close each connected group on the previous result,
+    // but check fills only against faces that survive all groups.
     let groups = feature_groups(model, faces)?;
     if groups.len() > 1 {
         let mut current = Built::from_nothing(solid.clone());
@@ -160,7 +177,7 @@ fn remove_faces_own(
                 .iter()
                 .flat_map(|face| current.history.trace(face).to_vec())
                 .collect();
-            let step = remove_faces_own(model, &current.shape, &traced, tol)?;
+            let step = remove_faces_own(model, &current.shape, &traced, grown, tol)?;
             current = Built {
                 shape: step.shape,
                 history: current.history.then(&step.history),
@@ -226,17 +243,22 @@ fn remove_faces_own(
     for face in &survivors {
         // The wires as the face stores them: a rebuilt face takes the old
         // one's sense on top of them.
-        let wires = model.ordered_children_of(&face.oriented(ogeom_topo::Orientation::Forward))?;
+        let forward = face.oriented(ogeom_topo::Orientation::Forward);
+        let wires = model.ordered_children_of(&forward)?;
+        let mut holes = None;
         let mut kept = Vec::new();
         let (mut whole, mut partial, mut outer, mut reseamed) = (false, false, false, false);
-        for (index, wire) in wires.iter().enumerate() {
+        for wire in &wires {
             let edges = model.ordered_children_of(wire)?;
             let ring_count = edges.iter().filter(|e| is_ring(e)).count();
             if ring_count == 0 {
                 kept.push(wire.clone());
             } else if ring_count == edges.len() {
                 whole = true;
-                outer |= index == 0;
+                if holes.is_none() {
+                    holes = Some(ogeom_algo::hole_wires(model, &forward, tol)?.unwrap_or_default());
+                }
+                outer |= !holes.iter().flatten().any(|h| h.is_same(wire));
             } else if let Some(wire) = close_over_seam(model, face, &wires, &edges, &is_ring, tol)?
             {
                 kept.push(wire);
@@ -294,19 +316,35 @@ fn remove_faces_own(
 
     let mut rebuilt: Vec<Shape> = untouched;
     for (face, kept_wires) in rim_surgery {
-        let new_face = {
-            let Some(data) = model.node(&face).and_then(|n| match n.data() {
-                NodeData::Face(d) => Some(d.clone()),
-                _ => None,
-            }) else {
-                ogeom_bail!(Construction, "a surviving face holds no face data");
-            };
-            // The kept wires carry their edges, and the edges their pcurves
-            // for this very surface: nothing to recompute.
-            let built = ogeom_algo::make_face_on(model, data.surface, &kept_wires, tol)?.shape;
-            orient_like(&face, built)
+        let Some(data) = model.node(&face).and_then(|n| n.data().as_face()) else {
+            ogeom_bail!(Construction, "a surviving face holds no face data");
         };
+        let surface = data.surface;
+        // The kept wires already carry pcurves on this surface.
+        let built = ogeom_algo::make_face_on(model, surface, &kept_wires, tol)?.shape;
+        let new_face = orient_like(&face, built);
         history.modify(&face, new_face.clone());
+        // On a plane every coordinate reaches its extrema on the rim.
+        // On a curved sheet the patch can bulge beyond the rim's box.
+        let reach = if matches!(
+            model.geometry().surface(surface),
+            Some(SurfaceGeometry::Plane(_))
+        ) {
+            let mut bounds = ogeom_math::Aabb::EMPTY;
+            for edge in explore(model, &face, Filter::OfType(ShapeType::Edge))? {
+                if is_ring(&edge) {
+                    bounds = bounds.union(&ogeom_algo::tight_bounds(model, &edge, tol)?);
+                }
+            }
+            bounds.expanded(tol.confusion())
+        } else {
+            ogeom_algo::face_bounds(model, &new_face)?
+        };
+        grown.push(Growth {
+            before: face,
+            after: new_face.clone(),
+            reach,
+        });
         rebuilt.push(new_face);
     }
 
@@ -377,6 +415,12 @@ fn remove_faces_own(
     // Sewing rebuilds every face it joins: the faces trace on to the ones
     // the solid holds.
     let mut solid_history = history.then(&sewn.history);
+    for patch in grown {
+        let [image] = solid_history.trace(&patch.after) else {
+            ogeom_bail!(Construction, "a filled face no longer has a single image");
+        };
+        patch.after = image.clone();
+    }
     solid_history.modify(solid, built.shape.clone());
     Ok(Built::new(built.shape, solid_history))
 }
@@ -2535,6 +2579,144 @@ fn sample_edge(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Vec<
         out.push(geometry.point_at(range.0 + (range.1 - range.0) * f, tol)?);
     }
     Ok(out)
+}
+
+/// Only the final survivors matter. A later group can remove the floor
+/// under a pad, or grow the same face over another hole.
+fn refuse_covered(
+    model: &Model,
+    solid: &Shape,
+    grown: &[Growth],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let mut boxes = ogeom_algo::FaceBoundsEdges::new(model);
+    let mut near = Vec::new();
+    let mut active = FastSet::default();
+    for face in ogeom_topo::explore_unique(model, solid, ShapeType::Face)? {
+        let bounds = ogeom_algo::face_bounds_sharing(&face, &mut boxes)?;
+        let mut keep = false;
+        for patch in grown {
+            if !face.is_same(&patch.after) && patch.reach.intersects(&bounds) {
+                keep = true;
+                active.insert(patch.after.node());
+            }
+        }
+        if keep {
+            near.push((face, bounds));
+        }
+    }
+    if near.is_empty() {
+        return Ok(());
+    }
+    for patch in grown {
+        if !active.contains(&patch.after.node()) {
+            continue;
+        }
+        let surface = placed_surface(model, &patch.after, tol)?;
+        let mut seen: FastSet<_> = explore(model, &patch.after, Filter::OfType(ShapeType::Edge))?
+            .iter()
+            .map(Shape::node)
+            .collect();
+        for (face, bounds) in &near {
+            if !patch.reach.intersects(bounds) {
+                continue;
+            }
+            for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
+                if seen.insert(edge.node())
+                    && patch
+                        .reach
+                        .intersects(&ogeom_algo::tight_bounds(model, &edge, tol)?)
+                {
+                    check_contact(model, &edge, patch, &surface, tol)?;
+                }
+            }
+        }
+    }
+    // A closed intersection can lie entirely inside both faces, without
+    // touching an edge. Mesh the union of candidate faces just once.
+    let mut sheets: Vec<_> = near.into_iter().map(|(face, _)| face).collect();
+    for patch in grown {
+        if active.remove(&patch.after.node()) && !sheets.iter().any(|f| f.is_same(&patch.after)) {
+            sheets.push(patch.after.clone());
+        }
+    }
+    let cache = ogeom_mesh::FaceMeshCache::default();
+    for crossing in ogeom_algo::crossings_of_faces(model, &sheets, &cache, tol)? {
+        if grown
+            .iter()
+            .any(|p| crossing.face.is_same(&p.after) || crossing.other.is_same(&p.after))
+        {
+            ogeom_bail!(
+                Construction,
+                "a face grown over the removed feature's rim is crossed by a face \
+                 the removal keeps, near {:?}: the solid would pass through itself",
+                crossing.at
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A surviving edge can end on a fill or lie in it without crossing it.
+/// A connected run in the surface cannot enter or leave the dropped ring
+/// without meeting the old boundary, so one interior witness suffices for
+/// each such run. Isolated piercings must be within the edge's own trim.
+fn check_contact(
+    model: &Model,
+    edge: &Shape,
+    patch: &Growth,
+    surface: &SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+        ogeom_bail!(Construction, "a surviving edge has no edge data");
+    };
+    if data.degenerate {
+        return Ok(());
+    }
+    let (Some(ogeom_topo::EdgeRepr::Curve3d { range, .. }), Some(curve)) =
+        (data.curve3d(), edge_geometry(model, edge, tol)?)
+    else {
+        ogeom_bail!(Construction, "a surviving edge near a fill has no 3D curve");
+    };
+    let check = |p: Point| -> OgeomResult<()> {
+        use ogeom_algo::Containment::{In, On, Out};
+        use ogeom_algo::classify::classify_on_face_precise;
+        let after = classify_on_face_precise(model, &patch.after, p, tol)?;
+        if after == Out {
+            return Ok(());
+        }
+        let before = classify_on_face_precise(model, &patch.before, p, tol)?;
+        // On both trims is an unchanged boundary, not newly covered.
+        if before == Out || (before == On && after == In) {
+            ogeom_bail!(
+                Construction,
+                "a face grown over the removed feature's rim covers a surviving edge \
+                 near {p:?}: the solid would pass through itself or have no thickness"
+            );
+        }
+        Ok(())
+    };
+    let (lo, hi) = *range;
+    let mid = (lo + hi) * 0.5;
+    for t in [lo, hi, mid] {
+        check(curve.point_at(t, tol)?)?;
+    }
+    let options = CurveSurfaceOptions::for_tolerances(tol);
+    let hits = intersect_curve_surface(&curve, surface, options, tol)?;
+    for hit in hits.crossings {
+        if (lo..=hi).contains(&unwrapped(&curve, hit.on_curve, mid)) {
+            check(hit.point)?;
+        }
+    }
+    for (a, b) in hits.lying {
+        let start = lo.max(a);
+        let end = hi.min(b);
+        if start < end && (start > lo || end < hi) {
+            check(curve.point_at((start + end) * 0.5, tol)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// Twice the area a closed run of points sweeps about its own centre, as a
