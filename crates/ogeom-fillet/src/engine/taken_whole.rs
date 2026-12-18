@@ -121,6 +121,80 @@ pub(crate) fn rounds(
     }
 }
 
+/// A strip may be narrower than the nominal setback on either side of
+/// the edge. Check the replacement crease's clearance and the two actual
+/// rails, whose ends may be staggered by slanted end planes.
+pub(crate) fn seated_across(
+    model: &Model,
+    solid: &Shape,
+    edge: &Shape,
+    radius: f64,
+    built: &Built,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use crate::contact_region::{Path, Reading, lies_in};
+    use crate::engine::consumed_seat::segment;
+    use ogeom_topo::{ShapeType, explore_unique};
+
+    let Some(curved) = read(model, solid, tol)? else {
+        return Ok(false);
+    };
+    let Some((strip, sides)) = narrow_beside(model, &curved, id(edge), radius, tol)? else {
+        return Ok(false);
+    };
+    if !built.history.trace(&curved.faces[strip].shape).is_empty() {
+        return Ok(false);
+    }
+    let [one, two] = sides.map(|i| &curved.faces[i].shape);
+    let planes = [
+        ogeom_algo::face_normal(model, one, tol)?,
+        ogeom_algo::face_normal(model, two, tol)?,
+    ];
+    for band in explore_unique(model, &built.shape, ShapeType::Face)? {
+        let Some(SurfaceGeometry::Cylinder(surface)) = model
+            .node(&band)
+            .and_then(|n| n.data().as_face())
+            .and_then(|d| model.geometry().surface(d.surface))
+        else {
+            continue;
+        };
+        let cylinder = surface.cylinder();
+        let axis = cylinder.axis();
+        if (cylinder.radius() - radius).abs() > tol.confusion()
+            || planes.iter().any(|(o, n)| {
+                n.dot(axis.direction.vector()).abs() > tol.angular()
+                    || (n.dot(axis.location - *o) + radius).abs() > tol.confusion()
+            })
+        {
+            continue;
+        }
+        let mut held = [false; 2];
+        for rail in explore_unique(model, &band, ShapeType::Edge)? {
+            let Some([a, b]) = segment(model, &rail, tol)? else {
+                continue;
+            };
+            for (i, (o, n)) in planes.iter().enumerate() {
+                if n.dot(a - *o).abs() <= tol.confusion()
+                    && n.dot(b - *o).abs() <= tol.confusion()
+                    && lies_in(
+                        model,
+                        solid,
+                        std::slice::from_ref([one, two][i]),
+                        Path::Segment(a, b),
+                        tol,
+                    )? == Reading::Lies
+                {
+                    held[i] = true;
+                }
+            }
+        }
+        if held == [true; 2] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The narrow face beside straight `edge` that its ball at `radius` is
 /// wider than, with the edge's other face and the face beyond the narrow
 /// one's far edge: the narrower where both of its planar faces are such

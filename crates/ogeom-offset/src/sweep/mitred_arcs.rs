@@ -35,7 +35,8 @@ use ogeom_topo::{Filter, Model, Shape, ShapeType, explore};
 
 use super::inside_turn::InsideTurn;
 use super::{
-    Built, DOUBLED_BACK, Leg, LegKind, fuse_in_order, realized_profile_wound, spine_curve_of,
+    Built, DOUBLED_BACK, Leg, LegKind, evolved::fuse_with_walls, realized_profile_wound,
+    spine_curve_of,
 };
 
 /// The pipe of the disc `profile` down the spine of `legs`, its sharp
@@ -52,6 +53,7 @@ pub(super) fn mitred_arcs(
     spine: &Shape,
     legs: &[Leg],
     tol: Tolerances,
+    mut walls: Option<&mut super::traced::TubeWalls>,
 ) -> OgeomResult<Option<Built>> {
     let (Some(first), Some(last)) = (legs.first(), legs.last()) else {
         return Ok(None);
@@ -167,12 +169,16 @@ pub(super) fn mitred_arcs(
     let mut pieces: Vec<Shape> = Vec::with_capacity(legs.len() * 3);
     for (i, leg) in legs.iter().enumerate() {
         let section = realized_profile_wound(model, profile, &carried, Some(leg.heading.0), tol)?;
-        pieces.push(match leg.along {
+        let piece = match leg.along {
             LegKind::Line(v) => ogeom_algo::make_prism(model, &section, v, tol)?.shape,
             LegKind::Arc(axis, angle) => {
                 ogeom_algo::make_revolution(model, &section, axis, angle, tol)?.shape
             }
-        });
+        };
+        if let Some(walls) = walls.as_deref_mut() {
+            walls.record(model, &piece, i);
+        }
+        pieces.push(piece);
         carried = leg.motion * carried;
         let Some(Some(corner)) = corners.get(i) else {
             continue;
@@ -182,7 +188,11 @@ pub(super) fn mitred_arcs(
         // The leg's run-on, kept behind the plane.
         let end = realized_profile_wound(model, profile, &carried, Some(corner.before), tol)?;
         let ahead = ogeom_algo::make_prism(model, &end, corner.before * run, tol)?.shape;
-        pieces.push(cut_on(model, &ahead, corner.at, -halving, r + run, tol)?);
+        let ahead = cut_on(model, &ahead, corner.at, -halving, r + run, tol)?;
+        if let Some(walls) = walls.as_deref_mut() {
+            walls.record(model, &ahead, i);
+        }
+        pieces.push(ahead);
         // Turned onto the next leg by the least rotation between headings.
         carried = Transform::rotation(
             Axis {
@@ -200,9 +210,13 @@ pub(super) fn mitred_arcs(
             tol,
         )?;
         let behind = ogeom_algo::make_prism(model, &back, corner.after * run, tol)?.shape;
-        pieces.push(cut_on(model, &behind, corner.at, halving, r + run, tol)?);
+        let behind = cut_on(model, &behind, corner.at, halving, r + run, tol)?;
+        if let Some(walls) = walls.as_deref_mut() {
+            walls.record(model, &behind, (i + 1) % legs.len());
+        }
+        pieces.push(behind);
     }
-    let Some(shape) = fuse_in_order(model, pieces, tol)? else {
+    let Some(shape) = fuse_with_walls(model, pieces, tol, walls)? else {
         return Ok(None);
     };
     let mut history = History::new();

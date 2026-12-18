@@ -48,6 +48,7 @@ mod conic_rounds;
 mod consumed_marched;
 mod consumed_rim;
 mod contact_regressions;
+mod convex_contact_off_face;
 mod corner_history;
 mod corner_in_band;
 mod crease_off_axis;

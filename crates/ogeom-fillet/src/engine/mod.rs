@@ -133,7 +133,7 @@ pub(crate) use round_strips::{
 };
 pub(crate) use ruling_out::{carried_out as ruling_carried_out, rounds as ruling_out_rounds};
 pub(crate) use seams::{Dissolved, Seamless, dissolve, dissolve_curved, is_seam};
-pub(crate) use taken_whole::rounds as taken_whole_rounds;
+pub(crate) use taken_whole::{rounds as taken_whole_rounds, seated_across};
 pub(crate) use trimmed::{
     chamfer as chamfer_curved, chamfer_mitred as chamfer_curved_mitred, chamfer_patched,
     convex_one_boolean, creases_one_boolean, rims_revolved, rolling_tools,
@@ -446,6 +446,28 @@ pub(crate) fn mixed_corner_unfit(
         }
     }
     Ok(None)
+}
+
+/// Direct corner and mixed requests do not try a replacement crease.
+/// Check their circular sections on the same solid the engine reads.
+pub(crate) fn run_on_faces(
+    model: &mut Model,
+    solid: &Shape,
+    request: &Request,
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    for blend in &request.blends {
+        if let Section::Round { radius } = blend.section {
+            crate::support::check_round_contact(model, solid, &blend.edge, radius, None, tol)
+                .map_err(|err| match err {
+                    ogeom_core::OgeomError::Construction(why) if request.rolling => {
+                        ogeom_core::ogeom_err!(Construction, "a rolling corner cannot close: {why}")
+                    }
+                    other => other,
+                })?;
+        }
+    }
+    run(model, solid, request, tol)
 }
 
 /// The blend of `request` on `solid`, or `None` where the solid or the

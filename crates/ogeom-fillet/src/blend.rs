@@ -157,7 +157,7 @@ fn blended_as_today(
         && bevels.is_empty()
         && let Some(request) =
             crate::engine::Request::from_mixed_rounds(model, solid, &rounds, asymmetric, tol)?
-        && let Some(built) = crate::engine::run(model, solid, &request, tol)?
+        && let Some(built) = crate::engine::run_on_faces(model, solid, &request, tol)?
     {
         return Ok(built);
     }

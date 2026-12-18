@@ -161,7 +161,7 @@ pub(crate) fn rounds(
     let rounds: Vec<(Shape, f64)> = traced.iter().map(|e| (e.clone(), radius)).collect();
     let mut request = Request::from_rounds(&rounds, tol)?;
     request.rolling = true;
-    let Some(built) = super::run(model, &work, &request, tol)? else {
+    let Some(built) = super::run_on_faces(model, &work, &request, tol)? else {
         ogeom_bail!(
             Construction,
             "a rolling corner is built where every round of the request stands between \

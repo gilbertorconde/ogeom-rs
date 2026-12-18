@@ -15,6 +15,12 @@ use super::*;
 /// sharp corners mitred: each line and arc leg swept exactly where that
 /// path sweeps it so, the rest held to `tolerance`.
 ///
+/// History as [`make_pipe`]'s: each spine edge generates the walls swept
+/// along it and their seams, each spine vertex the edges where its
+/// edges' walls meet, and the spine's end vertices the caps. A free-form
+/// leg's fitted walls, which no exact surface places, are found from the
+/// tube's points within `tolerance`.
+///
 /// # Errors
 ///
 /// As [`make_pipe`], plus [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if
@@ -27,29 +33,17 @@ pub fn make_pipe_skinned(
     tolerance: f64,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
-    if !radius.is_finite() || radius <= tol.confusion() {
-        ogeom_bail!(Construction, "a pipe of radius {radius} holds nothing");
-    }
-    // The spine is swept where it stands.
-    let placed = placed_path(model, spine, tol)?;
-    if placed != *spine {
-        let mut built = make_pipe_skinned(model, &placed, radius, tolerance, tol)?;
-        built.history.generate(spine, built.shape.clone());
-        return Ok(built);
-    }
-    if model.kind_of(spine)? == ShapeType::Wire {
-        let edges = model.ordered_children_of(spine)?;
-        if let [edge] = edges.as_slice() {
-            let mut built = make_pipe_skinned(model, edge, radius, tolerance, tol)?;
-            built.history.generate(spine, built.shape.clone());
-            return Ok(built);
-        }
-        let disc = disc_at_start(model, spine, &edges, radius, tol)?;
-        let built = pipe_shell_plain(model, &disc, spine, tolerance, tol)?;
-        let mut history = History::new();
-        history.generate(spine, built.shape.clone());
-        return Ok(Built::new(built.shape, history));
-    }
+    pipe_of_radius(model, spine, radius, Some(tolerance), tol)
+}
+
+/// Skin a circular section along one placed edge.
+pub(super) fn skinned_edge(
+    model: &mut Model,
+    spine: &Shape,
+    radius: f64,
+    tolerance: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
     let (curve, range) = {
         let Some(data) = model.node(spine).and_then(|n| n.data().as_edge()) else {
             ogeom_bail!(Construction, "a pipe runs along an edge");
