@@ -563,13 +563,29 @@ pub(super) fn fuse_in_order(
     pieces: Vec<Shape>,
     tol: Tolerances,
 ) -> OgeomResult<Option<Shape>> {
+    fuse_with_walls(model, pieces, tol, None)
+}
+
+/// Carry a tube's surface owners through each pairwise union.
+pub(super) fn fuse_with_walls(
+    model: &mut Model,
+    pieces: Vec<Shape>,
+    tol: Tolerances,
+    mut walls: Option<&mut super::traced::TubeWalls>,
+) -> OgeomResult<Option<Shape>> {
     let mut runs = pieces;
     while runs.len() > 1 {
         let mut next = Vec::with_capacity(runs.len().div_ceil(2));
         let mut pending = runs.into_iter();
         while let Some(first) = pending.next() {
             match pending.next() {
-                Some(second) => next.push(ogeom_bool::fuse(model, &first, &second, tol)?.shape),
+                Some(second) => {
+                    let fused = ogeom_bool::fuse(model, &first, &second, tol)?;
+                    if let Some(walls) = walls.as_deref_mut() {
+                        walls.follow(model, &fused.history);
+                    }
+                    next.push(fused.shape);
+                }
                 None => next.push(first),
             }
         }

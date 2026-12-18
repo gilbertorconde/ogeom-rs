@@ -391,8 +391,7 @@ pub(crate) fn traced(
     Ok(built)
 }
 
-/// Surface handles survive trimming and distinguish separate pieces of
-/// the same infinite cylinder or torus. Plane cuts are not swept walls.
+/// Surface handles distinguish separate legs on the same cylinder or torus.
 #[derive(Default)]
 pub(super) struct TubeWalls(FastMap<ogeom_topo::SurfaceId, Owner>);
 
@@ -410,11 +409,29 @@ impl TubeWalls {
                 model.geometry().surface(data.surface),
                 Some(Cylinder(_) | Torus(_))
             ) {
-                let owner = self.0.entry(data.surface).or_insert(Owner::Edge(leg));
-                if matches!(*owner, Owner::Edge(i) if i != leg) {
-                    *owner = Owner::Contested;
-                }
+                self.claim(data.surface, Owner::Edge(leg));
             }
+        }
+    }
+
+    // A union can rebuild a wall on a fresh surface. Follow only face
+    // replacements, never new intersection edges or the planes of cuts.
+    pub(super) fn follow(&mut self, model: &Model, history: &ogeom_algo::History) {
+        let surface = |face: &Shape| Some(model.node(face)?.data().as_face()?.surface);
+        for input in history.inputs() {
+            let Some(owner) = surface(&input).and_then(|id| self.0.get(&id).copied()) else {
+                continue;
+            };
+            for id in history.modified(&input).iter().filter_map(surface) {
+                self.claim(id, owner);
+            }
+        }
+    }
+
+    fn claim(&mut self, id: ogeom_topo::SurfaceId, source: Owner) {
+        let held = self.0.entry(id).or_insert(source);
+        if !matches!((*held, source), (Owner::Edge(a), Owner::Edge(b)) if a == b) {
+            *held = Owner::Contested;
         }
     }
 }

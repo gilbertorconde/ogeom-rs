@@ -162,7 +162,7 @@ pub(super) fn exact_legs(
         }
         joined.push(piece);
     }
-    let result = fuse_in_order(model, joined, tol)?;
+    let result = evolved::fuse_with_walls(model, joined, tol, walls)?;
     Ok(result.map(|shape| {
         let mut history = History::new();
         history.generate(spine, shape.clone());
@@ -304,7 +304,7 @@ fn mitred_lines(
         }
         joined.push(piece);
     }
-    let result = fuse_in_order(model, joined, tol)?;
+    let result = evolved::fuse_with_walls(model, joined, tol, walls)?;
     Ok(result.map(|shape| {
         let mut history = History::new();
         history.generate(spine, shape.clone());

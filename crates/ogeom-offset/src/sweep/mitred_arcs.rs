@@ -35,7 +35,8 @@ use ogeom_topo::{Filter, Model, Shape, ShapeType, explore};
 
 use super::inside_turn::InsideTurn;
 use super::{
-    Built, DOUBLED_BACK, Leg, LegKind, fuse_in_order, realized_profile_wound, spine_curve_of,
+    Built, DOUBLED_BACK, Leg, LegKind, evolved::fuse_with_walls, realized_profile_wound,
+    spine_curve_of,
 };
 
 /// The pipe of the disc `profile` down the spine of `legs`, its sharp
@@ -215,7 +216,7 @@ pub(super) fn mitred_arcs(
         }
         pieces.push(behind);
     }
-    let Some(shape) = fuse_in_order(model, pieces, tol)? else {
+    let Some(shape) = fuse_with_walls(model, pieces, tol, walls)? else {
         return Ok(None);
     };
     let mut history = History::new();
