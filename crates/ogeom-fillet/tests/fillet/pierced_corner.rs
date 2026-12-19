@@ -289,6 +289,7 @@ fn check_common_cap(shift: Vector) {
     };
     let base = between(shared, cap);
     let sharp = between(outer, carrier);
+    let cap_rim = between(cap, carrier);
     let local = |u, x, y| v + axis * u - normal(outer) * x - normal(shared) * y;
     for order in [[&convex, &seam], [&seam, &convex]] {
         let mut model = m.clone();
@@ -301,6 +302,26 @@ fn check_common_cap(shift: Vector) {
         assert!(check.is_valid(), "{:?}", check.problems);
         assert!(made.history.is_deleted(shared));
         assert!(made.history.is_deleted(&base));
+        for p in explore_unique(&m, &base, ShapeType::Vertex).unwrap() {
+            assert!(made.history.is_deleted(&p));
+        }
+        let [kept] = made.history.trace(&vertex) else {
+            panic!("lost the sharp vertex")
+        };
+        let [rim] = made.history.trace(&cap_rim) else {
+            panic!("lost the extended cap edge")
+        };
+        let [wall] = made.history.trace(carrier) else {
+            panic!("lost the carrier")
+        };
+        for (kind, image) in [(ShapeType::Vertex, kept), (ShapeType::Edge, rim)] {
+            assert!(
+                explore_unique(&model, wall, kind)
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.is_same(image))
+            );
+        }
         let pieces = made.history.modified(&sharp);
         let mut length_kept = 0.0;
         for e in pieces {

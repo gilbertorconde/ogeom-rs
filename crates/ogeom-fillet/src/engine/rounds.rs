@@ -2204,10 +2204,23 @@ pub(crate) fn assemble(
             continue;
         }
         let (p, q) = (planar.points[&seat.ends.0], planar.points[&seat.ends.1]);
-        let on_line = |x: Point| {
+        // At the concave end the cap edge grows past its old endpoint.
+        // Require overlap on the same line, not just collinearity.
+        let extended = common.as_ref().is_some_and(|c| {
+            seat.faces.contains(&c.face)
+                && c.ends
+                    .iter()
+                    .any(|e| seat.ends.0 == e.far || seat.ends.1 == e.far)
+        });
+        let follows = |x: Point, y: Point| {
             let d = q - p;
-            let t = ((x - p).dot(d) / d.dot(d)).clamp(0.0, 1.0);
-            (p + d * t).distance(x) <= reach
+            let parameter = |a: Point| (a - p).dot(d) / d.dot(d);
+            let (a, b) = (parameter(x), parameter(y));
+            if extended && (a.max(b) <= 0.0 || a.min(b) >= 1.0) {
+                return false;
+            }
+            let at = |t: f64| p + d * if extended { t } else { t.clamp(0.0, 1.0) };
+            at(a).distance(x) <= reach && at(b).distance(y) <= reach
         };
         // The carrier retains both pieces of the sharp edge, one beside
         // the patch and one beside the surviving outer face.
@@ -2227,8 +2240,7 @@ pub(crate) fn assemble(
                 continue;
             };
             if let (Some(x), Some(y)) = (at_point(&a), at_point(&b))
-                && on_line(x)
-                && on_line(y)
+                && follows(x, y)
                 && x.distance(y) > reach
             {
                 history.modify(&planar.shapes[&seat.edge], e.oriented(Orientation::Forward));
@@ -2238,15 +2250,23 @@ pub(crate) fn assemble(
             }
         }
     }
-    for &v in &vertices {
-        if method[&v] != RoundVertex::Sharp {
-            continue;
+    if let Some(c) = &common {
+        for end in &c.ends {
+            history.delete(&planar.shapes[&end.far]);
         }
-        let point = planar.points[&v];
-        let Some(round) = faces_round(&planar.faces, v) else {
+    }
+    for &v in &vertices {
+        // A signed patch keeps the sharp vertex on its carrier, even
+        // when the triangular face that met it has disappeared.
+        let first = if let Some(corner) = signed.get(&v) {
+            face_at[corner.carrier]
+        } else if method[&v] == RoundVertex::Sharp {
+            faces_round(&planar.faces, v).and_then(|round| round.iter().find_map(|f| face_at[*f]))
+        } else {
             continue;
         };
-        let Some(first) = round.iter().find_map(|f| face_at[*f]) else {
+        let point = planar.points[&v];
+        let Some(first) = first else {
             continue;
         };
         if let Some(kept) = explore_unique(model, &built[first], ShapeType::Vertex)?
