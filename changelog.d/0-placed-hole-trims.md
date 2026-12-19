@@ -1,0 +1,2 @@
+- **Fixed: trimming a face keeps a hole and its translated copy separate.**
+  - The edges of each hole get their own curves in the face's chart, including when the whole face has moved.

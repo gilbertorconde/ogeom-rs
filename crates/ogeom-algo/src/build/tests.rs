@@ -78,6 +78,48 @@ fn a_planar_face_walks_its_rings_about_its_plane() {
     assert!(normal.vector().dot(z) > 0.0);
 }
 
+/// Two unit holes in an eight-unit square. The second is a translated
+/// occurrence of the first; both cuts have to follow the face when it moves.
+#[test]
+fn a_bare_face_trims_each_placement_of_a_hole_in_its_own_chart() {
+    use ogeom_math::{Frame, Plane, Transform, Vector};
+
+    let tol = Tolerances::millimetres();
+    for placed_first in [false, true] {
+        let mut model = Model::new();
+        let square = |model: &mut Model, x: f64, h: f64| {
+            let corners =
+                [(-h, -h), (-h, h), (h, h), (h, -h)].map(|(dx, y)| Point::new(x + dx, y, 0.0));
+            make_polygon(model, &corners, true, tol).unwrap().shape
+        };
+        let outer = square(&mut model, 0.0, 4.0);
+        let hole = square(&mut model, -2.0, 0.5);
+        let copy = model.placed(&hole, Transform::translation(Vector::new(4.0, 0.0, 0.0)));
+        let surface = ogeom_geom::PlaneSurface::new(Plane::new(Frame::WORLD));
+        let face = make_face(&mut model, surface.into(), &[outer, hole, copy], tol)
+            .unwrap()
+            .shape;
+        let shift = Vector::new(7.0, 3.0, 2.0);
+        let moved = model.placed(&face, Transform::translation(shift));
+        if placed_first {
+            trimmed_where_bare(&mut model, &moved, tol).unwrap();
+        } else {
+            trimmed_or_fitted_where_bare(&mut model, &face, tol).unwrap();
+        }
+        for (profile, centre) in [(&face, Point::ORIGIN), (&moved, Point::ORIGIN + shift)] {
+            let diagnosis = crate::check(&model, profile, tol).unwrap();
+            assert!(diagnosis.is_valid(), "{diagnosis}");
+            let area =
+                crate::surface_properties(&model, profile, ogeom_mesh::Deflection::default(), tol)
+                    .unwrap();
+            // The two holes balance, so the centre stays on the square's
+            // axis. Only rounding enters these planar integrals.
+            assert!((area.mass - 62.0).abs() < 1e-10, "{}", area.mass);
+            assert!(area.centre.distance(centre) < 1e-10, "{:?}", area.centre);
+        }
+    }
+}
+
 /// A face on a fitted surface builds with fitted trims: the closed-form
 /// refusal falls back to the projected fit, which is what lets a
 /// defeaturing rebuild stand a face on a spline neighbour.

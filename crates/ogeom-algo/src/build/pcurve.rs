@@ -95,17 +95,19 @@ fn trim_bare_edges(model: &mut Model, face: &Shape, fit: bool, tol: Tolerances) 
     let Some(surface) = model.geometry().surface(data.surface).cloned() else {
         ogeom_bail!(Dangling, "face refers to a surface not in this model");
     };
-    // The edges are reached through the face, carrying its placement; the
-    // surface is stated unplaced, so each curve is taken into the surface's
-    // own frame before it is read in the chart.
-    let unplace = face.transform(model.datums())?.inverse()?;
-    for edge in ogeom_topo::explore_unique(model, face, ShapeType::Edge)? {
+    // Trims live in the face's chart. Moving the whole face keeps them,
+    // but moving one hole within it needs a different trim for each edge.
+    let local = face.located(Location::identity());
+    for edge in ogeom_topo::explore_unique(model, &local, ShapeType::Edge)? {
         let Some(edge_data) = model.node(&edge).and_then(|n| n.data().as_edge().cloned()) else {
             continue;
         };
+        // The lookup fallback to an unplaced trim is for reading a placed
+        // face, not evidence that this occurrence already has a trim.
         if edge_data
-            .pcurve_for(data.surface, edge.location())
-            .is_some()
+            .representations
+            .iter()
+            .any(|r| r.surface() == Some(data.surface) && r.location() == Some(edge.location()))
         {
             continue;
         }
@@ -116,7 +118,7 @@ fn trim_bare_edges(model: &mut Model, face: &Shape, fit: bool, tol: Tolerances) 
             continue;
         };
         use ogeom_geom::Transformable as _;
-        let placed = geometry.transformed(&(unplace * edge.transform(model.datums())?), tol)?;
+        let placed = geometry.transformed(&edge.transform(model.datums())?, tol)?;
         // A plane's closed forms project the curve rather than test that it
         // lies there, so where a fit could take over, the projection stands
         // only if its lift meets the curve within the edge's tolerance at
