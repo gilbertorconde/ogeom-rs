@@ -8,7 +8,7 @@
 
 use ogeom_core::{OgeomError, Tolerances};
 use ogeom_fillet::BlendRequest;
-use ogeom_geom::{Curve, Curve3d as _, SurfaceGeometry};
+use ogeom_geom::{Curve, Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -198,6 +198,11 @@ fn check_square_end(shift: Vector) {
         ogeom_algo::face_normal(&m, face, T).unwrap().1
     };
     let (shared, carrier) = (normal(true), normal(false));
+    let other = on_convex
+        .iter()
+        .find(|f| !supports.iter().any(|g| g.is_same(f)))
+        .unwrap();
+    let out = shared + carrier + ogeom_algo::face_normal(&m, other, T).unwrap().1;
     let centre = (shared + carrier) * (r / (1.0 + shared.dot(carrier)));
     let contact = centre - carrier * r;
     // Beyond the side wall the square end still holds the full spandrel.
@@ -324,7 +329,20 @@ fn check_square_end(shift: Vector) {
         let mut joins = [false; 2];
         let mut crease = false;
         for patch in faces.iter().filter(|f| generated(&vertex, f)) {
-            assert!(matches!(surface(patch), SurfaceGeometry::BSpline(_)));
+            let SurfaceGeometry::BSpline(sector) = surface(patch) else {
+                panic!("expected a fitted sector");
+            };
+            // Near the sharp vertex a reversed normal can hide in a layer
+            // thinner than confusion, even with a closed mesh and G1 joins.
+            for i in 1..=4 {
+                let d = 10.0_f64.powi(-i - 1);
+                for u in [d, 1.0 - d] {
+                    for t in [d / 4.0, d, 4.0 * d] {
+                        let (du, dv) = sector.d1_at(u, t, T).unwrap();
+                        assert!(du.cross(dv).dot(out) > 0.0, "turned back at ({u}, {t})");
+                    }
+                }
+            }
             for c in ogeom_fillet::analyse_blend(&m, result, patch, 17, T).unwrap() {
                 if generated(&vertex, &c.neighbour) {
                     // Each shared spoke must meet the bands' G1 target.
