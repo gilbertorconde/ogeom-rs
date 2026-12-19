@@ -2733,8 +2733,8 @@ impl<'m> FaceReader<'m> {
     /// The face's unit normal at `p`, placed.
     fn normal(&self, p: Point, tol: Tolerances) -> OgeomResult<Vector> {
         let (u, v) = self.foot(p, tol)?;
-        let n = self.surface.normal_at(u, v, tol)?.vector();
-        Ok(self.placement.apply_vector(n))
+        let n = self.surface.normal_at(u, v, tol)?;
+        Ok(self.placement.apply_direction(n, tol)?.vector())
     }
 
     /// The point of `curve` at `t` and the unit direction square to it in
