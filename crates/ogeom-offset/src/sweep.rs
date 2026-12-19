@@ -650,8 +650,7 @@ fn realized_rings(
             let copy = match edge_copies.get(&edge.node()) {
                 Some(done) => done.clone(),
                 None => {
-                    let (curve, range) = spine_curve_of(model, &edge)?;
-                    let placed = curve.transformed(&edge.transform(model.datums())?, tol)?;
+                    let (placed, range) = profile_curve(model, &edge, tol)?;
                     let moved = placed.transformed(motion, tol)?;
                     // The copy is of the edge itself, in its own sense; the
                     // ring's use of it is reapplied below.
@@ -755,20 +754,42 @@ fn ring_turning(model: &Model, ring: &[Shape], axis: Vector, tol: Tolerances) ->
         .sum())
 }
 
+/// Profile edges come straight from the caller, unlike a spine whose
+/// placements have already been baked by `placed_path`.
+fn profile_curve(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<(Curve, (f64, f64))> {
+    let Some(placed) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+        ogeom_bail!(Construction, "an edge has no curve");
+    };
+    Ok(placed)
+}
+
 pub(crate) fn spine_curve_of(
     model: &Model,
     edge: &Shape,
 ) -> OgeomResult<(ogeom_geom::Curve, (f64, f64))> {
+    let (curve, _, range) = stored_curve(model, edge)?;
+    Ok((curve.clone(), range))
+}
+
+fn stored_curve<'a>(
+    model: &'a Model,
+    edge: &Shape,
+) -> OgeomResult<(&'a Curve, &'a ogeom_topo::Location, (f64, f64))> {
     let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
         ogeom_bail!(Construction, "an edge holds no data");
     };
-    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+    let Some(EdgeRepr::Curve3d {
+        curve,
+        location,
+        range,
+    }) = data.curve3d()
+    else {
         ogeom_bail!(Construction, "an edge has no curve");
     };
     let Some(geometry) = model.geometry().curve(*curve) else {
         ogeom_bail!(Dangling, "curve is not in this model");
     };
-    Ok((geometry.clone(), *range))
+    Ok((geometry, location, *range))
 }
 
 /// A spine or guide (an edge or a wire) with each edge's placement baked

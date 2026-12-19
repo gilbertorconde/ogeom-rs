@@ -1,0 +1,2 @@
+- **Fixed: a pipe carries its profile curves where they stand.**
+  - A curve placed separately from its edge could sweep a valid solid of the wrong radius or on the wrong centreline, leaving the edge with no wall in the history. Exact pipes, frame-law sweeps and sections blended edge by edge now compose the curve's placement with the edge's before carrying it along the spine.
