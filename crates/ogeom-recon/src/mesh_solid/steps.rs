@@ -334,7 +334,9 @@ impl MeshRegions {
     ///
     /// # Errors
     ///
-    /// As [`solid_from_mesh`](super::solid_from_mesh).
+    /// As [`solid_from_mesh`](super::solid_from_mesh), except a crossing
+    /// leaves the regions available for inspection and is refused by
+    /// [`Self::build`].
     pub fn find(
         mesh: &Triangulation,
         options: &MeshSolidOptions,

@@ -423,7 +423,9 @@ const PAST_CUT_OFF: f64 = 1.25;
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
 /// mesh has no triangle with area, an index names a vertex that is not
-/// there, or an option is not finite and positive.
+/// there, an option is not finite and positive, or the closed mesh passes
+/// through itself. Without recognition the crossing is reported by triangle
+/// number in [`MeshRegions::triangles`].
 pub fn solid_from_mesh(
     model: &mut Model,
     mesh: &Triangulation,
@@ -446,6 +448,9 @@ struct Found {
     /// How many closed pieces each piece lies inside.
     depth: Vec<usize>,
     all_closed: bool,
+    /// First pair of intersecting facets, where building requires the
+    /// cleaned mesh itself to bound a solid.
+    crossing: Option<[u32; 2]>,
     /// The coplanar distance the regions were found to.
     flat: f64,
     /// The default distance, where the regions were found at a wider one.
@@ -730,14 +735,28 @@ fn find_in(
             first = Some(Box::new(narrow));
         }
     }
-    Ok(Found {
-        points,
-        remap,
+    // Facets keep the mesh's geometry. Test all pieces together, after
+    // welding and unfolding, while the buffers can move without a copy.
+    // Recognition checks the surfaces it builds instead.
+    let cleaned = Triangulation {
+        positions: points,
         triangles,
+        ..Triangulation::new()
+    };
+    let crossing = if all_closed && !options.recognize {
+        ogeom_mesh::self_intersections(&cleaned)?.first().copied()
+    } else {
+        None
+    };
+    Ok(Found {
+        points: cleaned.positions,
+        remap,
+        triangles: cleaned.triangles,
         adjacency,
         pieces,
         depth,
         all_closed,
+        crossing,
         flat,
         tight: found_at,
         first,
@@ -762,6 +781,13 @@ fn build(
     protected: &[bool],
     tol: Tolerances,
 ) -> OgeomResult<MeshSolid> {
+    if let Some([a, b]) = found.crossing {
+        ogeom_bail!(
+            Construction,
+            "the mesh passes through itself: triangles {a} and {b} of the cleaned mesh \
+             meet away from their shared corners"
+        );
+    }
     let (triangles, adjacency) = (&found.triangles, &found.adjacency);
     let mut start = found.groups.clone();
     let mut flat = found.flat;
