@@ -603,18 +603,27 @@ pub(crate) fn assemble(
         }
     }
 
-    // A signed end and a flush end can leave one short contact while
-    // the opposite contact stays long. Keep its two distinct stations.
+    // A skew end opposite a flush end can leave just one short contact.
+    // Both signed corners and mitres cut the strips through the shared face.
+    let mixed = signed.iter().map(|(&v, c)| (v, c.rounds, c.shared));
+    let convex = mitres.iter().filter_map(|(&v, &(pair, _))| {
+        let [a, b] = pair.map(|edge| edge_seat[&edge]);
+        if !a.convex {
+            return None;
+        }
+        let shared = a.faces.into_iter().find(|f| b.faces.contains(f))?;
+        Some((v, pair, shared))
+    });
     let mut precise = ogeom_core::FastSet::default();
-    for (&v, corner) in &signed {
-        for (edge, other) in corner.rounds.into_iter().zip(corner.faces) {
+    for (v, pair, face) in mixed.chain(convex) {
+        for edge in pair {
             let seat = edge_seat[&edge];
             let (a, b) = seat.ends;
             let far = if v == a { b } else { a };
             if !flush.contains_key(&far) {
                 continue;
             }
-            let face = corner.shared;
+            let other = seat.faces[usize::from(seat.faces[0] == face)];
             let rail = corners[&(face, b)] - corners[&(face, a)];
             if rail.magnitude() > reach
                 || corners[&(other, a)].distance(corners[&(other, b)]) <= reach
@@ -634,7 +643,7 @@ pub(crate) fn assemble(
             }
             // A skew cut can keep part of a section whose other foot has
             // already left the face. That needs a change of seat.
-            for band in corner.rounds {
+            for band in pair {
                 let section = &sections[&band].0;
                 let i = usize::from(edge_seat[&band].faces[1] == face);
                 let [s, t] = level[&(band, v)];
