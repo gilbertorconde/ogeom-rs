@@ -713,10 +713,23 @@ pub fn fit_network_chained(
 
     // A singular gluing, incompatible held curves or an unbuildable
     // candidate cannot invalidate the independently fitted network.
+    let candidate = if topo.mixed.is_empty() {
+        None
+    } else {
+        use ogeom_core::OgeomError;
+        match fit.mixed_fit(&spans, &current, tolerance, model.tolerances()) {
+            Ok(trial) => trial,
+            Err(
+                OgeomError::Construction(_)
+                | OgeomError::Domain(_)
+                | OgeomError::Numeric(_)
+                | OgeomError::NotDone(_),
+            ) => None,
+            Err(error) => return Err(error),
+        }
+    };
     let mut mixed_points = None;
-    let measured = if !topo.mixed.is_empty()
-        && let Ok(Some(candidate)) = fit.mixed_fit(&spans, &current, tolerance, model.tolerances())
-    {
+    let measured = if let Some(candidate) = candidate {
         current = candidate.round;
         mixed_points = candidate.taken;
         ended = Ended::Met;

@@ -31,6 +31,7 @@ impl Fit<'_> {
         let mut taken = None;
         let worst = |r: &Round| r.distances.iter().copied().fold(0.0, f64::max);
         for _ in 0..FINISH_STEPS {
+            ogeom_core::progress::checkpoint()?;
             let current = Fit {
                 taken: taken.as_ref().unwrap_or(self.taken),
                 ..fit
