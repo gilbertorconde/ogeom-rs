@@ -330,18 +330,25 @@ fn a_request_holding_an_edge_refused_alone_is_refused_in_its_words() {
 /// keeps that edge sharp and meets the convex round's plane on the rest.
 #[test]
 fn a_signed_corner_runs_past_the_end_of_the_sharp_seam() {
+    for shift in [[0.0; 3], [-13.0, 8.0, 48.0]] {
+        check_short_seam(shift);
+    }
+}
+
+fn check_short_seam(shift: [f64; 3]) {
     use ogeom_geom::{Surface as _, SurfaceGeometry};
     let mut model = Model::new();
+    let moved = |p: [f64; 3]| std::array::from_fn(|i| p[i] + shift[i]);
     let solid = fused(
         &mut model,
         [
             (
                 (3.901488892813193, 5.49647883794862, 3.961140795665687),
-                [
+                moved([
                     -1.3247591573026738,
                     -1.7119605802968336,
                     -1.3486692184036633,
-                ],
+                ]),
                 [
                     -0.656348592412643,
                     -0.7528739847499983,
@@ -351,7 +358,7 @@ fn a_signed_corner_runs_past_the_end_of_the_sharp_seam() {
             ),
             (
                 (3.587384684730772, 5.397890104780872, 2.707596702740504),
-                [-0.8270975187169629, 0.6878817940313859, -1.2752891538736435],
+                moved([-0.8270975187169629, 0.6878817940313859, -1.2752891538736435]),
                 [-0.6088429988715164, 0.6667355814982436, -0.4298533088035239],
                 [0.0, -0.5418609919078763, -0.8404681228033652],
             ),
@@ -364,7 +371,7 @@ fn a_signed_corner_runs_past_the_end_of_the_sharp_seam() {
         [-1.846891, -1.258680, -1.378086],
         [-4.602960, 1.083050, -1.530059],
     ]
-    .map(|p| edge_at(&model, &solid, p).0);
+    .map(|p| edge_at(&model, &solid, moved(p)).0);
     let (a, b) = ogeom_algo::edge_vertices(&model, &sharp).unwrap().unwrap();
     let contains = |s: &Shape, v: &Shape| {
         explore_unique(&model, s, ShapeType::Vertex)
@@ -467,7 +474,7 @@ fn a_signed_corner_runs_past_the_end_of_the_sharp_seam() {
                                         .as_vertex()
                                         .unwrap()
                                         .point
-                                        .distance(end)
+                                        .distance(end + Vector::new(shift[0], shift[1], shift[2]))
                                         < T.confusion()
                                 })
                         );
@@ -538,10 +545,6 @@ fn a_signed_corner_runs_past_the_end_of_the_sharp_seam() {
                     }
                 }
             }
-            eprintln!(
-                "volume {volume:.12}, N area {:.12}, min projected Jacobian {least:e}, G1 error {worst:e}",
-                area(plane)
-            );
             assert_eq!(joins, [true, true]);
             assert!(least > 0.0 && worst < 2e-4);
             let signature = (volume.to_bits(), area(plane).to_bits(), least.to_bits());
