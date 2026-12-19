@@ -824,8 +824,8 @@ pub(crate) fn rounds_one_boolean(
 /// the band's last contact crosses the end face's plane: the cut takes the
 /// run-on the end face trims and nothing of the solid beyond it. A convex
 /// strip takes only material the original solid holds, and a concave one
-/// extends the neighbouring faces to its fill. Strips sharing a vertex
-/// need the sheet's common vertex blend.
+/// extends the neighbouring faces to its fill. At a signed corner the
+/// sheet carries both strips up to a section still on both supports.
 #[allow(
     clippy::too_many_arguments,
     reason = "the sections and their original topology"
@@ -852,26 +852,37 @@ pub(crate) fn cut_off_rounds(
     {
         return Ok(None);
     }
-    for (i, a) in rounded.iter().enumerate() {
-        if rounded[i + 1..].iter().any(|b| {
+    let joined = rounded.iter().enumerate().any(|(i, a)| {
+        rounded[i + 1..].iter().any(|b| {
             [a.ends.0, a.ends.1]
                 .iter()
                 .any(|v| *v == b.ends.0 || *v == b.ends.1)
-        }) {
-            return Ok(None);
-        }
-    }
-    if !rounded.iter().any(|s| {
-        s.faces.iter().any(|fi| {
-            !contact_on_face(
-                planar,
-                *fi,
-                corners[&(*fi, s.ends.0)],
-                corners[&(*fi, s.ends.1)],
-                eps,
-            )
         })
-    }) {
+    });
+    let stop = if joined {
+        let [a, b] = rounded[..] else {
+            return Ok(None);
+        };
+        let Some(end) = signed_stop(planar, seats, corners, a, b, eps) else {
+            return Ok(None);
+        };
+        Some(end)
+    } else {
+        None
+    };
+    if !joined
+        && !rounded.iter().any(|s| {
+            s.faces.iter().any(|fi| {
+                !contact_on_face(
+                    planar,
+                    *fi,
+                    corners[&(*fi, s.ends.0)],
+                    corners[&(*fi, s.ends.1)],
+                    eps,
+                )
+            })
+        })
+    {
         return Ok(None);
     }
     let edges: Vec<Shape> = rounded
@@ -900,7 +911,30 @@ pub(crate) fn cut_off_rounds(
         }
     }
     crate::support::bands_clear(model, &edges, &contacts, tol).map_err(|b| b.error)?;
+    let sheet = if let Some(end) = &stop {
+        let Some(built) = super::rounds::assemble(
+            model,
+            planar,
+            seats,
+            by_edge,
+            corners,
+            &FastMap::default(),
+            &[],
+            false,
+            Some(end),
+            tol,
+        )?
+        else {
+            return Ok(None);
+        };
+        Some((built, &planar.shapes[&end.edge]))
+    } else {
+        None
+    };
     for seat in &rounded {
+        if stop.as_ref().is_some_and(|end| end.edge != seat.edge) {
+            continue;
+        }
         let super::Section::Round { radius } = by_edge[&seat.edge] else {
             return Ok(None);
         };
@@ -926,6 +960,15 @@ pub(crate) fn cut_off_rounds(
         .into_iter()
         .enumerate()
         {
+            if let Some(end) = &stop
+                && v != end.far
+            {
+                ends[j] = end.at;
+                for (face, p) in seat.faces.into_iter().zip(end.contacts) {
+                    square.insert((face, v), p);
+                }
+                continue;
+            }
             let run = run_on(planar, seats, corners, seat, v, out);
             ends[j] += out * run;
             for (k, face) in seat.faces.iter().enumerate() {
@@ -937,8 +980,26 @@ pub(crate) fn cut_off_rounds(
         };
         tools.push(tool);
     }
-    let Some(built) = applied(model, solid, &edges, &tools, tol)? else {
-        return Ok(None);
+    let built = if let Some((sheet, seam)) = sheet {
+        let Some(joined) = applied(model, &sheet.shape, std::slice::from_ref(seam), &tools, tol)?
+        else {
+            return Ok(None);
+        };
+        if explore_unique(model, &joined.shape, ShapeType::Solid)?.len() != 1 {
+            return Ok(None);
+        }
+        // The sheet consumed the seam, so composition traces its first
+        // strip but cannot carry the tool's generation through the deletion.
+        let mut history = sheet.history.then(&joined.history);
+        for face in joined.history.generated(seam) {
+            history.generate(seam, face.clone());
+        }
+        Built::new(joined.shape, history)
+    } else {
+        let Some(built) = applied(model, solid, &edges, &tools, tol)? else {
+            return Ok(None);
+        };
+        built
     };
     let found = ogeom_algo::check(model, &built.shape, tol)?;
     if !found.is_valid() {
@@ -949,6 +1010,131 @@ pub(crate) fn cut_off_rounds(
         );
     }
     Ok(Some(built))
+}
+
+/// A seam leaving its carrier across a wall beyond the middle of the
+/// edge. Both contacts and both legs of the section must still be seated
+/// at the join. The sheet proves the signed corner and its original
+/// setbacks. The finite tool takes only the remaining half of the fill.
+fn signed_stop(
+    planar: &Planar,
+    seats: &FastMap<(Id, Id), Seat>,
+    corners: &FastMap<(usize, Id), Point>,
+    a: &Seat,
+    b: &Seat,
+    eps: f64,
+) -> Option<super::rounds::Stop> {
+    if a.convex == b.convex {
+        return None;
+    }
+    let (convex, seam) = if a.convex { (a, b) } else { (b, a) };
+    let (near, far) = if [convex.ends.0, convex.ends.1].contains(&seam.ends.0) {
+        seam.ends
+    } else {
+        (seam.ends.1, seam.ends.0)
+    };
+    let around = faces_round(&planar.faces, near)?;
+    let mut beyond = faces_round(&planar.faces, far)?;
+    if around.len() != 3 || beyond.len() != 3 {
+        return None;
+    }
+    let (start, finish) = (planar.points[&near], planar.points[&far]);
+    let at = start.midpoint(finish);
+    let along = if seam.ends.0 == near {
+        seam.along
+    } else {
+        -seam.along
+    };
+    let rails = seam.faces.map(|fi| corners[&(fi, near)]);
+    let contacts = rails.map(|p| p + along * (at - p).dot(along));
+    let ends = contacts.map(|p| p + (finish - at));
+    let shared = seam.faces.iter().position(|fi| convex.faces.contains(fi))?;
+    let carrier = seam.faces[1 - shared];
+    let third = *beyond.iter().find(|fi| !seam.faces.contains(fi))?;
+    // The continuation is in the open wedge. Only the carrier's side
+    // wall may reach it besides the three planes at the far end. Both
+    // walls must stay behind their supports: neither can clip the arc.
+    let (_, _, tail) = hull(
+        &[at, finish, contacts[0], contacts[1], ends[0], ends[1]],
+        eps,
+    )?;
+    let wall = reaches(planar, &tail, &beyond, eps)?;
+    beyond.push(wall);
+    let behind = |face: usize, support: usize| {
+        planar.faces[face]
+            .corners
+            .iter()
+            .all(|v| (planar.points[v] - finish).dot(planar.faces[support].normal) <= eps)
+    };
+    if reaches(planar, &tail, &beyond, eps).is_some()
+        || !behind(third, seam.faces[shared])
+        || !behind(wall, carrier)
+        || !seats
+            .values()
+            .any(|s| s.convex && s.faces.contains(&carrier) && s.faces.contains(&wall))
+    {
+        return None;
+    }
+    let side = &planar.faces[wall];
+    let distance = |p: Point| (p - planar.points[&side.corners[0]]).dot(side.normal);
+    if [at, finish, contacts[1 - shared]]
+        .into_iter()
+        .any(|p| distance(p) >= -eps)
+        || distance(ends[1 - shared]) <= eps
+        || distance(corners[&(carrier, far)]) <= eps
+    {
+        return None;
+    }
+    for (i, fi) in seam.faces.into_iter().enumerate() {
+        let mid = contacts[i];
+        let last = ends[i];
+        let natural = corners[&(fi, far)];
+        if (mid - rails[i]).dot(along) <= eps
+            || !super::rounds::within_face(planar, fi, rails[i], eps)
+            || !super::rounds::within_face(planar, fi, mid, eps)
+            || !contact_on_face(planar, fi, at, mid, eps)
+        {
+            return None;
+        }
+        if i == shared {
+            if !contact_on_face(planar, fi, rails[i], natural, eps)
+                || !contact_on_face(planar, fi, mid, last, eps)
+                || !super::rounds::within_face(planar, fi, last, eps)
+            {
+                return None;
+            }
+        } else if contact_on_face(planar, fi, rails[i], natural, eps)
+            || super::rounds::within_face(planar, fi, last, eps)
+        {
+            return None;
+        }
+    }
+    // No non-local feature may reach the part entrusted to the sheet.
+    let other = if convex.ends.0 == near {
+        convex.ends.1
+    } else {
+        convex.ends.0
+    };
+    let [p, q] = convex.faces.map(|fi| corners[&(fi, near)]);
+    let [u, v] = convex.faces.map(|fi| corners[&(fi, other)]);
+    let [r, s] = rails;
+    let [x, y] = contacts;
+    let (_, _, prefix) = hull(&[start, p, q, r, s, at, x, y], eps)?;
+    if reaches(planar, &prefix, &around, eps).is_some() {
+        return None;
+    }
+    let (_, _, strip) = hull(&[start, p, q, planar.points[&other], u, v], eps)?;
+    let mut adjacent = around;
+    adjacent.extend(faces_round(&planar.faces, other)?);
+    if reaches(planar, &strip, &adjacent, eps).is_some() {
+        return None;
+    }
+    Some(super::rounds::Stop {
+        edge: seam.edge,
+        far,
+        at,
+        contacts,
+    })
 }
 
 /// How far a convex round's band runs on past its end `v`, `out` pointing
