@@ -18,11 +18,12 @@ use ogeom_topo::{Model, Orientation, Shape, ShapeType, explore_unique};
 
 use super::Id;
 use super::classify::{Planar, Seat, faces_round};
-use super::curved::{SheetEdge, SheetFace, build_faces};
+use super::curved::{SheetEdge, SheetFace, build_sheet};
 use super::request::Section;
 use super::vertices::RoundVertex;
 use crate::round::section::{PlanarSection, RoundSpec};
 
+mod common_cap;
 mod crease;
 mod elbow;
 mod holes;
@@ -179,13 +180,12 @@ pub(crate) fn assemble(
         (s[0] - s[1]).abs() <= reach
     };
 
-    // A face set back past one of its sides is not a class this builds. One
-    // its setbacks take to a line or a point (a slab rounded at half its
-    // thickness: the two strips' contacts meet on it) is consumed: the sheet
-    // leaves it out, the strips meeting along their shared contact. One
-    // with a side taken to a point but some of itself left stays.
+    // A face set back past a side needs a common end clipping both strips.
+    // A face reduced to a line or point is consumed, the strips meeting
+    // along their shared contact. A face losing only one side stays.
+    let mut common = None;
     let mut consumed = vec![false; planar.faces.len()];
-    for (fi, face) in planar.faces.iter().enumerate() {
+    'faces: for (fi, face) in planar.faces.iter().enumerate() {
         let mut collapsed = false;
         for walk in face.loops() {
             let n = walk.len();
@@ -196,7 +196,19 @@ pub(crate) fn assemble(
                 if kept.magnitude() <= reach {
                     collapsed = true;
                 } else if set_back_past(kept, side, reach) {
-                    return Ok(None);
+                    if common.is_some()
+                        || !conic.is_empty()
+                        || !setback_at.is_empty()
+                        || !steps.is_empty()
+                    {
+                        return Ok(None);
+                    }
+                    common = common_cap::read(planar, seats, &sections, corners, fi, reach, tol)?;
+                    if common.is_none() {
+                        return Ok(None);
+                    }
+                    consumed[fi] = true;
+                    continue 'faces;
                 }
             }
         }
@@ -221,6 +233,14 @@ pub(crate) fn assemble(
     for (edge, _) in &sections {
         let seat = edge_seat[edge];
         for fi in seat.faces {
+            if common
+                .as_ref()
+                .is_some_and(|c| c.shared == fi && c.end(*edge).is_some())
+            {
+                // No contact remains on the triangle. Both outer contacts
+                // still undergo the full on-face check.
+                continue;
+            }
             let (a, b) = (corners[&(fi, seat.ends.0)], corners[&(fi, seat.ends.1)]);
             if !super::fallback::contact_on_face(planar, fi, a, b, reach) {
                 return Ok(None);
@@ -416,7 +436,12 @@ pub(crate) fn assemble(
                             signed_at(&sections, &here, &round, corners, v, planar, reach)
                         {
                             signed.insert(v, corner);
-                            if round.iter().any(|f| consumed[*f]) {
+                            if round.iter().any(|f| {
+                                consumed[*f]
+                                    && !common
+                                        .as_ref()
+                                        .is_some_and(|c| c.vertex == v && c.shared == *f)
+                            }) {
                                 return Ok(None);
                             }
                             method.insert(v, RoundVertex::Signed);
@@ -572,6 +597,14 @@ pub(crate) fn assemble(
         }
         method.insert(v, chosen);
     }
+    if let Some(c) = &common
+        && (!signed.contains_key(&c.vertex)
+            || c.ends
+                .iter()
+                .any(|e| flush.get(&e.far) != Some(&(c.face, e.edge))))
+    {
+        return Ok(None);
+    }
     // Rolling, no vertex closes on a patch: refused by name where one
     // would.
     if rolling {
@@ -612,11 +645,16 @@ pub(crate) fn assemble(
         points.push(p);
         points.len() - 1
     };
-    let at: FastMap<(usize, Id), usize> = {
+    let mut at: FastMap<(usize, Id), usize> = {
         let mut sorted: Vec<((usize, Id), Point)> = corners.iter().map(|(k, p)| (*k, *p)).collect();
         sorted.sort_unstable_by_key(|(k, _)| *k);
         sorted.into_iter().map(|(k, p)| (k, point(p))).collect()
     };
+    if let Some(c) = &common {
+        for end in &c.ends {
+            at.insert((c.shared, end.far), point(end.hit));
+        }
+    }
     // Each setback corner's rails, by vertex, strip and face.
     let mut rails: FastMap<(Id, Id, usize), usize> = FastMap::default();
     for c in setback_at {
@@ -805,7 +843,9 @@ pub(crate) fn assemble(
     // A sliver of a face, set back to within the sheet's reach, may read
     // turned over; the sheet merges it. An outline folded over itself is
     // no sliver, and no solid the sheet closes holds it.
-    super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)?;
+    if !super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)? && common.is_some() {
+        return Ok(None);
+    }
     if super::guards::rings_cross(&points, &rings, &ring_holes, tol) {
         return Ok(None);
     }
@@ -879,6 +919,23 @@ pub(crate) fn assemble(
             let order = section.order();
             let [from_face, _] = order;
             let (p0, p1) = (at[&(seat.faces[0], v)], at[&(seat.faces[1], v)]);
+            if let Some(c) = &mut common
+                && let Some(end) = c.ends.iter_mut().find(|e| e.edge == *edge)
+            {
+                let Some(curve) = end.conics[usize::from(v == end.far)].take() else {
+                    return Ok(None);
+                };
+                let [a, b] = order.map(|i| {
+                    let f = seat.faces[i];
+                    at[&(f, if f == c.shared { end.far } else { v })]
+                });
+                arcs.insert((*edge, v), (edges.len(), from_face == 0));
+                edges.push(SheetEdge {
+                    ends: (a, b),
+                    curve: Some((curve, end.range)),
+                });
+                continue;
+            }
             if v == seat.ends.1
                 && collapsed.contains(edge)
                 && let Some(&shared) = arcs.get(&(*edge, seat.ends.0))
@@ -1031,6 +1088,11 @@ pub(crate) fn assemble(
         end_paths.insert(*key, path.to_vec());
     }
     let mut strip_corner: FastMap<(Id, usize, Id), usize> = FastMap::default();
+    if let Some(c) = &common {
+        for end in &c.ends {
+            strip_corner.insert((end.edge, c.shared, c.vertex), at[&(c.shared, end.far)]);
+        }
+    }
     let mut crease_list: Vec<(&Id, &Crease)> = creases.iter().collect();
     crease_list.sort_unstable_by_key(|(v, _)| **v);
     for (&v, crease) in crease_list {
@@ -1151,6 +1213,7 @@ pub(crate) fn assemble(
     let mut origins: Vec<Result<usize, Id>> = Vec::new();
     // Each original face's place in the sheet, `None` for one consumed.
     let mut face_at: Vec<Option<usize>> = vec![None; planar.faces.len()];
+    let mut open_cap = None;
     for (fi, face) in planar.faces.iter().enumerate() {
         if consumed[fi] {
             continue;
@@ -1297,15 +1360,38 @@ pub(crate) fn assemble(
                     },
                 }
             }
+            let mut gap = None;
             for (k, (pts, arcs_here)) in at_corner.iter().enumerate() {
                 let next_first = at_corner[(k + 1) % n].0[0];
                 ring.extend(arcs_here.iter().copied());
                 let last = *pts.last().unwrap_or(&next_first);
                 if last != next_first {
+                    if let Some(c) = &common
+                        && c.face == fi
+                        && c.ends
+                            .iter()
+                            .all(|e| [last, next_first].contains(&at[&(c.shared, e.far)]))
+                    {
+                        gap = Some(ring.len());
+                        continue;
+                    }
                     ring.push(segment(&mut edges, last, next_first));
                 }
             }
+            if let Some(gap) = gap {
+                // The patch supplies the missing path from the last hit
+                // back to the first. Keep all other cap edges in order.
+                ring.rotate_left(gap);
+                open_cap = Some(ring);
+                continue;
+            }
             walked.push(ring);
+        }
+        if common.as_ref().is_some_and(|c| c.face == fi) {
+            if open_cap.is_none() || !walked.is_empty() {
+                return Ok(None);
+            }
+            continue;
         }
         let ring = walked.remove(0);
         let holes = walked;
@@ -1354,12 +1440,21 @@ pub(crate) fn assemble(
                 .unwrap_or_else(|| vec![arcs[&(*edge, w)].0])
         };
         let mut ring = Vec::with_capacity(5);
-        ring.push(segment(&mut edges, corner(0, b), corner(0, a)));
+        let lost_contact = |k: usize| {
+            common
+                .as_ref()
+                .is_some_and(|c| c.shared == seat.faces[k] && c.end(*edge).is_some())
+        };
+        if !lost_contact(0) {
+            ring.push(segment(&mut edges, corner(0, b), corner(0, a)));
+        }
         let Some(end_a) = walk_path(&edges, &path(a), corner(0, a), corner(1, a)) else {
             return Ok(None);
         };
         ring.extend(end_a);
-        ring.push(segment(&mut edges, corner(1, a), corner(1, b)));
+        if !lost_contact(1) {
+            ring.push(segment(&mut edges, corner(1, a), corner(1, b)));
+        }
         let Some(end_b) = walk_path(&edges, &path(b), corner(1, b), corner(0, b)) else {
             return Ok(None);
         };
@@ -1371,6 +1466,18 @@ pub(crate) fn assemble(
         // stations between them.
         // A ridge's strip stands level at its cap's ball.
         let level_at = |w: Id| -> [f64; 2] {
+            if let Some(c) = &common
+                && let Some(end) = c.end(*edge)
+            {
+                return seat.faces.map(|f| {
+                    let p = if f == c.shared {
+                        end.hit
+                    } else {
+                        corners[&(f, w)]
+                    };
+                    (p - section.crease(0.0)).dot(seat.along)
+                });
+            }
             if let Some(&(_, s)) = step_points.get(&(w, *edge)) {
                 return [s, s];
             }
@@ -1668,8 +1775,9 @@ pub(crate) fn assemble(
             }
         })
         .collect();
-    let built = build_faces(model, &points, &edges, &sheet, tol)?;
-    let mut built: Vec<_> = built
+    let sheet = build_sheet(model, &points, &edges, &sheet, tol)?;
+    let mut built: Vec<_> = sheet
+        .faces
         .into_iter()
         .zip(&faces)
         .map(|(f, (_, out))| if *out { f } else { f.reversed() })
@@ -1858,8 +1966,13 @@ pub(crate) fn assemble(
         ) else {
             return Ok(None);
         };
+        let clip = common.as_ref().filter(|c| c.vertex == v);
+        let start = strip_corner
+            .get(&(corner.rounds[0], corner.shared, v))
+            .copied()
+            .unwrap_or(c_shared);
         let mut ring = vec![
-            side_of(arcs[&(corner.rounds[0], v)].0, c_shared, arc_a, arc_a),
+            side_of(arcs[&(corner.rounds[0], v)].0, start, arc_a, arc_a),
             side_of(
                 segments[&(c_a.min(middle), c_a.max(middle))],
                 c_a,
@@ -1898,7 +2011,7 @@ pub(crate) fn assemble(
                 return Ok(None);
             };
             let (curve, range) = match edges[e].curve.clone() {
-                Some(c) => c,
+                Some((curve, range)) => (curve, if clip.is_some() { (0.0, 1.0) } else { range }),
                 None => {
                     let line = ogeom_geom::LineCurve::segment(points[a], points[b], tol)?;
                     let range = ogeom_geom::Curve3d::domain(&line);
@@ -1917,7 +2030,53 @@ pub(crate) fn assemble(
                 pieces: Vec::new(),
             });
         }
-        let patch = crate::round::transfinite::corner_patch(model, &sides, tol)?;
+        let patch = if let Some(c) = clip {
+            let face = &planar.faces[c.face];
+            let Some(plane) = face.plane else {
+                return Ok(None);
+            };
+            let mut cap = crate::round::transfinite::Cap {
+                at: planar.points[&c.ends[0].far],
+                normal: face.normal,
+                vertex: planar.points[&v],
+                wedge: [
+                    -planar.faces[corner.other].normal,
+                    planar.faces[corner.carrier].normal,
+                ],
+                out,
+                trace: Vec::with_capacity(2),
+            };
+            let patch = crate::round::transfinite::capped_patch(model, &sides, &mut cap, tol)?;
+            let Some(path) = open_cap.take() else {
+                return Ok(None);
+            };
+            let mut rim: Vec<_> = path
+                .into_iter()
+                .map(|(e, forward)| {
+                    if forward {
+                        sheet.edges[e].clone()
+                    } else {
+                        sheet.edges[e].reversed()
+                    }
+                })
+                .collect();
+            rim.extend(cap.trace);
+            let reverse = plane.normal().vector().dot(face.normal) < 0.0;
+            if reverse {
+                rim.reverse();
+                for e in &mut rim {
+                    *e = e.reversed();
+                }
+            }
+            let surface = ogeom_geom::PlaneSurface::new(plane).into();
+            let end = crate::support::face_from_edges(model, surface, &rim, tol)?;
+            face_at[c.face] = Some(built.len());
+            built.push(if reverse { end.reversed() } else { end });
+            origins.push(Ok(c.face));
+            patch
+        } else {
+            crate::round::transfinite::corner_patch(model, &sides, tol)?
+        };
         if !(patch.gap <= fit && patch.angle <= fit) {
             let beside = if corner.sharp_convex {
                 "a signed corner's patch"
@@ -2040,35 +2199,74 @@ pub(crate) fn assemble(
         if sections.contains_key(&seat.edge) {
             continue;
         }
+        if common.as_ref().is_some_and(|c| c.base == seat.edge) {
+            history.delete(&planar.shapes[&seat.edge]);
+            continue;
+        }
         let (p, q) = (planar.points[&seat.ends.0], planar.points[&seat.ends.1]);
-        let on_line = |x: Point| {
+        // At the concave end the cap edge grows past its old endpoint.
+        // Require overlap on the same line, not just collinearity.
+        let extended = common.as_ref().is_some_and(|c| {
+            seat.faces.contains(&c.face)
+                && c.ends
+                    .iter()
+                    .any(|e| seat.ends.0 == e.far || seat.ends.1 == e.far)
+        });
+        let follows = |x: Point, y: Point| {
             let d = q - p;
-            let t = ((x - p).dot(d) / d.dot(d)).clamp(0.0, 1.0);
-            (p + d * t).distance(x) <= reach
+            let parameter = |a: Point| (a - p).dot(d) / d.dot(d);
+            let (a, b) = (parameter(x), parameter(y));
+            if extended && (a.max(b) <= 0.0 || a.min(b) >= 1.0) {
+                return false;
+            }
+            let at = |t: f64| p + d * if extended { t } else { t.clamp(0.0, 1.0) };
+            at(a).distance(x) <= reach && at(b).distance(y) <= reach
         };
-        for e in explore_unique(model, &built[seat.faces[0]], ShapeType::Edge)? {
+        // The carrier retains both pieces of the sharp edge, one beside
+        // the patch and one beside the surviving outer face.
+        let carrier = common
+            .as_ref()
+            .and_then(|c| signed.get(&c.vertex))
+            .filter(|s| s.sharp == seat.edge)
+            .map(|s| s.carrier);
+        let Some(index) = carrier
+            .and_then(|f| face_at[f])
+            .or_else(|| seat.faces.iter().find_map(|f| face_at[*f]))
+        else {
+            continue;
+        };
+        for e in explore_unique(model, &built[index], ShapeType::Edge)? {
             let Some((a, b)) = ogeom_algo::edge_vertices(model, &e)? else {
                 continue;
             };
             if let (Some(x), Some(y)) = (at_point(&a), at_point(&b))
-                && on_line(x)
-                && on_line(y)
+                && follows(x, y)
                 && x.distance(y) > reach
             {
                 history.modify(&planar.shapes[&seat.edge], e.oriented(Orientation::Forward));
-                break;
+                if carrier.is_none() {
+                    break;
+                }
             }
         }
     }
-    for &v in &vertices {
-        if method[&v] != RoundVertex::Sharp {
-            continue;
+    if let Some(c) = &common {
+        for end in &c.ends {
+            history.delete(&planar.shapes[&end.far]);
         }
-        let point = planar.points[&v];
-        let Some(round) = faces_round(&planar.faces, v) else {
+    }
+    for &v in &vertices {
+        // A signed patch keeps the sharp vertex on its carrier, even
+        // when the triangular face that met it has disappeared.
+        let first = if let Some(corner) = signed.get(&v) {
+            face_at[corner.carrier]
+        } else if method[&v] == RoundVertex::Sharp {
+            faces_round(&planar.faces, v).and_then(|round| round.iter().find_map(|f| face_at[*f]))
+        } else {
             continue;
         };
-        let Some(first) = round.iter().find_map(|f| face_at[*f]) else {
+        let point = planar.points[&v];
+        let Some(first) = first else {
             continue;
         };
         if let Some(kept) = explore_unique(model, &built[first], ShapeType::Vertex)?

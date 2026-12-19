@@ -8,7 +8,7 @@
 
 use ogeom_core::{OgeomError, Tolerances};
 use ogeom_fillet::BlendRequest;
-use ogeom_geom::Curve3d as _;
+use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 
@@ -157,14 +157,18 @@ fn a_cut_off_seam_meeting_a_convex_round_is_refused_by_name() {
     );
 }
 
-/// The convex edge from the piercing vertex is shorter than the radius,
-/// the seam 0.538 long, not twice it: together their setbacks take a face
-/// at that vertex past the seam, its corners reversed along it. Each round
-/// alone is built; together the request is refused by name, naming the
-/// seam's length.
+/// The two rails on the triangular support cross beyond the common cap.
+/// The cap ends both strips and the patch, but not the pierced solid.
 #[test]
-fn a_corner_set_back_past_a_short_convex_edge_is_refused_by_name() {
+fn a_common_cap_cuts_the_signed_corner_when_the_shared_triangle_is_consumed() {
+    for shift in [Vector::ZERO, Vector::new(13.0, -21.0, 7.0)] {
+        check_common_cap(shift);
+    }
+}
+
+fn check_common_cap(shift: Vector) {
     let mut m = Model::new();
+    let moved = |[x, y, z]: [f64; 3]| [x + shift.x, y + shift.y, z + shift.z];
     let solid = fused(
         &mut m,
         [
@@ -208,40 +212,275 @@ fn a_corner_set_back_past_a_short_convex_edge_is_refused_by_name() {
                 ],
                 [-0.0, 0.624_140_455_066_835_7, 0.781_312_160_630_412_3],
             ),
-        ],
+        ]
+        .map(|(size, at, z, x)| (size, moved(at), z, x)),
     );
     let r = 0.316_314_979_448_644_84;
     let (seam, along) = edge_at(
         &m,
         &solid,
-        [
+        moved([
             -5.649_384_583_302_38,
             2.015_383_242_495_844,
             2.300_664_265_363_012,
-        ],
+        ]),
     );
     let (convex, ends) = edge_at(
         &m,
         &solid,
-        [
+        moved([
             -5.831_787_660_389_675,
             1.881_357_237_978_782_4,
             2.262_727_370_891_04,
-        ],
+        ]),
     );
     let length = ends[0].distance(ends[1]);
     assert!(length < r && along[0].distance(along[1]) < 2.0 * r);
     assert!(built(&m, &solid, &convex, r) && built(&m, &solid, &seam, r));
-    let why = refused(&m, &solid, &[&seam, &convex], r);
-    let seam_length = format!("{:.6}", along[0].distance(along[1]));
-    assert_eq!(seam_length, "0.538273");
-    assert!(
-        why.contains("a convex and a concave round of the request meet at")
-            && why.contains(&format!(
-                "the setbacks take a face there past its side of length {seam_length}:"
-            )),
-        "{why}"
-    );
+    let v = Point::new(-5.746469667181097, 1.773856515773481, 2.232298622614477) + shift;
+    let vertex = explore_unique(&m, &convex, ShapeType::Vertex)
+        .unwrap()
+        .into_iter()
+        .find(|p| {
+            m.node(p)
+                .unwrap()
+                .data()
+                .as_vertex()
+                .unwrap()
+                .point
+                .distance(v)
+                < T.confusion()
+        })
+        .unwrap();
+    let original = explore_unique(&m, &solid, ShapeType::Face).unwrap();
+    let supports = |e: &Shape| ogeom_topo::ancestors_of(&m, &solid, e, ShapeType::Face).unwrap();
+    let (a, b) = (supports(&convex), supports(&seam));
+    let shared = a.iter().find(|f| b.iter().any(|g| g.is_same(f))).unwrap();
+    let outer = a.iter().find(|f| !f.is_same(shared)).unwrap();
+    let carrier = b.iter().find(|f| !f.is_same(shared)).unwrap();
+    let normal = |f| ogeom_algo::face_normal(&m, f, T).unwrap().1;
+    let out = normal(shared) + normal(outer) + normal(carrier);
+    let axis = Vector::new(-0.606919322697953, 0.7647187077042423, 0.21645838820200924);
+    let cap = original
+        .iter()
+        .find(|f| {
+            (normal(f) - axis).magnitude() < T.angular()
+                && explore_unique(&m, f, ShapeType::Vertex)
+                    .unwrap()
+                    .iter()
+                    .any(|p| {
+                        m.node(p)
+                            .unwrap()
+                            .data()
+                            .as_vertex()
+                            .unwrap()
+                            .point
+                            .distance(v + axis * length)
+                            < T.confusion()
+                    })
+        })
+        .unwrap();
+    let between = |from: &Shape, to: &Shape| {
+        explore_unique(&m, from, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .find(|e| supports(e).iter().any(|f| f.is_same(to)))
+            .unwrap()
+    };
+    let base = between(shared, cap);
+    let sharp = between(outer, carrier);
+    let cap_rim = between(cap, carrier);
+    let local = |u, x, y| v + axis * u - normal(outer) * x - normal(shared) * y;
+    for order in [[&convex, &seam], [&seam, &convex]] {
+        let mut model = m.clone();
+        let made = BlendRequest::new()
+            .round(order.into_iter().cloned(), r)
+            .build(&mut model, &solid, T)
+            .unwrap();
+        let result = &made.shape;
+        let check = ogeom_algo::check(&model, result, T).unwrap();
+        assert!(check.is_valid(), "{:?}", check.problems);
+        assert!(made.history.is_deleted(shared));
+        assert!(made.history.is_deleted(&base));
+        for p in explore_unique(&m, &base, ShapeType::Vertex).unwrap() {
+            assert!(made.history.is_deleted(&p));
+        }
+        let [kept] = made.history.trace(&vertex) else {
+            panic!("lost the sharp vertex")
+        };
+        let [rim] = made.history.trace(&cap_rim) else {
+            panic!("lost the extended cap edge")
+        };
+        let [wall] = made.history.trace(carrier) else {
+            panic!("lost the carrier")
+        };
+        for (kind, image) in [(ShapeType::Vertex, kept), (ShapeType::Edge, rim)] {
+            assert!(
+                explore_unique(&model, wall, kind)
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.is_same(image))
+            );
+        }
+        let pieces = made.history.modified(&sharp);
+        let mut length_kept = 0.0;
+        for e in pieces {
+            let (line, (lo, hi)) = ogeom_algo::placed_edge_curve(&model, e, T)
+                .unwrap()
+                .unwrap();
+            let a = line.point_at(lo, T).unwrap();
+            let b = line.point_at(hi, T).unwrap();
+            length_kept += a.distance(b);
+            for p in [a, b] {
+                assert!((p - v).dot(normal(outer)).abs() < T.confusion());
+                assert!((p - v).dot(normal(carrier)).abs() < T.confusion());
+            }
+        }
+        // Intersection of the two outer planes, from the original vertex
+        // to the cap. The new split must neither shorten nor extend it.
+        assert!((length_kept - 0.552327724485).abs() < T.confusion());
+        for e in explore_unique(&model, result, ShapeType::Edge).unwrap() {
+            if !model.node(&e).unwrap().data().as_edge().unwrap().degenerate {
+                let uses = ogeom_topo::ancestors_of(&model, result, &e, ShapeType::Face).unwrap();
+                assert_eq!(uses.len(), 2, "open edge {e:?}");
+            }
+        }
+        use ogeom_algo::Containment::{In, Out};
+        // Above and below the cap, just outside the convex circle, in
+        // the concave fill, and in the carrier past the cutting plane.
+        for (p, expected) in [
+            (local(length - 0.005, 0.01, r + 0.02), In),
+            (local(length + 0.005, 0.01, r + 0.02), Out),
+            (local(length - 0.005, 0.001, 0.9 * r), Out),
+            (local(length - 0.005, 0.35, -0.015), In),
+            (local(length + 0.005, 0.35, -0.015), Out),
+            (local(length + 0.1, 0.1, 0.8), In),
+        ] {
+            assert_eq!(
+                ogeom_algo::classify_in_solid_exact(&model, result, p, T).unwrap(),
+                expected,
+                "{p:?}"
+            );
+        }
+        let area = |m, f| {
+            ogeom_algo::surface_properties(m, f, Default::default(), T)
+                .unwrap()
+                .mass
+        };
+        for f in &original {
+            if [shared, outer, carrier, cap].iter().any(|g| g.is_same(f)) {
+                continue;
+            }
+            let [kept] = made.history.trace(f) else {
+                panic!("lost {f:?}")
+            };
+            // Unchanged planar boundaries, up to roundoff in their areas.
+            assert!((area(&m, f) - area(&model, kept)).abs() < 1e-9);
+        }
+        let [end] = made.history.trace(cap) else {
+            panic!("missing cap")
+        };
+        // Green integral in the cap plane: carrier minus the cylinder
+        // arcs and the two monotone sector cuts, integrated per knot cell.
+        // Allow a confusion over the perimeter for curve fitting.
+        let cap_area = area(&model, end);
+        assert!(
+            (cap_area - 0.10102728078250).abs() < 2.0 * T.confusion(),
+            "{cap_area}"
+        );
+        // Divergence about the intersection of cap, carrier and outer:
+        // those planes have zero flux. Plane triples give the original
+        // union, analytic cylinders replace the triangle and independent
+        // tensor Gauss integration gives the clipped sectors' signed flux.
+        let volume = ogeom_algo::volume_properties(&model, result, Default::default(), T)
+            .unwrap()
+            .mass;
+        let flux = volume - 171.07997495247727;
+        // Allow a confusion over the six sides of a radius-sized cell
+        // for the seams' residual and numerical integration.
+        assert!(
+            (flux - 0.0040996736387).abs() < 6.0 * T.confusion() * r * r,
+            "{volume}"
+        );
+        let from = |e: &Shape, f: &Shape| made.history.generated(e).iter().any(|g| g.is_same(f));
+        let mut cuts = Vec::new();
+        let mut joins = [false; 2];
+        for f in explore_unique(&model, result, ShapeType::Face).unwrap() {
+            let id = model.node(&f).unwrap().data().as_face().unwrap().surface;
+            match model.geometry().surface(id).unwrap() {
+                SurfaceGeometry::Plane(_) => continue,
+                SurfaceGeometry::Cylinder(c) => {
+                    assert!(from(&convex, &f) ^ from(&seam, &f));
+                    assert!((c.cylinder().radius() - r).abs() < T.confusion());
+                    let host = if from(&convex, &f) { outer } else { carrier };
+                    assert!(
+                        ogeom_fillet::analyse_blend(&model, result, &f, 17, T)
+                            .unwrap()
+                            .iter()
+                            .any(|c| {
+                                made.history
+                                    .trace(host)
+                                    .iter()
+                                    .any(|g| g.is_same(&c.neighbour))
+                                    && c.gap < T.confusion()
+                                    && c.tangency_error < 1e-7
+                            })
+                    );
+                    continue;
+                }
+                SurfaceGeometry::BSpline(s) => {
+                    assert!(from(&vertex, &f));
+                    // A reversed layer by the sharp vertex can be thinner
+                    // than confusion, invisible in mass and edge checks.
+                    for i in 2..=5 {
+                        let d = 10.0_f64.powi(-i);
+                        for u in [d, 1.0 - d] {
+                            for t in [d / 4.0, d, 4.0 * d] {
+                                let (du, dv) = s.d1_at(u, t, T).unwrap();
+                                assert!(du.cross(dv).dot(out) > 0.0, "fold at ({u}, {t})");
+                            }
+                        }
+                    }
+                }
+                _ => panic!("unexpected surface"),
+            }
+            for c in ogeom_fillet::analyse_blend(&model, result, &f, 33, T).unwrap() {
+                if c.neighbour.is_same(end) {
+                    let (arc, (lo, hi)) = ogeom_algo::placed_edge_curve(&model, &c.edge, T)
+                        .unwrap()
+                        .unwrap();
+                    for i in 0..=32 {
+                        let p = arc
+                            .point_at(lo + (hi - lo) * f64::from(i) / 32.0, T)
+                            .unwrap();
+                        assert!(((p - v).dot(axis) - length).abs() < T.confusion());
+                        if i == 0 || i == 32 {
+                            cuts.push(p);
+                        }
+                    }
+                }
+                let bands = [&convex, &seam].map(|e| from(e, &c.neighbour));
+                if from(&vertex, &c.neighbour) || bands.contains(&true) {
+                    // The same fit and angular budget as the signed corner.
+                    assert!(c.gap < 2e-4 && c.tangency_error < 2e-4, "{c:?}");
+                }
+                for i in 0..2 {
+                    joins[i] |= bands[i];
+                }
+            }
+        }
+        assert_eq!(joins, [true; 2]);
+        // Roots of the two analytic skew sections with u = length.
+        for (x, y) in [
+            (0.063339355112, 0.126424222130),
+            (0.250313141966, -0.011840871529),
+        ] {
+            assert!(
+                cuts.iter()
+                    .any(|p| p.distance(local(length, x, y)) < T.confusion())
+            );
+        }
+    }
 }
 
 /// An edge 0.09 long, refused alone because its setback crosses a face
