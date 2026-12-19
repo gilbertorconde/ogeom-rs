@@ -453,6 +453,64 @@ fn two_equal_sections_round_an_arc_are_the_plain_pipe() {
     assert!((v - want).abs() < want * 5e-3, "{v} against {want}");
 }
 
+/// The same 3 by 4 rectangle carried five along Y, whether three sides
+/// occupy most of the parameter range or only its first three percent.
+/// Lifting one corner off the plane makes a planar cap impossible.
+#[test]
+fn a_fixed_pipe_reads_the_whole_spline_section() {
+    use ogeom::geom::BSplineCurve;
+    use ogeom::math::KnotVector;
+
+    for step in [0.01, 0.2] {
+        for lift in [0.0, 1.0] {
+            let mut model = Model::new();
+            let knots =
+                KnotVector::new(vec![0.0, 0.0, step, 2.0 * step, 3.0 * step, 1.0, 1.0], 1).unwrap();
+            let poles = vec![
+                Point::ORIGIN,
+                Point::new(3.0, lift, 0.0),
+                Point::new(3.0, 0.0, 4.0),
+                Point::new(0.0, 0.0, 4.0),
+                Point::ORIGIN,
+            ];
+            let spline = BSplineCurve::new(knots, poles, T).unwrap();
+            let edge = make_edge(&mut model, spline.into(), (0.0, 1.0), T)
+                .unwrap()
+                .shape;
+            let profile = make_wire(&mut model, &[edge], T).unwrap().shape;
+            let spine = make_polygon(
+                &mut model,
+                &[Point::ORIGIN, Point::new(0.0, 5.0, 0.0)],
+                false,
+                T,
+            )
+            .unwrap()
+            .shape;
+            // The fixed law sweeps exactly, without a skin fit.
+            let result = make_pipe_shell_with(
+                &mut model,
+                &profile,
+                &spine,
+                &PipeLaw::Fixed,
+                PipeCorners::Mitre,
+                1e-3,
+                T,
+            );
+            if lift != 0.0 {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("planar"), "{err}");
+                continue;
+            }
+            let pipe = result.unwrap().shape;
+            let diagnosis = ogeom::algo::check(&model, &pipe, T).unwrap();
+            assert!(diagnosis.is_valid(), "{diagnosis}");
+            // Flat walls and caps: only summation roundoff.
+            let v = volume(&model, &pipe);
+            assert!((v - 60.0).abs() < 1e-9, "step {step}: {v}");
+        }
+    }
+}
+
 /// A square carried along a quarter circle without turning: every level
 /// cut is the band a 2-long segment sweeps along the arc, so the solid is
 /// 2 x 20 x 2, and the section at the end still stands square to Y, where
