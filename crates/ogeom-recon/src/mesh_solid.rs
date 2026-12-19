@@ -744,7 +744,7 @@ fn find_in(
         ..Triangulation::new()
     };
     let crossing = if all_closed && !options.recognize {
-        ogeom_mesh::self_intersections(&cleaned)?.first().copied()
+        ogeom_mesh::boolean::self_intersection_witness(&cleaned)?
     } else {
         None
     };
