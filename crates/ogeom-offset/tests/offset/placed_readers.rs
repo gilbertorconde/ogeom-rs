@@ -389,6 +389,51 @@ fn model_edges(model: &Model, wire: &Shape) -> Vec<Shape> {
 }
 
 #[test]
+fn a_skinned_loft_closes_on_the_placed_apex() {
+    let mut model = Model::new();
+    let ring = |model: &mut Model, radius, z| {
+        let circle = Piece::Arc(
+            Point::new(0.0, 0.0, z),
+            radius,
+            (0.0, core::f64::consts::TAU),
+        );
+        drawn(model, &[circle], Transform::IDENTITY, false)
+    };
+    let tip = Point::new(1.0, -1.0, 10.0);
+    let mut sections = [
+        ring(&mut model, 4.0, 0.0),
+        ring(&mut model, 3.0, 4.0),
+        ogeom_algo::make_vertex(&mut model, tip).shape,
+    ];
+    let baked = ogeom_offset::make_loft_skinned(&mut model, &sections, 1e-3, T).unwrap();
+    let local = Point::new(0.0, 0.0, 8.0);
+    let at = location(&mut model, Transform::translation(tip - local));
+    sections[2] = ogeom_algo::make_vertex(&mut model, local).shape.moved(&at);
+    let placed = ogeom_offset::make_loft_skinned(&mut model, &sections, 1e-3, T).unwrap();
+
+    let vertices = ogeom_topo::explore_unique(&model, &placed.shape, ShapeType::Vertex).unwrap();
+    assert!(vertices.iter().any(|v| {
+        let p = model.node(v).unwrap().data().as_vertex().unwrap().point;
+        v.transform(model.datums()).unwrap().apply(p).distance(tip) <= T.confusion()
+    }));
+    assert!(
+        placed
+            .history
+            .generated(&sections[2])
+            .contains(&placed.shape)
+    );
+    let properties = |shape: &Shape| {
+        assert!(ogeom_algo::check(&model, shape, T).unwrap().is_valid());
+        ogeom_algo::volume_properties(&model, shape, ogeom_mesh::Deflection::default(), T).unwrap()
+    };
+    // Identical skin inputs in space: only rounding separates the volumes,
+    // and the centres must coincide within the model's point tolerance.
+    let (got, want) = (properties(&placed.shape), properties(&baked.shape));
+    assert!((got.mass - want.mass).abs() <= 1e-9 * want.mass);
+    assert!(got.centre.distance(want.centre) <= T.confusion());
+}
+
+#[test]
 fn a_prism_of_a_mirrored_profile_holds_its_volume() {
     // A 2 by 2 square mirrored in a skew plane, swept 3 along its normal:
     // 12, whichever way the mirror turns its faces.
