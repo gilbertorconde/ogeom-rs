@@ -1229,7 +1229,15 @@ fn interpolated(across: &dyn Data, tol: Tolerances) -> OgeomResult<BSplineSurfac
 
 /// [`interpolated`] on a net of `net` by `net` points.
 fn interpolated_on(across: &dyn Data, net: usize, tol: Tolerances) -> OgeomResult<BSplineSurface> {
-    let params = net_parameters_of(net);
+    interpolated_at(across, &net_parameters_of(net), tol)
+}
+
+fn interpolated_at(
+    across: &dyn Data,
+    params: &[f64],
+    tol: Tolerances,
+) -> OgeomResult<BSplineSurface> {
+    let net = params.len();
     let mut knots = vec![0.0; 4];
     knots.extend_from_slice(&params[1..net - 1]);
     knots.extend_from_slice(&[1.0; 4]);
@@ -1269,7 +1277,7 @@ fn interpolated_on(across: &dyn Data, net: usize, tol: Tolerances) -> OgeomResul
     // `u = 1` at its ends.
     let mut along_u: Vec<Vec<Point>> = Vec::with_capacity(count);
     let mut rows_u: Vec<Vec<Point>> = Vec::with_capacity(net);
-    for &v in &params {
+    for &v in params {
         let points = params
             .iter()
             .map(|&u| across.point(u, v))
@@ -1420,6 +1428,17 @@ fn sector_patch(
             .clamp(0.0, 1.0)
             .asin()
     };
+    // At a sector's pole the cross derivative vanishes. With double
+    // cosine spacing the first span is O(h⁴), so the first two poles
+    // across a spoke differ by only O(h⁵) one sample from the centre.
+    // Rounding their world coordinates can then turn the normal. The
+    // quintic with zero slope and curvature at both ends clusters as
+    // O(h³), still resolving the different twists at the outer corners.
+    let params: [f64; SECTOR_NET] = std::array::from_fn(|i| {
+        #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
+        let t = i as f64 / (SECTOR_NET - 1) as f64;
+        t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+    });
     let mut surfaces = Vec::with_capacity(n);
     for k in 0..n {
         let sector = Sector {
@@ -1428,7 +1447,7 @@ fn sector_patch(
             centre,
             tol,
         };
-        let surface = interpolated_on(&sector, SECTOR_NET, tol)?;
+        let surface = interpolated_at(&sector, &params, tol)?;
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
         let ribbon = &exact.ribbons[k];

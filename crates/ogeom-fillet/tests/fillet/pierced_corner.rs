@@ -70,6 +70,12 @@ fn built(m: &Model, solid: &Shape, edge: &Shape, r: f64) -> bool {
 /// corner with the convex round.
 #[test]
 fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
+    check_square_end(Vector::ZERO);
+    check_square_end(Vector::new(20.0, -32.0, 6.0));
+}
+
+fn check_square_end(shift: Vector) {
+    let moved = |[x, y, z]: [f64; 3]| [x + shift.x, y + shift.y, z + shift.z];
     let mut m = Model::new();
     let solid = fused(
         &mut m,
@@ -118,26 +124,27 @@ fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
                     -0.608_403_412_174_573,
                 ],
             ),
-        ],
+        ]
+        .map(|(size, at, z, x)| (size, moved(at), z, x)),
     );
     let r = 0.270_251_577_691_301_3;
     let (convex, a) = edge_at(
         &m,
         &solid,
-        [
+        moved([
             -2.446_919_830_072_775_2,
             4.459_205_355_267_848,
             -2.037_019_704_188_529,
-        ],
+        ]),
     );
     let (seam, b) = edge_at(
         &m,
         &solid,
-        [
+        moved([
             -1.191_853_846_530_219_3,
             2.895_275_452_176_504_5,
             -2.348_203_195_334_715_8,
-        ],
+        ]),
     );
     let v = a
         .into_iter()
@@ -319,6 +326,10 @@ fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
         for patch in faces.iter().filter(|f| generated(&vertex, f)) {
             assert!(matches!(surface(patch), SurfaceGeometry::BSpline(_)));
             for c in ogeom_fillet::analyse_blend(&m, result, patch, 17, T).unwrap() {
+                if generated(&vertex, &c.neighbour) {
+                    // Each shared spoke must meet the bands' G1 target.
+                    assert!(c.tangency_error < 2e-4 && c.gap < 2e-4, "{c:?}");
+                }
                 for (i, edge) in [&convex, &seam].iter().enumerate() {
                     if generated(edge, &c.neighbour) {
                         // Same G1 fit budget as the other signed corners.
