@@ -291,10 +291,12 @@ fn leg_solid(
         end: Shape,
         edge: Shape,
     }
-    let mut rails: FastMap<TShapeId, Rail> = FastMap::default();
+    // Adjacent edges share a rail, but two placements of the same hole do not.
+    let mut rails: FastMap<(TShapeId, &Location), Rail> = FastMap::default();
     for edge in section.iter().flatten() {
         for vertex in [&edge.ends.0, &edge.ends.1] {
-            if rails.contains_key(&vertex.node()) {
+            let key = (vertex.node(), vertex.location());
+            if rails.contains_key(&key) {
                 continue;
             }
             let Some(data) = model.node(vertex).and_then(|n| n.data().as_vertex()) else {
@@ -311,7 +313,7 @@ fn leg_solid(
             };
             let edge =
                 make_edge_between(model, Curve::from(path), spine_range, low, high, tol)?.shape;
-            rails.insert(vertex.node(), Rail { start, end, edge });
+            rails.insert(key, Rail { start, end, edge });
         }
     }
 
@@ -323,8 +325,8 @@ fn leg_solid(
         let (mut starts, mut ends) = (Vec::new(), Vec::new());
         for edge in ring {
             let range = edge.spline.domain();
-            let rail_a = &rails[&edge.ends.0.node()];
-            let rail_b = &rails[&edge.ends.1.node()];
+            let rail_a = &rails[&(edge.ends.0.node(), edge.ends.0.location())];
+            let rail_b = &rails[&(edge.ends.1.node(), edge.ends.1.location())];
             let at_start = make_edge_between(
                 model,
                 Curve::from(moved(&edge.spline, to_start, tol)?),

@@ -1241,6 +1241,80 @@ fn a_fixed_frame_pipe_traces_each_wall_to_its_edge() {
 }
 
 #[test]
+fn a_fixed_frame_pipe_keeps_the_walls_of_each_hole_placement() {
+    let mut model = Model::new();
+    let x = Direction::X.vector();
+    let y = Direction::Y.vector();
+    let outer = ogeom_algo::make_polygon(
+        &mut model,
+        &square_corners(Point::ORIGIN, x, y, 4.0),
+        true,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let hole = ogeom_algo::make_polygon(
+        &mut model,
+        &square_corners(Point::ORIGIN, y, x, 0.5),
+        true,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let [left, right] = [-2.0, 2.0].map(|dx| model.placed(&hole, Transform::translation(x * dx)));
+    let base = Plane::through(Point::ORIGIN, Direction::Z);
+    let profile = ogeom_algo::make_face(
+        &mut model,
+        PlaneSurface::new(base).into(),
+        &[outer, left, right],
+        T,
+    )
+    .unwrap()
+    .shape;
+    ogeom_algo::trimmed_or_fitted_where_bare(&mut model, &profile, T).unwrap();
+    let input = ogeom_algo::check(&model, &profile, T).unwrap();
+    assert!(input.is_valid(), "{input}");
+
+    let z = Direction::Z.vector();
+    let spine = path(&mut model, &[Point::ORIGIN, Point::ORIGIN + z * 5.0]);
+    let pipe = ogeom_offset::make_pipe_shell_with(
+        &mut model,
+        &profile,
+        &spine,
+        &ogeom_offset::PipeLaw::Fixed,
+        ogeom_offset::PipeCorners::Mitre,
+        1e-3,
+        T,
+    )
+    .unwrap();
+    let diagnosis = ogeom_algo::check(&model, &pipe.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    // An 8 by 8 plate less two unit holes, all planar to roundoff.
+    let volume =
+        ogeom_algo::volume_properties(&model, &pipe.shape, ogeom_mesh::Deflection::default(), T)
+            .unwrap()
+            .mass;
+    assert!((volume - 62.0 * 5.0).abs() < 1e-10, "{volume}");
+    // Each placed edge must generate its own wall at the modelling tolerance.
+    check_sweep(
+        &model,
+        &pipe.shape,
+        &pipe.history,
+        &profile,
+        Some(&[&spine]),
+        &[leg(
+            Transform::IDENTITY,
+            Point::ORIGIN,
+            Point::ORIGIN,
+            z,
+            (0.0, 5.0),
+        )],
+        T.confusion(),
+        &[(roles::SWEEP_BOTTOM, &profile, Some(base))],
+    );
+}
+
+#[test]
 fn a_frenet_pipe_down_a_helix_traces_each_skinned_wall() {
     // A unit square square to a helix of radius ten and pitch five, held
     // in the helix's Frenet frame (its normal pointing at the axis) for
