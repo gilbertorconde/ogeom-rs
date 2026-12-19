@@ -1146,6 +1146,11 @@ struct Across<'a> {
 /// its derivatives across the square's four sides.
 trait Data {
     fn point(&self, u: f64, v: f64) -> OgeomResult<Point>;
+    /// A collapsed row must have identical controls, including the last
+    /// bit. Otherwise tiny spans at the pole can acquire a false tangent.
+    fn poles(&self) -> [Option<Point>; 2] {
+        [None; 2]
+    }
     fn dv_bottom(&self, u: f64) -> OgeomResult<Vector>;
     fn dv_top(&self, u: f64) -> OgeomResult<Vector>;
     fn du_left(&self, v: f64) -> OgeomResult<Vector>;
@@ -1229,7 +1234,15 @@ fn interpolated(across: &dyn Data, tol: Tolerances) -> OgeomResult<BSplineSurfac
 
 /// [`interpolated`] on a net of `net` by `net` points.
 fn interpolated_on(across: &dyn Data, net: usize, tol: Tolerances) -> OgeomResult<BSplineSurface> {
-    let params = net_parameters_of(net);
+    interpolated_at(across, &net_parameters_of(net), tol)
+}
+
+fn interpolated_at(
+    across: &dyn Data,
+    params: &[f64],
+    tol: Tolerances,
+) -> OgeomResult<BSplineSurface> {
+    let net = params.len();
     let mut knots = vec![0.0; 4];
     knots.extend_from_slice(&params[1..net - 1]);
     knots.extend_from_slice(&[1.0; 4]);
@@ -1269,7 +1282,7 @@ fn interpolated_on(across: &dyn Data, net: usize, tol: Tolerances) -> OgeomResul
     // `u = 1` at its ends.
     let mut along_u: Vec<Vec<Point>> = Vec::with_capacity(count);
     let mut rows_u: Vec<Vec<Point>> = Vec::with_capacity(net);
-    for &v in &params {
+    for &v in params {
         let points = params
             .iter()
             .map(|&u| across.point(u, v))
@@ -1297,11 +1310,17 @@ fn interpolated_on(across: &dyn Data, net: usize, tol: Tolerances) -> OgeomResul
     along_u.extend(rows_u);
     // Then along `v` for each control column.
     let mut control = vec![Point::ORIGIN; count * count];
+    let poles = across.poles();
     for i in 0..count {
         let column: Vec<Point> = along_u.iter().map(|row| row[i]).collect();
         let solved = line(column, bottom[i].to_vector(), top[i].to_vector());
         for (j, p) in solved.into_iter().enumerate() {
             control[i * count + j] = p;
+        }
+        for (j, pole) in [0, count - 1].into_iter().zip(poles) {
+            if let Some(p) = pole {
+                control[i * count + j] = p;
+            }
         }
     }
     BSplineSurface::new(
@@ -1333,10 +1352,21 @@ struct Sector<'a> {
     /// The exact patch's derivatives at the centre along the polygon's `x`
     /// and `y`.
     centre: (Vector, Vector),
+    poles: [Option<Point>; 2],
+    lift: [Vector; 2],
     tol: Tolerances,
 }
 
 impl Sector<'_> {
+    // The transverse speed dies quadratically at the fan. A cubic fit
+    // can reverse it within the first few spans. Lift the two spokes by
+    // one knot interval of the inward rate, shared with their neighbours.
+    // The cubic in v vanishes on the side and twice at the centre.
+    fn inward(&self, u: f64) -> Vector {
+        let t = u * u * (3.0 - 2.0 * u);
+        self.lift[0] * (1.0 - t) + self.lift[1] * t
+    }
+
     /// The point of the polygon at `(u, v)`. On a side of the square, a
     /// corner's share is nought exactly, so neighbours read one line alike.
     fn at(&self, u: f64, v: f64) -> Point2 {
@@ -1370,12 +1400,17 @@ impl Sector<'_> {
 }
 
 impl Data for Sector<'_> {
+    fn poles(&self) -> [Option<Point>; 2] {
+        self.poles
+    }
+
     fn point(&self, u: f64, v: f64) -> OgeomResult<Point> {
-        self.exact.point_polygon(self.at(u, v), self.tol)
+        let p = self.exact.point_polygon(self.at(u, v), self.tol)?;
+        Ok(p + self.inward(u) * (v * (1.0 - v) * (1.0 - v)))
     }
 
     fn dv_bottom(&self, u: f64) -> OgeomResult<Vector> {
-        self.rate((u, 0.0), false, 1.0)
+        Ok(self.rate((u, 0.0), false, 1.0)? + self.inward(u))
     }
 
     fn dv_top(&self, u: f64) -> OgeomResult<Vector> {
@@ -1420,15 +1455,43 @@ fn sector_patch(
             .clamp(0.0, 1.0)
             .asin()
     };
+    // At a sector's pole the cross derivative vanishes. With double
+    // cosine spacing the first span is O(h⁴), so the first two poles
+    // across a spoke differ by only O(h⁵) one sample from the centre.
+    // Rounding their world coordinates can then turn the normal. The
+    // quintic with zero slope and curvature at both ends clusters as
+    // O(h³), still resolving the different twists at the outer corners.
+    let params: [f64; SECTOR_NET] = std::array::from_fn(|i| {
+        #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
+        let t = i as f64 / (SECTOR_NET - 1) as f64;
+        t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+    });
     let mut surfaces = Vec::with_capacity(n);
+    let pole = at(0.0, 0.0)?;
+    // Only a fan between straight sides has two fixed tangent planes.
+    // A lift across a curved side would leave its turning tangent plane.
+    let line_fan = |i: usize| {
+        let fan = exact.ribbons[i].fan?;
+        [i + n - 1, i + 1]
+            .iter()
+            .all(|j| matches!(exact.ribbons[j % n].side.curve, Curve::Line(_)))
+            .then_some(fan)
+    };
+    let spoke = |i: usize| match (line_fan(i), line_fan((i + n - 1) % n)) {
+        (Some(fan), _) => fan.v[0] * params[1],
+        (_, Some(fan)) => -fan.v[1] * params[1],
+        _ => Vector::ZERO,
+    };
     for k in 0..n {
         let sector = Sector {
             exact,
             corners: [corners[k], corners[(k + 1) % n]],
             centre,
+            poles: [exact.ribbons[k].fan.map(|f| f.at), Some(pole)],
+            lift: [spoke(k), spoke((k + 1) % n)],
             tol,
         };
-        let surface = interpolated_on(&sector, SECTOR_NET, tol)?;
+        let surface = interpolated_at(&sector, &params, tol)?;
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
         let ribbon = &exact.ribbons[k];
@@ -1462,7 +1525,7 @@ fn sector_patch(
                 #[expect(clippy::cast_precision_loss, reason = "a net of thirty-three")]
                 let (u, v) = ((i as f64 + 0.5) * step, (j as f64 + 0.5) * step);
                 let p = surface.point_at(u, v, tol)?;
-                off = off.max(p.distance(sector.point(u, v)?));
+                off = off.max(p.distance(exact.point_polygon(sector.at(u, v), tol)?));
             }
         }
         surfaces.push(surface);
