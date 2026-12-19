@@ -13,8 +13,7 @@ use ogeom_core::{FastMap, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{BSpline2d, BSplineCurve, BSplineSurface, Curve, Surface, SurfaceGeometry};
 use ogeom_math::{ControlGrid, KnotVector, Point, Point2, Vector, Weighted};
 use ogeom_topo::{
-    EdgeData, EdgeRepr, Location, Model, NodeData, Orientation, Shape, ShapeType, SurfaceId,
-    explore_unique,
+    EdgeRepr, Location, Model, NodeData, Orientation, Shape, ShapeType, SurfaceId, explore_unique,
 };
 
 #[derive(Clone, Copy)]
@@ -307,7 +306,8 @@ fn cut_clear(p: &Planar, e: End, spine: Id, eps: f64) -> bool {
     )
 }
 
-fn plan(p: &Planar, spine: Id, near: End, far: End, eps: f64) -> Option<Plan> {
+fn plan(p: &Planar, spine: Id, near: End, far: End, tol: Tolerances) -> Option<Plan> {
+    let eps = tol.confusion();
     let End { v, s, u, h, r, .. } = near;
     let w = far.axis;
     let tip = p.points[&far.tip];
@@ -367,7 +367,7 @@ fn plan(p: &Planar, spine: Id, near: End, far: End, eps: f64) -> Option<Plan> {
             far.sharp.edge,
             far.feet[0].edge,
         ],
-        eps,
+        crate::marched::band_fit_target(tol),
     ) {
         return None;
     }
@@ -404,16 +404,31 @@ fn read(p: &Planar, edges: &[Shape], r: f64, tol: Tolerances) -> Option<Plan> {
             return None;
         }
     }
-    let eps = tol.confusion();
-    if !cut_clear(p, a, spine.edge, eps) || !cut_clear(p, b, spine.edge, eps) {
+    // Keep unrelated boundaries clear by at least the full fit allowance
+    // used to certify the Kato sectors, not just the edge tolerance.
+    let fit = crate::marched::band_fit_target(tol);
+    if !cut_clear(p, a, spine.edge, fit) || !cut_clear(p, b, spine.edge, fit) {
         return None;
     }
     match (
-        plan(p, spine.edge, a, b, eps),
-        plan(p, spine.edge, b, a, eps),
+        plan(p, spine.edge, a, b, tol),
+        plan(p, spine.edge, b, a, tol),
     ) {
         (Some(one), None) | (None, Some(one)) => Some(one),
         _ => None,
+    }
+}
+
+impl Plan {
+    fn wall(&self) -> crate::round::transfinite::Wall {
+        crate::round::transfinite::Wall {
+            origin: self.near.v,
+            carrier: self.near.h,
+            normal: self.far.axis,
+            distance: self.far.axis.dot(self.d - self.near.v),
+            dual: self.near.offset(0., 0., 1.),
+            radius: self.near.r,
+        }
     }
 }
 
@@ -448,7 +463,7 @@ pub(crate) fn rounds(
         ogeom_bail!(Construction, "the signed round leaves an open shell");
     }
     let shape = m.add_solid(&[shell])?;
-    guards::solid_fits_over(m, &shape, Some(&underside), tol)?;
+    guards::solid_fits_over(m, &shape, Some((&underside, plan.wall())), tol)?;
     if guards::touches_itself(m, &shape, tol)?
         || !a::check_self_intersection(m, &shape, tol)?.is_empty()
         || !a::inside_out_faces(m, &shape, tol)?.is_empty()

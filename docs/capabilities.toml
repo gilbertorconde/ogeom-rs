@@ -2253,13 +2253,12 @@ is refused by name as before. With both hold switches off and trim through \
 on, a straight concave round between planes can meet a square convex round \
 of the same radius on a different support at each end. Where one contact \
 runs over the opposite end wall and no edge seat reaches the retained \
-face, the two signed corners close on rational patches. A reversed \
-triangle under the overhang closes the fill. This requires square outer \
-ends, clear finite seats and positive thickness over the triangle. This \
-is a different surface from the supported transfinite (Kato) corner. \
-As the overhang shrinks to zero and the supported construction takes \
-over, the shape can change discontinuously at **both** ends, including \
-the end away from the overhang. A straight edge between a plane and a drum \
+face, the signed corners close with the usual transfinite patches. On \
+the split straight side the fit holds the line and its tangent in the \
+carrier plane, lifting interior controls only where a span can reach \
+the wall. A reversed triangle under the overhang closes the fill. This \
+requires square outer ends, clear finite seats and positive thickness \
+over the triangle. A straight edge between a plane and a drum \
 along it whose two ends run out of the solid is built by its band carried \
 on past both ends, the faces it meets there trimming it, leaning end faces \
 included; where the ball's contact falls in an opening of its face (a \

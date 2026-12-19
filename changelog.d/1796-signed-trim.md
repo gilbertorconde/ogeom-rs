@@ -3,6 +3,5 @@
   meet two square-ended convex rounds of the same radius on opposite
   supports. Where one contact runs off its face across the opposite end
   wall, a reversed triangle closes the underside of the fill. The default
-  still refuses this overflow. The rational corner patches differ from
-  the supported transfinite patches: eliminating the overhang can change
-  the material at both ends discontinuously.
+  still refuses this overflow. Both corners use the supported transfinite
+  construction, with a local constraint above the exposed underside.

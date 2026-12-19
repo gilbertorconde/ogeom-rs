@@ -238,8 +238,8 @@ impl Builder<'_> {
             if !consistent {
                 ogeom_bail!(Construction, "the signed round has inconsistent coedges");
             }
-            // Only new edges: exact isocurves and affine projections above.
-            // P5 checks their lifts at the same t. Never change an input flag.
+            // The sector fit measures its gap at the same t as the conics.
+            // P5 checks the lifts. Never change an input flag.
             if !self.p.shapes.contains_key(&key) {
                 data.assert_same_parameter(true);
             }

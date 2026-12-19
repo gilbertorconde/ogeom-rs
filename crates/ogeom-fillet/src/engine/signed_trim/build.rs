@@ -1,6 +1,9 @@
-//! Exact signed charts and cylindrical strips. All their sides are
-//! isoparametric, including the two sides split at the wall.
+//! Cylindrical strips between exact skew conics, joined by the usual
+//! signed transfinite corners. A wall splits a line, not its ribbon.
 use super::*;
+use crate::round::section::{PlanarSection, RoundSpec};
+use crate::round::transfinite::{self, HoleSide, SidePiece, Wall};
+use ogeom_geom::{Curve3d as _, LineCurve, PlaneSurface};
 
 pub(super) struct Builder<'a> {
     pub m: &'a mut Model,
@@ -16,59 +19,23 @@ pub(super) fn knots(d: usize) -> OgeomResult<KnotVector> {
 }
 
 impl End {
-    /// In z=x/(1-x), D=1+2wz+z², the skew end conic has coordinates
-    /// (sign*P*z²,P,C+a*z)/D, swapping u and g on the positive side.
-    /// Multiply by (1+z) for degree elevation. In the transverse direction
-    /// scale P by f=j²(3-2j), C+a*z by f+x*(j-f)/2. Thus |s| increases
-    /// strictly in x and the free distance in j. At x=0 both charts have
-    /// the same cubic seam; a>C/2 makes their transverse derivatives point
-    /// into opposite half planes there. The side x=1 is one point.
-    fn chart(self, plus: bool, tol: Tolerances) -> OgeomResult<BSplineSurface> {
-        let b = self.u.dot(self.h);
-        let c = self.s.dot(self.h);
-        let h = self.width();
-        let r = self.r;
-        let (sign, p, q, apex, w) = if plus {
-            (
-                1.,
-                h,
-                r,
-                (r + b * h / (1. + c)) / 2.,
-                ((1. + c) / 2.).sqrt(),
-            )
-        } else {
-            (
-                -1.,
-                r,
-                h,
-                r * (1. + b) / 2.,
-                std::f64::consts::FRAC_1_SQRT_2,
-            )
+    fn section(
+        self,
+        p: &Planar,
+        other: usize,
+        convex: bool,
+        end: Point,
+        tol: Tolerances,
+    ) -> OgeomResult<PlanarSection> {
+        let seat = crate::support::Seat {
+            start: Point::ORIGIN,
+            end: Point::from_vector(end - self.v),
+            along: (end - self.v).normalized(tol)?,
+            normals: [self.s, p.faces[other].normal],
+            faces: [self.shared, other].map(|i| p.faces[i].shape.clone()),
+            convex,
         };
-        let a = 2. * w * apex;
-        if a <= q / 2. + tol.confusion() {
-            ogeom_bail!(
-                Construction,
-                "the signed corner folds at its common tangent"
-            );
-        }
-        let mut grid = Vec::with_capacity(16);
-        for (i, weight) in [1., 1. + 2. * w, 1. + 2. * w, 1.].into_iter().enumerate() {
-            let s = if i >= 2 { sign * p / weight } else { 0. };
-            for j in 0..4 {
-                let f = if j >= 2 { 1. } else { 0. };
-                let mix = (f + f64::from(j) / 3.) / 2.;
-                let fixed = if i <= 1 { p * f / weight } else { 0. };
-                let free = [q * f, a * f + q * mix, a * mix, 0.][i] / weight;
-                let at = if plus {
-                    self.world(s, free, fixed)
-                } else {
-                    self.world(s, fixed, free)
-                };
-                grid.push(Weighted::new(at, weight / [1., 3., 3., 1.][i], tol)?);
-            }
-        }
-        BSplineSurface::rational(knots(3)?, knots(3)?, ControlGrid::new(grid, 4, 4)?)
+        PlanarSection::new(&seat, &RoundSpec::Circular(self.r), tol)
     }
 }
 
@@ -80,7 +47,7 @@ pub(super) struct Corner {
     pub rails: [Shape; 2],
     pub bottom: [Shape; 2],
     pub band: Shape,
-    pub charts: [Shape; 2],
+    pub charts: Vec<Shape>,
     arc: Shape,
 }
 
@@ -180,23 +147,35 @@ impl Builder<'_> {
         left: &Shape,
         right: &[Shape],
         flip: bool,
+        along: Vector,
         outward: Vector,
     ) -> OgeomResult<Shape> {
         let [a, b] = arcs;
         let ca = controls(self.m, a)?;
         let cb = controls(self.m, b)?;
-        let mut grid = Vec::with_capacity(8);
+        let mut grid = Vec::with_capacity(6);
         for (i, &p) in ca.iter().enumerate() {
-            let q = cb[if flip { 3 - i } else { i }];
-            if p.weight != q.weight {
+            let q = cb[if flip { 2 - i } else { i }];
+            let generator = q.point() - p.point();
+            if generator.dot(along) <= self.tol.confusion()
+                || generator.cross(along).magnitude() > self.tol.confusion()
+            {
+                ogeom_bail!(
+                    Construction,
+                    "the signed round has a reversed or skew generator"
+                );
+            }
+            // The same circle read from opposite ends. Use one weight
+            // after allowing roundoff in the two normalized chords.
+            if (p.weight - q.weight).abs() > 32. * f64::EPSILON {
                 ogeom_bail!(
                     Construction,
                     "the signed round has inconsistent section weights"
                 );
             }
-            grid.extend([p, q]);
+            grid.extend([p, Weighted::new(q.point(), p.weight, self.tol)?]);
         }
-        let s = BSplineSurface::rational(knots(3)?, knots(1)?, ControlGrid::new(grid, 4, 2)?)?;
+        let s = BSplineSurface::rational(knots(2)?, knots(1)?, ControlGrid::new(grid, 3, 2)?)?;
         let ring: Vec<_> = std::iter::once(a.clone())
             .chain(right.iter().cloned())
             .chain([if flip { b.clone() } else { b.reversed() }, left.reversed()])
@@ -214,71 +193,133 @@ impl Builder<'_> {
         }
         Ok(face)
     }
-    fn patch(
+    fn arc(
         &mut self,
-        s: BSplineSurface,
-        base: &[Shape],
-        arc: &Shape,
-        seam: &Shape,
-        pole: &Shape,
-        n: Vector,
-    ) -> OgeomResult<Shape> {
-        let mut data = EdgeData::new_in(self.tol);
-        data.degenerate = true;
-        let collapsed = self.m.add_edge(data, &[pole.clone(), pole.clone()])?;
-        let ring: Vec<_> = base
+        e: End,
+        section: &PlanarSection,
+        x: &Shape,
+        q: &Shape,
+        forward: bool,
+    ) -> OgeomResult<HoleSide> {
+        let along = section.seat().along;
+        let stations = [along.dot(e.x() - e.v), along.dot(self.point(q)? - e.v)];
+        let (curve, range) = section.skew_end([0, 1], stations, self.tol)?;
+        let Curve::BSpline(conic) = &curve else {
+            ogeom_bail!(Construction, "missing skew conic")
+        };
+        let poles = conic
+            .control_points()
             .iter()
-            .cloned()
-            .chain([collapsed.clone(), arc.reversed(), seam.reversed()])
-            .collect();
-        let (face, id) = self.face(s, &ring, n)?;
-        for edge in base {
-            self.uv(id, edge, (0., 0.), (1., 0.))?;
+            .map(|p| Weighted::new(e.v + p.point().to_vector(), p.weight, self.tol))
+            .collect::<OgeomResult<Vec<_>>>()?;
+        let edge = self.edge(
+            BSplineCurve::rational(conic.knots().clone(), poles)?,
+            range,
+            x,
+            q,
+        )?;
+        Ok(HoleSide {
+            edge,
+            curve,
+            range,
+            forward,
+            support: section.surface((0., section.length()), self.tol)?,
+            pieces: Vec::new(),
+        })
+    }
+
+    fn straight(
+        &self,
+        end: Vector,
+        face: usize,
+        edges: &[Shape],
+        forward: bool,
+    ) -> OgeomResult<HoleSide> {
+        let Some(plane) = self.p.faces[face].plane else {
+            ogeom_bail!(Construction, "the signed side has no plane")
+        };
+        let support = SurfaceGeometry::Plane(PlaneSurface::new(plane));
+        let line = LineCurve::segment(Point::ORIGIN, Point::from_vector(end), self.tol)?;
+        let mut pieces = Vec::with_capacity(edges.len());
+        for e in edges {
+            let (a, b) = range(self.m, e)?;
+            pieces.push(SidePiece {
+                edge: e.clone(),
+                range: (a, b),
+                forward,
+                along: if forward { (a, b) } else { (1. - b, 1. - a) },
+                support: support.clone(),
+            });
         }
-        self.uv(id, &collapsed, (1., 0.), (1., 1.))?;
-        self.uv(id, arc, (0., 1.), (1., 1.))?;
-        self.uv(id, seam, (0., 0.), (0., 1.))?;
-        Ok(face)
+        if !forward {
+            pieces.reverse();
+        }
+        Ok(HoleSide {
+            edge: pieces[0].edge.clone(),
+            range: line.domain(),
+            curve: line.into(),
+            forward,
+            support,
+            pieces,
+        })
     }
     fn corner(
         &mut self,
         e: End,
-        minus: BSplineSurface,
-        plus: BSplineSurface,
-        split: Option<&Shape>,
+        other: End,
+        split: Option<(&Shape, Wall)>,
     ) -> OgeomResult<(Corner, Option<Shape>)> {
-        let v = &self.p.shapes[&e.start];
+        let old_v = &self.p.shapes[&e.start];
+        let v = a::make_vertex(self.m, e.v).shape;
+        self.history.modify(old_v, v.clone());
         let tip = self.p.points[&e.tip];
         let x = a::make_vertex(self.m, e.x()).shape;
         let y = a::make_vertex(self.m, e.y()).shape;
         let z = a::make_vertex(self.m, e.z()).shape;
-        let seam = self.edge(minus.iso_u_curve(0., self.tol)?, (0., 1.), v, &x)?;
-        let minus_arc = self.edge(minus.iso_v_curve(1., self.tol)?, (0., 1.), &x, &y)?;
-        let arc = self.edge(plus.iso_v_curve(1., self.tol)?, (0., 1.), &x, &z)?;
-        let vy = self.edge(minus.iso_v_curve(0., self.tol)?, (0., 1.), v, &y)?;
-        let base = plus.iso_v_curve(0., self.tol)?;
-        let vz = if let Some(d) = split {
-            // Invert s/h=z²/(1+2wz+z²), not the chord fraction.
+        let convex = e.section(self.p, e.outer, true, tip, self.tol)?;
+        let concave = e.section(self.p, e.carrier, false, other.v, self.tol)?;
+        let (dx, dy, dz) = (e.x() - e.v, e.y() - e.v, e.z() - e.v);
+        let forward = (dx.cross(dy) + dz.cross(dx)).dot(e.s + e.h + e.u) > 0.;
+        let cut = self.arc(e, &convex, &x, &y, forward)?;
+        let fill = self.arc(e, &concave, &x, &z, !forward)?;
+        let minus_arc = cut.edge.clone();
+        let arc = fill.edge.clone();
+        let vy = self.line(&v, &y)?;
+        let vz = if let Some((d, _)) = split {
             let l = e.s.dot(self.point(d)? - e.v) / e.width();
-            let w = ((1. + e.s.dot(e.h)) / 2.).sqrt();
-            let t = (l * w + (l * l * w * w + l * (1. - l)).sqrt()) / (1. - l);
-            Vec::from(self.split(base, v, t / (1. + t), d, &z)?)
+            let base = BSplineCurve::new(knots(1)?, vec![e.v, e.z()], self.tol)?;
+            Vec::from(self.split(base, &v, l, d, &z)?)
         } else {
-            vec![self.edge(base, (0., 1.), v, &z)?]
+            vec![self.line(&v, &z)?]
         };
-        let n = e.s + e.h + e.u;
-        let charts = [
-            self.patch(minus, std::slice::from_ref(&vy), &minus_arc, &seam, &y, n)?,
-            self.patch(plus, &vz, &arc, &seam, &z, n)?,
+        let mut sides = [
+            cut,
+            self.straight(dy, e.outer, std::slice::from_ref(&vy), !forward)?,
+            self.straight(dz, e.carrier, &vz, forward)?,
+            fill,
         ];
-        for f in &charts {
-            self.history.generate(v, f.clone());
-            for edge in explore_unique(self.m, f, ShapeType::Edge)? {
-                self.history.generate(v, edge);
-            }
+        if !forward {
+            sides.reverse();
         }
-        for q in [&x, &y, &z] {
-            self.history.generate(v, q.clone());
+        let patch =
+            transfinite::signed_patch(self.m, &sides, e.v, split.map(|(_, wall)| wall), self.tol)?;
+        let charts = super::super::rounds::signed_faces(
+            patch,
+            false,
+            crate::marched::band_fit_target(self.tol),
+        )?;
+        for f in &charts {
+            self.history.generate(old_v, f.clone());
+            for kind in [ShapeType::Edge, ShapeType::Vertex] {
+                for s in explore_unique(self.m, f, kind)? {
+                    if !s.is_same(&v)
+                        && !split.is_some_and(|(d, _)| d.is_same(&s))
+                        && !self.history.generated(old_v).iter().any(|g| g.is_same(&s))
+                    {
+                        self.history.generate(old_v, s);
+                    }
+                }
+            }
         }
         let feet = [
             a::make_vertex(self.m, tip - e.u * e.r).shape,
@@ -292,13 +333,20 @@ impl Builder<'_> {
             })
             .collect::<OgeomResult<Vec<_>>>()?;
         let cap = self.edge(
-            BSplineCurve::rational(knots(3)?, poles)?,
+            BSplineCurve::rational(knots(2)?, poles)?,
             (0., 1.),
             &feet[0],
             &feet[1],
         )?;
         let rails = [self.line(&x, &feet[0])?, self.line(&y, &feet[1])?];
-        let band = self.strip([&minus_arc, &cap], &rails[0], &rails[1..], false, e.s + e.u)?;
+        let band = self.strip(
+            [&minus_arc, &cap],
+            &rails[0],
+            &rails[1..],
+            false,
+            e.axis,
+            e.s + e.u,
+        )?;
         let old = &self.p.shapes[&e.tip];
         self.history.delete(old);
         for q in [&feet[0], &feet[1], &cap] {
@@ -333,21 +381,33 @@ impl Builder<'_> {
     /// P5 on the finished faces against the same finite cells whose
     /// interiors were cleared on the original solid. Each is stricter
     /// than the unbounded material half-spaces of its guiding edge.
-    fn within(&self, planes: [(Point, Vector); 6], faces: &[&Shape]) -> OgeomResult<bool> {
-        let region = a::HalfSpaces::Every(
+    fn region(planes: [(Point, Vector); 6]) -> a::HalfSpaces {
+        a::HalfSpaces::Every(
             planes
                 .into_iter()
                 .map(|(at, normal)| a::HalfSpaces::Below { at, normal })
                 .collect(),
-        );
+        )
+    }
+    fn within(&self, region: &a::HalfSpaces, faces: &[Shape], fit: f64) -> OgeomResult<bool> {
         for face in faces {
-            if a::certify_face_within(self.m, face, &region, self.tol.confusion(), self.tol)?
-                .is_err()
-            {
+            if a::certify_face_within(self.m, face, region, fit, self.tol)?.is_err() {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    fn surface(&self, face: &Shape) -> OgeomResult<&BSplineSurface> {
+        let Some(SurfaceGeometry::BSpline(s)) = self
+            .m
+            .node(face)
+            .and_then(|n| n.data().as_face())
+            .and_then(|f| self.m.geometry().surface(f.surface))
+        else {
+            ogeom_bail!(Construction, "a signed round has no fitted surface")
+        };
+        Ok(s)
     }
 
     pub(super) fn assemble(&mut self, plan: &Plan) -> OgeomResult<Option<(Vec<Shape>, Shape)>> {
@@ -358,46 +418,29 @@ impl Builder<'_> {
             d,
             k,
         } = *plan;
-        let [minus, plus, other_minus, other_plus] = [
-            near.chart(false, self.tol)?,
-            near.chart(true, self.tol)?,
-            far.chart(false, self.tol)?,
-            far.chart(true, self.tol)?,
-        ];
-        // Each convex conic must lie strictly before its square cap,
-        // otherwise a generator could shrink to zero or turn back.
-        for (end, chart) in [(near, &minus), (far, &other_minus)] {
-            let tip = self.p.points[&end.tip];
-            if chart
-                .grid()
-                .points()
-                .iter()
-                .any(|q| end.axis.dot(tip - q.point()) <= self.tol.confusion())
-            {
-                return Ok(None);
-            }
-        }
-        // The positive chart has 0 <= g <= the circular roof (f <= 1).
-        // At fixed s, u increases strictly from zero to the conic, then
-        // along the strip. Keep the opposite end beyond both the whole
-        // chart and K. Thus every interior column over DZK has positive
-        // height, even where the contact on the finite face is lost.
-        let mut last = near.inward(k);
-        for q in plus.grid().points() {
-            last = last.max(near.inward(q.point()));
-        }
-        if other_plus
-            .grid()
-            .points()
-            .iter()
-            .any(|q| near.inward(q.point()) <= last + self.tol.confusion())
-        {
-            return Ok(None);
-        }
         let d = a::make_vertex(self.m, d).shape;
         let k = a::make_vertex(self.m, k).shape;
-        let (left, dz) = self.corner(near, minus, plus, Some(&d))?;
-        let (right, _) = self.corner(far, other_minus, other_plus, None)?;
+        let (left, dz) = self.corner(near, far, Some((&d, plan.wall())))?;
+        let (right, _) = self.corner(far, near, None)?;
+        // Separate the complete end nets along the crease, with K on
+        // the near side. Neither corner can reach its square end cap.
+        let mut last = near.inward(plan.k);
+        for (end, corner) in [(near, &left), (far, &right)] {
+            let tip = self.p.points[&end.tip];
+            for face in &corner.charts {
+                for pole in self.surface(face)?.grid().points() {
+                    let p = pole.point();
+                    if end.axis.dot(tip - p) <= self.tol.confusion() {
+                        return Ok(None);
+                    }
+                    if end.start == near.start {
+                        last = last.max(near.inward(p));
+                    } else if near.inward(p) <= last + self.tol.confusion() {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
         let Some(dz) = dz else {
             ogeom_bail!(Construction, "missing signed corner split")
         };
@@ -416,8 +459,12 @@ impl Builder<'_> {
             &rail,
             &other,
             true,
+            (far.v - near.v).normalized(self.tol)?,
             near.s + near.h,
         )?;
+        if !plan.wall().above(self.surface(&band)?, self.tol) {
+            return Ok(None);
+        }
         let input = &self.p.shapes[&spine];
         self.history.delete(input);
         for q in [&band, &rail, &other[0], &other[1]] {
@@ -455,18 +502,26 @@ impl Builder<'_> {
             };
             self.rebuild(i, extra, (i == near.carrier).then_some(&dk), &mut faces)?;
         }
+        let fill = Self::region(near.fill_planes(far));
         for (end, corner) in [(near, &left), (far, &right)] {
+            let cut = Self::region(end.cut_planes(self.p.points[&end.tip]));
             if !self.within(
-                end.cut_planes(self.p.points[&end.tip]),
-                &[&corner.band, &corner.charts[0]],
+                &cut,
+                std::slice::from_ref(&corner.band),
+                self.tol.confusion(),
+            )? {
+                return Ok(None);
+            }
+            let region = a::HalfSpaces::Any(vec![cut, fill.clone()]);
+            if !self.within(
+                &region,
+                &corner.charts,
+                crate::marched::band_fit_target(self.tol),
             )? {
                 return Ok(None);
             }
         }
-        if !self.within(
-            near.fill_planes(far),
-            &[&band, &left.charts[1], &right.charts[1]],
-        )? {
+        if !self.within(&fill, std::slice::from_ref(&band), self.tol.confusion())? {
             return Ok(None);
         }
         faces.extend(left.charts);

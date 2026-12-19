@@ -207,7 +207,7 @@ pub(crate) fn solid_fits(model: &Model, solid: &Shape, tol: Tolerances) -> Ogeom
 pub(super) fn solid_fits_over(
     model: &Model,
     solid: &Shape,
-    underside: Option<&Shape>,
+    underside: Option<(&Shape, crate::round::transfinite::Wall)>,
     tol: Tolerances,
 ) -> OgeomResult<()> {
     let found = ogeom_algo::check(model, solid, tol)?;
@@ -234,7 +234,8 @@ pub(super) fn solid_fits_over(
             );
             if na.dot(nb) < -1.0 + tol.angular()
                 && may_coincide(model, a, b)
-                && !underside.is_some_and(|floor| separated_roof(model, floor, a, b, tol))
+                && !underside
+                    .is_some_and(|(floor, wall)| separated_roof(model, floor, wall, a, b, tol))
             {
                 ogeom_bail!(
                     Construction,
@@ -246,7 +247,14 @@ pub(super) fn solid_fits_over(
     Ok(())
 }
 
-fn separated_roof(model: &Model, floor: &Shape, a: &Shape, b: &Shape, tol: Tolerances) -> bool {
+fn separated_roof(
+    model: &Model,
+    floor: &Shape,
+    wall: crate::round::transfinite::Wall,
+    a: &Shape,
+    b: &Shape,
+    tol: Tolerances,
+) -> bool {
     use ogeom_geom::SurfaceGeometry;
     let roof = if floor.is_same(a) {
         b
@@ -270,21 +278,9 @@ fn separated_roof(model: &Model, floor: &Shape, a: &Shape, b: &Shape, tol: Toler
     let Ok((origin, normal)) = ogeom_algo::face_normal(model, floor, tol) else {
         return false;
     };
-    // Single span: every positive weight contributes throughout the open
-    // rectangle. At least one pole strictly inside, none on the void side.
-    let grid = s.grid();
-    if grid.u_count() != s.u_knots().degree() + 1 || grid.v_count() != s.v_knots().degree() + 1 {
-        return false;
-    }
-    let mut inside = false;
-    for pole in grid.points() {
-        let d = (pole.point() - origin).dot(normal);
-        if !d.is_finite() || d > tol.confusion() {
-            return false;
-        }
-        inside |= d < -tol.confusion();
-    }
-    inside
+    (normal + wall.carrier).magnitude() <= tol.angular()
+        && (origin - wall.origin).dot(normal).abs() <= wall.roundoff()
+        && wall.above(s, tol)
 }
 
 /// Whether the polygon `pts` crosses itself: two edges not next to each
