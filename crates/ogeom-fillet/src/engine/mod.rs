@@ -78,6 +78,7 @@ mod seats;
 mod sections;
 mod setbacks;
 pub(crate) mod shelf;
+pub(crate) mod signed_trim;
 pub(crate) mod stepped;
 mod strip_taken;
 pub(crate) mod switch_over;
