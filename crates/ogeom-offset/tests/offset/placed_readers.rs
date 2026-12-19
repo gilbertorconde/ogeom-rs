@@ -417,6 +417,66 @@ fn a_prism_of_a_mirrored_profile_holds_its_volume() {
     assert!((volume - 12.0).abs() <= 1e-9 * 12.0, "volume {volume}");
 }
 
+#[test]
+fn a_pipe_keeps_both_placements_of_a_hole() {
+    use ogeom_algo::{Containment, classify_in_solid_exact};
+
+    let mut model = Model::new();
+    let outer = drawn(
+        &mut model,
+        &level_square(0.0, 8.0),
+        Transform::IDENTITY,
+        false,
+    );
+    let hole = drawn(
+        &mut model,
+        &level_square(0.0, 1.0),
+        Transform::IDENTITY,
+        false,
+    )
+    .reversed();
+    let [left, right] =
+        [-2.0, 2.0].map(|x| model.placed(&hole, Transform::translation(Vector::X * x)));
+    let plane = Plane::through(Point::ORIGIN, Direction::Z);
+    let profile = ogeom_algo::make_face(
+        &mut model,
+        ogeom_geom::PlaneSurface::new(plane).into(),
+        &[outer, left, right],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let spine = drawn(
+        &mut model,
+        &[Piece::Line(Point::ORIGIN, Point::new(0.0, 0.0, 5.0))],
+        Transform::IDENTITY,
+        true,
+    );
+    let pipe = ogeom_offset::make_pipe_shell(&mut model, &profile, &spine, false, 1e-3, T).unwrap();
+    // Counting one bore twice gives the right volume but shifts the centre.
+    let props = ogeom_algo::volume_properties(&model, &pipe.shape, Default::default(), T).unwrap();
+    assert!(props.centre.distance(Point::new(0.0, 0.0, 2.5)) < T.confusion());
+    for (x, side) in [
+        (-2.0, Containment::Out),
+        (0.0, Containment::In),
+        (2.0, Containment::Out),
+    ] {
+        let p = Point::new(x, 0.0, 2.5);
+        assert_eq!(
+            classify_in_solid_exact(&model, &pipe.shape, p, T).unwrap(),
+            side
+        );
+    }
+    for edge in explore(&model, &profile, Filter::OfType(ShapeType::Edge)).unwrap() {
+        assert!(
+            pipe.history
+                .generated(&edge)
+                .iter()
+                .any(|f| model.kind_of(f).unwrap() == ShapeType::Face)
+        );
+    }
+}
+
 /// A circle of radius two about (4, 3, z). Both the scale about the seam
 /// and the half turn about the arcs' common chord fix every vertex. Only
 /// the interiors of the edges distinguish the placed and stored curves.
