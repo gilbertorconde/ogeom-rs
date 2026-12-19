@@ -128,6 +128,25 @@ fn a_bare_face_trims_each_placement_of_a_hole_in_its_own_chart() {
             let expected = centre + Vector::new(dx, 0.0, 0.0);
             assert!(area.centre.distance(expected) < 1e-10, "{:?}", area.centre);
         }
+        // A chart that drops either hole leaves an open cap even when the
+        // face integrals above are exact. Probe the bore near the far cap.
+        let travel = Vector::new(1.0, 0.0, 5.0);
+        let solid = crate::make_prism(&mut model, &moved, travel, tol)
+            .unwrap()
+            .shape;
+        let mesh = ogeom_mesh::triangulate(&model, &solid, ogeom_mesh::Deflection::default(), tol)
+            .unwrap();
+        assert!(mesh.is_closed(), "scale {scale}");
+        assert!(
+            (mesh.volume() - 5.0 * want).abs() < 1e-10,
+            "{}",
+            mesh.volume()
+        );
+        let bore = Point::new(2.0, 0.0, 0.0) + shift + travel * 0.9;
+        assert_eq!(
+            crate::classify_in_solid_exact(&model, &solid, bore, tol).unwrap(),
+            crate::Containment::Out
+        );
     }
 }
 
