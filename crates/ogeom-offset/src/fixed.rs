@@ -36,9 +36,9 @@ struct SectionEdge {
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
-/// profile is not a planar face or closed wire, the spine is not an edge or
-/// wire, or the spine crosses the section's plane one way and back the
-/// other, where the section would sweep through itself.
+/// profile is not a planar face or closed wire through the spine's start,
+/// the spine is not an edge or wire, or the spine crosses the section's
+/// plane one way and back the other, sweeping through itself.
 pub(crate) fn fixed_pipe(
     model: &mut Model,
     profile: &Shape,
@@ -74,7 +74,23 @@ pub(crate) fn fixed_pipe(
         let (spline, from_start) = leg_spline(model, leg, tol)?;
         let (a, b) = spline.domain();
         let (v_start, v_end) = if from_start { (a, b) } else { (b, a) };
-        let origin = *start.get_or_insert(spline.point_at(v_start, tol)?);
+        let origin = if let Some(origin) = start {
+            origin
+        } else {
+            let origin = spline.point_at(v_start, tol)?;
+            // The caps pass through the spine ends, but their edges are
+            // translated from the section. A normal gap survives every
+            // translation and must fit the edges' own tolerance.
+            let on_section = section[0][0].spline.start(tol)?;
+            if normal.dot(origin - on_section).abs() > tol.confusion() {
+                ogeom_bail!(
+                    Construction,
+                    "the profile does not sit at the spine's start"
+                );
+            }
+            start = Some(origin);
+            origin
+        };
         pieces.push(leg_solid(
             model,
             &section,
