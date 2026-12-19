@@ -1626,6 +1626,11 @@ segment; a nearby curved boundary such as a root fillet can prevent that \
 proof. A strip taken off whole may instead leave a band tangent to both \
 outer faces with its contact lines on them. A bevel or draft at the foot \
 of a step, or a pocket in the side, does not alone provide a seat. \
+Where a convex and a concave round meet beside a short sharp seam, \
+the convex contact may reach past its far end on the same plane. The \
+patch keeps the seam sharp and meets the plane tangentially beyond it. \
+This requires a supported triangular extension and a patch whose \
+sectors keep their orientation in a common projection. \
 A ball whose \
 contact runs off a face along part of an edge, out of the solid, is cut \
 off there as alone, in a request too: where the edge shares a face or a \
@@ -1716,6 +1721,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/marched_fillet.rs",
     "crates/ogeom-fillet/tests/fillet/chain.rs",
     "crates/ogeom-fillet/tests/fillet/fillet.rs",
+    "crates/ogeom-fillet/tests/fillet/pierced_corner.rs::a_signed_corner_runs_past_the_end_of_the_sharp_seam",
     "crates/ogeom-fillet/tests/fillet/radius_per_edge.rs",
     "crates/ogeom-fillet/tests/fillet/consumed_rim.rs",
     "crates/ogeom-fillet/tests/fillet/consumed_marched.rs",

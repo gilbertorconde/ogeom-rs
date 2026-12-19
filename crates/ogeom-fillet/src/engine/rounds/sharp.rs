@@ -259,6 +259,102 @@ pub(super) fn signed_at(
     })
 }
 
+/// The sharp seam `vq` ends before the convex rail reaches its line at
+/// `k`. Across `q` the carrier stops and the other plane must actually
+/// contain `qk`. Its next edge must cross the rail behind `k`, leaving a
+/// triangle of that plane between the crossing, `k` and `q`.
+pub(super) fn continues_on_plane(
+    planar: &Planar,
+    corner: &Signed,
+    v: Id,
+    q: Id,
+    here: &[&Seat],
+    corners: &FastMap<(usize, Id), Point>,
+    reach: f64,
+) -> bool {
+    let [plane, carrier] = corner.faces;
+    if corner.sharp_convex || plane != corner.other || here.len() != 3 {
+        return false;
+    }
+    let (o, end, k) = (planar.points[&v], planar.points[&q], corners[&(plane, v)]);
+    let seam = end - o;
+    if (k - end).dot(seam) <= reach * seam.magnitude()
+        || !within_face(planar, plane, k, reach)
+        || !super::super::fallback::contact_on_face(planar, plane, end, k, reach)
+    {
+        return false;
+    }
+    let Some(next) = here
+        .iter()
+        .find(|s| s.edge != corner.sharp && s.faces.contains(&plane))
+    else {
+        return false;
+    };
+    let across = if next.faces[0] == plane {
+        next.faces[1]
+    } else {
+        next.faces[0]
+    };
+    let beyond = |p: Point| (p - end).dot(planar.faces[across].normal);
+    if beyond(k) <= reach
+        || planar.faces[carrier]
+            .corners
+            .iter()
+            .any(|p| beyond(planar.points[p]) > reach)
+    {
+        return false;
+    }
+    let far = if next.ends.0 == q {
+        next.ends.1
+    } else {
+        next.ends.0
+    };
+    let h = planar.faces[corner.shared].normal;
+    let offset = |p: Point| (p - k).dot(h);
+    let tip = corners[&(plane, far)];
+    if offset(end) <= reach || offset(tip) >= -reach {
+        return false;
+    }
+    let crossing = end + (tip - end) * (offset(end) / (offset(end) - offset(tip)));
+    (crossing - k).dot(planar.faces[carrier].normal) < -reach
+        && super::super::fallback::contact_on_face(planar, plane, crossing, k, reach)
+}
+
+/// One straight ribbon, even where the face beside it changes. The two
+/// edges keep their own parameters on the sector's bottom row.
+pub(super) fn join_line(
+    sides: &mut Vec<crate::round::transfinite::HoleSide>,
+    index: usize,
+    [a, b]: [Point; 2],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    use crate::round::transfinite::SidePiece;
+    let second = sides.remove(index + 1);
+    let first = &mut sides[index];
+    let length = a.distance(b);
+    let split = (first.range.1 - first.range.0) / length;
+    first.pieces = vec![
+        SidePiece {
+            edge: first.edge.clone(),
+            range: first.range,
+            forward: first.forward,
+            along: (0.0, split),
+            support: first.support.clone(),
+        },
+        SidePiece {
+            edge: second.edge,
+            range: second.range,
+            forward: second.forward,
+            along: (split, 1.0),
+            support: second.support,
+        },
+    ];
+    first.curve = Curve::Line(ogeom_geom::LineCurve::segment(a, b, tol)?);
+    first.range = (0.0, length);
+    first.forward = true;
+    Ok(())
+}
+
 /// The index of the sheet point at `p`, added where none stands within
 /// `reach`.
 pub(super) fn index_of(points: &mut Vec<Point>, p: Point, reach: f64) -> usize {
