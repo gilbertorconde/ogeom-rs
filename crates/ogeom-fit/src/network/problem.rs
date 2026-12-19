@@ -131,6 +131,8 @@ pub(super) struct Fit<'a> {
     pub(super) corners: Corners,
     /// Whether the fans are held exactly tangent.
     pub(super) fans: bool,
+    /// Whether mixed points are held by their quartic gluing.
+    pub(super) mixed: bool,
     /// Each curve the caller holds, by index.
     pub(super) held: &'a [Option<HeldCurve<'a>>],
     /// How the patch leaves each held border curve, where the caller says.

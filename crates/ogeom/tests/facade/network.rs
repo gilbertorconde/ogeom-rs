@@ -1189,6 +1189,15 @@ fn five_cap() -> (Vec<CurveDef>, Vec<PatchDef>) {
 /// A cap of the ball in `n` patches round its top, a corner of `n`, laid
 /// out as [`five_cap`]'s.
 fn cap(n: usize) -> (Vec<CurveDef>, Vec<PatchDef>) {
+    cap_with_triangles(n, |_| false)
+}
+
+/// A three-sided sector takes its rim as one arc and shrinks side 3
+/// to the top. A four-sided one takes its rim in two halves.
+fn cap_with_triangles(
+    n: usize,
+    triangle: impl Fn(usize) -> bool,
+) -> (Vec<CurveDef>, Vec<PatchDef>) {
     let step = TAU / n as f64;
     let mut curves: Vec<CurveDef> = (0..n)
         .map(|k| ball_arc(on_ball(0.0, 0.0, 1.0), on_ball_at(CAP, step * k as f64)))
@@ -1200,21 +1209,28 @@ fn cap(n: usize) -> (Vec<CurveDef>, Vec<PatchDef>) {
                 .collect(),
         )
     };
+    let mut patches = Vec::with_capacity(n);
     for k in 0..n {
         let a = step * k as f64;
-        curves.push(rim(a, a + step / 2.0));
-        curves.push(rim(a + step / 2.0, a + step));
-    }
-    let patches = (0..n)
-        .map(|k| {
-            PatchDef::four([
+        let at = curves.len();
+        let next = (k + 1) % n;
+        if triangle(k) {
+            let side = |curve, reversed| Some(PatchSide { curve, reversed });
+            curves.push(rim(a, a + step));
+            patches.push(PatchDef {
+                sides: [side(k, false), side(at, false), side(next, true), None],
+            });
+        } else {
+            curves.push(rim(a, a + step / 2.0));
+            curves.push(rim(a + step / 2.0, a + step));
+            patches.push(PatchDef::four([
                 (k, false),
-                (n + 2 * k, false),
-                (n + 1 + 2 * k, false),
-                ((k + 1) % n, true),
-            ])
-        })
-        .collect();
+                (at, false),
+                (at + 1, false),
+                (next, true),
+            ]));
+        }
+    }
     (curves, patches)
 }
 
@@ -2129,48 +2145,21 @@ fn an_even_corner_joined_to_an_odd_one_is_held_exactly_tangent() {
     assert_sound_shell(&model, &network, 2 * patches.len() - 2);
 }
 
-/// A cap of the ball in `n` three-sided patches round its top, a fan: the
-/// spokes (curves 0 to `n − 1`) run from the top to `n` points of the
-/// cap's rim, each arc of the rim between two of them one curve (`n` to
-/// `2n − 1`), and each patch's fourth side shrinks to the top.
-fn fan(n: usize) -> (Vec<CurveDef>, Vec<PatchDef>) {
-    let step = TAU / n as f64;
-    let mut curves: Vec<CurveDef> = (0..n)
-        .map(|k| ball_arc(on_ball(0.0, 0.0, 1.0), on_ball_at(CAP, step * k as f64)))
-        .collect();
-    for k in 0..n {
-        let a = step * k as f64;
-        curves.push(CurveDef::Polyline(
-            (0..=64)
-                .map(|i| on_ball_at(CAP, step.mul_add(f64::from(i) / 64.0, a)))
-                .collect(),
-        ));
-    }
-    let side = |curve: usize, reversed: bool| Some(PatchSide { curve, reversed });
-    let patches = (0..n)
-        .map(|k| PatchDef {
-            sides: [
-                side(k, false),
-                side(n + k, false),
-                side((k + 1) % n, true),
-                None,
-            ],
-        })
-        .collect();
-    (curves, patches)
-}
-
-/// The fan's patches' normals at the top, each the limit along `u = 0`
-/// where its side shrinks, `S_u × S_uv`, at 201 points up `v`, and the
-/// widest angle between two of them.
-fn fan_apex_angle(network: &Network) -> f64 {
+/// The widest angle at the top, using the limit `S_u × S_uv` at 201
+/// points up `v` on each shrunk side, the ordinary normal otherwise.
+fn fan_apex_angle(network: &Network, patches: &[PatchDef]) -> f64 {
     let mut normals = Vec::new();
-    for s in &network.surfaces {
+    for (s, patch) in network.surfaces.iter().zip(patches) {
+        if patch.sides[3].is_some() {
+            normals.push(s.normal_at(0.0, 0.0, T).unwrap().vector());
+            continue;
+        }
         for i in 0..=200 {
             let v = f64::from(i) / 200.0;
             let (su, _) = s.d1_at(0.0, v, T).unwrap();
             let (_, suv, _) = s.d2_at(0.0, v, T).unwrap();
             let n = su.cross(suv);
+            assert!(n.magnitude() > 0.0);
             normals.push(n / n.magnitude());
         }
     }
@@ -2186,16 +2175,23 @@ fn fan_apex_angle(network: &Network) -> f64 {
 /// Across each spoke of the fan, read at 200 points along it from the
 /// rim, short of the top: the widest angle between the two patches'
 /// normals.
-fn fan_spoke_angle(network: &Network, n: usize) -> f64 {
+fn fan_spoke_angle(network: &Network, patches: &[PatchDef]) -> f64 {
+    let n = patches.len();
     let mut widest = 0.0_f64;
     for k in 0..n {
-        // Spoke `k` is side 0 of patch `k` and side 2 of patch `k − 1`,
-        // both with the rim at `u = 1`.
-        let (a, b) = (&network.surfaces[k], &network.surfaces[(k + n - 1) % n]);
+        // Spoke `k` returns along side 2 of a triangle, side 3 of a quad.
+        let prev = (k + n - 1) % n;
+        let (a, b) = (&network.surfaces[k], &network.surfaces[prev]);
         for i in 0..200 {
             let t = f64::from(i) / 200.0;
             let na = a.normal_at(1.0 - t, 0.0, T).unwrap().vector();
-            let nb = b.normal_at(1.0 - t, 1.0, T).unwrap().vector();
+            let nb = if patches[prev].sides[3].is_none() {
+                b.normal_at(1.0 - t, 1.0, T)
+            } else {
+                b.normal_at(0.0, 1.0 - t, T)
+            }
+            .unwrap()
+            .vector();
             widest = widest.max(na.cross(nb).magnitude().atan2(na.dot(nb)));
         }
     }
@@ -2214,7 +2210,7 @@ fn a_fan_of_three_sided_patches_is_held_exactly_tangent_at_its_point() {
         } else {
             CLEAN_TOLERANCE
         };
-        let (curves, patches) = fan(n);
+        let (curves, patches) = cap_with_triangles(n, |_| true);
         let cloud = cap_points(20_000, noise, 29);
         let (model, network) = fit(&curves, &patches, &cloud, &options(tolerance, vec![]));
         assert_eq!(network.ended, Ended::Met, "{n}: {network:?}");
@@ -2226,9 +2222,9 @@ fn a_fan_of_three_sided_patches_is_held_exactly_tangent_at_its_point() {
             tolerance
         };
         assert!(off <= near, "{n}: {off} off the ball");
-        let spoke = fan_spoke_angle(&network, n);
+        let spoke = fan_spoke_angle(&network, &patches);
         assert!(spoke <= EXACT_ANGLE, "{n}: {spoke}");
-        let apex = fan_apex_angle(&network);
+        let apex = fan_apex_angle(&network, &patches);
         assert!(apex <= EXACT_ANGLE, "{n}: {apex}");
         assert!(
             network.worst_tangent <= EXACT_ANGLE,
@@ -2239,6 +2235,92 @@ fn a_fan_of_three_sided_patches_is_held_exactly_tangent_at_its_point() {
         let top = network.surfaces[0].point_at(0.0, 0.5, T).unwrap();
         assert!(off_ball(top) <= near, "{n}: {top:?}");
         assert_sound_shell(&model, &network, n);
+    }
+}
+
+#[test]
+fn a_mixed_point_is_exactly_tangent_without_trading_away_point_accuracy() {
+    let (mut curves, mut patches) = cap_with_triangles(4, |k| k % 2 == 0);
+    // Exercise both senses of the spoke parameter.
+    if let CurveDef::Polyline(points) = &mut curves[1] {
+        points.reverse();
+    }
+    for side in patches
+        .iter_mut()
+        .flat_map(|p| p.sides.iter_mut().flatten())
+    {
+        if side.curve == 1 {
+            side.reversed = !side.reversed;
+        }
+    }
+    let chained: Vec<_> = patches.iter().copied().map(ChainedPatch::from).collect();
+    for (noise, tolerance, corrections) in [
+        (0.0, CLEAN_TOLERANCE, 0),
+        (NOISE, NOISY_TOLERANCE, 0),
+        // Correcting the ordinary fit as well can give it the lower RMS.
+        (NOISE, NOISY_TOLERANCE, 8),
+    ] {
+        let cloud = cap_points(20_000, noise, 29);
+        // Creasing the spokes removes only their gluing, giving the
+        // unconstrained fit to the same points for comparison.
+        let index = PointIndex::build(&cloud).unwrap();
+        let run = |creases| {
+            let mut model = Model::new();
+            let options = options(tolerance, creases);
+            let network = if corrections == 0 {
+                fit_network(&mut model, &patches, &curves, &index, &options, T)
+            } else {
+                fit_network_chained(
+                    &mut model,
+                    &chained,
+                    &curves,
+                    &index,
+                    &options,
+                    corrections,
+                    T,
+                )
+            }
+            .unwrap();
+            (model, network)
+        };
+        let (control, loose) = run((0..4).collect());
+        let (model, held) = run(vec![]);
+        assert_sound_shell(&model, &held, 6);
+        assert_eq!(model.node_count(), control.node_count());
+        assert_eq!(held.outside, loose.outside);
+        assert_eq!(held.ended, Ended::Met);
+        let worst = |n: &Network| n.per_patch.iter().map(|p| p.worst).fold(0.0, f64::max);
+        let square = |n: &Network| {
+            n.per_patch
+                .iter()
+                .map(|p| p.sigma.powi(2) * p.points as f64)
+                .sum::<f64>()
+        };
+        let off = widest_off(&held, off_ball);
+        let apex = fan_apex_angle(&held, &patches);
+        let spoke = fan_spoke_angle(&held, &patches);
+        let rms = |n: &Network| (square(n) / (cloud.len() - n.outside) as f64).sqrt();
+        eprintln!(
+            "noise {noise} corrections {corrections} worst {} -> {} rms {} -> {} off {off} apex {apex} spoke {spoke}",
+            worst(&loose),
+            worst(&held),
+            rms(&loose),
+            rms(&held)
+        );
+        assert!(worst(&held) <= tolerance && worst(&held) <= worst(&loose));
+        assert!(square(&held) <= square(&loose));
+        assert!(off <= widest_off(&loose, off_ball), "{off} off the ball");
+        if corrections == 0 {
+            assert!(
+                apex <= EXACT_ANGLE && spoke <= EXACT_ANGLE,
+                "{apex}, {spoke}"
+            );
+            assert!(held.worst_tangent <= EXACT_ANGLE);
+        } else {
+            assert!(apex <= fan_apex_angle(&loose, &patches));
+            assert!(spoke <= fan_spoke_angle(&loose, &patches));
+        }
+        assert!(held.worst_gap <= ROUNDING_GAP);
     }
 }
 

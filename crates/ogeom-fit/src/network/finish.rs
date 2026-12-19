@@ -2,7 +2,73 @@
 
 use super::*;
 
+pub(super) struct MixedFit {
+    pub(super) round: Round,
+    pub(super) taken: Option<Taken>,
+    pub(super) measured: build::Measured,
+}
+
 impl Fit<'_> {
+    /// At the settled spans, the mixed hold can shear the patches off
+    /// the seed parameters. Correct under the hold, keeping the same
+    /// points even where a foot moves across a shared side. Compare the
+    /// finished fits, not the first sheared round, on both distances.
+    pub(super) fn mixed_fit(
+        &self,
+        spans: &[usize],
+        ordinary: &Round,
+        tolerance: f64,
+        model_tol: Tolerances,
+    ) -> OgeomResult<Option<MixedFit>> {
+        let fit = Fit {
+            mixed: true,
+            ..*self
+        };
+        let mut round = fit.round(spans, &self.taken.at)?;
+        if !round.held {
+            return Ok(None);
+        }
+        let mut taken = None;
+        let worst = |r: &Round| r.distances.iter().copied().fold(0.0, f64::max);
+        for _ in 0..FINISH_STEPS {
+            let current = Fit {
+                taken: taken.as_ref().unwrap_or(self.taken),
+                ..fit
+            };
+            let again = current.retake(&round)?;
+            let next = Fit {
+                taken: &again,
+                ..fit
+            }
+            .round(spans, &again.at)?;
+            if !next.held || next.square() >= round.square() || worst(&next) > worst(&round) {
+                break;
+            }
+            taken = Some(again);
+            round = next;
+        }
+        if !(worst(&round) <= tolerance.min(worst(ordinary)) && round.square() <= ordinary.square())
+        {
+            return Ok(None);
+        }
+        let measured = build::measure(self.topo, self.patches, &round, self.tol)?;
+        if measured.worst_tangent > self.tol.angular() {
+            return Ok(None);
+        }
+        // Validate in isolation: a rejected trial must not leave even
+        // its vertices or surface records in the caller's model.
+        let mut trial = Model::with_tolerances(model_tol);
+        let built = build::faces(&mut trial, self.topo, self.patches, &round, self.tol)?;
+        if !ogeom_algo::check(&trial, &built.shell, self.tol)?.is_usable() {
+            return Ok(None);
+        }
+        Ok(Some(MixedFit {
+            round,
+            taken,
+            measured,
+        }))
+    }
+
     /// Finish a try that missed at `spans`, from its fit `start` at the
     /// seed's parameters: while not every point is within the tolerance,
     /// the points are re-taken at their nearest points on the fit, the
