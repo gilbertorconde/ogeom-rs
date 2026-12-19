@@ -208,15 +208,21 @@ pub(super) fn dense_wire(model: &Model, wire: &Shape, tol: Tolerances) -> OgeomR
         let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
             ogeom_bail!(Construction, "a section edge holds no data");
         };
-        let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+        let Some(EdgeRepr::Curve3d {
+            curve,
+            location,
+            range,
+        }) = data.curve3d()
+        else {
             ogeom_bail!(Construction, "a section edge has no curve");
         };
         let Some(geometry) = model.geometry().curve(*curve) else {
             ogeom_bail!(Dangling, "curve is not in this model");
         };
         let reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
-        // Where the edge stands: a placed wire's edges carry its placement.
-        let placement = edge.transform(model.datums())?;
+        // Sample in the stored parameter, then place the point, so even
+        // a scaled line keeps its original trim interval here.
+        let placement = edge.transform(model.datums())? * location.composed(model.datums())?;
         let at = |f: f64| -> OgeomResult<Point> {
             let t = if reversed {
                 range.1 - (range.1 - range.0) * f
