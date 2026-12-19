@@ -387,6 +387,15 @@ fn read(p: &Planar, edges: &[Shape], r: f64, tol: Tolerances) -> Option<Plan> {
     let spine = *seats.values().filter(selected).find(|e| !e.convex)?;
     let a = end(p, &seats, spine, *bands.next()?, r, tol)?;
     let b = end(p, &seats, spine, *bands.next()?, r, tol)?;
+    // Repeated selections describe one round. No fourth occurrence,
+    // including an edge outside this solid, may be silently dropped.
+    if edges.iter().any(|edge| {
+        ![spine.edge, a.edge, b.edge]
+            .iter()
+            .any(|id| edge.is_same(&p.shapes[id]))
+    }) {
+        return None;
+    }
     if a.start == b.start || a.tip == b.tip || a.shared != b.carrier || b.shared != a.carrier {
         return None;
     }
@@ -439,7 +448,7 @@ pub(crate) fn rounds(
     r: f64,
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
-    if edges.len() != 3 || !solid.location().is_identity() {
+    if edges.len() < 3 || !solid.location().is_identity() {
         return Ok(None);
     }
     let Some(p) = classify::read_planar(m, solid, tol)? else {

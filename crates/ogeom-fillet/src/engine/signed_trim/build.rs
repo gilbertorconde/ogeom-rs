@@ -153,6 +153,12 @@ impl Builder<'_> {
         let [a, b] = arcs;
         let ca = controls(self.m, a)?;
         let cb = controls(self.m, b)?;
+        if ca.len() != 3 || cb.len() != 3 {
+            ogeom_bail!(
+                Construction,
+                "a signed strip needs two quadratic end conics"
+            );
+        }
         let mut grid = Vec::with_capacity(6);
         for (i, &p) in ca.iter().enumerate() {
             let q = cb[if flip { 2 - i } else { i }];

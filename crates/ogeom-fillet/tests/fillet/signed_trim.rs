@@ -93,7 +93,10 @@ fn check_trim(reverse: bool) {
     if reverse {
         edges.rotate_left(1);
     }
-    let request = || BlendRequest::new().round(edges.iter().cloned(), R);
+    let request = || {
+        let repeated = reverse.then(|| edges[0].reversed());
+        BlendRequest::new().round(edges.iter().cloned().chain(repeated), R)
+    };
     let mut trim = Overflow::none();
     trim.trim_through = true;
     if !reverse {
