@@ -325,3 +325,227 @@ fn a_request_holding_an_edge_refused_alone_is_refused_in_its_words() {
         format!("an edge of the request fails the check of a request of one edge: {alone}")
     );
 }
+
+/// The convex rail reaches the sharp line beyond its far end. The patch
+/// keeps that edge sharp and meets the convex round's plane on the rest.
+#[test]
+fn a_signed_corner_runs_past_the_end_of_the_sharp_seam() {
+    use ogeom_geom::{Surface as _, SurfaceGeometry};
+    let mut model = Model::new();
+    let solid = fused(
+        &mut model,
+        [
+            (
+                (3.901488892813193, 5.49647883794862, 3.961140795665687),
+                [
+                    -1.3247591573026738,
+                    -1.7119605802968336,
+                    -1.3486692184036633,
+                ],
+                [
+                    -0.656348592412643,
+                    -0.7528739847499983,
+                    0.048859884615106396,
+                ],
+                [0.0, 0.06476158987458085, 0.997900764844339],
+            ),
+            (
+                (3.587384684730772, 5.397890104780872, 2.707596702740504),
+                [-0.8270975187169629, 0.6878817940313859, -1.2752891538736435],
+                [-0.6088429988715164, 0.6667355814982436, -0.4298533088035239],
+                [0.0, -0.5418609919078763, -0.8404681228033652],
+            ),
+        ],
+    );
+    let r = 0.31150557652458893;
+    let [seam, convex, third, sharp] = [
+        [-3.601915, 0.294466, -1.021649],
+        [-5.007970, 1.485561, -1.556181],
+        [-1.846891, -1.258680, -1.378086],
+        [-4.602960, 1.083050, -1.530059],
+    ]
+    .map(|p| edge_at(&model, &solid, p).0);
+    let (a, b) = ogeom_algo::edge_vertices(&model, &sharp).unwrap().unwrap();
+    let contains = |s: &Shape, v: &Shape| {
+        explore_unique(&model, s, ShapeType::Vertex)
+            .unwrap()
+            .iter()
+            .any(|w| w.is_same(v))
+    };
+    let o = if contains(&convex, &a) { a } else { b };
+    let n = ogeom_topo::ancestors_of(&model, &solid, &sharp, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            explore_unique(&model, f, ShapeType::Edge)
+                .unwrap()
+                .iter()
+                .any(|e| e.is_same(&convex))
+        })
+        .unwrap();
+    // Oriented flux of the five Kato sectors by independent 96- and
+    // 144-point quadrature, plus the cylindrical spandrels cut flush.
+    // The plane areas are polygon sums with the convex rail ending at
+    // the adjacent crossing, plus the triangle up to the sharp line.
+    for (asked, expected, clipped) in [
+        (
+            vec![&seam, &convex, &third],
+            129.204935617962,
+            11.423209624288,
+        ),
+        (vec![&seam, &convex], 129.234565546191, 11.860918372178),
+    ] {
+        let mut first = None;
+        let mut reversed = asked.clone();
+        reversed.reverse();
+        reversed.push(&seam);
+        for order in [&asked, &reversed] {
+            let mut m = model.clone();
+            let result = BlendRequest::new()
+                .round(order.iter().map(|e| (*e).clone()), r)
+                .build(&mut m, &solid, T)
+                .unwrap();
+            let s = &result.shape;
+            let check = ogeom_algo::check(&m, s, T).unwrap();
+            assert!(check.is_valid(), "{:?}", check.problems);
+            let mesh =
+                ogeom_mesh::triangulate(&m, s, ogeom_mesh::Deflection::default(), T).unwrap();
+            assert!(mesh.is_closed());
+            let volume = ogeom_algo::volume_properties(&m, s, ogeom_mesh::Deflection::default(), T)
+                .unwrap()
+                .mass;
+            // One part per million for integration of the fitted patches.
+            assert!((volume - expected).abs() < 1e-6 * expected, "{volume}");
+            let area = |f: &Shape| {
+                ogeom_algo::surface_properties(&m, f, ogeom_mesh::Deflection::default(), T)
+                    .unwrap()
+                    .mass
+            };
+            let image = |f: &Shape| {
+                let [kept] = result.history.modified(f) else {
+                    panic!("no unique image of {f:?}");
+                };
+                kept
+            };
+            // The plane areas and straight lengths come from intersections
+            // of planes, to within the kernel's distance resolution.
+            let plane = image(&n);
+            assert!((area(plane) - clipped - 0.0279020698402).abs() < T.confusion());
+            let faces = explore_unique(&m, s, ShapeType::Face).unwrap();
+            for f in explore_unique(&model, &solid, ShapeType::Face).unwrap() {
+                if asked.iter().all(|e| {
+                    let (p, q) = ogeom_algo::edge_vertices(&model, e).unwrap().unwrap();
+                    !contains(&f, &p) && !contains(&f, &q)
+                }) {
+                    assert!((area(&f) - area(image(&f))).abs() < T.confusion());
+                }
+            }
+            for edge in &asked {
+                let [strip] = result.history.generated(edge) else {
+                    panic!("no unique strip");
+                };
+                assert!(faces.iter().any(|f| f.is_same(strip)));
+                let data = m.node(strip).unwrap().data().as_face().unwrap();
+                let Some(SurfaceGeometry::Cylinder(c)) = m.geometry().surface(data.surface) else {
+                    panic!("the strip must be a cylinder");
+                };
+                assert!((c.cylinder().radius() - r).abs() < T.confusion());
+                if edge.is_same(&seam) {
+                    // Both rail ends on the oblique end plane, not a square cut.
+                    for end in [
+                        Point::new(-2.721763540457, -0.427410045994, -0.321593135625),
+                        Point::new(-2.489833372765, -0.384667936040, -0.583802058957),
+                    ] {
+                        assert!(
+                            explore_unique(&m, strip, ShapeType::Vertex)
+                                .unwrap()
+                                .iter()
+                                .any(|v| {
+                                    m.node(v)
+                                        .unwrap()
+                                        .data()
+                                        .as_vertex()
+                                        .unwrap()
+                                        .point
+                                        .distance(end)
+                                        < T.confusion()
+                                })
+                        );
+                    }
+                }
+            }
+            let mut joins = [false; 2];
+            let mut worst = 0.0_f64;
+            let mut least = f64::INFINITY;
+            // Sum of the three outward plane normals: the whole corner
+            // projects onto its perpendicular plane without turning over.
+            let out = Vector::new(0.656348592413, 1.229973386783, -0.206292526656);
+            let sectors = faces.iter().filter(|face| {
+                let d = m.node(face).unwrap().data().as_face().unwrap();
+                matches!(
+                    m.geometry().surface(d.surface),
+                    Some(SurfaceGeometry::BSpline(_))
+                )
+            });
+            for sector in sectors {
+                assert!(
+                    result
+                        .history
+                        .generated(&o)
+                        .iter()
+                        .any(|p| p.is_same(sector)),
+                    "unattributed vertex patch"
+                );
+            }
+            for patch in result.history.generated(&o) {
+                let data = m.node(patch).unwrap().data().as_face().unwrap();
+                let Some(SurfaceGeometry::BSpline(surface)) = m.geometry().surface(data.surface)
+                else {
+                    panic!("the vertex generates the patch");
+                };
+                for u in surface.u_knots().knots().windows(2).filter(|x| x[0] < x[1]) {
+                    for v in surface.v_knots().knots().windows(2).filter(|x| x[0] < x[1]) {
+                        let (a, b) = surface
+                            .d1_at(u[0].midpoint(u[1]), v[0].midpoint(v[1]), T)
+                            .unwrap();
+                        least = least.min(a.cross(b).dot(out));
+                    }
+                }
+                for c in ogeom_fillet::analyse_blend(&m, s, patch, 33, T).unwrap() {
+                    // The bands' fit target in millimetres and radians.
+                    assert!(c.gap < 2e-4, "{c:?}");
+                    let crease = c.edge.is_same(image(&sharp));
+                    if crease || c.neighbour.is_same(plane) {
+                        let (curve, (l, h)) = ogeom_algo::placed_edge_curve(&m, &c.edge, T)
+                            .unwrap()
+                            .unwrap();
+                        let length = curve
+                            .point_at(l, T)
+                            .unwrap()
+                            .distance(curve.point_at(h, T).unwrap());
+                        let want = if crease {
+                            0.117281643416
+                        } else {
+                            0.357322218199
+                        };
+                        assert!((length - want).abs() < T.confusion(), "{length}");
+                        joins[usize::from(crease)] = true;
+                    }
+                    if crease {
+                        assert!((c.tangency_error - 0.8737955618997355_f64.acos()).abs() < 2e-4);
+                    } else {
+                        worst = worst.max(c.tangency_error);
+                    }
+                }
+            }
+            eprintln!(
+                "volume {volume:.12}, N area {:.12}, min projected Jacobian {least:e}, G1 error {worst:e}",
+                area(plane)
+            );
+            assert_eq!(joins, [true, true]);
+            assert!(least > 0.0 && worst < 2e-4);
+            let signature = (volume.to_bits(), area(plane).to_bits(), least.to_bits());
+            assert_eq!(*first.get_or_insert(signature), signature);
+        }
+    }
+}

@@ -11,6 +11,9 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+- **Fixed: a convex round and a concave round can meet beside a short sharp seam** (#1796).
+  - Where the convex contact reaches the seam's line past its far end on the same plane, the corner keeps the seam sharp over its full length and meets that plane tangentially along the rest of the line.
+
 ## [0.26.0] - 2026-12-14
 
 A minor release with one API break: `Rib` gains the public field `web_history` and is now `#[non_exhaustive]` (see #1779 below for the migration). A rib's web says which of the chain's edges each face grew from (#1791), and sheet lofts and two-rail sweeps name each face's section edges in their history (#1785). Defeaturing removes a keyway cut along a shaft or a slot across its end (#1788), slots on one edge joined behind it (#1798), and a slot or step across a drum's end, now under test (#1780). A solid's side face can be revolved or extruded (#1789), a pipe round a closed path with sharp corners is mitred exactly, the closing corner too (#1799), and rounds the engine does not build now say why: two refusals name their cause (#1795), and a request holding an edge that is refused alone is refused in that edge's words (#1800).
