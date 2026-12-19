@@ -595,6 +595,49 @@ fn a_fixed_section_far_from_the_origin_sweeps_its_prism() {
     }
 }
 
+/// An oblique translation is allowed, but its first point must lie in
+/// the section plane. Otherwise both caps stand off their boundary edges
+/// even though the signed volume still measures 2 × 2 × 5.
+#[test]
+fn a_fixed_pipe_requires_its_spine_to_start_in_the_section_plane() {
+    let mut model = Model::new();
+    let profile = square(&mut model);
+    // Ten confusions still fit the skin budget, but a fixed section
+    // carries exact edges. Reverse the path so its stored end starts it.
+    for gap in [0.0, 0.5 * T.confusion(), 10.0 * T.confusion(), -2.0] {
+        let start = Point::new(0.0, gap, 0.0);
+        let end = start + Vector::new(1.0, 5.0, 0.0);
+        let path = make_polygon(&mut model, &[end, start], false, T)
+            .unwrap()
+            .shape
+            .reversed();
+        let result = make_pipe_shell_with(
+            &mut model,
+            &profile,
+            &path,
+            &PipeLaw::Fixed,
+            PipeCorners::Mitre,
+            1e-3,
+            T,
+        );
+        if gap.abs() > T.confusion() {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("does not sit at the spine's start"),
+                "{err}"
+            );
+        } else {
+            let pipe = result.unwrap().shape;
+            let diagnosis = ogeom::algo::check(&model, &pipe, T).unwrap();
+            assert!(diagnosis.is_valid(), "{gap}: {diagnosis}");
+            // Both ends can differ from the section by one confusion.
+            let v = volume(&model, &pipe);
+            assert!((v - 20.0).abs() <= 2.0 * 4.0 * T.confusion(), "{gap}: {v}");
+        }
+    }
+}
+
 /// A square of side `2 half` with a circular hole of `radius`, both about
 /// `(0, y, 0)` in the plane square to Y there.
 fn holed_square(model: &mut Model, y: f64, half: f64, radius: f64) -> Shape {
