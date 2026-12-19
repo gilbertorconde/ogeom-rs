@@ -1509,8 +1509,10 @@ fn placed_circles_hold_curvature_through_rational_guides_at_either_end() {
     // Turn the axis onto x and place the face, sections and guides on it.
     // The sleeve leaves the cylinder; the funnel runs back to the cone.
     let frame = Frame::new(Point::new(16.0, -8.0, 4.0), Direction::X, Direction::Y, T).unwrap();
-    let motion = Transform::from_frame(&frame);
-    for cone in [false, true] {
+    // Scaling shortens the support's seam parameter but not the rim's angle.
+    for (cone, scale) in [(false, 1.0), (true, 1.0), (false, 0.5), (true, 0.5)] {
+        let motion =
+            Transform::from_frame(&frame) * Transform::scaling(Point::ORIGIN, scale, T).unwrap();
         let mut model = Model::new();
         let place = Location::of(model.add_datum(motion));
         let (face, profile) = if cone {

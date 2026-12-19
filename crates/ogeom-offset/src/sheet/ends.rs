@@ -2564,8 +2564,7 @@ fn borders(
         {
             continue;
         }
-        let (curve, range) = spine_curve_of(model, edge)?;
-        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        let (curve, range) = contact_curve(model, edge, tol)?;
         if range.1 - range.0 > tol.parametric() {
             placed.push(trimmed(curve, range, tol)?);
         }
@@ -2829,6 +2828,13 @@ fn trimmed(curve: Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<Curv
     )?)))
 }
 
+fn contact_curve(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Exact> {
+    let Some(exact) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+        ogeom_bail!(Construction, "an edge has no curve");
+    };
+    Ok(exact)
+}
+
 /// The exact curves of a section's edges where they are the caller's own
 /// edges, placed, each with its range: what [`Contact::borders`] matches
 /// against the face's edges.
@@ -2848,13 +2854,7 @@ fn placed_curves<'a>(
     let mut out = Vec::with_capacity(edges.len());
     for edge in edges {
         out.push(match edge {
-            Some(edge) => {
-                let (curve, range) = spine_curve_of(model, edge)?;
-                Some((
-                    curve.transformed(&edge.transform(model.datums())?, tol)?,
-                    range,
-                ))
-            }
+            Some(edge) => Some(contact_curve(model, edge, tol)?),
             None => None,
         });
     }
