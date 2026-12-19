@@ -981,6 +981,9 @@ pub(crate) fn cut_off_rounds(
         tools.push(tool);
     }
     let built = if let Some((sheet, seam)) = sheet {
+        let [tool] = tools.as_slice() else {
+            return Ok(None);
+        };
         let Some(joined) = applied(model, &sheet.shape, std::slice::from_ref(seam), &tools, tol)?
         else {
             return Ok(None);
@@ -988,11 +991,28 @@ pub(crate) fn cut_off_rounds(
         if explore_unique(model, &joined.shape, ShapeType::Solid)?.len() != 1 {
             return Ok(None);
         }
-        // The sheet consumed the seam, so composition traces its first
-        // strip but cannot carry the tool's generation through the deletion.
+        // The sheet consumed the seam. Besides the strip, the continuation
+        // exposes a cap and part of a flap. Only tool images that survive
+        // the fuse without an inherited face belong to the seam.
         let mut history = sheet.history.then(&joined.history);
-        for face in joined.history.generated(seam) {
-            history.generate(seam, face.clone());
+        let kept = explore_unique(model, &joined.shape, ShapeType::Face)?;
+        for side in explore_unique(model, &tool.solid, ShapeType::Face)? {
+            for image in joined
+                .history
+                .trace(&side)
+                .iter()
+                .chain(joined.history.generated(&side))
+            {
+                if kept.iter().any(|f| f.is_same(image))
+                    && !planar
+                        .faces
+                        .iter()
+                        .any(|f| history.trace(&f.shape).iter().any(|g| g.is_same(image)))
+                    && !history.generated(seam).iter().any(|g| g.is_same(image))
+                {
+                    history.generate(seam, image.clone());
+                }
+            }
         }
         Built::new(joined.shape, history)
     } else {

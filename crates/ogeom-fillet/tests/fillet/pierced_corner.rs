@@ -180,6 +180,29 @@ fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
     // The convex edge is square. Its foot on the sharp line is a radius
     // from the edge, measured perpendicular to the convex axis.
     let foot = v + along * (r / along.cross(convex_axis).magnitude());
+    let original = explore_unique(&m, &solid, ShapeType::Face).unwrap();
+    let supports = ogeom_topo::ancestors_of(&m, &solid, &seam, ShapeType::Face).unwrap();
+    let on_convex = ogeom_topo::ancestors_of(&m, &solid, &convex, ShapeType::Face).unwrap();
+    let normal = |shared: bool| {
+        let face = supports
+            .iter()
+            .find(|f| on_convex.iter().any(|g| g.is_same(f)) == shared)
+            .unwrap();
+        ogeom_algo::face_normal(&m, face, T).unwrap().1
+    };
+    let (shared, carrier) = (normal(true), normal(false));
+    let centre = (shared + carrier) * (r / (1.0 + shared.dot(carrier)));
+    let contact = centre - carrier * r;
+    // Beyond the side wall the square end still holds the full spandrel.
+    // At 60% of the foot, 0.025 mm short of the end, the gap between
+    // carrier and circle exceeds 0.005 mm. Neither box reaches here.
+    let under = far + contact * 0.6 - axis * 0.025;
+    let inside = under + carrier * 0.005;
+    use ogeom_algo::Containment::{In, Out};
+    assert_eq!(
+        ogeom_algo::classify_in_solid_exact(&m, &solid, inside, T).unwrap(),
+        Out
+    );
     let mut first = None;
     for edges in [
         vec![&convex, &seam],
@@ -194,6 +217,16 @@ fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
         let result = &made.shape;
         let check = ogeom_algo::check(&m, result, T).unwrap();
         assert!(check.is_valid(), "{:?}", check.problems);
+        for (point, expected) in [
+            (inside, In),
+            (inside + axis * 0.05, Out),
+            (under - carrier * 0.005, Out),
+        ] {
+            assert_eq!(
+                ogeom_algo::classify_in_solid_exact(&m, result, point, T).unwrap(),
+                expected
+            );
+        }
         let volume =
             ogeom_algo::volume_properties(&m, result, ogeom_mesh::Deflection::default(), T)
                 .unwrap()
@@ -211,12 +244,30 @@ fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
             let data = m.node(f).unwrap().data().as_face().unwrap();
             m.geometry().surface(data.surface).unwrap()
         };
-        let generated =
-            |from: &Shape, f: &Shape| made.history.generated(from).iter().any(|g| g.is_same(f));
+        let generated = |from: &Shape, f: &Shape| {
+            let mut images = made.history.generated(from).iter().filter(|g| g.is_same(f));
+            let found = images.next().is_some();
+            assert!(images.next().is_none(), "repeated image of {from:?}");
+            found
+        };
         for f in &faces {
-            if let SurfaceGeometry::Cylinder(c) = surface(f) {
-                assert!((c.cylinder().radius() - r).abs() < T.confusion());
-                assert!(generated(&convex, f) || generated(&seam, f));
+            match surface(f) {
+                SurfaceGeometry::Cylinder(c) => {
+                    assert!((c.cylinder().radius() - r).abs() < T.confusion());
+                    assert!(generated(&convex, f) ^ generated(&seam, f));
+                }
+                SurfaceGeometry::BSpline(_) => assert!(generated(&vertex, f)),
+                SurfaceGeometry::Plane(_) => {
+                    let inherited = original
+                        .iter()
+                        .any(|source| made.history.trace(source).iter().any(|g| g.is_same(f)));
+                    assert_ne!(
+                        inherited,
+                        generated(&seam, f),
+                        "cap or flap ancestry: {f:?}"
+                    );
+                }
+                _ => panic!("unexpected blend face {f:?}"),
             }
         }
         let mut square = false;
@@ -243,6 +294,18 @@ fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
                         let (at, normal) = ogeom_algo::face_normal(&m, &c.neighbour, T).unwrap();
                         if (normal - axis).magnitude() < T.angular() {
                             assert!((at - far).dot(axis).abs() < T.confusion());
+                            let phi = shared.dot(carrier).acos();
+                            let section = r * r * ((phi / 2.0).tan() - phi / 2.0);
+                            let area = ogeom_algo::surface_properties(
+                                &m,
+                                &c.neighbour,
+                                Default::default(),
+                                T,
+                            )
+                            .unwrap()
+                            .mass;
+                            // One modelling confusion over the section's radius.
+                            assert!((area - section).abs() < r * T.confusion());
                             square = true;
                         }
                     }
@@ -274,23 +337,23 @@ fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
         }
         assert!(crease && joins == [true; 2]);
         // Only the three supports and the convex round's flush end are trimmed.
-        for f in explore_unique(&m, &solid, ShapeType::Face).unwrap() {
-            let vertices = explore_unique(&m, &f, ShapeType::Vertex).unwrap();
+        for f in &original {
+            let vertices = explore_unique(&m, f, ShapeType::Vertex).unwrap();
             if vertices.iter().any(|w| {
                 let pt = m.node(w).unwrap().data().as_vertex().unwrap().point;
                 a.iter().any(|end| end.distance(pt) < T.confusion())
             }) {
                 continue;
             }
-            let [image] = made.history.trace(&f) else {
+            let [image] = made.history.trace(f) else {
                 panic!("missing face {f:?}")
             };
             let kept = faces.iter().find(|g| g.is_same(image)).unwrap();
             assert!(matches!(surface(kept), SurfaceGeometry::Plane(_)));
-            let (at, n) = ogeom_algo::face_normal(&m, &f, T).unwrap();
+            let (at, n) = ogeom_algo::face_normal(&m, f, T).unwrap();
             let (bt, b) = ogeom_algo::face_normal(&m, kept, T).unwrap();
             assert!((n - b).magnitude() < T.angular() && (bt - at).dot(n).abs() < T.confusion());
-            same_boundary(&m, &f, kept);
+            same_boundary(&m, f, kept);
         }
     }
 }
