@@ -468,18 +468,25 @@ fn edges_and_vertices_left_sharp_come_through_the_history() {
     }
 }
 
-/// A 10 by 8 by 6 box, the two top edges at the corner `(0, 0, 6)`
-/// rounded at 1.5 and the upright edge there left sharp: the two
-/// strips run on to the mitre plane `x = y` and meet along its ellipse,
+/// Two top edges at `(0, 0, 6)` rounded alike, the upright left sharp.
+/// The strips run to the mitre plane `x = y` and meet along its ellipse,
 /// the crease carried on from the sharp edge. The box less each strip's
 /// spandrel along its whole edge, less what the two would both take at
 /// the corner, `r^3 (5/3 - pi/2)` (the integral of the two spandrels'
 /// common square over the corner's height).
 #[test]
 fn two_rounds_beside_a_sharp_edge_meet_in_their_mitre() {
-    let r = 1.5;
+    check_mitre(10.0, 1.5);
+    // The top contact is shorter than the sliver merge radius, but
+    // resolvable. Its opposite contact still spans the whole width.
+    for gap in [10.0, 50.0] {
+        check_mitre(0.5, 0.5 - gap * T.confusion());
+    }
+}
+
+fn check_mitre(width: f64, r: f64) {
     let mut m = Model::new();
-    let s = ogeom_algo::make_box(&mut m, Frame::WORLD, (10.0, 8.0, 6.0), T)
+    let s = ogeom_algo::make_box(&mut m, Frame::WORLD, (width, 8.0, 6.0), T)
         .unwrap()
         .shape;
     let point = |m: &Model, v: &Shape| {
@@ -512,9 +519,27 @@ fn two_rounds_beside_a_sharp_edge_meet_in_their_mitre() {
     assert_eq!(bits(&m, &built[0]), bits(&m, &built[1]));
     let pi = core::f64::consts::PI;
     let spandrel = (1.0 - pi / 4.0) * r * r;
-    let want = 480.0 - spandrel * (10.0 + 8.0) + r * r * r * (5.0 / 3.0 - pi / 2.0);
+    let want = width * 8.0 * 6.0 - spandrel * (width + 8.0) + r * r * r * (5.0 / 3.0 - pi / 2.0);
     let v = volume(&m, &built[0]);
+    // The analytic surfaces leave only integration and roundoff error.
     assert!((v - want).abs() < 1e-6, "{v} against {want}");
+    // The mitre starts at (r,r) on the lid. The exact contact reaches
+    // the cap without losing either vertex to the other within tolerance.
+    let start = ogeom_math::Point::new(r, r, 6.0);
+    let end = ogeom_math::Point::new(width, r, 6.0);
+    assert!(
+        explore_unique(&m, &built[0], ShapeType::Edge)
+            .unwrap()
+            .iter()
+            .any(|e| {
+                let Some((a, b)) = ogeom_algo::edge_vertices(&m, e).unwrap() else {
+                    return false;
+                };
+                let (p, q) = (point(&m, &a), point(&m, &b));
+                (p.distance(start) + q.distance(end)).min(p.distance(end) + q.distance(start))
+                    <= T.confusion()
+            })
+    );
 }
 
 /// The pyramid over the rectangle `|x| <= a`, `|y| <= b` at `z = 0`

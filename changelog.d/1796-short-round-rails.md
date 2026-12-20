@@ -1,0 +1,1 @@
+- **Fixed: short contacts at round corners (#1796).** Two convex rounds meeting in a mitre, or a convex and a concave round meeting beside a sharp edge, can leave a short contact on their shared face before a flush end. A supported contact longer than the modelling tolerance can remain a separate edge instead of collapsing into a zero-length segment.

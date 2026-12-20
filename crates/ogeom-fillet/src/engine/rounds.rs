@@ -715,23 +715,97 @@ pub(super) fn assemble(
         }
     }
 
+    // A skew end opposite a flush end can leave just one short contact.
+    // Both signed corners and mitres cut the strips through the shared face.
+    let mixed = signed.iter().map(|(&v, c)| (v, c.rounds, c.shared));
+    let convex = mitres.iter().filter_map(|(&v, &(pair, _))| {
+        let [a, b] = pair.map(|edge| edge_seat[&edge]);
+        if !a.convex {
+            return None;
+        }
+        let shared = a.faces.into_iter().find(|f| b.faces.contains(f))?;
+        Some((v, pair, shared))
+    });
+    let mut precise = ogeom_core::FastSet::default();
+    for (v, pair, face) in mixed.chain(convex) {
+        for edge in pair {
+            let seat = edge_seat[&edge];
+            let (a, b) = seat.ends;
+            let far = if v == a { b } else { a };
+            if !flush.contains_key(&far) {
+                continue;
+            }
+            let other = seat.faces[usize::from(seat.faces[0] == face)];
+            let rail = corners[&(face, b)] - corners[&(face, a)];
+            if rail.magnitude() > reach
+                || corners[&(other, a)].distance(corners[&(other, b)]) <= reach
+            {
+                continue;
+            }
+            if rail.dot(seat.along) <= tol.confusion()
+                || !super::fallback::contact_on_face(
+                    planar,
+                    face,
+                    corners[&(face, a)],
+                    corners[&(face, b)],
+                    tol.confusion(),
+                )
+            {
+                return Ok(None);
+            }
+            // A skew cut can keep part of a section whose other foot has
+            // already left the face. That needs a change of seat.
+            for band in pair {
+                let section = &sections[&band].0;
+                let i = usize::from(edge_seat[&band].faces[1] == face);
+                let [s, t] = level[&(band, v)];
+                if !super::fallback::contact_on_face(
+                    planar,
+                    face,
+                    section.contact(i, s),
+                    section.contact(i, t),
+                    tol.confusion(),
+                ) {
+                    return Ok(None);
+                }
+            }
+            // The other end of this wall can be equally thin. Keep each
+            // short side distinct on every face incident to its ends.
+            let wall = &planar.faces[face].corners;
+            for (&p, &q) in wall.iter().zip(wall.iter().cycle().skip(1)) {
+                let kept = corners[&(face, q)] - corners[&(face, p)];
+                if kept.magnitude() <= reach {
+                    let side = planar.points[&q] - planar.points[&p];
+                    if set_back_past(kept, side, tol.confusion()) {
+                        return Ok(None);
+                    }
+                    precise.extend([p, q]);
+                }
+            }
+        }
+    }
+
+    let corner_reach = |v| {
+        if precise.contains(&v) {
+            tol.confusion()
+        } else {
+            reach
+        }
+    };
     // The sheet's points, shared by index.
     let mut points: Vec<Point> = Vec::new();
-    let mut point = |p: Point| -> usize {
-        if let Some(i) = points.iter().position(|q| q.distance(p) <= reach) {
-            return i;
-        }
-        points.push(p);
-        points.len() - 1
-    };
     let mut at: FastMap<(usize, Id), usize> = {
         let mut sorted: Vec<_> = corners
             .iter()
             .map(|(&(fi, v), &p)| ((fi, v), rail(fi, v, p)))
             .collect();
         sorted.sort_unstable_by_key(|(k, _)| *k);
-        sorted.into_iter().map(|(k, p)| (k, point(p))).collect()
+        sorted
+            .into_iter()
+            .map(|(k, p)| (k, index_of(&mut points, p, corner_reach(k.1))))
+            .collect()
     };
+    let mut point = |p: Point| index_of(&mut points, p, reach);
     let cap = stop.map(|end| (end, point(end.at), point(planar.points[&end.far])));
     if let Some(c) = &common {
         for end in &c.ends {
@@ -1545,6 +1619,9 @@ pub(super) fn assemble(
                 .as_ref()
                 .is_some_and(|c| c.shared == seat.faces[k] && c.end(*edge).is_some())
         };
+        if (0..2).any(|k| !lost_contact(k) && corner(k, a) == corner(k, b)) {
+            return Ok(None);
+        }
         if !lost_contact(0) {
             ring.push(segment(&mut edges, corner(0, b), corner(0, a)));
         }
@@ -2371,6 +2448,7 @@ pub(super) fn assemble(
             continue;
         }
         let (p, q) = (planar.points[&seat.ends.0], planar.points[&seat.ends.1]);
+        let edge_reach = corner_reach(seat.ends.0).min(corner_reach(seat.ends.1));
         // At the concave end the cap edge grows past its old endpoint.
         // Require overlap on the same line, not just collinearity.
         let extended = common.as_ref().is_some_and(|c| {
@@ -2387,7 +2465,7 @@ pub(super) fn assemble(
                 return false;
             }
             let at = |t: f64| p + d * if extended { t } else { t.clamp(0.0, 1.0) };
-            at(a).distance(x) <= reach && at(b).distance(y) <= reach
+            at(a).distance(x) <= edge_reach && at(b).distance(y) <= edge_reach
         };
         let carrier = [seat.ends.0, seat.ends.1]
             .into_iter()
@@ -2412,7 +2490,7 @@ pub(super) fn assemble(
             };
             if let (Some(x), Some(y)) = (at_point(&a), at_point(&b))
                 && follows(x, y)
-                && x.distance(y) > reach
+                && x.distance(y) > edge_reach
             {
                 history.modify(&planar.shapes[&seat.edge], e.oriented(Orientation::Forward));
                 if carrier.is_none() {
@@ -2442,7 +2520,7 @@ pub(super) fn assemble(
         };
         if let Some(kept) = explore_unique(model, &built[first], ShapeType::Vertex)?
             .into_iter()
-            .find(|w| at_point(w).is_some_and(|x| x.distance(point) <= reach))
+            .find(|w| at_point(w).is_some_and(|x| x.distance(point) <= corner_reach(v)))
         {
             history.modify(&planar.shapes[&v], kept);
         }
