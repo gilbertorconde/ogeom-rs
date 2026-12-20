@@ -77,6 +77,8 @@ use ogeom_topo::{EdgeData, Location, Model, Shape};
 
 mod cap;
 pub(crate) use cap::Cap;
+mod seat;
+pub(crate) use seat::Wall;
 
 /// The interpolation points along each direction of the unit square.
 pub(crate) const NET: usize = 33;
@@ -1021,7 +1023,7 @@ pub(crate) fn corner_patch(
         return knotted_patch(model, sides, &exact, first.along.1, tol);
     }
     if exact.ribbons.len() >= 5 {
-        return sector_patch(model, sides, &exact, None, tol);
+        return sector_patch(model, sides, &exact, None, None, tol);
     }
     // A patch its net cannot follow to the bands' target (a side whose
     // support turns fast along it) is fitted again on finer nets, each
@@ -1093,7 +1095,7 @@ pub(crate) fn corner_patch_through_corners(
         corners.push(ribbon.point(0.0, tol)?);
     }
     exact.through = Some(corners);
-    sector_patch(model, sides, &exact, None, tol)
+    sector_patch(model, sides, &exact, None, None, tol)
 }
 
 /// The parameters of the interpolation points along each direction:
@@ -1444,7 +1446,23 @@ pub(crate) fn capped_patch(
     if exact.ribbons.len() != 5 || exact.ribbons[2].fan.is_none() {
         ogeom_bail!(Construction, "a capped corner needs a single straight fan");
     }
-    sector_patch(model, sides, &exact, Some(cap), tol)
+    sector_patch(model, sides, &exact, Some(cap), None, tol)
+}
+
+/// The signed opening in coordinates relative to its sharp vertex.
+/// A split on the carrier is topological only: fit one straight ribbon.
+pub(crate) fn signed_patch(
+    model: &mut Model,
+    sides: &[HoleSide],
+    origin: Point,
+    wall: Option<Wall>,
+    tol: Tolerances,
+) -> OgeomResult<CornerPatch> {
+    let exact = Transfinite::opening(sides, true, tol)?;
+    if exact.ribbons.len() != sides.len() + 1 || sides.len() != 4 {
+        ogeom_bail!(Construction, "the signed corner has no single point fan");
+    }
+    sector_patch(model, sides, &exact, None, Some((origin, wall)), tol)
 }
 
 /// The patch of five sides or more: a face on each side's sector, and
@@ -1456,6 +1474,7 @@ fn sector_patch(
     sides: &[HoleSide],
     exact: &Transfinite,
     cap: Option<&mut Cap>,
+    signed: Option<(Point, Option<Wall>)>,
     tol: Tolerances,
 ) -> OgeomResult<CornerPatch> {
     let n = exact.ribbons.len();
@@ -1571,6 +1590,28 @@ fn sector_patch(
             angle = angle.max(sine(du.cross(dv), eu.cross(ev)));
         }
     }
+    if let Some((origin, wall)) = signed {
+        for s in &mut surfaces {
+            let g = s.grid();
+            let points = g
+                .points()
+                .iter()
+                .map(|q| origin + q.point().to_vector())
+                .collect();
+            *s = BSplineSurface::new(
+                s.u_knots().clone(),
+                s.v_knots().clone(),
+                &ControlGrid::new(points, g.u_count(), g.v_count())?,
+                tol,
+            )?;
+            if wall.is_some_and(|w| !w.above(s, tol)) {
+                ogeom_bail!(
+                    Construction,
+                    "the signed corner cannot prove material above the underside"
+                );
+            }
+        }
+    }
     let faces = sector_faces(model, sides, exact, &surfaces, gap, cap, tol)?;
     Ok(CornerPatch {
         faces,
@@ -1590,7 +1631,6 @@ fn sector_faces(
     sides: &[HoleSide],
     exact: &Transfinite,
     surfaces: &[BSplineSurface],
-    split_lines: bool,
     gap: f64,
     mut cap: Option<&mut Cap>,
     tol: Tolerances,
@@ -1619,10 +1659,14 @@ fn sector_faces(
             starts.push(None);
             continue;
         };
-        let Some((p, q)) = ogeom_algo::edge_vertices(model, &side.edge)? else {
+        let (edge, forward) = side
+            .pieces
+            .first()
+            .map_or((&side.edge, side.forward), |p| (&p.edge, p.forward));
+        let Some((p, q)) = ogeom_algo::edge_vertices(model, edge)? else {
             ogeom_bail!(Construction, "a vertex patch's side has no vertices");
         };
-        starts.push(Some(if side.forward { p } else { q }));
+        starts.push(Some(if forward { p } else { q }));
     }
     // A point side starts where the side after it does.
     let starts: Vec<Shape> = (0..n)
@@ -1715,7 +1759,7 @@ fn sector_faces(
             );
             continue;
         };
-        let (mut a, mut b) = side.range;
+        let mut range = side.range;
         let (mut from, mut to) = if side.forward { (o, x) } else { (x, o) };
         let mut trace = None;
         if let Some(cut) = cap.as_deref_mut().filter(|_| k == 0 || k + 1 == n) {
@@ -1723,15 +1767,14 @@ fn sector_faces(
             let (p, q) = ogeom_algo::edge_vertices(model, &side.edge)?.ok_or_else(|| {
                 ogeom_core::ogeom_err!(Construction, "a trimmed side has no vertices")
             })?;
-            let (_, range) =
+            (_, range) =
                 ogeom_algo::placed_edge_curve(model, &side.edge, tol)?.ok_or_else(|| {
                     ogeom_core::ogeom_err!(Construction, "a trimmed side has no curve")
                 })?;
-            (a, b) = range;
             let (tip, u) = if side.forward == first {
-                (p, a)
+                (p, range.0)
             } else {
-                (q, b)
+                (q, range.1)
             };
             let u = if side.forward { u } else { 1.0 - u };
             if side.forward == first {
@@ -1755,15 +1798,40 @@ fn sector_faces(
                 .push(if first { edge.clone() } else { edge.reversed() });
             trace = Some(edge);
         }
-        ogeom_algo::attach_pcurve(
-            model,
-            &side.edge,
-            line(from, to, (a, b))?.into(),
-            ids[k],
-            Location::identity(),
-            (a, b),
-        )?;
-        model.widen(&side.edge, widened)?;
+        let mut walked =
+            Vec::with_capacity(3 + side.pieces.len().max(1) + usize::from(trace.is_some()));
+        let mut attach = |edge: &Shape, range, forward, start, end| -> OgeomResult<()> {
+            ogeom_algo::attach_pcurve(
+                model,
+                edge,
+                line(start, end, range)?.into(),
+                ids[k],
+                Location::identity(),
+                range,
+            )?;
+            model.widen(edge, widened)?;
+            walked.push(if forward {
+                edge.clone()
+            } else {
+                edge.reversed()
+            });
+            Ok(())
+        };
+        if side.pieces.is_empty() {
+            attach(&side.edge, range, side.forward, from, to)?;
+        } else {
+            for p in &side.pieces {
+                let (lo, hi) = p.along;
+                let (a, b) = if p.forward { (lo, hi) } else { (hi, lo) };
+                attach(
+                    &p.edge,
+                    p.range,
+                    p.forward,
+                    Point2::new(a, 0.),
+                    Point2::new(b, 0.),
+                )?;
+            }
+        }
         let pole = {
             let mut data = EdgeData::new_in(tol);
             data.degenerate = true;
@@ -1777,16 +1845,7 @@ fn sector_faces(
             Location::identity(),
             (0.0, 1.0),
         )?;
-        let mut walked = vec![
-            if side.forward {
-                side.edge.clone()
-            } else {
-                side.edge.reversed()
-            },
-            spokes[(k + 1) % n].clone(),
-            pole,
-            spokes[k].reversed(),
-        ];
+        walked.extend([spokes[(k + 1) % n].clone(), pole, spokes[k].reversed()]);
         if let Some(edge) = trace {
             if k == 0 {
                 walked.push(edge.reversed());
