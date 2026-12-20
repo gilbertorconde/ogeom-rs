@@ -2263,7 +2263,16 @@ end) off and trim through off, a request hold edge would take is refused \
 by name. Trim through is the engine's own \
 construction (the round keeps its surface, the faces it reaches are \
 trimmed or extended), and where it does not build a request the request \
-is refused by name as before. A straight edge between a plane and a drum \
+is refused by name as before. With both hold switches off and trim through \
+on, a straight concave round between planes can meet a square convex round \
+of the same radius on a different support at each end. Where one contact \
+runs over the opposite end wall and no edge seat reaches the retained \
+face, the signed corners close with the usual transfinite patches. On \
+the split straight side the fit holds the line and its tangent in the \
+carrier plane, lifting interior controls only where a span can reach \
+the wall. A reversed triangle under the overhang closes the fill. This \
+requires square outer ends, clear finite seats and positive thickness \
+over the triangle. A straight edge between a plane and a drum \
 along it whose two ends run out of the solid is built by its band carried \
 on past both ends, the faces it meets there trimming it, leaning end faces \
 included; where the ball's contact falls in an opening of its face (a \
@@ -2330,6 +2339,7 @@ symbols = [
 ]
 tests = [
     "crates/ogeom-fillet/tests/fillet/overflow.rs",
+    "crates/ogeom-fillet/tests/fillet/signed_trim.rs::only_explicit_trim_carries_the_signed_end_over_the_wall",
     "crates/ogeom-fillet/tests/fillet/overflow.rs::a_boss_s_foot_round_blends_into_the_edge_round_it_reaches",
     "crates/ogeom-fillet/tests/fillet/overflow.rs::blend_into_round_off_falls_to_trim_through_or_is_refused",
     "crates/ogeom-fillet/tests/fillet/blend_into_round.rs",

@@ -1511,7 +1511,13 @@ fn sector_patch(
             lift: [spoke(k), spoke((k + 1) % n)],
             tol,
         };
-        let surface = interpolated_at(&sector, &params, tol)?;
+        let mut surface = interpolated_at(&sector, &params, tol)?;
+        if let Some((_, Some(wall))) = signed
+            && exact.ribbons[k].fan.is_none()
+            && exact.ribbons[k].side.pieces.len() > 1
+        {
+            surface = wall.lift(surface, tol)?;
+        }
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
         let ribbon = &exact.ribbons[k];
@@ -1584,6 +1590,7 @@ fn sector_faces(
     sides: &[HoleSide],
     exact: &Transfinite,
     surfaces: &[BSplineSurface],
+    split_lines: bool,
     gap: f64,
     mut cap: Option<&mut Cap>,
     tol: Tolerances,

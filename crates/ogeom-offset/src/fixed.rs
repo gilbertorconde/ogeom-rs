@@ -53,15 +53,34 @@ pub(crate) fn fixed_pipe(
         ShapeType::Wire => vec![profile.clone()],
         _ => ogeom_bail!(Construction, "a pipe sweeps a planar face or wire"),
     };
-    let mut section: Vec<Vec<SectionEdge>> = Vec::with_capacity(rings.len());
-    for ring in &rings {
-        let mut edges = Vec::new();
-        for occurrence in model.ordered_children_of(ring)? {
-            edges.push(section_edge(model, &occurrence, tol)?);
-        }
-        section.push(edges);
+    if rings.is_empty() {
+        ogeom_bail!(Construction, "a section with no ring bounds nothing");
     }
-    let normal = section_normal(&section, tol)?;
+    let Some(plane) = ogeom_algo::find_plane(model, profile, tol)? else {
+        ogeom_bail!(Construction, "a fixed pipe requires a planar section");
+    };
+    let mut normal = plane.normal().vector();
+    let mut section = Vec::with_capacity(rings.len());
+    for (i, ring) in rings.iter().enumerate() {
+        let edges = model.ordered_children_of(ring)?;
+        if i == 0 {
+            // The plane has no preferred side. The outer walk must keep
+            // material on the left about the section normal.
+            let turn = ogeom_algo::edges_turn(model, &edges, normal, tol)?;
+            if turn.abs() <= tol.confusion() {
+                ogeom_bail!(Construction, "the section encloses no area");
+            }
+            if turn < 0.0 {
+                normal = -normal;
+            }
+        }
+        section.push(
+            edges
+                .iter()
+                .map(|e| section_edge(model, e, tol))
+                .collect::<OgeomResult<Vec<_>>>()?,
+        );
+    }
 
     let legs: Vec<Shape> = match model.kind_of(spine)? {
         ShapeType::Edge => vec![spine.clone()],
@@ -121,17 +140,10 @@ pub(crate) fn fixed_pipe(
 
 /// A section edge's curve, placed where the occurrence stands, as a spline.
 fn section_edge(model: &Model, occurrence: &Shape, tol: Tolerances) -> OgeomResult<SectionEdge> {
-    let Some(data) = model.node(occurrence).and_then(|n| n.data().as_edge()) else {
-        ogeom_bail!(Dangling, "edge is not in this model");
-    };
-    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+    let Some((placed, range)) = ogeom_algo::placed_edge_curve(model, occurrence, tol)? else {
         ogeom_bail!(Construction, "a section edge has no curve");
     };
-    let Some(geometry) = model.geometry().curve(*curve) else {
-        ogeom_bail!(Dangling, "curve is not in this model");
-    };
-    let placed = geometry.transformed(&occurrence.transform(model.datums())?, tol)?;
-    let spline = placed.to_bspline_over(*range, tol)?;
+    let spline = placed.to_bspline_over(range, tol)?;
     let bounds = model.children_of(&stored(occurrence))?;
     let (Some(first), Some(last)) = (bounds.first(), bounds.last()) else {
         ogeom_bail!(Construction, "a section edge has no vertices");
@@ -169,43 +181,6 @@ fn stored(shape: &Shape) -> Shape {
     } else {
         shape.clone()
     }
-}
-
-/// The normal about which the section's outer ring runs anticlockwise:
-/// the material of the section lies to the left of every ring's walk
-/// about it.
-fn section_normal(section: &[Vec<SectionEdge>], tol: Tolerances) -> OgeomResult<Vector> {
-    let Some(outer) = section.first() else {
-        ogeom_bail!(Construction, "a section with no ring bounds nothing");
-    };
-    let mut points = Vec::new();
-    for edge in outer {
-        let (a, b) = edge.spline.domain();
-        let (t0, t1) = if edge.occurrence.orientation() == Orientation::Reversed {
-            (b, a)
-        } else {
-            (a, b)
-        };
-        for k in 0..16 {
-            let t = t0 + (t1 - t0) * f64::from(k) / 16.0;
-            points.push(edge.spline.point_at(t, tol)?);
-        }
-    }
-    // Newell's normal: twice the ring's vector area, summed about the
-    // ring's first point. The sum is the same about any point, and about a
-    // far one it is a difference of huge products.
-    let Some(&anchor) = points.first() else {
-        ogeom_bail!(Construction, "the section's ring has no edge");
-    };
-    let mut n = Vector::ZERO;
-    for (k, p) in points.iter().enumerate() {
-        let q = points[(k + 1) % points.len()];
-        n += (*p - anchor).cross(q - anchor);
-    }
-    if n.magnitude() <= tol.confusion() {
-        ogeom_bail!(Construction, "the section encloses no area");
-    }
-    Ok(n / n.magnitude())
 }
 
 /// `spline` moved by `by`: the same parameter and weights.
