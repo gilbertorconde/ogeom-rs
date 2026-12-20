@@ -14,14 +14,41 @@ fn a_small_ring_far_from_the_origin_turns_by_its_area() {
             .map(|(x, y)| Point::new(offset + x, -offset + y, 0.0));
         let ring = make_polygon(&mut model, &corners, true, tol).unwrap().shape;
         let z = ogeom_math::Vector::new(0.0, 0.0, 1.0);
-        // Corners 1e8 out are exact (0.125 is a power of two), but the
-        // points sampled between them are rounded to 1.5e-8 there, a
-        // relative 1e-7 of the side.
+        // The corners and their differences are exact at every offset.
         approx::assert_relative_eq!(
             wire_turn(&model, &ring, z, tol).unwrap(),
             2.0 * side * side,
-            max_relative = 1e-6
+            max_relative = f64::EPSILON
         );
+    }
+}
+
+/// Two short knot spans carry two whole sides of a 3-4-5 triangle.
+/// Mirroring reverses the walk and doubling the size quadruples the area.
+#[test]
+fn a_placed_spline_turns_by_the_area_of_all_its_spans() {
+    use ogeom_math::{Direction, KnotVector, Transform, Vector};
+
+    let tol = Tolerances::millimetres();
+    let mut model = Model::new();
+    let knots = KnotVector::new(vec![0.0, 0.0, 0.01, 0.02, 1.0, 1.0], 1).unwrap();
+    let points = vec![
+        Point::ORIGIN,
+        Point::new(3.0, 0.0, 0.0),
+        Point::new(0.0, 4.0, 0.0),
+        Point::ORIGIN,
+    ];
+    let curve = ogeom_geom::BSplineCurve::new(knots, points, tol).unwrap();
+    let edge = make_edge(&mut model, Curve::BSpline(curve), (0.0, 1.0), tol)
+        .unwrap()
+        .shape;
+    let motion = Transform::plane_mirror(Point::ORIGIN, Direction::X)
+        * Transform::scaling(Point::ORIGIN, 2.0, tol).unwrap();
+    let edge = edge.moved(&Location::of(model.add_datum(motion)));
+    // Only rounding in the polynomial integral and placement.
+    for (edge, expected) in [(edge.reversed(), 48.0), (edge, -48.0)] {
+        let turn = edges_turn(&model, &[edge], Vector::Z, tol).unwrap();
+        approx::assert_relative_eq!(turn, expected, max_relative = 1e-12);
     }
 }
 

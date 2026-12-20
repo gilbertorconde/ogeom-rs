@@ -4039,6 +4039,58 @@ mod tests {
         assert!(make_prism(&mut model, &vertex, Vector::Z, T).is_err());
     }
 
+    /// The circular outline encloses the polygon, but its inscribed
+    /// 16-gon does not. Reversing both walls can preserve the volume
+    /// while leaving the two caps facing into the material.
+    #[test]
+    fn thin_polygonal_bore_keeps_both_sweep_caps_facing_out() {
+        use core::f64::consts::PI;
+
+        let mut model = Model::new();
+        let circle = Circle::new(Frame::WORLD, 10.0, T).unwrap();
+        let rim = crate::make_edge(
+            &mut model,
+            ogeom_geom::CircleCurve::new(circle).into(),
+            (0.0, TAU),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let outline = make_wire(&mut model, &[rim], T).unwrap().shape;
+        let angle = TAU / 64.0;
+        let corners: Vec<_> = (0..64)
+            .map(|i| {
+                let (s, c) = (f64::from(i) * angle).sin_cos();
+                Point::new(9.9 * c, 9.9 * s, 0.0)
+            })
+            .collect();
+        let hole = crate::make_polygon(&mut model, &corners, true, T)
+            .unwrap()
+            .shape;
+        let profile = crate::make_face(
+            &mut model,
+            ogeom_geom::PlaneSurface::new(ogeom_math::Plane::new(Frame::WORLD)).into(),
+            &[outline, hole],
+            T,
+        )
+        .unwrap()
+        .shape;
+        let axis = Axis::new(Point::new(-20.0, 0.0, 0.0), -Direction::Y);
+        let prism = make_prism(&mut model, &profile, Vector::Z * 5.0, T).unwrap();
+        let turn = make_revolution(&mut model, &profile, axis, PI / 2.0, T).unwrap();
+        // The disc less 64 triangles, times the distance its centroid
+        // travels. Allow roundoff in summing the signed face integrals.
+        let area = 100.0 * PI - 32.0 * 9.9_f64.powi(2) * angle.sin();
+        for (built, travel) in [(prism, 5.0), (turn, 10.0 * PI)] {
+            let diagnosis = crate::check(&model, &built.shape, T).unwrap();
+            assert!(diagnosis.is_valid(), "{diagnosis}");
+            let volume = volume_properties(&model, &built.shape, deflection(1e-4), T)
+                .unwrap()
+                .mass;
+            assert_relative_eq!(volume, area * travel, max_relative = 1e-9);
+        }
+    }
+
     /// A face whose hole is wound like its outline revolves into the ring
     /// with the hole's tube taken out, as one wound the other way does.
     #[test]
