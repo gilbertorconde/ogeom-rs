@@ -1636,7 +1636,14 @@ across that side, at the side and, for a convex edge, where the ball's \
 arc meets that face. It refuses by name where the face it runs off, or, \
 convex, the face across, is not planar with straight sides, where a \
 convex band is cut off by more than that one face, and where those \
-points stand inside another band. A request may give each edge its own \
+points stand inside another band. Where a convex round and a concave \
+one meet beside a sharp concave edge at a vertex of three planes, the \
+two circular bands can share a tangent patch even if the concave one \
+runs off its face across an isolated side wall beyond its midpoint. \
+Both contacts must still be seated at the midpoint and the patch and \
+convex band clear of the continuation. The fill ends square at the \
+original seam endpoint, with its exposed flap and cap traced to the seam. \
+A request may give each edge its own \
 radius (`BlendSection::Round` per edge): two bands of different radii turning at a \
 vertex take the union of their cuts, a tangent chain steps its radius at \
 a junction, and a corner where three or more bands of different radii \
@@ -1717,6 +1724,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/chain.rs",
     "crates/ogeom-fillet/tests/fillet/fillet.rs",
     "crates/ogeom-fillet/tests/fillet/radius_per_edge.rs",
+    "crates/ogeom-fillet/tests/fillet/pierced_corner.rs::a_cut_off_seam_meeting_a_convex_round_ends_square",
     "crates/ogeom-fillet/tests/fillet/consumed_rim.rs",
     "crates/ogeom-fillet/tests/fillet/consumed_marched.rs",
     "crates/ogeom-fillet/tests/fillet/fillet_over_bevel.rs",
