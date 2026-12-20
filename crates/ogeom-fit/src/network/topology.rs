@@ -158,20 +158,23 @@ pub(super) struct Topology {
     /// patches: each with its curves and its patches, each patch with its
     /// missing side.
     pub fans: Vec<Fan>,
+    /// Fans where the three-sided patches alternate with four-sided
+    /// ones, every spoke smooth and running in one strip to the border.
+    pub mixed: Vec<Fan>,
     /// As [`plain`](Self::plain), and every curve into a fan.
     pub plain_fans: Holding,
     /// As [`spanned`](Self::spanned), and every curve into a fan.
     pub spanned_fans: Holding,
 }
 
-/// A point that every patch there is three-sided at.
+/// The spokes and three-sided patches at a point.
 #[derive(Debug, Clone)]
 pub(super) struct Fan {
     /// Its vertex.
     pub vertex: usize,
     /// The curves into it.
     pub curves: Vec<usize>,
-    /// Its patches, each with its missing side.
+    /// Its three-sided patches, each with its missing side.
     pub patches: Vec<(usize, usize)>,
 }
 
@@ -651,30 +654,45 @@ impl Topology {
                 .position(Vec::is_empty)
                 .map(|k| (k, corner_vertex[p][k]))
         };
-        let fans: Vec<Fan> = (0..vertices)
-            .filter(|&v| apex[v] && !border[v] && !through(v))
-            .filter_map(|v| {
-                let mut fan_patches = Vec::new();
-                for &(p, _) in &touching[v] {
-                    let (k, at) = missing_at(p)?;
+        let mut fans = Vec::new();
+        let mut mixed = Vec::new();
+        for v in (0..vertices).filter(|&v| apex[v] && !border[v] && !through(v)) {
+            let mut three = Vec::new();
+            let mut eligible = true;
+            for &(p, _) in &touching[v] {
+                if let Some((k, at)) = missing_at(p) {
                     if at != v || patch_strips[p][k % 2].len() != 1 {
-                        return None;
+                        eligible = false;
+                        break;
                     }
-                    fan_patches.push((p, k));
+                    three.push((p, k));
                 }
-                let curves = at_vertex(v);
-                let ok = curves.len() == fan_patches.len()
-                    && curves.iter().all(|&c| {
-                        let far = far_of(c, v);
-                        tangent[c] && curve_strip[c].len() == 1 && !free_at(far)
-                    });
-                ok.then_some(Fan {
-                    vertex: v,
-                    curves,
-                    patches: fan_patches,
-                })
-            })
-            .collect();
+            }
+            if !eligible || three.is_empty() {
+                continue;
+            }
+            let curves = at_vertex(v);
+            if curves.len() != touching[v].len()
+                || !curves
+                    .iter()
+                    .all(|&c| tangent[c] && curve_strip[c].len() == 1 && !free_at(far_of(c, v)))
+            {
+                continue;
+            }
+            let fan = Fan {
+                vertex: v,
+                curves,
+                patches: three,
+            };
+            if fan.patches.len() == touching[v].len() {
+                fans.push(fan);
+            } else if fan.curves.iter().all(|&c| {
+                border[far_of(c, v)]
+                    && missing_at(users[c][0].0).is_some() != missing_at(users[c][1].0).is_some()
+            }) {
+                mixed.push(fan);
+            }
+        }
 
         // Chains: held curves running straight on through a corner of four
         // patches, or through a junction of a split side, share their
@@ -803,6 +821,7 @@ impl Topology {
             span_corners,
             spread_corners,
             fans,
+            mixed,
             plain_fans,
             spanned_fans,
         })
