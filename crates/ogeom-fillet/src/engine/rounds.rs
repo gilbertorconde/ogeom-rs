@@ -755,7 +755,7 @@ pub(super) fn assemble(
     };
     // The sheet's points, shared by index.
     let mut points: Vec<Point> = Vec::new();
-    let at: FastMap<(usize, Id), usize> = {
+    let mut at: FastMap<(usize, Id), usize> = {
         let mut sorted: Vec<_> = corners
             .iter()
             .map(|(&(fi, v), &p)| ((fi, v), rail(fi, v, p)))
@@ -1573,15 +1573,15 @@ pub(super) fn assemble(
                 .cloned()
                 .unwrap_or_else(|| vec![arcs[&(*edge, w)].0])
         };
-        if (0..2).any(|k| corner(k, a) == corner(k, b)) {
-            return Ok(None);
-        }
         let mut ring = Vec::with_capacity(5);
         let lost_contact = |k: usize| {
             common
                 .as_ref()
                 .is_some_and(|c| c.shared == seat.faces[k] && c.end(*edge).is_some())
         };
+        if (0..2).any(|k| !lost_contact(k) && corner(k, a) == corner(k, b)) {
+            return Ok(None);
+        }
         if !lost_contact(0) {
             ring.push(segment(&mut edges, corner(0, b), corner(0, a)));
         }
@@ -2368,10 +2368,23 @@ pub(super) fn assemble(
         }
         let (p, q) = (planar.points[&seat.ends.0], planar.points[&seat.ends.1]);
         let edge_reach = corner_reach(seat.ends.0).min(corner_reach(seat.ends.1));
-        let on_line = |x: Point| {
+        // At the concave end the cap edge grows past its old endpoint.
+        // Require overlap on the same line, not just collinearity.
+        let extended = common.as_ref().is_some_and(|c| {
+            seat.faces.contains(&c.face)
+                && c.ends
+                    .iter()
+                    .any(|e| seat.ends.0 == e.far || seat.ends.1 == e.far)
+        });
+        let follows = |x: Point, y: Point| {
             let d = q - p;
-            let t = ((x - p).dot(d) / d.dot(d)).clamp(0.0, 1.0);
-            (p + d * t).distance(x) <= edge_reach
+            let parameter = |a: Point| (a - p).dot(d) / d.dot(d);
+            let (a, b) = (parameter(x), parameter(y));
+            if extended && (a.max(b) <= 0.0 || a.min(b) >= 1.0) {
+                return false;
+            }
+            let at = |t: f64| p + d * if extended { t } else { t.clamp(0.0, 1.0) };
+            at(a).distance(x) <= edge_reach && at(b).distance(y) <= edge_reach
         };
         // The carrier retains both pieces of the sharp edge, one beside
         // the patch and one beside the surviving outer face.
@@ -2391,8 +2404,7 @@ pub(super) fn assemble(
                 continue;
             };
             if let (Some(x), Some(y)) = (at_point(&a), at_point(&b))
-                && on_line(x)
-                && on_line(y)
+                && follows(x, y)
                 && x.distance(y) > edge_reach
             {
                 history.modify(&planar.shapes[&seat.edge], e.oriented(Orientation::Forward));
