@@ -1242,6 +1242,30 @@ mod polygon_tests {
         assert!(plane.normal().is_parallel(ogeom_math::Direction::Z, T));
     }
 
+    /// A short run leaves the plane and comes back before the long
+    /// final side. A trim starting after the excursion is planar.
+    #[test]
+    fn a_spline_is_planar_only_over_the_spans_its_edge_uses() {
+        let mut model = Model::new();
+        let knots =
+            ogeom_math::KnotVector::new(vec![0.0, 0.0, 0.01, 0.02, 0.03, 1.0, 1.0], 1).unwrap();
+        let poles = vec![
+            Point::ORIGIN,
+            Point::new(3.0, 1.0, 0.0),
+            Point::new(3.0, 0.0, 4.0),
+            Point::new(0.0, 0.0, 4.0),
+            Point::ORIGIN,
+        ];
+        let curve = Curve::BSpline(ogeom_geom::BSplineCurve::new(knots, poles, T).unwrap());
+        let whole = make_edge(&mut model, curve.clone(), (0.0, 1.0), T)
+            .unwrap()
+            .shape;
+        assert!(find_plane(&model, &whole, T).unwrap().is_none());
+        let flat = make_edge(&mut model, curve, (0.02, 1.0), T).unwrap().shape;
+        let plane = find_plane(&model, &flat, T).unwrap().unwrap();
+        assert!(plane.normal().is_parallel(ogeom_math::Direction::Y, T));
+    }
+
     #[test]
     fn a_face_is_planar_when_its_surface_is() {
         let mut model = Model::new();
