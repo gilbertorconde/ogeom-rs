@@ -434,6 +434,7 @@ pub(crate) fn sharp(
         &steps,
         &[corner],
         false,
+        None,
         tol,
     )?
     .ok_or_else(|| {

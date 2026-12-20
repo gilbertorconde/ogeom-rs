@@ -14,14 +14,41 @@ fn a_small_ring_far_from_the_origin_turns_by_its_area() {
             .map(|(x, y)| Point::new(offset + x, -offset + y, 0.0));
         let ring = make_polygon(&mut model, &corners, true, tol).unwrap().shape;
         let z = ogeom_math::Vector::new(0.0, 0.0, 1.0);
-        // Corners 1e8 out are exact (0.125 is a power of two), but the
-        // points sampled between them are rounded to 1.5e-8 there, a
-        // relative 1e-7 of the side.
+        // The corners and their differences are exact at every offset.
         approx::assert_relative_eq!(
             wire_turn(&model, &ring, z, tol).unwrap(),
             2.0 * side * side,
-            max_relative = 1e-6
+            max_relative = f64::EPSILON
         );
+    }
+}
+
+/// Two short knot spans carry two whole sides of a 3-4-5 triangle.
+/// Mirroring reverses the walk and doubling the size quadruples the area.
+#[test]
+fn a_placed_spline_turns_by_the_area_of_all_its_spans() {
+    use ogeom_math::{Direction, KnotVector, Transform, Vector};
+
+    let tol = Tolerances::millimetres();
+    let mut model = Model::new();
+    let knots = KnotVector::new(vec![0.0, 0.0, 0.01, 0.02, 1.0, 1.0], 1).unwrap();
+    let points = vec![
+        Point::ORIGIN,
+        Point::new(3.0, 0.0, 0.0),
+        Point::new(0.0, 4.0, 0.0),
+        Point::ORIGIN,
+    ];
+    let curve = ogeom_geom::BSplineCurve::new(knots, points, tol).unwrap();
+    let edge = make_edge(&mut model, Curve::BSpline(curve), (0.0, 1.0), tol)
+        .unwrap()
+        .shape;
+    let motion = Transform::plane_mirror(Point::ORIGIN, Direction::X)
+        * Transform::scaling(Point::ORIGIN, 2.0, tol).unwrap();
+    let edge = edge.moved(&Location::of(model.add_datum(motion)));
+    // Only rounding in the polynomial integral and placement.
+    for (edge, expected) in [(edge.reversed(), 48.0), (edge, -48.0)] {
+        let turn = edges_turn(&model, &[edge], Vector::Z, tol).unwrap();
+        approx::assert_relative_eq!(turn, expected, max_relative = 1e-12);
     }
 }
 
@@ -76,6 +103,78 @@ fn a_planar_face_walks_its_rings_about_its_plane() {
         .normal_at(0.0, 0.0, tol)
         .unwrap();
     assert!(normal.vector().dot(z) > 0.0);
+}
+
+/// The second hole is a scaled and translated occurrence of the first.
+/// Both cuts have to follow the face when it moves.
+#[test]
+fn a_bare_face_trims_each_placement_of_a_hole_in_its_own_chart() {
+    use ogeom_math::{Frame, Plane, Transform, Vector};
+
+    let tol = Tolerances::millimetres();
+    for (placed_first, scale) in [
+        (false, 1.0),
+        (true, 1.0),
+        (false, 0.5),
+        (true, 2.0),
+        (false, -2.0),
+    ] {
+        let mut model = Model::new();
+        let square = |model: &mut Model, x: f64, h: f64| {
+            let corners =
+                [(-h, -h), (-h, h), (h, h), (h, -h)].map(|(dx, y)| Point::new(x + dx, y, 0.0));
+            make_polygon(model, &corners, true, tol).unwrap().shape
+        };
+        let outer = square(&mut model, 0.0, 4.0);
+        let hole = square(&mut model, -2.0, 0.5);
+        let motion = Transform::translation(Vector::new(4.0, 0.0, 0.0))
+            * Transform::scaling(Point::new(-2.0, 0.0, 0.0), scale, tol).unwrap();
+        let copy = model.placed(&hole, motion);
+        let surface = ogeom_geom::PlaneSurface::new(Plane::new(Frame::WORLD));
+        let face = make_face(&mut model, surface.into(), &[outer, hole, copy], tol)
+            .unwrap()
+            .shape;
+        let shift = Vector::new(7.0, 3.0, 2.0);
+        let moved = model.placed(&face, Transform::translation(shift));
+        if placed_first {
+            trimmed_where_bare(&mut model, &moved, tol).unwrap();
+        } else {
+            trimmed_or_fitted_where_bare(&mut model, &face, tol).unwrap();
+        }
+        // Subtract squares of areas 1 and scale² at x = -2 and +2.
+        // Only rounding enters the planar area and first moment.
+        let want = 63.0 - scale * scale;
+        let dx = 2.0 * (1.0 - scale * scale) / want;
+        for (profile, centre) in [(&face, Point::ORIGIN), (&moved, Point::ORIGIN + shift)] {
+            let diagnosis = crate::check(&model, profile, tol).unwrap();
+            assert!(diagnosis.is_valid(), "{diagnosis}");
+            let area =
+                crate::surface_properties(&model, profile, ogeom_mesh::Deflection::default(), tol)
+                    .unwrap();
+            assert!((area.mass - want).abs() < 1e-10, "{}", area.mass);
+            let expected = centre + Vector::new(dx, 0.0, 0.0);
+            assert!(area.centre.distance(expected) < 1e-10, "{:?}", area.centre);
+        }
+        // A chart that drops either hole leaves an open cap even when the
+        // face integrals above are exact. Probe the bore near the far cap.
+        let travel = Vector::new(1.0, 0.0, 5.0);
+        let solid = crate::make_prism(&mut model, &moved, travel, tol)
+            .unwrap()
+            .shape;
+        let mesh = ogeom_mesh::triangulate(&model, &solid, ogeom_mesh::Deflection::default(), tol)
+            .unwrap();
+        assert!(mesh.is_closed(), "scale {scale}");
+        assert!(
+            (mesh.volume() - 5.0 * want).abs() < 1e-10,
+            "{}",
+            mesh.volume()
+        );
+        let bore = Point::new(2.0, 0.0, 0.0) + shift + travel * 0.9;
+        assert_eq!(
+            crate::classify_in_solid_exact(&model, &solid, bore, tol).unwrap(),
+            crate::Containment::Out
+        );
+    }
 }
 
 /// A face on a fitted surface builds with fitted trims: the closed-form

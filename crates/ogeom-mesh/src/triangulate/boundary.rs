@@ -29,6 +29,7 @@ pub(super) fn boundary_ring(
     model: &Model,
     wire: &Shape,
     surface: ogeom_topo::SurfaceId,
+    to_chart: &ogeom_math::Transform,
     deflection: Deflection,
     finer: &EdgeChords,
     unstepped: &Unstepped,
@@ -367,15 +368,15 @@ pub(super) fn boundary_ring(
         // onto the vertex from the pcurve's own end.
         if !snapped_ends.is_empty()
             && let Some(geometry) = model.geometry().surface(surface)
-            && let Ok(placement) = wire.transform(model.datums())
-            && let Ok(local) = placement.inverse()
         {
             use ogeom_geom::Surface as _;
             for &i in &snapped_ends {
                 let (Some(Some(target)), Some(start)) = (edge_anchors.get(i), points.get(i)) else {
                     continue;
                 };
-                let target = local.apply(*target);
+                // The anchor is in world space. Undo only the face's
+                // placement: the wire may itself place a copy of a hole.
+                let target = to_chart.apply(*target);
                 let mut uv = *start;
                 let mut solved = false;
                 for _ in 0..8 {

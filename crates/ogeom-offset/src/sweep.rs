@@ -639,23 +639,25 @@ fn realized_rings(
     tol: Tolerances,
 ) -> OgeomResult<Vec<Vec<Shape>>> {
     use ogeom_geom::Transformable as _;
-    let mut vertices: ogeom_core::FastMap<ogeom_topo::TShapeId, Shape> =
-        ogeom_core::FastMap::default();
-    let mut edge_copies: ogeom_core::FastMap<ogeom_topo::TShapeId, Shape> =
-        ogeom_core::FastMap::default();
+    use ogeom_topo::SameKey;
+    // A repeated hole shares its nodes, not its position in the profile.
+    let mut vertices: ogeom_core::FastMap<SameKey, Shape> = ogeom_core::FastMap::default();
+    let mut edge_copies: ogeom_core::FastMap<SameKey, Shape> = ogeom_core::FastMap::default();
     let mut wires: Vec<Vec<Shape>> = Vec::new();
     for wire in explore(model, profile, Filter::OfType(ShapeType::Wire))? {
         let mut ring = Vec::new();
         for edge in model.ordered_children_of(&wire)? {
-            let copy = match edge_copies.get(&edge.node()) {
+            let reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
+            let key = SameKey(edge);
+            let edge = &key.0;
+            let copy = match edge_copies.get(&key) {
                 Some(done) => done.clone(),
                 None => {
-                    let (curve, range) = spine_curve_of(model, &edge)?;
-                    let placed = curve.transformed(&edge.transform(model.datums())?, tol)?;
+                    let (placed, range) = profile_curve(model, edge, tol)?;
                     let moved = placed.transformed(motion, tol)?;
                     // The copy is of the edge itself, in its own sense; the
                     // ring's use of it is reapplied below.
-                    let own = if edge.orientation() == ogeom_topo::Orientation::Reversed {
+                    let own = if reversed {
                         edge.reversed()
                     } else {
                         edge.clone()
@@ -665,15 +667,16 @@ fn realized_rings(
                     };
                     let mut ends = Vec::with_capacity(2);
                     for v in [a, b] {
-                        let key = v.node();
+                        let key = SameKey(v);
                         let held = match vertices.get(&key) {
                             Some(done) => done.clone(),
                             None => {
-                                let Some(data) = model.node(&v).and_then(|n| n.data().as_vertex())
+                                let Some(data) =
+                                    model.node(&key.0).and_then(|n| n.data().as_vertex())
                                 else {
                                     ogeom_bail!(Construction, "a profile vertex holds no data");
                                 };
-                                let at = v.transform(model.datums())?.apply(data.point);
+                                let at = key.0.transform(model.datums())?.apply(data.point);
                                 let fresh = ogeom_algo::make_vertex(model, motion.apply(at)).shape;
                                 vertices.insert(key, fresh.clone());
                                 fresh
@@ -685,15 +688,11 @@ fn realized_rings(
                         model, moved, range, &ends[0], &ends[1], tol,
                     )?
                     .shape;
-                    edge_copies.insert(edge.node(), fresh.clone());
+                    edge_copies.insert(key, fresh.clone());
                     fresh
                 }
             };
-            ring.push(if edge.orientation() == ogeom_topo::Orientation::Reversed {
-                copy.reversed()
-            } else {
-                copy
-            });
+            ring.push(if reversed { copy.reversed() } else { copy });
         }
         wires.push(ring);
     }
@@ -755,20 +754,42 @@ fn ring_turning(model: &Model, ring: &[Shape], axis: Vector, tol: Tolerances) ->
         .sum())
 }
 
+/// Profile edges come straight from the caller, unlike a spine whose
+/// placements have already been baked by `placed_path`.
+fn profile_curve(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<(Curve, (f64, f64))> {
+    let Some(placed) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+        ogeom_bail!(Construction, "an edge has no curve");
+    };
+    Ok(placed)
+}
+
 pub(crate) fn spine_curve_of(
     model: &Model,
     edge: &Shape,
 ) -> OgeomResult<(ogeom_geom::Curve, (f64, f64))> {
+    let (curve, _, range) = stored_curve(model, edge)?;
+    Ok((curve.clone(), range))
+}
+
+fn stored_curve<'a>(
+    model: &'a Model,
+    edge: &Shape,
+) -> OgeomResult<(&'a Curve, &'a ogeom_topo::Location, (f64, f64))> {
     let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
         ogeom_bail!(Construction, "an edge holds no data");
     };
-    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+    let Some(EdgeRepr::Curve3d {
+        curve,
+        location,
+        range,
+    }) = data.curve3d()
+    else {
         ogeom_bail!(Construction, "an edge has no curve");
     };
     let Some(geometry) = model.geometry().curve(*curve) else {
         ogeom_bail!(Dangling, "curve is not in this model");
     };
-    Ok((geometry.clone(), *range))
+    Ok((geometry, location, *range))
 }
 
 /// A spine or guide (an edge or a wire) with each edge's placement baked

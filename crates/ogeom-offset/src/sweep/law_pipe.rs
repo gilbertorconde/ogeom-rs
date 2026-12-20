@@ -580,7 +580,7 @@ pub(super) fn pipe_shell_law(
                 let Some(data) = model.node(&start).and_then(|n| n.data().as_vertex()) else {
                     ogeom_bail!(Construction, "a profile vertex holds no data");
                 };
-                corner_flat.push(flat(data.point));
+                corner_flat.push(flat(start.transform(model.datums())?.apply(data.point)));
             }
             let make_corners = |model: &mut Model, station: usize| -> OgeomResult<Vec<Shape>> {
                 let mut out = Vec::with_capacity(corner_flat.len());
@@ -654,7 +654,7 @@ pub(super) fn pipe_shell_law(
             // the next to start from: one edge for both, never two fits.
             let mut run_rails: Vec<(Option<Shape>, Option<Shape>)> = vec![(None, None); runs.len()];
             for (ei, edge) in edges.iter().enumerate() {
-                let (curve, range) = spine_curve_of(model, edge)?;
+                let (curve, range) = profile_curve(model, edge, tol)?;
                 let reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
                 const ALONG_EDGE: usize = 8;
                 let edge_flat = |f: f64| -> OgeomResult<(f64, f64)> {

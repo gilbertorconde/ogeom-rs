@@ -298,6 +298,94 @@ fn an_inward_offset_keeps_the_offset_of_a_wide_arc() {
     assert!((radii[0] - (r - d)).abs() < 1e-9, "{radii:?}");
 }
 
+/// A circular arc with radial ends and a return inscribed in the smaller
+/// disc. Its narrowest gap exceeds twice the offset, so no edge disappears.
+#[test]
+fn a_thin_band_offsets_on_the_same_side_in_either_walk() {
+    use core::f64::consts::PI;
+    use ogeom_geom::{CircleCurve, Curve};
+    use ogeom_math::{Circle, Direction, Frame, Vector};
+
+    let tilted = Frame::about(
+        Point::new(30_000.0, -40_000.0, 50_000.0),
+        Direction::new(Vector::new(2.0, -3.0, 4.0), T).unwrap(),
+    );
+    for frame in [Frame::WORLD, tilted] {
+        let at = |r: f64, a: f64| frame.to_world(Point::new(r * a.cos(), r * a.sin(), 0.0));
+        for (outer, inner, sweep) in [(10.0, 9.995, PI), (10.0, 9.99, PI), (1000.0, 999.99, 0.5)] {
+            let mut model = ogeom_topo::Model::new();
+            let mut points = vec![at(outer, sweep)];
+            points.extend(
+                (0..=64)
+                    .rev()
+                    .map(|i| at(inner, sweep * f64::from(i) / 64.0)),
+            );
+            points.push(at(outer, 0.0));
+            let path = ogeom_algo::make_polygon(&mut model, &points, false, T).unwrap();
+            let mut edges = model.ordered_children_of(&path.shape).unwrap();
+            let (end, _) = ogeom_algo::edge_vertices(&model, &edges[0])
+                .unwrap()
+                .unwrap();
+            let (_, start) = ogeom_algo::edge_vertices(&model, edges.last().unwrap())
+                .unwrap()
+                .unwrap();
+            let circle = Curve::Circle(CircleCurve::new(Circle::new(frame, outer, T).unwrap()));
+            let arc =
+                ogeom_algo::make_edge_between(&mut model, circle, (0.0, sweep), &start, &end, T)
+                    .unwrap()
+                    .shape;
+            edges.push(arc.clone());
+            let wire = ogeom_algo::make_wire(&mut model, &edges, T).unwrap().shape;
+            for source in [&wire, &wire.reversed()] {
+                assert!(ogeom_algo::check(&model, source, T).unwrap().is_valid());
+                for (d, join) in [(0.001, Join::Arc), (-0.001, Join::Intersection)] {
+                    let result = ogeom_offset::offset_wire(&mut model, source, d, join, T).unwrap();
+                    assert_eq!(model.kind_of(&result.shape).unwrap(), ShapeType::Wire);
+                    assert!(ogeom_algo::is_wire_closed(&model, &result.shape, T).unwrap());
+                    let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
+                    assert!(diagnosis.is_valid(), "{diagnosis}");
+                    assert_eq!(
+                        result.history.modified(source),
+                        std::slice::from_ref(&result.shape)
+                    );
+                    let image = |e| {
+                        let moved = result.history.modified(e);
+                        assert_eq!(moved.len(), 1);
+                        ogeom_algo::placed_edge_curve(&model, &moved[0], T)
+                            .unwrap()
+                            .unwrap()
+                    };
+                    let (Curve::Circle(c), (lo, hi)) = image(&arc) else {
+                        panic!("the outer arc must remain circular");
+                    };
+                    // Concentric arc and parallel lines, within the model's point tolerance.
+                    assert!(c.circle().centre().distance(frame.origin()) < T.confusion());
+                    let radius = c.circle().radius();
+                    assert!(
+                        (radius - (outer + d)).abs() < T.confusion(),
+                        "R{outer} over R{inner}: {d} gave R{radius}"
+                    );
+                    let crown = c.point_at(f64::midpoint(lo, hi), T).unwrap();
+                    assert!(crown.distance(at(outer + d, sweep / 2.0)) < T.confusion());
+                    // The points follow the positive walk even when the wire is reversed.
+                    for (edge, pair) in edges.iter().zip(points.windows(2)) {
+                        let (Curve::Line(line), (a, b)) = image(edge) else {
+                            panic!("a straight side must remain straight");
+                        };
+                        let tangent = pair[1] - pair[0];
+                        let out = tangent.cross(frame.z().vector()) / tangent.magnitude();
+                        for t in [a, b] {
+                            let p = line.point_at(t, T).unwrap();
+                            let step = (p - pair[0]).dot(out);
+                            assert!((step - d).abs() < T.confusion(), "{step} against {d}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Two 10-squares joined by a 4-wide neck of height `neck` centred on
 /// y = 5, as one counter-clockwise polygon.
 fn two_squares(model: &mut ogeom_topo::Model, neck: f64) -> (ogeom_topo::Shape, Vec<Point>) {

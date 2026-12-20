@@ -4938,6 +4938,75 @@ fn a_fillet_reports_the_curvature_step_where_it_meets_its_planes() {
     }
 }
 
+#[test]
+fn a_blend_reports_only_the_contacts_of_its_own_placement() {
+    use ogeom::algo::{make_compound, transformed};
+    use ogeom::fillet::{BlendRequest, analyse_blend};
+    use ogeom::math::Transform;
+    let mut model = Model::new();
+    let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (40.0, 30.0, 12.0), T)
+        .unwrap()
+        .shape;
+    let edge = edge_near(&model, &block, Point::new(20.0, 0.0, 12.0));
+    let rounded = BlendRequest::new()
+        .round([edge], 2.0)
+        .build(&mut model, &block, T)
+        .unwrap()
+        .shape;
+    for scale in [2.0, -2.0, 0.5] {
+        let motion = Transform::scaling(Point::new(-100.0, 10.0, 30.0), scale, T).unwrap();
+        let copy = transformed(&mut model, &rounded, motion).unwrap().shape;
+        let band = cylinder_face_of(&model, &copy);
+        let pair = make_compound(&mut model, &[rounded.clone(), copy])
+            .unwrap()
+            .shape;
+        let contacts = analyse_blend(&model, &pair, &band, 9, T).unwrap();
+        assert_eq!(contacts.len(), 4, "two rails and two caps in this copy");
+        let mut rails = 0;
+        for c in contacts {
+            assert_eq!(c.neighbour.location(), band.location());
+            assert_eq!(c.edge.location(), band.location());
+            // Exact plane/cylinder contacts, to rounding in model units.
+            assert!(c.gap < 1e-9, "{c:?}");
+            if c.tangency_error < 1e-9 {
+                rails += 1;
+                assert!(
+                    (c.curvature_error - 1.0 / (2.0 * scale.abs())).abs() < 1e-9,
+                    "{c:?}"
+                );
+            }
+        }
+        assert_eq!(rails, 2);
+        let foreign = analyse_blend(&model, &rounded, &band, 9, T);
+        assert!(
+            matches!(foreign, Err(ogeom::core::OgeomError::Construction(why))
+            if why.to_string().contains("not part of this shape"))
+        );
+    }
+}
+
+#[test]
+fn a_prism_wall_meets_each_cap_at_its_own_rim() {
+    let mut model = Model::new();
+    let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (40.0, 30.0, 12.0), T)
+        .unwrap()
+        .shape;
+    let top = planar_face_at(&model, &block, Point::new(20.0, 15.0, 12.0));
+    let edge = edge_near(&model, &top, Point::new(20.0, 0.0, 12.0));
+    let prism = ogeom::algo::make_prism(&mut model, &top, Vector::new(0.0, 0.0, 5.0), T).unwrap();
+    let wall = &prism.history.generated(&edge)[0];
+    let contacts = ogeom::fillet::analyse_blend(&model, &prism.shape, wall, 9, T).unwrap();
+    assert_eq!(contacts.len(), 4);
+    // Straight edges on perpendicular planes agree to rounding at both ends.
+    for c in contacts {
+        assert!(c.gap < 1e-9, "{c:?}");
+        assert!(
+            (c.tangency_error - core::f64::consts::FRAC_PI_2).abs() < 1e-9,
+            "{c:?}"
+        );
+    }
+}
+
 /// The Bernstein coefficients of `p x² + q x³` over `[x0, x0 + 1]`.
 fn cubic_bernstein(p: f64, q: f64, x0: f64) -> [f64; 4] {
     let c0 = (p + q * x0) * x0 * x0;

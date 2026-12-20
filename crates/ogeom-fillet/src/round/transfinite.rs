@@ -1573,31 +1573,31 @@ fn sector_patch(
         t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
     });
     let mut surfaces = Vec::with_capacity(n);
-    let pole = projection.map(|_| at(0.0, 0.0)).transpose()?;
-    let spoke = |i: usize| {
-        let before = exact.ribbons[(i + n - 1) % n].fan;
-        match (projection, exact.ribbons[i].fan, before) {
-            (Some(_), Some(fan), _) => fan.v[0] * params[1],
-            (Some(_), _, Some(fan)) => -fan.v[1] * params[1],
-            _ => Vector::ZERO,
-        }
+    let pole = at(0.0, 0.0)?;
+    // Only a fan between straight sides has two fixed tangent planes.
+    // A lift across a curved side would leave its turning tangent plane.
+    let line_fan = |i: usize| {
+        let fan = exact.ribbons[i].fan?;
+        [i + n - 1, i + 1]
+            .iter()
+            .all(|j| matches!(exact.ribbons[j % n].side.curve, Curve::Line(_)))
+            .then_some(fan)
+    };
+    let spoke = |i: usize| match (line_fan(i), line_fan((i + n - 1) % n)) {
+        (Some(fan), _) => fan.v[0] * params[1],
+        (_, Some(fan)) => -fan.v[1] * params[1],
+        _ => Vector::ZERO,
     };
     for k in 0..n {
         let sector = Sector {
             exact,
             corners: [corners[k], corners[(k + 1) % n]],
             centre,
-            poles: [pole.and(exact.ribbons[k].fan.map(|f| f.at)), pole],
+            poles: [exact.ribbons[k].fan.map(|f| f.at), Some(pole)],
             lift: [spoke(k), spoke((k + 1) % n)],
             tol,
         };
         let surface = interpolated_at(&sector, &params, tol)?;
-        if projection.is_some_and(|out| !faces_out(&surface, out, sector.poles)) {
-            ogeom_bail!(
-                Construction,
-                "the signed corner's sector {k} is not proved free of folds"
-            );
-        }
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
         let ribbon = &exact.ribbons[k];
