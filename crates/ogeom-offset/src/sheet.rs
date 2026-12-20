@@ -43,7 +43,7 @@ use ogeom_math::{
     Axis2, ControlGrid, Direction, Direction2, Frame, KnotVector, Plane, Point, Point2, Transform,
     TransformKind, Vector, Weighted,
 };
-use ogeom_topo::{Location, Model, Orientation, Shape, ShapeType};
+use ogeom_topo::{EdgeRepr, Location, Model, Orientation, Shape, ShapeType};
 
 use crate::sweep::{PipeLaw, SpineStation, law_normals, spine_curve_of, station_frame};
 
@@ -666,13 +666,29 @@ fn read_section(model: &Model, shape: &Shape, what: &str, tol: Tolerances) -> Og
     let mut adoptable = true;
     let mut out = Vec::with_capacity(edges.len());
     for edge in &edges {
-        let (curve, range) = spine_curve_of(model, edge)?;
-        let placement = edge.transform(model.datums())?;
-        if placement.kind() != TransformKind::Identity {
+        let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+            ogeom_bail!(Construction, "an edge holds no data");
+        };
+        let Some(EdgeRepr::Curve3d {
+            curve,
+            location,
+            range,
+        }) = data.curve3d()
+        else {
+            ogeom_bail!(Construction, "an edge has no curve");
+        };
+        let Some(curve) = model.geometry().curve(*curve) else {
+            ogeom_bail!(Dangling, "curve is not in this model");
+        };
+        // Trim in the stored parameter before either placement can rescale it.
+        // An adopted row uses the stored curve directly, so both must be bare.
+        let mut exact = curve.to_bspline_over(*range, tol)?;
+        let local = location.composed(model.datums())?;
+        let occurrence = edge.transform(model.datums())?;
+        if local.kind() != TransformKind::Identity || occurrence.kind() != TransformKind::Identity {
             adoptable = false;
+            exact = moved(&exact, &(occurrence * local), tol)?;
         }
-        let exact = curve.to_bspline_over(range, tol)?;
-        let exact = moved(&exact, &placement, tol)?;
         let exact = if edge.orientation() == Orientation::Reversed {
             let (knots, control) =
                 ogeom_math::bspline::reverse(exact.knots(), exact.control_points());

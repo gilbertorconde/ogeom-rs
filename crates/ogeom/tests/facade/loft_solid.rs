@@ -618,6 +618,89 @@ fn a_ruled_solid_between_equal_coaxial_circles_is_the_cylinder() {
     );
 }
 
+#[test]
+fn coaxial_lofts_follow_the_placed_curves_of_the_section_edges() {
+    use ogeom::math::Transform;
+    use ogeom::topo::{EdgeData, Location};
+
+    let mut model = Model::new();
+    let shift = Location::of(model.add_datum(Transform::translation(Vector::new(7.0, -5.0, 0.0))));
+    // The curve's own placement doubles its radius and moves the axis
+    // to (1, 2). The wire then carries the axis to (8, -3).
+    let sections = [0.0, 2.5, 5.0].map(|z| {
+        let at = Point::new(0.0, 0.0, z);
+        let frame = Frame::new(at, Direction::Z, Direction::X, T).unwrap();
+        let circle = CircleCurve::new(Circle::new(frame, 1.0, T).unwrap());
+        let id = model.geometry_mut().add_curve(circle.into());
+        let motion = Transform::translation(Vector::new(1.0, 2.0, 0.0))
+            * Transform::scaling(at, 2.0, T).unwrap();
+        let place = Location::of(model.add_datum(motion));
+        let data = EdgeData::on_curve_in(id, place, (0.0, 2.0 * PI), T);
+        let seam = ogeom::algo::make_vertex(&mut model, Point::new(3.0, 2.0, z)).shape;
+        let edge = model.add_edge(data, &[seam.clone(), seam]).unwrap();
+        make_wire(&mut model, &[edge], T)
+            .unwrap()
+            .shape
+            .moved(&shift)
+    });
+    for ruled in [false, true] {
+        let built = if ruled {
+            make_loft_solid(&mut model, &sections, &[], true, T).unwrap()
+        } else {
+            make_loft_skinned(&mut model, &sections, T.confusion(), T).unwrap()
+        };
+        let found = check(&model, &built.shape, T).unwrap();
+        assert!(found.is_valid(), "{found}");
+        let props = volume_properties(&model, &built.shape, Deflection::default(), T).unwrap();
+        // A drum of radius 2 and height 5, to integration roundoff and
+        // one modelling confusion at the centre.
+        let expected = 20.0 * PI;
+        assert!((props.mass - expected).abs() < 1e-9 * expected, "{props:?}");
+        assert!(props.centre.distance(Point::new(8.0, -3.0, 2.5)) < T.confusion());
+    }
+    // With alignment hints the wall is fitted. Allow the fit distance
+    // over the lateral area for volume and one fit distance at the centre.
+    let fit = 1e-5;
+    let hints = [0.0, 2.5, 5.0].map(|z| Point::new(10.0, -3.0, z));
+    let aligned =
+        ogeom::offset::make_loft_skinned_aligned(&mut model, &sections, &hints, fit, T).unwrap();
+    let props = volume_properties(&model, &aligned.shape, Deflection::default(), T).unwrap();
+    assert!((props.mass - 20.0 * PI).abs() < 20.0 * PI * fit);
+    assert!(props.centre.distance(Point::new(8.0, -3.0, 2.5)) < fit);
+}
+
+#[test]
+fn a_cornered_loft_carries_the_partial_ranges_of_scaled_lines() {
+    use ogeom::math::Transform;
+    use ogeom::topo::{EdgeData, Location};
+
+    let mut model = Model::new();
+    let sections = [0.0, 2.0, 5.0].map(|z| {
+        let motion = Transform::translation(Vector::new(1.0, 2.0, 0.0))
+            * Transform::scaling(Point::new(0.0, 0.0, z), 2.0, T).unwrap();
+        let place = Location::of(model.add_datum(motion));
+        let corners =
+            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| Point::new(x, y, z));
+        let vertices = corners.map(|p| ogeom::algo::make_vertex(&mut model, motion.apply(p)).shape);
+        let edges = [0, 1, 2, 3].map(|i| {
+            let j = (i + 1) % 4;
+            let over = (corners[j] - corners[i]) * 0.5;
+            let line = LineCurve::segment(corners[i] - over, corners[j] + over, T).unwrap();
+            let id = model.geometry_mut().add_curve(line.into());
+            let data = EdgeData::on_curve_in(id, place.clone(), (1.0, 3.0), T);
+            model
+                .add_edge(data, &[vertices[i].clone(), vertices[j].clone()])
+                .unwrap()
+        });
+        make_wire(&mut model, &edges, T).unwrap().shape
+    });
+    let built = make_loft_skinned(&mut model, &sections, T.confusion(), T).unwrap();
+    let props = volume_properties(&model, &built.shape, Deflection::default(), T).unwrap();
+    // A 4 by 4 by 5 prism, to integration roundoff and one confusion.
+    assert!((props.mass - 80.0).abs() < 80.0 * 1e-9);
+    assert!(props.centre.distance(Point::new(1.0, 2.0, 2.5)) < T.confusion());
+}
+
 /// A stepped stack, ruled: radius 12 from `z = 0` to 10, in to radius 6
 /// on the plane `z = 10`, and up to `z = 20`. The walls are two cylinders
 /// and the planar annulus between them, and the volume the two drums'.

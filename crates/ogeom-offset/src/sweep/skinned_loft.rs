@@ -425,14 +425,10 @@ pub(super) fn coaxial_stack(
         let [edge] = edges.as_slice() else {
             return Ok(None);
         };
-        let (curve, _) = spine_curve_of(model, edge)?;
-        let ogeom_geom::Curve::Circle(c) = curve else {
+        let Some((Curve::Circle(c), _)) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
             return Ok(None);
         };
-        let placed = c
-            .circle()
-            .transformed(&edge.transform(model.datums())?, tol)?;
-        circles.push(placed);
+        circles.push(c.circle());
     }
     let first = circles[0].frame();
     let (c0, z0) = (first.origin(), first.z().vector());
@@ -581,8 +577,9 @@ fn cornered_loft(
     for ring in &rings {
         let mut per_edge = Vec::with_capacity(count);
         for edge in ring {
-            let (curve, range) = spine_curve_of(model, edge)?;
-            let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+            let Some((curve, range)) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+                ogeom_bail!(Construction, "a section edge has no curve");
+            };
             let reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
             per_edge.push((curve, if reversed { (range.1, range.0) } else { range }));
         }
