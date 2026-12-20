@@ -951,10 +951,7 @@ struct SilhouetteSample {
 
 impl SilhouetteOn<'_> {
     fn sample(&self, x: &[f64], tol: Tolerances) -> Option<SilhouetteSample> {
-        let jet = match self.surface {
-            SurfaceGeometry::Torus(torus) => torus_jet(torus, x[0], x[1], tol)?,
-            surface => surface.jet_at(x[0], x[1], tol).ok()?,
-        };
+        let jet = self.surface.jet_at(x[0], x[1], tol).ok()?;
         let (su, sv) = (jet.du, jet.dv);
         let (suu, suv, svv) = (jet.d2u, jet.duv, jet.d2v);
         let cross = su.cross(sv);
@@ -976,35 +973,6 @@ impl SilhouetteOn<'_> {
             gradient: [su, sv],
         })
     }
-}
-
-/// Share the two rotations across the point and both orders of derivatives.
-/// Keep the operations in the order of the torus surface's accessors: even
-/// a last-bit change can move the walk or split a different fit span.
-fn torus_jet(
-    surface: &ogeom_geom::TorusSurface,
-    u: f64,
-    v: f64,
-    tol: Tolerances,
-) -> Option<ogeom_geom::SurfaceJet> {
-    let (u, v) = surface.normalize_parameters(u, v, tol).ok()?;
-    let torus = surface.torus();
-    let frame = torus.frame();
-    let (x, y, z) = (frame.x().vector(), frame.y().vector(), frame.z().vector());
-    let (sin_u, cos_u) = u.sin_cos();
-    let (sin_v, cos_v) = v.sin_cos();
-    let out = x * cos_u + y * sin_u;
-    let side = x * -sin_u + y * cos_u;
-    let minor = torus.minor_radius();
-    let radius = minor.mul_add(cos_v, torus.major_radius());
-    Some(ogeom_geom::SurfaceJet {
-        point: frame.origin() + out * radius + z * (minor * sin_v),
-        du: side * radius,
-        dv: out * (-minor * sin_v) + z * (minor * cos_v),
-        d2u: out * -radius,
-        duv: side * (-minor * sin_v),
-        d2v: out * (-minor * cos_v) + z * (-minor * sin_v),
-    })
 }
 
 impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
@@ -1504,25 +1472,6 @@ mod tests {
                 .unwrap()
                 .curve,
         )
-    }
-
-    #[test]
-    fn torus_silhouette_jet_agrees_with_the_surface_across_both_seams() {
-        let frame = Frame::new(
-            Point::new(-3.0, 7.0, 1.0),
-            Direction::new(Vector::new(1.0, -2.0, 3.0), T).unwrap(),
-            Direction::X,
-            T,
-        )
-        .unwrap();
-        let surface =
-            ogeom_geom::TorusSurface::new(ogeom_math::Torus::new(frame, 8.0, 5.0, T).unwrap());
-        for u in [-0.3, 0.0, 1.2, std::f64::consts::TAU] {
-            for v in [-1.2, 0.0, 2.3, 7.0] {
-                let jet = torus_jet(&surface, u, v, T).unwrap();
-                assert_eq!(jet, surface.jet_at(u, v, T).unwrap());
-            }
-        }
     }
 
     /// A marched silhouette is drawn within the walk's chord of the true
