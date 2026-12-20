@@ -733,6 +733,7 @@ pub(super) fn assemble(
             .collect()
     };
     let mut point = |p: Point| index_of(&mut points, p, reach);
+    let cap = stop.map(|end| (end, point(end.at), point(planar.points[&end.far])));
     // Each setback corner's rails, by vertex, strip and face.
     let mut rails: FastMap<(Id, Id, usize), usize> = FastMap::default();
     for c in setback_at {
