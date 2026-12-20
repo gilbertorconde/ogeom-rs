@@ -470,4 +470,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 222fd3e34402334e -->
+<!-- ledger-checksum: 02e791fca32e2057 -->
