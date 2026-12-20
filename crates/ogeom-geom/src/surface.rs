@@ -1242,6 +1242,14 @@ impl Surface for TorusSurface {
     }
 
     fn d2_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<(Vector, Vector, Vector)> {
+        let jet = self.jet_at(u, v, tol)?;
+        Ok((jet.d2u, jet.duv, jet.d2v))
+    }
+
+    // Share both rotations across the point and its derivatives. Keep the
+    // arithmetic order of torus_at: a last-bit change can move a silhouette.
+    #[inline]
+    fn jet_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<crate::SurfaceJet> {
         let (u, v) = self.normalize_parameters(u, v, tol)?;
         let f = self.torus.frame();
         let (major, minor) = (self.torus.major_radius(), self.torus.minor_radius());
@@ -1251,11 +1259,14 @@ impl Surface for TorusSurface {
         let out = x * cos_u + y * sin_u;
         let side = x * -sin_u + y * cos_u;
         let radius = minor.mul_add(cos_v, major);
-        Ok((
-            out * -radius,
-            side * (-minor * sin_v),
-            out * (-minor * cos_v) + z * (-minor * sin_v),
-        ))
+        Ok(crate::SurfaceJet {
+            point: f.origin() + out * radius + z * (minor * sin_v),
+            du: side * radius,
+            dv: out * (-minor * sin_v) + z * (minor * cos_v),
+            d2u: out * -radius,
+            duv: side * (-minor * sin_v),
+            d2v: out * (-minor * cos_v) + z * (-minor * sin_v),
+        })
     }
 
     fn kind(&self) -> SurfaceKind {
@@ -2045,6 +2056,34 @@ mod tests {
     use ogeom_math::{Circle, Frame};
 
     const T: Tolerances = Tolerances::millimetres();
+
+    #[test]
+    fn a_torus_jet_keeps_the_same_point_and_tangents_across_both_seams() {
+        let frame = Frame::new(
+            Point::new(-3.0, 7.0, 1.0),
+            Direction::new(Vector::new(1.0, -2.0, 3.0), T).unwrap(),
+            Direction::X,
+            T,
+        )
+        .unwrap();
+        let surface = TorusSurface::new(Torus::new(frame, 8.0, 5.0, T).unwrap());
+        for u in [-0.3, 0.0, 1.2, TAU] {
+            for v in [-1.2, 0.0, 2.3, 7.0] {
+                let jet = surface.jet_at(u, v, T).unwrap();
+                assert_eq!(jet.point, surface.point_at(u, v, T).unwrap());
+                assert_eq!((jet.du, jet.dv), surface.d1_at(u, v, T).unwrap());
+
+                // Turning around the axis rotates both tangents. Turning
+                // around the tube accelerates toward its centre circle.
+                let z = frame.z().vector();
+                let centre = frame.origin() + z.cross(jet.du).normalized(T).unwrap() * -8.0;
+                // Roundoff in rotations and centre reconstruction at radius 13.
+                assert!((jet.d2u - z.cross(jet.du)).magnitude() < 1e-13);
+                assert!((jet.duv - z.cross(jet.dv)).magnitude() < 1e-13);
+                assert!((jet.d2v - (centre - jet.point)).magnitude() < 1e-13);
+            }
+        }
+    }
 
     #[test]
     fn a_jet_agrees_with_the_separate_accessors() {

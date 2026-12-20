@@ -940,31 +940,17 @@ struct SilhouetteOn<'s> {
     reach: f64,
 }
 
-impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
-    fn unknowns(&self) -> usize {
-        2
-    }
+/// The walk and the fit solve the same scalar equation in two parameters.
+/// Only the walk needs a dynamically sized system.
+struct SilhouetteSample {
+    residual: f64,
+    derivative: [f64; 2],
+    point: Point,
+    gradient: [Vector; 2],
+}
 
-    fn position(&self, x: &[f64], tol: Tolerances) -> Option<Point> {
-        self.surface.point_at(x[0], x[1], tol).ok()
-    }
-
-    fn position_gradient(&self, x: &[f64], tol: Tolerances) -> Option<Vec<Vector>> {
-        let (du, dv) = self.surface.d1_at(x[0], x[1], tol).ok()?;
-        Some(vec![du, dv])
-    }
-
-    fn system(&self, x: &[f64], tol: Tolerances) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
-        Some(self.system_at(x, tol)?.0)
-    }
-
-    fn system_at(
-        &self,
-        x: &[f64],
-        tol: Tolerances,
-    ) -> Option<((Vec<f64>, Vec<Vec<f64>>), Point, Vec<Vector>)> {
-        // One jet: the residual, the walker's point and its gradient all
-        // come from the same evaluation.
+impl SilhouetteOn<'_> {
+    fn sample(&self, x: &[f64], tol: Tolerances) -> Option<SilhouetteSample> {
         let jet = self.surface.jet_at(x[0], x[1], tol).ok()?;
         let (su, sv) = (jet.du, jet.dv);
         let (suu, suv, svv) = (jet.d2u, jet.duv, jet.d2v);
@@ -980,13 +966,44 @@ impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
         let across = |d: Vector| (d - normal * d.dot(normal)) / length;
         let du = across(suu.cross(sv) + su.cross(suv));
         let dv = across(suv.cross(sv) + su.cross(svv));
+        Some(SilhouetteSample {
+            residual: normal.dot(self.along),
+            derivative: [du.dot(self.along), dv.dot(self.along)],
+            point: jet.point,
+            gradient: [su, sv],
+        })
+    }
+}
+
+impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
+    fn unknowns(&self) -> usize {
+        2
+    }
+
+    fn position(&self, x: &[f64], tol: Tolerances) -> Option<Point> {
+        self.surface.point_at(x[0], x[1], tol).ok()
+    }
+
+    fn position_gradient(&self, x: &[f64], tol: Tolerances) -> Option<Vec<Vector>> {
+        let (du, dv) = self.surface.d1_at(x[0], x[1], tol).ok()?;
+        Some(vec![du, dv])
+    }
+
+    fn system(&self, x: &[f64], tol: Tolerances) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+        let sample = self.sample(x, tol)?;
+        Some((vec![sample.residual], vec![sample.derivative.to_vec()]))
+    }
+
+    fn system_at(
+        &self,
+        x: &[f64],
+        tol: Tolerances,
+    ) -> Option<((Vec<f64>, Vec<Vec<f64>>), Point, Vec<Vector>)> {
+        let sample = self.sample(x, tol)?;
         Some((
-            (
-                vec![normal.dot(self.along)],
-                vec![vec![du.dot(self.along), dv.dot(self.along)]],
-            ),
-            jet.point,
-            vec![su, sv],
+            (vec![sample.residual], vec![sample.derivative.to_vec()]),
+            sample.point,
+            sample.gradient.to_vec(),
         ))
     }
 
@@ -1150,12 +1167,14 @@ fn silhouette_between(
     // Newton on the silhouette condition and the plane across the chord.
     for _ in 0..32 {
         condition.clamp(&mut x);
-        let Some(((residual, jacobian), at, gradient)) = condition.system_at(&x, tol) else {
+        let Some(sample) = condition.sample(&x, tol) else {
             break;
         };
-        let (g, (gu, gv)) = (residual[0], (jacobian[0][0], jacobian[0][1]));
+        let g = sample.residual;
+        let [gu, gv] = sample.derivative;
+        let gradient = sample.gradient;
         let (pu, pv) = (gradient[0].dot(across), gradient[1].dot(across));
-        let h = (target - at).dot(across);
+        let h = (target - sample.point).dot(across);
         let det = gu.mul_add(pv, -(gv * pu));
         if !det.is_normal() {
             break;
