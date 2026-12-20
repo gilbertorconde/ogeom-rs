@@ -98,6 +98,26 @@ pub fn self_intersections(mesh: &Triangulation) -> OgeomResult<Vec<[u32; 2]>> {
     if mesh.triangles.is_empty() {
         return Ok(Vec::new());
     }
+    let (tris, bvh) = indexed(mesh)?;
+    Ok(crossing_pairs(&tris, &bvh))
+}
+
+/// A pair from [`self_intersections`] for a conversion refusal, without
+/// collecting the other pairs.
+///
+/// # Errors
+///
+/// As [`self_intersections`].
+#[doc(hidden)]
+pub fn self_intersection_witness(mesh: &Triangulation) -> OgeomResult<Option<[u32; 2]>> {
+    if mesh.triangles.is_empty() {
+        return Ok(None);
+    }
+    let (tris, bvh) = indexed(mesh)?;
+    Ok(super::crossing_witness(&tris, &bvh, 0))
+}
+
+fn indexed(mesh: &Triangulation) -> OgeomResult<(Vec<Tri>, Bvh)> {
     if u32::try_from(mesh.positions.len()).is_err() {
         ogeom_bail!(Range, "the {NAME} mesh has more than four billion vertices");
     }
@@ -105,7 +125,7 @@ pub fn self_intersections(mesh: &Triangulation) -> OgeomResult<Vec<[u32; 2]>> {
     let tris = (0..mesh.triangles.len())
         .map(|t| Operand::tri(mesh, t, 0, NAME))
         .collect::<OgeomResult<Vec<Tri>>>()?;
-    Ok(crossing_pairs(&tris, &bvh))
+    Ok((tris, bvh))
 }
 
 /// A closed mesh that crosses itself made embedded: overlapping shells
@@ -162,7 +182,7 @@ fn resolve_f64(mesh: &Triangulation) -> OgeomResult<Resolved> {
             break;
         }
         flip_needles(&mut out.mesh, &mut out.cut)?;
-        if self_intersections(&out.mesh)?.is_empty() {
+        if self_intersection_witness(&out.mesh)?.is_none() {
             break;
         }
         if pass == PASSES {
