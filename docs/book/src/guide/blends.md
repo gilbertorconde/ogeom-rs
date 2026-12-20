@@ -103,7 +103,11 @@ tolerance is refused.
 
 Each `BlendContact` carries the gap (G0), the angle between the normals
 (G1) and the step in normal curvature square to the edge (G2), all sampled
-at stations along the shared edge. `face_curvature_samples` gives the
+at stations along the shared edge. Pass the blend face at its placement in
+the shape. Copies elsewhere in an assembly contribute no contacts. The
+gap is in model units and the curvature step in inverse model units, so
+doubling a fillet halves its curvature step against a plane.
+`face_curvature_samples` gives the
 principal curvatures on a grid over one face, for curvature maps and zebra
 stripes.
 

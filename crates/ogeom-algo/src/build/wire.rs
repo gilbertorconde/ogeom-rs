@@ -281,8 +281,7 @@ pub(crate) fn walked_back(model: &mut Model, wire: &Shape, tol: Tolerances) -> O
 }
 
 /// How a wire turns about `axis`: twice the area it encloses projected
-/// square to the axis, signed by the right-hand rule, from points sampled
-/// along its edges in traversal order.
+/// square to the axis, signed by the right-hand rule.
 pub(crate) fn wire_turn(
     model: &Model,
     wire: &Shape,
@@ -294,51 +293,180 @@ pub(crate) fn wire_turn(
 
 /// How a closed walk of edge occurrences turns about `axis`: twice the
 /// area it encloses projected square to the axis, signed by the right-hand
-/// rule, from points sampled along the edges in traversal order. Positive
-/// for a ring walked counter-clockwise about `axis`.
+/// rule. Each edge contributes its chord and the signed area between
+/// chord and curve, so splitting a curved edge preserves its turn.
 ///
 /// # Errors
 ///
-/// As the model's placements and the curves' evaluation.
+/// As the model's placements and the curves' evaluation and integration.
 pub fn edges_turn(
     model: &Model,
     edges: &[Shape],
     axis: ogeom_math::Vector,
     tol: Tolerances,
 ) -> OgeomResult<f64> {
-    let mut points: Vec<ogeom_math::Point> = Vec::new();
+    use ogeom_math::Vector;
+
+    let mut anchor = None;
+    let mut last = Vector::ZERO;
+    let mut turn = 0.0;
     for edge in edges {
-        let Some(EdgeRepr::Curve3d { curve, range, .. }) = model
+        let Some(EdgeRepr::Curve3d {
+            curve,
+            location,
+            range,
+        }) = model
             .node(edge)
             .and_then(|n| n.data().as_edge())
             .and_then(|d| d.curve3d())
         else {
             continue;
         };
-        let Some(geometry) = model.geometry().curve(*curve) else {
+        let Some(mut geometry) = model.geometry().curve(*curve) else {
             continue;
         };
-        let placement = edge.transform(model.datums())?;
-        const SAMPLES: u32 = 16;
-        for k in 0..SAMPLES {
-            let f = f64::from(k) / f64::from(SAMPLES);
-            let t = if edge.orientation() == ogeom_topo::Orientation::Reversed {
-                range.1 + (range.0 - range.1) * f
+        let mut placement = edge.transform(model.datums())?;
+        if !location.is_identity() {
+            placement = placement * location.composed(model.datums())?;
+        }
+        let (mut lo, mut hi) = *range;
+        let mut reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
+        while let Curve::Trimmed(trim) = geometry {
+            if trim.is_reversed() {
+                let (a, b) = trim.domain();
+                (lo, hi) = (a + b - hi, a + b - lo);
+                reversed = !reversed;
+            }
+            geometry = trim.basis();
+        }
+        let p = geometry.point_at(lo, tol)?;
+        let q = geometry.point_at(hi, tol)?;
+        let (start, end) = if reversed { (q, p) } else { (p, q) };
+        let start = placement.apply(start);
+        let origin = *anchor.get_or_insert(start);
+        let (a, b) = (start - origin, placement.apply(end) - origin);
+        // Bridge any gap at a welded vertex. Closing back to the first
+        // point contributes zero about that point.
+        turn += (last.cross(a) + a.cross(b)).dot(axis);
+        last = b;
+
+        // A circular or elliptical segment is its sector less the
+        // triangle at the centre. Transform both vectors so a mirrored
+        // placement reverses the sign and a scale enters twice.
+        let segment = |frame: ogeom_math::Frame, radii: f64, backwards: bool| {
+            let x = placement.apply_vector(frame.x().vector());
+            let y = placement.apply_vector(frame.y().vector());
+            let angle = if backwards { lo - hi } else { hi - lo };
+            x.cross(y).dot(axis) * radii * (angle - angle.sin())
+        };
+        let extra = match geometry {
+            Curve::Line(_) => continue,
+            Curve::Circle(c) => segment(
+                c.circle().frame(),
+                c.circle().radius().powi(2),
+                c.is_reversed(),
+            ),
+            Curve::Ellipse(e) => {
+                let ellipse = e.ellipse();
+                segment(
+                    ellipse.frame(),
+                    ellipse.major_radius() * ellipse.minor_radius(),
+                    e.is_reversed(),
+                )
+            }
+            _ => curve_segment_turn(geometry, (lo, hi), p, q, placement, axis, tol)?,
+        };
+        turn += if reversed { -extra } else { extra };
+    }
+    Ok(turn)
+}
+
+/// About the first point the return chord contributes zero. Work in
+/// local coordinates before placement to avoid subtracting translations.
+fn curve_segment_turn(
+    curve: &Curve,
+    (lo, hi): (f64, f64),
+    p: Point,
+    q: Point,
+    placement: ogeom_math::Transform,
+    axis: ogeom_math::Vector,
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    let integrand = |t| {
+        let (offset, tangent) = match curve {
+            Curve::BSpline(s) => spline_turn_vectors(s, t, p, tol)?,
+            _ => (curve.point_at(t, tol)? - p, curve.d1_at(t, tol)?),
+        };
+        Ok(placement
+            .apply_vector(offset)
+            .cross(placement.apply_vector(tangent))
+            .dot(axis))
+    };
+    let spline = match curve {
+        Curve::BSpline(s) => Some((s.knots(), s.is_rational())),
+        _ => None,
+    };
+    let scale = || {
+        let mid = curve.point_at(lo.midpoint(hi), tol)?;
+        let span = placement
+            .apply_vector(q - p)
+            .square_magnitude()
+            .max(placement.apply_vector(mid - p).square_magnitude());
+        Ok(span * axis.magnitude())
+    };
+    let integrate = |range| crate::planar_faces::integrate_turn(range, spline, scale, integrand);
+    // A periodic edge can cross the seam. Integrate inside the knot
+    // domain, counting complete turns before the signed remainder.
+    if spline.is_some() && curve.is_periodic() {
+        let (a, b) = curve.domain();
+        if lo < a || hi > b {
+            let start = curve.normalize_parameter(lo, tol)?;
+            let end = curve.normalize_parameter(hi, tol)?;
+            let turns = ((hi - lo - (end - start)) / (b - a)).round();
+            let whole = if turns == 0.0 {
+                0.0
             } else {
-                range.0 + (range.1 - range.0) * f
+                turns * integrate((a, b))?
             };
-            points.push(placement.apply(geometry.point_at(t, tol)?));
+            return Ok(whole + integrate((start, end))?);
         }
     }
-    // About the walk's own first point: the sum is the same about any
-    // point, and about one far off it is a difference of huge products.
-    let Some(&anchor) = points.first() else {
-        return Ok(0.0);
-    };
-    let mut newell = ogeom_math::Vector::ZERO;
-    for i in 0..points.len() {
-        let (a, b) = (points[i], points[(i + 1) % points.len()]);
-        newell += (a - anchor).cross(b - anchor);
+    integrate((lo, hi))
+}
+
+/// For a short trim, subtracting the chord start after evaluating the
+/// curve puts world-coordinate roundoff into every quadrature sample.
+/// Shift the homogeneous poles first. For the resulting offset A/W,
+/// the term in W' is parallel to A and drops out of the cross product.
+fn spline_turn_vectors(
+    spline: &ogeom_geom::BSplineCurve,
+    t: f64,
+    start: Point,
+    tol: Tolerances,
+) -> OgeomResult<(ogeom_math::Vector, ogeom_math::Vector)> {
+    use ogeom_math::Vector;
+
+    let t = spline.normalize_parameter(t, tol)?;
+    let knots = spline.knots();
+    let span = knots.span_unchecked(t);
+    let basis = knots.basis_derivatives(span, t, 1);
+    let poles = &spline.control_points()[span - knots.degree()..=span];
+    let mut a = Vector::ZERO;
+    let mut da = Vector::ZERO;
+    let mut w = 0.0;
+    for (i, pole) in poles.iter().enumerate() {
+        let shifted = Vector::new(
+            (-pole.weight).mul_add(start.x, pole.scaled.x),
+            (-pole.weight).mul_add(start.y, pole.scaled.y),
+            (-pole.weight).mul_add(start.z, pole.scaled.z),
+        );
+        a += shifted * basis[0][i];
+        da += shifted * basis[1][i];
+        w += pole.weight * basis[0][i];
     }
-    Ok(newell.dot(axis))
+    if w.abs() <= tol.confusion() {
+        ogeom_bail!(Numeric, "rational evaluation produced a vanishing weight");
+    }
+    let inv = w.recip();
+    Ok((a * inv, da * inv))
 }

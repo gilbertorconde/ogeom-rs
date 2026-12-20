@@ -92,30 +92,19 @@ pub(crate) fn canonical_input(
     handles: &[Shape],
     tol: Tolerances,
 ) -> OgeomResult<(Shape, Vec<Shape>, Option<ogeom_algo::History>)> {
-    let probe = Point::new(0.123_456_789, 9.87, -3.21);
-    let mut seen: FastMap<TShapeId, Point> = FastMap::default();
-    let mut instanced = false;
-    'outer: for kind in [ShapeType::Vertex, ShapeType::Edge, ShapeType::Face] {
-        for occurrence in explore(model, solid, Filter::OfType(kind))? {
-            let at = occurrence.transform(model.datums())?.apply(probe);
-            if at.distance(probe) > tol.confusion() {
-                instanced = true;
-                break 'outer;
-            }
-            match seen.entry(occurrence.node()) {
-                ogeom_core::collections::hash_map::Entry::Occupied(held) => {
-                    if held.get().distance(at) > tol.confusion() {
-                        instanced = true;
-                        break 'outer;
-                    }
-                }
-                ogeom_core::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(at);
-                }
-            }
+    // A rotation can leave any one probe fixed. Only the identity location
+    // lets the rebuild read every occurrence in its node's own frame.
+    let mut placed = false;
+    for kind in [ShapeType::Face, ShapeType::Edge, ShapeType::Vertex] {
+        if explore(model, solid, Filter::OfType(kind))?
+            .iter()
+            .any(|s| !s.location().is_identity())
+        {
+            placed = true;
+            break;
         }
     }
-    if !instanced {
+    if !placed {
         return Ok((solid.clone(), handles.to_vec(), None));
     }
     let baked = ogeom_algo::baked_shape(model, solid, tol)?;
@@ -871,8 +860,23 @@ fn chosen_faces(
     Ok(faces.iter().map(Shape::node).collect())
 }
 
+/// An opening is named by node and location, but its punch must follow
+/// the outward normal of the solid's use, even for a reversed handle.
+fn shell_openings(own: &[Shape], removed: &mut [Shape]) -> OgeomResult<()> {
+    for face in removed {
+        let Some(used) = own.iter().find(|f| f.is_same(face)) else {
+            ogeom_bail!(Construction, "a removed face is not a face of the solid");
+        };
+        if face.orientation() != used.orientation() {
+            face.clone_from(used);
+        }
+    }
+    Ok(())
+}
+
 /// Hollow a solid into a shell of the given wall `thickness`, opening it at
-/// the `removed` faces.
+/// the `removed` faces. Name each face at its placement in `solid`, in
+/// either orientation.
 ///
 /// Two constructions, chosen by the opening's neighbours. When a removed
 /// face meets every neighbour across a corner, the cavity is the inward
@@ -934,7 +938,7 @@ pub fn make_thick_solid_with(
     if !thickness.is_finite() || thickness.abs() <= tol.confusion() {
         ogeom_bail!(Construction, "a wall of {thickness} holds nothing");
     }
-    let (canonical, mapped, prefix) = canonical_input(model, solid, removed, tol)?;
+    let (canonical, mut mapped, prefix) = canonical_input(model, solid, removed, tol)?;
     if let Some(prefix) = prefix {
         let mut out = make_thick_solid_with(model, &canonical, &mapped, thickness, join, tol)?;
         out.history = prefix.then(&out.history);
@@ -944,15 +948,9 @@ pub fn make_thick_solid_with(
     // walls outward around the solid, which becomes the cavity itself.
     let outward_walls = thickness < 0.0;
     let reach = thickness.abs();
-    let own: Vec<TShapeId> = explore(model, solid, Filter::OfType(ShapeType::Face))?
-        .iter()
-        .map(Shape::node)
-        .collect();
-    for face in removed {
-        if !own.contains(&face.node()) {
-            ogeom_bail!(Construction, "a removed face is not a face of the solid");
-        }
-    }
+    let own = explore(model, solid, Filter::OfType(ShapeType::Face))?;
+    shell_openings(&own, &mut mapped)?;
+    let removed = mapped.as_slice();
 
     let mut tangent_opening = false;
     for face in removed {
@@ -962,9 +960,8 @@ pub fn make_thick_solid_with(
         }
     }
     if !tangent_opening {
-        let skip: Vec<TShapeId> = removed.iter().map(Shape::node).collect();
         let amount_of = |face: &Shape| {
-            if skip.contains(&face.node()) {
+            if removed.iter().any(|f| f.is_same(face)) {
                 0.0
             } else if outward_walls {
                 reach
@@ -1112,7 +1109,8 @@ pub fn make_thick_solid_with(
 /// faces of their own thickness.
 ///
 /// Every kept face's wall is `thickness` thick except each face named in
-/// `overrides`, whose wall is the thickness given with it. `thickness`
+/// `overrides`, whose wall is the thickness given with it. Each face is
+/// named at its placement in `solid`, in either orientation. `thickness`
 /// sets the side as in [`make_thick_solid`]: positive hollows inward,
 /// negative walls the solid round its outside. An override is a positive
 /// thickness standing on that same side. The cavity, inward, is the solid
@@ -1173,47 +1171,36 @@ pub fn make_thick_solid_varying(
             );
         }
     }
-    let own: Vec<TShapeId> = explore(model, solid, Filter::OfType(ShapeType::Face))?
-        .iter()
-        .map(Shape::node)
-        .collect();
+    let own = explore(model, solid, Filter::OfType(ShapeType::Face))?;
     for (k, (face, _)) in overrides.iter().enumerate() {
-        if !own.contains(&face.node()) {
+        if !own.iter().any(|f| f.is_same(face)) {
             ogeom_bail!(
                 Construction,
                 "a face given its own wall is not a face of the solid"
             );
         }
-        if removed.iter().any(|r| r.node() == face.node()) {
+        if removed.iter().any(|r| r.is_same(face)) {
             ogeom_bail!(
                 Construction,
                 "a face given its own wall is removed; an opening has no wall"
             );
         }
-        if overrides[..k].iter().any(|(f, _)| f.node() == face.node()) {
+        if overrides[..k].iter().any(|(f, _)| f.is_same(face)) {
             ogeom_bail!(Construction, "a face is given its own wall twice");
         }
     }
     let reach = thickness.abs();
-    let differing: Vec<(Shape, f64)> = overrides
+    let differing: Vec<_> = overrides
         .iter()
         .filter(|(_, wall)| (wall - reach).abs() > tol.confusion())
-        .cloned()
         .collect();
     if differing.is_empty() {
         return make_thick_solid_with(model, solid, removed, thickness, join, tol);
     }
-    for face in removed {
-        if !own.contains(&face.node()) {
-            ogeom_bail!(Construction, "a removed face is not a face of the solid");
-        }
-    }
-
-    let handles: Vec<Shape> = removed
-        .iter()
-        .chain(differing.iter().map(|(f, _)| f))
-        .cloned()
-        .collect();
+    let mut handles = Vec::with_capacity(removed.len() + differing.len());
+    handles.extend_from_slice(removed);
+    shell_openings(&own, &mut handles)?;
+    handles.extend(differing.iter().map(|(f, _)| f.clone()));
     let (canonical, mapped, prefix) = canonical_input(model, solid, &handles, tol)?;
     if let Some(prefix) = prefix {
         let (removed, faces) = mapped.split_at(removed.len());
@@ -1227,6 +1214,8 @@ pub fn make_thick_solid_varying(
         out.history = prefix.then(&out.history);
         return Ok(out);
     }
+    // Only the canonical solid reaches the node-keyed adjacency and wall maps.
+    let removed = &handles[..removed.len()];
     let skip: Vec<TShapeId> = removed.iter().map(Shape::node).collect();
     let wall_of = |node: TShapeId| {
         differing
@@ -1541,21 +1530,16 @@ pub fn make_thick_solid_sided(
     if behind == 0.0 {
         return make_thick_solid_with(model, solid, removed, -ahead, join, tol);
     }
-    let (canonical, mapped, prefix) = canonical_input(model, solid, removed, tol)?;
+    let (canonical, mut mapped, prefix) = canonical_input(model, solid, removed, tol)?;
     if let Some(prefix) = prefix {
         let mut out = make_thick_solid_sided(model, &canonical, &mapped, walls, join, tol)?;
         out.history = prefix.then(&out.history);
         return Ok(out);
     }
-    let own: ogeom_core::FastSet<TShapeId> =
-        explore(model, solid, Filter::OfType(ShapeType::Face))?
-            .iter()
-            .map(Shape::node)
-            .collect();
+    let own = explore(model, solid, Filter::OfType(ShapeType::Face))?;
+    shell_openings(&own, &mut mapped)?;
+    let removed = mapped.as_slice();
     for face in removed {
-        if !own.contains(&face.node()) {
-            ogeom_bail!(Construction, "a removed face is not a face of the solid");
-        }
         if has_tangent_neighbour(model, solid, face, tol)? {
             ogeom_bail!(
                 Construction,

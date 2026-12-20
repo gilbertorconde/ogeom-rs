@@ -93,7 +93,8 @@ pub enum LoftContact {
     /// about its axis, leaving along the tube. Refused by name elsewhere,
     /// as is a section edge cut or placed apart from the caller's edge,
     /// which keeps no exact curve to show it on such a circle. Through
-    /// guides it is built on a plane, a cylinder or a cone only, as
+    /// guides the caller's circle is read with its placement, and only a
+    /// plane, a cylinder or a cone is supported, as
     /// [`make_guided_loft_surface_with_contacts`] describes.
     ///
     /// The skin's second derivative across the section is set at each
@@ -506,7 +507,20 @@ impl super::guided::EndConditions for GuidedEnds<'_> {
                      across the section"
                 );
             }
-            let exact = exact_curves(model, section, tol)?;
+            // Guided sections still span their source edges here, before
+            // re-seaming or pacing. A placed edge cannot bound the sheet
+            // itself, but its placed circle proves the axial contact.
+            let exact = if matches!(
+                condition,
+                Contact::Tangent {
+                    bend: Some(Bend::Axial { .. }),
+                    ..
+                }
+            ) {
+                placed_curves(model, section.edges.iter().map(|e| &e.source), tol)?
+            } else {
+                exact_curves(model, section, tol)?
+            };
             condition.borders(model, section, &exact, tol)?;
             condition.curves_exactly(&exact, tol)?;
             if matches!(condition, Contact::Tangent { .. }) {
@@ -2550,8 +2564,7 @@ fn borders(
         {
             continue;
         }
-        let (curve, range) = spine_curve_of(model, edge)?;
-        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        let (curve, range) = contact_curve(model, edge, tol)?;
         if range.1 - range.0 > tol.parametric() {
             placed.push(trimmed(curve, range, tol)?);
         }
@@ -2720,8 +2733,8 @@ impl<'m> FaceReader<'m> {
     /// The face's unit normal at `p`, placed.
     fn normal(&self, p: Point, tol: Tolerances) -> OgeomResult<Vector> {
         let (u, v) = self.foot(p, tol)?;
-        let n = self.surface.normal_at(u, v, tol)?.vector();
-        Ok(self.placement.apply_vector(n))
+        let n = self.surface.normal_at(u, v, tol)?;
+        Ok(self.placement.apply_direction(n, tol)?.vector())
     }
 
     /// The point of `curve` at `t` and the unit direction square to it in
@@ -2815,6 +2828,13 @@ fn trimmed(curve: Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<Curv
     )?)))
 }
 
+fn contact_curve(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<Exact> {
+    let Some(exact) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+        ogeom_bail!(Construction, "an edge has no curve");
+    };
+    Ok(exact)
+}
+
 /// The exact curves of a section's edges where they are the caller's own
 /// edges, placed, each with its range: what [`Contact::borders`] matches
 /// against the face's edges.
@@ -2823,16 +2843,18 @@ fn exact_curves(
     section: &Section,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Option<Exact>>> {
-    let mut out = Vec::with_capacity(section.edges.len());
-    for piece in &section.edges {
-        out.push(match &piece.edge {
-            Some(edge) => {
-                let (curve, range) = spine_curve_of(model, edge)?;
-                Some((
-                    curve.transformed(&edge.transform(model.datums())?, tol)?,
-                    range,
-                ))
-            }
+    placed_curves(model, section.edges.iter().map(|e| &e.edge), tol)
+}
+
+fn placed_curves<'a>(
+    model: &Model,
+    edges: impl ExactSizeIterator<Item = &'a Option<Shape>>,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Option<Exact>>> {
+    let mut out = Vec::with_capacity(edges.len());
+    for edge in edges {
+        out.push(match edge {
+            Some(edge) => Some(contact_curve(model, edge, tol)?),
             None => None,
         });
     }

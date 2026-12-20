@@ -1,0 +1,2 @@
+- **Fixed: fixed-section pipes refuse spines that double back within a spline edge**.
+  - `make_pipe_shell_with` checks the tangent over each knot span, including on rational curves. A short reversal can otherwise sweep the same material three times and still pass a solid validity check.

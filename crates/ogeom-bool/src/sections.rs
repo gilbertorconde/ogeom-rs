@@ -1117,8 +1117,8 @@ pub(crate) struct Pave {
     /// crossing was a touch.
     pub(crate) honesty: f64,
     /// The face of the other solid whose section crossed the edge here
-    /// (whether that face is of `a`, and its index), where the pave is
-    /// such a crossing.
+    /// (whether that face is of `a`, and its index), where the crossing
+    /// may be one end of a graze rather than an independently located stop.
     pub(crate) across: Option<(bool, usize)>,
     /// How far along the edge the crossing may stand from the one the
     /// face across the edge finds: a loose edge's tolerance over the sine

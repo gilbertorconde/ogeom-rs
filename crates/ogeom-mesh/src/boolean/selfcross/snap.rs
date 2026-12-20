@@ -30,8 +30,8 @@ use ogeom_core::{FastMap, FastSet, OgeomError, OgeomResult, ogeom_bail, ogeom_er
 use ogeom_topo::Triangulation;
 
 use super::super::points::normal_sign;
-use super::super::{Operand, coords, find, id, union};
-use super::{NAME, PASSES, Resolved, carried, crossing_pairs, resolve_once};
+use super::super::{Operand, coords, crossing_witness, find, id, union};
+use super::{NAME, PASSES, Resolved, carried, resolve_once};
 use ogeom_math::Point;
 
 /// The grid the vertices of a resolved mesh are stored on, for
@@ -245,7 +245,7 @@ fn settled(mesh: &Triangulation, quantum: Quantum) -> OgeomResult<bool> {
             "rounding the result to {quantum} leaves it not 2-manifold: {e}"
         )
     })?;
-    Ok(crossing_pairs(&o.tris, &o.bvh).is_empty() && o.check_wound(NAME, None, 0).is_ok())
+    Ok(crossing_witness(&o.tris, &o.bvh, 0).is_none() && o.check_wound(NAME, None, 0).is_ok())
 }
 
 /// Round every vertex of the closed, 2-manifold `mesh` to `quantum`,
