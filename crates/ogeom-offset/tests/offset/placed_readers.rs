@@ -7,7 +7,7 @@
 //! a mirrored profile measures the volume it encloses.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use core::f64::consts::FRAC_PI_2;
+use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use ogeom_core::Tolerances;
 use ogeom_geom::{Curve, Curve3d as _, Transformable as _};
@@ -460,4 +460,252 @@ fn a_prism_of_a_mirrored_profile_holds_its_volume() {
     assert!(valid, "the mirrored prism checks clean");
     // The exact integral, to rounding.
     assert!((volume - 12.0).abs() <= 1e-9 * 12.0, "volume {volume}");
+}
+
+#[test]
+fn a_pipe_keeps_both_placements_of_a_hole() {
+    use ogeom_algo::{Containment, classify_in_solid_exact};
+
+    let mut model = Model::new();
+    let outer = drawn(
+        &mut model,
+        &level_square(0.0, 8.0),
+        Transform::IDENTITY,
+        false,
+    );
+    let hole = drawn(
+        &mut model,
+        &level_square(0.0, 1.0),
+        Transform::IDENTITY,
+        false,
+    )
+    .reversed();
+    let [left, right] =
+        [-2.0, 2.0].map(|x| model.placed(&hole, Transform::translation(Vector::X * x)));
+    let plane = Plane::through(Point::ORIGIN, Direction::Z);
+    let profile = ogeom_algo::make_face(
+        &mut model,
+        ogeom_geom::PlaneSurface::new(plane).into(),
+        &[outer, left, right],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let spine = drawn(
+        &mut model,
+        &[Piece::Line(Point::ORIGIN, Point::new(0.0, 0.0, 5.0))],
+        Transform::IDENTITY,
+        true,
+    );
+    let pipe = ogeom_offset::make_pipe_shell(&mut model, &profile, &spine, false, 1e-3, T).unwrap();
+    // Counting one bore twice gives the right volume but shifts the centre.
+    let props = ogeom_algo::volume_properties(&model, &pipe.shape, Default::default(), T).unwrap();
+    assert!(props.centre.distance(Point::new(0.0, 0.0, 2.5)) < T.confusion());
+    for (x, side) in [
+        (-2.0, Containment::Out),
+        (0.0, Containment::In),
+        (2.0, Containment::Out),
+    ] {
+        let p = Point::new(x, 0.0, 2.5);
+        assert_eq!(
+            classify_in_solid_exact(&model, &pipe.shape, p, T).unwrap(),
+            side
+        );
+    }
+    for edge in explore(&model, &profile, Filter::OfType(ShapeType::Edge)).unwrap() {
+        assert!(
+            pipe.history
+                .generated(&edge)
+                .iter()
+                .any(|f| model.kind_of(f).unwrap() == ShapeType::Face)
+        );
+    }
+}
+
+/// A circle of radius two about (4, 3, z). Both the scale about the seam
+/// and the half turn about the arcs' common chord fix every vertex. Only
+/// the interiors of the edges distinguish the placed and stored curves.
+fn pipe_ring(model: &mut Model, split: bool, placed: bool, z: f64) -> Shape {
+    let centre = Point::new(4.0, 3.0, z);
+    let spans = if split {
+        &[(PI / 3.0, 5.0 * PI / 3.0), (5.0 * PI / 3.0, TAU + PI / 3.0)][..]
+    } else {
+        &[(0.0, TAU)][..]
+    };
+    if !placed {
+        let pieces: Vec<_> = spans.iter().map(|&s| Piece::Arc(centre, 2.0, s)).collect();
+        return drawn(model, &pieces, Transform::IDENTITY, false);
+    }
+    let (curve, placement) = if split {
+        let origin = Point::new(2.0, 0.0, 0.0);
+        let frame = Frame::new(origin, -Direction::Z, -Direction::X, T).unwrap();
+        let axis = Axis {
+            location: Point::new(1.0, 0.0, 0.0),
+            direction: Direction::Y,
+        };
+        (
+            ogeom_geom::CircleCurve::new(Circle::new(frame, 2.0, T).unwrap()).into(),
+            Transform::rotation(axis, PI),
+        )
+    } else {
+        let unit = Piece::Arc(Point::new(1.0, 0.0, 0.0), 1.0, spans[0]);
+        let scale = Transform::scaling(Point::new(2.0, 0.0, 0.0), 2.0, T).unwrap();
+        (curve_of(&unit).0, scale)
+    };
+    let id = model.geometry_mut().add_curve(curve);
+    let at = location(model, placement);
+    let vertices: Vec<_> = spans
+        .iter()
+        .map(|&(a, _)| {
+            ogeom_algo::make_vertex(model, Point::new(2.0 * a.cos(), 2.0 * a.sin(), 0.0)).shape
+        })
+        .collect();
+    let mut edges = Vec::new();
+    for (i, &span) in spans.iter().enumerate() {
+        let data = ogeom_topo::EdgeData::on_curve_in(id, at.clone(), span, T);
+        let ends = [vertices[i].clone(), vertices[(i + 1) % spans.len()].clone()];
+        edges.push(model.add_edge(data, &ends).unwrap());
+    }
+    let ring = ogeom_algo::make_wire(model, &edges, T).unwrap().shape;
+    ring.moved(&location(model, Transform::translation(centre.to_vector())))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pipe {
+    Exact,
+    Binormal,
+    TwoLegs,
+    Sections,
+    Taper,
+}
+
+#[test]
+fn pipes_compose_the_curve_location_with_the_profile_occurrence() {
+    use ogeom_offset::{PipeEvolution, PipeLaw};
+    // A micron for a fitted wall, the model's confusion for exact ones.
+    const FIT: f64 = 1e-3;
+    let start = Point::new(4.0, 3.0, 0.0);
+    let bend = Point::new(14.0, 3.0, 0.0);
+    for (route, split, bent) in [
+        (Pipe::Exact, false, false),
+        (Pipe::Exact, true, true),
+        (Pipe::Binormal, false, true),
+        (Pipe::Binormal, true, false),
+        (Pipe::TwoLegs, false, false),
+        (Pipe::TwoLegs, true, false),
+        (Pipe::Sections, false, false),
+        (Pipe::Sections, true, false),
+        (Pipe::Taper, false, false),
+        (Pipe::Taper, true, false),
+    ] {
+        let end = if bent { bend } else { start } + Vector::Z * 10.0;
+        let length = if bent { 10.0 * FRAC_PI_2 } else { 10.0 };
+        let top = if route == Pipe::Taper { 1.0 } else { 2.0 };
+        let reach = if matches!(route, Pipe::Exact | Pipe::Taper) {
+            T.confusion()
+        } else {
+            FIT
+        };
+        let mut baked = None;
+        for placed in [false, true] {
+            let m = &mut Model::new();
+            let ring = pipe_ring(m, split, placed, 0.0);
+            assert!(ogeom_algo::check(m, &ring, T).unwrap().is_valid());
+            assert!(ogeom_algo::is_wire_closed(m, &ring, T).unwrap());
+            let spine = if bent {
+                let frame = Frame::new(bend, Direction::Y, -Direction::X, T).unwrap();
+                let arc = ogeom_geom::CircleCurve::new(Circle::new(frame, 10.0, T).unwrap());
+                ogeom_algo::make_edge(m, arc.into(), (0.0, FRAC_PI_2), T)
+                    .unwrap()
+                    .shape
+            } else if route == Pipe::TwoLegs {
+                ogeom_algo::make_polygon(m, &[start, start + Vector::Z * 4.0, end], false, T)
+                    .unwrap()
+                    .shape
+            } else {
+                drawn(m, &[Piece::Line(start, end)], Transform::IDENTITY, true)
+            };
+            let built = match route {
+                Pipe::Exact | Pipe::TwoLegs => {
+                    ogeom_offset::make_pipe_shell(m, &ring, &spine, false, FIT, T)
+                }
+                Pipe::Binormal => ogeom_offset::make_pipe_shell_law(
+                    m,
+                    &ring,
+                    &spine,
+                    PipeLaw::Binormal(Direction::Y),
+                    FIT,
+                    T,
+                ),
+                Pipe::Sections => {
+                    let far = pipe_ring(m, split, placed, 10.0);
+                    ogeom_offset::make_pipe_sections(m, &[ring.clone(), far], &spine, false, FIT, T)
+                }
+                Pipe::Taper => ogeom_offset::make_pipe_shell_evolving(
+                    m,
+                    &ring,
+                    &spine,
+                    &PipeLaw::RotationMinimizing,
+                    PipeEvolution {
+                        scale: 0.5,
+                        twist: 0.0,
+                    },
+                    FIT,
+                    T,
+                ),
+            }
+            .unwrap();
+            let shape = &built.shape;
+            let case = format!("{route:?}, split={split}, bent={bent}, placed={placed}");
+            assert!(ogeom_algo::check(m, shape, T).unwrap().is_valid(), "{case}");
+            // A hundredth of a millimetre gives interior wall samples
+            // between the arc ends. Test the nodes, not the chords.
+            let d = ogeom_mesh::Deflection::with_chord(0.01).unwrap();
+            let v = ogeom_algo::volume_properties(m, shape, d, T).unwrap();
+            let area = ogeom_algo::surface_properties(m, shape, d, T).unwrap().mass;
+            let volume = PI * length * (4.0 + 2.0 * top + top * top) / 3.0;
+            let surface = PI * ((2.0 + top) * length.hypot(2.0 - top) + 4.0 + top * top);
+            // Moving a radius of two by reach changes its disc area by
+            // about reach in relative terms, its perimeter by half as much.
+            assert!((v.mass / volume - 1.0).abs() <= reach, "{case}: {v:?}");
+            assert!((area / surface - 1.0).abs() <= reach, "{case}: {area}");
+            if let Some(centre) = baked {
+                assert!(v.centre.distance(centre) <= reach, "{case}: {:?}", v.centre);
+            } else {
+                baked = Some(v.centre);
+            }
+            let faces = explore(m, shape, Filter::OfType(ShapeType::Face)).unwrap();
+            for edge in m.ordered_children_of(&ring).unwrap() {
+                let mut ends = [false; 2];
+                for face in &faces {
+                    if !built
+                        .history
+                        .generated(&edge)
+                        .iter()
+                        .any(|g| g.is_same(face))
+                    {
+                        continue;
+                    }
+                    let mesh = ogeom_mesh::triangulate(m, face, d, T).unwrap();
+                    for p in mesh.positions {
+                        let radius = if bent {
+                            ((p.x - bend.x).hypot(p.z) - 10.0).hypot(p.y - bend.y)
+                        } else {
+                            (p.x - start.x).hypot(p.y - start.y)
+                        };
+                        let expected = 2.0 + (top - 2.0) * p.z / 10.0;
+                        assert!((radius - expected).abs() <= reach, "{case}: {p:?}");
+                        ends[0] |= p.z.abs() <= T.confusion();
+                        let far = if bent { p.x - end.x } else { p.z - end.z };
+                        ends[1] |= far.abs() <= T.confusion();
+                    }
+                }
+                assert_eq!(
+                    ends,
+                    [true, true],
+                    "{case}: the edge's walls reach both circles"
+                );
+            }
+        }
+    }
 }

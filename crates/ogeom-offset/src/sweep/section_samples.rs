@@ -23,8 +23,7 @@ pub(super) fn carried_section<'a>(
         let [edge] = edges.as_slice() else {
             return Ok(None);
         };
-        let (curve, range) = spine_curve_of(model, edge)?;
-        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        let (curve, range) = profile_curve(model, edge, tol)?;
         let Ok(form) = curve.to_bspline_over(range, tol) else {
             return Ok(None);
         };
@@ -103,12 +102,14 @@ pub(crate) fn whole_ring(
         return Ok(None);
     }
     let place = first.transform(model.datums())?;
-    let (curve, _) = spine_curve_of(model, first)?;
+    let (curve, location, _) = stored_curve(model, first)?;
+    let local = location.composed(model.datums())?;
     let mut ranges = Vec::with_capacity(edges.len());
     for edge in &edges {
-        let (other, span) = spine_curve_of(model, edge)?;
+        let (other, location, span) = stored_curve(model, edge)?;
         if other != curve
             || edge.transform(model.datums())? != place
+            || location.composed(model.datums())? != local
             || edge.orientation() != first.orientation()
         {
             return Ok(None);
@@ -130,7 +131,7 @@ pub(crate) fn whole_ring(
     {
         return Ok(None);
     }
-    let edge = make_edge(model, curve.transformed(&place, tol)?, span, tol)?.shape;
+    let edge = make_edge(model, curve.transformed(&(place * local), tol)?, span, tol)?.shape;
     let edge = if first.orientation() == ogeom_topo::Orientation::Reversed {
         edge.reversed()
     } else {
