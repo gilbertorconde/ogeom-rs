@@ -43,6 +43,9 @@ pub struct BlendContact {
 
 /// Measure a blend face against every face it shares an edge with.
 ///
+/// Faces and edges are matched by occurrence. Distances and curvatures
+/// are measured in model coordinates, including the placement's scale.
+///
 /// Every number is sampled: `stations` points spread over each shared
 /// edge's range, the surfaces read at the parameters the edge's own pcurves
 /// give, so nothing is inverted and nothing is guessed. A blend that is
@@ -74,60 +77,63 @@ pub fn analyse_blend(
         );
     }
     let faces = explore_unique(model, shape, ShapeType::Face)?;
-    if !faces.iter().any(|f| f.node() == blend.node()) {
+    if !faces.iter().any(|f| f.is_same(blend)) {
         ogeom_bail!(Construction, "that face is not part of this shape");
     }
-    let surface_of =
-        |face: &Shape| -> Option<(ogeom_topo::SurfaceId, ogeom_geom::SurfaceGeometry)> {
-            let NodeData::Face(data) = model.node(face)?.data() else {
-                return None;
-            };
-            let geometry = model.geometry().surface(data.surface)?.clone();
-            Some((data.surface, geometry))
-        };
-    let Some((blend_id, blend_surface)) = surface_of(blend) else {
+    let surface_of = |face: &Shape| {
+        let data = model.node(face)?.data().as_face()?;
+        Some((data, model.geometry().surface(data.surface)?))
+    };
+    let Some((blend_data, blend_surface)) = surface_of(blend) else {
         ogeom_bail!(Construction, "the blend face carries no surface");
     };
     let blend_edges = explore_unique(model, blend, ShapeType::Edge)?;
+    let blend_place =
+        blend.transform(model.datums())? * blend_data.location.composed(model.datums())?;
 
     let mut out = Vec::new();
     for neighbour in &faces {
-        if neighbour.node() == blend.node() {
+        if neighbour.is_same(blend) {
             continue;
         }
-        let Some((other_id, other_surface)) = surface_of(neighbour) else {
+        let Some((other_data, other_surface)) = surface_of(neighbour) else {
             continue;
         };
         for edge in explore_unique(model, neighbour, ShapeType::Edge)? {
-            if !blend_edges.iter().any(|e| e.node() == edge.node()) {
+            if !blend_edges.iter().any(|e| e.is_same(&edge)) {
                 continue;
             }
             let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
                 continue;
             };
-            let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
-                continue;
-            };
-            let Some(geometry) = model.geometry().curve(*curve).cloned() else {
-                continue;
-            };
-            let chart =
-                |id: ogeom_topo::SurfaceId| -> Option<(ogeom_geom::PlanarCurve, (f64, f64))> {
-                    match data.pcurve_for(id, edge.location())? {
-                        EdgeRepr::PCurve { curve, range, .. } => {
-                            Some((model.geometry().pcurve(*curve)?.clone(), *range))
-                        }
-                        EdgeRepr::Seam { forward, range, .. } => {
-                            Some((model.geometry().pcurve(*forward)?.clone(), *range))
-                        }
-                        _ => None,
-                    }
-                };
-            let (Some((pc_blend, pr_blend)), Some((pc_other, pr_other))) =
-                (chart(blend_id), chart(other_id))
+            let Some(EdgeRepr::Curve3d {
+                curve,
+                range,
+                location,
+            }) = data.curve3d()
             else {
+                continue;
+            };
+            let Some(geometry) = model.geometry().curve(*curve) else {
+                continue;
+            };
+            // The wall of a prism has two occurrences of its profile edge.
+            // Each face's chart keys them before the face itself is placed.
+            let chart = |face: &Shape, id| {
+                let local = face.location().inverted().then(edge.location());
+                let (curve, range) = match data.pcurve_for(id, &local)? {
+                    EdgeRepr::PCurve { curve, range, .. } => (curve, range),
+                    EdgeRepr::Seam { forward, range, .. } => (forward, range),
+                    _ => return None,
+                };
+                Some((model.geometry().pcurve(*curve)?, *range))
+            };
+            let (Some(pc_blend), Some(pc_other)) = (
+                chart(blend, blend_data.surface),
+                chart(neighbour, other_data.surface),
+            ) else {
                 out.push(BlendContact {
-                    edge: edge.clone(),
+                    edge,
                     neighbour: neighbour.clone(),
                     tangency_error: f64::INFINITY,
                     curvature_error: f64::INFINITY,
@@ -136,6 +142,9 @@ pub fn analyse_blend(
                 });
                 continue;
             };
+            let edge_place = edge.transform(model.datums())? * location.composed(model.datums())?;
+            let other_place = neighbour.transform(model.datums())?
+                * other_data.location.composed(model.datums())?;
             let (mut worst_angle, mut worst_gap, mut worst_curvature) = (0.0f64, 0.0f64, 0.0f64);
             let mut curvature_read = false;
             for k in 0..stations {
@@ -145,14 +154,17 @@ pub fn analyse_blend(
                 )]
                 let f = k as f64 / (stations - 1) as f64;
                 let t = (range.1 - range.0).mul_add(f, range.0);
-                let on_curve = geometry.point_at(t, tol)?;
-                let tangent = geometry.d1_at(t, tol)?;
-                let mut normals = Vec::with_capacity(2);
-                let mut across = Vec::with_capacity(2);
-                for ((pcurve, prange), surface) in [
-                    ((&pc_blend, pr_blend), &blend_surface),
-                    ((&pc_other, pr_other), &other_surface),
-                ] {
+                let on_curve = edge_place.apply(geometry.point_at(t, tol)?);
+                let tangent = edge_place.apply_vector(geometry.d1_at(t, tol)?);
+                let mut normals = [Vector::ZERO; 2];
+                let mut across = [None; 2];
+                for (i, ((pcurve, prange), surface, place)) in [
+                    (pc_blend, blend_surface, &blend_place),
+                    (pc_other, other_surface, &other_place),
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     let pt = (prange.1 - prange.0).mul_add(f, prange.0);
                     let uv = ogeom_geom::Curve2d::point_at(pcurve, pt, tol)?;
                     // A pcurve ending on a chart's pole may stand a rounding
@@ -174,26 +186,25 @@ pub fn analyse_blend(
                             },
                         )
                     };
-                    worst_gap =
-                        worst_gap.max(surface.point_at(uv.x, uv.y, tol)?.distance(on_curve));
+                    let on_face = place.apply(surface.point_at(uv.x, uv.y, tol)?);
+                    worst_gap = worst_gap.max(on_face.distance(on_curve));
                     // A station on a chart's pole (a corner patch's own
                     // corner sits on the ball's pole by construction) has
                     // no normal from the chart; the stations beside it say
                     // what the join does there.
                     if let Ok(normal) = surface.normal_at(uv.x, uv.y, tol) {
-                        normals.push(normal.vector());
-                        // The direction square to the edge in this
-                        // surface's own tangent plane, and how the surface
-                        // bends along it.
-                        across.push(
-                            surface
-                                .curvature_at(uv.x, uv.y, tol)
-                                .ok()
-                                .and_then(|c| c.normal_curvature(normal.vector().cross(tangent))),
-                        );
+                        normals[i] = place.apply_direction(normal, tol)?.vector();
+                        // Euler's formula needs only the tangent's direction
+                        // in the chart. Its curvature scales as inverse length.
+                        let local = place.linear().transposed() * tangent;
+                        across[i] = surface
+                            .curvature_at(uv.x, uv.y, tol)
+                            .ok()
+                            .and_then(|c| c.normal_curvature(normal.vector().cross(local)))
+                            .map(|k| k / place.scale_factor().abs());
                     }
                 }
-                if normals.len() < 2 {
+                if normals.contains(&Vector::ZERO) {
                     continue;
                 }
                 // Orientation is the topology's business, not the join's:
@@ -201,7 +212,8 @@ pub fn analyse_blend(
                 // ways, so the angle is taken to the nearer sense, and the
                 // curvatures are compared against one normal.
                 let along = normals[0].dot(normals[1]);
-                worst_angle = worst_angle.max(along.abs().min(1.0).acos());
+                worst_angle =
+                    worst_angle.max(normals[0].cross(normals[1]).magnitude().atan2(along.abs()));
                 if let (Some(a), Some(b)) = (across[0], across[1]) {
                     let b = if along < 0.0 { -b } else { b };
                     worst_curvature = worst_curvature.max((a - b).abs());
@@ -209,7 +221,7 @@ pub fn analyse_blend(
                 }
             }
             out.push(BlendContact {
-                edge: edge.clone(),
+                edge,
                 neighbour: neighbour.clone(),
                 tangency_error: worst_angle,
                 curvature_error: if curvature_read {

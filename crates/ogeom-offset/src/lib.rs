@@ -7,6 +7,7 @@
     warn(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
 )]
 
+mod bernstein;
 pub mod draft;
 pub mod feature;
 pub mod fill;

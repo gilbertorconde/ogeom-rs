@@ -3,10 +3,11 @@
 //! fitted to, and a mesh passing through itself.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom::algo::{MeshSolidOptions, check, solid_from_mesh};
-use ogeom::core::Tolerances;
+use ogeom::algo::{MeshSolidOptions, check, solid_from_mesh, volume_properties};
+use ogeom::core::{OgeomError, Tolerances};
 use ogeom::math::Point;
-use ogeom::topo::{Model, Triangulation};
+use ogeom::mesh::Deflection;
+use ogeom::topo::{Model, ShapeType, Triangulation};
 
 const T: Tolerances = Tolerances::millimetres();
 
@@ -75,12 +76,8 @@ fn a_kink_beside_a_thin_fillet_keeps_its_pcurves_on_their_edges() {
     );
 }
 
-/// A box whose top is drawn as four triangles fanned to a point half its
-/// height below its bottom: the fan passes through the bottom, and every
-/// face built on those triangles crosses it. Built, the solid is not one
-/// region, and the conversion says where.
-#[test]
-fn a_mesh_passing_through_itself_is_refused_where_it_crosses() {
+/// A unit box with its top fanned to a point at height `z` over the centre.
+fn indented_box(z: f64) -> Triangulation {
     let mut mesh = Triangulation::new();
     for (x, y, z) in [
         (0.0, 0.0, 0.0),
@@ -91,7 +88,7 @@ fn a_mesh_passing_through_itself_is_refused_where_it_crosses() {
         (1.0, 0.0, 1.0),
         (1.0, 1.0, 1.0),
         (0.0, 1.0, 1.0),
-        (0.5, 0.5, -0.5),
+        (0.5, 0.5, z),
     ] {
         mesh.positions.push(Point::new(x, y, z));
     }
@@ -111,6 +108,13 @@ fn a_mesh_passing_through_itself_is_refused_where_it_crosses() {
         [6, 7, 8],
         [7, 4, 8],
     ]);
+    mesh
+}
+
+/// The fan cuts the bottom in the square [1/3, 2/3] on each axis.
+#[test]
+fn a_mesh_passing_through_itself_is_refused_where_it_crosses() {
+    let mesh = indented_box(-0.5);
     let mut model = Model::new();
     let refused = solid_from_mesh(&mut model, &mesh, &MeshSolidOptions::default(), T)
         .expect_err("a mesh passing through itself bounds no solid");
@@ -119,4 +123,82 @@ fn a_mesh_passing_through_itself_is_refused_where_it_crosses() {
         text.contains("the mesh passes through itself at (") && text.contains(", 0.000000)"),
         "{text}"
     );
+}
+
+fn faceted_volume(mesh: &Triangulation, options: &MeshSolidOptions) -> f64 {
+    let mut model = Model::new();
+    let out = solid_from_mesh(&mut model, mesh, options, T).unwrap();
+    assert!(out.closed);
+    let diagnosis = check(&model, &out.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    volume_properties(&model, &out.shape, Deflection::default(), T)
+        .unwrap()
+        .mass
+}
+
+fn refused_crossing(mesh: &Triangulation, options: &MeshSolidOptions) {
+    let error = solid_from_mesh(&mut Model::new(), mesh, options, T)
+        .expect_err("crossing facets cannot bound a solid");
+    assert!(matches!(error, OgeomError::Construction(_)), "{error}");
+    assert!(
+        error.to_string().contains("mesh passes through itself"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_faceted_dent_may_approach_the_bottom_but_not_pierce_it() {
+    for merge_coplanar in [true, false] {
+        let options = MeshSolidOptions {
+            recognize: false,
+            merge_coplanar,
+            ..MeshSolidOptions::default()
+        };
+        let gap = 1e-4;
+        let volume = faceted_volume(&indented_box(gap), &options);
+        // Unit cube less a square pyramid. Only roundoff on planar faces.
+        assert!(
+            (volume - (1.0 - (1.0 - gap) / 3.0)).abs() < 1e-12,
+            "{volume}"
+        );
+
+        let mut open = indented_box(-0.5);
+        open.triangles.pop();
+        let mut model = Model::new();
+        let shell = solid_from_mesh(&mut model, &open, &options, T).unwrap();
+        assert!(!shell.closed);
+        assert_eq!(shell.report.edges_used_once, 3);
+        assert_eq!(model.kind_of(&shell.shape).unwrap(), ShapeType::Shell);
+
+        refused_crossing(&indented_box(-0.5), &options);
+    }
+}
+
+/// Two unit coordinate tetrahedra. Their boxes overlap, but the first
+/// ends at x + y + z = 1 and the second starts at x + y + z = 3d.
+#[test]
+fn separate_faceted_shells_must_not_cross_one_another() {
+    let pair = |d: f64| {
+        let mut mesh = Triangulation::new();
+        for (i, s) in [(0, 0.0), (4, d)] {
+            mesh.positions.extend([
+                Point::new(s, s, s),
+                Point::new(s + 1.0, s, s),
+                Point::new(s, s + 1.0, s),
+                Point::new(s, s, s + 1.0),
+            ]);
+            for t in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+                mesh.triangles.push(t.map(|v| i + v));
+            }
+        }
+        mesh
+    };
+    let options = MeshSolidOptions {
+        recognize: false,
+        ..MeshSolidOptions::default()
+    };
+    let volume = faceted_volume(&pair(0.3334), &options);
+    // Twice 1/6, to roundoff on the eight planes.
+    assert!((volume - 1.0 / 3.0).abs() < 1e-12, "{volume}");
+    refused_crossing(&pair(0.25), &options);
 }

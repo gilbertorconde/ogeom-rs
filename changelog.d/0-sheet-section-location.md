@@ -1,0 +1,2 @@
+- **Fixed: sheet lofts and sweeps follow section curves placed within their edges.**
+  - A curve placed independently of its edge could put the sheet through the wrong points even when both ends met their vertices. The sheet takes the trimmed curve through its own placement before the edge and wire placements, and traces the resulting faces to the original edges.

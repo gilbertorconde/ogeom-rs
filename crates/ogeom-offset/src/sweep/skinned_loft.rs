@@ -425,14 +425,10 @@ pub(super) fn coaxial_stack(
         let [edge] = edges.as_slice() else {
             return Ok(None);
         };
-        let (curve, _) = spine_curve_of(model, edge)?;
-        let ogeom_geom::Curve::Circle(c) = curve else {
+        let Some((Curve::Circle(c), _)) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
             return Ok(None);
         };
-        let placed = c
-            .circle()
-            .transformed(&edge.transform(model.datums())?, tol)?;
-        circles.push(placed);
+        circles.push(c.circle());
     }
     let first = circles[0].frame();
     let (c0, z0) = (first.origin(), first.z().vector());
@@ -581,8 +577,9 @@ fn cornered_loft(
     for ring in &rings {
         let mut per_edge = Vec::with_capacity(count);
         for edge in ring {
-            let (curve, range) = spine_curve_of(model, edge)?;
-            let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+            let Some((curve, range)) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
+                ogeom_bail!(Construction, "a section edge has no curve");
+            };
             let reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
             per_edge.push((curve, if reversed { (range.1, range.0) } else { range }));
         }
@@ -916,18 +913,23 @@ pub(super) fn loft_skinned_along(
     if sections.len() < 2 {
         ogeom_bail!(Construction, "a loft needs at least two sections");
     }
-    let to_point = model.kind_of(&sections[sections.len() - 1])? == ShapeType::Vertex;
+    let last = &sections[sections.len() - 1];
+    let apex = if model.kind_of(last)? == ShapeType::Vertex {
+        Some(traced::point_of(model, last)?)
+    } else {
+        None
+    };
     // The smooth skin through two sections is the ruled one, and that is
     // built exactly: a drum or cone between circles, planes between
     // polygons.
     if sections.len() == 2
-        && !to_point
+        && apex.is_none()
         && along.is_none()
         && let Ok(built) = loft_plain(model, &sections[0], &sections[1], tol)
     {
         return Ok(built);
     }
-    if sections.len() > 2 && !to_point {
+    if sections.len() > 2 && apex.is_none() {
         if let Some(built) = coaxial_circles_loft(model, sections, tol)? {
             return Ok(built);
         }
@@ -937,24 +939,6 @@ pub(super) fn loft_skinned_along(
     }
     // A trailing vertex is the apex form: the skin narrows to a point and
     // the solid closes there without a cap.
-    let apex = match model.kind_of(&sections[sections.len() - 1])? {
-        ShapeType::Vertex => {
-            if sections.len() < 2 {
-                ogeom_bail!(
-                    Construction,
-                    "a loft to a point needs a section to start from"
-                );
-            }
-            let Some(data) = model
-                .node(&sections[sections.len() - 1])
-                .and_then(|n| n.data().as_vertex())
-            else {
-                ogeom_bail!(Construction, "the apex vertex holds no point");
-            };
-            Some(data.point)
-        }
-        _ => None,
-    };
     let wires = &sections[..sections.len() - usize::from(apex.is_some())];
     let mut loops: Vec<Section> = Vec::with_capacity(sections.len() + 1);
     let mut cap_planes: Vec<Option<Plane>> = Vec::with_capacity(wires.len());

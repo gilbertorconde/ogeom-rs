@@ -948,6 +948,9 @@ fn evolving_ring(
         && legs.len() == 1
     {
         let (start, run) = legs[0];
+        // Both ends of the ruled loft must be in the same frame, including
+        // the ring tested for a circle about the spine.
+        let ring = &placed_path(model, ring, tol)?;
         let end = if scale == 0.0 {
             model.add_vertex(VertexData::new_in(start + run, tol))
         } else {

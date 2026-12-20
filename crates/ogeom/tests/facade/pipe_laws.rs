@@ -546,6 +546,67 @@ fn a_fixed_section_is_carried_without_turning() {
     );
 }
 
+/// A fixed square covers the same slab three times wherever its spine
+/// doubles back along Y. A reversal can lie inside a single smooth span
+/// as well as occupy a whole short span between two knots.
+#[test]
+fn a_fixed_pipe_refuses_a_fold_but_not_a_backwards_control_edge() {
+    use ogeom::geom::BSplineCurve;
+    use ogeom::math::{KnotVector, Weighted};
+
+    let mut model = Model::new();
+    let profile = square(&mut model);
+    let mut sweep = |knots, heights: [f64; 4], weights: [f64; 4]| {
+        let poles = heights
+            .into_iter()
+            .zip(weights)
+            .map(|(y, w)| Weighted::new(Point::new(0.0, y, 0.0), w, T).unwrap())
+            .collect();
+        let curve = BSplineCurve::rational(knots, poles).unwrap();
+        let spine = make_edge(&mut model, curve.into(), (0.0, 1.0), T)
+            .unwrap()
+            .shape;
+        // The fixed sweep is exact; the skin fitting budget is unused.
+        let built = make_pipe_shell_with(
+            &mut model,
+            &profile,
+            &spine,
+            &PipeLaw::Fixed,
+            PipeCorners::Mitre,
+            1e-3,
+            T,
+        )?;
+        let diagnosis = ogeom::algo::check(&model, &built.shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{diagnosis}");
+        Ok::<_, ogeom::core::OgeomError>(volume(&model, &built.shape))
+    };
+    let folded = |result: ogeom::core::OgeomResult<f64>| {
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("sweep through itself"), "{err}");
+    };
+    let short = KnotVector::new(vec![0.0, 0.0, 0.01, 0.02, 1.0, 1.0], 1).unwrap();
+    folded(sweep(short, [0.0, 4.0, 2.0, 10.0], [1.0; 4]));
+    let cubic = || KnotVector::clamped_uniform(3, 4).unwrap();
+    let fold = [0.0, 3.0, -250.0, 15625.0].map(|y| y / 2048.0);
+    // A rational cubic whose tangent numerator is positive at 0 and
+    // negative at 1/128 (Bernstein coefficients proportional to
+    // 18, -1500, 28214, 187464, 762000).
+    folded(sweep(cubic(), fold, [1.0, 2.0, 4.0, 4.0]));
+    // Geometric weights reparameterize a cubic by rt/(1-t+rt).
+    for weights in [[1.0; 4], [1.0, 2.0, 4.0, 8.0]] {
+        // y' = 3(128t - 1)(128t - 3)/2048 before reparameterizing.
+        folded(sweep(cubic(), fold, weights));
+        // y' = 3(13t² - 10t + 4) > 0 despite the step from 4 to 3.
+        // A 2 × 2 prism of height 10, to integration roundoff.
+        let v = sweep(cubic(), [0.0, 4.0, 3.0, 10.0], weights).unwrap();
+        assert!((v - 40.0).abs() < 1e-9, "{v}");
+        // y' = 3(3t - 1)² vanishes without reversing. The same section
+        // travels 3; allow one confusion of travel in the volume integral.
+        let v = sweep(cubic(), [0.0, 1.0, -1.0, 3.0], weights).unwrap();
+        assert!((v - 12.0).abs() < 4.0 * T.confusion(), "{v}");
+    }
+}
+
 /// A one by a quarter rectangle up to 2e7 from the origin on a tilted
 /// plane, carried without turning along a straight spine of ten square to
 /// it: the section's normal is its own ring's vector area, so the solid is
@@ -592,6 +653,49 @@ fn a_fixed_section_far_from_the_origin_sweeps_its_prism() {
             .unwrap_or_else(|e| panic!("o {o:e}: {e}"))
             .mass;
         assert!((v - 2.5).abs() < 2.5 * 1e-6, "o {o:e}: volume {v}");
+    }
+}
+
+/// An oblique translation is allowed, but its first point must lie in
+/// the section plane. Otherwise both caps stand off their boundary edges
+/// even though the signed volume still measures 2 × 2 × 5.
+#[test]
+fn a_fixed_pipe_requires_its_spine_to_start_in_the_section_plane() {
+    let mut model = Model::new();
+    let profile = square(&mut model);
+    // Ten confusions still fit the skin budget, but a fixed section
+    // carries exact edges. Reverse the path so its stored end starts it.
+    for gap in [0.0, 0.5 * T.confusion(), 10.0 * T.confusion(), -2.0] {
+        let start = Point::new(0.0, gap, 0.0);
+        let end = start + Vector::new(1.0, 5.0, 0.0);
+        let path = make_polygon(&mut model, &[end, start], false, T)
+            .unwrap()
+            .shape
+            .reversed();
+        let result = make_pipe_shell_with(
+            &mut model,
+            &profile,
+            &path,
+            &PipeLaw::Fixed,
+            PipeCorners::Mitre,
+            1e-3,
+            T,
+        );
+        if gap.abs() > T.confusion() {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("does not sit at the spine's start"),
+                "{err}"
+            );
+        } else {
+            let pipe = result.unwrap().shape;
+            let diagnosis = ogeom::algo::check(&model, &pipe, T).unwrap();
+            assert!(diagnosis.is_valid(), "{gap}: {diagnosis}");
+            // Both ends can differ from the section by one confusion.
+            let v = volume(&model, &pipe);
+            assert!((v - 20.0).abs() <= 2.0 * 4.0 * T.confusion(), "{gap}: {v}");
+        }
     }
 }
 

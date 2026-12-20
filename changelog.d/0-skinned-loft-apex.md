@@ -1,0 +1,2 @@
+- **Fixed: a skinned loft closes on its apex where the vertex is placed**.
+  - `make_loft_skinned` ignored the location of a trailing vertex. The solid could pass `check` but end at the vertex's stored point, with the wrong volume or centre of mass.
