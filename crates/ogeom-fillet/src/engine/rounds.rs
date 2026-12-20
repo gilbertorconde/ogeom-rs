@@ -196,9 +196,7 @@ pub(super) fn assemble(
         (s[0] - s[1]).abs() <= reach
     };
 
-    // A face set back past a side needs a common end clipping both strips.
-    // A face reduced to a line or point is consumed, the strips meeting
-    // along their shared contact. A face losing only one side stays.
+    let mut reversed = Vec::new();
     let mut common = None;
     let mut consumed = vec![false; planar.faces.len()];
     'faces: for (fi, face) in planar.faces.iter().enumerate() {
@@ -212,20 +210,30 @@ pub(super) fn assemble(
                 if kept.magnitude() <= reach {
                     collapsed = true;
                 } else if set_back_past(kept, side, reach) {
-                    if common.is_some()
-                        || stop.is_some()
-                        || !conic.is_empty()
-                        || !setback_at.is_empty()
-                        || !steps.is_empty()
+                    if common.is_some() {
+                        return Ok(None);
+                    }
+                    if stop.is_none()
+                        && reversed.is_empty()
+                        && conic.is_empty()
+                        && setback_at.is_empty()
+                        && steps.is_empty()
+                    {
+                        common =
+                            common_cap::read(planar, seats, &sections, corners, fi, reach, tol)?;
+                        if common.is_some() {
+                            consumed[fi] = true;
+                            continue 'faces;
+                        }
+                    }
+                    let side = &seats[&(v.min(w), v.max(w))];
+                    if side.convex
+                        || sections.contains_key(&side.edge)
+                        || kept.dot(side.along).abs() <= reach
                     {
                         return Ok(None);
                     }
-                    common = common_cap::read(planar, seats, &sections, corners, fi, reach, tol)?;
-                    if common.is_none() {
-                        return Ok(None);
-                    }
-                    consumed[fi] = true;
-                    continue 'faces;
+                    reversed.push((fi, v, w, side.edge));
                 }
             }
         }
@@ -641,6 +649,33 @@ pub(super) fn assemble(
     {
         return Ok(None);
     }
+    let mut continuations = FastMap::default();
+    for (fi, a, b, edge) in reversed {
+        let (v, q) = if method[&a] == RoundVertex::Sharp {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let Some(corner) = signed.get(&v) else {
+            return Ok(None);
+        };
+        if method[&q] != RoundVertex::Sharp
+            || corner.sharp != edge
+            || fi != corner.other
+            || !sharp::continues_on_plane(
+                planar,
+                corner,
+                v,
+                q,
+                &seats_at(&keys, seats, q),
+                corners,
+                reach,
+            )
+        {
+            return Ok(None);
+        }
+        continuations.insert(v, q);
+    }
     if let Some(c) = &common
         && (!signed.contains_key(&c.vertex)
             || c.ends
@@ -904,7 +939,7 @@ pub(super) fn assemble(
     // turned over; the sheet merges it. An outline folded over itself is
     // no sliver, and no solid the sheet closes holds it.
     if !super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)?
-        && (stop.is_some() || common.is_some())
+        && (stop.is_some() || !continuations.is_empty() || common.is_some())
     {
         return Ok(None);
     }
@@ -2052,6 +2087,8 @@ pub(super) fn assemble(
         ) else {
             return Ok(None);
         };
+        let split = continuations.get(&v).map(|q| at[&(corner.other, *q)]);
+        let tip = split.unwrap_or(middle);
         let clip = common.as_ref().filter(|c| c.vertex == v);
         let start = strip_corner
             .get(&(corner.rounds[0], corner.shared, v))
@@ -2128,7 +2165,19 @@ pub(super) fn assemble(
                 pieces: Vec::new(),
             });
         }
-        let patch = if let Some(c) = clip {
+        let patch = if split.is_some() {
+            let (index, ends) = if reverse {
+                (2, [points[middle], points[c_a]])
+            } else {
+                (1, [points[c_a], points[middle]])
+            };
+            sharp::join_line(&mut sides, index, ends, tol)?;
+            let mut normals = corner.faces.map(|f| planar.faces[f].normal);
+            if reverse {
+                normals.reverse();
+            }
+            crate::round::transfinite::split_signed_patch(model, &sides, normals, out, tol)?
+        } else if let Some(c) = clip {
             let face = &planar.faces[c.face];
             let Some(plane) = face.plane else {
                 return Ok(None);
@@ -2340,13 +2389,17 @@ pub(super) fn assemble(
             let at = |t: f64| p + d * if extended { t } else { t.clamp(0.0, 1.0) };
             at(a).distance(x) <= reach && at(b).distance(y) <= reach
         };
-        // The carrier retains both pieces of the sharp edge, one beside
-        // the patch and one beside the surviving outer face.
-        let carrier = common
-            .as_ref()
-            .and_then(|c| signed.get(&c.vertex))
-            .filter(|s| s.sharp == seat.edge)
-            .map(|s| s.carrier);
+        let carrier = [seat.ends.0, seat.ends.1]
+            .into_iter()
+            .filter(|v| {
+                continuations.contains_key(v) || common.as_ref().is_some_and(|c| c.vertex == *v)
+            })
+            .find_map(|v| {
+                signed
+                    .get(&v)
+                    .filter(|c| c.sharp == seat.edge)
+                    .map(|c| c.carrier)
+            });
         let Some(index) = carrier
             .and_then(|f| face_at[f])
             .or_else(|| seat.faces.iter().find_map(|f| face_at[*f]))

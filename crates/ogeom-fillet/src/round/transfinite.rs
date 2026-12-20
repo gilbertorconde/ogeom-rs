@@ -1023,7 +1023,7 @@ pub(crate) fn corner_patch(
         return knotted_patch(model, sides, &exact, first.along.1, tol);
     }
     if exact.ribbons.len() >= 5 {
-        return sector_patch(model, sides, &exact, None, None, tol);
+        return sector_patch(model, sides, &exact, None, None, None, tol);
     }
     // A patch its net cannot follow to the bands' target (a side whose
     // support turns fast along it) is fitted again on finer nets, each
@@ -1094,7 +1094,7 @@ pub(crate) fn split_signed_patch(
             );
         }
     }
-    sector_patch(model, sides, &exact, Some(out), None, tol)
+    sector_patch(model, sides, &exact, Some(out), None, None, tol)
 }
 
 /// The patch through a hole of four sides or more, its corners off one
@@ -1134,7 +1134,7 @@ pub(crate) fn corner_patch_through_corners(
         corners.push(ribbon.point(0.0, tol)?);
     }
     exact.through = Some(corners);
-    sector_patch(model, sides, &exact, None, None, tol)
+    sector_patch(model, sides, &exact, None, None, None, tol)
 }
 
 /// The parameters of the interpolation points along each direction:
@@ -1472,6 +1472,72 @@ impl Data for Sector<'_> {
     }
 }
 
+/// A bicubic sector's projected Jacobian has degree (5,5). Positive
+/// Bernstein coefficients on each knot rectangle certify the orientation
+/// throughout, except on the rows collapsed to a pole. The extraction
+/// matrices are the cubic basis at the span ends and its Hermite handles.
+fn faces_out(surface: &BSplineSurface, out: Vector, poles: [Option<Point>; 2]) -> bool {
+    let knots = surface.u_knots();
+    let spans: Vec<[[f64; 4]; 4]> = (3..knots.control_point_count())
+        .map(|i| {
+            let (a, b) = (knots.knots()[i], knots.knots()[i + 1]);
+            let start = knots.basis_derivatives(i, a, 1);
+            let end = knots.basis_derivatives(i, b, 1);
+            let h = (b - a) / 3.0;
+            [
+                std::array::from_fn(|k| start[0][k]),
+                std::array::from_fn(|k| start[0][k] + h * start[1][k]),
+                std::array::from_fn(|k| end[0][k] - h * end[1][k]),
+                std::array::from_fn(|k| end[0][k]),
+            ]
+        })
+        .collect();
+    let grid = surface.grid();
+    let p = |i: usize, j: usize| grid.points()[i * grid.v_count() + j].scaled;
+    let mix = |basis: &[f64; 4], controls: [Vector; 4]| {
+        controls
+            .into_iter()
+            .zip(basis)
+            .fold(Vector::ZERO, |sum, (v, b)| sum + v * *b)
+    };
+    for (i, u) in spans.iter().enumerate() {
+        for (j, v) in spans.iter().enumerate() {
+            let origin = p(i, j);
+            let rows: [[Vector; 4]; 4] = std::array::from_fn(|a| {
+                let row = std::array::from_fn(|b| p(i + a, j + b) - origin);
+                v.map(|basis| mix(&basis, row))
+            });
+            let net: [[Vector; 4]; 4] =
+                u.map(|basis| std::array::from_fn(|b| mix(&basis, rows.map(|row| row[b]))));
+            // Products of the two derivative nets. The positive common
+            // factor 9 and the degree-five binomial divisors drop out.
+            let mut jac = [[0.0; 6]; 6];
+            let quadratic = [1.0, 2.0, 1.0];
+            let cubic = [1.0, 3.0, 3.0, 1.0];
+            for (a, qa) in quadratic.iter().enumerate() {
+                for (b, cb) in cubic.iter().enumerate() {
+                    let du = (net[a + 1][b] - net[a][b]) * (qa * cb);
+                    for (c, cc) in cubic.iter().enumerate() {
+                        for (d, qd) in quadratic.iter().enumerate() {
+                            let dv = net[c][d + 1] - net[c][d];
+                            jac[a + c][b + d] += du.cross(dv).dot(out) * cc * qd;
+                        }
+                    }
+                }
+            }
+            let start = usize::from(j == 0 && poles[0].is_some());
+            let end = 6 - usize::from(j + 1 == spans.len() && poles[1].is_some());
+            if !jac
+                .iter()
+                .all(|row| row[start..end].iter().all(|x| *x > 0.0))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The signed opening with its first corner beyond the common end plane.
 /// The two bounding conics carry their full range for interpolation, but
 /// their topological edges stop at the plane.
@@ -1485,7 +1551,7 @@ pub(crate) fn capped_patch(
     if exact.ribbons.len() != 5 || exact.ribbons[2].fan.is_none() {
         ogeom_bail!(Construction, "a capped corner needs a single straight fan");
     }
-    sector_patch(model, sides, &exact, Some(cap), None, tol)
+    sector_patch(model, sides, &exact, None, Some(cap), None, tol)
 }
 
 /// The signed opening in coordinates relative to its sharp vertex.
@@ -1501,7 +1567,7 @@ pub(crate) fn signed_patch(
     if exact.ribbons.len() != sides.len() + 1 || sides.len() != 4 {
         ogeom_bail!(Construction, "the signed corner has no single point fan");
     }
-    sector_patch(model, sides, &exact, None, Some((origin, wall)), tol)
+    sector_patch(model, sides, &exact, None, None, Some((origin, wall)), tol)
 }
 
 /// The patch of five sides or more: a face on each side's sector, and
@@ -1512,6 +1578,7 @@ fn sector_patch(
     model: &mut Model,
     sides: &[HoleSide],
     exact: &Transfinite,
+    projection: Option<Vector>,
     cap: Option<&mut Cap>,
     signed: Option<(Point, Option<Wall>)>,
     tol: Tolerances,
