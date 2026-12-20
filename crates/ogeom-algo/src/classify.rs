@@ -295,18 +295,27 @@ impl<'m> FaceTrim<'m> {
             ogeom_bail!(Dangling, "face refers to a surface not in this model");
         };
         let rings = Rings::of(model, face, surface, deflection, tol)?;
+        Ok(Self::from_rings(face, surface, deflection, rings))
+    }
+
+    fn from_rings(
+        face: &'m Shape,
+        surface: &'m ogeom_geom::SurfaceGeometry,
+        deflection: Deflection,
+        rings: Rings,
+    ) -> Self {
         let window = match &rings {
             Rings::All(all) => ChartWindow::of(all),
             Rings::Open { .. } => None,
         };
-        Ok(Self {
+        Self {
             face,
             surface,
             rings,
             deflection,
             window,
             periods: Periods::of(surface),
-        })
+        }
     }
 
     /// Where the chart point `at` falls: [`Containment::On`] within `reach`
@@ -1321,7 +1330,7 @@ impl SolidBoundary {
         Self {
             prepared,
             rays,
-            kept: ProbeCache::default(),
+            kept: ProbeCache::single(),
         }
     }
 
@@ -1477,9 +1486,103 @@ impl SolidBoundary {
     }
 
     /// This boundary, casting its rays through `kept`.
-    pub(crate) fn keeping(mut self, kept: &ProbeCache) -> Self {
+    pub(crate) fn keeping(mut self, model: &Model, kept: &ProbeCache) -> OgeomResult<Self> {
+        if let Some(faces) = &kept.0.faces
+            && let Some(prepared) = std::sync::Arc::get_mut(&mut self.prepared)
+        {
+            let lock = || {
+                faces
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            let mut previous = std::mem::take(&mut *lock());
+            let mut next = ogeom_core::FastMap::default();
+            next.reserve(prepared.faces.len());
+            let mut surfaces = ogeom_core::FastMap::default();
+            for face in &mut prepared.faces {
+                ogeom_core::progress::checkpoint()?;
+                let key = ogeom_topo::SameKey(face.face.clone());
+                let Some(content) = probe_content(model, &face.face, &mut surfaces) else {
+                    continue;
+                };
+                let mut trim = None;
+                if let Some(old) = previous.get_mut(&key)
+                    && old.tol == prepared.tol
+                    && old.chord == prepared.ring_chord
+                    && old.content == content
+                    && let Some(from) = std::sync::Arc::get_mut(&mut old.face)
+                    && let Some(to) = std::sync::Arc::get_mut(face)
+                {
+                    trim = old.trim.take();
+                    // Only complete polylines travel between models. A lazy
+                    // hole still names a wire of the model it came from.
+                    for (source, target) in [
+                        (&mut from.rings, &mut to.rings),
+                        (&mut from.fine_rings, &mut to.fine_rings),
+                    ] {
+                        if matches!(source.get(), Some(Ok(Rings::All(_)))) {
+                            std::mem::swap(source, target);
+                        }
+                    }
+                }
+                next.insert(
+                    key,
+                    ProbeFace {
+                        content,
+                        trim,
+                        tol: prepared.tol,
+                        chord: prepared.ring_chord,
+                        face: std::sync::Arc::clone(face),
+                    },
+                );
+            }
+            *lock() = next;
+        }
         self.kept = kept.clone();
-        self
+        Ok(self)
+    }
+
+    /// Only the boundary that owns the entry may take or return a trim:
+    /// a concurrent probe can replace the cache with another model's faces.
+    fn with_probe_face<R>(&self, face: &Shape, f: impl FnOnce(&mut ProbeFace) -> R) -> Option<R> {
+        let faces = self.kept.0.faces.as_ref()?;
+        let prepared = self.prepared.face_of(face)?;
+        let mut faces = faces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = faces.get_mut(&ogeom_topo::SameKey(face.clone()))?;
+        std::sync::Arc::ptr_eq(&entry.face, prepared).then(|| f(entry))
+    }
+
+    /// The probe site's trim has its own angular deflection, distinct
+    /// from both sets of rings the rays cross.
+    pub(crate) fn probe_trim<'m>(
+        &self,
+        model: &'m Model,
+        face: &'m Shape,
+        surface: &'m ogeom_geom::SurfaceGeometry,
+        deflection: Deflection,
+        tol: Tolerances,
+    ) -> OgeomResult<FaceTrim<'m>> {
+        if let Some(Some((drawn, rings))) = self.with_probe_face(face, |entry| entry.trim.take())
+            && drawn == deflection
+        {
+            return Ok(FaceTrim::from_rings(
+                face,
+                surface,
+                drawn,
+                Rings::All(rings),
+            ));
+        }
+        FaceTrim::of(model, face, deflection, tol)
+    }
+
+    pub(crate) fn keep_probe_trim(&self, trim: FaceTrim<'_>) {
+        if let Rings::All(rings) = trim.rings {
+            self.with_probe_face(trim.face, |entry| {
+                entry.trim = Some((trim.deflection, rings))
+            });
+        }
     }
 
     /// Where a point stands against this boundary.
@@ -2214,22 +2317,87 @@ impl Prepared {
 }
 
 /// What probing a model's solids finds that probing them again would find
-/// the same: the faces' meshes, and where each ray cast meets a surface
-/// that has no closed form against a line.
+/// the same: the faces' meshes and complete trimming rings, and where
+/// each ray cast meets a surface that has no closed form against a line.
 ///
-/// Kept by what each answer reads: a mesh by the face's content (see
-/// [`ogeom_mesh::FaceMeshCache`]), a ray by its two ends to the bit and the
-/// surface it was cast against, compared whole and to the bit. An answer read back is the
-/// one asking again gives, so one cache serves probes of a model before and
-/// after it is mended, and only what the mend left alone is read back.
+/// Meshes and rings are keyed by the face's content. Rings also depend
+/// on the surfaces of neighbouring charts. A ray is keyed by its two ends
+/// and the surface it was cast against, compared whole and to the bit.
+/// One cache serves probes of a model before and after it is mended:
+/// only what the mend left alone is read back.
 /// Clones share what is kept.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProbeCache(std::sync::Arc<Kept>);
 
 #[derive(Debug, Default)]
 struct Kept {
     meshes: ogeom_mesh::FaceMeshCache,
     rays: std::sync::Mutex<ogeom_core::FastMap<ogeom_topo::SurfaceId, std::sync::Arc<KeptSurface>>>,
+    faces: Option<std::sync::Mutex<ogeom_core::FastMap<ogeom_topo::SameKey, ProbeFace>>>,
+}
+
+/// Only the most recent boundary is kept, one entry per face.
+#[derive(Debug)]
+struct ProbeFace {
+    content: ProbeContent,
+    trim: Option<(Deflection, Vec<Vec<Point2>>)>,
+    tol: Tolerances,
+    chord: f64,
+    face: std::sync::Arc<PreparedFace>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ProbeContent {
+    face: Vec<u8>,
+    // A slit walks back through the same vertices, not just coincident ones.
+    occurrences: Vec<Shape>,
+    charts: Vec<std::sync::Arc<str>>,
+}
+
+/// Edge sampling refines against every incident chart. The face key
+/// includes the other pcurves but not the surfaces they lie on.
+fn probe_content(
+    model: &Model,
+    face: &Shape,
+    surfaces: &mut ogeom_core::FastMap<ogeom_topo::SurfaceId, std::sync::Arc<str>>,
+) -> Option<ProbeContent> {
+    let own = model.node(face)?.data().as_face()?.surface;
+    let mut charts = Vec::new();
+    let occurrences = ogeom_topo::explore(model, face, ogeom_topo::Filter::All).ok()?;
+    for shape in &occurrences {
+        let Some(data) = model.node(shape)?.data().as_edge() else {
+            continue;
+        };
+        for repr in &data.representations {
+            let Some(id) = repr.surface() else { continue };
+            // A placed pcurve is selected by its location chain, not
+            // just the transform written into the face's content.
+            if repr.location().is_some_and(|l| !l.is_identity()) {
+                return None;
+            }
+            if id != own {
+                let surface = model.geometry().surface(id)?;
+                let text = surfaces
+                    .entry(id)
+                    .or_insert_with(|| format!("{surface:?}").into());
+                charts.push(std::sync::Arc::clone(text));
+            }
+        }
+    }
+    Some(ProbeContent {
+        face: ogeom_topo::face_content(model, face)?,
+        occurrences,
+        charts,
+    })
+}
+
+impl Default for ProbeCache {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(Kept {
+            faces: Some(std::sync::Mutex::default()),
+            ..Kept::default()
+        }))
+    }
 }
 
 /// One surface readied for rays, and the rays cast against it.
@@ -2250,6 +2418,11 @@ impl ProbeCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A single probe has no next boundary to draw its rings from.
+    pub(crate) fn single() -> Self {
+        Self(std::sync::Arc::default())
     }
 
     /// The face meshes kept.
@@ -3306,6 +3479,51 @@ mod tests {
         let built = make_box(&mut model, Frame::WORLD, (1.0, 1.0, 1.0), T).unwrap();
         let face = explore_unique(&model, &built.shape, ShapeType::Face).unwrap()[0].clone();
         assert!(classify_in_solid(&model, &face, Point::ORIGIN, fine(), T).is_err());
+    }
+
+    #[test]
+    fn a_probe_redraws_a_resized_face_even_when_its_handles_match() {
+        let kept = ProbeCache::new();
+        let point = Point::new(1.5, 0.5, 0.0);
+        // The first insert assigns the arena's scope. Branch after it so
+        // both boxes reuse the same handles for different trims.
+        let mut base = Model::new();
+        let _ = base.add_point(Point::ORIGIN);
+        let probe = |width| {
+            let mut model = base.clone();
+            let solid = make_box(&mut model, Frame::WORLD, (width, 1.0, 1.0), T)
+                .unwrap()
+                .shape;
+            let face = explore_unique(&model, &solid, ShapeType::Face)
+                .unwrap()
+                .into_iter()
+                .find(|f| {
+                    model
+                        .provenance_of(f)
+                        .and_then(ogeom_core::Provenance::role)
+                        == Some(crate::primitive::roles::FACE_MIN_Z)
+                })
+                .unwrap();
+            let boundary = crate::check::probe_boundary(&model, &solid, T)
+                .unwrap()
+                .keeping(&model, &kept)
+                .unwrap();
+            let id = model.node(&face).unwrap().data().as_face().unwrap().surface;
+            let surface = model.geometry().surface(id).unwrap();
+            let uv = ogeom_geom::project_on_surface(surface, point, 16, T)
+                .unwrap()
+                .parameters;
+            let trim = boundary
+                .probe_trim(&model, &face, surface, fine(), T)
+                .unwrap();
+            let at = trim.holds(&model, uv, T.confusion(), T).unwrap();
+            boundary.keep_probe_trim(trim);
+            (face, at)
+        };
+        let (face, at) = probe(2.0);
+        assert_eq!(at, Containment::In);
+        assert_eq!(probe(1.0), (face.clone(), Containment::Out));
+        assert_eq!(probe(2.0), (face, Containment::In));
     }
 
     #[test]

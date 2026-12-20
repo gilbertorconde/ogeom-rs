@@ -138,7 +138,7 @@ impl fmt::Display for Diagnosis {
 /// model do not belong together, and every other answer would be about
 /// something that is not there.
 pub fn check(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Diagnosis> {
-    check_kept(model, shape, tol, &crate::ProbeCache::new())
+    check_kept(model, shape, tol, &crate::ProbeCache::single())
 }
 
 /// [`check`], probing faces' orientation through `kept`: a caller that
@@ -245,7 +245,7 @@ fn check_orientation(
     found: &mut Diagnosis,
 ) -> OgeomResult<bool> {
     let boundary = match probe_boundary(model, solid, tol) {
-        Ok(boundary) => boundary.keeping(kept),
+        Ok(boundary) => boundary.keeping(model, kept)?,
         Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
             return Err(e);
         }
@@ -522,7 +522,7 @@ fn note_crossings(crossings: Vec<crate::self_cross::SelfCrossing>, found: &mut D
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) only; a
 /// question the geometry cannot answer names no face.
 pub fn inside_out_faces(model: &Model, solid: &Shape, tol: Tolerances) -> OgeomResult<Vec<Shape>> {
-    inside_out_faces_kept(model, solid, tol, &crate::ProbeCache::new())
+    inside_out_faces_kept(model, solid, tol, &crate::ProbeCache::single())
 }
 
 /// [`inside_out_faces`], through `kept`: see [`check_kept`].
@@ -537,7 +537,7 @@ pub fn inside_out_faces_kept(
     kept: &crate::ProbeCache,
 ) -> OgeomResult<Vec<Shape>> {
     let boundary = match probe_boundary(model, solid, tol) {
-        Ok(boundary) => boundary.keeping(kept),
+        Ok(boundary) => boundary.keeping(model, kept)?,
         // A question the geometry cannot answer (an open shell, a chart
         // walk off its domain) is no finding; only cancellation and a
         // broken model are errors.
@@ -735,7 +735,7 @@ fn face_places(
                 chord: tol.confusion() * 1e4,
                 ..Deflection::default()
             };
-            trim = Some(crate::classify::FaceTrim::of(model, face, held, tol)?);
+            trim = Some(boundary.probe_trim(model, face, surface, held, tol)?);
         }
         let Some(drawn) = trim.as_ref() else {
             continue;
@@ -758,6 +758,9 @@ fn face_places(
             place.inward = inward;
             places.push(place);
         }
+    }
+    if let Some(trim) = trim {
+        boundary.keep_probe_trim(trim);
     }
     Ok(places)
 }
