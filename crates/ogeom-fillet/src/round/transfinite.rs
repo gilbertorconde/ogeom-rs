@@ -1021,7 +1021,7 @@ pub(crate) fn corner_patch(
         return knotted_patch(model, sides, &exact, first.along.1, tol);
     }
     if exact.ribbons.len() >= 5 {
-        return sector_patch(model, sides, &exact, None, tol);
+        return sector_patch(model, sides, &exact, None, None, tol);
     }
     // A patch its net cannot follow to the bands' target (a side whose
     // support turns fast along it) is fitted again on finer nets, each
@@ -1054,6 +1054,45 @@ pub(crate) fn corner_patch(
         angle,
         off,
     })
+}
+
+/// The signed corner whose sharp side changes neighbours. The walk
+/// faces out, so the material normals of the two planes give the fan's
+/// inward rates even where the hole's middle projects outside one side.
+pub(crate) fn split_signed_patch(
+    model: &mut Model,
+    sides: &[HoleSide],
+    normals: [Vector; 2],
+    out: Vector,
+    tol: Tolerances,
+) -> OgeomResult<CornerPatch> {
+    let mut exact = Transfinite::opening(sides, true, tol)?;
+    let [_, before, point, after, _] = exact.ribbons.as_mut_slice() else {
+        ogeom_bail!(Construction, "the sharp seam does not open one fan");
+    };
+    let Some(fan) = &mut point.fan else {
+        ogeom_bail!(
+            Construction,
+            "the sharp seam's planes do not meet at the fan"
+        );
+    };
+    let size = (fan.d[1] - fan.d[0]).magnitude();
+    for (k, (line, normal)) in [before, after].into_iter().zip(normals).enumerate() {
+        // The line runs into the fan on the first side and out on the
+        // second. The Hermite rate at the second end points back out.
+        fan.v[k] = fan.d[k].cross(normal).normalized(tol)? * size;
+        // The transverse cubic vanishes twice at the fan. Its remaining
+        // linear factor must keep its sign from the arc to the fan.
+        let speed = line.ends[k].1;
+        let rate = line.slopes[k].1 * if k == 0 { 1.0 } else { -1.0 };
+        if speed * (3.0 * speed + rate) <= 0.0 || normal.dot(out) <= 0.0 {
+            ogeom_bail!(
+                Construction,
+                "the signed corner turns back along its sharp line"
+            );
+        }
+    }
+    sector_patch(model, sides, &exact, Some(out), None, tol)
 }
 
 /// The patch through a hole of four sides or more, its corners off one
@@ -1093,7 +1132,7 @@ pub(crate) fn corner_patch_through_corners(
         corners.push(ribbon.point(0.0, tol)?);
     }
     exact.through = Some(corners);
-    sector_patch(model, sides, &exact, None, tol)
+    sector_patch(model, sides, &exact, None, None, tol)
 }
 
 /// The parameters of the interpolation points along each direction:
@@ -1431,6 +1470,72 @@ impl Data for Sector<'_> {
     }
 }
 
+/// A bicubic sector's projected Jacobian has degree (5,5). Positive
+/// Bernstein coefficients on each knot rectangle certify the orientation
+/// throughout, except on the rows collapsed to a pole. The extraction
+/// matrices are the cubic basis at the span ends and its Hermite handles.
+fn faces_out(surface: &BSplineSurface, out: Vector, poles: [Option<Point>; 2]) -> bool {
+    let knots = surface.u_knots();
+    let spans: Vec<[[f64; 4]; 4]> = (3..knots.control_point_count())
+        .map(|i| {
+            let (a, b) = (knots.knots()[i], knots.knots()[i + 1]);
+            let start = knots.basis_derivatives(i, a, 1);
+            let end = knots.basis_derivatives(i, b, 1);
+            let h = (b - a) / 3.0;
+            [
+                std::array::from_fn(|k| start[0][k]),
+                std::array::from_fn(|k| start[0][k] + h * start[1][k]),
+                std::array::from_fn(|k| end[0][k] - h * end[1][k]),
+                std::array::from_fn(|k| end[0][k]),
+            ]
+        })
+        .collect();
+    let grid = surface.grid();
+    let p = |i: usize, j: usize| grid.points()[i * grid.v_count() + j].scaled;
+    let mix = |basis: &[f64; 4], controls: [Vector; 4]| {
+        controls
+            .into_iter()
+            .zip(basis)
+            .fold(Vector::ZERO, |sum, (v, b)| sum + v * *b)
+    };
+    for (i, u) in spans.iter().enumerate() {
+        for (j, v) in spans.iter().enumerate() {
+            let origin = p(i, j);
+            let rows: [[Vector; 4]; 4] = std::array::from_fn(|a| {
+                let row = std::array::from_fn(|b| p(i + a, j + b) - origin);
+                v.map(|basis| mix(&basis, row))
+            });
+            let net: [[Vector; 4]; 4] =
+                u.map(|basis| std::array::from_fn(|b| mix(&basis, rows.map(|row| row[b]))));
+            // Products of the two derivative nets. The positive common
+            // factor 9 and the degree-five binomial divisors drop out.
+            let mut jac = [[0.0; 6]; 6];
+            let quadratic = [1.0, 2.0, 1.0];
+            let cubic = [1.0, 3.0, 3.0, 1.0];
+            for (a, qa) in quadratic.iter().enumerate() {
+                for (b, cb) in cubic.iter().enumerate() {
+                    let du = (net[a + 1][b] - net[a][b]) * (qa * cb);
+                    for (c, cc) in cubic.iter().enumerate() {
+                        for (d, qd) in quadratic.iter().enumerate() {
+                            let dv = net[c][d + 1] - net[c][d];
+                            jac[a + c][b + d] += du.cross(dv).dot(out) * cc * qd;
+                        }
+                    }
+                }
+            }
+            let start = usize::from(j == 0 && poles[0].is_some());
+            let end = 6 - usize::from(j + 1 == spans.len() && poles[1].is_some());
+            if !jac
+                .iter()
+                .all(|row| row[start..end].iter().all(|x| *x > 0.0))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The signed opening in coordinates relative to its sharp vertex.
 /// A split on the carrier is topological only: fit one straight ribbon.
 pub(crate) fn signed_patch(
@@ -1444,7 +1549,7 @@ pub(crate) fn signed_patch(
     if exact.ribbons.len() != sides.len() + 1 || sides.len() != 4 {
         ogeom_bail!(Construction, "the signed corner has no single point fan");
     }
-    sector_patch(model, sides, &exact, Some((origin, wall)), tol)
+    sector_patch(model, sides, &exact, None, Some((origin, wall)), tol)
 }
 
 /// The patch of five sides or more: a face on each side's sector, and
@@ -1455,6 +1560,7 @@ fn sector_patch(
     model: &mut Model,
     sides: &[HoleSide],
     exact: &Transfinite,
+    projection: Option<Vector>,
     signed: Option<(Point, Option<Wall>)>,
     tol: Tolerances,
 ) -> OgeomResult<CornerPatch> {
@@ -1512,6 +1618,12 @@ fn sector_patch(
             tol,
         };
         let mut surface = interpolated_at(&sector, &params, tol)?;
+        if projection.is_some_and(|out| !faces_out(&surface, out, sector.poles)) {
+            ogeom_bail!(
+                Construction,
+                "the signed corner's sector {k} is not proved free of folds"
+            );
+        }
         if let Some((_, Some(wall))) = signed
             && exact.ribbons[k].fan.is_none()
             && exact.ribbons[k].side.pieces.len() > 1
@@ -1571,6 +1683,12 @@ fn sector_patch(
             angle = angle.max(sine(du.cross(dv), eu.cross(ev)));
         }
     }
+    if projection.is_some() && off > crate::marched::band_fit_target(tol) {
+        ogeom_bail!(
+            Construction,
+            "the fitted signed corner stands {off:.1e} off its ribbons"
+        );
+    }
     if let Some((origin, wall)) = signed {
         for s in &mut surfaces {
             let g = s.grid();
@@ -1593,7 +1711,7 @@ fn sector_patch(
             }
         }
     }
-    let faces = sector_faces(model, sides, exact, &surfaces, signed.is_some(), gap, tol)?;
+    let faces = sector_faces(model, sides, exact, &surfaces, gap, tol)?;
     Ok(CornerPatch {
         faces,
         gap,
@@ -1612,7 +1730,6 @@ fn sector_faces(
     sides: &[HoleSide],
     exact: &Transfinite,
     surfaces: &[BSplineSurface],
-    split_lines: bool,
     gap: f64,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {
@@ -1640,10 +1757,14 @@ fn sector_faces(
             starts.push(None);
             continue;
         };
-        let Some((p, q)) = ogeom_algo::edge_vertices(model, &side.edge)? else {
+        let (edge, forward) = side
+            .pieces
+            .first()
+            .map_or((&side.edge, side.forward), |p| (&p.edge, p.forward));
+        let Some((p, q)) = ogeom_algo::edge_vertices(model, edge)? else {
             ogeom_bail!(Construction, "a vertex patch's side has no vertices");
         };
-        starts.push(Some(if side.forward { p } else { q }));
+        starts.push(Some(if forward { p } else { q }));
     }
     // A point side starts where the side after it does.
     let starts: Vec<Shape> = (0..n)
@@ -1722,31 +1843,19 @@ fn sector_faces(
             );
             continue;
         };
-        let mut walked = Vec::with_capacity(3 + side.pieces.len().max(1));
-        let mut attach = |edge: &Shape, range, forward, (lo, hi)| -> OgeomResult<()> {
-            let (from, to) = if forward { (lo, hi) } else { (hi, lo) };
+        let mut walked = Vec::with_capacity(side.pieces.len().max(1) + 3);
+        for (edge, range, forward, (lo, hi)) in side.edges() {
+            let (a, b) = if forward { (lo, hi) } else { (hi, lo) };
             ogeom_algo::attach_pcurve(
                 model,
-                edge,
-                line(Point2::new(from, 0.), Point2::new(to, 0.), range)?.into(),
+                &edge,
+                line(Point2::new(a, 0.0), Point2::new(b, 0.0), range)?.into(),
                 ids[k],
                 Location::identity(),
                 range,
             )?;
-            model.widen(edge, widened)?;
-            walked.push(if forward {
-                edge.clone()
-            } else {
-                edge.reversed()
-            });
-            Ok(())
-        };
-        if split_lines && !side.pieces.is_empty() {
-            for p in &side.pieces {
-                attach(&p.edge, p.range, p.forward, p.along)?;
-            }
-        } else {
-            attach(&side.edge, side.range, side.forward, (0., 1.))?;
+            model.widen(&edge, widened)?;
+            walked.push(if forward { edge } else { edge.reversed() });
         }
         let pole = {
             let mut data = EdgeData::new_in(tol);
