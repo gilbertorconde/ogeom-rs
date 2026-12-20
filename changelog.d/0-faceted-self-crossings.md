@@ -1,0 +1,2 @@
+- **Fixed: `solid_from_mesh` without recognition refuses a closed mesh that passes through itself.**
+  - The error names two triangles of the cleaned mesh, including when they belong to different shells. Open meshes still build as shells.

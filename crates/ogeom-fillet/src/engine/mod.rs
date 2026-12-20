@@ -662,6 +662,7 @@ pub(crate) fn run(
             &steps,
             &setback_at,
             request.rolling,
+            None,
             tol,
         )?;
         if built.is_some() || !request.corners.is_empty() || !steps.is_empty() || request.rolling {

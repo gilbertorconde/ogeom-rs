@@ -1149,7 +1149,8 @@ struct Across<'a> {
 /// its derivatives across the square's four sides.
 trait Data {
     fn point(&self, u: f64, v: f64) -> OgeomResult<Point>;
-    /// Exactly equal controls prevent a false tangent at a collapsed row.
+    /// A collapsed row must have identical controls, including the last
+    /// bit. Otherwise tiny spans at the pole can acquire a false tangent.
     fn poles(&self) -> [Option<Point>; 2] {
         [None; 2]
     }
@@ -1360,9 +1361,10 @@ struct Sector<'a> {
 }
 
 impl Sector<'_> {
-    // The transverse speed dies quadratically at the fan. Lift both
-    // spokes by one knot interval of the inward rate, shared with their
-    // neighbours. The cubic in v vanishes twice at the centre.
+    // The transverse speed dies quadratically at the fan. A cubic fit
+    // can reverse it within the first few spans. Lift the two spokes by
+    // one knot interval of the inward rate, shared with their neighbours.
+    // The cubic in v vanishes on the side and twice at the centre.
     fn inward(&self, u: f64) -> Vector {
         let t = u * u * (3.0 - 2.0 * u);
         self.lift[0] * (1.0 - t) + self.lift[1] * t
@@ -1473,20 +1475,21 @@ fn sector_patch(
             .clamp(0.0, 1.0)
             .asin()
     };
-    // On a straight fan, quintic knots cluster as h³ rather than h⁴.
-    // This resolves the twists without losing the normal near the pole.
-    let params = signed.map(|_| {
-        std::array::from_fn::<_, SECTOR_NET, _>(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
-            let t = i as f64 / (SECTOR_NET - 1) as f64;
-            t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
-        })
+    // At a sector's pole the cross derivative vanishes. With double
+    // cosine spacing the first span is O(h⁴), so the first two poles
+    // across a spoke differ by only O(h⁵) one sample from the centre.
+    // Rounding their world coordinates can then turn the normal. The
+    // quintic with zero slope and curvature at both ends clusters as
+    // O(h³), still resolving the different twists at the outer corners.
+    let params: [f64; SECTOR_NET] = std::array::from_fn(|i| {
+        #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
+        let t = i as f64 / (SECTOR_NET - 1) as f64;
+        t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
     });
-    let pole = if signed.is_some() {
-        Some(at(0., 0.)?)
-    } else {
-        None
-    };
+    let mut surfaces = Vec::with_capacity(n);
+    let pole = at(0.0, 0.0)?;
+    // Only a fan between straight sides has two fixed tangent planes.
+    // A lift across a curved side would leave its turning tangent plane.
     let line_fan = |i: usize| {
         let fan = exact.ribbons[i].fan?;
         [i + n - 1, i + 1]
@@ -1494,32 +1497,21 @@ fn sector_patch(
             .all(|j| matches!(exact.ribbons[j % n].side.curve, Curve::Line(_)))
             .then_some(fan)
     };
-    let spoke = |i: usize| match (&params, line_fan(i), line_fan((i + n - 1) % n)) {
-        (Some(t), Some(fan), _) => fan.v[0] * t[1],
-        (Some(t), _, Some(fan)) => -fan.v[1] * t[1],
+    let spoke = |i: usize| match (line_fan(i), line_fan((i + n - 1) % n)) {
+        (Some(fan), _) => fan.v[0] * params[1],
+        (_, Some(fan)) => -fan.v[1] * params[1],
         _ => Vector::ZERO,
     };
-    let mut surfaces = Vec::with_capacity(n);
     for k in 0..n {
         let sector = Sector {
             exact,
             corners: [corners[k], corners[(k + 1) % n]],
             centre,
-            poles: [pole.and_then(|_| exact.ribbons[k].fan.map(|f| f.at)), pole],
+            poles: [exact.ribbons[k].fan.map(|f| f.at), Some(pole)],
             lift: [spoke(k), spoke((k + 1) % n)],
             tol,
         };
-        let mut surface = if let Some(params) = &params {
-            interpolated_at(&sector, params, tol)?
-        } else {
-            interpolated_on(&sector, SECTOR_NET, tol)?
-        };
-        if let Some((_, Some(wall))) = signed
-            && exact.ribbons[k].fan.is_none()
-            && exact.ribbons[k].side.pieces.len() > 1
-        {
-            surface = wall.lift(surface, tol)?;
-        }
+        let surface = interpolated_at(&sector, &params, tol)?;
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
         let ribbon = &exact.ribbons[k];

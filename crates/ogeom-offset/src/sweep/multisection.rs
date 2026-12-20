@@ -703,8 +703,7 @@ impl EdgeRun {
     const STEPS: usize = 256;
 
     fn new(model: &Model, edge: &Shape, into: Transform, tol: Tolerances) -> OgeomResult<Self> {
-        let (curve, range) = spine_curve_of(model, edge)?;
-        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        let (curve, range) = profile_curve(model, edge, tol)?;
         let (a, b) = if edge.orientation() == ogeom_topo::Orientation::Reversed {
             (range.1, range.0)
         } else {

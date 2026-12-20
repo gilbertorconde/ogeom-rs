@@ -999,6 +999,7 @@ pub fn open_chart_ring(
         model,
         wire,
         data.surface,
+        &face.transform(model.datums())?.inverse()?,
         deflection,
         &EdgeChords::new(),
         &Unstepped::default(),

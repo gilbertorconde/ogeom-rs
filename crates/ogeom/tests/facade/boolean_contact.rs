@@ -2301,7 +2301,7 @@ fn a_sliver_past_a_wall_leaning_across_a_spline_arch_stays_in_the_cut() {
 
 /// The arched block on a spline against a box whose wall leans a
 /// hundred-thousandth to a thousandth of a radian off its end face,
-/// crossing it a ten-thousandth to a hundredth inside the arc's crown. The
+/// crossing it a hundred-thousandth to a hundredth inside the arc's crown. The
 /// wall's section with the arch's wall meets the top rim all but
 /// tangentially, within the confusion distance of it over tenths of a
 /// millimetre, and the marched section stops short of the rim there. Split
@@ -2309,18 +2309,12 @@ fn a_sliver_past_a_wall_leaning_across_a_spline_arch_stays_in_the_cut() {
 /// the rim leaves the wall's plane by its own distance off it, each volume
 /// is the closed form's to within the weld distance over the band where
 /// the two walls stand within it of each other.
-#[test]
-fn a_wall_leaning_across_a_spline_arch_s_crown_splits_its_section_at_the_rim() {
+fn check_arch_crown(cases: &[(f64, f64)]) {
     let weld = T.confusion() * 1e2;
     let r = 5.0_f64;
     let area = 100.0 + core::f64::consts::PI * r * r / 2.0;
     let boxed = 5.0 * 14.0 * (12.0 + r + 2.0);
-    for (lean, depth) in [
-        (1e-5_f64, 1e-4_f64),
-        (1e-4, 1e-2),
-        (3e-4, 1e-3),
-        (1e-3, 1e-4),
-    ] {
+    for &(lean, depth) in cases {
         let common = area * 5.0 / lean.cos() - lean.tan() * past_chord(r, r - depth);
         let band = 2.0 * r * 2.0 * weld / lean;
         for (op, expected) in [
@@ -2341,6 +2335,17 @@ fn a_wall_leaning_across_a_spline_arch_s_crown_splits_its_section_at_the_rim() {
                 ogeom::algo::check(&model, &got, T).unwrap().is_valid(),
                 "{lean} {depth} {op}: check reports the result invalid"
             );
+            // At the shallowest lean the section needs the split at the
+            // rims. A vertex swallowing both crossings would pass the
+            // volume check but reach well past the weld.
+            if lean == 1e-5 {
+                for kind in [ShapeType::Edge, ShapeType::Vertex] {
+                    for sub in explore_unique(&model, &got, kind).unwrap() {
+                        let radius = model.tolerance_of(&sub).unwrap().unwrap().get();
+                        assert!(radius <= weld, "{depth} {op}: {kind:?} radius {radius}");
+                    }
+                }
+            }
             let volume = volume(&model, &got);
             assert!(
                 (volume - expected).abs() <= weld * band,
@@ -2349,6 +2354,22 @@ fn a_wall_leaning_across_a_spline_arch_s_crown_splits_its_section_at_the_rim() {
         }
     }
 }
+
+#[test]
+fn a_wall_leaning_across_a_spline_arch_s_crown_splits_its_section_at_the_rim() {
+    check_arch_crown(&[(1e-5, 1e-4), (1e-4, 1e-2), (3e-4, 1e-3), (1e-3, 1e-4)]);
+}
+
+#[test]
+fn a_cap_one_weld_high_keeps_its_two_rim_crossings() {
+    check_arch_crown(&[(1e-5, 1e-5)]);
+}
+
+#[test]
+fn a_cap_three_welds_high_keeps_its_two_rim_crossings() {
+    check_arch_crown(&[(1e-5, 3e-5)]);
+}
+
 /// The cut of `ogeom-bool`'s `contact.rs` (a block whose wall
 /// `y - z/10 = 0.8` leans out, fused with a drum of radius three, less
 /// its top crease's spandrel cut back by the drum and capped at

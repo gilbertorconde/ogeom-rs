@@ -50,7 +50,10 @@ pub(crate) fn merged(
     }
     Ok(Built::new(
         unified.shape,
-        built.history.then(&unified.history),
+        built
+            .history
+            .then(&unified.history)
+            .without_repeated_images(),
     ))
 }
 

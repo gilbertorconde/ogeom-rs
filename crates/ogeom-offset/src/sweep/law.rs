@@ -113,6 +113,7 @@ fn moved_range(
     curve: &ogeom_geom::Curve,
     range: (f64, f64),
     motion: &Transform,
+    moved: &Curve,
     tol: Tolerances,
 ) -> OgeomResult<(f64, f64)> {
     let k = motion.scale_factor().abs();
@@ -123,7 +124,6 @@ fn moved_range(
         motion.apply(curve.point_at(range.0, tol)?),
         motion.apply(curve.point_at(range.1, tol)?),
     );
-    let moved = curve.transformed(motion, tol)?;
     for candidate in [range, (range.0 * k, range.1 * k)] {
         // A candidate outside the moved curve's domain is not its range.
         let (Ok(a), Ok(b)) = (
@@ -166,11 +166,11 @@ pub(super) fn moved_ring(
     };
     let mut moved = Vec::with_capacity(edges.len());
     for edge in &edges {
-        let (curve, range) = spine_curve_of(model, edge)?;
-        let placement = edge.transform(model.datums())?;
+        let (stored, location, range) = stored_curve(model, edge)?;
+        let placement = edge.transform(model.datums())? * location.composed(model.datums())?;
         let whole = *motion * placement;
-        let range = moved_range(&curve, range, &whole, tol)?;
-        let curve = curve.transformed(&whole, tol)?;
+        let curve = stored.transformed(&whole, tol)?;
+        let range = moved_range(stored, range, &whole, &curve, tol)?;
         let (a, b) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
         let (va, vb) = (vertex(model, a), vertex(model, b));
         let built = ogeom_algo::make_edge_between(model, curve, range, &va, &vb, tol)?.shape;
@@ -194,11 +194,10 @@ fn centred_circle(
 ) -> OgeomResult<bool> {
     let mut radius: Option<f64> = None;
     for edge in model.ordered_children_of(ring)? {
-        let (curve, _) = spine_curve_of(model, &edge)?;
-        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        let (curve, _) = profile_curve(model, &edge, tol)?;
         let basis = match &curve {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
+            Curve::Trimmed(t) => t.basis(),
+            other => other,
         };
         let Curve::Circle(c) = basis else {
             return Ok(false);

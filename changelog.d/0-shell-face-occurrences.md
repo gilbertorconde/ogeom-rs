@@ -1,0 +1,3 @@
+- **Fixed: shell openings and wall thicknesses belong to the face at its placement in the solid**.
+  - A translated copy outside the solid is refused, even for an override equal to the default thickness. Two caps sharing one face at different placements can have different walls, or one can be open and the other thickened.
+  - A reversed handle opens a tangent face toward the outside. Offsets, shells and drafts recognise a placed solid even when the rotation fixes the point used to detect motion.

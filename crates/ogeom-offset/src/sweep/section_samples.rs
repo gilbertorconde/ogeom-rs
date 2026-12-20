@@ -23,8 +23,7 @@ pub(super) fn carried_section<'a>(
         let [edge] = edges.as_slice() else {
             return Ok(None);
         };
-        let (curve, range) = spine_curve_of(model, edge)?;
-        let curve = curve.transformed(&edge.transform(model.datums())?, tol)?;
+        let (curve, range) = profile_curve(model, edge, tol)?;
         let Ok(form) = curve.to_bspline_over(range, tol) else {
             return Ok(None);
         };
@@ -103,12 +102,14 @@ pub(crate) fn whole_ring(
         return Ok(None);
     }
     let place = first.transform(model.datums())?;
-    let (curve, _) = spine_curve_of(model, first)?;
+    let (curve, location, _) = stored_curve(model, first)?;
+    let local = location.composed(model.datums())?;
     let mut ranges = Vec::with_capacity(edges.len());
     for edge in &edges {
-        let (other, span) = spine_curve_of(model, edge)?;
+        let (other, location, span) = stored_curve(model, edge)?;
         if other != curve
             || edge.transform(model.datums())? != place
+            || location.composed(model.datums())? != local
             || edge.orientation() != first.orientation()
         {
             return Ok(None);
@@ -130,7 +131,7 @@ pub(crate) fn whole_ring(
     {
         return Ok(None);
     }
-    let edge = make_edge(model, curve.transformed(&place, tol)?, span, tol)?.shape;
+    let edge = make_edge(model, curve.transformed(&(place * local), tol)?, span, tol)?.shape;
     let edge = if first.orientation() == ogeom_topo::Orientation::Reversed {
         edge.reversed()
     } else {
@@ -208,15 +209,21 @@ pub(super) fn dense_wire(model: &Model, wire: &Shape, tol: Tolerances) -> OgeomR
         let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
             ogeom_bail!(Construction, "a section edge holds no data");
         };
-        let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+        let Some(EdgeRepr::Curve3d {
+            curve,
+            location,
+            range,
+        }) = data.curve3d()
+        else {
             ogeom_bail!(Construction, "a section edge has no curve");
         };
         let Some(geometry) = model.geometry().curve(*curve) else {
             ogeom_bail!(Dangling, "curve is not in this model");
         };
         let reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
-        // Where the edge stands: a placed wire's edges carry its placement.
-        let placement = edge.transform(model.datums())?;
+        // Sample in the stored parameter, then place the point, so even
+        // a scaled line keeps its original trim interval here.
+        let placement = edge.transform(model.datums())? * location.composed(model.datums())?;
         let at = |f: f64| -> OgeomResult<Point> {
             let t = if reversed {
                 range.1 - (range.1 - range.0) * f

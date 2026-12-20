@@ -87,24 +87,16 @@ reaches the rim, in closed form (`plane_extrusion_at_rims` in
 `ogeom-intersect/src/extrusion.rs`), an edge crossing a section beside a
 plane held to its own distance off the plane over its lean out of it,
 and an exact section's end touching an edge held to its own distance
-off the edge. Over leans of ±1e-5, ±1e-4, 1e-6, 3e-4 and 1e-3 and
-crossings 1e-6 to 1e-2 inside the crown, 183 of 189 operations answer
-within 7.3e-7 of the closed form; 6 refuse, at a lean of 1e-5 with the
-crossing 1e-5 or 3e-5 inside ("a piece lies on the other solid's
-boundary" for the cut, fuse and common at 3e-5, "the kept pieces did not
-close" at 1e-5). Traced on the cut at 3e-5: the end face's cap above the
-crossing, 3e-5 high and 0.035 wide, lies inside the band where the two
-planes stand within the confusion distance (1e-2 wide at this lean); its
-interior probe falls on the crossing line, and the first attempt finds it
-on the box's boundary with no partner. Settled from both sides it reads as
-the aligned contact, and the kept pieces then do not close. The attempts
-that do build a solid (at a wider confusion, and split at the rims) weld
-the crown's junctions across the band, three vertices widened to 1.3e-2,
-2.2e-2 and 3.9e-2, and are refused by the weld limit. Resolving it needs
-the arrangement to hold the cap's own short edges and vertices apart
-inside the band. At a lean of 1e-5 the faces the wall leaves on the
-arch's wall, a sliver 5e-5 thick at most, are measured on their own
-meshes, within 5.2e-9 of the closed form at a chord of 1e-3 as at 1e-4
+off the edge. On this run a crossing of a shared edge that agrees within
+confusion with the exact end of the neighbouring section is a stop in its
+own right. Even where the rim between two such stops lies entirely within
+confusion of the cutting plane, the stops bound a cap and are not welded
+into a single graze. The cut, fuse and common at a lean of 1e-5 and
+crossings 1e-5, 3e-5 and 1e-4 inside the crown hold every edge and vertex
+within the weld distance (`boolean_contact.rs`). At a lean of 1e-5 the
+faces the wall leaves on the arch's wall, a sliver 5e-5 thick at most,
+are measured on their own meshes, within 5.2e-9 of the closed form at a
+chord of 1e-3 as at 1e-4
 (#683). The cut
 at a lean of 1e-5 keeps the sliver above the wall, a retry at a wider
 confusion dropping a shell only within the caller's weld distance (#674). Where
@@ -699,10 +691,11 @@ a surface whose curvature varies fast can read its inflections as scatter.
 **Converted parts of the real assemblies.** Fifty solids of the DoomCube 350
 assembly and fifty-three of the Voron 2.4, each meshed at a thousandth of
 its diagonal and converted back, come back valid within 3e-3 of their
-volume. Without recognition (`MeshSolidOptions::recognize` off) the build
-asks nothing of the solid it returns, so a mesh passing through itself comes
-back a solid crossing itself there; with recognition the conversion is
-refused, naming where.
+volume. Without recognition (`MeshSolidOptions::recognize` off), a closed
+mesh that passes through itself after welding and unfolding is refused by
+the numbers of two intersecting triangles in `MeshRegions::triangles`.
+With recognition the build checks the faces of each solid and reports
+where they cross.
 
 **A face whose ring runs back along itself is meshed, not healed.** Where a
 face's boundary runs out along a path and back along it within the widest

@@ -91,6 +91,8 @@ use self::pairs::{Key, Side, Touch, Tri};
 use self::points::{Def, Mid, P3, Pt, by_weight, normal_approx, normal_sign, orient2d};
 use crate::{Bvh, Deflection};
 
+#[doc(hidden)]
+pub use self::selfcross::self_intersection_witness;
 pub use self::selfcross::{
     Quantum, Resolved, resolve_self_intersections, resolve_self_intersections_with,
     self_intersections,
@@ -526,31 +528,7 @@ impl<'a> Operand<'a> {
     /// common edge, or at their common vertex. Only pairs holding a
     /// triangle numbered `first` or after are tested.
     fn check_embedded(&self, first: usize) -> OgeomResult<()> {
-        let chunks: Vec<std::ops::Range<usize>> = (first..self.tris.len())
-            .step_by(CHUNK)
-            .map(|s| s..(s + CHUNK).min(self.tris.len()))
-            .collect();
-        let found = parallel::map_ordered(&chunks, |_, range| {
-            for t in range.clone() {
-                let a = &self.tris[t];
-                let (lo, hi) = Self::bounds(a);
-                for u in self.near(lo, hi) {
-                    let u_at = u as usize;
-                    if u_at == t || (u_at >= first && u_at < t) {
-                        continue;
-                    }
-                    let b = Tri {
-                        side: 1 - self.side,
-                        ..self.tris[u as usize]
-                    };
-                    if !meet_at_shared_only(a, &b) {
-                        return Some((t, u));
-                    }
-                }
-            }
-            None
-        });
-        if let Some((t, u)) = found.into_iter().flatten().next() {
+        if let Some([t, u]) = crossing_witness(&self.tris, &self.bvh, first) {
             ogeom_bail!(
                 Construction,
                 "the {} mesh crosses itself: triangles {t} and {u} meet away from their shared corners",
@@ -614,6 +592,37 @@ impl<'a> Operand<'a> {
             })
             .collect()
     }
+}
+
+/// One pair meeting outside its shared corners, with at least one
+/// triangle numbered `first` or later. Keep at most one pair per chunk:
+/// a tangled mesh can have quadratically many crossings.
+fn crossing_witness(tris: &[Tri], bvh: &Bvh, first: usize) -> Option<[u32; 2]> {
+    let chunks: Vec<std::ops::Range<usize>> = (first..tris.len())
+        .step_by(CHUNK)
+        .map(|s| s..(s + CHUNK).min(tris.len()))
+        .collect();
+    let found = parallel::map_ordered(&chunks, |_, range| {
+        for t in range.clone() {
+            let a = &tris[t];
+            let (lo, hi) = Operand::bounds(a);
+            for u in near(bvh, lo, hi) {
+                let u_at = u as usize;
+                if u_at >= first && u_at <= t {
+                    continue;
+                }
+                let b = Tri {
+                    side: 1 - a.side,
+                    ..tris[u_at]
+                };
+                if !meet_at_shared_only(a, &b) {
+                    return Some([id(t), u]);
+                }
+            }
+        }
+        None
+    });
+    found.into_iter().flatten().next()
 }
 
 /// Whether two triangles of one mesh, `b` named as the other side, meet
