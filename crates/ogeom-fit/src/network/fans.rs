@@ -3,8 +3,22 @@
 use super::*;
 
 impl Fit<'_> {
-    /// The slot of the pole one row into patch side `user` beside curve
-    /// `c`'s pole `q`.
+    fn held_fans(&self) -> impl Iterator<Item = (&topology::Fan, bool)> {
+        let fans = self
+            .topo
+            .fans
+            .iter()
+            .filter(|_| self.fans)
+            .map(|f| (f, false));
+        let mixed = self
+            .topo
+            .mixed
+            .iter()
+            .filter(|_| self.mixed)
+            .map(|f| (f, true));
+        fans.chain(mixed)
+    }
+
     /// The slots of the row of poles one in from the missing side of fan
     /// patch `p`, `k` that side, along the patch's knots in that side's
     /// direction: its ends the poles next to the fan's point of the curves
@@ -52,12 +66,18 @@ impl Fit<'_> {
     ) -> Option<Vec<Row>> {
         let topo = self.topo;
         let mut rows = Vec::new();
-        for fan in &topo.fans {
+        for (fan, mixed) in self.held_fans() {
             let v = fan.vertex;
+            let mut inner = Vec::new();
             for &c in &fan.curves {
                 let n = layout.along(c);
                 let next = if topo.curve_ends[c].0 == v { 1 } else { n - 2 };
-                triples.get(&layout.curve_slot(topo, c, next))?;
+                let slot = layout.curve_slot(topo, c, next);
+                if mixed {
+                    inner.push(slot);
+                } else {
+                    triples.get(&slot)?;
+                }
             }
             let rings: Vec<Vec<usize>> = fan
                 .patches
@@ -74,10 +94,13 @@ impl Fit<'_> {
                     normal += if k < 2 { turn } else { -turn };
                 }
             }
-            let inner: Vec<usize> = rings
-                .iter()
-                .flat_map(|ring| ring[1..ring.len() - 1].iter().copied())
-                .collect();
+            // At a mixed point the spoke poles set the plane. The
+            // gluing's derivative puts the pole beside each spoke in
+            // it too, leaving only the middle of each ring to hold.
+            let skip = if mixed { 2 } else { 1 };
+            for ring in &rings {
+                inner.extend_from_slice(&ring[skip..ring.len() - skip]);
+            }
             let first = e(inner[0]);
             let x = first - normal * (first.dot(normal) / normal.dot(normal));
             let x = x / x.magnitude();
@@ -126,16 +149,17 @@ impl Fit<'_> {
     /// missing side and points one way there: the limit normal is
     /// `(R − V) × R'` along the row `R` of poles one in from the side, a
     /// spline whose Bernstein coefficients, span by span, all on one side
-    /// of the plane bound it off nought. Across each curve into the fan
-    /// the triples hold the two patches' normals alike, and so up to the
-    /// point, so every patch's normal there is the same.
+    /// of the plane bound it off nought. At a mixed point also check the
+    /// coefficients and the ordinary corner normals against one direction.
     pub(super) fn fans_regular(
         &self,
         layout: &Layout,
         patch_knots: &[[KnotVector; 2]],
         poles: &[Point],
+        surfaces: &[BSplineSurface],
     ) -> OgeomResult<bool> {
-        for fan in &self.topo.fans {
+        for (fan, mixed) in self.held_fans() {
+            let mut common = None;
             let at = poles[fan.vertex];
             for &(p, k) in &fan.patches {
                 let ring: Vec<Vector> = self
@@ -174,6 +198,34 @@ impl Fit<'_> {
                 let normal = coefficients.iter().fold(Vector::ZERO, |a, &c| a + c);
                 if !coefficients.iter().all(|c| c.dot(normal) > 0.0) {
                     return Ok(false);
+                }
+                if mixed {
+                    // The row runs along increasing u or v. Its cross
+                    // product faces against S_u × S_v on sides 0 and 1.
+                    let axis = *common.get_or_insert(if k < 2 { -normal } else { normal });
+                    let axis = if k < 2 { -axis } else { axis };
+                    if !coefficients
+                        .iter()
+                        .all(|c| c.cross(axis).magnitude().atan2(c.dot(axis)) <= self.tol.angular())
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            if let Some(axis) = common {
+                use ogeom_geom::Surface as _;
+                for &(p, touch) in &self.topo.touching[fan.vertex] {
+                    if self.patches[p].sides.iter().any(Vec::is_empty) {
+                        continue;
+                    }
+                    let topology::Touch::Corner(k) = touch else {
+                        return Ok(false);
+                    };
+                    let (u, v) = corner_chart(k);
+                    let n = surfaces[p].normal_at(u, v, self.tol)?.vector();
+                    if n.cross(axis).magnitude().atan2(n.dot(axis)) > self.tol.angular() {
+                        return Ok(false);
+                    }
                 }
             }
         }

@@ -235,6 +235,13 @@ impl Fit<'_> {
                 }
             }
         }
+        if self.mixed {
+            for fan in &topo.mixed {
+                for &c in &fan.curves {
+                    doubled[topo.curve_strip[c][0]].every = true;
+                }
+            }
+        }
         doubled
     }
 }

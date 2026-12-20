@@ -3679,8 +3679,12 @@ refinement as strays); there, the curves are fitted near tangent from the points
 measured into `worst_tangent` and the corner's angle reported. A fan, a \
 point every patch there is three-sided at, is held exactly tangent along \
 its curves and at the point where that meets the tolerance (fans of three \
-to six patches meet 0.001 clean); a point where a three-sided patch meets \
-four-sided ones is fitted near tangent. Parameter correction otherwise runs only \
+to six patches meet 0.001 clean). Where three- and four-sided patches \
+alternate around a point and each smooth spoke runs in one strip to the \
+border, an exactly tangent fit with up to eight parameter corrections is \
+kept only if it meets tolerance without increasing either the worst or \
+the root mean square distance to the same points. Other mixed points \
+remain near tangent. Parameter correction otherwise runs only \
 after refinement, at the final spans, and only through \
 `fit_network_chained`; the points are those of the region the network \
 covers."""

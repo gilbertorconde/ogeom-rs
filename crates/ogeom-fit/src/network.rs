@@ -88,19 +88,21 @@
 //!   Bernstein coefficients of `(R − V) × R'` bound, `R` the row and `V`
 //!   the point. Each way of holding the corners is first tried with the
 //!   fans held, and only where none of them comes within the tolerance are
-//!   the fans left near tangent. A point where a three-sided patch meets
-//!   four-sided ones is left near tangent, its angle measured into
-//!   [`Network::worst_tangent`]: exact tangency is not offered there. The
-//!   three-sided patch's cross derivative vanishes at the point and the
-//!   other's does not, so no ratio fixed along the curve serves, and the
-//!   gluing that does, `a D₃ + b D₄ + c T = 0` with polynomial `a`, `b`,
-//!   `c`, is not the one the seed's parameters give the points: fitted to
-//!   the fit without the constraints, the best such gluing misses its cross
-//!   derivatives by 2 to 4.5 per cent, however fine the spans. Held to it,
-//!   the patches shear off the points' parameters and stand further off
-//!   the shape than the fit near tangent does (on a ball's cap of four
-//!   wedges, two three-sided, clean at 0.001: near tangent at 1.2e-3 rad,
-//!   2.3e-4 off the ball).
+//!   the fans left near tangent.
+//! - **at a mixed point the two fits compete.** Where three-sided and
+//!   four-sided patches alternate round a point, each smooth spoke running
+//!   in one strip to the border, only the three-sided patch's cross
+//!   derivative vanishes at the point. Its weight in the gluing is linear,
+//!   the other's linear and zero at the point, the spoke tangent's quadratic
+//!   and zero there too. The spoke is held `C²` on doubled knots, its
+//!   patches `C¹` across them. The gluing is a quartic on each span, held
+//!   identically zero. The first rows round the point share a plane as at
+//!   a fan. This fit competes at the ordinary fit's spans, with up to eight
+//!   steps re-taking the same points at their nearest parameters, including
+//!   across shared sides. It must meet the tolerance, be tangent to rounding
+//!   and increase neither the worst distance nor the root mean square.
+//!   Otherwise the ordinary fit stands, the angle at a near-tangent join
+//!   measured into [`Network::worst_tangent`].
 //! - **a side may be a chain of curves.** A curve may end on the middle of
 //!   a patch's side (a T-junction), the side then a chain of curves meeting
 //!   there ([`ChainedPatch`]). The patch takes a knot of multiplicity three
@@ -146,6 +148,7 @@ mod fans;
 mod finish;
 mod holding;
 mod layout;
+mod mixed;
 mod problem;
 mod relation;
 mod round;
@@ -426,14 +429,13 @@ pub struct Network {
 /// held tangent, the network is refined from the start with each way of
 /// holding them the [module documentation](self) describes in turn, until
 /// one comes within the tolerance; failing that, with those corners near
-/// tangent. A point where a three-sided patch meets four-sided ones is
-/// always left near tangent, its angle measured into
-/// [`Network::worst_tangent`]: exact tangency is not offered there, for the
-/// reason the [module documentation](self) gives. Where that misses too, each held way is finished from its
+/// tangent. Where that misses too, each held way is finished from its
 /// spans, its points re-taken at their nearest points on it and the fit
 /// refined on, as the module documentation describes, and the first to
-/// come within the tolerance is kept. The points a patch fits ([`PatchFit::points`]) are then those it
-/// takes as finished.
+/// come within the tolerance is kept. At a mixed point the fit holding
+/// it tangent competes with that result as the module documentation
+/// describes. [`PatchFit::points`] counts the points taken by each patch
+/// in the selected fit.
 ///
 /// The faces are built in `model` on the fitted patches, every curve an
 /// edge on the poles the patches share, with the parameter lines of the
@@ -481,8 +483,10 @@ pub fn fit_network(
 /// up to `corrections` times. A fit is kept only where its root mean
 /// square distance to the points is below the one before, and, where every
 /// point was within the tolerance, every point stays within it; the first
-/// that is not ends the corrections. [`fit_network`] corrects none. A
-/// correction fits the points, not the shape they sample: where the points
+/// that is not ends the corrections. [`fit_network`] requests none.
+/// The mixed-point comparison follows these corrections, so a held fit
+/// must compete with the corrected result. A correction fits the points,
+/// not the shape they sample: where the points
 /// leave a pole unsettled (the point a three-sided patch shrinks its
 /// missing side to, which only the points round it place), it can move that
 /// pole as freely as the seed's parameters did.
@@ -611,6 +615,7 @@ pub fn fit_network_chained(
         smoothing: options.smoothing,
         corners: Corners::Loose,
         fans: false,
+        mixed: false,
         held: &held,
         across: &across,
         vertex_points: &corners,
@@ -706,8 +711,33 @@ pub fn fit_network_chained(
         }
     }
 
+    // A singular gluing, incompatible held curves or an unbuildable
+    // candidate cannot invalidate the independently fitted network.
+    let candidate = if topo.mixed.is_empty() {
+        None
+    } else {
+        use ogeom_core::OgeomError;
+        match fit.mixed_fit(&spans, &current, tolerance, model.tolerances()) {
+            Ok(trial) => trial,
+            Err(
+                OgeomError::Construction(_)
+                | OgeomError::Domain(_)
+                | OgeomError::Numeric(_)
+                | OgeomError::NotDone(_),
+            ) => None,
+            Err(error) => return Err(error),
+        }
+    };
+    let mut mixed_points = None;
+    let measured = if let Some(candidate) = candidate {
+        current = candidate.round;
+        mixed_points = candidate.taken;
+        ended = Ended::Met;
+        candidate.measured
+    } else {
+        build::measure(&topo, patches, &current, tol)?
+    };
     let built = build::faces(model, &topo, patches, &current, tol)?;
-    let measured = build::measure(&topo, patches, &current, tol)?;
     let mut per_patch = vec![
         PatchFit {
             sigma: 0.0,
@@ -724,7 +754,8 @@ pub fn fit_network_chained(
             sv.iter().map(|&s| spans[s]).sum(),
         );
     }
-    for (&p, &d) in fit.taken.patch.iter().zip(&current.distances) {
+    let assigned = mixed_points.as_ref().unwrap_or(fit.taken);
+    for (&p, &d) in assigned.patch.iter().zip(&current.distances) {
         let fit = &mut per_patch[p];
         fit.points += 1;
         fit.sigma += d * d;
