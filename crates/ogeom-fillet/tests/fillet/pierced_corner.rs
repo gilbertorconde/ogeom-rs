@@ -8,7 +8,7 @@
 
 use ogeom_core::{OgeomError, Tolerances};
 use ogeom_fillet::BlendRequest;
-use ogeom_geom::{Curve3d as _, Surface as _, SurfaceGeometry};
+use ogeom_geom::{Curve, Curve3d as _, Surface as _, SurfaceGeometry};
 use ogeom_math::{Direction, Frame, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
 

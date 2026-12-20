@@ -213,6 +213,7 @@ pub(super) fn assemble(
                     collapsed = true;
                 } else if set_back_past(kept, side, reach) {
                     if common.is_some()
+                        || stop.is_some()
                         || !conic.is_empty()
                         || !setback_at.is_empty()
                         || !steps.is_empty()
@@ -269,7 +270,7 @@ pub(super) fn assemble(
                 // still undergo the full on-face check.
                 continue;
             }
-            let (a, b) = (corners[&(fi, seat.ends.0)], corners[&(fi, seat.ends.1)]);
+            let [a, b] = [seat.ends.0, seat.ends.1].map(|v| rail(fi, v, corners[&(fi, v)]));
             if !super::fallback::contact_on_face(planar, fi, a, b, reach) {
                 return Ok(None);
             }
@@ -629,6 +630,13 @@ pub(super) fn assemble(
         }
         method.insert(v, chosen);
     }
+    if let Some(end) = stop
+        && !signed
+            .values()
+            .any(|c| c.rounds[1] == end.edge && !c.sharp_convex)
+    {
+        return Ok(None);
+    }
     if let Some(c) = &common
         && (!signed.contains_key(&c.vertex)
             || c.ends
@@ -678,10 +686,14 @@ pub(super) fn assemble(
         points.len() - 1
     };
     let mut at: FastMap<(usize, Id), usize> = {
-        let mut sorted: Vec<((usize, Id), Point)> = corners.iter().map(|(k, p)| (*k, *p)).collect();
+        let mut sorted: Vec<_> = corners
+            .iter()
+            .map(|(&(fi, v), &p)| ((fi, v), rail(fi, v, p)))
+            .collect();
         sorted.sort_unstable_by_key(|(k, _)| *k);
         sorted.into_iter().map(|(k, p)| (k, point(p))).collect()
     };
+    let cap = stop.map(|end| (end, point(end.at), point(planar.points[&end.far])));
     if let Some(c) = &common {
         for end in &c.ends {
             at.insert((c.shared, end.far), point(end.hit));
@@ -887,7 +899,9 @@ pub(super) fn assemble(
     // A sliver of a face, set back to within the sheet's reach, may read
     // turned over; the sheet merges it. An outline folded over itself is
     // no sliver, and no solid the sheet closes holds it.
-    if !super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)? && common.is_some() {
+    if !super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)?
+        && (stop.is_some() || common.is_some())
+    {
         return Ok(None);
     }
     if super::guards::rings_cross(&points, &rings, &ring_holes, tol) {
