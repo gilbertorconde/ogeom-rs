@@ -316,6 +316,20 @@ impl Bvh {
         })
     }
 
+    /// Whether `triangle` is among [`Bvh::within_ball`]'s answers, without
+    /// searching the tree. A triangle outside the index is never included.
+    #[must_use]
+    pub fn triangle_within_ball(&self, triangle: u32, centre: Point, radius: f64) -> bool {
+        let Some(&slot) = self.slot.get(triangle as usize) else {
+            return false;
+        };
+        let c = [centre.x, centre.y, centre.z];
+        if radius < 0.0 || !c.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        closest(c, &self.corners[slot as usize]).2 <= radius * radius
+    }
+
     /// Every triangle with a point within `radius` of `centre`, in index
     /// order.
     #[must_use]
@@ -398,8 +412,22 @@ impl Bvh {
     /// across the edges it passes through are hit instead.
     #[must_use]
     pub fn ray(&self, origin: Point, direction: Vector, max: f64, both_sides: bool) -> Option<Hit> {
+        self.ray_where(origin, direction, max, both_sides, |_| true)
+    }
+
+    /// [`Bvh::ray`] among the triangles `keep` accepts. A rejected hit
+    /// does not hide any triangle behind it, even at the same depth.
+    #[must_use]
+    pub fn ray_where(
+        &self,
+        origin: Point,
+        direction: Vector,
+        max: f64,
+        both_sides: bool,
+        keep: impl Fn(u32) -> bool,
+    ) -> Option<Hit> {
         let shear = Shear::new(origin, direction)?;
-        self.ray_with(&shear, max, both_sides, &mut Vec::new())
+        self.ray_with(&shear, max, both_sides, &mut Vec::new(), keep)
     }
 
     /// [`Bvh::ray`] for each origin and direction, in parallel, answers in
@@ -434,7 +462,7 @@ impl Bvh {
             |&(o, _)| o,
             |&(o, d), stack| {
                 let shear = Shear::new(o, d)?;
-                self.ray_with(&shear, max, both_sides, stack)
+                self.ray_with(&shear, max, both_sides, stack, |_| true)
             },
         ))
     }
@@ -491,6 +519,7 @@ impl Bvh {
         max: f64,
         both_sides: bool,
         stack: &mut Vec<(u32, f64)>,
+        keep: impl Fn(u32) -> bool,
     ) -> Option<Hit> {
         if self.nodes.is_empty() || max.is_nan() || max < 0.0 {
             return None;
@@ -511,15 +540,15 @@ impl Bvh {
             if node.count > 0 {
                 let first = node.first as usize;
                 for slot in first..first + node.count as usize {
+                    let triangle = self.order[slot];
                     let Some(hit) = shear.triangle(&self.corners[slot], bound, both_sides) else {
                         continue;
                     };
-                    let triangle = self.order[slot];
                     let better = best.is_none_or(|held| {
                         hit.distance < held.distance
                             || (hit.distance == held.distance && triangle < held.triangle)
                     });
-                    if better {
+                    if better && keep(triangle) {
                         bound = hit.distance;
                         best = Some(Hit { triangle, ..hit });
                     }
@@ -624,13 +653,8 @@ fn box_of(t: &[P; 3]) -> (P, P) {
 pub(crate) fn gap(low: &P, high: &P, p: P) -> f64 {
     let mut sum = 0.0;
     for axis in 0..3 {
-        let g = if p[axis] < low[axis] {
-            low[axis] - p[axis]
-        } else if p[axis] > high[axis] {
-            p[axis] - high[axis]
-        } else {
-            0.0
-        };
+        let nearest = p[axis].max(low[axis]).min(high[axis]);
+        let g = nearest - p[axis];
         sum += g * g;
     }
     sum
@@ -1413,6 +1437,8 @@ pub(crate) mod tests {
                 let r = rng.range(0.0, 0.6);
                 let ball = bvh.within_ball(p, r);
                 assert_eq!(ball, brute_ball(&corners, p, r), "{p:?} {r}");
+                let t = u32::try_from(q % corners.len()).unwrap();
+                assert_eq!(bvh.triangle_within_ball(t, p, r), ball.contains(&t));
                 found[1] += usize::from(!ball.is_empty());
                 // From anywhere, through a corner, an edge or a face.
                 let o = rng.point(-3.5, 3.5);
@@ -1512,6 +1538,33 @@ pub(crate) mod tests {
             }
         }
         assert!(checked > 20_000, "{checked}");
+    }
+
+    #[test]
+    fn a_rejected_ray_hit_does_not_clip_the_search() {
+        let mut mesh = Triangulation::new();
+        for z in 0..12 {
+            let i = 3 * z;
+            let z = f64::from(z);
+            mesh.positions.extend([
+                Point::new(0.0, 0.0, z),
+                Point::new(2.0, 0.0, z),
+                Point::new(0.0, 2.0, z),
+            ]);
+            mesh.triangles.push([i, i + 1, i + 2]);
+        }
+        mesh.triangles.push(mesh.triangles[2]);
+        let bvh = Bvh::build(&mesh).unwrap();
+        let origin = Point::new(0.5, 0.5, 11.0);
+        let ray = |max, skip: bool| {
+            bvh.ray_where(origin, -Vector::Z, max, false, |t| {
+                (t <= 2 && !skip) || t == 12
+            })
+        };
+        let hit = ray(9.0, false).unwrap();
+        assert_eq!((hit.triangle, hit.distance), (2, 9.0));
+        assert_eq!(ray(9.0, true).unwrap().triangle, 12);
+        assert!(ray(8.5, false).is_none());
     }
 
     /// The batch queries answer exactly as the single ones, in input order,
@@ -1769,6 +1822,7 @@ pub(crate) mod tests {
         for bad in [-1.0, -2.0, f64::NAN] {
             assert!(bvh.nearest(above, bad).is_none());
             assert!(bvh.within_ball(above, bad).is_empty());
+            assert!(!bvh.triangle_within_ball(0, above, bad));
             assert!(
                 bvh.ray(above, Vector::new(0.0, 0.0, -1.0), bad, true)
                     .is_none()

@@ -297,36 +297,37 @@ struct Mesh<'a> {
 impl Mesh<'_> {
     /// The wall at `p`, inward along the unit `u`.
     fn at(&self, p: Point, u: Vector) -> Option<f64> {
-        let own = self.target.within_ball(p, self.options.tol.confusion());
         let max = self.options.max;
         match self.options.method {
             Method::Ray { cone, rays } => (0..rays)
-                .filter_map(|k| self.ray(p, spread(u, cone, rays, k), max, &own))
+                .filter_map(|k| self.ray(p, spread(u, cone, rays, k), max))
                 .min_by(f64::total_cmp),
             Method::Sphere => {
-                let ray = self.ray(p, u, max, &own);
-                self.sphere(p, u, ray, &own)
+                let ray = self.ray(p, u, max);
+                self.sphere(p, u, ray)
             }
         }
     }
 
+    fn eligible(&self, p: Point, v: Vector, t: u32) -> bool {
+        meets(self.faces[t as usize], v, self.sin)
+            && !self
+                .target
+                .triangle_within_ball(t, p, self.options.tol.confusion())
+    }
+
     /// The distance along the unit `v` from `p` to the first triangle met,
     /// not `p`'s own, within `max`.
-    fn ray(&self, p: Point, v: Vector, max: f64, own: &[u32]) -> Option<f64> {
+    fn ray(&self, p: Point, v: Vector, max: f64) -> Option<f64> {
         self.target
-            .hits_along(p, v, max, true)
-            .into_iter()
-            .find(|hit| {
-                own.binary_search(&hit.triangle).is_err()
-                    && meets(self.faces[hit.triangle as usize], v, self.sin)
-            })
+            .ray_where(p, v, max, true, |t| self.eligible(p, v, t))
             .map(|hit| hit.distance)
     }
 
     /// The diameter of the medial ball at `p` along the unit `u`, shrunk
     /// from half the inward ray's reading `ray`, or from half the thickest
     /// wall where the ray met nothing within it.
-    fn sphere(&self, p: Point, u: Vector, ray: Option<f64>, own: &[u32]) -> Option<f64> {
+    fn sphere(&self, p: Point, u: Vector, ray: Option<f64>) -> Option<f64> {
         let mut radius = match ray {
             Some(length) => length / 2.0,
             None if self.options.max.is_finite() => self.options.max / 2.0,
@@ -338,7 +339,7 @@ impl Mesh<'_> {
         let mut bounded = ray.is_some();
         let start = radius;
         for t in self.target.within_ball(p + u * start, start) {
-            if own.binary_search(&t).is_ok() || !meets(self.faces[t as usize], u, self.sin) {
+            if !self.eligible(p, u, t) {
                 continue;
             }
             bounded = true;
