@@ -75,6 +75,9 @@ use ogeom_geom::{BSpline2d, BSplineSurface, Curve, Curve3d as _, Surface as _, S
 use ogeom_math::{ControlGrid, KnotVector, Point, Point2, Vector};
 use ogeom_topo::{EdgeData, Location, Model, Shape};
 
+mod seat;
+pub(crate) use seat::Wall;
+
 /// The interpolation points along each direction of the unit square.
 pub(crate) const NET: usize = 33;
 
@@ -1682,6 +1685,7 @@ fn sector_faces(
     sides: &[HoleSide],
     exact: &Transfinite,
     surfaces: &[BSplineSurface],
+    split_lines: bool,
     gap: f64,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {

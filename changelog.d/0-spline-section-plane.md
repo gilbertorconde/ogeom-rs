@@ -1,0 +1,2 @@
+- **Fixed: fixed-section pipes respect short spans in spline profiles**.
+  - `find_plane` checks each knot span in the edge's range. A fixed sweep uses the outer ring's signed area to orient a planar section and refuses a warped section instead of returning a solid with detached cap boundaries.

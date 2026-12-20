@@ -199,6 +199,17 @@ fn may_coincide(model: &Model, a: &Shape, b: &Shape) -> bool {
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
 /// either fails.
 pub(crate) fn solid_fits(model: &Model, solid: &Shape, tol: Tolerances) -> OgeomResult<()> {
+    solid_fits_over(model, solid, None, tol)
+}
+
+/// A planar underside can also meet a rational roof in a material cusp.
+/// Prove separation on the actual net, not from the angle at the edge.
+pub(super) fn solid_fits_over(
+    model: &Model,
+    solid: &Shape,
+    underside: Option<(&Shape, crate::round::transfinite::Wall)>,
+    tol: Tolerances,
+) -> OgeomResult<()> {
     let found = ogeom_algo::check(model, solid, tol)?;
     if !found.is_valid() {
         ogeom_bail!(
@@ -221,7 +232,11 @@ pub(crate) fn solid_fits(model: &Model, solid: &Shape, tol: Tolerances) -> Ogeom
                 normal_near(model, a, at, tol)?,
                 normal_near(model, b, at, tol)?,
             );
-            if na.dot(nb) < -1.0 + tol.angular() && may_coincide(model, a, b) {
+            if na.dot(nb) < -1.0 + tol.angular()
+                && may_coincide(model, a, b)
+                && !underside
+                    .is_some_and(|(floor, wall)| separated_roof(model, floor, wall, a, b, tol))
+            {
                 ogeom_bail!(
                     Construction,
                     "two faces of the blended solid lie folded flat on one another"
@@ -230,6 +245,42 @@ pub(crate) fn solid_fits(model: &Model, solid: &Shape, tol: Tolerances) -> Ogeom
         }
     }
     Ok(())
+}
+
+fn separated_roof(
+    model: &Model,
+    floor: &Shape,
+    wall: crate::round::transfinite::Wall,
+    a: &Shape,
+    b: &Shape,
+    tol: Tolerances,
+) -> bool {
+    use ogeom_geom::SurfaceGeometry;
+    let roof = if floor.is_same(a) {
+        b
+    } else if floor.is_same(b) {
+        a
+    } else {
+        return false;
+    };
+    let surface = |f: &Shape| {
+        let data = model.node(f)?.data().as_face()?;
+        if !f.location().is_identity() || !data.location.is_identity() {
+            return None;
+        }
+        model.geometry().surface(data.surface)
+    };
+    let (Some(SurfaceGeometry::Plane(_)), Some(SurfaceGeometry::BSpline(s))) =
+        (surface(floor), surface(roof))
+    else {
+        return false;
+    };
+    let Ok((origin, normal)) = ogeom_algo::face_normal(model, floor, tol) else {
+        return false;
+    };
+    (normal + wall.carrier).magnitude() <= tol.angular()
+        && (origin - wall.origin).dot(normal).abs() <= wall.roundoff()
+        && wall.above(s, tol)
 }
 
 /// Whether the polygon `pts` crosses itself: two edges not next to each
