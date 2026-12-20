@@ -406,12 +406,16 @@ pub(super) fn assemble(
                     // plane runs on through the round's material (a band
                     // running up under a roof): the cut caps the band there,
                     // the face carried on over it.
-                    let cone = local_cone(planar, &here, &round, v);
+                    // At a trihedral vertex the three half-spaces give
+                    // the material exactly. A ray's crossing parity alone
+                    // cannot tell which side it ends on at infinity.
+                    let cone = seat
+                        .convex
+                        .then(|| corner_material(planar, &sections, &here, &round, v));
                     let under = |p: Point| {
                         cone.as_ref().is_some_and(|cone| {
                             [1.0, -1.0].iter().all(|side| {
-                                cone.holds(planar, v, p + normal * (side * 10.0 * reach))
-                                    == seat.convex
+                                cone.height(p + normal * (side * 10.0 * reach)).0 <= 0.0
                             })
                         })
                     };
@@ -1330,9 +1334,10 @@ pub(super) fn assemble(
                 if let Some(corner) = signed.get(&v)
                     && fi == corner.carrier
                 {
-                    // Along the sharp edge's line, from this face's corner past
-                    // the vertex to the other's, or back.
-                    let (own, other) = (at[&(fi, v)], at[&(corner.other, v)]);
+                    // The carrier stops at the far end of the sharp edge
+                    // if the other face takes over the line there.
+                    let own = at[&(fi, v)];
+                    let other = at[&(corner.other, continuations.get(&v).copied().unwrap_or(v))];
                     let middle = index_of(&mut points, planar.points[&v], reach);
                     let arriving = seats.get(&(prev.min(v), prev.max(v)));
                     let pts = if arriving.is_some_and(|s| s.edge == corner.sharp) {
@@ -2034,9 +2039,8 @@ pub(super) fn assemble(
             at[&(corner.faces[1], v)],
         );
         // Each side: its sheet edge, whether the walk runs with it, the
-        // built face it borrows the edge from (the carrier holds both
-        // lines) and the face whose surface stands across it (a line's, the
-        // face whose corner it ends at).
+        // built face it borrows the edge from and the face whose surface
+        // it meets tangentially. Along the sharp edge these differ.
         let side_of = |e: usize, from: usize, face: usize, across: usize| {
             (e, edges[e].ends.0 == from, face, across)
         };
@@ -2056,9 +2060,9 @@ pub(super) fn assemble(
         let mut ring = vec![
             side_of(arcs[&(corner.rounds[0], v)].0, start, arc_a, arc_a),
             side_of(
-                segments[&(c_a.min(middle), c_a.max(middle))],
+                segments[&(c_a.min(tip), c_a.max(tip))],
                 c_a,
-                carrier,
+                if split.is_some() { face_a } else { carrier },
                 face_a,
             ),
             side_of(
@@ -2069,6 +2073,17 @@ pub(super) fn assemble(
             ),
             side_of(arcs[&(corner.rounds[1], v)].0, c_b, arc_b, arc_b),
         ];
+        if let Some(q) = split {
+            ring.insert(
+                2,
+                side_of(
+                    segments[&(q.min(middle), q.max(middle))],
+                    q,
+                    carrier,
+                    face_a,
+                ),
+            );
+        }
         let cycle = [c_shared, c_a, middle, c_b];
         let mut newell = Vector::ZERO;
         for k in 0..4 {
@@ -2080,13 +2095,14 @@ pub(super) fn assemble(
             .iter()
             .map(|f| planar.faces[*f].normal)
             .fold(Vector::ZERO, |a, b| a + b);
-        if newell.dot(out) < 0.0 {
+        let reverse = newell.dot(out) < 0.0;
+        if reverse {
             ring.reverse();
             for side in &mut ring {
                 side.1 = !side.1;
             }
         }
-        let mut sides = Vec::with_capacity(4);
+        let mut sides = Vec::with_capacity(ring.len());
         for (e, walk, face, across) in ring {
             let (a, b) = edges[e].ends;
             let Some(edge) = edge_between(model, &built[face], points[a], points[b], reach)? else {
@@ -2223,13 +2239,30 @@ pub(super) fn assemble(
             Some(seat) => edge_material(planar, seat, &sections),
             None => {
                 let round = faces_round(&planar.faces, *element).unwrap_or_default();
-                corner_material(
+                let material = corner_material(
                     planar,
                     &sections,
                     &seats_at(&keys, seats, *element),
                     &round,
                     *element,
-                )
+                );
+                if continuations.contains_key(element) {
+                    let [plane, carrier] = signed[element].faces;
+                    let at = planar.points[element];
+                    HalfSpaces::Every(vec![
+                        material,
+                        HalfSpaces::Below {
+                            at,
+                            normal: planar.faces[plane].normal,
+                        },
+                        HalfSpaces::Below {
+                            at,
+                            normal: -planar.faces[carrier].normal,
+                        },
+                    ])
+                } else {
+                    material
+                }
             }
         };
         if let Err(out) = ogeom_algo::certify_face_within(model, face, &region, fit, tol)? {
@@ -2272,9 +2305,8 @@ pub(super) fn assemble(
             Err(element) => history.generate(&planar.shapes[element], face.clone()),
         }
     }
-    // Each edge left sharp, to what of it the setbacks leave: the edge of
-    // its first face on its line. Each vertex left sharp, to the vertex at
-    // its point. A later step finds them so.
+    // Each sharp edge to what the setbacks leave on its line. Where the
+    // patch runs past its end, only the carrier still owns the edge.
     let at_point = |v: &Shape| {
         model
             .node(v)

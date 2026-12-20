@@ -1058,6 +1058,45 @@ pub(crate) fn corner_patch(
     })
 }
 
+/// The signed corner whose sharp side changes neighbours. The walk
+/// faces out, so the material normals of the two planes give the fan's
+/// inward rates even where the hole's middle projects outside one side.
+pub(crate) fn split_signed_patch(
+    model: &mut Model,
+    sides: &[HoleSide],
+    normals: [Vector; 2],
+    out: Vector,
+    tol: Tolerances,
+) -> OgeomResult<CornerPatch> {
+    let mut exact = Transfinite::opening(sides, true, tol)?;
+    let [_, before, point, after, _] = exact.ribbons.as_mut_slice() else {
+        ogeom_bail!(Construction, "the sharp seam does not open one fan");
+    };
+    let Some(fan) = &mut point.fan else {
+        ogeom_bail!(
+            Construction,
+            "the sharp seam's planes do not meet at the fan"
+        );
+    };
+    let size = (fan.d[1] - fan.d[0]).magnitude();
+    for (k, (line, normal)) in [before, after].into_iter().zip(normals).enumerate() {
+        // The line runs into the fan on the first side and out on the
+        // second. The Hermite rate at the second end points back out.
+        fan.v[k] = fan.d[k].cross(normal).normalized(tol)? * size;
+        // The transverse cubic vanishes twice at the fan. Its remaining
+        // linear factor must keep its sign from the arc to the fan.
+        let speed = line.ends[k].1;
+        let rate = line.slopes[k].1 * if k == 0 { 1.0 } else { -1.0 };
+        if speed * (3.0 * speed + rate) <= 0.0 || normal.dot(out) <= 0.0 {
+            ogeom_bail!(
+                Construction,
+                "the signed corner turns back along its sharp line"
+            );
+        }
+    }
+    sector_patch(model, sides, &exact, Some(out), None, tol)
+}
+
 /// The patch through a hole of four sides or more, its corners off one
 /// plane, wound counter-clockwise seen from outside the solid: the corners
 /// blended by the regular polygon's Wachspress coordinates, with each
@@ -1531,6 +1570,12 @@ fn sector_patch(
             tol,
         };
         let mut surface = interpolated_at(&sector, &params, tol)?;
+        if projection.is_some_and(|out| !faces_out(&surface, out, sector.poles)) {
+            ogeom_bail!(
+                Construction,
+                "the signed corner's sector {k} is not proved free of folds"
+            );
+        }
         if let Some((_, Some(wall))) = signed
             && exact.ribbons[k].fan.is_none()
             && exact.ribbons[k].side.pieces.len() > 1
@@ -1589,6 +1634,12 @@ fn sector_patch(
             let (eu, ev) = b.d1_at(0.0, v, tol)?;
             angle = angle.max(sine(du.cross(dv), eu.cross(ev)));
         }
+    }
+    if projection.is_some() && off > crate::marched::band_fit_target(tol) {
+        ogeom_bail!(
+            Construction,
+            "the fitted signed corner stands {off:.1e} off its ribbons"
+        );
     }
     if let Some((origin, wall)) = signed {
         for s in &mut surfaces {
