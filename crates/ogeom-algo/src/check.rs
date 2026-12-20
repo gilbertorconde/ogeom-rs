@@ -245,7 +245,7 @@ fn check_orientation(
     found: &mut Diagnosis,
 ) -> OgeomResult<bool> {
     let boundary = match probe_boundary(model, solid, tol) {
-        Ok(boundary) => boundary.keeping(model, kept),
+        Ok(boundary) => boundary.keeping(model, kept)?,
         Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
             return Err(e);
         }
@@ -537,7 +537,7 @@ pub fn inside_out_faces_kept(
     kept: &crate::ProbeCache,
 ) -> OgeomResult<Vec<Shape>> {
     let boundary = match probe_boundary(model, solid, tol) {
-        Ok(boundary) => boundary.keeping(model, kept),
+        Ok(boundary) => boundary.keeping(model, kept)?,
         // A question the geometry cannot answer (an open shell, a chart
         // walk off its domain) is no finding; only cancellation and a
         // broken model are errors.

@@ -1486,7 +1486,7 @@ impl SolidBoundary {
     }
 
     /// This boundary, casting its rays through `kept`.
-    pub(crate) fn keeping(mut self, model: &Model, kept: &ProbeCache) -> Self {
+    pub(crate) fn keeping(mut self, model: &Model, kept: &ProbeCache) -> OgeomResult<Self> {
         if let Some(faces) = &kept.0.faces
             && let Some(prepared) = std::sync::Arc::get_mut(&mut self.prepared)
         {
@@ -1500,6 +1500,7 @@ impl SolidBoundary {
             next.reserve(prepared.faces.len());
             let mut surfaces = ogeom_core::FastMap::default();
             for face in &mut prepared.faces {
+                ogeom_core::progress::checkpoint()?;
                 let key = ogeom_topo::SameKey(face.face.clone());
                 let Some(content) = probe_content(model, &face.face, &mut surfaces) else {
                     continue;
@@ -1538,7 +1539,7 @@ impl SolidBoundary {
             *lock() = next;
         }
         self.kept = kept.clone();
-        self
+        Ok(self)
     }
 
     /// Only the boundary that owns the entry may take or return a trim:
@@ -3446,6 +3447,51 @@ mod tests {
         let built = make_box(&mut model, Frame::WORLD, (1.0, 1.0, 1.0), T).unwrap();
         let face = explore_unique(&model, &built.shape, ShapeType::Face).unwrap()[0].clone();
         assert!(classify_in_solid(&model, &face, Point::ORIGIN, fine(), T).is_err());
+    }
+
+    #[test]
+    fn a_probe_redraws_a_resized_face_even_when_its_handles_match() {
+        let kept = ProbeCache::new();
+        let point = Point::new(1.5, 0.5, 0.0);
+        // The first insert assigns the arena's scope. Branch after it so
+        // both boxes reuse the same handles for different trims.
+        let mut base = Model::new();
+        let _ = base.add_point(Point::ORIGIN);
+        let probe = |width| {
+            let mut model = base.clone();
+            let solid = make_box(&mut model, Frame::WORLD, (width, 1.0, 1.0), T)
+                .unwrap()
+                .shape;
+            let face = explore_unique(&model, &solid, ShapeType::Face)
+                .unwrap()
+                .into_iter()
+                .find(|f| {
+                    model
+                        .provenance_of(f)
+                        .and_then(ogeom_core::Provenance::role)
+                        == Some(crate::primitive::roles::FACE_MIN_Z)
+                })
+                .unwrap();
+            let boundary = crate::check::probe_boundary(&model, &solid, T)
+                .unwrap()
+                .keeping(&model, &kept)
+                .unwrap();
+            let id = model.node(&face).unwrap().data().as_face().unwrap().surface;
+            let surface = model.geometry().surface(id).unwrap();
+            let uv = ogeom_geom::project_on_surface(surface, point, 16, T)
+                .unwrap()
+                .parameters;
+            let trim = boundary
+                .probe_trim(&model, &face, surface, fine(), T)
+                .unwrap();
+            let at = trim.holds(&model, uv, T.confusion(), T).unwrap();
+            boundary.keep_probe_trim(trim);
+            (face, at)
+        };
+        let (face, at) = probe(2.0);
+        assert_eq!(at, Containment::In);
+        assert_eq!(probe(1.0), (face.clone(), Containment::Out));
+        assert_eq!(probe(2.0), (face, Containment::In));
     }
 
     #[test]
