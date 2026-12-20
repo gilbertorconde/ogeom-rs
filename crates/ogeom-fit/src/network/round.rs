@@ -210,11 +210,14 @@ impl Fit<'_> {
                 }
             }
         }
-        if self.fans {
+        if self.fans || self.mixed {
             match self.fan_rows(&layout, &loose, &triples) {
                 Some(fan) => rows.extend(fan),
                 None => held = false,
             }
+        }
+        if self.mixed {
+            self.mixed_rows(&layout, &loose, &curve_knots, &mut rows)?;
         }
         let known = self.across_poles(&layout, &loose, known);
         let basis = if known.is_empty() {
@@ -223,9 +226,6 @@ impl Fit<'_> {
             self.basis_known(&layout, &rows, &known)?
         };
         let poles = self.solve(&layout, &locals, &basis)?;
-        if self.fans && held {
-            held = self.fans_regular(&layout, &patch_knots, &poles)?;
-        }
 
         let mut surfaces = Vec::with_capacity(self.patches.len());
         for (p, [ku, kv]) in patch_knots.iter().enumerate() {
@@ -243,6 +243,9 @@ impl Fit<'_> {
                 &grid,
                 self.tol,
             )?);
+        }
+        if (self.fans || self.mixed) && held {
+            held = self.fans_regular(&layout, &patch_knots, &poles, &surfaces)?;
         }
         let geometry: Vec<SurfaceGeometry> = surfaces
             .iter()
