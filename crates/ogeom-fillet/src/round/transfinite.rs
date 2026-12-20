@@ -1021,7 +1021,7 @@ pub(crate) fn corner_patch(
         return knotted_patch(model, sides, &exact, first.along.1, tol);
     }
     if exact.ribbons.len() >= 5 {
-        return sector_patch(model, sides, &exact, None, tol);
+        return sector_patch(model, sides, &exact, None, None, tol);
     }
     // A patch its net cannot follow to the bands' target (a side whose
     // support turns fast along it) is fitted again on finer nets, each
@@ -1092,7 +1092,7 @@ pub(crate) fn split_signed_patch(
             );
         }
     }
-    sector_patch(model, sides, &exact, Some(out), tol)
+    sector_patch(model, sides, &exact, Some(out), None, tol)
 }
 
 /// The patch through a hole of four sides or more, its corners off one
@@ -1132,7 +1132,7 @@ pub(crate) fn corner_patch_through_corners(
         corners.push(ribbon.point(0.0, tol)?);
     }
     exact.through = Some(corners);
-    sector_patch(model, sides, &exact, None, tol)
+    sector_patch(model, sides, &exact, None, None, tol)
 }
 
 /// The parameters of the interpolation points along each direction:
@@ -1536,6 +1536,22 @@ fn faces_out(surface: &BSplineSurface, out: Vector, poles: [Option<Point>; 2]) -
     true
 }
 
+/// The signed opening in coordinates relative to its sharp vertex.
+/// A split on the carrier is topological only: fit one straight ribbon.
+pub(crate) fn signed_patch(
+    model: &mut Model,
+    sides: &[HoleSide],
+    origin: Point,
+    wall: Option<Wall>,
+    tol: Tolerances,
+) -> OgeomResult<CornerPatch> {
+    let exact = Transfinite::opening(sides, true, tol)?;
+    if exact.ribbons.len() != sides.len() + 1 || sides.len() != 4 {
+        ogeom_bail!(Construction, "the signed corner has no single point fan");
+    }
+    sector_patch(model, sides, &exact, None, Some((origin, wall)), tol)
+}
+
 /// The patch of five sides or more: a face on each side's sector, and
 /// what they achieved, measured on the faces: each against its side's
 /// curve and support, and each against its neighbour along the line they
@@ -1545,6 +1561,7 @@ fn sector_patch(
     sides: &[HoleSide],
     exact: &Transfinite,
     projection: Option<Vector>,
+    signed: Option<(Point, Option<Wall>)>,
     tol: Tolerances,
 ) -> OgeomResult<CornerPatch> {
     let n = exact.ribbons.len();
@@ -1600,12 +1617,18 @@ fn sector_patch(
             lift: [spoke(k), spoke((k + 1) % n)],
             tol,
         };
-        let surface = interpolated_at(&sector, &params, tol)?;
+        let mut surface = interpolated_at(&sector, &params, tol)?;
         if projection.is_some_and(|out| !faces_out(&surface, out, sector.poles)) {
             ogeom_bail!(
                 Construction,
                 "the signed corner's sector {k} is not proved free of folds"
             );
+        }
+        if let Some((_, Some(wall))) = signed
+            && exact.ribbons[k].fan.is_none()
+            && exact.ribbons[k].side.pieces.len() > 1
+        {
+            surface = wall.lift(surface, tol)?;
         }
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
@@ -1666,6 +1689,28 @@ fn sector_patch(
             "the fitted signed corner stands {off:.1e} off its ribbons"
         );
     }
+    if let Some((origin, wall)) = signed {
+        for s in &mut surfaces {
+            let g = s.grid();
+            let points = g
+                .points()
+                .iter()
+                .map(|q| origin + q.point().to_vector())
+                .collect();
+            *s = BSplineSurface::new(
+                s.u_knots().clone(),
+                s.v_knots().clone(),
+                &ControlGrid::new(points, g.u_count(), g.v_count())?,
+                tol,
+            )?;
+            if wall.is_some_and(|w| !w.above(s, tol)) {
+                ogeom_bail!(
+                    Construction,
+                    "the signed corner cannot prove material above the underside"
+                );
+            }
+        }
+    }
     let faces = sector_faces(model, sides, exact, &surfaces, gap, tol)?;
     Ok(CornerPatch {
         faces,
@@ -1685,7 +1730,6 @@ fn sector_faces(
     sides: &[HoleSide],
     exact: &Transfinite,
     surfaces: &[BSplineSurface],
-    split_lines: bool,
     gap: f64,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {

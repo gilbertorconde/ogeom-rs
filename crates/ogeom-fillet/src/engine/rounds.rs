@@ -2068,22 +2068,7 @@ pub(super) fn assemble(
         } else {
             crate::round::transfinite::corner_patch(model, &sides, tol)?
         };
-        if !(patch.gap <= fit && patch.angle <= fit) {
-            let beside = if corner.sharp_convex {
-                "a signed corner's patch"
-            } else {
-                "a convex and a concave round beside a concave edge left sharp close on a patch \
-                 that"
-            };
-            ogeom_core::ogeom_bail!(
-                Construction,
-                "{beside} misses the bands' fit target: {:.1e} off its sides, {:.1e} rad off \
-                 their tangent planes",
-                patch.gap,
-                patch.angle
-            );
-        }
-        for face in patch.faces {
+        for face in signed_faces(patch, corner.sharp_convex, fit)? {
             built.push(face);
             origins.push(Err(v));
         }
