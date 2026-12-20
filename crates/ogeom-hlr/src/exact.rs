@@ -940,6 +940,73 @@ struct SilhouetteOn<'s> {
     reach: f64,
 }
 
+/// The walk and the fit solve the same scalar equation in two parameters.
+/// Only the walk needs a dynamically sized system.
+struct SilhouetteSample {
+    residual: f64,
+    derivative: [f64; 2],
+    point: Point,
+    gradient: [Vector; 2],
+}
+
+impl SilhouetteOn<'_> {
+    fn sample(&self, x: &[f64], tol: Tolerances) -> Option<SilhouetteSample> {
+        let jet = match self.surface {
+            SurfaceGeometry::Torus(torus) => torus_jet(torus, x[0], x[1], tol)?,
+            surface => surface.jet_at(x[0], x[1], tol).ok()?,
+        };
+        let (su, sv) = (jet.du, jet.dv);
+        let (suu, suv, svv) = (jet.d2u, jet.duv, jet.d2v);
+        let cross = su.cross(sv);
+        let length = cross.magnitude();
+        if length <= tol.confusion() {
+            return None;
+        }
+        let normal = cross / length;
+        // The unit normal's own derivative: the part of the unnormalized
+        // one's across the normal, over the length. The projection is what
+        // keeps a unit vector unit.
+        let across = |d: Vector| (d - normal * d.dot(normal)) / length;
+        let du = across(suu.cross(sv) + su.cross(suv));
+        let dv = across(suv.cross(sv) + su.cross(svv));
+        Some(SilhouetteSample {
+            residual: normal.dot(self.along),
+            derivative: [du.dot(self.along), dv.dot(self.along)],
+            point: jet.point,
+            gradient: [su, sv],
+        })
+    }
+}
+
+/// Share the two rotations across the point and both orders of derivatives.
+/// Keep the operations in the order of the torus surface's accessors: even
+/// a last-bit change can move the walk or split a different fit span.
+fn torus_jet(
+    surface: &ogeom_geom::TorusSurface,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> Option<ogeom_geom::SurfaceJet> {
+    let (u, v) = surface.normalize_parameters(u, v, tol).ok()?;
+    let torus = surface.torus();
+    let frame = torus.frame();
+    let (x, y, z) = (frame.x().vector(), frame.y().vector(), frame.z().vector());
+    let (sin_u, cos_u) = u.sin_cos();
+    let (sin_v, cos_v) = v.sin_cos();
+    let out = x * cos_u + y * sin_u;
+    let side = x * -sin_u + y * cos_u;
+    let minor = torus.minor_radius();
+    let radius = minor.mul_add(cos_v, torus.major_radius());
+    Some(ogeom_geom::SurfaceJet {
+        point: frame.origin() + out * radius + z * (minor * sin_v),
+        du: side * radius,
+        dv: out * (-minor * sin_v) + z * (minor * cos_v),
+        d2u: out * -radius,
+        duv: side * (-minor * sin_v),
+        d2v: out * (-minor * cos_v) + z * (-minor * sin_v),
+    })
+}
+
 impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
     fn unknowns(&self) -> usize {
         2
@@ -955,7 +1022,8 @@ impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
     }
 
     fn system(&self, x: &[f64], tol: Tolerances) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
-        Some(self.system_at(x, tol)?.0)
+        let sample = self.sample(x, tol)?;
+        Some((vec![sample.residual], vec![sample.derivative.to_vec()]))
     }
 
     fn system_at(
@@ -963,30 +1031,11 @@ impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
         x: &[f64],
         tol: Tolerances,
     ) -> Option<((Vec<f64>, Vec<Vec<f64>>), Point, Vec<Vector>)> {
-        // One jet: the residual, the walker's point and its gradient all
-        // come from the same evaluation.
-        let jet = self.surface.jet_at(x[0], x[1], tol).ok()?;
-        let (su, sv) = (jet.du, jet.dv);
-        let (suu, suv, svv) = (jet.d2u, jet.duv, jet.d2v);
-        let cross = su.cross(sv);
-        let length = cross.magnitude();
-        if length <= tol.confusion() {
-            return None;
-        }
-        let normal = cross / length;
-        // The unit normal's own derivative: the part of the unnormalized
-        // one's across the normal, over the length. The projection is what
-        // keeps a unit vector unit.
-        let across = |d: Vector| (d - normal * d.dot(normal)) / length;
-        let du = across(suu.cross(sv) + su.cross(suv));
-        let dv = across(suv.cross(sv) + su.cross(svv));
+        let sample = self.sample(x, tol)?;
         Some((
-            (
-                vec![normal.dot(self.along)],
-                vec![vec![du.dot(self.along), dv.dot(self.along)]],
-            ),
-            jet.point,
-            vec![su, sv],
+            (vec![sample.residual], vec![sample.derivative.to_vec()]),
+            sample.point,
+            sample.gradient.to_vec(),
         ))
     }
 
@@ -1150,12 +1199,14 @@ fn silhouette_between(
     // Newton on the silhouette condition and the plane across the chord.
     for _ in 0..32 {
         condition.clamp(&mut x);
-        let Some(((residual, jacobian), at, gradient)) = condition.system_at(&x, tol) else {
+        let Some(sample) = condition.sample(&x, tol) else {
             break;
         };
-        let (g, (gu, gv)) = (residual[0], (jacobian[0][0], jacobian[0][1]));
+        let g = sample.residual;
+        let [gu, gv] = sample.derivative;
+        let gradient = sample.gradient;
         let (pu, pv) = (gradient[0].dot(across), gradient[1].dot(across));
-        let h = (target - at).dot(across);
+        let h = (target - sample.point).dot(across);
         let det = gu.mul_add(pv, -(gv * pu));
         if !det.is_normal() {
             break;
@@ -1453,6 +1504,25 @@ mod tests {
                 .unwrap()
                 .curve,
         )
+    }
+
+    #[test]
+    fn torus_silhouette_jet_agrees_with_the_surface_across_both_seams() {
+        let frame = Frame::new(
+            Point::new(-3.0, 7.0, 1.0),
+            Direction::new(Vector::new(1.0, -2.0, 3.0), T).unwrap(),
+            Direction::X,
+            T,
+        )
+        .unwrap();
+        let surface =
+            ogeom_geom::TorusSurface::new(ogeom_math::Torus::new(frame, 8.0, 5.0, T).unwrap());
+        for u in [-0.3, 0.0, 1.2, std::f64::consts::TAU] {
+            for v in [-1.2, 0.0, 2.3, 7.0] {
+                let jet = torus_jet(&surface, u, v, T).unwrap();
+                assert_eq!(jet, surface.jet_at(u, v, T).unwrap());
+            }
+        }
     }
 
     /// A marched silhouette is drawn within the walk's chord of the true
