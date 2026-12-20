@@ -9,7 +9,7 @@
 //! along translated copies of the spine, which the side faces share, and
 //! the section and its copy at the spine's end cap the ends.
 
-use ogeom_core::FastMap;
+use ogeom_core::{Exact, FastMap, Predicates as _, Sign};
 
 use ogeom_algo::{Built, make_edge_between, make_face_on, make_shell, make_solid, make_vertex};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
@@ -240,6 +240,112 @@ fn chart_line(
     .into())
 }
 
+/// Does the tangent ever point through the section in `normal`'s sense?
+/// `c` holds its Bernstein coefficients up to a positive scalar factor.
+/// Only endpoints are witnesses: an interior coefficient can point back
+/// while the entire curve runs forward.
+fn crosses(c: &[Vector], normal: Vector, angular: f64, depth: u32) -> OgeomResult<bool> {
+    let across = |v: Vector| v.dot(normal) > angular * v.magnitude();
+    if across(c[0]) || across(c[c.len() - 1]) {
+        return Ok(true);
+    }
+    if c.iter().all(|v| v.dot(normal) <= 0.0) || c.iter().all(|&v| v == c[0]) {
+        return Ok(false);
+    }
+    // A cubic can stop at a non-dyadic parameter without reversing.
+    // Its projected quadratic is [1-t, t] M [1-t, t]ᵀ. A negative
+    // semidefinite M rules out a crossing even at a double root, where
+    // halving alone never separates the control polygon from zero.
+    if let [first, middle, last] = c {
+        let (a, b, d) = (first.dot(normal), middle.dot(normal), last.dot(normal));
+        if a <= 0.0 && d <= 0.0 && Exact::orient2d([0.0, 0.0], [a, b], [b, d]) != Sign::Negative {
+            return Ok(false);
+        }
+    }
+    // For any unit e, v.e <= |v|. A linear bound on all coefficients
+    // holds throughout their convex hull, including a grazing endpoint.
+    let v = c[0];
+    let length = v.magnitude();
+    if length > 0.0 {
+        let e = v / length;
+        if c.iter().all(|v| v.dot(normal) <= angular * v.dot(e)) {
+            return Ok(false);
+        }
+    }
+    // Stop at the resolution of a unit span. An inconclusive bound is
+    // not evidence that the spine stays on one side.
+    if depth == f64::MANTISSA_DIGITS {
+        ogeom_bail!(
+            NotDone,
+            "cannot resolve a fixed spine's crossing of the section plane"
+        );
+    }
+    let (left, right) = crate::bernstein::split(c, 0.5);
+    Ok(crosses(&left, normal, angular, depth + 1)? || crosses(&right, normal, angular, depth + 1)?)
+}
+
+/// Which way the leg crosses the section in increasing parameter order.
+fn crossing_along(spine: &BSplineCurve, normal: Vector, tol: Tolerances) -> OgeomResult<bool> {
+    let mut ahead = false;
+    let mut behind = false;
+    let mut record = |tangent: &[Vector]| -> OgeomResult<()> {
+        ahead = ahead || crosses(tangent, normal, tol.angular(), 0)?;
+        behind = behind || crosses(tangent, -normal, tol.angular(), 0)?;
+        if ahead && behind {
+            ogeom_bail!(
+                Construction,
+                "the spine crosses the section's plane one way and back the \
+                 other; the fixed section would sweep through itself"
+            );
+        }
+        Ok(())
+    };
+    if spine.knots().degree() == 1 {
+        // Even with unequal weights each span is a straight segment.
+        for pair in spine.control_points().windows(2) {
+            record(&[pair[1].point() - pair[0].point()])?;
+        }
+    } else {
+        for (_, poles) in
+            ogeom_math::bspline::to_bezier_segments(spine.knots(), spine.control_points(), tol)?
+        {
+            // Weights in geometric progression only change the parameter
+            // to rt/(1-t+rt), r their common ratio. Keep the lower degree
+            // tangent and its multiple roots rather than expanding it.
+            let polynomial = !spine.is_rational()
+                || poles.windows(3).all(|p| {
+                    Exact::are_collinear(
+                        [0.0, 0.0],
+                        [p[0].weight, p[1].weight],
+                        [p[1].weight, p[2].weight],
+                    )
+                });
+            let tangent: Vec<Vector> = if !polynomial {
+                // Let L and R be the homogeneous curves dropping the last
+                // and first pole. The quotient rule for (1-t)L + tR gives
+                // degree times (R.xyz L.w - L.xyz R.w) / weight².
+                crate::bernstein::product(&poles[..poles.len() - 1], &poles[1..], |l, r| {
+                    (r.point() - l.point()) * (l.weight * r.weight)
+                })
+            } else {
+                poles
+                    .windows(2)
+                    .map(|p| p[1].point() - p[0].point())
+                    .collect()
+            };
+            record(&tangent)?;
+        }
+    }
+    if !ahead && !behind {
+        ogeom_bail!(
+            Construction,
+            "the spine runs in the section's plane; a fixed section carried \
+             along it sweeps no volume"
+        );
+    }
+    Ok(ahead)
+}
+
 /// One spine edge's solid: the section's sides swept along it, capped by
 /// the section where the edge starts and where it ends.
 fn leg_solid(
@@ -256,34 +362,8 @@ fn leg_solid(
         spine.point_at(v_start, tol)? - origin,
         spine.point_at(v_end, tol)? - origin,
     );
-    // Which way the leg carries the section through its plane: one way
-    // throughout, or the section sweeps through itself. Where the spine
-    // runs in the plane (its tangent square to the normal) it carries the
-    // section along itself, which bounds nothing either way.
-    let heading = if v_end >= v_start { 1.0 } else { -1.0 };
-    let (mut ahead, mut behind) = (0.0_f64, 0.0_f64);
-    for k in 0..=32 {
-        let v = spine_range.0 + (spine_range.1 - spine_range.0) * f64::from(k) / 32.0;
-        let d = spine.derivatives_at(v, 1, tol)?[1] * heading;
-        let across = d.dot(normal) / d.magnitude().max(f64::MIN_POSITIVE);
-        ahead = ahead.max(across);
-        behind = behind.max(-across);
-    }
-    if ahead > tol.angular() && behind > tol.angular() {
-        ogeom_bail!(
-            Construction,
-            "the spine crosses the section's plane one way and back the \
-             other; the fixed section would sweep through itself"
-        );
-    }
-    if ahead <= tol.angular() && behind <= tol.angular() {
-        ogeom_bail!(
-            Construction,
-            "the spine runs in the section's plane; a fixed section carried \
-             along it sweeps no volume"
-        );
-    }
-    let forward = ahead > behind;
+    let crosses_along = crossing_along(spine, normal, tol)?;
+    let forward = (v_end > v_start) == crosses_along;
 
     // The section's vertices at both ends, and the rail each runs along.
     struct Rail {
@@ -428,7 +508,6 @@ fn leg_solid(
             // spine's; it points out of the solid where the section's walk
             // and the spine's crossing of the plane agree.
             let walks_along = edge.occurrence.orientation() != Orientation::Reversed;
-            let crosses_along = (heading > 0.0) == forward;
             faces.push(if walks_along == crosses_along {
                 side
             } else {
