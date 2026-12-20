@@ -2491,27 +2491,23 @@ pub(crate) fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
     p.distance(a + d * t)
 }
 
-/// The distance from a 2D point to a 2D segment.
-fn segment_distance_2d(p: Point2, a: Point2, b: Point2) -> f64 {
+/// The projection uses `a + (b - a) * t` with `t` clamped to [0, 1].
+/// Rounding is monotone, so its coordinates lie between `a` and the
+/// reconstructed endpoint, which can differ from `b` after cancellation.
+fn segment_meets_band(a: Point2, b: Point2, reach: f64, limit: f64) -> bool {
     let d = b - a;
+    let outside =
+        |x: f64, dx: f64| (x > limit && x + dx > limit) || (x < -limit && x + dx < -limit);
+    if outside(a.x, d.x) || outside(a.y, d.y) {
+        return false;
+    }
+    let origin = Point2::new(0.0, 0.0);
     let squared = d.dot(d);
     if squared <= f64::MIN_POSITIVE {
-        return p.distance(a);
+        return origin.distance(a) <= reach;
     }
-    let t = ((p - a).dot(d) / squared).clamp(0.0, 1.0);
-    p.distance(a + d * t)
-}
-
-/// The first step of [`fold_toward_rings`]: `at` carried a period at a
-/// time along each periodic parameter toward the rings' extent, from
-/// `low` to `high`.
-fn fold_into_extent(
-    surface: &ogeom_geom::SurfaceGeometry,
-    at: Point2,
-    low: Point2,
-    high: Point2,
-) -> Point2 {
-    Periods::of(surface).fold(at, low, high)
+    let t = ((origin - a).dot(d) / squared).clamp(0.0, 1.0);
+    origin.distance(a + d * t) <= reach
 }
 
 /// What repeats in a surface's chart: the canonical surfaces' angles, a
@@ -2532,7 +2528,7 @@ impl Periods {
         }
     }
 
-    /// [`fold_into_extent`] on a surface with these periods.
+    /// Carry each periodic coordinate toward the trim's chart extent.
     fn fold(self, mut at: Point2, low: Point2, high: Point2) -> Point2 {
         let fold = |x: f64, lo: f64, hi: f64, period: f64| -> f64 {
             let mut x = x;
@@ -2575,7 +2571,10 @@ pub(crate) fn fold_toward_rings(
     rings: &[Vec<Point2>],
     at: Point2,
 ) -> Point2 {
-    use ogeom_geom::Surface as _;
+    let periods = Periods::of(surface);
+    if periods.u.is_none() && periods.v.is_none() {
+        return at;
+    }
     let (mut low, mut high) = (
         Point2::new(f64::INFINITY, f64::INFINITY),
         Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
@@ -2584,10 +2583,7 @@ pub(crate) fn fold_toward_rings(
         low = Point2::new(low.x.min(q.x), low.y.min(q.y));
         high = Point2::new(high.x.max(q.x), high.y.max(q.y));
     }
-    let at = fold_into_extent(surface, at, low, high);
-    let ((ua, ub), (va, vb)) = surface.domain();
-    let u_period = (surface.is_periodic_u() && ub > ua).then_some(ub - ua);
-    let v_period = (surface.is_periodic_v() && vb > va).then_some(vb - va);
+    let at = periods.fold(at, low, high);
     // The window alone cannot say which side of a seam a point is on when
     // the seam runs diagonally round (a band opened along the widest gap
     // its mesh left): both a point and its copy a period over lie within
@@ -2619,14 +2615,14 @@ pub(crate) fn fold_toward_rings(
             all
         };
         let mut shifts: Vec<(f64, f64)> = Vec::new();
-        if let Some(p) = u_period {
+        if let Some(p) = periods.u {
             shifts.extend(
                 turns(at.x, low.x, high.x, p)
                     .into_iter()
                     .map(|k| (k * p, 0.0)),
             );
         }
-        if let Some(p) = v_period {
+        if let Some(p) = periods.v {
             shifts.extend(
                 turns(at.y, low.y, high.y, p)
                     .into_iter()
@@ -2658,7 +2654,9 @@ fn place_on_rings(
     tol: Tolerances,
 ) -> Point2 {
     let folded = fold_toward_rings(surface, rings, at);
-    if inside_boundary(rings, folded) {
+    if !matches!(surface, ogeom_geom::SurfaceGeometry::Revolution(_))
+        || inside_boundary(rings, folded)
+    {
         return folded;
     }
     revolution_twin(surface, at, tol)
@@ -2732,11 +2730,21 @@ impl ChartBand {
             return true;
         }
         let scaled = |q: Point2| Point2::new((q.x - p.x) * self.su, (q.y - p.y) * self.sv);
-        let origin = Point2::new(0.0, 0.0);
-        (0..ring.len()).any(|i| {
-            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-            segment_distance_2d(origin, scaled(a), scaled(b)) <= self.reach
-        })
+        // Reject only beyond twice the reach, where squaring a coordinate
+        // cannot underflow or round the distance back into the band.
+        let limit = (2.0 * self.reach).max(f64::MIN_POSITIVE.sqrt());
+        let Some(&first) = ring.first() else {
+            return false;
+        };
+        let mut a = scaled(first);
+        for &q in ring[1..].iter().chain([&first]) {
+            let b = scaled(q);
+            if segment_meets_band(a, b, self.reach, limit) {
+                return true;
+            }
+            a = b;
+        }
+        false
     }
 
     /// Whether any of the rings passes within the band about `p`.
@@ -2961,6 +2969,30 @@ fn segment_meets(bound: &Aabb, a: Point, b: Point) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_closing_segment_counts_at_the_scaled_band_limit() {
+        let ring = [
+            Point2::new(1.0, -4.0),
+            Point2::new(8.0, 0.0),
+            Point2::new(1.0, 4.0),
+        ];
+        let band = ChartBand {
+            reach: 0.5,
+            su: 0.5,
+            sv: 2.0,
+        };
+        // Only the last-to-first segment comes within half a unit.
+        let origin = Point2::new(0.0, 0.0);
+        assert!(band.meets_ring(&ring, origin));
+        assert!(
+            !ChartBand {
+                reach: 0.5_f64.next_down(),
+                ..band
+            }
+            .meets_ring(&ring, origin)
+        );
+    }
 
     /// The tree's candidates hold every face whose bound a segment or a
     /// point meets, in the faces' order: on boxes of every size scattered
@@ -3689,8 +3721,7 @@ mod tests {
                         let fast = trim.holds_in_space(&model, at, reach, T).unwrap();
                         let slow = full.holds_in_space(&model, at, reach, T).unwrap();
                         assert_eq!(fast, slow, "{at:?} reach {reach} in space");
-                        let folded =
-                            fold_into_extent(trim.surface, Point2::new(at.0, at.1), lo, hi);
+                        let folded = trim.periods.fold(Point2::new(at.0, at.1), lo, hi);
                         let band =
                             parametric_band(trim.surface, at, reach + trim.deflection.chord, T);
                         quick += usize::from(window.clearly_inside(folded, band));
