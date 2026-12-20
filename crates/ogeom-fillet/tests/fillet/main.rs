@@ -108,6 +108,7 @@ mod seam_edges;
 mod setback;
 mod shaved_corner_rim;
 mod signed_corner_beside_bevel;
+mod signed_trim;
 mod sphere_corner_arcs;
 mod swallowtail;
 mod switch_over;

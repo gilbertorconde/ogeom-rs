@@ -1999,22 +1999,7 @@ pub(super) fn assemble(
             });
         }
         let patch = crate::round::transfinite::corner_patch(model, &sides, tol)?;
-        if !(patch.gap <= fit && patch.angle <= fit) {
-            let beside = if corner.sharp_convex {
-                "a signed corner's patch"
-            } else {
-                "a convex and a concave round beside a concave edge left sharp close on a patch \
-                 that"
-            };
-            ogeom_core::ogeom_bail!(
-                Construction,
-                "{beside} misses the bands' fit target: {:.1e} off its sides, {:.1e} rad off \
-                 their tangent planes",
-                patch.gap,
-                patch.angle
-            );
-        }
-        for face in patch.faces {
+        for face in signed_faces(patch, corner.sharp_convex, fit)? {
             built.push(face);
             origins.push(Err(v));
         }
@@ -2296,6 +2281,29 @@ pub(super) fn within_face(planar: &Planar, fi: usize, p: Point, reach: f64) -> b
             .iter()
             .all(|hole| wound(hole).is_none_or(|inside| !inside)),
     }
+}
+
+pub(super) fn signed_faces(
+    patch: crate::round::transfinite::CornerPatch,
+    sharp_convex: bool,
+    fit: f64,
+) -> OgeomResult<Vec<Shape>> {
+    if !(patch.gap <= fit && patch.angle <= fit) {
+        let beside = if sharp_convex {
+            "a signed corner's patch"
+        } else {
+            "a convex and a concave round beside a concave edge left sharp close on a patch \
+             that"
+        };
+        ogeom_core::ogeom_bail!(
+            Construction,
+            "{beside} misses the bands' fit target: {:.1e} off its sides, {:.1e} rad off \
+             their tangent planes",
+            patch.gap,
+            patch.angle
+        );
+    }
+    Ok(patch.faces)
 }
 
 /// The corner patch `face` held within the convex `region` (every one of
