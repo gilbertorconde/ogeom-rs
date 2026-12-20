@@ -540,17 +540,81 @@ fn the_signed_corner_s_patch_is_proved_within_what_the_solid_holds_as_a_fine_mes
     }
 }
 
-/// A block 6 x 6 x 10 standing on a plate 20 x 20 x 5, its corner at
-/// (13, 13, 5).
-fn block_on_plate(m: &mut Model) -> Shape {
+/// A block with a 6 x 6 footprint on a 20 x 20 x 5 plate, corner at (13, 13, 5).
+fn block_on_plate(m: &mut Model, height: f64) -> Shape {
     let plate = ogeom_algo::make_box(m, Frame::WORLD, (20.0, 20.0, 5.0), T)
         .unwrap()
         .shape;
     let at = Frame::new(Point::new(7.0, 7.0, 5.0), Direction::Z, Direction::X, T).unwrap();
-    let block = ogeom_algo::make_box(m, at, (6.0, 6.0, 10.0), T)
+    let block = ogeom_algo::make_box(m, at, (6.0, 6.0, height), T)
         .unwrap()
         .shape;
     ogeom_bool::fuse(m, &plate, &block, T).unwrap().shape
+}
+
+#[test]
+fn a_short_contact_between_a_signed_corner_and_a_flush_end_stays_on_the_wall() {
+    // Distinct at modelling tolerance, but inside the sliver merge radius.
+    let gap = 10.0 * T.confusion();
+    let mut m = Model::new();
+    let body = block_on_plate(&mut m, 1.0 + gap);
+    let vertical = edge_near(&m, &body, Point::new(13.0, 13.0, 5.5));
+    let foot = edge_near(&m, &body, Point::new(10.0, 13.0, 5.0));
+    let far = edge_near(&m, &body, Point::new(7.0, 13.0, 5.5));
+    let built = ogeom_fillet::BlendRequest::new()
+        .round([vertical, foot], 1.0)
+        .build(&mut m, &body, T)
+        .unwrap();
+    let rounded = &built.shape;
+    assert!(ogeom_algo::check(&m, rounded, T).unwrap().is_valid());
+    // The foot reaches z=6. The upright's unit quarter-circle touches
+    // the y=13 wall at x=12, all the way up to the top plane.
+    let edges = explore_unique(&m, rounded, ShapeType::Edge).unwrap();
+    let contact = |x| {
+        let start = Point::new(x, 13.0, 6.0);
+        let end = Point::new(x, 13.0, 6.0 + gap);
+        edges
+            .iter()
+            .find(|e| {
+                let Some((ogeom_geom::Curve::Line(curve), (lo, hi))) =
+                    ogeom_algo::placed_edge_curve(&m, e, T).unwrap()
+                else {
+                    return false;
+                };
+                let p = curve.point_at(lo, T).unwrap();
+                let q = curve.point_at(hi, T).unwrap();
+                // Both ends are exact plane contacts, not fitted points.
+                (p.distance(start) + q.distance(end)).min(p.distance(end) + q.distance(start))
+                    <= T.confusion()
+            })
+            .unwrap()
+    };
+    let rail = contact(12.0);
+    let opposite = contact(7.0);
+    let uses = explore_unique(&m, rounded, ShapeType::Face).unwrap();
+    let mut wall = false;
+    let mut cylinder = false;
+    for face in uses {
+        let boundary = explore_unique(&m, &face, ShapeType::Edge).unwrap();
+        if boundary.iter().any(|e| e.is_same(rail)) {
+            let id = m.node(&face).unwrap().data().as_face().unwrap().surface;
+            match m.geometry().surface(id).unwrap() {
+                ogeom_geom::SurfaceGeometry::Plane(_) => {
+                    wall = boundary.iter().any(|e| e.is_same(opposite))
+                }
+                ogeom_geom::SurfaceGeometry::Cylinder(_) => cylinder = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(wall && cylinder);
+    assert!(
+        built
+            .history
+            .trace(&far)
+            .iter()
+            .any(|im| im.is_same(opposite))
+    );
 }
 
 /// The block's vertical edge at (13, 13) rounded `rv` (convex) and its
@@ -572,7 +636,7 @@ fn a_convex_and_a_concave_round_beside_a_concave_edge_left_sharp_close_one_corne
         let mut first: Option<(Vec<[u64; 3]>, u64)> = None;
         for flip in [false, true] {
             let mut m = Model::new();
-            let s = block_on_plate(&mut m);
+            let s = block_on_plate(&mut m, 10.0);
             let before = volume(&m, &s);
             let vertical = edge_near(&m, &s, Point::new(13.0, 13.0, 10.0));
             let foot = edge_near(&m, &s, Point::new(10.0, 13.0, 5.0));
