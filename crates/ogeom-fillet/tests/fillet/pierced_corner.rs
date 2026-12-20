@@ -65,12 +65,17 @@ fn built(m: &Model, solid: &Shape, edge: &Shape, r: f64) -> bool {
         .is_ok_and(|b| ogeom_algo::check(&m, &b.shape, T).unwrap().is_valid())
 }
 
-/// The seam's ball rides past the side of the pierced face near the seam's
-/// far end, so its contact on that face runs off it there: cut off. Each
-/// round alone is built; together they meet at the piercing vertex, and
-/// the request is refused there by name.
+/// The seam's contact runs off the pierced face at station 2.990870,
+/// short of the square end at 3.154445. The other end shares a signed
+/// corner with the convex round.
 #[test]
-fn a_cut_off_seam_meeting_a_convex_round_is_refused_by_name() {
+fn a_cut_off_seam_meeting_a_convex_round_ends_square() {
+    check_square_end(Vector::ZERO);
+    check_square_end(Vector::new(20.0, -32.0, 6.0));
+}
+
+fn check_square_end(shift: Vector) {
+    let moved = |[x, y, z]: [f64; 3]| [x + shift.x, y + shift.y, z + shift.z];
     let mut m = Model::new();
     let solid = fused(
         &mut m,
@@ -119,42 +124,297 @@ fn a_cut_off_seam_meeting_a_convex_round_is_refused_by_name() {
                     -0.608_403_412_174_573,
                 ],
             ),
-        ],
+        ]
+        .map(|(size, at, z, x)| (size, moved(at), z, x)),
     );
     let r = 0.270_251_577_691_301_3;
     let (convex, a) = edge_at(
         &m,
         &solid,
-        [
+        moved([
             -2.446_919_830_072_775_2,
             4.459_205_355_267_848,
             -2.037_019_704_188_529,
-        ],
+        ]),
     );
     let (seam, b) = edge_at(
         &m,
         &solid,
-        [
+        moved([
             -1.191_853_846_530_219_3,
             2.895_275_452_176_504_5,
             -2.348_203_195_334_715_8,
-        ],
+        ]),
     );
     let v = a
         .into_iter()
         .find(|p| b.iter().any(|q| q.distance(*p) < 1e-9))
         .expect("the two edges meet at the piercing vertex");
     assert!(built(&m, &solid, &convex, r) && built(&m, &solid, &seam, r));
-    let why = refused(&m, &solid, &[&convex, &seam], r);
-    // The seam asked twice is the same request.
-    assert_eq!(refused(&m, &solid, &[&convex, &seam, &seam], r), why);
-    let at = format!("({:.6}, {:.6}, {:.6})", v.x, v.y, v.z);
-    assert!(
-        why.contains(&format!(
-            "a convex and a concave round of the request meet at {at} beside an edge left sharp"
-        )) && why.contains("contact runs off a face across one of its sides, cut off"),
-        "{why}"
+    let far = b
+        .into_iter()
+        .find(|p| p.distance(v) > T.confusion())
+        .unwrap();
+    let axis = (far - v).normalized(T).unwrap();
+    let vertex = explore_unique(&m, &seam, ShapeType::Vertex)
+        .unwrap()
+        .into_iter()
+        .find(|w| {
+            m.node(w)
+                .unwrap()
+                .data()
+                .as_vertex()
+                .unwrap()
+                .point
+                .distance(v)
+                < T.confusion()
+        })
+        .unwrap();
+    let sharp = ogeom_topo::ancestors_of(&m, &solid, &vertex, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .find(|e| !e.is_same(&convex) && !e.is_same(&seam))
+        .unwrap();
+    let [p, q] = segment(&m, &sharp);
+    let along = if p.distance(v) < T.confusion() {
+        q - p
+    } else {
+        p - q
+    }
+    .normalized(T)
+    .unwrap();
+    let convex_axis = (a[1] - a[0]).normalized(T).unwrap();
+    // The convex edge is square. Its foot on the sharp line is a radius
+    // from the edge, measured perpendicular to the convex axis.
+    let foot = v + along * (r / along.cross(convex_axis).magnitude());
+    let original = explore_unique(&m, &solid, ShapeType::Face).unwrap();
+    let supports = ogeom_topo::ancestors_of(&m, &solid, &seam, ShapeType::Face).unwrap();
+    let on_convex = ogeom_topo::ancestors_of(&m, &solid, &convex, ShapeType::Face).unwrap();
+    let normal = |shared: bool| {
+        let face = supports
+            .iter()
+            .find(|f| on_convex.iter().any(|g| g.is_same(f)) == shared)
+            .unwrap();
+        ogeom_algo::face_normal(&m, face, T).unwrap().1
+    };
+    let (shared, carrier) = (normal(true), normal(false));
+    let other = on_convex
+        .iter()
+        .find(|f| !supports.iter().any(|g| g.is_same(f)))
+        .unwrap();
+    let out = shared + carrier + ogeom_algo::face_normal(&m, other, T).unwrap().1;
+    let centre = (shared + carrier) * (r / (1.0 + shared.dot(carrier)));
+    let contact = centre - carrier * r;
+    // Beyond the side wall the square end still holds the full spandrel.
+    // At 60% of the foot, 0.025 mm short of the end, the gap between
+    // carrier and circle exceeds 0.005 mm. Neither box reaches here.
+    let under = far + contact * 0.6 - axis * 0.025;
+    let inside = under + carrier * 0.005;
+    use ogeom_algo::Containment::{In, Out};
+    assert_eq!(
+        ogeom_algo::classify_in_solid_exact(&m, &solid, inside, T).unwrap(),
+        Out
     );
+    let mut first = None;
+    for edges in [
+        vec![&convex, &seam],
+        vec![&seam, &convex],
+        vec![&convex, &seam, &seam],
+    ] {
+        let mut m = m.clone();
+        let made = BlendRequest::new()
+            .round(edges.into_iter().cloned(), r)
+            .build(&mut m, &solid, T)
+            .unwrap();
+        let result = &made.shape;
+        let check = ogeom_algo::check(&m, result, T).unwrap();
+        assert!(check.is_valid(), "{:?}", check.problems);
+        for (point, expected) in [
+            (inside, In),
+            (inside + axis * 0.05, Out),
+            (under - carrier * 0.005, Out),
+        ] {
+            assert_eq!(
+                ogeom_algo::classify_in_solid_exact(&m, result, point, T).unwrap(),
+                expected
+            );
+        }
+        let volume =
+            ogeom_algo::volume_properties(&m, result, ogeom_mesh::Deflection::default(), T)
+                .unwrap()
+                .mass;
+        eprintln!("signed corner volume {volume:.12} mm³");
+        // Independent divergence integral: intersect the boxes by plane
+        // triples, subtract/add the two circular spandrel prisms, then
+        // integrate the skew ends and pentagonal transfinite patch about
+        // the piercing vertex. Allow 1 ppm for fitting and integration.
+        let expected = 152.372_657_119_386;
+        assert!((volume - expected).abs() < 1e-6 * expected, "{volume:.12}");
+        assert_eq!(*first.get_or_insert(volume.to_bits()), volume.to_bits());
+        let faces = explore_unique(&m, result, ShapeType::Face).unwrap();
+        let surface = |f: &Shape| {
+            let data = m.node(f).unwrap().data().as_face().unwrap();
+            m.geometry().surface(data.surface).unwrap()
+        };
+        let generated = |from: &Shape, f: &Shape| {
+            let mut images = made.history.generated(from).iter().filter(|g| g.is_same(f));
+            let found = images.next().is_some();
+            assert!(images.next().is_none(), "repeated image of {from:?}");
+            found
+        };
+        for f in &faces {
+            match surface(f) {
+                SurfaceGeometry::Cylinder(c) => {
+                    assert!((c.cylinder().radius() - r).abs() < T.confusion());
+                    assert!(generated(&convex, f) ^ generated(&seam, f));
+                }
+                SurfaceGeometry::BSpline(_) => assert!(generated(&vertex, f)),
+                SurfaceGeometry::Plane(_) => {
+                    let inherited = original
+                        .iter()
+                        .any(|source| made.history.trace(source).iter().any(|g| g.is_same(f)));
+                    assert_ne!(
+                        inherited,
+                        generated(&seam, f),
+                        "cap or flap ancestry: {f:?}"
+                    );
+                }
+                _ => panic!("unexpected blend face {f:?}"),
+            }
+        }
+        let mut square = false;
+        for edge in [&convex, &seam] {
+            let supports = ogeom_topo::ancestors_of(&m, &solid, edge, ShapeType::Face).unwrap();
+            let mut touched = [false; 2];
+            for band in faces.iter().filter(|f| {
+                generated(edge, f) && matches!(surface(f), SurfaceGeometry::Cylinder(_))
+            }) {
+                for c in ogeom_fillet::analyse_blend(&m, result, band, 17, T).unwrap() {
+                    if let Some(i) = supports.iter().position(|s| {
+                        made.history
+                            .trace(s)
+                            .iter()
+                            .any(|f| f.is_same(&c.neighbour))
+                    }) {
+                        // Analytic cylinder/plane joins to modelling precision.
+                        assert!(c.tangency_error < 1e-7 && c.gap < T.confusion(), "{c:?}");
+                        touched[i] = true;
+                    }
+                    if edge.is_same(&seam)
+                        && matches!(surface(&c.neighbour), SurfaceGeometry::Plane(_))
+                    {
+                        let (at, normal) = ogeom_algo::face_normal(&m, &c.neighbour, T).unwrap();
+                        if (normal - axis).magnitude() < T.angular() {
+                            assert!((at - far).dot(axis).abs() < T.confusion());
+                            let phi = shared.dot(carrier).acos();
+                            let section = r * r * ((phi / 2.0).tan() - phi / 2.0);
+                            let area = ogeom_algo::surface_properties(
+                                &m,
+                                &c.neighbour,
+                                Default::default(),
+                                T,
+                            )
+                            .unwrap()
+                            .mass;
+                            // One modelling confusion over the section's radius.
+                            assert!((area - section).abs() < r * T.confusion());
+                            square = true;
+                        }
+                    }
+                }
+            }
+            assert_eq!(touched, [true; 2]);
+        }
+        assert!(square, "no cap normal to the seam at its endpoint");
+        let mut joins = [false; 2];
+        let mut crease = false;
+        for patch in faces.iter().filter(|f| generated(&vertex, f)) {
+            let SurfaceGeometry::BSpline(sector) = surface(patch) else {
+                panic!("expected a fitted sector");
+            };
+            // Near the sharp vertex a reversed normal can hide in a layer
+            // thinner than confusion, even with a closed mesh and G1 joins.
+            for i in 1..=4 {
+                let d = 10.0_f64.powi(-i - 1);
+                for u in [d, 1.0 - d] {
+                    for t in [d / 4.0, d, 4.0 * d] {
+                        let (du, dv) = sector.d1_at(u, t, T).unwrap();
+                        assert!(du.cross(dv).dot(out) > 0.0, "turned back at ({u}, {t})");
+                    }
+                }
+            }
+            for c in ogeom_fillet::analyse_blend(&m, result, patch, 17, T).unwrap() {
+                if generated(&vertex, &c.neighbour) {
+                    // Each shared spoke must meet the bands' G1 target.
+                    assert!(c.tangency_error < 2e-4 && c.gap < 2e-4, "{c:?}");
+                }
+                for (i, edge) in [&convex, &seam].iter().enumerate() {
+                    if generated(edge, &c.neighbour) {
+                        // Same G1 fit budget as the other signed corners.
+                        assert!(c.tangency_error < 1e-3 && c.gap < 1e-3, "{c:?}");
+                        joins[i] = true;
+                    }
+                }
+                if matches!(surface(&c.neighbour), SurfaceGeometry::Plane(_))
+                    && c.tangency_error > 1e-3
+                {
+                    let ends = segment(&m, &c.edge);
+                    crease |= ends.iter().any(|x| x.distance(v) < T.confusion())
+                        && ends.iter().any(|x| x.distance(foot) < T.confusion());
+                }
+            }
+        }
+        assert!(crease && joins == [true; 2]);
+        // Only the three supports and the convex round's flush end are trimmed.
+        for f in &original {
+            let vertices = explore_unique(&m, f, ShapeType::Vertex).unwrap();
+            if vertices.iter().any(|w| {
+                let pt = m.node(w).unwrap().data().as_vertex().unwrap().point;
+                a.iter().any(|end| end.distance(pt) < T.confusion())
+            }) {
+                continue;
+            }
+            let [image] = made.history.trace(f) else {
+                panic!("missing face {f:?}")
+            };
+            let kept = faces.iter().find(|g| g.is_same(image)).unwrap();
+            assert!(matches!(surface(kept), SurfaceGeometry::Plane(_)));
+            let (at, n) = ogeom_algo::face_normal(&m, f, T).unwrap();
+            let (bt, b) = ogeom_algo::face_normal(&m, kept, T).unwrap();
+            assert!((n - b).magnitude() < T.angular() && (bt - at).dot(n).abs() < T.confusion());
+            same_boundary(&m, f, kept);
+        }
+    }
+}
+
+fn segment(m: &Model, edge: &Shape) -> [Point; 2] {
+    let (c, (lo, hi)) = ogeom_algo::placed_edge_curve(m, edge, T).unwrap().unwrap();
+    assert!(matches!(c, Curve::Line(_)));
+    [lo, hi].map(|s| c.point_at(s, T).unwrap())
+}
+
+/// The wall the contact crosses can acquire extra vertices but no new outline.
+fn same_boundary(m: &Model, before: &Shape, after: &Shape) {
+    let edges = |f| explore_unique(m, f, ShapeType::Edge).unwrap();
+    let mut pieces = edges(after);
+    for edge in edges(before) {
+        let [p, q] = segment(m, &edge);
+        let axis = (q - p).normalized(T).unwrap();
+        let mut length = 0.0;
+        pieces.retain(|e| {
+            let [a, b] = segment(m, e);
+            let on = [a, b].iter().all(|x| {
+                let s = (*x - p).dot(axis).clamp(0.0, p.distance(q));
+                (p + axis * s).distance(*x) < T.confusion()
+            });
+            if on {
+                length += a.distance(b);
+            }
+            !on
+        });
+        assert!((length - p.distance(q)).abs() < T.confusion());
+    }
+    assert!(pieces.is_empty());
 }
 
 /// The two rails on the triangular support cross beyond the common cap.

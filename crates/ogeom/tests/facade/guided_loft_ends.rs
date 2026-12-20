@@ -10,15 +10,17 @@ use ogeom::boolean::cut;
 use ogeom::core::Tolerances;
 use ogeom::geom::{
     BSplineCurve, BSplineSurface, CircleCurve, Curve, Curve3d as _, PlaneSurface, Surface as _,
-    SurfaceGeometry, project_on_surface,
+    SurfaceGeometry, Transformable as _, project_on_surface,
 };
-use ogeom::math::{Circle, Direction, Frame, KnotVector, Plane, Point, Vector, Weighted};
+use ogeom::math::{
+    Circle, Direction, Frame, KnotVector, Plane, Point, Transform, Vector, Weighted,
+};
 use ogeom::mesh::Deflection;
 use ogeom::offset::{
     LoftContact, LoftEnd, make_guided_loft_solid_with_contacts,
     make_guided_loft_surface_with_contacts,
 };
-use ogeom::topo::{Model, NodeData, Shape, ShapeType, explore_unique};
+use ogeom::topo::{Location, Model, NodeData, Shape, ShapeType, explore_unique};
 
 const T: Tolerances = Tolerances::millimetres();
 const PI: f64 = core::f64::consts::PI;
@@ -1498,6 +1500,73 @@ fn rational_guides_curving_within_a_cylinders_or_cones_tangent_plane_hold_its_cu
         let (skin, curves) = off_rim(funnel, 2.0, 3.0, guides, curvature).unwrap();
         let worst = holds_ruled(&skin, false, 1.0, conical, ruling);
         assert!(worst <= 1e-9, "{weights:?}: the funnel curves {worst:.3e}");
+        followed(&[skin], &curves);
+    }
+}
+
+#[test]
+fn placed_circles_hold_curvature_through_rational_guides_at_either_end() {
+    // Turn the axis onto x and place the face, sections and guides on it.
+    // The sleeve leaves the cylinder; the funnel runs back to the cone.
+    let frame = Frame::new(Point::new(16.0, -8.0, 4.0), Direction::X, Direction::Y, T).unwrap();
+    // Scaling shortens the support's seam parameter but not the rim's angle.
+    for (cone, scale) in [(false, 1.0), (true, 1.0), (false, 0.5), (true, 0.5)] {
+        let motion =
+            Transform::from_frame(&frame) * Transform::scaling(Point::ORIGIN, scale, T).unwrap();
+        let mut model = Model::new();
+        let place = Location::of(model.add_datum(motion));
+        let (face, profile) = if cone {
+            (funnel(&mut model), FUNNEL)
+        } else {
+            (side(&mut model), SLEEVE)
+        };
+        let contact = curvature(&face.moved(&place));
+        let mut sections =
+            [profile[0], profile[3]].map(|p| circle(&mut model, p.x, p.z).moved(&place));
+        let (start, end) = if cone {
+            sections.reverse();
+            (&FREE, &contact)
+        } else {
+            (&contact, &FREE)
+        };
+        let (curves, guides) = quarters(&mut model, &profile, &[2.0, 3.0, 0.5, 1.0], 0.3);
+        let guides: Vec<_> = guides.iter().map(|g| g.moved(&place)).collect();
+        let built =
+            make_guided_loft_surface_with_contacts(&mut model, &sections, &guides, start, end, T)
+                .unwrap();
+        assert!(
+            ogeom::algo::check(&model, &built.shape, T)
+                .unwrap()
+                .is_valid()
+        );
+        let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+        assert_eq!(faces.len(), 1);
+        for input in sections.iter().chain(&guides) {
+            assert!(built.history.generated(input).contains(&built.shape));
+        }
+        for section in &sections {
+            assert!(built.history.generated(section).contains(&faces[0]));
+        }
+
+        // Read the wall in the sections' frame. Both rims must be on their
+        // circles within one confusion; the bend bound is as in holds_ruled.
+        let wall = SurfaceGeometry::BSpline(walls(&model, &built.shape).remove(0));
+        let SurfaceGeometry::BSpline(skin) =
+            wall.transformed(&motion.inverse().unwrap(), T).unwrap()
+        else {
+            panic!("expected a spline wall");
+        };
+        for (at_end, rim) in [(cone, profile[0]), (!cone, profile[3])] {
+            for (p, _) in slopes(&skin, at_end) {
+                assert!((p.x.hypot(p.y) - rim.x).hypot(p.z - rim.z) <= T.confusion());
+            }
+        }
+        let worst = if cone {
+            holds_ruled(&skin, true, 1.0, conical, |p| ruling(p) * -1.0)
+        } else {
+            holds_ruled(&skin, false, 1.0, radial, up)
+        };
+        assert!(worst <= 1e-9, "normal curvature {worst:.3e}");
         followed(&[skin], &curves);
     }
 }

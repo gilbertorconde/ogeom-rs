@@ -1137,18 +1137,26 @@ fn sections_square_to_the_face_or_crossing_on_a_cones_apex_are_refused_by_name()
         &mut model,
         &[Point::new(3.0, 0.5, 1.0), Point::new(3.0, 1.5, 1.0)],
     );
-    let message = make_guided_loft_surface_with_rails(
-        &mut model,
-        &[e0, e1],
-        &[r0, r1],
-        &FREE,
-        &FREE,
-        [&tangent(&plate), &NONE],
-        T,
-    )
-    .expect_err("refused")
-    .to_string();
-    assert!(message.contains("square to the face"), "{message}");
+    // Doubling the plate leaves the guide on its edge and the sections
+    // perpendicular to it, with no component in the tangent plane.
+    let twice = ogeom::math::Transform::scaling(Point::ORIGIN, 2.0, T).unwrap();
+    let place = ogeom::topo::Location::of(model.add_datum(twice));
+    let sections = [e0, e1];
+    let guides = [r0, r1];
+    for face in [&plate, &plate.moved(&place)] {
+        let message = make_guided_loft_surface_with_rails(
+            &mut model,
+            &sections,
+            &guides,
+            &FREE,
+            &FREE,
+            [&tangent(face), &NONE],
+            T,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(message.contains("square to the face"), "{message}");
+    }
 
     // The cone with its apex at the origin, widening up at 45 degrees,
     // cut to `x >= 0`: its cut edge runs up the ruling `(0, t, t)` from the

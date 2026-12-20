@@ -463,25 +463,37 @@ pub(crate) fn swept_area(
     let integrand = |t: f64| -> OgeomResult<f64> {
         Ok((curve.point_at(t, tol)? - anchor).cross(curve.d1_at(t, tol)?))
     };
-    // Split at the knots, where a B-spline's pieces join.
-    let mut breaks = vec![t0];
-    let mut polynomial = false;
-    if let PlanarCurve::BSpline(b) = basis {
-        breaks.extend(
-            b.knots()
-                .distinct()
-                .into_iter()
-                .map(|(k, _)| k)
-                .filter(|&k| k > t0 && k < t1),
-        );
-        // `(P - a) x P'` is a polynomial of degree `2p - 1` on a span,
-        // within the ten-point rule's nineteen.
-        polynomial = !b.is_rational() && b.knots().degree() <= 10;
-    }
-    breaks.push(t1);
+    let spline = match basis {
+        PlanarCurve::BSpline(b) => Some((b.knots(), b.is_rational())),
+        _ => None,
+    };
+    Ok(0.5 * integrate_turn((t0, t1), spline, || Ok(scale * scale), integrand)?)
+}
+
+/// Green's integral in a chart or projected from space. On a polynomial
+/// spline span the integrand has degree at most `2p - 1`, within the
+/// ten-point rule's nineteen for degrees up to ten.
+pub(crate) fn integrate_turn(
+    (start, end): (f64, f64),
+    spline: Option<(&ogeom_math::KnotVector, bool)>,
+    area_scale: impl FnOnce() -> OgeomResult<f64>,
+    integrand: impl Fn(f64) -> OgeomResult<f64>,
+) -> OgeomResult<f64> {
+    let polynomial = spline.is_some_and(|(knots, rational)| !rational && knots.degree() <= 10);
+    let knots = spline.map_or(&[][..], |(knots, _)| knots.knots());
+    let (mut a, limit) = (start.min(end), start.max(end));
+    let scale = if polynomial { 0.0 } else { area_scale()? };
     let mut total = 0.0;
-    for span in breaks.windows(2) {
-        let (a, b) = (span[0], span[1]);
+    let interior = &knots[knots.partition_point(|&k| k <= a)..];
+    for b in interior
+        .iter()
+        .copied()
+        .take_while(|&k| k < limit)
+        .chain([limit])
+    {
+        if b <= a {
+            continue;
+        }
         if polynomial {
             for (t, w) in ogeom_math::integrate::gauss_legendre_rule(a, b) {
                 total += w * integrand(t)?;
@@ -498,15 +510,16 @@ pub(crate) fn swept_area(
                 a,
                 b,
                 // Rounding on an area of the wire's own size.
-                (1e-14 * scale * scale).max(f64::MIN_POSITIVE),
+                (1e-14 * scale).max(f64::MIN_POSITIVE),
             )?;
             if let Some(e) = failed {
                 return Err(e);
             }
             total += value;
         }
+        a = b;
     }
-    Ok(0.5 * total)
+    Ok(if start > end { -total } else { total })
 }
 
 /// Every pair of rings whose bounds overlap, by one sweep along `x`.

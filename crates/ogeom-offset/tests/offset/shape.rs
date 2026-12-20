@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
 use ogeom_core::Tolerances;
-use ogeom_math::{Frame, Point};
+use ogeom_math::{Frame, Point, Transform, Vector};
+use ogeom_offset::{Join, Walls, make_thick_solid_sided, make_thick_solid_varying};
 use ogeom_topo::{Filter, ShapeType, explore};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -126,6 +127,150 @@ fn a_shelled_box_keeps_its_walls_and_opens_its_top() {
         ogeom_algo::classify_in_solid_exact(&model, &result.shape, Point::new(0.1, 1.0, 1.0), T)
             .unwrap();
     assert_eq!(wall, ogeom_algo::Containment::In);
+}
+
+#[test]
+fn shell_faces_must_belong_to_the_solid_at_the_named_placement() {
+    let mut model = ogeom_topo::Model::new();
+    let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 2.0, 2.0), T)
+        .unwrap()
+        .shape;
+    let top = face_at(&model, &block, Point::new(1.0, 1.0, 2.0));
+    let other = model.placed(&top, Transform::translation(Vector::new(5.0, 0.0, 0.0)));
+    let opening = std::slice::from_ref(&other);
+    let join = Join::Intersection;
+    let results = [
+        ogeom_offset::make_thick_solid(&mut model, &block, opening, 0.2, T),
+        make_thick_solid_sided(&mut model, &block, opening, Walls::both(0.4), join, T),
+        make_thick_solid_varying(&mut model, &block, opening, 0.2, &[(top, 0.4)], join, T),
+        make_thick_solid_varying(
+            &mut model,
+            &block,
+            &[],
+            0.2,
+            &[(other.clone(), 0.4)],
+            join,
+            T,
+        ),
+        make_thick_solid_varying(&mut model, &block, &[], 0.2, &[(other, 0.2)], join, T),
+    ];
+    let outcomes = results.map(|result| result.map(|built| volume(&model, &built.shape)));
+    for result in &outcomes {
+        assert!(
+            matches!(result, Err(ogeom_core::OgeomError::Construction(reason))
+                if reason.to_string().contains("not a face of the solid")),
+            "{outcomes:?}"
+        );
+    }
+}
+
+/// The sweep gives its caps distinct nodes over the same rings. Use the
+/// near cap at both ends, preserving the far ring's placement and sense.
+fn partner_cap_prism(model: &mut ogeom_topo::Model) -> ogeom_topo::Shape {
+    let block = ogeom_algo::make_box(model, Frame::WORLD, (8.0, 6.0, 1.0), T).unwrap();
+    let profile = face_at(model, &block.shape, Point::new(4.0, 3.0, 0.0));
+    let prism = ogeom_algo::make_prism(model, &profile, Vector::new(0.0, 0.0, 4.0), T).unwrap();
+    let bottom = face_at(model, &prism.shape, Point::new(4.0, 3.0, 0.0));
+    let top = face_at(model, &prism.shape, Point::new(4.0, 3.0, 4.0));
+    let mut faces = explore(model, &prism.shape, Filter::OfType(ShapeType::Face)).unwrap();
+    *faces.iter_mut().find(|f| f.is_same(&top)).unwrap() =
+        bottom.reversed().located(top.location().clone());
+    let shell = ogeom_algo::make_shell(model, &faces).unwrap();
+    let solid = ogeom_algo::make_solid(model, &[shell.shape]).unwrap();
+    model.placed(
+        &solid.shape,
+        Transform::translation(Vector::new(5.0, 0.0, 0.0)),
+    )
+}
+
+#[test]
+fn shell_walls_and_openings_distinguish_a_placed_prisms_partner_caps() {
+    use ogeom_algo::Containment::{In, Out};
+
+    let mut model = ogeom_topo::Model::new();
+    let solid = partner_cap_prism(&mut model);
+    let diagnosis = ogeom_algo::check(&model, &solid, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let centre = |z| Point::new(9.0, 3.0, z);
+    let bottom = face_at(&model, &solid, centre(0.0));
+    let top = face_at(&model, &solid, centre(4.0));
+    assert!(bottom.is_partner(&top) && !bottom.is_same(&top));
+    for lid in [1.5, 0.0] {
+        let mut overrides = vec![(bottom.reversed(), 1.0)];
+        let mut removed = Vec::new();
+        if lid == 0.0 {
+            removed.push(top.reversed());
+        } else {
+            overrides.push((top.reversed(), lid));
+        }
+        let built = make_thick_solid_varying(
+            &mut model,
+            &solid,
+            &removed,
+            0.5,
+            &overrides,
+            Join::Intersection,
+            T,
+        )
+        .unwrap();
+        let diagnosis = ogeom_algo::check(&model, &built.shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{diagnosis}");
+        let want = 8.0 * 6.0 * 4.0 - 7.0 * 5.0 * (4.0 - 1.0 - lid);
+        let got = volume(&model, &built.shape);
+        eprintln!("lid {lid}: volume {got} against {want}");
+        // Planar walls at binary-exact coordinates leave only integration roundoff.
+        assert!((got - want).abs() < 1e-9);
+        let material =
+            |z| ogeom_algo::classify_in_solid_exact(&model, &built.shape, centre(z), T).unwrap();
+        assert_eq!(material(0.75), In);
+        assert_eq!(material(1.25), Out);
+        assert_eq!(material(2.75), if lid == 0.0 { Out } else { In });
+        assert_eq!(material(3.75), if lid == 0.0 { Out } else { In });
+        assert_eq!(built.history.is_deleted(&top), lid == 0.0);
+        for (cap, depths) in [(&bottom, [0.0, 1.0]), (&top, [4.0, 4.0 - lid])] {
+            if cap.is_same(&top) && lid == 0.0 {
+                continue;
+            }
+            let images = built.history.modified(cap);
+            assert_eq!(images.len(), 2);
+            for z in depths {
+                let wall = face_at(&model, &built.shape, centre(z));
+                assert!(images.iter().any(|f| f.is_same(&wall)), "wall at {z}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_opening_follows_a_half_turn_about_an_offset_axis() {
+    let mut model = ogeom_topo::Model::new();
+    let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 2.0, 2.0), T).unwrap();
+    let axis = ogeom_math::Axis::new(Point::new(0.0, 9.87, -3.21), ogeom_math::Direction::X);
+    let turn = Transform::rotation(axis, core::f64::consts::PI);
+    let solid = model.placed(&block.shape, turn);
+    let centre = |z| turn.apply(Point::new(1.0, 1.0, z));
+    let opening = face_at(&model, &solid, centre(2.0));
+    let floor = face_at(&model, &solid, centre(0.0));
+    let built = make_thick_solid_varying(
+        &mut model,
+        &solid,
+        &[opening],
+        0.2,
+        &[(floor, 0.4)],
+        Join::Intersection,
+        T,
+    )
+    .unwrap();
+    let diagnosis = ogeom_algo::check(&model, &built.shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let got = volume(&model, &built.shape);
+    eprintln!("turned shell: volume {got}");
+    // As for the unturned planar box, only integration roundoff remains.
+    assert!((got - (8.0 - 1.6 * 1.6 * 1.6)).abs() < 1e-9, "{got}");
+    let material =
+        |z| ogeom_algo::classify_in_solid_exact(&model, &built.shape, centre(z), T).unwrap();
+    assert_eq!(material(0.3), ogeom_algo::Containment::In);
+    assert_eq!(material(1.9), ogeom_algo::Containment::Out);
 }
 
 #[test]
@@ -337,39 +482,41 @@ fn a_filleted_box_shells_open_at_its_blended_top() {
     let part = filleted_box(&mut model);
     let top = face_at(&model, &part, Point::new(1.0, 0.5, 2.0));
     let t = 0.2;
-    let result =
-        ogeom_offset::make_thick_solid(&mut model, &part, std::slice::from_ref(&top), t, T)
-            .unwrap();
-    let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
-    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    // The solid, not the handle's sense, supplies the punch direction.
+    for opening in [top.clone(), top.reversed()] {
+        let result = ogeom_offset::make_thick_solid(&mut model, &part, &[opening], t, T).unwrap();
+        let diagnosis = ogeom_algo::check(&model, &result.shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
 
-    // Solid minus cavity minus the punched opening above the cavity's top:
-    // its cross-section spans to the cavity band's own tangency line.
-    let pi = core::f64::consts::PI;
-    let solid = 8.0 - (1.0 - pi / 4.0) * 0.25 * 2.0;
-    let cavity = 1.6 * 1.6 * 1.6 - (1.0 - pi / 4.0) * 0.09 * 1.6;
-    let punched = 1.6 * 1.3 * t;
-    let expected = solid - cavity - punched;
-    let measured = volume(&model, &result.shape);
-    assert!(
-        (measured - expected).abs() < 2e-3,
-        "tangent shell volume {measured} against {expected}"
-    );
+        // Solid minus cavity minus the punched opening above the cavity's top:
+        // its cross-section spans to the cavity band's own tangency line.
+        let pi = core::f64::consts::PI;
+        let solid = 8.0 - (1.0 - pi / 4.0) * 0.25 * 2.0;
+        let cavity = 1.6 * 1.6 * 1.6 - (1.0 - pi / 4.0) * 0.09 * 1.6;
+        let punched = 1.6 * 1.3 * t;
+        let expected = solid - cavity - punched;
+        let measured = volume(&model, &result.shape);
+        assert!(
+            (measured - expected).abs() < 2e-3,
+            "tangent shell volume {measured} against {expected}"
+        );
 
-    // The wall probed where each regime lives: a side wall, the emptied
-    // cavity, the opening, and the tapering rim past the tangency line.
-    let probes = [
-        (Point::new(0.1, 1.0, 1.0), ogeom_algo::Containment::In),
-        (Point::new(1.0, 1.0, 1.0), ogeom_algo::Containment::Out),
-        (Point::new(1.0, 1.0, 1.9), ogeom_algo::Containment::Out),
-        (Point::new(1.6, 1.0, 1.9), ogeom_algo::Containment::In),
-        (Point::new(1.9, 1.0, 1.0), ogeom_algo::Containment::In),
-    ];
-    for (probe, want) in probes {
-        let got = ogeom_algo::classify_in_solid_exact(&model, &result.shape, probe, T).unwrap();
-        assert_eq!(got, want, "probe at {probe:?}");
+        // The wall probed where each regime lives: a side wall, the emptied
+        // cavity, the opening, and the tapering rim past the tangency line.
+        let probes = [
+            (Point::new(0.1, 1.0, 1.0), ogeom_algo::Containment::In),
+            (Point::new(1.0, 1.0, 1.0), ogeom_algo::Containment::Out),
+            (Point::new(1.0, 1.0, 1.9), ogeom_algo::Containment::Out),
+            (Point::new(1.6, 1.0, 1.9), ogeom_algo::Containment::In),
+            (Point::new(1.9, 1.0, 1.0), ogeom_algo::Containment::In),
+        ];
+        for (probe, want) in probes {
+            let got = ogeom_algo::classify_in_solid_exact(&model, &result.shape, probe, T).unwrap();
+            assert_eq!(got, want, "probe at {probe:?}");
+        }
+        assert!(result.history.is_deleted(&top));
+        eprintln!("tangent opening: volume {measured} against {expected}");
     }
-    assert!(result.history.is_deleted(&top));
 }
 
 #[test]

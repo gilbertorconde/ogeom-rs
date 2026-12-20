@@ -38,6 +38,15 @@ use material::{corner_material, edge_material, local_cone};
 use ridge::{Ridge, one_ball, ridge_at};
 use sharp::{Corner, SharpSide, Signed, SplitEnd, index_of, sharp_side_at, signed_at, split_end};
 
+/// A concave strip stopped inside its edge, short of `far`. The sheet
+/// keeps the rest of the edge sharp for a square-ended continuation.
+pub(super) struct Stop {
+    pub edge: Id,
+    pub far: Id,
+    pub at: Point,
+    pub contacts: [Point; 2],
+}
+
 /// The rounded solid of `by_edge` (every section a round) on `planar`, its
 /// faces set back to `corners`; `None` where a section is not a round, a
 /// strip's ends do not stand square to its edge, or a vertex is not one
@@ -51,7 +60,7 @@ use sharp::{Corner, SharpSide, Signed, SplitEnd, index_of, sharp_side_at, signed
     clippy::too_many_arguments,
     reason = "the phases' products, as P4 takes them"
 )]
-pub(crate) fn assemble(
+pub(super) fn assemble(
     model: &mut Model,
     planar: &Planar,
     seats: &FastMap<(Id, Id), Seat>,
@@ -60,6 +69,7 @@ pub(crate) fn assemble(
     steps: &FastMap<(usize, Id), [Point; 2]>,
     setback_at: &[super::setbacks::SetbackCorner],
     rolling: bool,
+    stop: Option<&Stop>,
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
     let mut keys: Vec<(Id, Id)> = seats.keys().copied().collect();
@@ -155,6 +165,12 @@ pub(crate) fn assemble(
             station.insert((*edge, v), 0.5 * (s[0] + s[1]));
         }
     }
+    if let Some(end) = stop {
+        let seat = edge_seat[&end.edge];
+        let s = (end.at - planar.points[&seat.ends.0]).dot(seat.along);
+        level.insert((end.edge, end.far), [s, s]);
+        station.insert((end.edge, end.far), s);
+    }
     // At a setback corner each strip ends square to its edge at its setback
     // (ADR 0001, §13 question 2), its rails there its corners, and the
     // opening between the strips' ends and the faces' trims is the patch's.
@@ -213,7 +229,7 @@ pub(crate) fn assemble(
             }
         }
         if collapsed {
-            if !face.holes.is_empty() {
+            if stop.is_some() || !face.holes.is_empty() {
                 return Ok(None);
             }
             let ring: Vec<Point> = face.corners.iter().map(|v| corners[&(fi, *v)]).collect();
@@ -224,6 +240,18 @@ pub(crate) fn assemble(
             consumed[fi] = area.magnitude() <= reach * reach;
         }
     }
+
+    // Only the two rails move to the stop. The face across the far end
+    // keeps its original vertex.
+    let rail = |fi: usize, v: Id, original: Point| {
+        if let Some(end) = stop
+            && end.far == v
+            && let Some(k) = edge_seat[&end.edge].faces.iter().position(|f| *f == fi)
+        {
+            return end.contacts[k];
+        }
+        original
+    };
 
     // Every strip's contact on each face within that face between its
     // corners (ADR 0001, §3.5), crossing none of its sides: one running off
@@ -275,6 +303,10 @@ pub(crate) fn assemble(
     // meeting there.
     let mut elbows: FastMap<Id, Elbow> = FastMap::default();
     for &v in &vertices {
+        if stop.is_some_and(|end| end.far == v) {
+            method.insert(v, RoundVertex::Sharp);
+            continue;
+        }
         // A setback corner closes on the patch over its opening.
         if setbacks.contains_key(&v) {
             method.insert(v, RoundVertex::Patch);
@@ -711,6 +743,18 @@ pub(crate) fn assemble(
     // setback corner, or at a ridge's faces either side the two balls'
     // feet, the one of the ball the arriving edge's strip ends on first.
     let passes = |fi: usize, prev: Id, v: Id| -> Option<Vec<usize>> {
+        if let Some((end, tip, far)) = cap
+            && v == end.far
+            && edge_seat[&end.edge].faces.contains(&fi)
+        {
+            let rail = at[&(fi, v)];
+            let arriving = seats.get(&(prev.min(v), prev.max(v)))?;
+            return Some(if arriving.edge == end.edge {
+                vec![rail, tip, far]
+            } else {
+                vec![far, tip, rail]
+            });
+        }
         if let Some(&(third, _)) = flush.get(&v)
             && third == fi
         {
@@ -1256,6 +1300,8 @@ pub(crate) fn assemble(
                 }
                 if step_faces.get(&v) == Some(&fi)
                     || sharp_sides.get(&v).is_some_and(|side| side.near == fi)
+                    || stop
+                        .is_some_and(|end| end.far == v && edge_seat[&end.edge].faces.contains(&fi))
                 {
                     let Some(pts) = passes(fi, prev, v) else {
                         return Ok(None);
@@ -1549,6 +1595,28 @@ pub(crate) fn assemble(
             out,
         ));
         origins.push(Err(*edge));
+    }
+    if let Some((end, tip, _)) = cap {
+        // Against the strip's end arc and the two supports' radial lines.
+        let seat = edge_seat[&end.edge];
+        let (arc, from_first) = arcs[&(end.edge, end.far)];
+        let forward = from_first == (end.far == seat.ends.1);
+        let (a, b) = edges[arc].ends;
+        let (from, to) = if forward { (a, b) } else { (b, a) };
+        let ring = vec![
+            (arc, forward),
+            segment(&mut edges, to, tip),
+            segment(&mut edges, tip, from),
+        ];
+        faces.push((
+            SheetFace {
+                surface: None,
+                ring,
+                holes: Vec::new(),
+            },
+            true,
+        ));
+        origins.push(Err(end.edge));
     }
     // The spheres: the three arcs round the vertex, each walked against
     // its strip, chained end to end.
@@ -2133,6 +2201,25 @@ pub(crate) fn assemble(
         let Err(element) = from else {
             continue;
         };
+        // Neither the signed patch nor the convex band may reach the
+        // continuation. Allow for the proof's fit inside the cap.
+        if let Some(end) = stop
+            && *element != end.edge
+        {
+            let seat = edge_seat[&end.edge];
+            let normal = if end.far == seat.ends.1 {
+                seat.along
+            } else {
+                -seat.along
+            };
+            let before = HalfSpaces::Below {
+                normal,
+                at: end.at - normal * (fit + reach),
+            };
+            if ogeom_algo::certify_face_within(model, face, &before, fit, tol)?.is_err() {
+                return Ok(None);
+            }
+        }
         let region = match edge_seat.get(element) {
             Some(seat) => edge_material(planar, seat, &sections),
             None => {

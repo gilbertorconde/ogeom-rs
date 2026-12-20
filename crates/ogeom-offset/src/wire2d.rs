@@ -129,6 +129,55 @@ pub(crate) fn at_angle(centre: Point2, radius: f64, angle: f64) -> Point2 {
     )
 }
 
+/// Twice the signed area of a circular segment of unit radius. For a
+/// shallow arc the sector and triangle agree to first order. Below one
+/// radian the series through θ¹⁷ leaves at most |θ|¹⁹/19!, less than a
+/// rounding unit of the difference.
+fn circular_segment(sweep: f64) -> f64 {
+    if sweep.abs() >= 1.0 {
+        return sweep - sweep.sin();
+    }
+    let square = sweep * sweep;
+    let mut term = sweep * square / 6.0;
+    let mut sum = term;
+    for n in (5..=17).step_by(2) {
+        term *= -square / f64::from(n * (n - 1));
+        sum += term;
+    }
+    sum
+}
+
+/// The chords form a polygon about the first vertex. Each arc contributes
+/// its signed circular segment as well, even for a sweep past half a turn.
+fn twice_signed_area(pieces: &[Piece]) -> f64 {
+    // A thin loop can leave only the low bits of two opposing walks.
+    let (mut sum, mut correction) = (0.0_f64, 0.0);
+    let mut add = |term: f64| {
+        let next = sum + term;
+        correction += if sum.abs() >= term.abs() {
+            (sum - next) + term
+        } else {
+            (term - next) + sum
+        };
+        sum = next;
+    };
+    let mut anchor = None;
+    let mut previous = Vector2::new(0.0, 0.0);
+    for piece in pieces {
+        let p = piece.start_point();
+        let current = p - *anchor.get_or_insert(p);
+        add(previous.cross(current));
+        previous = current;
+        if let Piece::Arc {
+            radius, start, end, ..
+        } = piece
+        {
+            add(radius * radius * circular_segment(end - start));
+        }
+    }
+    sum + correction
+}
+
 /// Offset a closed planar wire by `offset`: positive moves outward, away from
 /// the enclosed region, negative moves inward.
 ///
@@ -194,8 +243,8 @@ pub fn offset_wire(
         Point2::new(local.x, local.y)
     };
 
-    // Every edge as a piece in plane coordinates, traversal order.
-    let edges = explore(model, wire, Filter::OfType(ShapeType::Edge))?;
+    // Reversing the wire reverses both the edges and their order.
+    let edges = model.ordered_children_of(wire)?;
     let mut pieces = read_pieces(model, &edges, &flat, tol)?;
 
     // An open wire offsets on both sides and closes over its ends: the
@@ -225,42 +274,18 @@ pub fn offset_wire(
         }
     }
 
-    // The wire's winding decides which side is out. Signed area by shoelace
-    // over a sampling fine enough for the decision it makes. An open path's
-    // outline encloses nothing yet; its offset surrounds it, so the side is
-    // fixed and the amount is the magnitude.
+    // A closed wire's winding decides which side is out. An open path's
+    // outline encloses nothing yet, so its side is fixed.
     let offset = if open { offset.abs() } else { offset };
     let winding = if open {
         1.0
     } else {
-        let mut area = 0.0;
-        let mut samples: Vec<Point2> = Vec::new();
-        for piece in &pieces {
-            match piece {
-                Piece::Seg { from, .. } => samples.push(*from),
-                Piece::Arc {
-                    centre,
-                    radius,
-                    start,
-                    end,
-                } => {
-                    for i in 0..32 {
-                        let a = start + (end - start) * f64::from(i) / 32.0;
-                        samples.push(at_angle(*centre, *radius, a));
-                    }
-                }
-            }
-        }
-        for i in 0..samples.len() {
-            let (p, q) = (samples[i], samples[(i + 1) % samples.len()]);
-            area += p.x.mul_add(q.y, -(q.x * p.y));
-        }
+        let area = twice_signed_area(&pieces);
         if area.abs() <= tol.confusion() {
             ogeom_bail!(Construction, "the wire encloses no area to offset");
         }
         area.signum()
     };
-    let _ = source_count;
     // Rotating the traversal tangent by -90° (times the winding) points out
     // of the enclosed region; `offset` moves along it.
     let outward = |tangent: Vector2| Vector2::new(tangent.y, -tangent.x) * winding;

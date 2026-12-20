@@ -1,0 +1,2 @@
+- **Fixed: a fixed-section pipe keeps separate holes made from placements of the same wire.**
+  - Each hole now sweeps its own walls instead of trying to join the vertices of the first placement.
