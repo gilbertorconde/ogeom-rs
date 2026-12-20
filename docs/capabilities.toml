@@ -1296,7 +1296,12 @@ title = "Blending edges: constant and variable radius fillets, rolling-ball, mar
 crate = "ogeom-fillet"
 verdict = "partial"
 restriction = """Single edges, tangent chains and full rims blend, constant \
-and variable radius, and the corner where three blends meet is closed. A \
+and variable radius, and the corner where three blends meet is closed. \
+Where a convex and a concave round consume their shared triangular face \
+beside a sharp concave edge, a common planar end can trim both strips \
+and their signed corner. Both outer contacts must survive and the plane \
+must cut only the two sectors beside the lost corner, once each. A side \
+collision with different end supports is not a common end. A \
 concave band on a curved edge whose contact leaves its face past the \
 face's side (a boss's foot where the plate's side runs tangent into the \
 boss, the plate's top narrowing to a cusp there) is cut off at that side's \
@@ -1724,6 +1729,7 @@ tests = [
     "crates/ogeom/tests/facade/blends.rs",
     "crates/ogeom/tests/facade/sheet_fillets.rs",
     "crates/ogeom-fillet/tests/fillet/bridge.rs",
+    "crates/ogeom-fillet/tests/fillet/pierced_corner.rs",
     "crates/ogeom-fillet/tests/fillet/marched_blend.rs",
     "crates/ogeom-fillet/tests/fillet/marched_fillet.rs",
     "crates/ogeom-fillet/tests/fillet/chain.rs",

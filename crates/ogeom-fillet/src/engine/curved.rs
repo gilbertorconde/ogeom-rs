@@ -342,6 +342,17 @@ pub(crate) fn build_faces(
     faces: &[SheetFace],
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {
+    Ok(build_sheet(model, points, edges, faces, tol)?.faces)
+}
+
+/// Keep the shared edges too when a face must wait for a vertex trim.
+pub(super) fn build_sheet(
+    model: &mut Model,
+    points: &[Point],
+    edges: &[SheetEdge],
+    faces: &[SheetFace],
+    tol: Tolerances,
+) -> OgeomResult<Sheet> {
     let curves = edges
         .iter()
         .map(|e| {
@@ -412,7 +423,7 @@ pub(crate) fn build_faces(
             })
         })
         .collect::<OgeomResult<Vec<f64>>>()?;
-    Ok(build_with_widths(model, points, &curves, &rings, &widths, tol)?.faces)
+    build_with_widths(model, points, &curves, &rings, &widths, tol)
 }
 
 /// Each ring of `face`, on a surface periodic in `u` or `v`, carried into
