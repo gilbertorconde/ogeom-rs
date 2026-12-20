@@ -95,6 +95,7 @@ pub fn make_polygon(
 ///
 /// Curved edges are sampled along their length, not only at their ends. A
 /// circular arc's endpoints lie in a great many planes that the arc does not.
+/// A spline contributes samples from each knot span inside the edge.
 ///
 /// # Errors
 ///
@@ -131,9 +132,7 @@ pub fn find_plane(
 /// Points along a shape's geometry: every vertex, and every curved edge sampled
 /// along its length.
 fn sample_shape(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<Point>> {
-    /// Enough to catch a curve leaving a candidate plane, without the cost of a
-    /// real discretization; this is a yes-or-no question, not a mesh.
-    const ALONG_EDGE: usize = 8;
+    const ALONG_EDGE: u32 = 8;
 
     let mut points = Vec::new();
     for vertex in ogeom_topo::explore_unique(model, shape, ShapeType::Vertex)? {
@@ -142,27 +141,127 @@ fn sample_shape(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Ve
         }
     }
     for edge in ogeom_topo::explore_unique(model, shape, ShapeType::Edge)? {
-        let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+        let Some(walk) = edge_walk(model, &edge)? else {
             continue;
         };
-        let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
-            continue;
-        };
-        let Some(geometry) = model.geometry().curve(*curve) else {
-            continue;
-        };
-        if geometry.kind() == ogeom_geom::CurveKind::Line {
+        let (lo, hi) = walk.range;
+        if let Curve::BSpline(spline) = walk.curve {
+            sample_spline(spline, walk.range, tol, |p| {
+                points.push(walk.placement.apply(p))
+            })?;
             continue;
         }
-        let placement = edge.transform(model.datums())?;
+        if matches!(walk.curve, Curve::Line(_)) {
+            continue;
+        }
         for i in 1..ALONG_EDGE {
-            #[allow(clippy::cast_precision_loss)]
-            let t = i as f64 / ALONG_EDGE as f64;
-            let at = range.0 + (range.1 - range.0) * t;
-            points.push(placement.apply(geometry.point_at(at, tol)?));
+            let t = f64::from(i) / f64::from(ALONG_EDGE);
+            points.push(
+                walk.placement
+                    .apply(walk.curve.point_at(lo + (hi - lo) * t, tol)?),
+            );
         }
     }
     Ok(points)
+}
+
+/// On a degree-p span, signed distance to a plane times weight is a
+/// polynomial of degree at most p. Its values at p+1 distinct parameters
+/// determine it. Adjacent spans share the sample at their common knot.
+fn sample_spline(
+    spline: &ogeom_geom::BSplineCurve,
+    (lo, hi): (f64, f64),
+    tol: Tolerances,
+    mut add: impl FnMut(Point),
+) -> OgeomResult<()> {
+    let knots = spline.knots().knots();
+    let degree = spline.knots().degree();
+    // The topological vertex can differ from the curve end at a weld.
+    add(spline.point_at(lo, tol)?);
+    let mut sample = |mut a: f64, end: f64| -> OgeomResult<()> {
+        let interior = &knots[knots.partition_point(|&k| k <= a)..];
+        for b in interior
+            .iter()
+            .copied()
+            .take_while(|&k| k < end)
+            .chain([end])
+        {
+            if b <= a {
+                continue;
+            }
+            for i in 1..degree {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "indices within one spline degree"
+                )]
+                let t = i as f64 / degree as f64;
+                add(spline.point_at(a + (b - a) * t, tol)?);
+            }
+            add(spline.point_at(b, tol)?);
+            a = b;
+        }
+        Ok(())
+    };
+    if spline.is_periodic() {
+        let (start, end) = spline.domain();
+        if hi - lo >= end - start {
+            return sample(start, end);
+        }
+        let a = spline.normalize_parameter(lo, tol)?;
+        let b = spline.normalize_parameter(hi, tol)?;
+        if a > b {
+            sample(a, end)?;
+            return sample(start, b);
+        }
+        return sample(a, b);
+    }
+    sample(lo, hi)
+}
+
+struct EdgeWalk<'a> {
+    curve: &'a Curve,
+    range: (f64, f64),
+    placement: ogeom_math::Transform,
+    reversed: bool,
+}
+
+/// Read the range in the basis curve's own parameters so its knots are
+/// usable even through a reversed trim. Keep placement off the geometry.
+fn edge_walk<'a>(model: &'a Model, edge: &Shape) -> OgeomResult<Option<EdgeWalk<'a>>> {
+    let Some(EdgeRepr::Curve3d {
+        curve,
+        location,
+        range,
+    }) = model
+        .node(edge)
+        .and_then(|n| n.data().as_edge())
+        .and_then(|d| d.curve3d())
+    else {
+        return Ok(None);
+    };
+    let Some(mut curve) = model.geometry().curve(*curve) else {
+        return Ok(None);
+    };
+    let mut placement = edge.transform(model.datums())?;
+    if !location.is_identity() {
+        placement = placement * location.composed(model.datums())?;
+    }
+    let (mut lo, mut hi) = *range;
+    let mut reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
+    while let Curve::Trimmed(trim) = curve {
+        if trim.is_reversed() {
+            let (a, b) = trim.domain();
+            (lo, hi) = (a + b - hi, a + b - lo);
+            reversed = !reversed;
+        }
+        curve = trim.basis();
+    }
+    Ok(Some(EdgeWalk {
+        curve,
+        range: (lo, hi),
+        placement,
+        reversed,
+    }))
 }
 
 /// Build a wire from edges that meet end to end.
@@ -311,34 +410,15 @@ pub fn edges_turn(
     let mut last = Vector::ZERO;
     let mut turn = 0.0;
     for edge in edges {
-        let Some(EdgeRepr::Curve3d {
-            curve,
-            location,
-            range,
-        }) = model
-            .node(edge)
-            .and_then(|n| n.data().as_edge())
-            .and_then(|d| d.curve3d())
+        let Some(EdgeWalk {
+            curve: geometry,
+            range: (lo, hi),
+            placement,
+            reversed,
+        }) = edge_walk(model, edge)?
         else {
             continue;
         };
-        let Some(mut geometry) = model.geometry().curve(*curve) else {
-            continue;
-        };
-        let mut placement = edge.transform(model.datums())?;
-        if !location.is_identity() {
-            placement = placement * location.composed(model.datums())?;
-        }
-        let (mut lo, mut hi) = *range;
-        let mut reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
-        while let Curve::Trimmed(trim) = geometry {
-            if trim.is_reversed() {
-                let (a, b) = trim.domain();
-                (lo, hi) = (a + b - hi, a + b - lo);
-                reversed = !reversed;
-            }
-            geometry = trim.basis();
-        }
         let p = geometry.point_at(lo, tol)?;
         let q = geometry.point_at(hi, tol)?;
         let (start, end) = if reversed { (q, p) } else { (p, q) };

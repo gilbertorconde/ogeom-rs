@@ -990,6 +990,13 @@ fn rounded_as_today(
     if let Some(built) = crate::engine::void_side_rounds(model, solid, &asked, tol)? {
         return crate::engine::merged(model, solid, built, tol);
     }
+    if overflow.trim_through
+        && !overflow.hold_edge
+        && !overflow.hold_edge_at_end
+        && let Some(built) = crate::engine::signed_trim::rounds(model, solid, edges, radius, tol)?
+    {
+        return Ok(built);
+    }
     refused_as_declined(model, solid, edges, &radii, tol)?;
     Err(declined())
 }

@@ -75,6 +75,9 @@ use ogeom_geom::{BSpline2d, BSplineSurface, Curve, Curve3d as _, Surface as _, S
 use ogeom_math::{ControlGrid, KnotVector, Point, Point2, Vector};
 use ogeom_topo::{EdgeData, Location, Model, Shape};
 
+mod seat;
+pub(crate) use seat::Wall;
+
 /// The interpolation points along each direction of the unit square.
 pub(crate) const NET: usize = 33;
 
@@ -1018,7 +1021,7 @@ pub(crate) fn corner_patch(
         return knotted_patch(model, sides, &exact, first.along.1, tol);
     }
     if exact.ribbons.len() >= 5 {
-        return sector_patch(model, sides, &exact, tol);
+        return sector_patch(model, sides, &exact, None, tol);
     }
     // A patch its net cannot follow to the bands' target (a side whose
     // support turns fast along it) is fitted again on finer nets, each
@@ -1090,7 +1093,7 @@ pub(crate) fn corner_patch_through_corners(
         corners.push(ribbon.point(0.0, tol)?);
     }
     exact.through = Some(corners);
-    sector_patch(model, sides, &exact, tol)
+    sector_patch(model, sides, &exact, None, tol)
 }
 
 /// The parameters of the interpolation points along each direction:
@@ -1428,6 +1431,22 @@ impl Data for Sector<'_> {
     }
 }
 
+/// The signed opening in coordinates relative to its sharp vertex.
+/// A split on the carrier is topological only: fit one straight ribbon.
+pub(crate) fn signed_patch(
+    model: &mut Model,
+    sides: &[HoleSide],
+    origin: Point,
+    wall: Option<Wall>,
+    tol: Tolerances,
+) -> OgeomResult<CornerPatch> {
+    let exact = Transfinite::opening(sides, true, tol)?;
+    if exact.ribbons.len() != sides.len() + 1 || sides.len() != 4 {
+        ogeom_bail!(Construction, "the signed corner has no single point fan");
+    }
+    sector_patch(model, sides, &exact, Some((origin, wall)), tol)
+}
+
 /// The patch of five sides or more: a face on each side's sector, and
 /// what they achieved, measured on the faces: each against its side's
 /// curve and support, and each against its neighbour along the line they
@@ -1436,6 +1455,7 @@ fn sector_patch(
     model: &mut Model,
     sides: &[HoleSide],
     exact: &Transfinite,
+    signed: Option<(Point, Option<Wall>)>,
     tol: Tolerances,
 ) -> OgeomResult<CornerPatch> {
     let n = exact.ribbons.len();
@@ -1491,7 +1511,13 @@ fn sector_patch(
             lift: [spoke(k), spoke((k + 1) % n)],
             tol,
         };
-        let surface = interpolated_at(&sector, &params, tol)?;
+        let mut surface = interpolated_at(&sector, &params, tol)?;
+        if let Some((_, Some(wall))) = signed
+            && exact.ribbons[k].fan.is_none()
+            && exact.ribbons[k].side.pieces.len() > 1
+        {
+            surface = wall.lift(surface, tol)?;
+        }
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
         let ribbon = &exact.ribbons[k];
@@ -1545,7 +1571,29 @@ fn sector_patch(
             angle = angle.max(sine(du.cross(dv), eu.cross(ev)));
         }
     }
-    let faces = sector_faces(model, sides, exact, &surfaces, gap, tol)?;
+    if let Some((origin, wall)) = signed {
+        for s in &mut surfaces {
+            let g = s.grid();
+            let points = g
+                .points()
+                .iter()
+                .map(|q| origin + q.point().to_vector())
+                .collect();
+            *s = BSplineSurface::new(
+                s.u_knots().clone(),
+                s.v_knots().clone(),
+                &ControlGrid::new(points, g.u_count(), g.v_count())?,
+                tol,
+            )?;
+            if wall.is_some_and(|w| !w.above(s, tol)) {
+                ogeom_bail!(
+                    Construction,
+                    "the signed corner cannot prove material above the underside"
+                );
+            }
+        }
+    }
+    let faces = sector_faces(model, sides, exact, &surfaces, signed.is_some(), gap, tol)?;
     Ok(CornerPatch {
         faces,
         gap,
@@ -1564,6 +1612,7 @@ fn sector_faces(
     sides: &[HoleSide],
     exact: &Transfinite,
     surfaces: &[BSplineSurface],
+    split_lines: bool,
     gap: f64,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {
@@ -1673,17 +1722,32 @@ fn sector_faces(
             );
             continue;
         };
-        let (a, b) = side.range;
-        let (from, to) = if side.forward { (o, x) } else { (x, o) };
-        ogeom_algo::attach_pcurve(
-            model,
-            &side.edge,
-            line(from, to, (a, b))?.into(),
-            ids[k],
-            Location::identity(),
-            (a, b),
-        )?;
-        model.widen(&side.edge, widened)?;
+        let mut walked = Vec::with_capacity(3 + side.pieces.len().max(1));
+        let mut attach = |edge: &Shape, range, forward, (lo, hi)| -> OgeomResult<()> {
+            let (from, to) = if forward { (lo, hi) } else { (hi, lo) };
+            ogeom_algo::attach_pcurve(
+                model,
+                edge,
+                line(Point2::new(from, 0.), Point2::new(to, 0.), range)?.into(),
+                ids[k],
+                Location::identity(),
+                range,
+            )?;
+            model.widen(edge, widened)?;
+            walked.push(if forward {
+                edge.clone()
+            } else {
+                edge.reversed()
+            });
+            Ok(())
+        };
+        if split_lines && !side.pieces.is_empty() {
+            for p in &side.pieces {
+                attach(&p.edge, p.range, p.forward, p.along)?;
+            }
+        } else {
+            attach(&side.edge, side.range, side.forward, (0., 1.))?;
+        }
         let pole = {
             let mut data = EdgeData::new_in(tol);
             data.degenerate = true;
@@ -1697,16 +1761,7 @@ fn sector_faces(
             Location::identity(),
             (0.0, 1.0),
         )?;
-        let walked = vec![
-            if side.forward {
-                side.edge.clone()
-            } else {
-                side.edge.reversed()
-            },
-            spokes[(k + 1) % n].clone(),
-            pole,
-            spokes[k].reversed(),
-        ];
+        walked.extend([spokes[(k + 1) % n].clone(), pole, spokes[k].reversed()]);
         let wire = ogeom_algo::make_wire(model, &walked, tol)?.shape;
         faces
             .push(ogeom_algo::make_face_on(model, ids[k], std::slice::from_ref(&wire), tol)?.shape);
