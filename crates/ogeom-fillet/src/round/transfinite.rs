@@ -1598,6 +1598,12 @@ fn sector_patch(
             tol,
         };
         let surface = interpolated_at(&sector, &params, tol)?;
+        if projection.is_some_and(|out| !faces_out(&surface, out, sector.poles)) {
+            ogeom_bail!(
+                Construction,
+                "the signed corner's sector {k} is not proved free of folds"
+            );
+        }
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
         let ribbon = &exact.ribbons[k];

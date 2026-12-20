@@ -623,6 +623,33 @@ pub(super) fn assemble(
     {
         return Ok(None);
     }
+    let mut continuations = FastMap::default();
+    for (fi, a, b, edge) in reversed {
+        let (v, q) = if method[&a] == RoundVertex::Sharp {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let Some(corner) = signed.get(&v) else {
+            return Ok(None);
+        };
+        if method[&q] != RoundVertex::Sharp
+            || corner.sharp != edge
+            || fi != corner.other
+            || !sharp::continues_on_plane(
+                planar,
+                corner,
+                v,
+                q,
+                &seats_at(&keys, seats, q),
+                corners,
+                reach,
+            )
+        {
+            return Ok(None);
+        }
+        continuations.insert(v, q);
+    }
     // Rolling, no vertex closes on a patch: refused by name where one
     // would.
     if rolling {
@@ -872,7 +899,9 @@ pub(super) fn assemble(
     // A sliver of a face, set back to within the sheet's reach, may read
     // turned over; the sheet merges it. An outline folded over itself is
     // no sliver, and no solid the sheet closes holds it.
-    if !super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)? && stop.is_some() {
+    if !super::guards::rings_fit_holed(&points, &rings, &ring_holes, tol)?
+        && (stop.is_some() || !continuations.is_empty())
+    {
         return Ok(None);
     }
     if super::guards::rings_cross(&points, &rings, &ring_holes, tol) {
