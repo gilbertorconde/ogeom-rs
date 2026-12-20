@@ -74,9 +74,10 @@ pub(super) fn trimming_rings(
     let wires = model.ordered_children_of(face)?;
     let bounded = !wires.is_empty();
     let mut walked = Vec::new();
+    let to_chart = face.transform(model.datums())?.inverse()?;
     for wire in wires {
         let (ring, anchors, ring_met, folds, ties) = boundary_ring(
-            model, &wire, id, deflection, finer, unstepped, in_chart, tol,
+            model, &wire, id, &to_chart, deflection, finer, unstepped, in_chart, tol,
         )?;
         met &= ring_met;
         if ring.len() >= 3 {

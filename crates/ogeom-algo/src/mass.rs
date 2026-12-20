@@ -2145,19 +2145,10 @@ fn edge_heading(
     use ogeom_geom::Curve3d as _;
     let key = (edge.node(), edge.location().clone());
     if !curves.contains_key(&key) {
-        let Some((curve, range)) = model
-            .node(edge)
-            .and_then(|n| n.data().as_edge())
-            .and_then(|d| match d.curve3d()? {
-                EdgeRepr::Curve3d { curve, range, .. } => Some((*curve, *range)),
-                _ => None,
-            })
-            .and_then(|(id, range)| Some((model.geometry().curve(id)?.clone(), range)))
-        else {
+        let Some(placed) = crate::placed_edge_curve(model, edge, tol)? else {
             return Ok(None);
         };
-        let placed = curve.transformed(&edge.transform(model.datums())?, tol)?;
-        curves.insert(key.clone(), (placed, range));
+        curves.insert(key.clone(), placed);
     }
     let Some((curve, range)) = curves.get(&key) else {
         return Ok(None);
