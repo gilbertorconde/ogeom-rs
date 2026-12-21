@@ -199,11 +199,13 @@ fn a_brep_spline_past_its_bounds_is_refused() {
     let message = refusal(&["7 0 1 2 2 4 0 0 0 1 0 0 0 1 1 1 2 1 3 1"], &[]);
     assert!(message.contains("describe 3 poles, got 2"), "{message}");
     // No period: a periodic record whose ends are not knots at all, whose
-    // first knot repeats past its degree, whose last knot is at another
-    // multiplicity than its first, or whose knots span nothing, or run
-    // backwards.
+    // first knot repeats past its degree, written once or written again,
+    // whose last knot is at another multiplicity than its first, or whose
+    // knots span nothing, or run backwards.
     for record in [
         "7 0 1 2 3 3 0 0 0 1 0 0 0 1 0 0 0 1 3 2 0",
+        "7 0 1 1 2 3 0 0 0 1 0 0 0 1 0 1 1 1",
+        "7 0 1 2 3 4 0 0 0 1 0 0 0 1 0 -0 2 0 1 1 1 2 3",
         "7 0 1 2 3 2 0 0 0 0 1 0 1 0 0 0 3 1 3",
         "7 0 1 2 3 3 0 0 0 1 0 0 0 1 0 0 1 1 2 2 2",
         "7 0 1 2 1 2 0 0 0 5 1 5 1",
