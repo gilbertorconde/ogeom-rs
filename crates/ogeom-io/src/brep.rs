@@ -1425,7 +1425,7 @@ pub enum ConeTrims {
     #[default]
     Ruling,
     /// The cone's axis: what a file written by this crate from 0.11.3 to
-    /// 0.26.0 states.
+    /// 0.27.0 states.
     Axis,
 }
 
@@ -1440,7 +1440,7 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
 
 /// [`read_numbered`], a trimmed or an offset cone's window and charts read
 /// as running along `trims`: [`ConeTrims::Axis`] for a file written by this
-/// crate from 0.11.3 to 0.26.0, which reads then as the shape that was
+/// crate from 0.11.3 to 0.27.0, which reads then as the shape that was
 /// written.
 ///
 /// # Errors

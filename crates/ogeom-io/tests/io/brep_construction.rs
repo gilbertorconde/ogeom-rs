@@ -2367,6 +2367,15 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
     let written = ogeom_io::brep::write(&model, &face, T).unwrap();
     assert!(written.contains("\n8 -2e100 2e100\n"), "{written}");
     ogeom_io::brep::read(&written, T).unwrap();
+    // Rows written at twelve digits leave the scale a few parts in ten
+    // to the thirteenth from one: still no scale, and the line is written
+    // open again.
+    let twelve = turned.replace("0.866025403784439", "0.866025403784");
+    let text = at(scaled_square(open, "2", false)).replace(turned, &twelve);
+    let (model, face) = ogeom_io::brep::read(&text, T).unwrap();
+    let written = ogeom_io::brep::write(&model, &face, T).unwrap();
+    assert!(written.contains("\n8 -2e100 2e100\n"), "{written}");
+    ogeom_io::brep::read(&written, T).unwrap();
     // Rows written at nine digits leave the scale further from one, and
     // the placement still a rotation: the line reads.
     let coarse = turned.replace("0.866025403784439", "0.866025404");
@@ -2375,9 +2384,15 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
         T,
     )
     .unwrap();
-    // A scale that is not a rounding is kept: a sphere placed a tenth of
-    // a billionth larger reads that much larger.
-    let k = "1.0000000001";
+    // A scale further from one than a rotation's rows may round it is a
+    // scaling, and the line under it refused.
+    let refused = ogeom_io::brep::read(&scaled_square(line, "1.00000004", false), T)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("placement 1 scales curve 1"), "{refused}");
+    // A scale that is not a rounding is kept: a sphere placed a fiftieth
+    // of a billionth larger reads that much larger.
+    let k = "1.00000000002";
     let ball = scaled_square(line, k, true).replace(
         "Surfaces 1\n1 0 0 0 0 0 1 1 0 0 0 1 0\n",
         "Surfaces 1\n4 0 0 0 0 0 1 1 0 0 0 1 0 10\n",
@@ -2434,7 +2449,7 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
 
 /// A quarter band of a cone of half angle pi / 4, between the heights 0 and
 /// the square root of 2, on the cone trimmed to the heights -0.5 and 2: the
-/// file this crate wrote for it at 0.26.0, the trim's window and the band's
+/// file this crate wrote for it at 0.27.0, the trim's window and the band's
 /// charts stated along the cone's axis.
 const AXIAL_CONE_BAND: &str = "\
 DBRep_DrawableShape
