@@ -238,9 +238,8 @@ fn within_reach(p: Point) -> bool {
     [p.x, p.y, p.z].iter().all(|c| c.abs() <= REACH)
 }
 
-/// A collapse [`State::cheapest`] would make, as the queue holds it:
-/// cheapest first, ties to the edge the scan of live triangles meets
-/// first.
+/// A proposed collapse, cheapest first, ties to the edge the scan of live
+/// triangles meets first.
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     cost: f64,
@@ -489,29 +488,33 @@ impl State {
     /// [`State::decimate_by_scan`] from a queue: the same collapses in the
     /// same order, each found without walking the whole mesh.
     ///
-    /// The queue holds every collapse [`State::cheapest`] would weigh, at
-    /// the weight it would give it at this step, and stale entries
-    /// besides. A collapse
-    /// changes the weighing only of the edges with an end among the
-    /// vertices about either end of the collapsed edge, before or after,
-    /// or the merged vertex itself: their cost, the first live triangle
-    /// holding them, and whether they fold or break the manifold read
-    /// nothing else. Those are weighed again and queued. An entry is taken
-    /// only where its edge weighs the same when it comes up, so the first
-    /// taken is the cheapest edge, ties to the one the scan meets first,
-    /// which is what the scan takes. The queue is built afresh once it
-    /// holds more than three entries a live triangle, half of them stale
-    /// at least.
+    /// The queue orders edges by cost and first live triangle slot. Fold
+    /// and manifold checks can wait until removal: neither changes that
+    /// order, and the first current entry to pass both wins the scan.
+    ///
+    /// A rejected edge can become legal again only if a triangle at one
+    /// of its ends changes or moves. The vertices of every such triangle
+    /// are the merged vertex and its neighbours before or after collapse.
+    /// Requeueing all their incident edges therefore covers changes of
+    /// eligibility, including at opposite vertices, as well as changes of
+    /// cost or slot.
     fn decimate_by_queue(&mut self, budget: f64, floor: usize) -> (f64, usize) {
         let mut worst = 0.0_f64;
         let mut collapsed = 0;
-        let mut queue = self.queue(budget);
+        // A repeated corner can put a self-edge in the queue. A vertex is
+        // not in its own ring, so only a full rebuild can refresh that
+        // edge. Keep eager checks here to preserve the rebuild schedule.
+        let check_on_push = self
+            .triangles
+            .iter()
+            .any(|&[a, b, c]| a == b || b == c || c == a);
+        let mut queue = self.queue(budget, check_on_push);
         let mut fresh: FastSet<(u32, u32)> = FastSet::default();
         while self.live_triangles() > floor {
             let Some(Reverse(taken)) = queue.pop() else {
                 break;
             };
-            let Some((now, at)) = self.candidate(taken.from, taken.to, budget) else {
+            let Some((now, at)) = self.candidate(taken.from, taken.to, budget, true) else {
                 continue;
             };
             if !now.same(&taken) {
@@ -528,7 +531,7 @@ impl State {
             for &v in &near {
                 for w in self.ring(v) {
                     if fresh.insert((v.min(w), v.max(w)))
-                        && let Some((again, _)) = self.candidate(v, w, budget)
+                        && let Some((again, _)) = self.candidate(v, w, budget, check_on_push)
                     {
                         queue.push(Reverse(again));
                     }
@@ -539,14 +542,13 @@ impl State {
             // Each live triangle holds three edge sides and each live edge
             // two: past three entries a triangle, at least half are stale.
             if queue.len() > 3 * self.live_triangles() {
-                queue = self.queue(budget);
+                queue = self.queue(budget, check_on_push);
             }
         }
         (worst, collapsed)
     }
 
-    /// Every collapse [`State::cheapest`] would weigh now, queued.
-    fn queue(&self, budget: f64) -> BinaryHeap<Reverse<Candidate>> {
+    fn queue(&self, budget: f64, check_on_push: bool) -> BinaryHeap<Reverse<Candidate>> {
         let mut queue = BinaryHeap::new();
         let mut seen: FastSet<(u32, u32)> = FastSet::default();
         for (i, triangle) in self.triangles.iter().enumerate() {
@@ -556,7 +558,7 @@ impl State {
             for k in 0..3 {
                 let (a, b) = (triangle[k], triangle[(k + 1) % 3]);
                 if seen.insert((a.min(b), a.max(b)))
-                    && let Some((c, _)) = self.candidate(a, b, budget)
+                    && let Some((c, _)) = self.candidate(a, b, budget, check_on_push)
                 {
                     queue.push(Reverse(c));
                 }
@@ -565,11 +567,9 @@ impl State {
         queue
     }
 
-    /// The collapse of the edge between `a` and `b` as [`State::cheapest`]
-    /// weighs it, and the point it merges at: `None` where no live triangle
-    /// holds the edge, an end is pinned, the cost is past `budget`, or the
-    /// collapse would fold or break the manifold.
-    fn candidate(&self, a: u32, b: u32, budget: f64) -> Option<(Candidate, Point)> {
+    /// The first live occurrence of an unpinned edge within budget, with
+    /// its midpoint. Every entry taken for collapse requires both checks.
+    fn candidate(&self, a: u32, b: u32, budget: f64, check: bool) -> Option<(Candidate, Point)> {
         if self.pinned[a as usize] || self.pinned[b as usize] {
             return None;
         }
@@ -597,7 +597,9 @@ impl State {
         let mut merged = self.quadrics[from as usize];
         merged.add(&self.quadrics[to as usize]);
         let cost = merged.at(at).max(0.0);
-        if cost > budget || self.would_fold(from, to, at) || !self.keeps_manifold(from, to) {
+        if cost > budget
+            || (check && (self.would_fold(from, to, at) || !self.keeps_manifold(from, to)))
+        {
             return None;
         }
         Some((
