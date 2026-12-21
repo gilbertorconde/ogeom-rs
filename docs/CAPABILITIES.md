@@ -101,6 +101,15 @@ rings with a seam of its own (a wall holding other wires besides is
 refused by name). What stays refused by name: a wound whose sides meet in no curve and lie on no
 one surface, a removal that would leave a face with no boundary and no
 edge to grow to, and a gap the recovered edges do not bridge.
+`remove_blends` takes picked or recognised round and chamfer faces on a
+separate exact path. It contracts complete bands across their rails: lines
+between two planes, circles between a cylinder and a perpendicular plane,
+tangent chains, planar end stops and spherical corners joining three
+rounds. It requires one shell, two rails per band and closed-form trims.
+Clearance is conservative: the surviving planes must be supporting planes
+and the cylindrical walls parallel with disjoint carrier surfaces. Missing
+or ambiguous intersections, uncertain clearance, partial corners and
+variable or free-form blends are refused rather than fitted.
 - **bool.fuse-all**: The union of many solids in one call: solids that meet joined, groups apart kept as separate solids, faces of different solids on one carrier merged, one history over all · `covered`
 - **bool.glue**: Gluing shapes along known-coincident boundaries · `divergent`
   - *reasoning:* Subsumed, and recorded as a settled decision in docs/PLAN.md: the boolean's same-domain unification already skips nothing it needs and unifies what glue would, so a separate glue mode would be a second spelling of the fuse with a faster wrong answer available. MakeConnected's job (conformal multi-body assembly) falls out of the fuse plus history.
@@ -470,4 +479,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: c23bf96ebc45123c -->
+<!-- ledger-checksum: 508bae4b61318502 -->

@@ -283,8 +283,17 @@ wall, meeting itself across it, grows back as a band between its two
 rings with a seam of its own (a wall holding other wires besides is
 refused by name). What stays refused by name: a wound whose sides meet in no curve and lie on no
 one surface, a removal that would leave a face with no boundary and no
-edge to grow to, and a gap the recovered edges do not bridge."""
-symbols = ["ogeom_bool::remove_faces"]
+edge to grow to, and a gap the recovered edges do not bridge.
+`remove_blends` takes picked or recognised round and chamfer faces on a
+separate exact path. It contracts complete bands across their rails: lines
+between two planes, circles between a cylinder and a perpendicular plane,
+tangent chains, planar end stops and spherical corners joining three
+rounds. It requires one shell, two rails per band and closed-form trims.
+Clearance is conservative: the surviving planes must be supporting planes
+and the cylindrical walls parallel with disjoint carrier surfaces. Missing
+or ambiguous intersections, uncertain clearance, partial corners and
+variable or free-form blends are refused rather than fitted."""
+symbols = ["ogeom_bool::remove_faces", "ogeom_bool::remove_blends"]
 tests = ["crates/ogeom/tests/facade/defeature.rs"]
 
 [[capability]]

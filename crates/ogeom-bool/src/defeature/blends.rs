@@ -1,0 +1,575 @@
+//! Contract each strip across its width. Its two rails become one edge;
+//! a connected set of transverse edges (including a vertex blend's entire
+//! boundary) becomes one vertex. This leaves the order of every surviving
+//! wire, including both occurrences of a seam, determined by the input.
+
+mod clearance;
+
+use super::{edge_ends, orient_like, placed_surface};
+use ogeom_algo::{
+    Built, History, baked_where_placed, make_edge_between, make_face_with_pcurves, make_vertex,
+    on_own_nodes, placed_edge_curve, widened_to_hold,
+};
+use ogeom_core::{FastMap, FastSet, OgeomResult, Tolerances, ogeom_bail, ogeom_err};
+use ogeom_geom::{CircleCurve, Curve, LineCurve, SurfaceGeometry};
+use ogeom_intersect::{Meeting, exact_pcurve_over, surface_surface};
+use ogeom_math::{Axis, Circle, Point};
+use ogeom_topo::{Filter, Model, Orientation, Shape, ShapeType, TShapeId, explore, explore_unique};
+
+/// Remove selected constant rounds and chamfers, restoring sharp edges.
+///
+/// Pass the faces themselves, e.g. a complete chain from `find_rounds`,
+/// including its corner balls. Straight bands join two planes. Circular
+/// bands join a cylinder to a perpendicular plane. A straight band can
+/// end on a third plane, meet a circular band tangentially or run into a
+/// three-plane corner. The result retains the neighbours' own carriers.
+///
+/// Unlike [`super::remove_faces`], this never ranks possible sides by
+/// length, picks a nearest branch, fits trims or tries another closure.
+///
+/// # Errors
+///
+/// Refuses by name if the selection does not give complete analytic bands,
+/// a crease or corner is not unique, or interference cannot be ruled out.
+/// The clearance proof requires one shell bounded by supporting planes and
+/// mutually separated parallel cylindrical walls with circular rims.
+pub fn remove_blends(
+    model: &mut Model,
+    solid: &Shape,
+    faces: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    if faces.is_empty() {
+        ogeom_bail!(Construction, "no round or chamfer faces named for removal");
+    }
+    if model.kind_of(solid)? != ShapeType::Solid || model.children_of(solid)?.len() != 1 {
+        ogeom_bail!(
+            Construction,
+            "blend removal requires one solid with one shell"
+        );
+    }
+    let all = explore_unique(model, solid, ShapeType::Face)?;
+    if faces.iter().any(|f| !all.iter().any(|s| s.is_same(f))) {
+        ogeom_bail!(Construction, "a selected face is not a face of this solid");
+    }
+    on_own_nodes(model, solid, faces, |model, solid, faces| {
+        // A prism can use the same node at both ends. Only key by node
+        // after resolving such occurrences and the geometry's own placement.
+        let baked = baked_where_placed(model, solid, tol)?;
+        let selected = faces
+            .iter()
+            .flat_map(|f| baked.history.trace(f).iter().map(Shape::node))
+            .collect();
+        let built = contract(model, &baked.shape, &selected, tol)?;
+        Ok(Built::new(built.shape, baked.history.then(&built.history)))
+    })
+}
+
+struct Face {
+    shape: Shape,
+    surface: SurfaceGeometry,
+}
+
+struct Rail {
+    edge: Shape,
+    side: usize,
+}
+
+struct Band {
+    rails: [Rail; 2],
+    crease: Curve,
+}
+
+#[derive(Default)]
+struct End {
+    across: Vec<Shape>,
+    sides: Vec<usize>,
+    bands: Vec<usize>,
+}
+
+type Images = FastMap<TShapeId, Shape>;
+
+fn contract(
+    model: &mut Model,
+    solid: &Shape,
+    selected: &FastSet<TShapeId>,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    let mut supports = FastMap::default();
+    let mut history = History::new();
+    for shape in explore_unique(model, solid, ShapeType::Face)? {
+        let mut surface = placed_surface(model, &shape, tol)?;
+        while let SurfaceGeometry::Trimmed(t) = surface {
+            surface = t.basis().clone();
+        }
+        if selected.contains(&shape.node()) {
+            history.delete(&shape);
+            removed.push(Face { shape, surface });
+        } else {
+            for edge in explore(model, &shape, Filter::OfType(ShapeType::Edge))? {
+                supports.insert(edge.node(), kept.len());
+            }
+            kept.push(Face { shape, surface });
+        }
+    }
+    let mut bands = Vec::new();
+    let mut ends: FastMap<TShapeId, End> = FastMap::default();
+    let mut taken = FastSet::default();
+    for face in &removed {
+        let mut rails = Vec::new();
+        let mut neighbours = Vec::new();
+        for edge in explore_unique(model, &face.shape, ShapeType::Edge)? {
+            taken.insert(edge.node());
+            let (a, b) = edge_ends(model, &edge)?;
+            if let Some(&side) = supports.get(&edge.node()) {
+                neighbours.push(side);
+                for v in [&a, &b] {
+                    ends.entry(v.node()).or_default().sides.push(side);
+                }
+                if is_rail(model, &edge, &face.surface, &kept[side].surface, tol)? {
+                    for v in [&a, &b] {
+                        ends.entry(v.node()).or_default().bands.push(bands.len());
+                    }
+                    rails.push(Rail { edge, side });
+                    continue;
+                }
+            }
+            ends.entry(a.node()).or_default().across.push(b.clone());
+            ends.entry(b.node()).or_default().across.push(a);
+            history.delete(&edge);
+        }
+        if neighbours.is_empty() && matches!(face.surface, SurfaceGeometry::Sphere(_)) {
+            continue;
+        }
+        let Ok(rails) = <[Rail; 2]>::try_from(rails) else {
+            // A picked bore or a half-round between parallel walls has
+            // two neighbours but no sharp edge. Report the actual obstacle.
+            if let [a, b] = neighbours[..] {
+                intersection(&kept[a], &kept[b], tol)?;
+            }
+            ogeom_bail!(Construction, "a blend needs exactly two distinct rails");
+        };
+        bands.push(recover(model, rails, &kept, tol)?);
+    }
+    if bands.is_empty() {
+        ogeom_bail!(Construction, "no band connects the surviving faces");
+    }
+    let vertices = corners(model, &ends, &bands, &kept, &mut history, tol)?;
+    let mut edges = Images::default();
+    for band in &bands {
+        restore_edge(model, band, &vertices, &mut edges, &mut history, tol)?;
+    }
+    for edge in explore_unique(model, solid, ShapeType::Edge)? {
+        if taken.contains(&edge.node()) {
+            continue;
+        }
+        let (a, b) = edge_ends(model, &edge.oriented(Orientation::Forward))?;
+        if vertices.contains_key(&a.node()) || vertices.contains_key(&b.node()) {
+            let (Curve::Line(line), _) = geometry(model, &edge, tol)? else {
+                ogeom_bail!(
+                    Construction,
+                    "a corner would change another face's curved edge"
+                );
+            };
+            let va = vertices.get(&a.node()).unwrap_or(&a);
+            let vb = vertices.get(&b.node()).unwrap_or(&b);
+            let extended = segment(model, line.axis(), va, vb, tol)?;
+            history.modify(&edge, extended.clone());
+            edges.insert(edge.node(), extended);
+        }
+    }
+    let mut faces = Vec::with_capacity(kept.len());
+    for face in kept {
+        let new = rebuild(model, &face, &taken, &edges, tol)?;
+        if !new.is_same(&face.shape) {
+            history.modify(&face.shape, new.clone());
+        }
+        faces.push(new);
+    }
+    let shell = model.add_shell(&faces)?;
+    clearance::certify(model, &shell, tol)?;
+    let result = model.add_solid(&[shell])?;
+    history.modify(solid, result.clone());
+    Ok(Built::new(result, history))
+}
+
+fn geometry(model: &Model, edge: &Shape, tol: Tolerances) -> OgeomResult<(Curve, (f64, f64))> {
+    placed_edge_curve(model, edge, tol)?
+        .ok_or_else(|| ogeom_err!(Construction, "a blend boundary has no space curve"))
+}
+
+fn point(model: &Model, vertex: &Shape) -> OgeomResult<Point> {
+    model
+        .node(vertex)
+        .and_then(|n| n.data().as_vertex())
+        .map(|v| v.point)
+        .ok_or_else(|| ogeom_err!(Construction, "a blend corner has no vertex point"))
+}
+
+// Generator lines of a cylinder, parallels of a surface of revolution,
+// or the oblique joins of a bevel. The normal on a cylinder generator
+// is constant; the foot of the line's origin determines it everywhere.
+fn is_rail(
+    model: &Model,
+    edge: &Shape,
+    strip: &SurfaceGeometry,
+    side: &SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use SurfaceGeometry as S;
+    let (curve, _) = geometry(model, edge, tol)?;
+    Ok(match (strip, curve) {
+        (S::Cylinder(c), Curve::Line(l)) => l
+            .axis()
+            .direction
+            .is_parallel(c.cylinder().axis().direction, tol),
+        (S::Plane(p), Curve::Line(l)) => {
+            let n = p.plane().normal();
+            let other = match side {
+                S::Plane(q) => q.plane().normal(),
+                S::Cylinder(c) => c.cylinder().normal_at(l.axis().location, tol)?,
+                _ => return Ok(false),
+            };
+            !n.is_parallel(other, tol) && !n.is_normal(other, tol)
+        }
+        (S::Cone(c), Curve::Circle(r)) => r
+            .circle()
+            .frame()
+            .z()
+            .is_parallel(c.cone().axis().direction, tol),
+        (S::Torus(t), Curve::Circle(r)) => r
+            .circle()
+            .frame()
+            .z()
+            .is_parallel(t.torus().axis().direction, tol),
+        _ => false,
+    })
+}
+
+fn intersection(a: &Face, b: &Face, tol: Tolerances) -> OgeomResult<Curve> {
+    match surface_surface(&a.surface, &b.surface, tol)? {
+        Meeting::Along(mut curves) if curves.len() == 1 => Ok(curves.remove(0)),
+        Meeting::Along(_) | Meeting::Same => ogeom_bail!(
+            Construction,
+            "the neighbours' extensions give more than one candidate edge"
+        ),
+        _ => ogeom_bail!(
+            Construction,
+            "the neighbours' extensions do not meet in an edge"
+        ),
+    }
+}
+
+fn recover(
+    model: &Model,
+    mut rails: [Rail; 2],
+    kept: &[Face],
+    tol: Tolerances,
+) -> OgeomResult<Band> {
+    // For a circular crease take the wall's rail first. Its exact angular
+    // interval (not the shorter arc between two points) survives unchanged.
+    if matches!(kept[rails[1].side].surface, SurfaceGeometry::Cylinder(_)) {
+        rails.swap(0, 1);
+    }
+    let a = &kept[rails[0].side];
+    let b = &kept[rails[1].side];
+    let crease = match (intersection(a, b, tol)?, &a.surface, &b.surface) {
+        (Curve::Line(line), SurfaceGeometry::Plane(_), SurfaceGeometry::Plane(_)) => {
+            for rail in &rails {
+                let (Curve::Line(l), _) = geometry(model, &rail.edge, tol)? else {
+                    ogeom_bail!(Construction, "a straight blend needs straight rails");
+                };
+                if !l.axis().direction.is_parallel(line.axis().direction, tol) {
+                    ogeom_bail!(
+                        Construction,
+                        "a blend rail is not parallel to the sharp edge"
+                    );
+                }
+            }
+            Curve::Line(line)
+        }
+        (Curve::Circle(r), SurfaceGeometry::Cylinder(c), SurfaceGeometry::Plane(p)) => {
+            let axis = c.cylinder().axis();
+            if !p.plane().normal().is_parallel(axis.direction, tol) {
+                ogeom_bail!(
+                    Construction,
+                    "an oblique cylinder rim has no circular crease"
+                );
+            }
+            let (Curve::Circle(wall), _) = geometry(model, &rails[0].edge, tol)? else {
+                ogeom_bail!(Construction, "a cylinder rim needs a circular wall rail");
+            };
+            let frame = wall.circle().frame().with_origin(r.circle().centre());
+            Curve::Circle(CircleCurve::new(Circle::new(
+                frame,
+                r.circle().radius(),
+                tol,
+            )?))
+        }
+        _ => ogeom_bail!(
+            Construction,
+            "a blend needs two planes or a cylinder and a perpendicular plane"
+        ),
+    };
+    Ok(Band { rails, crease })
+}
+
+// Connected components of the transverse edges, not spatial clustering:
+// a very short band must still have two distinct ends.
+fn corners(
+    model: &mut Model,
+    ends: &FastMap<TShapeId, End>,
+    bands: &[Band],
+    kept: &[Face],
+    history: &mut History,
+    tol: Tolerances,
+) -> OgeomResult<Images> {
+    let mut vertices = Images::default();
+    for band in bands {
+        let (a, b) = edge_ends(model, &band.rails[0].edge)?;
+        for seed in [a, b] {
+            if vertices.contains_key(&seed.node()) {
+                continue;
+            }
+            let mut group = vec![seed];
+            let mut sides = Vec::new();
+            let mut meeting = Vec::new();
+            let mut i = 0;
+            while i < group.len() {
+                let end = &ends[&group[i].node()];
+                for v in &end.across {
+                    if !group.iter().any(|w| w.is_same(v)) {
+                        group.push(v.clone());
+                    }
+                }
+                sides.extend_from_slice(&end.sides);
+                meeting.extend_from_slice(&end.bands);
+                i += 1;
+            }
+            sides.sort_unstable();
+            sides.dedup();
+            meeting.sort_unstable();
+            meeting.dedup();
+            let p = junction(model, &group, &sides, &meeting, bands, kept, tol)?;
+            let corner = make_vertex(model, p).shape;
+            for v in group {
+                history.modify(&v, corner.clone());
+                vertices.insert(v.node(), corner.clone());
+            }
+        }
+    }
+    if vertices.len() != ends.len() {
+        ogeom_bail!(
+            Construction,
+            "a selected corner does not end a recovered edge"
+        );
+    }
+    Ok(vertices)
+}
+
+fn junction(
+    model: &Model,
+    group: &[Shape],
+    sides: &[usize],
+    meeting: &[usize],
+    bands: &[Band],
+    kept: &[Face],
+    tol: Tolerances,
+) -> OgeomResult<Point> {
+    if sides.len() > 3 || meeting.len() > 3 {
+        ogeom_bail!(
+            Construction,
+            "recovering this corner would change other faces"
+        );
+    }
+    // The wall's generator is a transversal even when the two creases
+    // are tangent. It also fixes the cut of a full circle at the seam.
+    for &i in meeting {
+        let band = &bands[i];
+        if let Curve::Circle(c) = &band.crease {
+            let (a, b) = edge_ends(model, &band.rails[0].edge)?;
+            let v = if group.iter().any(|v| v.is_same(&a)) {
+                a
+            } else {
+                b
+            };
+            let r = c.circle();
+            let axis = Axis::new(r.centre(), r.frame().z());
+            let p = point(model, &v)?;
+            return Ok(r.centre() + (p - axis.project(p)));
+        }
+    }
+    let band = &bands[meeting[0]];
+    let Curve::Line(l) = &band.crease else {
+        ogeom_bail!(Construction, "a corner has no straight crease");
+    };
+    let axis = l.axis();
+    if let Some(&third) = sides
+        .iter()
+        .find(|&&s| band.rails.iter().all(|r| r.side != s))
+    {
+        let SurfaceGeometry::Plane(stop) = &kept[third].surface else {
+            ogeom_bail!(Construction, "a straight blend needs a planar end face");
+        };
+        let plane = stop.plane();
+        let slope = plane.normal().dot(axis.direction);
+        if slope.abs() <= tol.angular() {
+            ogeom_bail!(
+                Construction,
+                "the end face and recovered edge do not meet uniquely"
+            );
+        }
+        return Ok(axis.point_at(-plane.signed_distance_to(axis.location) / slope));
+    }
+    // A split straight strip has no third plane. The entire section must
+    // stand at one station along the common generator.
+    let p = axis.project(point(model, &group[0])?);
+    if meeting.len() == 2
+        && group
+            .iter()
+            .all(|v| point(model, v).is_ok_and(|q| axis.project(q).is_equal(p, tol)))
+    {
+        return Ok(p);
+    }
+    ogeom_bail!(Construction, "the recovered edge has no unique end face")
+}
+
+fn segment(
+    model: &mut Model,
+    axis: Axis,
+    a: &Shape,
+    b: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Shape> {
+    let first = axis.parameter_of(point(model, a)?);
+    let last = axis.parameter_of(point(model, b)?);
+    if last <= first + tol.confusion() {
+        ogeom_bail!(
+            Construction,
+            "extending to the corner would invert or erase another edge"
+        );
+    }
+    let line = LineCurve::over(axis, first, last)?;
+    Ok(make_edge_between(model, line.into(), (first, last), a, b, tol)?.shape)
+}
+
+fn restore_edge(
+    model: &mut Model,
+    band: &Band,
+    vertices: &Images,
+    edges: &mut Images,
+    history: &mut History,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let [first, second] = &band.rails;
+    let (start, end) = edge_ends(model, &first.edge.oriented(Orientation::Forward))?;
+    let (a, b) = (&vertices[&start.node()], &vertices[&end.node()]);
+    let edge = match &band.crease {
+        Curve::Line(l) => {
+            let mut axis = l.axis();
+            if axis.parameter_of(point(model, &start)?) > axis.parameter_of(point(model, &end)?) {
+                axis = axis.reversed();
+            }
+            segment(model, axis, a, b, tol)?
+        }
+        Curve::Circle(_) => {
+            let (_, range) = geometry(model, &first.edge, tol)?;
+            make_edge_between(model, band.crease.clone(), range, a, b, tol)?.shape
+        }
+        _ => ogeom_bail!(Construction, "unsupported sharp edge"),
+    };
+    // The two rails run opposite ways in the strip. This also settles
+    // the sense of a closed circle whose endpoints cannot distinguish it.
+    let other = if first.edge.orientation() == second.edge.orientation() {
+        edge.reversed()
+    } else {
+        edge.clone()
+    };
+    let (u, v) = edge_ends(model, &second.edge.oriented(Orientation::Forward))?;
+    let (s, t) = edge_ends(model, &other)?;
+    if !s.is_same(&vertices[&u.node()]) || !t.is_same(&vertices[&v.node()]) {
+        ogeom_bail!(Construction, "the rails do not bound the same sharp edge");
+    }
+    for (rail, sharp) in [(first, edge), (second, other)] {
+        history.modify(&rail.edge, sharp.clone());
+        edges.insert(rail.edge.node(), sharp);
+    }
+    Ok(())
+}
+
+fn rebuild(
+    model: &mut Model,
+    face: &Face,
+    taken: &FastSet<TShapeId>,
+    edges: &Images,
+    tol: Tolerances,
+) -> OgeomResult<Shape> {
+    let mut wires = Vec::new();
+    let mut affected = false;
+    let mut changed = false;
+    let mut bounds = Vec::new();
+    for wire in model.ordered_children_of(&face.shape.oriented(Orientation::Forward))? {
+        let mut ring = Vec::new();
+        for edge in model.ordered_children_of(&wire)? {
+            affected |= taken.contains(&edge.node());
+            if let Some(image) = edges.get(&edge.node()) {
+                changed = true;
+                let (a, b) = edge_ends(model, image)?;
+                bounds.extend([point(model, &a)?, point(model, &b)?]);
+                if matches!(face.surface, SurfaceGeometry::Plane(_))
+                    && let (Curve::Circle(c), _) = geometry(model, image, tol)?
+                {
+                    // Enclose the whole circle, including extrema between
+                    // its ends. These are bounds, not probes of the trim.
+                    let r = c.circle();
+                    for axis in [r.frame().x(), r.frame().y()] {
+                        let d = axis.vector() * (2.0 * r.radius());
+                        bounds.extend([r.centre() + d, r.centre() - d]);
+                    }
+                }
+                ring.push(orient_like(&edge, image.clone()));
+            } else if !taken.contains(&edge.node()) {
+                ring.push(edge);
+            }
+        }
+        if ring.is_empty() {
+            ogeom_bail!(
+                Construction,
+                "removing the blend would erase another face boundary"
+            );
+        }
+        wires.push(ring);
+    }
+    if !affected {
+        if changed {
+            ogeom_bail!(
+                Construction,
+                "extending the blend would change another face"
+            );
+        }
+        return Ok(face.shape.clone());
+    }
+    if !matches!(
+        face.surface,
+        SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_)
+    ) {
+        ogeom_bail!(
+            Construction,
+            "the blend has a non-planar, non-cylindrical neighbour"
+        );
+    }
+    let surface = widened_to_hold(&face.surface, &bounds, tol)?;
+    for edge in wires.iter().flatten() {
+        let (curve, range) = geometry(model, edge, tol)?;
+        if exact_pcurve_over(&curve, range, &surface, tol).is_none() {
+            ogeom_bail!(
+                Construction,
+                "a recovered edge has no exact trim on its neighbour"
+            );
+        }
+    }
+    let built = make_face_with_pcurves(model, surface, &wires, tol)?;
+    Ok(orient_like(&face.shape, built.shape))
+}
