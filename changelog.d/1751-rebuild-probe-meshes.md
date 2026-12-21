@@ -1,4 +1,0 @@
-- **Performance: `solid_from_mesh` meshes each face once per orientation probe, and keeps the meshes and areas it checks across builds (#1751)**.
-  - A probe falling back to a face's own nearest point meshed every face of the solid at the boundary's fine chord again for each point. Each face is now meshed for that once per probe, and only its triangles' middles are kept. The faces withdrawn after a failed step and the volume of a face without closed forms are read through the conversion's kept meshes and areas, which answer as fresh ones.
-  - The solids built are the same. Converting NIST CTC 02 from its mesh at a thousandth of its diagonal took about 29% less processor time, with peak memory about 16% above before.
-  - A `ProbeCache` reuses a surface's rays only where the surface is the same to the bit, `-0.0` apart from `0.0`.

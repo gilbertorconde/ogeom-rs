@@ -1,2 +1,0 @@
-- **Fixed: a convex round and a concave round can meet beside a short sharp seam** (#1796).
-  - Where the convex contact reaches the seam's line past its far end on the same plane, the corner keeps the seam sharp over its full length and meets that plane tangentially along the rest of the line.

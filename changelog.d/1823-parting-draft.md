@@ -1,3 +1,0 @@
-- **Added: `apply_parting_draft` drafts faces away from a parting line on both sides (#1823)**.
-  - Where the neutral plane crosses a named face, the solid is split along the plane, and each piece turns about the line along the pull on its own side. A positive angle narrows the solid away from the line both ways, as a part leaving a two-half mould needs. Named faces wholly on one side draft away from the plane on that side, and all faces are drafted in one rebuild.
-  - Every face the plane crosses comes back in two along it, named or not. A face lying in the neutral plane is refused by name.

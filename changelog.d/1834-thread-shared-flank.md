@@ -1,5 +1,0 @@
-- **Changed: a rounded crest's teeth meet the grooves' flanks on one surface** (#1834).
-  - `make_thread` with a rounded crest splits each groove's flanks where the teeth put back run along them, and the teeth's sweep builds those walls on the very surfaces the grooves' sweep fitted, rails included, so the fuse meets one chart instead of two fits a fit apart. The solid's flank faces are split where the teeth's walls end.
-  - The straight flank a rounded crest needs between its arcs and the root's rises from sixteen to sixty-four times the walls' fit (from 0.16 to 0.64 micrometres at the default tolerance), a margin measured on the boolean; shorter ones are refused by name, and a rounded crest's groove cut or teeth fuse the boolean cannot resolve is refused by name too.
-  - A rounded crest builds about a third slower than before (the Whitworth facade test from 19 to 25 seconds).
-  - Surface intersection takes two equal spline patches as one surface by identity, before sampling them.

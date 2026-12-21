@@ -1,2 +1,0 @@
-- **Fixed: `offset_wire` keeps the requested side on thin circular bands and reversed wires**.
-  - A polygonal approximation of an arc could cross the opposite side of a thin wire and reverse its apparent winding. The offset uses the signed area of the arcs and lines themselves and walks a reversed wire in reverse edge order.
