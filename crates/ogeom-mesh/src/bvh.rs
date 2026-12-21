@@ -653,7 +653,14 @@ fn box_of(t: &[P; 3]) -> (P, P) {
 pub(crate) fn gap(low: &P, high: &P, p: P) -> f64 {
     let mut sum = 0.0;
     for axis in 0..3 {
-        let nearest = p[axis].max(low[axis]).min(high[axis]);
+        // Both the query and the box are finite. Equal signed zeros
+        // give the same squared gap whichever coordinate is chosen.
+        let x = if p[axis] < low[axis] {
+            low[axis]
+        } else {
+            p[axis]
+        };
+        let nearest = if x > high[axis] { high[axis] } else { x };
         let g = nearest - p[axis];
         sum += g * g;
     }
