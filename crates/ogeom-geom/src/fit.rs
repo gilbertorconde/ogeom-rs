@@ -523,7 +523,7 @@ fn joint_from(
         .filter(|&&u| u > 0.0 && u < 1.0)
         .map(|&u| (u, 1))
         .collect();
-    let (knots, mut controls) = fit_family::<7>(
+    let (knots, mut controls, error) = fit_family::<7>(
         std::slice::from_ref(&joined),
         &parameters,
         degree,
@@ -536,9 +536,6 @@ fn joint_from(
     let Some(control) = controls.pop() else {
         ogeom_bail!(NotDone, "the joint fit solved nothing");
     };
-    let error = residuals::<7>(&knots, &control, &joined, &parameters)
-        .iter()
-        .fold(0.0_f64, |acc, e| acc.max(e.1));
     let curve = BSplineCurve::new(
         knots.clone(),
         control
@@ -846,27 +843,27 @@ pub fn fit_surface_grid_through_joints(
     }
     let u_degree = degree.min(u_params.len() - 1).max(1);
     let u_knots = interpolating_knots(u_degree, u_params)?;
-    let row_controls: Vec<Vec<[f64; 3]>> = rows
-        .iter()
-        .map(|r| {
-            let raw: Vec<[f64; 3]> = r.iter().map(|p| [p.x, p.y, p.z]).collect();
-            least_squares::<3>(&u_knots, &raw, u_params, false)
-        })
-        .collect::<OgeomResult<_>>()?;
-    let v_knots = joined_knots(degree, v_params, v_joints, multiplicity)?;
-    let k = u_knots.control_point_count();
-    let mut columns = Vec::with_capacity(k);
-    for i in 0..k {
-        let column: Vec<[f64; 3]> = row_controls.iter().map(|r| r[i]).collect();
-        columns.push(least_squares::<3>(&v_knots, &column, v_params, false)?);
+    let u_fit = LeastSquares::new(&u_knots, u_params, false)?;
+    let mut raw = Vec::with_capacity(u_params.len());
+    let mut row_controls = Vec::with_capacity(rows.len());
+    for row in rows {
+        raw.clear();
+        raw.extend(row.iter().map(|p| [p.x, p.y, p.z]));
+        row_controls.push(u_fit.solve(&raw));
     }
-    let l = v_knots.control_point_count();
-    let mut net: Vec<Point> = Vec::with_capacity(k * l);
-    for column in &columns {
-        for c in column {
-            net.push(Point::new(c[0], c[1], c[2]));
+    let v_knots = joined_knots(degree, v_params, v_joints, multiplicity)?;
+    let v_fit = LeastSquares::new(&v_knots, v_params, false)?;
+    let k = u_knots.control_point_count();
+    let mut column = Vec::with_capacity(row_controls.len());
+    let mut net = Vec::with_capacity(k * v_knots.control_point_count());
+    for i in 0..k {
+        column.clear();
+        column.extend(row_controls.iter().map(|r| r[i]));
+        for [x, y, z] in v_fit.solve(&column) {
+            net.push(Point::new(x, y, z));
         }
     }
+    let l = v_knots.control_point_count();
     let grid = ogeom_math::ControlGrid::new(net, k, l)?;
     let surface = crate::BSplineSurface::new(u_knots, v_knots, &grid, tol)?;
     let mut worst = 0.0_f64;
@@ -1086,6 +1083,8 @@ fn sampled<const D: usize, P>(
     // Every point evaluated, by parameter: a split span's new sample and
     // most of its new eighths were measured before.
     let mut seen: ogeom_core::FastMap<u64, [f64; D]> = ogeom_core::FastMap::default();
+    // Each initial span contributes its left end and seven eighths.
+    seen.reserve(8 * (ts.len() - 1).min(most) + 1);
     let mut at = |t: f64| -> OgeomResult<[f64; D]> {
         if let Some(p) = seen.get(&t.to_bits()) {
             return Ok(*p);
@@ -1120,7 +1119,7 @@ fn sampled<const D: usize, P>(
             // leaving its end along a square root, its speed unbounded there)
             // can leave the refined system singular. The rounds before were
             // solved, and the best of them stands, its error as measured.
-            let (knots, mut controls) = match solved {
+            let (knots, mut controls, mut error) = match solved {
                 Ok(solved) => solved,
                 Err(_) if best.is_some() => break 'refine,
                 Err(e) => return Err(e),
@@ -1128,9 +1127,6 @@ fn sampled<const D: usize, P>(
             let Some(control) = controls.pop() else {
                 ogeom_bail!(NotDone, "the curve fit solved nothing");
             };
-            let mut error = residuals::<D>(&knots, &control, &data, &ts)
-                .iter()
-                .fold(0.0_f64, |acc, e| acc.max(e.1));
             split = vec![false; ts.len() - 1];
             let mut worst = Vec::with_capacity(ts.len() - 1);
             for (i, pair) in ts.windows(2).enumerate() {
@@ -1261,6 +1257,7 @@ pub fn fit_trace_sampled(
     }
     let mut ts = ts.to_vec();
     let mut seen: ogeom_core::FastMap<u64, (Point, Point2)> = ogeom_core::FastMap::default();
+    seen.reserve(8 * (ts.len() - 1).min(MOST) + 1);
     let mut at = |t: f64| -> OgeomResult<(Point, Point2)> {
         if let Some(p) = seen.get(&t.to_bits()) {
             return Ok(*p);
@@ -1306,7 +1303,7 @@ pub fn fit_trace_sampled(
             .collect();
         let mut split: Vec<bool> = Vec::new();
         for interpolate in [false, true] {
-            let (knots, mut controls) = fit_family::<5>(
+            let (knots, mut controls, _) = fit_family::<5>(
                 std::slice::from_ref(&data),
                 &ts,
                 degree,
@@ -2126,24 +2123,19 @@ pub fn fit_surface_scattered_at(
         }
     }
 
-    let Some(factor) = banded_cholesky(&lower, band) else {
+    let Some(factor) = banded_cholesky(lower, band) else {
         ogeom_bail!(
             Numeric,
             "the scattered system is singular; raise the fairing or lower the controls"
         );
     };
-    let solved: Vec<Vec<f64>> = (0..3)
-        .map(|axis| {
-            let b: Vec<f64> = rhs.iter().map(|r| r[axis]).collect();
-            banded_substitute(&factor, band, &b)
-        })
-        .collect();
+    banded_substitute(&factor, band, &mut rhs);
     // The net in the grid's own order, `u` outer.
     let mut control = Vec::with_capacity(n);
     for i in 0..nu {
         for j in 0..nv {
-            let k = slot(i, j);
-            control.push(Point::new(solved[0][k], solved[1][k], solved[2][k]));
+            let [x, y, z] = rhs[slot(i, j)];
+            control.push(Point::new(x, y, z));
         }
     }
     let grid = ogeom_math::ControlGrid::new(control, nu, nv)?;
@@ -3439,7 +3431,7 @@ fn fit_grid_passes(
 ) -> OgeomResult<Fitted<crate::BSplineSurface>> {
     use crate::traits::Surface as _;
     // Pass one: every row on one shared knot vector.
-    let (u_knots, row_controls) = fit_family::<3>(
+    let (u_knots, row_controls, _) = fit_family::<3>(
         raw,
         u_params,
         degree,
@@ -3454,7 +3446,7 @@ fn fit_grid_passes(
     let control_columns: Vec<Vec<[f64; 3]>> = (0..k)
         .map(|i| row_controls.iter().map(|r| r[i]).collect())
         .collect();
-    let (v_knots, column_controls) = fit_family::<3>(
+    let (v_knots, column_controls, _) = fit_family::<3>(
         &control_columns,
         v_params,
         degree,
@@ -3517,7 +3509,7 @@ fn fit_family<const D: usize>(
     interpolate: bool,
     kept: Kept<'_>,
     within: bool,
-) -> OgeomResult<(KnotVector, Vec<Vec<[f64; D]>>)> {
+) -> OgeomResult<FamilyRound<D>> {
     let degree = degree.min(parameters.len() - 1).max(1);
     let (a, b) = (parameters[0], parameters[parameters.len() - 1]);
     let mut knots = if interpolate {
@@ -3535,28 +3527,25 @@ fn fit_family<const D: usize>(
     const ROUNDS: usize = 24;
     let mut best: Option<FamilyRound<D>> = None;
     for _ in 0..ROUNDS {
-        let mut controls = Vec::with_capacity(family.len());
-        let mut merged: Vec<(f64, f64)> = parameters.iter().map(|u| (*u, 0.0)).collect();
-        let mut solvable = true;
-        for row in family {
-            match least_squares::<D>(&knots, row, parameters, closed) {
-                Ok(control) => {
-                    for (slot, entry) in residuals::<D>(&knots, &control, row, parameters)
-                        .iter()
-                        .zip(merged.iter_mut())
-                    {
-                        entry.1 = entry.1.max(slot.1);
-                    }
-                    controls.push(control);
-                }
-                Err(_) => {
-                    solvable = false;
-                    break;
-                }
-            }
-        }
-        if !solvable {
+        // All members share the same collocation matrix until the knots
+        // change. A singular round leaves the best earlier fit in place.
+        let Ok(fit) = LeastSquares::new(&knots, parameters, closed) else {
             break;
+        };
+        let controls: Vec<_> = family.iter().map(|row| fit.solve(row)).collect();
+        // Measure each parameter with the original basis, not the row
+        // modified to enforce the derivative constraint on a closed loop.
+        let mut merged = Vec::with_capacity(parameters.len());
+        for (i, &u) in parameters.iter().enumerate() {
+            let span = knots.span_unchecked(u);
+            let basis = knots.basis(span, u);
+            let first = span - knots.degree();
+            let mut error = 0.0_f64;
+            for (control, row) in controls.iter().zip(family) {
+                let at = weighted_position(&control[first..], &basis);
+                error = error.max(distance(&at, &row[i]));
+            }
+            merged.push((u, error));
         }
         let worst = merged.iter().fold(0.0_f64, |acc, e| acc.max(e.1));
         if best.as_ref().is_none_or(|(_, _, held)| worst < *held) {
@@ -3582,10 +3571,10 @@ fn fit_family<const D: usize>(
             knots = refined_or_interpolating(refined, parameters, closed)?;
         }
     }
-    let Some((knots, controls, _)) = best else {
+    let Some(best) = best else {
         ogeom_bail!(NotDone, "the family fit solved no round at all");
     };
-    Ok((knots, controls))
+    Ok(best)
 }
 
 /// The knots an open fit's next round stands on, given its refinement.
@@ -3689,132 +3678,138 @@ fn least_squares<const D: usize>(
     parameters: &[f64],
     closed: bool,
 ) -> OgeomResult<Vec<[f64; D]>> {
-    let n = knots.control_point_count();
-    let m = points.len();
-    let degree = knots.degree();
+    Ok(LeastSquares::new(knots, parameters, closed)?.solve(points))
+}
 
-    let mut control = vec![[0.0; D]; n];
-    control[0] = points[0];
-    control[n - 1] = points[m - 1];
-    if n <= 2 {
-        return Ok(control);
-    }
+/// The part of a pinned fit that depends only on the knots, sample
+/// parameters and join condition, never on the coordinates being fitted.
+struct LeastSquares {
+    count: usize,
+    ratio: Option<f64>,
+    rows: Vec<Row>,
+    factor: NormalFactor,
+}
 
-    // C1 across a closed loop's join: the clamped end derivatives are
-    // degree/(t_{p+1}-t_1) * (P_1 - P_0) and
-    // degree/(t_{n+p-1}-t_{n-1}) * (P_{n-1} - P_{n-2}). Setting them equal
-    // makes P_{n-2} = P_{n-1} - r (P_1 - P_0): one unknown eliminated, the
-    // constraint exact in the solve rather than patched on after. Both ends
-    // are pinned, so this holds whether they coincide or sit one period
-    // apart, as a chart image crossing its surface's seam does.
-    let t = knots.knots();
-    let ratio = if closed && n >= 4 {
-        let d_start = t[degree + 1] - t[1];
-        let d_end = t[n + degree - 1] - t[n - 1];
-        (d_start > 0.0 && d_end > 0.0).then(|| d_end / d_start)
-    } else {
-        None
-    };
-    let eliminated = ratio.map(|_| n - 2);
-    let unknown_count = match eliminated {
-        Some(_) => n - 3,
-        None => n - 2,
-    };
-    if unknown_count == 0 {
-        if let (Some(r), Some(e)) = (ratio, eliminated) {
-            // Only P_1 = P_{n-2} remains, and the constraint alone fixes it:
-            // P_{n-2} = P_{n-1} - r (P_1 - P_0) with P_1 = P_{n-2} gives the
-            // point dividing between the pinned ends.
-            for d in 0..D {
-                control[e][d] = r.mul_add(points[0][d], points[m - 1][d]) / (1.0 + r);
-            }
-            let _ = r;
+impl LeastSquares {
+    fn new(knots: &KnotVector, parameters: &[f64], closed: bool) -> OgeomResult<Self> {
+        let n = knots.control_point_count();
+        let degree = knots.degree();
+
+        // C1 across a closed loop's join: the clamped end derivatives are
+        // degree/(t_{p+1}-t_1) * (P_1 - P_0) and
+        // degree/(t_{n+p-1}-t_{n-1}) * (P_{n-1} - P_{n-2}). Setting them equal
+        // makes P_{n-2} = P_{n-1} - r (P_1 - P_0): one unknown eliminated, the
+        // constraint exact in the solve rather than patched on after. Both ends
+        // are pinned, so this holds whether they coincide or sit one period
+        // apart, as a chart image crossing its surface's seam does.
+        let t = knots.knots();
+        let ratio = if closed && n >= 4 {
+            let d_start = t[degree + 1] - t[1];
+            let d_end = t[n + degree - 1] - t[n - 1];
+            (d_start > 0.0 && d_end > 0.0).then(|| d_end / d_start)
+        } else {
+            None
+        };
+        let unknown_count = n - 2 - usize::from(ratio.is_some());
+        if unknown_count == 0 {
+            return Ok(Self {
+                count: n,
+                ratio,
+                rows: Vec::new(),
+                factor: NormalFactor::Pinned,
+            });
         }
-        return Ok(control);
-    }
 
-    // The collocation rows, with the pinned ends moved to the right-hand side.
-    // An open curve's normal matrix is banded (each row touches `degree + 1`
-    // consecutive unknowns), so it is held as its band. A loop's eliminated
-    // column couples the far ends, and it is held whole.
-    let mut normal = NormalMatrix::new(unknown_count, degree, ratio.is_some());
-    let mut rhs = vec![vec![0.0; unknown_count]; D];
-
-    let mut rows: Vec<(usize, Row)> = Vec::with_capacity(m);
-    for (k, &u) in parameters.iter().enumerate() {
-        let span = knots.span_unchecked(u);
-        let basis = knots.basis(span, u);
-        let first = span - degree;
-        let mut row: Row = basis
-            .iter()
-            .enumerate()
-            .map(|(j, b)| (first + j, *b))
-            .collect();
-        // Substitute the eliminated column: b_e P_e with
-        // P_e = P_{n-1} + r P_0 - r P_1 becomes known shares on the pinned
-        // ends and a coefficient of -r b_e on P_1.
-        if let (Some(r), Some(e)) = (ratio, eliminated)
-            && let Some(position) = row.iter().position(|(i, _)| *i == e)
-        {
-            let (_, b_e) = row.remove(position);
-            row.push((usize::MAX, b_e * r));
-            row.push((n - 1, b_e));
-            row.push((1, -r * b_e));
-        }
-        rows.push((k, row));
-    }
-
-    for (k, row) in &rows {
-        // The residual this row wants to explain, after the pinned ends. The
-        // sentinel usize::MAX marks the eliminated column's share of P_0.
-        let mut target = points[*k];
-        for (index, b) in row {
-            if *index == 0 || *index == usize::MAX {
-                for d in 0..D {
-                    target[d] -= b * points[0][d];
-                }
-            } else if *index == n - 1 {
-                for d in 0..D {
-                    target[d] -= b * points[m - 1][d];
-                }
+        // The collocation rows, with the pinned ends moved to the right-hand side.
+        // An open curve's normal matrix is banded (each row touches `degree + 1`
+        // consecutive unknowns), so it is held as its band. A loop's eliminated
+        // column couples the far ends, and it is held whole.
+        let mut normal = NormalMatrix::new(unknown_count, degree, ratio.is_some());
+        let mut rows = Vec::with_capacity(parameters.len());
+        for &u in parameters {
+            let span = knots.span_unchecked(u);
+            let basis = knots.basis(span, u);
+            let first = span - degree;
+            let mut row: Row = basis
+                .iter()
+                .enumerate()
+                .map(|(j, b)| (first + j, *b))
+                .collect();
+            // Substitute the eliminated column: b_e P_e with
+            // P_e = P_{n-1} + r P_0 - r P_1 becomes known shares on the pinned
+            // ends and a coefficient of -r b_e on P_1.
+            if let Some(r) = ratio
+                && let Some(position) = row.iter().position(|(i, _)| *i == n - 2)
+            {
+                let (_, b_e) = row.remove(position);
+                row.push((usize::MAX, b_e * r));
+                row.push((n - 1, b_e));
+                row.push((1, -r * b_e));
             }
-        }
-        let is_known = |i: usize| i == 0 || i == n - 1 || i == usize::MAX;
-        for (i, bi) in row {
-            if is_known(*i) {
-                continue;
-            }
-            for (j, bj) in row {
-                if is_known(*j) {
+            for &(i, bi) in &row {
+                if i == 0 || i >= n - 1 {
                     continue;
                 }
-                normal.add(i - 1, j - 1, bi * bj);
+                for &(j, bj) in &row {
+                    if j > 0 && j < n - 1 {
+                        normal.add(i - 1, j - 1, bi * bj);
+                    }
+                }
             }
-            for d in 0..D {
-                rhs[d][i - 1] += bi * target[d];
-            }
+            rows.push(row);
         }
+        let Some(factor) = normal.factor() else {
+            ogeom_bail!(
+                NotDone,
+                "the fitting system is singular: a knot span contains no data"
+            );
+        };
+        Ok(Self {
+            count: n,
+            ratio,
+            rows,
+            factor,
+        })
     }
 
-    // The normal matrix can be singular when a span has no parameter in it:
-    // a knot was placed where there is no data to say where the curve goes.
-    let Some(solved) = normal.solve(&rhs) else {
-        ogeom_bail!(
-            NotDone,
-            "the fitting system is singular: a knot span contains no data"
-        );
-    };
-    for (d, column) in solved.iter().enumerate() {
-        for i in 0..unknown_count {
-            control[i + 1][d] = column[i];
+    fn solve<const D: usize>(&self, points: &[[f64; D]]) -> Vec<[f64; D]> {
+        let n = self.count;
+        let m = points.len();
+        let mut control = vec![[0.0; D]; n];
+        control[0] = points[0];
+        control[n - 1] = points[m - 1];
+        for (point, row) in points.iter().zip(&self.rows) {
+            // The residual this row wants to explain, after the pinned ends. The
+            // sentinel usize::MAX marks the eliminated column's share of P_0.
+            let mut target = *point;
+            for (index, b) in row {
+                if *index == 0 || *index == usize::MAX {
+                    for d in 0..D {
+                        target[d] -= b * points[0][d];
+                    }
+                } else if *index == n - 1 {
+                    for d in 0..D {
+                        target[d] -= b * points[m - 1][d];
+                    }
+                }
+            }
+            for &(i, bi) in row {
+                if i > 0 && i < n - 1 {
+                    for (value, t) in control[i].iter_mut().zip(target) {
+                        *value += bi * t;
+                    }
+                }
+            }
         }
-    }
-    if let (Some(r), Some(e)) = (ratio, eliminated) {
-        for d in 0..D {
-            control[e][d] = points[m - 1][d] + r * (points[0][d] - control[1][d]);
+        let end = n - 1 - usize::from(self.ratio.is_some());
+        self.factor.solve(&mut control[1..end]);
+        if let Some(r) = self.ratio {
+            for d in 0..D {
+                control[n - 2][d] = points[m - 1][d] + r * (points[0][d] - control[1][d]);
+            }
         }
+        control
     }
-    Ok(control)
 }
 
 /// A collocation row's columns and basis values: the `degree + 1` of the
@@ -3857,40 +3852,52 @@ impl NormalMatrix {
         }
     }
 
-    /// The solution for each right-hand side, by Cholesky: a banded one in
-    /// the band's own storage, costing the size times the band squared
-    /// where an inverse cost the size cubed. `None` where the system is
-    /// singular, or so near it that a pivot falls a trillion times below
+    /// Cholesky factor shared by every right-hand side. `None` where the
+    /// system is singular, or a pivot falls a trillion times below
     /// the largest diagonal entry: a knot span with (next to) no data in
     /// it, whose control points the data does not decide. Solved anyway,
     /// they come out anywhere, and the curve with them.
-    fn solve(&self, rhs: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    fn factor(self) -> Option<NormalFactor> {
         match self {
-            Self::Banded { lower, band } => {
-                let factor = banded_cholesky(lower, *band)?;
-                Some(
-                    rhs.iter()
-                        .map(|b| banded_substitute(&factor, *band, b))
-                        .collect(),
-                )
-            }
+            Self::Banded { lower, band } => Some(NormalFactor::Banded {
+                factor: banded_cholesky(lower, band)?,
+                band,
+            }),
             Self::Dense(m) => {
                 let largest = m.diagonal().iter().fold(0.0_f64, |a, d| a.max(d.abs()));
-                let factor = sparse_cholesky(m)?;
+                let factor = sparse_cholesky(&m)?;
                 let floor = largest * SINGULAR;
                 if factor.l_dirty().diagonal().iter().any(|d| d * d <= floor) {
                     return None;
                 }
-                Some(
-                    rhs.iter()
-                        .map(|b| {
-                            factor
-                                .solve(&nalgebra::DVector::from_column_slice(b))
-                                .as_slice()
-                                .to_vec()
-                        })
-                        .collect(),
-                )
+                Some(NormalFactor::Dense(factor))
+            }
+        }
+    }
+}
+
+enum NormalFactor {
+    Pinned,
+    Banded { factor: Vec<Vec<f64>>, band: usize },
+    Dense(nalgebra::Cholesky<f64, nalgebra::Dyn>),
+}
+
+impl NormalFactor {
+    fn solve<const D: usize>(&self, rhs: &mut [[f64; D]]) {
+        match self {
+            Self::Pinned => {}
+            Self::Banded { factor, band } => banded_substitute(factor, *band, rhs),
+            Self::Dense(factor) => {
+                let mut column = nalgebra::DVector::zeros(rhs.len());
+                for d in 0..D {
+                    for (x, row) in column.iter_mut().zip(rhs.iter()) {
+                        *x = row[d];
+                    }
+                    factor.solve_mut(&mut column);
+                    for (row, x) in rhs.iter_mut().zip(column.iter()) {
+                        row[d] = *x;
+                    }
+                }
             }
         }
     }
@@ -3962,15 +3969,14 @@ fn sparse_cholesky(
 
 /// The Cholesky factor of a banded symmetric matrix given by its lower
 /// band, in the same storage; `None` at a non-positive pivot.
-fn banded_cholesky(lower: &[Vec<f64>], band: usize) -> Option<Vec<Vec<f64>>> {
-    let n = lower.len();
-    let largest = lower.iter().fold(0.0_f64, |a, row| a.max(row[0].abs()));
+fn banded_cholesky(mut factor: Vec<Vec<f64>>, band: usize) -> Option<Vec<Vec<f64>>> {
+    let n = factor.len();
+    let largest = factor.iter().fold(0.0_f64, |a, row| a.max(row[0].abs()));
     let floor = largest * SINGULAR;
-    let mut factor = vec![vec![0.0; band + 1]; n];
     for i in 0..n {
         let first = i.saturating_sub(band);
         for j in first..=i {
-            let mut sum = lower[i][i - j];
+            let mut sum = factor[i][i - j];
             for k in first.max(j.saturating_sub(band))..j {
                 sum -= factor[i][i - k] * factor[j][j - k];
             }
@@ -3987,26 +3993,29 @@ fn banded_cholesky(lower: &[Vec<f64>], band: usize) -> Option<Vec<Vec<f64>>> {
     Some(factor)
 }
 
-/// Solve `L Lᵀ x = b` for a banded Cholesky factor `L`.
-fn banded_substitute(factor: &[Vec<f64>], band: usize, b: &[f64]) -> Vec<f64> {
+/// Solve `L Lᵀ x = b` in place, visiting the band once for all coordinates.
+fn banded_substitute<const D: usize>(factor: &[Vec<f64>], band: usize, rhs: &mut [[f64; D]]) {
     let n = factor.len();
-    let mut y = vec![0.0; n];
     for i in 0..n {
-        let mut sum = b[i];
+        let mut sum = rhs[i];
         for k in i.saturating_sub(band)..i {
-            sum -= factor[i][i - k] * y[k];
+            let a = factor[i][i - k];
+            for (s, y) in sum.iter_mut().zip(rhs[k]) {
+                *s -= a * y;
+            }
         }
-        y[i] = sum / factor[i][0];
+        rhs[i] = sum.map(|s| s / factor[i][0]);
     }
-    let mut x = vec![0.0; n];
     for i in (0..n).rev() {
-        let mut sum = y[i];
+        let mut sum = rhs[i];
         for k in (i + 1)..n.min(i + band + 1) {
-            sum -= factor[k][k - i] * x[k];
+            let a = factor[k][k - i];
+            for (s, x) in sum.iter_mut().zip(rhs[k]) {
+                *s -= a * x;
+            }
         }
-        x[i] = sum / factor[i][0];
+        rhs[i] = sum.map(|s| s / factor[i][0]);
     }
-    x
 }
 
 /// Move each parameter to the foot of the perpendicular from its point.
@@ -4101,11 +4110,14 @@ fn residuals<const D: usize>(
 fn position<const D: usize>(knots: &KnotVector, control: &[[f64; D]], u: f64) -> [f64; D] {
     let span = knots.span_unchecked(u);
     let basis = knots.basis(span, u);
-    let first = span - knots.degree();
+    weighted_position(&control[span - knots.degree()..], &basis)
+}
+
+fn weighted_position<const D: usize>(control: &[[f64; D]], basis: &[f64]) -> [f64; D] {
     let mut at = [0.0; D];
     for (j, b) in basis.iter().enumerate() {
         for d in 0..D {
-            at[d] += b * control[first + j][d];
+            at[d] += b * control[j][d];
         }
     }
     at

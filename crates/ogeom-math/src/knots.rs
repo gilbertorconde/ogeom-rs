@@ -334,19 +334,34 @@ impl KnotVector {
     /// functions and never divides by a zero knot difference.
     #[must_use]
     pub fn basis(&self, span: usize, u: f64) -> BasisValues {
-        let p = self.degree;
-        let mut n = BasisValues::with_capacity(p + 1);
-        n.push(1.0);
-        let mut left = BasisValues::with_capacity(p + 1);
-        let mut right = BasisValues::with_capacity(p + 1);
-        left.push(0.0);
-        right.push(0.0);
+        let order = self.degree + 1;
+        if order <= SMALL_ORDER {
+            let mut values = [0.0; SMALL_ORDER];
+            let mut left = [0.0; SMALL_ORDER];
+            let mut right = [0.0; SMALL_ORDER];
+            // The cubic recurrence has just six terms. Give it a fixed
+            // trip count so all three rows can stay in registers.
+            if order == 4 {
+                self.basis_into(span, u, &mut values[..4], &mut left, &mut right);
+            } else {
+                self.basis_into(span, u, &mut values[..order], &mut left, &mut right);
+            }
+            return BasisValues::from_buf_and_len(values, order);
+        }
+        let mut values = BasisValues::from_elem(0.0, order);
+        let mut scratch = vec![0.0; 2 * order];
+        let (left, right) = scratch.split_at_mut(order);
+        self.basis_into(span, u, &mut values, left, right);
+        values
+    }
 
-        for j in 1..=p {
-            left.push(u - self.knots[span + 1 - j]);
-            right.push(self.knots[span + j] - u);
+    #[inline(always)]
+    fn basis_into(&self, span: usize, u: f64, n: &mut [f64], left: &mut [f64], right: &mut [f64]) {
+        n[0] = 1.0;
+        for j in 1..n.len() {
+            left[j] = u - self.knots[span + 1 - j];
+            right[j] = self.knots[span + j] - u;
             let mut saved = 0.0;
-            n.push(0.0);
             for r in 0..j {
                 // `right[r + 1] + left[j - r]` is the width of the union of two
                 // adjacent supports, which is positive whenever the basis
@@ -358,7 +373,6 @@ impl KnotVector {
             }
             n[j] = saved;
         }
-        n
     }
 
     /// The non-zero basis functions and their derivatives up to order `n`.
