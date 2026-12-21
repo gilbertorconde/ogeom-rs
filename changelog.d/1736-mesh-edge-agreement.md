@@ -1,3 +1,0 @@
-- **Added: `edge_agreement_for` and `triangulate_face_agreed`, to mesh a shape one face at a time as `triangulate` meshes it** (#1736).
-  - `EdgeAgreement` holds the chords the faces were drawn to in the welded mesh and the loose vertices drawn without their edges' steps. `WeldedMesh` carries it as `agreement`, and `face_meshes_agreed_for` returns it beside the face meshes.
-  - Mass properties of a shape of several solids, and the mesh reconstruction's per-face checks, mesh their faces through it.

@@ -1,1 +1,0 @@
-- **Fixed: a common end can trim a convex and a concave fillet together (#1796).** When their setbacks consume the triangle between them, both strips and the corner patch stop on the same plane. The sharp edge and the solid pierced by it continue beyond the trim.

@@ -1,3 +1,0 @@
-- **Changed: a helical sweep fits each straight run of its profile once** (#1829).
-  - Where several straight profile edges lie along one line (a rounded crest's groove flank, split where the teeth's walls end), the sweep fits that line's wall once per segment and cuts each edge's wall out of the fit by knot insertion, instead of fitting each edge. The fit is measured against each edge's own screwed points at the same tolerance, and the cut is exact, so each wall holds to the same bound as before; neighbouring walls share their border rows to the bit. A run whose fit misses, or is a plane, has its edges fitted one by one as before.
-  - `make_thread` with a rounded crest fits its grooves' walls in about 0.7 of the time.

@@ -1,1 +1,0 @@
-- **Fixed: skinned lofts respect each curve's own placement.** Coaxial circles, trimmed polygon sides and sampled sections follow the placed geometry even when the curve and its section wire carry separate transforms.

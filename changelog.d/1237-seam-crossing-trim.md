@@ -1,3 +1,0 @@
-- **Fixed: a trimmed `fillet_faces` round whose line of contact crosses a face's seam (#1237)**.
-  - Where the line the ball touches a face along crosses that face's seam, the face is cut along it as several edges end to end. Trimmed, such a round was refused as "trimming it is owed". The face is now cut along all of them and the round's rail on it runs along as many as its run takes; a run ending within a vertex's tolerance of where two of them meet ends at that vertex, leaving no sliver.
-  - Each of those edges must be an edge of the piece of the face kept beside the line, and each two that meet must follow one another round that piece; otherwise the round is refused by name, as it is where the cut leaves two vertices at the one point where the line crosses the seam.

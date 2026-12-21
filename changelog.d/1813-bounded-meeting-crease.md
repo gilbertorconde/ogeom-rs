@@ -1,3 +1,0 @@
-- **Fixed: the meeting proof and the run-in crease bound of lofts and sweeps with end conditions bound their own rounding (#1813)**.
-  - Both took Bernstein coefficients from values read at points through a floating-point inverse, and allowed only for the rounding of the values read. At high degree the inverse's own error could exceed that, so neither was a proof there.
-  - The coefficients now come from the control nets, with every rounding carried as a stated bound and no inverse, as the fold proof's do. The proof that a skin does not pass through itself carries each box's net with a bound on its distance from the skin's own, and the plane that parts two boxes allows for it.

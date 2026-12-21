@@ -1,2 +1,0 @@
-- **Fixed: a fixed-section pipe refuses a spine that starts off the profile plane**.
-  - A gap larger than the cap edges' tolerance could leave both caps detached from their boundaries despite a correct volume. Oblique paths that start in the plane remain valid.

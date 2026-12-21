@@ -1,2 +1,0 @@
-- **Changed: `triangulate_face_with` refuses a face whose triangles turn against it beside a loose vertex** (#1736).
-  - Such a face used to be meshed tilted toward the vertex. It is now refused by name, where `triangulate` draws it without the steps beside that vertex. Mesh such faces one at a time with `edge_agreement_for` and `triangulate_face_agreed` instead.

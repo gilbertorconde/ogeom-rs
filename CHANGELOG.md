@@ -11,6 +11,346 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-21
+
+Guided lofts can follow a face's curvature at an end or meet a face along a side rail. A shell can have a different thickness on each wall, a draft can pull both ways from a parting line, and moving a face past its neighbours can turn a boss into a pocket. Defeaturing finds slots by width and pockets, cut-outs and pads by their outlines.
+
+Mixed convex and concave fillets keep short contacts and sharp seams, and can finish together on a flat cap. Pipes, lofts and sweeps trace more of their walls and rails to the edges that made them. Spline fitting, mesh simplification, nearest-point queries and exact hidden-line drawings of toroidal faces take less time.
+
+IGES carries face colours. 3MF documents carry face colours and repeated parts, and the mesh API carries build placements, metadata and material names. **Breaking change for 3MF struct literals:** use `..Object::new(&mesh)` or supply `placements: Vec::new()` and `material: None`. Add `material: None` to volume literals. Read `ThreeMfObject` and `ThreeMfImport` from the importer rather than constructing them (see #1849 and #1850).
+
+- **Added: 3MF documents keep a part placed several times as one object and one part** (#1860).
+  - `write_3mf_document` meshes each solid at its first placement for each colour and handedness. Later occurrences reuse that mesh by rotation and translation. Scaled copies get their own meshes. Mirrored copies share a separate mesh so no item reverses the winding. Faces that bound no solid are still written per occurrence.
+  - `read_3mf_document` shares a part between build items related by a rotation and translation, allowing 1e-6 for rounding in a rotation. At 250 mm from the origin that rounding can shift a point by about 0.00025 mm. A mirror, scale or shear outside tolerance gives a separate part and a warning naming the object and both build items.
+  - Behaviour change, writing: two rigid placements of a single solid in one colour used to write two objects and two untransformed items. They now write one object and two items with transforms. Items are grouped by object, so occurrences A, B, A write items A, A, B.
+  - Behaviour change, reading: a package whose items share an object used to read as one part per item. Such a part now reads as one part, placed by an assembly, and `ThreeMfDocumentImport::solids` holds it once.
+
+- **Fixed: a guided loft's rail condition holds along a guide running a face's whole edge, corner to corner (#1856)**.
+  - `make_guided_loft_surface_with_rails` refused such a guide as "the face the loft is to be tangent to does not border the first guide". Where a section crossed the rail at a corner of the face, the face was probed a step either side of the crossing, and the step toward the material landed on the face's next edge, so neither side read inside.
+  - The side a section leaves to is read against the guide's own direction across the face at the crossing, with the material on the side the border check found along the guide's whole length. A section running along the guide where it crosses it is refused by name. A guide leaving the face's boundary, past a corner or across its inside, is still refused.
+
+- **Fixed: a guided loft through sections whose curves differ in control structure no longer panics (#1855)**.
+  - Sections of different degrees or control point counts, or a rational section beside a polynomial one (two quarter arcs of different radii, one a hair over a quarter turn and so of two spans; an arc beside a Bezier; a cubic beside a quintic), panicked with an index out of bounds while the sheet was bounded: one section's last control point was read by its index in another's curve.
+  - The Gordon patch hands each section edge back restated in the patch's own space along the sections, raised to its degree and refined to its knots, the same curve exactly. The sheet reads each section's weight at a joint from that section's own curve.
+
+- **Added: IGES face colours, read and written** (#1854).
+  - `read_iges` reads a colour for each face of the deck's own solids (510) and surfaces (143, 144, untrimmed): the one its entity states, else, for a solid's face, its solid's, else the colour of the surface it lies on. Both palette numbers and colour definitions (314) are read. In surface decks the colour is traced through sewing.
+  - Faces built inside subfigure definitions, boolean trees and external files read no colour of their own.
+  - A body with no colour of its own whose faces all show one colour shows that colour as a whole. A face showing its body's colour keeps none of its own. A written and read document therefore shows each face in its colour, but the colour may be kept on the body instead of the face, or the other way round.
+  - `write_iges` writes each face colour of a manifold solid that differs from its body's on the face's 510 entry, sharing the 314 definitions with the bodies. Faces mode already wrote face colours on each 144.
+  - **Fixed:** a colour field pointing at anything but a colour definition, a definition without three components from 0 to 100 (it read as black, or as NaN), and a colour number past the palette were dropped or misread silently. They are now ignored with a warning naming the entity, for body colours too. Colour definitions the reader uses no longer count in `IgesReport::skipped`, and an entity a colour field wrongly points at still does.
+
+- **Added: 3MF base material names per object and per volume** (#1850).
+  - `threemf::Object::material` names the base material an object is made of. It is written as the `name` of the base material its colour is written as, or of a light grey one (`#C0C0C0`) where the object has no colour, which then reads back as its colour.
+  - `ThreeMfVolume::material` names a volume's material. Each of its triangles names a base material of that name through `pid` and `p1`. Its display colour is the volume's one triangle colour, else its object's, else light grey.
+  - Objects or volumes of one colour and name share one base material; two names on one colour are two.
+  - `read_3mf` reads them back. `ThreeMfObject::material` comes from the object's own `pid` and `pindex`; an assembly's is `None`. `ThreeMfVolume::material` is read where every triangle of the volume names the same named base material, so a volume naming none reads with its object's, and writing what was read is not byte for byte the same package.
+  - A base named with a code of its own display colour (compared as colours) reads as unnamed: the name is dropped and the colour kept.
+  - Refused by name:
+    - a name on an object coloured per triangle or textured (name its volumes' materials instead);
+    - a volume of several colours, or of a textured object;
+    - an empty name, one holding a character XML cannot hold, `ogeom:uncoloured`, or a code of its own colour.
+  - Object and volume names holding a character XML cannot hold are now refused by name too.
+  - **Breaking:** `threemf::Object`, `ThreeMfObject` and `ThreeMfVolume` gain the public field `material`, so a struct literal that names every field no longer compiles. To migrate, add `material: None` or fill an `Object` literal with `..Object::new(&mesh)`.
+
+- **Added: 3MF build placements, shared objects, part numbers and model metadata** (#1849).
+  - `threemf::Object::placements` places one mesh several times: one build item each, with the placement as the item's `transform`, and the mesh written once. Empty writes one untransformed item, the same bytes as before. A placement that is not finite, or that is flat to rounding at its scale, is refused by name.
+  - `write_3mf_with_metadata` writes the model's metadata. Names are the ones the core specification lists (`threemf::METADATA_NAMES`), each at most once; any other name, and a value holding a character XML cannot hold (a control character other than tab, line feed and carriage return, U+FFFE or U+FFFF), are refused by name. Carriage returns, line feeds and tabs are written as character references, so values come back as written.
+  - `read_3mf` keeps each object's build-item transform in millimetres (`ThreeMfObject::placement`), its `partnumber` (`ThreeMfObject::part_number`), and the earlier object read from an item placing the same object (`ThreeMfObject::instance_of`). `ThreeMfImport::metadata` holds the model's metadata: names as written, a namespaced name with its prefix rather than the namespace URI; values untrimmed, comments dropped and CDATA kept.
+  - **Breaking:** `threemf::Object` gains the public field `placements`, `ThreeMfObject` gains `placement`, `instance_of` and `part_number`, and `ThreeMfImport` gains `metadata`, so a struct literal that names every field no longer compiles. To migrate, fill an `Object` literal with `..Object::new(&mesh)` (or add `placements: Vec::new()`), and read `ThreeMfObject` and `ThreeMfImport` rather than building them.
+
+- **Changed: pipes of a radius, aligned and closed skinned lofts, the two-rail sweep and holed pipes through sections name their walls, paths and caps (#1848)**.
+  - `make_pipe` and `make_pipe_skinned` build their circle themselves, so the spine names the result: each spine edge generates the walls swept along it (`SWEEP_SIDE`), placed by the cylinder or torus it sweeps, and their seams (`SWEEP_RAIL`), each spine vertex where two edges meet the edges their walls meet on, and the end vertices the caps holding them, which carry `SWEEP_BOTTOM` and `SWEEP_TOP` derived from the spine.
+  - `make_loft_skinned_aligned` and `make_loft_skinned_closed` trace each section edge to the wall it lies on, as `make_loft_skinned` does. Their wall is one fitted face round the loop, generated by every section edge and derived from all the first section's edges.
+  - `make_sweep_two_rails` names each wall after its profile edge, even when the whole sheet lies in the profile plane. Each profile vertex generates its path and each rail generates the side edges lying on it.
+  - In `make_pipe_sections` through holed sections, each hole vertex's path carries `SWEEP_RAIL`, and each hole edge also generates its images on both caps.
+  - A wall that several profile edges sweep as one face carries `SWEEP_SIDE` derived from all of them, and a cap's rim passing through a profile vertex is not taken for that vertex's path: an edge counts as the profile's only where it lies on one of the profile's edges.
+
+- **Fixed: `find_holes` reads a face's holes from its chart, so a band's two rims and a face whose outer wire is not stored first no longer give false holes (#1846)**.
+
+- **Added: `find_loop_features` finds pockets, cut-outs, holes and pads of any outline held by a face's holes (#1846)**.
+  - A feature is every face reached from a hole in a face, never entering a face across one of its own holes, so its walls may lie on any surfaces. A hole is a wire that closes in the face's chart without winding round it and is not its outer boundary, so a band's two rims hold nothing. Its size is the diagonal of its faces' tight box, a sound upper bound on its extent; features up to the bound are returned as face sets for `remove_faces`.
+  - A set standing in several holes is returned only where it meets each on an outside corner, as a through hole does: a post or hub between two faces, or a pin across a tube's bore, is not. A cut whose rim lies in a face's outer wire is not found, nor a set that reaches back to the face it starts from or holds an edge with more than two faces. An open shell is refused by name.
+
+- **Fixed: `remove_faces` refuses a fill that crosses a surviving face or covers a surviving edge (#1846)**.
+  - Removing a post around a bore can leave the bore piercing the fill. Removing a pad over a hole can leave the hole's floor coincident with the fill. Both are refused by name. Only nearby faces are checked, after all groups have been removed.
+  - Feature recognition and removal compare integrated chart areas, so splitting a wire into more edges does not make a hole look larger than its outer boundary. Ambiguous wires are not dropped.
+  - Contacts near a trim are resolved at model precision, so small parts and parts in metres get the same protection against coincident faces.
+
+- **Fixed: a convex round whose ball would touch its side face below that face's foot (#1840)**.
+  - A round on a convex straight edge between planes, larger than the face beside it reaches (a stepped block's floor edge rounded past the step's height), was built as a band cut off by the face beyond, though the ball touched nothing there. It is now refused by name, as a plate's edge past its thickness already was, under every overflow behaviour.
+  - The check uses the faces present when the round is built, including after a bevel in the same request. A draft, chamfer or pocket does not by itself hold the ball. A contact partly on the face, a contact inside a block standing on it, and a strip replaced by a round seated on both neighbours remain distinct from a contact over open space.
+
+- **Changed: a rounded crest's teeth meet the grooves' flanks on one surface** (#1834).
+  - `make_thread` with a rounded crest splits each groove's flanks where the teeth put back run along them, and the teeth's sweep builds those walls on the very surfaces the grooves' sweep fitted, rails included, so the fuse meets one chart instead of two fits a fit apart. The solid's flank faces are split where the teeth's walls end.
+  - A rounded crest needs a straight flank between its arcs and the root's of at least sixty-four times the walls' fit (0.64 micrometres at the default tolerance). Shorter ones are refused by name, as is a groove cut or teeth fuse the boolean cannot resolve.
+  - Surface intersection takes two equal spline patches as one surface by identity, before sampling them.
+
+- **Changed: surface pairs the control net holds apart are not marched** (#1829).
+  - Surface intersection takes two spline patches as apart, without marching them, where no span's control-point box comes near a span box of the other; and a spline patch and a drum, where each span's control points lie wholly inside or wholly outside the drum. Each span lies in the hull of its control points, so this holds exactly. The margin is sixteen times the largest of the marcher's chord, the asked tolerance and the confusion distance.
+  - `make_thread` gets faster: on a 55 degree form with a rounded root, a sharp crest and a rounded crest each cut most of the time they spent marching groove walls against the clip's drums and the teeth against the grooves.
+
+- **Changed: a helical sweep fits each straight run of its profile once** (#1829).
+  - Where several straight profile edges lie along one line (a rounded crest's groove flank, split where the teeth's walls end), the sweep fits that line's wall once per segment and cuts each edge's wall out of the fit by knot insertion, instead of fitting each edge. The fit is measured against each edge's own screwed points at the same tolerance, and the cut is exact, so each wall holds to the same bound as before; neighbouring walls share their border rows to the bit. A run whose fit misses, or is a plane, has its edges fitted one by one as before.
+  - `make_thread` with a rounded crest fits its grooves' walls in about 0.7 of the time.
+
+- **Fixed: `split_face` along a closed curve round a closed surface cuts its seam once (#1826)**.
+  - A ring round a drum, cone or sphere reached the seam's two sides a hair apart, and the seam was cut at both: a stray vertex 6e-8 off the ring, a seam piece that short, and the ring left open between them. A draft of a band so split was refused as meeting a tangent face. Cuts on one edge whose points stand within the path's reach of each other are now one cut, made where the edge's point stands nearest the path.
+
+- **Added: `apply_parting_draft` drafts faces away from a parting line on both sides (#1823)**.
+  - Where the neutral plane crosses a named face, the solid is split along the plane, and each piece turns about the line along the pull on its own side. A positive angle narrows the solid away from the line both ways, as a part leaving a two-half mould needs. Named faces wholly on one side draft away from the plane on that side, and all faces are drafted in one rebuild.
+  - Every face the plane crosses comes back in two along it, named or not. A face lying in the neutral plane is refused by name.
+
+- **Added: `find_slots` finds slots and keyways by width (#1821)**.
+  - `ogeom_heal::find_slots(model, solid, max_width, tol)` returns slots, keyways and end slots no wider than the bound, as face sets `remove_faces` takes, beside `find_rounds`, `find_chamfers` and `find_holes`. It reads the solid and changes nothing.
+  - A slot is two parallel planar walls facing each other across empty space, its width the distance between their planes, with the faces joining both: a flat or round floor, flat ends, or round ends of radius half the width. Ends may be open, and a slot through a plate has no floor. The set meets the rest of the solid only along convex edges. A step (one wall) and a dovetail (leaning walls) are not slots, and a pocket square in plan is found once.
+
+- **Fixed: a sweep's run-in check allows rounding only where the run-in leaves its end condition, scaled to its own slopes (#1817)**.
+  - The check that a run-in does not run back against the rigid sweep let every product across read a hair below zero, by a share of the patch's largest coefficient. That allowance was wider where the skin ran fast elsewhere on the patch, and it applied to every row.
+  - Now only the row where the run-in leaves its condition may read below zero, and only by rounding of the two slopes there: at most about `6e-14` radians past square. Every other row must clear zero by its rounding bound. The allowance is still a tolerance for the net's construction, not a proof.
+
+- **Added: a cylinder face offset along its radius past its neighbours (#1814)**.
+  - `offset_faces` now builds one cylinder face offset past its neighbours, where every neighbour is a plane square to its axis or through it and the face spans one band of heights between at most two angles. The slab lies between the old and new radii, turned through the face's angles. A round boss grown past the block's sides hangs over them; a round pocket grown past them opens out through them.
+  - Refused by name: an offset to the axis or past it, the face moved with other faces, a neighbour of another kind (a rounded rim), a stepped or holed face, a wall split into several faces, a seamless band, arcs that do not span the face's angle, a curved face or a flat face tilted to the axis inside the slab of an inward move, and a curved face moved off its own surface by `move_faces`.
+
+- **Added: faces moved past their neighbours by different amounts (#1814)**.
+  - `move_faces` with a translation can now move faces past their neighbours into and out of the solid at once, or move two planar faces beside each other by different amounts, on a solid whose every face is planar. The faces move one amount at a time, each turn an exact offset of the faces as they stand after the turns before.
+  - Every order of the amounts (at most three) must build and give the same faces: on the same planes, facing the same way, with the same edges to within the confusion distance. Every face must lie on a plane an unmoved face stands on or a moved face was asked to, each moved face's image on its asked plane. A face no order keeps, moved or not, must be proved gone by its own and its neighbours' planes as asked. Anything else is refused by name: a boss top pushed past its base while its side moves in gives different faces in different orders.
+
+- **Added: a face moved into the solid past a tilted planar neighbour (#1814)**.
+  - `offset_faces` and `move_faces` now build one face pushed in past a chamfer or other planar neighbour that does not hold the move, where the neighbour is passed whole short of the moved plane. The slab is the face's prism with the column behind each such neighbour, back along the move to the moved plane. A side pushed in past a chamfer along all or part of its edge leaves a plain box.
+  - Each passed neighbour must face along the move, and the faces beyond it must hold the move. The column must not run into the rest of the solid. Otherwise the move is refused by name: a lip leaning back over the side, drafted walls whose block top lies beyond them, or a boss standing over the slab. Outward moves, several faces at once, and curved neighbours are unchanged.
+
+- **Fixed: the meeting proof and the run-in crease bound of lofts and sweeps with end conditions bound their own rounding (#1813)**.
+  - Both took Bernstein coefficients from values read at points through a floating-point inverse, and allowed only for the rounding of the values read. At high degree the inverse's own error could exceed that, so neither was a proof there.
+  - The coefficients now come from the control nets, with every rounding carried as a stated bound and no inverse, as the fold proof's do. The proof that a skin does not pass through itself carries each box's net with a bound on its distance from the skin's own, and the plane that parts two boxes allows for it.
+
+- **Fixed: a rounded crest whose arcs take the whole land** (#1812).
+  - `make_thread` with a crest radius whose two arcs span the whole land (a Whitworth form, `0.137329 p`) now builds. The teeth put back over the turned-down band reach into the material under it instead of lying on it. The swept teeth's floor matched the band's only to the sweep's fit, and the two crossed where the end plane cut them, leaving the result open.
+  - Crest or root arcs that leave no more of the land or floor than the walls are fitted to (a hundred times the confusion) are drawn as the one circle tangent to the flat and both flanks, instead of with a sliver of flat between them. That circle's radius differs from the one asked by at most the flat left over the arcs' two reaches per unit radius. Crest arcs may now take the whole land; arcs reaching past it are still refused.
+  - A rounded crest over a hole or other feature down to three quarters of the way along the straight flank is refused by name. See #1834 for the minimum length of that flank.
+  - A rounded crest's result is checked once its teeth are put back: anything but one closed, valid solid is refused with "the rounded crest's teeth did not fuse cleanly".
+
+- **Fixed: a guided loft proves its skin follows every section and guide, instead of sampling it (#1810)**.
+  - The check read the distance at 257 parameters, so the skin was not bounded between them. It is now bounded on the control points: the difference of the two rational curves over each Bezier piece, every rounding carried, halved where the bound is loose. A skin that strays is still refused by name. One that cannot be shown within ten confusions is refused as not shown to follow.
+  - A guide leaving a conditioned end off the condition, within the lean the end allows, moves the skin off it. A refusal on that guide now states that move in closed form: the guide's slope across the condition, times the largest coefficient of the function carrying the end slope, over the guide's least weight.
+
+- **Added: offsetting or moving a face past its neighbours** (#1807).
+  - `offset_faces` and `move_faces` (by a translation) now build moves that change the topology. A boss top pushed down flush or past the base becomes a pocket or a hole through the solid. A pocket floor pushed up past the top becomes a boss. A side pushed to a chamfer's far edge leaves a plain box. The moved faces' slabs are cut from or joined to the solid. This happens only where the move reaches past a neighbour, and only where each slab is exactly the region swept: every neighbour holds the move direction, or the solid is all planar and each tilted neighbour stands whole past the moved plane or ends on it. Moves that built before build as they did.
+  - A face moves through empty space or through material, never from one into the other. Refused by name: a face moved out into the solid or in across a gap or hole, a solid with an inner void, a result that leaves nothing or comes apart, and a moved outline that crosses itself. A move that no exact slab covers keeps the rebuild's refusal. See #1814 for moves past tilted faces, moves in both directions and radial offsets.
+  - Fixed: moving a face past a hole in a planar neighbour (a side pushed in past a boss's footprint) used to return a solid whose face left the hole outside its outline. It is now refused; the hole's edges are tested against the outline exactly.
+
+- **Added: shelling a solid with walls of their own thickness on chosen faces** (#1802).
+  - `make_thick_solid_varying` hollows a solid as `make_thick_solid_with` does, with `(face, thickness)` overrides: each overridden face's wall is its own thickness, on the side the default sets. The cavity is the solid with each kept face moved by its own wall, so where walls of different thickness meet, the corner is where their moved faces meet. Each kept face maps to both its walls in the history.
+  - An override equal to the default gives exactly `make_thick_solid_with`. Where walls differ, the plain shell's fallbacks do not apply. Refused by name: an override that is not a positive length, on a removed face or a face of another solid, or given twice; a removed face of another solid; walls that differ with the arc join, beside a tangent opening, or across a smooth edge; and walls that collapse an edge or the cavity, run through each other, or turn a straight edge of the solid end for end.
+
+- **Fixed: short contacts at round corners (#1796).** Two convex rounds meeting in a mitre, or a convex and a concave round meeting beside a sharp edge, can leave a short contact on their shared face before a flush end. A supported contact longer than the modelling tolerance can remain a separate edge instead of collapsing into a zero-length segment.
+
+- **Fixed: a convex round and a concave round can meet beside a short sharp seam** (#1796).
+  - Where the convex contact reaches the seam's line past its far end on the same plane, the corner keeps the seam sharp over its full length and meets that plane tangentially along the rest of the line.
+
+- **Fixed: a common end can trim a convex and a concave fillet together (#1796).** When their setbacks consume the triangle between them, both strips and the corner patch stop on the same plane. The sharp edge and the solid pierced by it continue beyond the trim.
+
+- **Fixed: a concave round running off a face beyond a signed corner (#1796).**
+  Where the seam meets a convex round beside a sharp concave edge and
+  loses contact near its other end, the rounds share a tangent corner
+  patch and the fill ends square at the seam's original endpoint.
+  The fitted sectors keep their normals facing out near the sharp vertex.
+
+- **Added: trim through at both ends of a re-entrant round (#1796).**
+  With trim through on and both hold switches off, a straight round can
+  meet two square-ended convex rounds of the same radius on opposite
+  supports. Where one contact runs off its face across the opposite end
+  wall, a reversed triangle closes the underside of the fill. The default
+  still refuses this overflow. Both corners use the supported transfinite
+  construction, with a local constraint above the exposed underside.
+
+- **Fixed: a face mesh names the triangles that face against its face (#1781)**.
+  - Where a face's outline runs back on itself in space within its edges' and vertices' tolerances, or its surface folds, no flat triangle there can face the way the face does. Those triangles were drawn without a word, except beside a loose vertex, where the face was refused.
+  - Every triangle of every face mesh is now read by the exact sign of its corners against the face's normal at its middle. A mesh with any facing against its face carries `MeshFinding::TurnedAgainst`, with where and how many.
+
+- **Performance: `solid_from_mesh` meshes each face once per orientation probe, and keeps the meshes and areas it checks across builds (#1751)**.
+  - A probe falling back to a face's own nearest point meshed every face of the solid at the boundary's fine chord again for each point. Each face is now meshed for that once per probe, and only its triangles' middles are kept. The faces withdrawn after a failed step and the volume of a face without closed forms are read through the conversion's kept meshes and areas, which answer as fresh ones.
+  - The solids built are the same. Converting NIST CTC 02 from its mesh at a thousandth of its diagonal took about 29% less processor time, with peak memory about 16% above before.
+  - A `ProbeCache` reuses a surface's rays only where the surface is the same to the bit, `-0.0` apart from `0.0`.
+
+- **Added: 3MF to and from a document, with colours per solid and per face** (#1748).
+  - `write_3mf_document` writes each solid of each placed part as an object, meshed where its occurrence places it. The colour the occurrence shows is written as a base material, and where a face shows its own colour, each triangle's face colour is written as a colour group. Faces that bound no solid go to a surface object of their own. A solid with no colour, some of whose faces have one, takes a grey default named `ogeom:uncoloured`, which reads back as no colour.
+  - `read_3mf_document` (feature `threemf-document` of `ogeom-io`, on by default and in `ogeom`) reads a package into a document by the format's fill rule. Each piece of each part volume is rebuilt on its own, its faces kept apart by triangle colour. Pieces wound inward are cut as cavities, overlapping pieces are fused, negative volumes are cut away, and modifiers are left out with a warning. Pieces that do not close are kept as shells. `ThreeMfDocumentImport` reports the solids, the shells and the objects dropped, with why.
+  - `write_3mf_document_reported` returns the package as a `ThreeMfDocumentExport`, with a warning naming each solid that meshes to no triangles and each occurrence's edges and vertices that bound no face, which 3MF cannot hold.
+  - A face coloured the same grey as the default keeps that colour through a round trip. Open pieces and surface objects are also kept apart by triangle colour, so a small coloured patch on a sheet stays its own face.
+
+- **Changed: `read_3mf` refuses what it cannot read faithfully** (#1748).
+  - A model requiring an extension other than materials and production is refused, the extension named, where before it was read around with a warning.
+  - A resource id defined twice, a part name held twice, and a package past its limits are refused, named.
+  - One byte budget, 2 GiB by default, is charged as the read goes: each element of the model and configuration parts as it is parsed (a part whose text alone would not fit is refused before it is inflated), then each mesh as the build places it, components' copies counted, with its triangles, points, distinct corner colours and volume names. A build placing more than a million meshes is refused too. Each is refused by name before what it charges for is held.
+  - XML nested more than 256 elements deep, a tag of more than 1 MiB or 4096 attributes, and a string (a name, metadata value, role, namespace or any attribute value) of more than 64 KiB are refused by name before what they hold is built. A namespace prefix is resolved in one lookup however deep it stands, and a declared namespace is shared rather than copied.
+  - Each part's inflated text, the relationships part included, is charged to the budget while it is parsed, and each build item's name and role are charged with what it places. Each texture file is inflated, charged and decoded once however many textures name it; a texture file larger than what is left of the budget now refuses the read, where before it was a warning. At most 256 warnings are kept and the rest counted in one more, and a warning or error quotes at most 128 bytes of any name. A model's required extensions are named once each, from the namespaces the model element declares. `ThreeMfLimits` documents what a read holds at most.
+  - A configuration's volume ranges are worked out once per object, not on every placement, and placements share names rather than copying them.
+  - `read_3mf_within` and `read_3mf_document_within` take a `ThreeMfLimits` (package, meshes, bytes, nesting, attributes, tag, text, warnings) to set these lower or higher.
+  - A build item with a coordinate or transform that is not a finite number is skipped with a warning, and a triangle naming a colour past the end of its group reads without one, with a warning.
+  - `write_3mf` declares the materials extension required when it writes a colour or texture group.
+
+- **Fixed: the fold proof of lofts and sweeps with end conditions bounds its own rounding (#1741)**.
+  - The proof that a conditioned wall runs the way the free skin does took its Bernstein coefficients from values read at points through a floating-point inverse, and allowed only for the rounding of the values read, not for the inverse's or the sums'. At high degree those could exceed what it allowed, so it was not a proof there.
+  - The coefficients now come from the control nets by knot insertion, with every rounding carried as a stated bound, and no inverse. Each patch is cut at both skins' knots each way, so a knot where a skin is only continuous parts two patches and each reads its own side.
+  - Across a sweep's run-in the check is a tolerance, not a proof: a product no further below zero than 1e-14 of the patch's largest coefficient passes, for a run-in leaving square to the spine, whose net reads that row zero only to its construction's rounding. A run-in turning back by at most the closed form the code states passes too.
+
+- **Fixed: guided lofts recognise placed circular sections at curvature ends (#1741).** A circle carried by a location can continue a cylinder or cone just like the same circle built in place. The loft checks the placed circle against the face's boundary and axis even when it needs a fresh edge for the sheet. Scaling the support carries the trim range of its seam with it and keeps the normal used for rail tangency at unit length.
+
+- **Added: a guided loft end can continue a cylinder's or a cone's curvature (G2) (#1741)**.
+  - `make_guided_loft_surface_with_contacts` and `make_guided_loft_solid_with_contacts` take `LoftContact::Curvature` on a cylinder or a cone met along one circle about its axis: the skin leaves the section along the axis or the rulings, as a tangent end does, and its normal curvature across the section is the face's, zero, at every point of it, between the guides as on them.
+  - The face's tangent plane turns along the circle, so the skin's second derivative across is built as scalars, blended between the guides, times the section's homogeneous point, the circle's tangent and the axis or ruling, each linear in the section's control points. Each guide must leave the section curving within the face's tangent plane.
+  - Refused by name: curvature through guides on a sphere or a torus, which curves across the section, and a guide whose second derivative at the end leaves the face's tangent plane by more than would move the skin a confusion off it.
+
+- **Added: a guided loft end can continue a plane's curvature (G2) (#1741)**.
+  - `make_guided_loft_surface_with_contacts` and `make_guided_loft_solid_with_contacts` take `LoftContact::Curvature` on a plane face: the skin leaves the section tangent to the plane, as a tangent end does, and its second derivative across the section has no part along the plane's normal at every point of it, between the guides as on them.
+  - The skin contains its guides, so each guide must leave the section curving within the plane. The guides' second derivatives there, blended between them, set the skin's.
+  - Refused by name: a guide whose second derivative at the end, with its slope's lean on a rational guide, leaves the plane by more than would move the skin a confusion off it.
+
+- **Added: end conditions on guided lofts (#1741)**.
+  - `make_guided_loft_surface_with_contacts` and `make_guided_loft_solid_with_contacts` take the same `LoftContact` ends as the unguided loft (square to the section, along a direction, tangent to a face) on a loft through guide curves.
+  - The skin's slope across a conditioned end section is the condition's direction at every point of it. Its speed is the guides' own, blended between them. The sections stay exact and the guides are followed as before.
+  - A tangent end's direction comes from the same columns, refinement and tangent-plane proof as without guides. The guided skin is then proved not to fold along its sections and not to pass through itself, as the unguided tangent loft is, or it is refused by name.
+  - The skin contains its guides, so each guide must leave a conditioned end along the condition (along the mitre where it runs through a corner). Refused by name:
+    - a guide that leaves off the condition (to the angular tolerance, or to a microradian at a tangent end);
+    - a guide that leaves backwards;
+    - a magnitude other than one (the guides set the speed);
+    - curvature through guides on a sphere or a torus;
+    - guide speeds so far apart that the blended speed cannot be shown to stay above a millionth of its largest.
+
+- **Added: a guided loft can be tangent to a face, or curve with it, along a side rail (#1741)**.
+  - `make_guided_loft_surface_with_rails` takes a `RailContact` along the first guide (through every section's first point) and the last: `RailContact::Tangent` to a plane, cylinder, cone or sphere whose boundary holds the guide, so the skin's slope across the rail lies in the face's tangent plane at every point of it, away from the face's material at the first guide and into it at the last (on a cone, to within the face's tolerance); `RailContact::Curvature` on a plane, or on a cylinder or cone crossed along the axis or the rulings, so the skin's normal curvature across the rail is the face's.
+  - The Gordon sum's interpolation across the guides is Hermite at a conditioned rail, its slope row built from fields linear in the rail's homogeneous points that span the face's tangent plane. The sections are held within a confusion (the parts taken out where they cross a rail off the tangent plane, summed) and the guides are followed; the slope across is proved never to turn over the rail.
+  - Refused by name: a guide that is not a side rail, closed sections, a rail with an end condition, a torus or free-form face, curvature on a sphere, a section crossing square to the face or into its material, a crossing on a cylinder's or cone's axis or apex, and sections crossing the rail off the face's tangent plane by more than would move the skin a confusion off them.
+
+- **Added: a loft end can continue a face's curvature (G2) (#1741)**.
+  - `LoftContact::Curvature { face, magnitude }` is tangent to the face as `LoftContact::Tangent` is and also matches the face's normal curvature across the end section. `make_loft_surface_with_contacts` and `make_loft_solid_with_contacts` take it at either end or both.
+  - It is built only where the construction holds it exactly along the whole section: on a plane, on a cylinder or cone met along one circle about its axis, on a sphere met along one circle, and on a torus met along one circle about its axis. Any other face, any other section on those faces, a section edge cut to match the other sections (it keeps no exact curve), and a sweep surface with a curvature end are refused by name.
+  - A tangent end on a face with a pole, such as a sphere cut by a plane, no longer fails on the pole's edge.
+  - `LoftContact` is `#[non_exhaustive]`, so the new variant does not break code that matches on it.
+
+- **Added: `edge_agreement_for` and `triangulate_face_agreed`, to mesh a shape one face at a time as `triangulate` meshes it** (#1736).
+  - `EdgeAgreement` holds the chords the faces were drawn to in the welded mesh and the loose vertices drawn without their edges' steps. `WeldedMesh` carries it as `agreement`, and `face_meshes_agreed_for` returns it beside the face meshes.
+  - Mass properties of a shape of several solids, and the mesh reconstruction's per-face checks, mesh their faces through it.
+
+- **Changed: `triangulate_face_with` refuses a face whose triangles turn against it beside a loose vertex** (#1736).
+  - Such a face used to be meshed tilted toward the vertex. It is now refused by name, where `triangulate` draws it without the steps beside that vertex. Mesh such faces one at a time with `edge_agreement_for` and `triangulate_face_agreed` instead.
+
+- **Fixed: a face meshed through a loose vertex standing off it no longer tilts as a whole** (#1736).
+  - Every face round a vertex is drawn through the vertex, so the faces meet there. A loose vertex may stand off a face by up to its tolerance. Where it stood off by less than the chord, the face's edges ran straight to it, and the triangles joining it across the face tilted every one of them toward it. A block whose foot ran through a vertex 0.07 off its plane meshed 0.062 short of its volume.
+  - Where a vertex stands off by more than a tenth of the chord and a hundred-thousandth of the edge, each edge now takes a point on its curve as far in from it as it stands off, and each side the triangulation runs from it across the face is split at the same distance, at a point on the surface. Only the triangles beside the vertex leave the face. That block now meshes within 1e-3 of its volume.
+  - A face whose outline began at a vertex along an edge stepped short of it and ended along one reaching it unstepped drew that vertex twice, and its faces meshed one at a time did not meet there. It now closes there once, unless the two ends are a turn apart round a band with no seam, where both stay.
+  - A face's ring cleanup no longer merges, or strips as a spike, two outline points that stand for different points of its edges, however close its chart draws them. On a large face with a short edge, the vertex and the steps beside it are a millionth of the chart apart; the face dropped the vertex while its neighbour kept it, and a drum 1000 across with its rim cut into sixteen arcs meshed open beside a vertex 0.0025 off.
+  - The point collapse before that cleanup keeps such points apart too. A drum 6000 tall swept from a rim of sixteen arcs drew the vertex and the step beside it as one point on its side faces.
+  - The triangulator no longer drops a corner triangle for being small alone. Beside a vertex on a curved outline, the triangle joining it to the two steps has an area of the step cubed over the radius, far below the face's floor; dropped on one face and kept on its neighbour, it left a hole. A triangle is now dropped only when it is also thin for its own longest side.
+  - A face draws a stepped vertex at its own foot on the face, not at the curve's end. A rim vertex moved inward along a drum's top was drawn outside the top, and the triangles beside it faced into the drum. Where the foot would fold the outline across an edge meeting it all but tangentially, the curve's end stands instead.
+  - A side inside a face between two such vertices is split beside both, not only beside the one standing off further. A cube whose eight vertices stood a hundredth in from its corners tilted every face along its diagonal and meshed 1.1% short of its volume.
+  - Solving a vertex's foot beside a cone's apex or a sphere's pole no longer runs its angle billions of turns off. The angle is brought back within half a turn of where the solve started, and a foot past the end of a direction that does not wrap is not used.
+  - A plane's window no longer refuses a vertex's foot. The window is only where the face was built, and a face merged from two coplanar ones keeps one's: a rim vertex moved inward on a top whose window held only the far half was drawn at the curve's end, and a triangle beside it faced into the solid.
+  - The triangles beside each such vertex are checked once drawn, in the chart by the exact sign of their turn and in space against the face's normal. One turned against the face, or with no area, sends the face to be drawn again with its edges finer. Where its last drawing still turns one, every face holding that face's vertices is drawn again without the steps beside them, the same in every face along each edge, and tilts toward the vertex within its tolerance there. A face that still turns one is refused by name.
+  - Meshes of faces with such vertices gain a few points and triangles beside them.
+
+- **Fixed: `fillet_faces` rounds a loop where one face holds the ball all the way round and the other only part of it (#1237)**.
+  - Where the ball rolled round a closed corner leaves one face over part of the loop and never leaves the other, the round was refused as "the two faces reach the round over stretches of the corner that do not overlap": the face holding the whole loop was read as holding none of it. The round now runs over the stretch the other face holds, capped at its ends, and trimmed, the face holding the whole loop is cut along its whole line of contact.
+  - The face is read as holding the whole loop only where its line of contact comes back as one closed edge on the line's own curve over all of it, ending where the loop is opened. Any other edge closing there is refused by name.
+
+- **Fixed: a trimmed `fillet_faces` round whose line of contact crosses a face's seam (#1237)**.
+  - Where the line the ball touches a face along crosses that face's seam, the face is cut along it as several edges end to end. Trimmed, such a round was refused as "trimming it is owed". The face is now cut along all of them and the round's rail on it runs along as many as its run takes; a run ending within a vertex's tolerance of where two of them meet ends at that vertex, leaving no sliver.
+  - Each of those edges must be an edge of the piece of the face kept beside the line, and each two that meet must follow one another round that piece; otherwise the round is refused by name, as it is where the cut leaves two vertices at the one point where the line crosses the seam.
+
+- **Fixed: a convex round meeting a concave round that rests on a narrow face's far edge (#1237)**.
+  - A concave edge whose ball rests on the far edge of the narrow face beside it, asked with a convex edge of its wide face ending where it ends, was refused. Where the fill there is a cylinder square to the side face, the convex round now runs along its edge, then round the fill's end as the torus on the fill's axis, and on past the far edge until the face there trims it.
+  - The ball's contacts are checked exactly to lie on the side face, the wide face and the fill before anything is built, the side face's out to where the face beyond the far edge trims the round. Otherwise the request keeps its refusal by name, now saying why: a contact leaving its face, a fitted or oblique fill, other edges in the request, the two rounds not meeting whole, or a step refused.
+
+- **Fixed: tangent joins at mixed points of fitted patch networks (#653).**
+  Where three- and four-sided patches alternate around a point and the
+  smooth spokes run in single strips to the border, `fit_network` and
+  `fit_network_chained` try an exactly tangent fit. They keep it only
+  if it meets tolerance without increasing either the worst or the
+  root mean square distance to the same scan points.
+
+- **Fixed: a nearly coplanar cut, fuse or common across a spline arch's crown.**
+  Where the cutting plane crosses the rim twice, the exact ends of the
+  neighbouring sections hold the crossings apart even when the whole arc
+  between them lies within the confusion distance of the plane.
+
+- **Changed: Faster nearest-point queries on triangle meshes.** `Bvh` uses
+  ordered comparisons on finite coordinates to bound the distance to each
+  box, preserving the selected triangle, point, distance and barycentric weights.
+
+- **Fixed: skinned lofts respect each curve's own placement.** Coaxial circles, trimmed polygon sides and sampled sections follow the placed geometry even when the curve and its section wire carry separate transforms.
+
+- **Fixed: `solid_from_mesh` without recognition refuses a closed mesh that passes through itself.**
+  - The error names two triangles of the cleaned mesh, including when they belong to different shells. Open meshes still build as shells.
+
+- **Fixed: a fixed-section pipe keeps separate holes made from placements of the same wire.**
+  - Each hole now sweeps its own walls instead of trying to join the vertices of the first placement.
+
+- **Fixed: fixed-section pipes refuse spines that double back within a spline edge**.
+  - `make_pipe_shell_with` checks the tangent over each knot span, including on rational curves. A short reversal can otherwise sweep the same material three times and still pass a solid validity check.
+
+- **Fixed: a fixed-section pipe refuses a spine that starts off the profile plane**.
+  - A gap larger than the cap edges' tolerance could leave both caps detached from their boundaries despite a correct volume. Oblique paths that start in the plane remain valid.
+
+- **Changed: `fix_shape` reuses trimming rings when probing solid orientation.**
+  Unchanged faces can share their drawn boundaries across the initial check,
+  orientation repair and final check. Each pass still tests the same points
+  and rays at its own deflection.
+
+- **Changed: Faster exact hidden-line drawings of parts with toroidal faces.**
+  The silhouette solver shares each torus evaluation across the point and
+  its derivatives and fits the outline with a fixed-size Newton system.
+
+- **Changed: faster mesh simplification by triangle count or error budget.**
+  On meshes with distinct corners per triangle, `simplify` checks for folds
+  and manifold violations when an edge reaches the front of the queue,
+  without changing collapse order or the reported error.
+
+- **Fixed: a pipe carries its profile curves where they stand.**
+  - A curve placed separately from its edge could sweep a valid solid of the wrong radius or on the wrong centreline, leaving the edge with no wall in the history. Exact pipes, frame-law sweeps and sections blended edge by edge now compose the curve's placement with the edge's before carrying it along the spine.
+  - A pipe through multiple placements of one hole keeps each bore and traces its walls to the correct occurrence.
+
+- **Fixed: blend contact measurements on placed shapes.** `analyse_blend`
+  distinguishes repeated instances, measures the gap at the correct prism
+  rim and reports the curvature step at the placed radius.
+
+- **Fixed: trimming a face keeps a hole and its translated or scaled copy separate.**
+  - The edges of each hole get their own curves in the face's chart, including when the whole face has moved.
+  - Meshing and point classification keep both openings when a prism carries that face to its far end.
+
+- **Fixed: sheet lofts and sweeps follow section curves placed within their edges.**
+  - A curve placed independently of its edge could put the sheet through the wrong points even when both ends met their vertices. The sheet takes the trimmed curve through its own placement before the edge and wire placements, and traces the resulting faces to the original edges.
+
+- **Fixed: shell openings and wall thicknesses belong to the face at its placement in the solid**.
+  - A translated copy outside the solid is refused, even for an override equal to the default thickness. Two caps sharing one face at different placements can have different walls, or one can be open and the other thickened.
+  - A reversed handle opens a tangent face toward the outside. Offsets, shells and drafts recognise a placed solid even when the rotation fixes the point used to detect motion.
+
+- **Fixed: a skinned loft closes on its apex where the vertex is placed**.
+  - `make_loft_skinned` ignored the location of a trailing vertex. The solid could pass `check` but end at the vertex's stored point, with the wrong volume or centre of mass.
+
+- **Changed: Faster B-spline curve and surface fitting.** Grid fits share
+  the equation factorization and basis evaluations across rows or columns
+  with the same parameters. Sampled fits reuse the measured error of the
+  selected fit and keep the same between-sample checks.
+
+- **Fixed: fixed-section pipes respect short spans in spline profiles**.
+  - `find_plane` checks each knot span in the edge's range. A fixed sweep uses the outer ring's signed area to orient a planar section and refuses a warped section instead of returning a solid with detached cap boundaries.
+
+- **Fixed: prisms and revolutions keep their caps facing out on thin-walled profiles**.
+  - `edges_turn` measures signed projected area along the curves, so a circular outline can enclose a finely divided polygonal bore without being mistaken for the hole. Lines, circles and ellipses use closed forms; spline integration splits at the knots.
+
+- **Changed: Point classification skips unnecessary trim scans.** Nonperiodic
+  charts need no search for a periodic copy. Segments provably outside the
+  scaled boundary band need no nearest-point projection.
+
+- **Changed: Mesh wall thickness searches stop at the nearest eligible ray hit.**
+  `Bvh::ray_where` filters hits during traversal, and `Bvh::triangle_within_ball`
+  checks a single triangle without collecting all neighbours of the sample.
+
+- **Fixed: `offset_wire` keeps the requested side on thin circular bands and reversed wires**.
+  - A polygonal approximation of an arc could cross the opposite side of a thin wire and reverse its apparent winding. The offset uses the signed area of the arcs and lines themselves and walks a reversed wire in reverse edge order.
+
 ## [0.26.0] - 2026-12-14
 
 A minor release with one API break: `Rib` gains the public field `web_history` and is now `#[non_exhaustive]` (see #1779 below for the migration). A rib's web says which of the chain's edges each face grew from (#1791), and sheet lofts and two-rail sweeps name each face's section edges in their history (#1785). Defeaturing removes a keyway cut along a shaft or a slot across its end (#1788), slots on one edge joined behind it (#1798), and a slot or step across a drum's end, now under test (#1780). A solid's side face can be revolved or extruded (#1789), a pipe round a closed path with sharp corners is mitred exactly, the closing corner too (#1799), and rounds the engine does not build now say why: two refusals name their cause (#1795), and a request holding an edge that is refused alone is refused in that edge's words (#1800).
@@ -16674,7 +17014,8 @@ beyond convex polygons, and the IGES entities listed as refused by name.
 Nothing here is a silent gap. A capability that is not implemented refuses
 by name rather than returning an answer it cannot stand behind.
 
-[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.3...v0.25.0
 [0.24.3]: https://github.com/gilbertorconde/ogeom-rs/compare/v0.24.2...v0.24.3

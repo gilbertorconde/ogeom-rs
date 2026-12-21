@@ -1,3 +1,0 @@
-- **Added: `find_slots` finds slots and keyways by width (#1821)**.
-  - `ogeom_heal::find_slots(model, solid, max_width, tol)` returns slots, keyways and end slots no wider than the bound, as face sets `remove_faces` takes, beside `find_rounds`, `find_chamfers` and `find_holes`. It reads the solid and changes nothing.
-  - A slot is two parallel planar walls facing each other across empty space, its width the distance between their planes, with the faces joining both: a flat or round floor, flat ends, or round ends of radius half the width. Ends may be open, and a slot through a plate has no floor. The set meets the rest of the solid only along convex edges. A step (one wall) and a dovetail (leaning walls) are not slots, and a pocket square in plan is found once.
