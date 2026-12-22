@@ -17,6 +17,7 @@ mod bins;
 pub mod build;
 pub mod certify;
 mod chart_cross;
+mod chart_reach;
 pub mod check;
 pub mod classify;
 pub mod convert;

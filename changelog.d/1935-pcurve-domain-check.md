@@ -1,0 +1,2 @@
+- **Fixed: `check` reports a pcurve that leaves its surface's domain (#1935).**
+  - It used to skip the points it could not lift, so a face trimmed past its surface's window checked clean while measuring it fell back to a mesh. The reach is read from the pcurve's form (lines, conics, trig curves, B-spline control hulls), not from samples. An offset pcurve is caught where one of its points lies outside.
