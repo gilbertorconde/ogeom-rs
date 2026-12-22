@@ -24,6 +24,7 @@ mod pole_joint;
 mod revolution_booleans;
 mod self_union;
 mod sheet_booleans;
+mod sized_cut_drum;
 mod spline_extrusion;
 mod stated_vertex;
 mod stub_edges;

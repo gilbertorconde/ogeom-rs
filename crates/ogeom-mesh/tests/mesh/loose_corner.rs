@@ -34,6 +34,24 @@ fn loose_box(by: Vector, radius: f64) -> (Model, Shape) {
     (model, block)
 }
 
+#[test]
+fn edge_sizing_after_a_loose_vertex_snap() {
+    let (model, block) = loose_box(Vector::new(0.005, 0.0, 0.0), 0.1);
+    let settings = Deflection {
+        max_edge: Some(0.25),
+        ..Deflection::default()
+    };
+    let mesh = ogeom_mesh::triangulate(&model, &block, settings, T).unwrap();
+    assert!(mesh.is_closed());
+    assert!(mesh.positions.contains(&Point::new(1.005, 1.0, 1.0)));
+    for t in &mesh.triangles {
+        for k in 0..3 {
+            let d = mesh.positions[t[k] as usize] - mesh.positions[t[(k + 1) % 3] as usize];
+            assert!(d.x.hypot(d.y).hypot(d.z) <= 0.25);
+        }
+    }
+}
+
 /// Each of `corners` of `shape` moved by its offset and widened to
 /// `radius`.
 fn loosen(model: &mut Model, shape: &Shape, corners: &[(Point, Vector)], radius: f64) {

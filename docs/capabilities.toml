@@ -718,7 +718,7 @@ keeping a config-file interpreter would be an application affordance."""
 
 [[capability]]
 id = "mesh.tessellation"
-title = "Triangulating shapes to a stated deflection by chord and angle alone, with no length cap, deterministically, in parallel; an apex or a pole one vertex per face, fanned by real triangles; the welded mesh names each triangle's face"
+title = "Triangulating shapes by chord and angle, with optional world-space edge ceiling (verified or refused, 1,000,000 CDT vertices per face) and split floor (unmet deflection reported), deterministically, in parallel; an apex or a pole one vertex per face, fanned by real triangles; the welded mesh names each triangle's face"
 crate = "ogeom-mesh"
 verdict = "covered"
 symbols = [
@@ -731,6 +731,7 @@ symbols = [
 tests = [
     "crates/ogeom-mesh/src/triangulate.rs",
     "crates/ogeom-mesh/tests/mesh/apex.rs",
+    "crates/ogeom-mesh/tests/mesh/edge_sizing.rs",
     "crates/ogeom/tests/facade/face_meshes.rs::every_welded_triangle_names_the_face_it_lies_on",
     "crates/ogeom/tests/facade/step_conformance.rs::an_apex_or_a_pole_meshes_as_one_vertex_and_no_triangle_of_no_area",
     "crates/ogeom/tests/corpus_suites/foundations.rs::parallel_tessellation_is_bit_identical",

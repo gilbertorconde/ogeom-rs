@@ -14,6 +14,8 @@ pub(super) struct PlanarMesh {
     /// The boundary alone did not triangulate to the count a boundary that
     /// encloses a region gives: it crosses itself somewhere.
     pub(super) crossed: bool,
+    /// A grid or repair point was withheld by the requested minimum length.
+    pub(super) blocked: bool,
     /// Where the chord repair would have refined next, in the chart, when
     /// it stopped at [`REFINEMENT_ROUNDS`] still refining.
     pub(super) capped: Option<(f64, f64)>,
@@ -59,6 +61,7 @@ pub(super) fn region_mesh(
         rows_kept,
         upto,
         &SphereTrim::Other,
+        None,
         tol,
     )
 }
@@ -74,6 +77,7 @@ pub(super) fn region_mesh_admitted(
     rows_kept: Rows,
     upto: Upto,
     admission: &SphereTrim,
+    world: Option<sizing::World<'_>>,
     tol: Tolerances,
 ) -> OgeomResult<PlanarMesh> {
     // A chart mangled enough (trims fitted through millimetres of boundary
@@ -103,7 +107,9 @@ pub(super) fn region_mesh_admitted(
         }
     }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        triangulate_region_inner(rings, surface, deflection, rows_kept, upto, admission, tol)
+        triangulate_region_inner(
+            rings, surface, deflection, rows_kept, upto, admission, world, tol,
+        )
     })) {
         Ok(result) => result,
         Err(_) => ogeom_bail!(
@@ -202,6 +208,7 @@ fn triangulate_region_inner(
     rows_kept: Rows,
     upto: Upto,
     admission: &SphereTrim,
+    world: Option<sizing::World<'_>>,
     tol: Tolerances,
 ) -> OgeomResult<PlanarMesh> {
     let mut cdt: ConstrainedDelaunayTriangulation<SpadePoint<f64>> =
@@ -239,6 +246,7 @@ fn triangulate_region_inner(
             // exact parameters, and the anchor they key, are found again.
             let held = mitigate_underflow(SpadePoint::new(p.x, p.y));
             exact.insert((held.x.to_bits(), held.y.to_bits()), (uv.x, uv.y));
+            sizing::check_capacity(&cdt, deflection)?;
             let handle = cdt
                 .insert(held)
                 .map_err(|e| ogeom_core::ogeom_err!(NotDone, "boundary insertion failed: {e}"))?;
@@ -316,6 +324,7 @@ fn triangulate_region_inner(
             triangles: Vec::new(),
             boundary_triangles,
             crossed,
+            blocked: false,
             capped: None,
         });
     }
@@ -325,8 +334,17 @@ fn triangulate_region_inner(
     // deflection rather than by a fixed grid.
     let boundary_ms = sub.elapsed().as_secs_f64() * 1e3;
     let sub = Instant::now();
+    let mut spacing = sizing::Spacing::new(deflection.min_edge, world, rings, surface, tol)?;
     add_interior_points(
-        &mut cdt, rings, surface, deflection, scale, rows_kept, admission, tol,
+        &mut cdt,
+        rings,
+        surface,
+        deflection,
+        scale,
+        rows_kept,
+        admission,
+        &mut spacing,
+        tol,
     )?;
     let interior_ms = sub.elapsed().as_secs_f64() * 1e3;
     let interior_points = cdt.num_vertices();
@@ -343,6 +361,19 @@ fn triangulate_region_inner(
     let (lo, hi) = chart_extent(&scaled);
     let extent = (hi.x - lo.x).max(hi.y - lo.y);
     let degenerate_area = extent.max(1.0).powi(2) * 1e-12;
+    // Only discard a small triangle if it is also thin relative to its own
+    // longest side. Both refinement and emission must see the same region.
+    let kept_area = |[a, b, c]: [(f64, f64); 3]| {
+        let area = ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs() / 2.0;
+        if area < degenerate_area {
+            let side = |p: (f64, f64), q: (f64, f64)| (q.0 - p.0).hypot(q.1 - p.1);
+            let longest = side(a, b).max(side(b, c)).max(side(c, a));
+            if area < longest * longest * 1e-10 {
+                return None;
+            }
+        }
+        Some(area)
+    };
 
     // The grid rows guarantee the deflection along their own lines, but a
     // hole in the face punches a gap through a row, and where the surface is
@@ -359,7 +390,8 @@ fn triangulate_region_inner(
     // The rings do not change while the mesh is refined, so the containment
     // test they answer is indexed once and reused by every round below and by
     // the output pass.
-    if !matches!(surface.kind(), ogeom_geom::SurfaceKind::Plane) {
+    let plane = matches!(surface.kind(), ogeom_geom::SurfaceKind::Plane);
+    if !plane || deflection.max_edge.is_some() {
         // Whether a chart edge sags past the repair's threshold depends on
         // its two ends alone: measured once, however many triangles share
         // it and however many rounds it survives.
@@ -371,14 +403,23 @@ fn triangulate_region_inner(
         let mut lifted: ogeom_core::FastMap<[u64; 2], Option<Point>> =
             ogeom_core::FastMap::default();
         let mut collapsed: ogeom_core::FastMap<[u64; 2], bool> = ogeom_core::FastMap::default();
+        let mut placed = ogeom_core::FastMap::default();
         let bits = |p: (f64, f64)| [p.0.to_bits(), p.1.to_bits()];
         // The interior points taken out from beside the border, not to be
         // put back.
         let mut cleared: ogeom_core::FastSet<[u64; 2]> = ogeom_core::FastSet::default();
-        for _ in 0..REFINEMENT_ROUNDS {
+        // Bisection of a square alternates diagonals and sides: allow two
+        // passes per halving, down to the curve subdivision ceiling.
+        let rounds = if deflection.max_edge.is_some() {
+            REFINEMENT_ROUNDS.max(2 * deflection.max_segments.ilog2() as usize + 2)
+        } else {
+            REFINEMENT_ROUNDS
+        };
+        for _ in 0..rounds {
             rounds_run += 1;
             let before = cdt.num_vertices();
             let mut worst: Vec<SpadePoint<f64>> = Vec::new();
+            let mut lengths = Vec::new();
             let mut clear: Vec<SpadePoint<f64>> = Vec::new();
             for triangle in cdt.inner_faces() {
                 let vertices = triangle.vertices();
@@ -395,13 +436,9 @@ fn triangulate_region_inner(
                 // A chart-degenerate hair is dropped from the mesh, not
                 // refined: its 3D chord can sag enormously, and feeding its
                 // centre back in only breeds more hairs along the same line.
-                let area = ((corners[1].0 - corners[0].0) * (corners[2].1 - corners[0].1)
-                    - (corners[1].1 - corners[0].1) * (corners[2].0 - corners[0].0))
-                    .abs()
-                    / 2.0;
-                if area < degenerate_area {
+                let Some(area) = kept_area(corners) else {
                     continue;
-                }
+                };
                 // A pole or an apex is one chart point standing for a whole
                 // row, at whatever `u` its ring gave it, and a triangle
                 // reaching it from columns far from that `u` is a fan
@@ -446,6 +483,45 @@ fn triangulate_region_inner(
                     let (a, b) = (reach(i, &[j]), reach(j, &[i]));
                     (a, b, (f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1)))
                 };
+                // Refine the longest offending side. Both incident triangles
+                // see the same CDT insertion. Constraints stay untouched:
+                // shared trims are already split on their 3D curves.
+                if let Some(world) = world
+                    && let Some(max) = world.requested.max_edge
+                {
+                    let mut points = [Point::ORIGIN; 3];
+                    for i in 0..3 {
+                        let key = (corners[i].0.to_bits(), corners[i].1.to_bits());
+                        points[i] = match placed.get(&key) {
+                            Some(&p) => p,
+                            None => {
+                                let uv = exact.get(&key).copied().unwrap_or(chart[i]);
+                                let p = world.point(surface, uv, tol)?;
+                                placed.insert(key, p);
+                                p
+                            }
+                        };
+                    }
+                    let mut longest = 0.0;
+                    let mut split = None;
+                    for i in 0..3 {
+                        let j = (i + 1) % 3;
+                        let (a, b) = (points[i], points[j]);
+                        let length = (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z);
+                        if length > longest && !crate::discretize::within_length(a, b, max) {
+                            longest = length;
+                            split = Some((i, j));
+                        }
+                    }
+                    if let Some((i, j)) = split {
+                        let mid = side(i, j).2;
+                        lengths.push(scale.to(mid.0, mid.1));
+                        continue;
+                    }
+                    if plane {
+                        continue;
+                    }
+                }
                 // The grid already bounds sag along rows and columns, and a
                 // grid triangle's diagonal spanning one cell each way may
                 // legitimately sag up to the sum (twice the chord). The
@@ -554,7 +630,7 @@ fn triangulate_region_inner(
                     });
                 }
             }
-            let Some(&first) = worst.first().or(clear.first()) else {
+            let Some(&first) = worst.first().or(clear.first()).or(lengths.first()) else {
                 break;
             };
             let next = scale.from(first.x, first.y);
@@ -575,7 +651,11 @@ fn triangulate_region_inner(
                 cdt.remove(vertex);
                 inserted += 1;
             }
-            for point in worst {
+            for (point, sizing_only) in worst
+                .into_iter()
+                .map(|p| (p, false))
+                .chain(lengths.into_iter().map(|p| (p, true)))
+            {
                 if cleared.contains(&[point.x.to_bits(), point.y.to_bits()]) {
                     continue;
                 }
@@ -591,9 +671,18 @@ fn triangulate_region_inner(
                 // centre is the same point again: round after round, a
                 // stack of hairs the degenerate filter then drops, and a
                 // hole in the face where they were.
-                if lands_on_the_mesh(&cdt, point, extent * 1e-9, (1.0, 1.0)) {
+                // A thin face can be narrower than the whole chart's close-
+                // point band. For a size split only an actual constraint or
+                // an existing vertex is off limits, not its neighbourhood.
+                let reach = if sizing_only { 0.0 } else { extent * 1e-9 };
+                if lands_on_the_mesh(&cdt, point, reach, (1.0, 1.0)) {
                     continue;
                 }
+                if !spacing.admit(surface, (u, v), tol)? {
+                    spacing.blocked |= !sizing_only;
+                    continue;
+                }
+                sizing::check_capacity(&cdt, deflection)?;
                 cdt.insert(mitigate_underflow(point)).map_err(|e| {
                     ogeom_core::ogeom_err!(NotDone, "refinement insertion failed: {e}")
                 })?;
@@ -604,7 +693,7 @@ fn triangulate_region_inner(
                 // round would find the same hairs.
                 break;
             }
-            if rounds_run == REFINEMENT_ROUNDS {
+            if rounds_run == rounds {
                 capped = Some(next);
             }
             ogeom_core::diag!(
@@ -660,19 +749,8 @@ fn triangulate_region_inner(
         // cube of the step over the radius, far below the face's floor, and
         // whose neighbour across the edge draws it. A hair is thin for its
         // own length as well, its height a few ulps of its coordinates.
-        let (area, longest) = {
-            let [a, b, c] = [
-                vertices[0].position(),
-                vertices[1].position(),
-                vertices[2].position(),
-            ];
-            let side = |p: SpadePoint<f64>, q: SpadePoint<f64>| (q.x - p.x).hypot(q.y - p.y);
-            (
-                ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() / 2.0,
-                side(a, b).max(side(b, c)).max(side(c, a)),
-            )
-        };
-        if area < degenerate_area && area < longest * longest * 1e-10 {
+        let corners = vertices.map(|v| (v.position().x, v.position().y));
+        if kept_area(corners).is_none() {
             dbg_degenerate += 1;
             continue;
         }
@@ -701,6 +779,7 @@ fn triangulate_region_inner(
         triangles,
         boundary_triangles,
         crossed,
+        blocked: spacing.blocked,
         capped,
     })
 }

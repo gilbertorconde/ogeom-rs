@@ -204,19 +204,24 @@ fn walk_for_chords(
             let Some(surface) = read_model.geometry().surface(data.surface) else {
                 return Ok(None);
             };
-            let deflection = in_own_frame(read_model, face, deflection);
+            let local = in_own_frame(read_model, face, deflection);
             let trim = trimming_rings(
                 read_model,
                 face,
                 data.surface,
                 surface,
-                deflection,
+                if deflection.sized() {
+                    deflection
+                } else {
+                    local
+                },
                 &nothing,
                 &Unstepped::default(),
                 false,
                 tol,
             )?;
-            let narrow = narrow_chord(surface, &trim.rings, deflection, tol);
+            let narrow = narrow_chord(surface, &trim.rings, local, tol)
+                .map(|chord| agreement_chord(chord, local, deflection));
             Ok(Some((trim, narrow)))
         });
     let mut finer = EdgeChords::new();
@@ -242,6 +247,16 @@ fn walk_for_chords(
         }
     }
     (finer, kept)
+}
+
+/// Sized faces negotiate in model units. The edge occurrence, not either
+/// face, converts the agreed chord to the curve's units.
+pub(super) fn agreement_chord(chord: f64, local: Deflection, requested: Deflection) -> f64 {
+    if requested.sized() {
+        chord * (requested.chord / local.chord)
+    } else {
+        chord
+    }
 }
 
 /// How many times a face's boundary may be redrawn finer before its
@@ -336,7 +351,13 @@ pub(super) fn face_chords(
     held: &EdgeChords,
     tol: Tolerances,
 ) -> OgeomResult<EdgeChords> {
+    let requested = deflection;
     let deflection = in_own_frame(model, face, deflection);
+    let boundary = if requested.sized() {
+        requested
+    } else {
+        deflection
+    };
     let edges: Vec<u32> =
         ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Edge))?
             .iter()
@@ -352,6 +373,7 @@ pub(super) fn face_chords(
         .filter_map(|e| held.get(e).map(|c| (*e, *c)))
         .collect();
     let lower = |finer: &mut EdgeChords, chord: f64| {
+        let chord = agreement_chord(chord, deflection, requested);
         for edge in &edges {
             let at = finer.entry(*edge).or_insert(chord);
             *at = at.min(chord);
@@ -362,7 +384,7 @@ pub(super) fn face_chords(
     // A face narrower than a few chords first: its edges drawn to a
     // fraction of its width, so the boundary's sag is small against it.
     let first = trimming_rings(
-        model, face, id, surface, deflection, &finer, &none, false, tol,
+        model, face, id, surface, boundary, &finer, &none, false, tol,
     )?
     .rings;
     if let Some(want) = narrow_chord(surface, &first, deflection, tol) {
@@ -371,7 +393,7 @@ pub(super) fn face_chords(
     }
     for _ in 0..=REFINEMENTS {
         let rings = trimming_rings(
-            model, face, id, surface, deflection, &finer, &none, false, tol,
+            model, face, id, surface, boundary, &finer, &none, false, tol,
         )?
         .rings;
         // Only the verdict is read: where the rings crossed, the mesh

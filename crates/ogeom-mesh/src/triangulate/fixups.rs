@@ -344,6 +344,7 @@ pub(super) fn open_edge_ears(
     mesh: &mut Triangulation,
     parameters: &[(f64, f64)],
     corners: &[(Point, f64)],
+    max_edge: Option<f64>,
     tol: Tolerances,
 ) {
     let mut across: ogeom_core::FastMap<(u32, u32), usize> = ogeom_core::FastMap::default();
@@ -388,6 +389,11 @@ pub(super) fn open_edge_ears(
             let Some(c) = other.iter().copied().find(|&v| v != a && v != b) else {
                 continue;
             };
+            if max_edge.is_some_and(|max| {
+                !crate::discretize::within_length(at, mesh.positions[c as usize], max)
+            }) {
+                continue;
+            }
             let side = chart(t).signum();
             let (first, second) = ([a, m, c], [m, b, c]);
             if chart(first).signum() != side || chart(second).signum() != side {
@@ -415,7 +421,11 @@ const FLAT_PASSES: usize = 16;
 /// hole where it was. The corner on the long side splits the neighbour
 /// across that side in two instead, and the flat triangle goes: the pair's
 /// outline, and so every edge the face shares, is what it was.
-pub(super) fn split_flat_triangles(mesh: &mut Triangulation, tol: Tolerances) {
+pub(super) fn split_flat_triangles(
+    mesh: &mut Triangulation,
+    max_edge: Option<f64>,
+    tol: Tolerances,
+) {
     let mut across: ogeom_core::FastMap<(u32, u32), usize> = ogeom_core::FastMap::default();
     for (i, t) in mesh.triangles.iter().enumerate() {
         for k in 0..3 {
@@ -470,6 +480,11 @@ pub(super) fn split_flat_triangles(mesh: &mut Triangulation, tol: Tolerances) {
             let Some(&d) = other.iter().find(|&&v| v != p && v != q) else {
                 continue;
             };
+            if max_edge
+                .is_some_and(|max| !crate::discretize::within_length(at(mesh, m), at(mesh, d), max))
+            {
+                continue;
+            }
             let halves = [[q, m, d], [m, p, d]];
             if halves.iter().any(|h| flat(mesh, *h)) {
                 continue;

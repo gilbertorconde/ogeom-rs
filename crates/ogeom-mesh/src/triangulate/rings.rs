@@ -74,10 +74,19 @@ pub(super) fn trimming_rings(
     let wires = model.ordered_children_of(face)?;
     let bounded = !wires.is_empty();
     let mut walked = Vec::new();
-    let to_chart = face.transform(model.datums())?.inverse()?;
+    let placement = face.transform(model.datums())?;
+    let to_chart = placement.inverse()?;
     for wire in wires {
         let (ring, anchors, ring_met, folds, ties) = boundary_ring(
-            model, &wire, id, &to_chart, deflection, finer, unstepped, in_chart, tol,
+            model,
+            &wire,
+            id,
+            (&placement, &to_chart),
+            deflection,
+            finer,
+            unstepped,
+            in_chart,
+            tol,
         )?;
         met &= ring_met;
         if ring.len() >= 3 {
@@ -97,6 +106,13 @@ pub(super) fn trimming_rings(
             ring_wires.push(wire);
         }
     }
+    // A synthetic seam has no 3D curve. Its chart samples must be
+    // placed before comparing them with the caller's world-space bound.
+    let seam_placement = if deflection.sized() {
+        &placement
+    } else {
+        &ogeom_math::Transform::IDENTITY
+    };
 
     // A band between two *wound* rings: each boundary winds a periodic
     // direction once (a bore wall whose ends are a full rim and a
@@ -252,7 +268,17 @@ pub(super) fn trimming_rings(
             let b_first = make(along(b[0]) + shift, across(b[0]));
             // The run is no edge of the file's, so nothing else draws it to
             // the chord: it is drawn here, as the grid's lines are.
-            let fractions = joining_run(surface, a_last, b_first, deflection, tol);
+            let run_met = std::cell::Cell::new(true);
+            let fractions = joining_run(
+                surface,
+                a_last,
+                b_first,
+                seam_placement,
+                deflection,
+                &run_met,
+                tol,
+            );
+            met &= run_met.get();
             let inner = &fractions[1..fractions.len() - 1];
             for &f in inner {
                 a.push(make(
@@ -366,7 +392,17 @@ pub(super) fn trimming_rings(
     // A ring still winding after all that closes on its own: against a
     // pole row, or its own translate a period over the other way.
     for (ring, anchors) in rings.iter_mut().zip(ring_anchors.iter_mut()) {
-        close_wound_ring(ring, anchors, surface, tol);
+        let closure_met = std::cell::Cell::new(true);
+        close_wound_ring(
+            ring,
+            anchors,
+            surface,
+            seam_placement,
+            deflection,
+            &closure_met,
+            tol,
+        );
+        met &= closure_met.get();
         snap_chart_junctions(ring, anchors, surface, tol);
     }
 
@@ -547,7 +583,9 @@ pub(super) fn trimming_rings(
     // line in the chart) encloses nothing, and keeps no ring at all: taken
     // for a face without wires, it would be drawn as the whole plane.
     if rings.is_empty() && !bounded {
-        let ring = domain_ring(surface, deflection, tol);
+        let domain_met = std::cell::Cell::new(true);
+        let ring = domain_ring(surface, seam_placement, deflection, &domain_met, tol);
+        met &= domain_met.get();
         ring_anchors.push(vec![None; ring.len()]);
         rings.push(ring);
     }

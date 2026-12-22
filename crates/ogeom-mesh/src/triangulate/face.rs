@@ -370,6 +370,8 @@ pub(super) fn in_own_frame(model: &Model, face: &Shape, deflection: Deflection) 
     if scale > 0.0 && scale.is_finite() && (scale - 1.0).abs() > f64::EPSILON {
         Deflection {
             chord: deflection.chord / scale,
+            min_edge: deflection.min_edge.map(|min| min / scale),
+            max_edge: deflection.max_edge.map(|max| max / scale),
             ..deflection
         }
     } else {
@@ -380,6 +382,13 @@ pub(super) fn in_own_frame(model: &Model, face: &Shape, deflection: Deflection) 
 /// [`triangulate_reporting`] with the rings already walked, where the
 /// caller has them and none of the face's edges were told to draw finer
 /// since; the rings depend on nothing else.
+///
+/// A face that comes out empty under [`Deflection::min_edge`] on its last
+/// pass is refused where the floor is what emptied it: the same pass drawn
+/// without the floor has triangles. An earlier pass the floor empties comes
+/// up short, to be drawn finer. Where it has none either, the floor changed
+/// nothing, and the face goes on as it would without one: a pass that
+/// came up short to its finer retry.
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass's settings, each passed through once"
@@ -394,11 +403,54 @@ fn triangulate_reporting_from(
     pass: Pass,
     tol: Tolerances,
 ) -> OgeomResult<(Triangulation, Verdict)> {
+    let drawn = drawn_reporting(
+        model, face, deflection, finer, unstepped, prepared, pass, tol,
+    )?;
+    if deflection.min_edge.is_some() && drawn.0.triangles.is_empty() {
+        let unfloored = Deflection {
+            min_edge: None,
+            ..deflection
+        };
+        if drawn_reporting(model, face, unfloored, finer, unstepped, None, pass, tol)
+            .is_ok_and(|(mesh, _)| !mesh.triangles.is_empty())
+        {
+            // A pass that is not the last is drawn again finer, where the
+            // floor may leave the face whole: only the last pass refuses.
+            if pass == Pass::Agreeing {
+                return Ok((drawn.0, Verdict::Short));
+            }
+            ogeom_bail!(NotDone, "min_edge collapsed the face to an empty mesh");
+        }
+    }
+    Ok(drawn)
+}
+
+/// One pass over a face, as [`triangulate_reporting_from`] asks for it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pass's settings, each passed through once"
+)]
+fn drawn_reporting(
+    model: &Model,
+    face: &Shape,
+    deflection: Deflection,
+    finer: Option<&EdgeChords>,
+    unstepped: &Unstepped,
+    prepared: Option<Trimming>,
+    pass: Pass,
+    tol: Tolerances,
+) -> OgeomResult<(Triangulation, Verdict)> {
     deflection.validate()?;
     if model.kind_of(face)? != ShapeType::Face {
         ogeom_bail!(Construction, "expected a face");
     }
+    let requested = deflection;
     let deflection = in_own_frame(model, face, deflection);
+    let boundary = if requested.sized() {
+        requested
+    } else {
+        deflection
+    };
     let Some(node) = model.node(face) else {
         ogeom_bail!(Dangling, "face is not in this model");
     };
@@ -419,7 +471,7 @@ fn triangulate_reporting_from(
                 face,
                 data.surface,
                 surface,
-                deflection,
+                boundary,
                 &EdgeChords::new(),
                 tol,
             )?;
@@ -439,7 +491,7 @@ fn triangulate_reporting_from(
             face,
             data.surface,
             surface,
-            deflection,
+            boundary,
             finer,
             unstepped,
             false,
@@ -454,14 +506,42 @@ fn triangulate_reporting_from(
         // edges, so the whole mesh still closes over it.
         let reversed = face.orientation() == Orientation::Reversed;
         let mut fan = sliver_fan(&walked, surface, &placement, reversed, tol);
+        if requested.min_edge.is_some() || requested.max_edge.is_some() {
+            fan.deflection_met &= met;
+        }
+        sizing::check_mesh(&fan, requested)?;
         name_turned(&mut fan, surface, &placement, reversed, tol)?;
         return Ok((fan, Verdict::Whole));
     }
     let phase = Instant::now();
+    // Boundary vertices take their positions from their edges' own curves
+    // (the shared authority), keyed by their exact parameter-space bits.
+    let mut anchored: ogeom_core::FastMap<(u64, u64), Point> = ogeom_core::FastMap::default();
+    for (ring, ring_anchor) in uv.iter().zip(&anchors) {
+        for (p, a) in ring.iter().zip(ring_anchor) {
+            if let Some(point) = a {
+                anchored.insert((p.x.to_bits(), p.y.to_bits()), *point);
+            }
+        }
+    }
+
     let rows = rim_holds(model, face, deflection, tol)?;
     let admission = SphereTrim::of(model, face, surface, &uv, tol)?;
-    let mut planar =
-        region_mesh_admitted(&uv, surface, deflection, rows, Upto::Whole, &admission, tol)?;
+    let world = requested.sized().then_some(sizing::World {
+        requested,
+        placement: &placement,
+        anchors: &anchored,
+    });
+    let mut planar = region_mesh_admitted(
+        &uv,
+        surface,
+        deflection,
+        rows,
+        Upto::Whole,
+        &admission,
+        world,
+        tol,
+    )?;
     // A ring that crosses itself where it runs out and back along its own
     // way bounds nothing over that stretch: the tail comes off and is drawn
     // as a strip at its edges' points, where the rest triangulates whole.
@@ -483,6 +563,7 @@ fn triangulate_reporting_from(
             rows,
             Upto::Whole,
             &admission,
+            world,
             tol,
         )?;
         if !again.crossed
@@ -510,6 +591,7 @@ fn triangulate_reporting_from(
     // pass tells the neighbours to draw those edges finer too.
     let boundary: usize = drawn.iter().map(Vec::len).sum();
     let narrow = narrow_chord(surface, drawn, deflection, tol)
+        .map(|want| chords::agreement_chord(want, deflection, requested))
         .is_some_and(|want| !edges_already_at(model, face, finer, want));
     let mut crossed =
         narrow || planar.crossed || planar.triangles.len() < planar.boundary_triangles;
@@ -521,17 +603,6 @@ fn triangulate_reporting_from(
         planar.crossed
     );
 
-    // Boundary vertices take their positions from their edges' own curves
-    // (the shared authority), keyed by their exact parameter-space bits.
-    let mut anchored: ogeom_core::FastMap<(u64, u64), Point> = ogeom_core::FastMap::default();
-    for (ring, ring_anchor) in uv.iter().zip(&anchors) {
-        for (p, a) in ring.iter().zip(ring_anchor) {
-            if let Some(point) = a {
-                anchored.insert((p.x.to_bits(), p.y.to_bits()), *point);
-            }
-        }
-    }
-
     // Lift into space. The normal follows the face's orientation, not the
     // surface's: a reversed face presents the other side, and a renderer or a
     // volume computation that ignored that would have the solid inside out.
@@ -542,7 +613,7 @@ fn triangulate_reporting_from(
     let reversed = face.orientation() == Orientation::Reversed;
     let flip = reversed != !face.location().preserves_handedness(model.datums())?;
     let mut mesh = Triangulation::new();
-    mesh.deflection_met = met;
+    mesh.deflection_met = met && !planar.blocked;
     let mut parameters = Vec::with_capacity(planar.parameters.len());
     // The vertices where the surface has no normal of its own: a cone's
     // apex, a sphere's pole, a patch's collapsed side.
@@ -599,6 +670,7 @@ fn triangulate_reporting_from(
             surface,
             &placement,
             deflection.chord * placement.scale_factor().abs() * LOOSE_SHARE,
+            requested,
         ),
         reversed,
         tol,
@@ -623,13 +695,14 @@ fn triangulate_reporting_from(
         }
     }
     if !matches!(surface.kind(), ogeom_geom::SurfaceKind::Plane) {
-        open_edge_ears(&mut mesh, &parameters, &corners, tol);
+        open_edge_ears(&mut mesh, &parameters, &corners, requested.max_edge, tol);
     }
-    split_flat_triangles(&mut mesh, tol);
+    split_flat_triangles(&mut mesh, requested.max_edge, tol);
     mesh.set_vertex_parameters(parameters);
     mesh.set_corner_normals_from_vertices();
     join_collapsed_sides(&mut mesh, &mut degenerate, tol);
     apex_corners(&mut mesh, &degenerate, surface, &placement, reversed, tol);
+    sizing::check_mesh(&mesh, requested)?;
     // The chord is met where the mesh says it is. The grid holds each row
     // and column to it, and a cell's middle can stand off by both sides'
     // sags together: each triangle's middle, lifted onto the surface, is
@@ -789,7 +862,12 @@ fn confine_loose_nodes(
     (corners, on_outline): (&[(Point, f64)], &[usize]),
     parameters: &mut Vec<(f64, f64)>,
     degenerate: &mut Vec<bool>,
-    (surface, placement, floor): (&SurfaceGeometry, &ogeom_math::Transform, f64),
+    (surface, placement, floor, requested): (
+        &SurfaceGeometry,
+        &ogeom_math::Transform,
+        f64,
+        Deflection,
+    ),
     reversed: bool,
     tol: Tolerances,
 ) -> OgeomResult<Vec<bool>> {
@@ -879,6 +957,19 @@ fn confine_loose_nodes(
                 (to.0 - from.0).mul_add(share, from.0),
                 (to.1 - from.1).mul_add(share, from.1),
             );
+            let point = placement.apply(surface.point_at(u, v, tol)?);
+            let other = splits
+                .get(&key)
+                .and_then(|points| points.first())
+                .map_or(far, |p| p.1);
+            if !requested.permits_split(
+                mesh.positions[node as usize],
+                point,
+                mesh.positions[other as usize],
+            ) {
+                mesh.deflection_met = false;
+                continue;
+            }
             let normal = surface
                 .normal_at(u, v, tol)
                 .ok()
@@ -891,8 +982,7 @@ fn confine_loose_nodes(
                     "a face mesh with more points than it can index"
                 );
             };
-            mesh.positions
-                .push(placement.apply(surface.point_at(u, v, tol)?));
+            mesh.positions.push(point);
             mesh.normals.push(if reversed { -normal } else { normal });
             parameters.push((u, v));
             degenerate.push(false);

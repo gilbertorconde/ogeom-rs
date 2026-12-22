@@ -232,12 +232,17 @@ pub mod math {
         bisector, bounds, bspline, circles_of_radius_tangent_to_two, circles_tangent_to_three,
         conic, construct2d, direction, elementary, frame, gauss_kronrod, gauss_kronrod_21_rule,
         gauss_legendre, gauss_legendre_rule, global_minimum, integrate, integrate_2d, interval,
-        knots, least_squares_cgnr, lines_tangent_to_two_circles, matrix, minimize_local, optimize,
-        point, quadric, quaternion, solve, sparse, swarm_minimum, transform, vector,
+        knots, least_squares_cgnr, length, lines_tangent_to_two_circles, matrix, minimize_local,
+        optimize, point, quadric, quaternion, solve, sparse, swarm_minimum, transform, vector,
     };
 }
 
 /// Tessellation and triangle-mesh operations.
+///
+/// Set [`mesh::Deflection::max_edge`](crate::mesh::Deflection::max_edge) to
+/// bound every triangle edge in world space or return `NotDone`. A sized
+/// face has a 1,000,000-vertex triangulation budget. [`mesh::Deflection::min_edge`](crate::mesh::Deflection::min_edge)
+/// stops small splits, not short trim edges. Check `deflection_met`.
 pub mod mesh {
     pub use ogeom_mesh::{
         BoolKind, Bvh, Cap, Chain, Component, Curvature, CutReport, Deflection, Deviation, Edge2,

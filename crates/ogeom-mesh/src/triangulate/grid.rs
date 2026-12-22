@@ -30,6 +30,7 @@ pub(super) fn add_interior_points(
     scale: ChartScale,
     rows_kept: Rows,
     admission: &SphereTrim,
+    spacing: &mut sizing::Spacing<'_>,
     tol: Tolerances,
 ) -> OgeomResult<()> {
     // A plane is flat everywhere; sampling it would add points that buy nothing.
@@ -63,12 +64,14 @@ pub(super) fn add_interior_points(
     let probes: Vec<f64> = (0..=U_PROBES)
         .map(|i| low.x + (high.x - low.x) * i as f64 / U_PROBES as f64)
         .collect();
+    let met = std::cell::Cell::new(true);
     let (rows, row_samples) = refine_lines(
         surface,
         (low.y, high.y),
         &probes,
         |u, v| (u, v),
         deflection,
+        &met,
         tol,
     );
 
@@ -95,8 +98,60 @@ pub(super) fn add_interior_points(
             _ => 0.0,
         }
     };
+    // With both limits a grid line can be split for length alone, and a
+    // point the floor drops there costs neither chord nor angle. The grid
+    // refined for curvature alone is the part of this one they ask for:
+    // each interval splits there only where it errs, and errs here too,
+    // so its lines are lines here. A node of that grid the floor drops
+    // leaves the face short of its deflection. Without a ceiling every
+    // split is the curvature's.
+    let length_splits = deflection.max_edge.is_some() && deflection.min_edge.is_some();
+    let curvature = Deflection {
+        max_edge: None,
+        ..deflection
+    };
+    let curvature_met = std::cell::Cell::new(true);
+    let curved_row_values: Vec<f64> = if length_splits {
+        refine_lines(
+            surface,
+            (low.y, high.y),
+            &probes,
+            |u, v| (u, v),
+            curvature,
+            &curvature_met,
+            tol,
+        )
+        .0
+    } else {
+        Vec::new()
+    };
+    let curved_columns = |v: f64| -> ogeom_core::FastSet<u64> {
+        refine_line(
+            surface,
+            (low.x, high.x),
+            |u| (u, v),
+            &ogeom_math::Transform::IDENTITY,
+            curvature,
+            &curvature_met,
+            tol,
+        )
+        .0
+        .iter()
+        .map(|u| u.to_bits())
+        .collect()
+    };
     // The columns along one row: the u resolution measured at that row.
-    let columns_at = |v: f64| refine_line(surface, (low.x, high.x), |u| (u, v), deflection, tol);
+    let columns_at = |v: f64| {
+        refine_line(
+            surface,
+            (low.x, high.x),
+            |u| (u, v),
+            &ogeom_math::Transform::IDENTITY,
+            deflection,
+            &met,
+            tol,
+        )
+    };
     // A cone's circumference runs from nothing at its apex to its widest
     // at the other end, and Delaunay in a chart scaled by the mean bridges
     // the wide end's columns three at a time between rows held to six
@@ -131,7 +186,26 @@ pub(super) fn add_interior_points(
         surface.kind(),
         ogeom_geom::SurfaceKind::Cylinder | ogeom_geom::SurfaceKind::Cone
     );
-    let rows = if round && rows_kept == Rows::Ends && rows.len() > 2 && !apex() {
+    // The rows refinement seeds a direction with, its middle, are rows a
+    // drum or cone keeps only where length asks for them: kept, a floor
+    // that drops their points would report a deflection the grid without
+    // a ceiling meets. Three rows mean neither half was split, for the
+    // chord, the angle or length; the middle row goes where its two ends'
+    // rulings, straight on such a surface, are within the ceiling.
+    let seeded_only = |rows: &[f64]| {
+        rows.len() == 3
+            && deflection.max_edge.is_some_and(|max| {
+                row_samples[0]
+                    .iter()
+                    .zip(&row_samples[2])
+                    .all(|(a, b)| match (a.point, b.point) {
+                        (Some(a), Some(b)) => crate::discretize::within_length(a, b, max),
+                        _ => false,
+                    })
+            })
+    };
+    let ends_only = |rows: &[f64]| round && rows_kept == Rows::Ends && rows.len() > 2 && !apex();
+    let rows = if ends_only(&rows) && (deflection.max_edge.is_none() || seeded_only(&rows)) {
         vec![rows[0], rows[rows.len() - 1]]
     } else if ruled {
         rows
@@ -153,9 +227,26 @@ pub(super) fn add_interior_points(
         )
     };
 
+    // The rows of the grid without a ceiling: a drum's or cone's ends
+    // alone, as above.
+    let curved_rows: ogeom_core::FastSet<u64> = if ends_only(&curved_row_values) {
+        [
+            curved_row_values[0],
+            curved_row_values[curved_row_values.len() - 1],
+        ]
+        .iter()
+        .map(|v| v.to_bits())
+        .collect()
+    } else {
+        curved_row_values.iter().map(|v| v.to_bits()).collect()
+    };
     if diag::enabled(Channel::Mesh) {
+        // Read for the report alone: the middle row's verdict is not one
+        // the grid is drawn with, and stays out of `met`.
         let v = f64::midpoint(low.y, high.y);
+        let before = met.get();
         let (columns, _) = columns_at(v);
+        met.set(before);
         ogeom_core::diag!(
             Channel::Mesh,
             "GRID u [{:.3},{:.3}] v [{:.3},{:.3}]: {} rows after aspect, {} columns at the middle row, chord {}",
@@ -183,8 +274,18 @@ pub(super) fn add_interior_points(
         use ogeom_geom::Surface as _;
         surface.point_at(u, v, tol).ok()
     };
+    // Without a ceiling the cells below are read off the columns between
+    // rows, and a split the floor blocks there leaves the face short. With
+    // one the grid places no centres, so the curvature grid's columns
+    // between its rows are read for that alone.
+    if length_splits && !ruled {
+        for pair in curved_row_values.windows(2) {
+            curved_columns(f64::midpoint(pair[0], pair[1]));
+        }
+    }
     let cells: Vec<(f64, f64, f64, f64)> = rows
         .windows(2)
+        .filter(|_| !ruled && deflection.max_edge.is_none())
         .flat_map(|pair| {
             let (v0, v1) = (pair[0], pair[1]);
             let (columns, _) = columns_at(f64::midpoint(v0, v1));
@@ -196,8 +297,7 @@ pub(super) fn add_interior_points(
         .collect();
     // A surface straight one way sags only across its rulings, which the
     // columns already hold.
-    let sags = !ruled
-        && cells.len() >= MIN_CENTRED_CELLS
+    let sags = cells.len() >= MIN_CENTRED_CELLS
         && cells.iter().any(|&(u0, u1, v0, v1)| {
             let (um, vm) = (f64::midpoint(u0, u1), f64::midpoint(v0, v1));
             match (
@@ -226,6 +326,8 @@ pub(super) fn add_interior_points(
         .skip(1)
     {
         let mut here: Vec<(usize, f64, FixedVertexHandle)> = Vec::new();
+        // The curvature grid's columns on this row, once a point is dropped.
+        let mut curved_here: Option<ogeom_core::FastSet<u64>> = None;
         // The row gap either side of this row, the finer of the two: the
         // chart scale a keep-out band is measured against along `v`.
         let dv = (v - rows[row - 1]).abs().min((rows[row + 1] - v).abs());
@@ -249,7 +351,11 @@ pub(super) fn add_interior_points(
             .take(columns.len().saturating_sub(1))
             .skip(1)
         {
-            if round_ruled && rows_kept == Rows::Sparse && column % 4 != 0 {
+            if round_ruled
+                && deflection.max_edge.is_none()
+                && rows_kept == Rows::Sparse
+                && column % 4 != 0
+            {
                 continue;
             }
             // Interior points only: the boundary is already constrained, and a
@@ -293,6 +399,15 @@ pub(super) fn add_interior_points(
             {
                 continue;
             }
+            if !spacing.admit(surface, (u, v), tol)? {
+                spacing.blocked |= !length_splits
+                    || (curved_rows.contains(&v.to_bits())
+                        && curved_here
+                            .get_or_insert_with(|| curved_columns(v))
+                            .contains(&u.to_bits()));
+                continue;
+            }
+            sizing::check_capacity(cdt, deflection)?;
             let handle = cdt
                 .insert(mitigate_underflow(point))
                 .map_err(|e| ogeom_core::ogeom_err!(NotDone, "interior insertion failed: {e}"))?;
@@ -393,6 +508,11 @@ pub(super) fn add_interior_points(
             {
                 continue;
             }
+            if !spacing.admit(surface, (um, vm), tol)? {
+                spacing.blocked = true;
+                continue;
+            }
+            sizing::check_capacity(cdt, deflection)?;
             cdt.insert(mitigate_underflow(point))
                 .map_err(|e| ogeom_core::ogeom_err!(NotDone, "interior insertion failed: {e}"))?;
         }
@@ -400,7 +520,10 @@ pub(super) fn add_interior_points(
     if ruled {
         // Each column, where it runs inside the face, a constraint from a
         // keep-out's width inside the boundary to as far inside the other
-        // end: the triangles between two columns stay between them.
+        // end: the triangles between two columns stay between them. Under
+        // a ceiling a link longer than it is never locked in; the column
+        // is then held nowhere along that link, and the face reports its
+        // deflection unmet rather than a crossing it did not check.
         let (bottom, _) = columns_at(low.y);
         let (top, _) = columns_at(high.y);
         let columns = if bottom.len() >= top.len() {
@@ -481,6 +604,11 @@ pub(super) fn add_interior_points(
                     let handle = match cdt.locate_vertex(point) {
                         Some(h) => h.fix(),
                         None if !lands_on_the_mesh(cdt, point, reach, (1.0, 1.0)) => {
+                            if !spacing.admit(surface, (u, v), tol)? {
+                                spacing.blocked = true;
+                                break;
+                            }
+                            sizing::check_capacity(cdt, deflection)?;
                             cdt.insert(point).map_err(|e| {
                                 ogeom_core::ogeom_err!(NotDone, "column insertion failed: {e}")
                             })?
@@ -513,13 +641,29 @@ pub(super) fn add_interior_points(
                     .chain(core::iter::once(b))
                     .collect();
                 for link in chain.windows(2) {
-                    if link[0] != link[1] && cdt.can_add_constraint(link[0], link[1]) {
+                    if link[0] == link[1] || !cdt.can_add_constraint(link[0], link[1]) {
+                        continue;
+                    }
+                    let short = deflection.max_edge.is_none_or(|max| {
+                        let at = |h: FixedVertexHandle| {
+                            let p = cdt.vertex(h).position();
+                            lifted(p.x / scale.su, p.y / scale.sv)
+                        };
+                        matches!(
+                            (at(link[0]), at(link[1])),
+                            (Some(a), Some(b)) if crate::discretize::within_length(a, b, max)
+                        )
+                    });
+                    if short {
                         cdt.add_constraint(link[0], link[1]);
+                    } else {
+                        spacing.blocked = true;
                     }
                 }
             }
         }
     }
+    spacing.blocked |= !met.get() || !curvature_met.get();
     Ok(())
 }
 
@@ -668,7 +812,8 @@ pub(super) fn refine_direction<S, M>(
     middle: impl Fn(f64) -> M,
     error: impl Fn(&S, &S, &M) -> f64,
     promote: impl Fn(f64, M) -> S,
-) -> (Vec<f64>, Vec<S>) {
+) -> (Vec<f64>, Vec<S>, bool) {
+    let mut met = true;
     let centre = f64::midpoint(lo, hi);
     let mut values = vec![lo, centre, hi];
     let mut samples: Vec<S> = vec![sample(lo), sample(centre), sample(hi)];
@@ -688,6 +833,7 @@ pub(super) fn refine_direction<S, M>(
             // A split that does not divide the interval means the
             // parameters have reached the resolution of f64.
             if err <= chord || mid <= values[i] || mid >= values[i + 1] {
+                met &= err <= chord;
                 settled[i] = true;
                 continue;
             }
@@ -698,6 +844,7 @@ pub(super) fn refine_direction<S, M>(
         }
         let room = cap.saturating_sub(values.len());
         if room == 0 {
+            met = false;
             break;
         }
         if erring.len() > room {
@@ -728,7 +875,7 @@ pub(super) fn refine_direction<S, M>(
         samples = grown_samples;
         settled = grown_settled;
     }
-    (values, samples)
+    (values, samples, met)
 }
 
 /// What a grid line knows of the surface at one of its parameters: the
@@ -781,21 +928,28 @@ pub(super) fn refine_line(
     surface: &SurfaceGeometry,
     range: (f64, f64),
     at: impl Fn(f64) -> (f64, f64),
+    placement: &ogeom_math::Transform,
     deflection: Deflection,
+    met: &std::cell::Cell<bool>,
     tol: Tolerances,
 ) -> (Vec<f64>, Vec<GridSample>) {
-    refine_direction(
+    let (values, samples, complete) = refine_direction(
         range,
         deflection.chord,
         direction_steps(deflection),
-        |t| GridSample::at(surface, at(t), tol),
-        |t| GridSample::point_at(surface, at(t), tol),
-        |a, b, m| cell_error(a, b, *m, deflection, tol),
+        |t| GridSample {
+            point: GridSample::point_at(surface, at(t), tol).map(|p| placement.apply(p)),
+            normal: GridSample::normal_at(surface, at(t), tol),
+        },
+        |t| GridSample::point_at(surface, at(t), tol).map(|p| placement.apply(p)),
+        |a, b, m| cell_error(a, b, *m, deflection, met, tol),
         |t, point| GridSample {
             point,
             normal: GridSample::normal_at(surface, at(t), tol),
         },
-    )
+    );
+    met.set(met.get() && complete);
+    (values, samples)
 }
 
 /// Fractions along the straight chart run from `from` to `to`, from 0 to
@@ -806,7 +960,9 @@ pub(super) fn joining_run(
     surface: &SurfaceGeometry,
     from: Point2,
     to: Point2,
+    placement: &ogeom_math::Transform,
     deflection: Deflection,
+    met: &std::cell::Cell<bool>,
     tol: Tolerances,
 ) -> Vec<f64> {
     const EVEN_STEPS: u32 = 8;
@@ -814,10 +970,12 @@ pub(super) fn joining_run(
     let mut fractions: Vec<f64> = (0..=EVEN_STEPS)
         .map(|k| f64::from(k) / f64::from(EVEN_STEPS))
         .collect();
-    let mut samples: Vec<GridSample> = fractions
-        .iter()
-        .map(|&f| GridSample::at(surface, at(f), tol))
-        .collect();
+    let sample = |f| {
+        let mut sample = GridSample::at(surface, at(f), tol);
+        sample.point = sample.point.map(|p| placement.apply(p));
+        sample
+    };
+    let mut samples: Vec<GridSample> = fractions.iter().copied().map(sample).collect();
     let cap = direction_steps(deflection);
     loop {
         let mut grown = Vec::with_capacity(fractions.len() * 2);
@@ -833,9 +991,15 @@ pub(super) fn joining_run(
             if mid <= fractions[i] || mid >= next {
                 continue;
             }
-            let middle = GridSample::at(surface, at(mid), tol);
-            if cell_error(&samples[i], &samples[i + 1], middle.point, deflection, tol)
-                > deflection.chord
+            let middle = sample(mid);
+            if cell_error(
+                &samples[i],
+                &samples[i + 1],
+                middle.point,
+                deflection,
+                met,
+                tol,
+            ) > deflection.chord
             {
                 grown.push(mid);
                 grown_samples.push(middle);
@@ -843,6 +1007,9 @@ pub(super) fn joining_run(
             }
         }
         if !split || grown.len() > cap {
+            if split {
+                met.set(false);
+            }
             break;
         }
         fractions = grown;
@@ -861,9 +1028,10 @@ fn refine_lines(
     lines: &[f64],
     at: impl Fn(f64, f64) -> (f64, f64),
     deflection: Deflection,
+    met: &std::cell::Cell<bool>,
     tol: Tolerances,
 ) -> (Vec<f64>, Vec<Vec<GridSample>>) {
-    refine_direction(
+    let (values, samples, complete) = refine_direction(
         range,
         deflection.chord,
         direction_steps(deflection),
@@ -883,7 +1051,7 @@ fn refine_lines(
             a.iter()
                 .zip(b)
                 .zip(m)
-                .map(|((a, b), m)| cell_error(a, b, *m, deflection, tol))
+                .map(|((a, b), m)| cell_error(a, b, *m, deflection, met, tol))
                 .fold(0.0_f64, f64::max)
         },
         |t, points| {
@@ -896,7 +1064,9 @@ fn refine_lines(
                 })
                 .collect()
         },
-    )
+    );
+    met.set(met.get() && complete);
+    (values, samples)
 }
 
 /// How far a grid cell's edge is from honest, as a sag: the chord sag
@@ -916,6 +1086,7 @@ fn cell_error(
     to: &GridSample,
     middle: Option<Point>,
     deflection: Deflection,
+    met: &std::cell::Cell<bool>,
     tol: Tolerances,
 ) -> f64 {
     let sag = match (from.point, to.point, middle) {
@@ -928,7 +1099,20 @@ fn cell_error(
         // A pole or an apex has no normal to compare; the sag still governs.
         _ => 0.0,
     };
-    sag.max(turn / deflection.angular * deflection.chord)
+    let error = sag.max(turn / deflection.angular * deflection.chord);
+    if let (Some(a), Some(b), Some(m)) = (from.point, to.point, middle) {
+        let long = deflection
+            .max_edge
+            .is_some_and(|max| !crate::discretize::within_length(a, b, max));
+        if (long || error > deflection.chord) && !deflection.permits_split(a, m, b) {
+            met.set(met.get() && error <= deflection.chord);
+            return 0.0;
+        }
+        if long {
+            return f64::INFINITY;
+        }
+    }
+    error
 }
 
 /// How far `m` stands off the chord from `a` to `b`.

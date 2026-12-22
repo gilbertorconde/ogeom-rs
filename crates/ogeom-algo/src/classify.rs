@@ -66,6 +66,10 @@ impl Containment {
 /// surface, so "inside" can only mean inside its trimming, and a point in space
 /// that does not lie on the surface at all is not inside anything.
 ///
+/// The trim is drawn to `deflection`'s chord and angle; its
+/// [`min_edge`](Deflection::min_edge) and [`max_edge`](Deflection::max_edge)
+/// shape meshes, not sides, and are not read.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if `face` is not a
@@ -80,7 +84,20 @@ pub fn classify_on_face(
     tol: Tolerances,
 ) -> OgeomResult<Containment> {
     deflection.validate()?;
-    classify_point(model, face, point, Some(deflection), tol)
+    classify_point(model, face, point, Some(lengths_unread(deflection)), tol)
+}
+
+/// `deflection` without its length controls. A side does not depend on how
+/// long a mesh's edges are, and the chord bands classification reads are
+/// measured on the face's unplaced surface, as unsized rings are drawn: a
+/// sized ring keeps to the chord where the face stands instead, and a
+/// length floor can leave it short of the chord.
+fn lengths_unread(deflection: Deflection) -> Deflection {
+    Deflection {
+        min_edge: None,
+        max_edge: None,
+        ..deflection
+    }
 }
 
 /// Like [`classify_on_face`], but refine a point in the chord band until
@@ -288,6 +305,7 @@ impl<'m> FaceTrim<'m> {
         tol: Tolerances,
     ) -> OgeomResult<Self> {
         deflection.validate()?;
+        let deflection = lengths_unread(deflection);
         let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
             ogeom_bail!(Construction, "expected a face");
         };
@@ -518,7 +536,8 @@ pub struct SolidMesh {
 }
 
 impl SolidMesh {
-    /// Mesh `solid` at `deflection`.
+    /// Mesh `solid` at `deflection`, its length controls left unread as
+    /// [`classify_on_face`] leaves them.
     ///
     /// # Errors
     ///
@@ -530,6 +549,7 @@ impl SolidMesh {
         tol: Tolerances,
     ) -> OgeomResult<Self> {
         deflection.validate()?;
+        let deflection = lengths_unread(deflection);
         let mesh = triangulate(model, solid, deflection, tol)?;
         if mesh.is_empty() || !mesh.is_closed() {
             ogeom_bail!(

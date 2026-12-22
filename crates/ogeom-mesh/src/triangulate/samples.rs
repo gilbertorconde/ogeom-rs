@@ -35,9 +35,8 @@ struct Held {
     drawn: std::sync::Mutex<ogeom_core::FastMap<Key, Samples>>,
 }
 
-/// An edge node's index, then the deflection's chord and angle as bits and
-/// its segment bounds.
-type Key = (u32, [u64; 2], [usize; 2]);
+/// Placed endpoints determine sized splits, even under a rigid rotation.
+type Key = (u32, Option<ogeom_topo::Location>, [u64; 4], [usize; 2]);
 
 /// What [`edge_polyline`] gives an edge: its parameters and whether they
 /// keep to the deflection, or nothing for an edge with no 3D curve.
@@ -86,13 +85,13 @@ impl<'m> EdgeSamples<'m> {
 /// scope where it is for this model and these tolerances.
 pub(super) fn edge_samples(
     model: &Model,
-    node: u32,
+    edge: &Shape,
     data: &ogeom_topo::EdgeData,
     deflection: Deflection,
     tol: Tolerances,
 ) -> OgeomResult<Samples> {
     let draw = || -> OgeomResult<Samples> {
-        Ok(edge_polyline(model, data, deflection, tol)?
+        Ok(edge_polyline(model, edge, data, deflection, tol)?
             .map(|line| (line.parameters, line.deflection_met)))
     };
     let held = SCOPED.with(|scoped| {
@@ -109,12 +108,20 @@ pub(super) fn edge_samples(
     let Deflection {
         chord,
         angular,
+        min_edge,
+        max_edge,
         min_segments,
         max_segments,
     } = deflection;
     let key = (
-        node,
-        [chord.to_bits(), angular.to_bits()],
+        edge.node().index(),
+        deflection.sized().then(|| edge.location().clone()),
+        [
+            chord.to_bits(),
+            angular.to_bits(),
+            min_edge.unwrap_or_default().to_bits(),
+            max_edge.unwrap_or_default().to_bits(),
+        ],
         [min_segments, max_segments],
     );
     let lock = || {

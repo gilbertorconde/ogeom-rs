@@ -3,4 +3,5 @@
 
 mod apex;
 mod edge_ears;
+mod edge_sizing;
 mod loose_corner;
