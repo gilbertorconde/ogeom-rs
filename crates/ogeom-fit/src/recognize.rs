@@ -1388,25 +1388,29 @@ impl Gauge {
         }
     }
 
-    /// The point's signed distance to the surface.
-    fn residual(&self, p: Point) -> f64 {
-        // The height along the axis and the distance from it.
-        let around = |o: Point, a: Vector| {
-            let w = p - o;
-            let h = w.dot(a);
-            (h, (w - a * h).magnitude())
-        };
+    /// Height and radius in the surface's frame. Neither depends on the
+    /// radii or cone angle, so their differences share these coordinates.
+    fn section(&self, p: Point) -> (f64, f64) {
         match *self {
-            Self::Sphere { o, radius } => p.distance(o) - radius,
-            Self::Cylinder { o, a, radius } => around(o, a).1 - radius,
-            Self::Cone { o, a, r0, tan, cos } => {
-                let (h, rho) = around(o, a);
-                (rho - h.mul_add(tan, r0)) * cos
+            Self::Sphere { o, .. } => (0.0, p.distance(o)),
+            Self::Cylinder { o, a, .. } | Self::Cone { o, a, .. } | Self::Torus { o, a, .. } => {
+                let w = p - o;
+                let h = w.dot(a);
+                (h, (w - a * h).magnitude())
             }
-            Self::Torus { o, a, major, minor } => {
-                let (h, rho) = around(o, a);
-                (rho - major).hypot(h) - minor
-            }
+            Self::Nothing => (0.0, 0.0),
+        }
+    }
+
+    fn residual(&self, p: Point) -> f64 {
+        self.at(self.section(p))
+    }
+
+    fn at(&self, (h, rho): (f64, f64)) -> f64 {
+        match *self {
+            Self::Sphere { radius, .. } | Self::Cylinder { radius, .. } => rho - radius,
+            Self::Cone { r0, tan, cos, .. } => (rho - h.mul_add(tan, r0)) * cos,
+            Self::Torus { major, minor, .. } => (rho - major).hypot(h) - minor,
             Self::Nothing => 0.0,
         }
     }
@@ -1483,15 +1487,35 @@ pub fn refine(
 ) -> Option<Canonical> {
     let mut x = parameters(&seed)?;
     let n = x.len();
-    let cost = |x: &[f64]| -> f64 {
+    let mut trial = vec![0.0; n];
+    let frame = if matches!(seed, Canonical::Sphere(_)) {
+        3
+    } else {
+        6
+    };
+    let mut sections = vec![(0.0, 0.0); points.len()];
+    let mut rhs = nalgebra::DVector::zeros(points.len());
+    // Only an accepted trial starts another iteration, so it leaves the
+    // next solve's coordinates and right hand side in these buffers.
+    let cost = |x: &[f64], sections: &mut [(f64, f64)], rhs: &mut [f64]| -> f64 {
         let gauge = Gauge::of(&seed, x);
-        points.iter().map(|p| gauge.residual(*p).powi(2)).sum()
+        points
+            .iter()
+            .zip(sections)
+            .zip(rhs)
+            .map(|((&p, section), b)| {
+                *section = gauge.section(p);
+                let r = gauge.at(*section);
+                *b = -r;
+                r.powi(2)
+            })
+            .sum()
     };
     let scale = points
         .iter()
         .map(|p| p.distance(points[0]))
         .fold(tol.confusion(), f64::max);
-    let mut current = cost(&x);
+    let mut current = cost(&x, &mut sections, rhs.as_mut_slice());
     #[allow(
         clippy::cast_precision_loss,
         reason = "sample counts are far below 2^52"
@@ -1513,41 +1537,41 @@ pub fn refine(
             break;
         }
         let mut jacobian = nalgebra::DMatrix::<f64>::zeros(points.len(), n);
-        let mut r = nalgebra::DVector::<f64>::zeros(points.len());
-        let steps: Vec<f64> = x.iter().map(|v| 1e-7 * v.abs().max(scale)).collect();
-        let gauge = Gauge::of(&seed, &x);
-        for (i, p) in points.iter().enumerate() {
-            r[i] = gauge.residual(*p);
-        }
-        for k in 0..n {
-            let mut up = x.clone();
-            let mut down = x.clone();
-            up[k] += steps[k];
-            down[k] -= steps[k];
-            let (up, down) = (Gauge::of(&seed, &up), Gauge::of(&seed, &down));
-            for (i, p) in points.iter().enumerate() {
-                jacobian[(i, k)] = (up.residual(*p) - down.residual(*p)) / (2.0 * steps[k]);
+        for (k, mut column) in jacobian.column_iter_mut().enumerate() {
+            let value = x[k];
+            let step = 1e-7 * value.abs().max(scale);
+            x[k] = value + step;
+            let up = Gauge::of(&seed, &x);
+            x[k] = value - step;
+            let down = Gauge::of(&seed, &x);
+            x[k] = value;
+            if k < frame {
+                for (entry, &p) in column.iter_mut().zip(points) {
+                    *entry = (up.residual(p) - down.residual(p)) / (2.0 * step);
+                }
+            } else {
+                for (entry, &s) in column.iter_mut().zip(&sections) {
+                    *entry = (up.at(s) - down.at(s)) / (2.0 * step);
+                }
             }
         }
         let svd = jacobian.svd(true, true);
         let largest = svd.singular_values.max();
-        let Ok(step) = svd.solve(&(-r), largest * 1e-8) else {
+        let Ok(step) = svd.solve(&rhs, largest * 1e-8) else {
             break;
         };
         let mut scale_step = 1.0;
         let mut accepted = false;
         for _ in 0..12 {
-            let trial: Vec<f64> = x
-                .iter()
-                .zip(step.iter())
-                .map(|(a, b)| b.mul_add(scale_step, *a))
-                .collect();
-            let trial = regauged(&seed, trial, points);
-            let c = cost(&trial);
+            for ((v, &a), &b) in trial.iter_mut().zip(&x).zip(step.iter()) {
+                *v = b.mul_add(scale_step, a);
+            }
+            trial = regauged(&seed, trial, points);
+            let c = cost(&trial, &mut sections, rhs.as_mut_slice());
             if c.is_finite() && c < current {
                 let gain = current - c;
                 slowed = c > current * 0.5;
-                x = trial;
+                core::mem::swap(&mut x, &mut trial);
                 current = c;
                 // Converged once a step gains less than a ten-thousandth:
                 // exact samples fall by orders of magnitude a step until
@@ -1647,6 +1671,34 @@ mod tests {
         };
         assert!((t.minor_radius() - 10.0).abs() < 1e-6, "{t:?}");
         assert!((t.major_radius() - 40.0).abs() < 1e-6, "{t:?}");
+    }
+
+    /// Three rings on r = 5 + z/4. Both the frame and the profile must
+    /// move, so heights from the seed cannot serve the subsequent steps.
+    #[test]
+    fn a_tilted_cone_recovers_the_axis_and_slope_of_its_rings() {
+        let mut points = Vec::new();
+        for z in [-4.0, 0.0, 4.0] {
+            for i in 0..8 {
+                let a = f64::from(i) * core::f64::consts::FRAC_PI_4;
+                let r = 5.0 + z / 4.0;
+                points.push(Point::new(r * a.cos(), r * a.sin(), z));
+            }
+        }
+        let axis = Direction::new(Vector::new(0.1, 0.0, 1.0), T).unwrap();
+        let frame = Frame::about(Point::new(0.3, 0.0, 1.0), axis);
+        let seed = Canonical::Cone(Cone::new(frame, 4.6, 0.3, T).unwrap());
+        let Canonical::Cone(cone) = refine(seed, &points, T.confusion(), T).unwrap() else {
+            panic!("expected a cone");
+        };
+        // The axis and radii at both end rings must agree to model resolution.
+        for z in [-4.0, 4.0] {
+            let axis = cone.frame().z().vector();
+            let to_centre = Point::new(0.0, 0.0, z) - cone.frame().origin();
+            let h = to_centre.dot(axis);
+            assert!((to_centre - axis * h).magnitude() <= T.confusion());
+            assert!((cone.radius_at(h) - (5.0 + z / 4.0)).abs() <= T.confusion());
+        }
     }
 
     /// A strip of a narrow round meshed coarsely: two rulings of a radius

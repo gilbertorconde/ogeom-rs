@@ -915,7 +915,7 @@ fn build_from(
     let images = std::sync::Mutex::new(ImageCache::default());
     // Areas kept across the builds: most faces recur unchanged.
     let areas = AreaCache::default();
-    let shape = 'attempt: loop {
+    let (shape, widened) = 'attempt: loop {
         // Plan until every curved face's boundary is exact, faceting the ones
         // whose boundary is not; then build, and facet any recognized face that
         // reaches past the triangles it replaces (a boundary placed on the wrong
@@ -928,7 +928,7 @@ fn build_from(
         // any other, and the curved faces beside it are faceted.
         let mut unthreaded: Option<(Groups, MeshSolidReport)> = None;
         let mut threading_refused = false;
-        let shape = 'build: loop {
+        let (shape, widened) = 'build: loop {
             let fans = groups.fans_by_group(triangles, adjacency);
             let planner = Planner {
                 points,
@@ -1214,8 +1214,9 @@ fn build_from(
                                 );
                             }
                         }
+                        let mut widened = Vec::new();
                         if culprits.is_empty() && options.recognize {
-                            culprits = or_withdraw!(
+                            (culprits, widened) = or_withdraw!(
                                 'checks,
                                 &built,
                                 spanned_faces(model, &shape, &groups, &built, &regrouped, tol)
@@ -1293,7 +1294,7 @@ fn build_from(
                                     return Ok(Err(Unbuilt::Split(enclosed)));
                                 }
                             }
-                            break 'build shape;
+                            break 'build (shape, widened);
                         }
                         (culprits, reason)
                     } else {
@@ -1383,9 +1384,15 @@ fn build_from(
             (groups, report) = unabsorbed.clone();
             continue 'attempt;
         }
-        break shape;
+        break (shape, widened);
     };
-    ogeom_algo::pcurve_gap::state_pcurve_gaps(model, &shape, tol)?;
+    // Nothing edits the accepted shape after the span check. An edge
+    // whose tolerance held would answer the same gap query again.
+    if options.recognize {
+        ogeom_algo::state_pcurve_gaps_of(model, &widened, tol)?;
+    } else {
+        ogeom_algo::state_pcurve_gaps(model, &shape, tol)?;
+    }
     Ok(Ok(MeshSolid {
         shape,
         closed: all_closed,
