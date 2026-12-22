@@ -207,12 +207,19 @@ pub fn evaluate<P: Blend>(
 ) -> OgeomResult<P> {
     check_shape(knots, control)?;
     let span = knots.span(u, tol)?;
-    let p = knots.degree();
-
-    // On the stack up to degree seven, which is every spline a model
-    // carries in practice: this runs for every point of every curve.
-    let mut d: smallvec::SmallVec<[P; 8]> = (0..=p).map(|i| control[span - p + i]).collect();
+    let window = &control[span - knots.degree()..=span];
     let k = knots.knots();
+    Ok(match *window {
+        [a, b] => de_boor(k, span, u, &mut [a, b]),
+        [a, b, c] => de_boor(k, span, u, &mut [a, b, c]),
+        [a, b, c, d] => de_boor(k, span, u, &mut [a, b, c, d]),
+        _ => de_boor(k, span, u, &mut SmallVec::<[P; 8]>::from_slice(window)),
+    })
+}
+
+#[inline(always)]
+fn de_boor<P: Blend>(k: &[f64], span: usize, u: f64, d: &mut [P]) -> P {
+    let p = d.len() - 1;
     for r in 1..=p {
         for j in (r..=p).rev() {
             let left = k[span + j - p];
@@ -224,7 +231,7 @@ pub fn evaluate<P: Blend>(
             d[j] = d[j - 1].lerp(d[j], alpha);
         }
     }
-    Ok(d[p])
+    d[p]
 }
 
 /// Evaluate a B-spline and its derivatives up to order `n`.
@@ -242,16 +249,27 @@ pub fn derivatives<P: Blend>(
     n: usize,
     tol: Tolerances,
 ) -> OgeomResult<Vec<P>> {
+    derivative_sums(knots, control, u, n, tol)
+}
+
+fn derivative_sums<P: Blend, S: FromIterator<P>>(
+    knots: &KnotVector,
+    control: &[P],
+    u: f64,
+    n: usize,
+    tol: Tolerances,
+) -> OgeomResult<S> {
     check_shape(knots, control)?;
     let span = knots.span(u, tol)?;
-    let p = knots.degree();
+    let window = &control[span - knots.degree()..=span];
     let basis = knots.basis_derivatives(span, u, n);
 
-    Ok((0..=n)
-        .map(|order| {
+    Ok(basis
+        .iter()
+        .map(|row| {
             let mut sum = P::zero();
-            for i in 0..=p {
-                sum = sum.add(control[span - p + i].scale(basis[order][i]));
+            for (&point, &weight) in window.iter().zip(row) {
+                sum = sum.add(point.scale(weight));
             }
             sum
         })
@@ -1036,7 +1054,7 @@ pub fn rational_derivatives<P: Blend>(
     n: usize,
     tol: Tolerances,
 ) -> OgeomResult<Vec<P>> {
-    let homogeneous = derivatives(knots, control, u, n, tol)?;
+    let homogeneous: SmallVec<[Weighted<P>; 4]> = derivative_sums(knots, control, u, n, tol)?;
     if homogeneous[0].weight.abs() <= tol.confusion() {
         ogeom_bail!(Numeric, "rational evaluation produced a vanishing weight");
     }
@@ -1751,6 +1769,13 @@ impl<P: Blend> ControlGrid<P> {
         self.points.get(i * self.v_count + j).copied()
     }
 
+    // A checked grid and the two spans put the whole window in bounds.
+    #[inline]
+    fn row_window(&self, i: usize, sv: usize, q: usize) -> &[P] {
+        let last = i * self.v_count + sv;
+        &self.points[last - q..=last]
+    }
+
     /// All points, row-major.
     #[must_use]
     pub fn points(&self) -> &[P] {
@@ -1828,10 +1853,8 @@ pub fn evaluate_surface<P: Blend>(
         // Accumulate along v first, then weight the row: one multiply per row
         // instead of one per point.
         let mut row = P::zero();
-        for (j, &weight_v) in nv.iter().enumerate() {
-            let Some(point) = grid.get(su - p + i, sv - q + j) else {
-                ogeom_bail!(Dimension, "control grid index out of range");
-            };
+        let points = grid.row_window(su - p + i, sv, q);
+        for (&point, &weight_v) in points.iter().zip(&nv) {
             row = row.add(point.scale(weight_v));
         }
         total = total.add(row.scale(weight_u));
@@ -1867,34 +1890,25 @@ pub fn surface_derivatives<P: Blend>(
         core::iter::repeat_with(|| core::iter::repeat_with(P::zero).take(order + 1).collect())
             .take(order + 1)
             .collect();
-    // Each control row's sum across v, per v order: the same for every u
-    // order, so summed once. Only the orders a caller can use are filled,
-    // those of total order at most `order`; the rest stay zero.
-    let mut across: SmallVec<[SmallVec<[P; 8]>; 4]> = SmallVec::new();
-    for weights_v in dv.iter().take(order + 1) {
-        let mut row: SmallVec<[P; 8]> = SmallVec::new();
+    // All u orders use the same row sums for a given v order. Finish
+    // that column before reusing the scratch for the next one.
+    let mut across = SmallVec::<[P; 8]>::with_capacity(p + 1);
+    for (l, weights_v) in dv.iter().enumerate() {
+        across.clear();
         for i in 0..=p {
             let mut inner = P::zero();
-            for (j, &weight_v) in weights_v.iter().enumerate() {
-                let Some(point) = grid.get(su - p + i, sv - q + j) else {
-                    ogeom_bail!(Dimension, "control grid index out of range");
-                };
+            let points = grid.row_window(su - p + i, sv, q);
+            for (&point, &weight_v) in points.iter().zip(weights_v) {
                 inner = inner.add(point.scale(weight_v));
             }
-            row.push(inner);
+            across.push(inner);
         }
-        across.push(row);
-    }
-    for (k, row) in out.iter_mut().enumerate() {
-        for (l, cell) in row.iter_mut().enumerate().take(order + 1 - k) {
-            // Derivatives past the degree in either direction vanish, and the
-            // basis returns them as exact zeros, so this sums to zero without
-            // needing a special case.
+        for (row, weights_u) in out.iter_mut().zip(&du).take(order + 1 - l) {
             let mut total = P::zero();
-            for (i, &weight_u) in du[k].iter().enumerate() {
-                total = total.add(across[l][i].scale(weight_u));
+            for (&value, &weight_u) in across.iter().zip(weights_u) {
+                total = total.add(value.scale(weight_u));
             }
-            *cell = total;
+            row[l] = total;
         }
     }
     Ok(out)
