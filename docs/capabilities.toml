@@ -3862,15 +3862,36 @@ tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
 
 [[capability]]
 id = "io.dxf"
-title = "DXF drawings, both directions: lines, arcs, circles, ellipses, bulged polylines, splines and text, with units and layers"
+title = "Planar DXF drawings: lines, arcs, circles, ellipses, bulged polylines, nonperiodic rational splines, fit splines without end tangents, and text, with units, layers and per-curve linetypes. R2000 output links layouts and plot styles. ARC and TEXT angles round through degrees."
 crate = "ogeom-io"
 verdict = "covered"
 symbols = [
     "ogeom_io::read_dxf_entities", "ogeom_io::write_dxf_entities",
+    "ogeom_io::DxfEntities::to_dxf",
     "ogeom_io::read_dxf", "ogeom_io::write_dxf", "ogeom_io::DxfOut",
 ]
 tests = [
     "crates/ogeom-io/tests/io/dxf.rs::every_entity_written_reads_back_as_itself",
+    "crates/ogeom-io/tests/io/dxf.rs::a_typed_drawing_keeps_exact_curves_and_mixed_linetypes_on_one_layer",
+    "crates/ogeom-io/tests/io/dxf.rs::a_typed_drawing_refuses_unrepresentable_fields_by_name",
+    "crates/ogeom-io/tests/io/dxf.rs::a_space_curve_cannot_enter_a_planar_round_trip",
+    "crates/ogeom-io/tests/io/dxf.rs::line_endpoints_are_world_coordinates_regardless_of_thickness_direction",
+    "crates/ogeom-io/tests/io/dxf.rs::polyline_mesh_flags_and_vertex_elevations_cannot_be_flattened",
+    "crates/ogeom-io/tests/io/dxf.rs::spline_elevation_belongs_to_the_defining_points",
+    "crates/ogeom-io/tests/io/dxf.rs::layer_plot_style_is_the_default_normal_placeholder",
+    "crates/ogeom-io/tests/io/dxf.rs::space_records_and_layouts_point_to_each_other_in_ac1015",
+    "crates/ogeom-io/tests/io/dxf.rs::arc_angles_round_through_degrees_but_a_zero_sweep_is_refused",
+    "crates/ogeom-io/tests/io/dxf.rs::the_dimstyle_table_lists_its_entry_and_names_the_text_style",
+    "crates/ogeom-io/tests/io/dxf.rs::the_header_opens_the_drawing_on_model_space",
+    "crates/ogeom-io/tests/io/dxf.rs::arc_angles_are_written_within_one_turn_and_a_roundoff_full_turn_is_refused",
+    "crates/ogeom-io/tests/io/dxf.rs::an_arc_seen_from_below_reads_within_one_turn",
+    "crates/ogeom-io/tests/io/dxf.rs::arc_angles_beyond_a_thousand_radians_are_refused_by_name",
+    "crates/ogeom-io/tests/io/dxf.rs::a_2d_polyline_with_zero_vertex_heights_keeps_the_header_elevation",
+    "crates/ogeom-io/tests/io/dxf.rs::fit_spline_end_tangents_are_refused_not_dropped",
+    "crates/ogeom-io/tests/io/dxf.rs::the_writer_refuses_degenerate_ellipses_closed_fits_and_a_continuous_hidden_layer",
+    "crates/ogeom-io/tests/io/dxf.rs::the_knot_tolerance_is_below_the_smallest_knot_span",
+    "crates/ogeom-io/tests/io/dxf.rs::spline_heights_belong_to_each_point",
+    "crates/ogeom-io/tests/io/dxf.rs::a_polyline_header_elevation_must_match_its_vertices",
     "crates/ogeom-io/tests/io/dxf.rs::a_bulge_reads_back_as_the_arc_it_was_made_from",
     "crates/ogeom-io/tests/io/dxf.rs::the_r2000_file_holds_every_section_table_and_handle_a_strict_reader_needs",
     "crates/ogeom-io/tests/io/dxf.rs::circles_arcs_and_bulged_closed_polylines_read_as_written",
