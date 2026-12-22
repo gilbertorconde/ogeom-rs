@@ -53,6 +53,7 @@ mod inside;
 mod region;
 mod rings;
 mod samples;
+mod sizing;
 
 pub(crate) use boundary::edge_polyline;
 use boundary::{boundary_ring, close_wound_ring, domain_ring};
@@ -93,7 +94,7 @@ pub use samples::EdgeSamples;
 /// face or its geometry is missing;
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle fails to
 /// resolve; [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if the boundary
-/// cannot be triangulated.
+/// cannot be triangulated or refinement cannot meet [`Deflection::max_edge`].
 pub fn triangulate_face(
     model: &Model,
     face: &Shape,
@@ -333,7 +334,17 @@ pub fn triangulate_with_faces(
     let follow = |faces: &[u32], sources: &[usize]| -> Vec<u32> {
         sources.iter().map(|&s| faces[s]).collect()
     };
-    let (mesh, sources) = mesh.welded_with_sources(tol);
+    // Sized, a vertex moved by even the confusion distance can stretch a
+    // side past the ceiling or fold a small face away: only vertices at
+    // one point join here, and nearer ones are left to the border weld
+    // below, which joins only different faces' vertices and keeps to the
+    // ceiling.
+    let sized = deflection.sized();
+    let (mesh, sources) = if sized {
+        mesh.welded_coincident_with_sources()
+    } else {
+        mesh.welded_with_sources(tol)
+    };
     let triangle_faces = follow(&triangle_faces, &sources);
 
     // A second, border-only pass at the tolerance the model itself recorded:
@@ -353,20 +364,39 @@ pub fn triangulate_with_faces(
     }
     // Floored at a tenth of the chord the caller asked for: a border gap
     // smaller than that is below the resolution of the mesh they accepted,
-    // whether or not the model recorded the slop that caused it.
-    let reach = reach.max(deflection.chord * 0.1);
-    let (mesh, triangle_faces) = if reach > tol.confusion() {
+    // whether or not the model recorded the slop that caused it. A
+    // ceiling on edge lengths is a resolution too, and the finer rules.
+    let resolution = deflection
+        .max_edge
+        .map_or(deflection.chord, |max| deflection.chord.min(max));
+    let reach = reach.max(resolution * 0.1);
+    // Sized, a face's border can be drawn finer than the reach, and faces
+    // sharing an edge already draw it at the same points: only vertices of
+    // different faces are welded or stitched, and a lone face's border is
+    // its own.
+    let lone = sized && pieces.len() <= 1;
+    let (mesh, triangle_faces) = if reach > tol.confusion() && !lone {
         let reach = reach + tol.confusion();
-        let (mesh, sources) = mesh.border_welded_with_sources(reach);
+        let (mesh, sources) = if sized {
+            mesh.border_welded_between_with_sources(reach, &triangle_faces, deflection.max_edge)
+        } else {
+            mesh.border_welded_with_sources(reach)
+        };
         let triangle_faces = follow(&triangle_faces, &sources);
-        let (mesh, sources) = mesh.border_stitched_with_sources(reach);
+        let (mesh, sources) = if sized {
+            mesh.border_stitched_between_with_sources(reach, &triangle_faces, deflection.max_edge)
+        } else {
+            mesh.border_stitched_with_sources(reach)
+        };
         (mesh, follow(&triangle_faces, &sources))
     } else {
         (mesh, triangle_faces)
     };
     // What is left open narrower than the chord asked for is two faces
     // sampling a shared corner differently, below the mesh's own
-    // resolution, and is sealed; a wider opening is the shape's.
+    // resolution, and is sealed; a wider opening is the shape's. Sized, no
+    // weld, stitch or seal draws a side past the ceiling: a crack that
+    // cannot be closed within it stays open.
     let faces = faces
         .into_iter()
         .map(|(face, piece)| {
@@ -375,7 +405,19 @@ pub fn triangulate_with_faces(
             (face, piece)
         })
         .collect();
-    let (mesh, sources) = mesh.sealed_with_sources(deflection.chord);
+    let (mesh, sources) = if lone {
+        mesh.sealed_with_sources(0.0)
+    } else {
+        mesh.sealed_within_with_sources(resolution, deflection.max_edge)
+    };
+    if !pieces.is_empty() {
+        // Every face drew triangles and the floor left them too coarse to
+        // survive the weld: what came back has none.
+        if deflection.min_edge.is_some() && mesh.triangles.is_empty() {
+            ogeom_bail!(NotDone, "min_edge collapsed the shape to an empty mesh");
+        }
+        sizing::check_mesh(&mesh, deflection)?;
+    }
     Ok(WeldedMesh {
         triangle_faces: follow(&triangle_faces, &sources),
         mesh,
@@ -833,6 +875,12 @@ pub fn triangulate_face_agreed(
 /// and hidden-line removal all ask the same question of the same rings, and
 /// each deriving them separately would be three chances to disagree.
 ///
+/// Unsized, the rings keep to `deflection` in the face's own frame, before
+/// its placement: callers measure a ring's sag against the chord on the
+/// unplaced surface. With [`Deflection::min_edge`] or
+/// [`Deflection::max_edge`] set, the chord and lengths are read where the
+/// face stands, as [`triangulate_face`] draws a sized border.
+///
 /// # Errors
 ///
 /// As [`triangulate_face`].
@@ -869,8 +917,8 @@ pub fn face_boundary_in_chart(
 }
 
 /// [`face_boundary_in_chart`] where every edge's polyline honours the
-/// deflection, and `None` where one reached [`Deflection::max_segments`]
-/// first: rings that keep within the chord are what a point can be placed
+/// deflection, and `None` where a segment ceiling or length floor stopped
+/// refinement: rings that keep within the chord are what a point can be placed
 /// against at that chord.
 ///
 /// # Errors
@@ -995,11 +1043,12 @@ pub fn open_chart_ring(
             "a chart that repeats or closes draws its rings together"
         );
     }
+    let placement = face.transform(model.datums())?;
     let (mut ring, mut anchors, ..) = boundary_ring(
         model,
         wire,
         data.surface,
-        &face.transform(model.datums())?.inverse()?,
+        (&placement, &placement.inverse()?),
         deflection,
         &EdgeChords::new(),
         &Unstepped::default(),
@@ -1009,7 +1058,6 @@ pub fn open_chart_ring(
     if ring.len() < 3 {
         return Ok(None);
     }
-    close_wound_ring(&mut ring, &mut anchors, surface, tol);
     collapse_close_points(&mut ring, &mut anchors, tol.confusion());
     let reach = chart_reach(&ring);
     merge_near_duplicates(&mut ring, &mut anchors, reach, tol.confusion());
@@ -1077,6 +1125,7 @@ pub fn polyline_of_edge(
     deflection: Deflection,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Point>> {
+    deflection.validate()?;
     if model.kind_of(edge)? != ShapeType::Edge {
         ogeom_bail!(Construction, "expected an edge");
     }
@@ -1086,15 +1135,24 @@ pub fn polyline_of_edge(
     let NodeData::Edge(data) = node.data() else {
         ogeom_bail!(Construction, "edge node holds no edge data");
     };
-    let Some(line) = edge_polyline(model, data, deflection, tol)? else {
+    let Some(line) = edge_polyline(model, edge, data, deflection, tol)? else {
         return Ok(Vec::new());
     };
     let placement = edge.transform(model.datums())?;
     let mut points: Vec<Point> = line.points.iter().map(|p| placement.apply(*p)).collect();
+    deflection.check_lengths(&points)?;
     if edge.orientation() == Orientation::Reversed {
         points.reverse();
     }
     Ok(points)
+}
+
+pub(crate) fn edge_settings(model: &Model, edge: &Shape, deflection: Deflection) -> Deflection {
+    if deflection.sized() {
+        in_own_frame(model, edge, deflection)
+    } else {
+        deflection
+    }
 }
 
 #[cfg(test)]

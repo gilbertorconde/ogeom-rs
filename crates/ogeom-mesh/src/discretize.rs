@@ -23,10 +23,10 @@ use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, Curve3d};
 use ogeom_math::Point;
 
-/// How finely to approximate a curve.
+/// How finely to approximate curves and surfaces, in model units.
 ///
-/// Only the chord and the angle subdivide; there is no cap on a segment's or
-/// a triangle's length. A straight edge is drawn as its two ends and a planar
+/// By default only the chord and angle subdivide. A straight edge is
+/// drawn as its two ends and a planar
 /// face as the triangulation of its outline, however long either is. A
 /// curved edge or face is subdivided until it meets both tolerances. Inside
 /// a curved face the grid the tolerances chose may also be spread so that
@@ -39,6 +39,32 @@ pub struct Deflection {
     pub chord: f64,
     /// The greatest allowed turn in the tangent across one segment, in radians.
     pub angular: f64,
+    /// Bound the length of every output triangle edge and polyline segment
+    /// in world space. `None` leaves lengths unrestricted. Bisection is
+    /// conservative at rounding boundaries. If the bound cannot be certified
+    /// after placement, repair and welding, return `NotDone` rather than
+    /// relax it. Refinement is limited by `max_segments` on curves and by
+    /// a budget of 1,000,000 triangulation vertices per sized face. With
+    /// either length control set, a shape's faces are welded and stitched
+    /// only to one another, within the model's recorded tolerances or a
+    /// tenth of the smaller of `chord` and `max_edge`, and a lone face's
+    /// border is left as drawn. No weld, stitch or crack seal there draws
+    /// a side longer than `max_edge`: a gap between faces that cannot be
+    /// closed within it stays open, and the mesh reports itself not
+    /// closed ([`ogeom_topo::Triangulation::is_closed`]).
+    pub max_edge: Option<f64>,
+    /// Stop refinement before a split makes a child shorter than this in
+    /// space. This is not a lower bound on output edges: trim vertices,
+    /// initial segments, seams and connections between them can be closer.
+    /// A blocked refinement may miss the chord or angle; inspect
+    /// [`Polyline::deflection_met`] or [`ogeom_topo::Triangulation::deflection_met`].
+    /// The report covers each split the chord or angle asked for and the
+    /// floor stopped, on the face's edges and inside it, also where a
+    /// `max_edge` split the same span for length.
+    /// A floor that collapses a face or prevents meeting `max_edge` gives
+    /// `NotDone`. Both limits must be finite and positive, with `min_edge`
+    /// no larger than `max_edge`.
+    pub min_edge: Option<f64>,
     /// A floor on the number of segments for a curve that bends.
     ///
     /// A closed curve needs at least three to enclose anything, and a nearly
@@ -88,6 +114,8 @@ impl Deflection {
             // tighten it. The interior of a face is held to it as its edges
             // are, so a tighter default is paid for on every curved face.
             angular: 0.5,
+            max_edge: None,
+            min_edge: None,
             min_segments: 2,
             max_segments: 4096,
         }
@@ -117,8 +145,7 @@ impl Deflection {
     ///
     /// The tessellation a measurement is taken against: flat faces stay as
     /// few triangles as their outlines allow, and curved ones are drawn to
-    /// the chord. Every deflection subdivides this way (see [`Deflection`]);
-    /// this names both tolerances and checks them.
+    /// the chord. Neither edge length control is set.
     ///
     /// # Errors
     ///
@@ -175,6 +202,18 @@ impl Deflection {
                 self.angular
             );
         }
+        for (name, bound) in [("min_edge", self.min_edge), ("max_edge", self.max_edge)] {
+            if let Some(limit) = bound
+                && (!limit.is_finite() || limit <= 0.0)
+            {
+                ogeom_bail!(Construction, "{name} {limit} must be finite and positive");
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_edge, self.max_edge)
+            && min > max
+        {
+            ogeom_bail!(Construction, "min_edge {min} exceeds max_edge {max}");
+        }
         if self.min_segments == 0 {
             ogeom_bail!(Construction, "a polyline needs at least one segment");
         }
@@ -188,6 +227,43 @@ impl Deflection {
         }
         Ok(())
     }
+
+    pub(crate) fn sized(self) -> bool {
+        self.max_edge.is_some() || self.min_edge.is_some()
+    }
+
+    pub(crate) fn permits_split(self, a: Point, mid: Point, b: Point) -> bool {
+        self.min_edge
+            .is_none_or(|min| at_least_length(a, mid, min) && at_least_length(mid, b, min))
+    }
+
+    pub(crate) fn check_lengths(self, points: &[Point]) -> OgeomResult<()> {
+        if let Some(max) = self.max_edge {
+            for pair in points.windows(2) {
+                check_length(pair[0], pair[1], max)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) use ogeom_math::length::{at_least_length, compare_length, within_length};
+
+/// The distance between `a` and `b`, for a diagnostic: `hypot` neither
+/// overflows nor underflows where the squares would.
+fn distance_for_display(a: Point, b: Point) -> f64 {
+    (a.x - b.x).hypot(a.y - b.y).hypot(a.z - b.z)
+}
+
+pub(crate) fn check_length(a: Point, b: Point, max: f64) -> OgeomResult<()> {
+    if !within_length(a, b, max) {
+        ogeom_bail!(
+            NotDone,
+            "edge length {} cannot meet max_edge {max}",
+            distance_for_display(a, b)
+        );
+    }
+    Ok(())
 }
 
 /// A curve approximated by points, with the parameters they came from.
@@ -203,7 +279,8 @@ pub struct Polyline {
     pub parameters: Vec<f64>,
     /// Whether the requested deflection was actually achieved.
     ///
-    /// `false` when the segment ceiling was reached first. Reporting it beats
+    /// `false` when `min_edge` or the segment ceiling stopped refinement.
+    /// Reporting it beats
     /// silently returning a coarser polyline than asked for, which would make
     /// a downstream tolerance claim untrue with nothing to show why.
     pub deflection_met: bool,
@@ -271,7 +348,8 @@ pub fn is_straight_planar(curve: &ogeom_geom::PlanarCurve) -> bool {
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the deflection
 /// settings are unusable or the range is empty;
-/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if the range leaves the curve.
+/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if the range leaves the curve;
+/// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) if a segment cannot meet `max_edge`.
 pub fn discretize(
     curve: &Curve,
     range: (f64, f64),
@@ -299,10 +377,15 @@ pub fn discretize(
             lo + (hi - lo) * t
         })
         .collect();
-    if let Some(uniform) = circle_halvings(curve, (lo, hi), start, deflection) {
+    if deflection.min_edge.is_none()
+        && deflection.max_edge.is_none()
+        && let Some(uniform) = circle_halvings(curve, (lo, hi), start, deflection)
+    {
         return halved(curve, parameters, uniform, tol);
     }
-    bisect(curve, (lo, hi), parameters, deflection, tol)
+    let line = bisect(curve, (lo, hi), parameters, deflection, tol)?;
+    deflection.check_lengths(&line.points)?;
+    Ok(line)
 }
 
 /// The seed parameters halved `times` over, by the midpoints the bisection
@@ -367,6 +450,7 @@ fn bisect_by_rounds(
     let mut parameters = parameters;
     loop {
         let mut splits: Vec<(usize, f64, Point)> = Vec::new();
+        let mut met = true;
         for i in 0..parameters.len().saturating_sub(1) {
             let (t0, t1) = (parameters[i], parameters[i + 1]);
             if let Some((mid, on_curve)) = needs_split(
@@ -379,14 +463,18 @@ fn bisect_by_rounds(
             )? && mid > t0
                 && mid < t1
             {
-                splits.push((i, mid, on_curve));
+                if deflection.permits_split(points[i], on_curve, points[i + 1]) {
+                    splits.push((i, mid, on_curve));
+                } else {
+                    met = false;
+                }
             }
         }
         if splits.is_empty() {
             return Ok(Polyline {
                 points,
                 parameters,
-                deflection_met: true,
+                deflection_met: met,
             });
         }
         if parameters.len() + splits.len() > deflection.max_segments {
@@ -456,7 +544,9 @@ fn bisect_leftmost(
         {
             // The count the cap sees is every point currently alive, settled
             // and pending together.
-            if parameters.len() + pending.len() + 1 > deflection.max_segments {
+            if !deflection.permits_split(p0, on_curve, p1) {
+                met = false;
+            } else if parameters.len() + pending.len() + 1 > deflection.max_segments {
                 met = false;
                 splitting = false;
             } else if mid <= t0 || mid >= t1 {
@@ -558,6 +648,12 @@ fn needs_split(
     let mid = f64::midpoint(a, b);
     let on_curve = curve.point_at(mid, tol)?;
     let split = Some((mid, on_curve));
+    if deflection
+        .max_edge
+        .is_some_and(|max| !within_length(ends.0, ends.1, max))
+    {
+        return Ok(split);
+    }
 
     // Chord error, measured at the midpoint. Not a bound on the true maximum
     // deviation, which would need the curve's second derivative over the span;
@@ -615,6 +711,25 @@ pub fn discretize_on_surface(
     deflection: Deflection,
     tol: Tolerances,
 ) -> OgeomResult<(Vec<ogeom_math::Point2>, Vec<f64>)> {
+    let (points, parameters, _) = on_surface(
+        curve,
+        range,
+        surface,
+        &ogeom_math::Transform::IDENTITY,
+        deflection,
+        tol,
+    )?;
+    Ok((points, parameters))
+}
+
+pub(crate) fn on_surface(
+    curve: &ogeom_geom::PlanarCurve,
+    range: (f64, f64),
+    surface: &ogeom_geom::SurfaceGeometry,
+    placement: &ogeom_math::Transform,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<(Vec<ogeom_math::Point2>, Vec<f64>, bool)> {
     use ogeom_geom::Curve2d;
     use ogeom_geom::Surface as _;
 
@@ -624,7 +739,7 @@ pub fn discretize_on_surface(
         ogeom_bail!(Construction, "range [{lo}, {hi}] is empty");
     }
     let lift = |uv: ogeom_math::Point2| -> OgeomResult<ogeom_math::Point> {
-        surface.point_at(uv.x, uv.y, tol)
+        Ok(placement.apply(surface.point_at(uv.x, uv.y, tol)?))
     };
 
     let start = if is_straight_planar(curve) {
@@ -647,11 +762,16 @@ pub fn discretize_on_surface(
         .iter()
         .map(|uv| lift(*uv))
         .collect::<OgeomResult<_>>()?;
+    let mut met = true;
 
-    while points.len() <= deflection.max_segments {
+    loop {
         let mut split_at = None;
         for i in 0..points.len() - 1 {
             let mid = f64::midpoint(parameters[i], parameters[i + 1]);
+            if mid <= parameters[i] || mid >= parameters[i + 1] {
+                met = false;
+                continue;
+            }
             let on_curve = curve.point_at(mid, tol)?;
             let in_space = lift(on_curve)?;
             // Sagitta in world units: the lifted midpoint against the lifted
@@ -664,7 +784,17 @@ pub fn discretize_on_surface(
             } else {
                 (in_space - a).cross(chord_vector).magnitude() / length
             };
-            if sagitta > deflection.chord {
+            if sagitta > deflection.chord
+                || deflection
+                    .max_edge
+                    .is_some_and(|max| !within_length(a, b, max))
+            {
+                if points.len() > deflection.max_segments
+                    || !deflection.permits_split(a, in_space, b)
+                {
+                    met = false;
+                    continue;
+                }
                 split_at = Some((i, mid, on_curve, in_space));
                 break;
             }
@@ -676,7 +806,8 @@ pub fn discretize_on_surface(
         points.insert(i + 1, on_curve);
         lifted.insert(i + 1, in_space);
     }
-    Ok((points, parameters))
+    deflection.check_lengths(&lifted)?;
+    Ok((points, parameters, met))
 }
 
 /// Approximate a planar curve in a surface's parameter space.
@@ -732,7 +863,18 @@ pub fn discretize_planar(
                 |_| points[i].distance(on_curve),
                 |axis| axis.distance_to(on_curve),
             );
-            if chord > deflection.chord {
+            let (a, b) = (points[i], points[i + 1]);
+            let at_least = |p: ogeom_math::Point2, q: ogeom_math::Point2, min| {
+                compare_length([p.x, p.y], [q.x, q.y], min).1
+            };
+            if (chord > deflection.chord
+                || deflection
+                    .max_edge
+                    .is_some_and(|max| !compare_length([a.x, a.y], [b.x, b.y], max).0))
+                && deflection
+                    .min_edge
+                    .is_none_or(|min| at_least(a, on_curve, min) && at_least(on_curve, b, min))
+            {
                 split_at = Some(i);
                 break;
             }
@@ -746,6 +888,13 @@ pub fn discretize_planar(
         points.insert(i + 1, curve.point_at(mid, tol)?);
     }
 
+    if let Some(max) = deflection.max_edge
+        && points
+            .windows(2)
+            .any(|p| !compare_length([p[0].x, p[0].y], [p[1].x, p[1].y], max).0)
+    {
+        ogeom_bail!(NotDone, "planar segment cannot meet max_edge {max}");
+    }
     Ok((points, parameters))
 }
 
@@ -758,6 +907,23 @@ mod tests {
     use ogeom_math::{Circle, Frame, KnotVector};
 
     const T: Tolerances = Tolerances::millimetres();
+
+    #[test]
+    fn edge_sizing_does_not_square_out_of_range() {
+        for unit in [2.0_f64.powi(-800), 2.0_f64.powi(800)] {
+            let p = Point::new(3.0 * unit, 4.0 * unit, 0.0);
+            assert!(within_length(Point::ORIGIN, p, 5.0 * unit));
+            assert!(!within_length(Point::ORIGIN, p, (5.0 * unit).next_down()));
+            assert!(at_least_length(Point::ORIGIN, p, 5.0 * unit));
+            assert!(!at_least_length(Point::ORIGIN, p, (5.0 * unit).next_up()));
+            // The diagnostic names the length, not an overflow or zero.
+            let err = check_length(Point::ORIGIN, p, 4.0 * unit).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("{}", 5.0 * unit)),
+                "{err}"
+            );
+        }
+    }
 
     fn circle(radius: f64) -> Curve {
         CircleCurve::new(Circle::new(Frame::WORLD, radius, T).unwrap()).into()
@@ -990,6 +1156,7 @@ mod tests {
                 angular: 1e-12,
                 min_segments: 2,
                 max_segments: 16,
+                ..Deflection::default()
             },
             T,
         )
@@ -1019,6 +1186,7 @@ mod tests {
                 angular: 0.5,
                 min_segments: 2,
                 max_segments: 256,
+                ..Deflection::default()
             },
             T,
         )

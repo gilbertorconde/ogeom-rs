@@ -55,7 +55,10 @@ pub struct Tessellated {
 ///
 /// As [`triangulate_face`](crate::triangulate::triangulate_face), plus
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle fails to
-/// resolve.
+/// resolve, and [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where
+/// edge sizing needs different polylines for two placements of one edge.
+/// Every polyline and mesh is drawn before any is stored, so a refusal
+/// stores none of them.
 pub fn tessellate(
     model: &mut Model,
     shape: &Shape,
@@ -101,16 +104,30 @@ pub fn tessellate(
     let edges = explore_unique(model, shape, ShapeType::Edge)?;
     let edge_total = edges.len() as u64;
     let mut lines: ogeom_core::FastMap<u32, Polyline> = ogeom_core::FastMap::default();
+    // Stored only once every edge and face has been drawn: a refusal on
+    // the way leaves the model as it was.
+    let mut drawn_edges: Vec<(Shape, Polyline, Deflection)> = Vec::new();
     for (at, edge) in edges.into_iter().enumerate() {
         ogeom_core::progress::checkpoint()?;
         ogeom_core::progress::stage_at("tessellate: edges", at as u64 + 1, edge_total);
         let deflection = along(&edge);
         if let Some(line) = edge_line(model, &edge, deflection, tol)? {
+            if deflection.sized() {
+                done.deflection_met &= line.deflection_met;
+                // One stored polyline belongs to the node, not its occurrences.
+                if let Some(other) = lines.get(&edge.node().index())
+                    && other.parameters != line.parameters
+                {
+                    ogeom_bail!(
+                        NotDone,
+                        "edge sizing requires different polylines for placements of one edge"
+                    );
+                }
+            }
             lines
                 .entry(edge.node().index())
                 .or_insert_with(|| line.clone());
-            store_polyline(model, &edge, line, deflection)?;
-            done.edges += 1;
+            drawn_edges.push((edge, line, deflection));
         }
     }
 
@@ -190,9 +207,14 @@ pub fn tessellate(
             Ok((mesh, paths))
         });
 
-    for (face, work) in faces.iter().zip(computed) {
+    let computed: Vec<FaceWork> = computed.into_iter().collect::<OgeomResult<_>>()?;
+
+    for (edge, line, deflection) in drawn_edges {
+        store_polyline(model, &edge, line, deflection)?;
+        done.edges += 1;
+    }
+    for (face, (mesh, paths)) in faces.iter().zip(computed) {
         let face = face.clone();
-        let (mesh, paths) = work?;
         done.triangles += mesh.triangle_count();
         done.deflection_met &= mesh.deflection_met;
 
@@ -365,7 +387,16 @@ fn edge_line(
     let NodeData::Edge(data) = node.data() else {
         ogeom_bail!(Construction, "edge node holds no edge data");
     };
-    crate::triangulate::edge_polyline(model, data, deflection, tol)
+    let line = crate::triangulate::edge_polyline(model, edge, data, deflection, tol)?;
+    if let Some(line) = &line
+        && deflection.max_edge.is_some()
+    {
+        let placement = edge.transform(model.datums())?;
+        for pair in line.points.windows(2) {
+            deflection.check_lengths(&[placement.apply(pair[0]), placement.apply(pair[1])])?;
+        }
+    }
+    Ok(line)
 }
 
 /// Store a polyline on an edge, replacing any earlier one and the paths

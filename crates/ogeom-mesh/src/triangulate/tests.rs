@@ -325,6 +325,30 @@ use ogeom_topo::explore_unique;
 
 const T: Tolerances = Tolerances::millimetres();
 
+#[test]
+fn edge_sizing_grid_reports_a_capped_turn() {
+    let sphere: SurfaceGeometry =
+        ogeom_geom::SphereSurface::new(ogeom_math::Sphere::new(Frame::WORLD, 1.0, T).unwrap())
+            .into();
+    let met = std::cell::Cell::new(true);
+    // A full turn in at most 512 intervals cannot meet a milliradian.
+    let settings = Deflection {
+        angular: 0.001,
+        max_segments: 512,
+        ..Deflection::default()
+    };
+    refine_line(
+        &sphere,
+        (0.0, std::f64::consts::TAU),
+        |u| (u, 0.0),
+        &ogeom_math::Transform::IDENTITY,
+        settings,
+        &met,
+        T,
+    );
+    assert!(!met.get());
+}
+
 /// A cap no profile below reaches but the one written to.
 const UNCAPPED: usize = 1 << 16;
 
@@ -378,7 +402,7 @@ fn rounds_split_where_rescanning_did() {
             } else {
                 UNCAPPED
             };
-            let (walked, samples) = refine_direction(
+            let (walked, samples, met) = refine_direction(
                 (0.0, 1.0),
                 chord,
                 cap,
@@ -388,6 +412,7 @@ fn rounds_split_where_rescanning_did() {
                 |t, _| t,
             );
             assert_eq!(walked, samples, "{name}: each value keeps its own sample");
+            assert_eq!(met, !capped, "{name}");
             if capped {
                 // Stopped by the cap, and refined evenly all along.
                 assert!(walked.len() <= cap, "{name}: {} values", walked.len());
@@ -994,8 +1019,10 @@ fn a_curved_domains_boundary_is_refined_not_just_its_corners() {
 
     let sphere: SurfaceGeometry =
         SphereSurface::new(Sphere::new(Frame::WORLD, 10.0, T).unwrap()).into();
-    let coarse = domain_ring(&sphere, Deflection::default(), T);
-    let fine_ring = domain_ring(&sphere, fine(), T);
+    let met = std::cell::Cell::new(true);
+    let placement = &ogeom_math::Transform::IDENTITY;
+    let coarse = domain_ring(&sphere, placement, Deflection::default(), &met, T);
+    let fine_ring = domain_ring(&sphere, placement, fine(), &met, T);
     assert!(coarse.len() > 4, "a sphere's domain edge is curved");
     assert!(
         fine_ring.len() > coarse.len(),
@@ -1009,7 +1036,7 @@ fn a_curved_domains_boundary_is_refined_not_just_its_corners() {
 
     // A plane is flat, so its domain needs only what closes the rectangle.
     let plane: SurfaceGeometry = PlaneSurface::new(Plane::new(Frame::WORLD)).into();
-    assert!(domain_ring(&plane, fine(), T).len() >= 4);
+    assert!(domain_ring(&plane, placement, fine(), &met, T).len() >= 4);
 }
 
 #[test]

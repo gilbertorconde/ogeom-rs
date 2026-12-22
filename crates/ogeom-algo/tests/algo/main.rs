@@ -11,6 +11,7 @@ mod medial;
 mod medial_graph;
 mod multiface_sweep;
 mod nearest_local;
+mod scaled_trims;
 mod tapered_prism_history;
 mod thickness;
 mod tight;

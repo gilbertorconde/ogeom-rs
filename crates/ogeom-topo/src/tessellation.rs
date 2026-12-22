@@ -9,6 +9,7 @@
 //! decides how finely to sample anything.
 
 use ogeom_core::Tolerances;
+use ogeom_math::length::within_length;
 use ogeom_math::{Aabb, Point, Vector};
 
 /// A triangulated surface.
@@ -371,6 +372,86 @@ impl Triangulation {
     /// triangle is.
     #[must_use]
     pub fn border_welded_with_sources(&self, reach: f64) -> (Self, Vec<usize>) {
+        self.border_weld(reach, None, None)
+    }
+
+    /// As [`Self::border_welded_with_sources`] for a mesh assembled from
+    /// pieces, `pieces[i]` naming triangle `i`'s (triangles past its end
+    /// share one): two vertices are merged only if no piece holds both,
+    /// directly or through vertices already merged with either. A piece's
+    /// own border, however finely drawn against `reach`, never collapses.
+    /// With `max_edge`, a vertex is not merged where that would stretch a
+    /// side of a triangle round it past `max_edge`.
+    #[must_use]
+    pub fn border_welded_between_with_sources(
+        &self,
+        reach: f64,
+        pieces: &[u32],
+        max_edge: Option<f64>,
+    ) -> (Self, Vec<usize>) {
+        self.border_weld(reach, Some(pieces), max_edge)
+    }
+
+    /// The triangles round each vertex.
+    fn vertex_triangles(&self) -> Vec<Vec<usize>> {
+        let mut round = vec![Vec::new(); self.positions.len()];
+        for (index, t) in self.triangles.iter().enumerate() {
+            for &v in t {
+                if let Some(at) = round.get_mut(v as usize) {
+                    at.push(index);
+                }
+            }
+        }
+        round
+    }
+
+    /// Whether moving `v` onto `onto`, every other vertex where `remap`
+    /// puts it, leaves each side of the triangles `round` it no longer
+    /// than `max`. A triangle the move collapses is dropped and not read.
+    fn stretches_within(
+        &self,
+        round: &[usize],
+        remap: &[u32],
+        v: u32,
+        onto: u32,
+        max: f64,
+    ) -> bool {
+        round.iter().all(|&t| {
+            let mapped = self.triangles[t].map(|i| if i == v { onto } else { remap[i as usize] });
+            if mapped[0] == mapped[1] || mapped[1] == mapped[2] || mapped[2] == mapped[0] {
+                return true;
+            }
+            (0..3).all(|k| {
+                let (a, b) = (mapped[k], mapped[(k + 1) % 3]);
+                within_length(self.positions[a as usize], self.positions[b as usize], max)
+            })
+        })
+    }
+
+    /// The pieces holding each vertex, sorted, from the triangles round it.
+    fn vertex_pieces(&self, pieces: &[u32]) -> Vec<Vec<u32>> {
+        let mut held = vec![Vec::new(); self.positions.len()];
+        for (index, t) in self.triangles.iter().enumerate() {
+            let piece = pieces.get(index).copied().unwrap_or(u32::MAX);
+            for &v in t {
+                if let Some(at) = held.get_mut(v as usize) {
+                    at.push(piece);
+                }
+            }
+        }
+        for at in &mut held {
+            at.sort_unstable();
+            at.dedup();
+        }
+        held
+    }
+
+    fn border_weld(
+        &self,
+        reach: f64,
+        pieces: Option<&[u32]>,
+        max_edge: Option<f64>,
+    ) -> (Self, Vec<usize>) {
         use ogeom_core::FastMap;
         if !reach.is_finite() || reach <= 0.0 {
             return (self.clone(), (0..self.triangles.len()).collect());
@@ -390,7 +471,14 @@ impl Triangulation {
         }
 
         // Cluster border vertices within reach, first-seen wins, checked
-        // against the cluster representative so chains cannot creep.
+        // against the cluster representative so chains cannot creep. With
+        // pieces, each cluster keeps the pieces its members hold, and takes
+        // no vertex of one of them.
+        let held = pieces.map(|pieces| self.vertex_pieces(pieces));
+        // With a ceiling, the triangles round each vertex, whose sides a
+        // merge moves.
+        let round = max_edge.map(|_| self.vertex_triangles());
+        let mut cluster: FastMap<u32, Vec<u32>> = FastMap::default();
         let cell = reach.max(f64::MIN_POSITIVE);
         let key = |p: Point| {
             #[allow(clippy::cast_possible_truncation)]
@@ -406,7 +494,11 @@ impl Triangulation {
         for &v in &border {
             let p = self.positions[v as usize];
             let (kx, ky, kz) = key(p);
-            let mut found = None;
+            // Between pieces, the nearest cluster that takes the vertex
+            // (the lowest index of equals): a reach wider than a piece's
+            // own spacing would otherwise join it to a neighbour of its
+            // counterpart.
+            let mut found: Option<(f64, u32)> = None;
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
@@ -418,16 +510,48 @@ impl Triangulation {
                             ))
                             .map_or(&[][..], Vec::as_slice)
                         {
-                            if self.positions[candidate as usize].distance(p) <= reach {
-                                found = Some(candidate);
+                            let d = self.positions[candidate as usize].distance(p);
+                            if d > reach {
+                                continue;
+                            }
+                            if let (Some(max), Some(round)) = (max_edge, &round)
+                                && !self.stretches_within(
+                                    &round[v as usize],
+                                    &remap,
+                                    v,
+                                    candidate,
+                                    max,
+                                )
+                            {
+                                continue;
+                            }
+                            let Some(held) = &held else {
+                                found = Some((d, candidate));
                                 break 'search;
+                            };
+                            let taken = cluster
+                                .get(&candidate)
+                                .map_or(&held[candidate as usize], |c| c);
+                            if !held[v as usize].iter().any(|x| taken.contains(x))
+                                && found.is_none_or(|(e, c)| (d, candidate) < (e, c))
+                            {
+                                found = Some((d, candidate));
                             }
                         }
                     }
                 }
             }
+            let found = found.map(|(_, candidate)| candidate);
             match found {
-                Some(rep) => remap[v as usize] = rep,
+                Some(rep) => {
+                    remap[v as usize] = rep;
+                    if let Some(held) = &held {
+                        let taken = cluster
+                            .entry(rep)
+                            .or_insert_with(|| held[rep as usize].clone());
+                        taken.extend_from_slice(&held[v as usize]);
+                    }
+                }
                 None => buckets.entry((kx, ky, kz)).or_default().push(v),
             }
         }
@@ -471,6 +595,32 @@ impl Triangulation {
     /// As [`Self::border_stitched`], retaining the source triangle of every output triangle.
     #[must_use]
     pub fn border_stitched_with_sources(&self, reach: f64) -> (Self, Vec<usize>) {
+        self.border_stitch(reach, None, None)
+    }
+
+    /// As [`Self::border_stitched_with_sources`] for a mesh assembled from
+    /// pieces, `pieces[i]` naming triangle `i`'s (triangles past its end
+    /// share one): a border segment is split only at a vertex its own
+    /// piece does not hold, so a piece is never stitched to itself; a
+    /// segment several pieces walk is split only at a vertex none of them
+    /// holds. With `max_edge`, a triangle whose split would leave a side
+    /// longer than `max_edge` is kept whole.
+    #[must_use]
+    pub fn border_stitched_between_with_sources(
+        &self,
+        reach: f64,
+        pieces: &[u32],
+        max_edge: Option<f64>,
+    ) -> (Self, Vec<usize>) {
+        self.border_stitch(reach, Some(pieces), max_edge)
+    }
+
+    fn border_stitch(
+        &self,
+        reach: f64,
+        pieces: Option<&[u32]>,
+        max_edge: Option<f64>,
+    ) -> (Self, Vec<usize>) {
         use ogeom_core::FastMap;
         if !reach.is_finite() || reach <= 0.0 {
             return (self.clone(), (0..self.triangles.len()).collect());
@@ -496,6 +646,24 @@ impl Triangulation {
             .sum::<f64>()
             / border_edges.len() as f64;
         let grid = PointGrid::over(&self.positions, &border_vertices, spacing, reach);
+        // With pieces, every piece walking each border segment and the
+        // pieces holding each vertex.
+        let held = pieces.map(|pieces| self.vertex_pieces(pieces));
+        let mut walker: FastMap<(u32, u32), Vec<u32>> = FastMap::default();
+        if let Some(pieces) = pieces {
+            for (index, t) in self.triangles.iter().enumerate() {
+                for k in 0..3 {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    if uses.get(&(a.min(b), a.max(b))).is_some_and(|n| n % 2 == 1) {
+                        let piece = pieces.get(index).copied().unwrap_or(u32::MAX);
+                        let walkers = walker.entry((a.min(b), a.max(b))).or_default();
+                        if !walkers.contains(&piece) {
+                            walkers.push(piece);
+                        }
+                    }
+                }
+            }
+        }
 
         // For every border segment, the border vertices sitting on its
         // interior, ordered along it (by vertex where two stand level).
@@ -513,9 +681,20 @@ impl Triangulation {
                 Some(grid) => grid.within(pa, pb, reach, &mut near),
                 None => near.extend_from_slice(&border_vertices),
             }
+            let own = walker.get(&(a, b));
             let mut on: Vec<(f64, u32)> = near
                 .iter()
                 .filter(|&&v| v != a && v != b)
+                .filter(|&&v| {
+                    held.as_ref().zip(own).is_none_or(|(held, own)| {
+                        !held[v as usize].iter().any(|piece| own.contains(piece))
+                    })
+                })
+                .filter(|&&v| {
+                    let p = self.positions[v as usize];
+                    max_edge
+                        .is_none_or(|max| within_length(pa, p, max) && within_length(pb, p, max))
+                })
                 .filter_map(|&v| {
                     let p = self.positions[v as usize];
                     let t = (p - pa).dot(d) / l2;
@@ -604,6 +783,19 @@ impl Triangulation {
                     };
                     pieces.extend(chain.windows(2).map(|side| [side[0], side[1], opposite]));
                 }
+            }
+            // A split that would stretch a side past the ceiling leaves the
+            // triangle whole, and its crack open.
+            let within = |tri: &[u32; 3]| {
+                max_edge.is_none_or(|max| {
+                    (0..3).all(|k| {
+                        let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                        within_length(self.positions[a as usize], self.positions[b as usize], max)
+                    })
+                })
+            };
+            if pieces.len() > 1 && !pieces.iter().all(within) {
+                pieces = vec![*t];
             }
             for tri in pieces {
                 out.triangles.push(tri);
@@ -705,6 +897,18 @@ impl Triangulation {
     /// belong to the triangles round it.
     #[must_use]
     pub fn sealed_with_sources(&self, width: f64) -> (Self, Vec<usize>) {
+        self.sealed_within_with_sources(width, None)
+    }
+
+    /// As [`Self::sealed_with_sources`], fanning no crack where a new side
+    /// would be longer than `max_edge`: that crack is left open, and the
+    /// mesh is not closed there ([`Self::is_closed`]).
+    #[must_use]
+    pub fn sealed_within_with_sources(
+        &self,
+        width: f64,
+        max_edge: Option<f64>,
+    ) -> (Self, Vec<usize>) {
         use ogeom_core::FastMap;
         let (mut out, mut sources) = self.without_folds_with_sources();
         if !width.is_finite() || width <= 0.0 {
@@ -784,6 +988,13 @@ impl Triangulation {
             }
             let area = normal.magnitude() / 2.0;
             if perimeter <= 0.0 || 2.0 * area / perimeter > width {
+                continue;
+            }
+            if let Some(max) = max_edge
+                && points[2..points.len() - 1]
+                    .iter()
+                    .any(|p| !within_length(anchor, *p, max))
+            {
                 continue;
             }
             for i in 1..ring.len() - 1 {
@@ -949,6 +1160,76 @@ impl Triangulation {
         self.welded_with_sources(tol).0
     }
 
+    /// Vertex `index` appended to `out`, with its normal and parameters
+    /// where this mesh holds them for every vertex.
+    fn push_vertex_into(&self, out: &mut Self, index: usize) {
+        out.positions.push(self.positions[index]);
+        // A mesh read from a file may carry positions alone; the optional
+        // per-vertex arrays follow only where they are full.
+        if let Some(&normal) = self.normals.get(index)
+            && self.normals.len() == self.positions.len()
+        {
+            out.normals.push(normal);
+        }
+        #[allow(deprecated, reason = "kept filled for the release it is deprecated in")]
+        if let Some(&uv) = self.parameters.get(index)
+            && self.parameters.len() == self.positions.len()
+        {
+            out.parameters.push(uv);
+        }
+    }
+
+    /// The triangles of `remap`ped corners, with the input triangle each
+    /// is, dropping any whose corners merged.
+    fn remapped_into(&self, out: &mut Self, remap: &[u32]) -> Vec<usize> {
+        let mut sources = Vec::new();
+        for (source, t) in self.triangles.iter().enumerate() {
+            let mapped = t.map(|i| remap[i as usize]);
+            // A triangle whose corners merged is degenerate and contributes
+            // nothing but trouble to anything that divides by its area.
+            if mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[2] != mapped[0] {
+                out.triangles.push(mapped);
+                sources.push(source);
+            }
+        }
+        (out.corner_parameters, out.corner_normals) = self.corners_of(&sources);
+        sources
+    }
+
+    /// As [`Self::welded_with_sources`], merging only vertices at the same
+    /// position: no side of any triangle changes length, and a triangle is
+    /// dropped only where two of its corners already stood at one point.
+    /// What joins faces whose meshes must keep to a length, where moving a
+    /// vertex by even the confusion distance can stretch a side past it.
+    #[must_use]
+    pub fn welded_coincident_with_sources(&self) -> (Self, Vec<usize>) {
+        use ogeom_core::FastMap;
+        let mut seen: FastMap<[u64; 3], u32> = FastMap::default();
+        let mut remap = vec![0_u32; self.positions.len()];
+        let mut out = Self::new();
+        out.deflection_met = self.deflection_met;
+        out.findings.clone_from(&self.findings);
+        for (index, p) in self.positions.iter().enumerate() {
+            // Adding zero takes -0 to +0, the same point.
+            let key = [p.x, p.y, p.z].map(|c| (c + 0.0).to_bits());
+            if p.is_finite()
+                && let Some(&at) = seen.get(&key)
+            {
+                remap[index] = at;
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let fresh = out.positions.len() as u32;
+            self.push_vertex_into(&mut out, index);
+            if p.is_finite() {
+                seen.insert(key, fresh);
+            }
+            remap[index] = fresh;
+        }
+        let sources = self.remapped_into(&mut out, &remap);
+        (out, sources)
+    }
+
     /// As [`Self::welded`], with the input triangle each output triangle is.
     #[must_use]
     pub fn welded_with_sources(&self, tol: Tolerances) -> (Self, Vec<usize>) {
@@ -1015,20 +1296,7 @@ impl Triangulation {
             let target = found.unwrap_or_else(|| {
                 #[allow(clippy::cast_possible_truncation)]
                 let fresh = out.positions.len() as u32;
-                out.positions.push(*position);
-                // A mesh read from a file may carry positions alone; the
-                // optional per-vertex arrays follow only where they are full.
-                if let Some(&normal) = self.normals.get(index)
-                    && self.normals.len() == self.positions.len()
-                {
-                    out.normals.push(normal);
-                }
-                #[allow(deprecated, reason = "kept filled for the release it is deprecated in")]
-                if let Some(&uv) = self.parameters.get(index)
-                    && self.parameters.len() == self.positions.len()
-                {
-                    out.parameters.push(uv);
-                }
+                self.push_vertex_into(&mut out, index);
                 next_in_cell.push(u32::MAX);
                 if let Some((_, last)) = buckets.get_mut(&(kx, ky, kz)) {
                     next_in_cell[*last as usize] = fresh;
@@ -1041,17 +1309,7 @@ impl Triangulation {
             remap[index] = target;
         }
 
-        let mut sources = Vec::new();
-        for (source, t) in self.triangles.iter().enumerate() {
-            let mapped = t.map(|i| remap[i as usize]);
-            // A triangle whose corners merged is degenerate and contributes
-            // nothing but trouble to anything that divides by its area.
-            if mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[2] != mapped[0] {
-                out.triangles.push(mapped);
-                sources.push(source);
-            }
-        }
-        (out.corner_parameters, out.corner_normals) = self.corners_of(&sources);
+        let sources = self.remapped_into(&mut out, &remap);
         (out, sources)
     }
 }
@@ -1435,6 +1693,162 @@ mod tests {
             }
         }
         assert_eq!(on_the_side, 2, "both pieces of the upper triangle hold it");
+    }
+
+    #[test]
+    fn welding_between_pieces_keeps_each_piece_whole() {
+        // Two strips a hair apart, each a row of two triangles whose border
+        // vertices stand 0.1 apart along it: a reach of 0.5 would fold
+        // each strip onto itself, and between pieces joins only across.
+        let mut points = Vec::new();
+        for y in [0.0, 1.0, 1.0 + 1e-9, 2.0] {
+            for x in [0.0, 0.1, 0.2] {
+                points.push(Point::new(x, y, 0.0));
+            }
+        }
+        let triangles = [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]];
+        let mut all: Vec<[u32; 3]> = triangles.to_vec();
+        all.extend(triangles.iter().map(|t| t.map(|v| v + 6)));
+        let mesh = over(&points, &all);
+        let pieces = [0, 0, 0, 0, 1, 1, 1, 1];
+        let (welded, sources) = mesh.border_welded_between_with_sources(0.5, &pieces, None);
+        assert_eq!(sources, (0..8).collect::<Vec<_>>());
+        // The facing rows meet vertex for vertex, and nothing else moves.
+        let used: std::collections::BTreeSet<u32> =
+            welded.triangles.iter().flatten().copied().collect();
+        assert_eq!(used.len(), 9);
+        let (stitched, _) = welded.border_stitched_between_with_sources(0.5, &pieces, None);
+        assert_eq!(stitched.triangles, welded.triangles);
+        // Without pieces the same reach collapses the strips.
+        assert!(mesh.border_welded(0.5).triangles.len() < 8);
+    }
+
+    #[test]
+    fn stitching_between_pieces_reads_every_piece_on_a_shared_side() {
+        // Side 0-1 is walked by three triangles, the first of piece 0 and
+        // the other two of piece 1. Vertex 5, of piece 0 alone, sits on
+        // it: piece 0 walks the side too, so it is not split there.
+        let points = [
+            Point::new(0.0, 0.0, 0.0),
+            Point::new(1.0, 0.0, 0.0),
+            Point::new(0.5, 1.0, 0.0),
+            Point::new(0.5, -1.0, 0.0),
+            Point::new(0.5, 0.0, 1.0),
+            Point::new(0.5, 0.0, 0.0),
+            Point::new(0.5, 0.5, 0.0),
+            Point::new(0.75, 0.5, 0.0),
+        ];
+        let triangles = [[0, 1, 2], [1, 0, 3], [0, 1, 4], [5, 7, 6]];
+        let mesh = over(&points, &triangles);
+        let (stitched, sources) =
+            mesh.border_stitched_between_with_sources(0.01, &[0, 1, 1, 0], None);
+        assert_eq!(stitched.triangles, mesh.triangles);
+        assert_eq!(sources, vec![0, 1, 2, 3]);
+        // Read as one piece, the same side is split at the vertex.
+        assert!(mesh.border_stitched(0.01).triangles.len() > 4);
+    }
+
+    #[test]
+    fn welding_between_pieces_keeps_to_a_ceiling() {
+        // The strips of the test above, 0.15 apart: a reach of 0.5 joins
+        // them, stretching each joined triangle's sides past 0.1.
+        let mut points = Vec::new();
+        for y in [0.0, 0.1, 0.25, 0.35] {
+            for x in [0.0, 0.1, 0.2] {
+                points.push(Point::new(x, y, 0.0));
+            }
+        }
+        let triangles = [[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4]];
+        let mut all: Vec<[u32; 3]> = triangles.to_vec();
+        all.extend(triangles.iter().map(|t| t.map(|v| v + 6)));
+        let mesh = over(&points, &all);
+        let pieces = [0, 0, 0, 0, 1, 1, 1, 1];
+        let (welded, _) = mesh.border_welded_between_with_sources(0.5, &pieces, Some(0.15));
+        for t in &welded.triangles {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                let d = welded.positions[a as usize].distance(welded.positions[b as usize]);
+                assert!(d <= 0.15, "{a}-{b} is {d}");
+            }
+        }
+        let (stitched, _) = welded.border_stitched_between_with_sources(0.5, &pieces, Some(0.15));
+        assert_eq!(stitched.triangles, welded.triangles);
+        let (unbounded, _) = mesh.border_welded_between_with_sources(0.5, &pieces, None);
+        assert_ne!(unbounded.triangles, mesh.triangles);
+    }
+
+    /// A side from the origin to `s (1, 1e-9, 0)` is longer than `s`, by a
+    /// part in 2e18: any axis gap equal to the ceiling with another gap
+    /// nonzero is past it. A rounded distance reads it as exactly `s` at
+    /// one, as zero at 1e-200 (the squares underflow) and as infinite at
+    /// 1e200 (they overflow). Two pieces meet at one corner standing twice;
+    /// the second piece's triangle holds that side, so joining the corner
+    /// would keep a side past a ceiling of `s`, and keeps every side within
+    /// `2 s`.
+    #[test]
+    fn welding_between_pieces_reads_the_ceiling_exactly() {
+        for s in [1.0, 1e-200, 1e200] {
+            let points = [
+                Point::ORIGIN,
+                Point::new(-0.5 * s, 0.5 * s, 0.0),
+                Point::new(-0.5 * s, -0.5 * s, 0.0),
+                Point::ORIGIN,
+                Point::new(s, 1e-9 * s, 0.0),
+                Point::new(0.5 * s, 0.5 * s, 0.0),
+            ];
+            let mesh = over(&points, &[[0, 1, 2], [3, 4, 5]]);
+            let pieces = [0, 1];
+            let (kept, _) = mesh.border_welded_between_with_sources(0.01 * s, &pieces, Some(s));
+            assert_eq!(kept.triangles, mesh.triangles, "scale {s:e}");
+            let (joined, _) =
+                mesh.border_welded_between_with_sources(0.01 * s, &pieces, Some(2.0 * s));
+            assert_eq!(joined.triangles, vec![[0, 1, 2], [0, 4, 5]], "scale {s:e}");
+        }
+    }
+
+    /// Piece 0's triangle has a side from the origin to `(1, 1e-9, 0)`,
+    /// longer than 1 (see above), and piece 1 stands a vertex at the middle
+    /// of its side from the origin to `(0.5, 0.8, 0)`. Split there, its
+    /// halves keep that side: past a ceiling of 1 the triangle stays whole,
+    /// and one ulp above 1 holds every side.
+    #[test]
+    fn stitching_between_pieces_reads_the_ceiling_exactly() {
+        let points = [
+            Point::ORIGIN,
+            Point::new(1.0, 1e-9, 0.0),
+            Point::new(0.5, 0.8, 0.0),
+            Point::new(0.25, 0.4, 0.0),
+            Point::new(-0.2, 0.3, 0.0),
+            Point::new(0.0, 0.6, 0.0),
+        ];
+        let mesh = over(&points, &[[0, 1, 2], [3, 4, 5]]);
+        let pieces = [0, 1];
+        let (kept, _) = mesh.border_stitched_between_with_sources(0.01, &pieces, Some(1.0));
+        assert_eq!(kept.triangles, mesh.triangles);
+        let (split, sources) =
+            mesh.border_stitched_between_with_sources(0.01, &pieces, Some(1.0_f64.next_up()));
+        assert_eq!(split.triangles.len(), 3);
+        assert_eq!(sources, vec![0, 0, 1]);
+    }
+
+    /// A thin four-sided crack whose fan's one diagonal runs from the
+    /// origin to `(1, 1e-9, 0)`, longer than 1 (see above): a ceiling of 1
+    /// leaves it open, one ulp above 1 seals it.
+    #[test]
+    fn sealing_reads_the_ceiling_exactly() {
+        let h = 0.01;
+        let points = [
+            Point::ORIGIN,
+            Point::new(0.5, -h, 0.0),
+            Point::new(1.0, 1e-9, 0.0),
+            Point::new(0.5, h, 0.0),
+            Point::new(0.5, 0.0, 0.5),
+        ];
+        let cracked = over(&points, &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]);
+        let (open, _) = cracked.sealed_within_with_sources(0.05, Some(1.0));
+        assert!(!open.is_closed());
+        let (sealed, _) = cracked.sealed_within_with_sources(0.05, Some(1.0_f64.next_up()));
+        assert!(sealed.is_closed());
     }
 
     #[test]

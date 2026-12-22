@@ -24,6 +24,7 @@ pub mod frame;
 pub mod integrate;
 pub mod interval;
 pub mod knots;
+pub mod length;
 pub mod matrix;
 pub mod optimize;
 pub mod point;
