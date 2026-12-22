@@ -147,6 +147,72 @@ fn a_plate_reads_its_thickness_at_every_interior_vertex() {
     }
 }
 
+/// The normal through the gap misses both shelves. Their inner edges at
+/// (±1, y, 1) tie on the equator of the unit ball. All coordinates and
+/// the contact diameter are exact in binary.
+#[test]
+fn a_ball_just_touching_two_shelves_bounds_a_missed_ray() {
+    let mut mesh = Triangulation::new();
+    for sign in [-1.0, 1.0] {
+        grid(
+            &mut mesh,
+            Point::new(sign, -2.0, 1.0),
+            Vector::X * sign,
+            Vector::Y * 4.0,
+            4,
+            4,
+        );
+    }
+    let bvh = Bvh::build(&mesh).unwrap();
+    let read = |method, max| {
+        let o = Thickness {
+            max,
+            ..options(method)
+        };
+        thickness(&bvh, &[Point::ORIGIN], &[-Vector::Z], &o).unwrap()[0]
+    };
+    assert_eq!(read(RAY, 8.0), None);
+    assert_eq!(read(Method::Sphere, 2.0_f64.next_down()), None);
+    assert_eq!(read(Method::Sphere, 2.0), Some(2.0));
+    assert_eq!(read(Method::Sphere, 8.0), Some(2.0));
+}
+
+/// An off-axis shelf at (1, y, 1) limits the diameter to 2 even though
+/// the ray hits the ceiling at 8. A sheet inside confusion is incident
+/// geometrically, without sharing a single vertex with the query.
+#[test]
+fn a_near_sheet_is_ignored_but_a_shelf_shortens_the_ceiling_reading() {
+    let mut mesh = Triangulation::new();
+    for z in [T.confusion() / 2.0, 8.0] {
+        grid(
+            &mut mesh,
+            Point::new(-2.0, -2.0, z),
+            Vector::X * 4.0,
+            Vector::Y * 4.0,
+            4,
+            4,
+        );
+    }
+    grid(
+        &mut mesh,
+        Point::new(1.0, -2.0, 1.0),
+        Vector::X,
+        Vector::Y * 4.0,
+        4,
+        4,
+    );
+    for _ in 0..2 {
+        let bvh = Bvh::build(&mesh).unwrap();
+        for (method, expected) in [(RAY, 8.0), (Method::Sphere, 2.0)] {
+            assert_eq!(
+                read(&bvh, &[Point::ORIGIN], |_| -Vector::Z, method),
+                [expected]
+            );
+        }
+        mesh.triangles.reverse();
+    }
+}
+
 /// The wedge between `z = 0` and `z = x tan α` for `x` in `[0, length]`,
 /// `width` deep along `y`, closed by its back at `x = length` and two
 /// ends; the floor and the slope gridded `cells` along `x`.

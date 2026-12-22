@@ -108,57 +108,77 @@ impl PointIndex {
     /// equally near ones. `max` may be infinite.
     #[must_use]
     pub fn nearest(&self, p: Point, max: f64) -> Option<Neighbour> {
-        self.k_nearest_with(p, 1, max, &mut Vec::new()).pop()
+        self.nearest_with(p, max, &mut Vec::new())
     }
 
     /// [`PointIndex::nearest`] for each point, in parallel, answers in point
     /// order.
     #[must_use]
     pub fn nearest_many(&self, points: &[Point], max: f64) -> Vec<Option<Neighbour>> {
-        crate::bvh::batched(
-            points,
-            |&p| p,
-            |&p, stack| self.k_nearest_with(p, 1, max, stack).pop(),
-        )
+        crate::bvh::batched(points, |&p| p, |&p, stack| self.nearest_with(p, max, stack))
+    }
+
+    fn nearest_with(&self, p: Point, max: f64, stack: &mut Vec<(u32, f64)>) -> Option<Neighbour> {
+        // The point count fits in u32, so no index can be u32::MAX.
+        let mut best = (max * max, u32::MAX);
+        self.search(p, max, stack, |candidate| {
+            if candidate < best {
+                best = candidate;
+            }
+            best.0
+        });
+        (best.1 != u32::MAX).then(|| Neighbour {
+            index: best.1,
+            distance: best.0.sqrt(),
+        })
     }
 
     /// The `k` points nearest `p` no farther than `max`, nearest first, ties
     /// in index order: fewer where fewer are that near.
     #[must_use]
     pub fn k_nearest(&self, p: Point, k: usize, max: f64) -> Vec<Neighbour> {
-        self.k_nearest_with(p, k, max, &mut Vec::new())
-    }
-
-    fn k_nearest_with(
-        &self,
-        p: Point,
-        k: usize,
-        max: f64,
-        stack: &mut Vec<(u32, f64)>,
-    ) -> Vec<Neighbour> {
-        let p = [p.x, p.y, p.z];
-        let reach = max * max;
-        if k == 0
-            || self.cells.is_empty()
-            || !p.iter().all(|c| c.is_finite())
-            || max.is_nan()
-            || max < 0.0
-        {
+        if k == 0 {
             return Vec::new();
         }
-        // The best so far as (squared distance, index), sorted, at most `k`.
-        let mut best: Vec<(f64, u32)> = Vec::with_capacity(k.min(self.order.len()) + 1);
-        let bound = |best: &Vec<(f64, u32)>| {
+        let mut best = Vec::with_capacity(k.min(self.order.len()) + 1);
+        self.search(p, max, &mut Vec::new(), |candidate| {
+            let at = best.partition_point(|&held| held < candidate);
+            if at < k {
+                best.insert(at, candidate);
+                best.truncate(k);
+            }
             if best.len() == k {
                 best[k - 1].0
             } else {
-                reach
+                max * max
             }
-        };
+        });
+        best.into_iter()
+            .map(|(d2, index)| Neighbour {
+                index,
+                distance: d2.sqrt(),
+            })
+            .collect()
+    }
+
+    /// Offer points up to the current squared limit, including ties. The
+    /// collector returns the tightest limit it can impose on the next one.
+    fn search(
+        &self,
+        p: Point,
+        max: f64,
+        stack: &mut Vec<(u32, f64)>,
+        mut offer: impl FnMut((f64, u32)) -> f64,
+    ) {
+        let p = [p.x, p.y, p.z];
+        if self.cells.is_empty() || !p.iter().all(|c| c.is_finite()) || max.is_nan() || max < 0.0 {
+            return;
+        }
+        let mut limit = max * max;
         stack.clear();
         stack.push((0, cell_gap(&self.cells[0], p)));
         while let Some((at, g)) = stack.pop() {
-            if g > bound(&best) {
+            if g > limit {
                 continue;
             }
             let cell = &self.cells[at as usize];
@@ -166,14 +186,9 @@ impl PointIndex {
                 let first = cell.first as usize;
                 for slot in first..first + cell.count as usize {
                     let d2 = distance2(self.points[slot], p);
-                    let index = self.order[slot];
-                    let full = best.len() == k;
-                    if d2 > reach || (full && (d2, index) >= best[k - 1]) {
-                        continue;
+                    if d2 <= limit {
+                        limit = offer((d2, self.order[slot]));
                     }
-                    let at = best.partition_point(|&held| held < (d2, index));
-                    best.insert(at, (d2, index));
-                    best.truncate(k);
                 }
                 continue;
             }
@@ -185,7 +200,6 @@ impl PointIndex {
             } else {
                 ((upper, gu), (lower, gl))
             };
-            let limit = bound(&best);
             if far.1 <= limit {
                 stack.push(far);
             }
@@ -193,12 +207,6 @@ impl PointIndex {
                 stack.push(near);
             }
         }
-        best.into_iter()
-            .map(|(d2, index)| Neighbour {
-                index,
-                distance: d2.sqrt(),
-            })
-            .collect()
     }
 
     /// Every point within `radius` of `centre`, in index order.
