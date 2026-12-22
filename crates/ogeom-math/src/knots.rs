@@ -279,6 +279,7 @@ impl KnotVector {
     ///
     /// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if `u` is outside the
     /// domain by more than `tol.parametric()`.
+    #[inline]
     pub fn span(&self, u: f64, tol: Tolerances) -> OgeomResult<usize> {
         let (start, end) = self.domain();
         if !u.is_finite() || u < start - tol.parametric() || u > end + tol.parametric() {
@@ -388,14 +389,34 @@ impl KnotVector {
         self.basis_derivatives_any(span, u, n)
     }
 
-    /// [`Self::basis_derivatives`] for degree below [`SMALL_ORDER`], every
-    /// scratch table a fixed array: the same recurrence, the same
-    /// arithmetic in the same order, so the same bits, without building
-    /// nested vectors on each of the millions of calls a fit or a march
-    /// makes.
+    // The common jets have fixed bounds on both triangles. Keep the
+    // recurrence shared so one-sided values at knots round identically.
     fn basis_derivatives_small(&self, span: usize, u: f64, n: usize) -> DerivativeRows {
-        const M: usize = SMALL_ORDER;
-        let p = self.degree;
+        match n {
+            0 => smallvec::smallvec![self.basis(span, u)],
+            1 => self.basis_jet::<2>(span, u),
+            2 => self.basis_jet::<3>(span, u),
+            _ => self.basis_table::<SMALL_ORDER, SMALL_ORDER>(span, u, self.degree, n),
+        }
+    }
+
+    fn basis_jet<const R: usize>(&self, span: usize, u: f64) -> DerivativeRows {
+        match self.degree {
+            1 => self.basis_table::<2, R>(span, u, 1, R - 1),
+            2 => self.basis_table::<3, R>(span, u, 2, R - 1),
+            3 => self.basis_table::<4, R>(span, u, 3, R - 1),
+            p => self.basis_table::<SMALL_ORDER, R>(span, u, p, R - 1),
+        }
+    }
+
+    #[inline(always)]
+    fn basis_table<const M: usize, const R: usize>(
+        &self,
+        span: usize,
+        u: f64,
+        p: usize,
+        n: usize,
+    ) -> DerivativeRows {
         let order = n.min(p);
         let mut ndu = [[0.0_f64; M]; M];
         ndu[0][0] = 1.0;
@@ -414,7 +435,7 @@ impl KnotVector {
             ndu[j][j] = saved;
         }
 
-        let mut rows = [[0.0_f64; M]; M];
+        let mut rows = [[0.0_f64; SMALL_ORDER]; R];
         for (j, slot) in rows[0].iter_mut().enumerate().take(p + 1) {
             *slot = ndu[j][p];
         }
@@ -460,8 +481,8 @@ impl KnotVector {
         }
         (0..=n)
             .map(|k| {
-                if k < M {
-                    BasisValues::from_slice(&rows[k][..=p])
+                if k < R {
+                    BasisValues::from_buf_and_len(rows[k], p + 1)
                 } else {
                     BasisValues::from_elem(0.0, p + 1)
                 }
