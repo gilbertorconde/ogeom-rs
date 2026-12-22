@@ -1199,12 +1199,20 @@ fn check_pcurves(
             ),
             _ => continue,
         };
-        if at != location {
-            continue;
-        }
         let Some(surface) = model.geometry().surface(surface_id) else {
             ogeom_bail!(Dangling, "an edge names geometry not in this model");
         };
+        for pcurve_id in sides.into_iter().flatten() {
+            let Some(pcurve) = model.geometry().pcurve(pcurve_id) else {
+                ogeom_bail!(Dangling, "an edge names geometry not in this model");
+            };
+            if let Some(what) = pcurve_off_domain(pcurve, pcurve_range, surface, tol) {
+                found.note(Severity::Broken, edge, ShapeType::Edge, what);
+            }
+        }
+        if at != location {
+            continue;
+        }
         if let [Some(ahead), Some(back)] = sides {
             check_seam_closes(
                 model,
@@ -1291,6 +1299,64 @@ fn check_seam_closes(
     Ok(())
 }
 
+/// Where a pcurve runs outside its surface's domain along a direction the
+/// surface neither repeats nor closes in, by more than evaluation admits:
+/// the description of the problem, or `None` where it keeps inside.
+///
+/// Decided from the pcurve's form (see [`crate::chart_reach`]), so a
+/// pcurve that passes the bound between any two points still counts. An
+/// offset pcurve has no such form and is caught only where one of its
+/// points lies outside.
+pub(crate) fn pcurve_off_domain(
+    pcurve: &ogeom_geom::PlanarCurve,
+    range: (f64, f64),
+    surface: &ogeom_geom::SurfaceGeometry,
+    tol: Tolerances,
+) -> Option<String> {
+    use crate::chart_reach::{Reach, chart_reach};
+    const SAMPLES: u32 = 32;
+    let ((ua, ub), (va, vb)) = surface.domain();
+    let slack = tol.parametric();
+    let bounded = [
+        (
+            true,
+            (ua, ub),
+            surface.is_periodic_u() || surface.is_closed_u(tol),
+        ),
+        (
+            false,
+            (va, vb),
+            surface.is_periodic_v() || surface.is_closed_v(tol),
+        ),
+    ];
+    for (along_u, (lo, hi), wraps) in bounded {
+        if wraps {
+            continue;
+        }
+        let bound = (lo - slack, hi + slack);
+        let past = match chart_reach(pcurve, range, along_u, bound, tol) {
+            Reach::Within => None,
+            Reach::Past(at) => Some(at),
+            Reach::Unknown => (0..=SAMPLES).find_map(|i| {
+                let t = f64::from(i) / f64::from(SAMPLES);
+                let p = pcurve
+                    .point_at(range.0 + (range.1 - range.0) * t, tol)
+                    .ok()?;
+                let at = if along_u { p.x } else { p.y };
+                (at < bound.0 || at > bound.1).then_some(at)
+            }),
+        };
+        if let Some(at) = past {
+            return Some(format!(
+                "has a pcurve outside the surface domain: its {} reaches {at}, past \
+                 [{lo}, {hi}], where the surface has no points",
+                if along_u { "u" } else { "v" }
+            ));
+        }
+    }
+    None
+}
+
 /// How far a pcurve, lifted through its surface, leaves its edge's curve
 /// beyond `reach`: the widest gap and where along the range it stands, or
 /// `None` where it keeps within `reach` everywhere sampled. Held to the
@@ -1316,6 +1382,8 @@ pub(crate) fn pcurve_off_curve(
         let t = f64::from(i) / f64::from(SAMPLES);
         let on_curve = curve.point_at(range.0 + (range.1 - range.0) * t, tol)?;
         let uv = pcurve.point_at(pcurve_range.0 + (pcurve_range.1 - pcurve_range.0) * t, tol)?;
+        // Past the surface's domain there is no point to measure; that is
+        // reported on its own, by `pcurve_off_domain`.
         let Ok(lifted) = surface.point_at(uv.x, uv.y, tol) else {
             continue;
         };
@@ -2691,6 +2759,38 @@ mod tests {
                 .iter()
                 .any(|p| p.what.contains("no pcurve on")),
             "got {found}"
+        );
+    }
+
+    #[test]
+    fn a_generator_past_its_cylinder_window_is_broken() {
+        use ogeom_geom::{CylinderSurface, Line2d, LineCurve};
+        use ogeom_math::Cylinder;
+
+        let mut model = Model::new();
+        let wall =
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, 2., T).unwrap(), (0., 5.)).unwrap();
+        let surface = model.geometry_mut().add_surface(wall.into());
+        let line = LineCurve::segment(Point::new(2., 0., 0.), Point::new(2., 0., 6.), T).unwrap();
+        let edge = crate::make_edge(&mut model, line.into(), (0., 6.), T)
+            .unwrap()
+            .shape;
+        let uv = Line2d::segment(Point2::new(0., 0.), Point2::new(0., 6.), T).unwrap();
+        crate::attach_pcurve(
+            &mut model,
+            &edge,
+            uv.into(),
+            surface,
+            ogeom_topo::Location::identity(),
+            (0., 6.),
+        )
+        .unwrap();
+        let found = check(&model, &edge, T).unwrap();
+        assert!(
+            found.of(Severity::Broken).iter().any(|p| {
+                p.kind == ShapeType::Edge && p.what.contains("outside the surface domain")
+            }),
+            "{found}"
         );
     }
 
