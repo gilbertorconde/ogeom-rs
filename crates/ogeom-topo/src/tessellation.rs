@@ -954,9 +954,8 @@ impl Triangulation {
     pub fn welded_with_sources(&self, tol: Tolerances) -> (Self, Vec<usize>) {
         use ogeom_core::FastMap;
 
-        // Quantize to a grid a good deal finer than the tolerance, then check
-        // the neighbourhood: hashing alone would separate two points that
-        // straddle a cell boundary however close they are.
+        // Points within tolerance can straddle a cell wall. Cell order,
+        // then insertion order within a cell, breaks ties between matches.
         let cell = tol.confusion().max(f64::MIN_POSITIVE);
         let key = |p: Point| {
             #[allow(clippy::cast_possible_truncation)]
@@ -978,6 +977,18 @@ impl Triangulation {
 
         for (index, position) in self.positions.iter().enumerate() {
             let (kx, ky, kz) = key(*position);
+            // An exact finite copy of a retained vertex has only one match:
+            // any other match in its neighbourhood would have merged when
+            // the later of the two was inserted. This needs both symmetric
+            // neighbourhoods and symmetric distances, not just a close hit.
+            if let Some(&(first, _)) = buckets.get(&(kx, ky, kz))
+                && out.positions.len() <= u32::MAX as usize
+                && out.positions[first as usize] == *position
+                && position.is_finite()
+            {
+                remap[index] = first;
+                continue;
+            }
             let mut found = None;
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -1200,6 +1211,54 @@ mod tests {
         assert_eq!(welded.positions.len(), 4);
         assert!(welded.normals.is_empty() && !welded.has_parameters());
         assert_eq!(welded.triangles, vec![[0, 1, 2], [1, 3, 2]]);
+    }
+
+    #[test]
+    fn welding_at_the_distance_limit_preserves_the_first_signed_zero() {
+        let d = T.confusion();
+        let mesh = over(
+            &[
+                Point::new(-0.0, 0.0, 0.0),
+                Point::ORIGIN,
+                Point::new(-d, 0.0, 0.0),
+                Point::new(d, 0.0, 0.0),
+                Point::new(0.0, 1.0, 0.0),
+                Point::new(0.0, 0.0, 1.0),
+            ],
+            &[[0, 1, 4], [2, 4, 5], [3, 5, 4]],
+        );
+        let (welded, sources) = mesh.welded_with_sources(T);
+        assert_eq!(welded.positions[0].x.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(welded.triangles, [[0, 1, 2], [0, 2, 1]]);
+        assert_eq!(sources, [1, 2]);
+    }
+
+    #[test]
+    fn welding_a_tie_prefers_the_negative_neighbour_to_the_local_vertex() {
+        // Unit weld distance makes both gaps exactly 3/4. The two choices
+        // are 3/2 apart, so neither can absorb the other.
+        let tol = Tolerances::with_scale(T.confusion()).unwrap();
+        let mesh = over(
+            &[
+                Point::new(0.375, 0.0, 0.0),
+                Point::new(-1.125, 0.0, 0.0),
+                Point::new(-0.375, 0.0, 0.0),
+                Point::new(0.0, 2.0, 0.0),
+            ],
+            &[[0, 2, 3]],
+        );
+        let welded = mesh.welded(tol);
+        assert_eq!(welded.triangles, [[0, 1, 2]]);
+        assert_eq!(welded.positions[1], mesh.positions[1]);
+    }
+
+    #[test]
+    fn welding_does_not_merge_non_finite_copies() {
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = Point::new(x, 0.0, 0.0);
+            let mesh = over(&[p, p, Point::ORIGIN], &[[0, 1, 2]]);
+            assert_eq!(mesh.welded(T).triangles, [[0, 1, 2]]);
+        }
     }
 
     #[test]
