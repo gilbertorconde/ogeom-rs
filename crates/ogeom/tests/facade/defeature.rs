@@ -1823,6 +1823,7 @@ fn exact_removal_recovers_both_cylinder_rims_and_one_seam() {
             matches!(s, SurfaceGeometry::Cone(_) | SurfaceGeometry::Torus(_))
         });
         let back = ogeom::boolean::remove_blends(&mut m, &part, &bands, T).unwrap();
+        assert!(bands.iter().all(|f| back.history.is_deleted(f)));
         sharp_solid(&m, &back.shape, 3, PI * 25.0 * 10.0);
         sharp_vertices(
             &m,
@@ -1830,6 +1831,38 @@ fn exact_removal_recovers_both_cylinder_rims_and_one_seam() {
             &[Point::new(5.0, 0.0, 0.0), Point::new(5.0, 0.0, 10.0)],
         );
     }
+}
+
+// Turning the frame about x and reversing the angle cancel at every t.
+fn reversed_wall_rails(m: &mut Model, part: &Shape, height: f64) -> Shape {
+    use ogeom::geom::{CircleCurve, Curve, Reversible};
+    use ogeom::topo::EdgeRepr;
+    // Keep the pcurves and both trim parameters untouched. The only
+    // difference between the two inputs is the wall rails' space curves.
+    let mut change = ogeom::algo::Reshape::new();
+    for edge in edges_at_height(m, part, height) {
+        let mut data = m.node(&edge).unwrap().data().as_edge().unwrap().clone();
+        for repr in &mut data.representations {
+            let EdgeRepr::Curve3d { curve, .. } = repr else {
+                continue;
+            };
+            let Curve::Circle(c) = m.geometry().curve(*curve).unwrap() else {
+                continue;
+            };
+            let r = c.forward(T).unwrap().circle();
+            let f = r.frame();
+            let turned = Frame::from_axes(f.origin(), f.x(), -f.y(), -f.z(), T).unwrap();
+            let circle = Circle::new(turned, r.radius(), T).unwrap();
+            let reversed = Curve::Circle(CircleCurve::new(circle)).reversed();
+            *curve = m.geometry_mut().add_curve(reversed);
+            let bounds = m.children_of(&edge.oriented(Orientation::Forward)).unwrap();
+            let rail = m.add_edge(data, &bounds).unwrap();
+            change.replace(&edge, rail);
+            break;
+        }
+    }
+    assert_eq!(change.len(), 2);
+    change.apply(m, part).unwrap().shape
 }
 
 #[test]
@@ -1842,18 +1875,139 @@ fn exact_chain_keeps_the_outer_semicircles_at_tangent_joins() {
         .build(&mut m, &prism, T)
         .unwrap()
         .shape;
-    let bands: Vec<_> = ogeom::heal::find_rounds(&m, &part, 1.0, T)
+    let reversed = reversed_wall_rails(&mut m, &part, 5.);
+    for solid in [&part, &reversed] {
+        let bands: Vec<_> = ogeom::heal::find_rounds(&m, solid, 1.0, T)
+            .unwrap()
+            .into_iter()
+            .flat_map(|f| f.faces)
+            .collect();
+        let back = ogeom::boolean::remove_blends(&mut m, solid, &bands, T).unwrap();
+        assert!(bands.iter().all(|f| back.history.is_deleted(f)));
+        sharp_solid(
+            &m,
+            &back.shape,
+            6,
+            (14.0 * 8.0 + core::f64::consts::PI * 16.0) * 6.0,
+        );
+        let mut corners = Vec::new();
+        for x in [0., 14.] {
+            for y in [-4., 4.] {
+                for z in [0., 6.] {
+                    corners.push(Point::new(x, y, z));
+                }
+            }
+        }
+        sharp_vertices(&m, &back.shape, &corners);
+    }
+}
+
+fn rounded_box(m: &mut Model) -> Shape {
+    let block = ogeom::algo::make_box(m, Frame::WORLD, (12., 9., 6.), T)
         .unwrap()
-        .into_iter()
-        .flat_map(|f| f.faces)
-        .collect();
-    let back = ogeom::boolean::remove_blends(&mut m, &part, &bands, T).unwrap();
-    sharp_solid(
-        &m,
-        &back.shape,
-        6,
-        (14.0 * 8.0 + core::f64::consts::PI * 16.0) * 6.0,
-    );
+        .shape;
+    let edge = edge_near(m, &block, Point::new(6., 0., 6.));
+    ogeom::fillet::BlendRequest::new()
+        .round([edge], 1.)
+        .build(m, &block, T)
+        .unwrap()
+        .shape
+}
+
+#[test]
+fn exact_removal_keeps_widened_images_and_contains_looser_edges() {
+    use ogeom::core::Tolerance;
+    let mut m = Model::new();
+    let part = rounded_box(&mut m);
+    let bands = faces_where(&m, &part, |s| matches!(s, SurfaceGeometry::Cylinder(_)));
+    // Separate floors for the operation, faces, edges and vertices expose a
+    // lost bound even if containment propagates a lower one to its children.
+    let loose = Tolerances::with_scale(0.1).unwrap();
+    for (kind, factor) in [
+        (ShapeType::Face, 2.),
+        (ShapeType::Edge, 3.),
+        (ShapeType::Vertex, 4.),
+    ] {
+        for s in explore_unique(&m, &part, kind).unwrap() {
+            m.widen(&s, Tolerance::new(factor * loose.confusion()).unwrap())
+                .unwrap();
+        }
+    }
+    let back = ogeom::boolean::remove_blends(&mut m, &part, &bands, loose).unwrap();
+    sharp_solid(&m, &back.shape, 6, 12. * 9. * 6.);
+    for kind in [ShapeType::Face, ShapeType::Edge, ShapeType::Vertex] {
+        for old in explore_unique(&m, &part, kind).unwrap() {
+            for new in back.history.trace(&old) {
+                let bound = |s| m.tolerance_of(s).unwrap().unwrap().get();
+                assert!(bound(new) >= bound(&old), "{kind:?} tolerance shrank");
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_removal_reads_vertex_only_placements_in_world_space() {
+    use ogeom::math::Transform;
+    let mut m = Model::new();
+    let part = rounded_box(&mut m);
+    let mut reshape = ogeom::algo::Reshape::new();
+    let shift = Vector::new(20., 30., 40.);
+    for v in explore_unique(&m, &part, ShapeType::Vertex).unwrap() {
+        let p = m.node(&v).unwrap().data().as_vertex().unwrap().point;
+        let local = m.add_point(p - shift);
+        reshape.replace(&v, m.placed(&local, Transform::translation(shift)));
+    }
+    let placed = reshape.apply(&mut m, &part).unwrap().shape;
+    let reflected = ogeom::algo::transformed(
+        &mut m,
+        &part,
+        Transform::translation(shift) * Transform::plane_mirror(Point::ORIGIN, Direction::X),
+    )
+    .unwrap()
+    .shape;
+    for solid in [&placed, &reflected] {
+        let bands = faces_where(&m, solid, |s| matches!(s, SurfaceGeometry::Cylinder(_)));
+        let back = ogeom::boolean::remove_blends(&mut m, solid, &bands, T).unwrap();
+        assert!(bands.iter().all(|f| back.history.is_deleted(f)));
+        sharp_solid(&m, &back.shape, 6, 12. * 9. * 6.);
+    }
+}
+
+#[test]
+fn exact_removal_ends_a_bevel_on_slanted_planes() {
+    use ogeom::geom::PlaneSurface;
+    use ogeom::math::Plane;
+    let mut m = Model::new();
+    // The caps are z = x tan(30 degrees) and its translate by 8.
+    let slope = 1. / 3_f64.sqrt();
+    let p = |x, y| Point::new(x, y, x * slope);
+    let points = [p(0., 0.), p(9., 0.), p(10., 1.), p(10., 6.), p(0., 6.)];
+    let wire = ogeom::algo::make_polygon(&mut m, &points, true, T)
+        .unwrap()
+        .shape;
+    let edges = m.ordered_children_of(&wire).unwrap();
+    let normal = Direction::new(Vector::new(-slope, 0., 1.), T).unwrap();
+    let base = PlaneSurface::new(Plane::through(Point::ORIGIN, normal));
+    let face = ogeom::algo::make_face_with_pcurves(&mut m, base.into(), &[edges], T)
+        .unwrap()
+        .shape;
+    let part = ogeom::algo::make_prism(&mut m, &face, Vector::new(0., 0., 8.), T)
+        .unwrap()
+        .shape;
+    let bevel = faces_where(&m, &part, |s| {
+        matches!(s, SurfaceGeometry::Plane(q)
+        if q.plane().contains(Point::new(9.5, 0.5, 9.), T))
+    });
+    let back = ogeom::boolean::remove_blends(&mut m, &part, &bevel, T).unwrap();
+    // Every vertical fibre over the 10 by 6 rectangle has length 8.
+    sharp_solid(&m, &back.shape, 6, 10. * 6. * 8.);
+    let mut corners = Vec::new();
+    for x in [0., 10.] {
+        for y in [0., 6.] {
+            corners.extend([p(x, y), p(x, y) + Vector::new(0., 0., 8.)]);
+        }
+    }
+    sharp_vertices(&m, &back.shape, &corners);
 }
 
 #[test]

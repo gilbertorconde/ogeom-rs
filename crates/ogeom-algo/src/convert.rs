@@ -160,7 +160,7 @@ pub fn baked_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomRe
 
 /// The shape with its placements baked in where any is placed, as
 /// [`baked_shape`] rebuilds it; the shape itself, with an empty history,
-/// where no face, surface, edge occurrence or edge curve in it is placed.
+/// where no face, surface, edge, curve or vertex occurrence is placed.
 ///
 /// What an operation that reads geometry in its own coordinates calls on
 /// its input: a prism's far end edges are its profile's edges under the
@@ -180,10 +180,14 @@ pub fn baked_where_placed(model: &mut Model, shape: &Shape, tol: Tolerances) -> 
         placed |= !face.location().is_identity() || !data.location.is_identity();
     }
     for edge in explore(model, shape, Filter::OfType(ShapeType::Edge))? {
-        let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+        let Some(node) = model.node(&edge) else {
             ogeom_bail!(Dangling, "edge is not in this model");
         };
+        let Some(data) = node.data().as_edge() else {
+            ogeom_bail!(Construction, "edge node holds no edge data");
+        };
         placed |= !edge.location().is_identity()
+            || node.children().iter().any(|v| !v.location().is_identity())
             || matches!(data.curve3d(), Some(EdgeRepr::Curve3d { location, .. }) if !location.is_identity());
     }
     if placed {
@@ -364,7 +368,7 @@ impl Rebuild<'_> {
         let new_edges = &mut self.new_edges;
         let rederived = &mut self.rederived;
         let placement = face.transform(model.datums())?;
-        let (surface_id_old, old_surface) = {
+        let (surface_id_old, old_surface, face_tolerance) = {
             let Some(node) = model.node(&face) else {
                 ogeom_bail!(Dangling, "face is not in this model");
             };
@@ -374,7 +378,7 @@ impl Rebuild<'_> {
             let Some(surface) = model.geometry().surface(data.surface) else {
                 ogeom_bail!(Dangling, "face refers to a surface not in this model");
             };
-            (data.surface, surface.clone())
+            (data.surface, surface.clone(), data.tolerance)
         };
         use ogeom_geom::Transformable as _;
         let placed = old_surface.transformed(&placement, tol)?;
@@ -748,6 +752,9 @@ impl Rebuild<'_> {
             wires.push(wire);
         }
         let built = make_face_on(model, surface_id, &wires, tol)?.shape;
+        if face_tolerance.get() > tol.least_tolerance() {
+            model.widen(&built, face_tolerance)?;
+        }
         let built = if (face.orientation() == Orientation::Reversed) != reflected {
             built.reversed()
         } else {
@@ -952,7 +959,7 @@ fn convert_edge(
         // new one's too: the curves it meets are the same curves, moved
         // exactly, and a vertex born at the default tolerance would refuse
         // the edge its twin accepted.
-        if data.tolerance.get() > tol.confusion() {
+        if data.tolerance.get() > tol.least_tolerance() {
             model.widen(&fresh, data.tolerance)?;
         }
         Ok(fresh)
@@ -964,7 +971,7 @@ fn convert_edge(
         resolve(model, &old[old.len() - 1])?
     };
     let built = make_edge_between(model, curve.clone(), new_range, &va, &vb, tol)?.shape;
-    if data.tolerance.get() > tol.confusion() {
+    if data.tolerance.get() > tol.least_tolerance() {
         model.widen(&built, data.tolerance)?;
     }
     Ok((built, curve, new_range))

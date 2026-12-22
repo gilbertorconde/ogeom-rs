@@ -48,7 +48,9 @@ pub(super) fn certify(model: &Model, shell: &Shape, tol: Tolerances) -> OgeomRes
                     }
                     None
                 }
-                Curve::Circle(c) if hi - lo <= TAU + tol.parametric() => Some((c.circle(), lo, hi)),
+                Curve::Circle(c) if hi - lo <= TAU + tol.parametric() => {
+                    Some((c.forward(tol)?.circle(), lo, hi))
+                }
                 _ => ogeom_bail!(
                     Construction,
                     "cannot certify clearance of a non-linear, non-circular boundary"

@@ -104,8 +104,9 @@ edge to grow to, and a gap the recovered edges do not bridge.
 `remove_blends` takes picked or recognised round and chamfer faces on a
 separate exact path. It contracts complete bands across their rails: lines
 between two planes, circles between a cylinder and a perpendicular plane,
-tangent chains, planar end stops and spherical corners joining three
-rounds. It requires one shell, two rails per band and closed-form trims.
+tangent chains, planar end stops (including oblique cuts) and spherical
+corners joining three rounds. It requires one shell, a unique rail pair per
+band, a common corner on all incident creases and closed-form trims.
 Clearance is conservative: the surviving planes must be supporting planes
 and the cylindrical walls parallel with disjoint carrier surfaces. Missing
 or ambiguous intersections, uncertain clearance, partial corners and
@@ -479,4 +480,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 508bae4b61318502 -->
+<!-- ledger-checksum: 3634ab9497b3e52f -->
