@@ -334,36 +334,50 @@ impl Bvh {
     /// order.
     #[must_use]
     pub fn within_ball(&self, centre: Point, radius: f64) -> Vec<u32> {
+        let mut found = Vec::new();
+        self.visit_ball(centre, radius, &mut Vec::new(), |t, _| found.push(t));
+        found.sort_unstable();
+        found
+    }
+
+    /// Visit the triangles of [`Bvh::within_ball`] in tree order, borrowing
+    /// the walk stack so repeated queries can reuse its capacity.
+    pub fn visit_ball(
+        &self,
+        centre: Point,
+        radius: f64,
+        stack: &mut Vec<(u32, f64)>,
+        mut visit: impl FnMut(u32, [Point; 3]),
+    ) {
         let c = [centre.x, centre.y, centre.z];
         let reach = radius * radius;
-        let mut found = Vec::new();
+        stack.clear();
         if self.nodes.is_empty()
             || !c.iter().all(|v| v.is_finite())
             || radius.is_nan()
             || radius < 0.0
         {
-            return found;
+            return;
         }
-        let mut stack = vec![0_u32];
-        while let Some(at) = stack.pop() {
-            let node = &self.nodes[at as usize];
-            if box_gap(node, c) > reach {
+        stack.push((0, box_gap(&self.nodes[0], c)));
+        while let Some((at, gap)) = stack.pop() {
+            if gap > reach {
                 continue;
             }
+            let node = &self.nodes[at as usize];
             if node.count > 0 {
                 let first = node.first as usize;
                 for slot in first..first + node.count as usize {
                     if closest(c, &self.corners[slot]).2 <= reach {
-                        found.push(self.order[slot]);
+                        visit(self.order[slot], self.corners[slot].map(point));
                     }
                 }
             } else {
-                stack.push(node.first);
-                stack.push(at + 1);
+                let (left, right) = (at + 1, node.first);
+                stack.push((right, box_gap(&self.nodes[right as usize], c)));
+                stack.push((left, box_gap(&self.nodes[left as usize], c)));
             }
         }
-        found.sort_unstable();
-        found
     }
 
     /// Every triangle whose bounding box passes `test`, in index order.
@@ -426,8 +440,22 @@ impl Bvh {
         both_sides: bool,
         keep: impl Fn(u32) -> bool,
     ) -> Option<Hit> {
+        self.ray_where_with_stack(origin, direction, max, both_sides, &mut Vec::new(), keep)
+    }
+
+    /// [`Bvh::ray_where`] with storage shared across successive queries.
+    #[must_use]
+    pub fn ray_where_with_stack(
+        &self,
+        origin: Point,
+        direction: Vector,
+        max: f64,
+        both_sides: bool,
+        stack: &mut Vec<(u32, f64)>,
+        keep: impl Fn(u32) -> bool,
+    ) -> Option<Hit> {
         let shear = Shear::new(origin, direction)?;
-        self.ray_with(&shear, max, both_sides, &mut Vec::new(), keep)
+        self.ray_with(&shear, max, both_sides, stack, keep)
     }
 
     /// [`Bvh::ray`] for each origin and direction, in parallel, answers in
@@ -460,10 +488,7 @@ impl Bvh {
         Ok(batched(
             &pairs,
             |&(o, _)| o,
-            |&(o, d), stack| {
-                let shear = Shear::new(o, d)?;
-                self.ray_with(&shear, max, both_sides, stack, |_| true)
-            },
+            |&(o, d), stack| self.ray_where_with_stack(o, d, max, both_sides, stack, |_| true),
         ))
     }
 
@@ -851,14 +876,25 @@ impl Shear {
     /// The bounds of each sheared coordinate over the box, taken with
     /// [`Shear::transform`]'s own operations at the corners that make it
     /// least and greatest.
+    #[inline]
     fn box_depth(&self, node: &Node) -> Option<f64> {
         let [kx, ky, kz] = self.axes;
         let z0 = node.low[kz] - self.origin[kz];
         let z1 = node.high[kz] - self.origin[kz];
         let lateral = |k: usize, lean: f64| -> bool {
             let (s0, s1) = (lean * z0, lean * z1);
-            let least = (node.low[k] - self.origin[k]) - s0.max(s1);
-            let most = (node.high[k] - self.origin[k]) - s0.min(s1);
+            // The sign of the shear fixes the extreme corners for the
+            // whole walk. Preserve min/max's NaN handling if a subtraction
+            // overflowed and a zero shear multiplies an infinity.
+            let (lo, hi) = if !z0.is_finite() || !z1.is_finite() {
+                (s0.min(s1), s0.max(s1))
+            } else if lean < 0.0 {
+                (s1, s0)
+            } else {
+                (s0, s1)
+            };
+            let least = (node.low[k] - self.origin[k]) - hi;
+            let most = (node.high[k] - self.origin[k]) - lo;
             least <= 0.0 && most >= 0.0
         };
         if !lateral(kx, self.lean[0]) || !lateral(ky, self.lean[1]) {

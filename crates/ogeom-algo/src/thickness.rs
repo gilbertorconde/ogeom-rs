@@ -206,10 +206,19 @@ pub fn thickness(
         sin,
         options,
     };
-    Ok(parallel::map_ordered(points, |i, &p| {
-        let u = inward(p, normals[i])?;
-        mesh.at(p, u)
-    }))
+    const BATCH: usize = 256;
+    let batches: Vec<_> = points.chunks(BATCH).zip(normals.chunks(BATCH)).collect();
+    let answers = parallel::map_ordered(&batches, |_, &(points, normals)| {
+        let mut stack = Vec::new();
+        points
+            .iter()
+            .zip(normals)
+            .map(|(&p, &n)| mesh.at(p, inward(p, n)?, &mut stack))
+            .collect::<Vec<_>>()
+    });
+    let mut out = Vec::with_capacity(points.len());
+    out.extend(answers.into_iter().flatten());
+    Ok(out)
 }
 
 /// The unit inward normal for a point and its outward normal, or `None`
@@ -296,15 +305,15 @@ struct Mesh<'a> {
 
 impl Mesh<'_> {
     /// The wall at `p`, inward along the unit `u`.
-    fn at(&self, p: Point, u: Vector) -> Option<f64> {
+    fn at(&self, p: Point, u: Vector, stack: &mut Vec<(u32, f64)>) -> Option<f64> {
         let max = self.options.max;
         match self.options.method {
             Method::Ray { cone, rays } => (0..rays)
-                .filter_map(|k| self.ray(p, spread(u, cone, rays, k), max))
+                .filter_map(|k| self.ray(p, spread(u, cone, rays, k), max, stack))
                 .min_by(f64::total_cmp),
             Method::Sphere => {
-                let ray = self.ray(p, u, max);
-                self.sphere(p, u, ray)
+                let ray = self.ray(p, u, max, stack);
+                self.sphere(p, u, ray, stack)
             }
         }
     }
@@ -318,63 +327,60 @@ impl Mesh<'_> {
 
     /// The distance along the unit `v` from `p` to the first triangle met,
     /// not `p`'s own, within `max`.
-    fn ray(&self, p: Point, v: Vector, max: f64) -> Option<f64> {
+    fn ray(&self, p: Point, v: Vector, max: f64, stack: &mut Vec<(u32, f64)>) -> Option<f64> {
         self.target
-            .ray_where(p, v, max, true, |t| self.eligible(p, v, t))
+            .ray_where_with_stack(p, v, max, true, stack, |t| self.eligible(p, v, t))
             .map(|hit| hit.distance)
     }
 
     /// The diameter of the medial ball at `p` along the unit `u`, shrunk
     /// from half the inward ray's reading `ray`, or from half the thickest
     /// wall where the ray met nothing within it.
-    fn sphere(&self, p: Point, u: Vector, ray: Option<f64>) -> Option<f64> {
+    fn sphere(
+        &self,
+        p: Point,
+        u: Vector,
+        ray: Option<f64>,
+        stack: &mut Vec<(u32, f64)>,
+    ) -> Option<f64> {
         let mut radius = match ray {
             Some(length) => length / 2.0,
             None if self.options.max.is_finite() => self.options.max / 2.0,
             None => return None,
         };
-        // Every ball smaller than this one nests in it, so a triangle
-        // outside it is outside them all: the least touching radius over
-        // the triangles it holds is the medial ball's.
+        // Keep the initial closed ball for membership: rounding a new
+        // centre and measuring to it need not agree with the contact
+        // radius. Even an equal contact bounds a ray that missed.
         let mut bounded = ray.is_some();
-        let start = radius;
-        for t in self.target.within_ball(p + u * start, start) {
-            if !self.eligible(p, u, t) {
-                continue;
-            }
-            bounded = true;
-            if let Some(r) = touch(p, u, self.target.triangle(t)?)
-                && r < radius
-            {
-                radius = r;
-            }
-        }
+        self.target
+            .visit_ball(p + u * radius, radius, stack, |t, corners| {
+                if self.eligible(p, u, t) {
+                    bounded = true;
+                    radius = shrink(p, u, corners, radius);
+                }
+            });
         bounded.then_some(2.0 * radius)
     }
 }
 
-/// The radius at which a ball tangent at `p` along the unit `u` first
-/// touches the triangle `t`, growing from nothing, or `None` where none
-/// does: the least of the radii through each point of it, found inside
-/// the face where the ball is tangent to its plane, on an edge where it is
-/// tangent to the edge's line, or at a corner.
-fn touch(p: Point, u: Vector, t: [Point; 3]) -> Option<f64> {
-    let mut least: Option<f64> = None;
-    let mut offer = |r: f64| {
-        if r.is_finite() && least.is_none_or(|held| r < held) {
-            least = Some(r);
-        }
-    };
-    for &x in &t {
-        if let Some(r) = through(p, u, x) {
-            offer(r);
-        }
-    }
+/// Only a strictly smaller contact changes the diameter. The face's plane
+/// gives its only possible radius before the point-in-triangle test.
+fn shrink(p: Point, u: Vector, t: [Point; 3], mut radius: f64) -> f64 {
     for k in 0..3 {
         let (a, b) = (t[k], t[(k + 1) % 3]);
-        for s in edge_critical(p, u, a, b) {
-            if let Some(r) = through(p, u, a + (b - a) * s) {
-                offer(r);
+        let (f, e) = (a - p, b - a);
+        let (cc, alpha) = (f.dot(f), f.dot(u));
+        if alpha > 0.0 {
+            let r = cc / (2.0 * alpha);
+            if r < radius {
+                radius = r;
+            }
+        }
+        for s in edge_critical(f, e, u, cc, alpha) {
+            if let Some(r) = through(p, u, a + e * s)
+                && r < radius
+            {
+                radius = r;
             }
         }
     }
@@ -392,13 +398,12 @@ fn touch(p: Point, u: Vector, t: [Point; 3]) -> Option<f64> {
             let r = offset / lean;
             // The ball's centre is `r` short of the plane along `m`, so it
             // touches the plane at the centre moved `r` along `m`.
-            let x = p + u * r + m * r;
-            if inside(t, normal, x) {
-                offer(r);
+            if r < radius && inside(t, normal, p + u * r + m * r) {
+                return r;
             }
         }
     }
-    least
+    radius
 }
 
 /// The parameters in `(0, 1)` along the edge from `a` to `b` where the
@@ -406,10 +411,14 @@ fn touch(p: Point, u: Vector, t: [Point; 3]) -> Option<f64> {
 /// stationary: the roots of `Aβ s² + 2Aα s + (2Bα − Cβ)`, with `f = a − p`,
 /// `e = b − a`, `A = e·e`, `B = f·e`, `C = f·f`, `α = f·u` and `β = e·u`,
 /// the derivative's numerator.
-fn edge_critical(p: Point, u: Vector, a: Point, b: Point) -> impl Iterator<Item = f64> {
-    let (f, e) = (a - p, b - a);
-    let (aa, bb, cc) = (e.dot(e), f.dot(e), f.dot(f));
-    let (alpha, beta) = (f.dot(u), e.dot(u));
+fn edge_critical(
+    f: Vector,
+    e: Vector,
+    u: Vector,
+    cc: f64,
+    alpha: f64,
+) -> impl Iterator<Item = f64> {
+    let (aa, bb, beta) = (e.dot(e), f.dot(e), e.dot(u));
     let quadratic = aa * beta;
     let linear = 2.0 * aa * alpha;
     let constant = 2.0 * bb * alpha - cc * beta;
@@ -471,7 +480,7 @@ mod tests {
             ],
         ];
         for t in cases {
-            let found = touch(p, u, t).unwrap();
+            let found = shrink(p, u, t, f64::INFINITY);
             let mut least = f64::INFINITY;
             let n = 600;
             for i in 0..=n {
