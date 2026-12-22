@@ -1171,6 +1171,8 @@ pub(super) fn crossing_faces(
 /// planes alone, the plane whose image stands off, if it can be gathered
 /// again. A plane gathered down to single triangles holds its vertices
 /// exactly, and its images stand off nothing.
+/// Also return the edges whose stated tolerance changed: the gap search
+/// uses that tolerance to decide when to seek the nearest point.
 pub(super) fn spanned_faces(
     model: &mut Model,
     shape: &Shape,
@@ -1178,8 +1180,11 @@ pub(super) fn spanned_faces(
     built: &[Option<Shape>],
     regrouped: &Regrouped,
     tol: Tolerances,
-) -> OgeomResult<Vec<usize>> {
-    ogeom_algo::pcurve_gap::state_pcurve_gaps(model, shape, tol)?;
+) -> OgeomResult<(Vec<usize>, Vec<Shape>)> {
+    let edges = ogeom_topo::explore_unique(model, shape, ogeom_topo::ShapeType::Edge)?;
+    let stated = |model: &Model, edge: &Shape| model.node(edge).and_then(|n| n.data().tolerance());
+    let before: Vec<_> = edges.iter().map(|edge| stated(model, edge)).collect();
+    ogeom_algo::state_pcurve_gaps_of(model, &edges, tol)?;
     let curved = |g: usize| matches!(groups.carriers.get(g), Some(Carrier::Curved(_)));
     let of_surface: FastMap<ogeom_topo::SurfaceId, usize> = built
         .iter()
@@ -1190,11 +1195,11 @@ pub(super) fn spanned_faces(
         })
         .collect();
     let mut out = std::collections::BTreeSet::new();
-    for edge in ogeom_topo::explore_unique(model, shape, ogeom_topo::ShapeType::Edge)? {
-        let Some(length) = ogeom_algo::check::edge_spanned_past(model, &edge, tol)? else {
+    for edge in &edges {
+        let Some(length) = ogeom_algo::check::edge_spanned_past(model, edge, tol)? else {
             continue;
         };
-        let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+        let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
             continue;
         };
         let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
@@ -1267,7 +1272,12 @@ pub(super) fn spanned_faces(
             );
         }
     }
-    Ok(out.into_iter().collect())
+    let widened = edges
+        .into_iter()
+        .zip(before)
+        .filter_map(|(edge, was)| (stated(model, &edge) != was).then_some(edge))
+        .collect();
+    Ok((out.into_iter().collect(), widened))
 }
 
 /// Each built face is meshed on its own, its edges drawn alike for every
