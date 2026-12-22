@@ -340,6 +340,15 @@ impl Quadric {
     }
 }
 
+/// The two endpoint rings and the vertices opposite their edge. A successful
+/// link check also supplies the neighbourhood to refresh after collapse.
+#[derive(Default)]
+struct Link {
+    a: Vec<u32>,
+    b: Vec<u32>,
+    across: Vec<u32>,
+}
+
 /// The mesh mid-decimation.
 struct State {
     positions: Vec<Point>,
@@ -430,6 +439,7 @@ impl State {
     fn cheapest(&self, budget: f64) -> Option<(f64, u32, u32, Point)> {
         let mut best: Option<(f64, u32, u32, Point)> = None;
         let mut seen: FastSet<(u32, u32)> = FastSet::default();
+        let mut link = Link::default();
         for (i, triangle) in self.triangles.iter().enumerate() {
             if !self.live[i] {
                 continue;
@@ -459,7 +469,7 @@ impl State {
                 if best.is_some_and(|(current, ..)| cost >= current) {
                     continue;
                 }
-                if self.would_fold(a, b, at) || !self.keeps_manifold(a, b) {
+                if self.would_fold(a, b, at) || !self.keeps_manifold(a, b, &mut link) {
                     continue;
                 }
                 best = Some((cost, a, b, at));
@@ -508,30 +518,56 @@ impl State {
             .triangles
             .iter()
             .any(|&[a, b, c]| a == b || b == c || c == a);
-        let mut queue = self.queue(budget, check_on_push);
-        let mut fresh: FastSet<(u32, u32)> = FastSet::default();
+        let mut link = Link::default();
+        let mut eager = check_on_push.then(Link::default);
+        let mut edges = Vec::new();
+        let mut queue = BinaryHeap::new();
+        self.fill_queue(&mut queue, budget, eager.as_mut());
         while self.live_triangles() > floor {
             let Some(Reverse(taken)) = queue.pop() else {
                 break;
             };
-            let Some((now, at)) = self.candidate(taken.from, taken.to, budget, true) else {
+            let Some((_, index, slot)) = self
+                .incident(taken.from)
+                .filter(|&(w, ..)| w == taken.to)
+                .min()
+            else {
                 continue;
             };
-            if !now.same(&taken) {
+            let Some((now, at)) = self.candidate(index as usize, slot, budget, None) else {
+                continue;
+            };
+            if !now.same(&taken)
+                || self.would_fold(now.from, now.to, at)
+                || !self.keeps_manifold(now.from, now.to, &mut link)
+            {
                 continue;
             }
-            let mut near = self.ring(now.from);
-            near.extend(self.ring(now.to));
+            // Each surviving triangle at `to` was incident to one of the
+            // endpoints, so their pre-collapse rings cover the new ring too.
+            let near = &mut link.a;
+            near.extend_from_slice(&link.b);
             self.collapse(now.from, now.to, at);
-            near.extend(self.ring(now.to));
+            // A self-edge need not have its endpoint in either ring.
             near.push(now.to);
             near.sort_unstable();
             near.dedup();
-            fresh.clear();
-            for &v in &near {
-                for w in self.ring(v) {
-                    if fresh.insert((v.min(w), v.max(w)))
-                        && let Some((again, _)) = self.candidate(v, w, budget, check_on_push)
+            for (i, &v) in near.iter().enumerate() {
+                if self.pinned[v as usize] {
+                    continue;
+                }
+                // Visit neighbours in vertex order, keeping the earliest
+                // live slot even when the incident triangles are unordered.
+                edges.clear();
+                edges.extend(self.incident(v));
+                edges.sort_unstable();
+                edges.dedup_by_key(|e| e.0);
+                for &(w, index, slot) in &edges {
+                    if w == v || (w < v && near[..i].binary_search(&w).is_ok()) {
+                        continue;
+                    }
+                    if let Some((again, _)) =
+                        self.candidate(index as usize, slot, budget, eager.as_mut())
                     {
                         queue.push(Reverse(again));
                     }
@@ -542,15 +578,22 @@ impl State {
             // Each live triangle holds three edge sides and each live edge
             // two: past three entries a triangle, at least half are stale.
             if queue.len() > 3 * self.live_triangles() {
-                queue = self.queue(budget, check_on_push);
+                self.fill_queue(&mut queue, budget, eager.as_mut());
             }
         }
         (worst, collapsed)
     }
 
-    fn queue(&self, budget: f64, check_on_push: bool) -> BinaryHeap<Reverse<Candidate>> {
-        let mut queue = BinaryHeap::new();
+    fn fill_queue(
+        &self,
+        queue: &mut BinaryHeap<Reverse<Candidate>>,
+        budget: f64,
+        mut check: Option<&mut Link>,
+    ) {
+        queue.clear();
         let mut seen: FastSet<(u32, u32)> = FastSet::default();
+        // On a closed mesh each edge accounts for two triangle sides.
+        seen.reserve(self.remaining + self.remaining / 2);
         for (i, triangle) in self.triangles.iter().enumerate() {
             if !self.live[i] {
                 continue;
@@ -558,38 +601,49 @@ impl State {
             for k in 0..3 {
                 let (a, b) = (triangle[k], triangle[(k + 1) % 3]);
                 if seen.insert((a.min(b), a.max(b)))
-                    && let Some((c, _)) = self.candidate(a, b, budget, check_on_push)
+                    && let Some((c, _)) = self.candidate(i, k, budget, check.as_deref_mut())
                 {
                     queue.push(Reverse(c));
                 }
             }
         }
-        queue
     }
 
-    /// The first live occurrence of an unpinned edge within budget, with
-    /// its midpoint. Every entry taken for collapse requires both checks.
-    fn candidate(&self, a: u32, b: u32, budget: f64, check: bool) -> Option<(Candidate, Point)> {
-        if self.pinned[a as usize] || self.pinned[b as usize] {
+    /// Each live edge at `v` as (neighbour, triangle, slot), including
+    /// repeated occurrences and self-edges.
+    fn incident(&self, v: u32) -> impl Iterator<Item = (u32, u32, usize)> + '_ {
+        let live = self.around[v as usize]
+            .iter()
+            .filter(|&&index| self.live[index as usize]);
+        live.flat_map(move |&index| {
+            let t = self.triangles[index as usize];
+            (0..3).filter_map(move |k| {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if a == v {
+                    Some((b, index, k))
+                } else if b == v {
+                    Some((a, index, k))
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// The caller supplies the first live slot, which fixes both the
+    /// direction of the collapse and its place among ties.
+    fn candidate(
+        &self,
+        index: usize,
+        slot: usize,
+        budget: f64,
+        check: Option<&mut Link>,
+    ) -> Option<(Candidate, Point)> {
+        let t = self.triangles[index];
+        let (from, to) = (t[slot], t[(slot + 1) % 3]);
+        if self.pinned[from as usize] || self.pinned[to as usize] {
             return None;
         }
-        let mut first: Option<(u64, u32, u32)> = None;
-        for &index in &self.around[a as usize] {
-            if !self.live[index as usize] {
-                continue;
-            }
-            let t = self.triangles[index as usize];
-            for k in 0..3 {
-                let (x, y) = (t[k], t[(k + 1) % 3]);
-                if (x == a && y == b) || (x == b && y == a) {
-                    let place = 3 * u64::from(index) + k as u64;
-                    if first.is_none_or(|f| place < f.0) {
-                        first = Some((place, x, y));
-                    }
-                }
-            }
-        }
-        let (place, from, to) = first?;
         let at = Point::from_vector(
             (self.positions[from as usize].to_vector() + self.positions[to as usize].to_vector())
                 * 0.5,
@@ -598,14 +652,16 @@ impl State {
         merged.add(&self.quadrics[to as usize]);
         let cost = merged.at(at).max(0.0);
         if cost > budget
-            || (check && (self.would_fold(from, to, at) || !self.keeps_manifold(from, to)))
+            || check.is_some_and(|link| {
+                self.would_fold(from, to, at) || !self.keeps_manifold(from, to, link)
+            })
         {
             return None;
         }
         Some((
             Candidate {
                 cost,
-                place,
+                place: 3 * index as u64 + slot as u64,
                 from,
                 to,
             },
@@ -649,8 +705,9 @@ impl State {
     /// A third neighbour in common joins two edges into one with four
     /// faces; two faces on the same three vertices, as when a tetrahedron
     /// collapses, close over each other. Neither is a coarser surface.
-    fn keeps_manifold(&self, a: u32, b: u32) -> bool {
-        let mut across = Vec::new();
+    fn keeps_manifold(&self, a: u32, b: u32, link: &mut Link) -> bool {
+        let across = &mut link.across;
+        across.clear();
         for &index in &self.around[a as usize] {
             let t = self.triangles[index as usize];
             if self.live[index as usize] && t.contains(&b) {
@@ -659,8 +716,9 @@ impl State {
         }
         across.sort_unstable();
         across.dedup();
-        let (ring_a, ring_b) = (self.ring(a), self.ring(b));
-        let common = ring_a.iter().filter(|w| ring_b.binary_search(w).is_ok());
+        self.ring(a, &mut link.a);
+        self.ring(b, &mut link.b);
+        let common = link.a.iter().filter(|w| link.b.binary_search(w).is_ok());
         if !common.copied().eq(across.iter().copied()) {
             return false;
         }
@@ -829,8 +887,8 @@ impl State {
     }
 
     /// The vertices sharing a live triangle with `v`, in ascending order.
-    fn ring(&self, v: u32) -> Vec<u32> {
-        let mut out = Vec::new();
+    fn ring(&self, v: u32, out: &mut Vec<u32>) {
+        out.clear();
         for &index in &self.around[v as usize] {
             if self.live[index as usize] {
                 out.extend(self.triangles[index as usize].iter().filter(|&&w| w != v));
@@ -838,7 +896,6 @@ impl State {
         }
         out.sort_unstable();
         out.dedup();
-        out
     }
 }
 
@@ -968,6 +1025,29 @@ mod tests {
             );
             assert!(done.mesh.volume() > 0.0);
         }
+    }
+
+    #[test]
+    fn a_regular_octahedron_loses_the_first_edge_but_not_the_last_tetrahedron() {
+        let mut mesh = Triangulation::new();
+        mesh.positions = vec![
+            Point::new(0.0, 0.0, 1.0),
+            Point::new(0.0, 0.0, -1.0),
+            Point::new(1.0, 0.0, 0.0),
+            Point::new(0.0, 1.0, 0.0),
+            Point::new(-1.0, 0.0, 0.0),
+            Point::new(0.0, -1.0, 0.0),
+        ];
+        for (a, b) in [(2, 3), (3, 4), (4, 5), (5, 2)] {
+            mesh.triangles.extend([[0, a, b], [1, b, a]]);
+        }
+        let done = simplify(&mesh, Target::Triangles(1), T).unwrap();
+        // All edges tie. After two collapses, any further one would leave
+        // two coincident faces instead of a closed volume.
+        assert_eq!(done.result_vertex[0], done.result_vertex[2]);
+        assert_eq!(done.collapsed, 2);
+        assert!(!done.target_met);
+        assert!(done.mesh.is_closed() && done.mesh.volume() > 0.0);
     }
 
     #[test]

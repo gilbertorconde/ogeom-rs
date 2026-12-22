@@ -544,7 +544,7 @@ fn weigh(
     (lo, hi): (u32, u32),
 ) -> Option<Weighed> {
     let (_, at) = state.mean_cost(lo, hi);
-    if state.would_fold(hi, lo, at) || !state.keeps_manifold(lo, hi) {
+    if state.would_fold(hi, lo, at) || !state.keeps_manifold(lo, hi, &mut super::Link::default()) {
         return None;
     }
     let collapse = Collapse::of(state, hi, lo, at);
@@ -603,6 +603,7 @@ pub(super) fn decimate(
     let mut claimed = vec![0_u32; state.positions.len()];
     let mut batch_number = 0_u32;
     let mut collapsed = 0;
+    let mut ring = Vec::new();
     while state.remaining > floor {
         batch_number += 1;
         let mut batch: Vec<(u32, u32)> = Vec::new();
@@ -688,7 +689,7 @@ pub(super) fn decimate(
             for w in std::mem::take(&mut parked[lo as usize]) {
                 refused.remove(&(lo.min(w), lo.max(w)));
             }
-            let ring = state.ring(lo);
+            state.ring(lo, &mut ring);
             for &w in &ring {
                 if state.free(lo, w) {
                     queue.push(queued(state, (lo.min(w), lo.max(w)), &stamps));
