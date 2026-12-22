@@ -296,7 +296,7 @@ with a code of its own colour reads as unnamed.
 each local header and directory record. It refuses counts, sizes and offsets
 requiring ZIP64. The reader accepts classic ZIP and ZIP64, including streamed
 entries, but not encrypted entries or archives spanning several disks.
-- **io.dxf**: DXF drawings, both directions: lines, arcs, circles, ellipses, bulged polylines, splines and text, with units and layers · `covered`
+- **io.dxf**: Planar DXF drawings: lines, arcs, circles, ellipses, bulged polylines, nonperiodic rational splines, fit splines without end tangents, and text, with units, layers and per-curve linetypes. R2000 output links layouts and plot styles. ARC and TEXT angles round through degrees. · `covered`
 - **io.iges**: IGES, both directions: solids as manifold B-rep, sheets as trimmed surfaces, surface files sewn, units converted · `partial`
   - *restriction:* The core entity set reads and writes, and eight round-trip cases hold it to measured volumes: planes, a periodic
 cylinder wall with its seam, a doubly periodic torus, a seam-only sphere, a
@@ -475,4 +475,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 7e3a3358876ce29c -->
+<!-- ledger-checksum: f74b329d9bcd7643 -->

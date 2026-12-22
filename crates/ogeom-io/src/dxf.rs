@@ -4,8 +4,9 @@
 //! arcs, circles, ellipses, splines, bulged polylines and text, with the
 //! units and which layers are dashed), or as polylines ([`read_dxf`]).
 //!
-//! Writing takes the same entities ([`write_dxf_entities`]: R2000, with the
-//! unit and named layers), or bare polylines ([`write_dxf`]). The polyline
+//! [`DxfEntities::to_dxf`] writes a typed drawing directly. For explicit
+//! layer declarations and interleaved labels use [`write_dxf_entities`].
+//! Both write R2000. [`write_dxf`] takes bare polylines. The polyline
 //! writer is R12 ASCII, the most widely readable dialect: a TABLES section
 //! declaring the two linetypes and two layers a technical drawing needs,
 //! then one `POLYLINE` per curve. Visible curves go on the `VISIBLE` layer
@@ -387,22 +388,102 @@ impl Record<'_> {
             .collect()
     }
 
-    /// Points given as repeated `x`/`y` pairs, in order.
-    fn points(&self, x: i32, y: i32) -> Vec<Point2> {
-        let mut out: Vec<Point2> = Vec::new();
-        for (code, value) in &self.pairs {
-            let Ok(v) = value.parse::<f64>() else {
-                continue;
-            };
-            if *code == x {
-                out.push(Point2::new(v, 0.0));
-            } else if *code == y
-                && let Some(last) = out.last_mut()
+    // A spline may carry both sets. Only the defining points constrain
+    // its elevation, and only fit interpolation uses the tangent vectors.
+    fn spline_points(&self, x: i32) -> ogeom_core::OgeomResult<Vec<Point2>> {
+        let mut points = Vec::new();
+        // Each point's own height, zero when it has none.
+        let mut heights: Vec<Option<f64>> = Vec::new();
+        for &(code, value) in &self.pairs {
+            if code == x {
+                points.push(Point2::new(plane_number(self.kind, code, value)?, 0.0));
+                heights.push(None);
+            } else if code == x + 10
+                && let Some(last) = points.last_mut()
             {
-                last.y = v;
+                last.y = plane_number(self.kind, code, value)?;
+            } else if matches!(code, 30 | 31) {
+                let z = plane_number(self.kind, code, value)?;
+                if code == x + 20 {
+                    let Some(height @ None) = heights.last_mut() else {
+                        ogeom_core::ogeom_bail!(
+                            Construction,
+                            "SPLINE group {code} is not the height of one point"
+                        );
+                    };
+                    *height = Some(z);
+                }
+            } else if x == 11
+                && matches!(code, 32 | 33)
+                && plane_number(self.kind, code, value)? != 0.0
+            {
+                ogeom_core::ogeom_bail!(Construction, "SPLINE fit tangent is not parallel to XY");
             }
         }
-        out
+        let mut heights = heights.into_iter().map(|h| h.unwrap_or(0.0));
+        if let Some(first) = heights.next()
+            && heights.any(|h| h != first)
+        {
+            ogeom_core::ogeom_bail!(Construction, "SPLINE points are not parallel to XY");
+        }
+        Ok(points)
+    }
+}
+
+fn plane_number(kind: &str, code: i32, value: &str) -> ogeom_core::OgeomResult<f64> {
+    if let Ok(number) = value.parse::<f64>()
+        && number.is_finite()
+    {
+        return Ok(number);
+    }
+    ogeom_core::ogeom_bail!(Construction, "invalid {kind} group {code}: {value:?}")
+}
+
+// Missing Z coordinates are zero. Only a common elevation can be discarded
+// without changing lengths and angles in the drawing's plane.
+fn seen_from_below(record: &Record<'_>) -> ogeom_core::OgeomResult<bool> {
+    let kind = record.kind;
+    let mut normal = [0.0, 0.0, 1.0];
+    let mut z = [0.0, 0.0];
+    for &(code, value) in &record.pairs {
+        match code {
+            210 => normal[0] = plane_number(kind, code, value)?,
+            220 => normal[1] = plane_number(kind, code, value)?,
+            230 => normal[2] = plane_number(kind, code, value)?,
+            30 if kind != "SPLINE" => z[0] = plane_number(kind, code, value)?,
+            31 if kind != "SPLINE" => z[1] = plane_number(kind, code, value)?,
+            _ => {}
+        }
+    }
+    // LINE endpoints are in WCS. Extrusion only directs the thickness.
+    let planar = if kind == "LINE" {
+        z[0] == z[1]
+    } else {
+        // For a unit normal the transverse L1 norm bounds sin(tilt).
+        // A trillionth admits decimal roundoff at the poles while limiting
+        // out-of-plane displacement to one part per trillion of the span.
+        normal[2] != 0.0
+            && normal[0].abs() + normal[1].abs() <= 1e-12 * normal[2].abs()
+            // The major axis is relative to the centre, not a second point.
+            && (kind != "ELLIPSE" || z[1] == 0.0)
+    };
+    if !planar {
+        ogeom_core::ogeom_bail!(
+            Construction,
+            "a {kind} entity needs a finite plane parallel to XY"
+        );
+    }
+    Ok(kind != "LINE" && normal[2] < 0.0)
+}
+
+/// An angle in radians within [0, 2 pi). A tiny negative angle reduces to
+/// 2 pi in floating point; it is 0.
+fn turn(radians: f64) -> f64 {
+    let angle = radians.rem_euclid(core::f64::consts::TAU);
+    if angle >= core::f64::consts::TAU {
+        0.0
+    } else {
+        angle
     }
 }
 
@@ -418,8 +499,9 @@ fn dashed(linetype: &str) -> bool {
 /// Lines, arcs, circles, ellipses, splines, `POLYLINE` and `LWPOLYLINE`
 /// are read from the ENTITIES section, with a polyline's closed flag and
 /// bulges; a `POLYLINE` header's own point is its elevation, not a
-/// vertex. An entity whose extrusion is `(0, 0, -1)` is seen from below,
-/// and its planar coordinates are mirrored in x to the drawing's own view.
+/// vertex. A `LINE` has world coordinates regardless of extrusion.
+/// Planar object coordinates with extrusion `(0, 0, -1)` are mirrored in x,
+/// a mirrored arc's angles within [0, 2 pi).
 /// `TEXT` is read into [`DxfEntities::texts`]; seen from below, its point
 /// and baseline are mirrored like a curve's. Blocks, inserts, multiline
 /// text, dimensions and hatches are skipped.
@@ -427,8 +509,11 @@ fn dashed(linetype: &str) -> bool {
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
-/// file is not group-coded in pairs, or an entity's extrusion is neither
-/// up nor down, or an ellipse or spline is seen from below.
+/// file is not group-coded in pairs, a plane group is invalid, a curve
+/// is not parallel to XY, a polyline is a 3D or mesh type or a vertex has a
+/// nonzero elevation other than the polyline's, a spline by fit points has end tangents, or an
+/// ellipse or spline is seen from below. Periodic splines cannot be
+/// represented by the closed flag alone.
 pub fn read_dxf_entities(text: &str) -> ogeom_core::OgeomResult<DxfEntities> {
     // A DXF is a stream of (code, value) pairs, one per line each.
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
@@ -523,30 +608,20 @@ pub fn read_dxf_entities(text: &str) -> ogeom_core::OgeomResult<DxfEntities> {
     while k < records.len() {
         let record = &records[k];
         k += 1;
+        if !matches!(
+            record.kind,
+            "LINE" | "CIRCLE" | "ARC" | "TEXT" | "ELLIPSE" | "SPLINE" | "LWPOLYLINE" | "POLYLINE"
+        ) {
+            continue;
+        }
+        let from_below = seen_from_below(record)?;
         let layer = record.text(8).unwrap_or("0").to_string();
         let hidden = layer.eq_ignore_ascii_case("HIDDEN")
             || record.text(6).is_some_and(dashed)
             || layer_linetype
                 .get(&layer.to_ascii_uppercase())
                 .is_some_and(|l| dashed(l));
-        // The arbitrary axis: straight up reads as written, straight down
-        // mirrors x; anything tilted is not a drawing's plane.
-        let from_below = match record.real(230) {
-            None => false,
-            Some(z)
-                if (record.real(210).unwrap_or(0.0).abs()
-                    + record.real(220).unwrap_or(0.0).abs())
-                    <= 1e-12 =>
-            {
-                z < 0.0
-            }
-            Some(_) => ogeom_core::ogeom_bail!(
-                Construction,
-                "a {} entity is extruded along a tilted axis; only drawings in the XY plane \
-                 are read",
-                record.kind
-            ),
-        };
+
         let flip = |p: Point2| {
             if from_below {
                 Point2::new(-p.x, p.y)
@@ -559,10 +634,7 @@ pub fn read_dxf_entities(text: &str) -> ogeom_core::OgeomResult<DxfEntities> {
                 let (Some(a), Some(b)) = (record.point(10, 20), record.point(11, 21)) else {
                     continue;
                 };
-                DxfCurve::Line {
-                    start: flip(a),
-                    end: flip(b),
-                }
+                DxfCurve::Line { start: a, end: b }
             }
             "CIRCLE" => {
                 let (Some(centre), Some(radius)) = (record.point(10, 20), record.real(40)) else {
@@ -582,7 +654,10 @@ pub fn read_dxf_entities(text: &str) -> ogeom_core::OgeomResult<DxfEntities> {
                 // Mirrored, the counter-clockwise run from start to end
                 // becomes the one from the mirror of end to that of start.
                 let (start_angle, end_angle) = if from_below {
-                    (core::f64::consts::PI - end, core::f64::consts::PI - start)
+                    (
+                        turn(core::f64::consts::PI - end),
+                        turn(core::f64::consts::PI - start),
+                    )
                 } else {
                     (start, end)
                 };
@@ -634,12 +709,31 @@ pub fn read_dxf_entities(text: &str) -> ogeom_core::OgeomResult<DxfEntities> {
             }
             "SPLINE" => {
                 let flags = record.int(70).unwrap_or(0);
-                let control = record.points(10, 20);
+                if flags & 2 != 0 {
+                    ogeom_core::ogeom_bail!(
+                        Construction,
+                        "periodic SPLINE cannot be represented by closure alone"
+                    );
+                }
                 let weights = record.reals(41);
-                let (control_points, knots) = if control.is_empty() {
-                    (record.points(11, 21), Vec::new())
+                let (control_points, knots) = if record.text(10).is_none() {
+                    let points = record.spline_points(11)?;
+                    // End tangents change the interpolant, and the typed
+                    // curve has nowhere to keep them. A zero vector names no
+                    // direction.
+                    for &(code, value) in &record.pairs {
+                        if matches!(code, 12 | 22 | 13 | 23)
+                            && plane_number(record.kind, code, value)? != 0.0
+                        {
+                            ogeom_core::ogeom_bail!(
+                                Construction,
+                                "SPLINE fit end tangents (groups 12 and 13) are not read"
+                            );
+                        }
+                    }
+                    (points, Vec::new())
                 } else {
-                    (control, record.reals(40))
+                    (record.spline_points(10)?, record.reals(40))
                 };
                 DxfCurve::Spline {
                     degree: usize::try_from(record.int(71).unwrap_or(3)).unwrap_or(3),
@@ -674,12 +768,36 @@ pub fn read_dxf_entities(text: &str) -> ogeom_core::OgeomResult<DxfEntities> {
                 polyline(vertices, record.int(70).unwrap_or(0), from_below)
             }
             "POLYLINE" => {
-                // The header's own 10/20 is the elevation; the vertices
-                // follow as records of their own up to SEQEND.
+                let flags = record.int(70).unwrap_or(0);
+                if flags & (8 | 16 | 64) != 0 {
+                    ogeom_core::ogeom_bail!(
+                        Construction,
+                        "3D or mesh POLYLINE (flags {flags}) is not a planar polyline"
+                    );
+                }
+                // The header's own 30 is the elevation; the vertices
+                // follow as records of their own up to SEQEND. A 2D
+                // polyline's VERTEX 30 carries no meaning and is often 0, so
+                // only a nonzero one that differs is refused.
+                let elevation = match record.text(30) {
+                    Some(value) => plane_number("POLYLINE", 30, value)?,
+                    None => 0.0,
+                };
                 let mut vertices: Vec<(Point2, f64)> = Vec::new();
                 while k < records.len() && records[k].kind == "VERTEX" {
                     let v = &records[k];
                     k += 1;
+                    if let Some(value) = v.text(30)
+                        && let z = plane_number("VERTEX", 30, value)?
+                        && z != 0.0
+                        && z != elevation
+                    {
+                        ogeom_core::ogeom_bail!(
+                            Construction,
+                            "POLYLINE VERTEX elevation differs from the POLYLINE's \
+                             {elevation}, not parallel to XY"
+                        );
+                    }
                     // A spline frame's control point is not on the curve.
                     if v.int(70).unwrap_or(0) & 16 != 0 {
                         continue;
@@ -691,7 +809,7 @@ pub fn read_dxf_entities(text: &str) -> ogeom_core::OgeomResult<DxfEntities> {
                 if k < records.len() && records[k].kind == "SEQEND" {
                     k += 1;
                 }
-                polyline(vertices, record.int(70).unwrap_or(0), from_below)
+                polyline(vertices, flags, from_below)
             }
             _ => continue,
         };
