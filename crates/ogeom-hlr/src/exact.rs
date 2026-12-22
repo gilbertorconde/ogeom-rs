@@ -1052,21 +1052,38 @@ impl ogeom_intersect::walk::Condition for SilhouetteOn<'_> {
     }
 }
 
-/// How far a point stands from a polyline, segment by segment.
-fn on_polyline(line: &[Point], p: Point) -> f64 {
-    let mut best = f64::INFINITY;
-    for pair in line.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let d = b - a;
-        let len2 = d.dot(d);
-        let t = if len2 > 0.0 {
-            ((p - a).dot(d) / len2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        best = best.min(p.distance(a + d * t));
+/// Discard seeds within `band` of a fitted branch's walk. A seed can land
+/// between vertices hundreds of chords apart, so test whole segments.
+fn discard_covered(seeds: &mut Vec<([f64; 2], Point)>, line: &[Point], band: f64) {
+    // Amortize one box over 32 segments, sharing the end vertex between blocks.
+    const BLOCK: usize = 32;
+    for first in (0..line.len().saturating_sub(1)).step_by(BLOCK) {
+        if seeds.is_empty() {
+            break;
+        }
+        let block = &line[first..line.len().min(first + BLOCK + 1)];
+        // For t in [0, 1], a + d*t is monotone in each coordinate. Its
+        // rounded endpoint a + d can lie outside the box of a and b.
+        let mut bounds = ogeom_math::Aabb::EMPTY;
+        for pair in block.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            bounds = bounds.with_point(a).with_point(a + (b - a));
+        }
+        seeds.retain(|&(_, p)| {
+            bounds.distance_to(p) > band
+                || !block.windows(2).any(|pair| {
+                    let a = pair[0];
+                    let d = pair[1] - a;
+                    let len2 = d.dot(d);
+                    let t = if len2 > 0.0 {
+                        ((p - a).dot(d) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    p.distance(a + d * t) <= band
+                })
+        });
     }
-    best
 }
 
 /// The curve a walked silhouette is drawn as: within `chord` of the true
@@ -1255,7 +1272,7 @@ fn marched_silhouettes(
 
     // Seeds: a sign change between grid neighbours, bisected to the crossing
     // and then corrected onto the condition by the walker's own solve.
-    let mut seeds: Vec<[f64; 2]> = Vec::new();
+    let mut seeds = Vec::new();
     let steps = options.grid;
     #[expect(clippy::cast_precision_loss, reason = "a grid index")]
     let at = |i: usize, n: usize, lo: f64, hi: f64| lo + (hi - lo) * (i as f64) / (n as f64);
@@ -1294,32 +1311,20 @@ fn marched_silhouettes(
                     }
                 }
                 let mid = f64::midpoint(lo, hi);
-                seeds.push([u + (u2 - u) * mid, v + (v2 - v) * mid]);
+                let mut start = [u + (u2 - u) * mid, v + (v2 - v) * mid];
+                condition.clamp(&mut start);
+                if let Some(here) = condition.position(&start, tol) {
+                    seeds.push((start, here));
+                }
             }
         }
     }
 
     let mut out = Vec::new();
-    let mut walked_points: Vec<Vec<Point>> = Vec::new();
-    for seed in seeds {
-        let mut start = seed;
-        condition.clamp(&mut start);
-        // A seed already covered by a curve found earlier is the same branch
-        // met in another cell, not a new one.
-        let Some(here) = condition.position(&start, tol) else {
-            continue;
-        };
-        // Against the polyline, not its vertices: the walk's own step is
-        // hundreds of times the chord, so a seed landing between two points
-        // of a curve already found would otherwise be walked all over again.
-        // A torus seen down its axis has a seed in every grid column of both
-        // equators.
-        if walked_points
-            .iter()
-            .any(|line| on_polyline(line, here) <= options.chord * 32.0)
-        {
-            continue;
-        }
+    // Pop in grid order. Only a successful fit covers later seeds, so
+    // each walk can be discarded as soon as those seeds are removed.
+    seeds.reverse();
+    while let Some((start, _)) = seeds.pop() {
         let Ok(walked) = ogeom_intersect::walk::follow(&condition, &start, options, tol) else {
             continue;
         };
@@ -1331,7 +1336,7 @@ fn marched_silhouettes(
         let Some(curve) = fitted_silhouette(&condition, &walked, options.chord, tol) else {
             continue;
         };
-        walked_points.push(walked.points);
+        discard_covered(&mut seeds, &walked.points, options.chord * 32.0);
         out.push(Curve::BSpline(curve));
     }
     Ok(out)
@@ -1343,6 +1348,40 @@ mod tests {
     use super::*;
 
     const T: Tolerances = Tolerances::millimetres();
+
+    #[test]
+    fn a_walk_covers_seeds_up_to_the_band_on_both_sides_of_a_bend() {
+        let mut line: Vec<_> = (0..=34)
+            .map(|i| Point::new(f64::from(i), 0.0, 0.0))
+            .collect();
+        line.push(Point::new(34.0, 4.0, 0.0));
+        // Unit band: perpendicular feet on the straight run and the tail.
+        // The corner's box also contains a point farther from both legs.
+        let outside = Point::new(8.5, 1.0_f64.next_up(), 0.0);
+        let corner = Point::new(32.5, 2.0, 0.0);
+        let mut seeds = vec![
+            ([0.0; 2], Point::new(31.5, 0.0, 1.0)),
+            ([0.0; 2], outside),
+            ([0.0; 2], Point::new(32.5, -1.0, 0.0)),
+            ([0.0; 2], corner),
+            ([0.0; 2], Point::new(35.0, 2.0, 0.0)),
+        ];
+        discard_covered(&mut seeds, &line, 1.0);
+        assert_eq!(seeds, [([0.0; 2], outside), ([0.0; 2], corner)]);
+    }
+
+    #[test]
+    fn a_walks_box_includes_the_rounded_foot_at_its_end() {
+        // At 2^54 the subtraction 1 - 2^54 rounds to -2^54. The foot at
+        // t = 1 is zero, outside the vertex box by a whole unit.
+        let line = [
+            Point::new(2.0_f64.powi(54), 0.0, 0.0),
+            Point::new(1.0, 0.0, 0.0),
+        ];
+        let mut seeds = vec![([0.0; 2], Point::ORIGIN)];
+        discard_covered(&mut seeds, &line, 0.5);
+        assert!(seeds.is_empty());
+    }
 
     /// `n · d` at a chart position, with the unit normal the surface's own.
     fn turned(surface: &SurfaceGeometry, along: Vector, x: [f64; 2]) -> Option<f64> {
