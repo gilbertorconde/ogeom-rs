@@ -973,8 +973,14 @@ fn the_boxed_nearest_segment_is_the_one_every_segment_finds() {
         T,
     )
     .unwrap();
+    for samples in [64, 67] {
+        check_nearest_segments(frame, samples);
+    }
+}
+
+fn check_nearest_segments(frame: Frame, samples: usize) {
     let curve: Curve = CircleCurve::new(Circle::new(frame, 6.0, T).unwrap()).into();
-    let sampled = sample_3d(&curve, 64, T);
+    let sampled = sample_3d(&curve, samples, T);
     let segments = Segments::of(&sampled);
     let every = |p: Point| {
         let mut seed = (f64::INFINITY, 0.0);
@@ -1007,6 +1013,49 @@ fn the_boxed_nearest_segment_is_the_one_every_segment_finds() {
             );
         }
     }
+}
+
+#[test]
+fn the_rounded_rejection_boundary_is_inclusive() {
+    // The absolute allowance at zero puts a zero-distance tie strictly
+    // inside the limit. At unit scale this bound lands exactly on it.
+    let samples = Sampled {
+        points: vec![Point::new(1.0, 0.0, 0.0); 2],
+        parameters: vec![0.0, 1.0],
+    };
+    let segments = Segments::of(&samples);
+    let boundary = 1.0 - 64.0 * f64::EPSILON;
+    for (bound, expected) in [
+        (boundary, Some(1)),
+        (boundary.next_down(), None),
+        (f64::NAN, Some(1)),
+        (f64::INFINITY, Some(1)),
+        (f64::NEG_INFINITY, Some(1)),
+    ] {
+        let mut visited = None;
+        segments.scan(Point::ORIGIN, bound, |j| {
+            visited = Some(j);
+            None
+        });
+        assert_eq!(visited, expected, "bound {bound}");
+    }
+}
+
+#[test]
+fn a_box_must_not_discard_a_segment_with_unknown_extent() {
+    // A min/max fold can borrow the finite endpoint's x for both ends
+    // even though the other endpoint has no known x coordinate.
+    let unknown = Point::new(f64::NAN, 0.0, 0.0);
+    let samples = Sampled {
+        points: vec![unknown, unknown, Point::new(100.0, 0.0, 0.0)],
+        parameters: vec![0.0, 1.0, 2.0],
+    };
+    let mut visited = Vec::new();
+    Segments::of(&samples).scan(Point::ORIGIN, 0.0, |j| {
+        visited.push(j);
+        None
+    });
+    assert_eq!(visited, [1, 2]);
 }
 
 /// A bent curve passing a circle two tenths of a micron outside it, square
