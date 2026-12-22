@@ -815,7 +815,22 @@ pub(crate) fn build_sub_edge(
                     onto[k] = Some(chart_foot(&face.surface, *target, end, tol)?);
                     continue;
                 }
+                // A section ending on a bounded edge of the chart (a cone's
+                // rim) can have its end's image, fitted through samples, a
+                // hair past that edge, off the face's domain. Within the
+                // piece's slop it ends on the edge instead, unless the node
+                // does better; a node too near to move to leaves it there.
+                let (lifted, held) = match face.surface.point_at(end.x, end.y, tol) {
+                    Ok(lifted) => (lifted, None),
+                    Err(refused) => {
+                        let Some(held) = held_in_domain(&face.surface, end, loose, tol)? else {
+                            return Err(refused);
+                        };
+                        (face.surface.point_at(held.x, held.y, tol)?, Some(held))
+                    }
+                };
                 let Some(node) = nodes.map(|n| n[k]) else {
+                    onto[k] = held;
                     continue;
                 };
                 let node = period_shifts(&face.surface, tol)
@@ -828,22 +843,9 @@ pub(crate) fn build_sub_edge(
                 if node.distance(end) <= param_snap(&face.surface, tol)
                     || on_collapsed_row(&face.surface, node, radius, tol)
                 {
+                    onto[k] = held;
                     continue;
                 }
-                // A section ending on a bounded edge of the chart (a cone's
-                // rim) can have its end's image, fitted through samples, a
-                // hair past that edge, off the face's domain. Within the
-                // piece's slop it ends on the edge instead, unless the node
-                // does better.
-                let (lifted, held) = match face.surface.point_at(end.x, end.y, tol) {
-                    Ok(lifted) => (lifted, None),
-                    Err(refused) => {
-                        let Some(held) = held_in_domain(&face.surface, end, loose, tol)? else {
-                            return Err(refused);
-                        };
-                        (face.surface.point_at(held.x, held.y, tol)?, Some(held))
-                    }
-                };
                 onto[k] = if face.surface.point_at(node.x, node.y, tol)?.distance(at)
                     < lifted.distance(at)
                 {
