@@ -338,6 +338,7 @@ fn contact_between_3d(
 /// nearer, and is passed over without changing what the scan finds.
 pub(super) struct Segments {
     boxes: Vec<(Point, Point)>,
+    blocks: smallvec::SmallVec<[ogeom_math::Aabb; 16]>,
     /// The largest coordinate among the samples.
     size: f64,
     /// The segment last found nearest, which the next scan starts from.
@@ -345,8 +346,12 @@ pub(super) struct Segments {
 }
 
 impl Segments {
+    // Eight segments per box keeps the default 128-segment scan to
+    // sixteen coarse tests and a short run around the nearest segment.
+    const BLOCK: usize = 8;
+
     pub(super) fn of(s: &Sampled<Point>) -> Self {
-        let boxes = s
+        let boxes: Vec<_> = s
             .points
             .windows(2)
             .map(|w| {
@@ -356,32 +361,79 @@ impl Segments {
                 )
             })
             .collect();
+        let mut blocks = smallvec::SmallVec::new();
+        // A non-finite sample need not lie in the box of its neighbours.
+        if s.points.iter().all(|p| p.is_finite()) {
+            for start in (0..boxes.len()).step_by(Self::BLOCK) {
+                let end = (start + Self::BLOCK).min(boxes.len());
+                blocks.push(ogeom_math::Aabb::of_points(&s.points[start..=end]));
+            }
+        }
         let size = s.points.iter().fold(0.0_f64, |m, p| {
             m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
         });
         Self {
             boxes,
+            blocks,
             size,
             last: core::cell::Cell::new(0),
         }
     }
 
-    /// Whether the box of the segment ending at sample `j` stands further
-    /// from `p` than `nearest` by more than rounding. A segment's distance
-    /// is formed from its ends and `p` in a few dozen rounded operations,
-    /// each off by at most half an ulp of the largest coordinate, and the
-    /// box's distance in a few more; no segment so boxed measures nearer.
-    pub(super) fn beyond(&self, j: usize, p: Point, nearest: f64) -> bool {
+    /// Visit possible nearest segments in sample order, so ties go to the
+    /// first. A block encloses each segment box, so each component of its
+    /// distance is no larger. The rejection limit can only decrease.
+    /// The visitor returns a distance only on a new best.
+    pub(super) fn scan(
+        &self,
+        p: Point,
+        mut bound: f64,
+        mut visit: impl FnMut(usize) -> Option<f64>,
+    ) {
+        // A non-finite sample leaves the blocks empty. Even a leaf box
+        // can lose a NaN coordinate when taking the min and max.
+        if self.blocks.is_empty() || !p.is_finite() {
+            for j in 1..=self.boxes.len() {
+                let _ = visit(j);
+            }
+            return;
+        }
+        if !bound.is_finite() {
+            bound = f64::INFINITY;
+        }
+        // The clamped chord fraction lies in [0, 1]. Allow 64 epsilons
+        // at coordinate scale for reconstructing its point, subtracting
+        // the query and rounding both three-component norms.
         const ROUNDING: f64 = 64.0 * f64::EPSILON;
-        let (lo, hi) = self.boxes[j - 1];
-        let out = |x: f64, l: f64, h: f64| (l - x).max(x - h).max(0.0);
-        let off = ogeom_math::Vector::new(
-            out(p.x, lo.x, hi.x),
-            out(p.y, lo.y, hi.y),
-            out(p.z, lo.z, hi.z),
-        );
         let size = self.size.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
-        off.magnitude() > ROUNDING.mul_add(size, nearest)
+        // Each norm accumulates three squared components. With subnormal
+        // squares, even one unit of absolute error per component can move
+        // a norm by sqrt(3 * min_subnormal). Four covers both norms.
+        let padding = (ROUNDING * size).max(4.0 * f64::from_bits(1).sqrt());
+        let mut limit = bound + padding;
+        // An overflowing squared norm cannot rule out a finite segment gap.
+        let beyond = |d: f64, limit: f64| d.is_finite() && d > limit;
+        let out = |x: f64, l: f64, h: f64| (l - x).max(x - h).max(0.0);
+        let blocks = self.blocks.iter().zip(self.boxes.chunks(Self::BLOCK));
+        for (block, (bbox, boxes)) in blocks.enumerate() {
+            if beyond(bbox.distance_to(p), limit) {
+                continue;
+            }
+            for (offset, &(lo, hi)) in boxes.iter().enumerate() {
+                let off = ogeom_math::Vector::new(
+                    out(p.x, lo.x, hi.x),
+                    out(p.y, lo.y, hi.y),
+                    out(p.z, lo.z, hi.z),
+                );
+                if beyond(off.magnitude(), limit) {
+                    continue;
+                }
+                if let Some(gap) = visit(block * Self::BLOCK + offset + 1) {
+                    bound = bound.min(gap);
+                    limit = bound + padding;
+                }
+            }
+        }
     }
 }
 
@@ -398,26 +450,25 @@ pub(super) fn foot_via_samples(
     // The segment nearest the last point asked about bounds the nearest
     // to this one, which the scan then finds in the same order as ever.
     let hint = segments.last.get();
-    let mut bound = if hint >= 1 && hint < sb.points.len() {
+    let bound = if hint >= 1 && hint < sb.points.len() {
         approach(hint).2
     } else {
         f64::INFINITY
     };
     let mut seed = (f64::INFINITY, 0.0);
-    for j in 1..sb.points.len() {
-        if segments.beyond(j, p, bound) {
-            continue;
-        }
+    segments.scan(p, bound, |j| {
         let (_, tb, gap) = approach(j);
         if gap < seed.0 {
             seed = (
                 gap,
                 sb.parameters[j - 1] + (sb.parameters[j] - sb.parameters[j - 1]) * tb,
             );
-            bound = bound.min(gap);
             segments.last.set(j);
+            Some(gap)
+        } else {
+            None
         }
-    }
+    });
     if cfg!(debug_assertions) {
         let mut every = (f64::INFINITY, 0.0);
         for j in 1..sb.points.len() {
@@ -766,3 +817,6 @@ fn stationary_3d(
         convergence == solve::Convergence::Residual,
     ))
 }
+
+#[cfg(test)]
+mod tests;

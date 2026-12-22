@@ -52,11 +52,7 @@ pub(super) fn distance_to_curve_3d(
     p: Point,
     tol: Tolerances,
 ) -> f64 {
-    let mut best = (0_usize, f64::INFINITY);
-    for i in 1..sb.points.len() {
-        if segments.beyond(i, p, best.1) {
-            continue;
-        }
+    let distance = |i: usize| {
         let (q0, q1) = (sb.points[i - 1], sb.points[i]);
         let d = q1 - q0;
         let len2 = d.dot(d);
@@ -65,10 +61,30 @@ pub(super) fn distance_to_curve_3d(
         } else {
             ((p - q0).dot(d) / len2).clamp(0.0, 1.0)
         };
-        let dist = p.distance(q0 + d * f);
+        p.distance(q0 + d * f)
+    };
+    let mut best = (0_usize, f64::INFINITY);
+    segments.scan(p, best.1, |i| {
+        let dist = distance(i);
         if dist < best.1 {
             best = (i, dist);
+            Some(dist)
+        } else {
+            None
         }
+    });
+    if cfg!(debug_assertions) {
+        let mut every = (0, f64::INFINITY);
+        for i in 1..sb.points.len() {
+            let dist = distance(i);
+            if dist < every.1 {
+                every = (i, dist);
+            }
+        }
+        assert!(
+            every.0 == best.0 && every.1.to_bits() == best.1.to_bits(),
+            "boxed scan found {best:?}, every segment {every:?}"
+        );
     }
     if best.0 == 0 {
         return best.1;
