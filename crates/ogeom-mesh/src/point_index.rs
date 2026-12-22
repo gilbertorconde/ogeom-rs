@@ -115,7 +115,11 @@ impl PointIndex {
     /// order.
     #[must_use]
     pub fn nearest_many(&self, points: &[Point], max: f64) -> Vec<Option<Neighbour>> {
-        crate::bvh::batched(points, |&p| p, |&p, stack| self.nearest_with(p, max, stack))
+        crate::bvh::batched(
+            points,
+            |i| points[i],
+            |p, stack| self.nearest_with(p, max, stack),
+        )
     }
 
     fn nearest_with(&self, p: Point, max: f64, stack: &mut Vec<(u32, f64)>) -> Option<Neighbour> {
