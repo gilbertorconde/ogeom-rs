@@ -3943,6 +3943,26 @@ tests = [
 ]
 
 [[capability]]
+id = "io.3mf-package"
+title = "3MF packages written with deterministic DEFLATE compression and read with stored or deflated entries"
+crate = "ogeom-io"
+verdict = "partial"
+restriction = """The writer emits classic ZIP with CRC-32 and both sizes in
+each local header and directory record. It refuses counts, sizes and offsets
+requiring ZIP64. The reader accepts classic ZIP and ZIP64, including streamed
+entries, but not encrypted entries or archives spanning several disks."""
+symbols = [
+    "ogeom_io::write_3mf", "ogeom_io::write_3mf_with_metadata", "ogeom_io::read_3mf",
+]
+tests = [
+    "crates/ogeom-io/src/threemf.rs::uncoloured_objects_write_deterministic_deflated_parts",
+    "crates/ogeom-io/src/threemf.rs::deflated_entries_cover_empty_noise_runs_and_full_window_copies",
+    "crates/ogeom-io/src/threemf.rs::an_entry_count_requiring_zip64_is_refused",
+    "crates/ogeom-io/src/threemf.rs::a_package_read_is_held_to_its_limits",
+    "crates/ogeom/tests/corpus_suites/exchange.rs::a_deflated_3mf_package_reads",
+]
+
+[[capability]]
 id = "io.3mf-colours-and-roles"
 title = "3MF colours from colour groups, base materials, composites, multi-properties and textures, and the roles of objects and volumes; colours, roles and volumes written"
 crate = "ogeom-io"
