@@ -1103,6 +1103,58 @@ fn a_cone_s_charts_trimmed_at_infinity_keep_the_edge_s_stretch_of_them() {
 }
 
 #[test]
+fn a_cone_s_chart_is_held_over_an_edge_s_range_however_narrow() {
+    // A chart line on a cone is held to the window its edge runs, widened
+    // to the one a bare line is read over. Beneath a trim from two million
+    // on, an edge running the first two floats of it, less than the
+    // parametric confusion, leaves that much of the trim within the
+    // window: the chart is held over it all the same, as it is read on a
+    // plane, where nothing is held.
+    let cone = "3 0 0 0 0 0 1 1 0 0 0 1 0 10 0.78539816339744828";
+    let plane = "1 0 0 0 0 0 1 1 0 0 0 1 0";
+    let (start, end) = (2_000_000.0_f64, 2_000_000.0_f64.next_up().next_up());
+    assert!(end - start < T.parametric());
+    let narrow = |surface: &str| {
+        let band = cone_band(surface);
+        let text = band
+            .replacen("\n1 0 0 0 1\n", "\n8 2000000 3000000\n1 0 0 0 1\n", 1)
+            .replacen(
+                "1 4 0 0 2\n2 4 1 0 0 2",
+                &format!("1 4 0 {start:?} {end:?}\n2 4 1 0 {start:?} {end:?}"),
+                1,
+            );
+        assert_ne!(text, band);
+        text
+    };
+    ogeom_io::brep::read(&narrow(plane), T).unwrap();
+    let (model, face) = ogeom_io::brep::read(&narrow(cone), T).unwrap();
+    // The chart held runs the edge's range up the ruling `u = 0`, at the
+    // height its length along the ruling stands at: times cos(pi / 4).
+    let mut held = 0;
+    for edge in explore_unique(&model, &face, ShapeType::Edge).unwrap() {
+        let data = model.node(&edge).unwrap().data().as_edge().unwrap();
+        for representation in &data.representations {
+            let ogeom_topo::EdgeRepr::PCurve { curve, range, .. } = representation else {
+                continue;
+            };
+            if *range != (start, end) {
+                continue;
+            }
+            let chart = model.geometry().pcurve(*curve).unwrap();
+            for t in [range.0, range.1] {
+                let uv = ogeom_geom::Curve2d::point_at(chart, t, T).unwrap();
+                let height = t * core::f64::consts::FRAC_1_SQRT_2;
+                // (A height of 1.4 million read off a segment's two ends
+                // in doubles: a few ulps of it, 2.3e-10 each.)
+                assert!(uv.x == 0.0 && (uv.y - height).abs() < 1e-9, "{uv:?}");
+            }
+            held += 1;
+        }
+    }
+    assert_eq!(held, 1);
+}
+
+#[test]
 fn a_chart_trimmed_at_infinity_on_a_left_handed_cylinder_stays_open() {
     // A left-handed seat turns the chart over and stretches nothing: a
     // chart line trimmed at the format's infinity is carried as it is, and
@@ -1283,7 +1335,9 @@ fn a_periodic_spline_reads_as_the_period_it_states() {
     .unwrap()
     .mass;
     let disc = core::f64::consts::PI * 100.0;
-    assert!((area - disc).abs() < 1e-2, "a disc of radius ten: {area}");
+    // (A boundary within the chord of 1e-4 asked cuts off the disc at most
+    // two thirds of that chord error times its circumference, 4.19e-3.)
+    assert!((area - disc).abs() < 5e-3, "a disc of radius ten: {area}");
 
     // Every point of the curve read is on the circle, the period's ends
     // and its middle on the poles the record puts there.
@@ -1790,6 +1844,13 @@ fn an_edge_crossing_a_periodic_spline_s_seam_is_refused_by_name() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("seam"), "{refused}");
+    // A range that is no number lies on no period.
+    for range in ["NaN 3", "1 NaN"] {
+        let refused = ogeom_io::brep::read(&periodic_disc(range), T)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("seam"), "{range}: {refused}");
+    }
     // An edge a rounding past the period's end, or before its start, still
     // lies on it.
     let past = T.parametric() / 2.0;
@@ -2013,17 +2074,31 @@ fn casteljau(poles: &[(Point, f64)], t: f64) -> Point {
 /// `first` the first knot's multiplicity: the ring's first pole is the one
 /// whose basis opens `degree + 1 - first` knots before the period, as the
 /// format numbers them (the circle above puts its first pole at zero).
+///
+/// The parameter is `u` past the period's start `lo`, or past its end `hi`
+/// where `from_end`, and every knot is taken as how far it stands from
+/// there, a sum of two lengths of one sign read off the record: beside a
+/// period far wider than a step between two knots, a knot laid as a number
+/// a period on would round onto its neighbour.
 fn periodic_de_boor(
     ring: &[(Point, f64)],
     (base, first): (&[f64], usize),
-    period: f64,
+    (lo, hi): (f64, f64),
     degree: usize,
-    u: f64,
+    (from_end, u): (bool, f64),
 ) -> Point {
     let n = i32::try_from(base.len()).unwrap();
     let reach = i32::try_from(degree + 1 - first).unwrap();
     let wrap = |i: i32| usize::try_from(i.rem_euclid(n)).unwrap();
-    let knot = |i: i32| base[wrap(i)] + period * f64::from(i.div_euclid(n));
+    let knot = |i: i32| {
+        let i = if from_end { i - n } else { i };
+        let (own, turns) = (base[wrap(i)], f64::from(i.div_euclid(n)));
+        if turns >= 0.0 {
+            (own - lo) + turns * (hi - lo)
+        } else {
+            -((hi - own) - (turns + 1.0) * (hi - lo))
+        }
+    };
     let pole = |i: i32| ring[wrap(i + reach)];
     // The span holding `u`: the last knot at or before it.
     let mut s = 0_i32;
@@ -2052,6 +2127,16 @@ fn periodic_de_boor(
     }
     let [x, y, z, w] = d[degree];
     Point::new(x / w, y / w, z / w)
+}
+
+/// `u` in the period `[lo, hi]` as [`periodic_de_boor`] takes it: past the
+/// end it is nearer.
+fn nearer_end(lo: f64, hi: f64, u: f64) -> (bool, f64) {
+    if u - lo <= hi - u {
+        (false, u - lo)
+    } else {
+        (true, u - hi)
+    }
 }
 
 /// The square of [`square`] under a placement of the uniform scale `k`,
@@ -2376,16 +2461,18 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
     let written = ogeom_io::brep::write(&model, &face, T).unwrap();
     assert!(written.contains("\n8 -2e100 2e100\n"), "{written}");
     ogeom_io::brep::read(&written, T).unwrap();
-    // Rows written at nine digits leave the scale further from one, and
-    // the placement still a rotation: the line reads.
+    // Rows written at nine digits leave the scale a part in ten to the
+    // tenth from one, past what a rounding of thirteen digits leaves: the
+    // placement is the scaling it states, and the line under it refused.
     let coarse = turned.replace("0.866025403784439", "0.866025404");
-    ogeom_io::brep::read(
+    let refused = ogeom_io::brep::read(
         &at(scaled_square(line, "2", false)).replace(turned, &coarse),
         T,
     )
-    .unwrap();
-    // A scale further from one than a rotation's rows may round it is a
-    // scaling, and the line under it refused.
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("placement 1 scales curve 1"), "{refused}");
+    // So is one under a scale further off still.
     let refused = ogeom_io::brep::read(&scaled_square(line, "1.00000004", false), T)
         .unwrap_err()
         .to_string();
@@ -2445,6 +2532,342 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
         "{:?}",
         edge_ends(&model, &face)
     );
+}
+
+#[test]
+fn a_placement_scales_past_one_boundary_and_under_it_not_at_all() {
+    // A placement's scale is judged once, against one boundary, a part in
+    // ten to the twelfth from one. Past it the placement scales, and a
+    // parameter that is a length is refused under it by name; within it
+    // the placement is read at no scale at all, and a length it carries
+    // keeps every digit.
+    let line = "1 0 0 0 1 0 0";
+    let open = "8 -2e+100 2e+100\n1 0 0 0 1 0 0";
+    let plane = "1 0 0 0 0 0 1 1 0 0 0 1 0";
+    let open_plane = format!("10 -2e+100 2e+100 -2e+100 2e+100\n{plane}");
+    let on = |text: String, surface: &str| {
+        let on = text.replace(
+            &format!("Surfaces 1\n{plane}\n"),
+            &format!("Surfaces 1\n{surface}\n"),
+        );
+        assert_ne!(on, text);
+        on
+    };
+    let chartless = |text: String| {
+        let bare = text.replace(" 1 1 0 10\n", " 1 0 0 10\n");
+        assert_ne!(bare, text);
+        bare
+    };
+    let refusal = |text: &str| ogeom_io::brep::read(text, T).unwrap_err().to_string();
+    // The placement table of `scaled_square` at a scale of 2, replaced by
+    // the `count` records of `table`, the placed curve or surface naming
+    // record `number` of them.
+    let placed_by = |text: String, table: &str, count: usize, number: usize| {
+        let by = text
+            .replace(
+                "Locations 1\n1\n2 0 0 0\n0 2 0 0\n0 0 2 0\n",
+                &format!("Locations {count}\n{table}"),
+            )
+            .replacen("\n1 1 1 0 10\n", &format!("\n1 1 {number} 0 10\n"), 1);
+        assert_ne!(by, text);
+        by
+    };
+    let uniform = |k: &str| format!("1\n{k} 0 0 0\n0 {k} 0 0\n0 0 {k} 0\n");
+
+    // A sixth of a turn about z with rows written at nine digits has a
+    // scale a part in ten to the tenth from one. It scales: a line under
+    // it, bare or left open, is refused, and so is a plane with a chart
+    // stated on it, or with a window left open.
+    let coarse = "1\n0.866025404 -0.5 0 0\n0.5 0.866025404 0 0\n0 0 1 0\n";
+    for curve in [line, open] {
+        let refused = refusal(&placed_by(scaled_square(curve, "2", false), coarse, 1, 1));
+        assert!(
+            refused.contains("placement 1 scales curve 1"),
+            "{curve}: {refused}"
+        );
+    }
+    let turned = |text: String| {
+        let by = text.replace("\n2 0 0 0\n0 2 0 0\n0 0 2 0\n", &coarse[1..]);
+        assert_ne!(by, text);
+        by
+    };
+    let refused = refusal(&turned(scaled_square(line, "2", true)));
+    assert!(
+        refused.contains("placement 1 scales surface 1, whose chart"),
+        "{refused}"
+    );
+    for text in [
+        on(turned(scaled_square(line, "2", true)), &open_plane),
+        on(
+            chartless(turned(scaled_square(line, "2", true))),
+            &open_plane,
+        ),
+    ] {
+        let refused = refusal(&text);
+        assert!(
+            refused.contains("placement 1 scales surface 1, which a trim leaves open"),
+            "{refused}"
+        );
+    }
+    // A circle's parameter is an angle: under the same rows it reads, at
+    // the scale they state, the cube root of their determinant.
+    let circle = "2 0 0 0 0 0 1 1 0 0 0 1 0 10";
+    let text = placed_by(scaled_square(circle, "2", false), coarse, 1, 1)
+        .replace("\n1 1 1 0 10\n", "\n1 1 1 0 1\n");
+    let (model, _) = ogeom_io::brep::read(&text, T).unwrap();
+    let k = 0.866_025_404_f64.mul_add(0.866_025_404, 0.25).cbrt();
+    assert!(k - 1.0 > 1e-10, "{k}");
+    // (A radius of ten times a scale, in doubles: a few ulps of ten,
+    // 1.8e-15 each.)
+    assert!(
+        model.geometry().curves().any(|(_, c)| matches!(
+            c,
+            ogeom_geom::Curve::Circle(c) if (c.circle().radius() - 10.0 * k).abs() < 1e-14
+        )),
+        "a circle of radius {}",
+        10.0 * k
+    );
+
+    // A scale half a part in a billion from one moves the far end of a
+    // line a million long by half a thousandth: refused, as any scaling.
+    for k in ["1.0000000005", "0.9999999995", "1.000000000002"] {
+        let text = scaled_square(line, k, false).replace("\n1 1 1 0 10\n", "\n1 1 1 0 1000000\n");
+        let refused = refusal(&text);
+        assert!(
+            refused.contains("placement 1 scales curve 1"),
+            "{k}: {refused}"
+        );
+    }
+    // Half a part in ten to the twelfth is within a rounding: the line is
+    // read at no scale, its edge ending on the very point its range does,
+    // and left open it is written open.
+    let near = "1.0000000000005";
+    let (model, face) = ogeom_io::brep::read(&scaled_square(line, near, false), T).unwrap();
+    assert!(
+        edge_ends(&model, &face).contains(&Point::new(10.0, 0.0, 0.0)),
+        "{:?}",
+        edge_ends(&model, &face)
+    );
+    let (model, face) = ogeom_io::brep::read(&scaled_square(open, near, false), T).unwrap();
+    let written = ogeom_io::brep::write(&model, &face, T).unwrap();
+    assert!(written.contains("\n8 -2e100 2e100\n"), "{written}");
+    ogeom_io::brep::read(&written, T).unwrap();
+
+    // A composed placement multiplies its factors' scales out as the file
+    // writes them, and the product is what is judged. Ten million times a
+    // scale nine parts in ten to the thirteenth from one, each within a
+    // rounding, is nine parts in a million from one: a scaling.
+    let table = format!("{}2 1 10000000 0\n", uniform("1.0000000000009"));
+    let refused = refusal(&placed_by(scaled_square(line, "2", false), &table, 2, 2));
+    assert!(refused.contains("placement 2 scales curve 1"), "{refused}");
+    // Alone, the factor is no scaling.
+    ogeom_io::brep::read(&placed_by(scaled_square(line, "2", false), &table, 2, 1), T).unwrap();
+    // Two scalings whose product is one, or a rounding from one, compose
+    // to no scale at all: a line left open under them is written open,
+    // and reads back. The third here turns a twelfth of a turn too, its
+    // rows a third of that rotation's at fifteen digits.
+    let third = "1\n0.288675134594813 -0.166666666666667 0 0\n\
+                 0.166666666666667 0.288675134594813 0 0\n0 0 0.333333333333333 0\n";
+    for (table, image) in [
+        (
+            format!("{}{}2 1 1 2 1 0\n", uniform("2"), uniform("0.5")),
+            Point::new(10.0, 0.0, 0.0),
+        ),
+        (
+            format!(
+                "{}{}2 1 1 2 1 0\n",
+                uniform("3"),
+                uniform("0.333333333333333")
+            ),
+            Point::new(10.0, 0.0, 0.0),
+        ),
+        (
+            format!("{}{third}2 1 1 2 1 0\n", uniform("3")),
+            Point::new(8.660_254_037_844_39, 5.0, 0.0),
+        ),
+        // The first here moves 3 along x as well, which the third
+        // carries to 1.
+        (
+            format!(
+                "1\n3 0 0 3\n0 3 0 0\n0 0 3 0\n{}2 1 1 2 1 0\n",
+                uniform("0.333333333333333")
+            ),
+            Point::new(11.0, 0.0, 0.0),
+        ),
+    ] {
+        let text = placed_by(scaled_square(open, "2", false), &table, 3, 3);
+        let (model, face) = ogeom_io::brep::read(&text, T).unwrap();
+        // (Ten along the line, turned by rows written at fifteen digits:
+        // half a unit of the fifteenth digit of ten, 5e-14.)
+        assert!(
+            edge_ends(&model, &face)
+                .iter()
+                .any(|p| p.distance(image) < 1e-13),
+            "{table}: {:?}",
+            edge_ends(&model, &face)
+        );
+        let written = ogeom_io::brep::write(&model, &face, T).unwrap();
+        assert!(written.contains("\n8 -2e100 2e100\n"), "{table}: {written}");
+        ogeom_io::brep::read(&written, T).unwrap();
+    }
+    // Three factors whose scales multiply out past the boundary, where the
+    // last two alone multiply out within it: the product is what is
+    // judged, on either side of one.
+    let quarter_at_twice = "1\n0 -2 0 0\n2 0 0 0\n0 0 2 0\n";
+    for (first, last) in [
+        ("1.0000000000009", "0.5000000000002"),
+        ("0.9999999999991", "0.4999999999998"),
+    ] {
+        let table = format!(
+            "{}{quarter_at_twice}{}2 1 1 2 1 3 1 0\n",
+            uniform(first),
+            uniform(last)
+        );
+        for curve in [line, open] {
+            let refused = refusal(&placed_by(scaled_square(curve, "2", false), &table, 4, 4));
+            assert!(
+                refused.contains("placement 4 scales curve 1"),
+                "{first}, {curve}: {refused}"
+            );
+        }
+    }
+    // A product carries what its inner factor moves through its outer
+    // one, and a power is its factor over and over: a circle of radius 10
+    // moved 5 along x and then placed at twice its size, and one placed
+    // four times over at twice its size and 1 along x, are read where a
+    // point a radian along them lands.
+    let circle = "2 0 0 0 0 0 1 1 0 0 0 1 0 10";
+    let (c, s) = (1.0_f64.cos(), 1.0_f64.sin());
+    for (table, count, image) in [
+        (
+            format!(
+                "{}1\n1 0 0 5\n0 1 0 0\n0 0 1 0\n2 2 1 1 1 0\n",
+                uniform("2")
+            ),
+            3,
+            Point::new(20.0 * c + 10.0, 20.0 * s, 0.0),
+        ),
+        (
+            "1\n2 0 0 1\n0 2 0 0\n0 0 2 0\n2 1 4 0\n".to_string(),
+            2,
+            Point::new(160.0 * c + 15.0, 160.0 * s, 0.0),
+        ),
+    ] {
+        let text = placed_by(scaled_square(circle, "2", false), &table, count, count).replacen(
+            &format!("\n1 1 {count} 0 10\n"),
+            &format!("\n1 1 {count} 0 1\n"),
+            1,
+        );
+        let (model, face) = ogeom_io::brep::read(&text, T).unwrap();
+        // (A point 160 from the origin, in doubles: a few ulps of it.)
+        assert!(
+            edge_ends(&model, &face)
+                .iter()
+                .any(|p| p.distance(image) < 1e-12),
+            "{table}: {:?}",
+            edge_ends(&model, &face)
+        );
+    }
+
+    // A scaling leaves an angle or a spline's parameter alone, however
+    // the curve or the surface is otherwise carried: each reads.
+    for curve in [
+        "3 0 0 0 0 0 1 1 0 0 0 1 0 10 5",
+        "5 0 0 0 0 0 1 1 0 0 0 1 0 10 5",
+        "7 0 0 1 2 2 0 0 0 10 0 0 0 2 10 2",
+    ] {
+        ogeom_io::brep::read(&scaled_square(curve, "2", false), T)
+            .unwrap_or_else(|e| panic!("{curve}: {e}"));
+    }
+    ogeom_io::brep::read(
+        &on(
+            scaled_square(line, "2", true),
+            "5 0 0 0 0 0 1 1 0 0 0 1 0 10 2",
+        ),
+        T,
+    )
+    .unwrap();
+
+    // A window a trim leaves open is the carrier's own end, and a scaling
+    // carries it to a number that is no end: a plane trimmed open and
+    // placed at a scale is refused, a chart stated on it or none.
+    for k in ["0.5", "2"] {
+        let refused = refusal(&on(chartless(scaled_square(line, k, true)), &open_plane));
+        assert!(
+            refused.contains("placement 1 scales surface 1, which a trim leaves open"),
+            "{k}: {refused}"
+        );
+    }
+    // A window a trim states is a length, and scaled with the plane: with
+    // no chart stated on it, the plane trimmed to fifty each way reads at
+    // half its size trimmed to twenty-five, written and read back alike.
+    let window = |model: &Model, face: &Shape| {
+        let ogeom_topo::NodeData::Face(data) = model.node(face).unwrap().data() else {
+            panic!("the square is a face");
+        };
+        ogeom_geom::Surface::domain(model.geometry().surface(data.surface).unwrap())
+    };
+    let text = on(
+        chartless(scaled_square(line, "0.5", true)),
+        &format!("10 -50 50 -50 50\n{plane}"),
+    );
+    let (model, face) = ogeom_io::brep::read(&text, T).unwrap();
+    assert_eq!(window(&model, &face), ((-25.0, 25.0), (-25.0, 25.0)));
+    let written = ogeom_io::brep::write(&model, &face, T).unwrap();
+    assert!(written.contains("\n10 -25 25 -25 25\n"), "{written}");
+    let (again, back) = ogeom_io::brep::read(&written, T).unwrap();
+    assert_eq!(window(&again, &back), ((-25.0, 25.0), (-25.0, 25.0)));
+
+    // An edge's range is stated on its curve wherever the edge is placed.
+    // A wire that places a line at a scale, or a face its wire, leaves
+    // the range naming another stretch of the line placed: with no chart
+    // stated for it there, none is taken from the plane, and the edge is
+    // refused; with one stated, it is refused as stated apart from its
+    // surface.
+    let bare = square("1 0 0 1 0", line, ("0", "10")).replace("Locations 0\n", "Locations 1\n");
+    let twice = bare.replace("\nCurve2ds", &format!("\n{}Curve2ds", uniform("2")));
+    assert_ne!(twice, bare);
+    let in_wire = twice.replace("+8 0 +6 0 +4 0 +3 0 *", "+8 1 +6 0 +4 0 +3 0 *");
+    let in_face = twice.replace("\n+2 0 *\n", "\n+2 1 *\n");
+    for text in [&in_wire, &in_face] {
+        assert_ne!(*text, twice);
+        let refused = refusal(text);
+        assert!(
+            refused.contains("an edge's placement in its face scales its curve"),
+            "{refused}"
+        );
+    }
+    // (The chart is named where the surface is seen from the edge: back
+    // through the wire's scaling.)
+    let seen = in_face
+        .replace("Locations 1\n", "Locations 2\n")
+        .replace("\nCurve2ds", "\n2 1 -1 0\nCurve2ds");
+    let mut stated = seen.clone();
+    for chart in 1..=4 {
+        stated = stated.replace(
+            &format!("\n2 {chart} 1 0 0 10\n"),
+            &format!("\n2 {chart} 1 2 0 10\n"),
+        );
+    }
+    assert_ne!(stated, seen);
+    let refused = refusal(&stated);
+    assert!(
+        refused.contains("a placement scales a face's surface"),
+        "{refused}"
+    );
+    // The whole face placed at a scale keeps its edges and its surface
+    // together, each range on its own curve: it reads, twenty by twenty.
+    let whole = twice.replace("\n+1 0\n", "\n+1 1\n");
+    assert_ne!(whole, twice);
+    let (model, face) = ogeom_io::brep::read(&whole, T).unwrap();
+    let diagnosis = ogeom_algo::check(&model, &face, T).unwrap();
+    assert!(diagnosis.is_valid(), "{:?}", diagnosis.problems);
+    let area = ogeom_algo::surface_properties(&model, &face, ogeom_mesh::Deflection::default(), T)
+        .unwrap()
+        .mass;
+    // (A polygon's area, summed in doubles: as the square's of
+    // `read_square`.)
+    assert!((area - 400.0).abs() < 1e-9, "twenty by twenty: {area}");
 }
 
 /// A quarter band of a cone of half angle pi / 4, between the heights 0 and
@@ -2681,13 +3104,81 @@ fn a_trimmed_cone_stated_along_its_axis_reads_as_written_when_asked() {
 }
 
 #[test]
-fn a_periodic_spline_whose_knots_round_onto_an_end_a_period_on_reads() {
-    // Unrolled, a periodic spline's knots are laid a period on past its
-    // last and a period back before its first. Where a step between two
-    // knots is lost beside the period, the knot a period on rounds onto the
-    // period's end, which then holds it already: with the knots 0, 1e-8, 1
-    // and 1e9, the knot 1e9 + 1e-8 is 1e9. The spline read is still the one
-    // the record states, at either end, at any degree and multiplicity.
+fn a_cone_trimmed_at_the_window_it_is_read_over_survives_a_write_and_a_read() {
+    use ogeom_io::brep::{ConeTrims, read_with_cone_trims};
+    // A cone is read over a window of a billion each way along its axis,
+    // and a trim may state a bound on that very number: a bound it stays,
+    // written along the ruling and read back along the axis, at half
+    // angles where the two roundings do not cancel. The first is 26
+    // degrees.
+    let window = |model: &Model, face: &Shape| {
+        let ogeom_topo::NodeData::Face(data) = model.node(face).unwrap().data() else {
+            panic!("the band is a face");
+        };
+        ogeom_geom::Surface::domain(model.geometry().surface(data.surface).unwrap()).1
+    };
+    // Written and read back, each bound is the one written to two
+    // roundings by the cosine and at most a float's step: two parts in
+    // two to the fifty-second of it, and never past the window.
+    let reads_back = |model: &Model, face: &Shape, what: &str| {
+        let before = window(model, face);
+        let written = ogeom_io::brep::write(model, face, T).unwrap();
+        assert!(!written.contains("2e100"), "{what}: {written}");
+        let (again, back) =
+            ogeom_io::brep::read(&written, T).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let after = window(&again, &back);
+        for (was, is) in [(before.0, after.0), (before.1, after.1)] {
+            assert!(
+                (is - was).abs() <= 2.0 * f64::EPSILON * was.abs() && is.abs() <= 1e9,
+                "{what}: {before:?} against {after:?}"
+            );
+        }
+        // And a bound still: written again, it is no end left open.
+        let rewritten = ogeom_io::brep::write(&again, &back, T).unwrap();
+        assert!(!rewritten.contains("2e100"), "{what}: {rewritten}");
+    };
+    let all = "0 6.2831853071795862";
+    for angle in [0.453_785_605_518_525_7, 0.4, 0.7436, 1.1, 1.3468] {
+        let cone = format!("3 0 0 0 0 0 1 1 0 0 0 1 0 10 {angle:?}");
+        // Stated along the axis, as an earlier writer states it, a bound
+        // at a billion is read as the bound it is.
+        for (lo, hi) in [(-1e9, 1e9), (-5.0, 1e9), (-1e9, 5.0)] {
+            let text = cone_band(&format!("10 {all} {lo:?} {hi:?}\n{cone}"));
+            let (model, face, _) = read_with_cone_trims(&text, T, ConeTrims::Axis).unwrap();
+            assert_eq!(window(&model, &face), (lo, hi), "half angle {angle}");
+            reads_back(&model, &face, &format!("half angle {angle}, [{lo}, {hi}]"));
+        }
+        // And a cone held clear of a bound at a billion each way, as one
+        // is read beneath such a bound, is written with both.
+        let (mut model, face) = ogeom_io::brep::read(&cone_band(&cone), T).unwrap();
+        let (id, surface) = model.geometry().surfaces().next().unwrap();
+        let ogeom_geom::SurfaceGeometry::Cone(bare) = surface.clone() else {
+            panic!("the band lies on a cone");
+        };
+        let clear = ((-1e9_f64).next_down(), 1e9_f64.next_up());
+        let carrier = ogeom_geom::ConeSurface::new(bare.cone(), clear).unwrap();
+        let trimmed = ogeom_geom::TrimmedSurface::new(
+            carrier.into(),
+            (0.0, core::f64::consts::TAU),
+            (-1e9, 1e9),
+            T,
+        )
+        .unwrap();
+        *model.geometry_mut().surface_mut(id).unwrap() =
+            ogeom_geom::SurfaceGeometry::Trimmed(Box::new(trimmed));
+        reads_back(&model, &face, &format!("half angle {angle}, held clear"));
+    }
+}
+
+#[test]
+fn a_periodic_spline_whose_steps_are_lost_beside_its_period_reads() {
+    // Unrolled, a periodic spline's knots run a period on past its last
+    // and a period back before its first. Where a step between two knots
+    // is lost beside the period, a knot laid as a number a period on would
+    // round onto the period's end: with the knots 0, 1e-8, 1 and 1e9, the
+    // knot 1e9 + 1e-8 is 1e9. Each end is clamped from how far the knots
+    // stand from it instead, and the spline read is the one the record
+    // states, at either end, at any degree and multiplicity.
     let ring = [
         (Point::new(0.0, 0.0, 0.0), 1.0),
         (Point::new(4.0, 1.0, 0.0), 1.0),
@@ -2708,8 +3199,8 @@ fn a_periodic_spline_whose_knots_round_onto_an_end_a_period_on_reads() {
         (3, vec![(0.0, 2), (1e-8, 2), (1e9, 2)]),
         (3, vec![(-1e9, 2), (-1e-8, 2), (0.0, 2)]),
         // Past two to the fifty-third every other whole number is lost:
-        // of the knots a period on, one rounds onto the end, one lands as
-        // stated and one a step further on.
+        // laid as numbers a period on, one of these knots would round onto
+        // the end and one a step further on.
         (
             3,
             vec![
@@ -2762,8 +3253,82 @@ fn a_periodic_spline_whose_knots_round_onto_an_end_a_period_on_reads() {
         }
         for u in us {
             let read = curve.point_at(u, T).unwrap();
-            let within = if u == hi { lo } else { u };
-            let stated = periodic_de_boor(ring, (&base, distinct[0].1), hi - lo, degree, within);
+            let stated = periodic_de_boor(
+                ring,
+                (&base, distinct[0].1),
+                (lo, hi),
+                degree,
+                nearer_end(lo, hi, u),
+            );
+            assert!(
+                read.distance(stated) < 1e-9,
+                "{record} at {u}: {read:?} against {stated:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_periodic_spline_closes_at_its_seam_however_its_knots_are_spaced() {
+    // A periodic spline's period ends where it starts, whatever its knots:
+    // a step between two of them far narrower than the period, at either
+    // end, or knots so far out that every other whole number is lost. The
+    // clamped spline read ends on its first point, and is the record's
+    // spline at every knot and between each two.
+    let ring = [
+        (Point::new(0.0, 0.0, 0.0), 1.0),
+        (Point::new(4.0, 1.0, 0.0), 1.0),
+        (Point::new(3.0, 5.0, 2.0), 1.0),
+        (Point::new(-1.0, 4.0, 3.0), 1.0),
+        (Point::new(-2.0, 1.0, -1.0), 1.0),
+    ];
+    let far = 9_007_199_254_740_992.0_f64;
+    for (degree, knots) in [
+        (2, vec![0.0, 5e-8, 1e9_f64.next_down(), 1e9]),
+        (2, vec![0.0, 5e-8, 999_999_999.999, 1e9]),
+        (2, vec![-1e9, (-1e9_f64).next_up(), -5e-8, 0.0]),
+        (2, vec![far - 3.0, far - 2.0, far - 1.0, far]),
+        (2, vec![-far, 1.0 - far, 2.0 - far, 3.0 - far]),
+        (3, vec![far - 5.0, far - 3.0, far - 2.0, far]),
+        (3, vec![0.0, 5e-8, 1e-7, 1e9_f64.next_down(), 1e9]),
+        (4, vec![0.0, 1e-8, 2e-8, 3e-8, 4e-8, 1e9]),
+    ] {
+        let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+        let base = &knots[..knots.len() - 1];
+        let ring = &ring[..base.len()];
+        let poles: Vec<String> = ring
+            .iter()
+            .map(|(p, _)| format!("{:e} {:e} {:e}", p.x, p.y, p.z))
+            .collect();
+        let stated: Vec<String> = knots.iter().map(|k| format!("{k:e} 1")).collect();
+        let record = format!(
+            "7 0 1 {degree} {} {} {} {}",
+            ring.len(),
+            knots.len(),
+            poles.join(" "),
+            stated.join(" ")
+        );
+        let (model, _) = ogeom_io::brep::read(&lone_curve(&record), T)
+            .unwrap_or_else(|e| panic!("{record}: {e}"));
+        let (_, curve) = model.geometry().curves().next().unwrap();
+        assert_eq!(curve.domain(), (lo, hi), "{record}");
+        let (start, end) = (
+            curve.point_at(lo, T).unwrap(),
+            curve.point_at(hi, T).unwrap(),
+        );
+        assert!(
+            start.distance(end) < 1e-12,
+            "{record}: the seam gapes by {}",
+            start.distance(end)
+        );
+        // (A blend of a few poles of size five, in doubles.)
+        let mut us = vec![lo, hi];
+        for pair in knots.windows(2) {
+            us.extend([pair[0], f64::midpoint(pair[0], pair[1])]);
+        }
+        for u in us {
+            let read = curve.point_at(u, T).unwrap();
+            let stated = periodic_de_boor(ring, (base, 1), (lo, hi), degree, nearer_end(lo, hi, u));
             assert!(
                 read.distance(stated) < 1e-9,
                 "{record} at {u}: {read:?} against {stated:?}"
@@ -3032,7 +3597,13 @@ mod drawn {
             for s in us.into_iter().chain([0.0, 1.0]) {
                 let u = lo + s * period;
                 let read = at(u);
-                let expected = periodic_de_boor(&ring, (&base, distinct[0].1), period, degree, u);
+                let expected = periodic_de_boor(
+                    &ring,
+                    (&base, distinct[0].1),
+                    (lo, lo + period),
+                    degree,
+                    (false, u - lo),
+                );
                 prop_assert!(read.distance(expected) < 1e-8, "u = {u}: {read:?} against {expected:?}");
             }
         }

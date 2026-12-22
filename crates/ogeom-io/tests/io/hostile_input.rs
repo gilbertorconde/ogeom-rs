@@ -192,18 +192,51 @@ fn a_brep_spline_past_its_bounds_is_refused() {
             "{message}"
         );
     }
+    // The same repeated by writing the knot again, each time within the
+    // order.
+    let message = refusal(&["7 0 0 1 2 3 0 0 0 1 0 0 0 2 0 2 1 2"], &[]);
+    assert!(
+        message.contains("a knot of multiplicity 4 on a degree 1 spline"),
+        "{message}"
+    );
+    // A knot at no multiplicity enters no knot vector: it is refused,
+    // whether a number out of order, no number at all, or a period's first.
+    for record in [
+        "7 0 0 1 2 3 0 0 0 1 0 0 0 2 NaN 0 1 2",
+        "7 0 0 1 2 3 0 0 0 1 0 0 0 2 -5 0 1 2",
+        "7 0 1 2 3 3 0 0 0 1 0 0 0 1 0 0 0 1 3 2 0",
+    ] {
+        let message = refusal(&[record], &[]);
+        assert!(message.contains("of multiplicity 0"), "{record}: {message}");
+    }
+    // A period so wide that the knots a few periods on are past every
+    // number, or that is itself past every number.
+    for record in [
+        "7 0 1 3 1 2 1 2 3 0 1 1e308 1",
+        "7 0 1 4 3 3 0 0 0 4 1 0 3 5 2 -7.54e307 2 1.53e307 1 5.79e307 2",
+    ] {
+        let message = refusal(&[record], &[]);
+        assert!(message.contains("past every number"), "{record}: {message}");
+    }
+    let message = refusal(&["7 0 1 1 2 3 0 0 0 1 0 0 -1e308 1 0 1 1e308 1"], &[]);
+    assert!(message.contains("close a period"), "{message}");
+    // And a knot that is no number, at any multiplicity.
+    for knot in ["NaN", "inf", "-inf"] {
+        let record = format!("7 0 0 1 2 3 0 0 0 1 0 0 0 2 {knot} 1 1 2");
+        let message = refusal(&[&record], &[]);
+        assert!(message.contains("of multiplicity 1"), "{record}: {message}");
+    }
     // A periodic record whose knots describe another number of poles than
     // its ring holds.
     let message = refusal(&["7 0 1 2 3 2 0 0 0 1 0 0 0 1 0 0 2 1 2"], &[]);
     assert!(message.contains("describe 2 poles, got 3"), "{message}");
     let message = refusal(&["7 0 1 2 2 4 0 0 0 1 0 0 0 1 1 1 2 1 3 1"], &[]);
     assert!(message.contains("describe 3 poles, got 2"), "{message}");
-    // No period: a periodic record whose ends are not knots at all, whose
-    // first knot repeats past its degree, written once or written again,
-    // whose last knot is at another multiplicity than its first, or whose
-    // knots span nothing, or run backwards.
+    // No period: a periodic record whose first knot repeats past its
+    // degree, written once or written again, whose last knot is at another
+    // multiplicity than its first, or whose knots span nothing, or run
+    // backwards.
     for record in [
-        "7 0 1 2 3 3 0 0 0 1 0 0 0 1 0 0 0 1 3 2 0",
         "7 0 1 1 2 3 0 0 0 1 0 0 0 1 0 1 1 1",
         "7 0 1 2 3 4 0 0 0 1 0 0 0 1 0 -0 2 0 1 1 1 2 3",
         "7 0 1 2 3 2 0 0 0 0 1 0 1 0 0 0 3 1 3",
