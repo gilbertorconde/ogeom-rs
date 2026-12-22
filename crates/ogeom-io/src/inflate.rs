@@ -1,11 +1,9 @@
 //! Inflate: the decoder half of DEFLATE, the codec inside every ZIP.
 //!
-//! A package a slicer writes is deflated, entry by entry, so reading one
-//! needs this and nothing more of compression: stored, fixed-Huffman and
-//! dynamic-Huffman blocks, a 32 KiB window, and no encoder. Each Huffman
-//! code is decoded through one flat table indexed by the next bits of the
-//! stream, as wide as the longest code the block uses, which keeps a
-//! multi-megabyte model part to a table lookup per symbol.
+//! Stored, fixed-Huffman and dynamic-Huffman blocks share a 32 KiB
+//! window. Each Huffman code is decoded through one flat table indexed
+//! by the next bits of the stream, as wide as the longest code the
+//! block uses. Decoding takes one table lookup per symbol.
 
 use ogeom_core::{OgeomResult, ogeom_bail};
 
@@ -145,18 +143,18 @@ impl Code {
     }
 }
 
-const LENGTH_BASE: [u16; 29] = [
+pub(crate) const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
     163, 195, 227, 258,
 ];
-const LENGTH_EXTRA: [u8; 29] = [
+pub(crate) const LENGTH_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
-const DISTANCE_BASE: [u16; 30] = [
+pub(crate) const DISTANCE_BASE: [u16; 30] = [
     1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
-const DISTANCE_EXTRA: [u8; 30] = [
+pub(crate) const DISTANCE_EXTRA: [u8; 30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
     13,
 ];

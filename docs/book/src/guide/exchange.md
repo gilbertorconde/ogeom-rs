@@ -89,7 +89,7 @@ handling is error-prone.
 | OBJ | yes | yes |
 | PLY | yes | yes |
 | VRML (1.0 and 2.0) | yes | yes |
-| 3MF (deflated or stored, multi-part) | yes | yes |
+| 3MF (multi-part) | deflated or stored | deflated |
 | DXF (2D drawings) | yes | yes |
 
 `read_3mf` returns one placed mesh per build item. It flattens components,

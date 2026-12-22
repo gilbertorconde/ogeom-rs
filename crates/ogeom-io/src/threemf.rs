@@ -1,19 +1,11 @@
 //! 3MF: the mesh package, written with its own archive.
 //!
-//! A 3MF file is a ZIP holding three parts: the content-types declaration,
-//! a relationship pointing at the model, and the model itself: an XML
-//! document of meshes and the items that place them. The archive is written
-//! and read here, with no library behind it.
-//!
-//! It writes *stored* entries (no compression), which the ZIP format allows
-//! and every reader accepts: what writing a package needs is the container,
-//! not the codec. A file written this way is larger than one deflated.
-//!
-//! Reading is the other way round. Every package a slicer or a modelling
-//! tool writes is deflated, so [`read_3mf`] inflates, with the decoder half
-//! of DEFLATE kept in this crate, and reads the archive through its central
-//! directory, where the sizes are, since a streamed entry leaves them out
-//! of its local header.
+//! The writer deflates each part independently: the content types,
+//! relationships, model XML and any configuration and texture parts.
+//! The reader accepts both stored and deflated entries, taking sizes from
+//! the central directory since a streamed local header can omit them.
+
+mod deflate;
 
 use ogeom_core::{FastMap, FastSet};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
@@ -394,7 +386,7 @@ impl Palette {
     }
 }
 
-/// Write meshes as a 3MF package.
+/// Write meshes as a 3MF package with DEFLATE-compressed ZIP entries.
 ///
 /// One object per mesh, all in millimetres, the format's own default unit
 /// and this kernel's: placed by one build item for each of its
@@ -417,7 +409,7 @@ impl Palette {
 /// of them, or a colour with a component that is not a number; an object
 /// with both colours per triangle and a texture; a texture that is not a
 /// PNG, whose coordinates are not three per triangle, or one of whose
-/// coordinates is not finite.
+/// coordinates is not finite. A package requiring ZIP64 is refused.
 pub fn write_3mf(objects: &[Object<'_>]) -> OgeomResult<Vec<u8>> {
     write_3mf_with(objects, &[])
 }
@@ -905,7 +897,7 @@ fn write_3mf_full(
     for (path, png) in &images {
         entries.push((path, png));
     }
-    Ok(archive(&entries))
+    zip(&entries, Compression::Deflate)
 }
 
 /// Where [`write_3mf`] puts the configuration of objects' roles and
@@ -943,63 +935,85 @@ fn check_xml_text(text: &str, what: impl Fn() -> String) -> OgeomResult<()> {
     Ok(())
 }
 
-/// A ZIP archive of stored (uncompressed) entries.
-///
-/// Local header, data, then a central directory and its end record. Every
-/// field the format requires and none it does not: no data descriptors (the
-/// sizes are known before writing), no ZIP64 (a 3MF over four gigabytes is
-/// a different problem), no extra fields.
+#[derive(Clone, Copy)]
+enum Compression {
+    #[cfg(test)]
+    Stored = 0,
+    Deflate = 8,
+}
+
+/// Reader fixtures include stored entries and deliberately overlapping records.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test fixtures fit classic ZIP")]
 pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    zip(entries, Compression::Stored).unwrap()
+}
+
+/// All ones in a size or offset field signals a ZIP64 extra field.
+fn zip32(value: usize, field: &str) -> OgeomResult<u32> {
+    match u32::try_from(value) {
+        Ok(n) if n < u32::MAX => Ok(n),
+        _ => ogeom_bail!(Construction, "3MF {field} of {value} bytes requires ZIP64"),
+    }
+}
+
+fn zip(entries: &[(&str, &[u8])], method: Compression) -> OgeomResult<Vec<u8>> {
+    let count = match u16::try_from(entries.len()) {
+        Ok(n) if n < u16::MAX => n,
+        _ => ogeom_bail!(
+            Construction,
+            "3MF with {} entries requires ZIP64",
+            entries.len()
+        ),
+    };
     let mut out: Vec<u8> = Vec::new();
     let mut directory: Vec<u8> = Vec::new();
-    let mut count = 0_u16;
 
     for (name, data) in entries {
-        let offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
-        let crc = crc32(data);
-        let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        let name_bytes = name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX);
+        let header = out.len();
+        let offset = zip32(header, "entry offset")?;
+        let size = zip32(data.len(), name)?;
+        let Ok(name_len) = u16::try_from(name.len()) else {
+            ogeom_bail!(Construction, "3MF entry name exceeds 65535 bytes");
+        };
 
         // Local file header.
         out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
         out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0_u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0_u16.to_le_bytes()); // stored
+        out.extend_from_slice(&(method as u16).to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes()); // time
-        out.extend_from_slice(&0_u16.to_le_bytes()); // date
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&0x21_u16.to_le_bytes()); // 1980-01-01
+        out.extend_from_slice(&crc32(data).to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes()); // compressed size, filled below
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0_u16.to_le_bytes()); // extra length
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
+        out.extend_from_slice(name.as_bytes());
+        let start = out.len();
+        match method {
+            #[cfg(test)]
+            Compression::Stored => out.extend_from_slice(data),
+            Compression::Deflate => deflate::encode(data, &mut out),
+        }
+        let compressed = zip32(out.len() - start, "compressed entry size")?;
+        out[header + 18..header + 22].copy_from_slice(&compressed.to_le_bytes());
 
         // Central directory entry.
         directory.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
         directory.extend_from_slice(&20_u16.to_le_bytes()); // version made by
-        directory.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-        directory.extend_from_slice(&0_u16.to_le_bytes());
-        directory.extend_from_slice(&0_u16.to_le_bytes());
-        directory.extend_from_slice(&0_u16.to_le_bytes());
-        directory.extend_from_slice(&0_u16.to_le_bytes());
-        directory.extend_from_slice(&crc.to_le_bytes());
-        directory.extend_from_slice(&size.to_le_bytes());
-        directory.extend_from_slice(&size.to_le_bytes());
-        directory.extend_from_slice(&name_len.to_le_bytes());
-        directory.extend_from_slice(&0_u16.to_le_bytes()); // extra
+        // Version needed through extra length are identical in both headers.
+        directory.extend_from_slice(&out[header + 4..header + 30]);
         directory.extend_from_slice(&0_u16.to_le_bytes()); // comment
         directory.extend_from_slice(&0_u16.to_le_bytes()); // disk
         directory.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
         directory.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
         directory.extend_from_slice(&offset.to_le_bytes());
-        directory.extend_from_slice(name_bytes);
-        count += 1;
+        directory.extend_from_slice(name.as_bytes());
     }
 
-    let directory_offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
-    let directory_size = u32::try_from(directory.len()).unwrap_or(u32::MAX);
+    let directory_offset = zip32(out.len(), "directory offset")?;
+    let directory_size = zip32(directory.len(), "directory size")?;
     out.extend_from_slice(&directory);
     // End of central directory.
     out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
@@ -1010,7 +1024,7 @@ pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend_from_slice(&directory_size.to_le_bytes());
     out.extend_from_slice(&directory_offset.to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes()); // comment length
-    out
+    Ok(out)
 }
 
 /// The ZIP checksum: CRC-32, reflected, polynomial `0xEDB8_8320`, a byte at
@@ -4258,43 +4272,13 @@ mod tests {
         assert!(message.contains("60 bytes"), "{message}");
     }
 
-    /// Bits packed least significant first, as DEFLATE reads them.
-    #[derive(Default)]
-    struct BitWriter {
-        out: Vec<u8>,
-        held: u64,
-        count: u32,
-    }
-
-    impl BitWriter {
-        fn put(&mut self, value: u64, bits: u32) {
-            self.held |= value << self.count;
-            self.count += bits;
-            while self.count >= 8 {
-                self.out.push((self.held & 0xFF) as u8);
-                self.held >>= 8;
-                self.count -= 8;
-            }
-        }
-
-        /// A Huffman code, written most significant bit first.
-        fn code(&mut self, code: u64, bits: u32) {
-            self.put(code.reverse_bits() >> (64 - bits), bits);
-        }
-
-        fn finish(mut self) -> Vec<u8> {
-            if self.count > 0 {
-                self.out.push((self.held & 0xFF) as u8);
-            }
-            self.out
-        }
-    }
-
     /// A DEFLATE stream of `1 + 258 * repeats` zero bytes in one dynamic
     /// block whose codes are a bit or two long: a zero literal, then a
     /// 258-byte copy at distance 1 in two bits, the most DEFLATE expands.
     fn zeros_bomb(repeats: usize) -> Vec<u8> {
-        let mut w = BitWriter::default();
+        use deflate::BitWriter;
+        let mut out = Vec::new();
+        let mut w = BitWriter::new(&mut out);
         w.put(1, 1); // last block
         w.put(2, 2); // dynamic codes
         w.put(29, 5); // 286 literal/length codes
@@ -4310,7 +4294,7 @@ mod tests {
             };
             w.put(length, 3);
         }
-        let zeros = |w: &mut BitWriter, mut run: u64| {
+        let zeros = |w: &mut BitWriter<'_>, mut run: usize| {
             while run > 0 {
                 let take = run.min(138);
                 w.code(0, 1);
@@ -4333,7 +4317,8 @@ mod tests {
             w.code(0, 1);
         }
         w.code(0b11, 2);
-        w.finish()
+        w.finish();
+        out
     }
 
     /// A ZIP archive of deflated entries: name, stream and inflated size.
@@ -4505,10 +4490,115 @@ mod tests {
         String::from_utf8(model.clone()).unwrap()
     }
 
-    /// Objects without colour are written exactly as the format was
-    /// written before colours existed: these bytes are pinned.
+    fn check_deflated(bytes: &[u8], parts: &[(&str, &[u8])]) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let read = read_package(bytes).unwrap();
+        assert_eq!(read.len(), parts.len());
+        for ((name, data), &part) in read.iter().zip(parts) {
+            assert_eq!((name.as_str(), data.as_slice()), part);
+        }
+
+        // The independent ZIP reader verifies the central CRC against each
+        // decoded payload. Check the local fields too, even those it ignores.
+        let script = r#"
+import io, struct, sys, zipfile
+data = sys.stdin.buffer.read()
+with zipfile.ZipFile(io.BytesIO(data)) as archive:
+    for part in archive.infolist():
+        assert (part.extract_version, part.flag_bits, part.compress_type) == (20, 0, 8)
+        fields = struct.unpack_from('<HHH4xIII', data, part.header_offset + 4)
+        assert fields == (20, 0, 8, part.CRC, part.compress_size, part.file_size)
+        sys.stdout.buffer.write(archive.read(part))
+"#;
+        let mut child = Command::new("python3")
+            .args(["-I", "-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("python3 is required for the 3MF ZIP oracle: {e}"));
+        // An early exit can break the pipe. Report the child's error first.
+        let written = child.stdin.take().unwrap().write_all(bytes);
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "python3 is required for the 3MF ZIP oracle ({}). stderr:\n{}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        written.unwrap();
+        let expected: Vec<u8> = parts.iter().flat_map(|p| p.1.iter().copied()).collect();
+        assert_eq!(result.stdout, expected);
+    }
+
     #[test]
-    fn uncoloured_objects_write_the_same_bytes() {
+    fn deflated_entries_cover_empty_noise_runs_and_full_window_copies() {
+        let mut state = 42_u32;
+        let noise: Vec<u8> = (0..131_071)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        let repeated = noise[..32_768].repeat(3);
+        let run = vec![0xff; 100_000];
+        let parts: [(&str, &[u8]); 4] = [
+            ("empty", &[]),
+            ("noise", &noise),
+            ("run", &run),
+            ("window", &repeated),
+        ];
+        let bytes = zip(&parts, Compression::Deflate).unwrap();
+        check_deflated(&bytes, &parts);
+        let entries = directory(&bytes).unwrap();
+        // The second and third windows repeat only at distance 32768.
+        assert!(entries[3].compressed < 2 * 32_768);
+        assert!(entries[2].compressed < run.len() / 2);
+    }
+
+    #[test]
+    fn an_entry_count_requiring_zip64_is_refused() {
+        let parts = vec![("p", &b""[..]); usize::from(u16::MAX)];
+        let error = zip(&parts, Compression::Deflate).unwrap_err();
+        assert!(error.to_string().contains("ZIP64"), "{error}");
+    }
+
+    #[test]
+    fn zip32_sizes_and_offsets_reserve_the_zip64_sentinel() {
+        let sentinel = u32::MAX as usize;
+        for field in ["compressed entry size", "entry offset"] {
+            assert_eq!(zip32(sentinel - 1, field).unwrap(), u32::MAX - 1);
+            for value in sentinel..=sentinel.saturating_add(1) {
+                let error = zip32(value, field).unwrap_err().to_string();
+                assert!(
+                    error.contains(field) && error.contains("requires ZIP64"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entry_names_fit_exactly_65535_bytes() {
+        let limit = usize::from(u16::MAX);
+        let name = "a".repeat(limit + 1);
+        let bytes = zip(&[(&name[..limit], b"")], Compression::Deflate).unwrap();
+        assert_eq!(read_package(&bytes).unwrap()[0].0, name[..limit]);
+
+        let error = zip(&[(&name, b"")], Compression::Deflate).unwrap_err();
+        assert!(
+            error.to_string().contains("entry name exceeds 65535 bytes"),
+            "{error}"
+        );
+    }
+
+    /// The wire format inside the ZIP is independent of compression.
+    #[test]
+    fn uncoloured_objects_write_deterministic_deflated_parts() {
         let mut one = Triangulation::new();
         one.positions = vec![
             Point::new(0.0, 0.0, 0.0),
@@ -4571,15 +4661,17 @@ mod tests {
 </Relationships>
 "#;
         let bytes = write_3mf(&objects).unwrap();
-        assert_eq!(model_text(&bytes), expected);
-        assert_eq!(
-            bytes,
-            archive(&[
-                ("[Content_Types].xml", content_types.as_bytes()),
-                ("_rels/.rels", relationships.as_bytes()),
-                ("3D/3dmodel.model", expected.as_bytes()),
-            ])
-        );
+        assert_eq!(bytes, write_3mf(&objects).unwrap());
+        let parts = [
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", relationships.as_bytes()),
+            ("3D/3dmodel.model", expected.as_bytes()),
+        ];
+        check_deflated(&bytes, &parts);
+        assert!(bytes.len() < archive(&parts).len());
+        let back = read_3mf(&bytes, T).unwrap();
+        assert_eq!(back.objects[0].name.as_deref(), Some("a<b"));
+        assert_eq!(back.objects[1].mesh.triangles, one.triangles);
     }
 
     /// Two objects, red and blue, read back with their colours, one base

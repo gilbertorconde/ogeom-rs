@@ -13,10 +13,10 @@ per module. Each verdict cites the symbols and tests that back it, and
 | verdict | capabilities |
 |---|---|
 | `covered` | 113 |
-| `partial` | 21 |
+| `partial` | 22 |
 | `divergent` | 6 |
 
-140 capabilities. Ratchet: `unreviewed_max = 0`.
+141 capabilities. Ratchet: `unreviewed_max = 0`.
 
 ## Capabilities
 
@@ -291,6 +291,11 @@ its own `pid` and `pindex` name (an assembly has none), and a volume's
 the one every triangle of it names, by its own property or its
 object's, so a volume naming none reads with its object's; a base named
 with a code of its own colour reads as unnamed.
+- **io.3mf-package**: 3MF packages written with deterministic DEFLATE compression and read with stored or deflated entries · `partial`
+  - *restriction:* The writer emits classic ZIP with CRC-32 and both sizes in
+each local header and directory record. It refuses counts, sizes and offsets
+requiring ZIP64. The reader accepts classic ZIP and ZIP64, including streamed
+entries, but not encrypted entries or archives spanning several disks.
 - **io.dxf**: DXF drawings, both directions: lines, arcs, circles, ellipses, bulged polylines, splines and text, with units and layers · `covered`
 - **io.iges**: IGES, both directions: solids as manifold B-rep, sheets as trimmed surfaces, surface files sewn, units converted · `partial`
   - *restriction:* The core entity set reads and writes, and eight round-trip cases hold it to measured volumes: planes, a periodic
@@ -470,4 +475,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: c23bf96ebc45123c -->
+<!-- ledger-checksum: 7e3a3358876ce29c -->
