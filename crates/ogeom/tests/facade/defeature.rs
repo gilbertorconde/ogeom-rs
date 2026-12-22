@@ -1801,35 +1801,48 @@ fn exact_removal_recovers_box_vertices_at_end_faces_and_corner_balls() {
 }
 
 #[test]
-fn exact_removal_recovers_both_cylinder_rims_and_one_seam() {
+fn exact_removal_recovers_cylinder_rims_and_one_seam() {
     use core::f64::consts::PI;
-    for bevel in [true, false] {
+    for (bevel, both, radius) in [
+        (true, true, 1.0),
+        (false, true, 1.0),
+        (false, false, 1.0),
+        (false, true, 2.0),
+    ] {
         let mut m = Model::new();
         let drum = ogeom::algo::make_cylinder(&mut m, Frame::WORLD, 5.0, 10.0, T)
             .unwrap()
             .shape;
-        let rims = [
-            edge_near(&m, &drum, Point::new(-5.0, 0.0, 0.0)),
-            edge_near(&m, &drum, Point::new(-5.0, 0.0, 10.0)),
-        ];
+        let mut rims = vec![edge_near(&m, &drum, Point::new(-5.0, 0.0, 10.0))];
+        if both {
+            rims.push(edge_near(&m, &drum, Point::new(-5.0, 0.0, 0.0)));
+        }
         let request = ogeom::fillet::BlendRequest::new();
         let request = if bevel {
-            request.chamfer(rims, 1.0)
+            request.chamfer(rims, radius)
         } else {
-            request.round(rims, 1.0)
+            request.round(rims, radius)
         };
         let part = request.build(&mut m, &drum, T).unwrap().shape;
-        let bands = faces_where(&m, &part, |s| {
-            matches!(s, SurfaceGeometry::Cone(_) | SurfaceGeometry::Torus(_))
-        });
-        let back = ogeom::boolean::remove_blends(&mut m, &part, &bands, T).unwrap();
-        assert!(bands.iter().all(|f| back.history.is_deleted(f)));
-        sharp_solid(&m, &back.shape, 3, PI * 25.0 * 10.0);
-        sharp_vertices(
-            &m,
-            &back.shape,
-            &[Point::new(5.0, 0.0, 0.0), Point::new(5.0, 0.0, 10.0)],
-        );
+        // Restating the same carriers tightens the wall's window to the
+        // rounded part, so each rim lies outside it by the blend's width.
+        let tight =
+            ogeom::algo::restate_geometry(&mut m, &part, &|_| Ok(None), &|_, _| Ok(None), T)
+                .unwrap()
+                .shape;
+        for solid in [&part, &tight] {
+            let bands = faces_where(&m, solid, |s| {
+                matches!(s, SurfaceGeometry::Cone(_) | SurfaceGeometry::Torus(_))
+            });
+            let back = ogeom::boolean::remove_blends(&mut m, solid, &bands, T).unwrap();
+            assert!(bands.iter().all(|f| back.history.is_deleted(f)));
+            sharp_solid(&m, &back.shape, 3, PI * 25.0 * 10.0);
+            sharp_vertices(
+                &m,
+                &back.shape,
+                &[Point::new(5.0, 0.0, 0.0), Point::new(5.0, 0.0, 10.0)],
+            );
+        }
     }
 }
 
@@ -1876,7 +1889,11 @@ fn exact_chain_keeps_the_outer_semicircles_at_tangent_joins() {
         .unwrap()
         .shape;
     let reversed = reversed_wall_rails(&mut m, &part, 5.);
-    for solid in [&part, &reversed] {
+    // Restating the same carriers tightens the wall windows to the rounded part.
+    let tight = ogeom::algo::restate_geometry(&mut m, &part, &|_| Ok(None), &|_, _| Ok(None), T)
+        .unwrap()
+        .shape;
+    for solid in [&part, &reversed, &tight] {
         let bands: Vec<_> = ogeom::heal::find_rounds(&m, solid, 1.0, T)
             .unwrap()
             .into_iter()

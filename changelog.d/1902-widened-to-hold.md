@@ -1,0 +1,2 @@
+- **Fixed: `widened_to_hold` holds points past a tight window (#1902).**
+  - It projected each point onto the window it was widening, so a point past that window came back on its edge and stayed outside. Planes, cylinders and cones are now measured on their unbounded carriers. `remove_blends` on a restated or imported part built faces this way and now measures exactly instead of falling back to a mesh.
