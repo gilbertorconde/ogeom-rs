@@ -482,14 +482,25 @@ impl Rebuild<'_> {
                         };
                         map(vertex.transform(model.datums())?.apply(v.point))
                     };
-                    let reach = model
+                    let Some(reach) = model
                         .node(&vertex)
                         .and_then(|n| n.data().as_vertex())
-                        .map_or(0.0, |v| v.tolerance.get());
-                    let new_vertex = new_vertices.at(model, vertex.node(), at, reach, tol);
+                        .map(|v| v.tolerance)
+                    else {
+                        ogeom_bail!(Construction, "vertex node holds no vertex data");
+                    };
+                    let new_vertex = new_vertices.at(model, vertex.node(), at, reach.get(), tol);
+                    // The pole keeps the slop it was given, as `convert_edge`
+                    // keeps an ordinary edge's.
+                    if reach.get() > tol.least_tolerance() {
+                        model.widen(&new_vertex, reach)?;
+                    }
                     let mut degenerate = ogeom_topo::EdgeData::new_in(tol);
                     degenerate.degenerate = true;
                     let new_edge = model.add_edge(degenerate, &[new_vertex.clone(), new_vertex])?;
+                    if data.tolerance.get() > tol.least_tolerance() {
+                        model.widen(&new_edge, data.tolerance)?;
+                    }
                     record(history, &edge, &new_edge);
                     record_vertices(model, &edge, &map, new_vertices, history, tol)?;
                     let row = degenerate_row(
@@ -1975,6 +1986,43 @@ mod tests {
         Deflection {
             chord: 1e-3,
             ..Deflection::default()
+        }
+    }
+
+    #[test]
+    fn baking_a_placed_sphere_keeps_the_pole_tolerances() {
+        use ogeom_math::{Transform, Vector};
+        use ogeom_topo::explore_unique;
+
+        let mut model = Model::new();
+        let ball = crate::make_sphere(&mut model, Frame::WORLD, 2.0, T)
+            .unwrap()
+            .shape;
+        let placed = model.placed(&ball, Transform::translation(Vector::new(1., 2., 3.)));
+        let poles = |model: &Model, shape: &Shape| {
+            explore_unique(model, shape, ShapeType::Edge)
+                .unwrap()
+                .into_iter()
+                .filter(|e| model.node(e).unwrap().data().as_edge().unwrap().degenerate)
+                .collect::<Vec<_>>()
+        };
+        // Distinct bounds above the model floor expose a reset of either entity.
+        let edge_tol = ogeom_core::Tolerance::new(2e-5).unwrap();
+        let vertex_tol = ogeom_core::Tolerance::new(3e-5).unwrap();
+        for edge in poles(&model, &placed) {
+            model.widen(&edge, edge_tol).unwrap();
+            for v in model.children_of(&edge).unwrap() {
+                model.widen(&v, vertex_tol).unwrap();
+            }
+        }
+        let baked = baked_where_placed(&mut model, &placed, T).unwrap().shape;
+        let edges = poles(&model, &baked);
+        assert_eq!(edges.len(), 2);
+        for edge in edges {
+            assert_eq!(model.tolerance_of(&edge).unwrap(), Some(edge_tol));
+            for v in model.children_of(&edge).unwrap() {
+                assert_eq!(model.tolerance_of(&v).unwrap(), Some(vertex_tol));
+            }
         }
     }
 
