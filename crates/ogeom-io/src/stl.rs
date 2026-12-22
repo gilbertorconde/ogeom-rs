@@ -117,11 +117,16 @@ pub struct StlMesh {
 ///
 /// As [`read`].
 pub fn read_with_quantum(bytes: &[u8], tol: Tolerances) -> OgeomResult<StlMesh> {
-    let (mesh, quantum) = if looks_binary(bytes) {
-        read_binary(bytes, tol)?
+    let (soup, quantum) = if looks_binary(bytes) {
+        read_binary(bytes)?
     } else {
-        read_ascii(bytes, tol)?
+        read_ascii(bytes)?
     };
+    let mut mesh = soup.welded(tol);
+    drop(soup);
+    // STL supplies no chart. Its zero parameters are identical at all
+    // corners, so only the surviving vertices and triangles need them.
+    mesh.set_vertex_parameters(vec![(0.0, 0.0); mesh.positions.len()]);
     Ok(StlMesh { mesh, quantum })
 }
 
@@ -213,13 +218,17 @@ fn write_binary(mesh: &Triangulation) -> Vec<u8> {
 }
 
 /// Parse the binary form.
-fn read_binary(bytes: &[u8], tol: Tolerances) -> OgeomResult<(Triangulation, f64)> {
+fn read_binary(bytes: &[u8]) -> OgeomResult<(Triangulation, f64)> {
     let Ok(count) = <[u8; 4]>::try_from(&bytes[80..84]) else {
         ogeom_bail!(Construction, "the binary STL header is truncated");
     };
     let count = u32::from_le_bytes(count) as usize;
 
     let mut mesh = Triangulation::new();
+    // `looks_binary` checked that all `count` records fit in the input.
+    mesh.positions.reserve_exact(3 * count);
+    mesh.normals.reserve_exact(3 * count);
+    mesh.triangles.reserve_exact(count);
     for i in 0..count {
         let at = 84 + i * 50;
         // The facet normal is read past rather than used; see the module docs.
@@ -234,8 +243,7 @@ fn read_binary(bytes: &[u8], tol: Tolerances) -> OgeomResult<(Triangulation, f64
         push(&mut mesh, corners[0], corners[1], corners[2]);
     }
     let quantum = ogeom_mesh::single_precision_quantum(&mesh);
-    mesh.set_vertex_parameters(vec![(0.0, 0.0); mesh.positions.len()]);
-    Ok((mesh.welded(tol), quantum))
+    Ok((mesh, quantum))
 }
 
 /// One little-endian `f32`, or zero past the end.
@@ -256,7 +264,7 @@ fn read_f32(bytes: &[u8], at: usize) -> f32 {
 /// Deliberately strict about a facet having exactly three vertices, because a
 /// facet with four is a quad some writer emitted and silently dropping one
 /// corner would put a hole in the mesh.
-fn read_ascii(bytes: &[u8], tol: Tolerances) -> OgeomResult<(Triangulation, f64)> {
+fn read_ascii(bytes: &[u8]) -> OgeomResult<(Triangulation, f64)> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         ogeom_bail!(
             Construction,
@@ -338,8 +346,7 @@ fn read_ascii(bytes: &[u8], tol: Tolerances) -> OgeomResult<(Triangulation, f64)
     } else {
         ogeom_mesh::single_precision_quantum(&mesh)
     };
-    mesh.set_vertex_parameters(vec![(0.0, 0.0); mesh.positions.len()]);
-    Ok((mesh.welded(tol), quantum))
+    Ok((mesh, quantum))
 }
 
 /// Append one triangle, with its vertices unshared.
@@ -411,6 +418,19 @@ mod tests {
             );
             assert!(back.is_closed(), "{encoding:?}: the tetrahedron came apart");
             assert_relative_eq!(back.volume(), original.volume(), epsilon = 1e-6);
+        }
+    }
+
+    #[test]
+    #[allow(deprecated, reason = "check both vertex and corner parameters")]
+    fn zero_parameters_follow_only_the_surviving_vertices_and_facets() {
+        let mut mesh = tetrahedron();
+        mesh.triangles = vec![[0, 0, 1], [0, 1, 2], [0, 2, 3]];
+        for encoding in [Encoding::Ascii, Encoding::Binary] {
+            let back = read(&write(&mesh, encoding).unwrap(), T).unwrap();
+            assert_eq!(back.triangles, [[0, 1, 2], [0, 2, 3]]);
+            assert_eq!(back.parameters, [(0.0, 0.0); 4]);
+            assert_eq!(back.corner_parameters, [[(0.0, 0.0); 3]; 2]);
         }
     }
 
