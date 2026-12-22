@@ -213,8 +213,8 @@ impl Bvh {
     pub fn nearest_many(&self, points: &[Point], max: f64) -> Vec<Option<Hit>> {
         batched(
             points,
-            |&p| p,
-            |&p, stack| self.nearest_with(p, max, stack, |_| true),
+            |i| points[i],
+            |p, stack| self.nearest_with(p, max, stack, |_| true),
         )
     }
 
@@ -236,11 +236,10 @@ impl Bvh {
         max: f64,
         keep: impl Fn(usize, u32) -> bool + Sync,
     ) -> Vec<Option<Hit>> {
-        let queries: Vec<usize> = (0..points.len()).collect();
         batched(
-            &queries,
-            |&i| points[i],
-            |&i, stack| self.nearest_with(points[i], max, stack, |t| keep(i, t)),
+            points,
+            |i| (i, points[i]),
+            |(i, p), stack| self.nearest_with(p, max, stack, |t| keep(i, t)),
         )
     }
 
@@ -265,11 +264,8 @@ impl Bvh {
         if root > bound {
             return None;
         }
-        stack.push((0, root));
-        while let Some((at, near)) = stack.pop() {
-            if near > bound {
-                continue;
-            }
+        let mut next = Some(0);
+        while let Some(at) = next.take().or_else(|| pop_within(stack, bound)) {
             let node = &self.nodes[at as usize];
             if node.count > 0 {
                 let first = node.first as usize;
@@ -293,7 +289,7 @@ impl Bvh {
             let (left, right) = (at + 1, node.first);
             let gl = box_gap(&self.nodes[left as usize], p);
             let gr = box_gap(&self.nodes[right as usize], p);
-            // The nearer child is popped first.
+            // Descend directly, saving only siblings for backtracking.
             let (near, far) = if gl <= gr {
                 ((left, gl), (right, gr))
             } else {
@@ -303,7 +299,7 @@ impl Bvh {
                 stack.push(far);
             }
             if near.1 <= bound {
-                stack.push(near);
+                next = Some(near.0);
             }
         }
         let (_, triangle, slot) = best?;
@@ -480,15 +476,10 @@ impl Bvh {
                 directions.len()
             );
         }
-        let pairs: Vec<(Point, Vector)> = origins
-            .iter()
-            .copied()
-            .zip(directions.iter().copied())
-            .collect();
         Ok(batched(
-            &pairs,
-            |&(o, _)| o,
-            |&(o, d), stack| self.ray_where_with_stack(o, d, max, both_sides, stack, |_| true),
+            origins,
+            |i| (origins[i], directions[i]),
+            |(o, d), stack| self.ray_where_with_stack(o, d, max, both_sides, stack, |_| true),
         ))
     }
 
@@ -556,11 +547,8 @@ impl Bvh {
         if near > bound {
             return None;
         }
-        stack.push((0, near));
-        while let Some((at, near)) = stack.pop() {
-            if near > bound {
-                continue;
-            }
+        let mut next = Some(0);
+        while let Some(at) = next.take().or_else(|| pop_within(stack, bound)) {
             let node = &self.nodes[at as usize];
             if node.count > 0 {
                 let first = node.first as usize;
@@ -581,34 +569,51 @@ impl Bvh {
                 continue;
             }
             let (left, right) = (at + 1, node.first);
-            let dl = shear.box_depth(&self.nodes[left as usize]);
-            let dr = shear.box_depth(&self.nodes[right as usize]);
-            let (first, second) = match (dl, dr) {
-                (Some(l), Some(r)) if r < l => (Some((right, r)), Some((left, l))),
-                (l, r) => (l.map(|l| (left, l)), r.map(|r| (right, r))),
-            };
-            for (index, depth) in [second, first].into_iter().flatten() {
-                if depth <= bound {
-                    stack.push((index, depth));
+            let dl = shear
+                .box_depth(&self.nodes[left as usize])
+                .filter(|&d| d <= bound);
+            let dr = shear
+                .box_depth(&self.nodes[right as usize])
+                .filter(|&d| d <= bound);
+            next = match (dl, dr) {
+                (Some(l), Some(r)) if r < l => {
+                    stack.push((left, l));
+                    Some(right)
                 }
-            }
+                (Some(_), Some(r)) => {
+                    stack.push((right, r));
+                    Some(left)
+                }
+                (Some(_), None) => Some(left),
+                (None, Some(_)) => Some(right),
+                (None, None) => None,
+            };
         }
         best
     }
 }
 
-/// Answer `queries` on the kernel's workers, answers in query order.
+/// A closer hit can rule out siblings saved earlier, but not an equal hit.
+fn pop_within(stack: &mut Vec<(u32, f64)>, bound: f64) -> Option<u32> {
+    while let Some((at, near)) = stack.pop() {
+        if near <= bound {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Answer queries on the kernel's workers, answers in query order.
 ///
 /// The queries are taken in the order of their places along a Morton curve
 /// over their bounds, so that each worker's run of them walks the same few
 /// nodes and triangles while they are in cache. Each answer depends on its
 /// query alone, so the order changes only the time.
-pub(crate) fn batched<T: Sync, R: Send + Copy + Default>(
-    queries: &[T],
-    place: impl Fn(&T) -> Point,
-    answer: impl Fn(&T, &mut Vec<(u32, f64)>) -> R + Sync,
+pub(crate) fn batched<T, R: Send + Copy + Default>(
+    places: &[Point],
+    gather: impl Fn(usize) -> T + Sync,
+    answer: impl Fn(T, &mut Vec<(u32, f64)>) -> R + Sync,
 ) -> Vec<R> {
-    let places: Vec<Point> = queries.iter().map(place).collect();
     let bounds = places
         .iter()
         .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
@@ -622,12 +627,18 @@ pub(crate) fn batched<T: Sync, R: Send + Copy + Default>(
     let chunks: Vec<&[(u64, usize)]> = order.chunks(BATCH).collect();
     let answered = ogeom_core::parallel::map_ordered(&chunks, |_, chunk| {
         let mut stack = Vec::new();
-        chunk
-            .iter()
-            .map(|&(_, i)| answer(&queries[i], &mut stack))
-            .collect::<Vec<R>>()
+        // Gather a short run before walking the tree so independent
+        // loads from scattered input positions can overlap.
+        let (runs, tail) = chunk.as_chunks::<16>();
+        let mut results = Vec::with_capacity(chunk.len());
+        for run in runs {
+            let inputs = run.map(|(_, i)| gather(i));
+            results.extend(inputs.into_iter().map(|q| answer(q, &mut stack)));
+        }
+        results.extend(tail.iter().map(|&(_, i)| answer(gather(i), &mut stack)));
+        results
     });
-    let mut out = vec![R::default(); queries.len()];
+    let mut out = vec![R::default(); places.len()];
     for (&(_, i), r) in order.iter().zip(answered.into_iter().flatten()) {
         out[i] = r;
     }
@@ -964,12 +975,13 @@ impl Shear {
     }
 }
 
-/// Build the nodes over the triangles' boxes, reordering `order` into leaf
-/// order: depth first, each left child right after its parent.
-/// The node over a range of the order, and where the range splits, as an
-/// offset into it, when it is not a leaf; the range is partitioned to
-/// match.
-fn node_of(boxes: &[(P, P)], range: &mut [u32], start: usize) -> (Node, Option<usize>) {
+/// The node over a range, and where it splits if it is not a leaf.
+fn node_of(
+    boxes: &[(P, P)],
+    range: &mut [u32],
+    start: usize,
+    scratch: &mut Vec<u32>,
+) -> (Node, Option<usize>) {
     let centre = |t: u32| -> P {
         let (low, high) = boxes[t as usize];
         [0, 1, 2].map(|k| 0.5 * (low[k] + high[k]))
@@ -999,7 +1011,9 @@ fn node_of(boxes: &[(P, P)], range: &mut [u32], start: usize) -> (Node, Option<u
     let mid = match sah_split(boxes, range, &clow, &chigh, area(&low, &high)) {
         Some(split) if split.pays || count > LEAF_MOST => {
             let bin_of = binner(&clow, &chigh, split.axis);
-            partition(range, |t| bin_of(centre(t)[split.axis]) <= split.bin)
+            partition(range, scratch, |t| {
+                bin_of(centre(t)[split.axis]) <= split.bin
+            })
         }
         None if count > LEAF_MOST => count / 2,
         _ => return (leaf, None),
@@ -1024,12 +1038,13 @@ fn build_serial(boxes: &[(P, P)], order: &mut [u32], start: usize, base: usize) 
     }
     // Each pending range carries the parent whose right child it is.
     let mut pending: Vec<(usize, usize, Option<usize>)> = vec![(0, order.len(), None)];
+    let mut scratch = Vec::new();
     while let Some((from, to, parent)) = pending.pop() {
         let index = nodes.len();
         if let Some(parent) = parent {
             nodes[parent].first = u32::try_from(base + index).unwrap_or(u32::MAX);
         }
-        let (node, mid) = node_of(boxes, &mut order[from..to], start + from);
+        let (node, mid) = node_of(boxes, &mut order[from..to], start + from, &mut scratch);
         nodes.push(node);
         if let Some(mid) = mid {
             pending.push((from + mid, to, Some(index)));
@@ -1050,13 +1065,19 @@ enum Piece {
     Range(usize, usize),
 }
 
-fn build_top(boxes: &[(P, P)], order: &mut [u32], start: usize, pieces: &mut Vec<Piece>) {
+fn build_top(
+    boxes: &[(P, P)],
+    order: &mut [u32],
+    start: usize,
+    pieces: &mut Vec<Piece>,
+    scratch: &mut Vec<u32>,
+) {
     let end = start + order.len();
     if order.len() <= SUBTREE {
         pieces.push(Piece::Range(start, end));
         return;
     }
-    let (node, mid) = node_of(boxes, order, start);
+    let (node, mid) = node_of(boxes, order, start, scratch);
     let Some(mid) = mid else {
         pieces.push(Piece::Node(node, 0));
         return;
@@ -1064,12 +1085,12 @@ fn build_top(boxes: &[(P, P)], order: &mut [u32], start: usize, pieces: &mut Vec
     let at = pieces.len();
     pieces.push(Piece::Node(node, 0));
     let (left, right) = order.split_at_mut(mid);
-    build_top(boxes, left, start, pieces);
+    build_top(boxes, left, start, pieces, scratch);
     let right_piece = pieces.len();
     if let Piece::Node(_, r) = &mut pieces[at] {
         *r = right_piece;
     }
-    build_top(boxes, right, start + mid, pieces);
+    build_top(boxes, right, start + mid, pieces, scratch);
 }
 
 /// The tree over `order`, which it reorders into leaf order.
@@ -1083,7 +1104,7 @@ fn build_nodes(boxes: &[(P, P)], order: &mut [u32]) -> Vec<Node> {
         return build_serial(boxes, order, 0, 0);
     }
     let mut pieces = Vec::new();
-    build_top(boxes, order, 0, &mut pieces);
+    build_top(boxes, order, 0, &mut pieces, &mut Vec::new());
     let ranges: Vec<(usize, usize)> = pieces
         .iter()
         .filter_map(|p| match p {
@@ -1164,9 +1185,10 @@ fn binner(clow: &P, chigh: &P, axis: usize) -> impl Fn(f64) -> usize {
     let low = clow[axis];
     let scale = bin_count_f64() / (chigh[axis] - low);
     move |c: f64| {
+        // Saturating at u32::MAX is enough: larger values map to the last bin.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let bin = ((c - low) * scale) as usize;
-        bin.min(BINS - 1)
+        let bin = ((c - low) * scale) as u32;
+        (bin as usize).min(BINS - 1)
     }
 }
 
@@ -1175,54 +1197,84 @@ fn bin_count_f64() -> f64 {
     BINS as f64
 }
 
+#[derive(Clone, Copy)]
+struct Bin {
+    low: P,
+    high: P,
+    count: usize,
+}
+
+impl Bin {
+    const EMPTY: Self = Self {
+        low: [f64::INFINITY; 3],
+        high: [f64::NEG_INFINITY; 3],
+        count: 0,
+    };
+
+    fn add(&mut self, low: P, high: P, count: usize) {
+        // The corners are finite. Equal signed zeros give the same area.
+        for k in 0..3 {
+            self.low[k] = if low[k] < self.low[k] {
+                low[k]
+            } else {
+                self.low[k]
+            };
+            self.high[k] = if high[k] > self.high[k] {
+                high[k]
+            } else {
+                self.high[k]
+            };
+        }
+        self.count += count;
+    }
+}
+
 /// The cheapest split by the surface-area heuristic, binning the centroids
 /// along each axis they spread over: a split costs one step down plus the
 /// triangles of each side weighted by its share of the parent's area,
 /// against a leaf's cost of every triangle. `None` where the centroids do
 /// not spread along any axis.
 fn sah_split(boxes: &[(P, P)], range: &[u32], clow: &P, chigh: &P, whole: f64) -> Option<Split> {
+    let bin_of = [0, 1, 2].map(|axis| binner(clow, chigh, axis));
+    let mut bins = [[Bin::EMPTY; BINS]; 3];
+    for &t in range {
+        let (l, h) = boxes[t as usize];
+        for axis in 0..3 {
+            if chigh[axis] > clow[axis] {
+                let b = bin_of[axis](0.5 * (l[axis] + h[axis]));
+                bins[axis][b].add(l, h, 1);
+            }
+        }
+    }
     let mut best: Option<(f64, usize, usize)> = None;
-    for axis in 0..3 {
+    for (axis, bins) in bins.iter().enumerate() {
         if chigh[axis] <= clow[axis] {
             continue;
         }
-        let bin_of = binner(clow, chigh, axis);
-        let mut counts = [0_usize; BINS];
-        let mut lows = [[f64::INFINITY; 3]; BINS];
-        let mut highs = [[f64::NEG_INFINITY; 3]; BINS];
-        for &t in range {
-            let (l, h) = boxes[t as usize];
-            let b = bin_of(0.5 * (l[axis] + h[axis]));
-            counts[b] += 1;
-            for k in 0..3 {
-                lows[b][k] = lows[b][k].min(l[k]);
-                highs[b][k] = highs[b][k].max(h[k]);
-            }
-        }
-        // The right side's area and count for a split after each bin.
+        // A cut after an empty bin repeats the preceding cut, which wins ties.
         let mut right = [(0.0, 0_usize); BINS];
-        let (mut low, mut high, mut n) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0);
-        for b in (1..BINS).rev() {
-            for k in 0..3 {
-                low[k] = low[k].min(lows[b][k]);
-                high[k] = high[k].max(highs[b][k]);
-            }
-            n += counts[b];
-            right[b - 1] = (if n > 0 { area(&low, &high) } else { 0.0 }, n);
-        }
-        let (mut low, mut high, mut n) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0);
-        for b in 0..BINS - 1 {
-            for k in 0..3 {
-                low[k] = low[k].min(lows[b][k]);
-                high[k] = high[k].max(highs[b][k]);
-            }
-            n += counts[b];
-            let (ra, rn) = right[b];
-            if n == 0 || rn == 0 {
+        let mut suffix = Bin::EMPTY;
+        for (b, bin) in bins.iter().enumerate().rev() {
+            if bin.count == 0 {
                 continue;
             }
+            if suffix.count > 0 {
+                right[b] = (area(&suffix.low, &suffix.high), suffix.count);
+            }
+            suffix.add(bin.low, bin.high, bin.count);
+        }
+        let mut prefix = Bin::EMPTY;
+        for (b, bin) in bins.iter().enumerate() {
+            if bin.count == 0 {
+                continue;
+            }
+            let (ra, rn) = right[b];
+            if rn == 0 {
+                break;
+            }
+            prefix.add(bin.low, bin.high, bin.count);
             #[allow(clippy::cast_precision_loss)]
-            let cost = area(&low, &high) * n as f64 + ra * rn as f64;
+            let cost = area(&prefix.low, &prefix.high) * prefix.count as f64 + ra * rn as f64;
             if best.is_none_or(|(held, _, _)| cost < held) {
                 best = Some((cost, axis, b));
             }
@@ -1240,9 +1292,9 @@ fn sah_split(boxes: &[(P, P)], range: &[u32], clow: &P, chigh: &P, whole: f64) -
 
 /// Move the items `left` keeps to the front, keeping the order within each
 /// side; how many it kept.
-fn partition(range: &mut [u32], left: impl Fn(u32) -> bool) -> usize {
+fn partition(range: &mut [u32], rest: &mut Vec<u32>, left: impl Fn(u32) -> bool) -> usize {
     let mut kept = 0;
-    let mut rest = Vec::new();
+    rest.clear();
     for i in 0..range.len() {
         let t = range[i];
         if left(t) {
@@ -1252,7 +1304,7 @@ fn partition(range: &mut [u32], left: impl Fn(u32) -> bool) -> usize {
             rest.push(t);
         }
     }
-    range[kept..].copy_from_slice(&rest);
+    range[kept..].copy_from_slice(rest);
     kept
 }
 
@@ -1289,6 +1341,17 @@ pub(crate) mod tests {
         pub(crate) fn point(&mut self, lo: f64, hi: f64) -> Point {
             Point::new(self.range(lo, hi), self.range(lo, hi), self.range(lo, hi))
         }
+    }
+
+    #[test]
+    fn equal_cost_axes_keep_the_first_axis_and_stable_leaf_order() {
+        // The four corners of a square give both cuts zero cost, with
+        // empty bins between the two occupied bins along each axis.
+        let corners = [[1., 1., 0.], [0., 1., 0.], [1., 0., 0.], [0., 0., 0.]];
+        let tree = Bvh::over(&corners.map(|p| [p; 3]));
+        let mut visited = Vec::new();
+        tree.visit_ball(Point::ORIGIN, 2.0, &mut Vec::new(), |t, _| visited.push(t));
+        assert_eq!(visited, [1, 3, 0, 2]);
     }
 
     #[test]
