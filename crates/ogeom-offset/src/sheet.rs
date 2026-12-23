@@ -9,9 +9,10 @@
 //! across, so every ruling is a straight line. A loft with guide curves is
 //! a Gordon surface over the sections and the guides (see `guided`).
 //!
-//! A sweep places copies of its profile along the path (rigid copies under
-//! a frame law, similar copies between two rails) and skins them the same
-//! way. The copies lie on the skin exactly; between them the skin departs
+//! A solid between two rails carries each profile pole by the rails' own
+//! spline basis. A sweep sheet places copies of its profile along the path
+//! (rigid copies under a frame law, similar copies between two rails) and
+//! skins them. The copies lie on the skin exactly. Between them the skin departs
 //! from the swept profile, and that departure is measured against copies
 //! placed halfway, by projection, and held to ten confusions, the copies
 //! doubled until it is.
@@ -54,12 +55,14 @@ mod fold;
 mod follow;
 mod guided;
 mod hold;
+mod two_rails;
 
 pub use ends::{
     LoftContact, LoftEnd, LoftEnds, RailContact, make_guided_loft_surface_with_contacts,
     make_guided_loft_surface_with_rails, make_loft_surface_with_contacts,
     make_loft_surface_with_ends, make_sweep_surface_with_contacts,
 };
+pub use two_rails::make_sweep_two_rails_solid;
 
 /// Knots closer than this, on the unit domain every section is restated
 /// over, are one knot.
@@ -464,9 +467,10 @@ fn sweep_motions(
     })
 }
 
-/// Sweep a profile between two rails into a sheet.
+/// Sweep an open profile between two rails into a sheet. For a closed
+/// section carried in parallel planes see [`make_sweep_two_rails_solid`].
 ///
-/// The profile is an edge or a wire, open or closed, planar or not, whose
+/// The profile is an edge or an open wire, planar or not, whose
 /// start sits on the start of one rail and whose end on the start of the
 /// other. At each fraction of the rails' lengths the profile is placed by
 /// the similarity carrying its ends onto the rails' points there: scaled by
@@ -749,7 +753,12 @@ fn standard(curve: &BSplineCurve) -> OgeomResult<BSplineCurve> {
     let control = curve
         .control_points()
         .iter()
-        .map(|w| w.scale(1.0 / first))
+        // Divide weights directly: first / first is exactly one, unlike
+        // multiplying by a rounded reciprocal. Scale all four coordinates.
+        .map(|w| Weighted {
+            scaled: w.scaled.scale(1.0 / first),
+            weight: w.weight / first,
+        })
         .collect();
     BSplineCurve::rational(knots, control)
 }
@@ -887,6 +896,30 @@ pub(crate) fn made_compatible(
     curves: &[BSplineCurve],
     tol: Tolerances,
 ) -> OgeomResult<Vec<BSplineCurve>> {
+    let mut out = Vec::with_capacity(curves.len());
+    for (original, (curve, snapped)) in curves.iter().zip(matched_knots(curves, "sections", tol)?) {
+        // Moving a knot onto its neighbour's value with the poles kept
+        // moves the curve by up to the shift over the span beside it,
+        // times the local pole jump: unbounded beside a short span.
+        if snapped && bounded::gap(original, &curve) > tol.confusion() {
+            ogeom_bail!(
+                Construction,
+                "matching the sections' knots moves a section past confusion"
+            );
+        }
+        out.push(curve);
+    }
+    Ok(out)
+}
+
+/// The curves of [`made_compatible`] before any check of how far they
+/// moved, each marked if a knot was moved onto another curve's. `what`
+/// names the curves in a refusal.
+fn matched_knots(
+    curves: &[BSplineCurve],
+    what: &str,
+    tol: Tolerances,
+) -> OgeomResult<Vec<(BSplineCurve, bool)>> {
     let degree = curves.iter().map(BSplineCurve::degree).max().unwrap_or(1);
     let mut raised = Vec::with_capacity(curves.len());
     for c in curves {
@@ -935,12 +968,15 @@ pub(crate) fn made_compatible(
                 .zip(knots.knots())
                 .all(|(a, b)| (a - b).abs() <= KNOT_SAME * 10.0);
         if !same {
-            ogeom_bail!(Construction, "the sections' knots could not be matched");
+            ogeom_bail!(Construction, "the {what}' knots could not be matched");
         }
     }
     raised
         .iter()
-        .map(|c| BSplineCurve::rational(knots.clone(), c.control_points().to_vec()))
+        .map(|c| {
+            let curve = BSplineCurve::rational(knots.clone(), c.control_points().to_vec())?;
+            Ok((curve, c.knots().knots() != knots.knots()))
+        })
         .collect()
 }
 
@@ -1227,7 +1263,6 @@ struct Side {
 ///
 /// `seam_v` marks a skin closed across, whose single span's first section
 /// bounds the face on both sides of its chart.
-#[allow(clippy::too_many_lines, reason = "one assembly, spelled out")]
 fn sheet(
     model: &mut Model,
     sections: &[Section],
@@ -1237,6 +1272,30 @@ fn sheet(
     ruled: bool,
     tol: Tolerances,
 ) -> OgeomResult<(Shape, Vec<Shape>)> {
+    let faces = sheet_faces(model, sections, surfaces, spans, seam_v, ruled, tol)?.faces;
+    if faces.len() == 1 {
+        return Ok((faces[0].clone(), faces));
+    }
+    Ok((make_shell(model, &faces)?.shape, faces))
+}
+
+/// Keep the section rows and joint columns for a solid's caps and history.
+struct SheetFaces {
+    faces: Vec<Shape>,
+    borders: Vec<Option<Vec<(Shape, bool)>>>,
+    rails: Vec<Vec<(Shape, bool)>>,
+}
+
+#[allow(clippy::too_many_lines, reason = "one assembly, spelled out")]
+fn sheet_faces(
+    model: &mut Model,
+    sections: &[Section],
+    surfaces: &[Vec<BSplineSurface>],
+    spans: &[(usize, usize)],
+    seam_v: bool,
+    ruled: bool,
+    tol: Tolerances,
+) -> OgeomResult<SheetFaces> {
     let count = sections[0].edges.len();
     let closed_u = sections[0].closed;
     let joints = if closed_u { count } else { count + 1 };
@@ -1485,10 +1544,11 @@ fn sheet(
             )?);
         }
     }
-    if faces.len() == 1 {
-        return Ok((faces[0].clone(), faces));
-    }
-    Ok((make_shell(model, &faces)?.shape, faces))
+    Ok(SheetFaces {
+        faces,
+        borders,
+        rails,
+    })
 }
 
 /// Record each section edge as generating the faces skinned through it:
