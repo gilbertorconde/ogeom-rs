@@ -1660,9 +1660,11 @@ fn distances_varying_linearly_fill_a_concave_edge_with_the_integral() {
         }
         let bounds = ogeom_algo::shape_bounds(&m, &r.shape, T).unwrap();
         let before = ogeom_algo::shape_bounds(&m, &s, T).unwrap();
+        // One edge tolerance, and the rounding a bound carries.
+        let slack = 1e-7 + 1e-12;
         assert!(
-            (bounds.low().unwrap() - before.low().unwrap()).magnitude() <= 1e-7
-                && (bounds.high().unwrap() - before.high().unwrap()).magnitude() <= 1e-7,
+            (bounds.low().unwrap() - before.low().unwrap()).magnitude() <= slack
+                && (bounds.high().unwrap() - before.high().unwrap()).magnitude() <= slack,
             "the fill overhangs the bracket"
         );
     }

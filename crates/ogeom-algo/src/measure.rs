@@ -28,8 +28,7 @@ use ogeom_topo::{EdgeRepr, Model, NodeData, Orientation, Shape, ShapeType, explo
 /// A guaranteed bound for a space curve.
 ///
 /// Loose for a trimmed curve, which reports the bound of the whole rather than
-/// of the piece: never wrong, and tightening it would mean solving for the
-/// extremes of the trimmed range, which is the same work as an intersection.
+/// of the piece: never wrong. [`curve_bounds_over`] bounds the piece.
 ///
 /// # Errors
 ///
@@ -44,70 +43,37 @@ pub fn curve_bounds(curve: &Curve, tol: Tolerances) -> OgeomResult<Aabb> {
         // frame axis, which bounds the whole conic whatever arc is in use.
         Curve::Circle(c) => {
             let circle = c.circle();
-            frame_bounds(
+            rounded(frame_bounds(
                 circle.centre(),
                 circle.frame(),
                 (circle.radius(), circle.radius(), 0.0),
-            )
+            ))
         }
         Curve::Ellipse(e) => {
             let ellipse = e.ellipse();
-            frame_bounds(
+            rounded(frame_bounds(
                 ellipse.centre(),
                 ellipse.frame(),
                 (ellipse.major_radius(), ellipse.minor_radius(), 0.0),
-            )
+            ))
         }
 
-        // A helix never leaves its cylinder, and its rise over the trimmed
-        // angle interval is linear, so the cylinder's box over that rise
-        // contains it, tight along the axis and whole-circle-loose across,
-        // the same convention the circle uses.
-        Curve::Helix(h) => {
-            let rise = h.pitch() / core::f64::consts::TAU;
-            let slope = h.taper() / core::f64::consts::TAU;
-            let (a, b) = h.domain();
-            let reach = slope
-                .mul_add(a, h.radius())
-                .abs()
-                .max(slope.mul_add(b, h.radius()).abs());
-            let mid = h.frame().origin() + h.frame().z().vector() * (rise * f64::midpoint(a, b));
-            frame_bounds(
-                mid,
-                *h.frame(),
-                (reach, reach, (rise * (b - a) / 2.0).abs()),
-            )
-        }
+        Curve::Helix(h) => helix_bounds(h, h.domain()),
 
-        // An offset never strays farther than its distance from the basis:
-        // the basis's bound grown by |d| on every axis contains it, exactly
-        // the guarantee and no tighter.
-        Curve::Offset(o) => curve_bounds(o.basis(), tol)?.expanded(o.distance().abs()),
+        // An offset never strays farther than its distance from the basis.
+        Curve::Offset(o) => offset_reach(&curve_bounds(o.basis(), tol)?, o.distance()),
 
         // A surface curve never leaves its surface, whose bound is already
         // guaranteed.
         Curve::OnSurface(c) => surface_bounds(c.surface(), tol)?,
 
         // A hyperbola and a parabola are unbounded, so only the trimmed extent
-        // has a bound at all. Both are convex in their own frame, so the hull
-        // of the two ends and the vertex contains the arc between them.
-        Curve::Hyperbola(_) | Curve::Parabola(_) => {
-            let (a, b) = curve.domain();
-            let mid = curve.point_at(f64::midpoint(a, b), tol)?;
-            let ends = Aabb::of_corners(curve.start(tol)?, curve.end(tol)?);
-            // The midpoint is the extreme in the frame's x direction for both,
-            // and the ends bound the rest.
-            ends.with_point(mid)
-        }
+        // has a bound at all: the stretch over the whole domain.
+        Curve::Hyperbola(_) | Curve::Parabola(_) => curve_bounds_over(curve, curve.domain(), tol)?,
 
         // The convex hull property: a B-spline never leaves the hull of its
-        // control polygon, so the polygon's box contains the curve exactly.
-        Curve::BSpline(s) => Aabb::of_points(
-            &s.control_points()
-                .iter()
-                .map(|w| w.point())
-                .collect::<Vec<_>>(),
-        ),
+        // control polygon.
+        Curve::BSpline(s) => whole_hull(s),
 
         Curve::Trimmed(t) => curve_bounds(t.basis(), tol)?,
     })
@@ -118,133 +84,420 @@ pub fn curve_bounds(curve: &Curve, tol: Tolerances) -> OgeomResult<Aabb> {
 /// [`curve_bounds`] answers for the whole curve, which is the right answer
 /// to a different question: a line's carrier runs to the ends of the
 /// world, and an imported edge sits on a stretch of it a few millimetres
-/// long. Where the range can be honoured it is (a segment is the hull of
-/// its two ends, an arc the hull of its ends and whichever of its extremes
-/// along the world axes it sweeps past, a stretch of a hyperbola or a
-/// parabola the hull of its ends and where its end tangents meet), and
-/// where it cannot, the whole curve's bound stands, which is still a
-/// bound.
+/// long. Each kind is bounded over the range in closed form:
+///
+/// - a segment by its two ends;
+/// - a stretch of a circle, an ellipse, a parabola or a hyperbola branch,
+///   along each world axis, by its ends and every point inside the range
+///   where its coordinate along that axis stands still;
+/// - a helix by its cylinder over the rise the range spans;
+/// - a B-spline by the control hull of its piece over the range;
+/// - an offset by its basis's bound over the range grown by the distance;
+/// - a trim by its basis over the range carried through the trim, which a
+///   reversed trim mirrors across its domain, layer by layer.
+///
+/// A curve on a surface keeps its surface's bound, and a periodic spline
+/// its whole hull. The parameters the curve has are those of its domain,
+/// where it does not repeat, so the range is cut to that.
 ///
 /// # Errors
 ///
-/// Whatever the curve reports when asked for a point.
+/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if the range is not
+/// finite or misses the domain of a curve that does not repeat; whatever
+/// the curve reports when asked for a point.
 pub fn curve_bounds_over(curve: &Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<Aabb> {
-    use ogeom_geom::Curve3d as _;
-    Ok(match curve {
-        Curve::Line(_) => {
-            Aabb::of_corners(curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?)
+    let mut curve = curve;
+    let mut range = held(curve, range, tol)?;
+    loop {
+        return Ok(match curve {
+            Curve::Trimmed(t) => {
+                // A trim evaluates its basis at `a + b - u` when reversed,
+                // rounded the same way here: rounding keeps the map
+                // monotone, so every parameter it takes inside the range
+                // lands inside the mapped one.
+                if t.is_reversed() {
+                    let (a, b) = t.domain();
+                    range = (a + b - range.1, a + b - range.0);
+                }
+                curve = t.basis();
+                range = held(curve, range, tol)?;
+                continue;
+            }
+            // Each coordinate is a rounded affine function of the parameter,
+            // which rounding keeps monotone, so every point evaluated inside
+            // the range lies between the two at its ends, axis by axis.
+            Curve::Line(_) => {
+                Aabb::of_corners(curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?)
+            }
+            Curve::Circle(c) => {
+                let circle = c.circle();
+                arc_reach(
+                    circle.centre(),
+                    circle.frame(),
+                    (circle.radius(), circle.radius()),
+                    angles(c.is_reversed(), range),
+                )
+            }
+            Curve::Ellipse(e) => {
+                let ellipse = e.ellipse();
+                arc_reach(
+                    ellipse.centre(),
+                    ellipse.frame(),
+                    (ellipse.major_radius(), ellipse.minor_radius()),
+                    angles(e.is_reversed(), range),
+                )
+            }
+            Curve::Parabola(p) => {
+                parabola_reach(&p.parabola(), mirrored(p.domain(), p.is_reversed(), range))
+            }
+            Curve::Hyperbola(h) => {
+                hyperbola_reach(&h.hyperbola(), mirrored(h.domain(), h.is_reversed(), range))
+            }
+            Curve::Helix(h) => helix_bounds(h, mirrored(h.domain(), h.is_reversed(), range)),
+            Curve::BSpline(s) => spline_reach(s, range, tol),
+            Curve::Offset(o) => {
+                offset_reach(&curve_bounds_over(o.basis(), range, tol)?, o.distance())
+            }
+            Curve::OnSurface(c) => surface_bounds(c.surface(), tol)?,
+        });
+    }
+}
+
+/// Relative rounding a closed-form coordinate below, or the kernel's own
+/// evaluation of the same point, can carry: each sums at most four terms,
+/// each the product of at most three rounded factors (a sine, a cosine or
+/// a hyperbolic function within an ulp or two of its value), so it is off
+/// by under eight roundings of the sum of the terms' magnitudes. Twice that
+/// holds both.
+const ROUNDING: f64 = 16.0 * f64::EPSILON;
+
+/// `range` in order, and cut to the domain of a curve that does not
+/// repeat: past it the curve has no points, its evaluation clamping a
+/// parameter just outside and refusing one farther out.
+fn held(curve: &Curve, (lo, hi): (f64, f64), tol: Tolerances) -> OgeomResult<(f64, f64)> {
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    if !lo.is_finite() || !hi.is_finite() {
+        ogeom_bail!(Domain, "curve range [{lo}, {hi}] is not finite");
+    }
+    if curve.is_periodic() {
+        return Ok((lo, hi));
+    }
+    let (a, b) = curve.domain();
+    // The slack a curve's own evaluation accepts past its domain.
+    let slack = tol
+        .parametric()
+        .max(a.abs().max(b.abs()) * 4.0 * f64::EPSILON);
+    if lo > b + slack || hi < a - slack {
+        ogeom_bail!(
+            Domain,
+            "curve range [{lo}, {hi}] misses the curve's domain [{a}, {b}]"
+        );
+    }
+    Ok((lo.clamp(a, b), hi.clamp(a, b)))
+}
+
+/// The parameters a conic's own reversal evaluates over `range`: mirrored
+/// across its domain, the same expression its evaluation rounds.
+fn mirrored((a, b): (f64, f64), reversed: bool, range: (f64, f64)) -> (f64, f64) {
+    if reversed {
+        (a + b - range.1, a + b - range.0)
+    } else {
+        range
+    }
+}
+
+/// The angles a circle or an ellipse evaluates over `range`: negated when it
+/// runs backwards.
+fn angles(reversed: bool, range: (f64, f64)) -> (f64, f64) {
+    if reversed {
+        (-range.1, -range.0)
+    } else {
+        range
+    }
+}
+
+/// The box whose least and greatest along each world axis `extent` gives,
+/// with the scale of the terms they were summed from, each widened by
+/// [`ROUNDING`] of its scale. A side that cannot be computed (a stretch
+/// reaching past what `f64` holds) is left unbounded, never `NaN`.
+fn per_axis(mut extent: impl FnMut(usize) -> (f64, f64, f64)) -> Aabb {
+    let (mut low, mut high) = ([0.0; 3], [0.0; 3]);
+    for axis in 0..3 {
+        let (least, most, scale) = extent(axis);
+        let margin = ROUNDING * scale;
+        let (least, most) = (least - margin, most + margin);
+        low[axis] = if least.is_nan() {
+            f64::NEG_INFINITY
+        } else {
+            least
+        };
+        high[axis] = if most.is_nan() { f64::INFINITY } else { most };
+    }
+    Aabb::of_corners(Point::from_array(low), Point::from_array(high))
+}
+
+/// The least and greatest of two values.
+fn ordered(p: f64, q: f64) -> (f64, f64) {
+    (p.min(q), p.max(q))
+}
+
+/// The largest magnitude of any coordinate of a box: the scale its corners'
+/// rounding is relative to.
+fn magnitude(bound: &Aabb) -> f64 {
+    match (bound.low(), bound.high()) {
+        (Some(low), Some(high)) => low
+            .to_array()
+            .into_iter()
+            .chain(high.to_array())
+            .fold(0.0, |m, x| m.max(x.abs())),
+        _ => 0.0,
+    }
+}
+
+/// A box symmetric about a point, widened by [`ROUNDING`]: its largest
+/// coordinate along an axis is the sum of the magnitudes of the terms a
+/// point's coordinate there is summed from.
+fn rounded(bound: Aabb) -> Aabb {
+    bound.expanded(ROUNDING * magnitude(&bound))
+}
+
+/// The box of an offset from its basis's: an offset point is its basis
+/// point moved `distance` along a unit direction, which rounds to within a
+/// few ulps of each.
+fn offset_reach(basis: &Aabb, distance: f64) -> Aabb {
+    let d = distance.abs();
+    basis.expanded(ROUNDING.mul_add(d + magnitude(basis), d))
+}
+
+/// A stretch of a circle or an ellipse over the angles `(lo, hi)`.
+///
+/// Along a world axis the conic's coordinate is `c + a cos t + b sin t`,
+/// `a` and `b` the radii times the frame axes' parts along it, which is
+/// `c + s cos(t - t0)` with `s = hypot(a, b)` and `t0 = atan2(b, a)`. So it
+/// is greatest, `c + s`, at `t0` and least, `c - s`, half a turn on, and
+/// between them it only rises or falls: a stretch reaches either extreme
+/// it sweeps past, and its ends otherwise.
+///
+/// An angle is rounded where the curve wraps it into its first turn,
+/// mirrors it through a trim or reduces it inside a sine, each moving the
+/// coordinate by at most its speed, `|a| + |b|`, times an ulp of the
+/// largest angle; the scale counts that too.
+fn arc_reach(centre: Point, frame: Frame, (rx, ry): (f64, f64), (lo, hi): (f64, f64)) -> Aabb {
+    use core::f64::consts::{PI, TAU};
+    let (c, x, y) = (
+        centre.to_array(),
+        frame.x().vector().to_array(),
+        frame.y().vector().to_array(),
+    );
+    let turns = lo.abs().max(hi.abs()).max(TAU);
+    per_axis(|k| {
+        let (a, b) = (rx * x[k], ry * y[k]);
+        let swing = a.hypot(b);
+        let scale = (a.abs() + b.abs()).mul_add(1.0 + turns, c[k].abs());
+        if hi - lo >= TAU {
+            return (c[k] - swing, c[k] + swing, scale);
         }
-        Curve::Circle(c) => {
-            let circle = c.circle();
-            arc_bounds(
-                circle.centre(),
-                circle.frame(),
-                circle.radius(),
-                circle.radius(),
-                range,
-                curve,
-                tol,
-            )?
+        let at = |t: f64| {
+            let (sin, cos) = t.sin_cos();
+            a.mul_add(cos, b.mul_add(sin, c[k]))
+        };
+        let (mut least, mut most) = ordered(at(lo), at(hi));
+        let top = b.atan2(a);
+        // Into the turn that starts at the stretch's own start.
+        let swept = |angle: f64| lo + (angle - lo).rem_euclid(TAU) <= hi;
+        if swept(top) {
+            most = c[k] + swing;
         }
-        Curve::Ellipse(e) => {
-            let ellipse = e.ellipse();
-            arc_bounds(
-                ellipse.centre(),
-                ellipse.frame(),
-                ellipse.major_radius(),
-                ellipse.minor_radius(),
-                range,
-                curve,
-                tol,
-            )?
+        if swept(top + PI) {
+            least = c[k] - swing;
         }
-        Curve::Hyperbola(_) | Curve::Parabola(_) => convex_arc_bounds(curve, range, tol)?,
-        Curve::Offset(o) => curve_bounds_over(o.basis(), range, tol)?.expanded(o.distance().abs()),
-        Curve::Trimmed(t) => curve_bounds_over(t.basis(), range, tol)?,
-        _ => curve_bounds(curve, tol)?,
+        (least, most, scale)
     })
 }
 
-/// The hull of a stretch of a hyperbola's branch or a parabola: its ends
-/// and the point where its tangents there meet.
+/// A stretch of a parabola over its parameters `(lo, hi)`.
 ///
-/// Either curve is planar and convex, and turns through less than half a
-/// turn end to end, so a stretch of it lies in the triangle its chord
-/// makes with its end tangents, each tangent running from its end towards
-/// the other's. Where the tangents run parallel, or meet behind an end,
-/// the whole curve's bound stands.
-fn convex_arc_bounds(curve: &Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<Aabb> {
-    use ogeom_geom::Curve3d as _;
-    let (lo, hi) = if range.0 <= range.1 {
-        (range.0, range.1)
-    } else {
-        (range.1, range.0)
-    };
-    let (p0, p1) = (curve.point_at(lo, tol)?, curve.point_at(hi, tol)?);
-    let (d0, d1) = (curve.d1_at(lo, tol)?, curve.d1_at(hi, tol)?);
-    // Where `p0 + s d0` meets `p1 + t d1`, both in the curve's plane.
-    let normal = d0.cross(d1);
-    let square = normal.dot(normal);
-    let turned = d0.magnitude() * d1.magnitude() * tol.angular();
-    if square <= turned * turned {
-        return curve_bounds(curve, tol);
-    }
-    let chord = p1 - p0;
-    let s = chord.cross(d1).dot(normal) / square;
-    let t = chord.cross(d0).dot(normal) / square;
-    if s < 0.0 || t > 0.0 {
-        return curve_bounds(curve, tol);
-    }
-    Ok(Aabb::of_corners(p0, p1).with_point(p0 + d0 * s))
-}
-
-/// The hull of an arc's ends and the extremes along the world axes it
-/// sweeps past.
-///
-/// Along a world axis a conic's coordinate is `c + a cos t + b sin t`, with
-/// `a` and `b` read off the curve at `t = 0` and a quarter turn on, so its
-/// extremes stand at `atan2(b, a)` and half a turn from there. A frame
-/// tilted against the axes moves them off the frame's own quarter angles.
-/// An arc reaches only the extremes inside it, and its ends otherwise.
-fn arc_bounds(
-    centre: Point,
-    frame: ogeom_math::Frame,
-    rx: f64,
-    ry: f64,
-    range: (f64, f64),
-    curve: &Curve,
-    tol: Tolerances,
-) -> OgeomResult<Aabb> {
-    use core::f64::consts::{FRAC_PI_2, PI, TAU};
-    use ogeom_geom::Curve3d as _;
-    let (lo, hi) = if range.0 <= range.1 {
-        (range.0, range.1)
-    } else {
-        (range.1, range.0)
-    };
-    if hi - lo >= TAU {
-        return Ok(frame_bounds(centre, frame, (rx, ry, 0.0)));
-    }
-    let mut out = Aabb::of_corners(curve.point_at(lo, tol)?, curve.point_at(hi, tol)?);
-    let (along_cos, along_sin) = (
-        curve.point_at(0.0, tol)? - centre,
-        curve.point_at(FRAC_PI_2, tol)? - centre,
+/// Along a world axis the parabola's coordinate is `c + a t^2 + b t`, `a`
+/// the frame's `x` part along it over four times the focal length and `b`
+/// its `y` part: a quadratic, standing still only at `t = -b / 2a`, where
+/// it is `c - b^2 / 4a`. A stretch reaches that where it holds it, and its
+/// ends otherwise.
+fn parabola_reach(parabola: &ogeom_math::Parabola, (lo, hi): (f64, f64)) -> Aabb {
+    let frame = parabola.frame();
+    let (c, x, y) = (
+        parabola.apex().to_array(),
+        frame.x().vector().to_array(),
+        frame.y().vector().to_array(),
     );
-    for (a, b) in [
-        (along_cos.x, along_sin.x),
-        (along_cos.y, along_sin.y),
-        (along_cos.z, along_sin.z),
-    ] {
-        let extreme = b.atan2(a);
-        for angle in [extreme, extreme + PI] {
-            // Into the turn that starts at the arc's own start.
-            let folded = lo + (angle - lo).rem_euclid(TAU);
-            if folded <= hi {
-                out = out.with_point(curve.point_at(folded, tol)?);
+    let opening = 1.0 / (4.0 * parabola.focal());
+    let reach = lo.abs().max(hi.abs());
+    per_axis(|k| {
+        let (a, b) = (x[k] * opening, y[k]);
+        let at = |t: f64| (a * t).mul_add(t, b.mul_add(t, c[k]));
+        let (mut least, mut most) = ordered(at(lo), at(hi));
+        if a != 0.0 {
+            let still = -b / (2.0 * a);
+            if still > lo && still < hi {
+                let vertex = c[k] - b * b / (4.0 * a);
+                least = least.min(vertex);
+                most = most.max(vertex);
             }
         }
+        let scale = (a.abs() * reach).mul_add(reach, b.abs().mul_add(reach, c[k].abs()));
+        (least, most, scale)
+    })
+}
+
+/// A stretch of a hyperbola's branch over its parameters `(lo, hi)`.
+///
+/// Along a world axis the branch's coordinate is `c + a cosh t + b sinh t`,
+/// `a` and `b` the radii times the frame axes' parts along it. Its slope
+/// `a sinh t + b cosh t` vanishes only where `tanh t = -b / a`, which has a
+/// root where `|b| < |a|`, and there the coordinate is
+/// `c + sign(a) sqrt(a^2 - b^2)`. A stretch reaches that where it holds
+/// it, and its ends otherwise.
+///
+/// The ends are read as `c + p e^t + q e^-t`, `p = (a + b) / 2` and
+/// `q = (a - b) / 2`, a term with no coefficient left out: far out along
+/// the branch one exponential overflows, and never both, so an end there
+/// is infinite and never `NaN`.
+fn hyperbola_reach(hyperbola: &ogeom_math::Hyperbola, (lo, hi): (f64, f64)) -> Aabb {
+    let frame = hyperbola.frame();
+    let (c, x, y) = (
+        hyperbola.centre().to_array(),
+        frame.x().vector().to_array(),
+        frame.y().vector().to_array(),
+    );
+    let (major, minor) = (hyperbola.major_radius(), hyperbola.minor_radius());
+    let far = lo.abs().max(hi.abs()).cosh();
+    per_axis(|k| {
+        let (a, b) = (major * x[k], minor * y[k]);
+        let grown = |w: f64, t: f64| if w == 0.0 { 0.0 } else { w * t.exp() };
+        let (p, q) = ((a + b) / 2.0, (a - b) / 2.0);
+        let at = |t: f64| c[k] + grown(p, t) + grown(q, -t);
+        let (mut least, mut most) = ordered(at(lo), at(hi));
+        if b.abs() < a.abs() {
+            let still = (-b / a).atanh();
+            if still > lo && still < hi {
+                let depth = ((a.abs() - b.abs()) * (a.abs() + b.abs())).sqrt();
+                let vertex = depth.copysign(a) + c[k];
+                least = least.min(vertex);
+                most = most.max(vertex);
+            }
+        }
+        let swing = a.abs() + b.abs();
+        let scale = if swing == 0.0 {
+            c[k].abs()
+        } else {
+            swing.mul_add(far, c[k].abs())
+        };
+        (least, most, scale)
+    })
+}
+
+/// A helix over its raw angles `(a, b)`.
+///
+/// A helix never leaves its cylinder, and its rise over the angle interval
+/// is linear, so the cylinder's box over that rise contains it, tight along
+/// the axis and whole-circle-loose across, the same convention the circle
+/// uses. A taper moves the radius linearly too, so the larger of its two
+/// ends' radii holds the whole.
+fn helix_bounds(h: &ogeom_geom::HelixCurve, (a, b): (f64, f64)) -> Aabb {
+    let rise = h.pitch() / core::f64::consts::TAU;
+    let slope = h.taper() / core::f64::consts::TAU;
+    let reach = slope
+        .mul_add(a, h.radius())
+        .abs()
+        .max(slope.mul_add(b, h.radius()).abs());
+    let mid = h.frame().origin() + h.frame().z().vector() * (rise * f64::midpoint(a, b));
+    let bound = frame_bounds(
+        mid,
+        *h.frame(),
+        (reach, reach, (rise * (b - a) / 2.0).abs()),
+    );
+    // The scale of the terms a point is summed from, not of the box: a
+    // rise can carry a far origin back near zero, and a taper a wide radius.
+    let far = a.abs().max(b.abs());
+    let origin = h
+        .frame()
+        .origin()
+        .to_array()
+        .into_iter()
+        .fold(0.0_f64, |m, x| m.max(x.abs()));
+    let radius = slope.abs().mul_add(far, h.radius().abs());
+    let scale = rise.abs().mul_add(far, 2.0_f64.mul_add(radius, origin));
+    bound.expanded(ROUNDING * scale)
+}
+
+/// The box of a spline's control points: by the convex hull property the
+/// spline never leaves it.
+fn control_hull(control: &[ogeom_math::Weighted<Point>]) -> Aabb {
+    control.iter().map(|w| w.point()).collect()
+}
+
+/// The hull of all a spline's control points, widened by what evaluating a
+/// point rounds: a blend of equal coordinates need not give them back.
+///
+/// A point is a sum of the control points weighted by parts no less than
+/// nought, over the sum of the same weighted parts. However the parts are
+/// rounded, that is a point of the hull but for the rounding of the products
+/// and the sums, a few ulps of the largest coordinate for each degree.
+fn whole_hull(spline: &ogeom_geom::BSplineCurve) -> Aabb {
+    let hull = control_hull(spline.control_points());
+    hull.expanded(blend_rounding(spline, &hull))
+}
+
+/// What the products and sums of a spline's blends round, twice over: eight
+/// ulps of the largest coordinate of its control points for each of `2p + 1`
+/// blends.
+fn blend_rounding(spline: &ogeom_geom::BSplineCurve, hull: &Aabb) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let blends = 2.0 * spline.degree() as f64 + 1.0;
+    8.0 * f64::EPSILON * blends * magnitude(hull)
+}
+
+/// A B-spline over `(lo, hi)`: the control hull of its piece there.
+///
+/// The piece is cut out exactly (knot insertion keeps the curve's points
+/// and its parameters), so its own hull holds the stretch but for rounding.
+/// A range too short to cut is widened to one that can be, which holds it,
+/// and a cut that refuses, or a periodic spline, keeps the whole hull.
+///
+/// The curve evaluates its own knots' parts and the cut blends others, so
+/// here a part's rounding shows. Over the `p` levels of an evaluation and
+/// the at most `2p` of the cut, a part off by under two ulps moves the
+/// projected point by that times `(w_a + w_b) / w` of the two weights it
+/// blends over the point's own, no more than twice the ratio `r` of the
+/// greatest weight to the least, and times the two points' distance, no
+/// more than twice the largest coordinate `m`: under `24 p r m` ulps in
+/// all, and the products and sums under `5 p m` more. The margin is
+/// `(32 p + 16) r m` ulps. The stretch lies in the whole hull too.
+fn spline_reach(spline: &ogeom_geom::BSplineCurve, (lo, hi): (f64, f64), tol: Tolerances) -> Aabb {
+    let whole = whole_hull(spline);
+    let (a, b) = spline.domain();
+    if spline.is_periodic() || (lo <= a && hi >= b) {
+        return whole;
     }
-    Ok(out)
+    let cut = 2.0 * tol.parametric();
+    let (lo, hi) = if hi - lo > cut {
+        (lo, hi)
+    } else {
+        let middle = f64::midpoint(lo, hi);
+        ((middle - cut).max(a), (middle + cut).min(b))
+    };
+    let Ok(piece) = spline.segment((lo, hi), tol) else {
+        return whole;
+    };
+    let (least, most) = spline
+        .control_points()
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(least, most), w| {
+            (least.min(w.weight), most.max(w.weight))
+        });
+    let rounding = 2.0 * blend_rounding(spline, &whole) * (most / least);
+    control_hull(piece.control_points())
+        .expanded(rounding)
+        .intersection(&whole)
 }
 
 /// A guaranteed bound for a surface.
@@ -329,6 +582,21 @@ pub fn surface_bounds(surface: &SurfaceGeometry, tol: Tolerances) -> OgeomResult
         // axis, in every direction around it.
         SurfaceGeometry::Revolution(r) => {
             let curve = curve_bounds(r.curve(), tol)?;
+            // A generatrix bounded past what `f64` holds (a branch over a
+            // domain as long as a format's stand-in for an unbounded one)
+            // leaves the surface unbounded on every side: the distances
+            // and projections below would read its corners as `NaN`.
+            if !curve
+                .corners()
+                .iter()
+                .all(|c| c.to_array().iter().all(|x| x.is_finite()))
+            {
+                let everywhere = Vector::splat(f64::INFINITY);
+                return Ok(Aabb::of_corners(
+                    Point::ORIGIN - everywhere,
+                    Point::ORIGIN + everywhere,
+                ));
+            }
             let axis = r.axis();
             let mut reach: f64 = 0.0;
             let mut along = Aabb::EMPTY;
@@ -1419,8 +1687,8 @@ mod tests {
     use crate::make_box;
     use approx::assert_relative_eq;
     use ogeom_geom::{
-        BSplineCurve, CircleCurve, CylinderSurface, LineCurve, PlaneSurface, SphereSurface,
-        TorusSurface, TrimmedCurve,
+        BSplineCurve, CircleCurve, CylinderSurface, LineCurve, PlaneSurface, Reversible as _,
+        SphereSurface, TorusSurface, TrimmedCurve,
     };
     use ogeom_math::{Circle, Cylinder, Direction, Frame, KnotVector, Plane, Sphere, Torus};
 
@@ -1700,14 +1968,15 @@ mod tests {
         ];
         let curve: Curve = BSplineCurve::new(
             KnotVector::clamped_uniform(3, control.len()).unwrap(),
-            control.clone(),
+            control,
             T,
         )
         .unwrap()
         .into();
 
         let bound = curve_bounds(&curve, T).unwrap();
-        assert_eq!(bound, Aabb::of_points(&control));
+        // The hull's box, and no more than rounding past it.
+        assert_tight(bound, Point::ORIGIN, Point::new(3.0, 10.0, 0.0), 1e-12);
         for p in dense_points(&curve, 200) {
             assert!(bound.contains(p));
         }
@@ -1721,8 +1990,7 @@ mod tests {
 
     #[test]
     fn a_trimmed_curve_reports_the_bound_of_the_whole() {
-        // Loose but never wrong. Tightening it means solving for the extremes
-        // of the trimmed range, which is the same work as an intersection.
+        // Loose but never wrong; `curve_bounds_over` bounds the piece.
         let circle: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 2.0, T).unwrap()).into();
         let quarter: Curve = TrimmedCurve::new(circle.clone(), 0.0, 1.5, T)
             .unwrap()
@@ -1734,6 +2002,329 @@ mod tests {
         for p in dense_points(&quarter, 200) {
             assert!(part.contains(p));
         }
+    }
+
+    /// `bound` holds the box from `low` to `high` and reaches past it by
+    /// no more than `slack` on any side.
+    fn assert_tight(bound: Aabb, low: Point, high: Point, slack: f64) {
+        let (Some(p), Some(q)) = (bound.low(), bound.high()) else {
+            panic!("an empty bound");
+        };
+        for k in 0..3 {
+            let (p, q) = (p.to_array()[k], q.to_array()[k]);
+            let (lo, hi) = (low.to_array()[k], high.to_array()[k]);
+            assert!(
+                p <= lo && p >= lo - slack && q >= hi && q <= hi + slack,
+                "axis {k}: [{p}, {q}] against [{lo}, {hi}]"
+            );
+        }
+    }
+
+    /// The line from the origin to `(100, 0, 0)`, parameterized by length.
+    fn hundred_along_x() -> Curve {
+        LineCurve::segment(Point::ORIGIN, Point::new(100.0, 0.0, 0.0), T)
+            .unwrap()
+            .into()
+    }
+
+    /// A reversed trim of a line evaluates its basis at `100 - u`, so its
+    /// first tenth lies on the line's last.
+    #[test]
+    fn a_reversed_trim_of_a_line_is_bounded_where_its_points_are() {
+        let reversed =
+            Curve::from(TrimmedCurve::new(hundred_along_x(), 0.0, 100.0, T).unwrap()).reversed();
+        let bound = curve_bounds_over(&reversed, (0.0, 10.0), T).unwrap();
+        assert_tight(
+            bound,
+            Point::new(90.0, 0.0, 0.0),
+            Point::new(100.0, 0.0, 0.0),
+            1e-9,
+        );
+    }
+
+    /// A reversed trim of the circle about `(50, 0, 0)` of radius 40 over
+    /// its upper half evaluates the circle at `pi - u`: its first eighth of
+    /// a turn runs from angle `3 pi / 4` to `pi`, where `x = 50 + 40 cos`
+    /// and `y = 40 sin` both only fall.
+    #[test]
+    fn a_reversed_trim_of_an_arc_is_bounded_where_its_points_are() {
+        use core::f64::consts::{FRAC_PI_4, PI};
+        let circle: Curve = CircleCurve::new(
+            Circle::new(
+                Frame::WORLD.with_origin(Point::new(50.0, 0.0, 0.0)),
+                40.0,
+                T,
+            )
+            .unwrap(),
+        )
+        .into();
+        let reversed = Curve::from(TrimmedCurve::new(circle, 0.0, PI, T).unwrap()).reversed();
+        let bound = curve_bounds_over(&reversed, (0.0, FRAC_PI_4), T).unwrap();
+        let diagonal = 20.0 * 2.0_f64.sqrt();
+        assert_tight(
+            bound,
+            Point::new(10.0, 0.0, 0.0),
+            Point::new(50.0 - diagonal, diagonal, 0.0),
+            1e-9,
+        );
+    }
+
+    /// The parabola `x = -5000 + t^2 / 4`, `y = t` over `[-10, 100]` has
+    /// its vertex at `t = 0`, and neither its ends nor its domain's middle
+    /// is there. A stretch that starts at the vertex, too short for its
+    /// end tangents to turn apart, holds it too.
+    #[test]
+    fn a_parabolas_vertex_is_inside_its_bound() {
+        let apex = Point::new(-5000.0, 0.0, 0.0);
+        let curve: Curve = ogeom_geom::ParabolaCurve::over(
+            ogeom_math::Parabola::new(Frame::WORLD.with_origin(apex), 1.0, T).unwrap(),
+            -10.0,
+            100.0,
+        )
+        .unwrap()
+        .into();
+        assert_tight(
+            curve_bounds(&curve, T).unwrap(),
+            Point::new(-5000.0, -10.0, 0.0),
+            Point::new(-2500.0, 100.0, 0.0),
+            1e-9,
+        );
+        assert_tight(
+            curve_bounds_over(&curve, (0.0, 1e-13), T).unwrap(),
+            apex,
+            Point::new(-5000.0, 1e-13, 0.0),
+            1e-9,
+        );
+    }
+
+    /// The branch `x = 3 cosh t`, `y = 4 sinh t` over `[-1, 2]` has its
+    /// vertex `(3, 0)` at `t = 0`, nearer one end than the other.
+    #[test]
+    fn a_hyperbolas_vertex_is_inside_its_bound() {
+        let curve: Curve = ogeom_geom::HyperbolaCurve::over(
+            ogeom_math::Hyperbola::new(Frame::WORLD, 3.0, 4.0, T).unwrap(),
+            -1.0,
+            2.0,
+        )
+        .unwrap()
+        .into();
+        assert_tight(
+            curve_bounds(&curve, T).unwrap(),
+            Point::new(3.0, -4.0 * 1.0_f64.sinh(), 0.0),
+            Point::new(3.0 * 2.0_f64.cosh(), 4.0 * 2.0_f64.sinh(), 0.0),
+            1e-9,
+        );
+        assert_tight(
+            curve_bounds_over(&curve, (-1e-13, 1e-13), T).unwrap(),
+            Point::new(3.0, -4e-13, 0.0),
+            Point::new(3.0, 4e-13, 0.0),
+            1e-9,
+        );
+    }
+
+    /// A branch over a domain far past where `cosh` overflows has infinite
+    /// far ends: its bound reaches to infinity along every axis it grows
+    /// along, holds every point that is finite, and is never `NaN`, and nor
+    /// is the bound of a surface turned from it.
+    #[test]
+    fn a_branch_past_what_f64_holds_is_bounded_without_nan() {
+        let tilted = Frame::new(
+            Point::new(1.0, -2.0, 3.0),
+            Direction::from_coords(1.0, 2.0, 3.0, T).unwrap(),
+            Direction::X,
+            T,
+        )
+        .unwrap();
+        let curve: Curve = ogeom_geom::HyperbolaCurve::new(
+            ogeom_math::Hyperbola::new(tilted, 3.0, 4.0, T).unwrap(),
+            1e6,
+        )
+        .unwrap()
+        .into();
+        let bound = curve_bounds(&curve, T).unwrap();
+        let (Some(low), Some(high)) = (bound.low(), bound.high()) else {
+            panic!("an empty bound");
+        };
+        assert!(
+            low.to_array()
+                .into_iter()
+                .chain(high.to_array())
+                .all(|x| !x.is_nan()),
+            "{bound}"
+        );
+        for i in -50..=50 {
+            let p = curve.point_at(f64::from(i) / 10.0, T).unwrap();
+            assert!(bound.contains(p), "{p:?} escaped {bound}");
+        }
+        let axis = ogeom_math::Axis::new(Point::ORIGIN, Direction::Z);
+        let turned = SurfaceGeometry::Revolution(Box::new(
+            ogeom_geom::RevolutionSurface::new(curve, axis, core::f64::consts::TAU).unwrap(),
+        ));
+        let swept = surface_bounds(&turned, T).unwrap();
+        let (Some(low), Some(high)) = (swept.low(), swept.high()) else {
+            panic!("an empty bound");
+        };
+        assert!(
+            low.to_array()
+                .into_iter()
+                .chain(high.to_array())
+                .all(|x| !x.is_nan()),
+            "{swept}"
+        );
+    }
+
+    /// A reversed trim of a reversed trim: the inner over `[10, 90]` takes
+    /// the line at `100 - s`, the outer over `[20, 60]` takes the inner at
+    /// `s = 80 - u`, so the outer's `u` lands at `x = 20 + u`.
+    #[test]
+    fn a_nested_reversed_trim_is_bounded_where_its_points_are() {
+        let inner =
+            Curve::from(TrimmedCurve::new(hundred_along_x(), 10.0, 90.0, T).unwrap()).reversed();
+        let outer = Curve::from(TrimmedCurve::new(inner, 20.0, 60.0, T).unwrap()).reversed();
+        let bound = curve_bounds_over(&outer, (20.0, 30.0), T).unwrap();
+        assert_tight(
+            bound,
+            Point::new(40.0, 0.0, 0.0),
+            Point::new(50.0, 0.0, 0.0),
+            1e-9,
+        );
+    }
+
+    /// An offset by 5 of the reversed trim of the line along `x`, square
+    /// to `z`: the trim runs along `-x`, so the offset stands at `y = 5`,
+    /// its points `(100 - u, 5, 0)`. The bound is the basis's grown by 5.
+    #[test]
+    fn an_offset_of_a_reversed_trim_is_bounded_where_its_points_are() {
+        let reversed =
+            Curve::from(TrimmedCurve::new(hundred_along_x(), 0.0, 100.0, T).unwrap()).reversed();
+        let offset = Curve::Offset(Box::new(
+            ogeom_geom::OffsetCurve::new(reversed, 5.0, Direction::Z).unwrap(),
+        ));
+        let bound = curve_bounds_over(&offset, (0.0, 10.0), T).unwrap();
+        assert_tight(
+            bound,
+            Point::new(85.0, -5.0, -5.0),
+            Point::new(105.0, 5.0, 5.0),
+            1e-9,
+        );
+        for i in 0..=10 {
+            let u = f64::from(i);
+            assert!(bound.contains(Point::new(100.0 - u, 5.0, 0.0)), "u = {u}");
+        }
+    }
+
+    /// The cubic `x = t`, `y = t^3` over `[0, 1]`, asked for `[1/4, 3/4]`:
+    /// both coordinates only grow, and so do the control points of its
+    /// piece there, so the piece's hull is the box of its ends exactly,
+    /// where the whole curve's hull reaches from 0 to 1.
+    #[test]
+    fn a_stretch_of_a_spline_is_bounded_by_its_own_piece() {
+        let control = vec![
+            Point::new(0.0, 0.0, 0.0),
+            Point::new(1.0 / 3.0, 0.0, 0.0),
+            Point::new(2.0 / 3.0, 0.0, 0.0),
+            Point::new(1.0, 1.0, 0.0),
+        ];
+        let curve: Curve = BSplineCurve::new(
+            KnotVector::clamped_uniform(3, control.len()).unwrap(),
+            control,
+            T,
+        )
+        .unwrap()
+        .into();
+        let bound = curve_bounds_over(&curve, (0.25, 0.75), T).unwrap();
+        assert_tight(
+            bound,
+            Point::new(0.25, 1.0 / 64.0, 0.0),
+            Point::new(0.75, 27.0 / 64.0, 0.0),
+            1e-12,
+        );
+    }
+
+    /// A helix from `x = 1e7` whose rise along `-x` brings it back to the
+    /// origin: its points there round by an ulp of `1e7`, far more than any
+    /// coordinate of the box.
+    #[test]
+    fn a_helix_brought_back_to_the_origin_is_inside_its_bound() {
+        let frame = Frame::new(
+            Point::new(1e7, 0.0, 0.0),
+            Direction::from_coords(-1.0, 0.0, 0.0, T).unwrap(),
+            Direction::Y,
+            T,
+        )
+        .unwrap();
+        let range = (32919.50739866017, 32919.50839866017);
+        let curve: Curve =
+            ogeom_geom::HelixCurve::over(frame, 1.0, 1908.6510715635168, range.0, range.1)
+                .unwrap()
+                .into();
+        let start = curve.point_at(range.0, T).unwrap();
+        let whole = curve_bounds(&curve, T).unwrap();
+        let over = curve_bounds_over(&curve, range, T).unwrap();
+        assert!(whole.contains(start), "{start:?} escaped {whole}");
+        assert!(over.contains(start), "{start:?} escaped {over}");
+    }
+
+    /// A spline whose control points all have `x = 1e7` evaluates a hair off
+    /// that plane: blending equal numbers need not give them back.
+    #[test]
+    fn a_splines_rounded_points_are_inside_its_whole_hull() {
+        let control: Vec<_> = (0..6)
+            .map(|i| Point::new(1e7, f64::from(i), f64::from(i * i)))
+            .collect();
+        let curve: Curve = BSplineCurve::new(
+            KnotVector::clamped_uniform(3, control.len()).unwrap(),
+            control,
+            T,
+        )
+        .unwrap()
+        .into();
+        let whole = curve_bounds(&curve, T).unwrap();
+        let over = curve_bounds_over(&curve, curve.domain(), T).unwrap();
+        let mut rounded_off = false;
+        for i in 0..=3000 {
+            let p = curve.point_at(f64::from(i) / 3000.0, T).unwrap();
+            rounded_off |= p.x != 1e7;
+            assert!(whole.contains(p), "{p:?} escaped {whole}");
+            assert!(over.contains(p), "{p:?} escaped {over}");
+        }
+        assert!(rounded_off, "no point rounded off the plane");
+    }
+
+    /// A straight rational segment weighted 1000 to 1, cut near its light
+    /// end: the cut blends other knots' parts than the evaluation, and an
+    /// ulp of a part there moves the point by a thousand.
+    #[test]
+    fn a_heavily_weighted_splines_piece_holds_its_own_end() {
+        let control = vec![
+            ogeom_math::Weighted {
+                scaled: Point::new(
+                    161.930_091_311_162_33,
+                    -860.902_183_079_644_4,
+                    259.298_881_861_752_1,
+                ),
+                weight: 1000.0,
+            },
+            ogeom_math::Weighted {
+                scaled: Point::new(
+                    -984.714_278_927_767_6,
+                    698.626_920_864_681_8,
+                    -395.267_554_342_839_6,
+                ),
+                weight: 1.0,
+            },
+        ];
+        let knots = KnotVector::new(vec![0.0, 0.0, 3.7, 3.7], 1).unwrap();
+        let curve: Curve = BSplineCurve::rational(knots, control).unwrap().into();
+        let range = (3.199_075, 3.699_075);
+        let bound = curve_bounds_over(&curve, range, T).unwrap();
+        for u in [range.0, 3.45, range.1] {
+            let p = curve.point_at(u, T).unwrap();
+            assert!(bound.contains(p), "{p:?} at {u} escaped {bound}");
+        }
+        // The stretch, not the whole segment.
+        let whole = curve_bounds(&curve, T).unwrap();
+        assert!(bound.size().x < 0.9 * whole.size().x, "{bound} of {whole}");
     }
 
     #[test]
