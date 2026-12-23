@@ -3,22 +3,25 @@
 use super::*;
 
 impl<'a> Reader<'a> {
-    /// The document: parts named from entity labels, colours from the fixed
-    /// palette and from 314 entities the directory colour fields point at.
     /// A constructive solid entity's solids: one for a primitive, a boolean
     /// tree or an instance, one per item for an assembly.
-    pub(super) fn csg_solids(&mut self, de: i64) -> OgeomResult<Vec<Shape>> {
+    pub(super) fn csg_solids(
+        &mut self,
+        de: i64,
+        forced: Option<Colour>,
+    ) -> OgeomResult<Vec<Shape>> {
         let entity = self.entity(de)?;
         if entity.kind != 184 {
-            return Ok(vec![self.csg(de)?]);
+            return Ok(vec![self.csg(de, forced)?]);
         }
         // Solid assembly: items, then a placement matrix for each.
         let n = entity.count(0);
+        let (_, below) = self.colours_at(de, forced)?;
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let item = entity.at(1 + i).int();
             let matrix = entity.at(1 + n + i).int();
-            let mut solid = self.csg(item)?;
+            let mut solid = self.csg(item, below)?;
             if matrix != 0 {
                 let placement = {
                     let holder = Entity {
@@ -43,10 +46,17 @@ impl<'a> Reader<'a> {
 
     /// One constructive solid: a primitive (150 to 168), a boolean tree (180),
     /// a solid instance (430) or a manifold solid (186), under the entity's
-    /// own placement.
+    /// own placement. A primitive shows its colour, whatever its hierarchy
+    /// flag, which only governs what lies below; a tree or an instance only
+    /// forces it on its operands (see [`Reader::colours_at`]).
     #[allow(clippy::too_many_lines, reason = "one case per primitive")]
-    fn csg(&mut self, de: i64) -> OgeomResult<Shape> {
+    fn csg(&mut self, de: i64, forced: Option<Colour>) -> OgeomResult<Shape> {
         let entity = self.entity(de)?;
+        let (colour, below) = match entity.kind {
+            186 => (None, None),
+            180 | 430 => self.colours_at(de, forced)?,
+            _ => (self.shown_colour(de, forced), None),
+        };
         let s = self.report.scale_mm;
         let tol = self.tol;
         let r = |i: usize| entity.at(i).real();
@@ -154,7 +164,7 @@ impl<'a> Reader<'a> {
                 for i in 0..n {
                     let item = entity.at(1 + i).int();
                     if item < 0 {
-                        stack.push(self.csg(-item)?);
+                        stack.push(self.nested(|reader| reader.csg(-item, below))?);
                         continue;
                     }
                     let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
@@ -170,7 +180,18 @@ impl<'a> Reader<'a> {
                             "D{de}: boolean operation code {code} names no operation"
                         ),
                     };
-                    stack.push(result);
+                    if !self.colours.is_empty() {
+                        for operand in [&a, &b] {
+                            let faces = ogeom_topo::explore(
+                                &self.model,
+                                operand,
+                                ogeom_topo::Filter::OfType(ogeom_topo::ShapeType::Face),
+                            )?;
+                            let body = self.colours.get(&operand.node()).copied();
+                            self.trace_colours(&faces, &result.history, body, Some(de));
+                        }
+                    }
+                    stack.push(result.shape);
                 }
                 let [solid] = stack.as_slice() else {
                     ogeom_bail!(
@@ -181,13 +202,18 @@ impl<'a> Reader<'a> {
                 };
                 solid.clone()
             }
-            430 => self.csg(entity.at(0).int())?,
-            186 => self.manifold_solid(de)?,
+            430 => self.nested(|reader| reader.csg(entity.at(0).int(), below))?,
+            186 => self.manifold_solid(de, forced)?,
             kind => ogeom_bail!(
                 Construction,
                 "D{de}: type {kind} is not a constructive solid"
             ),
         };
+        if !matches!(entity.kind, 180 | 186 | 430)
+            && let Some(colour) = colour
+        {
+            self.colours.insert(shape.node(), colour);
+        }
         let placement = self.placement(entity)?;
         if placement == Transform::IDENTITY {
             return Ok(shape);
@@ -251,17 +277,16 @@ fn tree_boolean(
     a: &Shape,
     b: &Shape,
     tol: Tolerances,
-) -> OgeomResult<Shape> {
-    let result = match code {
-        1 => ogeom_bool::fuse(model, a, b, tol)?,
-        2 => ogeom_bool::common(model, a, b, tol)?,
-        3 => ogeom_bool::cut(model, a, b, tol)?,
+) -> OgeomResult<ogeom_algo::Built> {
+    match code {
+        1 => ogeom_bool::fuse(model, a, b, tol),
+        2 => ogeom_bool::common(model, a, b, tol),
+        3 => ogeom_bool::cut(model, a, b, tol),
         code => ogeom_bail!(
             Construction,
             "D{de}: boolean operation code {code} names no operation"
         ),
-    };
-    Ok(result.shape)
+    }
 }
 
 /// Without the booleans a tree cannot be evaluated, so its operations are
@@ -274,7 +299,7 @@ fn tree_boolean(
     _a: &Shape,
     _b: &Shape,
     _tol: Tolerances,
-) -> OgeomResult<Shape> {
+) -> OgeomResult<ogeom_algo::Built> {
     ogeom_bail!(
         Construction,
         "D{de}: boolean operation {code} needs the `iges-csg` feature of ogeom-io"

@@ -1483,11 +1483,11 @@ fn constructive_solids_read_as_their_volumes() {
         // The boolean tree needs the booleans; without them it is
         // refused, naming the feature, and the primitives still build.
         if de == 5 && !cfg!(feature = "iges-csg") {
-            let refused = reader.csg_solids(de).unwrap_err().to_string();
+            let refused = reader.csg_solids(de, None).unwrap_err().to_string();
             assert!(refused.contains("iges-csg"), "{refused}");
             continue;
         }
-        let solids = reader.csg_solids(de).unwrap();
+        let solids = reader.csg_solids(de, None).unwrap();
         let [solid] = solids.as_slice() else {
             panic!("D{de} is one solid");
         };
@@ -1499,7 +1499,7 @@ fn constructive_solids_read_as_their_volumes() {
     }
     // The ellipsoid's surface on its own equation, at points spread
     // over every face.
-    let ellipsoid = reader.csg_solids(11).unwrap().remove(0);
+    let ellipsoid = reader.csg_solids(11, None).unwrap().remove(0);
     for face in ogeom_topo::explore(
         &reader.model,
         &ellipsoid,
@@ -1534,7 +1534,7 @@ fn constructive_solids_read_as_their_volumes() {
             }
         }
     }
-    let placed = reader.csg_solids(19).unwrap();
+    let placed = reader.csg_solids(19, None).unwrap();
     assert_eq!(placed.len(), 2);
     let centres: Vec<Point> = placed
         .iter()

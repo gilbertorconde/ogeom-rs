@@ -1664,9 +1664,8 @@ pub(crate) fn nearest_on_edge_curve(
 /// one surface, and mark the second argument's copy as stood in for where
 /// the material is on the same side.
 ///
-/// Returns each pair, first argument's piece first, the opposed ones
-/// included: whichever of the two the operation drops, its face is recorded
-/// as having become the one it keeps.
+/// Returns each pair, first argument's piece first. The rebuild needs
+/// opposed pairs too, where a cut continues an existing floor.
 ///
 /// The substitution is by *region*, not by argument: a piece of `b` is a
 /// duplicate exactly where a piece of `a`, on the same side and on a surface

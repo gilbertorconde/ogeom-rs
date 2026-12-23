@@ -2058,6 +2058,108 @@ fn a_tool_face_on_a_floor_a_cut_left_traces_to_that_floor() {
     }
 }
 
+/// A tool whose floor cuts a new floor into one pillar and only rests on
+/// the top of another: the floor traces to the floor it cuts and to
+/// nothing on the top it rests on.
+#[test]
+fn a_tool_face_resting_apart_from_its_cut_traces_only_to_the_cut() {
+    use ogeom_algo::primitive::roles::{FACE_MAX_Z, FACE_MIN_Z};
+    let mut model = Model::new();
+    let mut boxed = |at: (f64, f64, f64), size| {
+        make_box(&mut model, frame_at(Point::new(at.0, at.1, at.2)), size, T)
+            .unwrap()
+            .shape
+    };
+    let slab = boxed((0.0, 0.0, 0.0), (10.0, 2.0, 1.0));
+    let low = boxed((0.0, 0.0, 1.0), (2.0, 2.0, 1.0));
+    let tall = boxed((6.0, 0.0, 1.0), (2.0, 2.0, 3.0));
+    let tool = boxed((0.5, 0.5, 2.0), (7.0, 1.0, 1.0));
+    let first = fuse(&mut model, &slab, &low, T).unwrap();
+    let pillars = fuse(&mut model, &first.shape, &tall, T).unwrap();
+    let cut_out = cut(&mut model, &pillars.shape, &tool, T).unwrap();
+    assert_valid(&model, &cut_out.shape);
+    let v = volume(&model, &cut_out.shape);
+    assert!((v - 34.5).abs() <= 1e-9 * 34.5, "{v}");
+    let history = first.history.then(&pillars.history).then(&cut_out.history);
+    let floor = face_with_role(&model, &tool, FACE_MIN_Z);
+    let low_top = face_with_role(&model, &low, FACE_MAX_Z);
+    let images = traced_into(&model, &cut_out.shape, &history, &floor);
+    let [cut_floor] = images.as_slice() else {
+        panic!("the tool's floor traces to one face, not {}", images.len());
+    };
+    // A planar rectangle is bounded by its four vertices, which the cut
+    // places within the confusion distance of the exact crossings.
+    let near = |x: f64, at: &[f64]| at.iter().any(|a| (x - a).abs() <= T.confusion());
+    let corners = explore_unique(&model, cut_floor, ShapeType::Vertex).unwrap();
+    assert_eq!(corners.len(), 4);
+    for vertex in &corners {
+        let p = vertex_point(&model, vertex);
+        assert!(
+            near(p.x, &[6.0, 7.5]) && near(p.y, &[0.5, 1.5]) && near(p.z, &[2.0]),
+            "{p:?}"
+        );
+    }
+    let rested_on = traced_into(&model, &cut_out.shape, &history, &low_top);
+    // The contact splits that top; each piece is its own, not the cut's.
+    assert!(!rested_on.is_empty());
+    assert!(rested_on.iter().all(|f| !f.is_same(cut_floor)));
+}
+
+/// A block stepped down to two floors side by side, cut by a tool whose
+/// floor rests on both and cuts a new floor beyond them: the tool's floor
+/// traces to the new floor and to its contact patch on each old floor,
+/// the far one reached only across the near one.
+#[test]
+fn a_tool_face_resting_on_a_chain_of_floors_traces_to_each_patch() {
+    use ogeom_algo::primitive::roles::FACE_MIN_Z;
+    let mut model = Model::new();
+    let mut boxed = |at: (f64, f64, f64), size| {
+        make_box(&mut model, frame_at(Point::new(at.0, at.1, at.2)), size, T)
+            .unwrap()
+            .shape
+    };
+    let block = boxed((0.0, 0.0, 0.0), (6.0, 2.0, 4.0));
+    let near = boxed((0.0, -1.0, 2.0), (2.0, 4.0, 3.0));
+    let far = boxed((2.0, -1.0, 2.0), (2.0, 4.0, 3.0));
+    let tool = boxed((0.5, 0.5, 2.0), (4.5, 1.0, 1.0));
+    let first = cut(&mut model, &block, &near, T).unwrap();
+    let floors = cut(&mut model, &first.shape, &far, T).unwrap();
+    let cut_out = cut(&mut model, &floors.shape, &tool, T).unwrap();
+    assert_valid(&model, &cut_out.shape);
+    let v = volume(&model, &cut_out.shape);
+    assert!((v - 31.0).abs() <= 1e-9 * 31.0, "{v}");
+    let floor = face_with_role(&model, &tool, FACE_MIN_Z);
+    let images = traced_into(&model, &cut_out.shape, &cut_out.history, &floor);
+    // Each image's vertices, which the cut places within the confusion
+    // distance of the exact crossings, by their x coordinates.
+    let spans: Vec<(f64, f64)> = images
+        .iter()
+        .map(|face| {
+            let mut span = (f64::INFINITY, f64::NEG_INFINITY);
+            for vertex in explore_unique(&model, face, ShapeType::Vertex).unwrap() {
+                let p = vertex_point(&model, &vertex);
+                assert!(
+                    (0.5 - T.confusion()..=1.5 + T.confusion()).contains(&p.y)
+                        && (p.z - 2.0).abs() <= T.confusion(),
+                    "{p:?}"
+                );
+                span = (span.0.min(p.x), span.1.max(p.x));
+            }
+            span
+        })
+        .collect();
+    let covers = |from: f64, to: f64| {
+        spans
+            .iter()
+            .any(|&(lo, hi)| (lo - from).abs() <= T.confusion() && (hi - to).abs() <= T.confusion())
+    };
+    assert!(
+        covers(0.5, 2.0) && covers(2.0, 4.0) && covers(4.0, 5.0),
+        "{spans:?}"
+    );
+    assert_eq!(spans.len(), 3, "{spans:?}");
+}
+
 /// A cut followed by a move: each face of the cut's inputs that is not
 /// deleted traces to faces of the moved result, and to nothing else.
 #[test]

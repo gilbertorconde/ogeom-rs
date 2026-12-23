@@ -391,7 +391,11 @@ impl<'a> Reader<'a> {
             edges.push(edge);
             at_vertex = next_vertex;
         }
-        Ok(ogeom_algo::make_wire(&mut self.model, &edges, self.tol)?.shape)
+        let wire = ogeom_algo::make_wire(&mut self.model, &edges, self.tol)?.shape;
+        if let Some(colour) = self.colour_of(de) {
+            self.colours.insert(wire.node(), colour);
+        }
+        Ok(wire)
     }
 
     /// A point (116) as a vertex where its placement puts it. The display
@@ -399,6 +403,10 @@ impl<'a> Reader<'a> {
     pub(super) fn point(&mut self, de: i64) -> OgeomResult<Shape> {
         let entity = self.entity(de)?;
         let at = self.placement(entity)?.apply(self.point3(entity, 0));
-        Ok(make_vertex(&mut self.model, at).shape)
+        let point = make_vertex(&mut self.model, at).shape;
+        if let Some(colour) = self.colour_of(de) {
+            self.colours.insert(point.node(), colour);
+        }
+        Ok(point)
     }
 }

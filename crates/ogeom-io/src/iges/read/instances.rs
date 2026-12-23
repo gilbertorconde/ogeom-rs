@@ -19,10 +19,10 @@ impl<'a> Reader<'a> {
             .filter(|(_, e)| INSTANCE_KINDS.contains(&e.kind) && (e.status / 10_000) % 100 == 0)
             .map(|(de, _)| *de)
             .collect();
-        let mut built: FastMap<i64, Content> = FastMap::default();
+        let mut built: Built = FastMap::default();
         let mut placed = Placed::default();
         for de in instances {
-            let copies = match self.instance(de, &mut built, 0) {
+            let copies = match self.instance(de, &mut built, 0, None) {
                 Ok(found) => found,
                 Err(e) => {
                     self.report
@@ -45,6 +45,7 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 let sewn = sew(&mut self.model, &copy.faces, tol)?;
+                self.trace_colours(&copy.faces, &sewn.history, None, None);
                 for shell in &sewn.shells {
                     ogeom_algo::join_seam_columns(&mut self.model, shell, tol)?;
                     if ogeom_algo::is_shell_closed(&self.model, shell)? {
@@ -77,8 +78,9 @@ impl<'a> Reader<'a> {
     fn instance(
         &mut self,
         de: i64,
-        built: &mut FastMap<i64, Content>,
+        built: &mut Built,
         depth: usize,
+        forced: Option<Colour>,
     ) -> OgeomResult<Vec<Content>> {
         let entity = self.entity(de)?;
         let s = self.report.scale_mm;
@@ -204,7 +206,8 @@ impl<'a> Reader<'a> {
                 "D{de}: type {kind} is not a subfigure instance"
             ),
         };
-        let content = self.member(base, built, depth + 1)?;
+        let (_, below) = self.colours_at(de, forced)?;
+        let content = self.member(base, built, depth + 1, below)?;
         if positions.len().saturating_mul(content.len()) > MOST_PLACED {
             ogeom_bail!(
                 Construction,
@@ -227,14 +230,17 @@ impl<'a> Reader<'a> {
     /// it: a subfigure definition's (308, 320) or a group's (402) members,
     /// an instance's placements within it, a solid, a face, a curve's wire
     /// or a point's vertex. Anything else holds nothing and is left for the
-    /// skipped table. Built once per entity.
+    /// skipped table. Built once per entity and colour forced on it, so a
+    /// forced colour never reaches a member built for another.
     fn member(
         &mut self,
         de: i64,
-        built: &mut FastMap<i64, Content>,
+        built: &mut Built,
         depth: usize,
+        forced: Option<Colour>,
     ) -> OgeomResult<Content> {
-        if let Some(found) = built.get(&de) {
+        let key = (de, forced.map(|c| [c.r, c.g, c.b, c.a].map(f64::to_bits)));
+        if let Some(found) = built.get(&key) {
             return Ok(found.clone());
         }
         if depth > 32 {
@@ -249,69 +255,94 @@ impl<'a> Reader<'a> {
         let (kind, wire) = (entity.kind, is_wire(entity));
         let mut content = Content::default();
         match kind {
-            308 | 320 => content = self.subfigure(de, built, depth)?,
-            416 => content = self.external(de, depth)?,
+            308 | 320 => content = self.subfigure(de, built, depth, forced)?,
+            416 => content = self.external(de, depth, forced)?,
             402 if matches!(entity.form, 1 | 7 | 14 | 15) => {
                 content = self.group(de, built, depth)?;
             }
             408 | 412 | 414 | 420 => {
-                for copy in self.instance(de, built, depth)? {
+                for copy in self.instance(de, built, depth, forced)? {
                     content.extend(copy);
                 }
             }
-            186 => content.solids.push(self.manifold_solid(de)?),
-            143 | 144 => content.faces.push(self.face(de)?),
-            k if UNTRIMMED_KINDS.contains(&k) || is_bounded_plane(entity) => {
-                content.faces.push(self.untrimmed_face(de)?);
+            186 => content.solids.push(self.coloured_solid(de, forced)?),
+            k if matches!(k, 143 | 144)
+                || UNTRIMMED_KINDS.contains(&k)
+                || is_bounded_plane(entity) =>
+            {
+                let face = if matches!(k, 143 | 144) {
+                    self.face(de)?
+                } else {
+                    self.untrimmed_face(de)?
+                };
+                self.record_face(de, &face, forced, None);
+                content.faces.push(face);
             }
-            k if CSG_KINDS.contains(&k) => content.solids.extend(self.csg_solids(de)?),
-            _ if wire => content.wires.push(self.wireframe(de)?),
-            116 => content.points.push(self.point(de)?),
+            k if CSG_KINDS.contains(&k) => content.solids.extend(self.csg_solids(de, forced)?),
+            _ if wire => {
+                let wire = self.wireframe(de)?;
+                self.force_colour(&wire, forced);
+                content.wires.push(wire);
+            }
+            116 => {
+                let point = self.point(de)?;
+                self.force_colour(&point, forced);
+                content.points.push(point);
+            }
             _ => {}
         }
-        built.insert(de, content.clone());
+        built.insert(key, content.clone());
         Ok(content)
+    }
+
+    /// A colour forced on a wire or point built for this colour alone, over
+    /// its own.
+    fn force_colour(&mut self, shape: &Shape, forced: Option<Colour>) {
+        if let Some(colour) = forced {
+            self.colours.insert(shape.node(), colour);
+        }
     }
 
     /// A subfigure definition's (308) or network subfigure definition's
     /// (320) members at the definition's own coordinates, nested instances
     /// placed within it, and the members its matrix [`carried`] moved on
     /// by it. Both list their members after a depth, a name and a count; a
-    /// network definition's connect points, after, are not geometry.
+    /// network definition's connect points, after, are not geometry. Only
+    /// the members it carries are physically subordinate to it, and take
+    /// the colour it forces.
     fn subfigure(
         &mut self,
         de: i64,
-        built: &mut FastMap<i64, Content>,
+        built: &mut Built,
         depth: usize,
+        forced: Option<Colour>,
     ) -> OgeomResult<Content> {
         let entity = self.entity(de)?;
+        let (_, below) = self.colours_at(de, forced)?;
         let count = entity.count(2);
         let members: Vec<i64> = (0..count).map(|i| entity.at(3 + i).int()).collect();
         let placement = self.placement(entity)?;
-        if placement == Transform::IDENTITY {
-            return self.members(&members, built, depth);
-        }
         let (moved, left): (Vec<i64>, Vec<i64>) = members
             .iter()
             .partition(|&&m| self.file.entity(m).is_none_or(carried));
-        let location = ogeom_topo::Location::of(self.model.add_datum(placement));
-        let mut content = self.members(&moved, built, depth)?.moved(&location);
-        content.extend(self.members(&left, built, depth)?);
+        let mut content = self.members(&moved, built, depth, below)?;
+        if placement != Transform::IDENTITY {
+            let location = ogeom_topo::Location::of(self.model.add_datum(placement));
+            content = content.moved(&location);
+        }
+        content.extend(self.members(&left, built, depth, None)?);
         Ok(content)
     }
 
     /// A group's (402, forms 1, 7, 14 and 15) members where it stands as an
     /// array's base: each at its own coordinates, as a definition's are.
-    fn group(
-        &mut self,
-        de: i64,
-        built: &mut FastMap<i64, Content>,
-        depth: usize,
-    ) -> OgeomResult<Content> {
+    /// Its members depend on it only logically, so no colour reaches them
+    /// through it.
+    fn group(&mut self, de: i64, built: &mut Built, depth: usize) -> OgeomResult<Content> {
         let entity = self.entity(de)?;
         let count = entity.count(0);
         let members: Vec<i64> = (0..count).map(|i| entity.at(1 + i).int().abs()).collect();
-        self.members(&members, built, depth)
+        self.members(&members, built, depth, None)
     }
 
     /// The file an external reference (416) names, and the definition in
@@ -383,8 +414,9 @@ impl<'a> Reader<'a> {
     /// coordinates and in millimetres, built into this model: the
     /// definition it names, or the whole file as one definition. Its
     /// file's warnings join this one's, named by the file.
-    fn external(&mut self, de: i64, depth: usize) -> OgeomResult<Content> {
+    fn external(&mut self, de: i64, depth: usize, forced: Option<Colour>) -> OgeomResult<Content> {
         let reference = self.entity(de)?;
+        let (_, below) = self.colours_at(de, forced)?;
         let (file, target) = self.referenced(de, reference)?;
         let name = file_name(reference.at(0).text().unwrap_or("")).to_owned();
         let Some(scale_mm) = file.scale_mm() else {
@@ -398,10 +430,11 @@ impl<'a> Reader<'a> {
         there.depth = self.depth;
         let mut built = FastMap::default();
         let content = match target {
-            Some(target) => there.member(target, &mut built, depth + 1),
-            None => there.whole_file(&mut built, depth + 1),
+            Some(target) => there.member(target, &mut built, depth + 1, below),
+            None => there.whole_file(&mut built, depth + 1, below),
         };
         self.model = core::mem::take(&mut there.model);
+        self.colours.extend(there.colours);
         self.report.warnings.extend(
             there
                 .report
@@ -422,13 +455,14 @@ impl<'a> Reader<'a> {
     /// to sew where they are placed.
     fn whole_file(
         &mut self,
-        built: &mut FastMap<i64, Content>,
+        built: &mut Built,
         depth: usize,
+        forced: Option<Colour>,
     ) -> OgeomResult<Content> {
         let file = self.file;
         let on_sheets = on_sheets(file);
         let stage = |de: i64, e: &Entity| -> Option<u8> {
-            if (e.status / 10_000) % 100 != 0 {
+            if (e.status / 10_000) % 100 != 0 && (e.kind != 186 || physically_owned(e)) {
                 return None;
             }
             let loose = (e.status / 100) % 100 == 0 && !on_sheets.contains(&de);
@@ -451,17 +485,19 @@ impl<'a> Reader<'a> {
                 .filter(|(de, e)| stage(**de, e) == Some(step) && !self.visited.contains_key(de))
                 .map(|(de, _)| *de)
                 .collect();
-            content.extend(self.members(&des, built, depth)?);
+            content.extend(self.members(&des, built, depth, forced)?);
         }
         Ok(content)
     }
 
-    /// What `members` hold together, at their own coordinates.
+    /// What `members` hold together, at their own coordinates, each with
+    /// `forced` forced on it.
     fn members(
         &mut self,
         members: &[i64],
-        built: &mut FastMap<i64, Content>,
+        built: &mut Built,
         depth: usize,
+        forced: Option<Colour>,
     ) -> OgeomResult<Content> {
         let trims: Vec<i64> = members
             .iter()
@@ -485,7 +521,7 @@ impl<'a> Reader<'a> {
                 // A solid, a trimmed surface or an instance that fails
                 // fails the definition; a surface, constructive solid or
                 // curve beside them that fails is reported and passed over.
-                match self.member(member, built, depth + 1) {
+                match self.member(member, built, depth + 1, forced) {
                     Ok(found) => content.extend(found),
                     Err(e) if !matches!(kind, 143 | 144 | 186 | 408) => self
                         .report
