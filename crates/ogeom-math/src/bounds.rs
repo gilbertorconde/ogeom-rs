@@ -263,15 +263,39 @@ impl Aabb {
     /// must cover the rotation. Erring outward is the safe direction, and
     /// repeatedly transforming a box therefore inflates it. Transform the
     /// geometry and re-bound instead of chaining this.
+    ///
+    /// An unbounded box stays unbounded along the axes the transform carries
+    /// an unbounded one to, and only those.
     #[must_use]
     pub fn transformed(&self, t: &crate::Transform) -> Self {
-        Self::of_points(
-            &self
-                .corners()
-                .iter()
-                .map(|p| t.apply(*p))
-                .collect::<Vec<_>>(),
-        )
+        let Some((low, high)) = self.extent else {
+            return Self::EMPTY;
+        };
+        let (from, to) = (low.to_array(), high.to_array());
+        let (rows, scale) = (t.linear().rows, t.scale_factor());
+        let (mut least, mut most) = ([0.0; 3], [0.0; 3]);
+        for (axis, row) in rows.iter().enumerate() {
+            // The corner least along this axis, and the one opposite it. An
+            // axis with no part in it is left at nought: no part of an
+            // unbounded one is still none.
+            let (mut near, mut far) = ([0.0; 3], [0.0; 3]);
+            for (k, &part) in row.iter().enumerate() {
+                if part != 0.0 {
+                    let along = (part > 0.0) == (scale > 0.0);
+                    (near[k], far[k]) = if along {
+                        (from[k], to[k])
+                    } else {
+                        (to[k], from[k])
+                    };
+                }
+            }
+            let end = |corner| t.apply(Point::from_array(corner)).to_array()[axis];
+            let (l, h) = (end(near), end(far));
+            // Neither is a number only where the box lies wholly at infinity.
+            least[axis] = if l.is_nan() { f64::NEG_INFINITY } else { l };
+            most[axis] = if h.is_nan() { f64::INFINITY } else { h };
+        }
+        Self::of_corners(Point::from_array(least), Point::from_array(most))
     }
 }
 
@@ -454,6 +478,28 @@ mod tests {
         // A translation, by contrast, is exact.
         let moved = b.transformed(&Transform::translation(Vector::new(10.0, 0.0, 0.0)));
         assert_relative_eq!(moved.volume(), b.volume(), epsilon = 1e-12);
+    }
+
+    #[test]
+    fn an_unbounded_box_stays_unbounded_through_a_turn() {
+        // A turn mixes the axes, and two unbounded ones of opposite sign sum
+        // to no number. Dropping that would shrink the box to what is left.
+        let turn = Transform::rotation(Axis::Z, 0.5);
+        let probe = Aabb::of_point(Point::new(1.0, 2.0, 3.0));
+        let far = f64::INFINITY;
+        let everywhere = Aabb::of_corners(Point::new(-far, -far, -far), Point::new(far, far, far));
+        assert_eq!(everywhere.transformed(&turn), everywhere);
+        assert!(everywhere.transformed(&turn).intersects(&probe));
+        assert_eq!(everywhere.transformed(&turn).union(&probe), everywhere);
+
+        // Unbounded one way along `x` and flat along `z`.
+        let half = Aabb::of_corners(Point::new(3.0, -far, 0.0), Point::new(far, far, 0.0));
+        let turned = half.transformed(&turn);
+        assert!(turned.contains(turn.apply(Point::new(3.0, 0.0, 0.0))));
+        // The turn about `z` leaves the flat axis flat.
+        assert_eq!(turned.low().unwrap().z, 0.0);
+        assert_eq!(turned.high().unwrap().z, 0.0);
+        assert!(Aabb::EMPTY.transformed(&turn).is_empty());
     }
 
     #[test]
