@@ -1505,6 +1505,7 @@ pub fn read_with_cone_trims(
 
     cursor.expect("Locations")?;
     let count = cursor.count()?;
+    let slack = placement_slack(tol);
     for _ in 0..count {
         let kind = cursor.count()?;
         match kind {
@@ -1518,7 +1519,7 @@ pub fn read_with_cone_trims(
                     *offset = cursor.number()?;
                 }
                 let stated = transform_of(rows, translation, tol)?;
-                let transform = rounded(stated)?;
+                let transform = rounded(stated, slack)?;
                 // One datum per placement that moves anything, so two
                 // shapes placed by it are at the same place structurally;
                 // one that moves nothing is left out of every chain.
@@ -1538,14 +1539,45 @@ pub fn read_with_cone_trims(
                 // listed before it: the first is the innermost. The chain
                 // keeps the factors, as the file does, so placements built
                 // from the same factors are the same placement.
-                let mut composed = Transform::IDENTITY;
-                let mut chain = Location::identity();
+                //
+                // A placement named again beside itself is one factor at
+                // the sum of the powers, which is the same placement and
+                // is taken so: raised to a power and straight back, it is
+                // multiplied out not at all, where the two products would
+                // leave what rounding the power cost them.
+                let mut factors: Vec<(usize, i64)> = Vec::new();
                 loop {
                     let index = cursor.count()?;
                     if index == 0 {
                         break;
                     }
                     let power: i64 = cursor.integer()?;
+                    if index > built.stated.len() {
+                        ogeom_bail!(
+                            Construction,
+                            "a composed placement names placement {index}, which is not above it"
+                        );
+                    }
+                    let joined = match factors.last() {
+                        Some(&(last, held)) if last == index => held.checked_add(power),
+                        _ => None,
+                    };
+                    match joined {
+                        Some(0) => {
+                            factors.pop();
+                        }
+                        Some(sum) => {
+                            if let Some(last) = factors.last_mut() {
+                                last.1 = sum;
+                            }
+                        }
+                        None if power != 0 => factors.push((index, power)),
+                        None => {}
+                    }
+                }
+                let mut composed = Transform::IDENTITY;
+                let mut chain = Some(Location::identity());
+                for (index, power) in factors {
                     let (Some(base), Some(factor)) = (
                         built.stated.get(index - 1).copied(),
                         built.chains.get(index - 1).cloned(),
@@ -1560,10 +1592,19 @@ pub fn read_with_cone_trims(
                     } else {
                         (base, factor)
                     };
-                    composed = after(raised(step, power.unsigned_abs())?, composed)?;
-                    for _ in 0..power.abs() {
-                        chain = factor.then(&chain);
+                    let times = power.unsigned_abs();
+                    if times > MAX_POWER {
+                        ogeom_bail!(
+                            Construction,
+                            "a composed placement raises placement {index} to the power \
+                             {power}, past the {MAX_POWER} a placement is raised to"
+                        );
                     }
+                    composed = after(raised(step, times, slack)?, composed, slack)?;
+                    chain = chain
+                        .zip(chained(&factor, times))
+                        .map(|(chain, run)| run.then(&chain))
+                        .filter(|chain| chain.depth() <= CHAIN_DEPTH);
                 }
                 // The scale is that of the factors as the file writes
                 // them, multiplied out, and judged once ([`rounded`]):
@@ -1574,24 +1615,29 @@ pub fn read_with_cone_trims(
                 // datum of its own, at the product's. A chain that scales
                 // stands for a product that does, the two a rounding
                 // apart; one that does not is at no scale to the digit,
-                // or it is not the product.
-                let transform = rounded(composed)?;
-                let held = chain.composed(model.datums())?;
-                let (is, held_at) = (transform.scale_factor(), held.scale_factor());
-                let agree = held_at == is
-                    || (scales(&transform)
-                        && scales(&held)
-                        && (held_at - is).abs() <= ROUNDED_UNIT * is.abs());
-                if agree {
-                    built.locations.push(held);
-                } else {
-                    chain = if transform.kind() == TransformKind::Identity {
-                        Location::identity()
-                    } else {
-                        Location::of(model.add_datum(transform))
-                    };
-                    built.locations.push(transform);
+                // or it is not the product. So is a placement whose
+                // chain runs past [`CHAIN_DEPTH`] a datum of its own.
+                let transform = rounded(composed, slack)?;
+                let mut kept = None;
+                if let Some(chain) = chain {
+                    let held = chain.composed(model.datums())?;
+                    let (is, held_at) = (transform.scale_factor(), held.scale_factor());
+                    if held_at == is
+                        || (scales(&transform)
+                            && scales(&held)
+                            && (held_at - is).abs() <= ROUNDED_UNIT * is.abs())
+                    {
+                        kept = Some((chain, held));
+                    }
                 }
+                let (chain, placed) = match kept {
+                    Some(kept) => kept,
+                    None if transform.kind() == TransformKind::Identity => {
+                        (Location::identity(), transform)
+                    }
+                    None => (Location::of(model.add_datum(transform)), transform),
+                };
+                built.locations.push(placed);
                 built.stated.push(composed);
                 built.chains.push(chain);
             }
@@ -2068,6 +2114,12 @@ impl SplineKnots {
                  knot at its first's multiplicity, no more than the degree"
             );
         }
+        if self.distinct.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline's knots must increase from each to the next"
+            );
+        }
         let mut base = Vec::new();
         for &(value, multiplicity) in &self.distinct[..self.distinct.len() - 1] {
             base.extend(std::iter::repeat_n(value, multiplicity));
@@ -2163,8 +2215,18 @@ impl SplineKnots {
                 "a periodic spline's period is not in its knots"
             );
         };
-        let (from, to) = (start - degree, end + degree + 1);
-        let knots: Vec<f64> = laid[from..to]
+        let (from, to) = (start.checked_sub(degree), end + degree + 1);
+        let kept = from.zip(poles.len().checked_sub(laid.len().saturating_sub(to)));
+        let (Some(knots), Some(poles)) = (
+            from.and_then(|from| laid.get(from..to)),
+            kept.and_then(|(from, until)| poles.get(from..until)),
+        ) else {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline's period is not in its knots"
+            );
+        };
+        let knots: Vec<f64> = knots
             .iter()
             .map(|&j| match usize::try_from(j) {
                 Ok(at) if at < ring => base[at],
@@ -2172,8 +2234,7 @@ impl SplineKnots {
                 Err(_) => lo,
             })
             .collect();
-        let poles = poles[from..poles.len() - (laid.len() - to)].to_vec();
-        Ok((KnotVector::new(knots, degree)?, poles))
+        Ok((KnotVector::new(knots, degree)?, poles.to_vec()))
     }
 }
 
@@ -2196,7 +2257,7 @@ fn knot_laid_at_zero<P: Blend>(
             // basis opens before zero is blended with the pole before it;
             // from there on each is the pole before it.
             if i + degree < after {
-                return Some(poles[i]);
+                return poles.get(i).copied();
             }
             let before = *poles.get(i.checked_sub(1)?)?;
             let opens = *knots.get(i)?;
@@ -2620,7 +2681,7 @@ impl Built {
                 // An edge its wire, or its wire's place in the face, puts
                 // at another scale than the face's surface is as far from
                 // the chart it states there.
-                let own = rounded(own)?;
+                let own = rounded(own, placement_slack(tol))?;
                 if scales(&own) {
                     let Some(charted) = model.geometry().surface(on) else {
                         ogeom_bail!(Dangling, "a face's surface is not in the model");
@@ -2739,61 +2800,111 @@ fn scales(placement: &Transform) -> bool {
 
 /// A placement at the scale it is read at: exactly one, or minus one,
 /// unless it [`scales`].
-fn rounded(placement: Transform) -> OgeomResult<Transform> {
+///
+/// Refused where it moves a point past every number, or where its rows,
+/// a product of the file's, are further from orthonormal than `slack`
+/// ([`placement_slack`]): the inverse of a placement is taken as that of
+/// rows that are.
+fn rounded(placement: Transform, slack: f64) -> OgeomResult<Transform> {
     let scale = placement.scale_factor();
-    if scales(&placement) || scale.abs() == 1.0 {
-        return Ok(placement);
+    let moved = placement.translation_vector();
+    if !(moved.x.is_finite() && moved.y.is_finite() && moved.z.is_finite()) {
+        ogeom_bail!(
+            Construction,
+            "a placement moves what it places past every number"
+        );
     }
-    // Its linear part is a product of the file's own rows, each held
-    // orthonormal where it was read, and is not judged again.
-    Transform::from_parts(
-        placement.linear(),
-        scale.signum(),
-        placement.translation_vector(),
-        f64::INFINITY,
-    )
+    let scale = if scales(&placement) {
+        scale
+    } else {
+        scale.signum()
+    };
+    Transform::from_parts(placement.linear(), scale, moved, slack)
 }
 
 /// `outer` applied after `inner`, at the product of their scales.
 ///
 /// [`Transform`]'s own product takes a factor a rounding from the identity
 /// for the identity, its scale with it; a placement composed of the file's
-/// multiplies every factor's scale out as written. The linear parts are
-/// the file's own rows, each held orthonormal where it was read
-/// ([`transform_of`]), and their product is not judged again.
-fn after(outer: Transform, inner: Transform) -> OgeomResult<Transform> {
+/// multiplies every factor's scale out as written. The product's rows are
+/// held as near orthonormal as a placement's own (`slack`,
+/// [`placement_slack`]): rows written a little off drift further with
+/// each product, and a placement they have sheared is refused.
+fn after(outer: Transform, inner: Transform, slack: f64) -> OgeomResult<Transform> {
     Transform::from_parts(
         outer.linear() * inner.linear(),
         outer.scale_factor() * inner.scale_factor(),
         outer.linear() * (inner.translation_vector() * outer.scale_factor())
             + outer.translation_vector(),
-        f64::INFINITY,
+        slack,
     )
 }
 
 /// `step` applied `times` times ([`after`]), by repeated squaring: a
 /// power costs its bit length in products.
-fn raised(step: Transform, times: u64) -> OgeomResult<Transform> {
+fn raised(step: Transform, times: u64, slack: f64) -> OgeomResult<Transform> {
     let mut result = Transform::IDENTITY;
     let mut base = step;
     let mut left = times;
     while left > 0 {
         if left & 1 == 1 {
-            result = after(base, result)?;
+            result = after(base, result, slack)?;
         }
         left >>= 1;
         if left > 0 {
-            base = after(base, base)?;
+            base = after(base, base, slack)?;
         }
     }
     Ok(result)
+}
+
+/// The highest power, either way, a composed placement raises a factor to:
+/// what one entry of a chain of datums holds.
+///
+/// The format bounds a power by nothing but the integer it is written as.
+/// A factor carried that many times over and, further along, as many times
+/// back leaves of the product only what rounding the way out cost; past
+/// this bound the placement is refused by name rather than read somewhere
+/// near its place.
+const MAX_POWER: u64 = i32::MAX.unsigned_abs() as u64;
+
+/// The longest chain of factors a composed placement is kept as.
+///
+/// A placement composed of others keeps their datums, so shapes placed
+/// through the same factors stand at the same place structurally. Factors
+/// that are themselves compositions, each raised to a power, lengthen the
+/// chain without bound; past this many entries, in the chain or in a run
+/// of it on the way, the placement is one datum of its own, at the product
+/// of its factors. Assemblies nest a handful deep.
+const CHAIN_DEPTH: usize = 64;
+
+/// `factor` applied `times` times as a chain, by repeated doubling: a
+/// power costs its bit length in chains joined. `None` where the chain
+/// runs past [`CHAIN_DEPTH`].
+fn chained(factor: &Location, times: u64) -> Option<Location> {
+    let mut result = Location::identity();
+    let mut base = factor.clone();
+    let mut left = times;
+    while left > 0 {
+        if left & 1 == 1 {
+            result = base.then(&result);
+        }
+        left >>= 1;
+        if left > 0 {
+            base = base.then(&base);
+        }
+        if result.depth() > CHAIN_DEPTH || base.depth() > CHAIN_DEPTH {
+            return None;
+        }
+    }
+    Some(result)
 }
 
 /// Whether a placement that [`scales`], carrying the parameter domain
 /// `from` to `to`, rescales the parameter: a length does, an angle or a
 /// spline's parameter does not.
 fn rescaled(from: (f64, f64), to: (f64, f64)) -> bool {
-    to.1 - to.0 != from.1 - from.0
+    to != from
 }
 
 /// What is not read of a surface placed at a scale with a window left
@@ -2927,7 +3038,7 @@ fn plane_chart(model: &mut Model, edge: &Shape, on: SurfaceId, tol: Tolerances) 
     // scales carries it to other numbers, as a curve's own placement does
     // ([`Built::curve`]): the range would chart another stretch of the
     // curve placed.
-    let placement = rounded(within.composed(model.datums())?)?;
+    let placement = rounded(within.composed(model.datums())?, placement_slack(tol))?;
     let placed = geometry.transformed(&placement, tol)?;
     if scales(&placement) && rescaled(geometry.domain(), placed.domain()) {
         ogeom_bail!(
@@ -3045,7 +3156,7 @@ fn settled(
     let Some(surface) = model.geometry().surface(data.surface) else {
         ogeom_bail!(Dangling, "a face's surface is not in the model");
     };
-    let placement = rounded(outer.composed(model.datums())?)?;
+    let placement = rounded(outer.composed(model.datums())?, placement_slack(tol))?;
     let placed = surface.transformed(&placement, tol)?;
     // A chart carried with the face onto a surface placed at another scale
     // names other points of it, as one stated there, and a window left

@@ -2,6 +2,7 @@
 //! a panic, a stack overflow or an allocation sized by a number in the file.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+use crate::Refusal as _;
 use ogeom_core::Tolerances;
 
 const T: Tolerances = Tolerances::millimetres();
@@ -138,7 +139,12 @@ fn a_brep_spline_past_its_bounds_is_refused() {
     let refusal = |curves: &[&str], surfaces: &[&str]| {
         ogeom_io::brep::read(&brep_tables(curves, surfaces), T)
             .unwrap_err()
-            .to_string()
+            .construction()
+    };
+    let miscounted = |curve: &str| {
+        ogeom_io::brep::read(&brep_tables(&[curve], &[]), T)
+            .unwrap_err()
+            .dimension()
     };
     for degree in ["1", "1000000000000", "9223372036854775807"] {
         let record = format!("7 0 0 {degree} 1 2 0 0 0 0 1 1 1");
@@ -228,9 +234,9 @@ fn a_brep_spline_past_its_bounds_is_refused() {
     }
     // A periodic record whose knots describe another number of poles than
     // its ring holds.
-    let message = refusal(&["7 0 1 2 3 2 0 0 0 1 0 0 0 1 0 0 2 1 2"], &[]);
+    let message = miscounted("7 0 1 2 3 2 0 0 0 1 0 0 0 1 0 0 2 1 2");
     assert!(message.contains("describe 2 poles, got 3"), "{message}");
-    let message = refusal(&["7 0 1 2 2 4 0 0 0 1 0 0 0 1 1 1 2 1 3 1"], &[]);
+    let message = miscounted("7 0 1 2 2 4 0 0 0 1 0 0 0 1 1 1 2 1 3 1");
     assert!(message.contains("describe 3 poles, got 2"), "{message}");
     // No period: a periodic record whose first knot repeats past its
     // degree, written once or written again, whose last knot is at another
@@ -246,5 +252,76 @@ fn a_brep_spline_past_its_bounds_is_refused() {
     ] {
         let message = refusal(&[record], &[]);
         assert!(message.contains("close a period"), "{record}: {message}");
+    }
+}
+
+/// A periodic spline whose knots do not run upwards states no period: it
+/// is refused, in space or as a chart, wherever the knot out of order
+/// stands and whether or not the record closes on a wider one.
+#[test]
+fn a_brep_periodic_spline_with_knots_out_of_order_is_refused() {
+    for curve in [
+        "7 0 1 2 3 4 0 0 0 4 1 0 3 5 2 0 1 -10 1 -5 1 1 1",
+        "7 0 1 2 3 4 0 0 0 4 1 0 3 5 2 0 1 2 1 3 1 1 1",
+        "7 0 1 3 4 5 0 0 0 4 1 0 3 5 2 1 1 1 0 1 3 1 2 1 4 1 5 1",
+    ] {
+        let message = ogeom_io::brep::read(&brep_tables(&[curve], &[]), T)
+            .unwrap_err()
+            .construction();
+        assert!(message.contains("must increase"), "{curve}: {message}");
+    }
+    let chart = "7 0 1 2 3 4 0 0 4 1 3 5 0 1 -10 1 -5 1 1 1";
+    let text = brep_tables(&[], &[]).replace("Curve2ds 0\n", &format!("Curve2ds 1\n{chart}\n"));
+    let message = ogeom_io::brep::read(&text, T).unwrap_err().construction();
+    assert!(message.contains("must increase"), "{message}");
+}
+
+/// A placement the table composes is held to what a placement is: rows
+/// as near orthonormal as one read alone, and a translation that is a
+/// number. Rows a little off shear further with each product, and a
+/// translation grows with each scaling; past either the file is refused.
+#[test]
+fn a_brep_placement_composed_past_a_placement_is_refused() {
+    let placed = |table: &str, count: usize| {
+        let text =
+            brep_tables(&[], &[]).replace("Locations 0\n", &format!("Locations {count}\n{table}"));
+        ogeom_io::brep::read(&text, T).unwrap_err().construction()
+    };
+    // Rows sheared by a part in ten to the tenth read as a placement; the
+    // same a million times over shear by a part in ten thousand.
+    let sheared = "1\n1.0000000000001 1e-10 0 0\n0 1.0000000000001 0 0\n0 0 1.0000000000001 0\n";
+    ogeom_io::brep::read(
+        &brep_tables(&[], &[]).replace("Locations 0\n", &format!("Locations 1\n{sheared}")),
+        T,
+    )
+    .unwrap();
+    for power in ["1000000", "-1000000"] {
+        let message = placed(&format!("{sheared}2 1 {power} 0\n"), 2);
+        assert!(
+            message.contains("must be orthonormal"),
+            "{power}: {message}"
+        );
+    }
+    // A translation that is no number, as written or as a power of a
+    // scaling carries it.
+    for translation in ["inf", "-inf", "NaN"] {
+        for rows in [
+            format!("1 0 0 {translation}\n0 1 0 0\n0 0 1 0"),
+            format!("1 0 0 0\n0 1 0 {translation}\n0 0 1 0"),
+            format!("1 0 0 0\n0 1 0 0\n0 0 1 {translation}"),
+        ] {
+            let message = placed(&format!("1\n{rows}\n"), 1);
+            assert!(message.contains("past every number"), "{rows}: {message}");
+        }
+    }
+    let message = placed("1\n2 0 0 1e300\n0 2 0 0\n0 0 2 0\n2 1 100 0\n", 2);
+    assert!(message.contains("past every number"), "{message}");
+    // A placement not above the one that names it, at whatever power.
+    for factors in ["9 0", "9 1", "1 0", "1 1"] {
+        let message = placed(&format!("2 {factors} 0\n"), 1);
+        assert!(
+            message.contains("which is not above it"),
+            "{factors}: {message}"
+        );
     }
 }

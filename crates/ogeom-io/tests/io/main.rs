@@ -12,3 +12,30 @@ mod step_construction;
 mod step_face_ids;
 mod threemf_document;
 mod threemf_items;
+
+/// The message of a refused read, the refusal being of the kind named.
+trait Refusal {
+    /// A refusal to build what the file states.
+    fn construction(self) -> String;
+    /// A refusal of a parameter outside what carries it.
+    fn domain(self) -> String;
+    /// A refusal of counts that do not agree.
+    fn dimension(self) -> String;
+}
+
+impl Refusal for ogeom_core::OgeomError {
+    fn construction(self) -> String {
+        assert!(matches!(self, Self::Construction(_)), "{self:?}");
+        self.to_string()
+    }
+
+    fn domain(self) -> String {
+        assert!(matches!(self, Self::Domain(_)), "{self:?}");
+        self.to_string()
+    }
+
+    fn dimension(self) -> String {
+        assert!(matches!(self, Self::Dimension(_)), "{self:?}");
+        self.to_string()
+    }
+}

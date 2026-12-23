@@ -4,6 +4,7 @@
 //! or the record alone in its table.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+use crate::Refusal as _;
 use ogeom_core::Tolerances;
 use ogeom_geom::Curve3d as _;
 use ogeom_math::Point;
@@ -162,7 +163,7 @@ fn bezier_curves_read_as_the_splines_they_are() {
     // cannot size the knot vector.
     for bezier in ["6 0 26 0 0 10 0", "6 0 0 0 0"] {
         let text = square(bezier, "1 0 0 0 1 0 0", ("0", "10"));
-        let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+        let refused = ogeom_io::brep::read(&text, T).unwrap_err().construction();
         assert!(refused.contains("the format allows 1 to 25"), "{refused}");
     }
 }
@@ -183,7 +184,7 @@ fn a_trim_wider_than_the_open_window_reads() {
     // a thousand times further: a trim past it is refused.
     for trim in ["8 -2000000000 10", "8 0 1e12"] {
         let text = square("1 10 0 0 1", &format!("{trim}\n1 0 0 0 1 0 0"), ("0", "10"));
-        let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+        let refused = ogeom_io::brep::read(&text, T).unwrap_err().domain();
         assert!(refused.contains("trim range"), "{trim}: {refused}");
     }
 
@@ -214,7 +215,7 @@ fn a_trim_wider_than_the_open_window_reads() {
         "1 0 0 0 1 0 0",
         ("0", "10"),
     );
-    let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+    let refused = ogeom_io::brep::read(&text, T).unwrap_err().domain();
     assert!(refused.contains("trim range"), "{refused}");
 
     // The writing kernel's infinity over a curve read open there is no
@@ -284,7 +285,7 @@ fn a_trim_wider_than_the_open_window_reads() {
     // past it is a bound, and refused.
     for trim in ["8 0 3e+100", "8 0 1e300", "8 -inf inf"] {
         let text = square("1 0 0 1 0", &format!("{trim}\n1 0 0 0 1 0 0"), ("0", "10"));
-        let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+        let refused = ogeom_io::brep::read(&text, T).unwrap_err().domain();
         assert!(refused.contains("trim range"), "{trim}: {refused}");
     }
     // A chart spline over the window an unbounded surface is read over is
@@ -297,7 +298,7 @@ fn a_trim_wider_than_the_open_window_reads() {
             "{open}\n7 0 0 1 2 2 -1000000000 0 0 1000000000 0 0 -1000000000 2 1000000000 2"
         )),
     ] {
-        let refused = ogeom_io::brep::read(&file, T).unwrap_err().to_string();
+        let refused = ogeom_io::brep::read(&file, T).unwrap_err().domain();
         assert!(refused.contains("trim range"), "{refused}");
     }
     // Over a curve with a domain of its own, it is a bound, and refused.
@@ -306,7 +307,7 @@ fn a_trim_wider_than_the_open_window_reads() {
         "8 0 2e+100\n7 0 0 1 2 2 0 0 0 10 0 0 0 2 1 2",
         ("0", "10"),
     );
-    let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+    let refused = ogeom_io::brep::read(&text, T).unwrap_err().domain();
     assert!(refused.contains("trim range"), "{refused}");
 }
 
@@ -339,7 +340,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .domain();
     assert!(refused.contains("u range"), "{refused}");
 
     // A finite bound past the window a plane is read over is a trim, and
@@ -353,7 +354,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .domain();
     assert!(refused.contains("v range"), "{refused}");
 
     // Over a sweep, whose open direction is the window its curve was read
@@ -379,7 +380,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .construction();
     assert!(refused.contains("u range"), "{refused}");
 
     // A carrier is open by its kind, not by where its domain happens to
@@ -410,7 +411,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
             T,
         )
         .unwrap_err()
-        .to_string();
+        .domain();
         assert!(refused.contains("u range"), "{end}: {refused}");
     }
     // The same of a curve: a spline over the open window is bounded.
@@ -419,7 +420,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .domain();
     assert!(refused.contains("trim range"), "{refused}");
     // A sweep is open where its curve is, a line trimmed at the kernel's
     // infinity as a bare one: the face reads, and both records are written
@@ -453,7 +454,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .domain();
     assert!(refused.contains("u range"), "{refused}");
 
     // Each kind of carrier is open the way it runs on: a plane both ways,
@@ -592,7 +593,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
     ] {
         let refused = ogeom_io::brep::read(&lone_surface(&surface), T)
             .unwrap_err()
-            .to_string();
+            .domain();
         assert!(refused.contains(range), "{surface}: {refused}");
     }
 
@@ -608,7 +609,7 @@ fn a_surface_trimmed_one_way_reads_its_other_way_open() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .domain();
     assert!(refused.contains("v range"), "{refused}");
 }
 
@@ -681,7 +682,7 @@ fn a_bound_stated_where_an_open_carrier_is_read_to_stays_a_bound() {
     // The bound one float past it is past the carrier, as it was.
     let refused = ogeom_io::brep::read(&on(&format!("10 -5 1000000000.0000001 -5 15\n{plane}")), T)
         .unwrap_err()
-        .to_string();
+        .domain();
     assert!(refused.contains("u range"), "{refused}");
     // An infinite trim over a trim that states a bound there is past it,
     // as over one stating any other bound.
@@ -692,7 +693,7 @@ fn a_bound_stated_where_an_open_carrier_is_read_to_stays_a_bound() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .domain();
     assert!(refused.contains("u range"), "{refused}");
 
     // The same of every other open carrier, under an offset as bare: which
@@ -1236,7 +1237,7 @@ fn a_trim_at_a_kernel_built_surface_s_own_window_is_written_as_stated() {
         written.contains("\n10 -1000000000 1000000000 0 10\n"),
         "{written}"
     );
-    let refused = ogeom_io::brep::read(&written, T).unwrap_err().to_string();
+    let refused = ogeom_io::brep::read(&written, T).unwrap_err().domain();
     assert!(refused.contains("u range"), "{refused}");
 }
 
@@ -1676,7 +1677,7 @@ fn a_spline_surface_flagged_periodic_is_refused_by_name() {
         ] {
             let refused = ogeom_io::brep::read(&lone_surface(&surface), T)
                 .unwrap_err()
-                .to_string();
+                .construction();
             assert!(
                 refused.contains("a spline surface flagged periodic is not read"),
                 "{surface}: {refused}"
@@ -1700,7 +1701,7 @@ fn a_sweep_of_a_periodic_curve_is_refused_by_name() {
         ] {
             let refused = ogeom_io::brep::read(&lone_surface(&sweep), T)
                 .unwrap_err()
-                .to_string();
+                .construction();
             assert!(
                 refused.contains("a sweep of a curve built on a periodic spline record"),
                 "{sweep}: {refused}"
@@ -1823,7 +1824,7 @@ fn a_periodic_spline_in_space_holds_its_period() {
     let trimmed = format!("8 3 5\n{circle}");
     let refused = ogeom_io::brep::read(&lone_curve(&trimmed), T)
         .unwrap_err()
-        .to_string();
+        .domain();
     assert!(refused.contains("leaves the basis domain"), "{refused}");
 }
 
@@ -1834,7 +1835,7 @@ fn an_edge_crossing_a_periodic_spline_s_seam_is_refused_by_name() {
     // read as one no algorithm can follow.
     let refused = ogeom_io::brep::read(&periodic_disc("1 5"), T)
         .unwrap_err()
-        .to_string();
+        .construction();
     assert!(
         refused.contains("on curve 1,") && refused.contains("seam"),
         "{refused}"
@@ -1842,13 +1843,13 @@ fn an_edge_crossing_a_periodic_spline_s_seam_is_refused_by_name() {
     // Across the seam at the period's start too.
     let refused = ogeom_io::brep::read(&periodic_disc("-1 3"), T)
         .unwrap_err()
-        .to_string();
+        .construction();
     assert!(refused.contains("seam"), "{refused}");
     // A range that is no number lies on no period.
     for range in ["NaN 3", "1 NaN"] {
         let refused = ogeom_io::brep::read(&periodic_disc(range), T)
             .unwrap_err()
-            .to_string();
+            .construction();
         assert!(refused.contains("seam"), "{range}: {refused}");
     }
     // An edge a rounding past the period's end, or before its start, still
@@ -1862,7 +1863,7 @@ fn an_edge_crossing_a_periodic_spline_s_seam_is_refused_by_name() {
         &format!("7 1 1 2 8 5 {} 0 2 1 2 2 2 3 2 4 2", circle_ring(Some("0"))),
         "2 0 0 0 0 0 1 1 0 0 0 1 0 10",
     );
-    let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+    let refused = ogeom_io::brep::read(&text, T).unwrap_err().construction();
     assert!(
         refused.contains("on chart curve 1,") && refused.contains("seam"),
         "{refused}"
@@ -1891,7 +1892,7 @@ fn an_edge_crossing_a_periodic_spline_s_seam_is_refused_by_name() {
             "on chart curve 1,",
         ),
     ] {
-        let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+        let refused = ogeom_io::brep::read(&text, T).unwrap_err().construction();
         assert!(
             refused.contains(named) && refused.contains("seam"),
             "{named}: {refused}"
@@ -1902,7 +1903,7 @@ fn an_edge_crossing_a_periodic_spline_s_seam_is_refused_by_name() {
     let seam = text
         .replace("Curve2ds 1\n", "Curve2ds 2\n1 0 0 1 0\n")
         .replace("2 1 1 0 1 5", "3 1 2 C0 1 0 1 5");
-    let refused = ogeom_io::brep::read(&seam, T).unwrap_err().to_string();
+    let refused = ogeom_io::brep::read(&seam, T).unwrap_err().construction();
     assert!(
         refused.contains("on chart curve 2,") && refused.contains("seam"),
         "{refused}"
@@ -1963,7 +1964,7 @@ fn a_spline_of_a_degree_past_the_format_s_reads() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .construction();
     assert!(refused.contains("multiplicity 66"), "{refused}");
 }
 
@@ -1991,7 +1992,7 @@ fn records_nested_past_a_bound_are_refused_by_name() {
         lone_curve(&curve(5000)),
         lone_surface(&surface(5000)),
     ] {
-        let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+        let refused = ogeom_io::brep::read(&text, T).unwrap_err().construction();
         assert!(refused.contains("nested more than 32 deep"), "{refused}");
     }
     // What is counted is what a record sits under, not the records read:
@@ -2311,7 +2312,7 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
         for k in ["2", "0.5", "-3"] {
             let refused = ogeom_io::brep::read(&scaled_square(&curve, k, false), T)
                 .unwrap_err()
-                .to_string();
+                .construction();
             assert!(
                 refused.contains("placement 1 scales curve 1"),
                 "{curve} at {k}: {refused}"
@@ -2332,7 +2333,7 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
                 &format!("Surfaces 1\n{plane}\n"),
                 &format!("Surfaces 1\n{surface}\n"),
             );
-            let refused = ogeom_io::brep::read(&text, T).unwrap_err().to_string();
+            let refused = ogeom_io::brep::read(&text, T).unwrap_err().construction();
             assert!(
                 refused.contains("placement 1 scales surface 1"),
                 "{surface} at {k}: {refused}"
@@ -2392,7 +2393,7 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
     for k in ["2", "0.5"] {
         let refused = ogeom_io::brep::read(&shell_scaled_square(k), T)
             .unwrap_err()
-            .to_string();
+            .construction();
         assert!(
             refused.contains("a placement scales a face's surface"),
             "{k}: {refused}"
@@ -2408,7 +2409,7 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
     assert_ne!(on_cylinder, shell_scaled_square("2"));
     let refused = ogeom_io::brep::read(&on_cylinder, T)
         .unwrap_err()
-        .to_string();
+        .construction();
     assert!(
         refused.contains("a placement scales a face's surface"),
         "{refused}"
@@ -2470,12 +2471,12 @@ fn a_placement_scaling_a_length_parameter_is_refused_by_name() {
         T,
     )
     .unwrap_err()
-    .to_string();
+    .construction();
     assert!(refused.contains("placement 1 scales curve 1"), "{refused}");
     // So is one under a scale further off still.
     let refused = ogeom_io::brep::read(&scaled_square(line, "1.00000004", false), T)
         .unwrap_err()
-        .to_string();
+        .construction();
     assert!(refused.contains("placement 1 scales curve 1"), "{refused}");
     // A scale that is not a rounding is kept: a sphere placed a fiftieth
     // of a billionth larger reads that much larger.
@@ -2558,7 +2559,7 @@ fn a_placement_scales_past_one_boundary_and_under_it_not_at_all() {
         assert_ne!(bare, text);
         bare
     };
-    let refusal = |text: &str| ogeom_io::brep::read(text, T).unwrap_err().to_string();
+    let refusal = |text: &str| ogeom_io::brep::read(text, T).unwrap_err().construction();
     // The placement table of `scaled_square` at a scale of 2, replaced by
     // the `count` records of `table`, the placed curve or surface naming
     // record `number` of them.
@@ -2974,6 +2975,164 @@ Fa
 
 +1 0
 ";
+
+#[test]
+fn a_placement_is_raised_to_a_power_by_squaring_up_to_a_bound() {
+    // A composed placement raises a factor to a whole power, either way,
+    // taken by repeated squaring: a line moved 2^-31 along x, 2^31 - 1
+    // times over, ends one short of that step further. (Translations by
+    // powers of two: the sums are exact.) A placement named again beside
+    // itself is one factor at the sum of its powers: raised to 2^53 and
+    // straight back, it moves the line by what is left, to the digit.
+    let table = |step: &str, factors: &str| {
+        scaled_square("1 0 0 0 1 0 0", "2", false)
+            .replace(
+                "Locations 1\n1\n2 0 0 0\n0 2 0 0\n0 0 2 0\n",
+                &format!("Locations 2\n1\n1 0 0 {step}\n0 1 0 0\n0 0 1 0\n2 1 {factors} 0\n"),
+            )
+            .replacen("\n1 1 1 0 10\n", "\n1 1 2 0 10\n", 1)
+    };
+    let step = 0.5_f64.powi(31);
+    for (by, power, moved) in [
+        ("4.656612873077393e-10", "2147483647", 1.0 - step),
+        ("4.656612873077393e-10", "-2147483647", step - 1.0),
+        ("0.5", "-6", -3.0),
+        ("3", "1 1 9007199254740992 1 -9007199254740992", 3.0),
+        ("3", "4611686018427387904 1 -4611686018427387904 1 1", 3.0),
+        ("3", "5 1 -5", 0.0),
+    ] {
+        let (model, face) = ogeom_io::brep::read(&table(by, power), T).unwrap();
+        let image = Point::new(10.0 + moved, 0.0, 0.0);
+        assert!(
+            edge_ends(&model, &face).contains(&image),
+            "{power}: {:?}",
+            edge_ends(&model, &face)
+        );
+    }
+    // The format bounds a power by nothing but the integer it is written
+    // as. Past what one entry of a chain of datums holds the placement is
+    // refused by name, down to the lowest whole number there is and up to
+    // the highest, alone or as the sum of two.
+    for power in [
+        "2147483648",
+        "-2147483648",
+        "1099511627776",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "2147483647 1 1",
+        "9223372036854775807 1 9223372036854775807",
+    ] {
+        let refused = ogeom_io::brep::read(&table("1", power), T)
+            .unwrap_err()
+            .construction();
+        assert!(
+            refused.contains("raises placement 1 to the power"),
+            "{power}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_composed_placement_keeps_its_factors_while_a_chain_holds_them() {
+    // A placement composed of others is kept as the chain of their
+    // datums, so nothing is added to the model for it, while the chain is
+    // no longer than 64; past that it is one datum more, at the product.
+    // Two translations, along x by 1 and by 2, named in turn: 32 times
+    // round is a chain of 64, one more factor one of 65. Named beside
+    // itself, a placement is one entry at the sum of the powers, a sum of
+    // nought being no entry at all and leaving its neighbours beside one
+    // another.
+    let table = |factors: &str| {
+        scaled_square("1 0 0 0 1 0 0", "2", false)
+            .replace(
+                "Locations 1\n1\n2 0 0 0\n0 2 0 0\n0 0 2 0\n",
+                &format!(
+                    "Locations 3\n1\n1 0 0 1\n0 1 0 0\n0 0 1 0\n\
+                     1\n1 0 0 2\n0 1 0 0\n0 0 1 0\n2 {factors}0\n"
+                ),
+            )
+            .replacen("\n1 1 1 0 10\n", "\n1 1 3 0 10\n", 1)
+    };
+    let turns = |n: usize| "1 1 2 1 ".repeat(n);
+    for (factors, moved, datums) in [
+        ("1 1 2 1 ".to_string(), 3.0, 2),
+        (turns(32), 96.0, 2),
+        (format!("{}1 1 ", turns(32)), 97.0, 3),
+        (turns(33), 99.0, 3),
+        ("1 40 1 -39 2 7 2 -6 ".to_string(), 3.0, 2),
+        ("1 1 1 -1 2 1 2 -1 ".to_string(), 0.0, 2),
+        ("1 1000 2 1 1 -1000 ".to_string(), 2.0, 2),
+        (
+            "1 9007199254740993 2 1 2 -1 1 -9007199254740992 ".to_string(),
+            1.0,
+            2,
+        ),
+        (
+            "1 9007199254740993 2 0 1 -9007199254740992 ".to_string(),
+            1.0,
+            2,
+        ),
+    ] {
+        let (model, face) = ogeom_io::brep::read(&table(&factors), T).unwrap();
+        assert!(
+            edge_ends(&model, &face).contains(&Point::new(10.0 + moved, 0.0, 0.0)),
+            "{factors}: {:?}",
+            edge_ends(&model, &face)
+        );
+        assert_eq!(model.datums().len(), datums, "{factors}");
+    }
+}
+
+#[test]
+fn a_placement_sheared_by_the_shapes_it_is_nested_in_is_refused() {
+    // A placement's rows may be written a part in a thousand million off
+    // orthonormal. A shape placed by it twice over, by the face above its
+    // wire and by the wire above its edges, is placed by rows twice as far
+    // off, past what a placement may be: the product is judged where it is
+    // taken, outside the table as within it.
+    let nested = |levels: &str| {
+        let text = shell_scaled_square("2");
+        let mut placed = text
+            .replace(
+                "Locations 2\n1\n2 0 0 0\n0 2 0 0\n0 0 2 0\n2  1 -1 0\n",
+                "Locations 1\n1\n1 6e-10 0 0\n0 1 0 0\n0 0 1 0\n",
+            )
+            .replace("+2 1 *", "+2 0 *")
+            .replace("+3 0 *", levels)
+            .replace("+9 2 +7 2 +5 2 +4 2 *", "+9 1 +7 1 +5 1 +4 1 *")
+            .replace("\n0 1e-07 1 1\n", "\n0 1e-07 1 0\n");
+        for chart in 1..=4 {
+            placed = placed.replace(
+                &format!("\n2 {chart} 1 1 0 10\n"),
+                &format!("\n2 {chart} 1 0 0 10\n"),
+            );
+        }
+        assert_ne!(placed, text);
+        placed
+    };
+    ogeom_io::brep::read(&nested("+3 0 *"), T).unwrap();
+    let refused = ogeom_io::brep::read(&nested("+3 1 *"), T)
+        .unwrap_err()
+        .construction();
+    assert!(refused.contains("must be orthonormal"), "{refused}");
+}
+
+#[test]
+fn a_placement_scaling_a_length_far_from_its_origin_is_refused_by_name() {
+    // A scaling carries a stretch of a line to other parameters even where
+    // it keeps its length to the digit: [1e8, 1e8 + 1] at a scale five
+    // parts in a thousand million from one is carried half a unit along,
+    // its width unchanged in doubles. The parameter is rescaled all the
+    // same, and the placement refused as any that scales a length.
+    let far = "8 100000000 100000001\n1 0 0 0 1 0 0";
+    let text = scaled_square(far, "1.000000005", false).replacen(
+        "\n1 1 1 0 10\n",
+        "\n1 1 1 100000000 100000001\n",
+        1,
+    );
+    let refused = ogeom_io::brep::read(&text, T).unwrap_err().construction();
+    assert!(refused.contains("placement 1 scales curve 1"), "{refused}");
+}
 
 #[test]
 fn a_trimmed_cone_stated_along_its_axis_reads_as_written_when_asked() {
@@ -3496,7 +3655,9 @@ mod drawn {
             prop_assert_eq!(curve.domain(), (0.0, 1.0));
             for t in ts.into_iter().chain([0.0, 1.0]) {
                 let (read, expected) = (curve.point_at(t, T).unwrap(), casteljau(&poles, t));
-                prop_assert!(read.distance(expected) < 1e-9, "t = {t}: {read:?} against {expected:?}");
+                // (Poles within 18 of the origin, blended in doubles either
+                // way: a few hundred ulps of that at the most.)
+                prop_assert!(read.distance(expected) < 1e-12, "t = {t}: {read:?} against {expected:?}");
             }
         }
 
@@ -3604,7 +3765,10 @@ mod drawn {
                     degree,
                     (false, u - lo),
                 );
-                prop_assert!(read.distance(expected) < 1e-8, "u = {u}: {read:?} against {expected:?}");
+                // (Knot insertion at a degree up to nine, over steps up to
+                // twenty to one, costs some hundreds of ulps of a pole
+                // within 18 of the origin.)
+                prop_assert!(read.distance(expected) < 1e-10, "u = {u}: {read:?} against {expected:?}");
             }
         }
     }
