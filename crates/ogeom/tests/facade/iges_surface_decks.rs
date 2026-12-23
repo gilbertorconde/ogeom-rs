@@ -14,6 +14,7 @@ const PI: f64 = core::f64::consts::PI;
 
 /// One entity of a deck: its type, form, whether another entity owns it
 /// (the subordinate switch), and its parameters after the type number.
+#[derive(Clone)]
 pub(super) struct Item {
     kind: i64,
     form: i64,
@@ -26,6 +27,8 @@ pub(super) struct Item {
     /// Whether the entity that owns it does so only logically (subordinate
     /// switch 02), not physically (01).
     logical: bool,
+    blank: bool,
+    hierarchy: u8,
     /// The colour field: a palette number, or a 314 entity's directory
     /// entry negated.
     colour: i64,
@@ -40,14 +43,26 @@ pub(super) fn item(kind: i64, form: i64, owned: bool, params: &str) -> Item {
         placed: 0,
         used: 0,
         logical: false,
+        blank: false,
+        hierarchy: 0,
         colour: 0,
         params: params.to_owned(),
     }
 }
 
 impl Item {
-    fn placed_by(mut self, de: usize) -> Self {
+    pub(super) fn placed_by(mut self, de: usize) -> Self {
         self.placed = de;
+        self
+    }
+
+    pub(super) fn blanked(mut self) -> Self {
+        self.blank = true;
+        self
+    }
+
+    pub(super) fn hierarchy(mut self, flag: u8) -> Self {
+        self.hierarchy = flag;
         self
     }
 
@@ -56,12 +71,19 @@ impl Item {
         self
     }
 
+    /// Names the property at directory entry `de` after an empty list of
+    /// back pointers.
+    pub(super) fn with_property(mut self, de: usize) -> Self {
+        self.params += &format!(",0,1,{de}");
+        self
+    }
+
     pub(super) fn coloured(mut self, colour: i64) -> Self {
         self.colour = colour;
         self
     }
 
-    fn logically_owned(mut self) -> Self {
+    pub(super) fn logically_owned(mut self) -> Self {
         self.owned = true;
         self.logical = true;
         self
@@ -114,7 +136,12 @@ fn deck_as(name: &str, units: &str, items: &[Item]) -> String {
         }
         lines.push(current);
         let switch = u8::from(it.owned) + u8::from(it.logical);
-        let status = format!("00{switch:02}{:02}00", it.used);
+        let status = format!(
+            "{:02}{switch:02}{:02}{:02}",
+            u8::from(it.blank),
+            it.used,
+            it.hierarchy
+        );
         let field = |s: &str| format!("{s:>8}");
         let first: String = [
             it.kind.to_string(),
@@ -803,7 +830,7 @@ fn parents_matrices_carry_what_they_own_physically() {
 
 /// External references (416) resolved against the files beside the deck.
 /// An inch library's index (402, form 12) lists the definition TILE, a
-/// unit patch: instanced at (100, 0, 0) through a reference to it, it is
+/// unit patch coloured cyan by its own file's D7. Instanced at (100, 0, 0), it is
 /// the 25.4 mm square about (112.7, 12.7, 0). A whole millimetre file,
 /// a 2-cube and a point at (3, 4, 5), instanced 50 up through a
 /// reference to all of it, is the cube about (1, 1, 51) and the point at
@@ -817,8 +844,9 @@ fn external_references_resolve_against_the_files_beside_the_deck() {
     std::fs::create_dir_all(&dir).unwrap();
     let library = [
         item(308, 0, true, "0,4HTILE,1,3"),
-        flat_patch(1.0, 0.0, true),
+        flat_patch(1.0, 0.0, true).coloured(-7),
         item(402, 12, false, "1,4HTILE,1"),
+        item(314, 0, false, "0.,100.,100.,4HCYAN"),
     ];
     std::fs::write(
         dir.join("lib.igs"),
@@ -908,6 +936,10 @@ fn external_references_resolve_against_the_files_beside_the_deck() {
     let [sheet] = import.sheets.as_slice() else {
         panic!("{:?}", import.sheets);
     };
+    assert_eq!(
+        import.document.colour_of(sheet),
+        Some(ogeom::doc::Colour::rgb(0.0, 1.0, 1.0))
+    );
     let props = surface_properties(model, sheet, fine, T).unwrap();
     assert!(
         (props.mass - 25.4 * 25.4).abs() < 1e-9 && close(props.centre, [112.7, 12.7, 0.0]),

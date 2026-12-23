@@ -302,10 +302,7 @@ pub fn cells(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomR
         &resolved_half_space(model, a, b, tol)?,
         &resolved_half_space(model, b, a, tol)?,
     );
-    let (a, b) = (
-        &baked_if_scaled(model, a, tol)?,
-        &baked_if_scaled(model, b, tol)?,
-    );
+    let (a, b, bake) = &baked_pair(model, a, b, tol)?;
     // One arrangement answers all three: each cell is a different choice
     // of the same classified pieces, the choices `cut` and `common` make,
     // and the cut the other way round with the arguments' roles swapped.
@@ -331,10 +328,14 @@ pub fn cells(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomR
         (p.state == PieceState::In || (p.state == PieceState::OnAligned && !p.covered))
             .then_some(false)
     });
+    let mut cell = |kept: &[(usize, bool)], outside| -> OgeomResult<Built> {
+        let built = assemble_result(model, &fused, kept, outside, a, b, tol)?;
+        Ok(after_bake(bake, built))
+    };
     Ok(Cells {
-        a_not_b: assemble_result(model, &fused, &a_only, [true, false], a, b, tol)?,
-        b_not_a: assemble_result(model, &fused, &b_only, [false, true], a, b, tol)?,
-        common: assemble_result(model, &fused, &both, [false, false], a, b, tol)?,
+        a_not_b: cell(&a_only, [true, false])?,
+        b_not_a: cell(&b_only, [false, true])?,
+        common: cell(&both, [false, false])?,
     })
 }
 
@@ -573,8 +574,7 @@ pub fn make_periodic(
 /// surfaces restated in world space, edges moved exactly, pcurves
 /// re-derived against the new parameterizations. Unscaled shapes pass
 /// through untouched.
-fn baked_if_scaled(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Shape> {
-    let mut restate = false;
+fn baked_if_scaled(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Built> {
     for face in ogeom_topo::explore(model, shape, Filter::OfType(ShapeType::Face))? {
         if face.location().is_identity() {
             continue;
@@ -586,14 +586,36 @@ fn baked_if_scaled(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomRe
         // effects are already folded in.
         if (placement.scale_factor().abs() - 1.0).abs() > 1e-9 || !placement.preserves_handedness()
         {
-            restate = true;
-            break;
+            return ogeom_algo::baked_shape(model, shape, tol);
         }
     }
-    if !restate {
-        return Ok(shape.clone());
+    Ok(Built::new(shape.clone(), History::identity()))
+}
+
+fn baked_pair(
+    model: &mut Model,
+    a: &Shape,
+    b: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<(Shape, Shape, History)> {
+    let a = baked_if_scaled(model, a, tol)?;
+    let b = baked_if_scaled(model, b, tol)?;
+    let history = if a.history.is_empty() {
+        b.history
+    } else if b.history.is_empty() {
+        a.history
+    } else {
+        a.history.joined(b.history)
+    };
+    Ok((a.shape, b.shape, history))
+}
+
+/// The caller names the placed inputs, not their world-space twins.
+fn after_bake(bake: &History, mut built: Built) -> Built {
+    if !bake.is_empty() {
+        built.history = bake.then(&built.history);
     }
-    Ok(ogeom_algo::baked_shape(model, shape, tol)?.shape)
+    built
 }
 
 /// Whether a shape is a half space: one shell of one face, open by
@@ -728,10 +750,7 @@ fn fuse_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomR
              common and section"
         );
     }
-    let (a, b) = (
-        &baked_if_scaled(model, a, tol)?,
-        &baked_if_scaled(model, b, tol)?,
-    );
+    let (a, b, bake) = &baked_pair(model, a, b, tol)?;
     // Outward pieces bound the union. A same-domain pair with aligned
     // material keeps one copy, and one with opposed material is interior to
     // the union and vanishes.
@@ -748,7 +767,7 @@ fn fuse_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomR
     };
     // The union of a solid and one lying within it is the outer one,
     // whatever contact their boundaries make.
-    or_nested(model, built, a, b, true, tol)
+    Ok(after_bake(bake, or_nested(model, built, a, b, true, tol)?))
 }
 
 /// Which of two solids lies within the other, where one does: every sample
@@ -1124,10 +1143,7 @@ fn common_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeo
         &resolved_half_space(model, a, b, tol)?,
         &resolved_half_space(model, b, a, tol)?,
     );
-    let (a, b) = (
-        &baked_if_scaled(model, a, tol)?,
-        &baked_if_scaled(model, b, tol)?,
-    );
+    let (a, b, bake) = &baked_pair(model, a, b, tol)?;
     // Inward pieces bound the intersection. An aligned same-domain pair
     // bounds it too, once. An opposed pair encloses no volume between them.
     let built = fused_and_assembled(model, a, b, [false, false], tol, |p| {
@@ -1145,7 +1161,7 @@ fn common_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeo
         other => other,
     };
     // The intersection of a solid and one lying within it is the inner one.
-    or_nested(model, built, a, b, false, tol)
+    Ok(after_bake(bake, or_nested(model, built, a, b, false, tol)?))
 }
 
 /// Two solids fused generally and the pieces `keep` takes assembled, each
@@ -1507,10 +1523,7 @@ fn trimmed_sheet(
     let built = noting_held(model, |model| {
         settled(model, tol, |model, tol| {
             let tool = &resolved_half_space(model, tool, sheet, tol)?;
-            let (sheet, tool) = (
-                &baked_if_scaled(model, sheet, tol)?,
-                &baked_if_scaled(model, tool, tol)?,
-            );
+            let (sheet, tool, bake) = &baked_pair(model, sheet, tool, tol)?;
             let fused = general_fuse_as(model, sheet, tool, Operands::SheetBySolid, None, tol)?;
             let mut kept = Vec::new();
             for (index, piece) in fused.pieces.iter().enumerate() {
@@ -1529,7 +1542,10 @@ fn trimmed_sheet(
                     ),
                 }
             }
-            assemble_sheet(model, &fused, &kept, sheet, tol)
+            Ok(after_bake(
+                bake,
+                assemble_sheet(model, &fused, &kept, sheet, tol)?,
+            ))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [sheet, tool], built, tol)
@@ -1574,13 +1590,13 @@ pub fn split_sheet(
     }
     let built = noting_held(model, |model| {
         settled(model, tol, |model, tol| {
-            let (sheet, by) = (
-                &baked_if_scaled(model, sheet, tol)?,
-                &baked_if_scaled(model, by, tol)?,
-            );
+            let (sheet, by, bake) = &baked_pair(model, sheet, by, tol)?;
             let fused = general_fuse_as(model, sheet, by, Operands::SheetBySheet, None, tol)?;
             let kept: Vec<usize> = (0..fused.pieces.len()).collect();
-            assemble_sheet(model, &fused, &kept, sheet, tol)
+            Ok(after_bake(
+                bake,
+                assemble_sheet(model, &fused, &kept, sheet, tol)?,
+            ))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [sheet, by], built, tol)
@@ -1591,10 +1607,7 @@ fn cut_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRe
         &resolved_half_space(model, a, b, tol)?,
         &resolved_half_space(model, b, a, tol)?,
     );
-    let (a, b) = (
-        &baked_if_scaled(model, a, tol)?,
-        &baked_if_scaled(model, b, tol)?,
-    );
+    let (a, b, bake) = &baked_pair(model, a, b, tol)?;
     // The first argument's outward pieces stay. The tool's inward pieces
     // close the cut with their material side flipped. On the shared
     // surface: an opposed pair means the tool's material is entirely on the
@@ -1615,7 +1628,7 @@ fn cut_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRe
             if !holds_nothing(model, &built.shape)?
                 || sampled_relation(model, a, b, Relation::Covered, tol)? == Some(true) =>
         {
-            return Ok(built);
+            return Ok(after_bake(bake, built));
         }
         Ok(_) => ogeom_core::ogeom_err!(
             NotDone,
@@ -1637,7 +1650,7 @@ fn cut_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRe
         history.delete(&face);
     }
     history.modify(a, empty.clone());
-    Ok(Built::new(empty, history))
+    Ok(after_bake(bake, Built::new(empty, history)))
 }
 
 /// Refused where `section`'s image on `face`, a sphere face, leaves the
@@ -1742,10 +1755,7 @@ pub fn section(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeo
         &resolved_half_space(model, a, b, tol)?,
         &resolved_half_space(model, b, a, tol)?,
     );
-    let (a, b) = (
-        &baked_if_scaled(model, a, tol)?,
-        &baked_if_scaled(model, b, tol)?,
-    );
+    let (a, b, bake) = &baked_pair(model, a, b, tol)?;
     let fused = general_fuse(model, a, b, None, None, tol)?;
     // Every section sub-edge that survived into some piece's ring, built
     // once per distinct sub-range.
@@ -1798,7 +1808,7 @@ pub fn section(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeo
     let result = model.add_compound(&edges)?;
     history.modify(a, result.clone());
     history.modify(b, result.clone());
-    Ok(Built::new(result, history))
+    Ok(after_bake(bake, Built::new(result, history)))
 }
 
 #[cfg(test)]

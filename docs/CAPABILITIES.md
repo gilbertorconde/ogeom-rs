@@ -320,8 +320,9 @@ surface. Model-space annotation (notes, leaders, labels, symbols and the
 linear, radial, diametral, angular and ordinate dimensions) reads as PMI
 callouts of the lines the file draws, a dimension whose text states a
 number carrying that value as a semantic dimension. Subfigure instances
-place their definition (308, 320) or base, built once and shared under each
-placement: a singular instance (408) or a network instance (420) by its
+place their definition (308, 320) or base, built once for each colour
+forced on it and shared under each placement: a singular
+instance (408) or a network instance (420) by its
 scale, matrix and translation in the specification's order, a rectangular
 (412) or circular (414) array at each position its DO or DON'T list keeps,
 a group (402) as its base placing every member; a network instance
@@ -384,17 +385,44 @@ several pieces and a surface trimmed by a boundary of its own excepted; a
 line reads back over its own length from its start, and a surface other
 than a plane or a B-spline over its patch's parameters. A face of one of
 the deck's own solids (510) or surfaces (143, 144, untrimmed) reads the
-colour its entity states, else, a solid's face, its solid's, else its
-surface's: a palette number (1 to 8) or a colour definition (314), and a
+colour its entity states, else its surface's, else, a solid's face, the
+colour its shell or solid shows where that does not reach it from above:
+a palette number (1 to 8) or a colour definition (314), and a
 colour field naming neither, or a definition without three components
-from 0 to 100, is ignored with a warning naming the entity. Faces built
-in subfigure definitions, boolean trees and external files read no colour
-of their own. A body of no colour of its own whose faces all show one
-shows that one, and a face showing its body's colour keeps none of its
-own, so a written and read document shows each face in its colour though
-the colour may be kept on the body rather than the face, or the other way
-round. The writer writes each part's colour, and on a manifold solid's
-face (510) each face colour that differs from its body's, as a colour
+from 0 to 100, is ignored with a warning naming the entity. Free curves
+and points read their directory colours too. A logically dependent (02)
+manifold solid stands alone unless physically owned (01 or 03). Blanked
+geometry is imported with a warning naming its directory entry. Colour
+follows each entity's hierarchy flag down the physical dependencies
+(subfigure instances and arrays to their definitions or bases and on to
+members, external references, boolean trees, solid assemblies and
+instances to their operands, manifold solids through shells to faces): at
+global top down (00) a coloured entity paints everything that depends on
+it physically, outranking their own colours and whatever hierarchy flags
+they state; at global defer (01) its colour reaches nothing and is
+ignored where it has no geometry of its own. A group's members and a
+definition's logical members depend on it only logically and keep their
+own colours, each placement's copies apart. At hierarchy 02 the colour
+flag of the entity's hierarchy property (406 form 10) chooses between
+the two; without one, or with a flag other than 0 or 1, its colour
+reaches nothing, with a warning naming the entity. A flag outside 00 to
+02 on a coloured entity with geometry below it is refused by name. The
+flag of an uncoloured entity, of one under a colour forced from above,
+and of a primitive solid, face, curve or point, which pass no colour on,
+is not read, and neither warns nor is refused. A property may be named by a negated pointer.
+Resolved external files use their own colour directories.
+Boolean trees carry leaf colours through reflections and scales to the
+faces kept or split. Aligned faces merged with different colours keep the
+first colour and warn by tree. A tool that only touches from outside
+contributes no colour to a cut, even where its face cuts elsewhere,
+except on a contact patch that continues that cut, directly or across
+other such patches. A body default applies only where a face
+has no colour. Uniform face colours are stored on the body and a face
+matching its body's colour needs no entry of its own. The writer writes
+each part's colour, and on a manifold solid's
+faces (510) the face colours that differ from its body's, a coloured
+solid with such a face set to global defer (01) and every face then
+stating its colour, as a colour
 definition (314) its entities point to, a layer named `level N` as that
 level (several through a definition-levels property, 406 form 1) and any
 other layer as a group (402 form 7), all of which the reader reads back;
@@ -475,4 +503,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: aa24d7bffa0891a3 -->
+<!-- ledger-checksum: 69f122c1c78f09f8 -->

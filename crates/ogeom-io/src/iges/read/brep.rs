@@ -5,8 +5,19 @@ use super::*;
 use crate::inversion::parameter_on;
 
 impl<'a> Reader<'a> {
+    /// A [manifold solid](Self::manifold_solid) standing as a body of its
+    /// own. Its faces already have the colours they show; the body keeps
+    /// its own colour beside them, which a boolean's operand does not.
+    pub(super) fn coloured_solid(&mut self, de: i64, forced: Option<Colour>) -> OgeomResult<Shape> {
+        let solid = self.manifold_solid(de, forced)?;
+        if let Some(colour) = self.shown_colour(de, forced) {
+            self.colours.insert(solid.node(), colour);
+        }
+        Ok(solid)
+    }
+
     /// A manifold solid B-rep object: shell of faces of loops of edges.
-    pub(super) fn manifold_solid(&mut self, de: i64) -> OgeomResult<Shape> {
+    pub(super) fn manifold_solid(&mut self, de: i64, forced: Option<Colour>) -> OgeomResult<Shape> {
         let entity = self.entity(de)?;
         // Each shell comes with a flag saying whether it faces as its faces
         // do; a void's shell faces out of the cavity and is used the other
@@ -16,11 +27,18 @@ impl<'a> Reader<'a> {
             matches!(flag, crate::iges::parse::Value::Default) || flag.int() != 0
         };
         let used = |shell: Shape, agrees: bool| if agrees { shell } else { shell.reversed() };
-        let shell = used(self.shell(entity.at(0).int())?, agrees(entity.at(1)));
+        // The solid's colour reaches its faces as its hierarchy says;
+        // where it does not, it still shows on the faces that have no
+        // colour of their own.
+        let (shown, below) = self.colours_at(de, forced)?;
+        let shell = used(
+            self.shell(entity.at(0).int(), below, shown)?,
+            agrees(entity.at(1)),
+        );
         let n_voids = entity.count(2);
         let mut shells = vec![shell];
         for i in 0..n_voids {
-            let void = self.shell(entity.at(3 + 2 * i).int())?;
+            let void = self.shell(entity.at(3 + 2 * i).int(), below, shown)?;
             shells.push(used(void, agrees(entity.at(4 + 2 * i))));
         }
         let solid = make_solid(&mut self.model, &shells)?.shape;
@@ -31,11 +49,21 @@ impl<'a> Reader<'a> {
         Ok(solid)
     }
 
-    fn shell(&mut self, de: i64) -> OgeomResult<Shape> {
-        self.nested(|reader| reader.shell_at(de))
+    fn shell(
+        &mut self,
+        de: i64,
+        forced: Option<Colour>,
+        fallback: Option<Colour>,
+    ) -> OgeomResult<Shape> {
+        self.nested(|reader| reader.shell_at(de, forced, fallback))
     }
 
-    fn shell_at(&mut self, de: i64) -> OgeomResult<Shape> {
+    fn shell_at(
+        &mut self,
+        de: i64,
+        forced: Option<Colour>,
+        fallback: Option<Colour>,
+    ) -> OgeomResult<Shape> {
         let entity = self.entity(de)?;
         if entity.kind != 514 {
             ogeom_bail!(
@@ -44,6 +72,8 @@ impl<'a> Reader<'a> {
                 entity.kind
             );
         }
+        let (shown, below) = self.colours_at(de, forced)?;
+        let fallback = shown.or(fallback);
         let n = entity.count(0);
         let face_des: Vec<i64> = (0..n).map(|i| entity.at(1 + 2 * i).int()).collect();
         self.cut_at_poles(&face_des);
@@ -53,6 +83,7 @@ impl<'a> Reader<'a> {
             let face_de = entity.at(1 + 2 * i).int();
             let same_sense = entity.at(2 + 2 * i).int() != 0;
             let face = self.brep_face(face_de)?;
+            self.record_face(face_de, &face, below, fallback);
             faces.push(if same_sense { face } else { face.reversed() });
         }
         self.images.clear();
@@ -78,9 +109,6 @@ impl<'a> Reader<'a> {
         let outer = self.face_de.replace(de);
         let face = self.assemble_face(surface, wires);
         self.face_de = outer;
-        if let (Ok(face), Some(owner)) = (&face, self.colour_owner) {
-            self.face_sources.push((de, face.clone(), Some(owner)));
-        }
         face
     }
 

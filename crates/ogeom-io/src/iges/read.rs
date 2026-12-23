@@ -21,6 +21,7 @@ use super::parse::{Entity, File, Value};
 use ogeom_algo::{make_edge_between, make_solid, make_vertex, sew};
 use ogeom_core::FastMap;
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
+use ogeom_doc::Colour;
 use ogeom_geom::Curve3d as _;
 use ogeom_geom::Transformable as _;
 use ogeom_geom::{
@@ -32,7 +33,7 @@ use ogeom_math::{
     Circle, Cone, ControlGrid, Cylinder, Direction, Ellipse, Frame, Hyperbola, KnotVector, Matrix3,
     Parabola, Plane, Point, Sphere, Torus, Transform, Vector, Weighted,
 };
-use ogeom_topo::{Model, Shape};
+use ogeom_topo::{Model, Shape, TShapeId};
 use std::collections::BTreeMap;
 
 mod annotations;
@@ -127,6 +128,10 @@ fn carried(child: &Entity) -> bool {
     (child.status / 10_000) % 100 != 2
 }
 
+fn physically_owned(entity: &Entity) -> bool {
+    matches!((entity.status / 10_000) % 100, 1 | 3)
+}
+
 /// The subfigure instances: singular (408), rectangular array (412),
 /// circular array (414) and network (420).
 const INSTANCE_KINDS: [i64; 4] = [408, 412, 414, 420];
@@ -206,6 +211,10 @@ impl Content {
         self.points.extend(other.points);
     }
 }
+
+/// What each entity holds, by its directory entry and the colour forced on
+/// it (its components' bits): one build serves every placement alike.
+type Built = FastMap<(i64, Option<[u64; 4]>), Content>;
 
 /// What the independent subfigure instances placed.
 #[derive(Default)]
@@ -421,22 +430,19 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     let on_sheets = on_sheets(file);
     let construction_des = construction_entities(file, &on_sheets);
 
-    // Solids first: every 186, in directory order.
+    // Logical membership alone leaves a solid at top level.
     let mut solids: Vec<(i64, Shape)> = Vec::new();
     let solid_des: Vec<i64> = file
         .entities
         .iter()
-        .filter(|(_, e)| e.kind == 186)
+        .filter(|(_, e)| e.kind == 186 && !physically_owned(e))
         .map(|(de, _)| *de)
         .collect();
     let total = solid_des.len() as u64;
     for (done, de) in solid_des.into_iter().enumerate() {
         ogeom_core::progress::checkpoint()?;
         ogeom_core::progress::stage_at("iges: solid", done as u64 + 1, total);
-        reader.colour_owner = Some(de);
-        let built = reader.manifold_solid(de);
-        reader.colour_owner = None;
-        match built {
+        match reader.coloured_solid(de, None) {
             Ok(solid) => solids.push((de, solid)),
             Err(e) => reader
                 .report
@@ -471,7 +477,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         match reader.face(de) {
             Ok(face) => {
                 built_from.push((de, face.clone()));
-                reader.face_sources.push((de, face.clone(), None));
+                reader.record_face(de, &face, None, None);
                 faces.push(face);
             }
             Err(e) => reader
@@ -499,7 +505,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         match reader.untrimmed_face(de) {
             Ok(face) => {
                 built_from.push((de, face.clone()));
-                reader.face_sources.push((de, face.clone(), None));
+                reader.record_face(de, &face, None, None);
                 faces.push(face);
             }
             Err(e) => reader
@@ -511,18 +517,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     let mut sheets = Vec::new();
     if !faces.is_empty() {
         let sewn = sew(&mut reader.model, &faces, tol)?;
-        // The faces as sewn: a face the sewing copied or split is each of
-        // the faces it became.
-        reader.face_sources = std::mem::take(&mut reader.face_sources)
-            .into_iter()
-            .flat_map(|(de, face, owner)| {
-                sewn.history
-                    .trace(&face)
-                    .iter()
-                    .map(|image| (de, image.clone(), owner))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        reader.trace_colours(&faces, &sewn.history, None, None);
         for shell in &sewn.shells {
             // A face's seam sewn from two edges is one edge holding its
             // column as plain pcurves; it is made the seam it is.
@@ -549,7 +544,7 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         .map(|(de, _)| *de)
         .collect();
     for de in csg_des {
-        match reader.csg_solids(de) {
+        match reader.csg_solids(de, None) {
             Ok(built) => {
                 for solid in built {
                     built_from.push((de, solid.clone()));
@@ -695,6 +690,11 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     // properties count as read.
     let names: Vec<Option<String>> = solids.iter().map(|(de, _)| reader.long_name(*de)).collect();
     let mut document = reader.document(&solids, &names, &sheets, construction);
+    for shape in wires.iter().chain(&points) {
+        if let Some(&colour) = reader.colours.get(&shape.node()) {
+            document.set_colour(shape, colour);
+        }
+    }
     // Everything never visited, the colour definitions the document
     // read included, counted by type and form.
     for (de, entity) in &file.entities {
@@ -731,6 +731,13 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ColourWarning {
+    Invalid,
+    Merge,
+    Hierarchy,
+}
+
 struct Reader<'a> {
     file: &'a File,
     /// The files the deck's external references name.
@@ -763,16 +770,10 @@ struct Reader<'a> {
     images: FastMap<(i64, u64, u64), Vec<(Curve, DerivedImage)>>,
     /// The face (510) being built, whose prepared images apply.
     face_de: Option<i64>,
-    /// Each face of the file's own solids (186) and surfaces read for its
-    /// colour: by the face (510), trimmed or bounded surface (143, 144) or
-    /// untrimmed surface it was built from, and the solid owning a 510.
-    /// Faces built inside subfigure definitions, boolean trees and
-    /// external files are not.
-    face_sources: Vec<(i64, Shape, Option<i64>)>,
-    /// The solid (186) whose faces are being built for their colours.
-    colour_owner: Option<i64>,
-    /// The entities a colour warning has named, each named once.
-    colour_warned: ogeom_core::FastSet<i64>,
+    /// Resolved in the deck that owns the directory entry, before a
+    /// placement, sewing or boolean can carry the colour to another face.
+    colours: FastMap<TShapeId, Colour>,
+    colour_warned: ogeom_core::FastSet<(i64, ColourWarning)>,
     /// How many curve, surface or shell builders are open on the stack.
     /// Entities refer to entities of their own kind (a composite curve to
     /// its pieces, an offset surface to its basis), so a file that refers
@@ -810,8 +811,7 @@ impl<'a> Reader<'a> {
             vertex_misses: (0, 0.0),
             images: FastMap::default(),
             face_de: None,
-            face_sources: Vec::new(),
-            colour_owner: None,
+            colours: FastMap::default(),
             colour_warned: ogeom_core::FastSet::default(),
             depth: 0,
             tol,
@@ -837,7 +837,13 @@ impl<'a> Reader<'a> {
         let Some(entity) = self.file.entity(de) else {
             ogeom_bail!(Construction, "IGES pointer D{de} names no entity");
         };
-        self.visited.insert(de.abs(), ());
+        if self.visited.insert(de.abs(), ()).is_none() && entity.status / 1_000_000 == 1 {
+            self.report.warnings.push(format!(
+                "D{}: blanked type {} imported without visibility control",
+                de.abs(),
+                entity.kind
+            ));
+        }
         Ok(entity)
     }
 

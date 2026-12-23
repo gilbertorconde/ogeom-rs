@@ -10,6 +10,70 @@ use ogeom_topo::Model;
 
 const T: Tolerances = Tolerances::millimetres();
 
+#[test]
+fn reflected_faces_trace_to_the_cut() {
+    use ogeom_topo::{ShapeType, explore_unique};
+
+    let mut model = Model::new();
+    let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (4., 4., 4.), T)
+        .unwrap()
+        .shape;
+    let reflected = ogeom_algo::transformed(
+        &mut model,
+        &block,
+        Transform::plane_mirror(Point::new(2., 0., 0.), Direction::X),
+    )
+    .unwrap()
+    .shape;
+    let frame = Frame::new(Point::new(1., 1., 1.), Direction::Z, Direction::X, T).unwrap();
+    let tool = ogeom_algo::make_box(&mut model, frame, (2., 2., 2.), T)
+        .unwrap()
+        .shape;
+    let cut = ogeom_bool::cut(&mut model, &reflected, &tool, T).unwrap();
+    let result = explore_unique(&model, &cut.shape, ShapeType::Face).unwrap();
+    for face in explore_unique(&model, &reflected, ShapeType::Face).unwrap() {
+        let [image] = cut.history.modified(&face) else {
+            panic!("each outer wall survives the internal cavity whole");
+        };
+        assert!(result.iter().any(|f| f.is_same(image)));
+        let centre = |f| ogeom_algo::face_normal(&model, f, T).unwrap().0;
+        assert!(centre(&face).distance(centre(image)) <= T.confusion());
+    }
+}
+
+#[test]
+fn an_opposed_tool_face_does_not_become_the_uncut_wall() {
+    use ogeom_topo::{ShapeType, explore_unique};
+
+    let mut model = Model::new();
+    let mut cube = |x| {
+        let frame = Frame::new(Point::new(x, 0., 0.), Direction::Z, Direction::X, T).unwrap();
+        ogeom_algo::make_box(&mut model, frame, (4., 4., 4.), T)
+            .unwrap()
+            .shape
+    };
+    let (block, tool) = (cube(0.), cube(4.));
+    let cut = ogeom_bool::cut(&mut model, &block, &tool, T).unwrap();
+    let wall = |solid| {
+        explore_unique(&model, solid, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .find(|f| {
+                (ogeom_algo::face_normal(&model, f, T).unwrap().0.x - 4.).abs() <= T.confusion()
+            })
+            .unwrap()
+    };
+    let kept = wall(&cut.shape);
+    assert!(
+        cut.history
+            .trace(&wall(&block))
+            .iter()
+            .any(|f| f.is_same(&kept))
+    );
+    assert!(cut.history.is_deleted(&wall(&tool)));
+    assert!(cut.history.modified(&wall(&tool)).is_empty());
+}
+
 /// A placement with scale is not refused: the boolean bakes it (every
 /// surface restated exactly in its own analytic vocabulary, pcurves
 /// re-derived) and the drilled result measures.

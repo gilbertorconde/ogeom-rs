@@ -124,8 +124,10 @@ impl IgesOptions {
 /// (the name the reader gives a level) as level `N`, several such through
 /// a definition-levels property (406, form 1); and any other layer as a
 /// group (402, form 7) of its bodies, labelled with the layer's name, cut
-/// to the label's eight columns. A face of a manifold solid whose own
-/// colour differs from its body's carries it on its face (510); written as
+/// to the label's eight columns. A coloured manifold solid with a face of
+/// another colour defers to its faces (hierarchy 01, IGES 5.3, section
+/// 2.2.4.4.9.4), and each face (510) states its colour, its own or else
+/// the body's; an uncoloured solid's faces carry their own. Written as
 /// faces, each trimmed surface (144) carries its face's colour, else its
 /// body's. Read back, each face shows the colour it showed, but the
 /// reader may keep it on the body where every face shows it, or on the
@@ -142,6 +144,7 @@ pub fn write_iges_with(
     let mut writer = Writer {
         model: document.model(),
         attributes: FastMap::default(),
+        deferring: ogeom_core::FastSet::default(),
         colours: FastMap::default(),
         groups: Vec::new(),
         entities: Vec::new(),
@@ -178,8 +181,9 @@ pub fn write_iges_with(
                 }
             } else {
                 let faces = writer.solid(solid, &label)?;
+                let written = writer.entities.len() - 1;
                 writer.attribute(document, &[solid, &part])?;
-                writer.colour_faces(document, &faces, &[solid, &part]);
+                writer.colour_faces(document, written, &faces, &[solid, &part]);
             }
         }
         for shell in &bodies.shells {
@@ -241,6 +245,8 @@ struct Writer<'a> {
     /// The colour and level fields of an entity's directory entry, by
     /// entity index, where they are not naught.
     attributes: FastMap<usize, (i64, i64)>,
+    /// The solids (186) written at global defer (hierarchy 01).
+    deferring: ogeom_core::FastSet<usize>,
     /// The colour definition (314) written for each colour, by its
     /// components in hundredths of a percent.
     colours: FastMap<[i64; 3], usize>,
@@ -463,18 +469,34 @@ impl Writer<'_> {
         Ok(written)
     }
 
-    /// Give each face (510) written for a solid the colour the document
-    /// sets on the face itself, where that differs from the colour the
-    /// first of `holders` that has one shows.
+    /// Give each face (510) of the solid (186) written as entity `solid`
+    /// the colour it shows where the solid's colour, the first of
+    /// `holders` that has one, would not: at global top down (00) a
+    /// coloured solid paints every face, so one with a face of another
+    /// colour defers (01), and then every face states its colour.
     fn colour_faces(
         &mut self,
         document: &ogeom_doc::Document,
+        solid: usize,
         faces: &[(usize, Shape)],
         holders: &[&Shape],
     ) {
         let body = holders.iter().find_map(|s| document.colour_of(s));
+        let own = |face: &Shape| document.colour_of(face);
+        let defers = body.is_some()
+            && faces
+                .iter()
+                .any(|(_, f)| own(f).is_some_and(|c| Some(c) != body));
+        if defers {
+            self.deferring.insert(solid);
+        }
         for (entity, face) in faces {
-            let Some(colour) = document.colour_of(face).filter(|c| Some(*c) != body) else {
+            let shown = if defers {
+                own(face).or(body)
+            } else {
+                own(face)
+            };
+            let Some(colour) = shown.filter(|c| defers || Some(*c) != body) else {
                 continue;
             };
             let field = self.colour_field(colour);
@@ -1651,7 +1673,12 @@ impl Writer<'_> {
             } else {
                 "00"
             };
-            let status = format!("00{subordinate}{use_flag}00");
+            let hierarchy = if self.deferring.contains(&i) {
+                "01"
+            } else {
+                "00"
+            };
+            let status = format!("00{subordinate}{use_flag}{hierarchy}");
             let (colour, level) = self.attributes.get(&i).copied().unwrap_or((0, 0));
             let line1 = format!(
                 "{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{status}",

@@ -1586,16 +1586,33 @@ pub(crate) fn rebuilt_pieces(
         );
     }
     let holes = holes_put_back(rebuild.model, fused, kept, tol)?;
-    // A piece dropped because the other argument's coincident piece is
-    // kept for the same patch: its face became that piece's face.
+    // Aligned patches merge. An opposed piece stands for the face it lies
+    // against only where it continues a kept piece of its own face across
+    // strands, directly or through other such opposed pieces: a floor cut
+    // onto existing ones. Contact elsewhere on the same face contributes
+    // nothing.
+    let dropped_of = |&(index_a, index_b): &(usize, usize)| match (
+        built_of.get(&index_a),
+        built_of.get(&index_b),
+    ) {
+        (Some(&slot), None) => Some((index_b, slot)),
+        (None, Some(&slot)) => Some((index_a, slot)),
+        _ => None,
+    };
+    let opposed: Vec<usize> = fused
+        .coincident
+        .iter()
+        .filter_map(dropped_of)
+        .map(|(dropped, _)| dropped)
+        .filter(|&dropped| fused.pieces[dropped].state == PieceState::OnOpposed)
+        .collect();
+    let continues = continuing(&fused.pieces, kept, &opposed);
     let mut stood_for: ogeom_core::FastSet<Shape> = ogeom_core::FastSet::default();
-    for &(index_a, index_b) in &fused.coincident {
-        let (dropped, standing) = match (built_of.get(&index_a), built_of.get(&index_b)) {
-            (Some(&slot), None) => (index_b, slot),
-            (None, Some(&slot)) => (index_a, slot),
-            _ => continue,
-        };
+    for (dropped, standing) in fused.coincident.iter().filter_map(dropped_of) {
         let source = source_face(&fused.pieces[dropped]);
+        if fused.pieces[dropped].state == PieceState::OnOpposed && !continues.contains(&dropped) {
+            continue;
+        }
         if !history
             .modified(&source)
             .iter()
@@ -1833,6 +1850,40 @@ pub(crate) fn with_aside(
 /// A face made again with its holes, how many of its wires it walks
 /// itself, and the faces set aside beside its holes.
 pub(crate) type Remade = (Shape, usize, Vec<(usize, u32)>);
+
+/// The `opposed` pieces reached from a kept piece of their own face by a
+/// chain of pieces of that face, each meeting the next along a strand.
+fn continuing(
+    pieces: &[FacePiece],
+    kept: &[(usize, bool)],
+    opposed: &[usize],
+) -> ogeom_core::FastSet<usize> {
+    let of_one_face = |a: &FacePiece, b: &FacePiece| a.from_a == b.from_a && a.face == b.face;
+    let mut reached: ogeom_core::FastSet<usize> = ogeom_core::FastSet::default();
+    let mut frontier: Vec<usize> = kept.iter().map(|&(index, _)| index).collect();
+    while let Some(from) = frontier.pop() {
+        for &index in opposed {
+            if !reached.contains(&index)
+                && of_one_face(&pieces[index], &pieces[from])
+                && share_a_strand(&pieces[index], &pieces[from])
+            {
+                reached.insert(index);
+                frontier.push(index);
+            }
+        }
+    }
+    reached
+}
+
+/// Whether two pieces of one face meet along an edge: both run the same
+/// stretch of one strand of the face's arrangement. A pole is a point.
+fn share_a_strand(a: &FacePiece, b: &FacePiece) -> bool {
+    a.rings
+        .iter()
+        .flatten()
+        .filter(|t| !matches!(t.tag, Tag::Pole { .. }))
+        .any(|t| b.rings.iter().flatten().any(|u| u.tag == t.tag))
+}
 
 /// What [`rebuilt_pieces`] makes of the kept pieces.
 pub(crate) struct Rebuilt {

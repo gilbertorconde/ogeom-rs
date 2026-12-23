@@ -75,7 +75,8 @@ pub fn self_union(model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomRes
             );
         }
     }
-    let solid = &baked_if_scaled(model, solid, tol)?;
+    let baked = baked_if_scaled(model, solid, tol)?;
+    let solid = &baked.shape;
     let fused = general_fuse_as(model, solid, solid, Operands::Itself, None, tol)?;
     let boundary = SolidBoundary::of(model, solid, tol.confusion() * 1e4, tol)?;
     let mut keep: Vec<Option<bool>> = vec![None; fused.pieces.len()];
@@ -130,7 +131,7 @@ pub fn self_union(model: &mut Model, solid: &Shape, tol: Tolerances) -> OgeomRes
             ogeom_bail!(NotDone, "the union still passes through itself");
         }
     }
-    Ok(built)
+    Ok(super::after_bake(&baked.history, built))
 }
 
 /// Whether `piece` bounds the union: winding zero just beyond it, one or
