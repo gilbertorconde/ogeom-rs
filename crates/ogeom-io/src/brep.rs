@@ -25,6 +25,17 @@
 //! orientation and placement, and edges carrying their curve, their pcurves
 //! and their seams.
 //!
+//! The reader also takes two spellings the writer never uses, each as the
+//! exact geometry it names: a Bezier curve, as the one-span B-spline it
+//! is, and a spline flagged periodic, unrolled and clamped over the period
+//! it states, the same spline at every parameter of that period. The
+//! writer writes every spline as non-periodic, so a periodic one is held
+//! to its period: an edge running past it, on a curve or a chart curve
+//! built on a periodic record, is refused by name, as is a trim, by its
+//! basis's domain. A spline surface flagged periodic, and a sweep of a
+//! curve built on a periodic record, are refused whole, by name: a face on
+//! one may cross its seam, its chart curves running past the period.
+//!
 //! No record carries a reversal, so a curve run backwards crosses as a
 //! forward curve through the same points in the same direction: a circle
 //! or an ellipse with its frame turned, a hyperbola or a parabola with its
@@ -65,10 +76,10 @@ use ogeom_geom::{
     SurfaceGeometry, TorusSurface, Transformable as _, Trimmed2d, TrimmedCurve, TrimmedSurface,
 };
 use ogeom_math::{
-    Axis, Axis2, Circle, Circle2, Cone, ControlGrid, Cylinder, Direction, Direction2, Ellipse,
-    Ellipse2, Frame, Frame2, Handedness, Hyperbola, Hyperbola2, KnotVector, Matrix3, Parabola,
-    Plane, Point, Point2, Sphere, Torus, Transform, Transform2, TransformKind, Vector, Vector2,
-    Weighted,
+    Axis, Axis2, Blend, Circle, Circle2, Cone, ControlGrid, Cylinder, Direction, Direction2,
+    Ellipse, Ellipse2, Frame, Frame2, Handedness, Hyperbola, Hyperbola2, KnotVector, Matrix3,
+    Parabola, Plane, Point, Point2, Sphere, Torus, Transform, Transform2, TransformKind, Vector,
+    Vector2, Weighted,
 };
 use ogeom_topo::{
     CurveId, EdgeData, EdgeRepr, FaceData, Location, Model, NodeData, Orientation, PCurveId, Shape,
@@ -135,14 +146,11 @@ pub fn write(model: &Model, root: &Shape, tol: Tolerances) -> OgeomResult<String
     for (id, surface, shift) in &tables.pcurves {
         let chart = chart(model, *id, *surface, tol)?;
         let (form, own) = spelled2(&chart, tol)?;
-        if own == *shift {
-            write_pcurve(&mut out, &form)?;
-        } else {
-            let Some(moved) = shifted2(&form, own - shift, tol)? else {
-                ogeom_bail!(Construction, "{UNSHIFTED}");
-            };
-            write_pcurve(&mut out, &moved)?;
-        }
+        let by = if own == *shift { 0.0 } else { own - shift };
+        let Some(stated) = shifted2(&form, by, tol)? else {
+            ogeom_bail!(Construction, "{UNSHIFTED}");
+        };
+        write_pcurve(&mut out, &stated, 0)?;
     }
 
     let _ = writeln!(out, "Curves {}", tables.curves.len());
@@ -151,14 +159,11 @@ pub fn write(model: &Model, root: &Shape, tol: Tolerances) -> OgeomResult<String
             ogeom_bail!(Dangling, "a curve is not in this model");
         };
         let (form, own) = spelled(geometry, tol)?;
-        if own == *shift {
-            write_curve(&mut out, &form)?;
-        } else {
-            let Some(moved) = shifted(&form, own - shift, tol)? else {
-                ogeom_bail!(Construction, "{UNSHIFTED}");
-            };
-            write_curve(&mut out, &moved)?;
-        }
+        let by = if own == *shift { 0.0 } else { own - shift };
+        let Some(stated) = shifted(&form, by, tol)? else {
+            ogeom_bail!(Construction, "{UNSHIFTED}");
+        };
+        write_curve(&mut out, &stated, 0)?;
     }
 
     // The two cached-mesh sections, empty. They are part of the file's
@@ -171,7 +176,7 @@ pub fn write(model: &Model, root: &Shape, tol: Tolerances) -> OgeomResult<String
         let Some(geometry) = model.geometry().surface(*id) else {
             ogeom_bail!(Dangling, "a surface is not in this model");
         };
-        write_surface(&mut out, geometry, tol)?;
+        write_surface(&mut out, geometry, tol, 0)?;
     }
     let _ = writeln!(out, "Triangulations 0");
 
@@ -569,7 +574,7 @@ fn write_record(
 }
 
 /// Write a curve [`spelled`] in the format's terms.
-fn write_curve(out: &mut String, curve: &Curve) -> OgeomResult<()> {
+fn write_curve(out: &mut String, curve: &Curve, depth: usize) -> OgeomResult<()> {
     let backwards = match curve {
         Curve::Circle(c) => c.is_reversed(),
         Curve::Ellipse(e) => e.is_reversed(),
@@ -673,9 +678,13 @@ fn write_curve(out: &mut String, curve: &Curve) -> OgeomResult<()> {
             let _ = writeln!(out, "{knot_line}");
         }
         Curve::Trimmed(t) => {
-            let (lo, hi) = t.domain();
+            // An end at its basis's open end is the format's infinity, as
+            // a surface's is ([`write_surface`]).
+            let ((lo, hi), open) = (t.domain(), runs_on(curve));
+            let lo = if open.0 { -INFINITE } else { lo };
+            let hi = if open.1 { INFINITE } else { hi };
             let _ = writeln!(out, "8 {} {}", real(lo), real(hi));
-            write_curve(out, t.basis())?;
+            write_curve(out, t.basis(), deeper(depth)?)?;
         }
         Curve::Offset(o) => {
             let _ = writeln!(
@@ -684,7 +693,7 @@ fn write_curve(out: &mut String, curve: &Curve) -> OgeomResult<()> {
                 real(o.distance()),
                 direction(o.reference().vector())
             );
-            write_curve(out, o.basis())?;
+            write_curve(out, o.basis(), deeper(depth)?)?;
         }
         Curve::Helix(_) | Curve::OnSurface(_) => ogeom_bail!(
             Construction,
@@ -697,7 +706,7 @@ fn write_curve(out: &mut String, curve: &Curve) -> OgeomResult<()> {
 }
 
 /// Write a chart curve [`spelled2`] in the format's terms.
-fn write_pcurve(out: &mut String, curve: &PlanarCurve) -> OgeomResult<()> {
+fn write_pcurve(out: &mut String, curve: &PlanarCurve, depth: usize) -> OgeomResult<()> {
     let backwards = match curve {
         PlanarCurve::Circle(c) => c.is_reversed(),
         PlanarCurve::Ellipse(e) => e.is_reversed(),
@@ -784,13 +793,15 @@ fn write_pcurve(out: &mut String, curve: &PlanarCurve) -> OgeomResult<()> {
             let _ = writeln!(out, "{knot_line}");
         }
         PlanarCurve::Trimmed(t) => {
-            let (lo, hi) = t.domain();
+            let ((lo, hi), open) = (t.domain(), chart_runs_on(curve));
+            let lo = if open.0 { -INFINITE } else { lo };
+            let hi = if open.1 { INFINITE } else { hi };
             let _ = writeln!(out, "8 {} {}", real(lo), real(hi));
-            write_pcurve(out, t.basis())?;
+            write_pcurve(out, t.basis(), deeper(depth)?)?;
         }
         PlanarCurve::Offset(o) => {
             let _ = writeln!(out, "9 {}", real(o.distance()));
-            write_pcurve(out, o.basis())?;
+            write_pcurve(out, o.basis(), deeper(depth)?)?;
         }
         PlanarCurve::Trig(_) => ogeom_bail!(
             Construction,
@@ -802,7 +813,12 @@ fn write_pcurve(out: &mut String, curve: &PlanarCurve) -> OgeomResult<()> {
     Ok(())
 }
 
-fn write_surface(out: &mut String, surface: &SurfaceGeometry, tol: Tolerances) -> OgeomResult<()> {
+fn write_surface(
+    out: &mut String,
+    surface: &SurfaceGeometry,
+    tol: Tolerances,
+    depth: usize,
+) -> OgeomResult<()> {
     // The elementary surfaces all begin the same way: an origin and the
     // frame's three directions, normal first.
     let seat = |frame: &Frame| {
@@ -856,7 +872,7 @@ fn write_surface(out: &mut String, surface: &SurfaceGeometry, tol: Tolerances) -
         }
         SurfaceGeometry::Extrusion(e) => {
             let _ = writeln!(out, "6 {}", direction(e.direction().vector()));
-            write_curve(out, &spelled(e.curve(), tol)?.0)?;
+            write_curve(out, &spelled(e.curve(), tol)?.0, depth)?;
         }
         SurfaceGeometry::Revolution(r) => {
             let axis = r.axis();
@@ -866,7 +882,7 @@ fn write_surface(out: &mut String, surface: &SurfaceGeometry, tol: Tolerances) -
                 point(axis.location),
                 direction(axis.direction.vector())
             );
-            write_curve(out, &spelled(r.curve(), tol)?.0)?;
+            write_curve(out, &spelled(r.curve(), tol)?.0, depth)?;
         }
         SurfaceGeometry::BSpline(b) => {
             let grid = b.grid();
@@ -911,6 +927,29 @@ fn write_surface(out: &mut String, surface: &SurfaceGeometry, tol: Tolerances) -
         }
         SurfaceGeometry::Trimmed(t) => {
             let ((u0, u1), (v0, v1)) = t.domain();
+            // A cone's `v` runs along its axis here and along its ruling in
+            // the format, its window as its charts. An end at the carrier's
+            // open end is written as the format's infinity, which reads back
+            // as that end ([`open_end`]): carried back and forth, it would
+            // land a rounding past it.
+            let along = ruling_scale(t.basis());
+            let (u_open, v_open) = left_open(t);
+            let (u0, u1) = (
+                if u_open.0 { -INFINITE } else { u0 },
+                if u_open.1 { INFINITE } else { u1 },
+            );
+            let (v0, v1) = (
+                if v_open.0 {
+                    -INFINITE
+                } else {
+                    along_ruling(v0, along)
+                },
+                if v_open.1 {
+                    INFINITE
+                } else {
+                    along_ruling(v1, along)
+                },
+            );
             let moved = chart_shift(t.basis(), tol)?;
             let ((u0, u1), (v0, v1)) = ((u0 + moved.x, u1 + moved.x), (v0 + moved.y, v1 + moved.y));
             let _ = writeln!(
@@ -921,11 +960,11 @@ fn write_surface(out: &mut String, surface: &SurfaceGeometry, tol: Tolerances) -
                 real(v0),
                 real(v1)
             );
-            write_surface(out, t.basis(), tol)?;
+            write_surface(out, t.basis(), tol, deeper(depth)?)?;
         }
         SurfaceGeometry::Offset(o) => {
             let _ = writeln!(out, "11 {}", real(o.distance()));
-            write_surface(out, o.basis(), tol)?;
+            write_surface(out, o.basis(), tol, deeper(depth)?)?;
         }
     }
     Ok(())
@@ -1249,6 +1288,51 @@ fn shifted2(curve: &PlanarCurve, by: f64, tol: Tolerances) -> OgeomResult<Option
     })
 }
 
+/// What a step along a cone's ruling, the format's `v`, is along its axis,
+/// this kernel's `v`: the cosine of its half angle, for a cone or a trim or
+/// an offset of one, which keep its `v`; one for any other surface.
+fn ruling_scale(surface: &SurfaceGeometry) -> f64 {
+    match surface {
+        SurfaceGeometry::Cone(c) => c.cone().half_angle().cos(),
+        SurfaceGeometry::Trimmed(t) => ruling_scale(t.basis()),
+        SurfaceGeometry::Offset(o) => ruling_scale(o.basis()),
+        _ => 1.0,
+    }
+}
+
+/// A cone's bound `v` along its axis as the format states it, along the
+/// ruling: `v` over `along`, the cosine of the half angle.
+///
+/// Read back, the bound is carried by the same cosine, and the two
+/// roundings may land it a float past `v`. A bound within the window an
+/// unbounded surface is read over ([`REACH`]) must read back within it,
+/// where a float past is a trim off its carrier, and refused: it is
+/// written the float nearer zero that does.
+fn along_ruling(v: f64, along: f64) -> f64 {
+    let mut stated = v / along;
+    if v.abs() <= REACH.1 {
+        while (stated * along).abs() > REACH.1 {
+            stated = if stated > 0.0 {
+                stated.next_down()
+            } else {
+                stated.next_up()
+            };
+        }
+    }
+    stated
+}
+
+/// [`ruling_scale`] for a face's surface read from a file stating its cone
+/// trims along `trims`: a bare cone's chart runs along its ruling either
+/// way, and a trimmed or an offset cone's along the axis in a file that
+/// states them so, which is this kernel's `v` already.
+fn chart_scale_in(surface: &SurfaceGeometry, trims: ConeTrims) -> f64 {
+    match (surface, trims) {
+        (SurfaceGeometry::Cone(_), _) | (_, ConeTrims::Ruling) => ruling_scale(surface),
+        _ => 1.0,
+    }
+}
+
 /// How a surface's chart moves when its generating curve is spelled with a
 /// shift: an extrusion's `u` and a revolution's `v` are that curve's
 /// parameter, and move with it.
@@ -1277,11 +1361,11 @@ fn chart(
     ) else {
         ogeom_bail!(Dangling, "a pcurve or its surface is not in this model");
     };
-    let mut chart = match on {
-        SurfaceGeometry::Cone(cone) => {
-            Cow::Owned(geometry.stretched(1.0, 1.0 / cone.cone().half_angle().cos(), tol)?)
-        }
-        _ => Cow::Borrowed(geometry),
+    let along = ruling_scale(on);
+    let mut chart = if along == 1.0 {
+        Cow::Borrowed(geometry)
+    } else {
+        Cow::Owned(geometry.stretched(1.0, 1.0 / along, tol)?)
     };
     let moved = chart_shift(on, tol)?;
     if moved != Vector2::ZERO {
@@ -1353,12 +1437,44 @@ pub struct Numbering {
     pub faces: Vec<Shape>,
 }
 
+/// What the window and the charts of a trimmed or an offset cone run along
+/// in a file.
+///
+/// A file does not say which, and the two read as different surfaces: a
+/// window stated along the axis and read along the ruling is shorter by the
+/// cosine of the cone's half angle, its charts with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConeTrims {
+    /// The cone's ruling: what the format states, and what [`write()`] writes.
+    #[default]
+    Ruling,
+    /// The cone's axis: what a file written by this crate from 0.11.3 to
+    /// 0.27.0 states.
+    Axis,
+}
+
 /// [`read`], with the edges and faces as the file numbers them.
 ///
 /// # Errors
 ///
 /// As [`read`].
 pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, Numbering)> {
+    read_with_cone_trims(text, tol, ConeTrims::Ruling)
+}
+
+/// [`read_numbered`], a trimmed or an offset cone's window and charts read
+/// as running along `trims`: [`ConeTrims::Axis`] for a file written by this
+/// crate from 0.11.3 to 0.27.0, which reads then as the shape that was
+/// written.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_with_cone_trims(
+    text: &str,
+    tol: Tolerances,
+    trims: ConeTrims,
+) -> OgeomResult<(Model, Shape, Numbering)> {
     // A file written for the drawing tool opens with the content-type line;
     // one written straight from a shape (what project archives hold) opens
     // with the version line, often after a blank one.
@@ -1380,11 +1496,16 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
         ogeom_bail!(Construction, "the file has no placement table");
     };
     let mut cursor = Cursor::new(&rest[at..]);
+    cursor.cone_trims = trims;
     let mut model = Model::new();
-    let mut built = Built::default();
+    let mut built = Built {
+        cone_trims: trims,
+        ..Built::default()
+    };
 
     cursor.expect("Locations")?;
     let count = cursor.count()?;
+    let slack = placement_slack(tol);
     for _ in 0..count {
         let kind = cursor.count()?;
         match kind {
@@ -1397,7 +1518,8 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
                     }
                     *offset = cursor.number()?;
                 }
-                let transform = transform_of(rows, translation, tol)?;
+                let stated = transform_of(rows, translation, tol)?;
+                let transform = rounded(stated, slack)?;
                 // One datum per placement that moves anything, so two
                 // shapes placed by it are at the same place structurally;
                 // one that moves nothing is left out of every chain.
@@ -1409,6 +1531,7 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
                         Location::of(model.add_datum(transform))
                     });
                 built.locations.push(transform);
+                built.stated.push(stated);
             }
             2 => {
                 // A composition of placements already read, each raised to a
@@ -1416,16 +1539,47 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
                 // listed before it: the first is the innermost. The chain
                 // keeps the factors, as the file does, so placements built
                 // from the same factors are the same placement.
-                let mut composed = Transform::IDENTITY;
-                let mut chain = Location::identity();
+                //
+                // A placement named again beside itself is one factor at
+                // the sum of the powers, which is the same placement and
+                // is taken so: raised to a power and straight back, it is
+                // multiplied out not at all, where the two products would
+                // leave what rounding the power cost them.
+                let mut factors: Vec<(usize, i64)> = Vec::new();
                 loop {
                     let index = cursor.count()?;
                     if index == 0 {
                         break;
                     }
                     let power: i64 = cursor.integer()?;
+                    if index > built.stated.len() {
+                        ogeom_bail!(
+                            Construction,
+                            "a composed placement names placement {index}, which is not above it"
+                        );
+                    }
+                    let joined = match factors.last() {
+                        Some(&(last, held)) if last == index => held.checked_add(power),
+                        _ => None,
+                    };
+                    match joined {
+                        Some(0) => {
+                            factors.pop();
+                        }
+                        Some(sum) => {
+                            if let Some(last) = factors.last_mut() {
+                                last.1 = sum;
+                            }
+                        }
+                        None if power != 0 => factors.push((index, power)),
+                        None => {}
+                    }
+                }
+                let mut composed = Transform::IDENTITY;
+                let mut chain = Some(Location::identity());
+                for (index, power) in factors {
                     let (Some(base), Some(factor)) = (
-                        built.locations.get(index - 1).copied(),
+                        built.stated.get(index - 1).copied(),
                         built.chains.get(index - 1).cloned(),
                     ) else {
                         ogeom_bail!(
@@ -1438,12 +1592,56 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
                     } else {
                         (base, factor)
                     };
-                    for _ in 0..power.abs() {
-                        composed = step * composed;
-                        chain = factor.then(&chain);
+                    let times = power.unsigned_abs();
+                    if times > MAX_POWER {
+                        ogeom_bail!(
+                            Construction,
+                            "a composed placement raises placement {index} to the power \
+                             {power}, past the {MAX_POWER} a placement is raised to"
+                        );
+                    }
+                    composed = after(raised(step, times, slack)?, composed, slack)?;
+                    chain = chain
+                        .zip(chained(&factor, times))
+                        .map(|(chain, run)| run.then(&chain))
+                        .filter(|chain| chain.depth() <= CHAIN_DEPTH);
+                }
+                // The scale is that of the factors as the file writes
+                // them, multiplied out, and judged once ([`rounded`]):
+                // factors each a rounding from no scale may compose to a
+                // scaling, and scalings to none. The chain is made of
+                // the factors as read, each already judged alone; where
+                // its scale is not the product's, the placement is a
+                // datum of its own, at the product's. A chain that scales
+                // stands for a product that does, the two a rounding
+                // apart; one that does not is at no scale to the digit,
+                // or it is not the product. So is a placement whose
+                // chain runs past [`CHAIN_DEPTH`] a datum of its own, and
+                // one whose chain does not make the same motion: a
+                // factor too near the identity to have a datum is left
+                // out of the chain, and raised to a power it can turn.
+                let transform = rounded(composed, slack)?;
+                let mut kept = None;
+                if let Some(chain) = chain {
+                    let held = chain.composed(model.datums())?;
+                    let (is, held_at) = (transform.scale_factor(), held.scale_factor());
+                    let same_scale = held_at == is
+                        || (scales(&transform)
+                            && scales(&held)
+                            && (held_at - is).abs() <= ROUNDED_UNIT * is.abs());
+                    if same_scale && same_motion(&held, &transform, tol) {
+                        kept = Some((chain, held));
                     }
                 }
-                built.locations.push(composed);
+                let (chain, placed) = match kept {
+                    Some(kept) => kept,
+                    None if transform.kind() == TransformKind::Identity => {
+                        (Location::identity(), transform)
+                    }
+                    None => (Location::of(model.add_datum(transform)), transform),
+                };
+                built.locations.push(placed);
+                built.stated.push(composed);
                 built.chains.push(chain);
             }
             other => ogeom_bail!(
@@ -1456,14 +1654,24 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
     cursor.expect("Curve2ds")?;
     let count = cursor.count()?;
     for _ in 0..count {
-        let curve = cursor.pcurve(tol)?;
+        let (curve, periodic) = cursor.pcurve(tol)?;
+        if periodic {
+            built
+                .periodic_charts
+                .insert(built.pcurves.len(), curve.domain());
+        }
         built.pcurves.push(model.geometry_mut().add_pcurve(curve));
     }
 
     cursor.expect("Curves")?;
     let count = cursor.count()?;
     for _ in 0..count {
-        let curve = cursor.curve(tol)?;
+        let (curve, periodic) = cursor.curve(tol)?;
+        if periodic {
+            built
+                .periodic_curves
+                .insert(built.curves.len(), curve.domain());
+        }
         built.curves.push(model.geometry_mut().add_curve(curve));
     }
 
@@ -1536,16 +1744,644 @@ pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, 
 /// no parameter window; the window is the *edge's* business, and every edge
 /// states its own range. So the curve is built over a window wide enough for
 /// any edge a file of ordinary size could hold, and the edge trims it.
+/// A line's record is the same. Where a trimmed record states a window
+/// around one, the window is the file's own word on how far the curve
+/// runs, and the curve is built to reach at least that far ([`reaching`]).
 const OPEN_EXTENT: f64 = 1e6;
+
+/// The window an unbounded curve is built over beneath a trimmed record
+/// that keeps `[lo, hi]` of it: the usual one, widened to the trim's.
+///
+/// The widening only ever answers the file: it reaches no further than
+/// the trim the file states, nor past the window an unbounded surface is
+/// read over ([`REACH`]), so a trim beyond that, like one that leaves a
+/// spline's knots, is still refused.
+fn reaching(lo: f64, hi: f64) -> (f64, f64) {
+    (
+        lo.max(REACH.0).min(-OPEN_EXTENT),
+        hi.min(REACH.1).max(OPEN_EXTENT),
+    )
+}
+
+/// The bounds trimmed records state over what they trim, one direction's
+/// lower then upper; the format's infinity where none states one.
+type Stated = (f64, f64);
+
+/// No bound stated either way.
+const UNSTATED: Stated = (-INFINITE, INFINITE);
+
+/// The bounds stated over a trimmed record's basis: the record's `own`,
+/// and where it states none, those stated `above` it.
+fn stated_under(own: Stated, above: Stated) -> Stated {
+    let or = |own: f64, above: f64| if own.abs() == INFINITE { above } else { own };
+    (or(own.0, above.0), or(own.1, above.1))
+}
+
+/// The `window` an unbounded carrier is read over, an end one float
+/// further out where a trim above it states a bound on that very number.
+///
+/// A trimmed record's end at its carrier's own end is how an end left open
+/// is held, and it is written back as the format's infinity
+/// ([`open_end`]). A bound the file states is a bound wherever it falls,
+/// so the carrier is read clear of it and the two never meet.
+fn clear_of(window: (f64, f64), stated: Stated) -> (f64, f64) {
+    (
+        if window.0 == stated.0 {
+            window.0.next_down()
+        } else {
+            window.0
+        },
+        if window.1 == stated.1 {
+            window.1.next_up()
+        } else {
+            window.1
+        },
+    )
+}
+
+/// Whether `end` is where an unbounded carrier is read to on `window`'s
+/// side: `window` itself, or the float past it ([`clear_of`]).
+fn read_to(end: f64, window: f64) -> bool {
+    let past = if window < 0.0 {
+        window.next_down()
+    } else {
+        window.next_up()
+    };
+    end == window || end == past
+}
+
+/// The window an unbounded surface is read over, in each open direction.
+///
+/// An unbounded carrier needs a window to live in; the format gives none,
+/// so one wide enough for anything the file can hold is used, and the
+/// face's own trim is what bounds it in practice.
+const REACH: (f64, f64) = (-1e9, 1e9);
+
+/// What the format writes for a bound that is none.
+///
+/// A surface trimmed in one direction only is still written with four
+/// bounds, the untrimmed direction's being the writing kernel's own
+/// infinity, `2e100`. That is no window at all, so it is read as the
+/// carrier's own (see [`open_end`]).
+const INFINITE: f64 = 2e100;
+
+/// How deep trim and offset records may nest, curves and surfaces alike.
+const MAX_NESTING: usize = 32;
+
+/// The depth of the record a trim or an offset at `depth` is built on,
+/// refused past [`MAX_NESTING`]: the count the reader keeps
+/// ([`Cursor::nested`]) and the writer with it, a sweep's curve counted
+/// from its surface's, so nothing is written that would not be read.
+fn deeper(depth: usize) -> OgeomResult<usize> {
+    if depth >= MAX_NESTING {
+        ogeom_bail!(
+            Construction,
+            "trims and offsets nested more than {MAX_NESTING} deep"
+        );
+    }
+    Ok(depth + 1)
+}
+
+/// A trimmed record's bound `bound` against its carrier's end `end` in
+/// the same direction, `open` being that end's sign and size where the
+/// carrier is read unbounded.
+///
+/// A bound at the format's infinity over a carrier read unbounded there
+/// says the direction is not trimmed, and is read as the carrier's own end.
+/// Every other bound is kept as written, so a finite trim past a carrier's
+/// domain, or an infinite one over a bounded carrier, is still refused
+/// where the carrier holds its trims to its domain (not in a periodic
+/// direction, which holds none).
+///
+/// `runs_on` says the carrier is of a kind that has no end there
+/// ([`open_ends`], [`runs_on`]): a spline whose knots happen to stop at the
+/// window an unbounded carrier is read over is bounded all the same.
+fn open_end(bound: f64, end: f64, open: f64, runs_on: bool) -> f64 {
+    // A carrier read unbounded ends at the window it was read over, or a
+    // float past it ([`clear_of`]).
+    let unbounded = runs_on && read_to(end, open);
+    if bound.abs() == INFINITE && bound.signum() == open.signum() && unbounded {
+        end
+    } else {
+        bound
+    }
+}
+
+/// How far out a surface's open ends are read, in `u` then in `v`: the
+/// window of an unbounded surface ([`REACH`]), but along the curve a sweep
+/// is built on, an extrusion's `u` and a revolution's `v`, that curve's
+/// ([`curve_window`]), through any trim or offset of the sweep.
+fn open_windows(surface: &SurfaceGeometry) -> (f64, f64) {
+    match surface {
+        SurfaceGeometry::Extrusion(e) => (curve_window(e.curve()), REACH.1),
+        SurfaceGeometry::Revolution(r) => (REACH.1, curve_window(r.curve())),
+        SurfaceGeometry::Trimmed(t) => open_windows(t.basis()),
+        SurfaceGeometry::Offset(o) => open_windows(o.basis()),
+        _ => (REACH.1, REACH.1),
+    }
+}
+
+/// How far out the open ends of a sweep's curve are read: the window of a
+/// bare curve record ([`OPEN_EXTENT`]), or beneath a trim left open the
+/// one its basis is read to ([`reaching`]).
+fn curve_window(curve: &Curve) -> f64 {
+    match curve {
+        Curve::Trimmed(_) => REACH.1,
+        Curve::Offset(o) => curve_window(o.basis()),
+        _ => OPEN_EXTENT,
+    }
+}
+
+/// Which ends of a curve the format leaves open, the lower then the
+/// upper: both of a line, a parabola, a hyperbola or an offset of one.
+///
+/// A trimmed curve is open where its bound is the end its basis was read
+/// to beneath a bound at the format's infinity ([`reaching`]), which is
+/// how it is written ([`write_curve`]) and so how it reads back. Any other
+/// trim states an end: its basis is read to another, a float clear of the
+/// bound where that falls on the window itself ([`clear_of`]).
+fn runs_on(curve: &Curve) -> (bool, bool) {
+    match curve {
+        Curve::Line(_) | Curve::Parabola(_) | Curve::Hyperbola(_) => (true, true),
+        Curve::Offset(o) => runs_on(o.basis()),
+        Curve::Trimmed(t) if !t.is_reversed() => {
+            let ((lo, hi), (a, b)) = (t.domain(), t.basis().domain());
+            let open = runs_on(t.basis());
+            (
+                open.0 && lo == a && read_to(a, REACH.0),
+                open.1 && hi == b && read_to(b, REACH.1),
+            )
+        }
+        _ => (false, false),
+    }
+}
+
+/// A chart line, or a trim of one, running past `window`, held to it;
+/// `None` where it already is, or is no line.
+fn held_to(
+    curve: &PlanarCurve,
+    window: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Option<PlanarCurve>> {
+    let within = |(lo, hi): (f64, f64)| (lo.max(window.0), hi.min(window.1));
+    Ok(match curve {
+        PlanarCurve::Line(l) => {
+            let domain = ogeom_geom::Curve2d::domain(l);
+            let (lo, hi) = within(domain);
+            // The window holds the one a bare line is read over, and so
+            // some of any line read.
+            if (lo, hi) == domain {
+                None
+            } else {
+                Some(Line2d::over(l.axis(), lo, hi)?.into())
+            }
+        }
+        PlanarCurve::Trimmed(t) if !t.is_reversed() => {
+            let stated = ogeom_geom::Curve2d::domain(&**t);
+            let (lo, hi) = within(stated);
+            // Beneath a trim a line serves no further than the trim, or
+            // than a bare one is read to: read a float clear of a bound
+            // stated there ([`clear_of`]), it is held back to it.
+            let window = (
+                window.0.max(stated.0.min(-OPEN_EXTENT)),
+                window.1.min(stated.1.max(OPEN_EXTENT)),
+            );
+            match held_to(t.basis(), window, tol)? {
+                // A trim clear of the window, which its edge then leaves,
+                // is left as stated. What is left of one within it is kept
+                // however narrow: an edge's range may be, and the stretch
+                // of the trim it runs is then as narrow.
+                Some(basis) if lo < hi => Some(Trimmed2d::spanning(basis, lo, hi, tol)?.into()),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// A chart curve's [`runs_on`].
+fn chart_runs_on(curve: &PlanarCurve) -> (bool, bool) {
+    match curve {
+        PlanarCurve::Line(_) | PlanarCurve::Hyperbola(_) => (true, true),
+        PlanarCurve::Offset(o) => chart_runs_on(o.basis()),
+        PlanarCurve::Trimmed(t) if !t.is_reversed() => {
+            let (lo, hi) = ogeom_geom::Curve2d::domain(&**t);
+            let (a, b) = ogeom_geom::Curve2d::domain(t.basis());
+            let open = chart_runs_on(t.basis());
+            (
+                open.0 && lo == a && read_to(a, REACH.0),
+                open.1 && hi == b && read_to(b, REACH.1),
+            )
+        }
+        _ => (false, false),
+    }
+}
+
+/// Which ends of a surface's domain the format leaves open, `u`'s lower and
+/// upper then `v`'s: a plane's four, a cylinder's and a cone's along the
+/// axis, a sweep's along its direction and where its curve [`runs_on`].
+///
+/// A trimmed surface is open where its bound is its basis's open end, which
+/// is how it is written ([`write_surface`]) and so how it reads back.
+fn open_ends(surface: &SurfaceGeometry) -> ((bool, bool), (bool, bool)) {
+    const BOTH: (bool, bool) = (true, true);
+    const NEITHER: (bool, bool) = (false, false);
+    match surface {
+        SurfaceGeometry::Plane(_) => (BOTH, BOTH),
+        SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_) => (NEITHER, BOTH),
+        SurfaceGeometry::Extrusion(e) => (runs_on(e.curve()), BOTH),
+        SurfaceGeometry::Revolution(r) => (NEITHER, runs_on(r.curve())),
+        SurfaceGeometry::Trimmed(t) => {
+            let ((u0, u1), (v0, v1)) = t.domain();
+            let ((ua, ub), (va, vb)) = t.basis().domain();
+            let (u, v) = open_ends(t.basis());
+            (
+                (u.0 && u0 == ua, u.1 && u1 == ub),
+                (v.0 && v0 == va, v.1 && v1 == vb),
+            )
+        }
+        SurfaceGeometry::Offset(o) => open_ends(o.basis()),
+        SurfaceGeometry::Sphere(_) | SurfaceGeometry::Torus(_) | SurfaceGeometry::BSpline(_) => {
+            (NEITHER, NEITHER)
+        }
+    }
+}
+
+/// Which bounds of a trimmed surface are written as the format's infinity,
+/// `u`'s lower and upper then `v`'s: each one at an end its basis is read
+/// open to ([`open_ends`], [`open_windows`]), which is what a bound at the
+/// format's infinity reads back as ([`open_end`]).
+fn left_open(trimmed: &TrimmedSurface) -> ((bool, bool), (bool, bool)) {
+    let ((u0, u1), (v0, v1)) = trimmed.domain();
+    let ((ua, ub), (va, vb)) = trimmed.basis().domain();
+    let (u_open, v_open) = open_ends(trimmed.basis());
+    let (u_far, v_far) = open_windows(trimmed.basis());
+    (
+        (
+            u_open.0 && u0 == ua && read_to(ua, -u_far),
+            u_open.1 && u1 == ub && read_to(ub, u_far),
+        ),
+        (
+            v_open.0 && v0 == va && read_to(va, -v_far),
+            v_open.1 && v1 == vb && read_to(vb, v_far),
+        ),
+    )
+}
+
+/// Every bound the trims of a surface, and of the curve a sweep is built
+/// on, are written with, in the order written, as whether it is the
+/// format's infinity ([`left_open`], [`runs_on`]).
+///
+/// A placement that scales carries a window read open to other numbers,
+/// which are no open end: the bounds left open before and after it tell
+/// whether the surface placed is still the one the file states.
+fn open_bounds(surface: &SurfaceGeometry) -> Vec<bool> {
+    fn of_curve(curve: &Curve, open: &mut Vec<bool>) {
+        match curve {
+            Curve::Trimmed(t) => {
+                let (lo, hi) = runs_on(curve);
+                open.extend([lo, hi]);
+                of_curve(t.basis(), open);
+            }
+            Curve::Offset(o) => of_curve(o.basis(), open),
+            _ => {}
+        }
+    }
+    fn of_surface(surface: &SurfaceGeometry, open: &mut Vec<bool>) {
+        match surface {
+            SurfaceGeometry::Trimmed(t) => {
+                let (u, v) = left_open(t);
+                open.extend([u.0, u.1, v.0, v.1]);
+                of_surface(t.basis(), open);
+            }
+            SurfaceGeometry::Offset(o) => of_surface(o.basis(), open),
+            SurfaceGeometry::Extrusion(e) => of_curve(e.curve(), open),
+            SurfaceGeometry::Revolution(r) => of_curve(r.curve(), open),
+            _ => {}
+        }
+    }
+    let mut open = Vec::new();
+    of_surface(surface, &mut open);
+    open
+}
+
+/// A spline record's knots as it writes them: each distinct value with its
+/// multiplicity, and whether the record calls the spline periodic.
+///
+/// A periodic record states one period and no more: its poles are a ring,
+/// its last knot closes the period at the multiplicity of its first, and
+/// the multiplicities of all the knots but the last sum to the number of
+/// poles. Its basis runs on past both ends, the knots repeating a period
+/// further on and the poles round the ring, so it is a different spelling
+/// from the clamped one the multiplicities would otherwise be read as.
+#[derive(Debug)]
+struct SplineKnots {
+    degree: usize,
+    distinct: Vec<(f64, usize)>,
+    periodic: bool,
+}
+
+impl SplineKnots {
+    /// The knots as one flat vector, each repeated its multiplicity.
+    fn flat(&self) -> OgeomResult<KnotVector> {
+        let mut flat = Vec::new();
+        for &(value, multiplicity) in &self.distinct {
+            flat.extend(std::iter::repeat_n(value, multiplicity));
+        }
+        KnotVector::new(flat, self.degree)
+    }
+
+    /// The period a periodic record states: its first and last knots, the
+    /// first's multiplicity, and one period's knots, the closing one left
+    /// out. Refused unless the record closes a period as the format
+    /// requires.
+    fn period(&self) -> OgeomResult<(f64, f64, usize, Vec<f64>)> {
+        let degree = self.degree;
+        let (Some(&(lo, first)), Some(&(hi, last))) = (self.distinct.first(), self.distinct.last())
+        else {
+            ogeom_bail!(Construction, "a periodic spline with no knots");
+        };
+        let period = hi - lo;
+        if self.distinct.len() < 2
+            || first != last
+            || first == 0
+            || first > degree
+            || !lo.is_finite()
+            || !hi.is_finite()
+            || !period.is_finite()
+            || period <= 0.0
+        {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline's knots must close a period, its last \
+                 knot at its first's multiplicity, no more than the degree"
+            );
+        }
+        if self.distinct.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline's knots must increase from each to the next"
+            );
+        }
+        let mut base = Vec::new();
+        for &(value, multiplicity) in &self.distinct[..self.distinct.len() - 1] {
+            base.extend(std::iter::repeat_n(value, multiplicity));
+        }
+        Ok((lo, hi, first, base))
+    }
+
+    /// The knot vector and the poles along it of the spline the record
+    /// states, over the period it states.
+    ///
+    /// A record that is not periodic is read as written. A periodic one is
+    /// unrolled by as many knots past each end as its basis reaches, its
+    /// ring of poles continued round, which is the same spline exactly, and
+    /// then clamped at the period's ends by knot insertion, which moves
+    /// nothing: what comes back is a clamped spline over `[first, last]`
+    /// that agrees with the record at every parameter of that period.
+    ///
+    /// The knots past an end are never laid as numbers beside the period's
+    /// own: a step between two knots may be lost beside a period far wider,
+    /// and a knot a period on would round onto the end or onto its
+    /// neighbour. Each end is clamped from how far every knot stands from
+    /// that end, which the record's own knots give without that loss, and
+    /// by what the end lacks as the record counts it.
+    fn unrolled<P: Blend>(&self, mut poles: Vec<P>) -> OgeomResult<(KnotVector, Vec<P>)> {
+        if !self.periodic {
+            return Ok((self.flat()?, poles));
+        }
+        let degree = self.degree;
+        let (lo, hi, first, base) = self.period()?;
+        let period = hi - lo;
+        let ring = base.len();
+        if poles.len() != ring {
+            ogeom_bail!(
+                Dimension,
+                "a periodic spline's knots describe {ring} poles, got {}",
+                poles.len()
+            );
+        }
+        // How far the basis over the period reaches past each end: at least
+        // one knot, the first's multiplicity being at most the degree.
+        let reach = degree + 1 - first;
+        // The knots run on without end, knot `j` being the period's own
+        // knot `j mod ring` moved `j div ring` periods on; the period's
+        // start is knot 0 and its end knot `ring`. How far knot `j` stands
+        // from the start is a sum of two lengths of one sign, each read off
+        // the record: no step is lost in it beside a period far wider.
+        let turn = i64::try_from(ring).map_err(|_| {
+            ogeom_core::OgeomError::Construction("a periodic spline of too many poles".into())
+        })?;
+        let from_start = |j: i64| {
+            let own = base[usize::try_from(j.rem_euclid(turn)).unwrap_or(0)];
+            let turns = j.div_euclid(turn);
+            #[allow(clippy::cast_precision_loss)]
+            if turns >= 0 {
+                (own - lo) + turns as f64 * period
+            } else {
+                -((hi - own) + (-turns - 1) as f64 * period)
+            }
+        };
+        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let mut laid: Vec<i64> = (-count(reach)..turn + count(first + reach)).collect();
+        // A period so wide that a few of them run past the largest number
+        // leaves a knot nowhere to stand.
+        if laid
+            .iter()
+            .any(|&j| !(from_start(j).is_finite() && from_start(j - turn).is_finite()))
+        {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline's period of {period} lays its knots past every number"
+            );
+        }
+        for i in 0..reach {
+            poles.push(poles[i % ring]);
+        }
+        // Clamp each end: raise its knot to the degree, then drop the poles
+        // whose basis falls short of the period, and lay the one knot left
+        // outside on the end, where it enters no basis over the period.
+        for (end, shift) in [(0, 0), (turn, turn)] {
+            for _ in first..degree {
+                let from_end: Vec<f64> = laid.iter().map(|&j| from_start(j - shift)).collect();
+                let at = knot_laid_at_zero(&from_end, &mut poles, degree)?;
+                laid.insert(at, end);
+            }
+        }
+        let own = |j: i64| (0..count(first)).contains(&j);
+        let (Some(start), Some(end)) = (
+            laid.iter().rposition(|&j| own(j)),
+            laid.iter().position(|&j| j >= turn),
+        ) else {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline's period is not in its knots"
+            );
+        };
+        let (from, to) = (start.checked_sub(degree), end + degree + 1);
+        let kept = from.zip(poles.len().checked_sub(laid.len().saturating_sub(to)));
+        let (Some(knots), Some(poles)) = (
+            from.and_then(|from| laid.get(from..to)),
+            kept.and_then(|(from, until)| poles.get(from..until)),
+        ) else {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline's period is not in its knots"
+            );
+        };
+        let knots: Vec<f64> = knots
+            .iter()
+            .map(|&j| match usize::try_from(j) {
+                Ok(at) if at < ring => base[at],
+                Ok(_) => hi,
+                Err(_) => lo,
+            })
+            .collect();
+        Ok((KnotVector::new(knots, degree)?, poles.to_vec()))
+    }
+}
+
+/// Lays one more knot at zero in `knots`, a spline's knots as how far each
+/// stands from the knot raised, and carries `poles` to the spline that is
+/// the same over them (Boehm's insertion). Returns where the knot goes.
+///
+/// A pole is blended by how far zero stands along its basis: two lengths
+/// of opposite signs divided by their span, which loses nothing where the
+/// knots beside zero stand far closer than those further off.
+fn knot_laid_at_zero<P: Blend>(
+    knots: &[f64],
+    poles: &mut Vec<P>,
+    degree: usize,
+) -> OgeomResult<usize> {
+    let after = knots.partition_point(|&k| k <= 0.0);
+    let raised = (0..=poles.len())
+        .map(|i| {
+            // Below the knot's reach a pole stands; within it, one whose
+            // basis opens before zero is blended with the pole before it;
+            // from there on each is the pole before it.
+            if i + degree < after {
+                return poles.get(i).copied();
+            }
+            let before = *poles.get(i.checked_sub(1)?)?;
+            let opens = *knots.get(i)?;
+            if opens < 0.0 {
+                let closes = *knots.get(i + degree)?;
+                Some(before.lerp(*poles.get(i)?, -opens / (closes - opens)))
+            } else {
+                Some(before)
+            }
+        })
+        .collect::<Option<Vec<P>>>();
+    let Some(raised) = raised else {
+        ogeom_bail!(
+            Construction,
+            "a periodic spline's period is not in its knots"
+        );
+    };
+    *poles = raised;
+    Ok(after)
+}
+
+/// The degree past which a spline record's knots are not taken at their
+/// full multiplicity, nor a periodic one unrolled.
+///
+/// The format's specification stops at 25. A record of a higher degree
+/// reads while no knot of it repeats more than 65 times, and a periodic
+/// one up to this degree, which keeps what a record sizes from its degree
+/// and its multiplicities finite.
+const SPLINE_MAX_DEGREE: usize = 64;
+
+/// The highest degree the format's Bezier records may carry, as its
+/// specification bounds them.
+const BEZIER_MAX_DEGREE: usize = 25;
+
+/// The knots that make a Bezier record the B-spline it is.
+///
+/// The format's Bezier curves (record 6, in two dimensions and three) carry
+/// a rational flag, a degree and `degree + 1` poles, and run over `[0, 1]`:
+/// a B-spline of one span whose ends each repeat `degree + 1` times reads
+/// the same poles the same way at every parameter, so the curve is built as
+/// that spline rather than approximated.
+fn bezier_knots(degree: usize) -> OgeomResult<KnotVector> {
+    if degree == 0 || degree > BEZIER_MAX_DEGREE {
+        ogeom_bail!(
+            Construction,
+            "a Bezier curve of degree {degree}; the format allows 1 to {BEZIER_MAX_DEGREE}"
+        );
+    }
+    let mut flat = vec![0.0; degree + 1];
+    flat.extend(std::iter::repeat_n(1.0, degree + 1));
+    KnotVector::new(flat, degree)
+}
+
+/// Refuses a sweep whose curve is built on a periodic spline record.
+///
+/// The kernel reads the curve over its period, but a face on the sweep may
+/// cross the curve's seam, its chart curves running past the period, and
+/// the writer writes the curve as a clamped spline that stops there: such a
+/// face would not read back the same. As a periodic spline surface, the
+/// sweep is refused whole, by name.
+fn swept_over_once(periodic: bool) -> OgeomResult<()> {
+    if periodic {
+        ogeom_bail!(
+            Construction,
+            "a sweep of a curve built on a periodic spline record is not read: \
+             the writer writes every spline as non-periodic, so a face crossing \
+             its seam would not read back the same"
+        );
+    }
+    Ok(())
+}
+
+/// Refused if an edge runs `range` past the period held by curve `number`,
+/// built on a periodic spline record.
+///
+/// Such a curve is the record's spline over one period, clamped there, as
+/// the writer writes every spline; an edge crossing the seam, as an edge
+/// on a periodic curve may, is refused here by name rather than read as
+/// one running off its curve.
+fn held_to_period(
+    held: &FastMap<usize, (f64, f64)>,
+    what: &str,
+    number: usize,
+    (lo, hi): (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let period = number.checked_sub(1).and_then(|at| held.get(&at));
+    if let Some(&(a, b)) = period {
+        let slack = tol.parametric();
+        // (A range that is no number is past every period: `min` and `max`
+        // would pass over it.)
+        if !(lo.is_finite() && hi.is_finite()) || lo.min(hi) < a - slack || lo.max(hi) > b + slack {
+            ogeom_bail!(
+                Construction,
+                "an edge runs [{lo}, {hi}] on {what} {number}, past [{a}, {b}], the \
+                 period of the periodic spline it is built on; an edge crossing a \
+                 periodic spline's seam is not read"
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Everything read so far that later records refer to by number.
 #[derive(Default)]
 struct Built {
+    /// Each placement as it places what names it: at no scale where its
+    /// own is a rounding from none ([`rounded`]).
     locations: Vec<Transform>,
+    /// Each placement at the scale the file writes, which a placement
+    /// composed of it multiplies out.
+    stated: Vec<Transform>,
     /// Each placement as a chain of the file's elementary placements.
     chains: Vec<Location>,
     curves: Vec<CurveId>,
     pcurves: Vec<PCurveId>,
+    /// The curves and chart curves built on a periodic spline record, by
+    /// their place in `curves` or `pcurves`, with the domain each holds: the
+    /// record's period, which an edge may not run past.
+    periodic_curves: FastMap<usize, (f64, f64)>,
+    periodic_charts: FastMap<usize, (f64, f64)>,
     surfaces: Vec<SurfaceId>,
     /// Curves and surfaces carried to where a record places them, by the
     /// file's curve or surface number and placement number.
@@ -1569,6 +2405,11 @@ struct Built {
     /// Faces rebuilt where a shell places them, by the face and that
     /// placement.
     settled: FastMap<(TShapeId, Location), TShapeId>,
+    /// What the file's cone trims run along.
+    cone_trims: ConeTrims,
+    /// Surfaces a placement carries with a parameter of their chart
+    /// rescaled ([`rescaled`]).
+    scaled_surfaces: FastSet<SurfaceId>,
 }
 
 /// How a chart curve in the file reads on a surface as it is built here.
@@ -1655,6 +2496,16 @@ impl Built {
             ogeom_bail!(Dangling, "a curve read from the file is not in the model");
         };
         let moved = curve.transformed(&transform, tol)?;
+        // An edge states its range in the curve's parameter, and where that
+        // is a length a scaling carries it to other numbers: the range as
+        // stated would name other points of the curve placed.
+        if scales(&transform) && rescaled(curve.domain(), moved.domain()) {
+            ogeom_bail!(
+                Construction,
+                "placement {location} scales curve {number}, whose parameter \
+                 is a length; an edge's range on a curve placed so is not read"
+            );
+        }
         let placed = model.geometry_mut().add_curve(moved);
         self.placed_curves.insert((number, location), placed);
         Ok(placed)
@@ -1684,8 +2535,28 @@ impl Built {
         };
         let transform = self.transform(location)?;
         let moved = transform.kind() != TransformKind::Identity;
+        // As a curve's ([`Built::curve`]): a chart curve is stated in the
+        // surface's parameters, and one of them a length rescales. A face
+        // whose edges state no chart there has none to rescale. A window a
+        // trim leaves open is another matter: it is the carrier's own end,
+        // which a scaling carries to a number that is no end, and the
+        // surface placed would be written with a bound the file never
+        // states ([`open_bounds`]).
+        let mut scaled = false;
         let surface = if moved {
-            surface.transformed(&transform, tol)?
+            let placed = surface.transformed(&transform, tol)?;
+            if scales(&transform) {
+                let (from, to) = (surface.domain(), placed.domain());
+                scaled = rescaled(from.0, to.0) || rescaled(from.1, to.1);
+                if open_bounds(surface) != open_bounds(&placed) {
+                    ogeom_bail!(
+                        Construction,
+                        "placement {location} scales surface {number}, which \
+                         a trim leaves open along a length; {OPEN_SCALED}"
+                    );
+                }
+            }
+            placed
         } else {
             surface.clone()
         };
@@ -1693,10 +2564,7 @@ impl Built {
             Some((upright, turned)) => (upright, true, turned),
             None => (surface, false, false),
         };
-        let v_scale = match &surface {
-            SurfaceGeometry::Cone(c) => c.cone().half_angle().cos(),
-            _ => 1.0,
-        };
+        let v_scale = chart_scale_in(&surface, self.cone_trims);
         let placed = if moved || rebuilt {
             model.geometry_mut().add_surface(surface)
         } else {
@@ -1704,6 +2572,9 @@ impl Built {
         };
         if turned || v_scale != 1.0 {
             self.chart_maps.insert(placed, ChartMap { turned, v_scale });
+        }
+        if scaled {
+            self.scaled_surfaces.insert(placed);
         }
         self.placed_surfaces.insert((number, location), placed);
         Ok(placed)
@@ -1721,26 +2592,50 @@ impl Built {
         model: &mut Model,
         curve: PCurveId,
         on: SurfaceId,
+        range: (f64, f64),
         tol: Tolerances,
     ) -> OgeomResult<PCurveId> {
         let Some(map) = self.chart_maps.get(&on).copied() else {
             return Ok(curve);
         };
-        if let Some(mapped) = self.mapped_charts.get(&(curve, on)) {
-            return Ok(*mapped);
-        }
         let Some(geometry) = model.geometry().pcurve(curve) else {
             ogeom_bail!(
                 Dangling,
                 "a chart curve read from the file is not in the model"
             );
         };
-        let mut mapped = geometry.stretched(1.0, map.v_scale, tol)?;
+        // A line stretched along a cone's ruling is the segment between its
+        // window's ends, and one read further out than a bare line, beneath
+        // a trim wider than that, would lose the edge's own stretch of it to
+        // rounding: it is held to the window a bare line is read over,
+        // widened to the edge's range. What is held answers that range, so
+        // it is the edge's own and no other's.
+        let window = (
+            range.0.min(range.1).min(-OPEN_EXTENT),
+            range.0.max(range.1).max(OPEN_EXTENT),
+        );
+        let held = if map.v_scale == 1.0 {
+            None
+        } else {
+            held_to(geometry, window, tol)?
+        };
+        if held.is_none()
+            && let Some(mapped) = self.mapped_charts.get(&(curve, on))
+        {
+            return Ok(*mapped);
+        }
+        let mut mapped = held
+            .as_ref()
+            .unwrap_or(geometry)
+            .stretched(1.0, map.v_scale, tol)?;
         if map.turned {
             mapped = mapped.transformed(&turned_chart(), tol)?;
         }
+        let shared = held.is_none();
         let mapped = model.geometry_mut().add_pcurve(mapped);
-        self.mapped_charts.insert((curve, on), mapped);
+        if shared {
+            self.mapped_charts.insert((curve, on), mapped);
+        }
         Ok(mapped)
     }
 
@@ -1763,7 +2658,8 @@ impl Built {
         for wire in wires {
             for edge in model.children_of(wire)? {
                 let within = edge.location().clone();
-                let seen = within.composed(model.datums())?.inverse()? * face_placement;
+                let own = within.composed(model.datums())?;
+                let seen = own.inverse()? * face_placement;
                 let mut found = None;
                 for chart in self.charts.get(&edge.node()).map_or(&[][..], Vec::as_slice) {
                     if chart.surface == surface
@@ -1777,9 +2673,30 @@ impl Built {
                     plane_chart(model, &edge, on, tol)?;
                     continue;
                 };
+                if self.scaled_surfaces.contains(&on) {
+                    ogeom_bail!(
+                        Construction,
+                        "placement {location} scales surface {surface}, whose \
+                         chart runs along a length; a chart curve on a surface \
+                         placed so is not read"
+                    );
+                }
+                // An edge its wire, or its wire's place in the face, puts
+                // at another scale than the face's surface is as far from
+                // the chart it states there.
+                let own = rounded(own, placement_slack(tol))?;
+                if scales(&own) {
+                    let Some(charted) = model.geometry().surface(on) else {
+                        ogeom_bail!(Dangling, "a face's surface is not in the model");
+                    };
+                    let (from, to) = (charted.domain(), charted.transformed(&own, tol)?.domain());
+                    if rescaled(from.0, to.0) || rescaled(from.1, to.1) {
+                        ogeom_bail!(Construction, "{APART}");
+                    }
+                }
                 let representation = match curves {
                     (curve, None) => EdgeRepr::PCurve {
-                        curve: self.chart_on(model, curve, on, tol)?,
+                        curve: self.chart_on(model, curve, on, range, tol)?,
                         range,
                         surface: on,
                         location: within.clone(),
@@ -1788,8 +2705,8 @@ impl Built {
                     // face, which a turned face walks the other way.
                     (first, Some(second)) => {
                         let (first, second) = (
-                            self.chart_on(model, first, on, tol)?,
-                            self.chart_on(model, second, on, tol)?,
+                            self.chart_on(model, first, on, range, tol)?,
+                            self.chart_on(model, second, on, range, tol)?,
                         );
                         let (forward, reversed) = if self.turned(on) {
                             (second, first)
@@ -1858,9 +2775,164 @@ fn transform_of(
         Matrix3::new(unit),
         scale,
         Vector::new(translation[0], translation[1], translation[2]),
-        tol.angular().max(1e-9),
+        placement_slack(tol),
     )
 }
+
+/// How far from one the scale of a rotation or a mirror written at
+/// thirteen digits or more comes out, its rows being rounded.
+///
+/// The one boundary between a placement that scales and one that does
+/// not ([`scales`]): a placement as near one, elementary or composed, is
+/// read at no scale at all ([`rounded`]) and keeps every length it
+/// carries to the digit; one any further is the scaling it states, and a
+/// parameter that is a length under it is refused by name.
+const ROUNDED_UNIT: f64 = 1e-12;
+
+/// How far off orthonormal a placement's rows may be written.
+fn placement_slack(tol: Tolerances) -> f64 {
+    tol.angular().max(1e-9)
+}
+
+/// Whether a placement scales: its scale is further from one, or from
+/// minus one, than a rotation's or a mirror's rounded rows leave it
+/// ([`ROUNDED_UNIT`]).
+fn scales(placement: &Transform) -> bool {
+    (placement.scale_factor().abs() - 1.0).abs() > ROUNDED_UNIT
+}
+
+/// A placement at the scale it is read at: exactly one, or minus one,
+/// unless it [`scales`].
+///
+/// Refused where it moves a point past every number, or where its rows,
+/// a product of the file's, are further from orthonormal than `slack`
+/// ([`placement_slack`]): the inverse of a placement is taken as that of
+/// rows that are.
+fn rounded(placement: Transform, slack: f64) -> OgeomResult<Transform> {
+    let scale = placement.scale_factor();
+    let moved = placement.translation_vector();
+    if !(moved.x.is_finite() && moved.y.is_finite() && moved.z.is_finite()) {
+        ogeom_bail!(
+            Construction,
+            "a placement moves what it places past every number"
+        );
+    }
+    let scale = if scales(&placement) {
+        scale
+    } else {
+        scale.signum()
+    };
+    Transform::from_parts(placement.linear(), scale, moved, slack)
+}
+
+/// Whether two placements, their scales apart, turn and move alike: their
+/// rows within [`ROUNDED_UNIT`], what a rotation may stand from the identity
+/// and be read as it, and their translations within confusion.
+fn same_motion(a: &Transform, b: &Transform, tol: Tolerances) -> bool {
+    let (rows, others) = (a.linear().rows, b.linear().rows);
+    let turned = rows
+        .iter()
+        .flatten()
+        .zip(others.iter().flatten())
+        .all(|(x, y)| (x - y).abs() <= ROUNDED_UNIT);
+    let apart = (a.translation_vector() - b.translation_vector()).magnitude();
+    turned && apart <= tol.confusion()
+}
+
+/// `outer` applied after `inner`, at the product of their scales.
+///
+/// [`Transform`]'s own product takes a factor a rounding from the identity
+/// for the identity, its scale with it; a placement composed of the file's
+/// multiplies every factor's scale out as written. The product's rows are
+/// held as near orthonormal as a placement's own (`slack`,
+/// [`placement_slack`]): rows written a little off drift further with
+/// each product, and a placement they have sheared is refused.
+fn after(outer: Transform, inner: Transform, slack: f64) -> OgeomResult<Transform> {
+    Transform::from_parts(
+        outer.linear() * inner.linear(),
+        outer.scale_factor() * inner.scale_factor(),
+        outer.linear() * (inner.translation_vector() * outer.scale_factor())
+            + outer.translation_vector(),
+        slack,
+    )
+}
+
+/// `step` applied `times` times ([`after`]), by repeated squaring: a
+/// power costs its bit length in products.
+fn raised(step: Transform, times: u64, slack: f64) -> OgeomResult<Transform> {
+    let mut result = Transform::IDENTITY;
+    let mut base = step;
+    let mut left = times;
+    while left > 0 {
+        if left & 1 == 1 {
+            result = after(base, result, slack)?;
+        }
+        left >>= 1;
+        if left > 0 {
+            base = after(base, base, slack)?;
+        }
+    }
+    Ok(result)
+}
+
+/// The highest power, either way, a composed placement raises a factor to:
+/// what one entry of a chain of datums holds.
+///
+/// The format bounds a power by nothing but the integer it is written as.
+/// A factor carried that many times over and, further along, as many times
+/// back leaves of the product only what rounding the way out cost; past
+/// this bound the placement is refused by name rather than read somewhere
+/// near its place.
+const MAX_POWER: u64 = i32::MAX.unsigned_abs() as u64;
+
+/// The longest chain of factors a composed placement is kept as.
+///
+/// A placement composed of others keeps their datums, so shapes placed
+/// through the same factors stand at the same place structurally. Factors
+/// that are themselves compositions, each raised to a power, lengthen the
+/// chain without bound; past this many entries, in the chain or in a run
+/// of it on the way, the placement is one datum of its own, at the product
+/// of its factors. Assemblies nest a handful deep.
+const CHAIN_DEPTH: usize = 64;
+
+/// `factor` applied `times` times as a chain, by repeated doubling: a
+/// power costs its bit length in chains joined. `None` where the chain
+/// runs past [`CHAIN_DEPTH`].
+fn chained(factor: &Location, times: u64) -> Option<Location> {
+    let mut result = Location::identity();
+    let mut base = factor.clone();
+    let mut left = times;
+    while left > 0 {
+        if left & 1 == 1 {
+            result = base.then(&result);
+        }
+        left >>= 1;
+        if left > 0 {
+            base = base.then(&base);
+        }
+        if result.depth() > CHAIN_DEPTH || base.depth() > CHAIN_DEPTH {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+/// Whether a placement that [`scales`], carrying the parameter domain
+/// `from` to `to`, rescales the parameter: a length does, an angle or a
+/// spline's parameter does not.
+fn rescaled(from: (f64, f64), to: (f64, f64)) -> bool {
+    to != from
+}
+
+/// What is not read of a surface placed at a scale with a window left
+/// open on it.
+const OPEN_SCALED: &str = "a window left open on a surface placed so is not read";
+
+/// Why a face is refused when a placement scales its surface and not its
+/// edges, or its edges and not its surface, and an edge states a chart.
+const APART: &str = "a placement scales a face's surface, whose chart runs \
+                     along a length, apart from its edges; a chart curve on \
+                     a surface placed so is not read";
 
 /// A surface on a left-handed seat, rebuilt on a right-handed one; `None`
 /// for one already right-handed, or of a kind with no seat.
@@ -1942,6 +3014,13 @@ fn turned_chart() -> Transform2 {
 /// the image of a curve in a plane's chart is exact for every curve the
 /// format carries. Anything but a plane, trimmed or not, the file must
 /// chart itself.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
+/// edge's placement in the face scales its curve and the curve's parameter
+/// is a length: the edge's range is stated on the curve as written, and
+/// names another stretch of the curve placed.
 fn plane_chart(model: &mut Model, edge: &Shape, on: SurfaceId, tol: Tolerances) -> OgeomResult<()> {
     let Some(surface) = model.geometry().surface(on).cloned() else {
         return Ok(());
@@ -1971,8 +3050,22 @@ fn plane_chart(model: &mut Model, edge: &Shape, on: SurfaceId, tol: Tolerances) 
     let Some(geometry) = model.geometry().curve(curve) else {
         ogeom_bail!(Dangling, "an edge's curve is not in the model");
     };
-    // The edge's curve where the face uses it.
-    let geometry = geometry.transformed(&within.composed(model.datums())?, tol)?;
+    // The edge's curve where the face uses it. Its range is stated in the
+    // curve's own parameter, and where that is a length a placement that
+    // scales carries it to other numbers, as a curve's own placement does
+    // ([`Built::curve`]): the range would chart another stretch of the
+    // curve placed.
+    let placement = rounded(within.composed(model.datums())?, placement_slack(tol))?;
+    let placed = geometry.transformed(&placement, tol)?;
+    if scales(&placement) && rescaled(geometry.domain(), placed.domain()) {
+        ogeom_bail!(
+            Construction,
+            "an edge's placement in its face scales its curve, whose \
+             parameter is a length; with no chart stated for it on the \
+             face's plane, an edge placed so is not read"
+        );
+    }
+    let geometry = placed;
     let image = match ogeom_intersect::exact_pcurve_over(&geometry, range, &surface, tol) {
         Some(exact) => crate::pcurves::over_range(&exact, range),
         None => crate::pcurves::fit_projected_pcurve(&geometry, range, &surface, tol)?.0,
@@ -2080,8 +3173,21 @@ fn settled(
     let Some(surface) = model.geometry().surface(data.surface) else {
         ogeom_bail!(Dangling, "a face's surface is not in the model");
     };
-    let surface = surface.transformed(&outer.composed(model.datums())?, tol)?;
-    let surface = model.geometry_mut().add_surface(surface);
+    let placement = rounded(outer.composed(model.datums())?, placement_slack(tol))?;
+    let placed = surface.transformed(&placement, tol)?;
+    // A chart carried with the face onto a surface placed at another scale
+    // names other points of it, as one stated there, and a window left
+    // open is carried to an end ([`Built::surface`]).
+    let (from, to) = (surface.domain(), placed.domain());
+    let scaled = scales(&placement) && (rescaled(from.0, to.0) || rescaled(from.1, to.1));
+    if scales(&placement) && open_bounds(surface) != open_bounds(&placed) {
+        ogeom_bail!(
+            Construction,
+            "a placement scales a face's surface, which a trim leaves open \
+             along a length, apart from its edges; {OPEN_SCALED}"
+        );
+    }
+    let surface = model.geometry_mut().add_surface(placed);
     let mut placed_wires = Vec::with_capacity(wires.len());
     for (wire, edges) in wires.iter().zip(&inside) {
         let mut placed_edges = Vec::with_capacity(edges.len());
@@ -2113,6 +3219,9 @@ fn settled(
                 }),
                 _ => None,
             };
+            if bound.is_some() && scaled {
+                ogeom_bail!(Construction, "{APART}");
+            }
             if let Some(bound) = bound
                 && let Some(NodeData::Edge(edge_data)) = model.node_mut(edge).map(TShape::data_mut)
             {
@@ -2226,6 +3335,10 @@ fn split_continuity(word: &str) -> impl Iterator<Item = &str> {
 struct Cursor<'a> {
     tokens: Vec<&'a str>,
     at: usize,
+    /// How many trim and offset records the one being read sits under.
+    depth: usize,
+    /// What the file's cone trims run along.
+    cone_trims: ConeTrims,
 }
 
 impl<'a> Cursor<'a> {
@@ -2233,7 +3346,22 @@ impl<'a> Cursor<'a> {
         Self {
             tokens: text.split_whitespace().flat_map(split_continuity).collect(),
             at: 0,
+            depth: 0,
+            cone_trims: ConeTrims::Ruling,
         }
+    }
+
+    /// Reads the record a trim or an offset is built on, one level deeper.
+    ///
+    /// Each level is a call on the stack, so a file nesting trims and
+    /// offsets thousands deep would overflow it; no real file nests more
+    /// than a handful, and past [`MAX_NESTING`] the file is refused.
+    fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> OgeomResult<T>) -> OgeomResult<T> {
+        let above = self.depth;
+        self.depth = deeper(above)?;
+        let read = read(self);
+        self.depth = above;
+        read
     }
 
     fn word(&mut self) -> OgeomResult<&'a str> {
@@ -2330,34 +3458,99 @@ impl<'a> Cursor<'a> {
         Frame2::from_axes(origin, x, y, tol)
     }
 
-    /// Poles and knots, as both spline records spell them.
-    fn spline_knots(&mut self, degree: usize, count: usize) -> OgeomResult<KnotVector> {
-        let mut flat = Vec::new();
+    /// Knots and their multiplicities, as every spline record spells them,
+    /// for a spline of `poles` poles already read.
+    fn spline_knots(
+        &mut self,
+        degree: usize,
+        poles: usize,
+        count: usize,
+        periodic: bool,
+    ) -> OgeomResult<SplineKnots> {
+        // The degree sizes what is built from the record, so it is bounded
+        // before anything is sized by it. A spline has more poles than its
+        // degree, and a record's poles are read, or none are and the count
+        // is nought one way of a grid; a periodic record's ring may hold
+        // fewer, so its degree is held to the highest one unrolled.
+        if periodic && degree > SPLINE_MAX_DEGREE {
+            ogeom_bail!(
+                Construction,
+                "a periodic spline of degree {degree}; this reads up to {SPLINE_MAX_DEGREE}"
+            );
+        }
+        if !periodic && degree >= poles {
+            ogeom_bail!(
+                Construction,
+                "a spline of degree {degree} needs more poles than the {poles} read"
+            );
+        }
+        let mut distinct: Vec<(f64, usize)> = Vec::with_capacity(self.room(count));
         for _ in 0..count {
             let value = self.number()?;
             let multiplicity = self.count()?;
-            // No valid spline repeats a knot more often than its order, and
-            // no real one is of a degree past 64.
-            if multiplicity > degree.min(64) + 1 {
+            // A knot stands at least once: one written at no multiplicity
+            // would enter no knot vector, and so pass unread whatever its
+            // value, out of order or no number at all.
+            if multiplicity == 0 || !value.is_finite() {
                 ogeom_bail!(
                     Construction,
-                    "a knot of multiplicity {multiplicity} on a degree {degree} spline"
+                    "a knot {value} of multiplicity {multiplicity} on a degree {degree} spline"
                 );
             }
-            flat.extend(std::iter::repeat_n(value, multiplicity));
+            // A knot written again is the knot before it, that many more
+            // times: a period's first knot is counted whole.
+            let repeated = match distinct.last_mut() {
+                Some((last, repeated)) if *last == value => {
+                    *repeated = repeated.saturating_add(multiplicity);
+                    *repeated
+                }
+                _ => {
+                    distinct.push((value, multiplicity));
+                    multiplicity
+                }
+            };
+            // No valid spline repeats a knot more often than its order, and
+            // none is read that repeats one past [`SPLINE_MAX_DEGREE`]'s, so
+            // the knots a record's multiplicities make stay bounded.
+            if repeated > degree.min(SPLINE_MAX_DEGREE) + 1 {
+                ogeom_bail!(
+                    Construction,
+                    "a knot of multiplicity {repeated} on a degree {degree} spline"
+                );
+            }
         }
-        KnotVector::new(flat, degree)
+        Ok(SplineKnots {
+            degree,
+            distinct,
+            periodic,
+        })
     }
 
-    fn curve(&mut self, tol: Tolerances) -> OgeomResult<Curve> {
+    /// A curve record, and whether it is built on a periodic spline record,
+    /// which holds it to the record's period.
+    fn curve(&mut self, tol: Tolerances) -> OgeomResult<(Curve, bool)> {
+        self.curve_over((-OPEN_EXTENT, OPEN_EXTENT), UNSTATED, tol)
+    }
+
+    /// A curve record, an unbounded line or conic in it built over `reach`,
+    /// clear of the bounds `stated` above it ([`clear_of`]), as
+    /// [`Cursor::curve`].
+    fn curve_over(
+        &mut self,
+        reach: (f64, f64),
+        stated: Stated,
+        tol: Tolerances,
+    ) -> OgeomResult<(Curve, bool)> {
+        let reach = clear_of(reach, stated);
         let kind = self.count()?;
-        Ok(match kind {
+        let mut periodic_record = false;
+        let curve = match kind {
             1 => {
                 let origin = self.point()?;
                 let direction = self.direction(tol)?;
                 // The record carries no window; the edge's own range is what
                 // bounds it, so the curve is built wide and trimmed there.
-                LineCurve::over(Axis::new(origin, direction), -OPEN_EXTENT, OPEN_EXTENT)?.into()
+                LineCurve::over(Axis::new(origin, direction), reach.0, reach.1)?.into()
             }
             2 => {
                 let frame = self.seat(tol)?;
@@ -2371,16 +3564,28 @@ impl<'a> Cursor<'a> {
             4 => {
                 let frame = self.seat(tol)?;
                 let parabola = Parabola::new(frame, self.number()?, tol)?;
-                ParabolaCurve::new(parabola, OPEN_EXTENT)?.into()
+                ParabolaCurve::over(parabola, reach.0, reach.1)?.into()
             }
             5 => {
                 let frame = self.seat(tol)?;
                 let hyperbola = Hyperbola::new(frame, self.number()?, self.number()?, tol)?;
-                HyperbolaCurve::new(hyperbola, OPEN_EXTENT)?.into()
+                HyperbolaCurve::over(hyperbola, reach.0, reach.1)?.into()
+            }
+            6 => {
+                let rational = self.flag()?;
+                let knots = bezier_knots(self.count()?)?;
+                let poles = knots.control_point_count();
+                let mut control = Vec::with_capacity(self.room(poles));
+                for _ in 0..poles {
+                    let at = self.point()?;
+                    let weight = if rational { self.number()? } else { 1.0 };
+                    control.push(Weighted::new(at, weight, tol)?);
+                }
+                BSplineCurve::rational(knots, control)?.into()
             }
             7 => {
                 let rational = self.flag()?;
-                let _periodic = self.flag()?;
+                let periodic = self.flag()?;
                 let degree = self.count()?;
                 let poles = self.count()?;
                 let knot_count = self.count()?;
@@ -2390,38 +3595,65 @@ impl<'a> Cursor<'a> {
                     let weight = if rational { self.number()? } else { 1.0 };
                     control.push(Weighted::new(at, weight, tol)?);
                 }
-                let knots = self.spline_knots(degree, knot_count)?;
+                let knots = self.spline_knots(degree, poles, knot_count, periodic)?;
+                let (knots, control) = knots.unrolled(control)?;
+                periodic_record = periodic;
                 BSplineCurve::rational(knots, control)?.into()
             }
             8 => {
                 let lo = self.number()?;
                 let hi = self.number()?;
-                let basis = self.curve(tol)?;
+                let under = stated_under((lo, hi), stated);
+                let (basis, periodic) =
+                    self.nested(|c| c.curve_over(reaching(lo, hi), under, tol))?;
+                periodic_record = periodic;
+                // A bound at the format's infinity over a curve read open
+                // there is no bound: the curve's own end.
+                let (a, b) = ogeom_geom::Curve3d::domain(&basis);
+                let open = runs_on(&basis);
+                let (lo, hi) = (
+                    open_end(lo, a, REACH.0, open.0),
+                    open_end(hi, b, REACH.1, open.1),
+                );
                 Curve::Trimmed(Box::new(TrimmedCurve::new(basis, lo, hi, tol)?))
             }
             9 => {
                 let distance = self.number()?;
                 let reference = self.direction(tol)?;
-                let basis = self.curve(tol)?;
+                let (basis, periodic) = self.nested(|c| c.curve_over(reach, stated, tol))?;
+                periodic_record = periodic;
                 Curve::Offset(Box::new(ogeom_geom::OffsetCurve::new(
                     basis, distance, reference,
                 )?))
             }
             other => ogeom_bail!(
                 Construction,
-                "curve record {other} is one this does not read; a Bezier \
-                 curve is record 6, and nothing here builds one"
+                "curve record {other} is one this does not read"
             ),
-        })
+        };
+        Ok((curve, periodic_record))
     }
 
-    fn pcurve(&mut self, tol: Tolerances) -> OgeomResult<PlanarCurve> {
+    /// A chart curve record, as [`Cursor::curve`].
+    fn pcurve(&mut self, tol: Tolerances) -> OgeomResult<(PlanarCurve, bool)> {
+        self.pcurve_over((-OPEN_EXTENT, OPEN_EXTENT), UNSTATED, tol)
+    }
+
+    /// A chart curve record, as [`Cursor::curve_over`].
+    fn pcurve_over(
+        &mut self,
+        reach: (f64, f64),
+        stated: Stated,
+        tol: Tolerances,
+    ) -> OgeomResult<(PlanarCurve, bool)> {
+        let reach = clear_of(reach, stated);
         let kind = self.count()?;
-        Ok(match kind {
+        let mut periodic_record = false;
+        let curve = match kind {
             1 => {
                 let origin = self.point2()?;
                 let direction = self.direction2(tol)?;
-                Line2d::over(Axis2::new(origin, direction), -OPEN_EXTENT, OPEN_EXTENT)?.into()
+                Line2d::over(Axis2::new(origin, direction), reach.0, reach.1)?.into()
             }
             2 => {
                 let frame = self.seat2(tol)?;
@@ -2435,11 +3667,23 @@ impl<'a> Cursor<'a> {
             5 => {
                 let frame = self.seat2(tol)?;
                 let hyperbola = Hyperbola2::new(frame, self.number()?, self.number()?, tol)?;
-                ogeom_geom::Hyperbola2d::over(hyperbola, -OPEN_EXTENT, OPEN_EXTENT)?.into()
+                ogeom_geom::Hyperbola2d::over(hyperbola, reach.0, reach.1)?.into()
+            }
+            6 => {
+                let rational = self.flag()?;
+                let knots = bezier_knots(self.count()?)?;
+                let poles = knots.control_point_count();
+                let mut control = Vec::with_capacity(self.room(poles));
+                for _ in 0..poles {
+                    let at = self.point2()?;
+                    let weight = if rational { self.number()? } else { 1.0 };
+                    control.push(Weighted::new(at, weight, tol)?);
+                }
+                ogeom_geom::BSpline2d::rational(knots, control)?.into()
             }
             7 => {
                 let rational = self.flag()?;
-                let _periodic = self.flag()?;
+                let periodic = self.flag()?;
                 let degree = self.count()?;
                 let poles = self.count()?;
                 let knot_count = self.count()?;
@@ -2449,47 +3693,76 @@ impl<'a> Cursor<'a> {
                     let weight = if rational { self.number()? } else { 1.0 };
                     control.push(Weighted::new(at, weight, tol)?);
                 }
-                let knots = self.spline_knots(degree, knot_count)?;
+                let knots = self.spline_knots(degree, poles, knot_count, periodic)?;
+                let (knots, control) = knots.unrolled(control)?;
+                periodic_record = periodic;
                 ogeom_geom::BSpline2d::rational(knots, control)?.into()
             }
             8 => {
                 let lo = self.number()?;
                 let hi = self.number()?;
-                let basis = self.pcurve(tol)?;
+                let under = stated_under((lo, hi), stated);
+                let (basis, periodic) =
+                    self.nested(|c| c.pcurve_over(reaching(lo, hi), under, tol))?;
+                periodic_record = periodic;
+                let (a, b) = ogeom_geom::Curve2d::domain(&basis);
+                let open = chart_runs_on(&basis);
+                let (lo, hi) = (
+                    open_end(lo, a, REACH.0, open.0),
+                    open_end(hi, b, REACH.1, open.1),
+                );
                 PlanarCurve::Trimmed(Box::new(ogeom_geom::Trimmed2d::new(basis, lo, hi, tol)?))
             }
             9 => {
                 let distance = self.number()?;
-                let basis = self.pcurve(tol)?;
+                let (basis, periodic) = self.nested(|c| c.pcurve_over(reach, stated, tol))?;
+                periodic_record = periodic;
                 PlanarCurve::Offset(Box::new(ogeom_geom::Offset2d::new(basis, distance)?))
             }
             other => ogeom_bail!(
                 Construction,
                 "chart curve record {other} is one this does not read"
             ),
-        })
+        };
+        Ok((curve, periodic_record))
     }
 
     fn surface(&mut self, tol: Tolerances) -> OgeomResult<SurfaceGeometry> {
+        self.surface_under((UNSTATED, UNSTATED), tol)
+    }
+
+    /// A surface record, an unbounded carrier in it read clear of the
+    /// bounds `stated` above it, `u`'s then `v`'s ([`clear_of`]).
+    fn surface_under(
+        &mut self,
+        stated: (Stated, Stated),
+        tol: Tolerances,
+    ) -> OgeomResult<SurfaceGeometry> {
+        let (u_stated, v_stated) = stated;
         let kind = self.count()?;
-        // An unbounded carrier needs a window to live in; the format gives
-        // none, so one wide enough for anything the file can hold is used,
-        // and the face's own trim is what bounds it in practice.
-        const REACH: (f64, f64) = (-1e9, 1e9);
         Ok(match kind {
             1 => {
                 let frame = self.seat(tol)?;
-                PlaneSurface::over(Plane::new(frame), REACH, REACH)?.into()
+                let (u, v) = (clear_of(REACH, u_stated), clear_of(REACH, v_stated));
+                PlaneSurface::over(Plane::new(frame), u, v)?.into()
             }
             2 => {
                 let frame = self.seat(tol)?;
                 let cylinder = Cylinder::new(frame, self.number()?, tol)?;
-                CylinderSurface::new(cylinder, REACH)?.into()
+                CylinderSurface::new(cylinder, clear_of(REACH, v_stated))?.into()
             }
             3 => {
                 let frame = self.seat(tol)?;
                 let cone = Cone::new(frame, self.number()?, self.number()?, tol)?;
-                ConeSurface::new(cone, REACH)?.into()
+                // Its bounds are held along the axis, and stated there or
+                // along the ruling as the trims above it are read
+                // ([`ConeTrims`], [`ruling_scale`]).
+                let along = match self.cone_trims {
+                    ConeTrims::Ruling => cone.half_angle().cos(),
+                    ConeTrims::Axis => 1.0,
+                };
+                let held = (v_stated.0 * along, v_stated.1 * along);
+                ConeSurface::new(cone, clear_of(REACH, held))?.into()
             }
             4 => {
                 let frame = self.seat(tol)?;
@@ -2502,21 +3775,33 @@ impl<'a> Cursor<'a> {
             }
             6 => {
                 let direction = self.direction(tol)?;
-                let basis = self.curve(tol)?;
-                ExtrusionSurface::over(basis, direction, REACH)?.into()
+                let (basis, periodic) =
+                    self.curve_over((-OPEN_EXTENT, OPEN_EXTENT), u_stated, tol)?;
+                swept_over_once(periodic)?;
+                ExtrusionSurface::over(basis, direction, clear_of(REACH, v_stated))?.into()
             }
             7 => {
                 let origin = self.point()?;
                 let direction = self.direction(tol)?;
-                let basis = self.curve(tol)?;
+                let (basis, periodic) =
+                    self.curve_over((-OPEN_EXTENT, OPEN_EXTENT), v_stated, tol)?;
+                swept_over_once(periodic)?;
                 RevolutionSurface::new(basis, Axis::new(origin, direction), core::f64::consts::TAU)?
                     .into()
             }
             9 => {
                 let u_rational = self.flag()?;
                 let v_rational = self.flag()?;
-                let _u_periodic = self.flag()?;
-                let _v_periodic = self.flag()?;
+                let u_periodic = self.flag()?;
+                let v_periodic = self.flag()?;
+                if u_periodic || v_periodic {
+                    ogeom_bail!(
+                        Construction,
+                        "a spline surface flagged periodic is not read: the writer \
+                         writes every spline as non-periodic, so a face crossing its \
+                         seam would not read back the same"
+                    );
+                }
                 let u_degree = self.count()?;
                 let v_degree = self.count()?;
                 let u_poles = self.count()?;
@@ -2533,20 +3818,44 @@ impl<'a> Cursor<'a> {
                     let weight = if rational { self.number()? } else { 1.0 };
                     points.push(Weighted::new(at, weight, tol)?);
                 }
-                let u_knots = self.spline_knots(u_degree, u_knot_count)?;
-                let v_knots = self.spline_knots(v_degree, v_knot_count)?;
+                let u_knots = self.spline_knots(u_degree, u_poles, u_knot_count, false)?;
+                let v_knots = self.spline_knots(v_degree, v_poles, v_knot_count, false)?;
+                let (u_knots, v_knots) = (u_knots.flat()?, v_knots.flat()?);
                 let grid = ControlGrid::new(points, u_poles, v_poles)?;
                 BSplineSurface::rational(u_knots, v_knots, grid)?.into()
             }
             10 => {
                 let u = (self.number()?, self.number()?);
                 let v = (self.number()?, self.number()?);
-                let basis = self.surface(tol)?;
+                let under = (stated_under(u, u_stated), stated_under(v, v_stated));
+                let basis = self.nested(|c| c.surface_under(under, tol))?;
+                let ((ua, ub), (va, vb)) = basis.domain();
+                let ((u_open, v_open), (u_far, v_far)) = (open_ends(&basis), open_windows(&basis));
+                let u = (
+                    open_end(u.0, ua, -u_far, u_open.0),
+                    open_end(u.1, ub, u_far, u_open.1),
+                );
+                // A cone's window is in the format's `v`, along its ruling,
+                // as its charts are: carried to this kernel's `v`, along its
+                // axis, wherever the trim sits; a file stating its cone
+                // trims along the axis states this kernel's `v` already.
+                let along = match self.cone_trims {
+                    ConeTrims::Ruling => ruling_scale(&basis),
+                    ConeTrims::Axis => 1.0,
+                };
+                let carried = |bound: f64, end: f64, open: f64, runs_on: bool| {
+                    let read = open_end(bound, end, open, runs_on);
+                    if read == bound { bound * along } else { read }
+                };
+                let v = (
+                    carried(v.0, va, -v_far, v_open.0),
+                    carried(v.1, vb, v_far, v_open.1),
+                );
                 SurfaceGeometry::Trimmed(Box::new(TrimmedSurface::new(basis, u, v, tol)?))
             }
             11 => {
                 let distance = self.number()?;
-                let basis = self.surface(tol)?;
+                let basis = self.nested(|c| c.surface_under(stated, tol))?;
                 SurfaceGeometry::Offset(Box::new(ogeom_geom::OffsetSurface::new(basis, distance)?))
             }
             other => ogeom_bail!(
@@ -2689,6 +3998,7 @@ impl<'a> Cursor<'a> {
                             let location = self.count()?;
                             let lo = self.number()?;
                             let hi = self.number()?;
+                            held_to_period(&built.periodic_curves, "curve", curve, (lo, hi), tol)?;
                             let id = built.curve(model, curve, location, tol)?;
                             data.add(EdgeRepr::Curve3d {
                                 curve: id,
@@ -2715,6 +4025,15 @@ impl<'a> Cursor<'a> {
                                     .and_then(|at| built.pcurves.get(at))
                                     .copied()
                             };
+                            for number in [Some(first), second].into_iter().flatten() {
+                                held_to_period(
+                                    &built.periodic_charts,
+                                    "chart curve",
+                                    number,
+                                    (lo, hi),
+                                    tol,
+                                )?;
+                            }
                             let (Some(curve), true, true) = (
                                 chart(first),
                                 second.is_none_or(|n| chart(n).is_some()),
