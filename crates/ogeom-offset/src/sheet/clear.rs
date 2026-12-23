@@ -595,6 +595,7 @@ fn one_curve(
     ka: &KnotVector,
     b: &[Weighted<Point>],
     kb: &KnotVector,
+    tol: Tolerances,
 ) -> bool {
     let unit = |k: &KnotVector| {
         let (lo, hi) = k.domain();
@@ -615,7 +616,10 @@ fn one_curve(
     a.iter().zip(b).all(|(p, q)| {
         let (p, w) = (p.point(), p.weight);
         let size = 1.0 + (p - Point::ORIGIN).magnitude();
-        p.distance(q.point()) <= 1e-12 * size && (w / q.weight - ratio).abs() <= 1e-12 * ratio
+        // Relative roundoff may explain a difference at large coordinates,
+        // but a shared edge must still meet both faces within confusion.
+        p.distance(q.point()) <= (1e-12 * size).min(tol.confusion())
+            && (w / q.weight - ratio).abs() <= 1e-12 * ratio
     })
 }
 
@@ -658,13 +662,14 @@ fn chart(
                     a.v_knots(),
                     &column(b, false),
                     b.v_knots(),
+                    tol,
                 ) {
                     return Ok(Err(corner(a)?));
                 }
             }
             if k + 1 < spans {
                 let b = &surfaces[e][k + 1];
-                if !one_curve(&row(a, true), a.u_knots(), &row(b, false), b.u_knots()) {
+                if !one_curve(&row(a, true), a.u_knots(), &row(b, false), b.u_knots(), tol) {
                     let ((u0, u1), (_, v1)) = a.domain();
                     return Ok(Err(a.point_at(f64::midpoint(u0, u1), v1, tol)?));
                 }

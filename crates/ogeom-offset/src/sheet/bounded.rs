@@ -8,6 +8,7 @@
 //! coefficient's sign is its standard one's. [`standard`] divides the
 //! binomials back out where coefficients are read as bounds on values.
 
+use ogeom_geom::BSplineCurve;
 use ogeom_math::KnotVector;
 
 /// The unit roundoff, `2^-53`.
@@ -518,6 +519,211 @@ pub(super) fn dot(a: &[Scaled; 3], b: &[Scaled; 3]) -> Scaled {
     )
 }
 
+/// A Bezier net along `x` raised one degree: each new point the blend
+/// `i / (p + 1)` of the point before and the rest of the point at `i`.
+fn elevated(grid: &Grid) -> Grid {
+    let p = grid.len() - 1;
+    let up = Bounded::count(p + 1);
+    (0..=p + 1)
+        .map(|i| {
+            if i == 0 {
+                return grid[0].clone();
+            }
+            if i == p + 1 {
+                return grid[p].clone();
+            }
+            let (a, b) = (Bounded::count(i).div(up), Bounded::count(p + 1 - i).div(up));
+            grid[i]
+                .iter()
+                .zip(&grid[i - 1])
+                .map(|(x, y)| core::array::from_fn(|c| y[c].mul(a).add(x[c].mul(b))))
+                .collect()
+        })
+        .collect()
+}
+
+/// `|v|` rounded up, from components that are bounds themselves.
+pub(super) fn norm_up(v: [f64; 3]) -> f64 {
+    let sum = v
+        .iter()
+        .fold(0.0_f64, |s, x| (s + (x * x).next_up()).next_up());
+    sum.sqrt().next_up()
+}
+
+/// A bound on how far `replaced` lies from `original` at any one
+/// parameter of the domain both span, or infinity.
+///
+/// Both are cut into Bezier pieces at every knot either has, and the
+/// lower degree is raised, so each pair of pieces shares one Bernstein
+/// basis `B_i`. Measured from a point `c`, write `Q_i` and `w_i` for a
+/// piece of `original` (homogeneous points less `w_i c`), `Q'_i`, `w'_i`
+/// for one of `replaced` and `C'` for its point. Then
+/// `W (C - C') = sum B_i (Q_i - Q'_i) + sum B_i (w'_i - w_i) C'` with
+/// `W = sum B_i w_i`. The basis is nonnegative with unit sum and the
+/// weights are positive, so `|C - C'|` is at most
+/// `(max |Q_i - Q'_i| + max |w_i - w'_i| max |C'|) / min w_i`, with `|C'|`
+/// bounded by its points' hull. Every piece is computed with its rounding
+/// carried, so the bound holds for the exact pieces.
+pub(super) fn gap(original: &BSplineCurve, replaced: &BSplineCurve) -> f64 {
+    if original.knots().domain() != replaced.knots().domain() {
+        return f64::INFINITY;
+    }
+    let origin = original.control_points()[0].point().to_array();
+    let net = |curve: &BSplineCurve| -> Grid {
+        curve
+            .control_points()
+            .iter()
+            .map(|w| {
+                let weight = Bounded::exact(w.weight);
+                let s = w.scaled.to_array();
+                let [x, y, z] = core::array::from_fn(|c| {
+                    Bounded::exact(s[c]).sub(weight.mul(Bounded::exact(origin[c])))
+                });
+                vec![[x, y, z, weight]]
+            })
+            .collect()
+    };
+    let cuts = breaks(original.knots(), replaced.knots());
+    let ours = pieces(original.knots(), net(original), &cuts);
+    let theirs = pieces(replaced.knots(), net(replaced), &cuts);
+    ours.into_iter()
+        .zip(theirs)
+        .map(|(a, b)| apart(a, b))
+        .fold(0.0, f64::max)
+}
+
+/// A bound on how far two rational Bezier nets over one parameter lie
+/// apart at any one parameter, by [`gap`]'s argument, or infinity. Both
+/// are measured from the same point.
+pub(super) fn apart(mut a: Grid, mut b: Grid) -> f64 {
+    while a.len() < b.len() {
+        a = elevated(&a);
+    }
+    while b.len() < a.len() {
+        b = elevated(&b);
+    }
+    // NaN never wins a `max`, so read it as unbounded.
+    let upper = |x: Bounded| {
+        let u = (x.v.abs() + x.bound()).next_up();
+        if u.is_nan() { f64::INFINITY } else { u }
+    };
+    let (mut moved, mut reweighed, mut reach) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut lightest = f64::INFINITY;
+    for (p, q) in a.iter().zip(&b) {
+        let (p, q) = (p[0], q[0]);
+        moved = moved.max(norm_up(core::array::from_fn(|c| upper(p[c].sub(q[c])))));
+        reweighed = reweighed.max(upper(p[3].sub(q[3])));
+        let (low, room) = (
+            (p[3].v - p[3].bound()).next_down(),
+            (q[3].v - q[3].bound()).next_down(),
+        );
+        if !(low > 0.0 && room > 0.0) {
+            return f64::INFINITY;
+        }
+        lightest = lightest.min(low);
+        reach = reach.max(norm_up(core::array::from_fn(|c| {
+            (upper(q[c]) / room).next_up()
+        })));
+    }
+    let piece = ((moved + (reweighed * reach).next_up()).next_up() / lightest).next_up();
+    if piece.is_nan() { f64::INFINITY } else { piece }
+}
+
+/// The distinct knots of a vector over its domain, ends included, each
+/// with the exact value `exact` gives its first copy.
+fn breaks_within(knots: &KnotVector, exact: &[Bounded]) -> Vec<(f64, Bounded)> {
+    let (lo, hi) = knots.domain();
+    let mut out: Vec<(f64, Bounded)> = Vec::new();
+    for (&t, &at) in knots.knots().iter().zip(exact) {
+        if lo <= t && t <= hi && out.last().is_none_or(|last| last.0 != t) {
+            out.push((t, at));
+        }
+    }
+    out
+}
+
+/// The Bezier pieces of a curve's net between its distinct knots, as
+/// [`pieces`] cuts them, for knots whose exact values are known only
+/// within bounds: `exact[i]` stands for knot `i`. The exact knots keep
+/// the stored ones' order and multiplicities, so each piece bounds the
+/// exact curve's Bezier net over the matching exact span. Each piece
+/// comes with a lower bound on that span's length.
+pub(super) fn pieces_within(
+    knots: &KnotVector,
+    exact: &[Bounded],
+    mut grid: Grid,
+) -> Vec<(Grid, f64)> {
+    let p = knots.degree();
+    let cuts = breaks_within(knots, exact);
+    let mut u = knots.knots().to_vec();
+    let mut values = exact.to_vec();
+    for &(t, at) in &cuts {
+        while u.iter().filter(|&&x| x == t).count() < p {
+            let k = u.partition_point(|&x| x <= t) - 1;
+            let already = u[..=k].iter().rev().take_while(|&&x| x == t).count();
+            let mut out = Vec::with_capacity(grid.len() + 1);
+            for i in 0..=grid.len() {
+                if i + p <= k {
+                    out.push(grid[i].clone());
+                } else if i + already > k {
+                    out.push(grid[i - 1].clone());
+                } else {
+                    let (lo, hi) = (values[i], values[i + p]);
+                    let width = hi.sub(lo);
+                    let (a, b) = (at.sub(lo).div(width), hi.sub(at).div(width));
+                    out.push(
+                        grid[i]
+                            .iter()
+                            .zip(&grid[i - 1])
+                            .map(|(x, y)| core::array::from_fn(|c| x[c].mul(a).add(y[c].mul(b))))
+                            .collect(),
+                    );
+                }
+            }
+            u.insert(k + 1, t);
+            values.insert(k + 1, at);
+            grid = out;
+        }
+    }
+    cuts.windows(2)
+        .map(|w| {
+            let k = u.partition_point(|&x| x <= w[0].0) - 1;
+            let span = w[1].1.sub(w[0].1);
+            (
+                grid[k - p..=k].to_vec(),
+                (span.v - span.bound()).next_down(),
+            )
+        })
+        .collect()
+}
+
+/// A bound on the speed of a rational Bezier curve whose net is `grid`
+/// over a span at least `span` long, or infinity. Its derivative is
+/// `(A' W - A W') / W²`, and the numerator is `p / span` times a
+/// Bernstein polynomial bounded by its coefficients ([`numerator`]).
+pub(super) fn speed(grid: &Grid, span: f64) -> f64 {
+    let p = grid.len() - 1;
+    let low = grid
+        .iter()
+        .map(|row| (row[0][3].v - row[0][3].bound()).next_down())
+        .fold(f64::INFINITY, f64::min);
+    if !(low > 0.0 && span > 0.0) {
+        return f64::INFINITY;
+    }
+    let along = numerator(grid).map(|c| {
+        standard(&c)
+            .iter()
+            .flatten()
+            .map(|x| (x.v.abs() + x.bound()).next_up())
+            .fold(0.0, f64::max)
+    });
+    #[allow(clippy::cast_precision_loss)]
+    let degree = p as f64;
+    let top = (degree * norm_up(along)).next_up();
+    let fast = ((top / span).next_up() / (low * low).next_down()).next_up();
+    if fast.is_nan() { f64::INFINITY } else { fast }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +817,29 @@ mod tests {
             }
         }
         assert!(moved, "the insertion rounded nowhere");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test code")]
+    fn a_knot_moved_beside_a_short_span_is_bounded_by_the_jump_it_carries() {
+        use ogeom_core::Tolerances;
+        use ogeom_math::{Point, Weighted};
+        let curve = |knot: f64| {
+            let knots = KnotVector::new(vec![0., 0., knot, 0.5 + 2e-12, 1., 1.], 1).unwrap();
+            let poles = [0., 10., 110., 120.].map(|z| {
+                Weighted::new(Point::new(0., 0., z), 1., Tolerances::millimetres()).unwrap()
+            });
+            BSplineCurve::rational(knots, poles.to_vec()).unwrap()
+        };
+        let moved = 0.5 + 7. * UNIT;
+        let (original, snapped) = (curve(moved), curve(0.5));
+        // Both are piecewise linear, so they differ most at a knot: at
+        // `moved` the original is at 10, the snapped curve a fraction
+        // `(moved - 0.5) / (0.5 + 2e-12 - 0.5)` of the way up the jump.
+        let exact = 100. * (moved - 0.5) / ((0.5 + 2e-12) - 0.5);
+        let bound = gap(&original, &snapped);
+        assert!(bound >= exact * (1. - 1e-12), "{bound} < {exact}");
+        assert!(bound <= exact * 1.01, "{bound} is loose against {exact}");
+        assert!(gap(&original, &original) < 1e-12);
     }
 }

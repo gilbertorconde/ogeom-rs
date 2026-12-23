@@ -3044,7 +3044,27 @@ The loft's refusals apply, by name, as does a run-in shorter than ten \
 confusions, one running back against the spine, run-ins leaving under ten \
 confusions of the spine, or a run-in creasing where it crosses a spine \
 vertex at which the curvature jumps. \
-The ruled loft takes two closed wire sections (coaxial \
+`make_sweep_two_rails` skins an open profile between two rails paired by \
+length. `make_sweep_two_rails_solid` carries a closed planar edge or wire \
+in parallel planes by the direct similarity taking the rails' starting \
+chord to each chord at equal fractions of their exact spline parameters. \
+The walls are exact tensor products, capped at both ends. Each rail is \
+one open edge with an exact clamped spline form, the two having equal \
+weights after matching knots and degree to rounding precision. The signed \
+area is bounded on the rational spans. Each wall pole carries a certified \
+bound on its distance from the exact sweep, over the inputs' coordinate \
+rounding, the rounding of reading each curve (trimmed, placed, reversed, \
+rescaled and restated over [0, 1]) and every plane the exact profile poles \
+can lie in. A non-spline edge enters as its computed B-spline form and a \
+placement as its composed transform. Refused by \
+name: a nonplanar profile or unresolved winding, rails starting off its \
+plane, rails too far for the profile's rounded poles to fix that plane or \
+any row's height, chords out of level, a pole bound past confusion, poles \
+past the modelling range, a curve read past confusion of its input or with \
+distinct knots rounding to one, knot matching that moves a rail past confusion, \
+control rows not advancing strictly or not proving positive width and \
+resolved profile chords on every active span, open wall joints and walls \
+not proved one to one. The ruled loft takes two closed wire sections (coaxial \
 parallel circles, or polygons of the same corner count whose ruled walls \
 come out planar) or a section and a point: a cone on a circle's own axis, \
 an exact pyramid over any straight loop. The skinned loft takes N closed \
@@ -3079,6 +3099,7 @@ symbols = [
     "ogeom_offset::make_loft_skinned_closed", "ogeom_offset::make_loft_skinned_aligned",
     "ogeom_offset::make_ruled", "ogeom_offset::make_loft_surface",
     "ogeom_offset::make_sweep_surface", "ogeom_offset::make_sweep_two_rails",
+    "ogeom_offset::make_sweep_two_rails_solid",
     "ogeom_offset::make_loft_solid",
     "ogeom_offset::make_loft_surface_with_ends", "ogeom_offset::make_loft_solid_with_ends",
     "ogeom_offset::LoftEnd", "ogeom_offset::LoftEnds", "ogeom_offset::LoftContact",
@@ -3098,6 +3119,7 @@ tests = [
     "crates/ogeom/tests/facade/guided_loft_mixed_sections.rs",
     "crates/ogeom/tests/facade/guided_loft_rails.rs",
     "crates/ogeom/tests/facade/sweep_ends.rs",
+    "crates/ogeom-offset/tests/offset/two_rails.rs",
     "crates/ogeom-offset/tests/offset/sweep.rs",
 ]
 
