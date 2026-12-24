@@ -162,7 +162,7 @@ pub(super) fn carry(
 
 /// Whether `face` lies on the cylinder of `radius` about the line through
 /// `far` along `along`.
-fn on_band(
+pub(super) fn on_band(
     model: &Model,
     face: &Shape,
     far: Point,

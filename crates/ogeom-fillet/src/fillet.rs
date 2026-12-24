@@ -1623,9 +1623,31 @@ fn rounds_by_engine_unplaced_as_given(
     if let Some(built) = crate::engine::contour_rounds(model, solid, &once, tol)? {
         return Ok(Some(built));
     }
-    // Last, groups of edges whose rounds stand apart, each built as it is
+    // Then groups of edges whose rounds stand apart, each built as it is
     // alone (amendment "rounds standing apart").
-    crate::engine::apart_rounds(model, solid, &once, rounds_by_engine, tol)
+    if let Some(built) = crate::engine::apart_rounds(model, solid, &once, rounds_by_engine, tol)? {
+        return Ok(Some(built));
+    }
+    // Last, the rounds on a copy with the features they do not stand on
+    // taken off (holes, bosses), the features put back by booleans
+    // (amendment "features standing apart").
+    let edges: Vec<Shape> = once.iter().map(|(e, _)| e.clone()).collect();
+    crate::engine::features_aside(
+        model,
+        solid,
+        &edges,
+        &mut |model, copy, images| {
+            let mut traced = Vec::with_capacity(once.len());
+            for (edge, radius) in &once {
+                let Some(image) = images.of(edge) else {
+                    return Ok(None);
+                };
+                traced.push((image, *radius));
+            }
+            rounds_by_engine(model, copy, &traced, tol)
+        },
+        tol,
+    )
 }
 
 /// Whether every edge of `once` lies on a line.

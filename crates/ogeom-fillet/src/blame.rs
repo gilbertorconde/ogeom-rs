@@ -141,7 +141,28 @@ pub(crate) fn rounds_checked(
     let build = |model: &mut Model, set: &[usize]| {
         let picked: Vec<Shape> = set.iter().map(|&i| edges[i].clone()).collect();
         crate::fillet::probing(|| {
-            crate::fillet::rounds_corner(model, solid, &picked, radius, corner, overflow, tol)
+            crate::engine::or_aside(
+                model,
+                solid,
+                &picked,
+                |model| {
+                    crate::fillet::rounds_corner(
+                        model, solid, &picked, radius, corner, overflow, tol,
+                    )
+                },
+                &mut |model, copy, images| {
+                    let Some(on) = picked
+                        .iter()
+                        .map(|e| images.of(e))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return Ok(None);
+                    };
+                    crate::fillet::rounds_corner(model, copy, &on, radius, corner, overflow, tol)
+                        .map(Some)
+                },
+                tol,
+            )
         })
     };
     let removal = refused_in_order(model, solid, edges, error, build);
@@ -198,7 +219,17 @@ pub(crate) fn bevels_checked(
     let edges: Vec<Shape> = specs.iter().map(|(edge, _)| edge.clone()).collect();
     let build = |model: &mut Model, set: &[usize]| {
         let picked: Vec<(Shape, Chamfer)> = set.iter().map(|&i| specs[i].clone()).collect();
-        bevelled(model, &picked)
+        bevels_or_aside(
+            model,
+            solid,
+            &picked,
+            |model, solid, picked| {
+                crate::chamfer_overflow::bevels_overflow(
+                    model, solid, picked, corner, overflow, tol,
+                )
+            },
+            tol,
+        )
     };
     let removal = refused_in_order(model, solid, &edges, error, build);
     if removal.edges.is_empty() {
@@ -304,9 +335,46 @@ pub(crate) fn bevels_partial(
         &edges,
         |model, set| {
             let picked: Vec<(Shape, Chamfer)> = set.iter().map(|&i| specs[i].clone()).collect();
-            crate::chamfer::bevels(model, solid, &picked, tol)
+            bevels_or_aside(
+                model,
+                solid,
+                &picked,
+                |model, solid, picked| crate::chamfer::bevels(model, solid, picked, tol),
+                tol,
+            )
         },
         |_, _| None,
+    )
+}
+
+/// `bevel` of `specs` on `solid`, or, refused, on the copy with the
+/// features none of their edges stands on set aside
+/// ([`crate::engine::or_aside`]), as the request's own build reads it.
+fn bevels_or_aside(
+    model: &mut Model,
+    solid: &Shape,
+    specs: &[(Shape, Chamfer)],
+    bevel: impl Fn(&mut Model, &Shape, &[(Shape, Chamfer)]) -> OgeomResult<Built>,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let edges: Vec<Shape> = specs.iter().map(|(edge, _)| edge.clone()).collect();
+    crate::engine::or_aside(
+        model,
+        solid,
+        &edges,
+        |model| bevel(model, solid, specs),
+        &mut |model, copy, images| {
+            let on = |s: &Shape| images.of(s);
+            let Some(mapped) = specs
+                .iter()
+                .map(|(edge, spec)| Some((on(edge)?, spec.on(on)?)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            bevel(model, copy, &mapped).map(Some)
+        },
+        tol,
     )
 }
 

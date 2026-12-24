@@ -24,7 +24,16 @@ use super::vertex_read::{Corner, OneBall, corner_at};
 ///
 /// Returns a construction error for a nonpositive radius, a nonconvex
 /// corner, or hosts that cannot seat a ball. A curved corner requires
-/// three distinct host surfaces. An unclosed tool or cut is refused.
+/// three distinct host surfaces. An unclosed tool or cut is refused, and
+/// so is a corner whose cell (the block the tool cuts the ball from) may
+/// hold another feature of the solid: a planar face other than the
+/// corner's own with a vertex inside the cell, an edge entering it, or the
+/// cell's section by its plane inside its trim; a curved face neither whose
+/// guaranteed bound nor, for a cylinder, cone, sphere or torus, whose own
+/// surface is proved clear of the cell, since a curved face can reach in
+/// through its interior alone. So is a cut that leaves other
+/// than as many solids and shells as the solid had: a boss standing on a
+/// face the cut takes away would be left loose.
 pub fn round_vertex(
     model: &mut Model,
     solid: &Shape,
@@ -48,7 +57,26 @@ fn round_own(
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     let mut built = match corner_at(model, solid, vertex, radius, tol)? {
-        Corner::OneBall(one) => one_ball(model, solid, &one, radius, tol),
+        Corner::OneBall(one) => {
+            let mut walls: Vec<_> = one.m.iter().map(|m| (*m, one.corner)).collect();
+            walls.extend(one.d.iter().map(|d| (-d.vector(), one.far)));
+            let cell = super::vertex_setbacks::Cell {
+                corner: one.corner,
+                planes: &one.m,
+                walls: &walls,
+                extent: 2.0 * one.far.distance(one.corner) + radius,
+                named: "the ball's corner cell",
+            };
+            // The corner's own bands, stopped short of it, are carried to
+            // the ball: they are the corner's, not another feature.
+            let own = |face: &Shape| {
+                one.d.iter().any(|d| {
+                    super::vertex_carry::on_band(model, face, one.far, d.vector(), radius, tol)
+                })
+            };
+            super::vertex_setbacks::guard_cell_walls(model, solid, vertex, &cell, &own, tol)?;
+            one_ball(model, solid, &one, radius, tol)
+        }
         Corner::Setback(corner, normals) => {
             super::vertex_envelope::round(model, solid, vertex, corner, &normals, radius, tol)
         }
@@ -57,6 +85,29 @@ fn round_own(
         }
     }?;
     super::guards::solid_fits(model, &built.shape, tol)?;
+    // As many solids and shells as before: a cut that takes the face a
+    // feature stands on leaves the feature a solid of its own.
+    let count = |model: &Model, shape: &Shape, kind| {
+        ogeom_topo::explore_unique(model, shape, kind).map(|all| all.len())
+    };
+    for kind in [ShapeType::Solid, ShapeType::Shell] {
+        let (before, after) = (
+            count(model, solid, kind)?,
+            count(model, &built.shape, kind)?,
+        );
+        if before != after {
+            let what = if kind == ShapeType::Solid {
+                "solids"
+            } else {
+                "shells"
+            };
+            ogeom_core::ogeom_bail!(
+                Construction,
+                "the vertex round leaves {after} {what} of the {before} the solid had: \
+                 the corner's cut takes away what another feature stands on"
+            );
+        }
+    }
     let inherited: Vec<Shape> = ogeom_topo::explore_unique(model, solid, ShapeType::Face)?
         .iter()
         .flat_map(|face| built.history.trace(face).to_vec())

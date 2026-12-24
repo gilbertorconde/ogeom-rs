@@ -2807,21 +2807,37 @@ pub(crate) fn fold_toward_rings(
             all.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
             all
         };
-        let mut shifts: Vec<(f64, f64)> = Vec::new();
-        if let Some(p) = periods.u {
-            shifts.extend(
-                turns(at.x, low.x, high.x, p)
-                    .into_iter()
-                    .map(|k| (k * p, 0.0)),
-            );
-        }
-        if let Some(p) = periods.v {
-            shifts.extend(
-                turns(at.y, low.y, high.y, p)
-                    .into_iter()
-                    .map(|k| (0.0, k * p)),
-            );
-        }
+        // Both coordinates at once too: a trim lying a turn over in both
+        // directions (a patch drawn diagonally across both seams) holds
+        // the point only shifted along both.
+        let along = |period: Option<f64>, x: f64, lo: f64, hi: f64| -> Vec<f64> {
+            let mut all = vec![0.0];
+            if let Some(p) = period {
+                all.extend(turns(x, lo, hi, p).into_iter().map(|k| k * p));
+            }
+            all
+        };
+        let (us, vs) = (
+            along(periods.u, at.x, low.x, high.x),
+            along(periods.v, at.y, low.y, high.y),
+        );
+        let mut shifts: Vec<(f64, f64)> = if us.len().saturating_mul(vs.len()) <= 4096 {
+            us.iter()
+                .flat_map(|du| vs.iter().map(move |dv| (*du, *dv)))
+                .filter(|(du, dv)| *du != 0.0 || *dv != 0.0)
+                .collect()
+        } else {
+            us.iter()
+                .map(|du| (*du, 0.0))
+                .chain(vs.iter().map(|dv| (0.0, *dv)))
+                .filter(|(du, dv)| *du != 0.0 || *dv != 0.0)
+                .collect()
+        };
+        let turns_of = |(du, dv): (f64, f64)| {
+            let k = |d: f64, period: Option<f64>| period.map_or(0.0, |p| (d / p).abs());
+            k(du, periods.u) + k(dv, periods.v)
+        };
+        shifts.sort_by(|a, b| turns_of(*a).total_cmp(&turns_of(*b)));
         if let Some(inside) = shifts
             .into_iter()
             .map(|(du, dv)| Point2::new(at.x + du, at.y + dv))
@@ -3304,6 +3320,46 @@ mod tests {
         let off = Point2::new(named.x + 0.5 * TAU, named.y);
         let kept = fold_toward_rings(&drum, &rings, off);
         assert!(!inside_boundary(&rings, kept));
+    }
+
+    /// A thin strip on a torus's chart rising 1.5 along `v` for each unit
+    /// along `u`, a turn and one more long in `u`, so over 2 turns in `v`:
+    /// no two of its points are one point of the torus (that would take a
+    /// shift of two turns in `u`). A point near its top end, named two
+    /// periods lower (a turn less in both directions), lies inside the
+    /// strip's extent but off the strip, and so does every copy of it a
+    /// whole number of turns over in one direction alone: only the copy a
+    /// turn over in both lies on the strip.
+    #[test]
+    fn a_point_a_turn_over_in_both_directions_folds_onto_its_strip() {
+        use core::f64::consts::TAU;
+        use ogeom_geom::{SurfaceGeometry, TorusSurface};
+        use ogeom_math::{Frame, Torus};
+        let t = Tolerances::millimetres();
+        let torus: SurfaceGeometry =
+            TorusSurface::new(Torus::new(Frame::WORLD, 10.0, 3.0, t).unwrap()).into();
+        let (a, c, slope, half) = (0.4, 0.2, 1.5, 0.1);
+        let length = TAU + 1.0;
+        let v = |u: f64| slope * u + c;
+        let rings = vec![vec![
+            Point2::new(a, v(a) - half),
+            Point2::new(a + length, v(a + length) - half),
+            Point2::new(a + length, v(a + length) + half),
+            Point2::new(a, v(a) + half),
+        ]];
+        let on = a + length - 0.3;
+        let here = Point2::new(on, v(on));
+        assert!(inside_boundary(&rings, here));
+        let named = Point2::new(here.x - TAU, here.y - TAU);
+        for (du, dv) in [(0.0, 0.0), (TAU, 0.0), (0.0, TAU), (2.0 * TAU, 0.0)] {
+            let q = Point2::new(named.x + du, named.y + dv);
+            assert!(!inside_boundary(&rings, q), "{q:?}");
+        }
+        let folded = fold_toward_rings(&torus, &rings, named);
+        assert!(
+            (folded.x - here.x).abs() < 1e-9 && (folded.y - here.y).abs() < 1e-9,
+            "{folded:?} against {here:?}"
+        );
     }
     use crate::make_box;
     use ogeom_math::Frame;

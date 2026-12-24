@@ -79,19 +79,35 @@ pub fn round_vertex_setback_sharp(
 ) -> OgeomResult<Built> {
     let mut own: Vec<Shape> = vec![vertex.clone(), sharp.clone()];
     own.extend(setbacks.per_edge.iter().map(|(e, _)| e.clone()));
-    ogeom_algo::on_own_nodes(model, solid, &own, |model, solid, parts| {
-        let named: Vec<(Shape, f64)> = parts[2..]
-            .iter()
-            .zip(&setbacks.per_edge)
-            .map(|(e, (_, s))| (e.clone(), *s))
-            .collect();
-        let own = Setbacks {
-            per_edge: named,
-            default: setbacks.default,
-            continuity: setbacks.continuity,
-        };
-        sharp_own(model, solid, &parts[0], &parts[1], radius, &own, tol)
-    })
+    crate::setback::corner_or_aside(
+        model,
+        solid,
+        vertex,
+        setbacks,
+        |model| {
+            ogeom_algo::on_own_nodes(model, solid, &own, |model, solid, parts| {
+                let named: Vec<(Shape, f64)> = parts[2..]
+                    .iter()
+                    .zip(&setbacks.per_edge)
+                    .map(|(e, (_, s))| (e.clone(), *s))
+                    .collect();
+                let own = Setbacks {
+                    per_edge: named,
+                    default: setbacks.default,
+                    continuity: setbacks.continuity,
+                };
+                sharp_own(model, solid, &parts[0], &parts[1], radius, &own, tol)
+            })
+        },
+        |model, copy, images, setbacks| {
+            let (Some(vertex), Some(sharp)) = (images.of(vertex), images.of(sharp)) else {
+                return Ok(None);
+            };
+            round_vertex_setback_sharp(model, copy, &vertex, &sharp, radius, setbacks, tol)
+                .map(Some)
+        },
+        tol,
+    )
 }
 
 /// [`round_vertex_setback_sharp`] on a shape every node below which is its

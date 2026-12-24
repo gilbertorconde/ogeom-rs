@@ -57,6 +57,7 @@ pub mod text;
 pub mod thickness;
 pub mod tight;
 pub mod traced;
+mod trim_winding;
 mod upgrade;
 pub mod volume_difference;
 mod winding;

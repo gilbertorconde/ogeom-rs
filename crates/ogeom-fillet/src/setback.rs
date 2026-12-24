@@ -78,19 +78,81 @@ pub fn round_vertex_setback(
     }
     let mut own: Vec<Shape> = vec![vertex.clone()];
     own.extend(setbacks.per_edge.iter().map(|(e, _)| e.clone()));
-    ogeom_algo::on_own_nodes(model, solid, &own, |model, solid, parts| {
-        let named: Vec<(Shape, f64)> = parts[1..]
-            .iter()
-            .zip(&setbacks.per_edge)
-            .map(|(e, (_, s))| (e.clone(), *s))
-            .collect();
-        let own = Setbacks {
-            per_edge: named,
-            default: setbacks.default,
-            continuity: setbacks.continuity,
-        };
-        setback_own(model, solid, &parts[0], radius, &own, tol)
-    })
+    corner_or_aside(
+        model,
+        solid,
+        vertex,
+        setbacks,
+        |model| {
+            ogeom_algo::on_own_nodes(model, solid, &own, |model, solid, parts| {
+                let named: Vec<(Shape, f64)> = parts[1..]
+                    .iter()
+                    .zip(&setbacks.per_edge)
+                    .map(|(e, (_, s))| (e.clone(), *s))
+                    .collect();
+                let own = Setbacks {
+                    per_edge: named,
+                    default: setbacks.default,
+                    continuity: setbacks.continuity,
+                };
+                setback_own(model, solid, &parts[0], radius, &own, tol)
+            })
+        },
+        |model, copy, images, setbacks| {
+            let Some(vertex) = images.of(vertex) else {
+                return Ok(None);
+            };
+            round_vertex_setback(model, copy, &vertex, radius, setbacks, tol).map(Some)
+        },
+        tol,
+    )
+}
+
+/// `plain`, the corner at `vertex` built on `solid`, or, refused, the
+/// corner built as a request's build reads a refused one: on a copy of the
+/// solid with the features none of the corner's edges stands on set aside
+/// ([`crate::engine::or_aside`]), `again` building it there on the images
+/// of the request's shapes and with `setbacks` on the images of their
+/// edges.
+///
+/// # Errors
+///
+/// `plain`'s refusal where the set-aside does not build either;
+/// [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) where the
+/// work is cancelled.
+pub(crate) fn corner_or_aside(
+    model: &mut Model,
+    solid: &Shape,
+    vertex: &Shape,
+    setbacks: &Setbacks,
+    plain: impl FnOnce(&mut Model) -> OgeomResult<Built>,
+    again: impl Fn(&mut Model, &Shape, &crate::engine::Images, &Setbacks) -> OgeomResult<Option<Built>>,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let edges = ogeom_topo::ancestors_of(model, solid, vertex, ShapeType::Edge)?;
+    crate::engine::or_aside(
+        model,
+        solid,
+        &edges,
+        plain,
+        &mut |model, copy, images| {
+            let Some(per_edge) = setbacks
+                .per_edge
+                .iter()
+                .map(|(e, d)| Some((images.of(e)?, *d)))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            let on = Setbacks {
+                per_edge,
+                default: setbacks.default,
+                continuity: setbacks.continuity,
+            };
+            again(model, copy, images, &on)
+        },
+        tol,
+    )
 }
 
 /// The point a vertex stands at.

@@ -170,6 +170,25 @@ pub(super) fn round(
         .iter()
         .map(|e| centre + *e * (reach / e.dot(axis)))
         .collect();
+    // The cone's cell: inside each plane through the centre and two
+    // touch points, short of the plane through its tips.
+    let mut walls: Vec<(Vector, Point)> = normals.iter().map(|n| (*n, centre)).collect();
+    walls.push((-axis, centre + axis * reach));
+    let cell = super::vertex_setbacks::Cell {
+        corner,
+        planes: &[],
+        walls: &walls,
+        extent: 2.0 * tips.iter().map(|t| t.distance(centre)).fold(0.0, f64::max) + radius,
+        named: "the ball's corner cell",
+    };
+    // The hosts are the corner's own faces, whether or not an earlier
+    // band has taken the vertex from them.
+    let host = |face: &Shape| {
+        hosts
+            .iter()
+            .any(|h| h.faces.iter().any(|f| f.is_same(face)))
+    };
+    super::vertex_setbacks::guard_cell_walls(model, solid, vertex, &cell, &host, tol)?;
     let tool = super::vertex_tools::cone(model, centre, radius, &rays, &tips, tol)?;
     let mut built = ogeom_bool::cut(model, solid, &tool, tol)?;
     built.history.modify(vertex, built.shape.clone());
