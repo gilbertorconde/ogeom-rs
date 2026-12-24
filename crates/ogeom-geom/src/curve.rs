@@ -134,6 +134,13 @@ pub struct BSplineCurve {
     periodic: bool,
 }
 
+/// One side of a periodic spline's seam: its derivatives there and the most
+/// the sums that read each may have rounded it by.
+struct SeamJet {
+    value: Vec<Vector>,
+    rounding: Vec<f64>,
+}
+
 /// Another curve restricted to a sub-interval of its domain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrimmedCurve {
@@ -1005,14 +1012,43 @@ impl BSplineCurve {
         Ok(built)
     }
 
-    /// The exact periodic representation, as a reader restores it: wrapped
-    /// knots and control, with the wrap verified rather than assumed.
+    /// The exact periodic representation, as a reader restores it: a knot
+    /// vector and control points evaluated over the domain, its parameter
+    /// wrapped there, with the seam verified rather than assumed.
+    ///
+    /// A curve that repeats a period at its seam is taken as it stands,
+    /// first: its trailing `p` controls repeat its leading ones, each point
+    /// within the confusion and each weight within 1e-12, and the knot
+    /// differences `t[j + 1] - t[j]` for `j` from 1 to `2p - 2` repeat `n`
+    /// on, `n` the number of controls less `p`, within `12 eps max |t|` (12
+    /// to 24 units in the last place of the largest knot: four knots each
+    /// within two of a period's, and the subtractions' own rounding). Those
+    /// are all the controls and knot differences the last span and the
+    /// first read, so the last span is, to the confusion in its controls
+    /// and its knots' rounding, the span past the domain's end of the curve
+    /// that runs on through the same controls and knots forever: as smooth
+    /// at the seam as the seam knot's multiplicity leaves it. The controls'
+    /// test is the one this function made before it judged seams by their
+    /// jets, so every curve it took whose knots repeat a period is taken
+    /// still. One whose controls repeat while its knots do not repeat a
+    /// period is judged as any other, and refused where its knots tear it.
+    ///
+    /// Any other curve is held to its jets at the two ends of its domain,
+    /// in every order its seam knot keeps, as `BSplineCurve::seam_jumps`
+    /// measures them, since a knot inserted near the seam stops the knots
+    /// and controls repeating and leaves the curve whole. It is taken only
+    /// where, in every order, the jump with the rounding of the check's own
+    /// sums, carried over the curve's extent, is at most the confusion: the
+    /// curve as stated closes to the confusion. One that does not is
+    /// refused, also where rounding a smooth ring's controls or knots is
+    /// what tore it.
     ///
     /// # Errors
     ///
-    /// As [`BSplineCurve::rational`], and additionally if the trailing
-    /// `degree` controls do not repeat the leading ones. An unwrapped ring
-    /// evaluated periodically would tear at the seam.
+    /// As [`BSplineCurve::rational`];
+    /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
+    /// naming the order if a curve that does not repeat a period tears at
+    /// its seam past the confusion.
     pub fn periodic_from_parts(
         knots: KnotVector,
         control: Vec<Weighted<Point>>,
@@ -1026,21 +1062,191 @@ impl BSplineCurve {
                 control.len()
             );
         }
-        let n = control.len() - degree;
-        for i in 0..degree {
-            let (a, b) = (control[i], control[n + i]);
-            if !a.point().is_equal(b.point(), tol) || (a.weight - b.weight).abs() > 1e-12 {
-                ogeom_bail!(
-                    Construction,
-                    "a periodic curve's trailing controls must repeat its \
-                     leading ones; control {} does not",
-                    n + i
-                );
+        let repeats = Self::repeats_a_period(&knots, &control, tol);
+        let mut built = Self::rational(knots, control)?;
+        if !repeats {
+            for (k, jump) in built.seam_jumps()?.into_iter().enumerate() {
+                if jump.is_nan() || jump > tol.confusion() {
+                    let what = match k {
+                        0 => "in position".to_owned(),
+                        1 => "in tangent".to_owned(),
+                        k => format!("in derivative {k}"),
+                    };
+                    ogeom_bail!(
+                        Construction,
+                        "a periodic B-spline tears at its seam: its two ends part {what} by \
+                         up to {jump:.3e}, carried over the curve's extent, past the \
+                         confusion {:.3e}",
+                        tol.confusion()
+                    );
+                }
             }
         }
-        let mut built = Self::rational(knots, control)?;
         built.periodic = true;
         Ok(built)
+    }
+
+    /// Whether the trailing `p` controls repeat the leading ones and the
+    /// knot differences the first and last spans read repeat a period on,
+    /// as [`BSplineCurve::periodic_from_parts`] states it.
+    fn repeats_a_period(knots: &KnotVector, control: &[Weighted<Point>], tol: Tolerances) -> bool {
+        let p = knots.degree();
+        let t = knots.knots();
+        if t.len() != control.len() + p + 1 {
+            return false;
+        }
+        let n = control.len() - p;
+        let controls = (0..p).all(|i| {
+            let (a, b) = (control[i], control[n + i]);
+            a.point().is_equal(b.point(), tol) && (a.weight - b.weight).abs() <= 1e-12
+        });
+        let largest = t[0].abs().max(t[t.len() - 1].abs());
+        // Each of the four knots within two roundings of a period's, as a
+        // start plus a multiple of a step makes, and the subtractions' own.
+        let slack = 12.0 * f64::EPSILON * largest;
+        let spans = (1..(2 * p).saturating_sub(1))
+            .all(|j| ((t[j + 1] - t[j]) - (t[n + j + 1] - t[n + j])).abs() <= slack);
+        controls && spans
+    }
+
+    /// The most this curve's two ends part by at its seam, in model units,
+    /// in each order `k = 0 ..= p - m` its seam knot keeps (`m` the
+    /// multiplicity of the domain's ends):
+    ///
+    /// ```text
+    /// (|C^(k)(a+) - C^(k)(b-)| + e_k) r^k / k!
+    /// ```
+    ///
+    /// with the `k`th derivatives taken from the curve's own controls at
+    /// the domain's start from the right and at its end from the left. `r`
+    /// is `L / v`: `L` the diagonal of the controls' bounding box, which
+    /// holds the curve, and `v` the larger of the two ends' speeds, so that
+    /// `L / v` is the parameter length over which the curve at that speed
+    /// crosses its own extent. A jump in order `k` carried that far moves
+    /// the curve by the term. Two tangents of speeds at most `v` that meet
+    /// at an angle `t` differ by at least `v sin t` (the faster one's
+    /// distance from the other's line), so a kink counts at least
+    /// `L sin t`, whatever the spans and weights beside the seam. Where the
+    /// curve stops at its seam, `r` is unbounded, and so is any jump or
+    /// rounding above the position.
+    ///
+    /// `e_k` bounds the rounding of the two jets' own sums, as
+    /// `BSplineCurve::seam_jet` states it.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Numeric`](ogeom_core::OgeomError::Numeric) if a weight
+    /// at the seam vanishes.
+    fn seam_jumps(&self) -> OgeomResult<Vec<f64>> {
+        let p = self.degree();
+        let orders = p - self.seam_multiplicity().min(p);
+        let (start, end) = (self.seam_jet(false, orders)?, self.seam_jet(true, orders)?);
+        let (low, high) = self.control.iter().map(|q| q.point()).fold(
+            (
+                Point::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            ),
+            |(lo, hi), q| {
+                (
+                    Point::new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z)),
+                    Point::new(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z)),
+                )
+            },
+        );
+        let extent = (high - low).magnitude();
+        let speed = if orders > 0 {
+            start.value[1].magnitude().max(end.value[1].magnitude())
+        } else {
+            0.0
+        };
+        let reach = if extent == 0.0 { 0.0 } else { extent / speed };
+        let mut weight = 1.0;
+        Ok((0..=orders)
+            .map(|k| {
+                if k > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        weight *= reach / k as f64;
+                    }
+                }
+                let jump = (start.value[k] - end.value[k]).magnitude()
+                    + start.rounding[k]
+                    + end.rounding[k];
+                // Nothing to carry stays nothing, however far the reach.
+                if jump == 0.0 { 0.0 } else { jump * weight }
+            })
+            .collect())
+    }
+
+    /// The derivatives through `orders` at the domain's start, from the
+    /// right, or at its end, from the left, each with the most its sums may
+    /// have rounded it by.
+    ///
+    /// A jet's `k`th derivative of the weighted points `A` and of the
+    /// weights `w` sums the controls that reach the seam against the basis'
+    /// derivatives `N_i^(k)` there. With the points about the first control
+    /// `O`, the sums round by at most `c eps sum |N_i^(k)| w_i 2 |P_i - O|`
+    /// and `c eps sum |N_i^(k)| w_i`, `c = 4 (p + 1)`. The quotient rule
+    /// `C^(k) = (A^(k) - sum C(k, i) w^(i) C^(k - i)) / w` carries those
+    /// errors term by term, each product's error either factor's error
+    /// times the other's size.
+    fn seam_jet(&self, at_end: bool, orders: usize) -> OgeomResult<SeamJet> {
+        let (a, b) = self.knots.domain();
+        let at = if at_end { b } else { a };
+        let p = self.degree();
+        let span = self.knots.span_unchecked(at);
+        let rows = self.knots.basis_derivatives(span, at, orders);
+        let reach = &self.control[span - p..=span];
+        #[allow(clippy::cast_precision_loss)]
+        let unit = 4.0 * (p + 1) as f64 * f64::EPSILON;
+        // Taken about the first control, which both ends share, so that
+        // the sums round by the curve's size, not its distance from the
+        // origin.
+        let origin = self.control[0].point();
+        let mut points: Vec<(Vector, f64)> = Vec::with_capacity(orders + 1);
+        let mut weights: Vec<(f64, f64)> = Vec::with_capacity(orders + 1);
+        for row in rows.iter().take(orders + 1) {
+            let (mut sum, mut size, mut w, mut heft) = (Vector::ZERO, 0.0, 0.0, 0.0);
+            for (n, q) in row.iter().zip(reach) {
+                let offset = q.point() - origin;
+                sum += offset * (q.weight * n);
+                size += (n * q.weight).abs() * 2.0 * offset.magnitude();
+                w += q.weight * n;
+                heft += (n * q.weight).abs();
+            }
+            points.push((sum, unit * size));
+            weights.push((w, unit * heft));
+        }
+        let w0 = weights[0].0;
+        if w0.abs() <= f64::MIN_POSITIVE || !w0.is_finite() {
+            ogeom_bail!(Numeric, "rational evaluation produced a vanishing weight");
+        }
+        let mut value: Vec<Vector> = Vec::with_capacity(orders + 1);
+        let mut rounding: Vec<f64> = Vec::with_capacity(orders + 1);
+        for k in 0..=orders {
+            let (mut v, mut e) = points[k];
+            for i in 1..=k {
+                #[allow(clippy::cast_precision_loss)]
+                let binomial = bspline::binomial_coefficient(k, i) as f64;
+                v -= value[k - i] * (binomial * weights[i].0);
+                e += binomial
+                    * (weights[i].1 * value[k - i].magnitude()
+                        + weights[i].0.abs() * rounding[k - i]);
+            }
+            let v = v / w0;
+            rounding.push((e + weights[0].1 * v.magnitude()) / w0.abs());
+            value.push(v);
+        }
+        Ok(SeamJet { value, rounding })
+    }
+
+    /// The multiplicity of the seam's knot: the greater of the domain's two
+    /// ends', which a periodic knot vector holds equal.
+    fn seam_multiplicity(&self) -> usize {
+        let (a, b) = self.knots.domain();
+        self.knots
+            .multiplicity_of(a)
+            .max(self.knots.multiplicity_of(b))
     }
 
     /// The knot vector.
@@ -1067,7 +1273,13 @@ impl BSplineCurve {
         self.knots.degree()
     }
 
-    /// Insert a knot without moving the curve.
+    /// Insert a knot without moving the curve over its domain.
+    ///
+    /// A periodic curve comes back as its one period over the domain, no
+    /// longer periodic: the knot has no image a period on, so the wrapped
+    /// form would not repeat. `u` is taken as given, never wrapped: it must
+    /// lie in the domain, give or take the parametric confusion, on a
+    /// periodic curve as on any other.
     ///
     /// # Errors
     ///
@@ -1078,11 +1290,14 @@ impl BSplineCurve {
             knots,
             control,
             rational: self.rational,
-            periodic: self.periodic,
+            periodic: false,
         })
     }
 
-    /// Raise the degree without moving the curve.
+    /// Raise the degree without moving the curve over its domain.
+    ///
+    /// A periodic curve comes back as its one period over the domain, both
+    /// ends clamped, no longer periodic.
     ///
     /// # Errors
     ///
@@ -1093,7 +1308,7 @@ impl BSplineCurve {
             knots,
             control,
             rational: self.rational,
-            periodic: self.periodic,
+            periodic: false,
         })
     }
 
@@ -1310,39 +1525,233 @@ impl BSplineCurve {
     }
 
     /// The piece of this curve over `range`, exactly and keeping its
-    /// parameters: the piece at `t` is this curve at `t`.
+    /// parameters: the piece at `t` is this curve at `t`, in position and
+    /// in every derivative, up to the rounding of the knot insertions that
+    /// cut it. Both its ends are clamped, the end knots at multiplicity
+    /// `degree + 1`, so its first and last control points are its ends and
+    /// a one-span piece is a Bézier segment. It is never periodic.
+    ///
+    /// Of a curve that is not periodic, the domain is `range` itself, or the
+    /// curve's own end where `range` overruns it by no more than evaluation
+    /// takes as on it: the parametric confusion, or four units in the last
+    /// place of the domain's ends where that is more. Of a periodic one,
+    /// the domain is `range` itself, any number of periods off the curve's
+    /// domain: a range that runs past the seam is cut either side of it and
+    /// joined there, the join a knot of multiplicity `degree`, and it may
+    /// run up to the parametric confusion past one period. A tear at the
+    /// seam that the curve was built with, at most what
+    /// [`BSplineCurve::periodic_from_parts`] lets through, moves the piece
+    /// by no more than the tear.
+    ///
+    /// An end that stands short of a knot by no more than `16 eps |knot|`
+    /// (16 to 32 units in the last place of the knot) would open a span as narrow as the gap,
+    /// whose derivatives round by the control points' rounding over the
+    /// gap's width to the order's power. Where the knot's multiplicity is
+    /// at most `p - 2`, so the curve's tangent and curvature run on through
+    /// it, the next span's own polynomial is continued over the gap
+    /// instead, the knot dropped, provided that moves the piece over the
+    /// gap by no more than half the confusion. Within the gap the piece's
+    /// derivatives of order `k` then differ from the curve's by the jumps
+    /// at the knot of orders `p - m + 1` and up, times the gap to the power
+    /// of their difference to `k`. Otherwise, and wherever the gap is wider,
+    /// the narrow span is kept: the piece is the curve's to rounding there
+    /// too. On a periodic curve, whose piece is moved by whole periods, a
+    /// narrow span that the move would round away is cut at its knot,
+    /// moving the end by no more than `16 eps` times the range's magnitude
+    /// (16 to 32 units in its last place).
     ///
     /// # Errors
     ///
     /// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if `range` is
-    /// empty or leaves the domain.
+    /// empty, not finite, or leaves the domain of a curve that is not
+    /// periodic, or covers more than one period of one that is.
     pub fn segment(&self, range: (f64, f64), tol: Tolerances) -> OgeomResult<Self> {
+        self.segment_as(range, true, tol)
+    }
+
+    /// [`BSplineCurve::segment`], continuing the span past a gap just short
+    /// of a knot only where `continue_gaps` allows. Without, the piece's
+    /// knots depend on the knot vector and the range alone, so curves that
+    /// share a knot vector are cut alike.
+    pub(crate) fn segment_as(
+        &self,
+        range: (f64, f64),
+        continue_gaps: bool,
+        tol: Tolerances,
+    ) -> OgeomResult<Self> {
         let (a, b) = self.knots.domain();
+        let (lo, hi) = range;
         let eps = tol.parametric();
-        if range.1 <= range.0 + eps || range.0 < a - eps || range.1 > b + eps {
-            ogeom_bail!(
-                Domain,
-                "[{}, {}] is no piece of [{a}, {b}]",
-                range.0,
-                range.1
-            );
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo + eps {
+            ogeom_bail!(Domain, "[{lo}, {hi}] is no piece of [{a}, {b}]");
         }
-        let mut piece = Self {
-            knots: self.knots.clone(),
-            control: self.control.clone(),
+        let piece = |knots: KnotVector, control: Vec<Weighted<Point>>| Self {
+            knots,
+            control,
             rational: self.rational,
             periodic: false,
         };
-        if range.0 > a + eps {
-            piece = piece.split_at(range.0, tol)?.1;
+        if !self.periodic {
+            let slack = crate::traits::domain_slack(a, b, tol);
+            if lo < a - slack || hi > b + slack {
+                ogeom_bail!(Domain, "[{lo}, {hi}] is no piece of [{a}, {b}]");
+            }
+            let (knots, control) = self.cut((lo.max(a), hi.min(b)), 0.0, continue_gaps, tol)?;
+            return Ok(piece(knots, control));
         }
-        if range.1 < b - eps {
-            piece = piece.split_at(range.1, tol)?.0;
+        let period = b - a;
+        if hi - lo > period + eps {
+            ogeom_bail!(
+                Domain,
+                "[{lo}, {hi}] covers more than one period of [{a}, {b}]"
+            );
+        }
+        // The whole periods that bring the range's start into the domain,
+        // and what rounding leaves of a start on the seam: a start within
+        // rounding of the domain's end is its start a period on.
+        let round = 16.0 * f64::EPSILON * lo.abs().max(hi.abs()).max(a.abs()).max(b.abs());
+        let mut turns = ((lo - a) / period).floor();
+        let mut from = lo - turns * period;
+        if from >= b - round {
+            turns += 1.0;
+            from = lo - turns * period;
+        }
+        let from = from.max(a);
+        let shift = turns * period;
+        let to = hi - shift;
+        let tail = to - period;
+        // Cut where the range asks, save that no knot the piece keeps may
+        // stand within rounding of its ends once moved by whole periods.
+        let (mut knots, control) = if to <= b + round || tail <= a + round {
+            self.cut((from, to.min(b)), round, continue_gaps, tol)?
+        } else {
+            let before = self.cut((from, b), round, continue_gaps, tol)?;
+            let after = self.cut((a, tail), round, continue_gaps, tol)?;
+            bspline::join(&before, &after)?
+        };
+        // The piece's knots at the range's own parameters, its ends exactly
+        // the range's, every other knot held between them.
+        if shift != 0.0 || knots.domain() != (lo, hi) {
+            let p = knots.degree();
+            let flat = knots.knots();
+            let last = flat.len() - 1;
+            let moved: Vec<f64> = flat
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    if i <= p {
+                        lo
+                    } else if i + p >= last {
+                        hi
+                    } else {
+                        (k + shift).clamp(lo, hi)
+                    }
+                })
+                .collect();
+            knots = KnotVector::new(moved, p)?;
+        }
+        Ok(piece(knots, control))
+    }
+
+    /// The piece over `range`, a part of the domain, cut there exactly, save
+    /// for an end just short of a knot, as [`BSplineCurve::without_sliver`]
+    /// settles it.
+    fn cut(
+        &self,
+        range: (f64, f64),
+        floor: f64,
+        continue_gaps: bool,
+        tol: Tolerances,
+    ) -> OgeomResult<bspline::Spline<Weighted<Point>>> {
+        let p = self.degree();
+        let mut piece = bspline::restrict(&self.knots, &self.control, range, tol)?;
+        // The control points the piece reads, whose size bounds the curve
+        // over it.
+        let first = self.knots.span_unchecked(range.0);
+        let last = self.knots.span_unchecked(range.1);
+        let read = &self.control[first - p..=last];
+        for at_end in [false, true] {
+            piece = Self::without_sliver(piece, at_end, floor, continue_gaps, read, tol)?;
         }
         Ok(piece)
     }
 
+    /// `piece` with the span at one end replaced where it is no wider than
+    /// `16 eps` times the knot that bounds it (16 to 32 units in its last
+    /// place), or than `floor`. It is replaced by the span beyond continued over it where
+    /// `continue_gaps` allows, the knot has multiplicity at most `p - 2`
+    /// (so the curve's tangent and curvature run on through it), and the
+    /// continuation departs from the piece by at most half the confusion.
+    /// Failing that it is dropped, the piece cut at its knot, if it is no
+    /// wider than `floor`, and kept otherwise.
+    ///
+    /// The departure is bounded over the whole gap, not sampled: both
+    /// polynomials cut to the gap as Bézier pieces, the weighted points `A`
+    /// and weights `w` of one differ from the other's by at most the
+    /// largest difference of their control points, and the curve moves by
+    /// `(|dA| + |C| |dw|) / (w - |dw|)`, with `|C|` at most the largest
+    /// of the curve's control points `read` and `w` at least their least
+    /// weight.
+    fn without_sliver(
+        piece: bspline::Spline<Weighted<Point>>,
+        at_end: bool,
+        floor: f64,
+        continue_gaps: bool,
+        read: &[Weighted<Point>],
+        tol: Tolerances,
+    ) -> OgeomResult<bspline::Spline<Weighted<Point>>> {
+        let (knots, control) = &piece;
+        let p = knots.degree();
+        let flat = knots.knots();
+        let (lo, hi) = knots.domain();
+        let (end, knot) = if at_end {
+            (hi, flat[flat.len() - p - 2])
+        } else {
+            (lo, flat[p + 1])
+        };
+        if knot <= lo || knot >= hi {
+            return Ok(piece);
+        }
+        let gap = (knot - end).abs();
+        if gap > (16.0 * f64::EPSILON * knot.abs()).max(floor) {
+            return Ok(piece);
+        }
+        let (rest, sliver) = if at_end {
+            ((lo, knot), (knot, hi))
+        } else {
+            ((knot, hi), (lo, knot))
+        };
+        let rest = bspline::restrict(knots, control, rest, tol)?;
+        if continue_gaps && knots.multiplicity_of(knot) + 2 <= p {
+            let size = read
+                .iter()
+                .map(|q| q.point().to_vector().magnitude())
+                .fold(0.0, f64::max);
+            let lightest = read.iter().map(|q| q.weight).fold(f64::INFINITY, f64::min);
+            let continued = bspline::extend_end_span(&rest.0, &rest.1, at_end, end)?;
+            let (_, was) = bspline::restrict(knots, control, sliver, tol)?;
+            let (_, now) = bspline::restrict(&continued.0, &continued.1, sliver, tol)?;
+            let (mut moved, mut reweighed) = (0.0_f64, 0.0_f64);
+            for (x, y) in was.iter().zip(&now) {
+                moved = moved.max((x.scaled - y.scaled).magnitude());
+                reweighed = reweighed.max((x.weight - y.weight).abs());
+            }
+            if lightest > reweighed
+                && (moved + size * reweighed) / (lightest - reweighed) <= 0.5 * tol.confusion()
+            {
+                return Ok(continued);
+            }
+        }
+        Ok(if gap <= floor { rest } else { piece })
+    }
+
     /// Split into two curves meeting at `u`.
+    ///
+    /// Each half keeps the knots and controls it reads, so a half that
+    /// reaches an end of an unclamped knot vector keeps that end
+    /// unclamped. A periodic curve is split within its domain into two
+    /// halves, neither of them periodic; `u` is taken as given, never
+    /// wrapped, and must lie inside the domain.
     ///
     /// # Errors
     ///
@@ -1354,13 +1763,13 @@ impl BSplineCurve {
                 knots: lk,
                 control: lc,
                 rational: self.rational,
-                periodic: self.periodic,
+                periodic: false,
             },
             Self {
                 knots: rk,
                 control: rc,
                 rational: self.rational,
-                periodic: self.periodic,
+                periodic: false,
             },
         ))
     }
@@ -1715,15 +2124,20 @@ impl Curve3d for BSplineCurve {
     /// [`Continuity`] names short of `CInfinity`. Reporting `CInfinity` for a
     /// merely-`C3` curve would be a claim that is false, and the distinction
     /// above `C2` is not one any algorithm here asks about.
+    ///
+    /// A periodic curve's seam is one more interior knot, at the
+    /// multiplicity of the domain's ends.
     fn continuity(&self) -> Continuity {
         let degree = self.knots.degree();
         let (a, b) = self.knots.domain();
+        let seam = self.periodic.then(|| self.seam_multiplicity());
         let worst = self
             .knots
             .distinct()
             .into_iter()
             .filter(|(v, _)| *v > a && *v < b)
             .map(|(_, m)| m)
+            .chain(seam)
             .max();
         match worst {
             None => Continuity::CInfinity,

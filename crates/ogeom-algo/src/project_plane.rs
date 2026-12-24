@@ -220,7 +220,7 @@ fn project_curve(
             ))
         }
         Curve::BSpline(spline) => {
-            let piece = clamped(&restricted(spline, range, tol)?, tol)?;
+            let piece = spline.segment(range, tol)?;
             Ok(ProjectedCurve::BSpline {
                 curve: projected_spline(&piece, onto, tol)?,
                 fit_error: None,
@@ -487,83 +487,6 @@ fn segment(centre: Point2, major: Vector2, range: (f64, f64)) -> ProjectedCurve 
         start: centre + major * least,
         end: centre + major * most,
     }
-}
-
-/// The part of a spline an edge covers, split out where the edge covers
-/// less than the whole.
-fn restricted(
-    spline: &BSplineCurve,
-    range: (f64, f64),
-    tol: Tolerances,
-) -> OgeomResult<BSplineCurve> {
-    let (lo, hi) = spline.domain();
-    let reach = tol.parametric();
-    let mut piece = spline.clone();
-    if range.0 > lo + reach {
-        piece = piece.split_at(range.0, tol)?.1;
-    }
-    if range.1 < hi - reach {
-        piece = piece.split_at(range.1, tol)?.0;
-    }
-    Ok(piece)
-}
-
-/// A spline clamped at both ends of its domain, the curve unchanged; a
-/// clamped spline as it is.
-fn clamped(spline: &BSplineCurve, tol: Tolerances) -> OgeomResult<BSplineCurve> {
-    let knots = spline.knots();
-    if knots.is_clamped() {
-        return Ok(spline.clone());
-    }
-    let control: Vec<Weighted<Point>> = spline.control_points().to_vec();
-    let (knots, control) = clamped_start(knots, &control, tol)?;
-    // The end clamped as the start of the spline run backwards.
-    let (knots, control) = reversed(&knots, &control)?;
-    let (knots, control) = clamped_start(&knots, &control, tol)?;
-    let (knots, control) = reversed(&knots, &control)?;
-    if spline.is_rational() {
-        BSplineCurve::rational(knots, control)
-    } else {
-        BSplineCurve::new(knots, control.iter().map(|c| c.scaled).collect(), tol)
-    }
-}
-
-/// The domain's first knot taken to the degree's multiplicity by knot
-/// insertion, and the knots before its first copy dropped with the control
-/// points they alone held.
-fn clamped_start(
-    knots: &KnotVector,
-    control: &[Weighted<Point>],
-    tol: Tolerances,
-) -> OgeomResult<(KnotVector, Vec<Weighted<Point>>)> {
-    let p = knots.degree();
-    let (lo, _) = knots.domain();
-    let (refined, points) = ogeom_math::bspline::insert_knot(
-        knots,
-        control,
-        lo,
-        p.saturating_sub(knots.multiplicity_of(lo)),
-        tol,
-    )?;
-    let cut = refined.knots().partition_point(|k| *k < lo);
-    let mut start = vec![lo];
-    start.extend_from_slice(&refined.knots()[cut..]);
-    Ok((
-        KnotVector::new(start, p)?,
-        points[cut.saturating_sub(1)..].to_vec(),
-    ))
-}
-
-/// The same spline run backwards: knots mirrored, control points reversed.
-fn reversed(
-    knots: &KnotVector,
-    control: &[Weighted<Point>],
-) -> OgeomResult<(KnotVector, Vec<Weighted<Point>>)> {
-    let mirrored: Vec<f64> = knots.knots().iter().rev().map(|k| -k).collect();
-    Ok((
-        KnotVector::new(mirrored, knots.degree())?,
-        control.iter().rev().copied().collect(),
-    ))
 }
 
 /// A spline's projection: the same knots, each control point projected,

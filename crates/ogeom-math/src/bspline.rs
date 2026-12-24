@@ -603,6 +603,137 @@ pub fn split<P: Blend>(
     ))
 }
 
+/// The piece of a B-spline over `[lo, hi]`, with both ends clamped: the
+/// knot at each end raised to full multiplicity by insertion, and the knots
+/// and control points past it dropped, whose basis functions vanish over
+/// the piece. Insertion moves nothing, so the piece at every `t` of the
+/// range is the spline at `t`, its derivatives too, up to the rounding of
+/// the convex combinations that insertion takes. Its first and last control
+/// points are its ends, whatever the spline's own end knots were.
+///
+/// The piece is cut exactly at `lo` and `hi`, so its domain is the range.
+/// An end just short of a knot leaves a span as narrow as the gap; see
+/// [`extend_end_span`] for continuing the next span over it instead.
+///
+/// # Errors
+///
+/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) unless
+/// `start <= lo < hi <= end` for the domain `[start, end]`; as
+/// [`insert_knot`] on a shape mismatch.
+pub fn restrict<P: Blend>(
+    knots: &KnotVector,
+    control: &[P],
+    (lo, hi): (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Spline<P>> {
+    check_shape(knots, control)?;
+    let (start, end) = knots.domain();
+    if !(lo >= start && hi <= end && lo < hi) {
+        ogeom_bail!(
+            Domain,
+            "[{lo}, {hi}] is no piece of the domain [{start}, {end}]"
+        );
+    }
+    let p = knots.degree();
+    let raise = |knots: &KnotVector, control: &[P], at: f64| {
+        let needed = p.saturating_sub(knots.multiplicity_of(at));
+        insert_knot(knots, control, at, needed, tol)
+    };
+    // The start, raised to at least `degree`: the point before its last
+    // copy is the curve there, and opens the piece.
+    let (k, c) = raise(knots, control, lo)?;
+    let after = k.knots().partition_point(|x| *x <= lo);
+    let mut piece_knots = vec![lo; p + 1];
+    piece_knots.extend_from_slice(&k.knots()[after..]);
+    let piece_control = c[after - p - 1..].to_vec();
+    let (k, c) = raise(&KnotVector::new(piece_knots, p)?, &piece_control, hi)?;
+    // The end, likewise: its first copy closes the piece, the point before
+    // it the curve there.
+    let first = k.knots().partition_point(|x| *x < hi);
+    let mut piece_knots = k.knots()[..first + p].to_vec();
+    piece_knots.push(hi);
+    Ok((KnotVector::new(piece_knots, p)?, c[..first].to_vec()))
+}
+
+/// A clamped end of a B-spline moved to `to` along its end span's own
+/// polynomial: the span next to that end, continued past the end or cut
+/// short of it, with every other span unchanged. At the start `to` must
+/// lie below the first interior knot, at the end above the last.
+///
+/// Each control point that reads the end knot is the polar form of the end
+/// span's polynomial at arguments that include it; each copy of the end
+/// knot among them is replaced by `to` in turn, the polar form being
+/// affine in each argument, so the result is that polynomial's own control
+/// points over the moved span. A control point that also reads the next
+/// knot is shared with the next span, whose polynomial has the same polar
+/// form at those arguments, so that span is unchanged. Each step blends
+/// neighbouring control points with weights `1 - s` and `s`, `s` the
+/// ratio of the move to the span: rounding of a few units in the last
+/// place of the control points where the move is small.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// that end is not clamped or `to` does not leave the end span a positive
+/// width; [`OgeomError::Dimension`](ogeom_core::OgeomError::Dimension) on a
+/// shape mismatch.
+pub fn extend_end_span<P: Blend>(
+    knots: &KnotVector,
+    control: &[P],
+    at_end: bool,
+    to: f64,
+) -> OgeomResult<Spline<P>> {
+    check_shape(knots, control)?;
+    let p = knots.degree();
+    let k = knots.knots();
+    let n = control.len();
+    let mut points = control.to_vec();
+    let mut moved = k.to_vec();
+    if at_end {
+        let end = k[n];
+        let before = k[n - 1];
+        if k[n..].iter().any(|x| *x != end) || !to.is_finite() || to <= before {
+            ogeom_bail!(
+                Construction,
+                "cannot move the end of the span [{before}, {end}] to {to}"
+            );
+        }
+        // Control `n - 1 - i` reads `p - i` copies of the end knot after
+        // `i` interior knots; each pass takes one copy to `to`, blending
+        // towards the control before it, whose next argument is the knot
+        // `k[n - 1 - i]`.
+        for pass in 1..=p {
+            for i in 0..=p - pass {
+                let j = n - 1 - i;
+                let s = (to - end) / (k[n - 1 - i] - end);
+                points[j] = points[j].lerp(points[j - 1], s);
+            }
+        }
+        for x in &mut moved[n..] {
+            *x = to;
+        }
+    } else {
+        let start = k[p];
+        let after = k[p + 1];
+        if k[..=p].iter().any(|x| *x != start) || !to.is_finite() || to >= after {
+            ogeom_bail!(
+                Construction,
+                "cannot move the start of the span [{start}, {after}] to {to}"
+            );
+        }
+        for pass in 1..=p {
+            for i in 0..=p - pass {
+                let s = (to - start) / (k[p + 1 + i] - start);
+                points[i] = points[i].lerp(points[i + 1], s);
+            }
+        }
+        for x in &mut moved[..=p] {
+            *x = to;
+        }
+    }
+    Ok((KnotVector::new(moved, p)?, points))
+}
+
 /// Decompose a B-spline into its Bézier segments.
 ///
 /// Returns one control-point array per segment, each of `degree + 1` points,

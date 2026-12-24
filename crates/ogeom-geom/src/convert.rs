@@ -114,19 +114,10 @@ impl Curve {
             // is where the tangents at the ends meet.
             Self::Parabola(_) | Self::Hyperbola(_) => tangent_quadratic(self, lo, hi, tol),
 
-            // Already one. Trimmed to the span, which for a spline is knot
-            // insertion and therefore exact.
-            Self::BSpline(s) => {
-                let (a, b) = s.knots().domain();
-                let mut out = s.clone();
-                if hi < b - tol.parametric() {
-                    out = out.split_at(hi, tol)?.0;
-                }
-                if lo > a + tol.parametric() {
-                    out = out.split_at(lo, tol)?.1;
-                }
-                normalized(out)
-            }
+            // Already one. Cut to the span, which for a spline is knot
+            // insertion and therefore exact, its ends clamped; a periodic
+            // spline's span may cross its seam.
+            Self::BSpline(s) => normalized(s.segment((lo, hi), tol)?),
 
             // A helix is transcendental: no rational B-spline states it
             // exactly, and this function's contract is exactness. Fit it

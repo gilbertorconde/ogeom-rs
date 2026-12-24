@@ -444,6 +444,8 @@ impl<'a> Reader<'a> {
         );
         self.vertex_misses.0 += there.vertex_misses.0;
         self.vertex_misses.1 = self.vertex_misses.1.max(there.vertex_misses.1);
+        self.range_holds.0 += there.range_holds.0;
+        self.range_holds.1 = self.range_holds.1.max(there.range_holds.1);
         content
     }
 

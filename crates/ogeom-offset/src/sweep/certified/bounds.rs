@@ -38,12 +38,15 @@ fn normalized(v: Jet, lower: f64) -> (Jet, Jet) {
 const ORDER: Jet = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
 const FACT: Jet = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0];
 
-type Piece = ((f64, f64), Vec<ogeom_math::Weighted<Point>>);
-
 struct Span {
     from: f64,
     to: f64,
     velocity: Jet,
+    /// Where the span, on a periodic spline's last piece, meets the seam,
+    /// with that piece's own point and first two derivatives there: the
+    /// walk's station at the seam is the first piece's, and the span's
+    /// bounds hold for its own piece only.
+    seam: Option<(f64, [Vector; 3])>,
 }
 
 /// Derivative control polygons of each polynomial piece, taken from the
@@ -108,27 +111,13 @@ fn spline_spans(
             if lo > from && s.knots().multiplicity_of(*x) + 2 > degree {
                 ogeom_bail!(Construction, "a certified spline spine needs C2 joins");
             }
-            if periodic
-                && lo > from
-                && turn > first
-                && index == 0
-                && !seam_holds(
-                    &pieces[pieces.len() - 1],
-                    piece,
-                    s.knots().knots(),
-                    (from, end),
-                )
-            {
-                ogeom_bail!(
-                    Construction,
-                    "a periodic spine tears at its seam: its pieces there differ in \
-                     position or first two derivatives"
-                );
-            }
+            let seam = (periodic && index == pieces.len() - 1 && hi == y + shift)
+                .then(|| end_jet(poles, y - x));
             spans.push(Span {
                 from: lo,
                 to: hi,
                 velocity: piece_bounds(poles, y - x, degree, cylinder)?,
+                seam: seam.map(|jet| (hi, jet)),
             });
             lo = hi;
             if lo >= end {
@@ -154,68 +143,20 @@ fn spline_spans(
     Ok(spans)
 }
 
-/// Whether a periodic spline's last piece ends as its first begins, in
-/// position and first two derivatives: the walk's stations there take
-/// one side's jet, and each side's bounds hold only for its own piece.
-/// A periodic spline is held to repeating poles, not to repeating knots:
-/// its pieces can tear, and knots inserted near the seam can leave them
-/// whole though they repeat no more. A difference up to what rounding the poles and the
-/// parameter already moves each order by, which the bound takes as
-/// exact, holds.
-fn seam_holds(end: &Piece, start: &Piece, knots: &[f64], walk: (f64, f64)) -> bool {
-    let degree = f64::from(u32::try_from(end.1.len() - 1).unwrap_or(u32::MAX));
-    // Row k holds the poles of the kth derivative, p!/(p-k)! over w^k
-    // times the kth differences, for a piece of degree p and width w.
-    let rows = |((x, y), poles): &Piece| {
-        let mut rows = vec![
-            poles
-                .iter()
-                .map(|w| w.point().to_vector())
-                .collect::<Vec<_>>(),
-        ];
-        let mut lower = 0.0;
-        while rows.len() < 4 && rows[rows.len() - 1].len() > 1 {
-            let scale = (degree - lower) / (y - x);
-            let next = rows[rows.len() - 1]
-                .windows(2)
-                .map(|d| (d[1] - d[0]) * scale)
-                .collect();
-            rows.push(next);
-            lower += 1.0;
-        }
-        rows
+/// A polynomial Bézier piece's point and first two derivatives at its
+/// end, from its last three poles.
+fn end_jet(poles: &[ogeom_math::Weighted<Point>], width: f64) -> [Vector; 3] {
+    let n = poles.len() - 1;
+    let at = |i: usize| poles[n - i.min(n)].point().to_vector();
+    #[allow(clippy::cast_precision_loss)]
+    let degree = n as f64;
+    let d1 = (at(0) - at(1)) * (degree / width);
+    let d2 = if n >= 2 {
+        (at(0) - at(1) * 2.0 + at(2)) * (degree * (degree - 1.0) / (width * width))
+    } else {
+        Vector::ZERO
     };
-    let (left, right) = (rows(end), rows(start));
-    let largest = |k: usize| {
-        left.get(k)
-            .into_iter()
-            .chain(right.get(k))
-            .flatten()
-            .fold(0.0_f64, |m, v| m.max(v.magnitude()))
-    };
-    let width = (end.0.1 - end.0.0).min(start.0.1 - start.0.0);
-    let parameter = knots
-        .iter()
-        .chain([&walk.0, &walk.1])
-        .fold(0.0_f64, |m, &u| m.max(u.abs()));
-    // A few roundings per level of the knot insertion that made the poles,
-    // and per difference taken of them.
-    let rho = 16.0 * (degree + 1.0) * f64::EPSILON;
-    let mut amplify = 1.0;
-    let mut lower = 0.0;
-    for k in 0..3.min(left.len()) {
-        // Rounding the poles by rho of their size moves order k by up to
-        // 2^k p!/(p-k)!/w^k times that; rounding the parameter by rho of
-        // its size moves it by the next order's size times that.
-        let allowed = rho * (largest(0) * amplify + parameter * largest(k + 1));
-        let jump = (left[k][left[k].len() - 1] - right[k][0]).magnitude();
-        if jump.is_nan() || jump > allowed {
-            return false;
-        }
-        amplify *= 2.0 * (degree - lower) / width;
-        lower += 1.0;
-    }
-    true
+    [at(0), d1, d2]
 }
 
 /// The velocity jet of one Bézier piece of parameter length `width`.
@@ -310,6 +251,7 @@ fn spans(path: &Path) -> OgeomResult<Vec<Span>> {
         from: path.start,
         to: path.end,
         velocity,
+        seam: None,
     }])
 }
 
@@ -364,7 +306,12 @@ impl Station {
 
 fn station(path: &Path, u: f64, guide: Guide) -> OgeomResult<Station> {
     let d = path.curve.derivatives_at(u, 2, path.tol)?;
-    let p = path.at(u)?;
+    station_of(path, [path.at(u)?.to_vector(), d[1], d[2]], guide)
+}
+
+/// The station of a spine point and its first two derivatives.
+fn station_of(path: &Path, d: [Vector; 3], guide: Guide) -> OgeomResult<Station> {
+    let p = Point::from_vector(d[0]);
     let speed = d[1].magnitude();
     if speed <= path.tol.confusion() {
         ogeom_bail!(Construction, "degenerate spine tangent in sweep frame");
@@ -408,6 +355,51 @@ struct Step {
     spin: Jet,
     length: f64,
     roll: f64,
+    jump: Option<Jump>,
+}
+
+/// How far a step's station at a periodic spine's seam, the first piece's,
+/// stands from the one its own piece ends at: each a norm of the difference
+/// of the two stations' parts, or the greater of their sizes.
+struct Jump {
+    /// The point's.
+    point: f64,
+    /// The section frame's, both axes together.
+    frame: f64,
+    /// The unit tangent's.
+    tangent: f64,
+    /// The velocity's.
+    velocity: f64,
+    /// The speed's.
+    speed: f64,
+    /// The tangent's turn, T cross T'.
+    turn: f64,
+    /// The spin's.
+    spin: f64,
+    /// The larger turn, spin and speed.
+    sizes: (f64, f64, f64),
+}
+
+impl Jump {
+    fn between(x: &Station, y: &Station) -> Self {
+        let turn = |s: &Station| s.t.cross(s.dt);
+        Self {
+            point: x.pose.p.distance(y.pose.p),
+            frame: (x.pose.x - y.pose.x)
+                .magnitude()
+                .hypot((x.pose.y - y.pose.y).magnitude()),
+            tangent: (x.t - y.t).magnitude(),
+            velocity: (x.t * x.speed - y.t * y.speed).magnitude(),
+            speed: (x.speed - y.speed).abs(),
+            turn: (turn(x) - turn(y)).magnitude(),
+            spin: (x.spin - y.spin).abs(),
+            sizes: (
+                turn(x).magnitude().max(turn(y).magnitude()),
+                x.spin.abs().max(y.spin.abs()),
+                x.speed.max(y.speed),
+            ),
+        }
+    }
 }
 
 /// A lower bound on each divisor over the interval comes from its midpoint
@@ -456,6 +448,13 @@ fn step(path: &Path, span: &Span, u: f64, v: f64) -> OgeomResult<Option<Step>> {
     let m = station(path, mid, guide)?;
     let length = h * (a.speed + 4.0 * m.speed + b.speed) / 6.0;
     let roll = h * (a.spin + 4.0 * m.spin + b.spin) / 6.0;
+    let jump = match span.seam {
+        Some((at, jet)) if at == u || at == v => {
+            let own = station_of(path, jet, guide)?;
+            Some(Jump::between(&own, if at == v { &b } else { &a }))
+        }
+        _ => None,
+    };
     Ok(Some(Step {
         a,
         b,
@@ -467,6 +466,7 @@ fn step(path: &Path, span: &Span, u: f64, v: f64) -> OgeomResult<Option<Step>> {
         spin,
         length,
         roll,
+        jump,
     }))
 }
 
@@ -584,6 +584,14 @@ fn interpolate(
         if transport {
             roll_err += factor * s.spin[4];
         }
+        // A station at a periodic spine's seam is the next piece's: the
+        // panel reads its speed and spin there instead of its own piece's.
+        if let Some(j) = &s.jump {
+            length_err += s.h * j.speed / 6.0;
+            if transport {
+                roll_err += s.h * j.spin / 6.0;
+            }
+        }
     }
     let least = length - length_err;
     if least <= path.tol.confusion() {
@@ -599,10 +607,16 @@ fn interpolate(
     let mut run = 0.0;
     let mut error = 0.0_f64;
     let mut carried = steps[0].a.pose.x;
+    // How far a transported frame may stand turned past a seam it crossed.
+    let mut drift = 0.0_f64;
     for s in steps {
         let (u, v) = (run / length, (run + s.length) / length);
         let h = s.h;
         let (spin, e) = rates(s, transport, least, slopes);
+        let seam = match &s.jump {
+            Some(j) => seam_jump(j, transport, slopes[0] / least, h, r, target)?,
+            None => (0.0, 0.0),
+        };
         // Cubic Hermite remainder <= h^4 max |P''''| / 384, by scalar
         // projection on the error direction. Across a possible C1 twist
         // knot use the chord bound M2 h^2/8 plus the two Hermite handles
@@ -619,7 +633,10 @@ fn interpolate(
         // total length. A handle runs h/3 along that derivative.
         let rate_err =
             s.speed[0] / least * (slopes[1] * share_err + slopes[0] * length_err / length);
-        let bound = interpolation + r * (angle_err + h / 3.0 * (e[1] * angle_err + rate_err));
+        let bound = interpolation
+            + r * (angle_err + drift + h / 3.0 * (e[1] * angle_err + rate_err))
+            + seam.0;
+        drift += seam.1;
         if !bound.is_finite() || bound > target {
             return Ok(Attempt::Distance);
         }
@@ -662,6 +679,49 @@ fn interpolate(
     } else {
         Attempt::Overlap
     })
+}
+
+/// How far a step's fit may move for its station at a periodic spine's
+/// seam being the next piece's, and how far the frames after it may stand
+/// turned for it, for a section of radius `r` and a twist rate of at most
+/// `twist` per unit of speed.
+///
+/// The step's cubic is a convex combination of its four poses, and the
+/// station enters two of them: its own pose, moved by the point's and the
+/// frame's jumps, and its handle, a third of the step along the velocity
+/// and turned by the frame's rotation rate, `T cross T'` plus the spin and
+/// the twist about `T`, which moves by its parts' jumps. A transported
+/// frame takes its turn from the station, which moves it by up to the
+/// frame's jump and twice the tangent's, and carries that on. Refused by
+/// name where the jump in position alone reaches `target`, which no finer
+/// step can mend.
+fn seam_jump(
+    j: &Jump,
+    transport: bool,
+    twist: f64,
+    h: f64,
+    r: f64,
+    target: f64,
+) -> OgeomResult<(f64, f64)> {
+    let (turn, spin, speed) = j.sizes;
+    let frame = j.frame + if transport { 2.0 * j.tangent } else { 0.0 };
+    let still = j.point + r * frame;
+    if still.is_nan() || still >= target {
+        ogeom_bail!(
+            Construction,
+            "a periodic spine tears at its seam: its pieces there move the section by \
+             {still:.3e}, past the tolerance's {target:.3e}"
+        );
+    }
+    let (rate, rate_jump) = if transport {
+        (twist * speed, twist * j.speed)
+    } else {
+        (spin + twist * speed, j.spin + twist * j.speed)
+    };
+    let omega = turn + rate;
+    let omega_jump = j.turn + j.tangent * rate + rate_jump;
+    let handle = h / 3.0 * (j.velocity + r * (2.0 * omega_jump + omega * frame));
+    Ok((still + handle, if transport { frame } else { 0.0 }))
 }
 
 enum Attempt {

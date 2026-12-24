@@ -632,8 +632,18 @@ impl<'a> Reader<'a> {
         let curve = BSplineCurve::rational(KnotVector::new(knots, degree)?, control)?;
         let v0 = entity.at(p_base + 3 * n_ctrl).real();
         let v1 = entity.at(p_base + 3 * n_ctrl + 1).real();
-        let domain = ogeom_geom::Curve3d::domain(&curve);
-        let range = if v1 > v0 { (v0, v1) } else { domain };
+        let range = if v1 > v0 {
+            let (held, reach) = range_on_knots(de, &curve, (v0, v1), self.tol)?;
+            if held != (v0, v1) {
+                if self.range_held.insert(de) {
+                    self.range_holds.0 += 1;
+                }
+                self.range_holds.1 = self.range_holds.1.max(reach);
+            }
+            held
+        } else {
+            ogeom_geom::Curve3d::domain(&curve)
+        };
         Ok((Curve::from(curve), range))
     }
 
@@ -1074,6 +1084,96 @@ impl<'a> Reader<'a> {
         }
         Direction::from_coords(e.at(0).real(), e.at(1).real(), e.at(2).real(), self.tol)
     }
+}
+
+/// How far a range end of a B-spline curve may stand past its knots and
+/// still be read as their end, in units of the confusion distance: how far
+/// the curve's end moves for it, at most 1e-4 mm (a tenth of a micron) in
+/// millimetres. A writer
+/// that rescales its knots, or writes the range at fewer digits than the
+/// knots, leaves its range ends a few units in the last place past the
+/// knots, or one unit in its own last digit; read at the knots' end, the
+/// curve's end moves by that overrun times the curve's speed there.
+const RANGE_OVERRUN_REACH: f64 = 1e3;
+
+/// A spline's file range `(V0, V1)` held to its knots: an end past them is
+/// taken to their end where the curve, continued past it as its end span's
+/// polynomial, moves by no more than [`RANGE_OVERRUN_REACH`] times the
+/// confusion over the overrun. Returns the range held and that bound on
+/// the move, zero where neither end overruns.
+///
+/// The move is bounded, not sampled. With the end span in Bézier form,
+/// weighted points `A_i = w_i P_i`, end point `E` and width `h`, an overrun
+/// `d` is `e = d / h` of the span. `D = A - w E` vanishes at the end, its
+/// derivative's controls are `p (w_(i+1) (P_(i+1) - E) - w_i (P_i - E))`,
+/// and a degree `q` Bernstein sum continued `e` past its span is at most
+/// its largest control times `(1 + 2 e)^q`. So `|D| <= e p max|dD|
+/// (1 + 2 e)^(p - 1)`, the weight is at least the end's less the same bound
+/// on its own differences, and the curve moves by at most their quotient.
+fn range_on_knots(
+    de: i64,
+    curve: &BSplineCurve,
+    (lo, hi): (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<((f64, f64), f64)> {
+    let (a, b) = ogeom_geom::Curve3d::domain(curve);
+    let mut reach = 0.0_f64;
+    if lo < a {
+        reach = reach.max(overrun_move(curve, false, a - lo, tol)?);
+    }
+    if hi > b {
+        reach = reach.max(overrun_move(curve, true, hi - b, tol)?);
+    }
+    let held = (lo.max(a), hi.min(b));
+    let allowed = RANGE_OVERRUN_REACH * tol.confusion();
+    if reach.is_nan() || reach > allowed || held.0 >= held.1 {
+        ogeom_bail!(
+            Construction,
+            "D{de}: the curve's range [{lo}, {hi}] runs past its knots' [{a}, {b}], \
+             which would move its end by up to {reach:.3e}, past the {allowed:.3e} a \
+             range end may round by"
+        );
+    }
+    Ok((held, reach))
+}
+
+/// How far `curve`'s end span, continued `by` past the end of the knots
+/// (`at_end`) or before their start, moves from the curve's end: the bound
+/// [`range_on_knots`] states.
+fn overrun_move(curve: &BSplineCurve, at_end: bool, by: f64, tol: Tolerances) -> OgeomResult<f64> {
+    let knots = curve.knots();
+    let (a, b) = knots.domain();
+    let mut inner = knots
+        .distinct()
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| *k > a && *k < b);
+    let span = if at_end {
+        (inner.next_back().unwrap_or(a), b)
+    } else {
+        (a, inner.next().unwrap_or(b))
+    };
+    let (_, mut bezier) = ogeom_math::bspline::restrict(knots, curve.control_points(), span, tol)?;
+    if !at_end {
+        bezier.reverse();
+    }
+    let p = bezier.len() - 1;
+    let end = bezier[p];
+    let e = by / (span.1 - span.0);
+    let off = |q: &Weighted<Point>| (q.point() - end.point()) * q.weight;
+    let (mut moved, mut weighed) = (0.0_f64, 0.0_f64);
+    for pair in bezier.windows(2) {
+        moved = moved.max((off(&pair[1]) - off(&pair[0])).magnitude());
+        weighed = weighed.max((pair[1].weight - pair[0].weight).abs());
+    }
+    #[allow(clippy::cast_precision_loss, reason = "degrees")]
+    let growth = e * p as f64 * (1.0 + 2.0 * e).powf(p as f64 - 1.0);
+    let weight = end.weight - growth * weighed;
+    Ok(if weight > 0.0 {
+        growth * moved / weight
+    } else {
+        f64::INFINITY
+    })
 }
 
 fn trimmed_to(curve: Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<Curve> {
