@@ -10,6 +10,8 @@ mod sheet_export;
 mod step_colour;
 mod step_construction;
 mod step_face_ids;
+mod step_left_out;
+mod step_views;
 mod threemf_document;
 mod threemf_items;
 

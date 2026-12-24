@@ -2,7 +2,7 @@
 //! the part and faces a note or a dimension is about.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom::core::Tolerances;
+use ogeom::core::{OgeomError, Tolerances};
 use ogeom::doc::{Annotated, Callout, Dimension, Document, MeasureKind};
 use ogeom::math::{Direction, Frame, Point};
 use ogeom::topo::{ShapeType, TShapeId, explore_unique};
@@ -34,6 +34,10 @@ fn a_note_reads_back_with_its_words() {
         .callouts
         .push(note("note", "Deburr this edge", Vec::new(), None));
     let text = ogeom::io::write_step(&document, T).unwrap();
+    assert!(
+        text.contains("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }")
+    );
+    assert!(text.contains("=TESSELLATED_GEOMETRIC_SET('note',(#"));
     let back = ogeom::io::read_step(&text, T).unwrap();
     let callouts = &back.document.pmi().callouts;
     assert_eq!(callouts.len(), 1);
@@ -41,6 +45,68 @@ fn a_note_reads_back_with_its_words() {
     assert_eq!(callouts[0].polylines.len(), 1);
     assert_eq!(callouts[0].polylines[0].len(), 2);
     assert!(callouts[0].polylines[0][1].distance(Point::new(8.0, 0.0, 12.0)) < 1e-9);
+
+    let note = &mut document.pmi_mut().callouts[0];
+    note.plane = None;
+    note.polylines.clear();
+    let text = ogeom::io::write_step(&document, T).unwrap();
+    assert!(!text.contains("TESSELLATED_CURVE_SET("));
+    assert!(!text.contains("DRAUGHTING_MODEL('',()"));
+    let back = ogeom::io::read_step(&text, T).unwrap();
+    assert_eq!(
+        back.document.pmi().callouts[0].text.as_deref(),
+        Some("Deburr this edge")
+    );
+
+    document.pmi_mut().callouts[0]
+        .polylines
+        .push(vec![Point::ORIGIN]);
+    let error = ogeom::io::write_step(&document, T).unwrap_err();
+    assert!(matches!(error, OgeomError::Construction(_)), "{error:?}");
+    assert!(error.to_string().contains("TESSELLATED_CURVE_SET"));
+}
+
+/// A note about two faces reads back about exactly those two: told apart
+/// by where each lies, the box's six faces having six different bounds.
+#[test]
+fn a_note_about_two_faces_reads_back_about_both() {
+    let mut document = Document::new();
+    let block = ogeom::algo::make_box(document.model_mut(), Frame::WORLD, (10.0, 6.0, 4.0), T)
+        .unwrap()
+        .shape;
+    let faces: Vec<TShapeId> = explore_unique(document.model(), &block, ShapeType::Face)
+        .unwrap()
+        .iter()
+        .map(|f| f.node())
+        .collect();
+    document.add_part("block", block);
+    document
+        .pmi_mut()
+        .callouts
+        .push(note("pair", "both faces", vec![faces[0], faces[3]], None));
+    let bounds = |model: &ogeom::topo::Model, items: &[TShapeId]| {
+        let mut out: Vec<[f64; 6]> = items
+            .iter()
+            .map(|&node| {
+                let b = ogeom::algo::tight_bounds(model, &ogeom::topo::Shape::of(node), T).unwrap();
+                let (lo, hi) = (b.low().unwrap(), b.high().unwrap());
+                [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
+            })
+            .collect();
+        out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        out
+    };
+    let written = bounds(document.model(), &document.pmi().callouts[0].items);
+    let text = ogeom::io::write_step(&document, T).unwrap();
+    let back = ogeom::io::read_step(&text, T).unwrap();
+    let items = &back.document.pmi().callouts[0].items;
+    assert_eq!(items.len(), 2);
+    let read = bounds(back.document.model(), items);
+    for (a, b) in written.iter().zip(&read) {
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() <= 1e-9, "{written:?} against {read:?}");
+        }
+    }
 }
 
 /// Two parts, and a dimension and a note about a face of the second: each

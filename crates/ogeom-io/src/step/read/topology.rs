@@ -579,6 +579,8 @@ impl<'a> Reader<'a> {
         ordered.sort_by_key(|b| {
             self.instances
                 .get(*b)
+                .ok()
+                .flatten()
                 .map_or(1, |i| i32::from(i.part("FACE_OUTER_BOUND").is_none()))
         });
 

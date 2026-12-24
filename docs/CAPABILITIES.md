@@ -129,7 +129,7 @@ the sine of their angle, must stay within the confusion distance.
 
 - **doc.appearance**: Colours, layers, materials and textures, per shape, per sub-shape and per assembly occurrence, with inheritance resolved · `covered`
 - **doc.colour-values**: Colour values and their names · `covered`
-- **doc.pmi**: Semantic PMI: dimensions, tolerances with datum reference frames and material modifiers, datums, datum targets, and their presentation · `covered`
+- **doc.pmi**: Semantic PMI: dimensions, tolerances with datum reference frames and material modifiers, datums, datum targets, presentation and saved views with camera volumes · `covered`
 - **doc.product-structure**: Products, occurrences and instances with placements: the assembly tree · `covered`
 - **doc.properties**: Names, user properties, validation properties, lengths and centroids to check a transfer by · `covered`
 - **doc.saved-views**: Saved views and standalone note objects in the exchange document · `covered`
@@ -445,7 +445,7 @@ of manifold solids, for readers without the B-rep entities.
 - **io.native-format**: The native shape interchange format, versioned, with location and triangulation sets · `covered`
 - **io.obj-materials**: OBJ colours: material libraries' diffuse colours, PNG and JPEG textures sampled at each corner, per-vertex colours · `covered`
 - **io.ply**: PLY in text and both binary byte orders: meshes and point clouds, with normals, colours and named scalar properties · `covered`
-- **io.step**: STEP, both directions: solids and sheets, construction geometry, assemblies, colours, validation properties, semantic PMI (AP242 datum systems included) and presentation PMI · `covered`
+- **io.step**: STEP, both directions: solids and sheets, construction geometry, assemblies, colours, validation properties, semantic and presentation PMI. AP214 output or AP242 for datum systems, modifiers, linked callouts and saved views with bounded windows · `covered`
 - **io.text-clouds**: XYZ and PTS text point clouds, columns named or read by their count · `covered`
 - **io.vrml**: VRML scenes · `covered`
 
@@ -516,4 +516,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: bac6fb4903f7caa3 -->
+<!-- ledger-checksum: 16db860b40544b73 -->

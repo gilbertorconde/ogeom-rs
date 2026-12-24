@@ -163,6 +163,7 @@ mod step_callouts;
 mod step_conformance;
 mod step_extrusions;
 mod step_geometry_kinds;
+mod step_pmi_rules;
 mod step_surface_curves;
 mod step_unseamed_faces;
 mod surface_lofts;

@@ -29,6 +29,33 @@ pub struct View {
     pub callouts: Vec<usize>,
 }
 
+/// A viewing volume in camera coordinates, with lengths in document units.
+/// The window's origin is its lower left corner; its Z coordinate gives
+/// the view plane distance. Section planes are separate (see [`View::clipping`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewVolume {
+    /// Central projection if true, parallel otherwise.
+    pub central: bool,
+    /// Projection point in the view reference system.
+    pub projection_point: ogeom_math::Point,
+    /// Window placement, facing camera-local +Z.
+    pub window: Frame,
+    /// Positive horizontal extent.
+    pub width: f64,
+    /// Positive vertical extent.
+    pub height: f64,
+    /// Signed front plane distance.
+    pub front: f64,
+    /// Signed back plane distance.
+    pub back: f64,
+    /// Clip at the front plane.
+    pub clip_front: bool,
+    /// Clip at the back plane.
+    pub clip_back: bool,
+    /// Clip at the window sides.
+    pub clip_sides: bool,
+}
+
 /// A note: text attached to the document or to a product, with an author.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {

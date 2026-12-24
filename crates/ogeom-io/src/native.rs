@@ -65,9 +65,18 @@ pub use ogeom_topo::Absorbed;
 /// *added* to the one before: version 2 the conical helix and the periodic
 /// B-spline, version 3 entity tables with gaps in their ids, version 4 mesh
 /// triangles whose corners hold parameters or normals of their own (a
-/// cone's apex, a sphere's pole). A file is written at the oldest version
-/// that holds it.
-pub const VERSION: u32 = 4;
+/// cone's apex, a sphere's pole), version 5 a saved view's stated volume.
+/// A file is written at the oldest version that holds it.
+pub const VERSION: u32 = 5;
+
+/// The version a document with a saved view volume is written at, whatever
+/// its model section needs: an older reader refuses it by number rather than
+/// stopping at the `volume` word it does not know.
+const VIEW_VOLUME_VERSION: u32 = 5;
+
+/// The version a file whose mesh triangles hold corners of their own is
+/// written at.
+const CORNERED_VERSION: u32 = 4;
 
 /// The version a file with gaps in its entity ids and no mesh corners of
 /// their own is written at.
@@ -703,7 +712,7 @@ where
             (0..mesh.triangles.len()).any(|i| own_corners(mesh, &at_vertex, i).is_some())
         });
     let version = if cornered {
-        VERSION
+        CORNERED_VERSION
     } else if gapped {
         GAPPED_VERSION
     } else {
@@ -1276,7 +1285,7 @@ pub fn write_document(
             emit(&mut out, &t);
         }
     }
-    for view in document.views() {
+    for (index, view) in document.views().iter().enumerate() {
         let mut t = Tokens::default();
         w(&mut t, "doc-view");
         text(&mut t, &view.name);
@@ -1291,6 +1300,24 @@ pub fn write_document(
         u(&mut t, view.callouts.len() as u64);
         for index in &view.callouts {
             u(&mut t, *index as u64);
+        }
+        if let Some(volume) = document.view_volume(index) {
+            crate::view_volume::validate_view_volume(
+                volume,
+                &view.name,
+                Tolerances::millimetres(),
+            )?;
+            w(&mut t, "volume");
+            flag(&mut t, volume.central);
+            point(&mut t, volume.projection_point);
+            frame(&mut t, &volume.window);
+            n(&mut t, volume.width);
+            n(&mut t, volume.height);
+            n(&mut t, volume.front);
+            n(&mut t, volume.back);
+            flag(&mut t, volume.clip_front);
+            flag(&mut t, volume.clip_back);
+            flag(&mut t, volume.clip_sides);
         }
         emit(&mut out, &t);
     }
@@ -1426,6 +1453,14 @@ pub fn write_document(
         }
         emit(&mut out, &t);
     }
+    if (0..document.views().len()).any(|i| document.view_volume(i).is_some()) {
+        // The header names the model section's version; a stated volume
+        // raises it, so only the first line changes.
+        let Some((_, rest)) = out.split_once('\n') else {
+            ogeom_bail!(Construction, "a document without a header line");
+        };
+        out = format!("{MAGIC} {VIEW_VOLUME_VERSION}\n{rest}");
+    }
     Ok(out)
 }
 
@@ -1436,6 +1471,13 @@ pub fn write_document(
 /// As [`read`], plus a malformed document record.
 pub fn read_document(text: &str) -> OgeomResult<ogeom_doc::Document> {
     let (model, _roots, mut pending, mut cursor) = read_core(text)?;
+    // The header read above is well formed; its version says which
+    // document words the file may use.
+    let version = {
+        let mut header = Cursor::new(text);
+        header.word()?;
+        header.count()?
+    };
     let mut document = ogeom_doc::Document::over(model);
     // Product ids are issued in write order, so index references bind by
     // re-adding in order; instances arrive after every product exists in the
@@ -1770,12 +1812,43 @@ pub fn read_document(text: &str) -> OgeomResult<ogeom_doc::Document> {
                 for _ in 0..count {
                     callouts.push(cursor.count()?);
                 }
-                document.add_view(ogeom_doc::View {
+                let view = ogeom_doc::View {
                     name,
                     frame,
                     clipping,
                     callouts,
-                });
+                };
+                if cursor.peek() == Some("volume") {
+                    if version < VIEW_VOLUME_VERSION as usize {
+                        ogeom_bail!(
+                            Construction,
+                            "view '{}' states a volume, which a version {version} document \
+                             cannot hold; volumes need version {VIEW_VOLUME_VERSION}",
+                            view.name
+                        );
+                    }
+                    cursor.word()?;
+                    let volume = ogeom_doc::ViewVolume {
+                        central: cursor.flag()?,
+                        projection_point: cursor.point()?,
+                        window: cursor.frame(Tolerances::millimetres())?,
+                        width: cursor.number()?,
+                        height: cursor.number()?,
+                        front: cursor.number()?,
+                        back: cursor.number()?,
+                        clip_front: cursor.flag()?,
+                        clip_back: cursor.flag()?,
+                        clip_sides: cursor.flag()?,
+                    };
+                    crate::view_volume::validate_view_volume(
+                        &volume,
+                        &view.name,
+                        Tolerances::millimetres(),
+                    )?;
+                    document.add_view_with_volume(view, volume);
+                } else {
+                    document.add_view(view);
+                }
             }
             "doc-note" => {
                 let author = read_text(&mut cursor)?;

@@ -36,4 +36,4 @@ pub use pmi::{
     Pmi,
 };
 pub use structure::{Colour, Document, Instance, Occurrence, Product, ProductId, ProductKind};
-pub use view::{Note, View};
+pub use view::{Note, View, ViewVolume};
