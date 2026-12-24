@@ -149,10 +149,7 @@ fn modifiers_and_composite_datums_survive_the_writer() {
             .iter_mut()
             .find(|t| t.kind == "perpendicularity")
             .expect("the part carries a perpendicularity");
-        tolerance.modifiers = vec![
-            "maximum_material_requirement".into(),
-            "projected_tolerance_zone".into(),
-        ];
+        tolerance.modifiers = vec!["maximum_material_requirement".into(), "free_state".into()];
         tolerance.datums = vec!["A-B".into(), "C".into()];
     }
     let written = ogeom::io::write_step(&first.document, T).unwrap();
@@ -166,18 +163,33 @@ fn modifiers_and_composite_datums_survive_the_writer() {
         .expect("the perpendicularity survives");
     assert_eq!(
         tolerance.modifiers,
-        ["maximum_material_requirement", "projected_tolerance_zone"]
+        ["maximum_material_requirement", "free_state"]
     );
     assert_eq!(tolerance.datums, ["A-B", "C"]);
     assert!((tolerance.magnitude - 1.5).abs() < 1e-12);
+
+    // A projected zone is a separate definition, not an enum literal.
+    first.document.pmi_mut().tolerances[0].modifiers = vec!["projected_tolerance_zone".into()];
+    let error = ogeom::io::write_step(&first.document, T).unwrap_err();
+    assert!(
+        matches!(error, ogeom::core::OgeomError::Construction(_)),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("projected_tolerance_zone"));
 }
 
 #[test]
 fn pmi_round_trips_through_the_writer() {
     let text = corpus("nist_ctc_01_asme1_ap242-e1.stp");
     let first = ogeom::io::read_step(&text, T).unwrap();
+    // The example's complex draughting model puts its name and camera
+    // on REPRESENTATION. Both dimensions are literal millimetres.
+    let window = first.document.view_volume(0).unwrap();
+    assert_eq!(window.width, 789.860376816842);
+    assert_eq!(window.window.origin().z, 1645.0029296875);
     let written = ogeom::io::write_step(&first.document, T).unwrap();
     let second = ogeom::io::read_step(&written, T).unwrap();
+    assert_eq!(second.document.view_volume(0), Some(window));
     assert_eq!(
         summary(first.document.pmi()),
         summary(second.document.pmi())
@@ -437,6 +449,7 @@ fn edge_colours_and_edge_pmi_round_trip() {
     });
 
     let text = ogeom::io::write_step(&document, T).unwrap();
+    assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'))"));
     assert_eq!(text.matches("CURVE_STYLE(").count(), 1);
     let import = ogeom::io::read_step(&text, T).unwrap();
     let back = &import.document;
@@ -628,6 +641,10 @@ fn datum_systems_and_their_modifiers_round_trip() {
     document.pmi_mut().tolerances.clone_from(&written);
 
     let text = ogeom::io::write_step(&document, T).unwrap();
+    assert!(text.contains(
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'))"
+    ));
+    assert!(text.contains("COMMON_DATUM_LIST((#"));
     assert!(!text.contains("GEOMETRIC_TOLERANCE_WITH_MODIFIERS(())"));
     assert_eq!(text.matches("DATUM_SYSTEM(").count(), written.len());
     assert_eq!(text.matches("DATUM_REFERENCE_ELEMENT(").count(), 2);

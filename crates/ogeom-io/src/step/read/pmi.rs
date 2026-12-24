@@ -41,6 +41,9 @@ impl<'a> Reader<'a> {
             }
         }
         let mut adjacency: FastMap<u64, Vec<u64>> = FastMap::default();
+        // The same relationships, relating to related only: what a parent
+        // aspect is made of, and nothing it is merely related to.
+        let mut parts_of: FastMap<u64, Vec<u64>> = FastMap::default();
         for id in self.ids_with("SHAPE_ASPECT_RELATIONSHIP") {
             let Ok(args) = self.args(id, "SHAPE_ASPECT_RELATIONSHIP") else {
                 continue;
@@ -51,6 +54,7 @@ impl<'a> Reader<'a> {
             ) {
                 adjacency.entry(a).or_default().push(b);
                 adjacency.entry(b).or_default().push(a);
+                parts_of.entry(a).or_default().push(b);
             }
         }
         let items_for = |aspect: u64| -> Vec<ogeom_topo::TShapeId> {
@@ -298,53 +302,501 @@ impl<'a> Reader<'a> {
         // coordinates list; an annotation plane says which plane they are
         // drawn in and which callouts it holds; and a model item association
         // says which semantic annotation a callout is the picture of.
-        let (callouts, callout_index) = self.callouts(&annotation_ids, &aspect_items);
+        let (callouts, callout_index) = self.callouts(&annotation_ids, &aspect_items, &parts_of);
         pmi.callouts = callouts;
         self.callout_index = callout_index;
         pmi
     }
 
-    /// Saved views: every *named* draughting model is one; the unnamed one
-    /// is the annotation-plane container this writer emits itself. The
-    /// camera item gives the frame; the callout items give the subset.
-    pub(super) fn views(&mut self) -> Vec<ogeom_doc::View> {
-        let mut out = Vec::new();
-        for id in self.ids_with("DRAUGHTING_MODEL") {
-            let Ok(args) = self.args(id, "DRAUGHTING_MODEL") else {
+    /// Saved views: every *named* draughting model with a camera is one;
+    /// the unnamed one is the annotation-plane container this writer emits
+    /// itself. The camera gives the frame and the volume; the callout items
+    /// give the subset. Each view is decoded on its own: one that cannot be
+    /// is skipped with a warning, and the rest of the file still reads.
+    pub(super) fn read_views(&mut self, document: &mut ogeom_doc::Document) {
+        let mut models = self.ids_with("DRAUGHTING_MODEL");
+        models.sort_unstable();
+        for id in models {
+            match self.saved_view(id) {
+                Ok(Some((view, Some(volume)))) => {
+                    document.add_view_with_volume(view, volume);
+                }
+                Ok(Some((view, None))) => {
+                    document.add_view(view);
+                }
+                Ok(None) => {}
+                Err(e) => self
+                    .report
+                    .warnings
+                    .push(format!("#{id}: a saved view is not read: {e}")),
+            }
+        }
+    }
+
+    /// One draughting model as a saved view, `None` when it is no view.
+    fn saved_view(
+        &mut self,
+        id: u64,
+    ) -> OgeomResult<Option<(ogeom_doc::View, Option<ogeom_doc::ViewVolume>)>> {
+        let model = self.instance(id)?;
+        let name = match attribute(model, REPRESENTATION_NAME) {
+            Some(Arg::Str(text)) if !text.is_empty() => text.clone(),
+            _ => return Ok(None),
+        };
+        let items = attribute(model, REPRESENTATION_ITEMS)
+            .and_then(Arg::list)
+            .unwrap_or(&[]);
+        let mut camera = None;
+        let mut callouts = Vec::new();
+        for item in items {
+            let Some(item) = item.reference() else {
                 continue;
             };
-            let name = match args.first() {
-                Some(Arg::Str(text)) => text.clone(),
-                _ => String::new(),
+            let instance = match self.instance(item) {
+                Ok(instance) => instance,
+                Err(e) => {
+                    let why = self.unread(item, &e);
+                    self.report.warnings.push(format!(
+                        "#{id}: DRAUGHTING_MODEL '{name}' names #{item}, {why}"
+                    ));
+                    continue;
+                }
             };
-            if name.is_empty() {
+            // The camera is an item of the model, or the origin of a map
+            // a mapped item of the model places. Each further camera is
+            // held to the first, so a run of places each within the
+            // tolerance of the last cannot drift.
+            let found = if is_camera(instance) {
+                Some((item, Frame::WORLD))
+            } else {
+                self.mapped_camera(id, &name, item)
+            };
+            if let Some(found) = found {
+                match camera {
+                    None => camera = Some(found),
+                    Some(first) if !same_camera(first, found, self.tol) => {
+                        ogeom_bail!(Construction, "DRAUGHTING_MODEL '{name}' holds two cameras");
+                    }
+                    Some(_) => {}
+                }
                 continue;
             }
-            let mut frame = None;
-            let mut callouts = Vec::new();
-            for item in args.get(1).and_then(Arg::list).unwrap_or(&[]) {
-                let Some(item) = item.reference() else {
+            if let Some(&index) = self.callout_index.get(&item) {
+                callouts.push(index);
+            }
+        }
+        let Some((camera, target)) = camera else {
+            return Ok(None);
+        };
+        let (mut frame, volume, mut clipping) = self.camera(camera, &name)?;
+        // The volume is stated in the camera's own frame and moves with
+        // it; the section plane is stated where the camera is, and moves
+        // with it too. A target within the tolerance of the world's frame
+        // moves nothing.
+        if !target.is_equal(&Frame::WORLD, self.tol) {
+            frame = carried(&target, &frame, self.tol)?;
+            clipping = clipping
+                .map(|plane| carried(&target, &plane.frame(), self.tol).map(Plane::new))
+                .transpose()?;
+        }
+        if let Some(volume) = &volume {
+            crate::view_volume::validate_view_volume(volume, &name, self.tol)?;
+        }
+        let view = ogeom_doc::View {
+            name,
+            frame,
+            clipping,
+            callouts,
+        };
+        Ok(Some((view, volume)))
+    }
+
+    /// The camera mapped item `item` of draughting model `model` places,
+    /// with the placement its target carries the camera to, the world's
+    /// own for a camera image; `None` when the item maps no camera.
+    ///
+    /// A camera image's target is the box it is shown in, which moves
+    /// nothing. A mapping this cannot follow (a missing source, origin or
+    /// target, a target of another kind, or a usage mapping the model into
+    /// itself) leaves the camera out with a warning naming the item. Only
+    /// a camera image or a mapping through a camera usage is known to map
+    /// a camera: any other mapped item is a symbol, warned of only where it
+    /// names an entity the file lacks.
+    fn mapped_camera(&mut self, model: u64, name: &str, item: u64) -> Option<(u64, Frame)> {
+        let instance = self.instance(item).ok()?;
+        if !is_mapped_item(instance) {
+            return None;
+        }
+        let image = ["CAMERA_IMAGE", "CAMERA_IMAGE_3D_WITH_SCALE"]
+            .iter()
+            .any(|k| instance.part(k).is_some());
+        let target = attribute(instance, MAPPING_TARGET).and_then(Arg::reference);
+        let Some(source) = attribute(instance, MAPPING_SOURCE).and_then(Arg::reference) else {
+            return self.unfollowed(image, item, name, "names no mapping source");
+        };
+        let map = match self.instance(source) {
+            Ok(map) => map,
+            Err(e) => {
+                let why = format!(
+                    "names mapping source #{source}, {}",
+                    self.unread(source, &e)
+                );
+                return self.unfollowed(image, item, name, &why);
+            }
+        };
+        let usage = map.part("CAMERA_USAGE").is_some();
+        if map.part("REPRESENTATION_MAP").is_none() && !usage {
+            if !image {
+                return None;
+            }
+            let why = format!(
+                "names mapping source #{source}, a {}, which is no camera usage",
+                map.keyword()
+            );
+            return self.mapping_skipped(item, name, &why);
+        }
+        let camera_mapping = image || usage;
+        let represented = attribute(map, MAPPED_REPRESENTATION).and_then(Arg::reference);
+        let Some(origin) = attribute(map, MAPPING_ORIGIN).and_then(Arg::reference) else {
+            if !camera_mapping {
+                return None;
+            }
+            let why = format!("maps through #{source}, which names no origin");
+            return self.mapping_skipped(item, name, &why);
+        };
+        let camera = match self.instance(origin) {
+            Ok(camera) => camera,
+            Err(e) => {
+                let why = format!("maps origin #{origin}, {}", self.unread(origin, &e));
+                return self.unfollowed(camera_mapping, item, name, &why);
+            }
+        };
+        if !is_camera(camera) {
+            if !camera_mapping {
+                return None;
+            }
+            let why = format!(
+                "maps origin #{origin}, a {}, which is no 3D camera",
+                camera.keyword()
+            );
+            return self.mapping_skipped(item, name, &why);
+        }
+        if represented.is_some_and(|r| self.maps_into(r, model)) {
+            return self.mapping_skipped(
+                item,
+                name,
+                &format!("maps its camera through #{source} into the view's own model"),
+            );
+        }
+        let Some(target) = target else {
+            return self.mapping_skipped(item, name, "names no mapping target");
+        };
+        let placed = match self.instance(target) {
+            Ok(placed) => placed,
+            Err(e) => {
+                let why = format!(
+                    "names mapping target #{target}, {}",
+                    self.unread(target, &e)
+                );
+                return self.mapping_skipped(item, name, &why);
+            }
+        };
+        let kind = placed.keyword().to_owned();
+        // CAMERA_IMAGE WR1: an image is shown in a planar box.
+        if image {
+            if placed.part("PLANAR_BOX").is_none() {
+                return self.mapping_skipped(
+                    item,
+                    name,
+                    &format!(
+                        "shows its camera in #{target}, a {kind}, where an image needs a PLANAR_BOX"
+                    ),
+                );
+            }
+            return match self.image_box(target) {
+                Ok(()) => Some((origin, Frame::WORLD)),
+                Err(e) => self.mapping_skipped(
+                    item,
+                    name,
+                    &format!("shows its camera in PLANAR_BOX #{target}, which is not read: {e}"),
+                ),
+            };
+        }
+        if placed.part("AXIS2_PLACEMENT_3D").is_some() {
+            return match self.frame(target) {
+                Ok(frame) => Some((origin, frame)),
+                Err(e) => self.mapping_skipped(item, name, &e.to_string()),
+            };
+        }
+        self.mapping_skipped(
+            item,
+            name,
+            &format!("maps its camera onto #{target}, a {kind}, which places no camera this reads"),
+        )
+    }
+
+    /// Check the `PLANAR_BOX` `id` a camera image is shown in: a finite,
+    /// positive size and a placement that reads.
+    fn image_box(&mut self, id: u64) -> OgeomResult<()> {
+        let planar = self.instance(id)?;
+        for (axis, at) in [("X", EXTENT_X), ("Y", EXTENT_Y)] {
+            let size = attribute(planar, at).and_then(Arg::number);
+            if !size.is_some_and(|s| s.is_finite() && s > 0.0) {
+                ogeom_bail!(
+                    Construction,
+                    "#{id}: a PLANAR_BOX without a positive size in {axis}"
+                );
+            }
+        }
+        self.box_placement(id, 0.0).map(|_| ())
+    }
+
+    /// The placement of the `PLANAR_BOX` `id` in the view plane at height
+    /// `z`, and whether the file states it in 3D: an `AXIS2_PLACEMENT_2D`
+    /// is a placement in that plane, its location a length, and an
+    /// `AXIS2_PLACEMENT_3D` is read as it is.
+    fn box_placement(&mut self, id: u64, z: f64) -> OgeomResult<(Frame, bool)> {
+        let planar = self.instance(id)?;
+        let Some(placement) = attribute(planar, BOX_PLACEMENT).and_then(Arg::reference) else {
+            ogeom_bail!(Construction, "#{id}: a PLANAR_BOX without a placement");
+        };
+        let at = self.instance(placement)?;
+        if at.part("AXIS2_PLACEMENT_3D").is_some() {
+            return Ok((self.frame(placement)?, true));
+        }
+        if at.part("AXIS2_PLACEMENT_2D").is_none() {
+            ogeom_bail!(
+                Construction,
+                "#{id}: a PLANAR_BOX placed by #{placement}, a {}",
+                at.keyword()
+            );
+        }
+        let Some(location) = attribute(at, PLACEMENT_LOCATION).and_then(Arg::reference) else {
+            ogeom_bail!(
+                Construction,
+                "#{placement}: an AXIS2_PLACEMENT_2D without a location"
+            );
+        };
+        let x = match attribute(at, REF_DIRECTION_2D).and_then(Arg::reference) {
+            Some(r) => self.direction2(r)?.vector(),
+            None => ogeom_math::Vector2::new(1.0, 0.0),
+        };
+        let origin = self.point(location)?;
+        let frame = Frame::new(
+            Point::new(origin.x, origin.y, z),
+            Direction::Z,
+            Direction::new(Vector::new(x.x, x.y, 0.0), self.tol)?,
+            self.tol,
+        )?;
+        Ok((frame, false))
+    }
+
+    /// Why `id` is not read, `error` being what its lookup refused.
+    fn unread(&self, id: u64, error: &ogeom_core::OgeomError) -> String {
+        if !self.instances.contains(id) {
+            "which does not exist".to_owned()
+        } else {
+            format!("which is not read: {error}")
+        }
+    }
+
+    /// Leave out mapped item `item` of view `name`, which this cannot
+    /// follow for `why`: with the camera warning where the item is known
+    /// to map a camera, and as a broken item of the view otherwise.
+    fn unfollowed<T>(&mut self, camera: bool, item: u64, name: &str, why: &str) -> Option<T> {
+        if camera {
+            return self.mapping_skipped(item, name, why);
+        }
+        self.report.warnings.push(format!(
+            "#{item}: a mapped item of view '{name}' is left out: the item {why}"
+        ));
+        None
+    }
+
+    /// Warn that the mapped item `item` of view `name` places no camera
+    /// this reads, and why.
+    fn mapping_skipped<T>(&mut self, item: u64, name: &str, why: &str) -> Option<T> {
+        self.report.warnings.push(format!(
+            "#{item}: the mapped camera of view '{name}' is not read: the item {why}"
+        ));
+        None
+    }
+
+    /// Whether representation `from` is `model`, or holds a mapped item
+    /// that maps, however deep, a representation that is.
+    fn maps_into(&mut self, from: u64, model: u64) -> bool {
+        let mut seen = FastSet::default();
+        let mut stack = vec![from];
+        while let Some(representation) = stack.pop() {
+            if representation == model {
+                return true;
+            }
+            if !seen.insert(representation) {
+                continue;
+            }
+            let Ok(instance) = self.instance(representation) else {
+                continue;
+            };
+            for item in attribute(instance, REPRESENTATION_ITEMS)
+                .and_then(Arg::list)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Arg::reference)
+            {
+                let Some(source) = self
+                    .instance(item)
+                    .ok()
+                    .filter(|i| is_mapped_item(i))
+                    .and_then(|i| attribute(i, MAPPING_SOURCE))
+                    .and_then(Arg::reference)
+                else {
                     continue;
                 };
-                if let Ok(cam) = self.args(item, "CAMERA_MODEL_D3") {
-                    if let Some(placement) = cam.get(1).and_then(Arg::reference) {
-                        frame = self.frame(placement).ok();
-                    }
-                    continue;
-                }
-                if let Some(&index) = self.callout_index.get(&item) {
-                    callouts.push(index);
+                if let Some(next) = self
+                    .instance(source)
+                    .ok()
+                    .filter(|map| {
+                        map.part("REPRESENTATION_MAP").is_some()
+                            || map.part("CAMERA_USAGE").is_some()
+                    })
+                    .and_then(|map| attribute(map, MAPPED_REPRESENTATION))
+                    .and_then(Arg::reference)
+                {
+                    stack.push(next);
                 }
             }
-            let Some(frame) = frame else { continue };
-            out.push(ogeom_doc::View {
-                name,
-                frame,
-                clipping: None,
-                callouts,
-            });
         }
-        out
+        false
+    }
+
+    /// A 3D camera's frame, volume and section plane.
+    ///
+    /// Clipping this document cannot hold (several planes, a union or
+    /// an intersection) is left out with a warning; the view stays.
+    #[allow(clippy::type_complexity, reason = "the three things a camera states")]
+    fn camera(
+        &mut self,
+        id: u64,
+        name: &str,
+    ) -> OgeomResult<(Frame, Option<ogeom_doc::ViewVolume>, Option<Plane>)> {
+        let instance = self.instance(id)?;
+        if instance.complex && instance.part("CAMERA_MODEL_D3").is_none() {
+            ogeom_bail!(
+                Construction,
+                "#{id}: a complex camera without CAMERA_MODEL_D3"
+            );
+        }
+        let placement = attribute(instance, CAMERA_PLACEMENT);
+        let volume = attribute(instance, CAMERA_VOLUME);
+        let clipping = instance
+            .part("CAMERA_MODEL_D3_MULTI_CLIPPING")
+            .and_then(|_| attribute(instance, CAMERA_CLIPPING));
+        let Some(Arg::Ref(placement)) = placement else {
+            ogeom_bail!(Construction, "#{id}: CAMERA_MODEL_D3 without a placement");
+        };
+        let frame = self.frame(*placement)?;
+        let volume = match volume {
+            Some(Arg::Ref(volume)) => Some(self.view_volume(*volume)?),
+            // Older files leave the volume unset.
+            Some(Arg::Null) => None,
+            _ => ogeom_bail!(Construction, "#{id}: CAMERA_MODEL_D3 without a volume"),
+        };
+        let clipping = match clipping {
+            None => None,
+            Some(Arg::List(elements)) if !elements.is_empty() => {
+                let mut planes = Vec::with_capacity(elements.len());
+                for element in elements {
+                    let Some(element) = element.reference() else {
+                        ogeom_bail!(
+                            Construction,
+                            "#{id}: a camera clipping that is no reference"
+                        );
+                    };
+                    let clip = self.instance(element)?;
+                    if clip.part("PLANE").is_some() {
+                        let Some(position) =
+                            attribute(clip, PLANE_POSITION).and_then(Arg::reference)
+                        else {
+                            ogeom_bail!(Construction, "#{element}: a PLANE without a position");
+                        };
+                        planes.push(position);
+                    } else if clip.part("CAMERA_MODEL_D3_MULTI_CLIPPING_UNION").is_none()
+                        && clip
+                            .part("CAMERA_MODEL_D3_MULTI_CLIPPING_INTERSECTION")
+                            .is_none()
+                    {
+                        ogeom_bail!(
+                            Construction,
+                            "#{id}: camera clipping #{element} is {}",
+                            clip.keyword()
+                        );
+                    }
+                }
+                match planes.as_slice() {
+                    [only] if elements.len() == 1 => Some(Plane::new(self.frame(*only)?)),
+                    _ => {
+                        self.report.warnings.push(format!(
+                            "#{id}: view '{name}' clips by several planes or a union of \
+                             them, where a view holds one plane; it is read without its \
+                             clipping"
+                        ));
+                        None
+                    }
+                }
+            }
+            Some(_) => ogeom_bail!(Construction, "#{id}: a camera clipping that is no set"),
+        };
+        Ok((frame, volume, clipping))
+    }
+
+    fn view_volume(&mut self, id: u64) -> OgeomResult<ogeom_doc::ViewVolume> {
+        let args = self.args(id, "VIEW_VOLUME")?;
+        let window_id = ref_at(args, 8);
+        self.args(window_id, "PLANAR_BOX")?;
+        let window = self.instance(window_id)?;
+        let scale = self.report.scale_mm;
+        let length = |value: Option<&Arg>| -> OgeomResult<f64> {
+            let Some(value) = value.and_then(Arg::number) else {
+                ogeom_bail!(Construction, "#{id}: missing VIEW_VOLUME length");
+            };
+            Ok(value * scale)
+        };
+        let flag = |i: usize| -> OgeomResult<bool> {
+            match args.get(i) {
+                Some(a) if a.is_enum("T") => Ok(true),
+                Some(a) if a.is_enum("F") => Ok(false),
+                _ => ogeom_bail!(Construction, "#{id}: invalid VIEW_VOLUME clipping flag"),
+            }
+        };
+        let central = match args.first() {
+            Some(a) if a.is_enum("CENTRAL") => true,
+            Some(a) if a.is_enum("PARALLEL") => false,
+            _ => ogeom_bail!(Construction, "#{id}: invalid VIEW_VOLUME projection"),
+        };
+        let distance = length(args.get(2))?;
+        // WR2 states the distance and a 3D window's Z coordinate equal. A
+        // writer computing them apart may round them apart: they are one
+        // coordinate when they are within the confusion distance.
+        let (placement, spatial) = self.box_placement(window_id, distance)?;
+        if spatial && (distance - placement.origin().z).abs() > self.tol.confusion() {
+            ogeom_bail!(
+                Construction,
+                "#{id}: VIEW_VOLUME distance {distance} differs from its PLANAR_BOX Z {}",
+                placement.origin().z
+            );
+        }
+        Ok(ogeom_doc::ViewVolume {
+            central,
+            projection_point: self.point(ref_at(args, 1))?,
+            window: placement,
+            width: length(attribute(window, EXTENT_X))?,
+            height: length(attribute(window, EXTENT_Y))?,
+            front: length(args.get(3))?,
+            back: length(args.get(5))?,
+            clip_front: flag(4)?,
+            clip_back: flag(6)?,
+            clip_sides: flag(7)?,
+        })
     }
 
     /// One placed datum target: which datum, which number, where and how big.
@@ -410,7 +862,15 @@ impl<'a> Reader<'a> {
                         .map(|i| i.keyword().to_owned())
                         .unwrap_or_default();
                     match keyword.as_str() {
-                        "AXIS2_PLACEMENT_3D" => frame = self.frame(item).ok(),
+                        "AXIS2_PLACEMENT_3D" => match self.frame(item) {
+                            Ok(found) => frame = Some(found),
+                            Err(e) => {
+                                self.report.warnings.push(format!(
+                                    "#{id}: a datum target is left out, its placement is not read: {e}"
+                                ));
+                                return None;
+                            }
+                        },
                         "LENGTH_MEASURE_WITH_UNIT" | "MEASURE_REPRESENTATION_ITEM" => {
                             if let Some((value, _)) = self.measure_value(item) {
                                 lengths.push(value);
@@ -441,12 +901,18 @@ impl<'a> Reader<'a> {
         } else {
             ogeom_doc::DatumTargetKind::Point
         };
+        let Some(frame) = frame else {
+            self.report.warnings.push(format!(
+                "#{id}: a datum target is left out, it states no placement"
+            ));
+            return None;
+        };
         Some(ogeom_doc::DatumTarget {
             datum,
             index,
             kind,
-            at: frame.map_or(Point::ORIGIN, |f: Frame| f.origin()),
-            frame,
+            at: frame.origin(),
+            frame: Some(frame),
             items: items_for(id),
         })
     }
@@ -457,23 +923,27 @@ impl<'a> Reader<'a> {
         &mut self,
         annotation_ids: &FastMap<u64, ogeom_doc::Annotated>,
         aspect_items: &FastMap<u64, Vec<ogeom_topo::TShapeId>>,
+        parts_of: &FastMap<u64, Vec<u64>>,
     ) -> (Vec<ogeom_doc::Callout>, FastMap<u64, usize>) {
         // Which callout each annotation plane holds, and the plane's frame.
         let mut plane_of: FastMap<u64, Frame> = FastMap::default();
         for id in self.ids_with("ANNOTATION_PLANE") {
-            let Ok(args) = self.args(id, "ANNOTATION_PLANE") else {
+            let Ok(annotation_plane) = self.instance(id) else {
                 continue;
             };
-            let frame = args
-                .get(2)
+            let frame = attribute(annotation_plane, STYLED_ITEM_ITEM)
                 .and_then(Arg::reference)
                 .and_then(|plane| {
-                    let inner = self.args(plane, "PLANE").ok()?;
-                    inner.get(1).and_then(Arg::reference)
+                    let plane = self.instance(plane).ok()?;
+                    plane.part("PLANE")?;
+                    attribute(plane, PLANE_POSITION).and_then(Arg::reference)
                 })
                 .and_then(|placement| self.frame(placement).ok());
             let Some(frame) = frame else { continue };
-            for element in args.get(3).and_then(Arg::list).unwrap_or(&[]) {
+            for element in attribute(annotation_plane, ANNOTATION_PLANE_ELEMENTS)
+                .and_then(Arg::list)
+                .unwrap_or(&[])
+            {
                 if let Some(callout) = element.reference() {
                     plane_of.insert(callout, frame);
                 }
@@ -526,7 +996,11 @@ impl<'a> Reader<'a> {
                 }
                 polylines.extend(self.annotation_polylines(occurrence));
             }
-            if polylines.is_empty() && text.is_none() && !plane_of.contains_key(&id) {
+            if polylines.is_empty() && text.is_none() {
+                self.report.warnings.push(format!(
+                    "#{id}: DRAUGHTING_CALLOUT '{name}' draws no strokes or text this reads; \
+                     it is left out"
+                ));
                 continue;
             }
             index_of.insert(id, out.len());
@@ -535,15 +1009,22 @@ impl<'a> Reader<'a> {
                 .iter()
                 .find_map(|d| annotation_ids.get(d).copied());
             // A note draws no semantic annotation; what it is about is the
-            // shape aspect it is associated with.
+            // shape aspect it is associated with, and the aspects that
+            // aspect is made of, followed from relating to related only.
             let mut items: Vec<ogeom_topo::TShapeId> = Vec::new();
             if annotates.is_none() {
-                for d in &definitions {
-                    for &node in aspect_items.get(d).into_iter().flatten() {
+                let mut seen: FastSet<u64> = FastSet::default();
+                let mut stack: Vec<u64> = definitions.clone();
+                while let Some(aspect) = stack.pop() {
+                    if !seen.insert(aspect) {
+                        continue;
+                    }
+                    for &node in aspect_items.get(&aspect).into_iter().flatten() {
                         if !items.contains(&node) {
                             items.push(node);
                         }
                     }
+                    stack.extend(parts_of.get(&aspect).into_iter().flatten());
                 }
             }
             out.push(ogeom_doc::Callout {
@@ -562,8 +1043,8 @@ impl<'a> Reader<'a> {
     fn annotation_text(&mut self, occurrence: u64) -> Option<String> {
         let literal = {
             let instance = self.instance(occurrence).ok()?;
-            let args = instance.part("ANNOTATION_TEXT_OCCURRENCE")?;
-            args.get(2).and_then(Arg::reference)?
+            instance.part("ANNOTATION_TEXT_OCCURRENCE")?;
+            attribute(instance, STYLED_ITEM_ITEM).and_then(Arg::reference)?
         };
         let args = self.args(literal, "TEXT_LITERAL").ok()?;
         match args.get(1) {
@@ -583,11 +1064,17 @@ impl<'a> Reader<'a> {
             let Ok(instance) = self.instance(occurrence) else {
                 return Vec::new();
             };
-            let args = instance
-                .part("TESSELLATED_ANNOTATION_OCCURRENCE")
-                .or_else(|| instance.part("ANNOTATION_OCCURRENCE"))
-                .or_else(|| instance.part("STYLED_ITEM"));
-            match args.and_then(|a| a.get(2).and_then(Arg::reference)) {
+            let occurs = [
+                "TESSELLATED_ANNOTATION_OCCURRENCE",
+                "ANNOTATION_OCCURRENCE",
+                "STYLED_ITEM",
+            ]
+            .iter()
+            .any(|k| instance.part(k).is_some());
+            match attribute(instance, STYLED_ITEM_ITEM)
+                .filter(|_| occurs)
+                .and_then(Arg::reference)
+            {
                 Some(item) => item,
                 None => return Vec::new(),
             }
@@ -612,13 +1099,21 @@ impl<'a> Reader<'a> {
             };
             let children: Vec<u64> = instance
                 .part("TESSELLATED_GEOMETRIC_SET")
-                .and_then(|args| args.first().and_then(Arg::list))
+                .and_then(|args| args.last().and_then(Arg::list))
                 .map(|list| list.iter().filter_map(Arg::reference).collect())
                 .unwrap_or_default();
-            let curve_set = instance.part("TESSELLATED_CURVE_SET");
+            let curve_set = instance.part("TESSELLATED_CURVE_SET").map(|_| {
+                (
+                    attribute(instance, CURVE_SET_COORDINATES).and_then(Arg::reference),
+                    attribute(instance, CURVE_SET_STRIPS)
+                        .and_then(Arg::list)
+                        .unwrap_or(&[]),
+                )
+            });
             let placement = instance
                 .part("REPOSITIONED_TESSELLATED_ITEM")
-                .and_then(|args| args.first().and_then(Arg::reference));
+                .and_then(|_| attribute(instance, REPOSITIONED_LOCATION))
+                .and_then(Arg::reference);
             (children, curve_set, placement)
         };
 
@@ -626,11 +1121,9 @@ impl<'a> Reader<'a> {
         for child in children {
             out.extend(self.tessellated_polylines(child, depth + 1));
         }
-        if let Some(args) = curve_set
-            && let Some(list) = args.get(1).and_then(Arg::reference)
-        {
+        if let Some((Some(list), strips)) = curve_set {
             let points = self.coordinates_list(list);
-            for line in args.get(2).and_then(Arg::list).unwrap_or(&[]) {
+            for line in strips {
                 let Some(indices) = line.list() else { continue };
                 let mut polyline = Vec::with_capacity(indices.len());
                 for index in indices {
@@ -703,6 +1196,19 @@ impl<'a> Reader<'a> {
         let mut sdrs: FastMap<u64, Vec<u64>> = FastMap::default();
         let instances = self.instances;
         for (id, instance) in instances.iter() {
+            // An instance listing an entity twice states two of what it
+            // relates; it is left out of the index, with a warning where it
+            // is one the index holds.
+            if instance.repeats {
+                if ["PROPERTY_DEFINITION", "SHAPE_DEFINITION_REPRESENTATION"]
+                    .iter()
+                    .any(|k| instance.part(k).is_some())
+                    && let Err(e) = self.lookup(id)
+                {
+                    self.report.warnings.push(format!("{e}; it is not read"));
+                }
+                continue;
+            }
             if let Some(args) = instance.part("PROPERTY_DEFINITION") {
                 // Read for the index is read: the skipped table should not
                 // claim the reader never looked.
@@ -810,19 +1316,16 @@ impl<'a> Reader<'a> {
             let args = self.args(compartment, "DATUM_REFERENCE_COMPARTMENT").ok()?;
             let label = match args.get(4)? {
                 Arg::Ref(base) => self.datum_letter(*base, 0)?,
-                Arg::List(elements) => {
-                    // A common datum: one element per constituent, each
-                    // naming its datum as a compartment does.
-                    let mut letters = Vec::with_capacity(elements.len());
-                    for element in elements {
-                        let element = element.reference()?;
-                        let datum = match self.args(element, "DATUM_REFERENCE_ELEMENT") {
-                            Ok(args) => args.get(4).and_then(Arg::reference)?,
-                            Err(_) => element,
-                        };
-                        letters.push(self.datum_letter(datum, 0)?);
-                    }
-                    letters.join("-")
+                Arg::List(elements) => self.common_datum(elements)?,
+                // The typed list is written with its own parentheses,
+                // `COMMON_DATUM_LIST((#a,#b))`, or with the list's
+                // elements as the typed value's arguments.
+                Arg::Typed(t) if t.0 == "COMMON_DATUM_LIST" => {
+                    let elements = match t.1.as_slice() {
+                        [Arg::List(elements)] => elements.as_slice(),
+                        elements => elements,
+                    };
+                    self.common_datum(elements)?
                 }
                 _ => return None,
             };
@@ -848,6 +1351,21 @@ impl<'a> Reader<'a> {
             out.push(ogeom_doc::DatumReference { label, modifiers });
         }
         Some(out)
+    }
+
+    /// A common datum's letters, hyphen-joined: one element per
+    /// constituent, each naming its datum as a compartment does.
+    fn common_datum(&mut self, elements: &[Arg]) -> Option<String> {
+        let mut letters = Vec::with_capacity(elements.len());
+        for element in elements {
+            let element = element.reference()?;
+            let datum = match self.args(element, "DATUM_REFERENCE_ELEMENT") {
+                Ok(args) => args.get(4).and_then(Arg::reference)?,
+                Err(_) => element,
+            };
+            letters.push(self.datum_letter(datum, 0)?);
+        }
+        (!letters.is_empty()).then(|| letters.join("-"))
     }
 
     /// A `DATUM_REFERENCE_MODIFIER_WITH_VALUE`: its kind and its length.
@@ -921,4 +1439,140 @@ impl<'a> Reader<'a> {
         refs.into_iter()
             .find_map(|r| self.datum_letter(r, depth + 1))
     }
+}
+
+/// Whether `instance` is a mapped item, a camera image among them.
+fn is_mapped_item(instance: &Instance) -> bool {
+    ["MAPPED_ITEM", "CAMERA_IMAGE", "CAMERA_IMAGE_3D_WITH_SCALE"]
+        .iter()
+        .any(|k| instance.part(k).is_some())
+}
+
+/// Whether two cameras a view holds are one: the same camera, carried
+/// to places within the tolerance of one another.
+fn same_camera(a: (u64, Frame), b: (u64, Frame), tol: Tolerances) -> bool {
+    a.0 == b.0 && a.1.is_equal(&b.1, tol)
+}
+
+/// `frame` carried by the motion taking the world's frame to `target`.
+fn carried(target: &Frame, frame: &Frame, tol: Tolerances) -> OgeomResult<Frame> {
+    Frame::new(
+        target.to_world(frame.origin()),
+        Direction::new(target.vector_to_world(frame.z().vector()), tol)?,
+        Direction::new(target.vector_to_world(frame.x().vector()), tol)?,
+        tol,
+    )
+}
+
+const REPRESENTATION_NAME: Attribute = Attribute {
+    entity: "REPRESENTATION",
+    own: 0,
+    flat: 0,
+};
+const REPRESENTATION_ITEMS: Attribute = Attribute {
+    entity: "REPRESENTATION",
+    own: 1,
+    flat: 1,
+};
+const MAPPING_SOURCE: Attribute = Attribute {
+    entity: "MAPPED_ITEM",
+    own: 0,
+    flat: 1,
+};
+const MAPPING_TARGET: Attribute = Attribute {
+    entity: "MAPPED_ITEM",
+    own: 1,
+    flat: 2,
+};
+const MAPPING_ORIGIN: Attribute = Attribute {
+    entity: "REPRESENTATION_MAP",
+    own: 0,
+    flat: 0,
+};
+const MAPPED_REPRESENTATION: Attribute = Attribute {
+    entity: "REPRESENTATION_MAP",
+    own: 1,
+    flat: 1,
+};
+const CAMERA_PLACEMENT: Attribute = Attribute {
+    entity: "CAMERA_MODEL_D3",
+    own: 0,
+    flat: 1,
+};
+const CAMERA_VOLUME: Attribute = Attribute {
+    entity: "CAMERA_MODEL_D3",
+    own: 1,
+    flat: 2,
+};
+const CAMERA_CLIPPING: Attribute = Attribute {
+    entity: "CAMERA_MODEL_D3_MULTI_CLIPPING",
+    own: 0,
+    flat: 3,
+};
+const PLANE_POSITION: Attribute = Attribute {
+    entity: "ELEMENTARY_SURFACE",
+    own: 0,
+    flat: 1,
+};
+const PLACEMENT_LOCATION: Attribute = Attribute {
+    entity: "PLACEMENT",
+    own: 0,
+    flat: 1,
+};
+const REF_DIRECTION_2D: Attribute = Attribute {
+    entity: "AXIS2_PLACEMENT_2D",
+    own: 0,
+    flat: 2,
+};
+const EXTENT_X: Attribute = Attribute {
+    entity: "PLANAR_EXTENT",
+    own: 0,
+    flat: 1,
+};
+const EXTENT_Y: Attribute = Attribute {
+    entity: "PLANAR_EXTENT",
+    own: 1,
+    flat: 2,
+};
+const BOX_PLACEMENT: Attribute = Attribute {
+    entity: "PLANAR_BOX",
+    own: 0,
+    flat: 3,
+};
+const STYLED_ITEM_ITEM: Attribute = Attribute {
+    entity: "STYLED_ITEM",
+    own: 1,
+    flat: 2,
+};
+const CURVE_SET_COORDINATES: Attribute = Attribute {
+    entity: "TESSELLATED_CURVE_SET",
+    own: 0,
+    flat: 1,
+};
+const CURVE_SET_STRIPS: Attribute = Attribute {
+    entity: "TESSELLATED_CURVE_SET",
+    own: 1,
+    flat: 2,
+};
+const REPOSITIONED_LOCATION: Attribute = Attribute {
+    entity: "REPOSITIONED_TESSELLATED_ITEM",
+    own: 0,
+    flat: 1,
+};
+const ANNOTATION_PLANE_ELEMENTS: Attribute = Attribute {
+    entity: "ANNOTATION_PLANE",
+    own: 0,
+    flat: 3,
+};
+
+/// Whether an instance is a 3D camera, simple or complex, of any subtype.
+fn is_camera(instance: &Instance) -> bool {
+    [
+        "CAMERA_MODEL_D3",
+        "CAMERA_MODEL_D3_MULTI_CLIPPING",
+        "CAMERA_MODEL_D3_WITH_HLHSR",
+        "CAMERA_MODEL_WITH_LIGHT_SOURCES",
+    ]
+    .iter()
+    .any(|k| instance.part(k).is_some())
 }

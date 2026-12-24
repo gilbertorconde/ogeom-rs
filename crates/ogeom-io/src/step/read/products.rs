@@ -28,8 +28,15 @@ impl<'a> Reader<'a> {
         let mut out = Vec::new();
         for rep in reps {
             let items: Vec<u64> = {
-                let Some(inst) = self.instances.get(rep) else {
-                    continue;
+                let inst = match self.lookup(rep) {
+                    Ok(Some(inst)) => inst,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.report
+                            .warnings
+                            .push(format!("construction is not read: {e}"));
+                        continue;
+                    }
                 };
                 let args = inst
                     .part("GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION")
@@ -45,8 +52,15 @@ impl<'a> Reader<'a> {
             let mut read = Vec::new();
             for item in items {
                 ogeom_core::progress::checkpoint()?;
-                let Some(inst) = self.instances.get(item) else {
-                    continue;
+                let inst = match self.lookup(item) {
+                    Ok(Some(inst)) => inst,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.report
+                            .warnings
+                            .push(format!("construction is not read: {e}"));
+                        continue;
+                    }
                 };
                 let set = inst
                     .part("GEOMETRIC_CURVE_SET")
@@ -90,7 +104,15 @@ impl<'a> Reader<'a> {
     /// its basis's parameters). `None`, with a warning, for what does not
     /// read or is not bounded.
     fn construction_item(&mut self, id: u64) -> Option<(String, ConstructionGeometry)> {
-        let inst = self.instances.get(id)?;
+        let inst = match self.lookup(id) {
+            Ok(found) => found?,
+            Err(e) => {
+                self.report
+                    .warnings
+                    .push(format!("a geometric set's element is not read: {e}"));
+                return None;
+            }
+        };
         let name = item_name(inst);
         let keyword = inst.keyword().to_owned();
         let surface = inst.parts.iter().any(|(k, _)| {
@@ -315,8 +337,9 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let name = self
-                .instances
-                .get(rep)
+                .lookup(rep)
+                .ok()
+                .flatten()
                 .and_then(|inst| inst.parts.first())
                 .and_then(|(_, args)| match args.first() {
                     Some(Arg::Str(name)) if !name.is_empty() => Some(name.clone()),
@@ -331,9 +354,7 @@ impl<'a> Reader<'a> {
             document.set_colour(&shape, colour);
         }
         *document.pmi_mut() = pmi;
-        for view in self.views() {
-            document.add_view(view);
-        }
+        self.read_views(&mut document);
         Ok(document)
     }
 
@@ -378,14 +399,21 @@ impl<'a> Reader<'a> {
         // routinely tie the product to a bare axis representation and hang
         // the B-rep off it through a plain SHAPE_REPRESENTATION_RELATIONSHIP.
         // Only the plain ones are followed; the transformation-carrying kind
-        // is an assembly edge, and following it would leak one product's
-        // geometry into another.
+        // is an assembly edge, and so is any a usage's placement names, and
+        // following one would leak one product's geometry into another.
+        let edges: FastSet<u64> = self
+            .instances
+            .values()
+            .filter_map(|inst| inst.part("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"))
+            .filter_map(|args| args.first().and_then(Arg::reference))
+            .collect();
         let mut linked: FastMap<u64, Vec<u64>> = FastMap::default();
         let mut srrs: Vec<u64> = self
             .instances
             .iter()
-            .filter(|(_, inst)| {
-                inst.part("SHAPE_REPRESENTATION_RELATIONSHIP").is_some()
+            .filter(|(id, inst)| {
+                !edges.contains(id)
+                    && inst.part("SHAPE_REPRESENTATION_RELATIONSHIP").is_some()
                     && inst
                         .part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
                         .is_none()
@@ -436,6 +464,7 @@ impl<'a> Reader<'a> {
                 shapes,
                 construction,
                 children: Vec::new(),
+                left_out: Vec::new(),
             });
         }
 
@@ -475,11 +504,18 @@ impl<'a> Reader<'a> {
                         })
                 });
             let child_sr = sr_of_pd.get(&child).copied();
-            let at = self
-                .usage_transform(nauo, child_sr)
-                .unwrap_or(Transform::IDENTITY);
-            if let Some(&at_index) = entry_of_pd.get(&parent) {
-                entries[at_index].children.push((child, at, name, nauo));
+            let at = self.usage_transform(nauo, child_sr);
+            let Some(&at_index) = entry_of_pd.get(&parent) else {
+                continue;
+            };
+            match at {
+                Ok(at) => entries[at_index].children.push((child, at, name, nauo)),
+                Err(e) => {
+                    self.report.warnings.push(format!(
+                        "#{nauo}: an assembly usage is left out, its placement is not read: {e}"
+                    ));
+                    entries[at_index].left_out.push(child);
+                }
             }
         }
         Some(entries)
@@ -537,6 +573,7 @@ impl<'a> Reader<'a> {
             "ADVANCED_BREP_SHAPE_REPRESENTATION",
             "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
             "FACETED_BREP_SHAPE_REPRESENTATION",
+            "SHAPE_REPRESENTATION_WITH_PARAMETERS",
             "GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION",
             "GEOMETRICALLY_BOUNDED_WIREFRAME_SHAPE_REPRESENTATION",
             "REPRESENTATION",
@@ -553,14 +590,25 @@ impl<'a> Reader<'a> {
         )
     }
 
-    /// The placement a usage's `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` states.
+    /// The placement a usage's `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` states,
+    /// the identity where none describes the usage, or where its relationship
+    /// states no transformation and no mapped item places the child.
     ///
     /// The transformation aligns an axis placement in the child's space with
     /// one in the parent's; which item is which follows from which side of
     /// the representation relationship is the child's own shape
     /// representation, not from argument order, because real files disagree
     /// about the order.
-    fn usage_transform(&mut self, nauo: u64, child_sr: Option<u64>) -> Option<Transform> {
+    ///
+    /// # Errors
+    ///
+    /// Where the placement the file states does not read: a transformation
+    /// that is not item-defined, one of its entities missing or listing an
+    /// entity twice, a placement that is no frame, or several mapped items of
+    /// the child, of which none is the usage's. Also
+    /// where no representation describes the usage but one the file holds
+    /// does not say which usage it describes, since it may be this one's.
+    fn usage_transform(&mut self, nauo: u64, child_sr: Option<u64>) -> OgeomResult<Transform> {
         if self.cdsr_of_nauo.is_none() {
             // One pass over the CDSRs, each resolved to the usage it
             // describes, in ascending id order, so a usage described twice
@@ -577,56 +625,183 @@ impl<'a> Reader<'a> {
             cdsrs.sort_unstable();
             let mut index: FastMap<u64, u64> = FastMap::default();
             for id in cdsrs {
-                let Some(owner) = self
-                    .args(id, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
-                    .ok()
-                    .and_then(|args| args.get(1).and_then(Arg::reference))
-                    .and_then(|pds| self.definition_of_shape(pds))
-                else {
-                    continue;
+                let owner = match self.args(id, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") {
+                    Ok(args) => args
+                        .get(1)
+                        .and_then(Arg::reference)
+                        .and_then(|pds| self.definition_of_shape(pds)),
+                    Err(_) => None,
                 };
-                index.entry(owner).or_insert(id);
+                match owner {
+                    Some(owner) => {
+                        index.entry(owner).or_insert(id);
+                    }
+                    None => self.unowned_cdsrs.push(id),
+                }
             }
             self.cdsr_of_nauo = Some(index);
         }
-        let cdsr = *self.cdsr_of_nauo.as_ref()?.get(&nauo)?;
-        let rr = self
-            .args(cdsr, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
-            .ok()?
+        let Some(cdsr) = self
+            .cdsr_of_nauo
+            .as_ref()
+            .and_then(|index| index.get(&nauo).copied())
+        else {
+            if let Some(&unowned) = self.unowned_cdsrs.first() {
+                ogeom_bail!(
+                    Construction,
+                    "no CONTEXT_DEPENDENT_SHAPE_REPRESENTATION names it, and #{unowned} \
+                     does not say which usage it places"
+                );
+            }
+            return Ok(Transform::IDENTITY);
+        };
+        let Some(rr) = self
+            .args(cdsr, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")?
             .first()
-            .and_then(Arg::reference)?;
+            .and_then(Arg::reference)
+        else {
+            ogeom_bail!(
+                Construction,
+                "#{cdsr}: a CONTEXT_DEPENDENT_SHAPE_REPRESENTATION without a relationship"
+            );
+        };
+        let relationship = self.instance(rr)?;
+        let transformed = relationship
+            .part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
+            .is_some();
+        // Written alone, the shape relationship carries the attributes its
+        // supertype carries as a part of a complex instance.
+        let keyword = if relationship.part("REPRESENTATION_RELATIONSHIP").is_some() {
+            "REPRESENTATION_RELATIONSHIP"
+        } else {
+            "SHAPE_REPRESENTATION_RELATIONSHIP"
+        };
         let (rep_1, rep_2) = {
-            let args = self.args(rr, "REPRESENTATION_RELATIONSHIP").ok()?;
-            (
-                args.get(2).and_then(Arg::reference)?,
-                args.get(3).and_then(Arg::reference)?,
-            )
+            let args = self.args(rr, keyword)?;
+            match (
+                args.get(2).and_then(Arg::reference),
+                args.get(3).and_then(Arg::reference),
+            ) {
+                (Some(a), Some(b)) => (a, b),
+                _ => ogeom_bail!(
+                    Construction,
+                    "#{rr}: a REPRESENTATION_RELATIONSHIP without both representations"
+                ),
+            }
         };
-        let idt = self
-            .args(rr, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
-            .ok()?
+        if !transformed {
+            return self.mapped_transform(rep_1, rep_2, child_sr);
+        }
+        let Some(idt) = self
+            .args(rr, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")?
             .first()
-            .and_then(Arg::reference)?;
-        let (item_1, item_2) = {
-            let args = self.args(idt, "ITEM_DEFINED_TRANSFORMATION").ok()?;
-            (
-                args.get(2).and_then(Arg::reference)?,
-                args.get(3).and_then(Arg::reference)?,
-            )
+            .and_then(Arg::reference)
+        else {
+            ogeom_bail!(
+                Construction,
+                "#{rr}: a REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION without a transformation"
+            );
         };
-        let frame_1 = self.frame(item_1).ok()?;
-        let frame_2 = self.frame(item_2).ok()?;
+        let (item_1, item_2) = {
+            let args = self.args(idt, "ITEM_DEFINED_TRANSFORMATION")?;
+            match (
+                args.get(2).and_then(Arg::reference),
+                args.get(3).and_then(Arg::reference),
+            ) {
+                (Some(a), Some(b)) => (a, b),
+                _ => ogeom_bail!(
+                    Construction,
+                    "#{idt}: an ITEM_DEFINED_TRANSFORMATION without both items"
+                ),
+            }
+        };
+        let frame_1 = self.frame(item_1)?;
+        let frame_2 = self.frame(item_2)?;
         // item_1 pairs with rep_1. When rep_1 is the child's representation,
         // the child's frame_1 lands on the parent's frame_2.
         let child_first = match child_sr {
             Some(sr) => rep_1 == sr || rep_2 != sr,
             None => true,
         };
-        Some(if child_first {
+        Ok(if child_first {
             Transform::from_frame(&frame_2) * Transform::to_frame(&frame_1)
         } else {
             Transform::from_frame(&frame_1) * Transform::to_frame(&frame_2)
         })
+    }
+
+    /// The placement of a usage whose relationship relates the two
+    /// representations with no transformation: the one the mapped item of the
+    /// child's representation in the parent's states, from the mapping's
+    /// origin onto the item's target, or the identity where there is none.
+    ///
+    /// # Errors
+    ///
+    /// Where there are several such items, or where one, its mapping or either
+    /// placement does not read.
+    fn mapped_transform(
+        &mut self,
+        rep_1: u64,
+        rep_2: u64,
+        child_sr: Option<u64>,
+    ) -> OgeomResult<Transform> {
+        let pairs: &[(u64, u64)] = match child_sr {
+            Some(sr) if sr == rep_1 => &[(rep_2, rep_1)],
+            Some(sr) if sr == rep_2 => &[(rep_1, rep_2)],
+            _ => &[(rep_1, rep_2), (rep_2, rep_1)],
+        };
+        let mut found: Option<(u64, u64, u64)> = None;
+        for &(holder, held) in pairs {
+            for item in self.representation_items(holder).unwrap_or_default() {
+                // Written alone the item's name comes first; its map and its
+                // target are its last two attributes either way.
+                let Some([map, target]) = self
+                    .instances
+                    .unchecked(item)
+                    .and_then(|i| i.part("MAPPED_ITEM"))
+                    .and_then(|args| args.last_chunk::<2>())
+                    .map(|pair| pair.each_ref().map(Arg::reference))
+                else {
+                    continue;
+                };
+                let (Some(map), Some(target)) = (map, target) else {
+                    continue;
+                };
+                let Some([origin, mapped]) = self
+                    .instances
+                    .unchecked(map)
+                    .and_then(|m| m.part("REPRESENTATION_MAP"))
+                    .and_then(|args| args.first_chunk::<2>())
+                    .map(|pair| pair.each_ref().map(Arg::reference))
+                else {
+                    continue;
+                };
+                if mapped != Some(held) {
+                    continue;
+                }
+                self.instance(item)?;
+                self.instance(map)?;
+                let Some(origin) = origin else {
+                    ogeom_bail!(
+                        Construction,
+                        "#{map}: a REPRESENTATION_MAP without an origin"
+                    );
+                };
+                if let Some((first, ..)) = found {
+                    ogeom_bail!(
+                        Construction,
+                        "#{first} and #{item} both map the representation it uses"
+                    );
+                }
+                found = Some((item, origin, target));
+            }
+        }
+        let Some((_, origin, target)) = found else {
+            return Ok(Transform::IDENTITY);
+        };
+        let from = self.frame(origin)?;
+        let onto = self.frame(target)?;
+        Ok(Transform::from_frame(&onto) * Transform::to_frame(&from))
     }
 
     /// Products into the document: assemblies for the parents, parts for the
@@ -641,11 +816,18 @@ impl<'a> Reader<'a> {
     ) -> FastMap<u64, (ogeom_doc::ProductId, usize)> {
         let mut usages = FastMap::default();
         let mut ids: FastMap<u64, ogeom_doc::ProductId> = FastMap::default();
+        let unplaced = unplaced(&entries);
         for entry in &mut entries {
+            if unplaced.contains(&entry.pd) {
+                continue;
+            }
             let shape = match entry.shapes.len() {
                 // A product whose content is all construction geometry is
                 // a part over nothing, carrying it.
-                0 if !entry.construction.is_empty() && entry.children.is_empty() => {
+                0 if !entry.construction.is_empty()
+                    && entry.children.is_empty()
+                    && entry.left_out.is_empty() =>
+                {
                     match ogeom_algo::build::make_compound(document.model_mut(), &[]) {
                         Ok(built) => Some(built.shape),
                         Err(_) => None,
@@ -658,7 +840,7 @@ impl<'a> Reader<'a> {
                     Err(_) => Some(entry.shapes[0].clone()),
                 },
             };
-            if entry.children.is_empty() {
+            if entry.children.is_empty() && entry.left_out.is_empty() {
                 if let Some(shape) = shape {
                     ids.insert(entry.pd, document.add_part(&entry.name, shape));
                 }
@@ -882,6 +1064,51 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The products placed only through usages left out, and what they hold:
+/// with no placement of their own to stand at, they are left out too,
+/// rather than standing at the origin as roots.
+fn unplaced(entries: &[PdEntry]) -> FastSet<u64> {
+    let seeds: Vec<u64> = entries
+        .iter()
+        .flat_map(|e| e.left_out.iter().copied())
+        .collect();
+    if seeds.is_empty() {
+        return FastSet::default();
+    }
+    let by_pd: FastMap<u64, &PdEntry> = entries.iter().map(|e| (e.pd, e)).collect();
+    let reach = |from: Vec<u64>| {
+        let mut seen: FastSet<u64> = FastSet::default();
+        let mut stack = from;
+        while let Some(pd) = stack.pop() {
+            if seen.insert(pd)
+                && let Some(entry) = by_pd.get(&pd)
+            {
+                stack.extend(entry.children.iter().map(|&(child, ..)| child));
+            }
+        }
+        seen
+    };
+    let children: FastSet<u64> = entries
+        .iter()
+        .flat_map(|e| {
+            e.children
+                .iter()
+                .map(|&(child, ..)| child)
+                .chain(e.left_out.iter().copied())
+        })
+        .collect();
+    let roots: Vec<u64> = entries
+        .iter()
+        .map(|e| e.pd)
+        .filter(|pd| !children.contains(pd))
+        .collect();
+    let placed = reach(roots);
+    reach(seeds)
+        .into_iter()
+        .filter(|pd| !placed.contains(pd))
+        .collect()
+}
+
 /// A product definition gathered from the file: its shapes and its usage
 /// edges, before anything is committed to the document.
 struct PdEntry {
@@ -893,4 +1120,7 @@ struct PdEntry {
     /// Each usage: the child's definition, its placement, its name and the
     /// usage's own id.
     children: Vec<(u64, Transform, Option<String>, u64)>,
+    /// The child of each usage under it left out, its placement unread:
+    /// it is an assembly all the same.
+    left_out: Vec<u64>,
 }

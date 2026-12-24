@@ -126,8 +126,8 @@ pub mod doc {
         DatumModifierKind, DatumReference, DatumTarget, DatumTargetKind, Dimension, Document,
         GeometricTolerance, Instance, LEAST_MATERIAL, Layer, LayerId, MAXIMUM_MATERIAL, Material,
         MaterialId, MeasureKind, Note, Occurrence, Pmi, Product, ProductId, ProductKind, Property,
-        PropertyValue, Texture, TextureId, TextureMapping, ValidationProperties, View, attributes,
-        construction, pmi, structure, view,
+        PropertyValue, Texture, TextureId, TextureMapping, ValidationProperties, View, ViewVolume,
+        attributes, construction, pmi, structure, view,
     };
 }
 

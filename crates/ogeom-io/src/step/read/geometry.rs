@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// The standard's first projected axis for `axis` where the file states
+/// no reference direction: X less its part along the axis, or Y where the
+/// axis is exactly X or -X. Written out, X less its part along a unit
+/// axis `a` is `(ay² + az², -ax ay, -ax az)`, which loses nothing to
+/// cancellation however near the axis runs to X; scaled by its largest
+/// component, it normalizes without underflow.
+fn default_ref_direction(axis: Direction, tol: Tolerances) -> OgeomResult<Direction> {
+    let a = axis.vector();
+    if a.y == 0.0 && a.z == 0.0 {
+        return Ok(Direction::Y);
+    }
+    let off = Vector::new(a.y * a.y + a.z * a.z, -a.x * a.y, -a.x * a.z);
+    let largest = off.x.abs().max(off.y.abs()).max(off.z.abs());
+    Direction::new(off / largest, tol)
+}
+
 impl<'a> Reader<'a> {
     // --- geometry ------------------------------------------------------------
 
@@ -25,26 +41,48 @@ impl<'a> Reader<'a> {
     }
 
     /// An `AXIS2_PLACEMENT_3D` as a frame, with the standard's defaults for
-    /// what the file leaves out.
+    /// what the file leaves out: Z for the axis, and for the reference
+    /// direction X, or Y where the axis is exactly X or -X, with its part
+    /// along the axis taken off. Where the reference direction is left out the
+    /// file means that one: a plane's parameters, a circle's start and a
+    /// view's turn about its axis all follow from it.
     pub(super) fn frame(&mut self, id: u64) -> OgeomResult<Frame> {
-        let args = self.args(id, "AXIS2_PLACEMENT_3D")?;
-        let origin = args
-            .get(1)
-            .and_then(Arg::reference)
-            .map(|r| self.point(r))
-            .transpose()?
-            .unwrap_or(Point::ORIGIN);
-        let z = args
-            .get(2)
+        const LOCATION: Attribute = Attribute {
+            entity: "PLACEMENT",
+            own: 0,
+            flat: 1,
+        };
+        const AXIS: Attribute = Attribute {
+            entity: "AXIS2_PLACEMENT_3D",
+            own: 0,
+            flat: 2,
+        };
+        const REF_DIRECTION: Attribute = Attribute {
+            entity: "AXIS2_PLACEMENT_3D",
+            own: 1,
+            flat: 3,
+        };
+        self.args(id, "AXIS2_PLACEMENT_3D")?;
+        let instance = self.instance(id)?;
+        let Some(location) = attribute(instance, LOCATION).and_then(Arg::reference) else {
+            ogeom_bail!(
+                Construction,
+                "#{id}: an AXIS2_PLACEMENT_3D without a location"
+            );
+        };
+        let origin = self.point(location)?;
+        let z = attribute(instance, AXIS)
             .and_then(Arg::reference)
             .map(|r| self.direction(r))
             .transpose()?
             .unwrap_or(Direction::Z);
-        let x = match args.get(3).and_then(Arg::reference) {
-            Some(r) => self.direction(r)?,
-            None => Direction::from_cross(z.vector(), Vector::new(0.31, 0.52, 0.8), self.tol)?,
-        };
-        Frame::new(origin, z, x, self.tol)
+        match attribute(instance, REF_DIRECTION).and_then(Arg::reference) {
+            Some(r) => {
+                let x = self.direction(r)?;
+                Frame::new(origin, z, x, self.tol)
+            }
+            None => Frame::new(origin, z, default_ref_direction(z, self.tol)?, self.tol),
+        }
     }
 
     pub(super) fn surface(&mut self, id: u64) -> OgeomResult<Option<SurfaceGeometry>> {
@@ -867,14 +905,7 @@ impl<'a> Reader<'a> {
         let z = Direction::new(z, self.tol)?.vector();
         let x = match axis1 {
             Some(x) => x - z * x.dot(z),
-            None => {
-                let seed = if z.x.abs() < 0.9 {
-                    Vector::X
-                } else {
-                    Vector::Y
-                };
-                seed - z * seed.dot(z)
-            }
+            None => default_ref_direction(Direction::new(z, self.tol)?, self.tol)?.vector(),
         };
         let x = Direction::new(x, self.tol)?.vector();
         let y = z.cross(x);
@@ -1338,7 +1369,7 @@ impl<'a> Reader<'a> {
         Ok(ogeom_math::Point2::new(value(0), value(1)))
     }
 
-    fn direction2(&mut self, id: u64) -> OgeomResult<ogeom_math::Direction2> {
+    pub(super) fn direction2(&mut self, id: u64) -> OgeomResult<ogeom_math::Direction2> {
         let args = self.args(id, "DIRECTION")?;
         let Some(coords) = args.get(1).and_then(Arg::list) else {
             ogeom_bail!(Construction, "#{id}: a direction without components");

@@ -73,12 +73,32 @@ impl Arg {
 /// One instance: usually one keyword with arguments, several for a complex
 /// (multi-leaf) instance like `#1 = (A(...) B(...));`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Instance {
     /// The parts, in file order.
     pub parts: Vec<(String, Vec<Arg>)>,
+    /// Whether the file writes the instance complex, its parts in
+    /// parentheses, even where there is one. A complex part holds only its
+    /// own entity's attributes; a simple instance holds its supertypes'
+    /// too, first.
+    pub complex: bool,
+    /// Whether a keyword names two of the parts. Each entity of a complex
+    /// instance has one part, so such an instance states two values for
+    /// one attribute; the reader refuses it where it is read.
+    pub(crate) repeats: bool,
 }
 
 impl Instance {
+    /// The keyword two of the parts share, if any.
+    pub fn repeated_part(&self) -> Option<&str> {
+        let parts = &self.parts;
+        parts
+            .iter()
+            .enumerate()
+            .find(|(i, (keyword, _))| parts[..*i].iter().any(|(k, _)| k == keyword))
+            .map(|(_, (keyword, _))| keyword.as_str())
+    }
+
     /// The arguments of the part with this keyword, if present.
     pub fn part(&self, keyword: &str) -> Option<&[Arg]> {
         self.parts
@@ -176,8 +196,44 @@ impl Instances {
         }
     }
 
-    /// The instance numbered `id`.
-    pub(crate) fn get(&self, id: u64) -> Option<&Instance> {
+    /// The instance numbered `id`, `None` where the file has none.
+    ///
+    /// Every lookup by number goes through here, so an instance listing
+    /// one entity twice is refused wherever it is looked up and nowhere
+    /// else: one nothing reads leaves the file readable. A scan over every
+    /// instance passes such an instance by itself.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
+    /// for a complex instance with two parts of one keyword, naming it.
+    pub(crate) fn get(&self, id: u64) -> OgeomResult<Option<&Instance>> {
+        let found = self.slot(id);
+        if let Some(instance) = found
+            && instance.repeats
+        {
+            ogeom_bail!(
+                Construction,
+                "#{id}: a complex instance with two {} parts",
+                instance.repeated_part().unwrap_or_default()
+            );
+        }
+        Ok(found)
+    }
+
+    /// Whether an instance is numbered `id`.
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.slot(id).is_some()
+    }
+
+    /// The instance numbered `id`, listing an entity twice or not: for a
+    /// caller that tells whether it needs the instance before reading it,
+    /// and checks [`Instance::repeats`] itself.
+    pub(crate) fn unchecked(&self, id: u64) -> Option<&Instance> {
+        self.slot(id)
+    }
+
+    fn slot(&self, id: u64) -> Option<&Instance> {
         match self {
             Self::Dense(slots) => usize::try_from(id)
                 .ok()
@@ -185,11 +241,6 @@ impl Instances {
                 .and_then(Option::as_ref),
             Self::Sparse(map) => map.get(&id),
         }
-    }
-
-    /// Whether an instance is numbered `id`.
-    pub(crate) fn contains(&self, id: u64) -> bool {
-        self.get(id).is_some()
     }
 
     /// Every instance with its number: in number order when dense.
@@ -285,7 +336,8 @@ pub(crate) fn parse_instances(text: &str) -> OgeomResult<(Header, Instances)> {
         let id = p.id()?;
         p.expect(b'=')?;
         p.skip_noise();
-        let parts = if p.peek(b'(') {
+        let complex = p.peek(b'(');
+        let parts = if complex {
             // A complex instance: parenthesised sequence of parts.
             p.expect(b'(')?;
             let mut parts = Vec::new();
@@ -306,7 +358,13 @@ pub(crate) fn parse_instances(text: &str) -> OgeomResult<(Header, Instances)> {
             vec![(keyword, args)]
         };
         p.expect(b';')?;
-        data.push((id, Instance { parts }));
+        let mut instance = Instance {
+            parts,
+            complex,
+            repeats: false,
+        };
+        instance.repeats = instance.repeated_part().is_some();
+        data.push((id, instance));
     }
 
     p.expect_keyword("END-ISO-10303-21")?;

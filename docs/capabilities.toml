@@ -74,7 +74,11 @@ symbols = [
     "ogeom_io::read", "ogeom_io::write", "ogeom_io::VERSION",
     "ogeom_io::read_into", "ogeom_topo::Model::absorb",
 ]
-tests = ["crates/ogeom/tests/facade/brep_format.rs", "crates/ogeom/tests/facade/absorb.rs"]
+tests = [
+    "crates/ogeom/tests/facade/brep_format.rs",
+    "crates/ogeom/tests/facade/absorb.rs",
+    "crates/ogeom/tests/facade/saved_views.rs",
+]
 
 # --- ogeom-core -----------------------------------------------------------
 
@@ -3410,15 +3414,16 @@ tests = [
 
 [[capability]]
 id = "doc.pmi"
-title = "Semantic PMI: dimensions, tolerances with datum reference frames and material modifiers, datums, datum targets, and their presentation"
+title = "Semantic PMI: dimensions, tolerances with datum reference frames and material modifiers, datums, datum targets, presentation and saved views with camera volumes"
 crate = "ogeom-doc"
 verdict = "covered"
 symbols = [
     "ogeom_doc::Dimension", "ogeom_doc::GeometricTolerance", "ogeom_doc::Datum",
     "ogeom_doc::DatumReference", "ogeom_doc::DatumModifier", "ogeom_doc::DatumModifierKind",
     "ogeom_doc::DatumTarget", "ogeom_doc::Callout", "ogeom_doc::Pmi",
+    "ogeom_doc::View", "ogeom_doc::ViewVolume",
 ]
-tests = ["crates/ogeom/tests/corpus_suites/pmi_corpus.rs"]
+tests = ["crates/ogeom/tests/corpus_suites/pmi_corpus.rs", "crates/ogeom/tests/facade/saved_views.rs"]
 
 [[capability]]
 id = "doc.properties"
@@ -3804,7 +3809,7 @@ tests = ["crates/ogeom/tests/facade/hatch.rs"]
 
 [[capability]]
 id = "io.step"
-title = "STEP, both directions: solids and sheets, construction geometry, assemblies, colours, validation properties, semantic PMI (AP242 datum systems included) and presentation PMI"
+title = "STEP, both directions: solids and sheets, construction geometry, assemblies, colours, validation properties, semantic and presentation PMI. AP214 output or AP242 for datum systems, modifiers, linked callouts and saved views with bounded windows"
 crate = "ogeom-io"
 verdict = "covered"
 symbols = ["ogeom_io::read_step", "ogeom_io::write_step", "ogeom_io::StepImport", "ogeom_io::StepReport"]
@@ -3813,10 +3818,15 @@ tests = [
     "crates/ogeom/tests/corpus_suites/imported_corpus.rs",
     "crates/ogeom/tests/corpus_suites/assembly_corpus.rs",
     "crates/ogeom/tests/corpus_suites/pmi_corpus.rs",
+    "crates/ogeom/tests/facade/saved_views.rs",
+    "crates/ogeom/tests/facade/step_callouts.rs",
     "crates/ogeom/tests/facade/step_geometry_kinds.rs",
+    "crates/ogeom/tests/facade/step_pmi_rules.rs",
     "crates/ogeom/tests/facade/step_surface_curves.rs",
     "crates/ogeom-io/tests/io/sheet_export.rs",
     "crates/ogeom-io/tests/io/step_construction.rs",
+    "crates/ogeom-io/tests/io/step_left_out.rs",
+    "crates/ogeom-io/tests/io/step_views.rs",
 ]
 
 [[capability]]

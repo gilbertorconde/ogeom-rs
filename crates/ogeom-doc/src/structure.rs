@@ -129,6 +129,7 @@ pub struct Document {
     textures: Vec<crate::attributes::Texture>,
     texture_of: FastMap<TShapeId, crate::attributes::TextureId>,
     views: Vec<crate::view::View>,
+    view_volumes: FastMap<usize, crate::view::ViewVolume>,
     notes: Vec<crate::view::Note>,
     construction: Vec<crate::construction::Construction>,
     /// Document states an undo can return to, oldest first, and how far
@@ -165,6 +166,7 @@ struct State {
     textures: Vec<crate::attributes::Texture>,
     texture_of: FastMap<TShapeId, crate::attributes::TextureId>,
     views: Vec<crate::view::View>,
+    view_volumes: FastMap<usize, crate::view::ViewVolume>,
     notes: Vec<crate::view::Note>,
     construction: Vec<crate::construction::Construction>,
 }
@@ -594,6 +596,23 @@ impl Document {
         &self.views
     }
 
+    /// Add a saved view with an explicit projection and window.
+    pub fn add_view_with_volume(
+        &mut self,
+        view: crate::view::View,
+        volume: crate::view::ViewVolume,
+    ) -> usize {
+        let index = self.add_view(view);
+        self.view_volumes.insert(index, volume);
+        index
+    }
+
+    /// The volume stated for a saved view, if any, by its index in [`Self::views`].
+    #[must_use]
+    pub fn view_volume(&self, index: usize) -> Option<&crate::view::ViewVolume> {
+        self.view_volumes.get(&index)
+    }
+
     /// Add a note.
     pub fn add_note(&mut self, note: crate::view::Note) -> usize {
         self.notes.push(note);
@@ -679,6 +698,7 @@ impl Document {
             textures: self.textures.clone(),
             texture_of: self.texture_of.clone(),
             views: self.views.clone(),
+            view_volumes: self.view_volumes.clone(),
             notes: self.notes.clone(),
             construction: self.construction.clone(),
         }
@@ -699,6 +719,7 @@ impl Document {
         self.textures = state.textures;
         self.texture_of = state.texture_of;
         self.views = state.views;
+        self.view_volumes = state.view_volumes;
         self.notes = state.notes;
         self.construction = state.construction;
     }

@@ -4,8 +4,8 @@
 //! The mirror of the reader, and deliberately written against the same
 //! vocabulary: every entity this writer emits is one the reader parses, so
 //! writing what was read and reading it back is the honest round-trip test.
-//! AP214's schema name goes in the header; the entities used are the common
-//! AP203/AP214/AP242 core.
+//! AP214 edition 3 for the common vocabulary; AP242 edition 1 for datum
+//! systems, tolerance modifiers and linked draughting models.
 //!
 //! Geometry is written in world coordinates: every face, edge and vertex is
 //! transformed through its occurrence's own placement chain before it is
@@ -37,6 +37,14 @@ use ogeom_topo::{EdgeRepr, Filter, Model, NodeData, Shape, ShapeType, SurfaceId,
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+fn uses_datum_system(t: &ogeom_doc::GeometricTolerance) -> bool {
+    !t.datums.is_empty()
+        && (t.datum_system
+            || t.datums
+                .iter()
+                .any(|d| !d.modifiers.is_empty() || d.label.contains('-')))
+}
+
 /// Write a document as a STEP exchange file.
 ///
 /// Products become `PRODUCT` trees; parts carry their solids as
@@ -52,6 +60,8 @@ use std::fmt::Write as _;
 /// become styled items over the written solids, sheets and faces (a fill
 /// style) and edges (a curve style). PMI anchors to the written faces and
 /// edges through shape aspects.
+/// A saved view retains its projection and window, or fits a parallel
+/// window around the placed bodies and visible strokes if none was stated.
 ///
 /// # Errors
 ///
@@ -73,12 +83,37 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
         curve_font: None,
         surface_curves: BTreeMap::new(),
         parametric_context: None,
+        ap242: false,
         tol,
     };
 
-    let app = writer.entity("APPLICATION_CONTEXT('automotive design')".into());
-    let _proto = writer.entity(format!(
-        "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2010,#{app})"
+    let pmi = document.pmi();
+    let ap242 = !document.views().is_empty()
+        || !pmi.callouts.is_empty()
+        || pmi
+            .tolerances
+            .iter()
+            .any(|t| !t.modifiers.is_empty() || uses_datum_system(t));
+    writer.ap242 = ap242;
+    let (context, schema, year, oid) = if ap242 {
+        (
+            "managed model based 3d engineering",
+            "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF",
+            2014,
+            "1 0 10303 442 1 1 4",
+        )
+    } else {
+        (
+            "automotive design",
+            "AUTOMOTIVE_DESIGN",
+            2010,
+            "1 0 10303 214 1 1 1 1",
+        )
+    };
+    let app = writer.entity(format!("APPLICATION_CONTEXT('{context}')"));
+    writer.entity(format!(
+        "APPLICATION_PROTOCOL_DEFINITION('international standard','{}',{year},#{app})",
+        schema.to_ascii_lowercase()
     ));
     let lu = writer.entity("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
     let au = writer.entity("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
@@ -330,22 +365,21 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     }
 
     // Semantic PMI: datums first, so tolerances can reference their letters.
-    let pmi = document.pmi();
-    if !pmi.is_empty() {
+    if !pmi.is_empty() || !document.views().is_empty() {
         let Some((pds, absr)) = anchor_pds else {
             ogeom_bail!(
                 Construction,
                 "PMI needs at least one part to anchor its aspects to"
             );
         };
-        writer.pmi(pmi, document.views(), (pds, absr), &owner, lu, au, gctx)?;
+        writer.pmi(document, (pds, absr), &owner, lu, au, gctx)?;
     }
 
     let mut out = String::new();
     out.push_str("ISO-10303-21;\nHEADER;\n");
     out.push_str("FILE_DESCRIPTION(('written by ogeom'),'2;1');\n");
     out.push_str("FILE_NAME('','',('ogeom'),('ogeom'),'ogeom','ogeom','');\n");
-    out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n");
+    let _ = writeln!(out, "FILE_SCHEMA(('{schema} {{ {oid} }}'));");
     out.push_str("ENDSEC;\nDATA;\n");
     for (i, entity) in writer.entities.iter().enumerate() {
         let _ = writeln!(out, "#{}={entity};", i + 1);
@@ -389,6 +423,8 @@ struct Writer<'a> {
     surface_curves: BTreeMap<u64, EdgeCurve>,
     /// The parameter-space context every pcurve's representation shares.
     parametric_context: Option<u64>,
+    /// Whether the file is written as AP242 rather than AP214.
+    ap242: bool,
     tol: Tolerances,
 }
 
@@ -471,10 +507,14 @@ impl Writer<'_> {
     }
 
     fn frame(&mut self, frame: &Frame) -> u64 {
+        self.named_frame(frame, "")
+    }
+
+    fn named_frame(&mut self, frame: &Frame, name: &str) -> u64 {
         let origin = self.point(frame.origin());
         let z = self.direction(frame.z().vector());
         let x = self.direction(frame.x().vector());
-        self.entity(format!("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})"))
+        self.entity(format!("AXIS2_PLACEMENT_3D('{name}',#{origin},#{z},#{x})"))
     }
 
     /// A conic's frame: its centre, its `x`, and the axis `x × y`. A conic
@@ -1398,20 +1438,16 @@ impl Writer<'_> {
 
     /// The document's PMI, written over the aspects of the anchor part.
     #[allow(clippy::many_single_char_names)]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "five STEP context ids that travel together"
-    )]
     fn pmi(
         &mut self,
-        pmi: &ogeom_doc::Pmi,
-        views: &[ogeom_doc::View],
+        document: &Document,
         anchor: (u64, u64),
         owner: &FastMap<ogeom_topo::TShapeId, (u64, u64)>,
         lu: u64,
         au: u64,
         gctx: u64,
     ) -> OgeomResult<()> {
+        let pmi = document.pmi();
         let by_node: FastMap<ogeom_topo::TShapeId, u64> = self
             .written_nodes
             .iter()
@@ -1427,16 +1463,33 @@ impl Writer<'_> {
                 .copied()
                 .unwrap_or(anchor)
         };
-        let aspect_for = |w: &mut Self, items: &[ogeom_topo::TShapeId]| -> u64 {
+        // Each usage has a unique definition in AP242: for a group, one
+        // identifying aspect per item, related to the parent feature. AP214
+        // allows a datum feature or target one relationship only, the one
+        // to its datum, so there the usages share the feature.
+        let identify = |w: &mut Self, aspect: u64, items: &[ogeom_topo::TShapeId]| {
             let (pds, absr) = part_of(items);
-            let aspect = w.entity(format!("SHAPE_ASPECT('','',#{pds},.T.)"));
             for item in items {
                 if let Some(&step_id) = by_node.get(item) {
+                    let aspect = if w.ap242 && items.len() > 1 {
+                        let child = w.entity(format!("SHAPE_ASPECT('','',#{pds},.T.)"));
+                        w.entity(format!(
+                            "SHAPE_ASPECT_RELATIONSHIP('','',#{aspect},#{child})"
+                        ));
+                        child
+                    } else {
+                        aspect
+                    };
                     w.entity(format!(
                         "GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{aspect},#{absr},#{step_id})"
                     ));
                 }
             }
+        };
+        let aspect_for = |w: &mut Self, items: &[ogeom_topo::TShapeId]| -> u64 {
+            let (pds, _) = part_of(items);
+            let aspect = w.entity(format!("SHAPE_ASPECT('','',#{pds},.T.)"));
+            identify(w, aspect, items);
             aspect
         };
 
@@ -1446,21 +1499,25 @@ impl Writer<'_> {
         let mut datum_ids: FastMap<&str, u64> = FastMap::default();
         for datum in &pmi.datums {
             let label = escape(&datum.label);
-            let (pds, absr) = part_of(&datum.items);
+            let (pds, _) = part_of(&datum.items);
             let id = self.entity(format!("DATUM('','',#{pds},.F.,'{label}')"));
-            for item in &datum.items {
-                if let Some(&step_id) = by_node.get(item) {
-                    self.entity(format!(
-                        "GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{id},#{absr},#{step_id})"
-                    ));
-                }
+            let feature = self.entity(format!("DATUM_FEATURE('','',#{pds},.T.)"));
+            identify(self, feature, &datum.items);
+            self.entity(format!("SHAPE_ASPECT_RELATIONSHIP('','',#{feature},#{id})"));
+            if label.is_empty() || datum_ids.insert(datum.label.as_str(), id).is_some() {
+                ogeom_bail!(Construction, "empty or duplicate DATUM label '{label}'");
             }
-            datum_ids.insert(datum.label.as_str(), id);
             annotation_ids.insert(ogeom_doc::Annotated::Datum(datum_ids.len() - 1), id);
         }
 
         for (at, dimension) in pmi.dimensions.iter().enumerate() {
             let name = escape(&dimension.name);
+            if dimension.values.is_empty() {
+                ogeom_bail!(
+                    Construction,
+                    "SHAPE_DIMENSION_REPRESENTATION '{name}' has no values"
+                );
+            }
             let angular = dimension.kind == ogeom_doc::MeasureKind::Angle;
             let dim = if dimension.location {
                 // A location runs between two features; each keeps its own
@@ -1512,49 +1569,50 @@ impl Writer<'_> {
             let magnitude =
                 self.measure(tolerance.magnitude, ogeom_doc::MeasureKind::Length, lu, au);
             let keyword = format!("{}_TOLERANCE", tolerance.kind.to_uppercase());
-            let system = !tolerance.datums.is_empty()
-                && (tolerance.datum_system
-                    || tolerance.datums.iter().any(|d| !d.modifiers.is_empty()));
-            let refs: Vec<String> = if system {
+            let requires_datums = REFERENCES_DATUMS.contains(&keyword.as_str());
+            if !requires_datums
+                && !matches!(
+                    keyword.as_str(),
+                    "CYLINDRICITY_TOLERANCE"
+                        | "FLATNESS_TOLERANCE"
+                        | "LINE_PROFILE_TOLERANCE"
+                        | "POSITION_TOLERANCE"
+                        | "ROUNDNESS_TOLERANCE"
+                        | "STRAIGHTNESS_TOLERANCE"
+                        | "SURFACE_PROFILE_TOLERANCE"
+                )
+            {
+                ogeom_bail!(Construction, "unknown geometric tolerance '{keyword}'");
+            }
+            if tolerance.magnitude < 0.0 || (requires_datums && tolerance.datums.is_empty()) {
+                ogeom_bail!(
+                    Construction,
+                    "{keyword} needs a nonnegative magnitude and its required datums"
+                );
+            }
+            let refs = if uses_datum_system(tolerance) {
                 let (pds, _) = part_of(&tolerance.items);
                 let id = self.datum_system(&tolerance.datums, &datum_ids, pds, lu, au)?;
-                vec![format!("#{id}")]
+                format!("#{id}")
             } else {
-                // A hyphen-joined label is a composite reference: its
-                // constituent datums go through a compartment that binds
-                // them into one.
-                tolerance
-                    .datums
-                    .iter()
-                    .filter_map(|d| {
-                        if let Some(id) = datum_ids.get(d.label.as_str()) {
-                            return Some(format!("#{id}"));
-                        }
-                        let parts: Vec<String> = d
-                            .label
-                            .split('-')
-                            .filter_map(|label| datum_ids.get(label))
-                            .map(|i| format!("#{i}"))
-                            .collect();
-                        if parts.len() < 2 {
-                            return None;
-                        }
-                        let list = parts.join(",");
-                        let (pds, _) = part_of(&tolerance.items);
-                        let compartment = self.entity(format!(
-                            "DATUM_REFERENCE_COMPARTMENT('','',#{pds},.F.,({list}),())"
-                        ));
-                        Some(format!("#{compartment}"))
-                    })
-                    .collect()
+                let mut refs = Vec::with_capacity(tolerance.datums.len());
+                for (index, datum) in tolerance.datums.iter().enumerate() {
+                    let Some(id) = datum_ids.get(datum.label.as_str()) else {
+                        ogeom_bail!(
+                            Construction,
+                            "DATUM_REFERENCE names missing datum '{}'",
+                            datum.label
+                        );
+                    };
+                    refs.push(self.entity(format!("DATUM_REFERENCE({},#{id})", index + 1)));
+                }
+                reference_list(&refs)
             };
-            let refs = refs.join(",");
             // A datum system on a kind the schema does not derive from the
             // datum-referencing tolerance (position, the profiles) needs
             // the complex form, which states the datum list on its own
             // part.
-            let simple = tolerance.modifiers.is_empty()
-                && (!system || REFERENCES_DATUMS.contains(&keyword.as_str()));
+            let simple = tolerance.modifiers.is_empty() && (refs.is_empty() || requires_datums);
             let written = if simple {
                 if refs.is_empty() {
                     self.entity(format!("{keyword}('{name}','',#{magnitude},#{aspect})"))
@@ -1572,11 +1630,34 @@ impl Writer<'_> {
                     format!("{keyword}()"),
                 ];
                 if !tolerance.modifiers.is_empty() {
-                    let words: Vec<String> = tolerance
-                        .modifiers
-                        .iter()
-                        .map(|m| format!(".{}.", m.to_uppercase()))
-                        .collect();
+                    let mut words = Vec::with_capacity(tolerance.modifiers.len());
+                    for modifier in &tolerance.modifiers {
+                        let word = modifier.to_ascii_lowercase();
+                        if !matches!(
+                            word.as_str(),
+                            "any_cross_section"
+                                | "common_zone"
+                                | "each_radial_element"
+                                | "free_state"
+                                | "least_material_requirement"
+                                | "line_element"
+                                | "major_diameter"
+                                | "maximum_material_requirement"
+                                | "minor_diameter"
+                                | "not_convex"
+                                | "pitch_diameter"
+                                | "reciprocity_requirement"
+                                | "separate_requirement"
+                                | "statistical_tolerance"
+                                | "tangent_plane"
+                        ) {
+                            ogeom_bail!(
+                                Construction,
+                                "unknown GEOMETRIC_TOLERANCE_MODIFIER '{modifier}'"
+                            );
+                        }
+                        words.push(format!(".{}.", word.to_ascii_uppercase()));
+                    }
                     let words = words.join(",");
                     parts.push(format!("GEOMETRIC_TOLERANCE_WITH_MODIFIERS(({words}))"));
                 }
@@ -1603,42 +1684,39 @@ impl Writer<'_> {
                 ogeom_doc::DatumTargetKind::Rectangle { .. } => "rectangle",
                 ogeom_doc::DatumTargetKind::Circle { .. } => "circle",
             };
-            let (pds, absr) = part_of(&target.items);
+            let (pds, _) = part_of(&target.items);
             let id = self.entity(format!(
-                "PLACED_DATUM_TARGET_FEATURE('','{description}',#{pds},.F.,'{identifier}')"
+                "PLACED_DATUM_TARGET_FEATURE('','{description}',#{pds},.T.,'{identifier}')"
             ));
-            for item in &target.items {
-                if let Some(&step_id) = by_node.get(item) {
-                    self.entity(format!(
-                        "GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{id},#{absr},#{step_id})"
-                    ));
-                }
-            }
-            // Tie the target to its own datum, so a reader that meets the
-            // target first can still say which datum it establishes.
-            if let Some(&datum_id) = datum_ids.get(target.datum.as_str()) {
-                self.entity(format!(
-                    "SHAPE_ASPECT_RELATIONSHIP('','',#{datum_id},#{id})"
-                ));
-            }
+            identify(self, id, &target.items);
+            let Some(datum_id) = datum_ids.get(target.datum.as_str()) else {
+                ogeom_bail!(Construction, "DATUM_TARGET '{identifier}' has no datum");
+            };
+            self.entity(format!(
+                "SHAPE_ASPECT_RELATIONSHIP('','',#{id},#{datum_id})"
+            ));
             let frame = target
                 .frame
                 .unwrap_or_else(|| Frame::about(target.at, ogeom_math::Direction::Z));
-            let placement = self.frame(&frame);
-            let sizes: Vec<f64> = match target.kind {
-                ogeom_doc::DatumTargetKind::Point => Vec::new(),
-                ogeom_doc::DatumTargetKind::Line { length } => vec![length],
-                ogeom_doc::DatumTargetKind::Rectangle { length, width } => vec![length, width],
-                ogeom_doc::DatumTargetKind::Circle { diameter } => vec![diameter],
+            let placement = self.named_frame(&frame, "orientation");
+            let mut items = format!("#{placement}");
+            let mut size = |name, value| {
+                let id = self.length_measure(value, lu, name);
+                let _ = write!(items, ",#{id}");
             };
-            let mut items = vec![format!("#{placement}")];
-            for size in sizes {
-                let measure = self.measure(size, ogeom_doc::MeasureKind::Length, lu, au);
-                items.push(format!("#{measure}"));
+            match target.kind {
+                ogeom_doc::DatumTargetKind::Point => {}
+                ogeom_doc::DatumTargetKind::Line { length } => size("target length", length),
+                ogeom_doc::DatumTargetKind::Rectangle { length, width } => {
+                    size("target length", length);
+                    size("target width", width);
+                }
+                ogeom_doc::DatumTargetKind::Circle { diameter } => {
+                    size("target diameter", diameter)
+                }
             }
-            let list = items.join(",");
             let rep = self.entity(format!(
-                "SHAPE_REPRESENTATION('{identifier}',({list}),#{gctx})"
+                "SHAPE_REPRESENTATION_WITH_PARAMETERS('{identifier}',({items}),#{gctx})"
             ));
             let property = self.entity(format!("PROPERTY_DEFINITION('','',#{id})"));
             self.entity(format!(
@@ -1654,13 +1732,21 @@ impl Writer<'_> {
         if !pmi.callouts.is_empty() {
             let mut drawn: Vec<(u64, ogeom_doc::Annotated)> = Vec::new();
             let mut noted: Vec<(u64, u64)> = Vec::new();
-            let mut planes: Vec<String> = Vec::new();
+            let mut model_items = Vec::new();
+            let style = self.entity("PRESENTATION_STYLE_ASSIGNMENT((NULL_STYLE(.NULL.)))".into());
+            let mut plane_style = None;
             for callout in &pmi.callouts {
                 let name = escape(&callout.name);
                 let mut coordinates: Vec<String> = Vec::new();
                 let mut lines: Vec<String> = Vec::new();
                 let mut next = 1_usize;
                 for polyline in &callout.polylines {
+                    if polyline.len() < 2 {
+                        ogeom_bail!(
+                            Construction,
+                            "TESSELLATED_CURVE_SET '{name}' has a strip with fewer than two points"
+                        );
+                    }
                     let mut indices: Vec<String> = Vec::with_capacity(polyline.len());
                     for p in polyline {
                         coordinates.push(format!("({},{},{})", real(p.x), real(p.y), real(p.z)));
@@ -1669,20 +1755,23 @@ impl Writer<'_> {
                     }
                     lines.push(format!("({})", indices.join(",")));
                 }
-                let count = coordinates.len();
-                let coordinates = coordinates.join(",");
-                let list = self.entity(format!(
-                    "COORDINATES_LIST('{name}',{count},({coordinates}))"
-                ));
-                let lines = lines.join(",");
-                let set = self.entity(format!("TESSELLATED_CURVE_SET('{name}',#{list},({lines}))"));
-                // No style is written, and that is a statement rather than an
-                // omission: a style is about rendering, and this kernel keeps
-                // no draughting style model to have one from.
-                let occurrence = self.entity(format!(
-                    "TESSELLATED_ANNOTATION_OCCURRENCE('{name}',(),#{set})"
-                ));
-                let mut held = vec![format!("#{occurrence}")];
+                let mut held = Vec::new();
+                if !lines.is_empty() {
+                    let count = coordinates.len();
+                    let coordinates = coordinates.join(",");
+                    let list = self.entity(format!(
+                        "COORDINATES_LIST('{name}',{count},({coordinates}))"
+                    ));
+                    let lines = lines.join(",");
+                    let set =
+                        self.entity(format!("TESSELLATED_CURVE_SET('{name}',#{list},({lines}))"));
+                    let group =
+                        self.entity(format!("TESSELLATED_GEOMETRIC_SET('{name}',(#{set}))"));
+                    let occurrence = self.entity(format!(
+                        "TESSELLATED_ANNOTATION_OCCURRENCE('{name}',(#{style}),#{group})"
+                    ));
+                    held.push(format!("#{occurrence}"));
+                }
                 // The words as text: a literal on the callout's own plane,
                 // or the world's, in a text occurrence beside the strokes.
                 if let Some(words) = &callout.text {
@@ -1694,20 +1783,33 @@ impl Writer<'_> {
                         "TEXT_LITERAL('{name}','{words}',#{placement},'baseline left',.RIGHT.,#{font})"
                     ));
                     let text = self.entity(format!(
-                        "ANNOTATION_TEXT_OCCURRENCE('{name}',(),#{literal})"
+                        "ANNOTATION_TEXT_OCCURRENCE('{name}',(#{style}),#{literal})"
                     ));
                     held.push(format!("#{text}"));
+                }
+                if held.is_empty() {
+                    ogeom_bail!(
+                        Construction,
+                        "DRAUGHTING_CALLOUT '{name}' has no strokes or text"
+                    );
                 }
                 let held = held.join(",");
                 let id = self.entity(format!("DRAUGHTING_CALLOUT('{name}',({held}))"));
                 callout_ids.push(id);
+                model_items.push(id);
                 if let Some(frame) = callout.plane {
                     let placement = self.frame(&frame);
                     let plane = self.entity(format!("PLANE('{name}',#{placement})"));
-                    planes.push(
-                        self.entity(format!("ANNOTATION_PLANE('{name}',(),#{plane},(#{id}))"))
-                            .to_string(),
-                    );
+                    // ANNOTATION_PLANE WR3 requires a fill style for a PLANE.
+                    let fill = *plane_style.get_or_insert_with(|| {
+                        let rgb = self.entity("COLOUR_RGB('',0.,0.,0.)".into());
+                        let colour = self.entity(format!("FILL_AREA_STYLE_COLOUR('',#{rgb})"));
+                        let fill = self.entity(format!("FILL_AREA_STYLE('',(#{colour}))"));
+                        self.entity(format!("PRESENTATION_STYLE_ASSIGNMENT((#{fill}))"))
+                    });
+                    model_items.push(self.entity(format!(
+                        "ANNOTATION_PLANE('{name}',(#{fill}),#{plane},(#{id}))"
+                    )));
                 }
                 if let Some(annotates) = callout.annotates {
                     drawn.push((id, annotates));
@@ -1717,9 +1819,8 @@ impl Writer<'_> {
                     noted.push((id, aspect_for(self, &callout.items)));
                 }
             }
-            let list: Vec<String> = planes.iter().map(|p| format!("#{p}")).collect();
-            let list = list.join(",");
-            let model = self.entity(format!("DRAUGHTING_MODEL('',({list}),#{gctx})"));
+            let list = reference_list(&model_items);
+            let model = self.draughting_model("", &list, anchor.1, gctx);
             for (callout, aspect) in noted {
                 self.entity(format!(
                     "DRAUGHTING_MODEL_ITEM_ASSOCIATION('PMI representation to presentation \
@@ -1728,7 +1829,10 @@ impl Writer<'_> {
             }
             for (callout, annotates) in drawn {
                 let Some(&annotation) = annotation_ids.get(&annotates) else {
-                    continue;
+                    ogeom_bail!(
+                        Construction,
+                        "DRAUGHTING_CALLOUT #{callout} names a missing annotation"
+                    );
                 };
                 self.entity(format!(
                     "DRAUGHTING_MODEL_ITEM_ASSOCIATION('PMI representation to presentation \
@@ -1737,25 +1841,200 @@ impl Writer<'_> {
             }
         }
 
-        // Saved views: a named draughting model per view, holding a camera
-        // and the callouts the view presents. The camera's view volume is
-        // written `$`: this writer keeps no viewing frustum to state, and
-        // the readers that matter (this one included) take the name and
-        // the placement and leave the rest.
-        for view in views {
-            let name = escape(&view.name);
-            let placement = self.frame(&view.frame);
-            let camera = self.entity(format!("CAMERA_MODEL_D3('{name}',#{placement},$)"));
-            let mut items = vec![format!("#{camera}")];
-            for &index in &view.callouts {
-                if let Some(id) = callout_ids.get(index) {
-                    items.push(format!("#{id}"));
+        // Only frame-only views need a model fit. Bound the placed bodies
+        // and construction geometry once, not once per camera, and include
+        // each view's own strokes.
+        let mut corners = Vec::new();
+        if (0..document.views().len()).any(|i| document.view_volume(i).is_none()) {
+            let mut bounds = ogeom_math::Aabb::EMPTY;
+            for root in document.roots() {
+                for part in document.occurrences_of(root)? {
+                    bounds = bounds.union(&ogeom_algo::shape_bounds(
+                        self.model,
+                        &part.shape,
+                        self.tol,
+                    )?);
                 }
+                bounds = bounds.union(&self.placed_construction(
+                    document,
+                    root,
+                    &ogeom_topo::Location::identity(),
+                )?);
             }
-            let items = items.join(",");
-            self.entity(format!("DRAUGHTING_MODEL('{name}',({items}),#{gctx})"));
+            corners = bounds.corners();
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for (i, view) in document.views().iter().enumerate() {
+            let name = escape(&view.name);
+            if name.is_empty() || !names.insert(&view.name) {
+                ogeom_bail!(
+                    Construction,
+                    "empty or duplicate DRAUGHTING_MODEL name '{name}'"
+                );
+            }
+            let mut items = Vec::with_capacity(view.callouts.len() + 2);
+            for &index in &view.callouts {
+                let Some(&id) = callout_ids.get(index) else {
+                    ogeom_bail!(Construction, "view '{name}' names missing callout {index}");
+                };
+                items.push(id);
+            }
+            let fitted;
+            let volume = match document.view_volume(i) {
+                Some(volume) => volume,
+                None => {
+                    let strokes = view
+                        .callouts
+                        .iter()
+                        .flat_map(|&k| pmi.callouts[k].polylines.iter().flatten());
+                    let local: Vec<Point> = corners
+                        .iter()
+                        .chain(strokes)
+                        .map(|&p| view.frame.to_local(p))
+                        .collect();
+                    let mut radius = local
+                        .iter()
+                        .fold(0.0_f64, |r, p| r.max(p.x.abs()).max(p.y.abs()));
+                    // A maximum of absolute values from zero: never NaN,
+                    // never negative.
+                    if radius <= 0.0 {
+                        // Everything projects onto the camera's axis. Any
+                        // window centred there shows it; its distance from
+                        // the camera's origin gives the window the scale of
+                        // what it shows.
+                        radius = local.iter().fold(0.0_f64, |r, p| r.max(p.z.abs()));
+                    }
+                    if !(radius > 0.0 && radius.is_finite()) {
+                        ogeom_bail!(
+                            Construction,
+                            "view '{name}' has no volume, and nothing it shows lies off \
+                             its camera's origin to fit a window to"
+                        );
+                    }
+                    // A centred square in the target plane, no invented clipping.
+                    fitted = ogeom_doc::ViewVolume {
+                        central: false,
+                        projection_point: Point::ORIGIN,
+                        window: Frame::WORLD.with_origin(Point::new(-radius, -radius, 0.0)),
+                        width: 2.0 * radius,
+                        height: 2.0 * radius,
+                        front: 0.0,
+                        back: 0.0,
+                        clip_front: false,
+                        clip_back: false,
+                        clip_sides: false,
+                    };
+                    &fitted
+                }
+            };
+            let camera = self.camera(&name, view, volume)?;
+            // CAMERA_MODEL WR1: a camera is the origin of a representation
+            // map. Its usage maps it into the shape it views, and a mapped
+            // item in the view places that usage.
+            let usage = self.entity(format!("CAMERA_USAGE(#{camera},#{})", anchor.1));
+            let target = self.frame(&Frame::WORLD);
+            let mapped = self.entity(format!("MAPPED_ITEM('{name}',#{usage},#{target})"));
+            items.push(camera);
+            items.push(mapped);
+            self.draughting_model(&name, &reference_list(&items), anchor.1, gctx);
         }
         Ok(())
+    }
+
+    /// A guaranteed bound for the construction geometry of `product` and
+    /// everything below it, each item at its placement under `above`.
+    fn placed_construction(
+        &self,
+        document: &Document,
+        product: ProductId,
+        above: &ogeom_topo::Location,
+    ) -> OgeomResult<ogeom_math::Aabb> {
+        use ogeom_doc::ConstructionGeometry as G;
+        let at = location_transform(above, document.model())?;
+        let mut out = ogeom_math::Aabb::EMPTY;
+        for item in document.construction_of(product) {
+            let bound = match &item.geometry {
+                G::Point(p) => ogeom_math::Aabb::of_point(*p),
+                G::Axis(frame) => ogeom_math::Aabb::of_point(frame.origin()),
+                G::Curve { curve, range } => curve_window_bounds(curve, *range, self.tol)?,
+                G::Surface { surface, u, v } => window_bounds(surface, *u, *v, self.tol)?,
+            };
+            out = out.union(&bound.transformed(&at));
+        }
+        if let Some(ProductKind::Assembly { children }) = document.get(product).map(|p| &p.kind) {
+            for instance in children {
+                let below = above.then(&instance.location);
+                out = out.union(&self.placed_construction(document, instance.product, &below)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn draughting_model(&mut self, name: &str, items: &str, shape: u64, gctx: u64) -> u64 {
+        let model = self.entity(format!("DRAUGHTING_MODEL('{name}',({items}),#{gctx})"));
+        self.entity(format!(
+            "MECHANICAL_DESIGN_AND_DRAUGHTING_RELATIONSHIP('','',#{shape},#{model})"
+        ));
+        model
+    }
+
+    fn camera(
+        &mut self,
+        name: &str,
+        view: &ogeom_doc::View,
+        v: &ogeom_doc::ViewVolume,
+    ) -> OgeomResult<u64> {
+        crate::view_volume::validate_view_volume(v, &view.name, self.tol)?;
+        if view.frame.handedness() == Handedness::Left {
+            ogeom_bail!(
+                Construction,
+                "CAMERA_MODEL_D3 '{name}' has a left-handed frame"
+            );
+        }
+        if view
+            .clipping
+            .is_some_and(|section| section.frame().handedness() == Handedness::Left)
+        {
+            ogeom_bail!(
+                Construction,
+                "the section plane of view '{name}' has a left-handed frame"
+            );
+        }
+        let placement = self.frame(&view.frame);
+        let origin = self.point(v.projection_point);
+        // VIEW_VOLUME WR1 asks for a window axis of exactly (0,0,1); the
+        // check above accepts it within the angular tolerance.
+        let window = {
+            let at = self.point(v.window.origin());
+            let z = self.direction(Vector::new(0.0, 0.0, 1.0));
+            let x = self.direction(v.window.x().vector());
+            self.entity(format!("AXIS2_PLACEMENT_3D('',#{at},#{z},#{x})"))
+        };
+        let extent = self.entity(format!(
+            "PLANAR_BOX('{name}',{},{},#{window})",
+            real(v.width),
+            real(v.height)
+        ));
+        let projection = if v.central { "CENTRAL" } else { "PARALLEL" };
+        let flag = |b| if b { ".T." } else { ".F." };
+        let volume = self.entity(format!(
+            "VIEW_VOLUME(.{projection}.,#{origin},{},{},{},{},{},{},#{extent})",
+            real(v.window.origin().z),
+            real(v.front),
+            flag(v.clip_front),
+            real(v.back),
+            flag(v.clip_back),
+            flag(v.clip_sides)
+        ));
+        if let Some(section) = view.clipping {
+            let frame = self.frame(&section.frame());
+            let plane = self.entity(format!("PLANE('',#{frame})"));
+            Ok(self.entity(format!(
+                "CAMERA_MODEL_D3_MULTI_CLIPPING('{name}',#{placement},#{volume},(#{plane}))"
+            )))
+        } else {
+            Ok(self.entity(format!("CAMERA_MODEL_D3('{name}',#{placement},#{volume})")))
+        }
     }
 
     /// An AP242 datum system: one compartment per reference, in precedence
@@ -1791,7 +2070,7 @@ impl Writer<'_> {
                         );
                     };
                     let element =
-                        self.entity(format!("DATUM_REFERENCE_ELEMENT('','',#{pds},.F.,#{id},$)"));
+                        self.entity(format!("DATUM_REFERENCE_ELEMENT('',$,#{pds},.F.,#{id},$)"));
                     elements.push(format!("#{element}"));
                 }
                 if elements.len() < 2 {
@@ -1801,15 +2080,54 @@ impl Writer<'_> {
                         reference.label
                     );
                 }
-                format!("({})", elements.join(","))
+                format!("COMMON_DATUM_LIST(({}))", elements.join(","))
             };
             let mut modifiers: Vec<String> = Vec::with_capacity(reference.modifiers.len());
             for modifier in &reference.modifiers {
                 modifiers.push(match modifier {
                     ogeom_doc::DatumModifier::Simple(word) => {
-                        format!("SIMPLE_DATUM_REFERENCE_MODIFIER(.{}.)", word.to_uppercase())
+                        if !matches!(
+                            word.to_ascii_lowercase().as_str(),
+                            "any_cross_section"
+                                | "any_longitudinal_section"
+                                | "basic"
+                                | "contacting_feature"
+                                | "degree_of_freedom_constraint_u"
+                                | "degree_of_freedom_constraint_v"
+                                | "degree_of_freedom_constraint_w"
+                                | "degree_of_freedom_constraint_x"
+                                | "degree_of_freedom_constraint_y"
+                                | "degree_of_freedom_constraint_z"
+                                | "distance_variable"
+                                | "free_state"
+                                | "least_material_requirement"
+                                | "line"
+                                | "major_diameter"
+                                | "maximum_material_requirement"
+                                | "minor_diameter"
+                                | "orientation"
+                                | "pitch_diameter"
+                                | "plane"
+                                | "point"
+                                | "translation"
+                        ) {
+                            ogeom_bail!(
+                                Construction,
+                                "unknown SIMPLE_DATUM_REFERENCE_MODIFIER '{word}'"
+                            );
+                        }
+                        format!(
+                            "SIMPLE_DATUM_REFERENCE_MODIFIER(.{}.)",
+                            word.to_ascii_uppercase()
+                        )
                     }
                     ogeom_doc::DatumModifier::WithValue { kind, value } => {
+                        if *value <= 0.0 {
+                            ogeom_bail!(
+                                Construction,
+                                "DATUM_REFERENCE_MODIFIER_WITH_VALUE needs a positive length"
+                            );
+                        }
                         let measure = self.measure(*value, ogeom_doc::MeasureKind::Length, lu, au);
                         let id = self.entity(format!(
                             "DATUM_REFERENCE_MODIFIER_WITH_VALUE(.{}.,#{measure})",
@@ -1825,25 +2143,35 @@ impl Writer<'_> {
                 format!("({})", modifiers.join(","))
             };
             let compartment = self.entity(format!(
-                "DATUM_REFERENCE_COMPARTMENT('','',#{pds},.F.,{base},{modifiers})"
+                "DATUM_REFERENCE_COMPARTMENT('',$,#{pds},.F.,{base},{modifiers})"
             ));
             compartments.push(format!("#{compartment}"));
         }
         let list = compartments.join(",");
-        Ok(self.entity(format!("DATUM_SYSTEM('','',#{pds},.F.,({list}))")))
+        let number = self.entities.len() + 1;
+        Ok(self.entity(format!(
+            "DATUM_SYSTEM('System {number}',$,#{pds},.F.,({list}))"
+        )))
     }
 
     /// A measure representation item, in the document's own units.
     fn measure(&mut self, value: f64, kind: ogeom_doc::MeasureKind, lu: u64, au: u64) -> u64 {
-        let v = real(value);
         match kind {
-            ogeom_doc::MeasureKind::Length => self.entity(format!(
-                "(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE({v}),#{lu})REPRESENTATION_ITEM(''))"
-            )),
-            ogeom_doc::MeasureKind::Angle => self.entity(format!(
+            ogeom_doc::MeasureKind::Length => self.length_measure(value, lu, ""),
+            ogeom_doc::MeasureKind::Angle => {
+                let v = real(value);
+                self.entity(format!(
                 "(MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({v}),#{au})PLANE_ANGLE_MEASURE_WITH_UNIT()REPRESENTATION_ITEM(''))"
-            )),
+                ))
+            }
         }
+    }
+
+    fn length_measure(&mut self, value: f64, lu: u64, name: &str) -> u64 {
+        let v = real(value);
+        self.entity(format!(
+            "(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE({v}),#{lu})REPRESENTATION_ITEM('{name}'))"
+        ))
     }
 
     /// A styled item colouring one written entity.
@@ -1975,6 +2303,124 @@ fn curve_states_parameter(curve: &Curve) -> bool {
         Curve::Offset(o) => curve_states_parameter(o.basis()),
         _ => false,
     }
+}
+
+/// A guaranteed bound for `curve` over `range`, which may run past the
+/// curve's own domain where the file's spelling of the curve goes on
+/// there: a line, an open conic or an offset of one, running on as its
+/// own formula, and a periodic curve. A curve whose formula ends at its
+/// domain is refused for a range past it.
+fn curve_window_bounds(
+    curve: &Curve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<ogeom_math::Aabb> {
+    let (lo, hi) = curve.domain();
+    let eps = tol.parametric();
+    if (range.0 >= lo - eps && range.1 <= hi + eps) || curve.is_periodic() {
+        return ogeom_algo::measure::curve_bounds_over(curve, range, tol);
+    }
+    let Some(running) = running_on(curve, range) else {
+        ogeom_bail!(
+            Domain,
+            "the range [{}, {}] leaves the curve's domain [{lo}, {hi}], and no bound \
+             of the curve holds there",
+            range.0,
+            range.1
+        );
+    };
+    ogeom_algo::measure::curve_bounds_over(&running, range, tol)
+}
+
+/// `curve` over a domain holding `range`, tracing the same points at the
+/// same parameters: a line or a forward open conic widened, an offset
+/// over its basis so widened, and a forward trim as its basis, whose
+/// parameter it shares. `None` for a curve whose formula does not go on.
+fn running_on(curve: &Curve, range: (f64, f64)) -> Option<Curve> {
+    let (lo, hi) = curve.domain();
+    if (range.0 >= lo && range.1 <= hi) || curve.is_periodic() {
+        return Some(curve.clone());
+    }
+    match curve {
+        Curve::Offset(o) => {
+            let basis = running_on(o.basis(), range)?;
+            ogeom_geom::OffsetCurve::new(basis, o.distance(), o.reference())
+                .ok()
+                .map(|offset| Curve::Offset(Box::new(offset)))
+        }
+        Curve::Trimmed(t) if !t.is_reversed() => running_on(t.basis(), range),
+        other => other.widened((range.0.min(lo), range.1.max(hi))),
+    }
+}
+
+/// A guaranteed bound for `surface` over the window `u` by `v`, which may
+/// run past the surface's own domain where the surface goes on there.
+///
+/// A plane is affine in its parameters, so the window's corners span it.
+/// A cylinder or a cone is bounded between its circles at the window's
+/// heights, a sphere or a torus as a whole, an offset within its distance
+/// of its basis's bound, and a sweep by its curve's bound over the window
+/// swept or revolved. A spline is bounded as a whole, which encloses a
+/// window inside its domain; a window outside it is refused. A trim shares
+/// its basis's parameters and is written as its basis, so its window is
+/// its basis's.
+fn window_bounds(
+    surface: &SurfaceGeometry,
+    u: (f64, f64),
+    v: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<ogeom_math::Aabb> {
+    use ogeom_algo::surface_bounds;
+    use ogeom_math::Aabb;
+    Ok(match surface {
+        SurfaceGeometry::Plane(p) => {
+            let mut out = Aabb::EMPTY;
+            for (a, b) in [(u.0, v.0), (u.0, v.1), (u.1, v.0), (u.1, v.1)] {
+                out = out.with_point(p.point_at(a, b, tol)?);
+            }
+            out
+        }
+        SurfaceGeometry::Cylinder(c) => surface_bounds(
+            &SurfaceGeometry::Cylinder(ogeom_geom::CylinderSurface::new(c.cylinder(), v)?),
+            tol,
+        )?,
+        SurfaceGeometry::Cone(c) => surface_bounds(
+            &SurfaceGeometry::Cone(ogeom_geom::ConeSurface::new(c.cone(), v)?),
+            tol,
+        )?,
+        SurfaceGeometry::Sphere(_) | SurfaceGeometry::Torus(_) => surface_bounds(surface, tol)?,
+        SurfaceGeometry::Offset(o) => {
+            window_bounds(o.basis(), u, v, tol)?.expanded(o.distance().abs())
+        }
+        SurfaceGeometry::Extrusion(e) => {
+            let base = curve_window_bounds(e.curve(), u, tol)?;
+            let at = |s: f64| base.transformed(&Transform::translation(e.direction() * s));
+            at(v.0).union(&at(v.1))
+        }
+        // Every point of the window lies on a circle about the axis through
+        // a point of the curve's window, no farther from the axis than the
+        // farthest corner of that window's box.
+        SurfaceGeometry::Revolution(r) => {
+            let curve = curve_window_bounds(r.curve(), v, tol)?;
+            let axis = r.axis();
+            let mut reach: f64 = 0.0;
+            let mut along = Aabb::EMPTY;
+            for corner in curve.corners() {
+                reach = reach.max(axis.distance_to(corner));
+                along = along.with_point(axis.project(corner));
+            }
+            let radial = Vector::splat(reach);
+            match (along.low(), along.high()) {
+                (Some(low), Some(high)) => Aabb::of_corners(low - radial, high + radial),
+                _ => Aabb::EMPTY,
+            }
+        }
+        SurfaceGeometry::BSpline(_) => {
+            ogeom_geom::TrimmedSurface::new(surface.clone(), u, v, tol)?;
+            surface_bounds(surface, tol)?
+        }
+        SurfaceGeometry::Trimmed(t) => window_bounds(t.basis(), u, v, tol)?,
+    })
 }
 
 /// Whether a surface goes out in this kernel's own parameterization: the

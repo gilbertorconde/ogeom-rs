@@ -43,6 +43,7 @@ pub mod step;
 pub mod stl;
 pub mod threemf;
 mod threemf_document;
+pub(crate) mod view_volume;
 pub mod vrml;
 pub(crate) mod xml;
 

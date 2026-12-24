@@ -42,6 +42,9 @@ Both forms, and the distinction between them, survive STEP.
 
 - A `View` is a named camera plus the callouts it shows. Annotated models
   use views to organise PMI into readable sheets.
+- Reading STEP, a view holding a camera twice compares each later one with
+  the first, within the tolerance, so the file's order can decide whether
+  cameras nearly a tolerance apart are one camera.
 - A `Note` is authored text, optionally attached to a product.
 
 Both survive the native format and STEP.

@@ -342,3 +342,365 @@ fn a_geometric_set_in_a_corpus_part_reads_as_construction() {
     }
     assert!(!import.report.skipped.contains_key("GEOMETRIC_SET"));
 }
+
+/// A view with only a frame is fitted to hold every construction surface
+/// over the window the file states: where the window runs past the
+/// surface's own domain, and where the surface has no exact spline form.
+/// Each surface exports with no view; with a tilted frame-only view it
+/// exports too, and the window read back holds every point of the
+/// surface's window, each worked out from the surface's definition.
+#[test]
+fn a_frame_only_view_holds_every_construction_surface() {
+    use ogeom_geom::RevolutionSurface;
+    use ogeom_geom::{CylinderSurface, ExtrusionSurface, OffsetCurve, OffsetSurface};
+    use std::f64::consts::TAU;
+    /// A name, a surface, its window and its point at `(u, v)`.
+    type Case = (
+        &'static str,
+        SurfaceGeometry,
+        (f64, f64),
+        (f64, f64),
+        Box<dyn Fn(f64, f64) -> Point>,
+    );
+    let line = |at: Point, along: Direction| {
+        Curve::Line(LineCurve::new(Axis {
+            location: at,
+            direction: along,
+        }))
+    };
+    let world_plane = || SurfaceGeometry::Plane(PlaneSurface::new(Plane::new(Frame::WORLD)));
+    let offset_plane = OffsetSurface::new(world_plane(), 3.0).unwrap();
+    let rim = Curve::Offset(Box::new(
+        OffsetCurve::new(line(Point::ORIGIN, Direction::X), 2.0, Direction::Z).unwrap(),
+    ));
+    let swept = ExtrusionSurface::new(rim.clone(), Direction::Z, 10.0).unwrap();
+    let wide = PlaneSurface::over(Plane::new(Frame::WORLD), (0.0, 5.0), (0.0, 5.0)).unwrap();
+    let barrel = Frame::new(Point::ORIGIN, Direction::X, Direction::Y, T).unwrap();
+    let long = CylinderSurface::new(
+        ogeom_math::Cylinder::new(barrel, 4.0, T).unwrap(),
+        (0.0, 1.0),
+    )
+    .unwrap();
+    let spun = RevolutionSurface::new(
+        line(Point::new(5.0, 0.0, 0.0), Direction::Z),
+        Axis {
+            location: Point::ORIGIN,
+            direction: Direction::Z,
+        },
+        TAU,
+    )
+    .unwrap();
+    let rim_at = {
+        let rim = rim.clone();
+        move |u: f64| rim.point_at(u, T).unwrap()
+    };
+    let cases: Vec<Case> = vec![
+        (
+            "offset plane",
+            SurfaceGeometry::Offset(Box::new(offset_plane)),
+            (0.0, 20.0),
+            (0.0, 15.0),
+            Box::new(|u, v| Point::new(u, v, 3.0)),
+        ),
+        (
+            "extruded offset line",
+            SurfaceGeometry::Extrusion(Box::new(swept)),
+            (0.0, 10.0),
+            (0.0, 10.0),
+            Box::new(move |u, v| rim_at(u) + Vector::new(0.0, 0.0, v)),
+        ),
+        (
+            "plane past its domain",
+            SurfaceGeometry::Plane(wide),
+            (0.0, 30.0),
+            (-25.0, 30.0),
+            Box::new(|u, v| Point::new(u, v, 0.0)),
+        ),
+        (
+            "cylinder past its height",
+            SurfaceGeometry::Cylinder(long),
+            (0.0, TAU),
+            (-35.0, 1.0),
+            Box::new(|u, v| Point::new(v, 4.0 * u.cos(), 4.0 * u.sin())),
+        ),
+        (
+            "revolved line",
+            SurfaceGeometry::Revolution(Box::new(spun)),
+            (0.0, TAU),
+            (-2.0, 12.0),
+            Box::new(|u, v| Point::new(5.0 * u.cos(), 5.0 * u.sin(), v)),
+        ),
+    ];
+    let camera = tilted_frame(Point::new(1.0, -2.0, 0.5));
+    for (name, surface, u, v, oracle) in cases {
+        let document = |view: bool| {
+            let mut document = Document::new();
+            let empty = ogeom_algo::make_compound(document.model_mut(), &[])
+                .unwrap()
+                .shape;
+            let part = document.add_part("rig", empty);
+            document
+                .add_construction(
+                    part,
+                    name,
+                    ConstructionGeometry::Surface {
+                        surface: surface.clone(),
+                        u,
+                        v,
+                    },
+                )
+                .unwrap();
+            if view {
+                document.add_view(ogeom_doc::View {
+                    name: "fit".into(),
+                    frame: camera,
+                    clipping: None,
+                    callouts: Vec::new(),
+                });
+            }
+            document
+        };
+        ogeom_io::write_step(&document(false), T).unwrap();
+        let text =
+            ogeom_io::write_step(&document(true), T).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let back = ogeom_io::read_step(&text, T).unwrap().document;
+        let fitted = back.view_volume(0).unwrap();
+        let half = fitted.width / 2.0;
+        assert_eq!(
+            fitted.window.origin(),
+            Point::new(-half, -half, 0.0),
+            "{name}"
+        );
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let s = u.0 + (u.1 - u.0) * f64::from(i) / 8.0;
+                let t = v.0 + (v.1 - v.0) * f64::from(j) / 8.0;
+                let local = camera.to_local(oracle(s, t));
+                assert!(
+                    local.x.abs() <= half + CLOSE && local.y.abs() <= half + CLOSE,
+                    "{name}: ({s}, {t}) lies at {local:?}, outside the window's half width {half}"
+                );
+            }
+        }
+    }
+}
+
+/// A surface swept from a spline over a window past the spline's ends
+/// has no bound to fit a view to, and is refused by its range.
+#[test]
+fn a_window_past_a_splines_ends_is_refused_for_a_fitted_view() {
+    use ogeom_geom::ExtrusionSurface;
+    let spline = BSplineCurve::new(
+        KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap(),
+        vec![Point::ORIGIN, Point::new(10.0, 0.0, 0.0)],
+        T,
+    )
+    .unwrap();
+    let swept = ExtrusionSurface::new(spline.into(), Direction::Z, 5.0).unwrap();
+    let mut document = Document::new();
+    let empty = ogeom_algo::make_compound(document.model_mut(), &[])
+        .unwrap()
+        .shape;
+    let part = document.add_part("rig", empty);
+    document
+        .add_construction(
+            part,
+            "past the ends",
+            ConstructionGeometry::Surface {
+                surface: SurfaceGeometry::Extrusion(Box::new(swept)),
+                u: (0.0, 3.0),
+                v: (0.0, 5.0),
+            },
+        )
+        .unwrap();
+    document.add_view(ogeom_doc::View {
+        name: "fit".into(),
+        frame: Frame::WORLD,
+        clipping: None,
+        callouts: Vec::new(),
+    });
+    let error = ogeom_io::write_step(&document, T).unwrap_err();
+    assert!(
+        matches!(error, ogeom_core::OgeomError::Domain(_)),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("the range [0, 3] leaves the curve's domain [0, 1]"),
+        "{error}"
+    );
+}
+
+/// A frame-only view is fitted to a construction surface whose window
+/// runs past its own domain where the surface goes on there: a sweep of a
+/// line, of a hyperbola branch or of an offset line past the curve's ends,
+/// whose spelling in the file runs on, and a trim, which the file writes
+/// as its basis. Each exports with no view and with one, and the window
+/// read back holds every corner of the box the surface's window spans,
+/// worked out from its definition.
+#[test]
+fn a_frame_only_view_holds_sweeps_and_trims_past_their_domains() {
+    use ogeom_geom::{
+        CylinderSurface, ExtrusionSurface, HyperbolaCurve, OffsetCurve, OffsetSurface,
+        RevolutionSurface, TrimmedSurface,
+    };
+    use ogeom_math::Hyperbola;
+    use std::f64::consts::{PI, TAU};
+    let z_axis = |at: Point| Axis {
+        location: at,
+        direction: Direction::Z,
+    };
+    let short = || Curve::Line(LineCurve::over(Axis::X, 0.0, 5.0).unwrap());
+    let along_z = |curve: Curve| {
+        SurfaceGeometry::Extrusion(Box::new(
+            ExtrusionSurface::new(curve, Direction::Z, 5.0).unwrap(),
+        ))
+    };
+    let trimmed = |basis: SurfaceGeometry, u: (f64, f64), v: (f64, f64)| {
+        SurfaceGeometry::Trimmed(Box::new(TrimmedSurface::new(basis, u, v, T).unwrap()))
+    };
+    let plane = || SurfaceGeometry::Plane(PlaneSurface::new(Plane::new(Frame::WORLD)));
+    // A hyperbola of radii 3 and 2 in the world's XY plane: (3 cosh t,
+    // 2 sinh t, 0), so over t in [-2, 2] x runs from 3 to 3 cosh 2 and y
+    // between -2 sinh 2 and 2 sinh 2.
+    let hyperbola = Curve::Hyperbola(
+        HyperbolaCurve::over(
+            Hyperbola::new(Frame::WORLD, 3.0, 2.0, T).unwrap(),
+            -1.0,
+            1.0,
+        )
+        .unwrap(),
+    );
+    // Offset 2 along the tangent X across the reference Z, which is -Y.
+    let rim = Curve::Offset(Box::new(
+        OffsetCurve::new(short(), 2.0, Direction::Z).unwrap(),
+    ));
+    let cylinder = SurfaceGeometry::Cylinder(
+        CylinderSurface::new(
+            ogeom_math::Cylinder::new(Frame::WORLD, 5.0, T).unwrap(),
+            (0.0, 5.0),
+        )
+        .unwrap(),
+    );
+    let raised = SurfaceGeometry::Offset(Box::new(OffsetSurface::new(plane(), 3.0).unwrap()));
+    /// A name, a surface, its window and the low and high corners of the
+    /// box the window spans.
+    type Case = (
+        &'static str,
+        SurfaceGeometry,
+        (f64, f64),
+        (f64, f64),
+        Point,
+        Point,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "extruded line past its end",
+            along_z(short()),
+            (0.0, 20.0),
+            (0.0, 5.0),
+            Point::ORIGIN,
+            Point::new(20.0, 0.0, 5.0),
+        ),
+        (
+            "revolved line past its end",
+            SurfaceGeometry::Revolution(Box::new(
+                RevolutionSurface::new(
+                    Curve::Line(
+                        LineCurve::over(z_axis(Point::new(5.0, 0.0, 0.0)), 0.0, 5.0).unwrap(),
+                    ),
+                    z_axis(Point::ORIGIN),
+                    TAU,
+                )
+                .unwrap(),
+            )),
+            (0.0, TAU),
+            (0.0, 20.0),
+            Point::new(-5.0, -5.0, 0.0),
+            Point::new(5.0, 5.0, 20.0),
+        ),
+        (
+            "extruded hyperbola past its ends",
+            along_z(hyperbola),
+            (-2.0, 2.0),
+            (0.0, 5.0),
+            Point::new(3.0, -2.0 * 2f64.sinh(), 0.0),
+            Point::new(3.0 * 2f64.cosh(), 2.0 * 2f64.sinh(), 5.0),
+        ),
+        (
+            "extruded offset line past its end",
+            along_z(rim),
+            (0.0, 20.0),
+            (0.0, 5.0),
+            Point::new(0.0, -2.0, 0.0),
+            Point::new(20.0, -2.0, 5.0),
+        ),
+        (
+            "half cylinder over the whole turn",
+            trimmed(cylinder, (0.0, PI), (0.0, 5.0)),
+            (0.0, TAU),
+            (0.0, 5.0),
+            Point::new(-5.0, -5.0, 0.0),
+            Point::new(5.0, 5.0, 5.0),
+        ),
+        (
+            "trimmed plane past its trim",
+            trimmed(plane(), (0.0, 5.0), (0.0, 5.0)),
+            (0.0, 20.0),
+            (0.0, 20.0),
+            Point::ORIGIN,
+            Point::new(20.0, 20.0, 0.0),
+        ),
+        (
+            "trimmed offset plane past its trim",
+            trimmed(raised, (0.0, 5.0), (0.0, 5.0)),
+            (0.0, 20.0),
+            (0.0, 20.0),
+            Point::new(0.0, 0.0, 3.0),
+            Point::new(20.0, 20.0, 3.0),
+        ),
+    ];
+    let camera = tilted_frame(Point::new(1.0, -2.0, 0.5));
+    for (name, surface, u, v, low, high) in cases {
+        let document = |view: bool| {
+            let mut document = Document::new();
+            let empty = ogeom_algo::make_compound(document.model_mut(), &[])
+                .unwrap()
+                .shape;
+            let part = document.add_part("rig", empty);
+            document
+                .add_construction(
+                    part,
+                    name,
+                    ConstructionGeometry::Surface {
+                        surface: surface.clone(),
+                        u,
+                        v,
+                    },
+                )
+                .unwrap();
+            if view {
+                document.add_view(ogeom_doc::View {
+                    name: "fit".into(),
+                    frame: camera,
+                    clipping: None,
+                    callouts: Vec::new(),
+                });
+            }
+            document
+        };
+        ogeom_io::write_step(&document(false), T).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let text =
+            ogeom_io::write_step(&document(true), T).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let back = ogeom_io::read_step(&text, T).unwrap().document;
+        let half = back.view_volume(0).unwrap().width / 2.0;
+        for corner in ogeom_math::Aabb::of_corners(low, high).corners() {
+            let local = camera.to_local(corner);
+            assert!(
+                local.x.abs() <= half + CLOSE && local.y.abs() <= half + CLOSE,
+                "{name}: {corner:?} lies at {local:?}, outside the window's half width {half}"
+            );
+        }
+    }
+}
