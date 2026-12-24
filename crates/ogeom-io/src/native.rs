@@ -65,9 +65,14 @@ pub use ogeom_topo::Absorbed;
 /// *added* to the one before: version 2 the conical helix and the periodic
 /// B-spline, version 3 entity tables with gaps in their ids, version 4 mesh
 /// triangles whose corners hold parameters or normals of their own (a
-/// cone's apex, a sphere's pole), version 5 a saved view's stated volume.
-/// A file is written at the oldest version that holds it.
-pub const VERSION: u32 = 5;
+/// cone's apex, a sphere's pole), version 5 a saved view's stated volume,
+/// version 6 a dimension that is a ratio or a count. A file is written at the
+/// oldest version that holds it.
+pub const VERSION: u32 = 6;
+
+/// The version a document with a ratio or count dimension is written at: an
+/// older reader would take the kind it does not know for a length.
+const MEASURE_KIND_VERSION: u32 = 6;
 
 /// The version a document with a saved view volume is written at, whatever
 /// its model section needs: an older reader refuses it by number rather than
@@ -1160,6 +1165,8 @@ pub fn write_document(
             match dimension.kind {
                 ogeom_doc::MeasureKind::Length => "L",
                 ogeom_doc::MeasureKind::Angle => "A",
+                ogeom_doc::MeasureKind::Ratio => "R",
+                ogeom_doc::MeasureKind::Count => "C",
             },
         );
         flag(&mut t, dimension.location);
@@ -1453,13 +1460,25 @@ pub fn write_document(
         }
         emit(&mut out, &t);
     }
-    if (0..document.views().len()).any(|i| document.view_volume(i).is_some()) {
-        // The header names the model section's version; a stated volume
-        // raises it, so only the first line changes.
+    // The header names the model section's version; what the document holds
+    // past it can raise it, so only the first line changes.
+    let raised = if pmi.dimensions.iter().any(|d| {
+        matches!(
+            d.kind,
+            ogeom_doc::MeasureKind::Ratio | ogeom_doc::MeasureKind::Count
+        )
+    }) {
+        Some(MEASURE_KIND_VERSION)
+    } else if (0..document.views().len()).any(|i| document.view_volume(i).is_some()) {
+        Some(VIEW_VOLUME_VERSION)
+    } else {
+        None
+    };
+    if let Some(version) = raised {
         let Some((_, rest)) = out.split_once('\n') else {
             ogeom_bail!(Construction, "a document without a header line");
         };
-        out = format!("{MAGIC} {VIEW_VOLUME_VERSION}\n{rest}");
+        out = format!("{MAGIC} {version}\n{rest}");
     }
     Ok(out)
 }
@@ -1647,9 +1666,26 @@ pub fn read_document(text: &str) -> OgeomResult<ogeom_doc::Document> {
             "pmi-dim" => {
                 let name = read_text(&mut cursor)?;
                 let kind = match cursor.word()? {
+                    "L" => ogeom_doc::MeasureKind::Length,
                     "A" => ogeom_doc::MeasureKind::Angle,
-                    _ => ogeom_doc::MeasureKind::Length,
+                    "R" => ogeom_doc::MeasureKind::Ratio,
+                    "C" => ogeom_doc::MeasureKind::Count,
+                    other => ogeom_bail!(Construction, "unknown measure kind `{other}`"),
                 };
+                let word = match kind {
+                    ogeom_doc::MeasureKind::Ratio => Some("ratio"),
+                    ogeom_doc::MeasureKind::Count => Some("count"),
+                    _ => None,
+                };
+                if let Some(word) = word
+                    && version < MEASURE_KIND_VERSION as usize
+                {
+                    ogeom_bail!(
+                        Construction,
+                        "dimension '{name}' is a {word}, which a version {version} document \
+                         cannot hold; ratios and counts need version {MEASURE_KIND_VERSION}"
+                    );
+                }
                 let location = cursor.flag()?;
                 let plus = read_optional(&mut cursor)?;
                 let minus = read_optional(&mut cursor)?;
@@ -4291,6 +4327,99 @@ mod tests {
         .unwrap();
         assert!(!text.starts_with("ogeom 4"));
         assert!(!text.lines().any(|l| l.starts_with("fc ")));
+    }
+
+    /// A ratio or a count dimension raises the file to version 6, so a
+    /// reader of version 5 refuses it by number instead of taking the kind it
+    /// does not know for a length; both read back as written, and the same
+    /// letters in a lower version are refused by name. A document whose
+    /// dimensions are lengths and angles is written as it was before.
+    #[test]
+    fn ratio_and_count_dimensions_need_their_own_version() {
+        use ogeom_doc::{Dimension, MeasureKind};
+        let dimension = |kind, value| Dimension {
+            name: format!("{kind:?}"),
+            values: vec![value],
+            kind,
+            plus: None,
+            minus: None,
+            features: Vec::new(),
+            location: false,
+        };
+        let document = |kinds: &[(MeasureKind, f64)]| {
+            let mut document = ogeom_doc::Document::new();
+            let plate = make_box(document.model_mut(), Frame::WORLD, (4.0, 4.0, 1.0), T)
+                .unwrap()
+                .shape;
+            document.add_part("plate", plate);
+            for &(kind, value) in kinds {
+                document.pmi_mut().dimensions.push(dimension(kind, value));
+            }
+            document
+        };
+        let plain = write_document(
+            &document(&[(MeasureKind::Length, 4.0), (MeasureKind::Angle, 0.5)]),
+            WriteOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            plain.starts_with("ogeom 2\n"),
+            "{}",
+            plain.lines().next().unwrap()
+        );
+        for (kind, value, letter) in [
+            (MeasureKind::Ratio, 0.5, " R "),
+            (MeasureKind::Count, 4.0, " C "),
+        ] {
+            let text = write_document(
+                &document(&[(MeasureKind::Length, 4.0), (kind, value)]),
+                WriteOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                text.starts_with("ogeom 6\n"),
+                "{}",
+                text.lines().next().unwrap()
+            );
+            // Only the header differs from the same document with the
+            // dimension as a length.
+            let as_length = write_document(
+                &document(&[(MeasureKind::Length, 4.0), (MeasureKind::Length, value)]),
+                WriteOptions::default(),
+            )
+            .unwrap();
+            let body = |t: &str, letter: &str| -> Vec<String> {
+                t.lines()
+                    .skip(1)
+                    .map(|line| {
+                        if line.starts_with("pmi-dim ") {
+                            line.replace(&format!("{kind:?}"), "Length")
+                                .replacen(letter, " L ", 1)
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect()
+            };
+            assert_eq!(body(&text, letter), body(&as_length, " L "));
+            let back = read_document(&text).unwrap();
+            let read: Vec<_> = back
+                .pmi()
+                .dimensions
+                .iter()
+                .map(|d| (d.kind, d.values.clone()))
+                .collect();
+            assert_eq!(
+                read,
+                [(MeasureKind::Length, vec![4.0]), (kind, vec![value])]
+            );
+            for older in ["ogeom 5\n", "ogeom 2\n"] {
+                let err = read_document(&text.replacen("ogeom 6\n", older, 1))
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("ratios and counts need version 6"), "{err}");
+            }
+        }
     }
 
     #[test]

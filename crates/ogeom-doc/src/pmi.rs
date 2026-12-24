@@ -24,6 +24,10 @@ pub enum MeasureKind {
     Length,
     /// An angle, in radians.
     Angle,
+    /// A ratio, as stated: no unit scales it.
+    Ratio,
+    /// A count, as stated: no unit scales it.
+    Count,
 }
 
 /// A dimensional characteristic: a size or a location, with its values.
@@ -34,7 +38,8 @@ pub struct Dimension {
     /// The stated values: one for a plain dimension, several when the file
     /// states a value with explicit bounds.
     pub values: Vec<f64>,
-    /// Length or angle.
+    /// What the values and the bounds measure: a length, an angle, a
+    /// ratio or a count.
     pub kind: MeasureKind,
     /// The upper allowance, when a plus/minus tolerance applies.
     pub plus: Option<f64>,

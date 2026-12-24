@@ -289,6 +289,8 @@ fn a_datum_target_is_placed_in_its_representation_s_units() {
 #414=SHAPE_REPRESENTATION_WITH_PARAMETERS('B1',(#413),#95);
 #415=SHAPE_DEFINITION_REPRESENTATION(#412,#414);
 #416=SHAPE_REPRESENTATION('',(#413),#90);
+#417=DATUM('','',#400,.F.,'A');
+#418=DATUM('','',#400,.F.,'B');
 ",
         cone_in("#90")
     );
@@ -299,7 +301,7 @@ fn a_datum_target_is_placed_in_its_representation_s_units() {
     assert_eq!(target.identifier(), "A1");
     assert_eq!(target.at, Point::new(INCH, 2.0 * INCH, 3.0 * INCH));
     assert_eq!(target.kind, DatumTargetKind::Circle { diameter: 5.0 });
-    let expected = "#411: a datum target is left out, its placement #413 has no one unit: it is \
+    let expected = "#411: a datum target is left out: its placement #413 has no one unit: it is \
                     held by #414, in 25.4 mm per unit, and by #416, in 1 mm per unit";
     assert!(
         import.report.warnings.iter().any(|w| w == expected),

@@ -188,7 +188,8 @@ fn a_tolerance_listing_an_entity_twice_is_warned_of_once() {
         .shape;
     document.add_part("cube", cube);
     let text = ogeom_io::write_step(&document, T).unwrap();
-    let tolerances = "#900=FLATNESS_TOLERANCE('kept','',$,$);\n\
+    let tolerances = "#899=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#3);\n\
+                      #900=FLATNESS_TOLERANCE('kept','',#899,$);\n\
                       #901=(GEOMETRIC_TOLERANCE('twice','',$,$)FLATNESS_TOLERANCE()FLATNESS_TOLERANCE());\n\
                       ENDSEC;";
     let text = text.replacen(
@@ -279,7 +280,7 @@ fn a_datum_target_whose_placement_does_not_read_is_left_out() {
         let read = ogeom_io::read_step(broken, T).unwrap();
         let targets = &read.document.pmi().targets;
         assert!(targets.is_empty(), "{why}: {targets:?}");
-        let named = format!("{target}: a datum target is left out, {why}");
+        let named = format!("{target}: a datum target is left out: {why}");
         let warnings = &read.report.warnings;
         assert!(
             warnings.iter().any(|w| w.starts_with(&named)),
@@ -289,11 +290,11 @@ fn a_datum_target_whose_placement_does_not_read_is_left_out() {
 }
 
 /// A datum target whose identifier ends in no number, `A`, or starts with
-/// none and ends in a letter, `1a`, is kept as target 1 of its datum, the
-/// datum the file relates it to where the identifier names none, with a
-/// warning naming the identifier, where it was left out.
+/// none and ends in a letter, `1a`, is left out with a warning naming the
+/// identifier: the document holds a target by its number, and none is
+/// made up for it.
 #[test]
-fn a_datum_target_with_no_target_number_is_kept_as_target_1() {
+fn a_datum_target_with_no_target_number_is_left_out() {
     let mut document = Document::new();
     let cube = ogeom_algo::make_box(document.model_mut(), Frame::WORLD, (1.0, 1.0, 1.0), T)
         .unwrap()
@@ -323,12 +324,11 @@ fn a_datum_target_with_no_target_number_is_kept_as_target_1() {
         });
         let read = ogeom_io::read_step(&renamed, T).unwrap();
         let targets = &read.document.pmi().targets;
-        let found: Vec<(String, Point)> = targets.iter().map(|t| (t.identifier(), t.at)).collect();
         let warnings = &read.report.warnings;
-        assert_eq!(found, [("A1".to_owned(), at)], "{identifier}: {warnings:?}");
+        assert!(targets.is_empty(), "{identifier}: {targets:?}");
         let expected = format!(
-            "{target}: datum target '{identifier}' ends in no target number; it is read as \
-             target 1"
+            "{target}: a datum target is left out: its identifier '{identifier}' ends in no \
+             target number"
         );
         assert!(warnings.contains(&expected), "{expected}\n{warnings:?}");
     }
@@ -616,7 +616,10 @@ fn a_datum_target_whose_size_does_not_read_is_left_out() {
     let (head, _) = sdr.rsplit_once(",#").unwrap();
     let unrepresented = text.replacen(sdr, &format!("{head},#99999);"), 1);
     for (broken, why) in [
-        (angle, format!("its size {size} is no length that reads")),
+        (
+            angle,
+            format!("its size {size} is an angle stated in #{unit}, which is no angle unit"),
+        ),
         (
             unrepresented,
             format!("its property {sdr_id} names #99999, which is no representation this reads"),
@@ -624,7 +627,7 @@ fn a_datum_target_whose_size_does_not_read_is_left_out() {
     ] {
         let (found, warnings) = kinds(&broken);
         assert!(found.is_empty(), "{why}: {found:?}");
-        let expected = format!("{target}: a datum target is left out, {why}");
+        let expected = format!("{target}: a datum target is left out: {why}");
         assert!(
             warnings.iter().any(|w| w == &expected),
             "{expected}\n{warnings:?}"

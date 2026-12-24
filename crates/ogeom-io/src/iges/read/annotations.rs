@@ -164,6 +164,7 @@ impl<'a> Reader<'a> {
             let value = match kind {
                 ogeom_doc::MeasureKind::Angle => value.to_radians(),
                 ogeom_doc::MeasureKind::Length => value * self.report.scale_mm,
+                ogeom_doc::MeasureKind::Ratio | ogeom_doc::MeasureKind::Count => value,
             };
             Some(ogeom_doc::Dimension {
                 name: name.to_owned(),
