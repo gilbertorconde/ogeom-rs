@@ -326,6 +326,16 @@ pub fn is_straight(curve: &Curve) -> bool {
     }
 }
 
+/// Whether a curve is a circle, ellipse, hyperbola or parabola, seeing
+/// through any trimming.
+fn is_conic(curve: &Curve) -> bool {
+    match curve {
+        Curve::Circle(_) | Curve::Ellipse(_) | Curve::Hyperbola(_) | Curve::Parabola(_) => true,
+        Curve::Trimmed(t) => is_conic(t.basis()),
+        _ => false,
+    }
+}
+
 /// Whether a planar curve is a straight line in parameter space.
 #[must_use]
 pub fn is_straight_planar(curve: &ogeom_geom::PlanarCurve) -> bool {
@@ -333,6 +343,37 @@ pub fn is_straight_planar(curve: &ogeom_geom::PlanarCurve) -> bool {
         ogeom_geom::PlanarCurve::Line(_) => true,
         ogeom_geom::PlanarCurve::Trimmed(t) => is_straight_planar(t.basis()),
         _ => false,
+    }
+}
+
+/// What stopped a polyline short of its deflection, where it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stops {
+    /// The segment ceiling stopped a split.
+    pub(crate) ceiling: bool,
+    /// The length floor (`min_edge`), or the parameter's own precision,
+    /// stopped a split.
+    pub(crate) floor: bool,
+}
+
+impl Stops {
+    const CEILING: Self = Self {
+        ceiling: true,
+        floor: false,
+    };
+    const FLOOR: Self = Self {
+        ceiling: false,
+        floor: true,
+    };
+
+    /// Whether nothing stopped it.
+    pub(crate) const fn met(self) -> bool {
+        !(self.ceiling || self.floor)
+    }
+
+    pub(crate) fn join(&mut self, other: Self) {
+        self.ceiling |= other.ceiling;
+        self.floor |= other.floor;
     }
 }
 
@@ -356,6 +397,17 @@ pub fn discretize(
     deflection: Deflection,
     tol: Tolerances,
 ) -> OgeomResult<Polyline> {
+    Ok(discretize_stopped(curve, range, deflection, tol)?.0)
+}
+
+/// [`discretize`], and what stopped the polyline short of the deflection
+/// where [`Polyline::deflection_met`] is false.
+pub(crate) fn discretize_stopped(
+    curve: &Curve,
+    range: (f64, f64),
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<(Polyline, Stops)> {
     deflection.validate()?;
     let (lo, hi) = range;
     if !lo.is_finite() || !hi.is_finite() || hi <= lo + tol.parametric() {
@@ -381,10 +433,70 @@ pub fn discretize(
         && deflection.max_edge.is_none()
         && let Some(uniform) = circle_halvings(curve, (lo, hi), start, deflection)
     {
-        return halved(curve, parameters, uniform, tol);
+        return Ok((halved(curve, parameters, uniform, tol)?, Stops::default()));
     }
-    let line = bisect(curve, (lo, hi), parameters, deflection, tol)?;
+    let (line, mut stops) = bisect(curve, (lo, hi), parameters, deflection, tol)?;
+    let line = certify_spans(curve, line, deflection, &mut stops, tol)?;
     deflection.check_lengths(&line.points)?;
+    Ok((line, stops))
+}
+
+/// `line` with every span whose hull reaches past the chord split, at the
+/// knot nearest its middle where it crosses one and at its middle
+/// otherwise, until no hull reaches past it or a limit stops the split
+/// (reported in [`Polyline::deflection_met`]).
+///
+/// The bisection reads a span at its middle, and a spline that leaves its
+/// chord and comes back between two readings passes it: the hull holds
+/// all of the curve, not one point of it. A conic is not asked: its
+/// farthest point from a chord is the middle the bisection reads. A span
+/// with no hull (a curve with none, or one that has none over that span)
+/// keeps the bisection's split, and is not reported.
+fn certify_spans(
+    curve: &Curve,
+    mut line: Polyline,
+    deflection: Deflection,
+    stops: &mut Stops,
+    tol: Tolerances,
+) -> OgeomResult<Polyline> {
+    use crate::span_hull::{Verdict, space_break, space_within};
+    // A conic's farthest point from a chord under half a turn is at the
+    // span's parametric middle, where its tangent is parallel to the
+    // chord, and that point is the one the bisection reads.
+    if is_conic(curve) {
+        return Ok(line);
+    }
+    let mut i = 0;
+    while i + 1 < line.parameters.len() {
+        let (t0, t1) = (line.parameters[i], line.parameters[i + 1]);
+        if space_within(curve, (t0, t1), deflection.chord, tol) != Verdict::Beyond {
+            i += 1;
+            continue;
+        }
+        let at = space_break(curve, (t0, t1)).unwrap_or_else(|| f64::midpoint(t0, t1));
+        let stop = if !(at > t0 && at < t1) {
+            Some(Stops::FLOOR)
+        } else if line.parameters.len() >= deflection.max_segments {
+            Some(Stops::CEILING)
+        } else {
+            None
+        };
+        if let Some(stop) = stop {
+            line.deflection_met = false;
+            stops.join(stop);
+            i += 1;
+            continue;
+        }
+        let point = curve.point_at(at, tol)?;
+        if !deflection.permits_split(line.points[i], point, line.points[i + 1]) {
+            line.deflection_met = false;
+            stops.join(Stops::FLOOR);
+            i += 1;
+            continue;
+        }
+        line.parameters.insert(i + 1, at);
+        line.points.insert(i + 1, point);
+    }
     Ok(line)
 }
 
@@ -423,11 +535,11 @@ fn bisect(
     parameters: Vec<f64>,
     deflection: Deflection,
     tol: Tolerances,
-) -> OgeomResult<Polyline> {
+) -> OgeomResult<(Polyline, Stops)> {
     let seeds = parameters.clone();
-    let line = bisect_leftmost(curve, whole, parameters, deflection, tol)?;
+    let (line, stops) = bisect_leftmost(curve, whole, parameters, deflection, tol)?;
     if line.deflection_met || line.parameters.len() < deflection.max_segments {
-        return Ok(line);
+        return Ok((line, stops));
     }
     bisect_by_rounds(curve, whole, seeds, deflection, tol)
 }
@@ -442,7 +554,7 @@ fn bisect_by_rounds(
     parameters: Vec<f64>,
     deflection: Deflection,
     tol: Tolerances,
-) -> OgeomResult<Polyline> {
+) -> OgeomResult<(Polyline, Stops)> {
     let mut points: Vec<Point> = parameters
         .iter()
         .map(|u| curve.point_at(*u, tol))
@@ -450,7 +562,7 @@ fn bisect_by_rounds(
     let mut parameters = parameters;
     loop {
         let mut splits: Vec<(usize, f64, Point)> = Vec::new();
-        let mut met = true;
+        let mut stops = Stops::default();
         for i in 0..parameters.len().saturating_sub(1) {
             let (t0, t1) = (parameters[i], parameters[i + 1]);
             if let Some((mid, on_curve)) = needs_split(
@@ -466,23 +578,30 @@ fn bisect_by_rounds(
                 if deflection.permits_split(points[i], on_curve, points[i + 1]) {
                     splits.push((i, mid, on_curve));
                 } else {
-                    met = false;
+                    stops.join(Stops::FLOOR);
                 }
             }
         }
         if splits.is_empty() {
-            return Ok(Polyline {
-                points,
-                parameters,
-                deflection_met: met,
-            });
+            return Ok((
+                Polyline {
+                    points,
+                    parameters,
+                    deflection_met: stops.met(),
+                },
+                stops,
+            ));
         }
         if parameters.len() + splits.len() > deflection.max_segments {
-            return Ok(Polyline {
-                points,
-                parameters,
-                deflection_met: false,
-            });
+            stops.join(Stops::CEILING);
+            return Ok((
+                Polyline {
+                    points,
+                    parameters,
+                    deflection_met: false,
+                },
+                stops,
+            ));
         }
         let mut next_parameters = Vec::with_capacity(parameters.len() + splits.len());
         let mut next_points = Vec::with_capacity(parameters.len() + splits.len());
@@ -510,7 +629,7 @@ fn bisect_leftmost(
     mut parameters: Vec<f64>,
     deflection: Deflection,
     tol: Tolerances,
-) -> OgeomResult<Polyline> {
+) -> OgeomResult<(Polyline, Stops)> {
     let mut points: Vec<Point> = parameters
         .iter()
         .map(|u| curve.point_at(*u, tol))
@@ -521,7 +640,7 @@ fn bisect_leftmost(
     // re-examination. The splits come in the same order a rescan from zero
     // would make them, so the same floats come out, without re-asking every
     // settled segment on every pass or shifting the vectors per split.
-    let mut met = true;
+    let mut stops = Stops::default();
     let seeds = core::mem::take(&mut parameters);
     let seed_points = core::mem::take(&mut points);
     parameters.push(seeds[0]);
@@ -545,15 +664,15 @@ fn bisect_leftmost(
             // The count the cap sees is every point currently alive, settled
             // and pending together.
             if !deflection.permits_split(p0, on_curve, p1) {
-                met = false;
+                stops.join(Stops::FLOOR);
             } else if parameters.len() + pending.len() + 1 > deflection.max_segments {
-                met = false;
+                stops.join(Stops::CEILING);
                 splitting = false;
             } else if mid <= t0 || mid >= t1 {
                 // A split that does not actually divide the interval means
                 // the parameters have reached the resolution of f64;
                 // refining further would loop without improving anything.
-                met = false;
+                stops.join(Stops::FLOOR);
                 splitting = false;
             } else {
                 pending.push((t1, p1));
@@ -565,11 +684,14 @@ fn bisect_leftmost(
         points.push(p1);
     }
 
-    Ok(Polyline {
-        points,
-        parameters,
-        deflection_met: met,
-    })
+    Ok((
+        Polyline {
+            points,
+            parameters,
+            deflection_met: stops.met(),
+        },
+        stops,
+    ))
 }
 
 /// How many times a circular arc's seed segments are halved, all of them
@@ -729,7 +851,7 @@ pub(crate) fn on_surface(
     placement: &ogeom_math::Transform,
     deflection: Deflection,
     tol: Tolerances,
-) -> OgeomResult<(Vec<ogeom_math::Point2>, Vec<f64>, bool)> {
+) -> OgeomResult<(Vec<ogeom_math::Point2>, Vec<f64>, Stops)> {
     use ogeom_geom::Curve2d;
     use ogeom_geom::Surface as _;
 
@@ -762,14 +884,14 @@ pub(crate) fn on_surface(
         .iter()
         .map(|uv| lift(*uv))
         .collect::<OgeomResult<_>>()?;
-    let mut met = true;
+    let mut stops = Stops::default();
 
     loop {
         let mut split_at = None;
         for i in 0..points.len() - 1 {
             let mid = f64::midpoint(parameters[i], parameters[i + 1]);
             if mid <= parameters[i] || mid >= parameters[i + 1] {
-                met = false;
+                stops.join(Stops::FLOOR);
                 continue;
             }
             let on_curve = curve.point_at(mid, tol)?;
@@ -789,10 +911,12 @@ pub(crate) fn on_surface(
                     .max_edge
                     .is_some_and(|max| !within_length(a, b, max))
             {
-                if points.len() > deflection.max_segments
-                    || !deflection.permits_split(a, in_space, b)
-                {
-                    met = false;
+                if points.len() > deflection.max_segments {
+                    stops.join(Stops::CEILING);
+                    continue;
+                }
+                if !deflection.permits_split(a, in_space, b) {
+                    stops.join(Stops::FLOOR);
                     continue;
                 }
                 split_at = Some((i, mid, on_curve, in_space));
@@ -807,7 +931,7 @@ pub(crate) fn on_surface(
         lifted.insert(i + 1, in_space);
     }
     deflection.check_lengths(&lifted)?;
-    Ok((points, parameters, met))
+    Ok((points, parameters, stops))
 }
 
 /// Approximate a planar curve in a surface's parameter space.
@@ -952,7 +1076,7 @@ mod tests {
                                 lo + (hi - lo) * t
                             })
                             .collect();
-                        let slow = bisect(&curve, (lo, hi), seeds, deflection, T).unwrap();
+                        let (slow, _) = bisect(&curve, (lo, hi), seeds, deflection, T).unwrap();
                         assert_eq!(
                             fast.parameters, slow.parameters,
                             "r {radius} ({lo}, {hi}) chord {chord} angular {angular}"

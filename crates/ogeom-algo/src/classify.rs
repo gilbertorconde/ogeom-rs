@@ -21,9 +21,7 @@
 
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_math::{Aabb, Direction, Point, Point2, Vector};
-use ogeom_mesh::{
-    Deflection, face_boundary_in_chart, inside_boundary, open_chart_ring, triangulate,
-};
+use ogeom_mesh::{Deflection, RingShortfall, inside_boundary, open_chart_ring_held, triangulate};
 use ogeom_topo::{Model, NodeData, Shape, ShapeType};
 
 use crate::measure::project_on_surface;
@@ -157,14 +155,14 @@ fn classify_point(
             // A plane with many holes need only draw the nearby ones.
             Rings::of(model, face, surface, deflection, tol)?
         } else {
-            let Some(rings) = ogeom_mesh::face_boundary_in_chart_met(model, face, deflection, tol)?
-            else {
-                ogeom_bail!(
+            match ogeom_mesh::face_boundary_in_chart_held(model, face, deflection, tol)? {
+                Ok(rings) => Rings::All(rings, Periods::of(surface, tol)),
+                Err(shortfall) => ogeom_bail!(
                     Construction,
-                    "the face trim did not meet the chord needed to classify a contact"
-                );
-            };
-            Rings::All(rings)
+                    "the face trim did not meet the chord needed to classify a contact: {}",
+                    ogeom_mesh::shortfall_reason(shortfall)
+                ),
+            }
         };
         let at = rings.place(surface, Point2::new(u, v), tol);
         // A point between a chord and its arc is undecided at this
@@ -197,8 +195,6 @@ pub struct FaceTrim<'m> {
     /// Where the trim is one ring lying along the sides of its chart box
     /// (a ball's or a whole drum side's window), that box.
     window: Option<ChartWindow>,
-    /// The surface's periods, read once for the folds into the box.
-    periods: Periods,
 }
 
 /// A trim whose only ring lies along the four sides of its chart box,
@@ -323,7 +319,7 @@ impl<'m> FaceTrim<'m> {
         rings: Rings,
     ) -> Self {
         let window = match &rings {
-            Rings::All(all) => ChartWindow::of(all),
+            Rings::All(all, _) => ChartWindow::of(all),
             Rings::Open { .. } => None,
         };
         Self {
@@ -332,7 +328,6 @@ impl<'m> FaceTrim<'m> {
             rings,
             deflection,
             window,
-            periods: Periods::of(surface),
         }
     }
 
@@ -360,7 +355,7 @@ impl<'m> FaceTrim<'m> {
         if self.inside_window(at, reach, tol).is_some() {
             return Ok(Containment::In);
         }
-        let folded = self.rings.fold(self.surface, Point2::new(at.0, at.1));
+        let folded = self.rings.fold(Point2::new(at.0, at.1));
         self.holds_folded(model, folded, reach, tol)
     }
 
@@ -390,18 +385,18 @@ impl<'m> FaceTrim<'m> {
         if let Some(inside) = self.inside_window(at, reach, tol) {
             return Ok((Containment::In, (inside.x, inside.y)));
         }
-        let folded = self.rings.fold(self.surface, Point2::new(at.0, at.1));
+        let folded = self.rings.fold(Point2::new(at.0, at.1));
         let first = self.holds_folded(model, folded, reach, tol)?;
         if first == Containment::In {
             return Ok((first, (folded.x, folded.y)));
         }
         let Some(twin) = (match self.rings {
-            Rings::All(_) => revolution_twin(self.surface, Point2::new(at.0, at.1), tol),
+            Rings::All(..) => revolution_twin(self.surface, Point2::new(at.0, at.1), tol),
             Rings::Open { .. } => None,
         }) else {
             return Ok((first, (folded.x, folded.y)));
         };
-        let twin = self.rings.fold(self.surface, twin);
+        let twin = self.rings.fold(twin);
         let second = self.holds_folded(model, twin, reach, tol)?;
         let rank = |c: Containment| match c {
             Containment::In => 0,
@@ -433,7 +428,8 @@ impl<'m> FaceTrim<'m> {
             return None;
         }
         let folded = self
-            .periods
+            .rings
+            .periods()
             .fold(Point2::new(at.0, at.1), window.low, window.high);
         window
             .clear_of_sides(folded)
@@ -451,7 +447,8 @@ impl<'m> FaceTrim<'m> {
     fn inside_window(&self, at: (f64, f64), reach: f64, tol: Tolerances) -> Option<Point2> {
         let window = self.window.as_ref()?;
         let folded = self
-            .periods
+            .rings
+            .periods()
             .fold(Point2::new(at.0, at.1), window.low, window.high);
         let band = parametric_band(
             self.surface,
@@ -741,8 +738,9 @@ const NEAR_TRIM: f64 = 50.0;
 /// A face's trimming rings at one chord.
 #[derive(Debug)]
 enum Rings {
-    /// Every ring, drawn together.
-    All(Vec<Vec<Point2>>),
+    /// Every ring, drawn together, and the periods the walk may have
+    /// carried them by.
+    All(Vec<Vec<Point2>>, Periods),
     /// A plane's outer ring, and its holes each drawn the first time a
     /// point comes near it: a face with hundreds of holes is asked about
     /// near a few.
@@ -770,10 +768,11 @@ impl Hole {
         deflection: Deflection,
         tol: Tolerances,
     ) -> OgeomResult<Option<&[Point2]>> {
-        match self
-            .ring
-            .get_or_init(|| open_chart_ring(model, face, &self.wire, false, deflection, tol))
-        {
+        match self.ring.get_or_init(|| {
+            under_raised_ceiling(deflection, |d| {
+                open_chart_ring_held(model, face, &self.wire, false, d, tol)
+            })
+        }) {
             Ok(ring) => Ok(ring.as_deref()),
             Err(e) => Err(e.clone()),
         }
@@ -788,7 +787,7 @@ impl Hole {
 }
 
 impl Rings {
-    /// A face's rings as [`face_boundary_in_chart`] draws them: a plane's with
+    /// A face's rings as [`face_boundary_in_chart_met`](ogeom_mesh::face_boundary_in_chart_met) draws them: a plane's with
     /// several wires one wire at a time, where each hole's box can be read
     /// from its pcurves and is smaller than the outer ring, so the outer
     /// ring is the largest, as drawing all of them would find.
@@ -799,7 +798,12 @@ impl Rings {
         deflection: Deflection,
         tol: Tolerances,
     ) -> OgeomResult<Self> {
-        let all = || face_boundary_in_chart(model, face, deflection, tol).map(Rings::All);
+        let all = || {
+            under_raised_ceiling(deflection, |d| {
+                ogeom_mesh::face_boundary_in_chart_held(model, face, d, tol)
+            })
+            .map(|rings| Rings::All(rings, Periods::of(surface, tol)))
+        };
         let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
             return all();
         };
@@ -809,7 +813,10 @@ impl Rings {
         if !matches!(surface, ogeom_geom::SurfaceGeometry::Plane(_)) || wires.len() < 2 {
             return all();
         }
-        let Some(outer) = open_chart_ring(model, face, &wires[0], true, deflection, tol)? else {
+        let Some(outer) = under_raised_ceiling(deflection, |d| {
+            open_chart_ring_held(model, face, &wires[0], true, d, tol)
+        })?
+        else {
             return all();
         };
         // About the ring's first point: the plane's origin may stand far
@@ -839,10 +846,18 @@ impl Rings {
         Ok(Rings::Open { outer, holes })
     }
 
-    /// [`fold_toward_rings`]: on a plane the point stands where it is.
-    fn fold(&self, surface: &ogeom_geom::SurfaceGeometry, at: Point2) -> Point2 {
+    /// The periods the rings may stand over by: none on a plane.
+    const fn periods(&self) -> Periods {
         match self {
-            Rings::All(rings) => fold_toward_rings(surface, rings, at),
+            Rings::All(_, periods) => *periods,
+            Rings::Open { .. } => Periods::NONE,
+        }
+    }
+
+    /// [`fold_toward_rings`]: on a plane the point stands where it is.
+    fn fold(&self, at: Point2) -> Point2 {
+        match self {
+            Rings::All(rings, periods) => fold_toward_rings(*periods, rings, at),
             Rings::Open { .. } => at,
         }
     }
@@ -850,7 +865,7 @@ impl Rings {
     /// [`place_on_rings`]: on a plane the point stands where it is.
     fn place(&self, surface: &ogeom_geom::SurfaceGeometry, at: Point2, tol: Tolerances) -> Point2 {
         match self {
-            Rings::All(rings) => place_on_rings(surface, rings, at, tol),
+            Rings::All(rings, periods) => place_on_rings(surface, *periods, rings, at, tol),
             Rings::Open { .. } => at,
         }
     }
@@ -866,7 +881,7 @@ impl Rings {
         tol: Tolerances,
     ) -> OgeomResult<bool> {
         match self {
-            Rings::All(rings) => Ok(band.meets_rings(rings, at)),
+            Rings::All(rings, _) => Ok(band.meets_rings(rings, at)),
             Rings::Open { outer, holes } => {
                 if band.meets_ring(outer, at) {
                     return Ok(true);
@@ -894,7 +909,7 @@ impl Rings {
         tol: Tolerances,
     ) -> OgeomResult<bool> {
         match self {
-            Rings::All(rings) => Ok(inside_boundary(rings, at)),
+            Rings::All(rings, _) => Ok(inside_boundary(rings, at)),
             Rings::Open { outer, holes } => {
                 let mut inside = inside_boundary(core::slice::from_ref(outer), at);
                 for hole in holes {
@@ -907,6 +922,40 @@ impl Rings {
                 }
                 Ok(inside)
             }
+        }
+    }
+}
+
+/// `draw` at `deflection`, drawn again under four times the segment
+/// ceiling each time the ceiling stopped it short of the chord, up to 2^20
+/// segments, and refused by name where anything else stopped it.
+///
+/// The chord is the band classification reads, so it stays as asked: a
+/// tight chord on a wide arc needs more segments than a mesh's ceiling,
+/// and a ring stopped short of it would put a point between the ring and
+/// the arc on the wrong side. A ring stopped by the length floor, or by a
+/// span no bound holds, is drawn the same under any ceiling.
+fn under_raised_ceiling<T>(
+    deflection: Deflection,
+    draw: impl Fn(Deflection) -> OgeomResult<Result<T, RingShortfall>>,
+) -> OgeomResult<T> {
+    let mut deflection = deflection;
+    loop {
+        // An edge's own subdivision refuses as not done where the ceiling
+        // stops it before its ring is drawn.
+        match draw(deflection) {
+            Ok(Ok(drawn)) => return Ok(drawn),
+            Ok(Err(RingShortfall::Ceiling)) | Err(ogeom_core::OgeomError::NotDone(_))
+                if deflection.max_segments < 1 << 20 =>
+            {
+                deflection.max_segments = (4 * deflection.max_segments.max(1)).min(1 << 20);
+            }
+            Err(e) => return Err(e),
+            Ok(Err(shortfall)) => ogeom_bail!(
+                NotDone,
+                "the face trim did not keep within the chord in its chart: {}",
+                ogeom_mesh::shortfall_reason(shortfall)
+            ),
         }
     }
 }
@@ -1540,7 +1589,7 @@ impl SolidBoundary {
                         (&mut from.rings, &mut to.rings),
                         (&mut from.fine_rings, &mut to.fine_rings),
                     ] {
-                        if matches!(source.get(), Some(Ok(Rings::All(_)))) {
+                        if matches!(source.get(), Some(Ok(Rings::All(..)))) {
                             std::mem::swap(source, target);
                         }
                     }
@@ -1584,23 +1633,24 @@ impl SolidBoundary {
         deflection: Deflection,
         tol: Tolerances,
     ) -> OgeomResult<FaceTrim<'m>> {
-        if let Some(Some((drawn, rings))) = self.with_probe_face(face, |entry| entry.trim.take())
+        if let Some(Some((drawn, rings, periods))) =
+            self.with_probe_face(face, |entry| entry.trim.take())
             && drawn == deflection
         {
             return Ok(FaceTrim::from_rings(
                 face,
                 surface,
                 drawn,
-                Rings::All(rings),
+                Rings::All(rings, periods),
             ));
         }
         FaceTrim::of(model, face, deflection, tol)
     }
 
     pub(crate) fn keep_probe_trim(&self, trim: FaceTrim<'_>) {
-        if let Rings::All(rings) = trim.rings {
+        if let Rings::All(rings, periods) = trim.rings {
             self.with_probe_face(trim.face, |entry| {
-                entry.trim = Some((trim.deflection, rings))
+                entry.trim = Some((trim.deflection, rings, periods))
             });
         }
     }
@@ -2360,7 +2410,7 @@ struct Kept {
 #[derive(Debug)]
 struct ProbeFace {
     content: ProbeContent,
-    trim: Option<(Deflection, Vec<Vec<Point2>>)>,
+    trim: Option<(Deflection, Vec<Vec<Point2>>, Periods)>,
     tol: Tolerances,
     chord: f64,
     face: std::sync::Arc<PreparedFace>,
@@ -2704,21 +2754,29 @@ fn segment_meets_band(a: Point2, b: Point2, reach: f64, limit: f64) -> bool {
 }
 
 /// What repeats in a surface's chart: the canonical surfaces' angles, a
-/// whole turn of a revolution, a periodic patch.
+/// whole turn of a revolution, a periodic patch, and a patch that closes on
+/// itself without repeating, as the ring walk wraps across its join
+/// ([`chart_periods`](ogeom_mesh::chart_periods)).
 #[derive(Debug, Clone, Copy)]
-struct Periods {
+pub(crate) struct Periods {
     u: Option<f64>,
     v: Option<f64>,
 }
 
 impl Periods {
-    fn of(surface: &ogeom_geom::SurfaceGeometry) -> Self {
-        use ogeom_geom::Surface as _;
-        let ((ua, ub), (va, vb)) = surface.domain();
-        Self {
-            u: (surface.is_periodic_u() && ub > ua).then_some(ub - ua),
-            v: (surface.is_periodic_v() && vb > va).then_some(vb - va),
-        }
+    const NONE: Self = Self { u: None, v: None };
+
+    /// The periods of `surface`'s chart. Closure on a spline is a walk
+    /// down its control net, so a reader asking about many points of one
+    /// face reads this once.
+    pub(crate) fn of(surface: &ogeom_geom::SurfaceGeometry, tol: Tolerances) -> Self {
+        let (u, v) = ogeom_mesh::chart_periods(surface, tol);
+        Self { u, v }
+    }
+
+    /// Whether each chart direction wraps.
+    pub(crate) const fn wraps(self) -> (bool, bool) {
+        (self.u.is_some(), self.v.is_some())
     }
 
     /// Carry each periodic coordinate toward the trim's chart extent.
@@ -2759,12 +2817,7 @@ impl Periods {
 /// range, but a face's trim may live in any window of a periodic chart: a
 /// band anchored where its rings happened to start. The trim tests compare
 /// against the rings, so the point folds to them, not the other way round.
-pub(crate) fn fold_toward_rings(
-    surface: &ogeom_geom::SurfaceGeometry,
-    rings: &[Vec<Point2>],
-    at: Point2,
-) -> Point2 {
-    let periods = Periods::of(surface);
+pub(crate) fn fold_toward_rings(periods: Periods, rings: &[Vec<Point2>], at: Point2) -> Point2 {
     if periods.u.is_none() && periods.v.is_none() {
         return at;
     }
@@ -2858,18 +2911,19 @@ pub(crate) fn fold_toward_rings(
 /// using one half of the profile holds only one of them.
 fn place_on_rings(
     surface: &ogeom_geom::SurfaceGeometry,
+    periods: Periods,
     rings: &[Vec<Point2>],
     at: Point2,
     tol: Tolerances,
 ) -> Point2 {
-    let folded = fold_toward_rings(surface, rings, at);
+    let folded = fold_toward_rings(periods, rings, at);
     if !matches!(surface, ogeom_geom::SurfaceGeometry::Revolution(_))
         || inside_boundary(rings, folded)
     {
         return folded;
     }
     revolution_twin(surface, at, tol)
-        .map(|q| fold_toward_rings(surface, rings, q))
+        .map(|q| fold_toward_rings(periods, rings, q))
         .filter(|q| inside_boundary(rings, *q))
         .unwrap_or(folded)
 }
@@ -3309,7 +3363,7 @@ mod tests {
         let here = Point2::new(on, v(on) + height * 0.1);
         assert!(inside_boundary(&rings, here));
         let named = Point2::new(here.x - 13.0 * TAU, here.y);
-        let folded = fold_toward_rings(&drum, &rings, named);
+        let folded = fold_toward_rings(Periods::of(&drum, T), &rings, named);
         assert!(inside_boundary(&rings, folded), "{folded:?}");
         assert!(
             (folded.x - here.x).abs() < 1e-9,
@@ -3318,7 +3372,7 @@ mod tests {
         // Off the strip at that height in every turn: no copy is inside,
         // and the point comes back as it was asked.
         let off = Point2::new(named.x + 0.5 * TAU, named.y);
-        let kept = fold_toward_rings(&drum, &rings, off);
+        let kept = fold_toward_rings(Periods::of(&drum, T), &rings, off);
         assert!(!inside_boundary(&rings, kept));
     }
 
@@ -3355,11 +3409,47 @@ mod tests {
             let q = Point2::new(named.x + du, named.y + dv);
             assert!(!inside_boundary(&rings, q), "{q:?}");
         }
-        let folded = fold_toward_rings(&torus, &rings, named);
+        let folded = fold_toward_rings(Periods::of(&torus, T), &rings, named);
         assert!(
             (folded.x - here.x).abs() < 1e-9 && (folded.y - here.y).abs() < 1e-9,
             "{folded:?} against {here:?}"
         );
+    }
+
+    /// A drum converted to a B-spline closes in `u` without repeating, and
+    /// the ring walk wraps across that join as it does a periodic one: a
+    /// quarter of the wall drawn a turn over, at `u` in [1, 1.25] of the
+    /// patch's [0, 1]. A projection names the point at `u` = 0.1, which is
+    /// the ring's at 1.1.
+    #[test]
+    fn a_point_on_a_closed_patch_is_placed_a_turn_over_onto_its_ring() {
+        use ogeom_geom::{CylinderSurface, Surface as _, SurfaceGeometry};
+        use ogeom_math::{Cylinder, Frame};
+        let drum: SurfaceGeometry =
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, 2.0, T).unwrap(), (0.0, 5.0))
+                .unwrap()
+                .into();
+        let patch: SurfaceGeometry = drum.to_bspline(T).unwrap().into();
+        assert_eq!(patch.domain(), ((0.0, 1.0), (0.0, 1.0)));
+        assert!(!patch.is_periodic_u() && patch.is_closed_u(T));
+        let rings = vec![vec![
+            Point2::new(1.0, 0.2),
+            Point2::new(1.25, 0.2),
+            Point2::new(1.25, 0.8),
+            Point2::new(1.0, 0.8),
+        ]];
+        let placed = place_on_rings(
+            &patch,
+            Periods::of(&patch, T),
+            &rings,
+            Point2::new(0.1, 0.5),
+            T,
+        );
+        assert!(
+            (placed.x - 1.1).abs() < 1e-12 && (placed.y - 0.5).abs() < 1e-12,
+            "{placed:?}"
+        );
+        assert!(inside_boundary(&rings, placed));
     }
     use crate::make_box;
     use ogeom_math::Frame;
@@ -4031,7 +4121,7 @@ mod tests {
                         let fast = trim.holds_in_space(&model, at, reach, T).unwrap();
                         let slow = full.holds_in_space(&model, at, reach, T).unwrap();
                         assert_eq!(fast, slow, "{at:?} reach {reach} in space");
-                        let folded = trim.periods.fold(Point2::new(at.0, at.1), lo, hi);
+                        let folded = trim.rings.periods().fold(Point2::new(at.0, at.1), lo, hi);
                         let band =
                             parametric_band(trim.surface, at, reach + trim.deflection.chord, T);
                         quick += usize::from(window.clearly_inside(folded, band));

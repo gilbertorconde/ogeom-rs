@@ -22,6 +22,7 @@ mod narrow_chart;
 mod on_face;
 mod pole_joint;
 mod revolution_booleans;
+mod ring_lobes;
 mod self_union;
 mod sheet_booleans;
 mod sized_cut_drum;

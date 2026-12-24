@@ -46,6 +46,7 @@ pub(super) fn boundary_ring(
     // Half-period jumps whose side could not be decided when walked.
     let mut ties: Vec<usize> = Vec::new();
     let mut met = true;
+    let mut short = Shortfalls::default();
     // A sized deflection is the caller's, measured in space; an unsized one
     // is already in the face's own frame, so its chart is read unplaced.
     let chart_placement = if deflection.sized() {
@@ -59,19 +60,16 @@ pub(super) fn boundary_ring(
     // Stepped vertices drawn at their feet, by their place in the ring, with
     // the curve's end each would stand at instead.
     let mut at_feet: Vec<(usize, Point2)> = Vec::new();
-    // Whether each chart direction comes back on itself: periodic, or
-    // closed without repeating. Asked once here: closure on a spline is a
+    // Whether each chart direction comes back on itself, as every reader
+    // of the rings folds by. Asked once here: closure on a spline is a
     // walk down a control column, too costly to repeat at every edge of
     // every face.
     let (wraps_u, wraps_v) = model
         .geometry()
         .surface(surface)
         .map_or((false, false), |g| {
-            use ogeom_geom::Surface as _;
-            (
-                g.is_periodic_u() || g.is_closed_u(tol),
-                g.is_periodic_v() || g.is_closed_v(tol),
-            )
+            let (u, v) = super::chart_periods(g, tol);
+            (u.is_some(), v.is_some())
         });
 
     // Start the walk off a seam if the wire allows it: a seam's side is
@@ -196,8 +194,9 @@ pub(super) fn boundary_ring(
         // Whether the edge is drawn from its pcurve alone, with no 3D curve.
         let mut pcurve_only = false;
         let samples = match super::samples::edge_samples(model, &edge, data, along, tol)? {
-            Some((parameters, edge_met)) => {
-                met &= edge_met;
+            Some((parameters, edge_stops)) => {
+                met &= edge_stops.met();
+                short.stopped(edge_stops);
                 let mut parameters = match (in_chart, model.geometry().surface(surface)) {
                     (true, Some(geometry)) => {
                         let (refined, chart_met) = refine_in_chart(
@@ -208,7 +207,8 @@ pub(super) fn boundary_ring(
                             along,
                             tol,
                         );
-                        met &= chart_met;
+                        met &= chart_met.met();
+                        short.join(chart_met);
                         refined
                     }
                     _ => parameters,
@@ -325,6 +325,7 @@ pub(super) fn boundary_ring(
                         {
                             if !along.permits_split(at, point, inner) {
                                 met = false;
+                                short.floor = true;
                             } else {
                                 let step = if i == 0 { 1 } else { i };
                                 parameters.insert(step, t);
@@ -369,7 +370,7 @@ pub(super) fn boundary_ring(
                 // At the chord the faces agreed for this edge, like the
                 // 3D path above: a face that asked for finer gets it here
                 // too.
-                let (_, parameters, edge_met) = crate::discretize::on_surface(
+                let (_, parameters, edge_stops) = crate::discretize::on_surface(
                     pcurve,
                     pcurve_range,
                     geometry,
@@ -377,7 +378,8 @@ pub(super) fn boundary_ring(
                     along,
                     tol,
                 )?;
-                met &= edge_met;
+                met &= edge_stops.met();
+                short.stopped(edge_stops);
                 if in_chart {
                     let (refined, chart_met) = refine_in_chart(
                         parameters,
@@ -387,7 +389,8 @@ pub(super) fn boundary_ring(
                         along,
                         tol,
                     );
-                    met &= chart_met;
+                    met &= chart_met.met();
+                    short.join(chart_met);
                     refined
                 } else {
                     parameters
@@ -828,7 +831,11 @@ pub(super) fn boundary_ring(
         }
     }
     unfold_feet(&mut ring, &at_feet);
-    Ok((ring, anchors, met, folds, ties))
+    // A joining run stopped short is stopped by the segment ceiling.
+    if !met && short.met() {
+        short.ceiling = true;
+    }
+    Ok((ring, anchors, short, folds, ties))
 }
 
 /// Put back at its curve's end each stepped vertex whose foot folds the
@@ -1017,14 +1024,14 @@ pub(super) fn close_wound_ring(
 /// sags past the repair's reach ([`refine_in_every_chart`]). Every face
 /// bounding the edge draws its boundary through these points, and the
 /// edge's own polyline is these points; `None` for an edge with no 3D
-/// curve.
+/// curve. With it, what stopped the polyline short of the deflection.
 pub(crate) fn edge_polyline(
     model: &Model,
     edge: &Shape,
     data: &ogeom_topo::EdgeData,
     requested: Deflection,
     tol: Tolerances,
-) -> OgeomResult<Option<crate::discretize::Polyline>> {
+) -> OgeomResult<Option<(crate::discretize::Polyline, crate::discretize::Stops)>> {
     let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
         return Ok(None);
     };
@@ -1035,8 +1042,10 @@ pub(crate) fn edge_polyline(
     // Placement rounds each endpoint separately. A local length comparison
     // cannot decide whether the placed segment is exactly at the limit.
     local.max_edge = None;
-    let mut line = discretize(geometry, *range, local, tol)?;
-    let (parameters, met) = refine_in_every_chart(model, data, line.parameters, local, tol);
+    let (mut line, mut stops) =
+        crate::discretize::discretize_stopped(geometry, *range, local, tol)?;
+    let (parameters, chart_stops) = refine_in_every_chart(model, data, line.parameters, local, tol);
+    stops.join(chart_stops);
     if parameters.len() != line.points.len() {
         line.points = parameters
             .iter()
@@ -1044,7 +1053,7 @@ pub(crate) fn edge_polyline(
             .collect::<OgeomResult<_>>()?;
     }
     line.parameters = parameters;
-    line.deflection_met &= met;
+    line.deflection_met &= chart_stops.met();
     if requested.max_edge.is_some() {
         let placement = edge.transform(model.datums())?;
         refine_lengths(
@@ -1055,7 +1064,7 @@ pub(crate) fn edge_polyline(
             |t| geometry.point_at(t, tol),
         )?;
     }
-    Ok(Some(line))
+    Ok(Some((line, stops)))
 }
 
 /// Keep the curve's storage frame, but decide every split using the
@@ -1130,14 +1139,19 @@ fn to_pcurve_parameter(u: f64, data: &ogeom_topo::EdgeData, pcurve_range: (f64, 
 /// in the chart than in space (a parabola on a cone) the chart's straight
 /// chords stand off its pcurve by many chords.
 ///
-/// Each span is read at its quarters and its middle, the greatest of the
-/// three distances from its chart chord, and split at its middle where that
-/// exceeds the chord. `to_pcurve` maps a sample parameter onto the pcurve.
-/// A span whose surface has no tangents where read is left as drawn; the
-/// flag is false where `max_segments` or `min_edge` stopped the refinement
-/// short. Distances are read through `placement`, the frame `deflection`
-/// is stated in: a similarity, so the chart's spatial reading scales by
-/// its factor.
+/// Each span is held by its pcurve's hull ([`span_hull`](crate::span_hull)),
+/// its distances read with the largest tangent lengths the surface has over
+/// the box of each hull piece and its chord, and split where the hull
+/// reaches past the chord: at the pcurve's knot nearest the middle where it
+/// crosses one, so a spline's pieces meet at samples, and at its middle
+/// otherwise. A reading at points can miss a lobe the pcurve makes between
+/// them; the hull and the box's bounds cannot. A span with no such bound
+/// (its pcurve has no hull, or its surface no bound on its tangents there)
+/// is split where readings at its quarters and middle stand off the chord,
+/// and reported [`unbounded`](Shortfalls::unbounded). `to_pcurve` maps a
+/// sample parameter onto the pcurve, an affine map. Distances are read
+/// through `placement`, the frame `deflection` is stated in: a similarity,
+/// so the chart's spatial reading scales by its factor.
 fn refine_in_chart(
     parameters: Vec<f64>,
     to_pcurve: impl Fn(f64) -> f64,
@@ -1145,9 +1159,28 @@ fn refine_in_chart(
     (surface, placement): (&SurfaceGeometry, &ogeom_math::Transform),
     deflection: Deflection,
     tol: Tolerances,
-) -> (Vec<f64>, bool) {
+) -> (Vec<f64>, Shortfalls) {
+    use crate::span_hull::{ChartScales, Verdict, planar_break, planar_within};
+    let mut short = Shortfalls::default();
+    if crate::discretize::is_straight_planar(pcurve) || parameters.len() < 2 {
+        return (parameters, short);
+    }
     let at = |t: f64| pcurve.point_at(to_pcurve(t), tol).ok();
     let scale = placement.scale_factor().abs();
+    // The sample parameter of a pcurve parameter, inverting the affine map.
+    let (t0, tn) = (parameters[0], parameters[parameters.len() - 1]);
+    let (s0, sn) = (to_pcurve(t0), to_pcurve(tn));
+    let from_pcurve = |s: f64| {
+        if sn == s0 {
+            f64::midpoint(t0, tn)
+        } else {
+            t0 + (s - s0) * (tn - t0) / (sn - s0)
+        }
+    };
+    let scales = ChartScales::Surface(surface, scale);
+    // Whether the pcurve, read at the span's quarters and middle through
+    // the tangent lengths there, stands off the chart chord by more than
+    // the chord: the test for a span no bound holds.
     let stands_off = |a: f64, b: f64| -> bool {
         let (Some(pa), Some(pb)) = (at(a), at(b)) else {
             return false;
@@ -1176,37 +1209,59 @@ fn refine_in_chart(
     };
     let mut parameters = parameters;
     let ceiling = deflection.max_segments.max(parameters.len());
-    let mut met = true;
     let mut i = 0;
     while i + 1 < parameters.len() {
         let (a, b) = (parameters[i], parameters[i + 1]);
-        let mid = f64::midpoint(a, b);
-        if mid > a && mid < b && stands_off(a, b) {
-            if deflection.min_edge.is_some() {
-                let lift = |t| {
-                    at(t).and_then(|p| {
-                        surface
-                            .point_at(p.x, p.y, tol)
-                            .ok()
-                            .map(|q| placement.apply(q))
-                    })
-                };
-                if !matches!([a, mid, b].map(lift), [Some(start), Some(m), Some(end)] if deflection.permits_split(start,m,end))
-                {
-                    met = false;
-                    i += 1;
-                    continue;
-                }
+        let split = match planar_within(
+            pcurve,
+            (to_pcurve(a), to_pcurve(b)),
+            scales,
+            deflection.chord,
+            tol,
+        ) {
+            Verdict::Within => false,
+            Verdict::Beyond => true,
+            Verdict::Unknown => {
+                short.unbounded = true;
+                stands_off(a, b)
             }
-            if parameters.len() > ceiling {
-                return (parameters, false);
-            }
-            parameters.insert(i + 1, mid);
-        } else {
+        };
+        if !split {
             i += 1;
+            continue;
         }
+        let mid = planar_break(pcurve, (to_pcurve(a), to_pcurve(b)))
+            .map(from_pcurve)
+            .filter(|&t| t > a && t < b)
+            .unwrap_or_else(|| f64::midpoint(a, b));
+        if !(mid > a && mid < b) {
+            short.floor = true;
+            i += 1;
+            continue;
+        }
+        if deflection.min_edge.is_some() {
+            let lift = |t| {
+                at(t).and_then(|p| {
+                    surface
+                        .point_at(p.x, p.y, tol)
+                        .ok()
+                        .map(|q| placement.apply(q))
+                })
+            };
+            if !matches!([a, mid, b].map(lift), [Some(start), Some(m), Some(end)] if deflection.permits_split(start,m,end))
+            {
+                short.floor = true;
+                i += 1;
+                continue;
+            }
+        }
+        if parameters.len() > ceiling {
+            short.ceiling = true;
+            return (parameters, short);
+        }
+        parameters.insert(i + 1, mid);
     }
-    (parameters, met)
+    (parameters, short)
 }
 
 /// An edge's sample `parameters` refined until, on every curved surface
@@ -1229,7 +1284,8 @@ fn refine_in_every_chart(
     parameters: Vec<f64>,
     deflection: Deflection,
     tol: Tolerances,
-) -> (Vec<f64>, bool) {
+) -> (Vec<f64>, crate::discretize::Stops) {
+    use crate::discretize::Stops;
     use ogeom_geom::Surface as _;
     let charts: Vec<(&ogeom_geom::PlanarCurve, &SurfaceGeometry, (f64, f64))> = data
         .representations
@@ -1259,7 +1315,7 @@ fn refine_in_every_chart(
         .collect();
     let mut parameters = parameters;
     let ceiling = deflection.max_segments.max(parameters.len());
-    let mut met = true;
+    let mut stops = Stops::default();
     loop {
         let before = parameters.len();
         for &(pcurve, surface, range) in &charts {
@@ -1293,13 +1349,14 @@ fn refine_in_every_chart(
                         };
                         if !matches!([a,mid,b].map(point), [Some(start),Some(m),Some(end)] if deflection.permits_split(start,m,end))
                         {
-                            met = false;
+                            stops.floor = true;
                             i += 1;
                             continue;
                         }
                     }
                     if parameters.len() > ceiling {
-                        return (parameters, false);
+                        stops.ceiling = true;
+                        return (parameters, stops);
                     }
                     parameters.insert(i + 1, mid);
                 } else {
@@ -1308,7 +1365,7 @@ fn refine_in_every_chart(
             }
         }
         if parameters.len() == before {
-            return (parameters, met);
+            return (parameters, stops);
         }
     }
 }
@@ -1396,7 +1453,7 @@ fn edge_sizing_chart_continues_after_a_blocked_span() {
         settings,
         tol,
     );
-    assert!(!met);
+    assert!(met.floor && !met.unbounded);
     // The first half-chord is shorter than 0.15. On the remaining arc
     // every span of angle >= 0.4 can still halve and exceeds the sag limit.
     assert_eq!(parameters[1], 0.2);

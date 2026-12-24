@@ -132,6 +132,23 @@ impl Occurrence {
             points = points.with_point(p);
             previous = Some(p);
         }
+        // The samples read the curve at seventeen points, and a spline can
+        // leave the chords and come back between two of them: its hull
+        // holds every span within the reach the box is widened by, so a
+        // lobe the samples step over is sampled too.
+        if !matches!(curve, Curve::Line(_)) {
+            let reach = sag.max(points.diagonal() * 1e-3);
+            #[allow(clippy::cast_precision_loss)]
+            let mut parameters: Vec<f64> = (0..=16)
+                .map(|i| range.0 + (range.1 - range.0) * f64::from(i) / 16.0)
+                .collect();
+            if ogeom_mesh::hold_curve_spans(&curve, &mut parameters, reach, 4096, tol) {
+                for t in parameters {
+                    points = points.with_point(curve.point_at(t, tol)?);
+                }
+                sag = reach;
+            }
+        }
         Ok(Self {
             key: EdgeKey::of(edge),
             curve: std::sync::Arc::new(curve),
@@ -2975,13 +2992,24 @@ pub(crate) fn chart_polyline(
             None => sag_count(&|t| pcurve.point_at(t, tol), lo, hi, count, within)?.0,
         };
     }
-    let mut out = Vec::with_capacity(count + 1);
-    for i in 0..=count {
-        #[allow(clippy::cast_precision_loss)]
-        let t = lo + (hi - lo) * i as f64 / count as f64;
-        out.push(pcurve.point_at(t, tol)?);
+    #[allow(clippy::cast_precision_loss)]
+    let mut parameters: Vec<f64> = (0..=count)
+        .map(|i| lo + (hi - lo) * i as f64 / count as f64)
+        .collect();
+    // The samples' chords keep to the pcurve at the samples (and, where
+    // `sagged`, within the strand sag at their middles); the pcurve's hull
+    // holds every step within sixteen strand sags between them, where a
+    // spline can leave its chord and come back, so a section meets the
+    // strand on the side it meets the trim. A step the hull does not hold
+    // is split where it stands; steps no hull can hold stay as sampled.
+    if !matches!(pcurve, PlanarCurve::Line(_)) {
+        let within = strand_sag(surface, tol) * 16.0;
+        ogeom_mesh::hold_chart_spans(pcurve, &mut parameters, [1.0, 1.0], within, 4096, tol);
     }
-    Ok(out)
+    parameters
+        .into_iter()
+        .map(|t| pcurve.point_at(t, tol))
+        .collect()
 }
 
 #[cfg(test)]

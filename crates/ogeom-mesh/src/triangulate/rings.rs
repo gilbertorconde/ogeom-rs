@@ -12,17 +12,86 @@ pub(super) struct Trimming {
     pub(super) anchors: Vec<Vec<Option<Point>>>,
     /// Whether every edge's polyline honoured the deflection.
     pub(super) met: bool,
+    /// What stopped the rings short of the deflection, where `met` is false.
+    pub(super) shortfall: Option<RingShortfall>,
     /// Each ring as its edges first walked it, chart and space together:
     /// what a face whose rings all collapse is drawn from.
     pub(super) walked: Vec<Vec<(Point2, Point)>>,
 }
 
-/// One walked ring: chart points, anchors, deflection honesty, the ambiguous
-/// whole-period folds taken, and the half-period ties left undecided.
+/// Why a ring drawn in the chart does not keep within the chord.
+///
+/// Where several stopped it, the one a raised segment ceiling cannot help
+/// is named: [`Unbounded`](Self::Unbounded) before [`Floor`](Self::Floor)
+/// before [`Ceiling`](Self::Ceiling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RingShortfall {
+    /// The segment ceiling stopped a refinement: a higher ceiling may draw
+    /// the ring within the chord.
+    Ceiling,
+    /// The length floor (`min_edge`), or the parameter's own precision,
+    /// stopped a split.
+    Floor,
+    /// A span of an edge's pcurve has no bound to hold it: the pcurve has
+    /// no hull there, or the surface no bound on its tangent lengths over
+    /// the hull's box. The span was split where readings at its points
+    /// stood off the chord, which a lobe between them can pass.
+    Unbounded,
+}
+
+/// The shortfalls met while drawing a ring, by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Shortfalls {
+    pub(super) ceiling: bool,
+    pub(super) floor: bool,
+    pub(super) unbounded: bool,
+}
+
+impl Shortfalls {
+    pub(super) const CEILING: Self = Self {
+        ceiling: true,
+        floor: false,
+        unbounded: false,
+    };
+
+    pub(super) fn met(self) -> bool {
+        !(self.ceiling || self.floor || self.unbounded)
+    }
+
+    pub(super) fn join(&mut self, other: Self) {
+        self.ceiling |= other.ceiling;
+        self.floor |= other.floor;
+        self.unbounded |= other.unbounded;
+    }
+
+    /// What stopped a polyline drawn by discretizing.
+    pub(super) fn stopped(&mut self, stops: crate::discretize::Stops) {
+        self.ceiling |= stops.ceiling;
+        self.floor |= stops.floor;
+    }
+
+    /// The shortfall named for the ring, as [`RingShortfall`] orders them.
+    pub(super) fn named(self) -> Option<RingShortfall> {
+        if self.unbounded {
+            Some(RingShortfall::Unbounded)
+        } else if self.floor {
+            Some(RingShortfall::Floor)
+        } else if self.ceiling {
+            Some(RingShortfall::Ceiling)
+        } else {
+            None
+        }
+    }
+}
+
+/// One walked ring: chart points, anchors, what stopped it short of the
+/// deflection, the ambiguous whole-period folds taken, and the half-period
+/// ties left undecided.
 pub(super) type WalkedRing = (
     Vec<Point2>,
     Vec<Option<Point>>,
-    bool,
+    Shortfalls,
     Vec<(usize, f64)>,
     Vec<usize>,
 );
@@ -71,6 +140,7 @@ pub(super) fn trimming_rings(
     let mut ring_ties: Vec<Vec<usize>> = Vec::new();
     let mut ring_wires: Vec<Shape> = Vec::new();
     let mut met = true;
+    let mut shortfalls = Shortfalls::default();
     let wires = model.ordered_children_of(face)?;
     let bounded = !wires.is_empty();
     let mut walked = Vec::new();
@@ -88,7 +158,8 @@ pub(super) fn trimming_rings(
             in_chart,
             tol,
         )?;
-        met &= ring_met;
+        met &= ring_met.met();
+        shortfalls.join(ring_met);
         if ring.len() >= 3 {
             let mut here = Vec::with_capacity(ring.len());
             for (uv, anchor) in ring.iter().zip(&anchors) {
@@ -488,9 +559,10 @@ pub(super) fn trimming_rings(
     {
         use ogeom_geom::Surface as _;
         let ((ua, ub), (va, vb)) = surface.domain();
+        let (wraps_u, wraps_v) = super::chart_periods(surface, tol);
         let slides = [
-            (!surface.is_periodic_u() && surface.is_closed_u(tol), ua, ub),
-            (!surface.is_periodic_v() && surface.is_closed_v(tol), va, vb),
+            (!surface.is_periodic_u() && wraps_u.is_some(), ua, ub),
+            (!surface.is_periodic_v() && wraps_v.is_some(), va, vb),
         ];
         for (across, (closed, lo, hi)) in [true, false].into_iter().zip(slides) {
             if !closed || hi <= lo {
@@ -589,10 +661,16 @@ pub(super) fn trimming_rings(
         ring_anchors.push(vec![None; ring.len()]);
         rings.push(ring);
     }
+    // A joining run or a domain ring stopped short is stopped by the
+    // segment ceiling.
+    if !met && shortfalls.met() {
+        shortfalls = Shortfalls::CEILING;
+    }
     Ok(Trimming {
         rings,
         anchors: ring_anchors,
         met,
+        shortfall: shortfalls.named(),
         walked,
     })
 }

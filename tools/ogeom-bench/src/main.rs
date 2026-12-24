@@ -164,6 +164,7 @@ fn benchmarks() -> Vec<Bench> {
         ("tessellate_part_stored", Box::new(tessellate_part_stored)),
         ("tessellate_open_sheet", Box::new(tessellate_open_sheet)),
         ("mass_part", Box::new(mass_part)),
+        ("classify_part", Box::new(classify_part)),
         ("check_part", Box::new(check_part)),
         ("fix_shape_part", Box::new(fix_shape_part)),
         ("sew_shell", Box::new(sew_shell)),
@@ -682,6 +683,35 @@ fn mass_part() -> Option<Stats> {
             ogeom::algo::volume_properties(document.model(), &solid, Deflection::default(), T)
                 .unwrap();
         std::hint::black_box(props.mass);
+    }))
+}
+
+/// Point classification on the small corpus part's faces: on each face,
+/// the centres of a coarse mesh's triangles (every fourth), each placed
+/// against that face's trim.
+fn classify_part() -> Option<Stats> {
+    let (document, solid) = corpus_part(PART)?;
+    let model = document.model();
+    let coarse = Deflection::with_chord(0.5).unwrap();
+    let mut probes: Vec<(Shape, Point)> = Vec::new();
+    for face in explore_unique(model, &solid, ShapeType::Face).ok()? {
+        let mesh = ogeom::mesh::triangulate_face(model, &face, coarse, T).ok()?;
+        for t in mesh.triangles.iter().step_by(4) {
+            let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+            let centre = Point::new(
+                (a.x + b.x + c.x) / 3.0,
+                (a.y + b.y + c.y) / 3.0,
+                (a.z + b.z + c.z) / 3.0,
+            );
+            probes.push((face.clone(), centre));
+        }
+    }
+    Some(time(|| {
+        for (face, at) in &probes {
+            let found =
+                ogeom::algo::classify_on_face(model, face, *at, Deflection::default(), T).ok();
+            std::hint::black_box(found);
+        }
     }))
 }
 

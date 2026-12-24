@@ -2177,14 +2177,41 @@ pub(crate) fn fold_line_inside(
 
 /// A face's boundary in its chart, each edge's image sampled, both sides of
 /// a seam: enough to tell which side of the seam a point is on.
+///
+/// Each span between samples is held by the pcurve's hull within a
+/// twentieth of the samples' box, so a lobe the even samples step over
+/// still has a sample in it: the carrier windows read the trim's reach
+/// from these.
 pub(crate) fn face_trim_lines(face: &GFace, tol: Tolerances) -> Vec<Vec<Point2>> {
     let sample = |pcurve: &PlanarCurve, range: (f64, f64)| -> Vec<Point2> {
-        (0..=16)
-            .filter_map(|k| {
-                pcurve
-                    .point_at(range.0 + (range.1 - range.0) * f64::from(k) / 16.0, tol)
-                    .ok()
-            })
+        let mut parameters: Vec<f64> = (0..=16)
+            .map(|k| range.0 + (range.1 - range.0) * f64::from(k) / 16.0)
+            .collect();
+        if !matches!(pcurve, PlanarCurve::Line(_)) {
+            let points: Vec<Point2> = parameters
+                .iter()
+                .filter_map(|&t| pcurve.point_at(t, tol).ok())
+                .collect();
+            let (low, high) = points.iter().fold(
+                (
+                    Point2::new(f64::INFINITY, f64::INFINITY),
+                    Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                ),
+                |(l, h), p| {
+                    (
+                        Point2::new(l.x.min(p.x), l.y.min(p.y)),
+                        Point2::new(h.x.max(p.x), h.y.max(p.y)),
+                    )
+                },
+            );
+            let reach = (high - low).magnitude() * 0.05;
+            if reach.is_finite() && reach > 0.0 {
+                ogeom_mesh::hold_chart_spans(pcurve, &mut parameters, [1.0, 1.0], reach, 1024, tol);
+            }
+        }
+        parameters
+            .into_iter()
+            .filter_map(|t| pcurve.point_at(t, tol).ok())
             .collect()
     };
     let mut out = Vec::new();

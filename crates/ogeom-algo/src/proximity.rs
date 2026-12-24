@@ -36,7 +36,7 @@ use ogeom_math::{Point, Point2, Transform, Vector};
 use ogeom_mesh::{Deflection, face_boundary, inside_boundary};
 use ogeom_topo::{EdgeRepr, Model, NodeData, Shape, ShapeType, explore_unique};
 
-use crate::classify::{fold_toward_rings, parametric_band};
+use crate::classify::{Periods, fold_toward_rings, parametric_band};
 use crate::measure::{project_on_curve, project_on_surface};
 use ogeom_intersect::ExtremaOptions;
 
@@ -80,6 +80,9 @@ pub(crate) struct Prepared {
     local: SurfaceGeometry,
     to_local: Transform,
     rings: Vec<Vec<Point2>>,
+    /// The periods `local`'s chart wraps by, which the rings may stand
+    /// over by.
+    periods: Periods,
     /// The face's placement, carrying `local` into world space.
     placement: Transform,
     /// The parameter rectangle `world` is restricted to, when it is.
@@ -1322,7 +1325,7 @@ pub(crate) fn trim_side(
     let local = face.to_local.apply(world_point);
     let projection = project_on_surface(&face.local, local, 32, tol)?;
     let (u, v) = projection.parameters;
-    let at = fold_toward_rings(&face.local, rings, Point2::new(u, v));
+    let at = fold_toward_rings(face.periods, rings, Point2::new(u, v));
     let band = parametric_band(&face.local, (at.x, at.y), tol.confusion() + chord, tol);
     if band.meets_rings(rings, at) {
         return Ok(Trim::Band);
@@ -1407,7 +1410,8 @@ fn elements(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<El
         // face only uses what its rings enclose, so the surface handed over
         // is trimmed to their parameter bound, with a margin for the rings'
         // own polylining, before being carried into world space.
-        let span = ring_span(surface, &rings, tol);
+        let periods = Periods::of(surface, tol);
+        let span = ring_span(surface, &rings, periods, tol);
         let restricted = match span {
             Some((u, v)) => ogeom_geom::TrimmedSurface::new(surface.clone(), u, v, tol)?.into(),
             None => surface.clone(),
@@ -1419,6 +1423,7 @@ fn elements(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<El
                 local: surface.clone(),
                 to_local: placement.inverse()?,
                 rings,
+                periods,
                 placement,
                 span,
                 seeds: std::sync::OnceLock::new(),
@@ -1440,6 +1445,7 @@ fn elements(model: &Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Vec<El
 fn ring_span(
     surface: &SurfaceGeometry,
     rings: &[Vec<Point2>],
+    periods: Periods,
     tol: Tolerances,
 ) -> Option<((f64, f64), (f64, f64))> {
     use ogeom_geom::Surface as _;
@@ -1458,17 +1464,24 @@ fn ring_span(
     let margin_u = (u.1 - u.0).mul_add(0.05, tol.parametric());
     let margin_v = (v.1 - v.0).mul_add(0.05, tol.parametric());
     // A periodic domain names one turn, not a limit on the face's chart.
-    // Its rings may straddle that turn or stand whole periods away.
-    let window = |range: (f64, f64), margin: f64, domain: (f64, f64), periodic| {
+    // Its rings may straddle that turn or stand whole periods away. A
+    // patch that closes without repeating takes no range past its domain,
+    // so where its rings run past the join the face may use any of it.
+    let (wraps_u, wraps_v) = periods.wraps();
+    let window = |range: (f64, f64), margin: f64, domain: (f64, f64), periodic, wraps| {
         let (lo, hi) = (range.0 - margin, range.1 + margin);
         if periodic {
             (lo, hi)
+        } else if wraps
+            && (range.0 < domain.0 - tol.parametric() || range.1 > domain.1 + tol.parametric())
+        {
+            domain
         } else {
             (lo.max(domain.0), hi.min(domain.1))
         }
     };
-    let (lo_u, hi_u) = window(u, margin_u, (ua, ub), surface.is_periodic_u());
-    let (lo_v, hi_v) = window(v, margin_v, (va, vb), surface.is_periodic_v());
+    let (lo_u, hi_u) = window(u, margin_u, (ua, ub), surface.is_periodic_u(), wraps_u);
+    let (lo_v, hi_v) = window(v, margin_v, (va, vb), surface.is_periodic_v(), wraps_v);
     (lo_u < hi_u && lo_v < hi_v).then_some(((lo_u, hi_u), (lo_v, hi_v)))
 }
 

@@ -58,6 +58,20 @@ INTERNAL: set[str] = {
     # The booleans' read of a solid boxes each edge once for its faces.
     "ogeom_algo::FaceBoundsEdges",
     "ogeom_algo::face_bounds_sharing",
+    # The booleans hold the trims and edges they read by the hulls the
+    # mesh draws them with.
+    "ogeom_mesh::hold_chart_spans",
+    "ogeom_mesh::hold_curve_spans",
+    "ogeom_mesh::curve_hull",
+    # Classification retries a ring under a raised ceiling only where the
+    # ceiling stopped it.
+    "ogeom_mesh::RingShortfall",
+    "ogeom_mesh::face_boundary_in_chart_held",
+    "ogeom_mesh::open_chart_ring_held",
+    "ogeom_mesh::shortfall_reason",
+    # The trim readers carry a chart point by the periods the ring walk
+    # wraps by.
+    "ogeom_mesh::chart_periods",
 }
 
 LEXEME = re.compile(

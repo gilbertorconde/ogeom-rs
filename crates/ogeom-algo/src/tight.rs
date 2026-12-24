@@ -30,6 +30,15 @@ fn ruled(surface: &ogeom_geom::SurfaceGeometry) -> bool {
 /// its six sides where the shape actually reaches, on an edge, at a vertex
 /// or inside a face.
 ///
+/// Along an edge whose curve has span hulls ([`ogeom_mesh::curve_hull`]) a
+/// side stands no more than the confusion distance short of the edge and
+/// no farther out than the farthest point found on it, unless a piece
+/// 2^-24 of one of the edge's 64 equal parameter spans long still has its
+/// hull past that point: the side then stands at that hull's reach, out
+/// by at most how far the hull stands off its curve. Along any other
+/// curve, and inside a face, each side is where a search from the nearest
+/// samples ends.
+///
 /// Each face's box is the one the model keeps for it ([`face_bounds`]),
 /// found the first time it is asked for, where `tol` is the model's own and
 /// the face's placement keeps the axes; otherwise it is found again here.
@@ -353,6 +362,111 @@ fn edge_extremes(
                 )?;
                 points.push(at(found.value)?);
             }
+        }
+    }
+    held_extremes(geometry, &samples, placement, &at, tol, points)
+}
+
+/// How many times a sample span whose hull reaches past a side is halved
+/// before the piece is searched along that side.
+const SEARCH_AFTER: u32 = 6;
+
+/// How many times a sample span is halved at most: a piece whose hull
+/// still reaches past a side then takes the side out to that reach.
+const HELD_HALVINGS: u32 = 24;
+
+/// The six sides `points` reach, raised to the curve's: each span between
+/// two `samples` whose hull ([`ogeom_mesh::curve_hull`]) reaches past a side
+/// by more than the confusion distance is halved, the curve read at each
+/// halving's middle, and searched along that side after [`SEARCH_AFTER`]
+/// halvings; a piece passed over is one whose hull reaches no farther.
+///
+/// So every side stands at least where the curve reaches less the
+/// confusion distance, and no farther than the farthest point of the curve
+/// found, except where a piece [`HELD_HALVINGS`] halvings down still has
+/// its hull past that by more than the confusion distance: there the side
+/// stands at the hull's reach, out from the curve by at most how far that
+/// piece's hull reaches past it. A curve with no hull over a span keeps
+/// what the samples found there.
+fn held_extremes(
+    geometry: &ogeom_geom::Curve,
+    samples: &[(f64, Point)],
+    placement: Transform,
+    at: &dyn Fn(f64) -> OgeomResult<Point>,
+    tol: Tolerances,
+    points: &mut Vec<Point>,
+) -> OgeomResult<()> {
+    let sides: [(Vector, f64); 6] =
+        core::array::from_fn(|k| (AXES[k / 2], if k % 2 == 0 { 1.0 } else { -1.0 }));
+    let score = |p: Point, (axis, sense): (Vector, f64)| p.to_vector().dot(axis) * sense;
+    let mut best: [f64; 6] = core::array::from_fn(|k| {
+        points
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &p| m.max(score(p, sides[k])))
+    });
+    let slack = tol.confusion();
+    let mut pending: Vec<(f64, f64, u32)> = samples
+        .windows(2)
+        .map(|pair| (pair[0].0, pair[1].0, 0))
+        .collect();
+    while let Some((lo, hi, depth)) = pending.pop() {
+        let Some(hull) = ogeom_mesh::curve_hull(geometry, (lo, hi), tol) else {
+            continue;
+        };
+        let hull: Vec<Point> = hull.into_iter().map(|p| placement.apply(p)).collect();
+        let reach: [f64; 6] = core::array::from_fn(|k| {
+            hull.iter()
+                .fold(f64::NEG_INFINITY, |m, &p| m.max(score(p, sides[k])))
+        });
+        if reach.iter().any(|r| !r.is_finite()) {
+            continue;
+        }
+        let past = |best: &[f64; 6]| -> Vec<usize> {
+            (0..6).filter(|&k| reach[k] > best[k] + slack).collect()
+        };
+        if past(&best).is_empty() {
+            continue;
+        }
+        if depth == SEARCH_AFTER {
+            for k in past(&best) {
+                let side = sides[k];
+                let found = solve::minimize(
+                    |t| at(t).map_or(f64::INFINITY, |p| -score(p, side)),
+                    lo,
+                    hi,
+                    solve::Criteria::default(),
+                )?;
+                let point = at(found.value)?;
+                points.push(point);
+                for (b, s) in best.iter_mut().zip(sides) {
+                    *b = b.max(score(point, s));
+                }
+            }
+        }
+        let still = past(&best);
+        if still.is_empty() {
+            continue;
+        }
+        let mid = f64::midpoint(lo, hi);
+        let middle = at(mid)?;
+        if still.iter().any(|&k| score(middle, sides[k]) > best[k]) {
+            points.push(middle);
+            for (b, s) in best.iter_mut().zip(sides) {
+                *b = b.max(score(middle, s));
+            }
+        }
+        if depth < HELD_HALVINGS && mid > lo && mid < hi {
+            pending.push((lo, mid, depth + 1));
+            pending.push((mid, hi, depth + 1));
+            continue;
+        }
+        for k in past(&best) {
+            // The side out to the hull's reach, the middle's other
+            // coordinates kept.
+            let (axis, sense) = sides[k];
+            let shift = (reach[k] - score(middle, sides[k])) * sense;
+            points.push(middle + axis * shift);
+            best[k] = reach[k];
         }
     }
     Ok(())
