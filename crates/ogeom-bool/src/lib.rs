@@ -75,7 +75,7 @@ pub mod work;
 
 pub use along_edges::note_meeting_along_edge;
 
-pub use defeature::remove_faces;
+pub use defeature::{remove_blends, remove_faces};
 pub use fill::sharing_sections;
 pub use fuse_all::fuse_all;
 pub use ogeom_algo::POLE_TOUCHING;

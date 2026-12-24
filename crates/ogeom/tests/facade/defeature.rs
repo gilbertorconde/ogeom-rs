@@ -1713,3 +1713,799 @@ fn slots_beside_a_kept_notch_at_a_held_stretchs_middle_are_refused_by_name() {
         "{err}"
     );
 }
+
+fn sharp_solid(model: &Model, solid: &Shape, count: usize, expected: f64) {
+    let diagnosis = ogeom::algo::check(model, solid, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let shells = explore_unique(model, solid, ShapeType::Shell).unwrap();
+    assert_eq!(shells.len(), 1);
+    assert!(ogeom::algo::is_shell_closed(model, &shells[0]).unwrap());
+    assert_eq!(walks::edges_walked_one_way(model, solid), 0);
+    let faces = explore_unique(model, solid, ShapeType::Face).unwrap();
+    assert_eq!(faces.len(), count);
+    for (i, face) in faces.iter().enumerate() {
+        for other in &faces[..i] {
+            for sense in [other.clone(), other.reversed()] {
+                assert!(!ogeom::algo::same_domain(model, face, &sense, T).unwrap());
+            }
+        }
+    }
+    // Closed-form planar and circular integration, allowing only accumulated
+    // floating-point roundoff in chart changes and the boundary sums.
+    let mass = volume(model, solid);
+    assert!(
+        (mass - expected).abs() <= 1e-12 * expected,
+        "{mass} vs {expected}"
+    );
+}
+
+fn sharp_vertices(model: &Model, solid: &Shape, expected: &[Point]) {
+    let vertices = explore_unique(model, solid, ShapeType::Vertex).unwrap();
+    assert_eq!(vertices.len(), expected.len());
+    for p in expected {
+        // A corner must coincide at the model's own vertex resolution.
+        assert!(
+            vertices.iter().any(|v| {
+                let q = model.node(v).unwrap().data().as_vertex().unwrap().point;
+                v.transform(model.datums())
+                    .unwrap()
+                    .apply(q)
+                    .is_equal(*p, T)
+            }),
+            "missing {p:?}"
+        );
+    }
+}
+
+#[test]
+fn exact_removal_recovers_box_vertices_at_end_faces_and_corner_balls() {
+    // The 0.6-long rails are shorter than the end arcs or bevel ends:
+    // edge length cannot distinguish a side plane from an end plane.
+    for (length, bevel, all) in [(0.6, false, false), (0.6, true, false), (17.0, false, true)] {
+        let mut m = Model::new();
+        let block = ogeom::algo::make_box(&mut m, Frame::WORLD, (length, 9.0, 6.0), T)
+            .unwrap()
+            .shape;
+        let edges = if all {
+            explore_unique(&m, &block, ShapeType::Edge).unwrap()
+        } else {
+            vec![edge_near(&m, &block, Point::new(length / 2.0, 0.0, 6.0))]
+        };
+        let request = ogeom::fillet::BlendRequest::new();
+        let request = if bevel {
+            request.chamfer(edges, 1.0)
+        } else {
+            request.round(edges, 1.0)
+        };
+        let part = request.build(&mut m, &block, T).unwrap().shape;
+        let found = if bevel {
+            ogeom::heal::find_chamfers(&m, &part, 1.5, T)
+        } else {
+            ogeom::heal::find_rounds(&m, &part, 1.0, T)
+        }
+        .unwrap();
+        let faces: Vec<_> = found.into_iter().flat_map(|f| f.faces).collect();
+        let back = ogeom::boolean::remove_blends(&mut m, &part, &faces, T).unwrap();
+        assert!(faces.iter().all(|f| back.history.is_deleted(f)));
+        sharp_solid(&m, &back.shape, 6, length * 9.0 * 6.0);
+        let mut corners = Vec::new();
+        for x in [0.0, length] {
+            for y in [0.0, 9.0] {
+                for z in [0.0, 6.0] {
+                    corners.push(Point::new(x, y, z));
+                }
+            }
+        }
+        sharp_vertices(&m, &back.shape, &corners);
+    }
+}
+
+#[test]
+fn exact_removal_recovers_cylinder_rims_and_one_seam() {
+    use core::f64::consts::PI;
+    for (bevel, both, radius) in [
+        (true, true, 1.0),
+        (false, true, 1.0),
+        (false, false, 1.0),
+        (false, true, 2.0),
+    ] {
+        let mut m = Model::new();
+        let drum = ogeom::algo::make_cylinder(&mut m, Frame::WORLD, 5.0, 10.0, T)
+            .unwrap()
+            .shape;
+        let mut rims = vec![edge_near(&m, &drum, Point::new(-5.0, 0.0, 10.0))];
+        if both {
+            rims.push(edge_near(&m, &drum, Point::new(-5.0, 0.0, 0.0)));
+        }
+        let request = ogeom::fillet::BlendRequest::new();
+        let request = if bevel {
+            request.chamfer(rims, radius)
+        } else {
+            request.round(rims, radius)
+        };
+        let part = request.build(&mut m, &drum, T).unwrap().shape;
+        // Restating the same carriers tightens the wall's window to the
+        // rounded part, so each rim lies outside it by the blend's width.
+        let tight =
+            ogeom::algo::restate_geometry(&mut m, &part, &|_| Ok(None), &|_, _| Ok(None), T)
+                .unwrap()
+                .shape;
+        for solid in [&part, &tight] {
+            let bands = faces_where(&m, solid, |s| {
+                matches!(s, SurfaceGeometry::Cone(_) | SurfaceGeometry::Torus(_))
+            });
+            let back = ogeom::boolean::remove_blends(&mut m, solid, &bands, T).unwrap();
+            assert!(bands.iter().all(|f| back.history.is_deleted(f)));
+            sharp_solid(&m, &back.shape, 3, PI * 25.0 * 10.0);
+            sharp_vertices(
+                &m,
+                &back.shape,
+                &[Point::new(5.0, 0.0, 0.0), Point::new(5.0, 0.0, 10.0)],
+            );
+        }
+    }
+}
+
+// Turning the frame about x and reversing the angle cancel at every t.
+fn reversed_wall_rails(m: &mut Model, part: &Shape, height: f64) -> Shape {
+    use ogeom::geom::{CircleCurve, Curve, Reversible};
+    use ogeom::topo::EdgeRepr;
+    // Keep the pcurves and both trim parameters untouched. The only
+    // difference between the two inputs is the wall rails' space curves.
+    let mut change = ogeom::algo::Reshape::new();
+    for edge in edges_at_height(m, part, height) {
+        let mut data = m.node(&edge).unwrap().data().as_edge().unwrap().clone();
+        for repr in &mut data.representations {
+            let EdgeRepr::Curve3d { curve, .. } = repr else {
+                continue;
+            };
+            let Curve::Circle(c) = m.geometry().curve(*curve).unwrap() else {
+                continue;
+            };
+            let r = c.forward(T).unwrap().circle();
+            let f = r.frame();
+            let turned = Frame::from_axes(f.origin(), f.x(), -f.y(), -f.z(), T).unwrap();
+            let circle = Circle::new(turned, r.radius(), T).unwrap();
+            let reversed = Curve::Circle(CircleCurve::new(circle)).reversed();
+            *curve = m.geometry_mut().add_curve(reversed);
+            let bounds = m.children_of(&edge.oriented(Orientation::Forward)).unwrap();
+            let rail = m.add_edge(data, &bounds).unwrap();
+            change.replace(&edge, rail);
+            break;
+        }
+    }
+    assert_eq!(change.len(), 2);
+    change.apply(m, part).unwrap().shape
+}
+
+#[test]
+fn exact_chain_keeps_the_outer_semicircles_at_tangent_joins() {
+    let mut m = Model::new();
+    let prism = stadium(&mut m, 14.0, 4.0, 6.0);
+    let rim = edges_at_height(&m, &prism, 6.0);
+    let part = ogeom::fillet::BlendRequest::new()
+        .round(rim, 1.0)
+        .build(&mut m, &prism, T)
+        .unwrap()
+        .shape;
+    let reversed = reversed_wall_rails(&mut m, &part, 5.);
+    // Restating the same carriers tightens the wall windows to the rounded part.
+    let tight = ogeom::algo::restate_geometry(&mut m, &part, &|_| Ok(None), &|_, _| Ok(None), T)
+        .unwrap()
+        .shape;
+    for solid in [&part, &reversed, &tight] {
+        let bands: Vec<_> = ogeom::heal::find_rounds(&m, solid, 1.0, T)
+            .unwrap()
+            .into_iter()
+            .flat_map(|f| f.faces)
+            .collect();
+        let back = ogeom::boolean::remove_blends(&mut m, solid, &bands, T).unwrap();
+        assert!(bands.iter().all(|f| back.history.is_deleted(f)));
+        sharp_solid(
+            &m,
+            &back.shape,
+            6,
+            (14.0 * 8.0 + core::f64::consts::PI * 16.0) * 6.0,
+        );
+        let mut corners = Vec::new();
+        for x in [0., 14.] {
+            for y in [-4., 4.] {
+                for z in [0., 6.] {
+                    corners.push(Point::new(x, y, z));
+                }
+            }
+        }
+        sharp_vertices(&m, &back.shape, &corners);
+    }
+}
+
+fn rounded_box(m: &mut Model) -> Shape {
+    let block = ogeom::algo::make_box(m, Frame::WORLD, (12., 9., 6.), T)
+        .unwrap()
+        .shape;
+    let edge = edge_near(m, &block, Point::new(6., 0., 6.));
+    ogeom::fillet::BlendRequest::new()
+        .round([edge], 1.)
+        .build(m, &block, T)
+        .unwrap()
+        .shape
+}
+
+#[test]
+fn exact_removal_keeps_widened_images_and_contains_looser_edges() {
+    use ogeom::core::Tolerance;
+    let mut m = Model::new();
+    let part = rounded_box(&mut m);
+    let bands = faces_where(&m, &part, |s| matches!(s, SurfaceGeometry::Cylinder(_)));
+    // Separate floors for the operation, faces, edges and vertices expose a
+    // lost bound even if containment propagates a lower one to its children.
+    let loose = Tolerances::with_scale(0.1).unwrap();
+    for (kind, factor) in [
+        (ShapeType::Face, 2.),
+        (ShapeType::Edge, 3.),
+        (ShapeType::Vertex, 4.),
+    ] {
+        for s in explore_unique(&m, &part, kind).unwrap() {
+            m.widen(&s, Tolerance::new(factor * loose.confusion()).unwrap())
+                .unwrap();
+        }
+    }
+    let back = ogeom::boolean::remove_blends(&mut m, &part, &bands, loose).unwrap();
+    sharp_solid(&m, &back.shape, 6, 12. * 9. * 6.);
+    for kind in [ShapeType::Face, ShapeType::Edge, ShapeType::Vertex] {
+        for old in explore_unique(&m, &part, kind).unwrap() {
+            for new in back.history.trace(&old) {
+                let bound = |s| m.tolerance_of(s).unwrap().unwrap().get();
+                assert!(bound(new) >= bound(&old), "{kind:?} tolerance shrank");
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_removal_reads_vertex_only_placements_in_world_space() {
+    use ogeom::math::Transform;
+    let mut m = Model::new();
+    let part = rounded_box(&mut m);
+    let mut reshape = ogeom::algo::Reshape::new();
+    let shift = Vector::new(20., 30., 40.);
+    for v in explore_unique(&m, &part, ShapeType::Vertex).unwrap() {
+        let p = m.node(&v).unwrap().data().as_vertex().unwrap().point;
+        let local = m.add_point(p - shift);
+        reshape.replace(&v, m.placed(&local, Transform::translation(shift)));
+    }
+    let placed = reshape.apply(&mut m, &part).unwrap().shape;
+    let reflected = ogeom::algo::transformed(
+        &mut m,
+        &part,
+        Transform::translation(shift) * Transform::plane_mirror(Point::ORIGIN, Direction::X),
+    )
+    .unwrap()
+    .shape;
+    for solid in [&placed, &reflected] {
+        let bands = faces_where(&m, solid, |s| matches!(s, SurfaceGeometry::Cylinder(_)));
+        let back = ogeom::boolean::remove_blends(&mut m, solid, &bands, T).unwrap();
+        assert!(bands.iter().all(|f| back.history.is_deleted(f)));
+        sharp_solid(&m, &back.shape, 6, 12. * 9. * 6.);
+    }
+}
+
+#[test]
+fn exact_removal_ends_a_bevel_on_slanted_planes() {
+    use ogeom::geom::PlaneSurface;
+    use ogeom::math::Plane;
+    let mut m = Model::new();
+    // The caps are z = x tan(30 degrees) and its translate by 8.
+    let slope = 1. / 3_f64.sqrt();
+    let p = |x, y| Point::new(x, y, x * slope);
+    let points = [p(0., 0.), p(9., 0.), p(10., 1.), p(10., 6.), p(0., 6.)];
+    let wire = ogeom::algo::make_polygon(&mut m, &points, true, T)
+        .unwrap()
+        .shape;
+    let edges = m.ordered_children_of(&wire).unwrap();
+    let normal = Direction::new(Vector::new(-slope, 0., 1.), T).unwrap();
+    let base = PlaneSurface::new(Plane::through(Point::ORIGIN, normal));
+    let face = ogeom::algo::make_face_with_pcurves(&mut m, base.into(), &[edges], T)
+        .unwrap()
+        .shape;
+    let part = ogeom::algo::make_prism(&mut m, &face, Vector::new(0., 0., 8.), T)
+        .unwrap()
+        .shape;
+    let bevel = faces_where(&m, &part, |s| {
+        matches!(s, SurfaceGeometry::Plane(q)
+        if q.plane().contains(Point::new(9.5, 0.5, 9.), T))
+    });
+    let back = ogeom::boolean::remove_blends(&mut m, &part, &bevel, T).unwrap();
+    // Every vertical fibre over the 10 by 6 rectangle has length 8.
+    sharp_solid(&m, &back.shape, 6, 10. * 6. * 8.);
+    let mut corners = Vec::new();
+    for x in [0., 10.] {
+        for y in [0., 6.] {
+            corners.extend([p(x, y), p(x, y) + Vector::new(0., 0., 8.)]);
+        }
+    }
+    sharp_vertices(&m, &back.shape, &corners);
+}
+
+#[test]
+fn exact_removal_refuses_absent_and_double_intersections() {
+    let mut m = Model::new();
+    let drum = ogeom::algo::make_cylinder(&mut m, Frame::WORLD, 3.0, 10.0, T)
+        .unwrap()
+        .shape;
+    let wall = faces_where(&m, &drum, |s| matches!(s, SurfaceGeometry::Cylinder(_)));
+    let err = ogeom::boolean::remove_blends(&mut m, &drum, &wall, T).unwrap_err();
+    assert!(err.to_string().contains("do not meet"), "{err}");
+
+    // The flat of a half drum cuts the cylinder in two generators. Even
+    // though one is much closer to this bevel, the supports alone give two.
+    let frame = Frame::new(Point::new(-4.0, -4.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+    let tool = ogeom::algo::make_box(&mut m, frame, (4.0, 8.0, 12.0), T)
+        .unwrap()
+        .shape;
+    let half = ogeom::boolean::cut(&mut m, &drum, &tool, T).unwrap().shape;
+    let edge = edge_near(&m, &half, Point::new(0.0, 3.0, 5.0));
+    let part = ogeom::fillet::BlendRequest::new()
+        .chamfer([edge.clone()], 0.5)
+        .build(&mut m, &half, T)
+        .unwrap();
+    let band = part.history.generated(&edge);
+    let err = ogeom::boolean::remove_blends(&mut m, &part.shape, band, T).unwrap_err();
+    assert!(
+        err.to_string().contains("more than one candidate edge"),
+        "{err}"
+    );
+}
+
+#[test]
+fn exact_removal_refuses_a_corner_occupied_by_another_wall() {
+    use ogeom::geom::PlaneSurface;
+    use ogeom::math::Plane;
+    let mut m = Model::new();
+    // The bevel joins (8, 0) to (10, 2). The hooked return reaches
+    // (9.5, 0.5), strictly inside the triangle the sharp corner would add.
+    let profile = [
+        (0., 0.),
+        (8., 0.),
+        (10., 2.),
+        (10., 6.),
+        (-1., 6.),
+        (-1., -2.),
+        (11., -2.),
+        (11., 0.5),
+        (9.5, 0.5),
+        (9.5, -1.),
+        (0., -1.),
+    ];
+    let points: Vec<_> = profile
+        .into_iter()
+        .map(|(x, y)| Point::new(x, y, 0.))
+        .collect();
+    let wire = ogeom::algo::make_polygon(&mut m, &points, true, T)
+        .unwrap()
+        .shape;
+    let edges = m.ordered_children_of(&wire).unwrap();
+    let face = ogeom::algo::make_face_with_pcurves(
+        &mut m,
+        PlaneSurface::new(Plane::XY).into(),
+        &[edges],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let part = ogeom::algo::make_prism(&mut m, &face, Vector::new(0., 0., 8.), T)
+        .unwrap()
+        .shape;
+    let bevel = faces_where(
+        &m,
+        &part,
+        |s| matches!(s, SurfaceGeometry::Plane(p) if p.plane().contains(Point::new(9., 1., 4.), T)),
+    );
+    let err = ogeom::boolean::remove_blends(&mut m, &part, &bevel, T).unwrap_err();
+    assert!(err.to_string().contains("another face"), "{err}");
+}
+
+const TOO_NEAR: &str = "too near tangent";
+
+/// Corners of the prism over a closed profile `outline` from z = 0 to 5.
+fn prism_corners(outline: &[Point]) -> Vec<Point> {
+    let up = Vector::new(0., 0., 5.);
+    outline.iter().flat_map(|&p| [p, p + up]).collect()
+}
+
+/// The prism over `outline` from z = 0 to 5, and the side its edge from
+/// point `i` to point `i + 1` swept out.
+fn prism_over(m: &mut Model, outline: &[Point], i: usize) -> (Shape, Shape) {
+    use ogeom::geom::PlaneSurface;
+    use ogeom::math::Plane;
+    let wire = ogeom::algo::make_polygon(m, outline, true, T)
+        .unwrap()
+        .shape;
+    let edges = m.ordered_children_of(&wire).unwrap();
+    let face =
+        ogeom::algo::make_face_with_pcurves(m, PlaneSurface::new(Plane::XY).into(), &[edges], T)
+            .unwrap()
+            .shape;
+    let prism = ogeom::algo::make_prism(m, &face, Vector::new(0., 0., 5.), T)
+        .unwrap()
+        .shape;
+    let side = swept_side(m, &prism, outline[i], outline[(i + 1) % outline.len()]);
+    (prism, side)
+}
+
+/// The planar face of `prism`, extruded along z, that the profile edge from
+/// `a` to `b` swept out: its normal is nearest square to the edge and to z,
+/// closer than its neighbours' however small the turn between them.
+fn swept_side(m: &Model, prism: &Shape, a: Point, b: Point) -> Shape {
+    let normal = Direction::from_cross(b - a, Vector::new(0., 0., 1.), T).unwrap();
+    let mut best: Option<(f64, Shape)> = None;
+    for side in explore_unique(m, prism, ShapeType::Face).unwrap() {
+        let id = m.node(&side).unwrap().data().as_face().unwrap().surface;
+        let Some(SurfaceGeometry::Plane(q)) = m.geometry().surface(id) else {
+            continue;
+        };
+        let turn = q.plane().normal().angle(normal);
+        let turn = turn.min(core::f64::consts::PI - turn);
+        if best.as_ref().is_none_or(|(held, _)| turn < *held) {
+            best = Some((turn, side));
+        }
+    }
+    best.unwrap().1
+}
+
+/// Removing a bevel between two sides that turn by `kink` either brings
+/// back every corner of the sharp prism within the confusion distance or
+/// is refused because the sides meet too near tangent: `Ok(true)` and
+/// `Ok(false)`, and anything else an error naming the case. The profile runs
+/// (0, 0), (len, 0), the kinked side out to len (1 + cos), len sin and up
+/// to len, turned by `turn` about the origin and moved out to (off, off).
+/// The bevel joins the points 1 along either side of the corner (len, 0).
+fn kinked_bevel_removal(off: f64, len: f64, kink: f64, turn: f64) -> Result<bool, String> {
+    let (c, s) = (kink.cos(), kink.sin());
+    let place = |x: f64, y: f64| {
+        let (ct, st) = (turn.cos(), turn.sin());
+        Point::new(off + ct * x - st * y, off + st * x + ct * y, 0.)
+    };
+    let far = (len + len * c, len * s);
+    let sharp = [
+        place(0., 0.),
+        place(len, 0.),
+        place(far.0, far.1),
+        place(far.0, len),
+        place(0., len),
+    ];
+    let bevelled = [
+        place(0., 0.),
+        place(len - 1., 0.),
+        place(len + c, s),
+        place(far.0, far.1),
+        place(far.0, len),
+        place(0., len),
+    ];
+    let mut m = Model::new();
+    let (part, bevel) = prism_over(&mut m, &bevelled, 1);
+    let label = format!("off {off:e}, length {len}, kink {kink:e}, turn {turn}");
+    let back = match ogeom::boolean::remove_blends(&mut m, &part, core::slice::from_ref(&bevel), T)
+    {
+        Ok(back) => back,
+        Err(err) if err.to_string().contains(TOO_NEAR) => return Ok(false),
+        Err(err) => return Err(format!("{label}: {err}")),
+    };
+    assert!(back.history.is_deleted(&bevel), "{label}");
+    let diagnosis = ogeom::algo::check(&m, &back.shape, T).unwrap();
+    if !diagnosis.is_valid() {
+        return Err(format!("{label}: {diagnosis}"));
+    }
+    let vertices = explore_unique(&m, &back.shape, ShapeType::Vertex).unwrap();
+    let faces = explore_unique(&m, &back.shape, ShapeType::Face).unwrap();
+    if vertices.len() != 10 || faces.len() != 7 {
+        return Err(format!(
+            "{label}: {} vertices, {} faces",
+            vertices.len(),
+            faces.len()
+        ));
+    }
+    for p in prism_corners(&sharp) {
+        let off = vertices
+            .iter()
+            .map(|v| {
+                let q = m.node(v).unwrap().data().as_vertex().unwrap().point;
+                v.transform(m.datums()).unwrap().apply(q).distance(p)
+            })
+            .fold(f64::INFINITY, f64::min);
+        if off > T.confusion() {
+            return Err(format!(
+                "{label}: the corner at {p:?} came back {off:.1e} off"
+            ));
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn a_bevel_between_nearly_tangent_sides_comes_back_exact_or_is_refused() {
+    let table = [
+        (0., 10., 1e-3, 0.),
+        (0., 10., 1e-5, 0.),
+        (0., 100., 1e-6, 0.7),
+        (0., 1000., 1e-9, 0.3),
+        (1e3, 1000., 1e-8, 1.1),
+        (1e4, 100., 1e-6, 0.7),
+        (1e4, 100., 1e-5, 0.7),
+        (1e4, 1000., 1e-8, 0.3),
+        (1e5, 100., 1e-8, 0.7),
+        (1e5, 100., 1e-7, 0.7),
+        (1e5, 100., 1e-6, 0.7),
+        (1e5, 100., 1e-5, 0.7),
+        (1e5, 100., 1e-4, 0.7),
+        (1e5, 100., 1e-3, 0.7),
+        (1e5, 1000., 1e-9, 0.3),
+        (1e6, 100., 1e-4, 0.7),
+        (1e6, 100., 1e-3, 0.7),
+    ];
+    let mut kept = Vec::new();
+    let mut wrong = Vec::new();
+    for (off, len, kink, turn) in table {
+        match kinked_bevel_removal(off, len, kink, turn) {
+            Ok(true) => kept.push((off, kink)),
+            Ok(false) => {}
+            Err(failure) => wrong.push(failure),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Sides a thousandth of a radian apart still give their corner within
+    // the confusion distance at the origin and a hundred metres out.
+    for well in [(0., 1e-3), (0., 1e-5), (1e5, 1e-3)] {
+        assert!(kept.contains(&well), "{well:?} refused; kept {kept:?}");
+    }
+}
+
+/// Whether the ends of `edge` stand at different heights.
+fn edge_rises(m: &Model, edge: &Shape) -> bool {
+    let heights: Vec<f64> = m
+        .children_of(edge)
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let p = m.node(v).unwrap().data().as_vertex().unwrap().point;
+            v.transform(m.datums()).unwrap().apply(p).z
+        })
+        .collect();
+    heights.iter().any(|z| (z - heights[0]).abs() > 1.)
+}
+
+#[test]
+fn builder_rounds_and_chamfers_remove_exactly_far_from_the_origin() {
+    for off in [0., 1e5, 1e6] {
+        for bevel in [false, true] {
+            let mut m = Model::new();
+            let at = Point::new(off, off, off);
+            let frame = Frame::new(at, Direction::Z, Direction::X, T).unwrap();
+            let block = ogeom::algo::make_box(&mut m, frame, (17., 9., 6.), T)
+                .unwrap()
+                .shape;
+            // Rounds on every edge, with balls at the corners; chamfers on
+            // the four upright edges, which share no corner.
+            let edges: Vec<_> = explore_unique(&m, &block, ShapeType::Edge)
+                .unwrap()
+                .into_iter()
+                .filter(|e| !bevel || edge_rises(&m, e))
+                .collect();
+            let request = ogeom::fillet::BlendRequest::new();
+            let request = if bevel {
+                request.chamfer(edges.clone(), 1.)
+            } else {
+                request.round(edges.clone(), 1.)
+            };
+            let built = request.build(&mut m, &block, T).unwrap();
+            let part = built.shape;
+            let faces: Vec<_> = if bevel {
+                assert_eq!(edges.len(), 4);
+                edges
+                    .iter()
+                    .flat_map(|e| built.history.generated(e).to_vec())
+                    .collect()
+            } else {
+                ogeom::heal::find_rounds(&m, &part, 1., T)
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|f| f.faces)
+                    .collect()
+            };
+            let back = ogeom::boolean::remove_blends(&mut m, &part, &faces, T)
+                .unwrap_or_else(|e| panic!("off {off:e}, bevel {bevel}: {e}"));
+            let diagnosis = ogeom::algo::check(&m, &back.shape, T).unwrap();
+            assert!(diagnosis.is_valid(), "{diagnosis}");
+            let mut corners = Vec::new();
+            for x in [0., 17.] {
+                for y in [0., 9.] {
+                    for z in [0., 6.] {
+                        corners.push(at + Vector::new(x, y, z));
+                    }
+                }
+            }
+            sharp_vertices(&m, &back.shape, &corners);
+        }
+    }
+}
+
+/// A bevel's end faces z = x tan(a) + c turn towards the vertical crease as
+/// a grows: each corner comes back within the confusion distance or the
+/// removal is refused because the end face meets the edge too near tangent.
+#[test]
+fn a_bevel_ending_on_steep_end_faces_comes_back_exact_or_is_refused() {
+    use ogeom::geom::PlaneSurface;
+    use ogeom::math::Plane;
+    let mut kept = Vec::new();
+    for off in [0., 1e5] {
+        for steep in [1. / 3_f64.sqrt(), 1e2, 1e4, 1e6] {
+            let mut m = Model::new();
+            let p = |x: f64, y: f64| Point::new(off + x, off + y, x * steep);
+            let points = [p(0., 0.), p(9., 0.), p(10., 1.), p(10., 6.), p(0., 6.)];
+            let wire = ogeom::algo::make_polygon(&mut m, &points, true, T)
+                .unwrap()
+                .shape;
+            let edges = m.ordered_children_of(&wire).unwrap();
+            let normal = Direction::new(Vector::new(-steep, 0., 1.), T).unwrap();
+            let base = PlaneSurface::new(Plane::through(points[0], normal));
+            let face = ogeom::algo::make_face_with_pcurves(&mut m, base.into(), &[edges], T)
+                .unwrap()
+                .shape;
+            let prism = ogeom::algo::make_prism(&mut m, &face, Vector::new(0., 0., 8.), T).unwrap();
+            let bevel = [swept_side(&m, &prism.shape, points[1], points[2])];
+            let label = format!("off {off:e}, steep {steep:e}");
+            match ogeom::boolean::remove_blends(&mut m, &prism.shape, &bevel, T) {
+                Ok(back) => {
+                    let diagnosis = ogeom::algo::check(&m, &back.shape, T).unwrap();
+                    assert!(diagnosis.is_valid(), "{label}: {diagnosis}");
+                    let mut corners = Vec::new();
+                    for x in [0., 10.] {
+                        for y in [0., 6.] {
+                            corners.extend([p(x, y), p(x, y) + Vector::new(0., 0., 8.)]);
+                        }
+                    }
+                    sharp_vertices(&m, &back.shape, &corners);
+                    kept.push((off, steep));
+                }
+                Err(err) => assert!(err.to_string().contains(TOO_NEAR), "{label}: {err}"),
+            }
+        }
+    }
+    assert!(kept.contains(&(1e5, 1. / 3_f64.sqrt())), "{kept:?}");
+}
+
+/// Blends between a plane and a cylinder, cone or torus that meet nearly
+/// tangent: the sides' common curve is not a crease this removal recovers,
+/// and each is refused by name rather than rebuilt off the true edge.
+#[test]
+fn blends_between_a_plane_and_a_nearly_tangent_curved_side_are_refused() {
+    let named = |label: &str, err: ogeom::core::OgeomError| {
+        let text = err.to_string();
+        eprintln!("{label}: {text}");
+        assert!(
+            [
+                "more than one candidate edge",
+                "two planes or a cylinder",
+                "two distinct rails",
+                TOO_NEAR,
+                "parallel"
+            ]
+            .iter()
+            .any(|n| text.contains(n)),
+            "{label}: {text}"
+        );
+    };
+    // A drum cut by the plane x = 10 cos(d) keeps a flat that meets the
+    // wall at the angle d along two lines.
+    for d in [1e-2, 1e-3] {
+        let mut m = Model::new();
+        let drum = ogeom::algo::make_cylinder(&mut m, Frame::WORLD, 10., 6., T)
+            .unwrap()
+            .shape;
+        let at = Point::new(10. * f64::cos(d), -20., -1.);
+        let tool = ogeom::algo::make_box(
+            &mut m,
+            Frame::new(at, Direction::Z, Direction::X, T).unwrap(),
+            (20., 40., 8.),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let flat = ogeom::boolean::cut(&mut m, &drum, &tool, T).unwrap().shape;
+        let edge = edge_near(&m, &flat, Point::new(10. * d.cos(), 10. * d.sin(), 3.));
+        for bevel in [false, true] {
+            let request = ogeom::fillet::BlendRequest::new();
+            let width = 10. * d.sin() / 4.;
+            let request = if bevel {
+                request.chamfer([edge.clone()], width)
+            } else {
+                request.round([edge.clone()], width)
+            };
+            let Ok(part) = request.build(&mut m, &flat, T) else {
+                eprintln!("plane/cylinder d {d:e} bevel {bevel}: the builder refused");
+                continue;
+            };
+            let band = part.history.generated(&edge).to_vec();
+            let label = format!("plane/cylinder d {d:e} bevel {bevel}");
+            named(
+                &label,
+                ogeom::boolean::remove_blends(&mut m, &part.shape, &band, T).unwrap_err(),
+            );
+        }
+    }
+    // A frustum whose wall rises 0.01 over 9: its top rim meets the cap
+    // a thousandth of a radian off flat.
+    {
+        let mut m = Model::new();
+        let cone = ogeom::algo::make_cone(&mut m, Frame::WORLD, 10., 1., 0.01, T)
+            .unwrap()
+            .shape;
+        let rim = edge_near(&m, &cone, Point::new(-1., 0., 0.01));
+        for bevel in [false, true] {
+            let request = ogeom::fillet::BlendRequest::new();
+            let request = if bevel {
+                request.chamfer([rim.clone()], 0.5)
+            } else {
+                request.round([rim.clone()], 0.5)
+            };
+            let Ok(part) = request.build(&mut m, &cone, T) else {
+                eprintln!("plane/cone bevel {bevel}: the builder refused");
+                continue;
+            };
+            let band = part.history.generated(&rim).to_vec();
+            let label = format!("plane/cone bevel {bevel}");
+            named(
+                &label,
+                ogeom::boolean::remove_blends(&mut m, &part.shape, &band, T).unwrap_err(),
+            );
+        }
+    }
+    // A drum's rim rounded into a torus, then cut by z = 10 - h just under
+    // the round's top: the cut meets the torus nearly tangent.
+    for h in [1e-3, 1e-5] {
+        let mut m = Model::new();
+        let drum = ogeom::algo::make_cylinder(&mut m, Frame::WORLD, 5., 10., T)
+            .unwrap()
+            .shape;
+        let rim = edge_near(&m, &drum, Point::new(-5., 0., 10.));
+        let rounded = ogeom::fillet::BlendRequest::new()
+            .round([rim], 1.)
+            .build(&mut m, &drum, T)
+            .unwrap()
+            .shape;
+        let at = Point::new(-10., -10., 10. - h);
+        let tool = ogeom::algo::make_box(
+            &mut m,
+            Frame::new(at, Direction::Z, Direction::X, T).unwrap(),
+            (20., 20., 5.),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let Ok(cut) = ogeom::boolean::cut(&mut m, &rounded, &tool, T) else {
+            eprintln!("plane/torus h {h:e}: the cut refused");
+            continue;
+        };
+        let cut = cut.shape;
+        let r = 4. + (1. - (1. - h) * (1. - h)).sqrt();
+        let edge = edge_near(&m, &cut, Point::new(-r, 0., 10. - h));
+        for bevel in [false, true] {
+            let request = ogeom::fillet::BlendRequest::new();
+            let request = if bevel {
+                request.chamfer([edge.clone()], 0.01)
+            } else {
+                request.round([edge.clone()], 0.01)
+            };
+            let Ok(part) = request.build(&mut m, &cut, T) else {
+                eprintln!("plane/torus h {h:e} bevel {bevel}: the builder refused");
+                continue;
+            };
+            let band = part.history.generated(&edge).to_vec();
+            let label = format!("plane/torus h {h:e} bevel {bevel}");
+            named(
+                &label,
+                ogeom::boolean::remove_blends(&mut m, &part.shape, &band, T).unwrap_err(),
+            );
+        }
+    }
+}

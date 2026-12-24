@@ -743,6 +743,51 @@ fn a_section_whose_image_ends_a_hair_past_a_cone_s_height_is_fused() {
     );
 }
 
+/// Every end of every chart curve on the faces of `solid` names a point of
+/// its face's surface: none stops past a bounded edge of the chart.
+fn chart_ends_lift(model: &Model, solid: &Shape) {
+    use ogeom_geom::{Curve2d, Surface};
+    use ogeom_topo::{EdgeRepr, ShapeType, explore_unique};
+    let geometry = model.geometry();
+    let mut ends = 0;
+    for face in explore_unique(model, solid, ShapeType::Face).unwrap() {
+        let id = model.node(&face).unwrap().data().as_face().unwrap().surface;
+        let surface = geometry.surface(id).unwrap();
+        for edge in explore_unique(model, &face, ShapeType::Edge).unwrap() {
+            let data = model.node(&edge).unwrap().data().as_edge().unwrap();
+            for repr in &data.representations {
+                let (curves, range) = match *repr {
+                    EdgeRepr::PCurve {
+                        curve,
+                        surface: on,
+                        range,
+                        ..
+                    } if on == id => (vec![curve], range),
+                    EdgeRepr::Seam {
+                        forward,
+                        reversed,
+                        surface: on,
+                        range,
+                        ..
+                    } if on == id => (vec![forward, reversed], range),
+                    _ => continue,
+                };
+                for curve in curves {
+                    let curve = geometry.pcurve(curve).unwrap();
+                    for t in [range.0, range.1] {
+                        let uv = curve.point_at(t, T).unwrap();
+                        surface.point_at(uv.x, uv.y, T).unwrap_or_else(|e| {
+                            panic!("a chart curve ends at {uv:?} off its surface: {e}")
+                        });
+                        ends += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(ends > 0);
+}
+
 /// A torus fused with a cone, then cut by a second cone whose wall crosses
 /// the first cone's top rim: there too the image of a section's end in the
 /// cone's chart lands a millionth past its height. The cut is built, valid,
@@ -819,6 +864,7 @@ fn a_fused_cone_cut_where_a_section_s_image_ends_past_its_height_is_cut() {
     for (name, shape) in [("cut", &cut), ("common", &common)] {
         let diagnosis = ogeom_algo::check(&model, shape, T).unwrap();
         assert!(diagnosis.is_valid(), "{name}: {diagnosis}");
+        chart_ends_lift(&model, shape);
     }
     let whole = volume(&model, &fused);
     let (kept, shared) = (volume(&model, &cut), volume(&model, &common));

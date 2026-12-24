@@ -160,7 +160,7 @@ pub fn baked_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomRe
 
 /// The shape with its placements baked in where any is placed, as
 /// [`baked_shape`] rebuilds it; the shape itself, with an empty history,
-/// where no face, surface, edge occurrence or edge curve in it is placed.
+/// where no face, surface, edge, curve or vertex occurrence is placed.
 ///
 /// What an operation that reads geometry in its own coordinates calls on
 /// its input: a prism's far end edges are its profile's edges under the
@@ -180,10 +180,14 @@ pub fn baked_where_placed(model: &mut Model, shape: &Shape, tol: Tolerances) -> 
         placed |= !face.location().is_identity() || !data.location.is_identity();
     }
     for edge in explore(model, shape, Filter::OfType(ShapeType::Edge))? {
-        let Some(data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+        let Some(node) = model.node(&edge) else {
             ogeom_bail!(Dangling, "edge is not in this model");
         };
+        let Some(data) = node.data().as_edge() else {
+            ogeom_bail!(Construction, "edge node holds no edge data");
+        };
         placed |= !edge.location().is_identity()
+            || node.children().iter().any(|v| !v.location().is_identity())
             || matches!(data.curve3d(), Some(EdgeRepr::Curve3d { location, .. }) if !location.is_identity());
     }
     if placed {
@@ -364,7 +368,7 @@ impl Rebuild<'_> {
         let new_edges = &mut self.new_edges;
         let rederived = &mut self.rederived;
         let placement = face.transform(model.datums())?;
-        let (surface_id_old, old_surface) = {
+        let (surface_id_old, old_surface, face_tolerance) = {
             let Some(node) = model.node(&face) else {
                 ogeom_bail!(Dangling, "face is not in this model");
             };
@@ -374,7 +378,7 @@ impl Rebuild<'_> {
             let Some(surface) = model.geometry().surface(data.surface) else {
                 ogeom_bail!(Dangling, "face refers to a surface not in this model");
             };
-            (data.surface, surface.clone())
+            (data.surface, surface.clone(), data.tolerance)
         };
         use ogeom_geom::Transformable as _;
         let placed = old_surface.transformed(&placement, tol)?;
@@ -478,14 +482,25 @@ impl Rebuild<'_> {
                         };
                         map(vertex.transform(model.datums())?.apply(v.point))
                     };
-                    let reach = model
+                    let Some(reach) = model
                         .node(&vertex)
                         .and_then(|n| n.data().as_vertex())
-                        .map_or(0.0, |v| v.tolerance.get());
-                    let new_vertex = new_vertices.at(model, vertex.node(), at, reach, tol);
+                        .map(|v| v.tolerance)
+                    else {
+                        ogeom_bail!(Construction, "vertex node holds no vertex data");
+                    };
+                    let new_vertex = new_vertices.at(model, vertex.node(), at, reach.get(), tol);
+                    // The pole keeps the slop it was given, as `convert_edge`
+                    // keeps an ordinary edge's.
+                    if reach.get() > tol.least_tolerance() {
+                        model.widen(&new_vertex, reach)?;
+                    }
                     let mut degenerate = ogeom_topo::EdgeData::new_in(tol);
                     degenerate.degenerate = true;
                     let new_edge = model.add_edge(degenerate, &[new_vertex.clone(), new_vertex])?;
+                    if data.tolerance.get() > tol.least_tolerance() {
+                        model.widen(&new_edge, data.tolerance)?;
+                    }
                     record(history, &edge, &new_edge);
                     record_vertices(model, &edge, &map, new_vertices, history, tol)?;
                     let row = degenerate_row(
@@ -748,6 +763,9 @@ impl Rebuild<'_> {
             wires.push(wire);
         }
         let built = make_face_on(model, surface_id, &wires, tol)?.shape;
+        if face_tolerance.get() > tol.least_tolerance() {
+            model.widen(&built, face_tolerance)?;
+        }
         let built = if (face.orientation() == Orientation::Reversed) != reflected {
             built.reversed()
         } else {
@@ -952,7 +970,7 @@ fn convert_edge(
         // new one's too: the curves it meets are the same curves, moved
         // exactly, and a vertex born at the default tolerance would refuse
         // the edge its twin accepted.
-        if data.tolerance.get() > tol.confusion() {
+        if data.tolerance.get() > tol.least_tolerance() {
             model.widen(&fresh, data.tolerance)?;
         }
         Ok(fresh)
@@ -964,7 +982,7 @@ fn convert_edge(
         resolve(model, &old[old.len() - 1])?
     };
     let built = make_edge_between(model, curve.clone(), new_range, &va, &vb, tol)?.shape;
-    if data.tolerance.get() > tol.confusion() {
+    if data.tolerance.get() > tol.least_tolerance() {
         model.widen(&built, data.tolerance)?;
     }
     Ok((built, curve, new_range))
@@ -1968,6 +1986,43 @@ mod tests {
         Deflection {
             chord: 1e-3,
             ..Deflection::default()
+        }
+    }
+
+    #[test]
+    fn baking_a_placed_sphere_keeps_the_pole_tolerances() {
+        use ogeom_math::{Transform, Vector};
+        use ogeom_topo::explore_unique;
+
+        let mut model = Model::new();
+        let ball = crate::make_sphere(&mut model, Frame::WORLD, 2.0, T)
+            .unwrap()
+            .shape;
+        let placed = model.placed(&ball, Transform::translation(Vector::new(1., 2., 3.)));
+        let poles = |model: &Model, shape: &Shape| {
+            explore_unique(model, shape, ShapeType::Edge)
+                .unwrap()
+                .into_iter()
+                .filter(|e| model.node(e).unwrap().data().as_edge().unwrap().degenerate)
+                .collect::<Vec<_>>()
+        };
+        // Distinct bounds above the model floor expose a reset of either entity.
+        let edge_tol = ogeom_core::Tolerance::new(2e-5).unwrap();
+        let vertex_tol = ogeom_core::Tolerance::new(3e-5).unwrap();
+        for edge in poles(&model, &placed) {
+            model.widen(&edge, edge_tol).unwrap();
+            for v in model.children_of(&edge).unwrap() {
+                model.widen(&v, vertex_tol).unwrap();
+            }
+        }
+        let baked = baked_where_placed(&mut model, &placed, T).unwrap().shape;
+        let edges = poles(&model, &baked);
+        assert_eq!(edges.len(), 2);
+        for edge in edges {
+            assert_eq!(model.tolerance_of(&edge).unwrap(), Some(edge_tol));
+            for v in model.children_of(&edge).unwrap() {
+                assert_eq!(model.tolerance_of(&v).unwrap(), Some(vertex_tol));
+            }
         }
     }
 
