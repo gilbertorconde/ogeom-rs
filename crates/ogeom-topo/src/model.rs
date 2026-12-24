@@ -21,7 +21,8 @@ use ogeom_core::{
 use ogeom_math::{Aabb, Point, Transform, TransformKind};
 
 use smallvec::SmallVec;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::entity::{
     CurveId, EdgeData, EdgeRepr, FaceData, NodeData, PCurveId, SurfaceId, TriangulationId,
@@ -56,8 +57,50 @@ pub struct Model {
 
 /// Where [`Model::atomically`] keeps the model as it stood before its edit
 /// first wrote. The slot belongs to the call, and the model only points at
-/// it, so the copy outlives an edit that replaces the whole model.
-type UndoSlot = OnceLock<Box<Model>>;
+/// it, so the copy outlives an edit that replaces the whole model. Once
+/// the call settles the slot is shut: a model the edit moved out and kept
+/// may still point at it, and copies nothing into it.
+#[derive(Default)]
+struct UndoSlot {
+    /// [`WAITING`], [`COPIED`] or [`SHUT`].
+    state: AtomicU8,
+    copy: Mutex<Option<Box<Model>>>,
+}
+
+/// No copy yet: the edit has not written.
+const WAITING: u8 = 0;
+/// The copy is held.
+const COPIED: u8 = 1;
+/// The call settled, or its copy was taken: nothing more goes in.
+const SHUT: u8 = 2;
+
+impl UndoSlot {
+    /// Whether the slot still waits for its copy.
+    fn waiting(&self) -> bool {
+        self.state.load(Ordering::Acquire) == WAITING
+    }
+
+    /// Hold `copy`, made only where the slot still waits for one.
+    fn fill(&self, copy: impl FnOnce() -> Box<Model>) {
+        if !self.waiting() {
+            return;
+        }
+        let mut held = self.copy.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.waiting() {
+            *held = Some(copy());
+            self.state.store(COPIED, Ordering::Release);
+        }
+    }
+
+    /// The copy, taken out, and the slot shut.
+    fn take(&self) -> Option<Box<Model>> {
+        self.state.store(SHUT, Ordering::Release);
+        self.copy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
 
 /// The slot of the [`Model::atomically`] call running on this model, if
 /// any.
@@ -77,7 +120,7 @@ impl core::fmt::Debug for Undo {
             None => f.write_str("Closed"),
             Some(slot) => f
                 .debug_struct("Open")
-                .field("copied", &slot.get().is_some())
+                .field("copied", &(slot.state.load(Ordering::Acquire) == COPIED))
                 .finish(),
         }
     }
@@ -89,10 +132,10 @@ impl core::fmt::Debug for Undo {
 impl Drop for Model {
     fn drop(&mut self) {
         if let Some(slot) = self.undo.0.take()
-            && slot.get().is_none()
+            && slot.waiting()
         {
             let before = core::mem::take(self);
-            let _ = slot.set(Box::new(before));
+            slot.fill(|| Box::new(before));
         }
     }
 }
@@ -109,14 +152,10 @@ struct Atomic<'a> {
 }
 
 impl Atomic<'_> {
-    /// The copy, taken out of the slot.
+    /// The copy, taken out of the slot, which is shut: a model the edit
+    /// moved out and kept may still point at it.
     fn copy(&mut self) -> Option<Box<Model>> {
-        let slot = core::mem::take(&mut self.slot);
-        match Arc::try_unwrap(slot) {
-            Ok(slot) => slot.into_inner(),
-            // A model the edit moved out and kept still points at the slot.
-            Err(shared) => shared.get().cloned(),
-        }
+        self.slot.take()
     }
 
     /// The edit held: the model keeps what it wrote.
@@ -128,11 +167,11 @@ impl Atomic<'_> {
         let outer = core::mem::take(&mut self.outer);
         // An outer edit that had not written yet began where this one did,
         // so this one's copy is its copy too.
+        let copy = self.copy();
         if let Some(slot) = &outer.0
-            && slot.get().is_none()
-            && let Some(copy) = self.copy()
+            && let Some(copy) = copy
         {
-            let _ = slot.set(copy);
+            slot.fill(|| copy);
         }
         self.model.undo = outer;
     }
@@ -1888,7 +1927,7 @@ impl Model {
         &mut self,
         edit: impl FnOnce(&mut Self) -> OgeomResult<T>,
     ) -> OgeomResult<T> {
-        let slot = Arc::new(UndoSlot::new());
+        let slot = Arc::new(UndoSlot::default());
         let outer = core::mem::replace(&mut self.undo, Undo(Some(Arc::clone(&slot))));
         let mut run = Atomic {
             op: self.current_op,
@@ -1907,12 +1946,19 @@ impl Model {
     }
 
     /// Called before every write: inside [`Model::atomically`], copy the
-    /// model as it stands if the running edit has not written yet.
+    /// model as it stands if the running edit has not written yet. A model
+    /// moved out of an edit that has settled lets go of its shut slot.
     fn touch(&mut self) {
-        if let Some(slot) = &self.undo.0
-            && slot.get().is_none()
-        {
-            let _ = slot.set(Box::new(self.clone()));
+        let Some(slot) = &self.undo.0 else {
+            return;
+        };
+        match slot.state.load(Ordering::Acquire) {
+            WAITING => {
+                let copy = Box::new(self.clone());
+                slot.fill(|| copy);
+            }
+            SHUT => self.undo.0 = None,
+            _ => {}
         }
     }
 
@@ -3534,6 +3580,33 @@ mod tests {
         assert!(model.node(&outer).is_some());
         assert_eq!(model.node_count(), 2 * 10);
         assert!(format!("{model:?}").ends_with("undo: Closed }"));
+    }
+
+    /// A model an edit moved out and kept copies nothing on its later
+    /// writes, and lets go of the finished edit's slot.
+    #[test]
+    fn a_model_moved_out_of_an_atomic_edit_copies_nothing_later() {
+        for write in [false, true] {
+            let mut model = Model::new();
+            square(&mut model);
+            let mut kept = Model::new();
+            model
+                .atomically(|m| {
+                    if write {
+                        square(m);
+                    }
+                    kept = core::mem::take(m);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(format!("{kept:?}").ends_with("undo: Open { copied: false } }"));
+            square(&mut kept);
+            assert!(
+                format!("{kept:?}").ends_with("undo: Closed }"),
+                "write: {write}"
+            );
+            assert_eq!(kept.node_count(), 10 * (2 + usize::from(write)));
+        }
     }
 
     /// An edit that unwinds leaves the model as it was given and runs

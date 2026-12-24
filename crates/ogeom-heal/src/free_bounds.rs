@@ -18,7 +18,7 @@
 //! which pairs farther apart are each other's twins.
 
 use ogeom_algo::edge_vertices;
-use ogeom_core::{FastMap, OgeomResult};
+use ogeom_core::{FastMap, FastSet, OgeomResult};
 use ogeom_topo::{Model, SameKey, Shape, ShapeType, explore_unique};
 
 /// The free edges of a shape, chained.
@@ -75,10 +75,54 @@ struct Free {
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle
 /// fails to resolve.
 pub fn free_bounds(model: &Model, shape: &Shape) -> OgeomResult<FreeBounds> {
-    let faces = explore_unique(model, shape, ShapeType::Face)?;
+    of_faces(model, &explore_unique(model, shape, ShapeType::Face)?)
+}
+
+/// The free bounds of a shape as [`fix_shape`](crate::fix_shape()) reports
+/// them: those of each solid on its own, a solid's opening named though a
+/// loose face beside it walks the same edges, then those of everything
+/// else together.
+///
+/// # Errors
+///
+/// As [`free_bounds`].
+pub(crate) fn of_parts(model: &Model, shape: &Shape) -> OgeomResult<FreeBounds> {
+    let mut out = FreeBounds::default();
+    let mut loose = Vec::new();
+    let mut seen: FastSet<SameKey> = FastSet::default();
+    let mut pending = vec![shape.clone()];
+    while let Some(part) = pending.pop() {
+        match model.kind_of(&part)? {
+            ShapeType::Compound => {
+                let mut members = model.children_of(&part)?;
+                members.reverse();
+                pending.extend(members);
+            }
+            ShapeType::Solid => {
+                let own = free_bounds(model, &part)?;
+                out.closed.extend(own.closed);
+                out.open.extend(own.open);
+            }
+            _ => {
+                for face in explore_unique(model, &part, ShapeType::Face)? {
+                    if seen.insert(SameKey(face.clone())) {
+                        loose.push(face);
+                    }
+                }
+            }
+        }
+    }
+    let rest = of_faces(model, &loose)?;
+    out.closed.extend(rest.closed);
+    out.open.extend(rest.open);
+    Ok(out)
+}
+
+/// The free bounds of `faces` together.
+fn of_faces(model: &Model, faces: &[Shape]) -> OgeomResult<FreeBounds> {
     let mut walks: Vec<Vec<Shape>> = Vec::new();
     let mut uses: FastMap<SameKey, usize> = FastMap::default();
-    for face in &faces {
+    for face in faces {
         for wire in model.ordered_children_of(face)? {
             let edges = model.ordered_children_of(&wire)?;
             for edge in &edges {

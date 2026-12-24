@@ -33,6 +33,7 @@ ogeom-mesh.workspace = true
 [dev-dependencies]
 # Its tests read STEP only, so they leave the booleans out.
 ogeom-io.workspace = true
+ogeom-doc.workspace = true
 approx.workspace = true
 proptest.workspace = true
 

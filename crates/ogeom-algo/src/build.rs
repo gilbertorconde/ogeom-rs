@@ -37,6 +37,7 @@ mod wire;
 pub use chart_branch::{belted_wire, chain_wire_branches, closed_at_poles};
 pub(crate) use edge::charted_edge_curve;
 pub use edge::{edge_vertices, make_edge, make_edge_between, make_vertex, placed_edge_curve};
+pub(crate) use face::make_face_placed_on;
 pub use face::{make_face, make_face_on, make_face_with_pcurves, make_natural_face};
 pub use iso::surface_iso_u_curve;
 use iso::{analytic_chart_of, iso_curve_parameter_at, seam_iso_u_curve, spin, surface_iso_axis};

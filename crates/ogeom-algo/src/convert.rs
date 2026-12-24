@@ -1359,8 +1359,10 @@ fn iso_direction(
 /// half-way line (the *front* half, mirrored), and the face's ring loses
 /// its far side. The edge's own interior decides which edge a closure end
 /// is: the image of a point a little way in from that end lies on the same
-/// side of the chart. A line whose ends meet is closed and runs the full
-/// width, oriented by the curve's start.
+/// side of the chart. A line whose ends meet is closed and runs one whole
+/// period from where the curve starts, the way the curve goes: a rim whose
+/// curve starts half way round starts its trim there too, at the parameter
+/// its vertex stands at.
 fn run_ends(
     ends: (f64, f64),
     (lo, hi): (f64, f64),
@@ -1380,7 +1382,18 @@ fn run_ends(
         to = if at(range.1 - step)? < middle { lo } else { hi };
     }
     if (from - to).abs() < span * 1e-9 {
-        (from, to) = (lo, hi);
+        if !closed {
+            return Ok((lo, hi));
+        }
+        // The way the curve goes, read a little way in, across the
+        // closure where it is near.
+        let ahead = at(range.0 + step)? - from;
+        let ahead = ahead - span * (ahead / span).round();
+        to = if ahead < 0.0 {
+            from - span
+        } else {
+            from + span
+        };
     }
     Ok((from, to))
 }
@@ -2045,6 +2058,71 @@ mod tests {
             for v in model.children_of(&edge).unwrap() {
                 assert_eq!(model.tolerance_of(&v).unwrap(), Some(vertex_tol));
             }
+        }
+    }
+
+    /// A band whose top rim starts half way round, baked out of a mirror:
+    /// each rim's trim on the baked band starts at the rim's vertex, not a
+    /// diameter away at the chart's first column, so the band is not wound
+    /// the wrong way round its rims.
+    #[test]
+    fn a_baked_rim_starts_its_trim_at_its_vertex() {
+        use core::f64::consts::{PI, TAU};
+        use ogeom_geom::{CircleCurve, CylinderSurface};
+        use ogeom_math::{Circle, Cylinder, Direction, Transform, Vector};
+        let mut model = Model::new();
+        let frame = |z: f64, angle: f64| {
+            let x = Direction::new(Vector::new(angle.cos(), angle.sin(), 0.0), T).unwrap();
+            Frame::new(Point::new(0.0, 0.0, z), Direction::Z, x, T).unwrap()
+        };
+        let ring = |model: &mut Model, z: f64, angle: f64| {
+            let circle = Circle::new(frame(z, angle), 2.0, T).unwrap();
+            crate::make_edge(model, CircleCurve::new(circle).into(), (0.0, TAU), T)
+                .unwrap()
+                .shape
+        };
+        let low = ring(&mut model, 0.0, 0.0);
+        let high = ring(&mut model, 3.0, PI);
+        let cylinder = Cylinder::new(frame(0.0, 0.0), 2.0, T).unwrap();
+        let surface = CylinderSurface::new(cylinder, (0.0, 3.0)).unwrap();
+        let band = crate::make_face_with_pcurves(
+            &mut model,
+            surface.into(),
+            &[vec![low], vec![high.reversed()]],
+            T,
+        )
+        .unwrap()
+        .shape;
+        for mirror in [
+            Transform::plane_mirror(Point::new(1.0, 0.0, 0.0), Direction::X),
+            Transform::point_mirror(Point::new(2.0, -1.0, 0.5)),
+        ] {
+            let at = Location::of(model.add_datum(mirror));
+            let baked = baked_shape(&mut model, &band.moved(&at), T).unwrap().shape;
+            let NodeData::Face(face) = model.node(&baked).unwrap().data() else {
+                panic!("not a face")
+            };
+            let surface = model.geometry().surface(face.surface).unwrap();
+            let mut rims = 0;
+            for edge in ogeom_topo::explore_unique(&model, &baked, ShapeType::Edge).unwrap() {
+                let bounds = model.children_of(&edge).unwrap();
+                let NodeData::Vertex(vertex) = model.node(&bounds[0]).unwrap().data() else {
+                    panic!("not a vertex")
+                };
+                let NodeData::Edge(data) = model.node(&edge).unwrap().data() else {
+                    panic!("not an edge")
+                };
+                for repr in &data.representations {
+                    if let EdgeRepr::PCurve { curve, range, .. } = repr {
+                        let pcurve = model.geometry().pcurve(*curve).unwrap();
+                        let uv = pcurve.point_at(range.0, T).unwrap();
+                        let lifted = surface.point_at(uv.x, uv.y, T).unwrap();
+                        assert!(lifted.distance(vertex.point) < 1e-9, "{mirror:?}");
+                        rims += 1;
+                    }
+                }
+            }
+            assert_eq!(rims, 2);
         }
     }
 

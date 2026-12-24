@@ -2133,12 +2133,11 @@ fn placed_shell(m: &mut Model, faces: &[Shape], at: &Location, placed: &str) -> 
     }
 }
 
-/// Sewing rebuilds a face whose edges it changes on the face's stored
-/// surface, which would leave its placement out. A loose shell placed as a
-/// whole or face by face, by a move, a turn or a mirror, is refused by name
-/// and the model left as it was.
+/// A loose shell placed as a whole or face by face, by a move, a turn, a
+/// plane or a point mirror, heals where it stands: closed, facing out, of
+/// its closed-form volume, centred where the placement puts its middle.
 #[test]
-fn placed_loose_shells_are_refused_by_name() {
+fn placed_loose_shells_heal_where_they_stand() {
     use ogeom_math::{Axis, Transform};
     let placements = [
         Transform::translation(Vector::new(5.0, -2.0, 7.0)),
@@ -2156,10 +2155,26 @@ fn placed_loose_shells_are_refused_by_name() {
         for placed in ["whole", "each"] {
             for drum in [false, true] {
                 let mut m = Model::new();
-                let (faces, _) = loose_body(&mut m, drum);
+                let (faces, volume) = loose_body(&mut m, drum);
                 let at = Location::of(m.add_datum(placement));
                 let loose = placed_shell(&mut m, &faces, &at, placed);
-                assert_refused_unchanged(&mut m, &loose, "placed as a whole");
+                let label = format!("{placement:?} {placed} {drum}");
+                let fixed = ogeom_heal::fix_shape(&mut m, &loose, T)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert_closed(&mut m, &fixed, volume);
+                let middle = if drum {
+                    Point::new(0.0, 0.0, 1.5)
+                } else {
+                    Point::new(1.0, 1.5, 2.0)
+                };
+                let measured =
+                    ogeom_algo::volume_as_flagged(&m, &fixed.shape, Default::default(), None, T)
+                        .unwrap();
+                assert!(
+                    measured.centre.distance(placement.apply(middle)) < 1e-9,
+                    "{label}: centred at {:?}",
+                    measured.centre
+                );
             }
         }
     }
@@ -2230,13 +2245,12 @@ fn copies_told_apart_by_placements_that_move_nothing_stay_two() {
 }
 
 /// Faces of a mirrored drum whose rims they already share, its caps facing
-/// in, beside a box that sews or one that needs nothing: nothing of the
-/// drum is joined, so sewing hands its faces back as given, not baked out
-/// of their placement, and the drum faces out of its closed-form volume.
-/// Where a rim vertex of the drum meets a corner of the box, sewing would
-/// change a baked face, and the repair is refused by name.
+/// in, beside a box that sews or one that needs nothing, and beside a box
+/// whose corner a rim vertex of the drum meets: the drum is baked where it
+/// stands, its rims keeping the turn their curves start at, and faces out
+/// of its closed-form volume beside the box's.
 #[test]
-fn a_placed_body_nothing_joins_is_handed_back_unbaked() {
+fn a_placed_body_beside_another_heals_where_it_stands() {
     use ogeom_math::Transform;
     for partner in ["loose box", "made box", "touching box"] {
         for per_face in [false, true] {
@@ -2272,10 +2286,6 @@ fn a_placed_body_nothing_joins_is_handed_back_unbaked() {
                 all.extend(loose_box(&mut m));
             }
             let root = m.add_compound(&all).unwrap();
-            if partner == "touching box" {
-                assert_refused_unchanged(&mut m, &root, "change a face baked out of its placement");
-                continue;
-            }
             let label = format!("{partner} {per_face}");
             let fixed =
                 ogeom_heal::fix_shape(&mut m, &root, T).unwrap_or_else(|e| panic!("{label}: {e}"));

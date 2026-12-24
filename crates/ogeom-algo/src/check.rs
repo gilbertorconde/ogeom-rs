@@ -1152,6 +1152,39 @@ fn spanned_past(
     Ok((gap > length + tol.confusion()).then_some((gap, length)))
 }
 
+/// A bound on how far from `point` any point of `curve` lies, over its
+/// whole carrier: exact for a circle, the major radius standing in for
+/// the radius on an ellipse, and the farthest control point of a B-spline
+/// whose weights are all positive, which holds it in their hull. `None`
+/// for every other curve.
+fn farthest_from(curve: &ogeom_geom::Curve, point: ogeom_math::Point) -> Option<f64> {
+    use ogeom_geom::Curve as C;
+    let around = |frame: ogeom_math::Frame, radius: f64| {
+        let d = point - frame.origin();
+        let h = d.dot(frame.z().vector());
+        let across = (d - frame.z().vector() * h).magnitude();
+        h.hypot(across + radius)
+    };
+    match curve {
+        C::Circle(c) => Some(around(c.circle().frame(), c.circle().radius())),
+        C::Ellipse(e) => Some(around(e.ellipse().frame(), e.ellipse().major_radius())),
+        C::BSpline(b) => {
+            let control = b.control_points();
+            if control.iter().any(|w| w.weight <= 0.0) {
+                return None;
+            }
+            Some(
+                control
+                    .iter()
+                    .map(|w| w.point().distance(point))
+                    .fold(0.0, f64::max),
+            )
+        }
+        C::Trimmed(t) => farthest_from(t.basis(), point),
+        _ => None,
+    }
+}
+
 /// Verify that every pcurve lands where the 3D curve does, to the edge's
 /// tolerance.
 ///
@@ -1177,6 +1210,29 @@ fn check_pcurves(
 ) -> OgeomResult<()> {
     check_plain_pcurves_apart(model, edge, data, tol, found)?;
     let claimed = data.same_parameter();
+    // A closed edge's trim starts at its vertex: within the edge's
+    // tolerance where it claims same parameter, and otherwise within the
+    // wider of the edge's and the vertex's, which a trim ending inside the
+    // vertex is allowed. A vertex that holds the whole edge would allow a
+    // trim starting anywhere along it, so there the start is held to the
+    // edge's tolerance.
+    let closed = match model.node(edge).map(ogeom_topo::TShape::children) {
+        Some([a, b]) if a.node() == b.node() => {
+            let vertex = model.node(a).and_then(|n| n.data().as_vertex());
+            let held = vertex.map_or(0.0, |v| v.tolerance.get());
+            let swallowed = vertex.is_some_and(|v| {
+                a.location().is_identity()
+                    && location.is_identity()
+                    && farthest_from(curve, v.point).is_some_and(|far| far <= held)
+            });
+            Some(if claimed || swallowed {
+                reach
+            } else {
+                reach.max(held)
+            })
+        }
+        _ => None,
+    };
     for repr in &data.representations {
         let (sides, pcurve_range, surface_id, at) = match repr {
             EdgeRepr::PCurve {
@@ -1219,6 +1275,33 @@ fn check_pcurves(
             let Some(pcurve) = model.geometry().pcurve(pcurve_id) else {
                 ogeom_bail!(Dangling, "an edge names geometry not in this model");
             };
+            // A closed edge's pcurve lying on its curve may still start
+            // elsewhere along it, and the measure below, which takes the
+            // nearest point of the curve, does not see that. Its start is
+            // where the curve starts: the vertex both ends share.
+            if let Some(held) = closed {
+                let uv = pcurve.point_at(pcurve_range.0, tol)?;
+                if let Ok(lifted) = surface.point_at(uv.x, uv.y, tol) {
+                    let gap = curve.point_at(range.0, tol)?.distance(lifted);
+                    if gap > held * (1.0 + 1e-9) {
+                        let whose = if held > reach {
+                            "its vertex's tolerance"
+                        } else {
+                            "the edge's tolerance"
+                        };
+                        found.note(
+                            Severity::Broken,
+                            edge,
+                            ShapeType::Edge,
+                            format!(
+                                "is closed and its pcurve starts {gap} from where its \
+                                 curve starts, outside {whose} of {held}; its trim \
+                                 begins away from its vertex"
+                            ),
+                        );
+                    }
+                }
+            }
             let Some((gap, t)) = pcurve_off_curve(
                 (curve, range),
                 (pcurve, pcurve_range),
@@ -2820,6 +2903,140 @@ mod tests {
                 .iter()
                 .any(|p| p.kind == ShapeType::Edge && p.what.contains("leaves its curve by")),
             "got {found}"
+        );
+    }
+
+    /// A closed rim whose pcurve on one face runs from half way round lies
+    /// on its curve all the way, so no nearest-point measure sees it, but
+    /// the face's trim starts a diameter from its vertex.
+    #[test]
+    fn a_closed_edge_whose_pcurve_starts_half_way_round_is_caught() {
+        let mut model = Model::new();
+        let solid = make_cylinder(&mut model, Frame::WORLD, 1.0, 2.0, T)
+            .unwrap()
+            .shape;
+        assert!(check(&model, &solid, T).unwrap().is_valid());
+        let rim = explore_unique(&model, &solid, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .find(|edge| {
+                let bounds = model.children_of(edge).unwrap();
+                bounds.len() == 2 && bounds[0].node() == bounds[1].node()
+            })
+            .expect("a cylinder has a closed rim");
+        // The rim's pcurve on the side wall is a line, which runs on past
+        // a whole turn.
+        let NodeData::Edge(data) = model.node(&rim).unwrap().data() else {
+            panic!("not an edge")
+        };
+        let half = core::f64::consts::PI;
+        let on_wall = data
+            .representations
+            .iter()
+            .position(|r| match r {
+                EdgeRepr::PCurve { curve, range, .. } => model
+                    .geometry()
+                    .pcurve(*curve)
+                    .is_some_and(|c| c.point_at(range.1 + half, T).is_ok()),
+                _ => false,
+            })
+            .expect("the rim has a pcurve on the wall");
+        let Some(NodeData::Edge(data)) = model.node_mut(&rim).map(ogeom_topo::TShape::data_mut)
+        else {
+            panic!("not an edge")
+        };
+        let EdgeRepr::PCurve { range, .. } = &mut data.representations[on_wall] else {
+            panic!("not a pcurve")
+        };
+        *range = (range.0 + half, range.1 + half);
+
+        let found = check(&model, &solid, T).unwrap();
+        assert!(
+            found.of(Severity::Broken).iter().any(
+                |p| p.kind == ShapeType::Edge && p.what.contains("begins away from its vertex")
+            ),
+            "got {found}"
+        );
+    }
+
+    /// A cylinder whose closed rim's pcurve on the side wall starts
+    /// `shift` along from its vertex, that vertex holding `vertex`, the rim
+    /// claiming same parameter or not: what the checker says of the rim.
+    fn rim_started_off(shift: f64, vertex: f64, claim: bool) -> Vec<String> {
+        let mut model = Model::new();
+        let solid = make_cylinder(&mut model, Frame::WORLD, 1.0, 2.0, T)
+            .unwrap()
+            .shape;
+        let rim = explore_unique(&model, &solid, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .find(|edge| {
+                let bounds = model.children_of(edge).unwrap();
+                bounds.len() == 2 && bounds[0].node() == bounds[1].node()
+            })
+            .expect("a cylinder has a closed rim");
+        let end = model.children_of(&rim).unwrap()[0].clone();
+        let Some(NodeData::Vertex(held)) = model.node_mut(&end).map(ogeom_topo::TShape::data_mut)
+        else {
+            panic!("not a vertex")
+        };
+        held.tolerance = Tolerance::new(vertex).unwrap();
+        let NodeData::Edge(data) = model.node(&rim).unwrap().data() else {
+            panic!("not an edge")
+        };
+        // The wall's pcurve is a line, which runs on past a whole turn.
+        let on_wall = data
+            .representations
+            .iter()
+            .position(|r| match r {
+                EdgeRepr::PCurve { curve, range, .. } => model
+                    .geometry()
+                    .pcurve(*curve)
+                    .is_some_and(|c| c.point_at(range.1 + 1.0, T).is_ok()),
+                _ => false,
+            })
+            .expect("the rim has a pcurve on the wall");
+        let Some(NodeData::Edge(data)) = model.node_mut(&rim).map(ogeom_topo::TShape::data_mut)
+        else {
+            panic!("not an edge")
+        };
+        let EdgeRepr::PCurve { range, .. } = &mut data.representations[on_wall] else {
+            panic!("not a pcurve")
+        };
+        *range = (range.0 + shift, range.1 + shift);
+        data.assert_same_parameter(claim);
+        check(&model, &solid, T)
+            .unwrap()
+            .of(Severity::Broken)
+            .iter()
+            .filter(|p| p.what.contains("begins away from its vertex"))
+            .map(|p| p.what.clone())
+            .collect()
+    }
+
+    /// A rim that claims no same parameter may start its trim anywhere
+    /// within its vertex: its start is held to the wider of the edge's
+    /// tolerance and the vertex's. Claiming same parameter, or starting
+    /// past the vertex, it is caught; so is a trim half a turn round where
+    /// the vertex, 2.1 wide on a rim of radius 1, holds the whole rim.
+    #[test]
+    fn a_closed_edge_may_start_its_trim_within_its_vertex() {
+        assert!(rim_started_off(0.0, 2.1, false).is_empty());
+        let swallowed = rim_started_off(core::f64::consts::PI, 2.1, false);
+        assert!(
+            swallowed.iter().any(|w| w.contains("the edge's tolerance")),
+            "{swallowed:?}"
+        );
+        assert!(rim_started_off(1e-4, 1e-3, false).is_empty());
+        let claimed = rim_started_off(1e-4, 1e-3, true);
+        assert!(
+            claimed.iter().any(|w| w.contains("the edge's tolerance")),
+            "{claimed:?}"
+        );
+        let past = rim_started_off(2e-3, 1e-3, false);
+        assert!(
+            past.iter().any(|w| w.contains("its vertex's tolerance")),
+            "{past:?}"
         );
     }
 

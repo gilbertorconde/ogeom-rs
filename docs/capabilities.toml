@@ -619,7 +619,9 @@ in, no other vertex as near its ends, on each face's surface within the \
 face's tolerance, each face checking clean after; any other gap stays \
 reported), give a \
 boundary crossing a pole its degenerate edge, join existing seam columns, \
-fit missing pcurves (provisional on circular bands), sew loose faces, then \
+fit missing pcurves (provisional on circular bands), sew loose faces where they stand \
+under any placement (a compound's solids kept as they stand, its loose faces and shells \
+sewn beside them; a repair that would leave fewer solids is refused by name), then \
 supply the seam and exact trims on a seamless cylinder or cone bounded by \
 two circular rims (opposite turns in either order on distinct rows). A \
 column is shared within confusion in arc length on the smaller rim. \
@@ -699,6 +701,7 @@ symbols = [
 tests = [
     "crates/ogeom/tests/facade/fix_shape.rs",
     "crates/ogeom-heal/tests/reanchor_corpus.rs",
+    "crates/ogeom-heal/tests/placed_shapes.rs",
     "crates/ogeom-bool/tests/bool/self_union.rs",
     "crates/ogeom/tests/facade/sphere_pole_trim.rs",
     "crates/ogeom/tests/corpus_suites/exchange_tolerances.rs",
@@ -1244,7 +1247,10 @@ symbols = [
     "ogeom_algo::order_edges", "ogeom_algo::make_wire_unordered",
     "ogeom_algo::make_wire_welded",
 ]
-tests = ["crates/ogeom-algo/src/sew.rs", "crates/ogeom-algo/tests/algo/welded_wire.rs"]
+tests = [
+    "crates/ogeom-algo/src/sew.rs", "crates/ogeom-algo/tests/algo/welded_wire.rs",
+    "crates/ogeom-algo/tests/algo/placed_sewing.rs",
+]
 
 [[capability]]
 id = "algo.history"

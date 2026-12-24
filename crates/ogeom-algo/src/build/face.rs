@@ -92,6 +92,17 @@ pub fn make_face_on(
     wires: &[Shape],
     tol: Tolerances,
 ) -> OgeomResult<Built> {
+    make_face_placed_on(model, surface, &Location::identity(), wires, tol)
+}
+
+/// [`make_face_on`], the surface placed by `location` within the face.
+pub(crate) fn make_face_placed_on(
+    model: &mut Model,
+    surface: ogeom_topo::SurfaceId,
+    location: &Location,
+    wires: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Built> {
     for (i, wire) in wires.iter().enumerate() {
         if model.kind_of(wire)? != ShapeType::Wire {
             ogeom_bail!(Construction, "a face is bounded by wires");
@@ -104,7 +115,7 @@ pub fn make_face_on(
         }
     }
 
-    let data = FaceData::new_in(surface, Location::identity(), tol);
+    let data = FaceData::new_in(surface, location.clone(), tol);
     let face = model.add_face(data, wires)?;
 
     let mut history = History::new();
