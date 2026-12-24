@@ -18,6 +18,24 @@ fn default_ref_direction(axis: Direction, tol: Tolerances) -> OgeomResult<Direct
     Direction::new(off / largest, tol)
 }
 
+/// `a x b` with each component's difference of products correctly
+/// rounded or nearly (Kahan's), so the product of two vectors that run
+/// near together keeps its digits where the plain one cancels them. `a` and
+/// `b` are short enough that their products neither overflow nor
+/// underflow.
+fn accurate_cross(a: Vector, b: Vector) -> Vector {
+    let difference = |p: f64, q: f64, r: f64, s: f64| {
+        let rs = r * s;
+        let error = (-r).mul_add(s, rs);
+        p.mul_add(q, -rs) + error
+    };
+    Vector::new(
+        difference(a.y, b.z, a.z, b.y),
+        difference(a.z, b.x, a.x, b.z),
+        difference(a.x, b.y, a.y, b.x),
+    )
+}
+
 impl<'a> Reader<'a> {
     // --- geometry ------------------------------------------------------------
 
@@ -37,7 +55,7 @@ impl<'a> Reader<'a> {
             ogeom_bail!(Construction, "#{id}: a direction without components");
         };
         let value = |i: usize| coords.get(i).and_then(Arg::number).unwrap_or(0.0);
-        Direction::new(Vector::new(value(0), value(1), value(2)), self.tol)
+        Direction::from_ratios(Vector::new(value(0), value(1), value(2)))
     }
 
     /// An `AXIS2_PLACEMENT_3D` as a frame, with the standard's defaults for
@@ -879,38 +897,199 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A Cartesian transformation operator as the motion it states: the
-    /// axes it names (completed square to one another), its origin, and
-    /// its uniform scale.
-    fn transformation_operator(&mut self, id: u64) -> OgeomResult<Transform> {
-        let args = self.args(id, "CARTESIAN_TRANSFORMATION_OPERATOR_3D")?;
-        let direction_at = |this: &mut Self, i: usize| -> OgeomResult<Option<Vector>> {
-            match args.get(i).and_then(Arg::reference) {
-                Some(r) => Ok(Some(this.direction(r)?.vector())),
-                None => Ok(None),
+    /// A `CARTESIAN_TRANSFORMATION_OPERATOR_3D` as the motion it states,
+    /// `p -> origin + scale * (p.x u1 + p.y u2 + p.z u3)`, its axes `u` as the
+    /// standard's `base_axis` derives them: `u3` is axis3, or Z; `u1` is
+    /// axis1 less its part along `u3`, or the default first axis for `u3`;
+    /// `u2` is axis2 (or Y) less its parts along `u3` and `u1`. That `u2`
+    /// lies along `u3 x u1` or against it, the second a mirror. Its origin is
+    /// read in the units in force.
+    ///
+    /// Read simple, with every attribute the schema lists (two names, a
+    /// description, axis1, axis2, the origin, the scale and axis3), or
+    /// complex.
+    ///
+    /// # Errors
+    ///
+    /// Where the instance lists other attributes, carries a part this reader
+    /// does not know (a non-uniform scale, say), lacks its origin, states a
+    /// scale that is not positive, or where the axes leave `u1` or `u2`
+    /// undefined: axis1 along axis3, or axis2 (or Y) in the plane of the
+    /// other two, to within the angular tolerance for the second.
+    pub(super) fn transformation_operator(&mut self, id: u64) -> OgeomResult<Transform> {
+        const OPERATOR: &str = "CARTESIAN_TRANSFORMATION_OPERATOR";
+        const OPERATOR_3D: &str = "CARTESIAN_TRANSFORMATION_OPERATOR_3D";
+        const AXIS1: Attribute = Attribute {
+            entity: OPERATOR,
+            own: 0,
+            flat: 3,
+        };
+        const AXIS2: Attribute = Attribute {
+            entity: OPERATOR,
+            own: 1,
+            flat: 4,
+        };
+        const ORIGIN: Attribute = Attribute {
+            entity: OPERATOR,
+            own: 2,
+            flat: 5,
+        };
+        const SCALE: Attribute = Attribute {
+            entity: OPERATOR,
+            own: 3,
+            flat: 6,
+        };
+        const AXIS3: Attribute = Attribute {
+            entity: OPERATOR_3D,
+            own: 0,
+            flat: 7,
+        };
+        let instance = self.instance(id)?;
+        if instance.complex {
+            if let Some((other, _)) = instance.parts().find(|(k, _)| {
+                ![
+                    OPERATOR,
+                    OPERATOR_3D,
+                    "FUNCTIONALLY_DEFINED_TRANSFORMATION",
+                    "GEOMETRIC_REPRESENTATION_ITEM",
+                    "REPRESENTATION_ITEM",
+                ]
+                .contains(k)
+            }) {
+                ogeom_bail!(
+                    Construction,
+                    "#{id}: a transformation operator with a {other} part, which this \
+                     reader does not know; it may move points other than as a \
+                     uniformly scaled motion"
+                );
+            }
+            for (entity, count) in [(OPERATOR, 4), (OPERATOR_3D, 1)] {
+                let found = instance.part(entity).map(<[Arg]>::len);
+                if found != Some(count) {
+                    ogeom_bail!(
+                        Construction,
+                        "#{id}: a complex transformation operator whose {entity} part \
+                         holds {} attributes, where the schema lists {count}",
+                        found.map_or_else(|| "no".to_owned(), |n| n.to_string())
+                    );
+                }
+            }
+        } else {
+            let args = self.args(id, OPERATOR_3D)?;
+            if args.len() != 8 {
+                ogeom_bail!(
+                    Construction,
+                    "#{id}: a {OPERATOR_3D} with {} attributes, where the schema lists 8: \
+                     two names, a description, axis1, axis2, the origin, the scale and axis3",
+                    args.len()
+                );
+            }
+        }
+        let axis = |this: &mut Self, at: Attribute, name: &str| -> OgeomResult<Option<Vector>> {
+            match attribute(instance, at) {
+                Some(Arg::Ref(r)) => Ok(Some(this.direction_ratios(*r)?)),
+                Some(Arg::Null) => Ok(None),
+                _ => ogeom_bail!(
+                    Construction,
+                    "#{id}: a transformation operator whose {name} is neither a direction nor unset"
+                ),
             }
         };
         let (axis1, axis2, axis3) = (
-            direction_at(self, 1)?,
-            direction_at(self, 2)?,
-            direction_at(self, 5)?,
+            axis(self, AXIS1, "axis1")?,
+            axis(self, AXIS2, "axis2")?,
+            axis(self, AXIS3, "axis3")?,
         );
-        let origin = self.point(args.get(3).and_then(Arg::reference).unwrap_or(0))?;
-        let scale = args.get(4).and_then(Arg::number).unwrap_or(1.0);
-        let z = match (axis3, axis1, axis2) {
-            (Some(z), _, _) => z,
-            (None, Some(x), Some(y)) => x.cross(y),
-            _ => Vector::Z,
+        let Some(Arg::Ref(origin)) = attribute(instance, ORIGIN) else {
+            ogeom_bail!(
+                Construction,
+                "#{id}: a transformation operator without its origin"
+            );
         };
-        let z = Direction::new(z, self.tol)?.vector();
+        let origin = self.point(*origin)?;
+        let scale = match attribute(instance, SCALE) {
+            Some(Arg::Null) => 1.0,
+            Some(arg) => match arg.number() {
+                Some(scale) if scale > 0.0 && scale.is_finite() => scale,
+                _ => ogeom_bail!(
+                    Construction,
+                    "#{id}: a transformation operator whose scale is not a positive number"
+                ),
+            },
+            None => ogeom_bail!(
+                Construction,
+                "#{id}: a transformation operator without its scale"
+            ),
+        };
+        let a3 = axis3.unwrap_or(Vector::Z);
+        let z = Direction::from_ratios(a3)?;
         let x = match axis1 {
-            Some(x) => x - z * x.dot(z),
-            None => default_ref_direction(Direction::new(z, self.tol)?, self.tol)?.vector(),
+            // axis1 less its part along axis3 is `(a3 x a1) x a3` over
+            // `|a3|^2`: the first product, its terms near equal where the
+            // two run near together, is taken with each difference of
+            // products correctly rounded, and the second, of perpendicular
+            // vectors, cancels nothing.
+            Some(a1) => {
+                let across = accurate_cross(a3, a1);
+                if across == Vector::ZERO {
+                    ogeom_bail!(
+                        Construction,
+                        "#{id}: a transformation operator whose axis1 runs along its \
+                         axis3, which leaves its first axis undefined"
+                    );
+                }
+                Direction::from_ratios(accurate_cross(across, a3))?
+            }
+            None => default_ref_direction(z, self.tol)?,
         };
-        let x = Direction::new(x, self.tol)?.vector();
-        let y = z.cross(x);
+        // axis2 less its parts along the two unit axes is its part along
+        // their cross product, which is unit: that axis, or its reverse.
+        let w = z.vector().cross(x.vector());
+        let v = Direction::from_ratios(axis2.unwrap_or(Vector::Y))?.vector();
+        let along = v.dot(w);
+        if along.abs() <= self.tol.angular() {
+            ogeom_bail!(
+                Construction,
+                "#{id}: a transformation operator whose axis2 (or Y, where it states \
+                 none) lies in the plane of its first and third axes, which leaves its \
+                 second axis undefined"
+            );
+        }
+        let y = if along > 0.0 { w } else { -w };
+        let (x, z) = (x.vector(), z.vector());
         let linear = Matrix3::new([[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]]);
         Transform::from_parts(linear, scale, origin.to_vector(), self.tol.angular())
+    }
+
+    /// The scale a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` states, `None`
+    /// where the operator does not read.
+    fn operator_scale(&mut self, id: u64) -> Option<f64> {
+        self.transformation_operator(id)
+            .ok()
+            .map(|motion| motion.scale_factor())
+    }
+
+    /// A `DIRECTION`'s ratios as a vector of the same direction whose
+    /// largest component is in `[1, 2)`, so no product of two of them
+    /// overflows or underflows.
+    ///
+    /// # Errors
+    ///
+    /// Where it is no direction, or its ratios are all zero or not finite.
+    fn direction_ratios(&mut self, id: u64) -> OgeomResult<Vector> {
+        let args = self.args(id, "DIRECTION")?;
+        let Some(coords) = args.get(1).and_then(Arg::list) else {
+            ogeom_bail!(Construction, "#{id}: a direction without components");
+        };
+        let value = |i: usize| coords.get(i).and_then(Arg::number).unwrap_or(0.0);
+        let ratios = Vector::new(value(0), value(1), value(2));
+        match ratios.unit_exponent() {
+            Some((scaled, _)) if ratios.is_finite() => Ok(scaled),
+            _ => ogeom_bail!(
+                Construction,
+                "#{id}: a direction whose ratios are all zero or not finite"
+            ),
+        }
     }
 
     /// The parameter of a point on one of this kernel's curves.
@@ -1080,15 +1259,7 @@ impl<'a> Reader<'a> {
             // and a scaling, each of them that is a length here scales.
             "SURFACE_REPLICA" => {
                 let parent = ref_at(args, 1);
-                let scale = self
-                    .args(ref_at(args, 2), "CARTESIAN_TRANSFORMATION_OPERATOR_3D")
-                    .ok()?
-                    .get(4)
-                    .and_then(Arg::number)
-                    .unwrap_or(1.0);
-                if !(scale > 0.0 && scale.is_finite()) {
-                    return None;
-                }
+                let scale = self.operator_scale(ref_at(args, 2))?;
                 let (u, v) = self.chart_units(parent)?;
                 let (lu, lv) = self.length_parameters(parent)?;
                 Some((
@@ -1375,7 +1546,7 @@ impl<'a> Reader<'a> {
             ogeom_bail!(Construction, "#{id}: a direction without components");
         };
         let value = |i: usize| coords.get(i).and_then(Arg::number).unwrap_or(0.0);
-        ogeom_math::Direction2::new(ogeom_math::Vector2::new(value(0), value(1)), self.tol)
+        ogeom_math::Direction2::from_ratios(ogeom_math::Vector2::new(value(0), value(1)))
     }
 
     /// An `AXIS2_PLACEMENT_2D` as a frame, its reference direction the

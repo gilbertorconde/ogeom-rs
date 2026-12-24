@@ -456,6 +456,67 @@ fn a_mapped_camera_reads_in_every_form() {
     assert!(warnings.iter().any(|w| w == expected), "{warnings:?}");
 }
 
+/// A transformation operator a mapped item names as its target carries a
+/// camera as the placement of the same motion does: axis1 `Y`, axis2 `-X`
+/// and axis3 `Z` at `(1,2,3)` take the camera at `(4,0,0)` looking along X
+/// with its X along Y to `(1,6,3)` looking along Y with its X along -X,
+/// written as one entity or as a complex instance. An operator that
+/// mirrors (axis2 `X`) or scales leaves its view out with a camera warning.
+#[test]
+fn a_camera_mapped_through_a_transformation_operator_reads_as_its_motion() {
+    let body = "\
+#301=SHAPE_REPRESENTATION('',(#4),#99);
+#320=CARTESIAN_POINT('',(1.,2.,3.));
+#321=DIRECTION('',(0.,1.,0.));
+#323=CARTESIAN_POINT('',(4.,0.,0.));
+#324=AXIS2_PLACEMENT_3D('',#323,#3,#321);
+#325=CARTESIAN_POINT('',(0.,0.,1.));
+#326=AXIS2_PLACEMENT_3D('',#325,#2,#3);
+#327=PLANE('',#326);
+#328=CAMERA_MODEL_D3_MULTI_CLIPPING('moved',#324,#105,(#327));
+#329=CAMERA_USAGE(#328,#301);
+#360=DIRECTION('',(-1.,0.,0.));
+#361=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,#321,#360,#320,$,#2);
+#362=MAPPED_ITEM('',#329,#361);
+#363=DRAUGHTING_MODEL('operator',(#362),#99);
+#364=(CARTESIAN_TRANSFORMATION_OPERATOR(#321,#360,#320,1.)CARTESIAN_TRANSFORMATION_OPERATOR_3D(#2)\
+FUNCTIONALLY_DEFINED_TRANSFORMATION('','')GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM(''));
+#365=MAPPED_ITEM('',#329,#364);
+#366=DRAUGHTING_MODEL('complex operator',(#365),#99);
+#367=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,#321,#3,#320,$,#2);
+#368=MAPPED_ITEM('',#329,#367);
+#369=DRAUGHTING_MODEL('mirrored',(#368),#99);
+#370=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,#321,#360,#320,2.,#2);
+#371=MAPPED_ITEM('',#329,#370);
+#372=DRAUGHTING_MODEL('scaled',(#371),#99);
+";
+    let import = ogeom_io::read_step(&step(&format!("{VOLUME}{body}")), T).unwrap();
+    let document = &import.document;
+    let names: Vec<&str> = document.views().iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["operator", "complex operator"]);
+    let expected = Frame::new(Point::new(1.0, 6.0, 3.0), Direction::Y, -Direction::X, T).unwrap();
+    let section = Frame::new(Point::new(1.0, 2.0, 4.0), Direction::Z, Direction::Y, T).unwrap();
+    for (i, view) in document.views().iter().enumerate() {
+        assert_eq!(view.frame, expected, "{}", view.name);
+        assert_eq!(view.clipping, Some(Plane::new(section)), "{}", view.name);
+        assert_eq!(
+            document.view_volume(i),
+            Some(&stated_volume()),
+            "{}",
+            view.name
+        );
+    }
+    let warnings = &import.report.warnings;
+    for (id, view, target) in [("#368", "mirrored", "#367"), ("#371", "scaled", "#370")] {
+        let expected = format!(
+            "{id}: the mapped camera of view '{view}' is not read: the item maps its camera \
+             through {target}, a transformation operator that mirrors or scales, which a \
+             camera's placement cannot hold"
+        );
+        assert!(warnings.contains(&expected), "{expected}\n{warnings:?}");
+    }
+}
+
 /// A plane, a 2D placement, a planar box and an annotation plane read the
 /// same written as one entity or as a complex instance of their parts,
 /// whose attributes sit in the part of the entity that declares them.

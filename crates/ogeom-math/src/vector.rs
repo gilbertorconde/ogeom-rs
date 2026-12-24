@@ -8,6 +8,30 @@ use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAss
 
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 
+/// The exponent `k` with `value / 2^k` in `[1, 2)`, `None` for zero or a
+/// value that is not finite. `value` is not negative.
+fn exponent_of(value: f64) -> Option<i32> {
+    if value == 0.0 || !value.is_finite() {
+        return None;
+    }
+    // A subnormal value has no exponent field to read; brought up by 2^64,
+    // exactly, it has one.
+    let (normal, lifted) = if value < f64::MIN_POSITIVE {
+        (times_power_of_two(value, 64), 64)
+    } else {
+        (value, 0)
+    };
+    let field = i32::try_from((normal.to_bits() >> 52) & 0x7ff).ok()?;
+    Some(field - 1023 - lifted)
+}
+
+/// `value * 2^k`, exact wherever the result is normal: in two steps, so
+/// neither power overflows for any `k` a finite value can need.
+fn times_power_of_two(value: f64, k: i32) -> f64 {
+    let half = k / 2;
+    value * 2f64.powi(half) * 2f64.powi(k - half)
+}
+
 /// A free vector in space.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Vector {
@@ -120,6 +144,9 @@ impl Vector {
 
     /// This vector scaled to unit length.
     ///
+    /// A vector too long for the sum of its squares to be held is scaled
+    /// by a power of two first, so it normalizes like any other.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
@@ -127,14 +154,51 @@ impl Vector {
     /// Normalizing a near-zero vector amplifies whatever noise it holds into an
     /// arbitrary direction, so it is refused rather than approximated.
     pub fn normalized(self, tol: Tolerances) -> OgeomResult<Self> {
+        // A finite magnitude means every component is finite.
+        let m = self.magnitude();
+        if m.is_finite() && m > tol.confusion() {
+            return Ok(self / m);
+        }
+        self.normalized_otherwise(m, tol)
+    }
+
+    /// [`Self::normalized`] for a vector of magnitude `m` that is not finite
+    /// or not above `tol.confusion()`: one whose squares overflow, or one
+    /// refused.
+    #[cold]
+    #[inline(never)]
+    fn normalized_otherwise(self, m: f64, tol: Tolerances) -> OgeomResult<Self> {
         if !self.is_finite() {
             ogeom_bail!(Construction, "cannot normalize a non-finite vector");
         }
-        let m = self.magnitude();
         if m <= tol.confusion() {
-            ogeom_bail!(Construction, "cannot normalize a vector of magnitude {m}");
+            let m = self
+                .unit_exponent()
+                .map_or(0.0, |(scaled, k)| times_power_of_two(scaled.magnitude(), k));
+            ogeom_bail!(Construction, "cannot normalize a vector of magnitude {m:e}");
         }
-        Ok(self / m)
+        if m.is_finite() {
+            return Ok(self / m);
+        }
+        match self.unit_exponent() {
+            Some((scaled, _)) => Ok(scaled / scaled.magnitude()),
+            None => ogeom_bail!(Construction, "cannot normalize a non-finite vector"),
+        }
+    }
+
+    /// This vector divided by the power of two `2^k` that brings its
+    /// largest component into `[1, 2)`, and `k`; `None` for the zero vector
+    /// or a non-finite one.
+    ///
+    /// A power of two changes exponents and not digits, so the result has
+    /// this vector's direction exactly, but for any component smaller than
+    /// the largest by more than `2^1022`, and its magnitude neither
+    /// overflows nor underflows however long or short this vector is.
+    #[must_use]
+    pub fn unit_exponent(self) -> Option<(Self, i32)> {
+        let k = exponent_of(self.x.abs().max(self.y.abs()).max(self.z.abs()))?;
+        let down = |c: f64| times_power_of_two(c, -k);
+        Some((Self::new(down(self.x), down(self.y), down(self.z)), k))
     }
 
     /// Whether every component is finite.
@@ -335,14 +399,44 @@ impl Vector2 {
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
     /// magnitude is below `tol.confusion()`, or if any component is non-finite.
     pub fn normalized(self, tol: Tolerances) -> OgeomResult<Self> {
+        // A finite magnitude means every component is finite.
+        let m = self.magnitude();
+        if m.is_finite() && m > tol.confusion() {
+            return Ok(self / m);
+        }
+        self.normalized_otherwise(m, tol)
+    }
+
+    /// [`Self::normalized`] for a vector of magnitude `m` that is not finite
+    /// or not above `tol.confusion()`: one whose squares overflow, or one
+    /// refused.
+    #[cold]
+    #[inline(never)]
+    fn normalized_otherwise(self, m: f64, tol: Tolerances) -> OgeomResult<Self> {
         if !self.is_finite() {
             ogeom_bail!(Construction, "cannot normalize a non-finite vector");
         }
-        let m = self.magnitude();
         if m <= tol.confusion() {
-            ogeom_bail!(Construction, "cannot normalize a vector of magnitude {m}");
+            let m = self
+                .unit_exponent()
+                .map_or(0.0, |(scaled, k)| times_power_of_two(scaled.magnitude(), k));
+            ogeom_bail!(Construction, "cannot normalize a vector of magnitude {m:e}");
         }
-        Ok(self / m)
+        if m.is_finite() {
+            return Ok(self / m);
+        }
+        match self.unit_exponent() {
+            Some((scaled, _)) => Ok(scaled / scaled.magnitude()),
+            None => ogeom_bail!(Construction, "cannot normalize a non-finite vector"),
+        }
+    }
+
+    /// As [`Vector::unit_exponent`], in the plane.
+    #[must_use]
+    pub fn unit_exponent(self) -> Option<(Self, i32)> {
+        let k = exponent_of(self.x.abs().max(self.y.abs()))?;
+        let down = |c: f64| times_power_of_two(c, -k);
+        Some((Self::new(down(self.x), down(self.y)), k))
     }
 
     /// Whether both components are finite.

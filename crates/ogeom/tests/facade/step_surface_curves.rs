@@ -528,7 +528,7 @@ fn pcurves_on_a_scaled_surface_replica_are_kept() {
         highest += 2;
         extra.push_str(&format!(
             "#{origin}=CARTESIAN_POINT('',({},{},{}));\n\
-             #{operator}=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',$,$,#{origin},{},$);\n",
+             #{operator}=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,$,#{origin},{},$);\n",
             real(SHIFT[0]),
             real(SHIFT[1]),
             real(SHIFT[2]),

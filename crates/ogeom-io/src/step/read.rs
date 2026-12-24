@@ -70,7 +70,10 @@ const SURFACE_EXTENT: f64 = 1e5;
 /// What an import brought in, and what it left behind.
 #[derive(Debug, Default)]
 pub struct StepReport {
-    /// Millimetres per file unit, as the file's own unit section states it.
+    /// Millimetres per file unit, as the file's own unit section states it:
+    /// the length unit of the first context of a shape representation that
+    /// holds geometry, or else of any other. Where the contexts of shapes
+    /// disagree, each shape is read in its own and this is the first one's.
     pub scale_mm: f64,
     /// Instance keywords the reader never visited, with counts. Presentation,
     /// product structure and annotation live here by design; geometry landing
@@ -193,10 +196,15 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         unowned_cdsrs: Vec::new(),
         properties_of_definition: None,
         sdrs_of_property: None,
+        representations: None,
+        units_of_context: FastMap::default(),
+        context_scales: None,
+        file_units: (1.0, 1.0),
         depth: 0,
         tol,
     };
     (reader.report.scale_mm, reader.angle_scale) = reader.units()?;
+    reader.file_units = (reader.report.scale_mm, reader.angle_scale);
 
     let mut solids = Vec::new();
     let mut shells = Vec::new();
@@ -218,17 +226,37 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         .collect();
     ids.sort_unstable();
     let total = ids.len() as u64;
-    for (done, (id, is_solid)) in ids.into_iter().enumerate() {
-        ogeom_core::progress::checkpoint()?;
-        ogeom_core::progress::stage_at("step: solid", done as u64 + 1, total);
+    // Each body in the units of the representations listing it. Bodies in
+    // units of their own are read apart, each group with its own entities,
+    // so no vertex, edge or face is built once in one unit and taken up in
+    // another; one the groups share is refused by name.
+    let groups = reader.unit_groups(&ids)?;
+    let file_units = reader.file_units;
+    let mut archive = Built::default();
+    let mut read: Vec<(u64, bool, Shape)> = Vec::with_capacity(ids.len());
+    for (units, group) in groups {
+        (reader.report.scale_mm, reader.angle_scale) = units;
+        for (id, is_solid) in group {
+            ogeom_core::progress::checkpoint()?;
+            ogeom_core::progress::stage_at("step: solid", read.len() as u64 + 1, total);
+            let body = if is_solid {
+                reader.solid(id)?
+            } else {
+                reader.surface_model(id)?
+            };
+            read.push((id, is_solid, body));
+        }
+        archive.take_from(&mut reader)?;
+    }
+    archive.restore(&mut reader);
+    (reader.report.scale_mm, reader.angle_scale) = file_units;
+    read.sort_unstable_by_key(|&(id, ..)| id);
+    for (id, is_solid, body) in read {
+        by_item.insert(id, body.clone());
         if is_solid {
-            let solid = reader.solid(id)?;
-            by_item.insert(id, solid.clone());
-            solids.push(solid);
+            solids.push(body);
         } else {
-            let shell = reader.surface_model(id)?;
-            by_item.insert(id, shell.clone());
-            shells.push(shell);
+            shells.push(body);
         }
     }
     // Every widening the reader made (an edge's tolerance recording how far
@@ -399,8 +427,9 @@ struct Reader<'a> {
     /// exchange, which is O(usages × entities).
     cdsr_of_nauo: Option<FastMap<u64, u64>>,
     /// The `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`s that do not say which
-    /// usage they place, built with that index.
-    unowned_cdsrs: Vec<u64>,
+    /// usage they place, built with that index, each with the two
+    /// representations it relates where they read.
+    unowned_cdsrs: Vec<(u64, Option<(u64, u64)>)>,
     /// Definition → its `PROPERTY_DEFINITION`s, and property → its
     /// `SHAPE_DEFINITION_REPRESENTATION`s, built together once, so a datum
     /// target's lookup is not a scan of the whole exchange per property
@@ -408,6 +437,18 @@ struct Reader<'a> {
     /// answers is the lowest id, the one a scan in file order reaches first.
     properties_of_definition: Option<FastMap<u64, Vec<u64>>>,
     sdrs_of_property: Option<FastMap<u64, Vec<u64>>>,
+    /// Each representation's context, and the representations each item
+    /// is listed in, built once.
+    representations: Option<Representations>,
+    /// Each context's millimetres and radians per unit, the file's own
+    /// standing in for what it does not state.
+    units_of_context: FastMap<u64, (f64, f64)>,
+    /// The length and the angle scales every context in use states, each
+    /// `None` where they disagree, built on first use.
+    context_scales: Option<[Option<f64>; 2]>,
+    /// The file's own millimetres and radians per unit, for whatever no
+    /// context of its own states units for.
+    file_units: (f64, f64),
     /// How many geometry or shell builders are open on the stack. Entities
     /// refer to entities of their own kind (an offset surface to its basis,
     /// an oriented shell to its shell), so a file that refers in a circle
@@ -510,20 +551,46 @@ impl<'a> Reader<'a> {
             .filter(|(_, inst)| inst.part("GLOBAL_UNIT_ASSIGNED_CONTEXT").is_some())
             .map(|(id, _)| id)
             .collect();
-        let mut cited: Vec<u64> = if shapes_only {
-            self.instances
-                .values()
-                .filter(|inst| !inst.repeats)
-                .filter_map(|inst| {
-                    inst.parts
-                        .iter()
-                        .find(|(k, _)| k.ends_with("SHAPE_REPRESENTATION"))
-                        .and_then(|(_, args)| args.last())
-                        .and_then(Arg::reference)
-                })
-                .filter(|id| contexts.contains(id))
-                .collect()
-        } else {
+        if shapes_only {
+            // The contexts of representations holding geometry go first,
+            // then those of the rest: a representation of nothing but
+            // placements says nothing of the units its shapes are in.
+            let (mut holding, mut placing): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+            for inst in self.instances.values().filter(|inst| !inst.repeats) {
+                let Some((_, args)) = inst
+                    .parts
+                    .iter()
+                    .find(|(k, _)| k.ends_with("SHAPE_REPRESENTATION"))
+                else {
+                    continue;
+                };
+                let Some(context) = args
+                    .last()
+                    .and_then(Arg::reference)
+                    .filter(|id| contexts.contains(id))
+                else {
+                    continue;
+                };
+                let items = args.get(1).and_then(Arg::list).unwrap_or(&[]);
+                if items
+                    .iter()
+                    .filter_map(Arg::reference)
+                    .any(|item| self.is_geometry(item))
+                {
+                    holding.push(context);
+                } else {
+                    placing.push(context);
+                }
+            }
+            holding.sort_unstable();
+            holding.dedup();
+            placing.sort_unstable();
+            placing.retain(|c| holding.binary_search(c).is_err());
+            placing.dedup();
+            holding.extend(placing);
+            return holding;
+        }
+        let mut cited: Vec<u64> = {
             let mut refs = Vec::new();
             for (_, inst) in self.instances.iter().filter(|(_, inst)| !inst.repeats) {
                 for (_, args) in &inst.parts {
@@ -536,6 +603,324 @@ impl<'a> Reader<'a> {
         cited.sort_unstable();
         cited.dedup();
         cited
+    }
+
+    /// Whether representation item `id` is geometry rather than a placement
+    /// or a mapping of another representation's.
+    fn is_geometry(&self, id: u64) -> bool {
+        self.instances.unchecked(id).is_some_and(|item| {
+            !item.parts.iter().any(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "AXIS2_PLACEMENT_3D"
+                        | "AXIS2_PLACEMENT_2D"
+                        | "AXIS1_PLACEMENT"
+                        | "MAPPED_ITEM"
+                        | "CARTESIAN_TRANSFORMATION_OPERATOR_3D"
+                )
+            })
+        })
+    }
+
+    /// Each representation's context and the representations listing each
+    /// item, built on first use.
+    fn representations(&mut self) -> &Representations {
+        self.representations.get_or_insert_with(|| {
+            let mut found = Representations::default();
+            for (id, inst) in self.instances.iter().filter(|(_, inst)| !inst.repeats) {
+                let Some((items, context)) = representation_parts(inst) else {
+                    continue;
+                };
+                found.context.insert(id, context);
+                for item in items.iter().filter_map(Arg::reference) {
+                    found.listing.entry(item).or_default().push(id);
+                }
+            }
+            for reps in found.listing.values_mut() {
+                reps.sort_unstable();
+                reps.dedup();
+            }
+            found
+        })
+    }
+
+    /// Millimetres and radians per unit of representation `rep`'s
+    /// context, the file's own for what the context does not state, or
+    /// where `rep` is no representation or names no context.
+    ///
+    /// # Errors
+    ///
+    /// Where a unit the context assigns does not read.
+    fn units_of_representation(&mut self, rep: u64) -> OgeomResult<(f64, f64)> {
+        match self.representations().context.get(&rep).copied() {
+            Some(context) => self.units_of(context),
+            None => Ok(self.file_units),
+        }
+    }
+
+    /// Millimetres and radians per unit of context `context`: its first
+    /// assigned length and angle units that state a scale, the file's own
+    /// for either it does not state.
+    fn units_of(&mut self, context: u64) -> OgeomResult<(f64, f64)> {
+        if let Some(&units) = self.units_of_context.get(&context) {
+            return Ok(units);
+        }
+        let assigned: Vec<u64> = match self.lookup(context)? {
+            Some(instance) => instance
+                .part("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Arg::list)
+                .flatten()
+                .filter_map(Arg::reference)
+                .collect(),
+            None => Vec::new(),
+        };
+        let (mut length, mut angle) = (None, None);
+        for id in assigned {
+            if length.is_some() && angle.is_some() {
+                break;
+            }
+            let Some(unit) = self.instances.unchecked(id) else {
+                continue;
+            };
+            let for_length = length.is_none() && unit.part("LENGTH_UNIT").is_some();
+            let for_angle = angle.is_none() && unit.part("PLANE_ANGLE_UNIT").is_some();
+            if !for_length && !for_angle {
+                continue;
+            }
+            let Some(unit) = self.lookup(id)? else {
+                continue;
+            };
+            if for_length {
+                length = self.length_unit(id, unit)?;
+            }
+            if for_angle {
+                angle = self.angle_unit(unit)?;
+            }
+        }
+        let units = (
+            length.unwrap_or(self.file_units.0),
+            angle.unwrap_or(self.file_units.1),
+        );
+        self.units_of_context.insert(context, units);
+        Ok(units)
+    }
+
+    /// The units of the representations listing body `id`, the file's own
+    /// where none does.
+    ///
+    /// # Errors
+    ///
+    /// Where two representations listing it are in different units, or a
+    /// unit of one does not read.
+    fn units_of_item(&mut self, id: u64) -> OgeomResult<(f64, f64)> {
+        let reps = self
+            .representations()
+            .listing
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let mut found: Option<(u64, (f64, f64))> = None;
+        for rep in reps {
+            let units = self.units_of_representation(rep)?;
+            match found {
+                None => found = Some((rep, units)),
+                Some((first, held)) if !same_units(held, units) => ogeom_bail!(
+                    Construction,
+                    "#{id} is listed by #{first}, in {}, and by #{rep}, in {}: \
+                     nothing says which units it is in",
+                    format_units(held),
+                    format_units(units)
+                ),
+                Some(_) => {}
+            }
+        }
+        Ok(found.map_or(self.file_units, |(_, units)| units))
+    }
+
+    /// The bodies `ids` in groups of one unit each, in the order each unit
+    /// is first met and each group in the order given.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::units_of_item`].
+    fn unit_groups(&mut self, ids: &[(u64, bool)]) -> OgeomResult<UnitGroups> {
+        let mut groups: UnitGroups = Vec::new();
+        for &(id, is_solid) in ids {
+            let units = self.units_of_item(id)?;
+            match groups.iter_mut().find(|(held, _)| same_units(*held, units)) {
+                Some((_, group)) => group.push((id, is_solid)),
+                None => groups.push((units, vec![(id, is_solid)])),
+            }
+        }
+        if groups.is_empty() {
+            groups.push((self.file_units, Vec::new()));
+        }
+        Ok(groups)
+    }
+
+    /// `read` with the units of representation `rep` in force.
+    ///
+    /// # Errors
+    ///
+    /// Where a unit of `rep`'s context does not read, or `read` fails.
+    fn in_units_of<T>(
+        &mut self,
+        rep: u64,
+        read: impl FnOnce(&mut Self) -> OgeomResult<T>,
+    ) -> OgeomResult<T> {
+        let units = self.units_of_representation(rep)?;
+        let held = (self.report.scale_mm, self.angle_scale);
+        (self.report.scale_mm, self.angle_scale) = units;
+        let out = read(self);
+        (self.report.scale_mm, self.angle_scale) = held;
+        out
+    }
+
+    /// `read` with lengths in `scale` millimetres per unit.
+    fn at_length_scale<T>(&mut self, scale: f64, read: impl FnOnce(&mut Self) -> T) -> T {
+        let held = self.report.scale_mm;
+        self.report.scale_mm = scale;
+        let out = read(self);
+        self.report.scale_mm = held;
+        out
+    }
+
+    /// The representations listing item `id`, ascending.
+    fn listing(&mut self, id: u64) -> Vec<u64> {
+        self.representations()
+            .listing
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The `kind` scale every context the file's representations name
+    /// states, `None` where two state different ones or one's units do
+    /// not read.
+    fn context_scale(&mut self, kind: UnitKind) -> Option<f64> {
+        let scales = match self.context_scales {
+            Some(scales) => scales,
+            None => {
+                let mut contexts: Vec<u64> =
+                    self.representations().context.values().copied().collect();
+                contexts.sort_unstable();
+                contexts.dedup();
+                let mut scales = [Some(self.file_units.0), Some(self.file_units.1)];
+                for context in contexts {
+                    match self.units_of(context) {
+                        Ok(units) => {
+                            for (held, kind) in scales.iter_mut().zip(UnitKind::BOTH) {
+                                if held.is_some_and(|s| !same_scale(s, kind.of(units))) {
+                                    *held = None;
+                                }
+                            }
+                        }
+                        Err(_) => scales = [None, None],
+                    }
+                }
+                self.context_scales = Some(scales);
+                scales
+            }
+        };
+        match kind {
+            UnitKind::Length => scales[0],
+            UnitKind::Angle => scales[1],
+        }
+    }
+
+    /// The `kind` scale of an annotation, a camera or a datum target's
+    /// placement that representations `reps` hold: theirs where they
+    /// agree, the file's where none holds it and every context agrees.
+    ///
+    /// # Errors
+    ///
+    /// Why it has no scale: the representations holding it disagree, the
+    /// units of one do not read, or none holds it and the file's contexts
+    /// disagree. No scale is guessed.
+    fn held_scale(&mut self, reps: &[u64], kind: UnitKind) -> Result<f64, String> {
+        let mut found: Option<(u64, f64)> = None;
+        for &rep in reps {
+            let scale = match self.units_of_representation(rep) {
+                Ok(units) => kind.of(units),
+                Err(e) => {
+                    return Err(format!(
+                        "the units of #{rep}, which holds it, do not read: {e}"
+                    ));
+                }
+            };
+            match found {
+                None => found = Some((rep, scale)),
+                Some((first, held)) if !same_scale(held, scale) => {
+                    return Err(format!(
+                        "it is held by #{first}, in {held} {unit} per unit, and by #{rep}, in \
+                         {scale} {unit} per unit",
+                        unit = kind.unit()
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        match found {
+            Some((_, scale)) => Ok(scale),
+            None => self.context_scale(kind).ok_or_else(|| {
+                format!(
+                    "no representation holds it, and the file's contexts state different {} units",
+                    kind.name()
+                )
+            }),
+        }
+    }
+
+    /// The `kind` scale of a measure whose unit is `unit`: the unit's own,
+    /// or the file's where it states none this reads and every context
+    /// agrees.
+    ///
+    /// # Errors
+    ///
+    /// Where the unit is of the other kind, or states no scale this reads
+    /// while the file's contexts disagree. No scale is guessed.
+    fn measure_scale(&mut self, unit: Option<&Arg>, kind: UnitKind) -> Result<f64, String> {
+        let named = unit.and_then(Arg::reference);
+        if let Some(id) = named
+            && let Some(instance) = self.instances.unchecked(id)
+        {
+            let (own, other) = match kind {
+                UnitKind::Length => ("LENGTH_UNIT", "PLANE_ANGLE_UNIT"),
+                UnitKind::Angle => ("PLANE_ANGLE_UNIT", "LENGTH_UNIT"),
+            };
+            if instance.part(own).is_some() {
+                let scale = match self.lookup(id) {
+                    Ok(Some(unit)) => match kind {
+                        UnitKind::Length => self.length_unit(id, unit),
+                        UnitKind::Angle => self.angle_unit(unit),
+                    }
+                    .ok()
+                    .flatten(),
+                    _ => None,
+                };
+                if let Some(scale) = scale.filter(|s| s.is_finite() && *s > 0.0) {
+                    return Ok(scale);
+                }
+            } else if instance.part(other).is_some() {
+                return Err(format!(
+                    "is a {} stated in #{id}, which is no {} unit",
+                    kind.name(),
+                    kind.name()
+                ));
+            }
+        }
+        self.context_scale(kind).ok_or_else(|| {
+            let unit =
+                named.map_or_else(|| "names no unit".to_owned(), |id| format!("names #{id}"));
+            format!(
+                "{unit}, which states no {} scale this reads, and the file's contexts state \
+                 different {} units",
+                kind.name(),
+                kind.name()
+            )
+        })
     }
 
     /// Millimetres and radians per file length and angle unit.
@@ -952,6 +1337,145 @@ impl Visited {
                 .unwrap_or(false),
             Self::Sparse(seen) => seen.contains(&id),
         }
+    }
+}
+
+/// Bodies by the units they are read in: millimetres and radians per unit,
+/// and the bodies, each an id and whether it is a solid.
+type UnitGroups = Vec<((f64, f64), Vec<(u64, bool)>)>;
+
+/// Each representation's context, and the representations each item is
+/// listed in, each list ascending.
+#[derive(Default)]
+struct Representations {
+    context: FastMap<u64, u64>,
+    listing: FastMap<u64, Vec<u64>>,
+}
+
+/// The items and the context of a representation, whatever its subtype,
+/// written simple or complex; `None` for anything else.
+fn representation_parts(instance: &Instance) -> Option<(&[Arg], u64)> {
+    let args = if instance.complex {
+        instance.part("REPRESENTATION")?
+    } else {
+        let (keyword, args) = instance.parts.first()?;
+        if !(keyword == "REPRESENTATION"
+            || keyword.ends_with("_REPRESENTATION")
+            || keyword.ends_with("_REPRESENTATION_WITH_PARAMETERS")
+            || keyword.ends_with("_MODEL"))
+        {
+            return None;
+        }
+        args.as_slice()
+    };
+    let items = args.get(1)?.list()?;
+    let context = args.get(2)?.reference()?;
+    Some((items, context))
+}
+
+/// Whether two units agree, within what their own rounding allows.
+fn same_units(a: (f64, f64), b: (f64, f64)) -> bool {
+    same_scale(a.0, b.0) && same_scale(a.1, b.1)
+}
+
+/// Whether two scales agree, within what their own rounding allows.
+fn same_scale(p: f64, q: f64) -> bool {
+    (p - q).abs() <= 1e-12 * p.abs().max(q.abs())
+}
+
+/// Which of a context's two units a value is read in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UnitKind {
+    Length,
+    Angle,
+}
+
+impl UnitKind {
+    const BOTH: [Self; 2] = [Self::Length, Self::Angle];
+
+    /// This kind's scale of `units`, millimetres and radians per unit.
+    const fn of(self, (length, angle): (f64, f64)) -> f64 {
+        match self {
+            Self::Length => length,
+            Self::Angle => angle,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Length => "length",
+            Self::Angle => "angle",
+        }
+    }
+
+    /// What this kind's scale counts.
+    const fn unit(self) -> &'static str {
+        match self {
+            Self::Length => "mm",
+            Self::Angle => "rad",
+        }
+    }
+}
+
+/// Units as a report names them.
+fn format_units((length, angle): (f64, f64)) -> String {
+    format!("{length} mm and {angle} rad per unit")
+}
+
+/// The topology bodies in one unit built, kept apart from what bodies in
+/// another build.
+#[derive(Default)]
+struct Built {
+    vertices: FastMap<u64, Shape>,
+    edges: FastMap<u64, BuiltEdge>,
+    faces: FastMap<u64, Shape>,
+    pieces: FastMap<u64, Vec<(u64, BuiltEdge)>>,
+    band_faces: FastSet<u64>,
+}
+
+impl Built {
+    /// Move what `reader` built into the archive.
+    ///
+    /// # Errors
+    ///
+    /// Where an entity was built for bodies in another unit as well.
+    fn take_from(&mut self, reader: &mut Reader<'_>) -> OgeomResult<()> {
+        fn merge<V>(
+            kind: &str,
+            into: &mut FastMap<u64, V>,
+            from: FastMap<u64, V>,
+        ) -> OgeomResult<()> {
+            for (id, value) in from {
+                if into.insert(id, value).is_some() {
+                    ogeom_bail!(
+                        Construction,
+                        "#{id}: a {kind} of bodies whose representations are in \
+                         different units; nothing says which units it is in"
+                    );
+                }
+            }
+            Ok(())
+        }
+        merge(
+            "vertex",
+            &mut self.vertices,
+            std::mem::take(&mut reader.vertices),
+        )?;
+        merge("edge", &mut self.edges, std::mem::take(&mut reader.edges))?;
+        merge("face", &mut self.faces, std::mem::take(&mut reader.faces))?;
+        merge("edge", &mut self.pieces, std::mem::take(&mut reader.pieces))?;
+        self.band_faces
+            .extend(std::mem::take(&mut reader.band_faces));
+        Ok(())
+    }
+
+    /// Hand everything archived back to `reader`.
+    fn restore(self, reader: &mut Reader<'_>) {
+        reader.vertices = self.vertices;
+        reader.edges = self.edges;
+        reader.faces = self.faces;
+        reader.pieces = self.pieces;
+        reader.band_faces = self.band_faces;
     }
 }
 

@@ -23,6 +23,12 @@ pub struct Direction(Vector);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Direction2(Vector2);
 
+/// The shortest length a direction's ratios are divided by as they stand:
+/// below it the sum of squares nears the subnormal range and loses digits,
+/// and at or above it (and short of overflow) `v / |v|` is as good as it is
+/// for any vector.
+const HELD_WHOLE: f64 = 1e-150;
+
 impl Direction {
     /// +X.
     pub const X: Self = Self(Vector::X);
@@ -48,6 +54,34 @@ impl Direction {
     /// As [`Direction::new`].
     pub fn from_coords(x: f64, y: f64, z: f64, tol: Tolerances) -> OgeomResult<Self> {
         Self::new(Vector::new(x, y, z), tol)
+    }
+
+    /// The direction stated by ratios `v` of any length but zero: scaled by
+    /// a power of two before it is normalized, so no length that `f64` holds
+    /// overflows or underflows on the way. A file's direction is its ratios,
+    /// and the standards that write them accept any that are not all zero.
+    ///
+    /// Where [`Direction::new`] accepts `v` under tolerances whose
+    /// confusion distance is at least `1e-150`, the two agree to the bit:
+    /// each then divides `v` by its magnitude, or, where that overflows,
+    /// scales it by the same power of two first.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if `v` is
+    /// zero or not finite.
+    pub fn from_ratios(v: Vector) -> OgeomResult<Self> {
+        if !v.is_finite() {
+            ogeom_bail!(Construction, "a direction must be finite; got {v:?}");
+        }
+        let m = v.magnitude();
+        if m.is_finite() && m >= HELD_WHOLE {
+            return Ok(Self(v / m));
+        }
+        let Some((scaled, _)) = v.unit_exponent() else {
+            ogeom_bail!(Construction, "a direction's ratios cannot all be zero");
+        };
+        Ok(Self(scaled / scaled.magnitude()))
     }
 
     /// A direction from a vector that is *already* a unit vector.
@@ -278,6 +312,25 @@ impl Direction2 {
     /// As [`Direction2::new`].
     pub fn from_coords(x: f64, y: f64, tol: Tolerances) -> OgeomResult<Self> {
         Self::new(Vector2::new(x, y), tol)
+    }
+
+    /// As [`Direction::from_ratios`], in the plane.
+    ///
+    /// # Errors
+    ///
+    /// As [`Direction::from_ratios`].
+    pub fn from_ratios(v: Vector2) -> OgeomResult<Self> {
+        if !v.is_finite() {
+            ogeom_bail!(Construction, "a direction must be finite; got {v:?}");
+        }
+        let m = v.magnitude();
+        if m.is_finite() && m >= HELD_WHOLE {
+            return Ok(Self(v / m));
+        }
+        let Some((scaled, _)) = v.unit_exponent() else {
+            ogeom_bail!(Construction, "a direction's ratios cannot all be zero");
+        };
+        Ok(Self(scaled / scaled.magnitude()))
     }
 
     /// A direction from a vector that is *already* a unit vector.
@@ -608,5 +661,82 @@ mod tests {
         assert!(up.to_2d(T).unwrap().is_equal(d, T));
         // A direction with nothing in the XY plane cannot be projected into it.
         assert!(Direction::Z.to_2d(T).is_err());
+    }
+
+    /// Ratios too long for their squares to be held, or too short, state a
+    /// direction like any others: two equal ratios one at 45 degrees, one
+    /// alone its axis. Zero or a ratio that is not finite states none.
+    #[test]
+    fn ratios_of_any_length_state_their_direction() {
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        for (ratios, expected) in [
+            (Vector::new(1e200, 0.0, 0.0), Vector::X),
+            (Vector::new(0.0, -f64::MAX, 0.0), -Vector::Y),
+            (Vector::new(1e160, 1e160, 0.0), Vector::new(half, half, 0.0)),
+            (
+                Vector::new(1e-170, 1e-170, 0.0),
+                Vector::new(half, half, 0.0),
+            ),
+            (Vector::new(0.0, 0.0, 5e-324), Vector::Z),
+            (Vector::new(1e-8, 0.0, 0.0), Vector::X),
+        ] {
+            let d = Direction::from_ratios(ratios).unwrap().vector();
+            assert!(
+                (d - expected).magnitude() <= 4.0 * f64::EPSILON,
+                "{ratios:?}: {d:?}"
+            );
+        }
+        for bad in [
+            Vector::ZERO,
+            Vector::new(f64::NAN, 1.0, 0.0),
+            Vector::splat(f64::INFINITY),
+        ] {
+            assert!(Direction::from_ratios(bad).is_err(), "{bad:?}");
+        }
+        for (ratios, expected) in [
+            (Vector2::new(1e200, 1e200), Vector2::new(half, half)),
+            (Vector2::new(-1e-170, 0.0), -Vector2::X),
+        ] {
+            let d = Direction2::from_ratios(ratios).unwrap().vector();
+            assert!(
+                (d - expected).magnitude() <= 4.0 * f64::EPSILON,
+                "{ratios:?}: {d:?}"
+            );
+        }
+        assert!(Direction2::from_ratios(Vector2::ZERO).is_err());
+    }
+
+    /// Wherever the plain constructor accepts ratios, reading them as
+    /// ratios gives the same direction to the bit, so no file whose
+    /// directions read before reads differently.
+    #[test]
+    fn ratios_the_plain_constructor_accepts_read_to_the_bit() {
+        for ratios in [
+            Vector::new(0.3, -0.7, 1e-9),
+            Vector::new(1e100, 3e99, -2e100),
+            Vector::new(1e-6, 1e-6, 1e-6),
+            Vector::new(7.0, 0.0, 0.0),
+        ] {
+            assert_eq!(
+                Direction::from_ratios(ratios).unwrap(),
+                Direction::new(ratios, T).unwrap(),
+                "{ratios:?}"
+            );
+        }
+    }
+
+    /// A vector whose squares overflow normalizes, where it came back as
+    /// zero; one too short to normalize is refused at its true magnitude.
+    #[test]
+    fn a_vector_whose_squares_overflow_normalizes() {
+        let long = Vector::new(1e200, 0.0, 0.0).normalized(T).unwrap();
+        assert_eq!(long, Vector::X);
+        let both = Vector::new(-1e160, 1e160, 0.0).normalized(T).unwrap();
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        assert!((both - Vector::new(-half, half, 0.0)).magnitude() <= 4.0 * f64::EPSILON);
+        let plane = Vector2::new(0.0, 1e300).normalized(T).unwrap();
+        assert_eq!(plane, Vector2::Y);
+        let short = Vector::new(1e-170, 1e-170, 0.0).normalized(T).unwrap_err();
+        assert!(short.to_string().contains("magnitude 1.414"), "{short}");
     }
 }

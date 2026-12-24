@@ -3895,8 +3895,11 @@ tests = [
     "crates/ogeom/tests/facade/step_pmi_rules.rs",
     "crates/ogeom/tests/facade/step_surface_curves.rs",
     "crates/ogeom-io/tests/io/sheet_export.rs",
+    "crates/ogeom-io/tests/io/step_annotation_units.rs",
     "crates/ogeom-io/tests/io/step_construction.rs",
     "crates/ogeom-io/tests/io/step_left_out.rs",
+    "crates/ogeom-io/tests/io/step_operators.rs",
+    "crates/ogeom-io/tests/io/step_units.rs",
     "crates/ogeom-io/tests/io/step_views.rs",
 ]
 
