@@ -28,12 +28,12 @@ use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::Curve3d;
 use ogeom_math::Point;
 use ogeom_topo::{
-    EdgeData, EdgeRepr, Filter, Location, Model, NodeData, Orientation, Shape, ShapeType, TShapeId,
-    VertexData, explore, explore_unique,
+    EdgeData, EdgeRepr, Filter, Location, Model, NodeData, Orientation, SameKey, Shape, ShapeType,
+    TShapeId, VertexData, explore, explore_unique,
 };
 
 use crate::bins::Bins;
-use crate::build::{edge_vertices, make_face_on, make_shell, make_wire};
+use crate::build::{edge_vertices, make_face_placed_on, make_shell, make_wire};
 use crate::history::{Built, History};
 
 /// Roles sewing assigns.
@@ -417,8 +417,7 @@ impl Sewn {
     pub fn edges_walked_one_way(&self, model: &Model) -> OgeomResult<Vec<Shape>> {
         let mut out = Vec::new();
         for shell in &self.shells {
-            let mut walks: FastMap<(TShapeId, ogeom_topo::Location), (Shape, usize, usize)> =
-                FastMap::default();
+            let mut walks: FastMap<(TShapeId, Place), (Shape, usize, usize)> = FastMap::default();
             let mut order = Vec::new();
             for face in explore(model, shell, Filter::OfType(ShapeType::Face))? {
                 for edge in explore(model, &face, Filter::OfType(ShapeType::Edge))? {
@@ -429,8 +428,8 @@ impl Sewn {
                     {
                         continue;
                     }
-                    let key = (edge.node(), edge.location().clone());
-                    let walk = walks.entry(key.clone()).or_insert_with(|| {
+                    let key = (edge.node(), standing(model, edge.location())?);
+                    let walk = walks.entry(key).or_insert_with(|| {
                         order.push(key);
                         (edge.clone(), 0, 0)
                     });
@@ -477,6 +476,25 @@ impl Sewn {
 /// with other shapes is copied before the sewing edits it
 /// ([`Model::unshare_each`]); the history runs from the faces given.
 ///
+/// Edges are compared where they stand. Faces that all stand under
+/// placements composing to one transform that keeps distances (one
+/// location, or separate datums holding the same move, turn or mirror)
+/// are sewn as stored and come back under the first face's placement,
+/// each on its own surface with its own trims. Where placements differ,
+/// or the transform scales, a face standing elsewhere than unplaced is
+/// baked first: rebuilt with its placement in its geometry, its trims
+/// derived again where its edges now stand, so the gap and the
+/// tolerances stated are distances where it stands; faces all under one
+/// scale that the sewing changes nothing of come back as given. A
+/// placement that moves nothing ([`Location::moves_nothing`]) counts as
+/// none.
+///
+/// A face given again where it already stands and the same way round, as
+/// two copies of one shell put in one place, is another instance of it:
+/// each instance keeps its own edges, and nothing of one is joined to
+/// another. A face given once each way round is one wall seen from both
+/// sides, as between two cells, and is sewn to both.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if `faces` is
@@ -494,18 +512,10 @@ pub fn sew(model: &mut Model, faces: &[Shape], tol: Tolerances) -> OgeomResult<S
 /// into what it bounds. A repair that must hand back a shell facing out
 /// sews with this instead.
 ///
-/// A face baked out of its placements (one holding edges under different
-/// placements) is handed back as given where the sewing changes none of
-/// its edges and vertices. A placement that moves nothing
-/// ([`Location::moves_nothing`]) counts as none.
-///
 /// # Errors
 ///
 /// As [`sew`], and [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
-/// if a closed shell whose faces were turned cannot be meshed, if a face
-/// placed as a whole (by its own location or its surface's) would be
-/// rebuilt, which would leave its placement out, or if the sewing would
-/// change an edge or a vertex of a face baked out of its placements.
+/// if a closed shell whose faces were turned cannot be meshed.
 pub fn sew_measured(model: &mut Model, faces: &[Shape], tol: Tolerances) -> OgeomResult<Sewn> {
     sew_with(model, faces, 0.0, true, tol)
 }
@@ -671,6 +681,9 @@ fn sew_faces(
     measured: bool,
     tol: Tolerances,
 ) -> OgeomResult<Option<Sewn>> {
+    if let Some(at) = one_placement(model, all)? {
+        return sew_where_stored(model, all, settled, gap, measured, &at, tol);
+    }
     let reach = gap.max(tol.confusion());
     let originals: Vec<Shape> = all
         .iter()
@@ -696,11 +709,32 @@ fn sew_faces(
     // location) would be read as one edge where it stands first. A face
     // holding such a node is baked: rebuilt with its placements in its
     // geometry, every edge a node of its own where it stands.
-    let mut baked = unshared(model, &originals, tol)?;
+    // Faces all under one scaled placement are baked for their tolerances'
+    // sake alone; where the sewing then changes nothing of them, they come
+    // back as given, each instance's faces still the definition's.
+    let scaled_alone = common_place(model, &originals)?.is_some_and(|at| !at.is_rigid());
+    let (mut baked, instances) = unshared(model, &originals, tol)?;
+    let mut cut = false;
     if gap > 0.0 {
-        baked = split_at_vertices(model, &baked, reach, tol)?;
+        let whole = split_at_vertices(model, &baked, &instances, reach, tol)?;
+        cut = whole != baked;
+        baked = whole;
     }
     let faces = baked.as_slice();
+    // Which instance each edge and vertex is of: nothing of one instance is
+    // merged with anything of another, coincident as they are.
+    let mut instance_of: FastMap<TShapeId, usize> = FastMap::default();
+    for (face, &instance) in faces.iter().zip(&instances) {
+        if instance == 0 {
+            continue;
+        }
+        for kind in [ShapeType::Edge, ShapeType::Vertex] {
+            for sub in explore_unique(model, face, kind)? {
+                instance_of.insert(sub.node(), instance);
+            }
+        }
+    }
+    let instance = |id: TShapeId| instance_of.get(&id).copied().unwrap_or(0);
 
     // Vertices first, and this is not an optimisation; it is what makes the
     // rest work. Deciding that two edges are one edge leaves the *neighbouring*
@@ -709,7 +743,7 @@ fn sew_faces(
     // mixture is reported to have a gap, because it has one: `is_same_position`
     // asks whether one node appears at two placements, which is the right
     // question and not this one.
-    let mut vertices = merge_vertices(model, faces, reach, tol)?;
+    let mut vertices = merge_vertices(model, faces, &instance, reach, tol)?;
     // Two edges decided to be one must end on the same vertices, or the
     // faces that bounded the dropped one keep its neighbours ending where
     // the dropped one did, and their wires open. Twins whose ends are still
@@ -723,15 +757,20 @@ fn sew_faces(
         // Every distinct edge node used by the faces, with the geometry that
         // decides whether two of them are the same edge.
         let mut catalogue: Vec<(TShapeId, Fingerprint)> = Vec::new();
+        let mut of_instance: FastMap<TShapeId, usize> = FastMap::default();
         let mut catalogued: FastSet<TShapeId> = FastSet::default();
         for face in faces {
             for edge in explore_unique(model, face, ShapeType::Edge)? {
+                let at = instance(edge.node());
                 let id = rebuilt_edges
                     .get(&edge.node())
                     .copied()
                     .unwrap_or(edge.node());
                 if !catalogued.insert(id) {
                     continue;
+                }
+                if at > 0 {
+                    of_instance.insert(id, at);
                 }
                 if let Some(mut print) = fingerprint(model, &Shape::of(id), tol)? {
                     // Every comparison honours an edge's width, so the gap
@@ -747,13 +786,19 @@ fn sew_faces(
         // way from the one it replaced.
         let mut merged: FastMap<TShapeId, (TShapeId, bool)> = FastMap::default();
         let mut joined = 0;
-        let starts = StartBins::new(&catalogue, tol);
+        let instances = catalogue
+            .iter()
+            .map(|(id, _)| of_instance.get(id).copied().unwrap_or(0))
+            .collect();
+        let starts = StartBins::new(&catalogue, instances, tol);
         for i in 0..catalogue.len() {
             if merged.contains_key(&catalogue[i].0) {
                 continue;
             }
             for j in starts.twin_candidates(&catalogue, i) {
-                if merged.contains_key(&catalogue[j].0) {
+                if merged.contains_key(&catalogue[j].0)
+                    || of_instance.get(&catalogue[i].0) != of_instance.get(&catalogue[j].0)
+                {
                     continue;
                 }
                 let Some(flipped) = catalogue[i].1.same_as(&catalogue[j].1, tol)? else {
@@ -941,55 +986,6 @@ fn sew_faces(
     for (dropped, kept) in &merged {
         substitution.entry(*dropped).or_insert(*kept);
     }
-    // A face placed as a whole, by its own location or its surface's, is
-    // rebuilt below on its stored surface if any of its edges changes: the
-    // face loses its placement and its edges keep theirs, so it stands, and
-    // faces, where nothing put it. A placement that moves nothing loses
-    // nothing. A face baked out of its placements may hold a closed curve
-    // whose trim no longer starts where its edge does, which nothing
-    // checks. A measured sewing refuses to hand back the first, and hands
-    // back the second's original, unbaked, where the sewing changes none of
-    // its edges and vertices, refusing it where it changes one.
-    let mut unbaked: FastSet<usize> = FastSet::default();
-    if measured {
-        let mut changed: FastSet<TShapeId> = substitution
-            .iter()
-            .flat_map(|(dropped, (kept, _))| [*dropped, *kept])
-            .collect();
-        changed.extend(vertices.iter().flat_map(|(gone, kept)| [*gone, *kept]));
-        for (index, (face, original)) in faces.iter().zip(&originals).enumerate() {
-            if face.node() != original.node() {
-                let holds = |kind| -> OgeomResult<bool> {
-                    Ok(explore_unique(model, face, kind)?
-                        .iter()
-                        .any(|s| changed.contains(&s.node())))
-                };
-                if holds(ShapeType::Edge)? || holds(ShapeType::Vertex)? {
-                    ogeom_bail!(
-                        Construction,
-                        "sewing would change a face baked out of its placement"
-                    );
-                }
-                unbaked.insert(index);
-                continue;
-            }
-            let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
-                ogeom_bail!(Construction, "expected a face");
-            };
-            let whole = !face.location().moves_nothing(model.datums())?
-                || !data.location.moves_nothing(model.datums())?;
-            if whole
-                && explore_unique(model, face, ShapeType::Edge)?
-                    .iter()
-                    .any(|e| substitution.contains_key(&e.node()))
-            {
-                ogeom_bail!(
-                    Construction,
-                    "sewing would rebuild a face placed as a whole without its placement"
-                );
-            }
-        }
-    }
     // An edge whose two ends were merged into one vertex, all of it within
     // the reach of that vertex, has shrunk to the point: no ring walks it.
     let mut collapsed: FastSet<TShapeId> = FastSet::default();
@@ -1029,11 +1025,18 @@ fn sew_faces(
         }
     }
 
+    let as_given = scaled_alone
+        && !cut
+        && vertices.is_empty()
+        && merged.is_empty()
+        && rebuilt_edges.is_empty()
+        && collapsed.is_empty();
+
     let mut history = History::new();
     let mut rebuilt = Vec::with_capacity(all.len());
     // Each rebuilt face's original, and whether it is that original's copy.
     let mut sources: Vec<(Shape, bool)> = Vec::with_capacity(all.len());
-    let mut sewing = faces.iter().zip(&originals).enumerate();
+    let mut sewing = faces.iter().zip(&originals);
     for (face, settled) in all.iter().zip(settled) {
         if *settled {
             // Its edges and vertices stay as they were: the face is its own
@@ -1043,11 +1046,10 @@ fn sew_faces(
             sources.push((face.clone(), true));
             continue;
         }
-        let Some((index, (face, original))) = sewing.next() else {
+        let Some((face, original)) = sewing.next() else {
             ogeom_bail!(Construction, "a face to sew was lost");
         };
-        if unbaked.contains(&index) {
-            // Nothing of it changed: the face as given, its own copy.
+        if as_given {
             model.set_derived(original, std::slice::from_ref(original), roles::SEWN_FACE)?;
             rebuilt.push(original.clone());
             sources.push((original.clone(), true));
@@ -1095,6 +1097,91 @@ fn sew_faces(
         shells,
         joined,
         free_edges,
+        history,
+    }))
+}
+
+/// The placement every face stands under, where all of them compose to
+/// one rigid transform that moves something and no node is given twice:
+/// the first face's. `None` where any differs, none moves, or the
+/// transform scales.
+fn one_placement(model: &Model, faces: &[Shape]) -> OgeomResult<Option<Location>> {
+    Ok(match (faces.first(), common_place(model, faces)?) {
+        (Some(first), Some(at)) if at != Place::unplaced() && at.is_rigid() => {
+            Some(first.location().clone())
+        }
+        _ => None,
+    })
+}
+
+/// Where every face stands, where all stand in one place and no node is
+/// given twice; `None` otherwise.
+fn common_place(model: &Model, faces: &[Shape]) -> OgeomResult<Option<Place>> {
+    let Some(first) = faces.first() else {
+        return Ok(None);
+    };
+    let at = standing(model, first.location())?;
+    let mut nodes: FastSet<TShapeId> = FastSet::default();
+    for face in faces {
+        if !nodes.insert(face.node()) || standing(model, face.location())? != at {
+            return Ok(None);
+        }
+    }
+    Ok(Some(at))
+}
+
+/// Faces that all stand under one rigid placement, sewn where they are
+/// stored and the shells placed by `at` as one.
+///
+/// A move, a turn, a mirror or a point mirror keeps every distance, which
+/// edges meet, which way a closed shell faces and every chart, so the gap
+/// and every tolerance stated read the same in the stored frame as where
+/// the faces stand. The faces' own geometry is sewn as it is, with nothing
+/// baked, and every face comes back under `at`, its surface and its trims
+/// as they were. A scale is not taken this way: tolerances are stated in
+/// the stored frame and read as distances where the shape stands.
+fn sew_where_stored(
+    model: &mut Model,
+    all: &[Shape],
+    settled: &[bool],
+    gap: f64,
+    measured: bool,
+    at: &Location,
+    tol: Tolerances,
+) -> OgeomResult<Option<Sewn>> {
+    let stored: Vec<Shape> = all
+        .iter()
+        .map(|face| Shape::new(face.node(), Location::identity(), face.orientation()))
+        .collect();
+    let Some(sewn) = sew_faces(model, &stored, settled, gap, measured, tol)? else {
+        return Ok(None);
+    };
+    let place = |shape: &Shape| shape.moved(at);
+    // The history runs from the faces given, to the faces as placed.
+    let given: FastMap<TShapeId, &Shape> = all.iter().map(|face| (face.node(), face)).collect();
+    let mut history = History::new();
+    for input in sewn.history.inputs() {
+        let from = match given.get(&input.node()) {
+            Some(face) if input.location().is_identity() => (*face).clone(),
+            _ => place(&input),
+        };
+        if sewn.history.is_deleted(&input) {
+            history.delete(&from);
+        } else if let Some(copy) = sewn.history.copy_of(&input) {
+            history.copy(&from, place(copy));
+        } else {
+            for image in sewn.history.modified(&input) {
+                history.modify(&from, place(image));
+            }
+        }
+        for made in sewn.history.generated(&input) {
+            history.generate(&from, place(made));
+        }
+    }
+    Ok(Some(Sewn {
+        shells: sewn.shells.iter().map(place).collect(),
+        joined: sewn.joined,
+        free_edges: sewn.free_edges.iter().map(place).collect(),
         history,
     }))
 }
@@ -1267,95 +1354,151 @@ fn orient_group(
 /// The faces, each holding an edge node that some face places elsewhere
 /// too baked into a copy with its placements in its geometry; the others
 /// as they are. Edges are matched on their nodes' own geometry, which is
-/// sound where every edge stands under one placement (an instance's faces
-/// sewn among themselves); where placements differ, a face holding a
-/// placed edge is baked too.
-fn unshared(model: &mut Model, faces: &[Shape], tol: Tolerances) -> OgeomResult<Vec<Shape>> {
-    let mut placements: FastMap<TShapeId, Vec<ogeom_topo::Location>> = FastMap::default();
+/// sound where every edge stands under one rigid placement (an instance's
+/// faces sewn among themselves); where placements differ, a face holding a
+/// placed edge is baked too, and so is one holding an edge under a scale,
+/// whose tolerances are stated in the stored frame.
+///
+/// A face node given again where it already stands, the same way round, is
+/// another instance of it: two copies of one shell put in one place by two
+/// placements, or by one given twice. The instances are told apart by how
+/// many times the node stood there that way round before, so each copy
+/// keeps its own edges, baked apart from the others'; faces of one copy,
+/// given once each, stay one instance however their placements are
+/// written. The face given the other way round is its other side, as a
+/// wall between two cells, and belongs to the same instance. Ways round
+/// are compared only between occurrences under one placement, which share
+/// its handedness; a placement that carries a face onto itself, as a
+/// mirror in its plane, puts it in another place, and the face there is
+/// sewn as a coincident face of another node would be.
+///
+/// Returns the faces, and each one's instance.
+fn unshared(
+    model: &mut Model,
+    faces: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<(Vec<Shape>, Vec<usize>)> {
+    let mut placements: FastMap<TShapeId, FastSet<(Place, usize)>> = FastMap::default();
     let mut held: Vec<Vec<TShapeId>> = Vec::with_capacity(faces.len());
     let mut placed: Vec<bool> = Vec::with_capacity(faces.len());
-    let mut seen: Vec<ogeom_topo::Location> = Vec::new();
+    let mut scaled: Vec<bool> = Vec::with_capacity(faces.len());
+    let mut instances: Vec<usize> = Vec::with_capacity(faces.len());
+    let mut given: FastMap<(TShapeId, Place, Orientation), usize> = FastMap::default();
+    let mut seen: FastSet<(Place, usize)> = FastSet::default();
+    let mut sides: FastSet<(TShapeId, Place)> = FastSet::default();
+    let mut repeated = false;
     for face in faces {
+        let here = standing(model, face.location())?;
+        repeated |= !sides.insert((face.node(), here));
+        let count = given
+            .entry((face.node(), here, face.orientation()))
+            .or_insert(0);
+        let instance = *count;
+        *count += 1;
         let mut nodes = Vec::new();
         let mut moved = false;
+        let mut scales = false;
         for edge in ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Edge))? {
             // An edge is placed twice, placements are mixed and a face is
-            // moved by where edges stand: a placement that moves nothing
-            // is none.
+            // moved by where edges stand, each instance a place of its own.
             let at = standing(model, edge.location())?;
-            let list = placements.entry(edge.node()).or_default();
-            if !list.contains(&at) {
-                list.push(at.clone());
-            }
-            moved |= !at.is_identity();
-            if !seen.contains(&at) {
-                seen.push(at);
-            }
+            placements
+                .entry(edge.node())
+                .or_default()
+                .insert((at, instance));
+            moved |= at != Place::unplaced();
+            scales |= !at.is_rigid();
+            seen.insert((at, instance));
             nodes.push(edge.node());
         }
         held.push(nodes);
         placed.push(moved);
+        scaled.push(scales);
+        instances.push(instance);
     }
-    let mixed = seen.len() > 1;
+    // Faces all under one placement are sewn where they are stored, unless
+    // a face node is given twice there, as a wall given both ways round;
+    // then a face moved is baked, as where placements are mixed.
+    let mixed = seen.len() > 1 || repeated;
     let placed_twice: Vec<bool> = held
         .iter()
-        .zip(&placed)
-        .map(|(nodes, moved)| {
+        .zip(placed.iter().zip(&scaled))
+        .map(|(nodes, (moved, scales))| {
             (mixed && *moved)
+                || *scales
                 || nodes
                     .iter()
                     .any(|n| placements.get(n).is_some_and(|l| l.len() > 1))
         })
         .collect();
-    let to_bake: Vec<Shape> = faces
-        .iter()
-        .zip(&placed_twice)
-        .filter(|(_, twice)| **twice)
-        .map(|(face, _)| face.clone())
-        .collect();
-    if to_bake.is_empty() {
-        return Ok(faces.to_vec());
+    let mut out = faces.to_vec();
+    // Each instance baked on its own, in a solid of its own for the rebuild
+    // to walk, so the edges its faces share stay shared and no two
+    // instances share one.
+    let mut by_instance: Vec<Vec<usize>> = Vec::new();
+    for (k, (&instance, twice)) in instances.iter().zip(&placed_twice).enumerate() {
+        if !*twice {
+            continue;
+        }
+        if by_instance.len() <= instance {
+            by_instance.resize_with(instance + 1, Vec::new);
+        }
+        by_instance[instance].push(k);
     }
-    // Baked together, in a solid of their own for the rebuild to walk, so
-    // the edges these faces share stay shared.
-    let shell = model.add_shell(&to_bake)?;
-    let solid = model.add_solid(&[shell])?;
-    let baked = crate::baked_shape(model, &solid, tol)?;
-    let mut out = Vec::with_capacity(faces.len());
-    for (face, twice) in faces.iter().zip(&placed_twice) {
-        let now = if *twice {
-            baked.history.modified(face).first().cloned()
-        } else {
-            None
-        };
-        out.push(now.unwrap_or_else(|| face.clone()));
+    // A face given both ways round is baked once, the way it was first
+    // given, and its other side is that face reversed: the history answers
+    // by node and placement alone.
+    for members in by_instance.iter().filter(|m| !m.is_empty()) {
+        let mut first: FastMap<SameKey, Orientation> = FastMap::default();
+        let mut to_bake: Vec<Shape> = Vec::new();
+        for &k in members {
+            let key = SameKey(faces[k].clone());
+            if !first.contains_key(&key) {
+                first.insert(key, faces[k].orientation());
+                to_bake.push(faces[k].clone());
+            }
+        }
+        let shell = model.add_shell(&to_bake)?;
+        let solid = model.add_solid(&[shell])?;
+        let baked = crate::baked_shape(model, &solid, tol)?;
+        for &k in members {
+            if let Some(now) = baked.history.modified(&faces[k]).first() {
+                let given = first.get(&SameKey(faces[k].clone()));
+                out[k] = if given == Some(&faces[k].orientation()) {
+                    now.clone()
+                } else {
+                    now.reversed()
+                };
+            }
+        }
     }
-    Ok(out)
+    Ok((out, instances))
 }
 
-/// The faces with every edge split where a vertex of another edge meets
-/// its interior within `reach`, the pieces ending on that vertex; faces
-/// with no such edge as they are. Edges and vertices placed by a location
-/// are left whole.
+/// The faces with every edge split where a vertex of another edge of the
+/// same instance (`instances`, one per face) meets its interior within
+/// `reach`, the pieces ending on that vertex; faces with no such edge as
+/// they are. Edges and vertices placed by a location are left whole.
 fn split_at_vertices(
     model: &mut Model,
     faces: &[Shape],
+    instances: &[usize],
     reach: f64,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {
-    let mut vertices: Vec<(TShapeId, Point)> = Vec::new();
+    let mut vertices: Vec<(TShapeId, Point, usize)> = Vec::new();
     let mut seen: FastSet<TShapeId> = FastSet::default();
-    for face in faces {
+    for (face, &instance) in faces.iter().zip(instances) {
         for vertex in explore_unique(model, face, ShapeType::Vertex)? {
             if vertex.location().is_identity() && seen.insert(vertex.node()) {
-                vertices.push((vertex.node(), placed(model, &vertex)?));
+                vertices.push((vertex.node(), placed(model, &vertex)?, instance));
             }
         }
     }
     // Each edge's cuts: the parameter, and the vertex the pieces meet at.
     let mut cuts: Vec<(TShapeId, Vec<(f64, TShapeId)>)> = Vec::new();
     let mut walked: FastSet<TShapeId> = FastSet::default();
-    for face in faces {
+    for (face, &instance) in faces.iter().zip(instances) {
         for edge in explore_unique(model, face, ShapeType::Edge)? {
             if !edge.location().is_identity() || !walked.insert(edge.node()) {
                 continue;
@@ -1380,7 +1523,10 @@ fn split_at_vertices(
             // out at an extreme.
             let margin = reach + deflection.chord;
             let mut here: Vec<(f64, TShapeId)> = Vec::new();
-            for &(v, p) in &vertices {
+            for &(v, p, of) in &vertices {
+                if of != instance {
+                    continue;
+                }
                 let outside = p.x < lo.x - margin
                     || p.y < lo.y - margin
                     || p.z < lo.z - margin
@@ -1506,7 +1652,7 @@ fn split_at_vertices(
             .iter()
             .any(|e| pieces.contains_key(&e.node()));
         let Some(data) = model.node(face).and_then(|n| n.data().as_face()).cloned() else {
-            continue;
+            ogeom_bail!(Construction, "expected a face");
         };
         if !touched || !face.location().is_identity() {
             out.push(face.clone());
@@ -1528,7 +1674,7 @@ fn split_at_vertices(
             }
             wires.push(make_wire(model, &ring, tol)?.shape);
         }
-        let split = make_face_on(model, data.surface, &wires, tol)?.shape;
+        let split = make_face_placed_on(model, data.surface, &data.location, &wires, tol)?.shape;
         out.push(if face.orientation() == Orientation::Reversed {
             split.reversed()
         } else {
@@ -1544,6 +1690,7 @@ fn split_at_vertices(
 fn merge_vertices(
     model: &mut Model,
     faces: &[Shape],
+    instance: &impl Fn(TShapeId) -> usize,
     reach: f64,
     tol: Tolerances,
 ) -> OgeomResult<FastMap<TShapeId, TShapeId>> {
@@ -1562,7 +1709,11 @@ fn merge_vertices(
             loosest = loosest.max(tolerance_of(model, &vertex));
         }
     }
-    let mut bins = Bins::new(loosest);
+    // One grid and one list per instance: a vertex is only ever compared
+    // with its own instance's survivors, so many copies in one place do
+    // not each walk the others'.
+    let mut bins: FastMap<usize, Bins> = FastMap::default();
+    let mut kept_of: FastMap<usize, Vec<usize>> = FastMap::default();
     let mut seen: Vec<(TShapeId, Point, f64)> = Vec::new();
     let mut index_of: FastMap<TShapeId, usize> = FastMap::default();
     let mut widest = reach;
@@ -1574,6 +1725,7 @@ fn merge_vertices(
             }
             let at = placed(model, &vertex)?;
             let own = tolerance_of(model, &vertex);
+            let of = instance(vertex.node());
             // Two vertices are one junction within what their *stated*
             // tolerances allow, not within a fresh vertex's default: a
             // vertex that recorded a welded gap reaches that far, and
@@ -1581,9 +1733,15 @@ fn merge_vertices(
             // recorded-but-ignored distance away.
             let meets =
                 |(_, p, w): &&(TShapeId, Point, f64)| p.distance(at) <= reach.max(*w).max(own);
-            let hit = match bins.near(at, widest.max(own)) {
+            let grid = bins.entry(of).or_insert_with(|| Bins::new(loosest));
+            let hit = match grid.near(at, widest.max(own)) {
                 Some(near) => near.into_iter().map(|i| &seen[i]).find(meets),
-                None => seen.iter().find(meets),
+                None => kept_of
+                    .get(&of)
+                    .into_iter()
+                    .flatten()
+                    .map(|&i| &seen[i])
+                    .find(meets),
             }
             .map(|(kept, p, w)| (*kept, *p, *w));
             match hit {
@@ -1605,7 +1763,8 @@ fn merge_vertices(
                     out.insert(vertex.node(), kept);
                 }
                 None => {
-                    bins.insert(at, seen.len());
+                    grid.insert(at, seen.len());
+                    kept_of.entry(of).or_default().push(seen.len());
                     index_of.insert(vertex.node(), seen.len());
                     seen.push((vertex.node(), at, own));
                     widest = widest.max(own);
@@ -2525,16 +2684,19 @@ impl Fingerprint {
 /// are binned apart: the tight edges' cells are sized by the tight edges,
 /// and one loose edge does not coarsen the search for all of them.
 struct StartBins {
-    /// Edges no wider than `cell`.
-    tight: Bins,
+    /// Edges no wider than `cell`, by instance.
+    tight: FastMap<usize, Bins>,
     cell: f64,
-    /// Edges wider than `cell`, in cells sized to the widest.
-    loose: Bins,
+    /// Edges wider than `cell`, in cells sized to the widest, by instance.
+    loose: FastMap<usize, Bins>,
     widest: f64,
+    /// Each catalogued edge's instance; only edges of one instance are
+    /// twins.
+    instances: Vec<usize>,
 }
 
 impl StartBins {
-    fn new(catalogue: &[(TShapeId, Fingerprint)], tol: Tolerances) -> Self {
+    fn new(catalogue: &[(TShapeId, Fingerprint)], instances: Vec<usize>, tol: Tolerances) -> Self {
         let mut widths: Vec<f64> = catalogue
             .iter()
             .map(|(_, print)| print.width.max(tol.confusion()))
@@ -2546,12 +2708,20 @@ impl StartBins {
             .get(widths.len().saturating_sub(1) * 9 / 10)
             .copied()
             .unwrap_or(tol.confusion());
-        let (mut tight, mut loose) = (Bins::new(cell), Bins::new(widest));
+        let mut tight: FastMap<usize, Bins> = FastMap::default();
+        let mut loose: FastMap<usize, Bins> = FastMap::default();
         for (index, (_, print)) in catalogue.iter().enumerate() {
+            let of = instances[index];
             if print.width <= cell {
-                tight.insert(print.start, index);
+                tight
+                    .entry(of)
+                    .or_insert_with(|| Bins::new(cell))
+                    .insert(print.start, index);
             } else {
-                loose.insert(print.start, index);
+                loose
+                    .entry(of)
+                    .or_insert_with(|| Bins::new(widest))
+                    .insert(print.start, index);
             }
         }
         Self {
@@ -2559,22 +2729,31 @@ impl StartBins {
             cell,
             loose,
             widest,
+            instances,
         }
     }
 
-    /// The edges after `i` whose start lies within reach of either of its
-    /// ends: every edge that could be its twin, and perhaps some that are
-    /// not, in order.
+    /// The edges of its instance after `i` whose start lies within reach
+    /// of either of its ends: every edge that could be its twin, and
+    /// perhaps some that are not, in order.
     fn twin_candidates(&self, catalogue: &[(TShapeId, Fingerprint)], i: usize) -> Vec<usize> {
         let print = &catalogue[i].1;
+        let of = self.instances[i];
         // A tight edge is compared within this edge's width or its own,
         // which is at most `cell`; a loose one within at most the widest.
         let near_tight = self.cell.max(print.width);
+        // An instance with no edge of a kind answers as an empty grid of
+        // that kind's cells would.
+        let near =
+            |bins: &FastMap<usize, Bins>, cell: f64, p: Point, radius: f64| match bins.get(&of) {
+                Some(grid) => grid.near(p, radius),
+                None => Bins::new(cell).near(p, radius),
+            };
         let found = [
-            self.tight.near(print.start, near_tight),
-            self.tight.near(print.end, near_tight),
-            self.loose.near(print.start, self.widest),
-            self.loose.near(print.end, self.widest),
+            near(&self.tight, self.cell, print.start, near_tight),
+            near(&self.tight, self.cell, print.end, near_tight),
+            near(&self.loose, self.widest, print.start, self.widest),
+            near(&self.loose, self.widest, print.end, self.widest),
         ];
         // A reach wider than the grid answers for is walked: every later
         // edge whose start lies within the widest reach of either end.
@@ -2583,7 +2762,9 @@ impl StartBins {
             return ((i + 1)..catalogue.len())
                 .filter(|&j| {
                     let start = catalogue[j].1.start;
-                    start.distance(print.start) <= reach || start.distance(print.end) <= reach
+                    self.instances[j] == of
+                        && (start.distance(print.start) <= reach
+                            || start.distance(print.end) <= reach)
                 })
                 .collect();
         }
@@ -2772,7 +2953,7 @@ fn rebuild_face(
     if wires.is_empty() {
         return Ok(None);
     }
-    let sewn = match make_face_on(model, data.surface, &wires, tol) {
+    let sewn = match make_face_placed_on(model, data.surface, &data.location, &wires, tol) {
         Ok(built) => built.shape,
         Err(e) => {
             if diag::enabled(Channel::Sew) {
@@ -2821,8 +3002,8 @@ fn rebuild_face(
 fn walks<'a>(
     model: &Model,
     faces: impl Iterator<Item = &'a Shape>,
-) -> OgeomResult<FastMap<(TShapeId, ogeom_topo::Location), (usize, usize)>> {
-    let mut uses: FastMap<(TShapeId, ogeom_topo::Location), (usize, usize)> = FastMap::default();
+) -> OgeomResult<FastMap<(TShapeId, Place), (usize, usize)>> {
+    let mut uses: FastMap<(TShapeId, Place), (usize, usize)> = FastMap::default();
     for face in faces {
         for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
             if model
@@ -2845,19 +3026,64 @@ fn walks<'a>(
 }
 
 /// Whether every edge used by two faces is walked once each way.
-fn walked_each_way(uses: &FastMap<(TShapeId, ogeom_topo::Location), (usize, usize)>) -> bool {
+fn walked_each_way(uses: &FastMap<(TShapeId, Place), (usize, usize)>) -> bool {
     uses.values()
         .all(|(count, forward)| *count != 2 || *forward == 1)
 }
 
-/// Where an edge occurrence stands, as sewing tells two edges of one node
-/// apart: its placement, where a placement that moves nothing is none.
-fn standing(model: &Model, location: &Location) -> OgeomResult<Location> {
-    Ok(if location.moves_nothing(model.datums())? {
-        Location::identity()
-    } else {
-        location.clone()
-    })
+/// Where an occurrence stands, as sewing tells two occurrences of one node
+/// apart: the transform its placement composes to, entry for entry. Two
+/// placements that compose to the same transform (two datums holding one
+/// translation, or a datum holding the identity inside another) put the
+/// node in one place, and a placement that moves nothing is none.
+///
+/// Exactly, not within a tolerance: two transforms that differ by rounding
+/// put a node a rounding apart, and the occurrences are then told apart and
+/// baked where they stand, which is right either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Place([u64; 13]);
+
+impl Place {
+    /// Where nothing is placed.
+    fn unplaced() -> Self {
+        Self::of(&ogeom_math::Transform::IDENTITY)
+    }
+
+    /// Whether the transform keeps every distance: its scale has magnitude
+    /// exactly one. A scale a rounding off one is a scale.
+    fn is_rigid(self) -> bool {
+        f64::from_bits(self.0[9]).abs() == 1.0
+    }
+
+    fn of(t: &ogeom_math::Transform) -> Self {
+        // A zero of either sign is one entry.
+        let bits = |x: f64| (x + 0.0).to_bits();
+        let m = t.linear().rows;
+        let v = t.translation_vector();
+        Self([
+            bits(m[0][0]),
+            bits(m[0][1]),
+            bits(m[0][2]),
+            bits(m[1][0]),
+            bits(m[1][1]),
+            bits(m[1][2]),
+            bits(m[2][0]),
+            bits(m[2][1]),
+            bits(m[2][2]),
+            bits(t.scale_factor()),
+            bits(v.x),
+            bits(v.y),
+            bits(v.z),
+        ])
+    }
+}
+
+/// Where an occurrence placed by `location` stands.
+fn standing(model: &Model, location: &Location) -> OgeomResult<Place> {
+    if location.is_identity() {
+        return Ok(Place::unplaced());
+    }
+    Ok(Place::of(&location.composed(model.datums())?))
 }
 
 /// Group faces by whether they share an edge where it stands,
@@ -2876,10 +3102,10 @@ fn connected_groups(model: &Model, faces: &[Shape]) -> OgeomResult<Vec<Vec<usize
 
     // Union-find: each face joins the first face seen with each of its
     // edges, which joins it to every face sharing that edge transitively.
-    let mut first_user: FastMap<(TShapeId, Location), usize> = FastMap::default();
+    let mut first_user: FastMap<(TShapeId, Place), usize> = FastMap::default();
     for (i, edges) in edges_of.iter().enumerate() {
         for edge in edges {
-            let j = *first_user.entry(edge.clone()).or_insert(i);
+            let j = *first_user.entry(*edge).or_insert(i);
             let (a, b) = (find(&mut group_of, j), find(&mut group_of, i));
             if a != b {
                 group_of[b] = a;
@@ -2910,7 +3136,7 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
 
 /// Edges still used by exactly one face where they stand.
 fn free_edges(model: &Model, faces: &[Shape]) -> OgeomResult<Vec<Shape>> {
-    let mut uses: FastMap<(TShapeId, Location), (usize, Shape)> = FastMap::default();
+    let mut uses: FastMap<(TShapeId, Place), (usize, Shape)> = FastMap::default();
     for face in faces {
         for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
             if model
@@ -2993,13 +3219,13 @@ mod tests {
             .shape
     }
 
-    /// A mirrored box beside two loose squares that join: the placements
-    /// are mixed, so the box's faces are baked to be told apart, but
-    /// nothing of them joins, and a measured sewing hands each back as
-    /// given, not baked. A placed square that would join an unplaced one is
-    /// refused by name.
+    /// A mirrored box beside two loose squares that join, and a moved
+    /// square beside an unplaced one it meets: the placements are mixed, so
+    /// the placed faces are baked and every edge is compared where it
+    /// stands. The box closes facing out where the mirror puts it, and the
+    /// squares join along the edge they meet at.
     #[test]
-    fn a_measured_sewing_hands_back_a_baked_face_it_did_not_change() {
+    fn placed_faces_beside_unplaced_ones_are_sewn_where_they_stand() {
         let at = |x: f64, y: f64| Point::new(x, y, 0.0);
         let mut model = Model::new();
         let solid = make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T)
@@ -3010,12 +3236,11 @@ mod tests {
             ogeom_math::Direction::X,
         );
         let placement = Location::of(model.add_datum(mirror));
-        let placed: Vec<Shape> = explore_unique(&model, &solid, ShapeType::Face)
+        let mut faces: Vec<Shape> = explore_unique(&model, &solid, ShapeType::Face)
             .unwrap()
             .iter()
             .map(|f| f.moved(&placement))
             .collect();
-        let mut faces = placed.clone();
         faces.push(loose_polygon(
             &mut model,
             [at(20.0, 0.0), at(21.0, 0.0), at(21.0, 1.0), at(20.0, 1.0)],
@@ -3026,14 +3251,19 @@ mod tests {
         ));
         let sewn = sew_measured(&mut model, &faces, T).unwrap();
         assert_eq!(sewn.joined, 1);
-        let held: Vec<Shape> = sewn
+        assert_eq!(sewn.shells.len(), 2);
+        let closed: Vec<&Shape> = sewn
             .shells
             .iter()
-            .flat_map(|s| explore_unique(&model, s, ShapeType::Face).unwrap())
+            .filter(|s| is_shell_closed(&model, s).unwrap())
             .collect();
-        for face in &placed {
-            assert!(held.contains(face), "a placed face came back changed");
-        }
+        assert_eq!(closed.len(), 1);
+        let box_shell = closed[0];
+        assert!(crate::check(&model, box_shell, T).unwrap().is_valid());
+        let props = crate::volume_as_flagged(&model, box_shell, fine(), None, T).unwrap();
+        approx::assert_relative_eq!(props.mass, 24.0, max_relative = 1e-9);
+        // The box's middle, (1, 1.5, 2), mirrored in the plane x = -5.
+        assert!(props.centre.distance(Point::new(-11.0, 1.5, 2.0)) < 1e-9);
 
         let mut model = Model::new();
         let first = loose_polygon(
@@ -3046,13 +3276,10 @@ mod tests {
         );
         let shift = ogeom_math::Transform::translation(Vector::new(-10.0, 0.0, 0.0));
         let second = second.moved(&Location::of(model.add_datum(shift)));
-        let refused = sew_measured(&mut model, &[first, second], T).unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("would change a face baked out of its placement"),
-            "{refused}"
-        );
+        let sewn = sew_measured(&mut model, &[first, second], T).unwrap();
+        assert_eq!(sewn.joined, 1);
+        assert_eq!(sewn.shells.len(), 1);
+        assert_eq!(sewn.free_edges.len(), 6);
     }
 
     /// A box with one face placed by a datum holding the identity and
@@ -4217,7 +4444,7 @@ mod tests {
         }
         let loose = 150;
         catalogue[loose].1.width = 20.0;
-        let bins = StartBins::new(&catalogue, T);
+        let bins = StartBins::new(&catalogue, vec![0; catalogue.len()], T);
         assert!(bins.twin_candidates(&catalogue, 0).len() <= 3);
         // Edge 140 starts 10 from the loose edge, within its width.
         assert!(bins.twin_candidates(&catalogue, 140).contains(&loose));

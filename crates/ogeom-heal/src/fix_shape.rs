@@ -66,8 +66,10 @@
 //!   sphere, a torus, a patch) is bounded by that domain's sides, with a
 //!   seam edge where the surface closes and a degenerate edge where it
 //!   pinches to a pole, or else marked as covering it;
-//! - loose faces (a compound of them, or an open shell) are sewn where
-//!   they share edges. Two free edges of their faces that are each
+//! - loose faces (a compound's faces and shells, or an open shell) are
+//!   sewn where they share edges, compared where they stand under any
+//!   placement; a compound's solids stay as they are, placed where they
+//!   stand, beside what is sewn. Two free edges of their faces that are each
 //!   other's twin across a gap no wider than a fitted trim may stand off
 //!   its surface, the gap shorter than every edge of either face and no
 //!   other vertex as near their ends, first state that gap, each edge and
@@ -99,7 +101,7 @@
 //! the boolean crate has it for the features it knows), and a face across
 //! a grid of patches is not rebuilt as one.
 
-use ogeom_core::FastMap;
+use ogeom_core::{FastMap, FastSet};
 
 use ogeom_algo::{
     Diagnosis, History, ProbeCache, check_kept, edge_pcurve_gap, edge_vertices, linear_properties,
@@ -122,6 +124,9 @@ pub struct FixReport {
     /// The diagnosis it leaves with. Not necessarily valid: what has no
     /// mend here is still reported.
     pub after: Diagnosis,
+    /// Placements that move nothing dropped: an occurrence's, a face's
+    /// surface's, or one of an edge's curves'.
+    pub placements_dropped: usize,
     /// Wires whose edges were put end to end.
     pub wires_reordered: usize,
     /// Edges collapsed to a vertex.
@@ -181,7 +186,10 @@ pub struct FixReport {
     /// Faces with no wires marked as covering their whole surface, where
     /// the sides of its domain could not bound them.
     pub natural_bounds_marked: usize,
-    /// The free edges of the shape as mended, chained into contours.
+    /// The free edges of the shape as mended, chained into contours: each
+    /// solid's on its own, so an opening a solid is left with is named
+    /// even where a loose face beside it walks the same edges, then those
+    /// of the faces and shells no solid holds, together.
     pub free_bounds: crate::FreeBounds,
 }
 
@@ -209,9 +217,11 @@ const TRIM_CAP: f64 = 1e7;
 ///
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle
 /// fails to resolve; [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
-/// if a rebuilt container comes out empty or a two-circle band cannot
-/// be seamed without changing its boundary or a neighbour's trim. On an
-/// error the model is left exactly as it was given.
+/// if a rebuilt container comes out empty, a two-circle band cannot be
+/// seamed without changing its boundary or a neighbour's trim, the mends
+/// would leave fewer solids than the shape holds, or a closed shell sewing
+/// turned cannot be meshed to tell which way it faces. On an error the
+/// model is left exactly as it was given.
 pub fn fix_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Fixed> {
     // The mends edit in place, and a later one can still refuse; what the
     // earlier ones wrote is then put back.
@@ -230,9 +240,11 @@ fn fix_in(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Fixe
 
     // The mends below leave a placed shape alone; one placed where it
     // stands unplaced is made unplaced first.
-    if let Some((unplaced, step)) = without_null_placements(model, &current)? {
+    let mut placements_dropped = 0;
+    if let Some((unplaced, step, dropped)) = without_null_placements(model, &current)? {
         history = history.then(&step);
         current = unplaced;
+        placements_dropped = dropped;
     }
 
     // Wires and small edges, in one rebuild.
@@ -357,7 +369,9 @@ fn fix_in(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Fixe
         current = built.shape;
     }
 
-    // Loose faces sewn: a compound of faces, or an open shell.
+    // Loose faces sewn: those of a compound that no solid holds, or of an
+    // open shell. A compound's solids, and whatever else it holds that is
+    // not a face or a shell, stay as they are, placed where they stand.
     let mut sewn = None;
     let kind = model.kind_of(&current)?;
     let mut free_gaps_stated = 0;
@@ -365,29 +379,45 @@ fn fix_in(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Fixe
         // Twins across a gap, stated as it so that sewing joins them.
         free_gaps_stated =
             crate::free_gaps::state_free_gaps(model, &current, tol.confusion() * TRIM_CAP, tol)?;
-        let faces = explore_unique(model, &current, ShapeType::Face)?;
-        if !faces.is_empty() {
+        let loose = if kind == ShapeType::Compound {
+            loose_faces(model, &current)?
+        } else {
+            explore_unique(model, &current, ShapeType::Face)?
+        };
+        if !loose.is_empty() {
             // A shell handed back must face out of what it bounds, so an
             // orientation the mesh cannot confirm is refused.
-            let result = sew_measured(model, &faces, tol)?;
+            let result = sew_measured(model, &loose, tol)?;
             sewn = Some((result.joined, result.free_edges.len()));
             // Rebuilt when sewing joined anything, when the faces already
             // closed among themselves and only the container said
-            // otherwise (a compound of faces that is a shell becomes one),
+            // otherwise (a compound of faces that is a shell becomes one,
+            // and so does a shell whose faces meet only where they stand,
+            // placed by separate placements that put them in one place),
             // or when sewing turned faces two of which walked an edge they
-            // share the same way, where no solid holds them.
-            let turned = explore_unique(model, &current, ShapeType::Solid)?.is_empty()
-                && ogeom_algo::agreeing_orientation(model, &faces)?
-                    .is_some_and(|agreement| agreement.turn.contains(&true));
+            // share the same way.
+            let turned = ogeom_algo::agreeing_orientation(model, &loose)?
+                .is_some_and(|agreement| agreement.turn.contains(&true));
+            let closed_apart = || -> OgeomResult<bool> {
+                Ok(!crate::free_bounds::free_bounds(model, &current)?.is_empty())
+            };
             if result.joined > 0
                 || (kind == ShapeType::Compound && result.free_edges.is_empty())
                 || turned
+                || (result.free_edges.is_empty() && closed_apart()?)
             {
+                let mut step = result.history;
                 let rebuilt = match (kind, result.shells.len()) {
                     (ShapeType::Shell, 1) => result.shells[0].clone(),
-                    _ => ogeom_algo::make_compound(model, &result.shells)?.shape,
+                    (ShapeType::Shell, _) => {
+                        ogeom_algo::make_compound(model, &result.shells)?.shape
+                    }
+                    _ => {
+                        let mut members = without_loose(model, &current, &mut step)?;
+                        members.extend(result.shells.iter().cloned());
+                        ogeom_algo::make_compound(model, &members)?.shape
+                    }
                 };
-                let mut step = result.history;
                 step.modify(&current, rebuilt.clone());
                 history = history.then(&step);
                 current = rebuilt;
@@ -445,13 +475,25 @@ fn fix_in(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Fixe
             crossings_left += 1;
         }
     }
-    let free_bounds = crate::free_bounds::free_bounds(model, &current)?;
+    let free_bounds = crate::free_bounds::of_parts(model, &current)?;
+    // No mend here makes a solid into anything else, and none may lose one.
+    let solids = |model: &Model, shape: &Shape| -> OgeomResult<usize> {
+        Ok(explore(model, shape, Filter::OfType(ShapeType::Solid))?.len())
+    };
+    let (had, has) = (solids(model, shape)?, solids(model, &current)?);
+    if has < had {
+        ogeom_bail!(
+            Construction,
+            "healing would leave {has} of the shape's {had} solids"
+        );
+    }
     Ok(Fixed {
         shape: current,
         history,
         report: FixReport {
             before,
             after,
+            placements_dropped,
             wires_reordered,
             edges_collapsed,
             gap_vertices_merged,
@@ -998,6 +1040,76 @@ fn merge_wire_gaps(
     Ok(count)
 }
 
+/// The faces of `compound` that no solid holds, each once, in the
+/// compound's order: its own faces, its shells', and those of the
+/// compounds it holds, placed where they stand.
+///
+/// A shell given again, either way round, is dropped, and so is a face
+/// given again the same way round. A face given once each way round is
+/// one wall seen from both sides, as between two cells, and both are kept.
+fn loose_faces(model: &Model, compound: &Shape) -> OgeomResult<Vec<Shape>> {
+    let mut out = Vec::new();
+    let mut shells: FastSet<ogeom_topo::SameKey> = FastSet::default();
+    let mut seen: FastSet<Shape> = FastSet::default();
+    let mut pending = model.children_of(compound)?;
+    pending.reverse();
+    while let Some(member) = pending.pop() {
+        match model.kind_of(&member)? {
+            ShapeType::Compound => {
+                pending.extend(model.children_of(&member)?.into_iter().rev());
+            }
+            ShapeType::Face | ShapeType::Shell => {
+                if model.kind_of(&member)? == ShapeType::Shell
+                    && !shells.insert(ogeom_topo::SameKey(member.clone()))
+                {
+                    continue;
+                }
+                for face in explore(model, &member, Filter::OfType(ShapeType::Face))? {
+                    if seen.insert(face.clone()) {
+                        out.push(face);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The members of `compound` with its faces and shells gone, and the
+/// compounds it holds rebuilt without theirs, a compound left with nothing
+/// dropped. A member that holds no face or shell to drop is kept as it
+/// stands; each compound rebuilt is recorded in `history`.
+fn without_loose(
+    model: &mut Model,
+    compound: &Shape,
+    history: &mut History,
+) -> OgeomResult<Vec<Shape>> {
+    let mut kept = Vec::new();
+    for member in model.children_of(compound)? {
+        match model.kind_of(&member)? {
+            ShapeType::Face | ShapeType::Shell => {}
+            ShapeType::Compound => {
+                let inner = Shape::new(member.node(), Location::identity(), member.orientation());
+                let members = without_loose(model, &inner, history)?;
+                if members == model.children_of(&inner)? {
+                    kept.push(member);
+                } else if members.is_empty() {
+                    history.delete(&member);
+                } else {
+                    let rebuilt = ogeom_algo::make_compound(model, &members)?
+                        .shape
+                        .located(member.location().clone());
+                    history.modify(&member, rebuilt.clone());
+                    kept.push(rebuilt);
+                }
+            }
+            _ => kept.push(member),
+        }
+    }
+    Ok(kept)
+}
+
 /// A new face node holding the same surface and wires as `face`'s, for
 /// replacing it turned: a replacement by the node itself is no change. It
 /// stands where `face` does: a face placed by a location (an assembly
@@ -1022,8 +1134,24 @@ fn turned_face(model: &mut Model, face: &Shape) -> OgeomResult<Shape> {
         .located(face.location().clone()))
 }
 
-/// Per node and the children it is rebuilt with, the node made.
-type Unplaced = FastMap<(TShapeId, Vec<Shape>), Shape>;
+/// What dropping the placements that move nothing has made so far.
+#[derive(Default)]
+struct Unplaced {
+    /// Per node and the children it is rebuilt with, the node made.
+    made: FastMap<(TShapeId, Vec<Shape>), Shape>,
+    /// Each occurrence whose own placement was dropped.
+    links: FastSet<(TShapeId, Location)>,
+    /// Per node, how many placements of its surface or its curves were
+    /// dropped.
+    data: FastMap<TShapeId, usize>,
+}
+
+impl Unplaced {
+    /// How many placements were dropped.
+    fn dropped(&self) -> usize {
+        self.links.len() + self.data.values().sum::<usize>()
+    }
+}
 
 /// `shape` with every placement that moves nothing
 /// ([`Location::moves_nothing`]) dropped, and what became of each
@@ -1037,14 +1165,14 @@ type Unplaced = FastMap<(TShapeId, Vec<Shape>), Shape>;
 fn without_null_placements(
     model: &mut Model,
     shape: &Shape,
-) -> OgeomResult<Option<(Shape, ogeom_algo::History)>> {
+) -> OgeomResult<Option<(Shape, ogeom_algo::History, usize)>> {
     let occurrences = explore(model, shape, Filter::All)?;
     let mut any = false;
     for occurrence in &occurrences {
         let null = |l: &Location| -> OgeomResult<bool> {
             Ok(!l.is_identity() && l.moves_nothing(model.datums())?)
         };
-        if null(occurrence.location())? || null_data(model, occurrence, &null)?.is_some() {
+        if null(occurrence.location())? || null_data(model, occurrence, &null)?.0.is_some() {
             any = true;
             break;
         }
@@ -1074,7 +1202,7 @@ fn without_null_placements(
             history.modify(old, new.clone());
         }
     }
-    Ok(Some((rebuilt, history)))
+    Ok(Some((rebuilt, history, made.dropped())))
 }
 
 /// The occurrence linked as `link` below a parent placed by `outer` in the
@@ -1091,6 +1219,9 @@ fn unplaced(
 ) -> OgeomResult<Shape> {
     let here = outer.then(link.location());
     let placement = if here.moves_nothing(model.datums())? {
+        if !link.location().is_identity() {
+            made.links.insert((link.node(), link.location().clone()));
+        }
         new_outer.inverted()
     } else {
         link.location().clone()
@@ -1108,10 +1239,13 @@ fn unplaced(
     let null = |l: &Location| -> OgeomResult<bool> {
         Ok(!l.is_identity() && l.moves_nothing(model.datums())?)
     };
-    let fresh_data = null_data(model, link, &null)?;
+    let (fresh_data, nulls) = null_data(model, link, &null)?;
+    if nulls > 0 {
+        made.data.insert(link.node(), nulls);
+    }
     let built = if fresh == children && fresh_data.is_none() {
         Shape::of(link.node())
-    } else if let Some(done) = made.get(&(link.node(), fresh.clone())) {
+    } else if let Some(done) = made.made.get(&(link.node(), fresh.clone())) {
         done.clone()
     } else {
         let built = match (model.kind_of(link)?, fresh_data.unwrap_or(data)) {
@@ -1124,19 +1258,20 @@ fn unplaced(
             (ShapeType::Compound, NodeData::Container) => model.add_compound(&fresh)?,
             (kind, _) => ogeom_bail!(Construction, "a {kind:?} cannot be rebuilt unplaced"),
         };
-        made.insert((link.node(), fresh), built.clone());
+        made.made.insert((link.node(), fresh), built.clone());
         built
     };
     Ok(Shape::new(built.node(), placement, link.orientation()))
 }
 
 /// The node's data with every placement that `null` names dropped: a
-/// face's surface's, or an edge's curves'. `None` where it has none.
+/// face's surface's, or an edge's curves'; `None` where it has none. With
+/// it, how many were dropped.
 fn null_data(
     model: &Model,
     shape: &Shape,
     null: &impl Fn(&Location) -> OgeomResult<bool>,
-) -> OgeomResult<Option<NodeData>> {
+) -> OgeomResult<(Option<NodeData>, usize)> {
     let Some(node) = model.node(shape) else {
         ogeom_bail!(Dangling, "a shape is not in this model");
     };
@@ -1144,7 +1279,7 @@ fn null_data(
         NodeData::Face(face) if null(&face.location)? => {
             let mut face = face.clone();
             face.location = Location::identity();
-            Ok(Some(NodeData::Face(face)))
+            Ok((Some(NodeData::Face(face)), 1))
         }
         NodeData::Edge(edge) => {
             let mut any = false;
@@ -1157,9 +1292,10 @@ fn null_data(
                 }
             }
             if !any {
-                return Ok(None);
+                return Ok((None, 0));
             }
             let mut edge = edge.clone();
+            let mut dropped = 0;
             for repr in &mut edge.representations {
                 let location = match repr {
                     EdgeRepr::Curve3d { location, .. }
@@ -1171,10 +1307,11 @@ fn null_data(
                 };
                 if null(location)? {
                     *location = Location::identity();
+                    dropped += 1;
                 }
             }
-            Ok(Some(NodeData::Edge(edge)))
+            Ok((Some(NodeData::Edge(edge)), dropped))
         }
-        _ => Ok(None),
+        _ => Ok((None, 0)),
     }
 }

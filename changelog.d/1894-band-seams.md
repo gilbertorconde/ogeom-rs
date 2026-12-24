@@ -33,12 +33,7 @@
     ring starts on.
   - New: `sew_measured` sews as `sew` does but refuses a closed shell whose
     faces it turned where the shell cannot be meshed to tell which way it
-    faces, and a face placed as a whole whose edges it would change, whose
-    placement the rebuild would lose. A face it bakes out of mixed
-    placements comes back as given where the sewing changes none of its
-    edges or vertices, and is refused where it changes one; `sew` keeps
-    such shells as before. `fix_shape` sews loose faces with it, so it
-    refuses a loose shell placed by a move, turn or mirror by name.
+    faces. `fix_shape` sews loose faces with it.
   - New: `Location::moves_nothing` says whether a placement composes to
     exactly the identity. `fix_shape` drops such placements first, a datum
     holding the identity as readers make for every instance included,
