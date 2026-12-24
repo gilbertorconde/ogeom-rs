@@ -702,3 +702,104 @@ fn every_curve_kind_crosses_forward_and_run_backwards() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Each edge's pcurve on `face`, walked the way the wire walks it.
+fn walked(model: &Model, face: &Shape) -> Vec<(ogeom::math::Point2, ogeom::math::Point2)> {
+    use ogeom::geom::Curve2d as _;
+    use ogeom::topo::{EdgeRepr, Orientation};
+    let surface = model.node(face).unwrap().data().as_face().unwrap().surface;
+    let mut out = Vec::new();
+    for wire in model.children_of(face).unwrap() {
+        for e in model.ordered_children_of(&wire).unwrap() {
+            let data = model.node(&e).unwrap().data().as_edge().unwrap();
+            let back = e.orientation() == Orientation::Reversed;
+            let (curve, range) = match data.pcurve_for(surface, e.location()).unwrap() {
+                EdgeRepr::PCurve { curve, range, .. } => (*curve, *range),
+                EdgeRepr::Seam {
+                    forward,
+                    reversed,
+                    range,
+                    ..
+                } => (if back { *reversed } else { *forward }, *range),
+                other => panic!("{other:?}"),
+            };
+            let c = model.geometry().pcurve(curve).unwrap();
+            let (a, b) = (
+                c.point_at(range.0, T).unwrap(),
+                c.point_at(range.1, T).unwrap(),
+            );
+            out.push(if back { (b, a) } else { (a, b) });
+        }
+    }
+    out
+}
+
+#[test]
+fn a_fitted_ring_wall_keeps_its_seam_sides_through_the_file() {
+    use ogeom::geom::{BSplineCurve, CircleCurve, Curve3d as _, PlaneSurface, SurfaceGeometry};
+    use ogeom::math::{Circle, KnotVector, Plane};
+    use ogeom::offset::{PipeLaw, SpineLaw, make_pipe_shell_certified};
+    use ogeom::topo::{Filter, explore};
+    let mut model = Model::new();
+    let knots = KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap();
+    let control = vec![
+        Point::ORIGIN,
+        Point::new(3.0, 0.0, 0.0),
+        Point::new(6.0, 3.0, 0.0),
+    ];
+    let parabola = BSplineCurve::new(knots, control, T).unwrap();
+    let domain = parabola.domain();
+    let spine = ogeom::algo::make_edge(&mut model, parabola.into(), domain, T)
+        .unwrap()
+        .shape;
+    let f = Frame::new(Point::ORIGIN, Direction::X, Direction::Y, T).unwrap();
+    let rim = CircleCurve::new(Circle::new(f, 0.5, T).unwrap());
+    let domain = rim.domain();
+    let rim = ogeom::algo::make_edge(&mut model, rim.into(), domain, T)
+        .unwrap()
+        .shape;
+    let disc = ogeom::algo::make_face_with_pcurves(
+        &mut model,
+        PlaneSurface::new(Plane::new(f)).into(),
+        &[vec![rim]],
+        T,
+    )
+    .unwrap()
+    .shape;
+    let plane: SurfaceGeometry = PlaneSurface::new(Plane::new(Frame::WORLD)).into();
+    let pipe = make_pipe_shell_certified(
+        &mut model,
+        &disc,
+        &spine,
+        &PipeLaw::SurfaceNormal(&plane),
+        &SpineLaw::Linear(0.0),
+        1e-5,
+        T,
+    )
+    .unwrap();
+    let text = ogeom::io::brep::write(&model, &pipe.built.shape, T).unwrap();
+    let (back, shape) = ogeom::io::brep::read(&text, T).unwrap();
+    let diagnosis = ogeom::algo::check(&back, &shape, T).unwrap();
+    assert!(diagnosis.is_valid(), "{diagnosis}");
+    let before = volume(&model, &pipe.built.shape);
+    assert!((volume(&back, &shape) - before).abs() <= 1e-9 * before);
+    let walls: Vec<_> = explore(&back, &shape, Filter::OfType(ShapeType::Face))
+        .unwrap()
+        .into_iter()
+        .filter(|f| {
+            let id = back.node(f).unwrap().data().as_face().unwrap().surface;
+            matches!(
+                back.geometry().surface(id),
+                Some(SurfaceGeometry::BSpline(_))
+            )
+        })
+        .collect();
+    assert_eq!(walls.len(), 1);
+    let walk = walked(&back, &walls[0]);
+    assert_eq!(walk.len(), 4);
+    // Chart rows and columns: each edge starts where the last one ended.
+    for (i, &(_, end)) in walk.iter().enumerate() {
+        let next = walk[(i + 1) % walk.len()].0;
+        assert!((end - next).magnitude() <= 1e-12, "{walk:?}");
+    }
+}

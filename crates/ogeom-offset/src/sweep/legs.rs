@@ -59,10 +59,7 @@ pub(super) fn exact_legs(
         let (a, b) = (curve.point_at(t0, tol)?, curve.point_at(t1, tol)?);
         let sense = if reversed { -1.0 } else { 1.0 };
         let heading = (curve.d1_at(t0, tol)? * sense, curve.d1_at(t1, tol)? * sense);
-        let basis = match &curve {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
-        };
+        let basis = trim_basis(&curve);
         let (motion, along) = match basis {
             Curve::Line(_) => {
                 if frenet {
@@ -366,10 +363,7 @@ fn comes_home(
         let Some((curve, range)) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
             return Ok(false);
         };
-        let basis = match &curve {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
-        };
+        let basis = trim_basis(&curve);
         let Curve::Circle(c) = basis else {
             return Ok(false);
         };
@@ -401,10 +395,7 @@ pub(super) fn straight_legs(
     let mut legs = Vec::with_capacity(edges.len());
     for edge in &edges {
         let (curve, range) = spine_curve_of(model, edge)?;
-        let basis = match &curve {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
-        };
+        let basis = trim_basis(&curve);
         if !matches!(basis, Curve::Line(_)) {
             return Ok(None);
         }

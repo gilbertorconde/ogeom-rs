@@ -933,7 +933,9 @@ union where they overlap, keeping them apart where they do not, and for \
 the two apart, neither reaching the other's half-plane within its half \
 turn), and a shared edge whose walls do not coincide. `make_prism_tapered` and `make_prism_until_tapered` take \
 faces that share no edge (a taper would lean a shared wall two ways) and \
-refuse the rest."""
+refuse the rest. Support-normal pipe shells use the same face-by-face \
+builder, with one certified regular spine edge and the profile and \
+support restrictions of `offset.sweeps`."""
 symbols = [
     "ogeom_algo::make_prism", "ogeom_algo::make_revolution",
     "ogeom_algo::outer_solid", "ogeom_algo::make_compsolid",
@@ -2931,10 +2933,38 @@ corner's axis, and inside either it runs on until its two paths cross; \
 a point inside a corner whose paths pass each other, a turn too small to \
 stand a round or run-on off its square end, and a law that sets a sharp \
 corner's sections other than the rotation-minimizing frame turned by a \
-fixed angle are refused by name."""
+fixed angle are refused by name. `make_pipe_shell_certified` carries a \
+polygonal section or circular ring on one regular line, arc, cylindrical \
+helix, C2 polynomial spline (clamped, unclamped, or periodic over at most one period \
+with a C2 seam) or linear or C2 polynomial trace in a cylinder \
+chart, or a trim of one. Holes must lie strictly inside the outer ring and \
+apart from each other. It projects a fixed binormal into the section plane, carries a \
+rotation-minimizing frame, or follows the normal of a plane or cylinder \
+(also a natural face, a face bounded by one closed simple polygon, convex \
+or not, with the spine's control hull within confusion of one convex part of \
+it, so along an edge into a reflex corner but not across its vertex or round \
+it, or a cylinder face \
+bounded by its two whole rims at the ends of its domain, walked end to \
+end in opposite senses with one seam up the cylinder between them). `SurfaceNormal` \
+and `FaceNormal` use this builder in the pipe-shell laws too. The other \
+frames opt in through `make_pipe_shell_certified`. Linear or piecewise \
+monotone cubic twist by length may turn any of these frames. Prisms \
+and revolutions stay exact where the motion permits and the profile's own \
+gaps fit the tolerance, and their bound counts those gaps. Otherwise rational \
+section rows ride cubic Hermite spans; derivative bounds on each span \
+bound the distance in model units, including length and frame integration. \
+The certificate refuses an unbounded function law, unsupported trims, \
+a periodic spine torn at its seam, \
+a profile farther off the start plane than the tolerance or with gaps \
+whose closing moves it that far, \
+loss of support, a stationary or binormal-parallel tangent, and possible \
+self-intersection where advancing sections or disjoint bounds cannot \
+prove separation even at the finest subdivision. It does not certify composite spines, varying scale \
+or the sampled fits of other pipe builders."""
 symbols = [
     "ogeom_offset::make_pipe", "ogeom_offset::make_pipe_skinned",
     "ogeom_offset::make_pipe_shell", "ogeom_offset::make_evolved",
+    "ogeom_offset::PipeLaw", "ogeom_offset::make_pipe_shell_certified", "ogeom_offset::CertifiedPipe",
     "ogeom_offset::make_helical_sweep", "ogeom_offset::make_pipe_shell_evolving",
     "ogeom_offset::PipeEvolution", "ogeom_offset::make_pipe_shell_laws",
     "ogeom_offset::PipeLaws", "ogeom_offset::SpineLaw", "ogeom_offset::SpineFunction",
@@ -2943,6 +2973,8 @@ symbols = [
 ]
 tests = [
     "crates/ogeom-offset/tests/offset/sweep.rs", "crates/ogeom/tests/facade/evolved.rs",
+    "crates/ogeom-offset/tests/offset/certified_pipe.rs",
+    "crates/ogeom-offset/tests/offset/certified_bounds.rs",
     "crates/ogeom/tests/facade/pipe_shell_exact.rs", "crates/ogeom/tests/facade/helical_sweep.rs",
     "crates/ogeom/tests/facade/pipe_evolving.rs", "crates/ogeom/tests/facade/pipe_laws.rs",
     "crates/ogeom/tests/facade/pipe_rings.rs",

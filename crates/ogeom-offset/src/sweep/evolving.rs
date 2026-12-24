@@ -216,7 +216,7 @@ impl Ramp {
 
     /// `law` read from `start` at the spine's start; `what` names it in a
     /// refusal.
-    fn of(law: &SpineLaw, start: f64, what: &str) -> OgeomResult<Self> {
+    pub(super) fn of(law: &SpineLaw, start: f64, what: &str) -> OgeomResult<Self> {
         let mut shares = vec![0.0];
         let mut values = vec![start];
         match law {
@@ -317,7 +317,7 @@ impl Ramp {
 
     /// The law's rate of change with the share a share `lambda` of the way
     /// along.
-    fn slope_at(&self, lambda: f64) -> f64 {
+    pub(super) fn slope_at(&self, lambda: f64) -> f64 {
         let lambda = lambda.clamp(0.0, 1.0);
         if self.linear {
             return self.values[1] - self.values[0];
@@ -328,6 +328,28 @@ impl Ramp {
         ((6.0 * t2 - 6.0 * t) * (self.values[k] - self.values[k + 1])) / h
             + (3.0 * t2 - 4.0 * t + 1.0) * self.slopes[k]
             + (3.0 * t2 - 2.0 * t) * self.slopes[k + 1]
+    }
+
+    /// Bounds on the first three derivatives of every cubic, and the
+    /// shares where the second derivative may jump.
+    pub(super) fn twist_bounds(&self) -> OgeomResult<([f64; 3], &[f64])> {
+        if self.function.is_some() {
+            ogeom_bail!(
+                Construction,
+                "a function twist has no certified derivative bounds"
+            );
+        }
+        let mut bounds = [0.0_f64; 3];
+        for (i, pair) in self.shares.windows(2).enumerate() {
+            let h = pair[1] - pair[0];
+            // Bernstein controls of the derivative, then its two differences.
+            let (a, c) = (self.slopes[i], self.slopes[i + 1]);
+            let b = 3.0 * (self.values[i + 1] - self.values[i]) / h - a - c;
+            bounds[0] = bounds[0].max(a.abs()).max(b.abs()).max(c.abs());
+            bounds[1] = bounds[1].max(2.0 * (a - b).abs().max((c - b).abs()) / h);
+            bounds[2] = bounds[2].max(2.0 * (a - 2.0 * b + c).abs() / h.powi(2));
+        }
+        Ok((bounds, &self.shares[1..self.shares.len() - 1]))
     }
 
     /// The law over the stretch from share `from` to share `to`, read
@@ -809,6 +831,17 @@ fn pipe_shell_laws_swept(
         )?;
         built.history.generate(profile, built.shape.clone());
         return Ok((built, swept));
+    }
+    if matches!(law, PipeLaw::SurfaceNormal(_) | PipeLaw::FaceNormal(_)) {
+        if !evolution.scale.is_level(1.0) {
+            ogeom_bail!(
+                Construction,
+                "a support-normal sweep cannot certify a varying scale"
+            );
+        }
+        let pipe =
+            super::certified::sweep(model, profile, spine, law, &evolution.twist, tolerance, tol)?;
+        return Ok((pipe.built, profile.clone()));
     }
     if matches!(laws.scale, SpineLaw::Through(_) | SpineLaw::Function(_))
         && evolution.scale.least() <= 0.0

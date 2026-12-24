@@ -2,6 +2,8 @@
 //! crate links once.
 
 mod between_samples;
+mod certified_bounds;
+mod certified_pipe;
 mod cut_torus;
 mod draft;
 mod draft_tangent;

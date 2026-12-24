@@ -87,9 +87,14 @@ pub enum PipeLaw<'a> {
         /// An edge or wire beside the spine.
         guide: &'a Shape,
     },
-    /// The section keeps this direction as its binormal, square to the
-    /// spine's tangent.
+    /// Project this fixed direction into each section plane to get its
+    /// binormal. A tangent parallel to the direction has no such frame.
     Binormal(Direction),
+    /// Keep the support normal as the section's first axis. The profile
+    /// keeps its initial angle to that axis. See [`make_pipe_shell_certified`].
+    SurfaceNormal(&'a SurfaceGeometry),
+    /// As [`Self::SurfaceNormal`], on the placed face, including its bounds.
+    FaceNormal(&'a Shape),
     /// The section keeps the frame it has at the spine's start all the
     /// way: carried by translation along the spine, never turned.
     Fixed,
@@ -406,6 +411,18 @@ pub(crate) fn pipe_shell_ends(
         )?;
         built.history.generate(spine, built.shape.clone());
         return Ok(built);
+    }
+    if matches!(law, PipeLaw::SurfaceNormal(_) | PipeLaw::FaceNormal(_)) {
+        return Ok(certified::sweep(
+            model,
+            profile,
+            spine,
+            law,
+            &evolving::Ramp::level(0.0),
+            tolerance,
+            tol,
+        )?
+        .built);
     }
     // A section carried by translation turns no corner: every way of
     // turning one is the same solid.
