@@ -97,16 +97,27 @@ impl<'a> Reader<'a> {
             let Ok(tv_args) = self.args(tv, "TOLERANCE_VALUE") else {
                 continue;
             };
-            let lower = tv_args
-                .first()
-                .and_then(Arg::reference)
-                .and_then(|r| self.measure_value(r))
-                .map(|(v, _)| v);
-            let upper = tv_args
-                .get(1)
-                .and_then(Arg::reference)
-                .and_then(|r| self.measure_value(r))
-                .map(|(v, _)| v);
+            let mut bounds = [None, None];
+            let mut unread = None;
+            for (bound, at) in bounds.iter_mut().zip([0, 1]) {
+                let Some(r) = tv_args.get(at).and_then(Arg::reference) else {
+                    continue;
+                };
+                match self.measure_value(r) {
+                    Ok(value) => *bound = value.map(|(v, _)| v),
+                    Err(why) => {
+                        unread = Some(format!("its bound #{r} {why}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(why) = unread {
+                self.report
+                    .warnings
+                    .push(format!("#{id}: a plus-minus tolerance is left out: {why}"));
+                continue;
+            }
+            let [lower, upper] = bounds;
             plus_minus.insert(dim, (lower, upper));
         }
         let mut dcrs = self.ids_with("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION");
@@ -123,15 +134,33 @@ impl<'a> Reader<'a> {
             };
             let mut values = Vec::new();
             let mut kind = ogeom_doc::MeasureKind::Length;
+            let mut unread = None;
             if let Ok(sdr_args) = self.args(sdr, "SHAPE_DIMENSION_REPRESENTATION") {
-                for item in sdr_args.get(1).and_then(Arg::list).unwrap_or(&[]) {
-                    if let Some(r) = item.reference()
-                        && let Some((v, k)) = self.measure_value(r)
-                    {
-                        values.push(v);
-                        kind = k;
+                for r in sdr_args
+                    .get(1)
+                    .and_then(Arg::list)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(Arg::reference)
+                {
+                    match self.measure_value(r) {
+                        Ok(Some((v, k))) => {
+                            values.push(v);
+                            kind = k;
+                        }
+                        Ok(None) => {}
+                        Err(why) => {
+                            unread = Some(format!("its value #{r} {why}"));
+                            break;
+                        }
                     }
                 }
+            }
+            if let Some(why) = unread {
+                self.report
+                    .warnings
+                    .push(format!("#{id}: a dimension is left out: {why}"));
+                continue;
             }
             let (name, location, aspects) = self.dimension_shape(dim);
             let features: Vec<Vec<ogeom_topo::TShapeId>> =
@@ -225,9 +254,16 @@ impl<'a> Reader<'a> {
             let Some(kind) = kind else {
                 continue;
             };
-            let magnitude = magnitude_ref
-                .and_then(|r| self.measure_value(r))
-                .map_or(0.0, |(v, _)| v);
+            let magnitude = match magnitude_ref.map(|r| (r, self.measure_value(r))) {
+                Some((_, Ok(Some((value, _))))) => value,
+                Some((r, Err(why))) => {
+                    self.report.warnings.push(format!(
+                        "#{id}: geometric tolerance '{name}' is left out: its magnitude #{r} {why}"
+                    ));
+                    continue;
+                }
+                _ => 0.0,
+            };
             // A datum system states the whole frame, in precedence order
             // and with each reference's modifiers; any other reference is
             // one datum, or one common datum.
@@ -367,14 +403,16 @@ impl<'a> Reader<'a> {
             // held to the first, so a run of places each within the
             // tolerance of the last cannot drift.
             let found = if is_camera(instance) {
-                Some((item, Frame::WORLD))
+                Some((item, Frame::WORLD, self.listing(item)))
             } else {
                 self.mapped_camera(id, &name, item)
             };
             if let Some(found) = found {
-                match camera {
+                match &camera {
                     None => camera = Some(found),
-                    Some(first) if !same_camera(first, found, self.tol) => {
+                    Some(first)
+                        if !same_camera((first.0, first.1), (found.0, found.1), self.tol) =>
+                    {
                         ogeom_bail!(Construction, "DRAUGHTING_MODEL '{name}' holds two cameras");
                     }
                     Some(_) => {}
@@ -385,10 +423,17 @@ impl<'a> Reader<'a> {
                 callouts.push(index);
             }
         }
-        let Some((camera, target)) = camera else {
+        let Some((camera, target, reps)) = camera else {
             return Ok(None);
         };
-        let (mut frame, volume, mut clipping) = self.camera(camera, &name)?;
+        // The camera, its volume and its clipping are in the units of the
+        // representations holding the camera.
+        let scale = match self.held_scale(&reps, UnitKind::Length) {
+            Ok(scale) => scale,
+            Err(why) => ogeom_bail!(Construction, "its camera #{camera} has no one unit: {why}"),
+        };
+        let (mut frame, volume, mut clipping) =
+            self.at_length_scale(scale, |reader| reader.camera(camera, &name))?;
         // The volume is stated in the camera's own frame and moves with
         // it; the section plane is stated where the camera is, and moves
         // with it too. A target within the tolerance of the world's frame
@@ -413,7 +458,13 @@ impl<'a> Reader<'a> {
 
     /// The camera mapped item `item` of draughting model `model` places,
     /// with the placement its target carries the camera to, the world's
-    /// own for a camera image; `None` when the item maps no camera.
+    /// own for a camera image, and the representations whose units the
+    /// camera is in: those listing it, or else the one mapped. `None` when
+    /// the item maps no camera.
+    ///
+    /// The target is read in the units of the representations holding the
+    /// item; one they do not agree on, or an operator between units that
+    /// differ from the camera's, leaves the camera out with a warning.
     ///
     /// A camera image's target is the box it is shown in, which moves
     /// nothing. A mapping this cannot follow (a missing source, origin or
@@ -422,7 +473,12 @@ impl<'a> Reader<'a> {
     /// a camera image or a mapping through a camera usage is known to map
     /// a camera: any other mapped item is a symbol, warned of only where it
     /// names an entity the file lacks.
-    fn mapped_camera(&mut self, model: u64, name: &str, item: u64) -> Option<(u64, Frame)> {
+    fn mapped_camera(
+        &mut self,
+        model: u64,
+        name: &str,
+        item: u64,
+    ) -> Option<(u64, Frame, Vec<u64>)> {
         let instance = self.instance(item).ok()?;
         if !is_mapped_item(instance) {
             return None;
@@ -491,6 +547,17 @@ impl<'a> Reader<'a> {
         let Some(target) = target else {
             return self.mapping_skipped(item, name, "names no mapping target");
         };
+        let mut camera_reps = self.listing(origin);
+        if camera_reps.is_empty() {
+            camera_reps.extend(represented);
+        }
+        let holders = self.listing(item);
+        let scale = match self.held_scale(&holders, UnitKind::Length) {
+            Ok(scale) => scale,
+            Err(why) => {
+                return self.mapping_skipped(item, name, &format!("has no one unit: {why}"));
+            }
+        };
         let placed = match self.instance(target) {
             Ok(placed) => placed,
             Err(e) => {
@@ -513,8 +580,8 @@ impl<'a> Reader<'a> {
                     ),
                 );
             }
-            return match self.image_box(target) {
-                Ok(()) => Some((origin, Frame::WORLD)),
+            return match self.at_length_scale(scale, |reader| reader.image_box(target)) {
+                Ok(()) => Some((origin, Frame::WORLD, camera_reps)),
                 Err(e) => self.mapping_skipped(
                     item,
                     name,
@@ -523,9 +590,64 @@ impl<'a> Reader<'a> {
             };
         }
         if placed.part("AXIS2_PLACEMENT_3D").is_some() {
-            return match self.frame(target) {
-                Ok(frame) => Some((origin, frame)),
+            return match self.at_length_scale(scale, |reader| reader.frame(target)) {
+                Ok(frame) => Some((origin, frame, camera_reps)),
                 Err(e) => self.mapping_skipped(item, name, &e.to_string()),
+            };
+        }
+        // An operator carries the camera as a placement does where it is a
+        // motion; a view holds no mirrored or scaled camera.
+        if placed
+            .part("CARTESIAN_TRANSFORMATION_OPERATOR_3D")
+            .is_some()
+        {
+            // Whether an operator's origin and scale are meant in the
+            // camera's units or the item's the standard does not say.
+            match self.held_scale(&camera_reps, UnitKind::Length) {
+                Ok(own) if same_scale(own, scale) => {}
+                Ok(own) => {
+                    let why = format!(
+                        "maps its camera, in {own} mm per unit, through #{target}, a \
+                         transformation operator in {scale} mm per unit; whether its origin \
+                         and scale are meant in the one or the other the standard does not say"
+                    );
+                    return self.mapping_skipped(item, name, &why);
+                }
+                Err(why) => {
+                    let why = format!("maps a camera that has no one unit: {why}");
+                    return self.mapping_skipped(item, name, &why);
+                }
+            }
+            let carried = match self
+                .at_length_scale(scale, |reader| reader.transformation_operator(target))
+            {
+                Ok(motion)
+                    if !motion.preserves_handedness()
+                        || (motion.scale_factor() - 1.0).abs() > 1e-12 =>
+                {
+                    Err(format!(
+                        "maps its camera through #{target}, a transformation operator \
+                         that mirrors or scales, which a camera's placement cannot hold"
+                    ))
+                }
+                Ok(motion) => (|| {
+                    Frame::new(
+                        motion.apply(Point::ORIGIN),
+                        motion.apply_direction(Direction::Z, self.tol)?,
+                        motion.apply_direction(Direction::X, self.tol)?,
+                        self.tol,
+                    )
+                })()
+                .map_err(|e| {
+                    format!("maps its camera through #{target}, which does not read: {e}")
+                }),
+                Err(e) => Err(format!(
+                    "maps its camera through #{target}, which does not read: {e}"
+                )),
+            };
+            return match carried {
+                Ok(frame) => Some((origin, frame, camera_reps)),
+                Err(why) => self.mapping_skipped(item, name, &why),
             };
         }
         self.mapping_skipped(
@@ -800,17 +922,43 @@ impl<'a> Reader<'a> {
     }
 
     /// One placed datum target: which datum, which number, where and how big.
+    /// A target any part of which does not read (its identifier, its datum,
+    /// a property entity on the way to its placement and sizes, or a size)
+    /// is left out with a warning naming it and what did not read. An
+    /// identifier that ends in no number is read as target 1, with a
+    /// warning; one that starts with no letter takes its datum's.
     fn datum_target(
         &mut self,
         id: u64,
         items_for: &dyn Fn(u64) -> Vec<ogeom_topo::TShapeId>,
     ) -> Option<ogeom_doc::DatumTarget> {
+        match self.datum_target_read(id, items_for) {
+            Ok(target) => Some(target),
+            Err(why) => {
+                self.report
+                    .warnings
+                    .push(format!("#{id}: a datum target is left out, {why}"));
+                None
+            }
+        }
+    }
+
+    /// [`Self::datum_target`], or why it is left out.
+    fn datum_target_read(
+        &mut self,
+        id: u64,
+        items_for: &dyn Fn(u64) -> Vec<ogeom_topo::TShapeId>,
+    ) -> Result<ogeom_doc::DatumTarget, String> {
         let (target_id, description) = {
-            let instance = self.instance(id).ok()?;
-            let args = instance.part("PLACED_DATUM_TARGET_FEATURE")?;
+            let instance = self
+                .instance(id)
+                .map_err(|e| format!("it is not read: {e}"))?;
+            let Some(args) = instance.part("PLACED_DATUM_TARGET_FEATURE") else {
+                return Err(format!("it is a {}", instance.keyword()));
+            };
             let target = match args.get(4) {
                 Some(Arg::Str(s)) if !s.is_empty() => s.clone(),
-                _ => return None,
+                _ => return Err("it states no target identifier".to_owned()),
             };
             let description = match args.get(1) {
                 Some(Arg::Str(s)) => s.to_ascii_lowercase(),
@@ -823,18 +971,32 @@ impl<'a> Reader<'a> {
             .find(|c: char| c.is_ascii_digit())
             .unwrap_or(target_id.len());
         let (letter, number) = target_id.split_at(split);
-        let index = number.parse::<u32>().unwrap_or(1);
+        // The document holds a target's number only: one the identifier
+        // does not end in is read as target 1, with a warning.
+        let index = match number.parse::<u32>() {
+            Ok(index) => index,
+            Err(_) => {
+                self.report.warnings.push(format!(
+                    "#{id}: datum target '{target_id}' ends in no target number; it is \
+                     read as target 1"
+                ));
+                1
+            }
+        };
         let datum = if letter.is_empty() {
-            self.datum_letter(id, 0).unwrap_or_default()
+            match self.target_datum(id) {
+                Some(letter) => letter,
+                None => return Err("no datum it is a target of reads".to_owned()),
+            }
         } else {
             letter.to_owned()
         };
 
         // The target's placement and size live in a shape representation the
-        // target's own property definition names. The lengths come in the
-        // file's own unit, as every length does. Both hops go through the
-        // indexes rather than a scan of every entity per property *per
-        // target*.
+        // target's own property definition names: the placement in that
+        // representation's units, each size in the unit it names. Both hops
+        // go through the indexes rather than a scan of every entity per
+        // property *per target*.
         self.ensure_property_indexes();
         let mut frame = None;
         let mut lengths: Vec<f64> = Vec::new();
@@ -850,30 +1012,48 @@ impl<'a> Reader<'a> {
                 .and_then(|m| m.get(&property).cloned())
                 .unwrap_or_default();
             for sdr in sdrs {
-                let Ok(args) = self.args(sdr, "SHAPE_DEFINITION_REPRESENTATION") else {
-                    continue;
-                };
+                let args = self
+                    .args(sdr, "SHAPE_DEFINITION_REPRESENTATION")
+                    .map_err(|e| format!("its property #{sdr} is not read: {e}"))?;
                 let Some(rep) = args.get(1).and_then(Arg::reference) else {
-                    continue;
+                    return Err(format!("its property #{sdr} names no representation"));
                 };
-                for item in self.representation_items(rep).unwrap_or_default() {
-                    let keyword = self
-                        .instance(item)
-                        .map(|i| i.keyword().to_owned())
-                        .unwrap_or_default();
+                let Some(items) = self.representation_items(rep) else {
+                    return Err(format!(
+                        "its property #{sdr} names #{rep}, which is no representation this reads"
+                    ));
+                };
+                for item in items {
+                    let keyword = match self.instance(item) {
+                        Ok(instance) => instance.keyword().to_owned(),
+                        Err(e) => {
+                            let why = self.unread(item, &e);
+                            return Err(format!("its representation #{rep} names #{item}, {why}"));
+                        }
+                    };
                     match keyword.as_str() {
-                        "AXIS2_PLACEMENT_3D" => match self.frame(item) {
-                            Ok(found) => frame = Some(found),
-                            Err(e) => {
-                                self.report.warnings.push(format!(
-                                    "#{id}: a datum target is left out, its placement is not read: {e}"
-                                ));
-                                return None;
+                        "AXIS2_PLACEMENT_3D" => {
+                            // In the units of the representations holding
+                            // it, which must agree.
+                            let reps = self.listing(item);
+                            let scale =
+                                self.held_scale(&reps, UnitKind::Length).map_err(|why| {
+                                    format!("its placement #{item} has no one unit: {why}")
+                                })?;
+                            match self.at_length_scale(scale, |reader| reader.frame(item)) {
+                                Ok(found) => frame = Some(found),
+                                Err(e) => return Err(format!("its placement is not read: {e}")),
                             }
-                        },
+                        }
                         "LENGTH_MEASURE_WITH_UNIT" | "MEASURE_REPRESENTATION_ITEM" => {
-                            if let Some((value, _)) = self.measure_value(item) {
-                                lengths.push(value);
+                            match self.length_value(item) {
+                                Ok(Some(value)) => lengths.push(value),
+                                Ok(None) => {
+                                    return Err(format!(
+                                        "its size #{item} is no length that reads"
+                                    ));
+                                }
+                                Err(why) => return Err(format!("its size #{item} {why}")),
                             }
                         }
                         _ => {}
@@ -902,12 +1082,9 @@ impl<'a> Reader<'a> {
             ogeom_doc::DatumTargetKind::Point
         };
         let Some(frame) = frame else {
-            self.report.warnings.push(format!(
-                "#{id}: a datum target is left out, it states no placement"
-            ));
-            return None;
+            return Err("it states no placement".to_owned());
         };
-        Some(ogeom_doc::DatumTarget {
+        Ok(ogeom_doc::DatumTarget {
             datum,
             index,
             kind,
@@ -915,6 +1092,35 @@ impl<'a> Reader<'a> {
             frame: Some(frame),
             items: items_for(id),
         })
+    }
+
+    /// The letter of the datum target `id` is a target of: the datum a
+    /// shape aspect relationship relates it to, either way round, the
+    /// lowest-numbered first, or else one its own attributes reach.
+    fn target_datum(&mut self, id: u64) -> Option<String> {
+        let mut relationships = self.ids_with("SHAPE_ASPECT_RELATIONSHIP");
+        relationships.sort_unstable();
+        for relationship in relationships {
+            let Ok(args) = self.args(relationship, "SHAPE_ASPECT_RELATIONSHIP") else {
+                continue;
+            };
+            let other = match (
+                args.get(2).and_then(Arg::reference),
+                args.get(3).and_then(Arg::reference),
+            ) {
+                (Some(a), Some(b)) if a == id => b,
+                (Some(a), Some(b)) if b == id => a,
+                _ => continue,
+            };
+            let is_datum = self
+                .instances
+                .unchecked(other)
+                .is_some_and(|i| i.part("DATUM").is_some());
+            if is_datum && let Some(letter) = self.datum_letter(other, 0) {
+                return Some(letter);
+            }
+        }
+        self.datum_letter(id, 0)
     }
 
     /// The drawn annotations: callouts, their polylines, their planes, and
@@ -925,28 +1131,53 @@ impl<'a> Reader<'a> {
         aspect_items: &FastMap<u64, Vec<ogeom_topo::TShapeId>>,
         parts_of: &FastMap<u64, Vec<u64>>,
     ) -> (Vec<ogeom_doc::Callout>, FastMap<u64, usize>) {
-        // Which callout each annotation plane holds, and the plane's frame.
+        // Which callout each annotation plane holds, and the plane's frame,
+        // read in the units of the representations holding the plane. A
+        // callout is in the units of the representations holding it, its
+        // occurrences or a plane it is drawn in.
         let mut plane_of: FastMap<u64, Frame> = FastMap::default();
-        for id in self.ids_with("ANNOTATION_PLANE") {
+        let mut holders: FastMap<u64, Vec<u64>> = FastMap::default();
+        let mut planes = self.ids_with("ANNOTATION_PLANE");
+        planes.sort_unstable();
+        for id in planes {
             let Ok(annotation_plane) = self.instance(id) else {
                 continue;
             };
-            let frame = attribute(annotation_plane, STYLED_ITEM_ITEM)
+            let callouts: Vec<u64> = attribute(annotation_plane, ANNOTATION_PLANE_ELEMENTS)
+                .and_then(Arg::list)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Arg::reference)
+                .collect();
+            let reps = self.listing(id);
+            for &callout in &callouts {
+                holders.entry(callout).or_default().extend(&reps);
+            }
+            let Some(placement) = attribute(annotation_plane, STYLED_ITEM_ITEM)
                 .and_then(Arg::reference)
                 .and_then(|plane| {
                     let plane = self.instance(plane).ok()?;
                     plane.part("PLANE")?;
                     attribute(plane, PLANE_POSITION).and_then(Arg::reference)
                 })
-                .and_then(|placement| self.frame(placement).ok());
-            let Some(frame) = frame else { continue };
-            for element in attribute(annotation_plane, ANNOTATION_PLANE_ELEMENTS)
-                .and_then(Arg::list)
-                .unwrap_or(&[])
-            {
-                if let Some(callout) = element.reference() {
-                    plane_of.insert(callout, frame);
+            else {
+                continue;
+            };
+            let scale = match self.held_scale(&reps, UnitKind::Length) {
+                Ok(scale) => scale,
+                Err(why) => {
+                    self.report.warnings.push(format!(
+                        "#{id}: an annotation plane is left out, and its callouts are read \
+                         without it: {why}"
+                    ));
+                    continue;
                 }
+            };
+            let Ok(frame) = self.at_length_scale(scale, |reader| reader.frame(placement)) else {
+                continue;
+            };
+            for callout in callouts {
+                plane_of.insert(callout, frame);
             }
         }
 
@@ -984,17 +1215,39 @@ impl<'a> Reader<'a> {
                 Some(Arg::Str(s)) => s.clone(),
                 _ => String::new(),
             };
+            let occurrences: Vec<u64> = args
+                .get(1)
+                .and_then(Arg::list)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Arg::reference)
+                .collect();
+            let mut reps = self.listing(id);
+            reps.extend(holders.get(&id).into_iter().flatten());
+            for &occurrence in &occurrences {
+                reps.extend(self.listing(occurrence));
+            }
+            reps.sort_unstable();
+            reps.dedup();
+            let scale = match self.held_scale(&reps, UnitKind::Length) {
+                Ok(scale) => scale,
+                Err(why) => {
+                    self.report.warnings.push(format!(
+                        "#{id}: DRAUGHTING_CALLOUT '{name}' is left out: {why}"
+                    ));
+                    continue;
+                }
+            };
             let mut polylines = Vec::new();
             let mut text: Option<String> = None;
-            for element in args.get(1).and_then(Arg::list).unwrap_or(&[]).to_vec() {
-                let Some(occurrence) = element.reference() else {
-                    continue;
-                };
+            for occurrence in occurrences {
                 if let Some(words) = self.annotation_text(occurrence) {
                     text.get_or_insert(words);
                     continue;
                 }
-                polylines.extend(self.annotation_polylines(occurrence));
+                polylines.extend(
+                    self.at_length_scale(scale, |reader| reader.annotation_polylines(occurrence)),
+                );
             }
             if polylines.is_empty() && text.is_none() {
                 self.report.warnings.push(format!(
@@ -1156,7 +1409,7 @@ impl<'a> Reader<'a> {
         out
     }
 
-    /// A `COORDINATES_LIST`'s points, in the document's own length unit.
+    /// A `COORDINATES_LIST`'s points, in millimetres at the scale in force.
     fn coordinates_list(&mut self, id: u64) -> Vec<Point> {
         let Ok(args) = self.args(id, "COORDINATES_LIST") else {
             return Vec::new();
@@ -1175,7 +1428,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Every instance id carrying a part with this keyword.
-    fn ids_with(&self, keyword: &str) -> Vec<u64> {
+    pub(super) fn ids_with(&self, keyword: &str) -> Vec<u64> {
         self.instances
             .iter()
             .filter(|(_, inst)| inst.part(keyword).is_some())
@@ -1231,24 +1484,32 @@ impl<'a> Reader<'a> {
         self.sdrs_of_property = Some(sdrs);
     }
 
-    /// A measure item's value and kind, scaled into the document's units.
-    fn measure_value(&mut self, id: u64) -> Option<(f64, ogeom_doc::MeasureKind)> {
-        let args = {
-            let instance = self.instance(id).ok()?;
-            instance.part("MEASURE_WITH_UNIT")?.to_vec()
+    /// A measure item's value and kind, in millimetres or radians as the
+    /// unit it names states; `Ok(None)` where it is no measure.
+    ///
+    /// # Errors
+    ///
+    /// Why its unit gives no scale, as [`Self::measure_scale`] says.
+    fn measure_value(&mut self, id: u64) -> Result<Option<(f64, ogeom_doc::MeasureKind)>, String> {
+        let Some(args) = self
+            .instance(id)
+            .ok()
+            .and_then(|instance| instance.part("MEASURE_WITH_UNIT"))
+        else {
+            return Ok(None);
         };
-        match args.first() {
-            Some(Arg::Typed(typed)) => {
-                let (kind, inner) = (&typed.0, &typed.1);
-                let value = inner.first().and_then(Arg::number)?;
-                if kind.contains("ANGLE") {
-                    Some((value * self.angle_scale, ogeom_doc::MeasureKind::Angle))
-                } else {
-                    Some((value * self.report.scale_mm, ogeom_doc::MeasureKind::Length))
-                }
-            }
-            _ => None,
-        }
+        let Some(Arg::Typed(typed)) = args.first() else {
+            return Ok(None);
+        };
+        let Some(value) = typed.1.first().and_then(Arg::number) else {
+            return Ok(None);
+        };
+        let (kind, unit) = if typed.0.contains("ANGLE") {
+            (ogeom_doc::MeasureKind::Angle, UnitKind::Angle)
+        } else {
+            (ogeom_doc::MeasureKind::Length, UnitKind::Length)
+        };
+        Ok(Some((value * self.measure_scale(args.get(1), unit)?, kind)))
     }
 
     /// A dimensional characteristic's name, kind and aspects.
@@ -1375,22 +1636,61 @@ impl<'a> Reader<'a> {
             Arg::Enum(word) => ogeom_doc::DatumModifierKind::from_word(word)?,
             _ => return None,
         };
-        let value = self.length_value(args.get(1)?.reference()?)?;
-        Some(ogeom_doc::DatumModifier::WithValue { kind, value })
+        let measure = args.get(1)?.reference()?;
+        match self.length_value(measure) {
+            Ok(value) => Some(ogeom_doc::DatumModifier::WithValue {
+                kind,
+                value: value?,
+            }),
+            Err(why) => {
+                self.report.warnings.push(format!(
+                    "#{id}: a datum modifier is left out: its value #{measure} {why}"
+                ));
+                None
+            }
+        }
     }
 
-    /// A length measure with unit, in millimetres, whether written as the
-    /// complex measure item or as the plain entity.
-    fn length_value(&mut self, id: u64) -> Option<f64> {
-        if let Some((value, ogeom_doc::MeasureKind::Length)) = self.measure_value(id) {
-            return Some(value);
-        }
-        let args = self.args(id, "LENGTH_MEASURE_WITH_UNIT").ok()?;
-        match args.first()? {
-            Arg::Typed(typed) => {
-                Some(typed.1.first().and_then(Arg::number)? * self.report.scale_mm)
+    /// A length measure with unit, in millimetres as the unit it names
+    /// states, whether written as the complex measure item, as the plain
+    /// entity or as a plain measure item; `Ok(None)` where it states no
+    /// length.
+    ///
+    /// # Errors
+    ///
+    /// Why its unit gives no scale, as [`Self::measure_scale`] says.
+    fn length_value(&mut self, id: u64) -> Result<Option<f64>, String> {
+        let Ok(instance) = self.instance(id) else {
+            return Ok(None);
+        };
+        // A complex instance holds the measure in its `MEASURE_WITH_UNIT`
+        // part; written alone, the plain entity lists the measure's value
+        // and unit as its own, and a measure item its name before them.
+        let args = if let Some(args) = instance.part("MEASURE_WITH_UNIT") {
+            args
+        } else if instance.complex {
+            return Ok(None);
+        } else if let Some(args) = instance.part("LENGTH_MEASURE_WITH_UNIT") {
+            args
+        } else {
+            match instance
+                .part("MEASURE_REPRESENTATION_ITEM")
+                .and_then(|args| args.get(1..))
+            {
+                Some(args) => args,
+                None => return Ok(None),
             }
-            _ => None,
+        };
+        match args.first() {
+            Some(Arg::Typed(typed)) if typed.0.ends_with("LENGTH_MEASURE") => {
+                let Some(value) = typed.1.first().and_then(Arg::number) else {
+                    return Ok(None);
+                };
+                Ok(Some(
+                    value * self.measure_scale(args.get(1), UnitKind::Length)?,
+                ))
+            }
+            _ => Ok(None),
         }
     }
 

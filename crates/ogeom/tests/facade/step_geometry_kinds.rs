@@ -372,7 +372,13 @@ fn edges_spelled_as_trims_polylines_composites_and_knot_forms_read() {
 
 #[test]
 fn faces_on_trimmed_offset_and_replicated_planes_read() {
-    for spelling in ["trimmed", "offset", "replica", "composite"] {
+    for spelling in [
+        "trimmed",
+        "offset",
+        "replica",
+        "mirrored replica",
+        "composite",
+    ] {
         let mut deck = Deck::cube();
         let (face, plane) = deck.top_face();
         let replacement = match spelling {
@@ -412,6 +418,23 @@ fn faces_on_trimmed_offset_and_replicated_planes_read() {
                     "RECTANGULAR_COMPOSITE_SURFACE('',((#{a}),(#{b})))"
                 ))
             }
+            "mirrored replica" => {
+                // The floor's plane, mirrored in the plane at height five:
+                // its points `(u, v, 0)` land on `(u, v, 10)`, so its
+                // parameters and the normal they give, `du x dv`, are the
+                // top's, though its placement's axis turns down.
+                let p = deck.add("CARTESIAN_POINT('',(0.,0.,0.))");
+                let z = deck.add("DIRECTION('',(0.,0.,1.))");
+                let x = deck.add("DIRECTION('',(1.,0.,0.))");
+                let frame = deck.add(&format!("AXIS2_PLACEMENT_3D('',#{p},#{z},#{x})"));
+                let floor = deck.add(&format!("PLANE('',#{frame})"));
+                let up = deck.add("CARTESIAN_POINT('',(0.,0.,10.))");
+                let down = deck.add("DIRECTION('',(0.,0.,-1.))");
+                let operator = deck.add(&format!(
+                    "CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,$,#{up},$,#{down})"
+                ));
+                deck.add(&format!("SURFACE_REPLICA('',#{floor},#{operator})"))
+            }
             _ => {
                 // The floor's plane, moved up ten.
                 let p = deck.add("CARTESIAN_POINT('',(0.,0.,0.))");
@@ -421,7 +444,7 @@ fn faces_on_trimmed_offset_and_replicated_planes_read() {
                 let floor = deck.add(&format!("PLANE('',#{frame})"));
                 let up = deck.add("CARTESIAN_POINT('',(0.,0.,10.))");
                 let operator = deck.add(&format!(
-                    "CARTESIAN_TRANSFORMATION_OPERATOR_3D('',$,$,#{up},$,$)"
+                    "CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,$,#{up},$,$)"
                 ));
                 deck.add(&format!("SURFACE_REPLICA('',#{floor},#{operator})"))
             }

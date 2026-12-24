@@ -49,6 +49,18 @@ impl<'a> Reader<'a> {
                     .filter_map(Arg::reference)
                     .collect()
             };
+            // The set's geometry is in its own representation's units.
+            let units = match self.units_of_representation(rep) {
+                Ok(units) => units,
+                Err(e) => {
+                    self.report
+                        .warnings
+                        .push(format!("#{rep}: construction is not read: {e}"));
+                    continue;
+                }
+            };
+            let held = (self.report.scale_mm, self.angle_scale);
+            (self.report.scale_mm, self.angle_scale) = units;
             let mut read = Vec::new();
             for item in items {
                 ogeom_core::progress::checkpoint()?;
@@ -90,6 +102,7 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+            (self.report.scale_mm, self.angle_scale) = held;
             if !read.is_empty() {
                 self.visited.mark(rep);
                 out.push((rep, read));
@@ -304,12 +317,13 @@ impl<'a> Reader<'a> {
         let structure = self.product_structure(by_item, &mut sets);
         let colours = self.colours(by_item);
         let occurrence_colours = self.occurrence_colours();
-        let pmi = self.pmi_of();
+        let mut pmi = self.pmi_of();
 
         let mut document = ogeom_doc::Document::over(std::mem::take(&mut self.model));
         match structure {
             Some(products) => {
-                let usages = self.build_products(&mut document, products);
+                let (usages, left_out) = self.build_products(&mut document, products);
+                self.drop_left_out_pmi(&document, &mut pmi, &left_out);
                 // A colour for one usage goes on its instance. A path of
                 // usages names one occurrence; an instance colour is the
                 // nearest the document holds, so it goes on the usage that
@@ -356,6 +370,153 @@ impl<'a> Reader<'a> {
         *document.pmi_mut() = pmi;
         self.read_views(&mut document);
         Ok(document)
+    }
+
+    /// Take out of `pmi` every annotation on a part that is left out, with a
+    /// warning naming it: it has no occurrence to stand on, and written
+    /// again it would attach to another product. A callout drawing one goes
+    /// with it, and the drawn and the viewed keep their own.
+    fn drop_left_out_pmi(
+        &mut self,
+        document: &ogeom_doc::Document,
+        pmi: &mut ogeom_doc::Pmi,
+        left_out: &[(String, Shape)],
+    ) {
+        if left_out.is_empty() || pmi.is_empty() {
+            return;
+        }
+        // A part placed many times, or shapes sharing topology, are walked
+        // once: each walk passes by the nodes an earlier one entered.
+        let mut held: FastSet<ogeom_topo::TShapeId> = FastSet::default();
+        let mut entered: FastSet<ogeom_topo::TShapeId> = FastSet::default();
+        for root in document.roots() {
+            let Ok(occurrences) = document.occurrences_of(root) else {
+                continue;
+            };
+            for occurrence in occurrences {
+                topology_of(
+                    document.model(),
+                    &occurrence.shape,
+                    &mut entered,
+                    &mut |id| {
+                        held.insert(id);
+                    },
+                );
+            }
+        }
+        let mut lost: FastMap<ogeom_topo::TShapeId, String> = FastMap::default();
+        let mut entered: FastSet<ogeom_topo::TShapeId> = FastSet::default();
+        for (name, shape) in left_out {
+            topology_of(document.model(), shape, &mut entered, &mut |id| {
+                if !held.contains(&id) {
+                    lost.entry(id).or_insert_with(|| name.clone());
+                }
+            });
+        }
+        if lost.is_empty() {
+            return;
+        }
+        let mut warnings = Vec::new();
+        let keep =
+            |kind: &str, name: &str, items: &[ogeom_topo::TShapeId], warnings: &mut Vec<String>| {
+                match items.iter().find_map(|id| lost.get(id)) {
+                    Some(part) => {
+                        warnings.push(format!(
+                            "{kind} '{name}' is dropped: it is on '{part}', which is left out"
+                        ));
+                        false
+                    }
+                    None => true,
+                }
+            };
+        let renumber = |kept: &[bool]| -> Vec<Option<usize>> {
+            let mut next = 0;
+            kept.iter()
+                .map(|&k| {
+                    k.then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect()
+        };
+        let dimensions: Vec<bool> = pmi
+            .dimensions
+            .iter()
+            .map(|d| keep("dimension", &d.name, &d.features.concat(), &mut warnings))
+            .collect();
+        let tolerances: Vec<bool> = pmi
+            .tolerances
+            .iter()
+            .map(|t| keep("tolerance", &t.name, &t.items, &mut warnings))
+            .collect();
+        let datums: Vec<bool> = pmi
+            .datums
+            .iter()
+            .map(|d| keep("datum", &d.label, &d.items, &mut warnings))
+            .collect();
+        pmi.targets
+            .retain(|t| keep("datum target", &t.identifier(), &t.items, &mut warnings));
+        let (to_dimension, to_tolerance, to_datum) = (
+            renumber(&dimensions),
+            renumber(&tolerances),
+            renumber(&datums),
+        );
+        let mut kept = dimensions.iter();
+        pmi.dimensions
+            .retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = tolerances.iter();
+        pmi.tolerances
+            .retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = datums.iter();
+        pmi.datums.retain(|_| kept.next().copied().unwrap_or(true));
+        let mut callouts = Vec::new();
+        for callout in std::mem::take(&mut pmi.callouts) {
+            use ogeom_doc::Annotated;
+            let annotates = match callout.annotates {
+                None => Some(None),
+                Some(Annotated::Dimension(i)) => to_dimension
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|i| Some(Annotated::Dimension(i))),
+                Some(Annotated::Tolerance(i)) => to_tolerance
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|i| Some(Annotated::Tolerance(i))),
+                Some(Annotated::Datum(i)) => to_datum
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|i| Some(Annotated::Datum(i))),
+            };
+            match annotates {
+                Some(annotates)
+                    if keep("callout", &callout.name, &callout.items, &mut warnings) =>
+                {
+                    callouts.push(Some(ogeom_doc::Callout {
+                        annotates,
+                        ..callout
+                    }));
+                }
+                Some(_) => callouts.push(None),
+                None => {
+                    warnings.push(format!(
+                        "callout '{}' is dropped: what it draws is on a part left out",
+                        callout.name
+                    ));
+                    callouts.push(None);
+                }
+            }
+        }
+        let to_callout = renumber(&callouts.iter().map(Option::is_some).collect::<Vec<_>>());
+        pmi.callouts = callouts.into_iter().flatten().collect();
+        self.callout_index = std::mem::take(&mut self.callout_index)
+            .into_iter()
+            .filter_map(|(id, i)| Some((id, to_callout.get(i).copied().flatten()?)))
+            .collect();
+        self.report.warnings.extend(warnings);
     }
 
     /// The file's product graph, or `None` when it has none worth the name.
@@ -504,18 +665,19 @@ impl<'a> Reader<'a> {
                         })
                 });
             let child_sr = sr_of_pd.get(&child).copied();
-            let at = self.usage_transform(nauo, child_sr);
+            let parent_sr = sr_of_pd.get(&parent).copied();
+            let at = self.usage_transform(nauo, child_sr, parent_sr, &linked);
             let Some(&at_index) = entry_of_pd.get(&parent) else {
                 continue;
             };
             match at {
                 Ok(at) => entries[at_index].children.push((child, at, name, nauo)),
-                Err(e) => {
-                    self.report.warnings.push(format!(
-                        "#{nauo}: an assembly usage is left out, its placement is not read: {e}"
-                    ));
-                    entries[at_index].left_out.push(child);
-                }
+                Err(e) => entries[at_index].left_out.push(LeftOut {
+                    child,
+                    usage: nauo,
+                    name,
+                    why: e.to_string(),
+                }),
             }
         }
         Some(entries)
@@ -594,21 +756,34 @@ impl<'a> Reader<'a> {
     /// the identity where none describes the usage, or where its relationship
     /// states no transformation and no mapped item places the child.
     ///
-    /// The transformation aligns an axis placement in the child's space with
-    /// one in the parent's; which item is which follows from which side of
-    /// the representation relationship is the child's own shape
-    /// representation, not from argument order, because real files disagree
-    /// about the order.
+    /// The transformation is item-defined, aligning an axis placement in the
+    /// child's space with one in the parent's, or a Cartesian operator,
+    /// taking the first representation's space into the second's. Which
+    /// side is the child follows from which side of the relationship is the
+    /// child's own shape representation, not from argument order, because
+    /// real files disagree about the order. Each placement is read in the
+    /// units of the representation it is in.
     ///
     /// # Errors
     ///
     /// Where the placement the file states does not read: a transformation
-    /// that is not item-defined, one of its entities missing or listing an
-    /// entity twice, a placement that is no frame, or several mapped items of
-    /// the child, of which none is the usage's. Also
+    /// of another kind, one of its entities missing or listing an entity
+    /// twice, a placement that is no frame, an operator between
+    /// representations whose length units differ (whether its origin and
+    /// scale state the one or the other the standard does not say), or
+    /// several mapped items of the child, of which none is the usage's. Also
     /// where no representation describes the usage but one the file holds
-    /// does not say which usage it describes, since it may be this one's.
-    fn usage_transform(&mut self, nauo: u64, child_sr: Option<u64>) -> OgeomResult<Transform> {
+    /// does not say which usage it describes, while either side it relates
+    /// is the parent's or the child's shape representation, or one a plain
+    /// shape relationship links to either, or it relates nothing that
+    /// reads, or the parent or the child has no shape representation.
+    fn usage_transform(
+        &mut self,
+        nauo: u64,
+        child_sr: Option<u64>,
+        parent_sr: Option<u64>,
+        linked: &FastMap<u64, Vec<u64>>,
+    ) -> OgeomResult<Transform> {
         if self.cdsr_of_nauo.is_none() {
             // One pass over the CDSRs, each resolved to the usage it
             // describes, in ascending id order, so a usage described twice
@@ -625,18 +800,22 @@ impl<'a> Reader<'a> {
             cdsrs.sort_unstable();
             let mut index: FastMap<u64, u64> = FastMap::default();
             for id in cdsrs {
-                let owner = match self.args(id, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") {
-                    Ok(args) => args
-                        .get(1)
-                        .and_then(Arg::reference)
-                        .and_then(|pds| self.definition_of_shape(pds)),
-                    Err(_) => None,
-                };
+                let args = self.args(id, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION").ok();
+                let owner = args
+                    .and_then(|args| args.get(1))
+                    .and_then(Arg::reference)
+                    .and_then(|pds| self.definition_of_shape(pds));
                 match owner {
                     Some(owner) => {
                         index.entry(owner).or_insert(id);
                     }
-                    None => self.unowned_cdsrs.push(id),
+                    None => {
+                        let related = args
+                            .and_then(|args| args.first())
+                            .and_then(Arg::reference)
+                            .and_then(|rr| self.related(rr).ok());
+                        self.unowned_cdsrs.push((id, related));
+                    }
                 }
             }
             self.cdsr_of_nauo = Some(index);
@@ -646,11 +825,33 @@ impl<'a> Reader<'a> {
             .as_ref()
             .and_then(|index| index.get(&nauo).copied())
         else {
-            if let Some(&unowned) = self.unowned_cdsrs.first() {
+            // A placement that does not say which usage it places may be
+            // this one's where either side is the parent's or the child's
+            // shape representation, or one a plain shape relationship links
+            // to it, or where nothing it relates reads.
+            let own: Vec<u64> = [child_sr, parent_sr]
+                .into_iter()
+                .flatten()
+                .flat_map(|sr| {
+                    std::iter::once(sr).chain(linked.get(&sr).into_iter().flatten().copied())
+                })
+                .collect();
+            let mine = |pair: Option<(u64, u64)>| match (pair, child_sr, parent_sr) {
+                (Some((a, b)), Some(_), Some(_)) => own.contains(&a) || own.contains(&b),
+                _ => true,
+            };
+            if let Some(&(unowned, related)) =
+                self.unowned_cdsrs.iter().find(|&&(_, pair)| mine(pair))
+            {
+                let why = if related.is_some() {
+                    "while it relates a representation of this usage's"
+                } else {
+                    "and what it relates does not read"
+                };
                 ogeom_bail!(
                     Construction,
                     "no CONTEXT_DEPENDENT_SHAPE_REPRESENTATION names it, and #{unowned} \
-                     does not say which usage it places"
+                     does not say which usage it places, {why}"
                 );
             }
             return Ok(Transform::IDENTITY);
@@ -669,30 +870,11 @@ impl<'a> Reader<'a> {
         let transformed = relationship
             .part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
             .is_some();
-        // Written alone, the shape relationship carries the attributes its
-        // supertype carries as a part of a complex instance.
-        let keyword = if relationship.part("REPRESENTATION_RELATIONSHIP").is_some() {
-            "REPRESENTATION_RELATIONSHIP"
-        } else {
-            "SHAPE_REPRESENTATION_RELATIONSHIP"
-        };
-        let (rep_1, rep_2) = {
-            let args = self.args(rr, keyword)?;
-            match (
-                args.get(2).and_then(Arg::reference),
-                args.get(3).and_then(Arg::reference),
-            ) {
-                (Some(a), Some(b)) => (a, b),
-                _ => ogeom_bail!(
-                    Construction,
-                    "#{rr}: a REPRESENTATION_RELATIONSHIP without both representations"
-                ),
-            }
-        };
+        let (rep_1, rep_2) = self.related(rr)?;
         if !transformed {
             return self.mapped_transform(rep_1, rep_2, child_sr);
         }
-        let Some(idt) = self
+        let Some(transformation) = self
             .args(rr, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")?
             .first()
             .and_then(Arg::reference)
@@ -702,43 +884,114 @@ impl<'a> Reader<'a> {
                 "#{rr}: a REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION without a transformation"
             );
         };
-        let (item_1, item_2) = {
-            let args = self.args(idt, "ITEM_DEFINED_TRANSFORMATION")?;
-            match (
-                args.get(2).and_then(Arg::reference),
-                args.get(3).and_then(Arg::reference),
-            ) {
-                (Some(a), Some(b)) => (a, b),
-                _ => ogeom_bail!(
-                    Construction,
-                    "#{idt}: an ITEM_DEFINED_TRANSFORMATION without both items"
-                ),
-            }
-        };
-        let frame_1 = self.frame(item_1)?;
-        let frame_2 = self.frame(item_2)?;
-        // item_1 pairs with rep_1. When rep_1 is the child's representation,
-        // the child's frame_1 lands on the parent's frame_2.
+        // rep_1 is taken into rep_2. When rep_1 is the child's
+        // representation, the child lands in the parent by the motion as it
+        // is; otherwise by its inverse.
         let child_first = match child_sr {
             Some(sr) => rep_1 == sr || rep_2 != sr,
             None => true,
         };
-        Ok(if child_first {
-            Transform::from_frame(&frame_2) * Transform::to_frame(&frame_1)
+        let kind = self.instance(transformation)?;
+        let motion = if kind.part("ITEM_DEFINED_TRANSFORMATION").is_some() {
+            let (item_1, item_2) = {
+                let args = self.args(transformation, "ITEM_DEFINED_TRANSFORMATION")?;
+                match (
+                    args.get(2).and_then(Arg::reference),
+                    args.get(3).and_then(Arg::reference),
+                ) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => ogeom_bail!(
+                        Construction,
+                        "#{transformation}: an ITEM_DEFINED_TRANSFORMATION without both items"
+                    ),
+                }
+            };
+            let frame_1 = self.in_units_of(rep_1, |reader| reader.frame(item_1))?;
+            let frame_2 = self.in_units_of(rep_2, |reader| reader.frame(item_2))?;
+            // Either way round, composed directly rather than inverted.
+            return Ok(if child_first {
+                Transform::from_frame(&frame_2) * Transform::to_frame(&frame_1)
+            } else {
+                Transform::from_frame(&frame_1) * Transform::to_frame(&frame_2)
+            });
+        } else if kind.part("CARTESIAN_TRANSFORMATION_OPERATOR_3D").is_some() {
+            self.same_length_units(rep_1, rep_2, transformation)?;
+            self.in_units_of(rep_2, |reader| {
+                reader.transformation_operator(transformation)
+            })?
         } else {
-            Transform::from_frame(&frame_1) * Transform::to_frame(&frame_2)
-        })
+            ogeom_bail!(
+                Construction,
+                "#{transformation} is {}, where an ITEM_DEFINED_TRANSFORMATION or a \
+                 CARTESIAN_TRANSFORMATION_OPERATOR_3D was needed",
+                kind.keyword()
+            );
+        };
+        if child_first {
+            Ok(motion)
+        } else {
+            motion.inverse()
+        }
+    }
+
+    /// The two representations relationship `rr` relates, whether it is
+    /// written alone or as a part of a complex instance.
+    fn related(&mut self, rr: u64) -> OgeomResult<(u64, u64)> {
+        let relationship = self.instance(rr)?;
+        // Written alone, the shape relationship carries the attributes its
+        // supertype carries as a part of a complex instance.
+        let keyword = if relationship.part("REPRESENTATION_RELATIONSHIP").is_some() {
+            "REPRESENTATION_RELATIONSHIP"
+        } else {
+            "SHAPE_REPRESENTATION_RELATIONSHIP"
+        };
+        let args = self.args(rr, keyword)?;
+        match (
+            args.get(2).and_then(Arg::reference),
+            args.get(3).and_then(Arg::reference),
+        ) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            _ => ogeom_bail!(
+                Construction,
+                "#{rr}: a REPRESENTATION_RELATIONSHIP without both representations"
+            ),
+        }
+    }
+
+    /// Refuse operator `operator` between representations `a` and `b` where
+    /// their length units differ: its origin and scale could be meant in
+    /// either.
+    fn same_length_units(&mut self, a: u64, b: u64, operator: u64) -> OgeomResult<()> {
+        let (ua, ub) = (
+            self.units_of_representation(a)?,
+            self.units_of_representation(b)?,
+        );
+        if !same_units((ua.0, 1.0), (ub.0, 1.0)) {
+            ogeom_bail!(
+                Construction,
+                "#{operator}: a transformation operator between #{a}, in {} mm per unit, \
+                 and #{b}, in {} mm per unit; whether its origin and scale are meant in \
+                 the one or the other the standard does not say",
+                ua.0,
+                ub.0
+            );
+        }
+        Ok(())
     }
 
     /// The placement of a usage whose relationship relates the two
     /// representations with no transformation: the one the mapped item of the
     /// child's representation in the parent's states, from the mapping's
-    /// origin onto the item's target, or the identity where there is none.
+    /// origin onto the item's target, a placement or a Cartesian operator,
+    /// or the identity where there is none. The origin is read in the units
+    /// of the representation mapped, the target in those of the one holding
+    /// the item.
     ///
     /// # Errors
     ///
-    /// Where there are several such items, or where one, its mapping or either
-    /// placement does not read.
+    /// Where there are several such items, where one, its mapping or either
+    /// placement does not read, or where its target is an operator between
+    /// representations whose length units differ.
     fn mapped_transform(
         &mut self,
         rep_1: u64,
@@ -750,7 +1003,7 @@ impl<'a> Reader<'a> {
             Some(sr) if sr == rep_2 => &[(rep_1, rep_2)],
             _ => &[(rep_1, rep_2), (rep_2, rep_1)],
         };
-        let mut found: Option<(u64, u64, u64)> = None;
+        let mut found: Option<(u64, u64, u64, u64, u64)> = None;
         for &(holder, held) in pairs {
             for item in self.representation_items(holder).unwrap_or_default() {
                 // Written alone the item's name comes first; its map and its
@@ -793,14 +1046,21 @@ impl<'a> Reader<'a> {
                         "#{first} and #{item} both map the representation it uses"
                     );
                 }
-                found = Some((item, origin, target));
+                found = Some((item, origin, target, holder, held));
             }
         }
-        let Some((_, origin, target)) = found else {
+        let Some((_, origin, target, holder, held)) = found else {
             return Ok(Transform::IDENTITY);
         };
-        let from = self.frame(origin)?;
-        let onto = self.frame(target)?;
+        let from = self.in_units_of(held, |reader| reader.frame(origin))?;
+        let onto = self.instance(target)?;
+        if onto.part("CARTESIAN_TRANSFORMATION_OPERATOR_3D").is_some() {
+            self.same_length_units(holder, held, target)?;
+            let motion =
+                self.in_units_of(holder, |reader| reader.transformation_operator(target))?;
+            return Ok(motion * Transform::to_frame(&from));
+        }
+        let onto = self.in_units_of(holder, |reader| reader.frame(target))?;
         Ok(Transform::from_frame(&onto) * Transform::to_frame(&from))
     }
 
@@ -808,17 +1068,23 @@ impl<'a> Reader<'a> {
     /// shaped, instances for the usage edges.
     ///
     /// Returns each usage written as an instance, by the usage's id: the
-    /// assembly it is in and its index among the assembly's instances.
+    /// assembly it is in and its index among the assembly's instances; and
+    /// the shapes of the products left out, by name. Each usage left out is
+    /// warned of by its name, the product it places and the one it is in,
+    /// with the products left out with it.
     fn build_products(
         &mut self,
         document: &mut ogeom_doc::Document,
         mut entries: Vec<PdEntry>,
-    ) -> FastMap<u64, (ogeom_doc::ProductId, usize)> {
+    ) -> (Usages, Vec<(String, Shape)>) {
         let mut usages = FastMap::default();
         let mut ids: FastMap<u64, ogeom_doc::ProductId> = FastMap::default();
         let unplaced = unplaced(&entries);
+        self.warn_left_out(&entries, &unplaced);
+        let mut left_out = Vec::new();
         for entry in &mut entries {
             if unplaced.contains(&entry.pd) {
+                left_out.extend(entry.shapes.iter().map(|s| (entry.name.clone(), s.clone())));
                 continue;
             }
             let shape = match entry.shapes.len() {
@@ -887,7 +1153,56 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        usages
+        (usages, left_out)
+    }
+
+    /// One warning per usage left out: its id and why, its name, the
+    /// product it places and the one it is in, and every product left out
+    /// with it, which nothing else places.
+    fn warn_left_out(&mut self, entries: &[PdEntry], unplaced: &FastSet<u64>) {
+        let by_pd: FastMap<u64, &PdEntry> = entries.iter().map(|e| (e.pd, e)).collect();
+        let named = |pd: u64| {
+            by_pd
+                .get(&pd)
+                .map_or_else(|| format!("#{pd}"), |e| format!("'{}'", e.name))
+        };
+        for entry in entries {
+            for gone in &entry.left_out {
+                let mut lost: Vec<u64> = Vec::new();
+                let mut stack = vec![gone.child];
+                while let Some(pd) = stack.pop() {
+                    if !unplaced.contains(&pd) || lost.contains(&pd) {
+                        continue;
+                    }
+                    lost.push(pd);
+                    if let Some(e) = by_pd.get(&pd) {
+                        stack.extend(e.children.iter().map(|&(child, ..)| child));
+                        stack.extend(e.left_out.iter().map(|l| l.child));
+                    }
+                }
+                let usage = gone
+                    .name
+                    .as_ref()
+                    .map_or_else(String::new, |name| format!(" '{name}'"));
+                let with = if lost.is_empty() {
+                    format!(
+                        "{} stands where its other usages place it",
+                        named(gone.child)
+                    )
+                } else {
+                    let names: Vec<String> = lost.iter().map(|&pd| named(pd)).collect();
+                    format!("left out with it: {}", names.join(", "))
+                };
+                self.report.warnings.push(format!(
+                    "#{}: an assembly usage is left out, its placement is not read: {}; \
+                     usage{usage} places {} in {}; {with}",
+                    gone.usage,
+                    gone.why,
+                    named(gone.child),
+                    named(entry.pd),
+                ));
+            }
+        }
     }
 
     /// Colours given to one occurrence: each context-dependent overriding
@@ -1064,13 +1379,44 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Hand `found` the faces, edges and vertices of `shape`, and the shape
+/// itself, as the topology an annotation names, entering no node `entered`
+/// holds and adding each it enters.
+fn topology_of(
+    model: &ogeom_topo::Model,
+    shape: &Shape,
+    entered: &mut FastSet<ogeom_topo::TShapeId>,
+    found: &mut impl FnMut(ogeom_topo::TShapeId),
+) {
+    use ogeom_topo::ShapeType;
+    found(shape.node());
+    let mut stack = vec![shape.node()];
+    while let Some(id) = stack.pop() {
+        if !entered.insert(id) {
+            continue;
+        }
+        let Some(node) = model.node_by_id(id) else {
+            continue;
+        };
+        if id != shape.node()
+            && matches!(
+                node.kind(),
+                ShapeType::Face | ShapeType::Edge | ShapeType::Vertex
+            )
+        {
+            found(id);
+        }
+        stack.extend(node.children().iter().map(Shape::node));
+    }
+}
+
 /// The products placed only through usages left out, and what they hold:
 /// with no placement of their own to stand at, they are left out too,
 /// rather than standing at the origin as roots.
 fn unplaced(entries: &[PdEntry]) -> FastSet<u64> {
     let seeds: Vec<u64> = entries
         .iter()
-        .flat_map(|e| e.left_out.iter().copied())
+        .flat_map(|e| e.left_out.iter().map(|l| l.child))
         .collect();
     if seeds.is_empty() {
         return FastSet::default();
@@ -1094,7 +1440,7 @@ fn unplaced(entries: &[PdEntry]) -> FastSet<u64> {
             e.children
                 .iter()
                 .map(|&(child, ..)| child)
-                .chain(e.left_out.iter().copied())
+                .chain(e.left_out.iter().map(|l| l.child))
         })
         .collect();
     let roots: Vec<u64> = entries
@@ -1120,7 +1466,23 @@ struct PdEntry {
     /// Each usage: the child's definition, its placement, its name and the
     /// usage's own id.
     children: Vec<(u64, Transform, Option<String>, u64)>,
-    /// The child of each usage under it left out, its placement unread:
-    /// it is an assembly all the same.
-    left_out: Vec<u64>,
+    /// Each usage under it left out, its placement unread: it is an
+    /// assembly all the same.
+    left_out: Vec<LeftOut>,
+}
+
+/// Each usage written as an instance, by the usage's id: the assembly it
+/// is in and its index among the assembly's instances.
+type Usages = FastMap<u64, (ogeom_doc::ProductId, usize)>;
+
+/// A usage left out, its placement unread.
+struct LeftOut {
+    /// The child's definition.
+    child: u64,
+    /// The usage's own id.
+    usage: u64,
+    /// The usage's name, where it has one.
+    name: Option<String>,
+    /// Why its placement does not read.
+    why: String,
 }
