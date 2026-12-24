@@ -177,7 +177,8 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
             scale_mm: 1.0,
             ..StepReport::default()
         },
-        angle_scale: 1.0,
+        angle_scale: Ok(1.0),
+        angle_read: std::cell::Cell::new(false),
         visited: Visited::for_instances(&instances),
         refused: BTreeSet::new(),
         vertices: FastMap::default(),
@@ -199,12 +200,19 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         representations: None,
         units_of_context: FastMap::default(),
         context_scales: None,
-        file_units: (1.0, 1.0),
+        file_units: Units {
+            length: Ok(1.0),
+            angle: Ok(1.0),
+        },
         depth: 0,
         tol,
     };
-    (reader.report.scale_mm, reader.angle_scale) = reader.units()?;
-    reader.file_units = (reader.report.scale_mm, reader.angle_scale);
+    let (length, angle) = reader.units()?;
+    reader.file_units = Units {
+        length: Ok(length),
+        angle,
+    };
+    reader.put_units(length, reader.file_units.angle.clone());
 
     let mut solids = Vec::new();
     let mut shells = Vec::new();
@@ -231,11 +239,10 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
     // so no vertex, edge or face is built once in one unit and taken up in
     // another; one the groups share is refused by name.
     let groups = reader.unit_groups(&ids)?;
-    let file_units = reader.file_units;
     let mut archive = Built::default();
     let mut read: Vec<(u64, bool, Shape)> = Vec::with_capacity(ids.len());
-    for (units, group) in groups {
-        (reader.report.scale_mm, reader.angle_scale) = units;
+    for ((length, angle), group) in groups {
+        reader.put_units(length, angle);
         for (id, is_solid) in group {
             ogeom_core::progress::checkpoint()?;
             ogeom_core::progress::stage_at("step: solid", read.len() as u64 + 1, total);
@@ -244,12 +251,16 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
             } else {
                 reader.surface_model(id)?
             };
+            if let Some(why) = reader.unresolved_angle_read() {
+                ogeom_bail!(Construction, "#{id}: a body that states an angle: {why}");
+            }
             read.push((id, is_solid, body));
         }
         archive.take_from(&mut reader)?;
     }
     archive.restore(&mut reader);
-    (reader.report.scale_mm, reader.angle_scale) = file_units;
+    let file_units = reader.file_units.clone();
+    reader.put_units(file_units.length.clone().unwrap_or(1.0), file_units.angle);
     read.sort_unstable_by_key(|&(id, ..)| id);
     for (id, is_solid, body) in read {
         by_item.insert(id, body.clone());
@@ -323,6 +334,11 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         .collect();
     faces.sort_unstable_by_key(|&(id, _)| id);
     let document = reader.document(&by_item, &solids, &shells, construction)?;
+    // Whatever was read outside a body, a construction set or a
+    // representation of its own was read in the file's units.
+    if let Some(why) = reader.unresolved_angle_read() {
+        ogeom_bail!(Construction, "the file states an angle: {why}");
+    }
     reader.warn_refused();
 
     // Everything never visited, counted by its leading keyword.
@@ -385,8 +401,12 @@ struct Reader<'a> {
     instances: &'a Instances,
     model: Model,
     report: StepReport,
-    /// Radians per file angle unit; degrees are common.
-    angle_scale: f64,
+    /// Radians per angle unit of the units in force, degrees being common,
+    /// or why that unit does not resolve; read through [`Reader::angle`].
+    angle_scale: Scale,
+    /// Whether an angle was read while [`Reader::angle_scale`] did not
+    /// resolve, since the units were last put in force.
+    angle_read: std::cell::Cell<bool>,
     /// Which instances the reader has looked at.
     visited: Visited,
     /// The instances a lookup refused for listing an entity twice, each
@@ -442,13 +462,14 @@ struct Reader<'a> {
     representations: Option<Representations>,
     /// Each context's millimetres and radians per unit, the file's own
     /// standing in for what it does not state.
-    units_of_context: FastMap<u64, (f64, f64)>,
+    units_of_context: FastMap<u64, Units>,
     /// The length and the angle scales every context in use states, each
-    /// `None` where they disagree, built on first use.
-    context_scales: Option<[Option<f64>; 2]>,
+    /// or why there is none: they disagree, or one does not resolve. Built
+    /// on first use.
+    context_scales: Option<[Scale; 2]>,
     /// The file's own millimetres and radians per unit, for whatever no
-    /// context of its own states units for.
-    file_units: (f64, f64),
+    /// context of its own states units for. Its length always resolves.
+    file_units: Units,
     /// How many geometry or shell builders are open on the stack. Entities
     /// refer to entities of their own kind (an offset surface to its basis,
     /// an oriented shell to its shell), so a file that refers in a circle
@@ -456,6 +477,11 @@ struct Reader<'a> {
     depth: u32,
     tol: Tolerances,
 }
+
+/// How many units a unit's definition may run through: a foot stated in
+/// inches, each stated in millimetres, runs through three; a chain this
+/// long is a cycle or a hostile file.
+const MOST_UNIT_DEPTH: usize = 16;
 
 /// How deep entities of one kind may refer to one another. Real files nest
 /// a handful of levels (a trimmed curve of an offset of a replica); a chain
@@ -557,21 +583,16 @@ impl<'a> Reader<'a> {
             // placements says nothing of the units its shapes are in.
             let (mut holding, mut placing): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
             for inst in self.instances.values().filter(|inst| !inst.repeats) {
-                let Some((_, args)) = inst
-                    .parts
-                    .iter()
-                    .find(|(k, _)| k.ends_with("SHAPE_REPRESENTATION"))
-                else {
+                let shape = inst.parts().any(|(k, _)| {
+                    k.ends_with("SHAPE_REPRESENTATION")
+                        || k == "SHAPE_REPRESENTATION_WITH_PARAMETERS"
+                });
+                let Some((items, context)) = representation_parts(inst).filter(|_| shape) else {
                     continue;
                 };
-                let Some(context) = args
-                    .last()
-                    .and_then(Arg::reference)
-                    .filter(|id| contexts.contains(id))
-                else {
+                if !contexts.contains(&context) {
                     continue;
-                };
-                let items = args.get(1).and_then(Arg::list).unwrap_or(&[]);
+                }
                 if items
                     .iter()
                     .filter_map(Arg::reference)
@@ -605,20 +626,22 @@ impl<'a> Reader<'a> {
         cited
     }
 
-    /// Whether representation item `id` is geometry rather than a placement
-    /// or a mapping of another representation's.
+    /// Whether representation item `id` is geometry rather than a
+    /// placement, a mapping of another representation's, or a measure.
     fn is_geometry(&self, id: u64) -> bool {
         self.instances.unchecked(id).is_some_and(|item| {
-            !item.parts.iter().any(|(k, _)| {
-                matches!(
-                    k.as_str(),
-                    "AXIS2_PLACEMENT_3D"
-                        | "AXIS2_PLACEMENT_2D"
-                        | "AXIS1_PLACEMENT"
-                        | "MAPPED_ITEM"
-                        | "CARTESIAN_TRANSFORMATION_OPERATOR_3D"
-                )
-            })
+            measure_parts(item).is_none()
+                && !item.parts.iter().any(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "AXIS2_PLACEMENT_3D"
+                            | "AXIS2_PLACEMENT_2D"
+                            | "AXIS1_PLACEMENT"
+                            | "MAPPED_ITEM"
+                            | "CARTESIAN_TRANSFORMATION_OPERATOR_3D"
+                            | "DESCRIPTIVE_REPRESENTATION_ITEM"
+                    )
+                })
         })
     }
 
@@ -650,20 +673,26 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// Where a unit the context assigns does not read.
-    fn units_of_representation(&mut self, rep: u64) -> OgeomResult<(f64, f64)> {
+    /// Where the context does not read.
+    fn units_of_representation(&mut self, rep: u64) -> OgeomResult<Units> {
         match self.representations().context.get(&rep).copied() {
             Some(context) => self.units_of(context),
-            None => Ok(self.file_units),
+            None => Ok(self.file_units.clone()),
         }
     }
 
     /// Millimetres and radians per unit of context `context`: its first
     /// assigned length and angle units that state a scale, the file's own
-    /// for either it does not state.
-    fn units_of(&mut self, context: u64) -> OgeomResult<(f64, f64)> {
-        if let Some(&units) = self.units_of_context.get(&context) {
-            return Ok(units);
+    /// for either it does not state. A unit of either kind that does not
+    /// resolve leaves that kind without a scale, saying why, and the other
+    /// as it is.
+    ///
+    /// # Errors
+    ///
+    /// Where the context or one of its units cannot be looked up.
+    fn units_of(&mut self, context: u64) -> OgeomResult<Units> {
+        if let Some(units) = self.units_of_context.get(&context) {
+            return Ok(units.clone());
         }
         let assigned: Vec<u64> = match self.lookup(context)? {
             Some(instance) => instance
@@ -689,21 +718,30 @@ impl<'a> Reader<'a> {
             if !for_length && !for_angle {
                 continue;
             }
-            let Some(unit) = self.lookup(id)? else {
+            if self.lookup(id)?.is_none() {
                 continue;
-            };
-            if for_length {
-                length = self.length_unit(id, unit)?;
             }
-            if for_angle {
-                angle = self.angle_unit(unit)?;
+            for (wanted, kind, held) in [
+                (for_length, UnitKind::Length, &mut length),
+                (for_angle, UnitKind::Angle, &mut angle),
+            ] {
+                if !wanted {
+                    continue;
+                }
+                *held = match self.unit_scale(id, kind) {
+                    Ok(scale) => scale.map(Ok),
+                    Err(why) => Some(Err(format!(
+                        "#{context}: its {} unit #{id} does not resolve: {why}",
+                        kind.name()
+                    ))),
+                };
             }
         }
-        let units = (
-            length.unwrap_or(self.file_units.0),
-            angle.unwrap_or(self.file_units.1),
-        );
-        self.units_of_context.insert(context, units);
+        let units = Units {
+            length: length.unwrap_or_else(|| self.file_units.length.clone()),
+            angle: angle.unwrap_or_else(|| self.file_units.angle.clone()),
+        };
+        self.units_of_context.insert(context, units.clone());
         Ok(units)
     }
 
@@ -712,31 +750,43 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// Where two representations listing it are in different units, or a
-    /// unit of one does not read.
-    fn units_of_item(&mut self, id: u64) -> OgeomResult<(f64, f64)> {
+    /// Where two representations listing it are in different units, or
+    /// the length unit of one does not resolve. An angle unit that does not
+    /// resolve refuses the body only where it states an angle.
+    fn units_of_item(&mut self, id: u64) -> OgeomResult<(f64, Scale)> {
         let reps = self
             .representations()
             .listing
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        let mut found: Option<(u64, (f64, f64))> = None;
+        let mut found: Option<(u64, (f64, Scale))> = None;
         for rep in reps {
             let units = self.units_of_representation(rep)?;
-            match found {
+            let length = match units.length {
+                Ok(length) => length,
+                Err(why) => ogeom_bail!(Construction, "#{id} is listed by #{rep}: {why}"),
+            };
+            let units = (length, units.angle);
+            match &found {
                 None => found = Some((rep, units)),
-                Some((first, held)) if !same_units(held, units) => ogeom_bail!(
+                Some((first, held)) if !same_units(held, &units) => ogeom_bail!(
                     Construction,
                     "#{id} is listed by #{first}, in {}, and by #{rep}, in {}: \
                      nothing says which units it is in",
                     format_units(held),
-                    format_units(units)
+                    format_units(&units)
                 ),
                 Some(_) => {}
             }
         }
-        Ok(found.map_or(self.file_units, |(_, units)| units))
+        Ok(match found {
+            Some((_, units)) => units,
+            None => (
+                self.file_units.length.clone().unwrap_or(1.0),
+                self.file_units.angle.clone(),
+            ),
+        })
     }
 
     /// The bodies `ids` in groups of one unit each, in the order each unit
@@ -749,13 +799,10 @@ impl<'a> Reader<'a> {
         let mut groups: UnitGroups = Vec::new();
         for &(id, is_solid) in ids {
             let units = self.units_of_item(id)?;
-            match groups.iter_mut().find(|(held, _)| same_units(*held, units)) {
+            match groups.iter_mut().find(|(held, _)| same_units(held, &units)) {
                 Some((_, group)) => group.push((id, is_solid)),
                 None => groups.push((units, vec![(id, is_solid)])),
             }
-        }
-        if groups.is_empty() {
-            groups.push((self.file_units, Vec::new()));
         }
         Ok(groups)
     }
@@ -764,18 +811,77 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// Where a unit of `rep`'s context does not read, or `read` fails.
+    /// Where `rep`'s context does not read or its length unit does not
+    /// resolve, `read` reads an angle while its angle unit does not, or
+    /// `read` fails.
     fn in_units_of<T>(
         &mut self,
         rep: u64,
         read: impl FnOnce(&mut Self) -> OgeomResult<T>,
     ) -> OgeomResult<T> {
         let units = self.units_of_representation(rep)?;
-        let held = (self.report.scale_mm, self.angle_scale);
-        (self.report.scale_mm, self.angle_scale) = units;
+        let length = match units.length {
+            Ok(length) => length,
+            Err(why) => ogeom_bail!(Construction, "in the units of #{rep}: {why}"),
+        };
+        let held = self.held_units();
+        self.put_units(length, units.angle);
         let out = read(self);
-        (self.report.scale_mm, self.angle_scale) = held;
+        let unresolved = self.unresolved_angle_read();
+        self.restore_units(held);
+        if let Some(why) = unresolved {
+            ogeom_bail!(
+                Construction,
+                "it states an angle in the units of #{rep}: {why}"
+            );
+        }
         out
+    }
+
+    /// The units in force, to restore once a read in others is done.
+    fn held_units(&self) -> HeldUnits {
+        HeldUnits {
+            length: self.report.scale_mm,
+            angle: self.angle_scale.clone(),
+            angle_read: self.angle_read.get(),
+        }
+    }
+
+    /// Put `held` back in force, whether an angle was read in it included.
+    fn restore_units(&mut self, held: HeldUnits) {
+        self.report.scale_mm = held.length;
+        self.angle_scale = held.angle;
+        self.angle_read.set(held.angle_read);
+    }
+
+    /// Put `length` and `angle` in force, with no angle read in them yet.
+    fn put_units(&mut self, length: f64, angle: Scale) {
+        self.report.scale_mm = length;
+        self.angle_scale = angle;
+        self.angle_read.set(false);
+    }
+
+    /// Radians per angle unit of the units in force. Where that unit does
+    /// not resolve, the read is noted and 1 stands in, so whoever put the
+    /// units in force refuses what was read, as
+    /// [`Self::unresolved_angle_read`] says.
+    fn angle(&self) -> f64 {
+        match self.angle_scale {
+            Ok(scale) => scale,
+            Err(_) => {
+                self.angle_read.set(true);
+                1.0
+            }
+        }
+    }
+
+    /// Why the angle unit in force does not resolve, where an angle was
+    /// read in it since the units were put in force.
+    fn unresolved_angle_read(&self) -> Option<String> {
+        match &self.angle_scale {
+            Err(why) if self.angle_read.get() => Some(why.clone()),
+            _ => None,
+        }
     }
 
     /// `read` with lengths in `scale` millimetres per unit.
@@ -797,36 +903,60 @@ impl<'a> Reader<'a> {
     }
 
     /// The `kind` scale every context the file's representations name
-    /// states, `None` where two state different ones or one's units do
-    /// not read.
-    fn context_scale(&mut self, kind: UnitKind) -> Option<f64> {
-        let scales = match self.context_scales {
-            Some(scales) => scales,
+    /// states.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none: two contexts state different ones, a context
+    /// does not read, or its unit of that kind does not resolve.
+    fn context_scale(&mut self, kind: UnitKind) -> Scale {
+        let scales = match &self.context_scales {
+            Some(scales) => scales.clone(),
             None => {
                 let mut contexts: Vec<u64> =
                     self.representations().context.values().copied().collect();
                 contexts.sort_unstable();
                 contexts.dedup();
-                let mut scales = [Some(self.file_units.0), Some(self.file_units.1)];
+                let mut scales = [
+                    self.file_units.length.clone(),
+                    self.file_units.angle.clone(),
+                ];
                 for context in contexts {
                     match self.units_of(context) {
                         Ok(units) => {
                             for (held, kind) in scales.iter_mut().zip(UnitKind::BOTH) {
-                                if held.is_some_and(|s| !same_scale(s, kind.of(units))) {
-                                    *held = None;
+                                let Ok(scale) = held else {
+                                    continue;
+                                };
+                                match kind.of(&units) {
+                                    Ok(other) if same_scale(*scale, *other) => {}
+                                    Ok(_) => {
+                                        *held = Err(format!(
+                                            "the file's contexts state different {} units",
+                                            kind.name()
+                                        ));
+                                    }
+                                    Err(why) => *held = Err(why.clone()),
                                 }
                             }
                         }
-                        Err(_) => scales = [None, None],
+                        Err(e) => {
+                            for held in &mut scales {
+                                if held.is_ok() {
+                                    *held = Err(format!("#{context} does not read: {e}"));
+                                }
+                            }
+                        }
                     }
                 }
-                self.context_scales = Some(scales);
+                self.context_scales = Some(scales.clone());
                 scales
             }
         };
+        let [length, angle] = scales;
         match kind {
-            UnitKind::Length => scales[0],
-            UnitKind::Angle => scales[1],
+            UnitKind::Length => length,
+            UnitKind::Angle => angle,
         }
     }
 
@@ -843,7 +973,10 @@ impl<'a> Reader<'a> {
         let mut found: Option<(u64, f64)> = None;
         for &rep in reps {
             let scale = match self.units_of_representation(rep) {
-                Ok(units) => kind.of(units),
+                Ok(units) => match kind.of(&units) {
+                    Ok(scale) => *scale,
+                    Err(why) => return Err(format!("it is held by #{rep}: {why}")),
+                },
                 Err(e) => {
                     return Err(format!(
                         "the units of #{rep}, which holds it, do not read: {e}"
@@ -864,60 +997,57 @@ impl<'a> Reader<'a> {
         }
         match found {
             Some((_, scale)) => Ok(scale),
-            None => self.context_scale(kind).ok_or_else(|| {
-                format!(
-                    "no representation holds it, and the file's contexts state different {} units",
-                    kind.name()
-                )
-            }),
+            None => self
+                .context_scale(kind)
+                .map_err(|why| format!("no representation holds it, and {why}")),
         }
     }
 
     /// The `kind` scale of a measure whose unit is `unit`: the unit's own,
-    /// or the file's where it states none this reads and every context
-    /// agrees.
+    /// or the file's where it names no unit or one that states no scale,
+    /// and every context agrees.
     ///
     /// # Errors
     ///
-    /// Where the unit is of the other kind, or states no scale this reads
-    /// while the file's contexts disagree. No scale is guessed.
+    /// Where the unit does not exist, is one of another kind or does not
+    /// resolve, or states no scale while the file's contexts state none.
+    /// No scale is guessed.
     fn measure_scale(&mut self, unit: Option<&Arg>, kind: UnitKind) -> Result<f64, String> {
         let named = unit.and_then(Arg::reference);
-        if let Some(id) = named
-            && let Some(instance) = self.instances.unchecked(id)
-        {
-            let (own, other) = match kind {
-                UnitKind::Length => ("LENGTH_UNIT", "PLANE_ANGLE_UNIT"),
-                UnitKind::Angle => ("PLANE_ANGLE_UNIT", "LENGTH_UNIT"),
+        if let Some(id) = named {
+            let Some(instance) = self.instances.unchecked(id) else {
+                return Err(format!("names the unit #{id}, which does not exist"));
             };
-            if instance.part(own).is_some() {
-                let scale = match self.lookup(id) {
-                    Ok(Some(unit)) => match kind {
-                        UnitKind::Length => self.length_unit(id, unit),
-                        UnitKind::Angle => self.angle_unit(unit),
-                    }
-                    .ok()
-                    .flatten(),
-                    _ => None,
-                };
-                if let Some(scale) = scale.filter(|s| s.is_finite() && *s > 0.0) {
-                    return Ok(scale);
+            let measure = match kind {
+                UnitKind::Length => "a length",
+                UnitKind::Angle => "an angle",
+            };
+            match unit_class(instance) {
+                Some(Ok(found)) if found == kind => match self.unit_scale(id, kind) {
+                    Ok(Some(scale)) => return Ok(scale),
+                    Ok(None) => {}
+                    Err(why) => return Err(format!("names #{id}, which does not resolve: {why}")),
+                },
+                Some(Ok(_)) => {
+                    return Err(format!(
+                        "is {measure} stated in #{id}, which is no {} unit",
+                        kind.name()
+                    ));
                 }
-            } else if instance.part(other).is_some() {
-                return Err(format!(
-                    "is a {} stated in #{id}, which is no {} unit",
-                    kind.name(),
-                    kind.name()
-                ));
+                Some(Err(other)) => {
+                    return Err(format!(
+                        "is {measure} stated in #{id}, which is a {other}, no {} unit",
+                        kind.name()
+                    ));
+                }
+                None => {}
             }
         }
-        self.context_scale(kind).ok_or_else(|| {
+        self.context_scale(kind).map_err(|why| {
             let unit =
                 named.map_or_else(|| "names no unit".to_owned(), |id| format!("names #{id}"));
             format!(
-                "{unit}, which states no {} scale this reads, and the file's contexts state \
-                 different {} units",
-                kind.name(),
+                "{unit}, which states no {} scale this reads, and {why}",
                 kind.name()
             )
         })
@@ -936,8 +1066,8 @@ impl<'a> Reader<'a> {
     /// a context the shapes do not cite once the length is known. A length
     /// unit no cited context states is taken from one nothing cites, the
     /// lowest-numbered that states it, with a warning.
-    fn units(&mut self) -> OgeomResult<(f64, f64)> {
-        let (mut length, mut angle) = (None, None);
+    fn units(&mut self) -> OgeomResult<(f64, Scale)> {
+        let (mut length, mut angle): (Option<f64>, Option<Scale>) = (None, None);
         // The contexts asked and the units warned of, by id.
         let mut asked = FastSet::default();
         for shapes_only in [true, false] {
@@ -983,14 +1113,33 @@ impl<'a> Reader<'a> {
                         }
                         continue;
                     }
-                    let Some(unit) = self.lookup(id)? else {
+                    if self.lookup(id)?.is_none() {
                         continue;
-                    };
+                    }
+                    // A shape's context whose length unit does not resolve
+                    // refuses the file; an angle unit that does not refuses
+                    // it only where a body states an angle. A unit of any other
+                    // context leaves out only what is read in it.
                     if for_length {
-                        length = self.length_unit(id, unit)?;
+                        match self.unit_scale(id, UnitKind::Length) {
+                            Ok(scale) => length = scale,
+                            Err(why) if shapes_only => ogeom_bail!(
+                                Construction,
+                                "#{context}: its length unit #{id} does not resolve: {why}"
+                            ),
+                            Err(_) => {}
+                        }
                     }
                     if for_angle {
-                        angle = self.angle_unit(unit)?;
+                        match self.unit_scale(id, UnitKind::Angle) {
+                            Ok(scale) => angle = scale.map(Ok),
+                            Err(why) if shapes_only => {
+                                angle = Some(Err(format!(
+                                    "#{context}: its angle unit #{id} does not resolve: {why}"
+                                )));
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }
@@ -999,7 +1148,9 @@ impl<'a> Reader<'a> {
             }
         }
         if length.is_none() {
-            (length, angle) = self.uncited_units(&asked, angle)?;
+            let stated;
+            (length, stated) = self.uncited_units(&asked, angle.is_some())?;
+            angle = angle.or(stated.map(Ok));
         }
         let length = length.unwrap_or_else(|| {
             self.report
@@ -1007,17 +1158,17 @@ impl<'a> Reader<'a> {
                 .push("no length unit found; taking millimetres".to_owned());
             1.0
         });
-        Ok((length, angle.unwrap_or(1.0)))
+        Ok((length, angle.unwrap_or(Ok(1.0))))
     }
 
-    /// The length unit, and with it the angle unit where `angle` is not
-    /// known, of the lowest-numbered context not among `asked` that states a
-    /// length, with a warning: nothing says the shapes are in it. Instances
-    /// listing an entity twice are passed by.
+    /// The length unit, and with it the angle unit where the angle is not
+    /// `known`, of the lowest-numbered context not among `asked` that states
+    /// a length, with a warning: nothing says the shapes are in it.
+    /// Instances listing an entity twice are passed by.
     fn uncited_units(
         &mut self,
         asked: &FastSet<u64>,
-        mut angle: Option<f64>,
+        known: bool,
     ) -> OgeomResult<(Option<f64>, Option<f64>)> {
         let mut contexts: Vec<u64> = self
             .instances
@@ -1048,10 +1199,10 @@ impl<'a> Reader<'a> {
                     continue;
                 };
                 if length.is_none() && unit.part("LENGTH_UNIT").is_some() {
-                    length = self.length_unit(id, unit)?;
+                    length = self.unit_scale(id, UnitKind::Length).unwrap_or(None);
                 }
                 if stated.is_none() && unit.part("PLANE_ANGLE_UNIT").is_some() {
-                    stated = self.angle_unit(unit)?;
+                    stated = self.unit_scale(id, UnitKind::Angle).unwrap_or(None);
                 }
             }
             if length.is_some() {
@@ -1059,78 +1210,146 @@ impl<'a> Reader<'a> {
                     "#{context}: no context the file cites states a length unit; \
                      taking the units of this one, which nothing cites"
                 ));
-                angle = angle.or(stated);
-                return Ok((length, angle));
+                return Ok((length, if known { None } else { stated }));
             }
         }
-        Ok((None, angle))
+        Ok((None, None))
     }
 
-    /// Millimetres per length unit `unit`, numbered `id`; `None` where it
-    /// states no scale.
-    fn length_unit(&mut self, id: u64, unit: &'a Instance) -> OgeomResult<Option<f64>> {
-        if let Some(args) = unit.part("SI_UNIT") {
-            return Ok(Some(match args.first() {
-                Some(Arg::Enum(prefix)) => match prefix.as_str() {
-                    "MILLI" => 1.0,
-                    "CENTI" => 10.0,
-                    "DECI" => 100.0,
-                    "KILO" => 1e6,
-                    "MICRO" => 1e-3,
-                    other => {
-                        self.report
-                            .warnings
-                            .push(format!("#{id}: unknown SI prefix {other}; taking metres"));
-                        1000.0
-                    }
-                },
-                _ => 1000.0,
-            }));
+    /// Millimetres per length unit or radians per angle unit `id`, as
+    /// `kind` asks: an SI unit's by its prefix, and a conversion-based
+    /// unit's by its factor times the scale of the unit the factor names,
+    /// that one resolved the same way. `Ok(None)` where `id` is a unit of
+    /// the kind that states no scale, as a context-dependent unit does.
+    ///
+    /// # Errors
+    ///
+    /// Why the unit does not resolve: it does not exist or is of another
+    /// kind, an SI prefix is none the standard defines, a factor does not
+    /// read or is not positive, or the chain of conversions runs through
+    /// itself or deeper than [`MOST_UNIT_DEPTH`].
+    fn unit_scale(&mut self, id: u64, kind: UnitKind) -> Result<Option<f64>, String> {
+        self.unit_scale_in(id, kind, &mut Vec::new())
+    }
+
+    /// [`Self::unit_scale`], `chain` holding the units converted from so far.
+    fn unit_scale_in(
+        &mut self,
+        id: u64,
+        kind: UnitKind,
+        chain: &mut Vec<u64>,
+    ) -> Result<Option<f64>, String> {
+        if chain.contains(&id) {
+            return Err(format!("#{id} is converted from itself"));
         }
-        let Some(inner) = self.conversion_measure(unit)? else {
+        if chain.len() >= MOST_UNIT_DEPTH {
+            return Err(format!(
+                "#{id} is converted through more than {MOST_UNIT_DEPTH} units"
+            ));
+        }
+        chain.push(id);
+        let unit = match self.lookup(id) {
+            Ok(Some(unit)) => unit,
+            Ok(None) => return Err(format!("#{id} does not exist")),
+            Err(e) => return Err(e.to_string()),
+        };
+        match unit_class(unit) {
+            Some(Ok(found)) if found == kind => {}
+            Some(Ok(found)) => {
+                return Err(format!(
+                    "#{id} is a {} unit, where a {} unit was needed",
+                    found.name(),
+                    kind.name()
+                ));
+            }
+            Some(Err(other)) => {
+                return Err(format!(
+                    "#{id} is a {other}, where a {} unit was needed",
+                    kind.name()
+                ));
+            }
+            None => {
+                return Err(format!("#{id} is a {}, which is no unit", unit.keyword()));
+            }
+        }
+        if let Some(args) = unit.part("SI_UNIT") {
+            let prefix = match args.len().checked_sub(2).and_then(|at| args.get(at)) {
+                Some(Arg::Enum(prefix)) => Some(prefix.as_str()),
+                _ => None,
+            };
+            return match si_scale(prefix, kind) {
+                Some(scale) => Ok(Some(scale)),
+                None => Err(format!(
+                    "#{id} is an SI unit with the prefix {}, which the standard does not define",
+                    prefix.unwrap_or_default()
+                )),
+            };
+        }
+        let Some(args) = unit.part("CONVERSION_BASED_UNIT") else {
             return Ok(None);
         };
-        let factor = measure_in(inner, "LENGTH_MEASURE");
-        let base_unit = match inner
-            .parts
-            .iter()
-            .flat_map(|(_, a)| a.iter())
-            .find_map(Arg::reference)
-        {
-            Some(b) => self.lookup(b)?,
-            None => None,
+        let Some(factor) = args.last().and_then(Arg::reference) else {
+            return Err(format!("#{id} names no conversion factor"));
         };
-        let base = base_unit
-            .and_then(|u| u.part("SI_UNIT"))
-            .map_or(1000.0, |args| match args.first() {
-                Some(Arg::Enum(p)) if p == "MILLI" => 1.0,
-                Some(Arg::Enum(p)) if p == "CENTI" => 10.0,
-                _ => 1000.0,
-            });
-        Ok(factor.map(|f| f * base))
-    }
-
-    /// Radians per angle unit `unit`, the same dance as length, for the
-    /// files that measure their cones in degrees; `None` where it states
-    /// no scale.
-    fn angle_unit(&mut self, unit: &'a Instance) -> OgeomResult<Option<f64>> {
-        if unit.part("SI_UNIT").is_some() {
-            return Ok(Some(1.0));
-        }
-        Ok(self
-            .conversion_measure(unit)?
-            .and_then(|inner| measure_in(inner, "PLANE_ANGLE_MEASURE")))
-    }
-
-    /// The measure a conversion-based unit is defined by.
-    fn conversion_measure(&mut self, unit: &'a Instance) -> OgeomResult<Option<&'a Instance>> {
-        match unit
-            .part("CONVERSION_BASED_UNIT")
-            .and_then(|args| args.get(1))
-            .and_then(Arg::reference)
+        let measure = match self.lookup(factor) {
+            Ok(Some(measure)) => measure,
+            Ok(None) => {
+                return Err(format!(
+                    "#{id} is converted by #{factor}, which does not exist"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "#{id} is converted by #{factor}, which is not read: {e}"
+                ));
+            }
+        };
+        let Some(parts) = measure_parts(measure) else {
+            return Err(format!(
+                "#{id} is converted by #{factor}, a {}, which is no measure",
+                measure.keyword()
+            ));
+        };
+        let (value, typed) = measure_number(parts.value)
+            .map_err(|why| format!("#{id} is converted by #{factor}, which {why}"))?;
+        let wanted = kind.measure();
+        for stated in [typed, parts.subtype.and_then(subtype_measure)]
+            .into_iter()
+            .flatten()
         {
-            Some(measure) => self.lookup(measure),
-            None => Ok(None),
+            if measure_type_kind(stated) != Some(kind.measure_kind()) {
+                return Err(format!(
+                    "#{id} is converted by #{factor}, typed {stated}, where {wanted} was needed"
+                ));
+            }
+        }
+        if value <= 0.0 {
+            return Err(format!(
+                "#{id} is converted by #{factor}, a factor of {value}"
+            ));
+        }
+        let Some(base) = parts.unit.and_then(Arg::reference) else {
+            return Err(format!(
+                "#{id} is converted by #{factor}, which names no unit"
+            ));
+        };
+        match self.unit_scale_in(base, kind, chain) {
+            Ok(Some(scale)) => {
+                let product = value * scale;
+                if product.is_finite() && product > 0.0 {
+                    Ok(Some(product))
+                } else {
+                    Err(format!(
+                        "#{id} is converted by #{factor} to {product} {} per unit, which is no \
+                         positive finite scale",
+                        kind.unit()
+                    ))
+                }
+            }
+            Ok(None) => Err(format!(
+                "#{id} is converted from #{base}, which states no scale"
+            )),
+            Err(why) => Err(format!("#{id} is converted from #{base}: {why}")),
         }
     }
 
@@ -1152,16 +1371,191 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The value a measure with unit states as a `keyword`, if any.
-fn measure_in(measure: &Instance, keyword: &str) -> Option<f64> {
-    measure
-        .parts
-        .iter()
-        .flat_map(|(_, a)| a.iter())
-        .find_map(|a| match a {
-            Arg::Typed(typed) if typed.0 == keyword => typed.1.first().and_then(Arg::number),
-            _ => None,
+/// The value and the unit a measure with unit states, and the subtype of
+/// it the instance is written as, if any.
+struct MeasureParts<'a> {
+    value: Option<&'a Arg>,
+    unit: Option<&'a Arg>,
+    subtype: Option<&'a str>,
+}
+
+/// The parts of the measure `instance` states, however it is written: the
+/// plain measure with unit or a subtype of it, simple or complex, or a
+/// measure item, whose name comes before them; `None` where it is no
+/// measure.
+fn measure_parts(instance: &Instance) -> Option<MeasureParts<'_>> {
+    let subtype = instance
+        .parts()
+        .map(|(keyword, _)| keyword)
+        .find(|keyword| keyword.ends_with("_MEASURE_WITH_UNIT"));
+    let args: &[Arg] = if let Some(args) = instance.part("MEASURE_WITH_UNIT") {
+        args
+    } else if instance.complex {
+        if subtype.is_none() && instance.part("MEASURE_REPRESENTATION_ITEM").is_none() {
+            return None;
+        }
+        &[]
+    } else if let Some(args) = instance.part("MEASURE_REPRESENTATION_ITEM") {
+        args.get(1..).unwrap_or(&[])
+    } else if subtype.is_some() {
+        instance.parts().next().map_or(&[], |(_, args)| args)
+    } else {
+        return None;
+    };
+    Some(MeasureParts {
+        value: args.first(),
+        unit: args.get(1),
+        subtype,
+    })
+}
+
+/// A measure's value and the measure type it is typed as, if it is.
+///
+/// # Errors
+///
+/// Where it states no value, or one that is no finite number.
+fn measure_number(value: Option<&Arg>) -> Result<(f64, Option<&str>), String> {
+    let (number, typed) = match value {
+        Some(Arg::Typed(typed)) => {
+            // A type defined on another is written by its own name alone,
+            // or around the other's.
+            let inner = match typed.1.as_slice() {
+                [Arg::Typed(inner)] => inner.1.first(),
+                [only] => Some(only),
+                _ => None,
+            };
+            let Some(number) = inner.and_then(Arg::number) else {
+                return Err(format!(
+                    "states a value typed {} that is no number",
+                    typed.0
+                ));
+            };
+            (number, Some(typed.0.as_str()))
+        }
+        Some(Arg::Null) | None => return Err("states no value".to_owned()),
+        Some(other) => match other.number() {
+            Some(number) => (number, None),
+            None => return Err("states a value that is no number".to_owned()),
+        },
+    };
+    if !number.is_finite() {
+        return Err(format!("states {number}, which is no finite number"));
+    }
+    Ok((number, typed))
+}
+
+/// What a measure type measures, of the kinds an annotation holds.
+fn measure_type_kind(measure: &str) -> Option<ogeom_doc::MeasureKind> {
+    match measure {
+        "LENGTH_MEASURE" | "POSITIVE_LENGTH_MEASURE" | "NON_NEGATIVE_LENGTH_MEASURE" => {
+            Some(ogeom_doc::MeasureKind::Length)
+        }
+        "PLANE_ANGLE_MEASURE" | "POSITIVE_PLANE_ANGLE_MEASURE" => {
+            Some(ogeom_doc::MeasureKind::Angle)
+        }
+        "RATIO_MEASURE" | "POSITIVE_RATIO_MEASURE" => Some(ogeom_doc::MeasureKind::Ratio),
+        "COUNT_MEASURE" => Some(ogeom_doc::MeasureKind::Count),
+        _ => None,
+    }
+}
+
+/// The measure type a measure-with-unit subtype states its value in,
+/// `LENGTH_MEASURE` for `LENGTH_MEASURE_WITH_UNIT`; `None` for an
+/// uncertainty, which may state any.
+fn subtype_measure(subtype: &str) -> Option<&str> {
+    (subtype != "UNCERTAINTY_MEASURE_WITH_UNIT")
+        .then(|| subtype.strip_suffix("_WITH_UNIT"))
+        .flatten()
+}
+
+/// Whether `instance` is a unit, and which: a length or an angle unit, or
+/// the unit of another quantity, by the part or the SI name that says so.
+/// `None` where it is no unit.
+fn unit_class(instance: &Instance) -> Option<Result<UnitKind, String>> {
+    let unit = instance
+        .parts()
+        .any(|(keyword, _)| keyword.ends_with("_UNIT") && !keyword.ends_with("_WITH_UNIT"));
+    if !unit {
+        return None;
+    }
+    let part = if instance.part("LENGTH_UNIT").is_some() {
+        Some(UnitKind::Length)
+    } else if instance.part("PLANE_ANGLE_UNIT").is_some() {
+        Some(UnitKind::Angle)
+    } else {
+        None
+    };
+    if let Some(Arg::Enum(name)) = instance.part("SI_UNIT").and_then(<[Arg]>::last) {
+        let named = match name.as_str() {
+            "METRE" => Ok(UnitKind::Length),
+            "RADIAN" => Ok(UnitKind::Angle),
+            other => Err(format!("{} unit", other.to_lowercase())),
+        };
+        // The part and the name both say what the unit measures; where
+        // they disagree, nothing says which is meant.
+        return Some(match (part, named) {
+            (Some(part), Ok(named)) if part != named => Err(format!(
+                "unit whose part says {} and whose SI name says {}",
+                part.name(),
+                name.to_lowercase()
+            )),
+            (Some(part), Err(named)) => Err(format!(
+                "unit whose part says {} and whose SI name says {named}",
+                part.name()
+            )),
+            (_, named) => named,
+        });
+    }
+    if let Some(part) = part {
+        return Some(Ok(part));
+    }
+    let named = instance
+        .parts()
+        .map(|(keyword, _)| keyword)
+        .find(|keyword| {
+            keyword.ends_with("_UNIT")
+                && !matches!(
+                    *keyword,
+                    "NAMED_UNIT" | "SI_UNIT" | "CONVERSION_BASED_UNIT" | "CONTEXT_DEPENDENT_UNIT"
+                )
         })
+        .unwrap_or("NAMED_UNIT");
+    Some(Err(named.to_owned()))
+}
+
+/// Millimetres per SI length unit, or radians per SI angle unit, with
+/// `prefix`; `None` for a prefix the standard does not define.
+fn si_scale(prefix: Option<&str>, kind: UnitKind) -> Option<f64> {
+    let Some(prefix) = prefix else {
+        return Some(match kind {
+            UnitKind::Length => 1000.0,
+            UnitKind::Angle => 1.0,
+        });
+    };
+    // Each scale written out, so none carries the rounding of a product.
+    let (length, angle) = match prefix {
+        "EXA" => (1e21, 1e18),
+        "PETA" => (1e18, 1e15),
+        "TERA" => (1e15, 1e12),
+        "GIGA" => (1e12, 1e9),
+        "MEGA" => (1e9, 1e6),
+        "KILO" => (1e6, 1e3),
+        "HECTO" => (1e5, 1e2),
+        "DECA" => (1e4, 1e1),
+        "DECI" => (1e2, 1e-1),
+        "CENTI" => (1e1, 1e-2),
+        "MILLI" => (1.0, 1e-3),
+        "MICRO" => (1e-3, 1e-6),
+        "NANO" => (1e-6, 1e-9),
+        "PICO" => (1e-9, 1e-12),
+        "FEMTO" => (1e-12, 1e-15),
+        "ATTO" => (1e-15, 1e-18),
+        _ => return None,
+    };
+    Some(match kind {
+        UnitKind::Length => length,
+        UnitKind::Angle => angle,
+    })
 }
 
 /// Every reference in an argument tree, in order.
@@ -1340,9 +1734,29 @@ impl Visited {
     }
 }
 
-/// Bodies by the units they are read in: millimetres and radians per unit,
-/// and the bodies, each an id and whether it is a solid.
-type UnitGroups = Vec<((f64, f64), Vec<(u64, bool)>)>;
+/// Bodies by the units they are read in: millimetres per length unit and
+/// radians per angle unit or why that does not resolve, and the bodies,
+/// each an id and whether it is a solid.
+type UnitGroups = Vec<((f64, Scale), Vec<(u64, bool)>)>;
+
+/// Millimetres per length unit or radians per angle unit, or why the unit
+/// does not resolve.
+type Scale = Result<f64, String>;
+
+/// The units in force, as [`Reader::held_units`] keeps them.
+struct HeldUnits {
+    length: f64,
+    angle: Scale,
+    angle_read: bool,
+}
+
+/// A context's units, each kind apart: a unit of one kind that does not
+/// resolve leaves the other kind as it is.
+#[derive(Clone, Debug)]
+struct Units {
+    length: Scale,
+    angle: Scale,
+}
 
 /// Each representation's context, and the representations each item is
 /// listed in, each list ascending.
@@ -1373,9 +1787,15 @@ fn representation_parts(instance: &Instance) -> Option<(&[Arg], u64)> {
     Some((items, context))
 }
 
-/// Whether two units agree, within what their own rounding allows.
-fn same_units(a: (f64, f64), b: (f64, f64)) -> bool {
-    same_scale(a.0, b.0) && same_scale(a.1, b.1)
+/// Whether two units agree, within what their own rounding allows; two
+/// angle units that do not resolve agree where they fail alike.
+fn same_units(a: &(f64, Scale), b: &(f64, Scale)) -> bool {
+    same_scale(a.0, b.0)
+        && match (&a.1, &b.1) {
+            (Ok(p), Ok(q)) => same_scale(*p, *q),
+            (Err(p), Err(q)) => p == q,
+            _ => false,
+        }
 }
 
 /// Whether two scales agree, within what their own rounding allows.
@@ -1393,11 +1813,11 @@ enum UnitKind {
 impl UnitKind {
     const BOTH: [Self; 2] = [Self::Length, Self::Angle];
 
-    /// This kind's scale of `units`, millimetres and radians per unit.
-    const fn of(self, (length, angle): (f64, f64)) -> f64 {
+    /// This kind's scale of `units`, millimetres or radians per unit.
+    const fn of(self, units: &Units) -> &Scale {
         match self {
-            Self::Length => length,
-            Self::Angle => angle,
+            Self::Length => &units.length,
+            Self::Angle => &units.angle,
         }
     }
 
@@ -1415,11 +1835,30 @@ impl UnitKind {
             Self::Angle => "rad",
         }
     }
+
+    /// The measure type this kind's values are stated in.
+    const fn measure(self) -> &'static str {
+        match self {
+            Self::Length => "LENGTH_MEASURE",
+            Self::Angle => "PLANE_ANGLE_MEASURE",
+        }
+    }
+
+    /// The annotation's kind of measure this kind is.
+    const fn measure_kind(self) -> ogeom_doc::MeasureKind {
+        match self {
+            Self::Length => ogeom_doc::MeasureKind::Length,
+            Self::Angle => ogeom_doc::MeasureKind::Angle,
+        }
+    }
 }
 
 /// Units as a report names them.
-fn format_units((length, angle): (f64, f64)) -> String {
-    format!("{length} mm and {angle} rad per unit")
+fn format_units((length, angle): &(f64, Scale)) -> String {
+    match angle {
+        Ok(angle) => format!("{length} mm and {angle} rad per unit"),
+        Err(_) => format!("{length} mm per unit and an angle unit that does not resolve"),
+    }
 }
 
 /// The topology bodies in one unit built, kept apart from what bodies in

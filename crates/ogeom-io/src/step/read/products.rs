@@ -59,8 +59,17 @@ impl<'a> Reader<'a> {
                     continue;
                 }
             };
-            let held = (self.report.scale_mm, self.angle_scale);
-            (self.report.scale_mm, self.angle_scale) = units;
+            let length = match units.length {
+                Ok(length) => length,
+                Err(why) => {
+                    self.report
+                        .warnings
+                        .push(format!("#{rep}: construction is not read: {why}"));
+                    continue;
+                }
+            };
+            let held = self.held_units();
+            self.put_units(length, units.angle);
             let mut read = Vec::new();
             for item in items {
                 ogeom_core::progress::checkpoint()?;
@@ -102,7 +111,14 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
-            (self.report.scale_mm, self.angle_scale) = held;
+            let unresolved = self.unresolved_angle_read();
+            self.restore_units(held);
+            if let Some(why) = unresolved {
+                self.report.warnings.push(format!(
+                    "#{rep}: construction is not read: it states an angle: {why}"
+                ));
+                continue;
+            }
             if !read.is_empty() {
                 self.visited.mark(rep);
                 out.push((rep, read));
@@ -208,7 +224,7 @@ impl<'a> Reader<'a> {
                 let vector = self.args(ref_at(line, 2), "VECTOR")?;
                 vector.get(2).and_then(Arg::number).unwrap_or(1.0) * self.report.scale_mm
             }
-            "CIRCLE" | "ELLIPSE" => self.angle_scale,
+            "CIRCLE" | "ELLIPSE" => self.angle(),
             "B_SPLINE_CURVE_WITH_KNOTS" => 1.0,
             _ if self
                 .instance(basis_id)?
@@ -254,18 +270,18 @@ impl<'a> Reader<'a> {
         let Some(basis) = self.surface(basis_id)? else {
             return Ok(None);
         };
-        let (length, angle) = (self.report.scale_mm, self.angle_scale);
+        let length = self.report.scale_mm;
         // How the file measures each parameter of the basis: a plane's in
         // lengths, an angle round each axis of revolution, a spline's and a
         // swept curve's own parameter as it is.
         let (u_scale, v_scale) = match self.instance(basis_id)?.keyword() {
             "PLANE" => (length, length),
-            "CYLINDRICAL_SURFACE" | "CONICAL_SURFACE" => (angle, length),
+            "CYLINDRICAL_SURFACE" | "CONICAL_SURFACE" => (self.angle(), length),
             "SPHERICAL_SURFACE" | "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => {
-                (angle, angle)
+                (self.angle(), self.angle())
             }
             "SURFACE_OF_LINEAR_EXTRUSION" => (1.0, length),
-            "SURFACE_OF_REVOLUTION" => (1.0, angle),
+            "SURFACE_OF_REVOLUTION" => (1.0, self.angle()),
             _ => (1.0, 1.0),
         };
         let n = |i: usize| args.get(i).and_then(Arg::number).unwrap_or(0.0);
@@ -962,18 +978,23 @@ impl<'a> Reader<'a> {
     /// their length units differ: its origin and scale could be meant in
     /// either.
     fn same_length_units(&mut self, a: u64, b: u64, operator: u64) -> OgeomResult<()> {
-        let (ua, ub) = (
-            self.units_of_representation(a)?,
-            self.units_of_representation(b)?,
-        );
-        if !same_units((ua.0, 1.0), (ub.0, 1.0)) {
+        let mut lengths = [0.0; 2];
+        for (length, rep) in lengths.iter_mut().zip([a, b]) {
+            *length = match self.units_of_representation(rep)?.length {
+                Ok(length) => length,
+                Err(why) => ogeom_bail!(
+                    Construction,
+                    "#{operator}: a transformation operator from #{rep}: {why}"
+                ),
+            };
+        }
+        let [ua, ub] = lengths;
+        if !same_scale(ua, ub) {
             ogeom_bail!(
                 Construction,
-                "#{operator}: a transformation operator between #{a}, in {} mm per unit, \
-                 and #{b}, in {} mm per unit; whether its origin and scale are meant in \
-                 the one or the other the standard does not say",
-                ua.0,
-                ub.0
+                "#{operator}: a transformation operator between #{a}, in {ua} mm per unit, \
+                 and #{b}, in {ub} mm per unit; whether its origin and scale are meant in \
+                 the one or the other the standard does not say"
             );
         }
         Ok(())

@@ -13,5 +13,5 @@
   the target and what did not read, where it was dropped silently or read
   without its size; a size written as a plain measure item reads, and a
   size that is no length is refused. A target whose identifier ends in no
-  number reads as target 1 with a warning, and one whose identifier starts
-  with no letter takes that of the datum the file relates it to.
+  number is left out with a warning, and one whose identifier starts with
+  no letter takes that of the datum the file relates it to.

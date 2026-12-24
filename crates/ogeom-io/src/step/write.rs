@@ -83,6 +83,7 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
         curve_font: None,
         surface_curves: BTreeMap::new(),
         parametric_context: None,
+        ratio_unit: None,
         ap242: false,
         tol,
     };
@@ -423,6 +424,9 @@ struct Writer<'a> {
     surface_curves: BTreeMap<u64, EdgeCurve>,
     /// The parameter-space context every pcurve's representation shares.
     parametric_context: Option<u64>,
+    /// The dimensionless unit every ratio and count measure names, once
+    /// written.
+    ratio_unit: Option<u64>,
     /// Whether the file is written as AP242 rather than AP214.
     ap242: bool,
     tol: Tolerances,
@@ -2164,7 +2168,31 @@ impl Writer<'_> {
                 "(MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE({v}),#{au})PLANE_ANGLE_MEASURE_WITH_UNIT()REPRESENTATION_ITEM(''))"
                 ))
             }
+            ogeom_doc::MeasureKind::Ratio => {
+                let (v, unit) = (real(value), self.ratio_unit());
+                self.entity(format!(
+                "(MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(RATIO_MEASURE({v}),#{unit})RATIO_MEASURE_WITH_UNIT()REPRESENTATION_ITEM(''))"
+                ))
+            }
+            ogeom_doc::MeasureKind::Count => {
+                let (v, unit) = (real(value), self.ratio_unit());
+                self.entity(format!(
+                "(MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(COUNT_MEASURE({v}),#{unit})REPRESENTATION_ITEM(''))"
+                ))
+            }
         }
+    }
+
+    /// The dimensionless unit ratios and counts are stated in, written on
+    /// first use.
+    fn ratio_unit(&mut self) -> u64 {
+        if let Some(unit) = self.ratio_unit {
+            return unit;
+        }
+        let exponents = self.entity("DIMENSIONAL_EXPONENTS(0.,0.,0.,0.,0.,0.,0.)".into());
+        let unit = self.entity(format!("(NAMED_UNIT(#{exponents})RATIO_UNIT())"));
+        self.ratio_unit = Some(unit);
+        unit
     }
 
     fn length_measure(&mut self, value: f64, lu: u64, name: &str) -> u64 {

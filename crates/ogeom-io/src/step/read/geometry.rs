@@ -228,7 +228,7 @@ impl<'a> Reader<'a> {
             "CONICAL_SURFACE" => {
                 let frame = self.frame(ref_at(args, 1))?;
                 let radius = radius_arg(args, 2).unwrap_or(0.0) * scale;
-                let angle = radius_arg(args, 3).unwrap_or(0.0) * self.angle_scale;
+                let angle = radius_arg(args, 3).unwrap_or(0.0) * self.angle();
                 Some(
                     ConeSurface::new(
                         Cone::new(frame, radius, angle, self.tol)?,
@@ -773,7 +773,7 @@ impl<'a> Reader<'a> {
             );
             let n = |i: usize| args.get(i).and_then(Arg::number).unwrap_or(0.0);
             let (u_scale, v_scale) = if angular {
-                (self.angle_scale, self.report.scale_mm)
+                (self.angle(), self.report.scale_mm)
             } else {
                 (self.report.scale_mm, self.report.scale_mm)
             };
@@ -892,7 +892,7 @@ impl<'a> Reader<'a> {
                 let magnitude = vector.get(2).and_then(Arg::number).unwrap_or(1.0);
                 Ok(through + direction.vector() * (v * magnitude * self.report.scale_mm))
             }
-            "CIRCLE" | "ELLIPSE" => basis.point_at(v * self.angle_scale, self.tol),
+            "CIRCLE" | "ELLIPSE" => basis.point_at(v * self.angle(), self.tol),
             _ => basis.point_at(v, self.tol),
         }
     }
@@ -1156,9 +1156,12 @@ impl<'a> Reader<'a> {
             (self.chart_units(surface_id), self.curve_units(curve_id))
         {
             for pcurve in &mut out {
-                if let Some(restated) =
-                    in_kernel_units(pcurve, chart, pace, self.angle_scale, self.tol)
-                {
+                // Only a conic runs in the file's angle unit.
+                let angle = match pcurve {
+                    PlanarCurve::Circle(_) | PlanarCurve::Ellipse(_) => self.angle(),
+                    _ => 1.0,
+                };
+                if let Some(restated) = in_kernel_units(pcurve, chart, pace, angle, self.tol) {
                     *pcurve = restated;
                 }
             }
@@ -1244,17 +1247,17 @@ impl<'a> Reader<'a> {
                     .map_or(&[][..], |(_, a)| a.as_slice()),
             )
         };
-        let (length, angle) = (self.report.scale_mm, self.angle_scale);
+        let length = self.report.scale_mm;
         match keyword {
             "PLANE" => Some((length, length)),
-            "CYLINDRICAL_SURFACE" | "CONICAL_SURFACE" => Some((angle, length)),
+            "CYLINDRICAL_SURFACE" | "CONICAL_SURFACE" => Some((self.angle(), length)),
             "SPHERICAL_SURFACE" | "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => {
-                Some((angle, angle))
+                Some((self.angle(), self.angle()))
             }
             "OFFSET_SURFACE" | "RECTANGULAR_TRIMMED_SURFACE" | "CURVE_BOUNDED_SURFACE" => {
                 self.chart_units(ref_at(args, 1))
             }
-            "SURFACE_OF_REVOLUTION" => Some((angle, self.curve_units(ref_at(args, 1))?)),
+            "SURFACE_OF_REVOLUTION" => Some((self.angle(), self.curve_units(ref_at(args, 1))?)),
             // A replica's parameters are its parent's; carried by a motion
             // and a scaling, each of them that is a length here scales.
             "SURFACE_REPLICA" => {
@@ -1410,7 +1413,7 @@ impl<'a> Reader<'a> {
                 let vector = self.args(ref_at(args, 2), "VECTOR").ok()?;
                 Some(vector.get(2).and_then(Arg::number).unwrap_or(1.0) * length)
             }
-            "CIRCLE" | "ELLIPSE" => Some(self.angle_scale),
+            "CIRCLE" | "ELLIPSE" => Some(self.angle()),
             "HYPERBOLA" => Some(1.0),
             "PARABOLA" => Some(2.0 * args.get(2).and_then(Arg::number)? * length),
             "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE"

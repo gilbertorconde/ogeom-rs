@@ -13,6 +13,7 @@ mod step_colour;
 mod step_construction;
 mod step_face_ids;
 mod step_left_out;
+mod step_measures;
 mod step_operators;
 mod step_units;
 mod step_views;

@@ -377,8 +377,9 @@ fn a_rim_cut_at_a_pole_keeps_its_colour_and_pmi() {
          #900005=SHAPE_ASPECT('','',#{pds},.T.);\n\
          #900006=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#900005,#{absr},#{rim});\n\
          #900007=DIMENSIONAL_SIZE(#900005,'rim');\n\
-         #900008=SHAPE_DIMENSION_REPRESENTATION('',(),#{absr});\n\
-         #900009=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#900007,#900008);\n"
+         #900008=SHAPE_DIMENSION_REPRESENTATION('',(#900010),#{absr});\n\
+         #900009=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#900007,#900008);\n\
+         #900010=VALUE_REPRESENTATION_ITEM('nominal value',LENGTH_MEASURE(1.));\n"
     );
     let at = text.rfind("ENDSEC;").unwrap();
     let text = format!("{}{extra}{}", &text[..at], &text[at..]);
