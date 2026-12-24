@@ -96,6 +96,9 @@
 //! on it (a pad's underside left as the floor of a hole the pad stood
 //! over).
 
+mod blends;
+pub use blends::remove_blends;
+
 use crate::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_algo::{Built, History, make_edge_between, make_solid, make_vertex, sew};
 use ogeom_core::diag::{self, Channel};

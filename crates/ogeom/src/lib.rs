@@ -102,8 +102,8 @@ pub mod boolean {
     pub use ogeom_bool::{
         Cells, POLE_MARGIN, POLE_TOUCHING, Recharted, cells, common, common_fuzzy, cut, cut_fuzzy,
         cut_seated, fuse, fuse_all, fuse_fuzzy, fuse_seated, make_periodic, make_volume,
-        note_meeting_along_edge, rechart_clear_of_poles, remove_faces, section, section_face,
-        self_union, sharing_sections, split_sheet,
+        note_meeting_along_edge, rechart_clear_of_poles, remove_blends, remove_faces, section,
+        section_face, self_union, sharing_sections, split_sheet,
     };
     pub use ogeom_recon::cut_by_mesh_region;
 }

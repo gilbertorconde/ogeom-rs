@@ -1,0 +1,2 @@
+- **Fixed: a boolean section ends inside a cone's rim (#1902).**
+  - A section whose fitted image in a cone's chart ends a hair past the rim now ends on the rim even where the node it closes on is too near to move to. That image used to stay outside the cone's domain.

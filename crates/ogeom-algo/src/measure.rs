@@ -1824,8 +1824,9 @@ pub fn project_on_planar_curve(
 ///
 /// # Errors
 ///
-/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if a point cannot be
-/// projected onto the surface, or the widened window is not a valid range.
+/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if a point is not
+/// finite or cannot be projected onto a B-spline patch, or the widened window
+/// is not a valid range.
 pub fn widened_to_hold(
     surface: &SurfaceGeometry,
     points: &[Point],
@@ -1836,18 +1837,28 @@ pub fn widened_to_hold(
     if points.is_empty() {
         return Ok(surface.clone());
     }
+    // Where each point stands on the unbounded carrier. Projecting onto the
+    // surface would clamp to the very window being widened, so a point past
+    // it would read as standing on its edge.
+    let carrier = |p: Point| -> OgeomResult<(f64, f64)> {
+        Ok(match surface {
+            S::Plane(plane) => ogeom_math::elementary::plane_parameters(&plane.plane(), p),
+            S::Cylinder(c) => (0.0, c.cylinder().frame().to_local(p).z),
+            S::Cone(c) => carrier_height_on_cone(&c.cone(), p, tol)?,
+            _ => (0.0, 0.0),
+        })
+    };
     let (mut u0, mut u1) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY);
     for p in points {
-        let projected = project_on_surface(surface, *p, 16, tol)?;
-        let (u, v) = projected.parameters;
+        let (u, v) = carrier(*p)?;
         u0 = u0.min(u);
         u1 = u1.max(u);
         v0 = v0.min(v);
         v1 = v1.max(v);
     }
-    if !u0.is_finite() || !v0.is_finite() {
-        return Ok(surface.clone());
+    if !u0.is_finite() || !u1.is_finite() || !v0.is_finite() || !v1.is_finite() {
+        ogeom_core::ogeom_bail!(Domain, "a point to hold is not finite");
     }
     // A margin proportional to what was measured, so widening is not itself
     // a tolerance question.
@@ -1908,6 +1919,27 @@ pub fn widened_to_hold(
         }
         other => other.clone(),
     })
+}
+
+/// `(0, v)` for the foot of `p` on a cone's unbounded carrier; the angle
+/// is not needed, since only the height is widened. A point on the axis
+/// has its foot at the same height on every side.
+fn carrier_height_on_cone(
+    cone: &ogeom_math::Cone,
+    p: Point,
+    tol: Tolerances,
+) -> OgeomResult<(f64, f64)> {
+    let local = cone.frame().to_local(p);
+    if local.x.hypot(local.y) > tol.confusion() {
+        let (_, v) = ogeom_math::elementary::cone_parameters(cone, p, tol)?;
+        return Ok((0.0, v));
+    }
+    let slope = cone.half_angle().tan();
+    let foot = slope.mul_add(-cone.reference_radius(), local.z) / slope.mul_add(slope, 1.0);
+    // Past the apex the near nappe is the far one: the foot is the apex.
+    let apex = -cone.reference_radius() / slope;
+    let on_own_side = slope.mul_add(foot, cone.reference_radius()) >= 0.0;
+    Ok((0.0, if on_own_side { foot } else { apex }))
 }
 
 #[cfg(test)]
@@ -2759,13 +2791,10 @@ mod tests {
             v1 > just_past.z && v0 <= 0.0,
             "the window holds the point and gives nothing back: ({v0}, {v1})"
         );
-        // The window grows by the floor (a thousand confusions), and this is
-        // the case that says why there is a floor at all. Projection clamps to
-        // the window it is measuring, so a point that overshoots by 1e-6 comes
-        // back at the old edge and the proportional term sees a span of zero.
-        // Only the floor stands between the overshoot and another domain
-        // error, which is why it is a thousand confusions and not one.
-        assert_relative_eq!(v1 - 10.0, T.confusion() * 1e3, epsilon = 1e-12);
+        // One point spans nothing, so the window grows past it by the floor
+        // alone (a thousand confusions): a window ending exactly on the point
+        // would refuse it again at the next rounding.
+        assert_relative_eq!(v1 - just_past.z, T.confusion() * 1e3, epsilon = 1e-12);
         assert!(
             v1 - just_past.z > 0.0,
             "and it clears the point: {}",
@@ -2777,6 +2806,38 @@ mod tests {
             panic!("still a cylinder");
         };
         assert_relative_eq!(c.cylinder().radius(), 5.0, epsilon = 1e-15);
+    }
+
+    /// Points far past a tight window are measured on the unbounded
+    /// carrier, not clamped to the window being widened: the widened
+    /// window holds each of them, for every elementary kind.
+    #[test]
+    fn a_window_widened_to_hold_far_points_holds_them() {
+        use ogeom_geom::ConeSurface;
+        use ogeom_math::Cone;
+        let far = [Point::new(5.0, 0.0, -4.0), Point::new(0.0, 5.0, 16.0)];
+        let cylinder: SurfaceGeometry =
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, 5.0, T).unwrap(), (0.0, 10.0))
+                .unwrap()
+                .into();
+        let wide = widened_to_hold(&cylinder, &far, T).unwrap();
+        let (_, (v0, v1)) = wide.domain();
+        assert!(v0 < -4.0 && v1 > 16.0, "({v0}, {v1})");
+
+        let plane: SurfaceGeometry =
+            PlaneSurface::over(Plane::new(Frame::WORLD), (0.0, 1.0), (0.0, 1.0))
+                .unwrap()
+                .into();
+        let corners = [Point::new(-3.0, 7.0, 0.0), Point::new(9.0, -2.0, 0.0)];
+        let ((u0, u1), (v0, v1)) = widened_to_hold(&plane, &corners, T).unwrap().domain();
+        assert!(u0 < -3.0 && u1 > 9.0 && v0 < -2.0 && v1 > 7.0);
+
+        // Half angle 45 degrees, radius 1 at height 0: radius `1 + v`.
+        let cone = Cone::new(Frame::WORLD, 1.0, core::f64::consts::FRAC_PI_4, T).unwrap();
+        let cone: SurfaceGeometry = ConeSurface::new(cone, (0.0, 1.0)).unwrap().into();
+        let on = [Point::new(4.0, 0.0, 3.0), Point::new(0.5, 0.0, -0.5)];
+        let (_, (v0, v1)) = widened_to_hold(&cone, &on, T).unwrap().domain();
+        assert!(v0 < -0.5 && v1 > 3.0, "({v0}, {v1})");
     }
 
     #[test]
