@@ -21,6 +21,7 @@ use ogeom_core::{
 use ogeom_math::{Aabb, Point, Transform, TransformKind};
 
 use smallvec::SmallVec;
+use std::sync::{Arc, OnceLock};
 
 use crate::entity::{
     CurveId, EdgeData, EdgeRepr, FaceData, NodeData, PCurveId, SurfaceId, TriangulationId,
@@ -49,6 +50,115 @@ pub struct Model {
     /// [`Model::node_mut`] handed out, and its tolerance before: what
     /// [`Model::undo_widened`] puts back.
     widened: Option<Vec<(TShapeId, Tolerance)>>,
+    /// What [`Model::atomically`] puts back if its edit fails.
+    undo: Undo,
+}
+
+/// Where [`Model::atomically`] keeps the model as it stood before its edit
+/// first wrote. The slot belongs to the call, and the model only points at
+/// it, so the copy outlives an edit that replaces the whole model.
+type UndoSlot = OnceLock<Box<Model>>;
+
+/// The slot of the [`Model::atomically`] call running on this model, if
+/// any.
+#[derive(Default)]
+struct Undo(Option<Arc<UndoSlot>>);
+
+/// A copy of a model runs no edit of its own: the copy is not atomic.
+impl Clone for Undo {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl core::fmt::Debug for Undo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            None => f.write_str("Closed"),
+            Some(slot) => f
+                .debug_struct("Open")
+                .field("copied", &slot.get().is_some())
+                .finish(),
+        }
+    }
+}
+
+/// A model replaced whole inside [`Model::atomically`] before the edit
+/// wrote to it (`*model = scratch`) is the model as the edit was given it:
+/// it becomes the copy instead of being dropped.
+impl Drop for Model {
+    fn drop(&mut self) {
+        if let Some(slot) = self.undo.0.take()
+            && slot.get().is_none()
+        {
+            let before = core::mem::take(self);
+            let _ = slot.set(Box::new(before));
+        }
+    }
+}
+
+/// A running [`Model::atomically`] call. Dropped without settling, as when
+/// the edit unwinds, it puts the model back.
+struct Atomic<'a> {
+    model: &'a mut Model,
+    slot: Arc<UndoSlot>,
+    outer: Undo,
+    op: OpId,
+    widened: Option<Vec<(TShapeId, Tolerance)>>,
+    settled: bool,
+}
+
+impl Atomic<'_> {
+    /// The copy, taken out of the slot.
+    fn copy(&mut self) -> Option<Box<Model>> {
+        let slot = core::mem::take(&mut self.slot);
+        match Arc::try_unwrap(slot) {
+            Ok(slot) => slot.into_inner(),
+            // A model the edit moved out and kept still points at the slot.
+            Err(shared) => shared.get().cloned(),
+        }
+    }
+
+    /// The edit held: the model keeps what it wrote.
+    fn keep(&mut self) {
+        self.settled = true;
+        // Detached first, so the copy is taken out of the slot and not
+        // copied again.
+        self.model.undo = Undo(None);
+        let outer = core::mem::take(&mut self.outer);
+        // An outer edit that had not written yet began where this one did,
+        // so this one's copy is its copy too.
+        if let Some(slot) = &outer.0
+            && slot.get().is_none()
+            && let Some(copy) = self.copy()
+        {
+            let _ = slot.set(copy);
+        }
+        self.model.undo = outer;
+    }
+
+    /// The edit failed or unwound: the model as it was given comes back.
+    fn put_back(&mut self) {
+        self.settled = true;
+        // Detached first, so the model dropped below keeps nothing.
+        self.model.undo = Undo(None);
+        if let Some(copy) = self.copy() {
+            *self.model = *copy;
+        }
+        // The count of operations and the tolerance journal change without
+        // a copy, so the copy may hold them changed too.
+        self.model.current_op = self.op;
+        self.model.widened = self.widened.take();
+        self.model.undo = core::mem::take(&mut self.outer);
+    }
+}
+
+impl Drop for Atomic<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.put_back();
+        }
+    }
 }
 
 /// A topology node and what the model keeps beside it.
@@ -192,6 +302,7 @@ impl Model {
             face_boxes: FaceBoxes::default(),
             any_held: false,
             widened: None,
+            undo: Undo(None),
         }
     }
 
@@ -288,6 +399,7 @@ impl Model {
     /// a failed absorb can leave behind is unreachable appended entries,
     /// which cost memory and mean nothing.
     pub fn absorb(&mut self, parts: ModelParts, roots: &[Shape]) -> OgeomResult<Absorbed> {
+        self.touch();
         #[allow(clippy::float_cmp, reason = "scales are copied, never computed")]
         if parts.tolerances.scale() != self.tolerances.scale() {
             ogeom_bail!(
@@ -725,6 +837,7 @@ impl Model {
     /// no later entity can take their numbers. Ids without an entry are
     /// passed over.
     pub fn forget_provenance(&mut self, ids: impl IntoIterator<Item = EntityId>) {
+        self.touch();
         for id in ids {
             self.provenance.forget(id);
         }
@@ -751,6 +864,7 @@ impl Model {
     /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a root
     /// does not resolve in this model; nothing is dropped then.
     pub fn retain_reachable(&mut self, roots: &[Shape]) -> OgeomResult<()> {
+        self.touch();
         if roots.iter().any(|root| self.node(root).is_none()) {
             ogeom_bail!(Dangling, "a root to retain is not in this model");
         }
@@ -914,6 +1028,7 @@ impl Model {
         from: &[Shape],
         role: Role,
     ) -> OgeomResult<EntityId> {
+        self.touch();
         if self.node(shape).is_none() {
             ogeom_bail!(Dangling, "shape refers to a node not in this model");
         }
@@ -950,12 +1065,14 @@ impl Model {
     /// A surface rewritten in place through it forgets every face's kept
     /// box ([`Model::face_bounds`]).
     #[must_use]
-    pub const fn geometry_mut(&mut self) -> &mut GeometryStore {
+    pub fn geometry_mut(&mut self) -> &mut GeometryStore {
+        self.touch();
         &mut self.geometry
     }
 
     /// Intern a transform for use in placements.
     pub fn add_datum(&mut self, transform: Transform) -> DatumId {
+        self.touch();
         self.datums.insert(transform)
     }
 
@@ -985,6 +1102,7 @@ impl Model {
     /// was given copies what other shapes hold first ([`Model::unshare`]).
     #[must_use]
     pub fn node_mut(&mut self, shape: &Shape) -> Option<&mut TShape> {
+        self.touch();
         self.sync_face_boxes();
         if let Some(node) = self.nodes.get(shape.node()) {
             // The tolerance as it stands, which an edit through the node
@@ -1309,6 +1427,7 @@ impl Model {
 
     /// Add a vertex.
     pub fn add_vertex(&mut self, data: VertexData) -> Shape {
+        self.touch();
         Shape::of(self.insert_node(TShape::leaf(ShapeType::Vertex, NodeData::Vertex(data))))
     }
 
@@ -1331,6 +1450,7 @@ impl Model {
     /// [`OgeomError::Invariant`](ogeom_core::OgeomError::Invariant) if a vertex's
     /// tolerance is tighter than the edge's, breaking the containment rule.
     pub fn add_edge(&mut self, data: EdgeData, bounds: &[Shape]) -> OgeomResult<Shape> {
+        self.touch();
         if bounds.len() > 2 {
             ogeom_bail!(
                 Construction,
@@ -1360,6 +1480,7 @@ impl Model {
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a child is
     /// not an edge, or the wire is empty.
     pub fn add_wire(&mut self, edges: &[Shape]) -> OgeomResult<Shape> {
+        self.touch();
         if edges.is_empty() {
             ogeom_bail!(Construction, "a wire needs at least one edge");
         }
@@ -1385,6 +1506,7 @@ impl Model {
     /// not a wire; [`OgeomError::Invariant`](ogeom_core::OgeomError::Invariant) if the
     /// containment rule is broken.
     pub fn add_face(&mut self, mut data: FaceData, wires: &[Shape]) -> OgeomResult<Shape> {
+        self.touch();
         self.check_children(ShapeType::Wire, wires)?;
         if wires.is_empty() {
             data.natural_restriction = true;
@@ -1435,6 +1557,7 @@ impl Model {
         surface: SurfaceId,
         wires: &[Shape],
     ) -> OgeomResult<()> {
+        self.touch();
         if self.kind_of(face)? != ShapeType::Face {
             ogeom_bail!(Construction, "only a face can be re-charted");
         }
@@ -1465,6 +1588,7 @@ impl Model {
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a child is
     /// not a face, or the shell is empty.
     pub fn add_shell(&mut self, faces: &[Shape]) -> OgeomResult<Shape> {
+        self.touch();
         if faces.is_empty() {
             ogeom_bail!(Construction, "a shell needs at least one face");
         }
@@ -1482,6 +1606,7 @@ impl Model {
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a child is
     /// not a shell, or the solid is empty.
     pub fn add_solid(&mut self, shells: &[Shape]) -> OgeomResult<Shape> {
+        self.touch();
         if shells.is_empty() {
             ogeom_bail!(Construction, "a solid needs at least one shell");
         }
@@ -1499,6 +1624,7 @@ impl Model {
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a child is
     /// not a solid, or it is empty.
     pub fn add_compsolid(&mut self, solids: &[Shape]) -> OgeomResult<Shape> {
+        self.touch();
         if solids.is_empty() {
             ogeom_bail!(Construction, "a compsolid needs at least one solid");
         }
@@ -1520,6 +1646,7 @@ impl Model {
     /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a child does not
     /// resolve in this model.
     pub fn add_compound(&mut self, shapes: &[Shape]) -> OgeomResult<Shape> {
+        self.touch();
         for shape in shapes {
             if self.node(shape).is_none() {
                 ogeom_bail!(Dangling, "compound member is not in this model");
@@ -1664,7 +1791,11 @@ impl Model {
                 .get(id)
                 .and_then(|node| node.data().tolerance())
                 .is_some_and(|was| was.get() < to.get());
-            if grows && let Some(node) = self.nodes.get_mut(id) {
+            if !grows {
+                continue;
+            }
+            self.touch();
+            if let Some(node) = self.nodes.get_mut(id) {
                 if let Some(journal) = &mut self.widened
                     && let Some(was) = node.data().tolerance()
                 {
@@ -1699,6 +1830,9 @@ impl Model {
     /// Put back every tolerance noted since `mark`, and
     /// close the journal where `mark` opened it.
     pub fn undo_widened(&mut self, mark: WidenMark) {
+        if self.widened.as_ref().is_some_and(|j| j.len() > mark.from) {
+            self.touch();
+        }
         let Some(journal) = &mut self.widened else {
             return;
         };
@@ -1723,6 +1857,65 @@ impl Model {
         }
     }
 
+    /// Run `edit` so that it either succeeds or leaves the model exactly as
+    /// it was given.
+    ///
+    /// The model is copied just before the edit first writes to it, not
+    /// before it starts, so an edit that writes nothing copies nothing. If
+    /// the edit fails or unwinds, that copy replaces the model, and the
+    /// operation count and the tolerance journal, which change without a
+    /// copy, are put back as well. What is kept of earlier reads is not the
+    /// model's content and may stay. Calls may nest, each failure putting
+    /// back what its own edit wrote.
+    ///
+    /// The copy is held by this call, not by the model, so an edit may
+    /// replace the model whole (`*model = scratch`), before or after
+    /// writing to it: a model replaced before any write is itself the copy.
+    /// An edit that moves the model out and keeps it past its own end
+    /// takes that copy with it.
+    ///
+    /// Ids handed out by a failed edit are not kept from reuse: the next
+    /// node, datum, curve or surface made can take one, so a handle the
+    /// failed edit returned may later name something else. Holding the
+    /// numbers back would leave a gap in each arena, and an arena with a gap
+    /// finds every value it holds through a map instead of by its number.
+    /// Drop such handles with the edit that failed.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `edit` returns.
+    pub fn atomically<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> OgeomResult<T>,
+    ) -> OgeomResult<T> {
+        let slot = Arc::new(UndoSlot::new());
+        let outer = core::mem::replace(&mut self.undo, Undo(Some(Arc::clone(&slot))));
+        let mut run = Atomic {
+            op: self.current_op,
+            widened: self.widened.clone(),
+            model: self,
+            slot,
+            outer,
+            settled: false,
+        };
+        let result = edit(&mut *run.model);
+        match &result {
+            Ok(_) => run.keep(),
+            Err(_) => run.put_back(),
+        }
+        result
+    }
+
+    /// Called before every write: inside [`Model::atomically`], copy the
+    /// model as it stands if the running edit has not written yet.
+    fn touch(&mut self) {
+        if let Some(slot) = &self.undo.0
+            && slot.get().is_none()
+        {
+            let _ = slot.set(Box::new(self.clone()));
+        }
+    }
+
     /// Whether node `id` is marked held ([`Model::note_held`]).
     fn is_held(&self, id: TShapeId) -> bool {
         self.nodes.entry(id).is_some_and(|node| node.held)
@@ -1742,6 +1935,7 @@ impl Model {
     /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if the
     /// shape, or anything below it, does not resolve in this model.
     pub fn note_held(&mut self, result: &Shape, since: usize) -> OgeomResult<()> {
+        self.touch();
         // Nodes are only appended between counting `since` and here, so the
         // ones made since are the last `made` slots handed out.
         let made = self.nodes.len().saturating_sub(since);
@@ -1792,6 +1986,7 @@ impl Model {
         if !self.any_held || self.is_held(root.node()) {
             return Ok(Vec::new());
         }
+        self.touch();
         let mut pairs = Vec::new();
         self.unshare_below(std::slice::from_ref(root), true, &mut pairs)?;
         Ok(pairs)
@@ -1817,6 +2012,7 @@ impl Model {
                 copies: Vec::new(),
             });
         }
+        self.touch();
         let since = self.nodes.len();
         let mut pairs = Vec::new();
         let copies = self.unshare_below(shapes, false, &mut pairs)?;
@@ -3212,6 +3408,156 @@ mod tests {
         let after = model.note_widened();
         model.undo_widened(after);
         assert_eq!(tolerance(&model, &v), 0.25);
+    }
+
+    /// A failed atomic edit leaves the model exactly as given, written to
+    /// or not, nested or not; one that succeeds keeps what it wrote.
+    #[test]
+    fn a_failed_atomic_edit_puts_back_what_it_wrote() {
+        let fail = || -> OgeomResult<()> { ogeom_bail!(Construction, "refused") };
+        let mut model = Model::new();
+        let face = square(&mut model);
+        let given = format!("{model:?}");
+        let pointer = |model: &Model| core::ptr::from_ref(model.node(&face).unwrap());
+        let stored = pointer(&model);
+
+        // Nothing written: nothing copied, the count of operations put back.
+        let quiet = model.atomically(|m| {
+            m.begin_operation();
+            m.widen(&face, Tolerance::new_in(1e-9, T).unwrap())?;
+            fail()
+        });
+        assert!(quiet.is_err());
+        assert_eq!(format!("{model:?}"), given);
+        assert!(core::ptr::eq(pointer(&model), stored));
+
+        // Written: the model as it was before the first write comes back.
+        let written = model.atomically(|m| {
+            m.widen(&face, Tolerance::new(0.5).unwrap())?;
+            square(m);
+            fail()
+        });
+        assert!(written.is_err());
+        assert_eq!(format!("{model:?}"), given);
+
+        // Nested: the inner failure puts back only its own writes, and the
+        // outer one then everything.
+        let nested = model.atomically(|m| {
+            m.widen(&face, Tolerance::new(0.5).unwrap())?;
+            let after_outer = format!("{m:?}");
+            let inner = m.atomically(|m| {
+                square(m);
+                fail()
+            });
+            assert!(inner.is_err());
+            assert_eq!(format!("{m:?}"), after_outer);
+            fail()
+        });
+        assert!(nested.is_err());
+        assert_eq!(format!("{model:?}"), given);
+
+        // An inner edit that holds before the outer one writes anything is
+        // still put back by the outer failure.
+        let late = model.atomically(|m| {
+            m.atomically(|m| {
+                square(m);
+                Ok(())
+            })?;
+            fail()
+        });
+        assert!(late.is_err());
+        assert_eq!(format!("{model:?}"), given);
+
+        // Success keeps the writes.
+        let made = model.atomically(|m| Ok(square(m))).unwrap();
+        assert!(model.node(&made).is_some());
+    }
+
+    /// An edit that puts a scratch model in place of the whole model, as
+    /// blends work on a copy and adopt it, is still put back when it fails:
+    /// replaced before any write, after one, or inside an inner edit that
+    /// held.
+    #[test]
+    fn a_failed_atomic_edit_that_replaced_the_model_is_put_back() {
+        let fail = || -> OgeomResult<()> { ogeom_bail!(Construction, "refused") };
+        let mut model = Model::new();
+        square(&mut model);
+        let given = format!("{model:?}");
+
+        let before_writing = model.atomically(|m| {
+            let mut scratch = m.clone();
+            square(&mut scratch);
+            *m = scratch;
+            square(m);
+            fail()
+        });
+        assert!(before_writing.is_err());
+        assert_eq!(format!("{model:?}"), given);
+
+        let after_writing = model.atomically(|m| {
+            square(m);
+            let mut scratch = m.clone();
+            square(&mut scratch);
+            *m = scratch;
+            fail()
+        });
+        assert!(after_writing.is_err());
+        assert_eq!(format!("{model:?}"), given);
+
+        let inner_replaced = model.atomically(|m| {
+            m.atomically(|m| {
+                let mut scratch = m.clone();
+                square(&mut scratch);
+                *m = scratch;
+                Ok(())
+            })?;
+            square(m);
+            fail()
+        });
+        assert!(inner_replaced.is_err());
+        assert_eq!(format!("{model:?}"), given);
+
+        // An inner edit that replaced the model and then failed puts back
+        // only its own part; the outer edit keeps what it wrote.
+        let outer = model
+            .atomically(|m| {
+                let mine = square(m);
+                let inner = m.atomically(|m| {
+                    *m = m.clone();
+                    square(m);
+                    fail()
+                });
+                assert!(inner.is_err());
+                Ok(mine)
+            })
+            .unwrap();
+        assert!(model.node(&outer).is_some());
+        assert_eq!(model.node_count(), 2 * 10);
+        assert!(format!("{model:?}").ends_with("undo: Closed }"));
+    }
+
+    /// An edit that unwinds leaves the model as it was given and runs
+    /// atomically no longer, written to or not.
+    #[test]
+    fn an_atomic_edit_that_unwinds_puts_back_what_it_wrote() {
+        for write in [true, false] {
+            let mut model = Model::new();
+            square(&mut model);
+            let given = format!("{model:?}");
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.atomically(|m| -> OgeomResult<()> {
+                    if write {
+                        square(m);
+                    }
+                    panic!("the edit unwinds");
+                });
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(format!("{model:?}"), given);
+            // No copy is taken on a later plain write.
+            square(&mut model);
+            assert!(format!("{model:?}").ends_with("undo: Closed }"));
+        }
     }
 
     #[test]

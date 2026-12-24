@@ -1,20 +1,120 @@
 //! Bands between two closed rings of edges on a periodic surface.
 
 use super::*;
+use core::f64::consts::TAU;
 
-/// A circle edge's curve and range, the parameter where it crosses a
-/// column, and the point there.
-type RingCrossing = (Curve, (f64, f64), f64, Point);
+// A millionth of a period resolves the winding of a chart walk assembled
+// from independently rounded trims. This is not an axis parallelism test.
+const TURN_FRACTION: f64 = 1e-6;
 
-/// Where a closed circle edge crosses the column of `anchor`: the circle's
-/// parameter there, inside the edge's range, and the point. `None` where
-/// the edge's own vertex already stands on that column.
-pub(super) fn circle_crossing_of(
+/// Whether two rim vertices can share a seam, given their angular separation
+/// in radians and the smaller distance to the revolution axis. Anchor at the
+/// larger radius so the phase shift on the smaller rim moves its lifted
+/// trim by at most confusion. Winding is checked separately on each walk.
+#[must_use]
+pub fn same_ring_column(delta: f64, smaller_radius: f64, tol: Tolerances) -> bool {
+    let angle = delta.abs().rem_euclid(TAU);
+    let angle = angle.min(TAU - angle);
+    angle * smaller_radius <= tol.confusion()
+}
+
+/// The shortest piece a repair keeps of `edge` when it cuts it, and the
+/// longest it collapses: the larger of confusion, the edge's tolerance,
+/// its vertices' and the tolerance of every face in `faces`, the faces
+/// holding it.
+///
+/// A piece is measured by its chord, the distance between its two
+/// vertices, which is never longer than the piece itself. Containment
+/// widens every edge to the faces it bounds and every vertex to its
+/// edges, so a piece whose chord passes this reach outlasts any later
+/// collapse of an edge whose ends are within its vertices' tolerances.
+///
+/// # Errors
+///
+/// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle
+/// fails to resolve.
+pub fn shortest_kept_piece(
     model: &Model,
+    edge: &Shape,
+    faces: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<f64> {
+    let mut reach = tol.confusion();
+    let mut stated = vec![edge.clone()];
+    stated.extend(model.children_of(edge)?);
+    stated.extend_from_slice(faces);
+    for shape in &stated {
+        if let Some(t) = model.tolerance_of(shape)? {
+            reach = reach.max(t.get());
+        }
+    }
+    Ok(reach)
+}
+
+/// Where an edge occurrence's curve starts, which fixes the column of the
+/// ring it begins: a vertex may stand off its curve's end by its
+/// tolerance, and only the curve says where the edge's trim begins. A
+/// closed edge starts at the start of its range, however it is walked.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
+/// the edge has no curve, or a handle fails to resolve.
+pub fn ring_start_point(model: &Model, occurrence: &Shape, tol: Tolerances) -> OgeomResult<Point> {
+    let Some(data) = model.node(occurrence).and_then(|n| n.data().as_edge()) else {
+        ogeom_bail!(Dangling, "edge is not in this model");
+    };
+    let Some(EdgeRepr::Curve3d {
+        curve,
+        range,
+        location,
+    }) = data.curve3d()
+    else {
+        ogeom_bail!(Construction, "a band ring's edge has no curve");
+    };
+    let Some(geometry) = model.geometry().curve(*curve) else {
+        ogeom_bail!(Dangling, "curve is not in this model");
+    };
+    let closed = match edge_vertices(model, occurrence)? {
+        Some((a, b)) => a.is_same(&b),
+        None => false,
+    };
+    let t = if !closed && occurrence.orientation() == ogeom_topo::Orientation::Reversed {
+        range.1
+    } else {
+        range.0
+    };
+    let own = location.composed(model.datums())?;
+    let outer = occurrence.transform(model.datums())?;
+    Ok(outer.apply(own.apply(geometry.point_at(t, tol)?)))
+}
+
+/// Where a closed circle rim stands against another rim's column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ColumnCut {
+    /// The rim's curve starts on the column, to confusion along the rim.
+    OnColumn,
+    /// The column is off the rim's start, too near for a cut: a piece
+    /// would be no longer than [`shortest_kept_piece`], or a short turn
+    /// ends before the column.
+    TooClose,
+    /// The rim is cut at this parameter of its curve.
+    Cut(f64),
+}
+
+/// The supporting circle, its range and the parameter on the anchor's
+/// column. A short turn can end before that parameter. Only the start
+/// parameter identifies the closed edge's vertex.
+type RingCrossing<'a> = (&'a Curve, (f64, f64), f64);
+
+/// `None` only when the ring's curve starts on the anchor's column, read at
+/// the ring's own radius: the cut would move along that circle.
+pub(super) fn circle_crossing_of<'a>(
+    model: &'a Model,
     ring: &Shape,
     anchor: Point,
     tol: Tolerances,
-) -> OgeomResult<Option<RingCrossing>> {
+) -> OgeomResult<Option<RingCrossing<'a>>> {
     let Some(data) = model.node(ring).and_then(|n| n.data().as_edge()) else {
         ogeom_bail!(Dangling, "edge is not in this model");
     };
@@ -38,15 +138,125 @@ pub(super) fn circle_crossing_of(
     }
     let angle = local.y.atan2(local.x);
     let along = if c.is_reversed() { -angle } else { angle };
-    let period = core::f64::consts::TAU;
-    let t = range.0 + (along - range.0).rem_euclid(period);
-    let point = geometry.point_at(t, tol)?;
-    let start = geometry.point_at(range.0, tol)?;
-    let end = geometry.point_at(range.1, tol)?;
-    if point.distance(start) <= tol.confusion() || point.distance(end) <= tol.confusion() {
+    let t = range.0 + (along - range.0).rem_euclid(TAU);
+    if same_ring_column(t - range.0, circle.radius(), tol) {
         return Ok(None);
     }
-    Ok(Some((geometry.clone(), range, t, point)))
+    Ok(Some((geometry, range, t)))
+}
+
+/// Where [`split_ring_on_column`] cuts a closed circle rim for the column
+/// through `anchor`, a point off the rim's axis.
+///
+/// [`ColumnCut::OnColumn`] where the rim's curve already starts there.
+/// [`ColumnCut::TooClose`] where the pieces' chord, from the rim's vertex
+/// to the cut, would be no longer than [`shortest_kept_piece`] of the rim
+/// and `faces`, the faces holding it, or where a short turn ends before
+/// the column.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
+/// rim is not a closed circle that is a parallel of `surface`, or the
+/// anchor stands on the rim's axis.
+pub fn ring_column_cut(
+    model: &Model,
+    surface: &SurfaceGeometry,
+    ring: &Shape,
+    anchor: Point,
+    faces: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<ColumnCut> {
+    let rim = ring.oriented(ogeom_topo::Orientation::Forward);
+    let Some((vertex, other)) = edge_vertices(model, &rim)? else {
+        ogeom_bail!(Construction, "a band ring has no vertex");
+    };
+    if !vertex.is_same(&other) {
+        ogeom_bail!(Construction, "a band ring is not closed");
+    }
+    if !rings_are_parallels(model, surface, &[&rim], tol)? {
+        ogeom_bail!(
+            Construction,
+            "a band ring is not a parallel of the surface it bounds"
+        );
+    }
+    let Some((curve, range, t)) = circle_crossing_of(model, &rim, anchor, tol)? else {
+        return Ok(ColumnCut::OnColumn);
+    };
+    if t >= range.1 {
+        return Ok(ColumnCut::TooClose);
+    }
+    let Some(data) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
+        ogeom_bail!(Dangling, "vertex is not in this model");
+    };
+    // In the rim's own frame, as its curve is read.
+    let chord = curve.point_at(t, tol)?.distance(data.point);
+    if chord <= shortest_kept_piece(model, &rim, faces, tol)? {
+        return Ok(ColumnCut::TooClose);
+    }
+    Ok(ColumnCut::Cut(t))
+}
+
+/// Split a closed circle rim at parameter `t` of its curve, as
+/// [`split_ring_on_column`] does where [`ring_column_cut`] gives
+/// [`ColumnCut::Cut`].
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
+/// rim is not a closed edge on a curve, or `t` is not inside its range
+/// with a chord from the rim's vertex longer than [`shortest_kept_piece`]
+/// of the rim alone.
+pub fn split_ring_at(
+    model: &mut Model,
+    ring: &Shape,
+    t: f64,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let rim = ring.oriented(ogeom_topo::Orientation::Forward);
+    let Some((vertex, other)) = edge_vertices(model, &rim)? else {
+        ogeom_bail!(Construction, "a band ring has no vertex");
+    };
+    if !vertex.is_same(&other) {
+        ogeom_bail!(Construction, "a band ring is not closed");
+    }
+    let Some(data) = model.node(&rim).and_then(|n| n.data().as_edge()) else {
+        ogeom_bail!(Dangling, "edge is not in this model");
+    };
+    let stated = data.tolerance;
+    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+        ogeom_bail!(Construction, "a band ring has no curve");
+    };
+    let range = *range;
+    let Some(curve) = model.geometry().curve(*curve).cloned() else {
+        ogeom_bail!(Dangling, "curve is not in this model");
+    };
+    let point = curve.point_at(t, tol)?;
+    let Some(at) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
+        ogeom_bail!(Dangling, "vertex is not in this model");
+    };
+    if t <= range.0
+        || t >= range.1
+        || point.distance(at.point) <= shortest_kept_piece(model, &rim, &[], tol)?
+    {
+        ogeom_bail!(
+            Construction,
+            "a ring cut must leave two pieces longer than the ring's reach"
+        );
+    }
+    let column = make_vertex(model, point).shape;
+    // A vertex is at least as wide as the edges it bounds; the pieces are
+    // measured against the vertex alone.
+    model.widen(&vertex, stated)?;
+    let head = make_edge_between(model, curve.clone(), (range.0, t), &vertex, &column, tol)?.shape;
+    let tail = make_edge_between(model, curve, (t, range.1), &column, &vertex, tol)?.shape;
+    model.widen(&head, stated)?;
+    model.widen(&tail, stated)?;
+    let wire = make_wire(model, &[tail.clone(), head.clone()], tol)?.shape;
+    let mut history = History::new();
+    history.modify(&rim, head);
+    history.modify(&rim, tail);
+    Ok(Built::new(wire, history))
 }
 
 /// Split a closed circle rim of a revolution band where it crosses the
@@ -64,9 +274,10 @@ pub(super) fn circle_crossing_of(
 /// The pieces carry no pcurves, and every face holding the rim must take
 /// both pieces in its place, or the shell opens along the rim: a caller
 /// splitting a rim that bounds a face already built rebuilds that face.
+/// The rim's vertex is widened to the edge's tolerance where it is
+/// narrower: the rim's curve may end that far from it.
 ///
-/// Returns `None` when the rim's vertex already stands on the anchor's
-/// column.
+/// Returns `None` where [`ring_column_cut`] finds no cut.
 ///
 /// # Errors
 ///
@@ -80,44 +291,16 @@ pub fn split_ring_on_column(
     anchor: &Shape,
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
-    let rim = ring.oriented(ogeom_topo::Orientation::Forward);
-    let Some((vertex, other)) = edge_vertices(model, &rim)? else {
-        ogeom_bail!(Construction, "a band ring has no vertex");
-    };
-    if !vertex.is_same(&other) {
-        ogeom_bail!(Construction, "a band ring is not closed");
-    }
-    if !rings_are_parallels(model, surface, &[&rim], tol)? {
-        ogeom_bail!(
-            Construction,
-            "a band ring is not a parallel of the surface it bounds"
-        );
-    }
-    let anchor_point = {
+    let anchor = {
         let Some(data) = model.node(anchor).and_then(|n| n.data().as_vertex()) else {
             ogeom_bail!(Construction, "the anchor is not a vertex of this model");
         };
         anchor.transform(model.datums())?.apply(data.point)
     };
-    let Some((curve, range, t, point)) = circle_crossing_of(model, &rim, anchor_point, tol)? else {
-        return Ok(None);
-    };
-    let stated = model
-        .node(&rim)
-        .and_then(|n| n.data().as_edge())
-        .map(|d| d.tolerance);
-    let column = make_vertex(model, point).shape;
-    let head = make_edge_between(model, curve.clone(), (range.0, t), &vertex, &column, tol)?.shape;
-    let tail = make_edge_between(model, curve, (t, range.1), &column, &vertex, tol)?.shape;
-    if let Some(stated) = stated {
-        model.widen(&head, stated)?;
-        model.widen(&tail, stated)?;
+    match ring_column_cut(model, surface, ring, anchor, &[], tol)? {
+        ColumnCut::Cut(t) => Ok(Some(split_ring_at(model, ring, t, tol)?)),
+        ColumnCut::OnColumn | ColumnCut::TooClose => Ok(None),
     }
-    let wire = make_wire(model, &[tail.clone(), head.clone()], tol)?.shape;
-    let mut history = History::new();
-    history.modify(&rim, head);
-    history.modify(&rim, tail);
-    Ok(Some(Built::new(wire, history)))
 }
 
 /// Build the face of a band between two closed rings of edges on a periodic
@@ -131,13 +314,17 @@ pub fn split_ring_on_column(
 /// walked as given and fixes the seam's column and which way round the band
 /// runs; the second is walked back the other way, reversed if it was given
 /// winding the same way, and the seam joins the two start vertices along the
-/// surface's iso-curve. The face is built on a fresh copy of the surface.
+/// surface's iso-curve. A ring's column is where its first edge's curve
+/// starts ([`ring_start_point`]); a start vertex standing off that point by
+/// no more than it or that edge states is widened to reach the seam. The
+/// face is built on a fresh copy of the surface.
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the
 /// surface is not a periodic analytic surface, a ring does not go once round
-/// it, the rings' start vertices do not share a column, an edge has no
+/// it, the rings' curves do not start on one column, a start vertex stands
+/// off its curve's start past what it and its edge state, an edge has no
 /// closed-form pcurve, or the iso-curve has no closed form.
 pub fn make_band_of_rings(
     model: &mut Model,
@@ -171,16 +358,42 @@ pub fn make_band_of_rings(
         Ok(start)
     };
     let (start_a, start_b) = (start_of(model, ring_a)?, start_of(model, ring_b)?);
+    let degenerate = |ring: &[Shape]| {
+        ring.len() == 1
+            && model
+                .node(&ring[0])
+                .and_then(|n| n.data().as_edge())
+                .is_some_and(|d| d.degenerate)
+    };
+    // The columns are where the rings' curves start: their trims begin
+    // there, and a vertex standing off by its tolerance would open the
+    // chart walk at the seam by as much. A pole has no curve.
+    let column_point = |model: &Model, ring: &[Shape], start: &Shape| -> OgeomResult<Point> {
+        if degenerate(ring) {
+            point_of(model, start)
+        } else {
+            ring_start_point(model, &ring[0], tol)
+        }
+    };
+    let (pa, pb) = (
+        column_point(model, ring_a, &start_a)?,
+        column_point(model, ring_b, &start_b)?,
+    );
+    let firsts = [ring_a[0].clone(), ring_b[0].clone()];
+    let (Some(origin), Some(axis)) = (surface_axis_origin(surface), surface_iso_axis(surface))
+    else {
+        ogeom_bail!(Construction, "the band's surface has no axis");
+    };
+    let ra = (pa - origin).cross(axis).magnitude();
+    let rb = (pb - origin).cross(axis).magnitude();
     // The face's copy of the surface is turned about its axis so the seam
     // stands at the start of its window: the band then lies in the
     // surface's own period, as a primitive's does.
     let surface = {
-        let Some(at) = analytic_chart_of(surface, point_of(model, &start_a)?) else {
+        // At unequal radii the larger end fixes the column: the same
+        // angular discrepancy there can be a resolvable linear gap.
+        let Some(at) = analytic_chart_of(surface, if rb > ra { pb } else { pa }) else {
             ogeom_bail!(Construction, "the band's surface has no closed-form chart");
-        };
-        let (Some(origin), Some(axis)) = (surface_axis_origin(surface), surface_iso_axis(surface))
-        else {
-            ogeom_bail!(Construction, "the band's surface has no axis");
         };
         let turn = ogeom_math::Transform::rotation(
             ogeom_math::Axis::new(origin, ogeom_math::Direction::new(axis, tol)?),
@@ -190,33 +403,26 @@ pub fn make_band_of_rings(
     };
     let surface = &surface;
     let (Some(chart_a), Some(chart_b)) = (
-        analytic_chart_of(surface, point_of(model, &start_a)?),
-        analytic_chart_of(surface, point_of(model, &start_b)?),
+        analytic_chart_of(surface, pa),
+        analytic_chart_of(surface, pb),
     ) else {
         ogeom_bail!(Construction, "the band's surface has no closed-form chart");
     };
-    // At the window's start, give or take a rounding either side of it.
-    let column = if (chart_a.x - ub_dom).abs() <= 1e-9 * span {
-        ua_dom
-    } else {
-        chart_a.x
-    };
+    let column = ua_dom;
     let degenerate_b = ring_b.len() == 1
         && model
             .node(&ring_b[0])
             .and_then(|n| n.data().as_edge())
             .is_some_and(|d| d.degenerate);
-    // A pole's column is any column; a rim's start must stand on the seam.
-    let apart = (chart_b.x - column).rem_euclid(span);
-    if !degenerate_b && apart.min(span - apart) > 1e-6 * span {
+    // A pole's column is any column.
+    if !degenerate_b && !same_ring_column(chart_b.x - chart_a.x, ra.min(rb), tol) {
         ogeom_bail!(
             Construction,
             "the band rings' start vertices are not on one column"
         );
     }
 
-    // A ring's pcurves, each moved by whole periods to continue the walk
-    // from `from`, and where the walk ends.
+    // Align each pcurve to the preceding end on the unwrapped chart.
     type Walk = (Vec<(Shape, ogeom_geom::PlanarCurve, (f64, f64))>, Point2);
     let walk = |model: &Model, ring: &[Shape], from: Point2| -> OgeomResult<Walk> {
         let mut out = Vec::with_capacity(ring.len());
@@ -256,17 +462,28 @@ pub fn make_band_of_rings(
                 (range.0, range.1)
             };
             let start = pcurve.point_at(t0, tol)?;
-            let turns = ((at.x - start.x) / span).round();
-            let pcurve = pcurve.transformed(
-                &Transform2::translation(Vector2::new(turns * span, 0.0)),
-                tol,
-            )?;
+            let delta = at.x - start.x;
+            // A parallel can absorb the residual phase as well as whole
+            // turns: its lift moves everywhere by at most r times the
+            // residual angle, bounded by confusion. Leaving a gap in u
+            // would integrate a wedge of the band twice or not at all.
+            let shift = match (&geometry, &pcurve) {
+                (Curve::Circle(c), ogeom_geom::PlanarCurve::Line(line))
+                    if line.axis().direction.vector().y == 0.0
+                        && same_ring_column(delta, c.circle().radius(), tol) =>
+                {
+                    delta
+                }
+                _ => (delta / span).round() * span,
+            };
+            let pcurve =
+                pcurve.transformed(&Transform2::translation(Vector2::new(shift, 0.0)), tol)?;
             at = pcurve.point_at(t1, tol)?;
             out.push((occurrence.clone(), pcurve, *range));
         }
         Ok((out, at))
     };
-    let once_round = |from: f64, to: f64| ((to - from).abs() - span).abs() <= 1e-6 * span;
+    let once_round = |from: f64, to: f64| ((to - from).abs() - span).abs() <= TURN_FRACTION * span;
 
     // The band stands in the period from the column up, the surface's own
     // window's way round: a ring winding backward starts a period on.
@@ -280,7 +497,9 @@ pub fn make_band_of_rings(
     if !once_round(column, end_a.x) {
         ogeom_bail!(Construction, "the first band ring does not go once round");
     }
-    let end_column = end_a.x;
+    // The two images of the seam are exactly a period apart, even when
+    // the sum of the imported arc ranges is only a turn within tolerance.
+    let end_column = if end_a.x < column { ua_dom } else { ub_dom };
 
     // The second ring runs back from where the first ended.
     let mut ring_b: Vec<Shape> = ring_b.to_vec();
@@ -301,7 +520,7 @@ pub fn make_band_of_rings(
         if !once_round(end_column, walked.1.x) {
             ogeom_bail!(Construction, "the second band ring does not go once round");
         }
-        if (walked.1.x - column).abs() > 1e-6 * span {
+        if (walked.1.x - column).abs() > TURN_FRACTION * span {
             ring_b = ring_b.iter().rev().map(Shape::reversed).collect();
             walked = walk(model, &ring_b, Point2::new(end_column, chart_b.y))?;
         }
@@ -339,6 +558,29 @@ pub fn make_band_of_rings(
         iso_curve_parameter_at(surface, rows.0),
         iso_curve_parameter_at(surface, rows.1),
     );
+    // The seam ends where the rings' curves start. A start vertex standing
+    // off that point within what it or its ring's first edge states takes
+    // the distance as its own tolerance; past that, the ring's curve does
+    // not reach its vertex.
+    for (vertex, first, at) in [
+        (&from, &firsts[usize::from(downward)], curve_range.0),
+        (&to, &firsts[usize::from(!downward)], curve_range.1),
+    ] {
+        let miss = seam_curve
+            .point_at(at, tol)?
+            .distance(point_of(model, vertex)?);
+        if miss <= tol.confusion() || model.tolerance_of(vertex)?.is_some_and(|t| t.get() >= miss) {
+            continue;
+        }
+        if model.tolerance_of(first)?.is_none_or(|t| t.get() < miss) {
+            ogeom_bail!(
+                Construction,
+                "a band ring's start vertex stands {miss} off where its curve starts, \
+                 past what it and its edge state"
+            );
+        }
+        model.widen(vertex, ogeom_core::Tolerance::new_in(miss, tol)?)?;
+    }
     let seam = make_edge_between(model, seam_curve, curve_range, &from, &to, tol)?.shape;
     let side = |u: f64| -> OgeomResult<ogeom_geom::PlanarCurve> {
         Ok(ogeom_geom::Line2d::over(
