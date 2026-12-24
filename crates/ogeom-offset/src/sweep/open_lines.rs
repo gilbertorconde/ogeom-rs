@@ -1883,7 +1883,7 @@ fn own_piece(
     // Whether the piece runs from `from` to `to` the way its basis does.
     let ahead = (from <= to) != mirrored;
     if let Curve::BSpline(spline) = &basis {
-        let piece = spline_piece(spline, (lo, hi), tol)?;
+        let piece = spline.segment((lo, hi), tol)?;
         return Ok(Some((
             piece.into(),
             if ahead { (lo, hi) } else { (hi, lo) },
@@ -1906,90 +1906,6 @@ fn own_piece(
         ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(framed, circle.radius(), tol)?).into();
     let span = hi - lo;
     Ok(Some((arc, if ahead { (0.0, span) } else { (span, 0.0) })))
-}
-
-/// The piece of a spline over `(lo, hi)`, cut from its end-clamped form so
-/// a piece that reaches an unclamped end still ends at its own end pole. A
-/// periodic spline's range may lie whole periods off its domain or run
-/// past its seam: the piece keeps the range's parameters, the stretches
-/// either side of the seam joined there.
-fn spline_piece(
-    spline: &ogeom_geom::BSplineCurve,
-    (lo, hi): (f64, f64),
-    tol: Tolerances,
-) -> OgeomResult<ogeom_geom::BSplineCurve> {
-    let whole = clamped(spline, tol)?;
-    if !spline.is_periodic() {
-        return whole.segment((lo, hi), tol);
-    }
-    let (a, b) = whole.knots().domain();
-    let (period, eps) = (b - a, tol.parametric());
-    if hi - lo > period + eps {
-        ogeom_bail!(
-            Construction,
-            "a piece of a periodic spline runs past one period"
-        );
-    }
-    let mut shift = ((lo - a) / period).floor() * period;
-    if lo - shift >= b - eps {
-        shift += period;
-    }
-    let (from, to) = (lo - shift, hi - shift);
-    // Across the seam, cut the curve reseamed where the piece starts: a
-    // stretch past the seam too short to cut on its own is kept, not
-    // dropped. A piece from the domain's start already spans the period.
-    let piece = if to <= b || from <= a + eps {
-        whole.segment((from, to.min(b)), tol)?
-    } else {
-        whole.reseamed_at(from, tol)?.segment((from, to), tol)?
-    };
-    if shift == 0.0 {
-        return Ok(piece);
-    }
-    let knots = piece.knots().knots().iter().map(|k| k + shift).collect();
-    ogeom_geom::BSplineCurve::rational(
-        ogeom_math::KnotVector::new(knots, piece.degree())?,
-        piece.control_points().to_vec(),
-    )
-}
-
-/// The same spline over the same domain with both end knots at full
-/// multiplicity: each end raised by insertion, then the knots and poles
-/// past it dropped, whose basis functions vanish across the domain.
-fn clamped(
-    spline: &ogeom_geom::BSplineCurve,
-    tol: Tolerances,
-) -> OgeomResult<ogeom_geom::BSplineCurve> {
-    use ogeom_math::bspline::insert_knot;
-    let p = spline.degree();
-    let (a, b) = spline.knots().domain();
-    let kv = spline.knots();
-    let (kv, control) = insert_knot(
-        kv,
-        spline.control_points(),
-        a,
-        p.saturating_sub(kv.multiplicity_of(a)),
-        tol,
-    )?;
-    let past = kv.knots().partition_point(|&k| k <= a);
-    let mut knots = vec![a; p + 1];
-    knots.extend_from_slice(&kv.knots()[past..]);
-    let control = control[past - p - 1..].to_vec();
-    let kv = ogeom_math::KnotVector::new(knots, p)?;
-    let (kv, control) = insert_knot(
-        &kv,
-        &control,
-        b,
-        p.saturating_sub(kv.multiplicity_of(b)),
-        tol,
-    )?;
-    let before = kv.knots().partition_point(|&k| k < b);
-    let mut knots = kv.knots()[..before].to_vec();
-    knots.extend(std::iter::repeat_n(b, p + 1));
-    ogeom_geom::BSplineCurve::rational(
-        ogeom_math::KnotVector::new(knots, p)?,
-        control[..before].to_vec(),
-    )
 }
 
 /// Points along every edge of `profile` where it stands: a line's ends, and

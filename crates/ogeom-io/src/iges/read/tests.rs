@@ -181,6 +181,66 @@ fn a_ruled_surface_reads_as_the_patch_between_its_curves() {
     assert!(far.distance(Point::new(10.0, 5.0, 2.0)) < 1e-9, "{far:?}");
 }
 
+/// A cubic B-spline curve (126) on `[0, 1]` whose range `(V0, V1)` is
+/// `range`, its control points `y` off the x axis.
+fn overrun_spline(y: f64, range: (f64, f64)) -> Entity {
+    let mut params = vec![
+        Value::Int(3),
+        Value::Int(3),
+        Value::Int(1),
+        Value::Int(0),
+        Value::Int(1),
+        Value::Int(0),
+    ];
+    params.extend(reals(&[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]));
+    params.extend(reals(&[1.0; 4]));
+    for i in 0..4 {
+        let x = 10.0 * f64::from(i) / 3.0;
+        params.extend(reals(&[x, y + if i % 2 == 0 { 0.5 } else { -0.5 }, 0.0]));
+    }
+    params.extend(reals(&[range.0, range.1, 0.0, 0.0, 1.0]));
+    entity(126, 0, params)
+}
+
+/// A spline's range that runs past its knots by what a writer's rounding
+/// leaves is read at the knots' end, counted for the reader's warning, and
+/// a ruled surface over it reads; the end speed is about 10.4, so an
+/// overrun of 1e-6 moves the end by about 1e-5, inside the 1e-4 (a tenth
+/// of a micron in millimetres) the reader allows. An overrun that would
+/// move the end by more is refused by name, not read as the whole curve.
+#[test]
+fn a_spline_range_past_its_knots_by_rounding_reads_and_past_that_is_refused() {
+    for over in [0.0, 5e-10, 2e-9, 1e-8, 1e-7, 1e-6] {
+        let deck = file(vec![
+            (1, overrun_spline(0.0, (0.0, 1.0 + over))),
+            (3, overrun_spline(5.0, (-over, 1.0))),
+            (
+                5,
+                entity(
+                    118,
+                    1,
+                    vec![Value::Int(1), Value::Int(3), Value::Int(0), Value::Int(0)],
+                ),
+            ),
+        ]);
+        let mut reader = reader(&deck);
+        for de in [1, 3] {
+            let (_, range) = reader.curve(de).unwrap();
+            assert_eq!(range, (0.0, 1.0), "over {over:e}");
+        }
+        assert!(reader.surface(5).is_ok(), "over {over:e}");
+        // The surface reads both curves again; each is counted once.
+        let held = if over > 0.0 { 2 } else { 0 };
+        assert_eq!(reader.range_holds.0, held, "over {over:e}");
+        assert!(reader.range_holds.1 <= 1e-4, "over {over:e}");
+    }
+    for range in [(0.0, 1.001), (-0.001, 1.0)] {
+        let deck = file(vec![(1, overrun_spline(0.0, range))]);
+        let err = reader(&deck).curve(1).unwrap_err().to_string();
+        assert!(err.contains("runs past its knots"), "{err}");
+    }
+}
+
 /// An offset surface displaces its base along the file's direction,
 /// and an offset curve along the file's reference crossed with the
 /// tangent, whichever way round this vocabulary spells either.

@@ -671,6 +671,13 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
              their tolerances grew to say so"
         ));
     }
+    if reader.range_holds.0 > 0 {
+        let (count, worst) = reader.range_holds;
+        reader.report.warnings.push(format!(
+            "{count} B-spline curves had ranges past their knots, held to the knots, \
+             moving their ends by up to {worst:.2e}"
+        ));
+    }
     crate::bodies::rechart_beside_poles(
         &mut reader.model,
         solids.iter().map(|(_, s)| s).chain(sheets.iter()),
@@ -763,6 +770,12 @@ struct Reader<'a> {
     /// Vertices a curve end missed by more than the confusion tolerance
     /// and that widened to cover it: how many, and the widest miss.
     vertex_misses: (usize, f64),
+    /// B-spline curves whose file range ran past their knots and was held
+    /// to them: how many, each entity counted once however often it is
+    /// read, and the largest bound on how far that moved an end.
+    range_holds: (usize, f64),
+    /// The entities [`Reader::range_holds`] has counted.
+    range_held: ogeom_core::FastSet<i64>,
     /// Edge images derived ahead of the face walk, by the face (510) that
     /// wants them and the bits of the edge's range, each with the curve
     /// it was derived for: [`Reader::image_of`] takes one whose curve is
@@ -809,6 +822,8 @@ impl<'a> Reader<'a> {
             pole_vertices: Vec::new(),
             trim_poles: Vec::new(),
             vertex_misses: (0, 0.0),
+            range_holds: (0, 0.0),
+            range_held: ogeom_core::FastSet::default(),
             images: FastMap::default(),
             face_de: None,
             colours: FastMap::default(),

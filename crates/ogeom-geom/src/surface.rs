@@ -492,6 +492,14 @@ impl BSplineSurface {
     /// The patch of this surface over `u` by `v`, exactly and keeping its
     /// parameters: the patch at `(u, v)` is this surface at `(u, v)`.
     ///
+    /// Each row of the control grid is cut along `v` as
+    /// [`BSplineCurve::segment`] cuts a curve, then each column of the
+    /// result along `u`. Where the rows (or columns) would not all come out
+    /// on one knot vector, because an end just short of a knot is
+    /// continued over its gap in some and not in others, every one of them
+    /// keeps its narrow span instead, which depends on the knot vector and
+    /// the range alone.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if either range
@@ -499,26 +507,15 @@ impl BSplineSurface {
     pub fn segment(&self, u: (f64, f64), v: (f64, f64), tol: Tolerances) -> OgeomResult<Self> {
         let (nu, nv) = (self.grid.u_count(), self.grid.v_count());
         let points = self.grid.points();
-        // Each row cut along `v`, then each column of the result along `u`.
-        let v_piece = |row: Vec<Weighted<Point>>| -> OgeomResult<BSplineCurve> {
-            BSplineCurve::rational(self.v_knots.clone(), row)?.segment(v, tol)
-        };
-        let mut rows = Vec::with_capacity(nu);
-        let mut v_knots = self.v_knots.clone();
-        for i in 0..nu {
-            let piece = v_piece(points[i * nv..(i + 1) * nv].to_vec())?;
-            v_knots = piece.knots().clone();
-            rows.push(piece.control_points().to_vec());
-        }
+        let rows: Vec<Vec<Weighted<Point>>> = (0..nu)
+            .map(|i| points[i * nv..(i + 1) * nv].to_vec())
+            .collect();
+        let (v_knots, rows) = alike(&self.v_knots, rows, v, tol)?;
         let mv = v_knots.control_point_count();
-        let mut columns = Vec::with_capacity(mv);
-        let mut u_knots = self.u_knots.clone();
-        for j in 0..mv {
-            let column: Vec<Weighted<Point>> = rows.iter().map(|r| r[j]).collect();
-            let piece = BSplineCurve::rational(self.u_knots.clone(), column)?.segment(u, tol)?;
-            u_knots = piece.knots().clone();
-            columns.push(piece.control_points().to_vec());
-        }
+        let columns: Vec<Vec<Weighted<Point>>> = (0..mv)
+            .map(|j| rows.iter().map(|r| r[j]).collect())
+            .collect();
+        let (u_knots, columns) = alike(&self.u_knots, columns, u, tol)?;
         let mu = u_knots.control_point_count();
         let net: Vec<Weighted<Point>> = (0..mu)
             .flat_map(|i| columns.iter().map(move |c| c[i]))
@@ -549,6 +546,55 @@ impl BSplineSurface {
     pub const fn is_rational(&self) -> bool {
         self.rational
     }
+}
+
+/// Each of `curves`, the controls of splines over `knots`, cut to `range`
+/// on one knot vector: as [`BSplineCurve::segment`] cuts each, where that
+/// gives them all the same knots, else each with its narrow end spans
+/// kept.
+///
+/// # Errors
+///
+/// As [`BSplineCurve::segment`];
+/// [`OgeomError::Numeric`](ogeom_core::OgeomError::Numeric) if the pieces
+/// still disagree on their knots.
+fn alike(
+    knots: &KnotVector,
+    curves: Vec<Vec<Weighted<Point>>>,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<(KnotVector, Vec<Vec<Weighted<Point>>>)> {
+    let cut = |continue_gaps: bool| -> OgeomResult<Vec<BSplineCurve>> {
+        curves
+            .iter()
+            .map(|c| {
+                BSplineCurve::rational(knots.clone(), c.clone())?.segment_as(
+                    range,
+                    continue_gaps,
+                    tol,
+                )
+            })
+            .collect()
+    };
+    let same = |pieces: &[BSplineCurve]| pieces.windows(2).all(|w| w[0].knots() == w[1].knots());
+    let mut pieces = cut(true)?;
+    if !same(&pieces) {
+        pieces = cut(false)?;
+    }
+    let Some(first) = pieces.first() else {
+        ogeom_bail!(Construction, "a patch with no control rows");
+    };
+    if !same(&pieces) {
+        ogeom_bail!(Numeric, "the rows of a patch cut to different knots");
+    }
+    let knots = first.knots().clone();
+    Ok((
+        knots,
+        pieces
+            .into_iter()
+            .map(|p| p.control_points().to_vec())
+            .collect(),
+    ))
 }
 
 impl RevolutionSurface {

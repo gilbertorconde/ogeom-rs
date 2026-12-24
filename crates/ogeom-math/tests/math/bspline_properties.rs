@@ -355,3 +355,48 @@ proptest! {
         }
     }
 }
+
+/// A clamped end moved along its end span's own polynomial: past the end
+/// the curve is that cubic's Taylor polynomial at the end, exact for a
+/// cubic, and every other span is the curve as it was. Moved inward it is
+/// the curve itself, cut there.
+#[test]
+fn moving_a_clamped_end_continues_its_end_span_and_leaves_the_rest() {
+    use ogeom_math::bspline::extend_end_span;
+    let knots = KnotVector::new(vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 4.0, 4.0, 4.0, 4.0], 3).unwrap();
+    let control = vec![
+        Point::new(0.0, 0.0, 0.0),
+        Point::new(1.0, 3.0, -1.0),
+        Point::new(3.0, -2.0, 0.5),
+        Point::new(5.0, 4.0, 2.0),
+        Point::new(7.0, 1.0, -0.5),
+        Point::new(9.0, 0.0, 1.0),
+    ];
+    let jet = |at: f64| derivatives(&knots, &control, at, 3, T).unwrap();
+    let taylor = |at: f64, t: f64| {
+        let d = jet(at);
+        let s = t - at;
+        let v = |i: usize| d[i].to_vector();
+        d[0] + (v(1) * s + v(2) * (s * s / 2.0) + v(3) * (s * s * s / 6.0))
+    };
+    let near = |a: Point, b: Point| a.distance(b) < 1e-12;
+    for (at_end, to) in [(false, -0.3), (false, 0.4), (true, 4.7), (true, 3.2)] {
+        let (k, c) = extend_end_span(&knots, &control, at_end, to).unwrap();
+        let (lo, hi) = k.domain();
+        assert_eq!(if at_end { hi } else { lo }, to);
+        for i in 0..=40 {
+            let t = lo + (hi - lo) * f64::from(i) / 40.0;
+            let got = evaluate(&k, &c, t, T).unwrap();
+            let want = if !at_end && t < 1.0 {
+                taylor(0.0, t)
+            } else if at_end && t > 2.5 {
+                taylor(4.0, t)
+            } else {
+                evaluate(&knots, &control, t, T).unwrap()
+            };
+            assert!(near(got, want), "{at_end} {to} at {t}: {got:?} {want:?}");
+        }
+    }
+    assert!(extend_end_span(&knots, &control, false, 1.0).is_err());
+    assert!(extend_end_span(&knots, &control, true, 2.5).is_err());
+}

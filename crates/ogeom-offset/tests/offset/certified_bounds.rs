@@ -310,9 +310,10 @@ fn an_unclamped_spline_spine_bounds_its_own_bezier_pieces() {
 
 /// The least and greatest cosine over `[lo, hi]`.
 /// A degree-3 ring over uneven knots, its wrapped knots moved `tear`
-/// off the period and all of them `shift` along, swept across its seam:
-/// refused by name, or certified no closer than a bound from below.
-fn torn_ring(tear: f64, shift: f64) -> OgeomResult<(f64, f64)> {
+/// off the period, its trailing poles `pole` off the ring and all its knots
+/// `shift` along, swept across its seam to `tolerance`: refused by name,
+/// or certified no closer than a bound from below.
+fn torn_ring(tear: f64, pole: f64, shift: f64, tolerance: f64) -> OgeomResult<(f64, f64)> {
     let ring = [
         Point::new(0.0, 0.0, 0.0),
         Point::new(3.0, -0.5, 0.0),
@@ -327,7 +328,10 @@ fn torn_ring(tear: f64, shift: f64) -> OgeomResult<(f64, f64)> {
     knots.extend([inner[1] + 6.0, inner[2] + 6.0, inner[3] + 6.0]);
     let knots = knots.iter().map(|k| k + shift).collect();
     let control = (0..ring.len() + 3)
-        .map(|i| ogeom_math::Weighted::new(ring[i % ring.len()], 1.0, T).unwrap())
+        .map(|i| {
+            let off = if i >= ring.len() { pole } else { 0.0 };
+            ogeom_math::Weighted::new(ring[i % ring.len()] + Vector::Y * off, 1.0, T).unwrap()
+        })
         .collect();
     let spline = BSplineCurve::periodic_from_parts(KnotVector::new(knots, 3)?, control, T)?;
     // The walk's polynomial pieces, the seam at 6 between the middle two.
@@ -356,7 +360,7 @@ fn torn_ring(tear: f64, shift: f64) -> OgeomResult<(f64, f64)> {
         &spine,
         &PipeLaw::Binormal(Direction::Z),
         0.0,
-        1e-5,
+        tolerance,
     )?;
     // The spine turns back on itself, so a rail is told by its far end
     // standing off, not ahead.
@@ -393,24 +397,55 @@ fn torn_ring(tear: f64, shift: f64) -> OgeomResult<(f64, f64)> {
     Ok((pipe.error, truth))
 }
 
+/// A ring torn at its seam past the confusion is refused where it is
+/// built, and one torn within it is refused by name where the jump alone
+/// reaches the tolerance: the issue's knots shifted by 1e7, poles torn by
+/// 9e-8, a tolerance of 1e-8.
 #[test]
-fn a_periodic_spine_whose_knots_tear_at_its_seam_is_refused_by_name() {
-    for (tear, shift) in [
-        (0.0, 0.0),
-        (1e-2, 0.0),
-        (1e-3, 0.0),
-        (0.0, 1e6 + 1.0 / 3.0),
-        (5e-10, 0.0),
+fn a_periodic_spine_that_tears_at_its_seam_is_refused_by_name() {
+    for (tear, pole, shift, tolerance) in [
+        (1e-2, 0.0, 0.0, 1e-5),
+        (1e-3, 0.0, 0.0, 1e-5),
+        (0.0, 9e-8, 1e7, 1e-8),
     ] {
-        match torn_ring(tear, shift) {
-            Ok((claimed, truth)) => assert!(
-                tear == 0.0 && claimed >= truth && claimed <= 1e-5,
-                "tear {tear}: claimed {claimed} for a rail {truth} off"
-            ),
-            Err(err) if tear == 0.0 => panic!("shift {shift}: {err}"),
+        let case = format!("tear {tear}, pole {pole}, shift {shift}, tolerance {tolerance}");
+        match torn_ring(tear, pole, shift, tolerance) {
+            Ok((claimed, truth)) => panic!("{case}: claimed {claimed} for a rail {truth} off"),
             Err(err) => says(&err, "tears at its seam"),
         }
     }
+}
+
+/// A ring smooth at its seam, or torn there within the confusion, is
+/// certified no closer than its rail stands, the seam's jump counted in,
+/// with its knots near zero or far from it.
+#[test]
+#[ignore = "heavy"]
+fn a_periodic_spine_torn_within_the_confusion_counts_its_tear() {
+    for (tear, pole, shift) in [
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 1e6 + 1.0 / 3.0),
+        (0.0, 0.0, 1e7),
+        (5e-10, 0.0, 0.0),
+        (0.0, 9e-8, 1e7),
+    ] {
+        let case = format!("tear {tear}, pole {pole}, shift {shift}");
+        let (claimed, truth) = torn_ring(tear, pole, shift, 1e-5).unwrap();
+        assert!(
+            claimed >= truth && claimed <= 1e-5,
+            "{case}: claimed {claimed} for a rail {truth} off"
+        );
+    }
+}
+
+/// The smooth ring alone, in the default tier.
+#[test]
+fn a_periodic_spine_smooth_at_its_seam_is_certified_across_it() {
+    let (claimed, truth) = torn_ring(0.0, 0.0, 0.0, 1e-5).unwrap();
+    assert!(
+        claimed >= truth && claimed <= 1e-5,
+        "claimed {claimed} for a rail {truth} off"
+    );
 }
 
 fn cos_range(lo: f64, hi: f64) -> (f64, f64) {

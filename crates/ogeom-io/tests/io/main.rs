@@ -6,6 +6,7 @@ mod brep_construction;
 mod dxf;
 mod hostile_input;
 mod iges_construction;
+mod native_periodic;
 mod occurrence_colour;
 mod sheet_export;
 mod step_annotation_units;
