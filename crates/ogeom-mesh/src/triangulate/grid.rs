@@ -141,8 +141,11 @@ pub(super) fn add_interior_points(
         .collect()
     };
     // The columns along one row: the u resolution measured at that row.
+    // Every row of an extrusion is its curve moved, so the curve's hull
+    // holds each span between columns within the chord on every row:
+    // the midpoint reading alone can step over a kink or a narrow lobe.
     let columns_at = |v: f64| {
-        refine_line(
+        let (mut columns, samples) = refine_line(
             surface,
             (low.x, high.x),
             |u| (u, v),
@@ -150,7 +153,28 @@ pub(super) fn add_interior_points(
             deflection,
             &met,
             tol,
-        )
+        );
+        let SurfaceGeometry::Extrusion(extrusion) = surface else {
+            return (columns, samples);
+        };
+        let before = columns.len();
+        if !crate::span_hull::hold_curve_spans(
+            extrusion.curve(),
+            &mut columns,
+            deflection.chord,
+            direction_steps(deflection),
+            tol,
+        ) {
+            met.set(false);
+        }
+        if columns.len() == before {
+            return (columns, samples);
+        }
+        let samples = columns
+            .iter()
+            .map(|&u| GridSample::at(surface, (u, v), tol))
+            .collect();
+        (columns, samples)
     };
     // A cone's circumference runs from nothing at its apex to its widest
     // at the other end, and Delaunay in a chart scaled by the mean bridges

@@ -40,7 +40,7 @@ type Key = (u32, Option<ogeom_topo::Location>, [u64; 4], [usize; 2]);
 
 /// What [`edge_polyline`] gives an edge: its parameters and whether they
 /// keep to the deflection, or nothing for an edge with no 3D curve.
-type Samples = Option<(Vec<f64>, bool)>;
+type Samples = Option<(Vec<f64>, crate::discretize::Stops)>;
 
 std::thread_local! {
     static SCOPED: core::cell::RefCell<Option<std::sync::Arc<Held>>> =
@@ -92,7 +92,7 @@ pub(super) fn edge_samples(
 ) -> OgeomResult<Samples> {
     let draw = || -> OgeomResult<Samples> {
         Ok(edge_polyline(model, edge, data, deflection, tol)?
-            .map(|line| (line.parameters, line.deflection_met)))
+            .map(|(line, stops)| (line.parameters, stops)))
     };
     let held = SCOPED.with(|scoped| {
         scoped

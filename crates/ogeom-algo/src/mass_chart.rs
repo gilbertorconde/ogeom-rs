@@ -847,11 +847,16 @@ pub(crate) fn material_sides(
     tol: Tolerances,
 ) -> Option<Vec<(Shape, Point2, Vector2)>> {
     let walked = walked(model, face, false, tol).ok()??;
+    let lines = knot_lines(&walked.placed);
     let mut out = Vec::new();
     for (segments, region) in &walked.loops {
         for segment in segments {
+            let mut breaks = knot_breaks(segment, &lines, tol).ok()?;
+            breaks.sort_by(f64::total_cmp);
+            breaks.dedup();
             for k in 1..=4 {
                 let t = segment.t0 + (segment.t1 - segment.t0) * f64::from(k) / 5.0;
+                let t = off_breaks(t, &breaks, (segment.t1 - segment.t0).abs());
                 let (at, d) = segment.at(t, tol).ok()?;
                 let heading = if segment.t1 < segment.t0 { -d } else { d };
                 out.push((segment.edge.clone(), at, heading.perpendicular() * *region));
@@ -859,6 +864,81 @@ pub(crate) fn material_sides(
         }
     }
     Some(out)
+}
+
+/// Where a boundary piece changes piece: its own ends, its pcurve's knots
+/// and where it crosses the surface's knot lines `knot_lines`, unsorted.
+fn knot_breaks(
+    segment: &Segment,
+    knot_lines: &(Vec<f64>, Vec<f64>),
+    tol: Tolerances,
+) -> OgeomResult<Vec<f64>> {
+    let (t0, t1) = (segment.t0, segment.t1);
+    let mut breaks = vec![t0, t1];
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    let knots = match &segment.curve {
+        PlanarCurve::BSpline(spline) => spline
+            .knots()
+            .distinct()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect(),
+        _ => Vec::new(),
+    };
+    breaks.extend(knots.into_iter().filter(|k| *k > lo && *k < hi));
+    // Where the piece crosses the surface's own knot lines, found on a
+    // sampling and settled by bisection.
+    let (u_knots, v_knots) = knot_lines;
+    if !u_knots.is_empty() || !v_knots.is_empty() {
+        const N: usize = 32;
+        let mut prev: Option<(f64, Point2)> = None;
+        for k in 0..=N {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t0 + (t1 - t0) * k as f64 / N as f64;
+            let (p, _) = segment.at(t, tol)?;
+            if let Some((tp, pp)) = prev {
+                for (lines, read) in [(&u_knots, 0usize), (&v_knots, 1usize)] {
+                    let coord = |q: Point2| if read == 0 { q.x } else { q.y };
+                    for line in lines.iter() {
+                        let (a, b) = (coord(pp) - line, coord(p) - line);
+                        if a * b >= 0.0 {
+                            continue;
+                        }
+                        let (mut lo_t, mut hi_t, mut f_lo) = (tp, t, a);
+                        for _ in 0..60 {
+                            let mid = 0.5 * (lo_t + hi_t);
+                            let f = coord(segment.at(mid, tol)?.0) - line;
+                            if f.signum() == f_lo.signum() {
+                                (lo_t, f_lo) = (mid, f);
+                            } else {
+                                hi_t = mid;
+                            }
+                        }
+                        breaks.push(0.5 * (lo_t + hi_t));
+                    }
+                }
+            }
+            prev = Some((t, p));
+        }
+    }
+    Ok(breaks)
+}
+
+/// `t`, or where it stands on or next to one of the sorted `breaks` of a
+/// piece `length` long, the middle of the span between breaks that holds
+/// it: at a kink the curve and its surface have two headings, and the
+/// side a station reads would be an accident of rounding.
+fn off_breaks(t: f64, breaks: &[f64], length: f64) -> f64 {
+    let near = length * 1e-3;
+    let at = breaks.partition_point(|&b| b <= t);
+    let (Some(&below), Some(&above)) = (breaks.get(at.wrapping_sub(1)), breaks.get(at)) else {
+        return t;
+    };
+    if t - below < near || above - t < near {
+        f64::midpoint(below, above)
+    } else {
+        t
+    }
 }
 
 /// A face's loops in its chart, or `None` where they cannot be had: an
@@ -2284,53 +2364,7 @@ impl ChartFace {
     /// every quarter turn it makes in an angular chart.
     fn outer_breaks(&self, segment: &Segment, tol: Tolerances) -> OgeomResult<Vec<f64>> {
         let (t0, t1) = (segment.t0, segment.t1);
-        let mut breaks = vec![t0, t1];
-        let (lo, hi) = (t0.min(t1), t0.max(t1));
-        let knots = match &segment.curve {
-            PlanarCurve::BSpline(spline) => spline
-                .knots()
-                .distinct()
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect(),
-            _ => Vec::new(),
-        };
-        breaks.extend(knots.into_iter().filter(|k| *k > lo && *k < hi));
-        // Where the piece crosses the surface's own knot lines, found on a
-        // sampling and settled by bisection.
-        let (u_knots, v_knots) = &self.knot_lines;
-        if !u_knots.is_empty() || !v_knots.is_empty() {
-            const N: usize = 32;
-            let mut prev: Option<(f64, Point2)> = None;
-            for k in 0..=N {
-                #[allow(clippy::cast_precision_loss)]
-                let t = t0 + (t1 - t0) * k as f64 / N as f64;
-                let (p, _) = segment.at(t, tol)?;
-                if let Some((tp, pp)) = prev {
-                    for (lines, read) in [(&u_knots, 0usize), (&v_knots, 1usize)] {
-                        let coord = |q: Point2| if read == 0 { q.x } else { q.y };
-                        for line in lines.iter() {
-                            let (a, b) = (coord(pp) - line, coord(p) - line);
-                            if a * b >= 0.0 {
-                                continue;
-                            }
-                            let (mut lo_t, mut hi_t, mut f_lo) = (tp, t, a);
-                            for _ in 0..60 {
-                                let mid = 0.5 * (lo_t + hi_t);
-                                let f = coord(segment.at(mid, tol)?.0) - line;
-                                if f.signum() == f_lo.signum() {
-                                    (lo_t, f_lo) = (mid, f);
-                                } else {
-                                    hi_t = mid;
-                                }
-                            }
-                            breaks.push(0.5 * (lo_t + hi_t));
-                        }
-                    }
-                }
-                prev = Some((t, p));
-            }
-        }
+        let mut breaks = knot_breaks(segment, &self.knot_lines, tol)?;
         // How far the piece reaches across the chart, in quarter turns of
         // whichever parameters are angles.
         let mut pieces = match segment.curve {

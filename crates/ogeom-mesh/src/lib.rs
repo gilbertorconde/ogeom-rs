@@ -33,6 +33,8 @@ mod quantum;
 pub mod section;
 pub mod shadow;
 pub mod simplify;
+mod span_hull;
+pub use span_hull::{curve_hull, hold_chart_spans, hold_curve_spans};
 mod sphere_trim;
 mod tails;
 pub mod thicken;
@@ -74,6 +76,11 @@ pub use triangulate::{
     inside_boundary_with, open_chart_ring, polyline_of_edge, triangulate, triangulate_face,
     triangulate_face_agreed, triangulate_face_kept, triangulate_face_with, triangulate_with_chords,
     triangulate_with_face_meshes, triangulate_with_faces,
+};
+#[doc(hidden)]
+pub use triangulate::{
+    RingShortfall, chart_periods, face_boundary_in_chart_held, open_chart_ring_held,
+    shortfall_reason,
 };
 #[doc(hidden)]
 pub use weld::weld_points;

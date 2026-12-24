@@ -40,7 +40,7 @@ use spade::{
     ConstrainedDelaunayTriangulation, Point2 as SpadePoint, Triangulation as _, mitigate_underflow,
 };
 
-use crate::discretize::{Deflection, discretize};
+use crate::discretize::Deflection;
 use crate::sphere_trim::SphereTrim;
 
 mod boundary;
@@ -80,9 +80,10 @@ use region::{
     ChartScale, PlanarMesh, Upto, chart_extent, lands_on_the_mesh, region_mesh,
     region_mesh_admitted,
 };
+pub use rings::RingShortfall;
 use rings::{
-    Trimming, WalkedRing, chart_reach, collapse_close_points, is_slit, merge_near_duplicates,
-    remove_spikes, sliver_fan, trimming_rings,
+    Shortfalls, Trimming, WalkedRing, chart_reach, collapse_close_points, is_slit,
+    merge_near_duplicates, remove_spikes, sliver_fan, trimming_rings,
 };
 pub use samples::EdgeSamples;
 
@@ -893,6 +894,38 @@ pub fn face_boundary(
     drawn_boundary(model, face, deflection, false, tol)
 }
 
+/// The period each chart direction of `surface` comes back on itself by:
+/// the domain's span where the surface repeats or closes on itself that
+/// way, as evaluation wraps a parameter past the domain.
+///
+/// The rings [`face_boundary`] draws may stand a period over wherever this
+/// is `Some`: the walk keeps a ring continuous across the join. A reader
+/// placing a chart point against them carries it by the same periods.
+/// Closure on a spline is a walk down its control net, so a reader asking
+/// about many points reads this once.
+#[doc(hidden)]
+#[must_use]
+pub fn chart_periods(surface: &SurfaceGeometry, tol: Tolerances) -> (Option<f64>, Option<f64>) {
+    let ((ua, ub), (va, vb)) = surface.domain();
+    let wraps = |periodic: bool, closed: &dyn Fn() -> bool, lo: f64, hi: f64| {
+        (hi > lo && (periodic || closed())).then_some(hi - lo)
+    };
+    (
+        wraps(
+            surface.is_periodic_u(),
+            &|| surface.is_closed_u(tol),
+            ua,
+            ub,
+        ),
+        wraps(
+            surface.is_periodic_v(),
+            &|| surface.is_closed_v(tol),
+            va,
+            vb,
+        ),
+    )
+}
+
 /// [`face_boundary`], each ring keeping within the chord of its edges in
 /// the chart too, read in space through the surface's tangent scales: a
 /// point on an edge then lies within the chord of its ring however much
@@ -918,8 +951,13 @@ pub fn face_boundary_in_chart(
 
 /// [`face_boundary_in_chart`] where every edge's polyline honours the
 /// deflection, and `None` where a segment ceiling or length floor stopped
-/// refinement: rings that keep within the chord are what a point can be placed
-/// against at that chord.
+/// refinement, or a span of an edge's pcurve has no bound to hold it:
+/// rings that keep within the chord are what a point can be placed
+/// against at that chord. Each chart chord is held by its pcurve's hull,
+/// its distances read through the largest tangent lengths the surface has
+/// over the hull's box, so a lobe the pcurve makes between two samples is
+/// drawn. A span with no such bound is drawn as a reading at its points
+/// finds it, and the rings are then reported `None`.
 ///
 /// # Errors
 ///
@@ -930,8 +968,27 @@ pub fn face_boundary_in_chart_met(
     deflection: Deflection,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Vec<Point2>>>> {
+    Ok(face_boundary_in_chart_held(model, face, deflection, tol)?.ok())
+}
+
+/// [`face_boundary_in_chart_met`], naming what stopped the rings short of
+/// the deflection where they are not met.
+///
+/// # Errors
+///
+/// As [`face_boundary`].
+#[doc(hidden)]
+pub fn face_boundary_in_chart_held(
+    model: &Model,
+    face: &Shape,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Result<Vec<Vec<Point2>>, RingShortfall>> {
     let drawn = drawn_trimming(model, face, deflection, true, tol)?;
-    Ok(drawn.met.then_some(drawn.rings))
+    Ok(match (drawn.met, drawn.shortfall) {
+        (true, _) => Ok(drawn.rings),
+        (false, shortfall) => Err(shortfall.unwrap_or(RingShortfall::Ceiling)),
+    })
 }
 
 /// [`face_boundary`], or with `in_chart` [`face_boundary_in_chart`].
@@ -1014,9 +1071,12 @@ pub(crate) type Unstepped = ogeom_core::FastSet<u32>;
 ///
 /// # Errors
 ///
-/// As [`face_boundary`], and
+/// As [`face_boundary`],
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
-/// the face's surface repeats or closes in either chart direction.
+/// the face's surface repeats or closes in either chart direction, and
+/// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where the ring
+/// does not keep within the chord of its edges in the chart, as
+/// [`face_boundary_in_chart_met`] would report.
 pub fn open_chart_ring(
     model: &Model,
     face: &Shape,
@@ -1025,6 +1085,45 @@ pub fn open_chart_ring(
     deflection: Deflection,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Point2>>> {
+    match open_chart_ring_held(model, face, wire, largest, deflection, tol)? {
+        Ok(ring) => Ok(ring),
+        Err(shortfall) => ogeom_bail!(
+            NotDone,
+            "a trim's ring could not be held within the chord: {}",
+            shortfall_reason(shortfall)
+        ),
+    }
+}
+
+/// What a [`RingShortfall`] says stopped a ring, for a refusal.
+#[doc(hidden)]
+#[must_use]
+pub fn shortfall_reason(shortfall: RingShortfall) -> &'static str {
+    match shortfall {
+        RingShortfall::Ceiling => "the segment ceiling stopped its refinement",
+        RingShortfall::Floor => "the length floor stopped a split",
+        RingShortfall::Unbounded => {
+            "a span of an edge's pcurve has no hull, or its surface no bound on its \
+             tangent lengths there, to hold it"
+        }
+    }
+}
+
+/// [`open_chart_ring`], naming what stopped the ring short of the
+/// deflection instead of refusing.
+///
+/// # Errors
+///
+/// As [`open_chart_ring`], but for the ring's shortfall.
+#[doc(hidden)]
+pub fn open_chart_ring_held(
+    model: &Model,
+    face: &Shape,
+    wire: &Shape,
+    largest: bool,
+    deflection: Deflection,
+    tol: Tolerances,
+) -> OgeomResult<Result<Option<Vec<Point2>>, RingShortfall>> {
     use ogeom_geom::Surface as _;
     deflection.validate()?;
     let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
@@ -1044,7 +1143,7 @@ pub fn open_chart_ring(
         );
     }
     let placement = face.transform(model.datums())?;
-    let (mut ring, mut anchors, ..) = boundary_ring(
+    let (mut ring, mut anchors, met, ..) = boundary_ring(
         model,
         wire,
         data.surface,
@@ -1055,17 +1154,20 @@ pub fn open_chart_ring(
         true,
         tol,
     )?;
+    if let Some(shortfall) = met.named() {
+        return Ok(Err(shortfall));
+    }
     if ring.len() < 3 {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     collapse_close_points(&mut ring, &mut anchors, tol.confusion());
     let reach = chart_reach(&ring);
     merge_near_duplicates(&mut ring, &mut anchors, reach, tol.confusion());
     remove_spikes(&mut ring, &mut anchors, reach, tol.confusion());
     if ring.len() < 3 || anchors.len() < 3 || (!largest && is_slit(model, wire, &anchors, tol)?) {
-        return Ok(None);
+        return Ok(Ok(None));
     }
-    Ok(Some(ring))
+    Ok(Ok(Some(ring)))
 }
 
 /// Whether a point in parameter space lies inside the region `rings` bound.
@@ -1118,7 +1220,7 @@ pub fn triangle_normal(a: Point, b: Point, c: Point, tol: Tolerances) -> Option<
 ///
 /// # Errors
 ///
-/// As [`discretize`].
+/// As [`discretize`](crate::discretize()).
 pub fn polyline_of_edge(
     model: &Model,
     edge: &Shape,
@@ -1135,7 +1237,7 @@ pub fn polyline_of_edge(
     let NodeData::Edge(data) = node.data() else {
         ogeom_bail!(Construction, "edge node holds no edge data");
     };
-    let Some(line) = edge_polyline(model, edge, data, deflection, tol)? else {
+    let Some((line, _)) = edge_polyline(model, edge, data, deflection, tol)? else {
         return Ok(Vec::new());
     };
     let placement = edge.transform(model.datums())?;

@@ -387,7 +387,8 @@ fn edge_line(
     let NodeData::Edge(data) = node.data() else {
         ogeom_bail!(Construction, "edge node holds no edge data");
     };
-    let line = crate::triangulate::edge_polyline(model, edge, data, deflection, tol)?;
+    let line = crate::triangulate::edge_polyline(model, edge, data, deflection, tol)?
+        .map(|(line, _)| line);
     if let Some(line) = &line
         && deflection.max_edge.is_some()
     {

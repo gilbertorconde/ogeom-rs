@@ -335,3 +335,93 @@ fn a_second_tight_bounds_of_a_drilled_plate_costs_a_tenth_of_the_first() {
     );
     holds_its_faces(&model, &plate);
 }
+
+/// The six sides of `curve` over `range`: the best of a dense reading,
+/// then a golden-section search about it, as `[x, -x, y, -y, z, -z]`.
+fn read_sides(curve: &ogeom::geom::Curve, range: (f64, f64)) -> [f64; 6] {
+    use ogeom::geom::Curve3d as _;
+    let at = |t: f64| curve.point_at(t, T).unwrap();
+    let score = |p: Point, k: usize| [p.x, -p.x, p.y, -p.y, p.z, -p.z][k];
+    let n = 100_000_u32;
+    let step = (range.1 - range.0) / f64::from(n);
+    core::array::from_fn(|k| {
+        let (mut best, mut at_best) = (f64::NEG_INFINITY, range.0);
+        for i in 0..=n {
+            let t = step.mul_add(f64::from(i), range.0);
+            let s = score(at(t), k);
+            if s > best {
+                (best, at_best) = (s, t);
+            }
+        }
+        let (mut a, mut b) = ((at_best - step).max(range.0), (at_best + step).min(range.1));
+        for _ in 0..100 {
+            let (m1, m2) = ((b - a).mul_add(0.381_966, a), (b - a).mul_add(0.618_034, a));
+            if score(at(m1), k) > score(at(m2), k) {
+                b = m2;
+            } else {
+                a = m1;
+            }
+        }
+        best.max(score(at(f64::midpoint(a, b)), k))
+    })
+}
+
+/// An edge's box against its curve: no side short of the curve by more
+/// than the confusion distance, nor past it by more than `over`.
+fn holds_its_curve(curve: ogeom::geom::Curve, range: (f64, f64), want: [f64; 6], over: f64) {
+    let mut model = Model::new();
+    let edge = ogeom::algo::make_edge(&mut model, curve, range, T)
+        .unwrap()
+        .shape;
+    let b = tight_bounds(&model, &edge, T).unwrap();
+    let (lo, hi) = (b.low().unwrap(), b.high().unwrap());
+    let got = [hi.x, -lo.x, hi.y, -lo.y, hi.z, -lo.z];
+    for k in 0..6 {
+        assert!(
+            got[k] >= want[k] - T.confusion() && got[k] <= want[k] + over,
+            "side {k}: {} against {}",
+            got[k],
+            want[k]
+        );
+    }
+}
+
+/// A helix of radius 10 and pitch 1, ten turns from the x axis, reaches
+/// 10 either way along x and y, and 0 and 10 along z.
+#[test]
+fn a_helix_edge_is_as_big_as_it_is() {
+    let helix: ogeom::geom::Curve = ogeom::geom::HelixCurve::new(Frame::WORLD, 10.0, 1.0, 10.0)
+        .unwrap()
+        .into();
+    let range = ogeom::geom::Curve3d::domain(&helix);
+    holds_its_curve(
+        helix,
+        range,
+        [10.0, 10.0, 10.0, 10.0, 10.0, 0.0],
+        T.confusion(),
+    );
+}
+
+/// A cubic spline over 2000 spans waving along y and z: every side within
+/// a micron of where a dense reading finds the curve, and none short.
+#[test]
+fn a_spline_edge_of_many_spans_is_as_big_as_it_is() {
+    let n = 2000_u32;
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..n).map(|i| f64::from(i) / f64::from(n)));
+    knots.extend([1.0; 4]);
+    let spline: ogeom::geom::Curve = ogeom::geom::BSplineCurve::new(
+        ogeom::math::KnotVector::new(knots, 3).unwrap(),
+        (0..n + 3)
+            .map(|i| {
+                let i = f64::from(i);
+                Point::new(i * 0.1, (i * 0.37).sin(), (i * 0.11).cos())
+            })
+            .collect(),
+        T,
+    )
+    .unwrap()
+    .into();
+    let want = read_sides(&spline, (0.0, 1.0));
+    holds_its_curve(spline, (0.0, 1.0), want, 1e-6);
+}

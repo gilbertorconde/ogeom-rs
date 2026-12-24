@@ -484,6 +484,7 @@ fn drawn_reporting(
         anchors,
         met,
         walked,
+        ..
     } = match prepared {
         Some(trim) => trim,
         None => trimming_rings(
