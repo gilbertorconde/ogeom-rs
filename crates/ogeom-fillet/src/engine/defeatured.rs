@@ -8,11 +8,11 @@
 //! they close: a corner of mixed convexity, strips meeting at an angle on
 //! a curved solid, a strip along one closed edge, one along a cone.
 
-use ogeom_algo::Built;
-use ogeom_core::{FastMap, OgeomResult, Tolerances};
+use ogeom_algo::{Built, History};
+use ogeom_core::{FastMap, OgeomError, OgeomResult, Tolerances};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::Point;
-use ogeom_topo::{Model, Shape, ShapeType, ancestors_of, explore_unique};
+use ogeom_topo::{Filter, Model, Shape, ShapeType, ancestors_of, explore, explore_unique};
 
 use super::fallback::{Sense, Tool};
 use super::{Id, id};
@@ -25,20 +25,29 @@ pub(crate) type Rounder =
 /// The feature of `solid` holding `far`: those faces, and every face that
 /// meets one along its outer ring, but those in `near` (the faces the
 /// rounds end at) and those it stands in through a hole of theirs (the
-/// faces it is cut into or stands on). `None` where it holds every face.
+/// faces it is cut into or stands on). Which wires of a face are holes is
+/// read from its chart ([`ogeom_algo::hole_wires`]), and an edge is one
+/// occurrence, its node where it is placed. `None` where it holds every
+/// face, or a face's holes cannot be read.
 fn feature(
     model: &Model,
     solid: &Shape,
     far: &[Shape],
     near: &[Shape],
+    tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Shape>>> {
     let faces = explore_unique(model, solid, ShapeType::Face)?;
+    let key = |e: &Shape| (id(e), e.location().clone());
     // Each edge's faces, with whether it stands in a hole of that face.
-    let mut uses: FastMap<Id, Vec<(usize, bool)>> = FastMap::default();
+    let mut uses: FastMap<(Id, ogeom_topo::Location), Vec<(usize, bool)>> = FastMap::default();
     for (fi, f) in faces.iter().enumerate() {
-        for (k, wire) in model.children_of(f)?.iter().enumerate() {
-            for e in model.children_of(wire)? {
-                uses.entry(id(&e)).or_default().push((fi, k > 0));
+        let Some(holes) = ogeom_algo::hole_wires(model, f, tol)? else {
+            return Ok(None);
+        };
+        for wire in model.children_of(f)? {
+            let hole = holes.iter().any(|h| h.is_same(&wire));
+            for e in model.children_of(&wire)? {
+                uses.entry(key(&e)).or_default().push((fi, hole));
             }
         }
     }
@@ -50,7 +59,7 @@ fn feature(
         let f = taken[k];
         for wire in model.children_of(&faces[f])? {
             for e in model.children_of(&wire)? {
-                for (g, hole) in uses.get(&id(&e)).into_iter().flatten() {
+                for (g, hole) in uses.get(&key(&e)).into_iter().flatten() {
                     if *g != f && !hole && !near.contains(g) && !taken.contains(g) {
                         taken.push(*g);
                     }
@@ -111,7 +120,7 @@ pub(crate) fn tools_across(
     round: Rounder,
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Tool>>> {
-    let Some(taken) = feature(model, solid, far, near)? else {
+    let Some(taken) = feature(model, solid, far, near, tol)? else {
         return Ok(None);
     };
     let Ok(copy) = ogeom_bool::remove_faces(model, solid, &taken, tol) else {
@@ -259,4 +268,779 @@ fn runs_through(model: &Model, edge: &Shape, p: Point, tol: Tolerances) -> Ogeom
     Ok(within(near.parameter)
         || (curve.is_periodic()
             && (within(near.parameter + period) || within(near.parameter - period))))
+}
+
+/// The shapes of a request standing on the copy [`features_aside`] builds
+/// on: each edge, each face beside one and each vertex at an end of one,
+/// with its image there.
+pub(crate) struct Images(Vec<(Shape, Shape)>);
+
+impl Images {
+    /// The image of `shape`; `None` where it is not one of the request's.
+    pub(crate) fn of(&self, shape: &Shape) -> Option<Shape> {
+        self.0
+            .iter()
+            .find(|(s, _)| s.is_same(shape))
+            .map(|(_, image)| image.clone())
+    }
+}
+
+/// What [`features_aside`] builds on the copy: the request on its images.
+/// `None` where it does not build there.
+pub(crate) type OnCopy<'a> =
+    &'a mut dyn FnMut(&mut Model, &Shape, &Images) -> OgeomResult<Option<Built>>;
+
+thread_local! {
+    /// The requests whose own [`features_aside`] follows the build running
+    /// now, as `(solid, edges)`: the engine's reading of the same request
+    /// inside that build gives way to it, so the features are set aside once.
+    static FOLLOWS: std::cell::RefCell<Vec<(Shape, Vec<Shape>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `build` run with [`features_aside`] of `edges` on `solid` deferred: the
+/// caller sets the features aside itself after, where `build` refuses.
+pub(crate) fn aside_after<T>(solid: &Shape, edges: &[Shape], build: impl FnOnce() -> T) -> T {
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            FOLLOWS.with(|f| f.borrow_mut().pop());
+        }
+    }
+    FOLLOWS.with(|f| f.borrow_mut().push((solid.clone(), edges.to_vec())));
+    let _pop = Pop;
+    build()
+}
+
+/// `plain` run on `model`, or, refused, the same blends built with the
+/// features none of `edges` stands on set aside ([`features_aside`]),
+/// `on_copy` building them there: a probe of part of a request read as
+/// the request's own build reads it. Inside `plain` the engine's own
+/// reading of `edges` gives way to this one ([`aside_after`]).
+///
+/// # Errors
+///
+/// `plain`'s refusal where the set-aside does not build either;
+/// [`OgeomError::Cancelled`] where the work is cancelled.
+pub(crate) fn or_aside(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[Shape],
+    plain: impl FnOnce(&mut Model) -> OgeomResult<Built>,
+    on_copy: OnCopy<'_>,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let refused = match aside_after(solid, edges, || plain(model)) {
+        Err(refused @ (OgeomError::Construction(_) | OgeomError::NotDone(_))) => refused,
+        done => return done,
+    };
+    features_aside(model, solid, edges, on_copy, tol)?.ok_or(refused)
+}
+
+/// Whether [`features_aside`] of `edges` on `solid` is deferred to the
+/// build that holds it ([`aside_after`]).
+fn deferred(solid: &Shape, edges: &[Shape]) -> bool {
+    let same = |a: &[Shape], b: &[Shape]| {
+        a.iter().all(|e| b.iter().any(|x| x.is_same(e)))
+            && b.iter().all(|e| a.iter().any(|x| x.is_same(e)))
+    };
+    FOLLOWS.with(|f| {
+        f.borrow()
+            .last()
+            .is_some_and(|(s, held)| s.is_same(solid) && same(held, edges))
+    })
+}
+
+/// A boolean's or a removal's result, a refusal read as `None` and a
+/// cancel passed on.
+fn done<T>(result: OgeomResult<T>) -> OgeomResult<Option<T>> {
+    match result {
+        Ok(t) => Ok(Some(t)),
+        Err(e @ OgeomError::Cancelled) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A solid with the features a request does not stand on taken off
+/// ([`set_aside`]), in a model of its own.
+pub(crate) struct Aside {
+    /// The model the copy stands in: the caller's, with the copy added.
+    pub(crate) model: Model,
+    /// The solid baked where it is placed.
+    pub(crate) whole: Shape,
+    /// The copy, with the history from the solid as given.
+    pub(crate) copy: Built,
+    /// Each face of the solid the copy no longer has, with its face in
+    /// `whole`.
+    pub(crate) gone: Vec<(Shape, Shape)>,
+    /// The request's shapes on the copy.
+    pub(crate) images: Images,
+}
+
+/// `solid` baked where it is placed, and a copy of it with every feature
+/// none of `edges` stands on taken off (a hole through a face, a boss on
+/// one: the faces on curved surfaces, with those joined to them along
+/// their outer rings), one feature at a time. `None` where the solid is
+/// not one solid of one shell, no feature comes off or one will not, or a
+/// shape of the request has no one image on the copy.
+///
+/// # Errors
+///
+/// [`OgeomError::Cancelled`] where the work is cancelled; as reading the
+/// shapes.
+pub(crate) fn set_aside(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Option<Aside>> {
+    if edges.is_empty()
+        || model.kind_of(solid)? != ShapeType::Solid
+        || model.children_of(solid)?.len() != 1
+    {
+        return Ok(None);
+    }
+    // The faces the blends stand on stay; every other face on a curved
+    // surface is a feature's (a planar face it opens through or stands on
+    // keeps its plane, the feature's rings closed over on the copy).
+    let mut near: Vec<Shape> = Vec::new();
+    for edge in edges {
+        for f in ancestors_of(model, solid, edge, ShapeType::Face)? {
+            if !near.iter().any(|n| n.is_same(&f)) {
+                near.push(f);
+            }
+        }
+    }
+    let faces = explore_unique(model, solid, ShapeType::Face)?;
+    let far: Vec<Shape> = faces
+        .iter()
+        .filter(|f| plane_of(model, f).is_none() && !near.iter().any(|n| n.is_same(f)))
+        .cloned()
+        .collect();
+    if far.is_empty() {
+        return Ok(None);
+    }
+    let mut scratch = model.clone();
+    let Some(baked) = done(ogeom_algo::baked_where_placed(&mut scratch, solid, tol))? else {
+        return Ok(None);
+    };
+    let whole = baked.shape.clone();
+    // One feature at a time, each the faces joined to a curved face along
+    // their outer rings, on the copy so far.
+    let mut copy = baked.clone();
+    let mut removed = History::new();
+    let mut pending = far;
+    while let Some(first) = pending.first().cloned() {
+        let [here] = copy.history.trace(&first) else {
+            return Ok(None);
+        };
+        let mut near_now: Vec<Shape> = Vec::with_capacity(near.len());
+        for n in &near {
+            let [only] = copy.history.trace(n) else {
+                return Ok(None);
+            };
+            near_now.push(only.clone());
+        }
+        let Some(taken) = feature(
+            &scratch,
+            &copy.shape,
+            std::slice::from_ref(here),
+            &near_now,
+            tol,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(off) = done(ogeom_bool::remove_faces(
+            &mut scratch,
+            &copy.shape,
+            &taken,
+            tol,
+        ))?
+        else {
+            return Ok(None);
+        };
+        copy = Built::new(off.shape, copy.history.then(&off.history));
+        removed = removed.then(&off.history);
+        let now = explore_unique(&scratch, &copy.shape, ShapeType::Face)?;
+        pending.retain(|f| {
+            copy.history
+                .trace(f)
+                .iter()
+                .any(|t| now.iter().any(|x| x.is_same(t)))
+        });
+        if pending.first().is_some_and(|f| f.is_same(&first)) {
+            return Ok(None);
+        }
+    }
+    let copy_faces = explore_unique(&scratch, &copy.shape, ShapeType::Face)?;
+    // The faces of the solid the copy no longer has: the features', each
+    // read in the baked solid, where the result stands.
+    let mut gone: Vec<(Shape, Shape)> = Vec::new();
+    for face in &faces {
+        let [in_whole] = baked.history.trace(face) else {
+            return Ok(None);
+        };
+        let kept = removed
+            .trace(in_whole)
+            .iter()
+            .any(|t| copy_faces.iter().any(|c| c.is_same(t)));
+        if !kept {
+            gone.push((face.clone(), in_whole.clone()));
+        }
+    }
+    let Some(images) = images_on(&scratch, solid, &copy, edges, &near, tol)? else {
+        return Ok(None);
+    };
+    Ok(Some(Aside {
+        model: scratch,
+        whole,
+        copy,
+        gone,
+        images,
+    }))
+}
+
+/// A request of blends on `edges` of `solid` built on a copy of the solid
+/// with every feature none of its edges stands on taken off (a hole
+/// through a face, a boss on one: the faces on curved surfaces, with those
+/// joined to them along their outer rings), and the features put back on
+/// the blended copy by the booleans that made them: what they take from
+/// the copy cut, what they add fused. A solid with placed shapes in it is
+/// read with its placements baked in. `None` where no feature comes off,
+/// one will not, the copy does not blend, a boolean refuses, the blends
+/// and the features are not proved apart, or the result is not one valid
+/// solid of one shell.
+///
+/// With `S` the solid, `C` the copy and `B` the blended copy, the features
+/// take `D- = C - S` from the copy and add `D+ = S - C` (`D-` inside `C`,
+/// `D+` outside it), so `S = (C - D-) + D+`. The blends cut `K = C - B` and
+/// fill `F = B - C` (`K` inside `C`, `F` outside it), so
+/// `B = (C - K) + F`, and the result `R = (B - D-) + D+` is
+/// `(S - K) + F` as point sets: `F` meets `D-` and `K` meets `D+` at most
+/// on their boundaries. That is the blends of the solid where they stand
+/// apart from the features, and where they touch it is not: a fill
+/// resting on a hole's mouth seals the hole, a cut through a boss's foot
+/// leaves the boss standing loose. So `K` and `F` must stand more than the
+/// confusion distance from every solid of `D-` and `D+` ([`blends_miss`]).
+///
+/// The blends' faces are those the build names for the request's edges
+/// and vertices; each must come through putting the features back
+/// untouched, and each face the features took off must come back as it
+/// was, one face of the result each, for the history.
+///
+/// # Errors
+///
+/// [`OgeomError::Cancelled`] where the work is cancelled; as building on
+/// the copy and reading the shapes.
+pub(crate) fn features_aside(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[Shape],
+    build: OnCopy<'_>,
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    if deferred(solid, edges) {
+        return Ok(None);
+    }
+    let Some(Aside {
+        model: mut scratch,
+        whole,
+        copy,
+        gone,
+        images,
+    }) = set_aside(model, solid, edges, tol)?
+    else {
+        return Ok(None);
+    };
+    let blended = match build(&mut scratch, &copy.shape, &images) {
+        Ok(Some(blended)) => blended,
+        Ok(None) | Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The faces the blends made: those the build names for the request's
+    // edges and vertices, standing in the blended copy.
+    let blended_faces = explore_unique(&scratch, &blended.shape, ShapeType::Face)?;
+    let mut made: Vec<Shape> = Vec::new();
+    for (asked, image) in &images.0 {
+        if scratch.kind_of(asked)? == ShapeType::Face {
+            continue;
+        }
+        for f in blended.history.generated(image) {
+            if blended_faces.iter().any(|b| b.is_same(f)) && !made.iter().any(|m| m.is_same(f)) {
+                made.push(f.clone());
+            }
+        }
+    }
+    if made.is_empty() {
+        return Ok(None);
+    }
+    // What the features take from the copy and what they add.
+    let mut parts: Vec<Vec<Shape>> = Vec::with_capacity(2);
+    for (from, less) in [(&copy.shape, &whole), (&whole, &copy.shape)] {
+        let Some(part) = done(ogeom_bool::cut(&mut scratch, from, less, tol))? else {
+            return Ok(None);
+        };
+        parts.push(explore_unique(&scratch, &part.shape, ShapeType::Solid)?);
+    }
+    let [taken_by, added_by] = &parts[..] else {
+        return Ok(None);
+    };
+    let features: Vec<Shape> = taken_by.iter().chain(added_by).cloned().collect();
+    if features.is_empty()
+        || !blends_miss(&mut scratch, &copy.shape, &blended.shape, &features, tol)?
+    {
+        return Ok(None);
+    }
+    // The features put back.
+    let mut shape = blended.shape.clone();
+    let mut after = History::new();
+    for (change, cut) in [(taken_by, true), (added_by, false)] {
+        for piece in change {
+            let step = if cut {
+                ogeom_bool::cut(&mut scratch, &shape, piece, tol)
+            } else {
+                ogeom_bool::fuse(&mut scratch, &shape, piece, tol)
+            };
+            let Some(step) = done(step)? else {
+                return Ok(None);
+            };
+            shape = step.shape;
+            after = after.then(&step.history);
+        }
+    }
+    // One solid of one shell, as the solid was.
+    let [one] = &explore_unique(&scratch, &shape, ShapeType::Solid)?[..] else {
+        return Ok(None);
+    };
+    if scratch.children_of(one)?.len() != 1 {
+        return Ok(None);
+    }
+    let shape = one.clone();
+    let result_faces = explore_unique(&scratch, &shape, ShapeType::Face)?;
+    let mut claimed: Vec<Shape> = Vec::with_capacity(made.len() + gone.len());
+    for face in &made {
+        let [image] = after.trace(face) else {
+            return Ok(None);
+        };
+        if !result_faces.iter().any(|r| r.is_same(image))
+            || claimed.iter().any(|c| c.is_same(image))
+            || !same_face(&scratch, face, image, tol)?
+        {
+            return Ok(None);
+        }
+        claimed.push(image.clone());
+    }
+    let mut history = copy.history.then(&blended.history).then(&after);
+    for (face, in_whole) in &gone {
+        let mut back = None;
+        for r in &result_faces {
+            if !claimed.iter().any(|c| c.is_same(r)) && same_face(&scratch, in_whole, r, tol)? {
+                back = Some(r.clone());
+                break;
+            }
+        }
+        let Some(back) = back else {
+            return Ok(None);
+        };
+        claimed.push(back.clone());
+        history.modify(face, back);
+    }
+    // Each edge's bands, and each corner a vertex at an edge's end closes,
+    // named for the shape asked.
+    for (asked, image) in &images.0 {
+        if scratch.kind_of(asked)? == ShapeType::Face {
+            continue;
+        }
+        for band in blended.history.generated(image) {
+            for now in after.trace(band) {
+                if !history.generated(asked).iter().any(|g| g.is_same(now)) {
+                    history.generate(asked, now.clone());
+                }
+            }
+        }
+    }
+    for edge in edges {
+        history.delete(edge);
+    }
+    if !ogeom_algo::check(&scratch, &shape, tol)?.is_valid() {
+        return Ok(None);
+    }
+    *model = scratch;
+    Ok(Some(Built::new(shape, history)))
+}
+
+/// How far past a feature's bound, in confusion distances, the box
+/// [`blends_miss`] reads the blends in stands: well past the confusion
+/// distance, which is all the proof needs, so that the box's faces do not
+/// weld onto the solid's faces beside the feature (a hole's mouth lies on
+/// the face it opens through, and its bound on that face's plane).
+const MARGIN: f64 = 100.0;
+
+/// Whether the blends' cut and fill (`copy` less `blended`, and `blended`
+/// less `copy`) stand more than the confusion distance from every solid of
+/// `features`. The two are not read by booleans between the copy and the
+/// blended copy, which share every face but the blends' and touch along
+/// the bands' contacts. Instead each feature is boxed on guaranteed bounds
+/// ([`ogeom_algo::shape_bounds`]) and the box widened by [`MARGIN`]
+/// confusion distances; the copy and the blended copy are each cut down to
+/// the box, and must come out the same solid, face for face
+/// ([`same_face`]). Then neither the cut nor the fill reaches inside the
+/// box, so neither comes nearer the feature than the margin.
+fn blends_miss(
+    model: &mut Model,
+    copy: &Shape,
+    blended: &Shape,
+    features: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let margin = MARGIN * tol.confusion();
+    for feature in features {
+        let bound = ogeom_algo::shape_bounds(model, feature, tol)?.expanded(margin);
+        let (Some(low), Some(high)) = (bound.low(), bound.high()) else {
+            return Ok(false);
+        };
+        let size = high - low;
+        let frame =
+            ogeom_math::Frame::new(low, ogeom_math::Direction::Z, ogeom_math::Direction::X, tol)?;
+        let Some(block) = done(ogeom_algo::make_box(
+            model,
+            frame,
+            (size.x, size.y, size.z),
+            tol,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let (Some(before), Some(after)) = (
+            done(ogeom_bool::common(model, copy, &block.shape, tol))?,
+            done(ogeom_bool::common(model, blended, &block.shape, tol))?,
+        ) else {
+            return Ok(false);
+        };
+        if !same_solid(model, &before.shape, &after.shape, tol)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `a` and `b` are one solid: their faces matched one to one, each
+/// pair on one carrier facing one way with matching edges ([`same_face`]).
+/// Two empty shapes are not read as one solid: a cut down to nothing says
+/// nothing of where the blends stand.
+fn same_solid(model: &Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    let (of_a, of_b) = (
+        explore_unique(model, a, ShapeType::Face)?,
+        explore_unique(model, b, ShapeType::Face)?,
+    );
+    if of_a.is_empty() || of_a.len() != of_b.len() {
+        return Ok(false);
+    }
+    let mut used = vec![false; of_b.len()];
+    for face in &of_a {
+        let mut found = false;
+        for (k, other) in of_b.iter().enumerate() {
+            if !used[k] && same_face(model, face, other, tol)? {
+                used[k] = true;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `image` is `face` as it stood: on one carrier facing one way
+/// ([`ogeom_algo::same_domain`]), and its edge uses matched one to one
+/// with the face's ([`same_use`]), each use counted as often as the face's
+/// wires hold it (a seam twice).
+fn same_face(model: &Model, face: &Shape, image: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    if face.is_same(image) && face.orientation() == image.orientation() {
+        return Ok(true);
+    }
+    if !same_record(model, face, image)? && !ogeom_algo::same_domain(model, face, image, tol)? {
+        return Ok(false);
+    }
+    let uses = |f: &Shape| explore(model, f, Filter::OfType(ShapeType::Edge));
+    let (was, is) = (uses(face)?, uses(image)?);
+    if was.len() != is.len() {
+        return Ok(false);
+    }
+    let mut used = vec![false; was.len()];
+    for edge in &is {
+        let mut found = false;
+        for (k, old) in was.iter().enumerate() {
+            if !used[k] && same_use(model, old, edge, tol)? {
+                used[k] = true;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether two edge uses, each as its face holds it, are one point set run
+/// one way, read from their geometry with no sampling: the same ends in
+/// the order of use, and then
+///
+/// - both degenerate: one point, on the one carrier the faces share;
+/// - both lines: one segment between those ends;
+/// - both circles or both ellipses on one carrier ([`same_conic`]): the
+///   arc of the two with those ends holding the other's middle, or for a
+///   closed edge the whole conic, run one way where they start;
+/// - otherwise one curve ([`same_curve`]) over one range.
+///
+/// Anything else is read as not the same, which refuses the set-aside.
+fn same_use(model: &Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomResult<bool> {
+    if a.is_same(b) {
+        return Ok(a.orientation() == b.orientation());
+    }
+    let ends = |e: &Shape| -> OgeomResult<Option<(Point, Point)>> {
+        let Some((v, w)) = ogeom_algo::edge_vertices(model, e)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            crate::setback::point_of(model, &v)?,
+            crate::setback::point_of(model, &w)?,
+        )))
+    };
+    let (Some((a0, a1)), Some((b0, b1))) = (ends(a)?, ends(b)?) else {
+        return Ok(false);
+    };
+    let c = tol.confusion();
+    if a0.distance(b0) > c || a1.distance(b1) > c {
+        return Ok(false);
+    }
+    let degenerate = |e: &Shape| {
+        model
+            .node(e)
+            .and_then(|n| n.data().as_edge())
+            .map(|d| d.degenerate)
+    };
+    match (degenerate(a), degenerate(b)) {
+        (Some(true), Some(true)) => return Ok(true),
+        (Some(false), Some(false)) => {}
+        _ => return Ok(false),
+    }
+    let (Some((ca, ra)), Some((cb, rb))) = (
+        ogeom_algo::placed_edge_curve(model, a, tol)?,
+        ogeom_algo::placed_edge_curve(model, b, tol)?,
+    ) else {
+        return Ok(false);
+    };
+    let closed = a0.distance(a1) <= c;
+    let conic = match (&ca, &cb) {
+        (ogeom_geom::Curve::Line(_), ogeom_geom::Curve::Line(_)) => return Ok(!closed),
+        (ogeom_geom::Curve::Circle(_) | ogeom_geom::Curve::Ellipse(_), _) => {
+            if !same_conic(&ca, &cb, tol) {
+                return Ok(false);
+            }
+            true
+        }
+        _ => {
+            if !same_curve(model, a, b, &ca, &cb, tol)?
+                || (ra.0 - rb.0).abs() > tol.parametric()
+                || (ra.1 - rb.1).abs() > tol.parametric()
+            {
+                return Ok(false);
+            }
+            false
+        }
+    };
+    if closed {
+        // One closed curve from one point: run one way there. The two
+        // tangents lie along one carrier at one point, so they are parallel
+        // and only their sense is read.
+        let way = |e: &Shape,
+                   curve: &ogeom_geom::Curve,
+                   r: (f64, f64)|
+         -> OgeomResult<ogeom_math::Vector> {
+            Ok(if e.orientation() == ogeom_topo::Orientation::Reversed {
+                -curve.d1_at(r.1, tol)?
+            } else {
+                curve.d1_at(r.0, tol)?
+            })
+        };
+        return Ok(way(a, &ca, ra)?.dot(way(b, &cb, rb)?) > 0.0);
+    }
+    if conic {
+        // Of the two arcs of one conic between two points, the one holding
+        // `b`'s middle: its middle is a point of one of them, and lies off
+        // the other by the arcs' own length.
+        let middle = cb.point_at(0.5 * (rb.0 + rb.1), tol)?;
+        return runs_through(model, a, middle, tol);
+    }
+    Ok(true)
+}
+
+/// Whether two circles, or two ellipses, are one point set within the
+/// confusion distance. A shift of the centre by `d` moves every point by
+/// `d`; a change of a radius by `e` moves a point by at most `e`; turning
+/// an axis `x` to `x'` moves a point at distance `r` along it by at most
+/// `r |x - x'|`, and an axis read either way gives the same set (`x` to
+/// `-x` maps the conic onto itself), so the nearer of `x'` and `-x'` is
+/// taken. The sum bounds how far a point of one lies from the other.
+fn same_conic(a: &ogeom_geom::Curve, b: &ogeom_geom::Curve, tol: Tolerances) -> bool {
+    use ogeom_geom::Curve;
+    let turn = |p: ogeom_math::Direction, q: ogeom_math::Direction| {
+        (p.vector() - q.vector())
+            .magnitude()
+            .min((p.vector() + q.vector()).magnitude())
+    };
+    let off = match (a, b) {
+        (Curve::Circle(a), Curve::Circle(b)) => {
+            let (a, b) = (a.circle(), b.circle());
+            let (fa, fb) = (a.frame(), b.frame());
+            fa.origin().distance(fb.origin())
+                + (a.radius() - b.radius()).abs()
+                + a.radius().max(b.radius()) * turn(fa.z(), fb.z())
+        }
+        (Curve::Ellipse(a), Curve::Ellipse(b)) => {
+            let (a, b) = (a.ellipse(), b.ellipse());
+            let (fa, fb) = (a.frame(), b.frame());
+            fa.origin().distance(fb.origin())
+                + (a.major_radius() - b.major_radius()).abs()
+                + (a.minor_radius() - b.minor_radius()).abs()
+                + a.major_radius().max(b.major_radius()) * turn(fa.x(), fb.x())
+                + a.minor_radius().max(b.minor_radius()) * turn(fa.y(), fb.y())
+        }
+        _ => return false,
+    };
+    off <= tol.confusion()
+}
+
+/// Whether two edges' curves, as placed, are one curve run on one
+/// parameter: one stored curve placed alike, or two B-splines on one knot
+/// vector with equal weights whose control points lie within the
+/// confusion distance pairwise. At every parameter the two splines' points
+/// are one convex combination of their control points (non-negative basis
+/// times positive weights, normalised), so they lie no further apart than
+/// the furthest pair.
+fn same_curve(
+    model: &Model,
+    a: &Shape,
+    b: &Shape,
+    ca: &ogeom_geom::Curve,
+    cb: &ogeom_geom::Curve,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let stored = |e: &Shape| match model
+        .node(e)
+        .and_then(|n| n.data().as_edge())
+        .and_then(|d| d.curve3d())
+    {
+        Some(ogeom_topo::EdgeRepr::Curve3d {
+            curve, location, ..
+        }) => Some((*curve, location.clone())),
+        _ => None,
+    };
+    if let (Some((sa, la)), Some((sb, lb))) = (stored(a), stored(b))
+        && sa == sb
+        && la == lb
+        && a.location() == b.location()
+    {
+        return Ok(true);
+    }
+    let (ogeom_geom::Curve::BSpline(sa), ogeom_geom::Curve::BSpline(sb)) = (ca, cb) else {
+        return Ok(false);
+    };
+    let (pa, pb) = (sa.control_points(), sb.control_points());
+    let confusion = tol.confusion();
+    Ok(sa.knots() == sb.knots()
+        && pa.len() == pb.len()
+        && pa
+            .iter()
+            .zip(pb)
+            .all(|(p, q)| p.weight == q.weight && p.point().distance(q.point()) <= confusion))
+}
+
+/// Whether `a` and `b` stand on one stored surface, placed alike and
+/// facing one way: one carrier whatever its kind, where
+/// [`ogeom_algo::same_domain`] reads only the kinds it knows.
+fn same_record(model: &Model, a: &Shape, b: &Shape) -> OgeomResult<bool> {
+    let data = |f: &Shape| match model.node(f).map(|n| n.data()) {
+        Some(ogeom_topo::NodeData::Face(data)) => Some((data.surface, data.location.clone())),
+        _ => None,
+    };
+    let (Some((sa, la)), Some((sb, lb))) = (data(a), data(b)) else {
+        return Ok(false);
+    };
+    Ok(sa == sb && la == lb && a.location() == b.location() && a.orientation() == b.orientation())
+}
+
+/// The images on `copy` of `edges`, of the faces `near` beside them and of
+/// the vertices at their ends; `None` where one has no one image.
+fn images_on(
+    model: &Model,
+    solid: &Shape,
+    copy: &Built,
+    edges: &[Shape],
+    near: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Option<Images>> {
+    let mut pairs: Vec<(Shape, Shape)> = Vec::new();
+    for face in near {
+        let [only] = copy.history.trace(face) else {
+            return Ok(None);
+        };
+        pairs.push((face.clone(), only.clone()));
+    }
+    for edge in edges {
+        if pairs.iter().any(|(s, _)| s.is_same(edge)) {
+            continue;
+        }
+        let Some(image) = image_of(model, solid, copy, edge, tol)? else {
+            return Ok(None);
+        };
+        if pairs.iter().any(|(_, i)| i.is_same(&image)) {
+            return Ok(None);
+        }
+        // Each end by where it stands: the image's end at the same point.
+        let (Some((a, b)), Some((c, d))) = (
+            ogeom_algo::edge_vertices(model, edge)?,
+            ogeom_algo::edge_vertices(model, &image)?,
+        ) else {
+            return Ok(None);
+        };
+        let at = |v: &Shape| crate::setback::point_of(model, v);
+        for v in [a, b] {
+            let p = at(&v)?;
+            let mut found = None;
+            for w in [&c, &d] {
+                if at(w)?.distance(p) <= tol.confusion() {
+                    found = Some(w.clone());
+                }
+            }
+            let Some(w) = found else {
+                return Ok(None);
+            };
+            match pairs.iter().find(|(s, _)| s.is_same(&v)) {
+                Some((_, held)) if !held.is_same(&w) => return Ok(None),
+                Some(_) => {}
+                None => pairs.push((v, w)),
+            }
+        }
+        pairs.push((edge.clone(), image));
+    }
+    Ok(Some(Images(pairs)))
+}
+
+/// The plane a face lies on, as stored; `None` where its surface is not a
+/// plane.
+fn plane_of(model: &Model, face: &Shape) -> Option<ogeom_math::Plane> {
+    let Some(ogeom_topo::NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+        return None;
+    };
+    match model.geometry().surface(data.surface) {
+        Some(ogeom_geom::SurfaceGeometry::Plane(plane)) => Some(plane.plane()),
+        _ => None,
+    }
 }

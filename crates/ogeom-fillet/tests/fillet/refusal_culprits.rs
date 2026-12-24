@@ -148,30 +148,65 @@ fn edge_on(m: &Model, all: &[Shape], on: impl Fn(Point) -> bool) -> usize {
     found[0]
 }
 
-/// Rolling corners on the pocketed block, which has curved faces: the
-/// build refuses the corner where two bottom edges meet, and an edge far
-/// from it is no culprit. The culprits are the two edges meeting there.
+/// Rolling corners on the pocketed block with a ball-shaped void sunk in
+/// it: the build refuses the corner where two bottom edges meet, the void
+/// keeping the pocket from being set aside, and an edge far from it is no
+/// culprit. The culprits are the two edges meeting there. Without the void
+/// the pocket stands apart from the corner, and the checked reading builds
+/// as the plain one does.
 #[test]
 fn a_rolling_corner_refused_by_the_build_names_the_edges_meeting_there() {
     let r = 2.0;
     let mut m = Model::new();
-    let (s, all) = pocketed(&mut m);
-    let far = edge_on(&m, &all, |p| p.x.abs() < 1e-9 && p.y.abs() < 1e-9);
-    let x = edge_on(&m, &all, |p| {
-        (p.y - 20.0).abs() < 1e-9 && (p.z + 15.0).abs() < 1e-9
-    });
-    let y = edge_on(&m, &all, |p| {
-        (p.x - 30.0).abs() < 1e-9 && (p.z + 15.0).abs() < 1e-9
-    });
-    let asked = [all[far].clone(), all[x].clone(), all[y].clone()];
-    let refusal = BlendRequest::new()
-        .round(asked.iter().cloned(), r)
-        .round_corner(ogeom_fillet::FilletCorner::Rolling)
-        .build_checked(&mut m.clone(), &s, T)
-        .unwrap_err();
-    assert_eq!(refusal.culprits, vec![1, 2], "{refusal}");
-    assert!(apart(&m, &asked[1], &asked[2]) < 1e-9, "they meet");
-    assert!(apart(&m, &asked[0], &asked[1]).min(apart(&m, &asked[0], &asked[2])) > 2.0 * r);
+    let (pocketed, _) = pocketed(&mut m);
+    let ball = ogeom_algo::make_sphere(&mut m, at(6.0, 10.0, -8.0), 2.0, T)
+        .unwrap()
+        .shape;
+    let voided = ogeom_bool::cut(&mut m, &pocketed, &ball, T).unwrap().shape;
+    for s in [&voided, &pocketed] {
+        // The ball's poles are edges of no curve.
+        let all: Vec<Shape> = explore_unique(&m, s, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .filter(|e| ogeom_algo::placed_edge_curve(&m, e, T).unwrap().is_some())
+            .collect();
+        let far = edge_on(&m, &all, |p| p.x.abs() < 1e-9 && p.y.abs() < 1e-9);
+        let x = edge_on(&m, &all, |p| {
+            (p.y - 20.0).abs() < 1e-9 && (p.z + 15.0).abs() < 1e-9
+        });
+        let y = edge_on(&m, &all, |p| {
+            (p.x - 30.0).abs() < 1e-9 && (p.z + 15.0).abs() < 1e-9
+        });
+        let asked = [all[far].clone(), all[x].clone(), all[y].clone()];
+        let request = BlendRequest::new()
+            .round(asked.iter().cloned(), r)
+            .round_corner(ogeom_fillet::FilletCorner::Rolling);
+        let checked = request.build_checked(&mut m.clone(), s, T);
+        if s.is_same(&voided) {
+            let refusal = checked.unwrap_err();
+            assert_eq!(refusal.culprits, vec![1, 2], "{refusal}");
+            assert!(apart(&m, &asked[1], &asked[2]) < 1e-9, "they meet");
+            assert!(apart(&m, &asked[0], &asked[1]).min(apart(&m, &asked[0], &asked[2])) > 2.0 * r);
+        } else {
+            let mut plain = m.clone();
+            let built = request.build(&mut plain, s, T).unwrap();
+            let mut checking = m.clone();
+            let checked = request.build_checked(&mut checking, s, T).unwrap();
+            let volume = |m: &Model, s: &Shape| {
+                ogeom_algo::volume_properties(m, s, ogeom_mesh::Deflection::default(), T)
+                    .unwrap()
+                    .mass
+            };
+            assert!(
+                ogeom_algo::check(&checking, &checked.shape, T)
+                    .unwrap()
+                    .is_valid()
+            );
+            assert!(
+                (volume(&plain, &built.shape) - volume(&checking, &checked.shape)).abs() <= 1e-9
+            );
+        }
+    }
 }
 
 /// The pocketed block's front top edge rounded 4 with every overflow
@@ -250,4 +285,36 @@ fn a_refusal_of_no_edge_names_no_culprit() {
         refusal.edges.is_empty() && refusal.culprits.is_empty(),
         "{refusal}"
     );
+}
+
+/// The pocketed block's back and right bottom edges, meeting at its far
+/// bottom corner, then its front top edge, 2 from the pocket's rim, all
+/// at radius 3 with rolling corners: the front top edge's band reaches the
+/// pocket. The two bottom edges build together, the pocket set aside as
+/// the whole request would set it aside, so the checked reading names the
+/// front top edge alone, and the request without it builds.
+#[test]
+fn a_corner_beside_a_pocket_is_no_culprit_of_an_edge_reaching_it() {
+    let r = 3.0;
+    let mut m = Model::new();
+    let (s, all) = pocketed(&mut m);
+    let back = edge_on(&m, &all, |p| {
+        (p.y - 20.0).abs() < 1e-9 && (p.z + 15.0).abs() < 1e-9
+    });
+    let right = edge_on(&m, &all, |p| {
+        (p.x - 30.0).abs() < 1e-9 && (p.z + 15.0).abs() < 1e-9
+    });
+    let front = edge_on(&m, &all, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
+    let asked = [all[back].clone(), all[right].clone(), all[front].clone()];
+    let rolling = |edges: &[Shape]| {
+        BlendRequest::new()
+            .round(edges.iter().cloned(), r)
+            .round_corner(ogeom_fillet::FilletCorner::Rolling)
+    };
+    let refusal = rolling(&asked)
+        .build_checked(&mut m.clone(), &s, T)
+        .unwrap_err();
+    assert_eq!(refusal.culprits, vec![2], "{refusal}");
+    assert_eq!(refusal.edges, vec![2], "{refusal}");
+    rolling(&asked[..2]).build(&mut m.clone(), &s, T).unwrap();
 }

@@ -684,21 +684,30 @@ fn bounds_within(
     };
     let placement = shape.transform(model.datums())?;
 
+    // Heights along one world axis a face reaches inside itself, where all
+    // else about the points there is already bounded ([`patch_bulge`]).
+    let mut reaches: Vec<(usize, f64)> = Vec::new();
     let own = match node.data() {
         NodeData::Vertex(v) => Aabb::of_point(placement.apply(v.point)).expanded(v.tolerance.get()),
         NodeData::Edge(e) => {
             let mut out = Aabb::EMPTY;
             for repr in &e.representations {
-                if let ogeom_topo::EdgeRepr::Curve3d { curve, range, .. } = repr
+                if let ogeom_topo::EdgeRepr::Curve3d {
+                    curve,
+                    range,
+                    location,
+                } = repr
                     && let Some(geometry) = model.geometry().curve(*curve)
                 {
                     // Over the range the edge uses, not the curve's whole
                     // carrier: an imported edge sits on a few millimetres of
-                    // a line that runs to the ends of the world.
-                    out = out.union(&curve_bounds_over(geometry, *range, tol)?);
+                    // a line that runs to the ends of the world. The curve
+                    // stands where its own location puts it in the edge.
+                    let at = placement * location.composed(model.datums())?;
+                    out = out.union(&curve_bounds_over(geometry, *range, tol)?.transformed(&at));
                 }
             }
-            out.transformed(&placement).expanded(e.tolerance.get())
+            out
         }
         NodeData::Face(f) => {
             // A face's boundary is bounded by the wires below it, so what
@@ -711,53 +720,130 @@ fn bounds_within(
             //
             // A face with no boundary at all (a whole sphere, a natural
             // face) has nothing below it and keeps its surface's bound.
-            let own = match model.geometry().surface(f.surface) {
+            // The surface stands where the face's own location puts it.
+            let carrier = placement * f.location.composed(model.datums())?;
+            match model.geometry().surface(f.surface) {
                 Some(surface) if !model.children_of(shape)?.is_empty() => {
-                    patch_bulge(model, shape, surface, f.surface, tol)?
+                    let (own, levels) =
+                        patch_bulge(model, shape, surface, f.surface, &carrier, tol)?;
+                    reaches = levels;
+                    own
                 }
-                Some(surface) => surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY),
+                Some(surface) => surface_bounds(surface, tol)
+                    .unwrap_or(Aabb::EMPTY)
+                    .transformed(&carrier),
                 None => Aabb::EMPTY,
-            };
-            own.transformed(&placement).expanded(f.tolerance.get())
+            }
         }
         NodeData::Container => Aabb::EMPTY,
     };
+    // The bound holds each shape's own geometry widened by its own
+    // tolerance, a face's surface running up to its edges' curves. So a
+    // face's tolerance widens its boundary too: a plane's own bound is
+    // empty, and widening that alone would widen nothing. A sub-shape's
+    // bound already holds the band of its own tolerance about its geometry,
+    // so it is widened only by what this shape's tolerance adds past the
+    // least such band.
+    let widened_by = match node.data() {
+        NodeData::Edge(e) => e.tolerance.get(),
+        NodeData::Face(f) => f.tolerance.get(),
+        NodeData::Vertex(_) | NodeData::Container => 0.0,
+    };
 
-    let mut out = own;
+    let own = own.expanded(widened_by);
+    let mut held = Aabb::EMPTY;
+    let mut least = f64::INFINITY;
     for child in model.children_of(shape)? {
-        out = out.union(&bounds_within(model, &child, tol, seen)?);
+        held = held.union(&bounds_within(model, &child, tol, seen)?);
+        if widened_by > 0.0 {
+            least = least.min(carried(model, &child)?);
+        }
+    }
+    let mut out = own.union(&held.expanded((widened_by - least).max(0.0)));
+    for (axis, level) in reaches {
+        out = match reaching(out, axis, level, widened_by) {
+            Some(stretched) => stretched,
+            // Nothing else bounded to stretch: the carrier's whole bound.
+            None => match node.data() {
+                NodeData::Face(f) => model
+                    .geometry()
+                    .surface(f.surface)
+                    .and_then(|surface| surface_bounds(surface, tol).ok())
+                    .unwrap_or(Aabb::EMPTY)
+                    .transformed(&(placement * f.location.composed(model.datums())?))
+                    .expanded(widened_by),
+                _ => out,
+            },
+        };
     }
     seen.insert(key, out);
     Ok(out)
 }
 
-/// Where a face's surface reaches past the boundary that trims it.
+/// The least tolerance band [`bounds_within`] holds about the geometry of
+/// every point of `shape`: a vertex's, an edge's or a face's own tolerance,
+/// and for a wire or any other container the least of what it holds.
+fn carried(model: &Model, shape: &Shape) -> OgeomResult<f64> {
+    let Some(node) = model.node(shape) else {
+        ogeom_bail!(Dangling, "shape refers to a node not in this model");
+    };
+    Ok(match node.data() {
+        NodeData::Vertex(v) => v.tolerance.get(),
+        NodeData::Edge(e) => e.tolerance.get(),
+        NodeData::Face(f) => f.tolerance.get(),
+        NodeData::Container => {
+            let mut least = f64::INFINITY;
+            for child in model.children_of(shape)? {
+                least = least.min(carried(model, &child)?);
+            }
+            least
+        }
+    })
+}
+
+/// `bound` stretched along world axis `axis` to hold `level`, widened by
+/// `by`; `None` where `bound` is empty and has no other extent to keep.
+fn reaching(bound: Aabb, axis: usize, level: f64, by: f64) -> Option<Aabb> {
+    let (low, high) = (bound.low()?, bound.high()?);
+    let (mut low, mut high) = (low.to_array(), high.to_array());
+    low[axis] = low[axis].min(level - by);
+    high[axis] = high[axis].max(level + by);
+    Some(Aabb::of_corners(
+        Point::from_array(low),
+        Point::from_array(high),
+    ))
+}
+
+/// Where a face's surface reaches past the boundary that trims it, placed
+/// by `placement`, and the heights along one world axis it reaches as a
+/// whole parallel (see below).
 ///
 /// A flat or ruled patch reaches nowhere: every one of its points lies on a
 /// straight line between two points of its own boundary, so the boundary's
 /// bound holds it and this adds nothing. A sphere's or a torus's does (a
 /// sphere zone's apex is a bulge between its rims, past the hull of every
-/// vertex it has), and for those the bulge is exactly where the surface
-/// reaches its own extreme along each axis, when that point lies inside the
-/// face's trim.
+/// vertex it has), and for those the bulge is where the surface reaches its
+/// own extreme along each world axis, when that point lies inside the face.
 ///
-/// A patch is bounded by its control hull over the rectangle its trim
-/// spans in the chart, cut down to it. Anything else keeps its surface's
-/// whole bound: a revolution's carrier is the only bound there is for it.
+/// A patch is bounded by its control hull over the chart window its trim
+/// stays in, cut down to it. Anything else keeps its surface's whole bound:
+/// a revolution's carrier is the only bound there is for it.
 fn patch_bulge(
     model: &Model,
     face: &Shape,
     surface: &SurfaceGeometry,
     surface_id: ogeom_topo::SurfaceId,
+    placement: &ogeom_math::Transform,
     tol: Tolerances,
-) -> OgeomResult<Aabb> {
+) -> OgeomResult<(Aabb, Vec<(usize, f64)>)> {
     use ogeom_geom::Surface as _;
+    let carried = |local: Aabb| Ok((local.transformed(placement), Vec::new()));
     let frame = match surface {
         // Flat, or ruled along a straight generator: the boundary says all.
         SurfaceGeometry::Plane(_)
         | SurfaceGeometry::Cylinder(_)
         | SurfaceGeometry::Cone(_)
-        | SurfaceGeometry::Extrusion(_) => return Ok(Aabb::EMPTY),
+        | SurfaceGeometry::Extrusion(_) => return Ok((Aabb::EMPTY, Vec::new())),
         SurfaceGeometry::Sphere(s) => s.sphere().frame(),
         SurfaceGeometry::Torus(t) => t.torus().frame(),
         // A patch's whole net is honest and can still be useless. A patch
@@ -767,70 +853,185 @@ fn patch_bulge(
         // scene to, so the part draws as a speck. The trim says which part
         // of the net can matter.
         SurfaceGeometry::BSpline(spline) => {
-            let Some(outline) = chart_outline(model, face, surface_id, tol)? else {
-                return Ok(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
+            let Some((u, v)) = chart_window(model, face, surface_id, tol)? else {
+                return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
             };
-            let (mut ua, mut ub) = (f64::INFINITY, f64::NEG_INFINITY);
-            let (mut va, mut vb) = (f64::INFINITY, f64::NEG_INFINITY);
-            for ring in &outline {
-                for at in ring {
-                    ua = ua.min(at.x);
-                    ub = ub.max(at.x);
-                    va = va.min(at.y);
-                    vb = vb.max(at.y);
-                }
-            }
-            if !(ua.is_finite() && ub.is_finite() && va.is_finite() && vb.is_finite()) {
-                return Ok(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
-            }
-            return Ok(spline_hull_over(spline, (ua, ub), (va, vb), tol));
+            return carried(spline_hull_over(spline, u, v, tol));
         }
-        _ => return Ok(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY)),
+        _ => return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY)),
     };
-    let Some(outline) = chart_outline(model, face, surface_id, tol)? else {
-        return Ok(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
+    let Some(((ua, ub), (va, vb))) = chart_window(model, face, surface_id, tol)? else {
+        return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
     };
-    // The turn the trim is written in, so a bulge can be folded into it.
-    let (mut ua, mut ub) = (f64::INFINITY, f64::NEG_INFINITY);
-    for ring in &outline {
-        for at in ring {
-            ua = ua.min(at.x);
-            ub = ub.max(at.x);
-        }
-    }
-    // Both surfaces read the same way: a ring about the frame's z whose
-    // radius falls off with `cos v`, lifted along z by `sin v`. So the
-    // extreme along a direction is one pair of angles, in closed form: the
-    // longitude facing that way, and the latitude that tilts toward it.
+    // Both surfaces read the same way: a ring about the frame's z of
+    // radius `R + r cos v` (`R` the torus's major radius, none for a
+    // sphere), lifted along z by `r sin v`. Along a direction whose parts
+    // on the frame's axes are `a`, `b`, `c`, with `s = hypot(a, b)`,
+    // `u0 = atan2(b, a)` and `v0 = atan2(c, s)`, the height is
+    // `(R + r cos v) s cos(u - u0) + r c sin v`. Its chart gradient
+    // vanishes where `sin(u - u0) = 0` and then `v` turns toward or away
+    // from the direction: `(u0, v0)`, `(u0, v0 + pi)`, `(u0 + pi, pi - v0)`
+    // and `(u0 + pi, -v0)`. It vanishes nowhere else but where the ring's
+    // radius is nothing (a spindle torus's apexes), and there the Hessian
+    // `[[0, h_uv], [h_uv, h_vv]]` has `h_uv = -(r sin v) s sin(u - u0)`,
+    // so off those four longitudes it is a saddle. A face's highest point
+    // along the direction is on its boundary or at one of these four, so
+    // every one of them inside the face is kept: those along the opposite
+    // direction are the same four. On a sphere the third and fourth are
+    // the first and second over again (`R = 0`), and the second leaves
+    // the latitudes' range.
+    //
+    // Along the frame's z itself the longitude is free: the extremes are
+    // the parallels `v = +-pi/2`, a pole on a sphere and a whole ring on a
+    // torus. A world axis reads in the surface's own chart along the
+    // matching row of the placement's linear part.
     let (x, y, z) = (frame.x().vector(), frame.y().vector(), frame.z().vector());
+    let linear = placement.linear();
+    let half = core::f64::consts::PI;
+    let torus = matches!(surface, SurfaceGeometry::Torus(_));
+    let periods = (
+        surface.is_periodic_u().then_some(core::f64::consts::TAU),
+        surface.is_periodic_v().then_some(core::f64::consts::TAU),
+    );
+    let slack = tol.parametric();
+    let mut trim = Trim::Unread;
     let mut out = Aabb::EMPTY;
-    for direction in [
-        Vector::X,
-        -Vector::X,
-        Vector::Y,
-        -Vector::Y,
-        Vector::Z,
-        -Vector::Z,
-    ] {
-        let (a, b, c) = (x.dot(direction), y.dot(direction), z.dot(direction));
+    let mut levels = Vec::new();
+    for axis in 0..3 {
+        let row = linear.row(axis)?;
+        let (a, b, c) = (x.dot(row), y.dot(row), z.dot(row));
         let sideways = a.hypot(b);
-        let u = b.atan2(a);
-        let v = c.atan2(sideways);
-        // Folded into the turn the trim is written in, then asked of the
-        // outline itself.
-        let turn = core::f64::consts::TAU;
-        let turns = ((ua - u) / turn).ceil();
-        let folded = turns.mul_add(turn, u);
-        let inside = (folded <= ub && inside_outline(&outline, ogeom_math::Point2::new(folded, v)))
-            || (surface.is_periodic_v()
-                && [-turn, turn].iter().any(|shift| {
-                    inside_outline(&outline, ogeom_math::Point2::new(folded, v + shift))
-                }));
-        if inside {
-            out = out.with_point(surface.point_at(u, v, tol)?);
+        let along_axis = sideways <= f64::EPSILON * row.magnitude();
+        let (u0, v0) = (b.atan2(a), c.atan2(sideways));
+        let candidates: &[(f64, f64)] = if along_axis {
+            &[(0.0, 0.5 * half), (0.0, -0.5 * half)]
+        } else if torus {
+            &[
+                (u0, v0),
+                (u0, v0 + half),
+                (u0 + half, half - v0),
+                (u0 + half, -v0),
+            ]
+        } else {
+            &[(u0, v0), (u0 + half, -v0)]
+        };
+        for &(u, v) in candidates {
+            // Along the axis the parallel's longitude is free: any turn
+            // the window holds.
+            let in_u = along_axis || copies_within(u, (ua, ub), periods.0, slack).is_some();
+            if !in_u || copies_within(v, (va, vb), periods.1, slack).is_none() {
+                continue;
+            }
+            let at = placement.apply(surface.point_at(u, v, tol)?);
+            if along_axis && torus {
+                // A whole parallel, square to this world axis, so at one
+                // height along it. The face's points on it lie within the
+                // face's reach along the other two axes, which its boundary
+                // and its extremes along them bound: only the height is
+                // new. Kept wherever the window reaches it: the face can
+                // hold it at any longitude.
+                levels.push((axis, at.to_array()[axis]));
+                continue;
+            }
+            // A sphere's pole is one point at every longitude, kept
+            // wherever the window reaches it.
+            if !along_axis && trim.leaves_out(model, face, surface, Point2::new(u, v), tol)? {
+                continue;
+            }
+            out = out.with_point(at);
         }
     }
-    Ok(out)
+    Ok((out, levels))
+}
+
+/// The first copy `x + k period` within `[lo - slack, hi + slack]`, every
+/// whole `k`, or `x` itself where there is no period; `None` where no
+/// copy falls there.
+fn copies_within(x: f64, (lo, hi): (f64, f64), period: Option<f64>, slack: f64) -> Option<f64> {
+    let (lo, hi) = (lo - slack, hi + slack);
+    let Some(period) = period else {
+        return (x >= lo && x <= hi).then_some(x);
+    };
+    let first = ((lo - x) / period).ceil().mul_add(period, x);
+    (first.is_finite() && first <= hi).then_some(first)
+}
+
+/// What [`patch_bulge`] reads of a face's trim to leave out an extreme:
+/// read once, the first time an extreme asks.
+enum Trim {
+    Unread,
+    /// The face covers its whole surface: every edge is a seam of it or
+    /// a pole. Nothing is left out.
+    Whole,
+    /// The wires as closed chart paths ([`crate::trim_winding`]), `None`
+    /// where they are not: then nothing is left out.
+    Loops(Option<crate::trim_winding::ChartLoops>),
+}
+
+impl Trim {
+    /// Whether the chart point `at` of `face` is proved to lie outside its
+    /// trim, a whole period over, by more than the face's and its edges'
+    /// tolerance read in the chart there: the wires' winding number about
+    /// it, from certified hulls of their pcurves, is nothing. Read at the
+    /// very parameters, never a point projected back.
+    fn leaves_out(
+        &mut self,
+        model: &Model,
+        face: &Shape,
+        surface: &SurfaceGeometry,
+        at: Point2,
+        tol: Tolerances,
+    ) -> OgeomResult<bool> {
+        let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+            ogeom_bail!(Dangling, "face is not in this model");
+        };
+        if matches!(self, Self::Unread) {
+            *self = if covers_its_surface(model, face)? {
+                Self::Whole
+            } else {
+                Self::Loops(crate::trim_winding::ChartLoops::of(
+                    model,
+                    face,
+                    data.surface,
+                    surface,
+                    tol,
+                )?)
+            };
+        }
+        let Self::Loops(Some(loops)) = self else {
+            return Ok(false);
+        };
+        let reach = tol
+            .confusion()
+            .max(data.tolerance.get())
+            .max(loops.edge_tolerance);
+        let margin = tol.parametric()
+            + crate::classify::parametric_band(surface, (at.x, at.y), reach, tol).radius();
+        Ok(loops.leaves_out(model, at, margin, tol))
+    }
+}
+
+/// Whether every edge of `face` is a seam of it or a pole: the face of a
+/// whole sphere or a whole torus, its trim no cut at all.
+fn covers_its_surface(model: &Model, face: &Shape) -> OgeomResult<bool> {
+    let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
+        ogeom_bail!(Dangling, "face is not in this model");
+    };
+    for wire in model.children_of(face)? {
+        for edge in model.children_of(&wire)? {
+            let Some(edge_data) = model.node(&edge).and_then(|n| n.data().as_edge()) else {
+                ogeom_bail!(Dangling, "edge is not in this model");
+            };
+            let seam = matches!(
+                edge_data.pcurve_for(data.surface, edge.location()),
+                Some(EdgeRepr::Seam { .. })
+            );
+            if !seam && !edge_data.degenerate {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// A patch's control hull over one rectangle of its chart.
@@ -845,8 +1046,9 @@ fn patch_bulge(
 /// part of the surface the trim can reach.
 ///
 /// A cut that cannot be made (an edge already at the domain's own end, or a
-/// multiplicity already full) leaves that direction whole, bounded by its
-/// whole net.
+/// multiplicity already full) leaves the piece the other cut makes, and a
+/// rectangle reaching past the domain leaves that direction whole, bounded
+/// by its whole net.
 fn spline_hull_over(
     spline: &ogeom_geom::BSplineSurface,
     u: (f64, f64),
@@ -886,6 +1088,16 @@ fn cut_to(
     (a, b): (f64, f64),
     tol: Tolerances,
 ) -> Vec<Vec<ogeom_math::Weighted<Point>>> {
+    // A window reaching past the domain (a closed patch's trim crossing
+    // its seam, read on the far side) holds parts of the patch from both
+    // ends of it: the direction is left whole. Inside the domain, a cut
+    // that refuses at one end still leaves the other's piece holding the
+    // window.
+    let (first, last) = knots.domain();
+    let slack = tol.parametric();
+    if !(a >= first - slack && b <= last + slack) {
+        return polygons;
+    }
     let mut knots = knots.clone();
     let mut polygons = polygons;
     for (at, keep_right) in [(a, true), (b, false)] {
@@ -908,29 +1120,38 @@ fn cut_to(
     polygons
 }
 
-/// A face's trim as polygons in its surface's chart, sampled from the
-/// pcurves, which is what a trim is written as.
-///
-/// The rectangle they span is not the trim: a screw's button head is a cap
-/// of a sphere whose own axis is not the cap's, so its rim wanders across
-/// the chart and the box around it holds most of a hemisphere. What a bulge
-/// has to be asked is whether it stands inside the outline itself.
-fn chart_outline(
+/// A `(u, v)` window of a surface's chart, as its two parameter ranges.
+type Window = ((f64, f64), (f64, f64));
+
+/// A window of a face's chart its trim stays inside, as `(u, v)` ranges:
+/// the union of a guaranteed bound of each pcurve of its boundary, both
+/// images of a seam. `None` where an edge has no pcurve on the face's
+/// surface or one that is not bounded so.
+fn chart_window(
     model: &Model,
     face: &Shape,
     surface_id: ogeom_topo::SurfaceId,
     tol: Tolerances,
-) -> OgeomResult<Option<Vec<Vec<ogeom_math::Point2>>>> {
-    use ogeom_geom::Curve2d as _;
-    const STATIONS: usize = 16;
-    let mut outline = Vec::new();
-    for wire in model.ordered_children_of(face)? {
-        let mut ring: Vec<ogeom_math::Point2> = Vec::new();
-        // In the wire's own order, because a polygon is a walk and not a
-        // bag of pieces. Which column a seam's occurrence takes is decided
-        // by the ring (the side whose start continues where the walk has
-        // got to), as the tessellator decides it, since no flag can.
-        for edge in model.ordered_children_of(&wire)? {
+) -> OgeomResult<Option<Window>> {
+    let mut window: Option<(Point2, Point2)> = None;
+    let mut take = |id: ogeom_topo::PCurveId, range: (f64, f64)| -> OgeomResult<bool> {
+        let Some(pcurve) = model.geometry().pcurve(id) else {
+            return Ok(false);
+        };
+        let Some((lo, hi)) = planar_bounds(pcurve, range, tol)? else {
+            return Ok(false);
+        };
+        window = Some(match window {
+            None => (lo, hi),
+            Some((a, b)) => (
+                Point2::new(a.x.min(lo.x), a.y.min(lo.y)),
+                Point2::new(b.x.max(hi.x), b.y.max(hi.y)),
+            ),
+        });
+        Ok(true)
+    };
+    for wire in model.children_of(face)? {
+        for edge in model.children_of(&wire)? {
             let Some(repr) = model
                 .node(&edge)
                 .and_then(|n| n.data().as_edge())
@@ -938,101 +1159,110 @@ fn chart_outline(
             else {
                 return Ok(None);
             };
-            let backwards = edge.orientation() == ogeom_topo::Orientation::Reversed;
-            let (id, range) = match repr {
-                ogeom_topo::EdgeRepr::PCurve { curve, range, .. } => (*curve, *range),
-                ogeom_topo::EdgeRepr::Seam {
+            let read = match repr {
+                EdgeRepr::PCurve { curve, range, .. } => take(*curve, *range)?,
+                EdgeRepr::Seam {
                     forward,
                     reversed,
                     range,
                     ..
-                } => {
-                    let start = if backwards { range.1 } else { range.0 };
-                    let reach = |id: ogeom_topo::PCurveId| -> f64 {
-                        let Some(pcurve) = model.geometry().pcurve(id) else {
-                            return f64::INFINITY;
-                        };
-                        let Ok(at) = pcurve.point_at(start, tol) else {
-                            return f64::INFINITY;
-                        };
-                        ring.last().map_or(0.0, |previous| previous.distance(at))
-                    };
-                    // With nothing walked yet, the record decides: the
-                    // forward image belongs to the edge walked forward in
-                    // the face as stored, whichever way the face is used.
-                    let take = if ring.is_empty() {
-                        let flipped = face.orientation() == ogeom_topo::Orientation::Reversed;
-                        if backwards == flipped {
-                            *forward
-                        } else {
-                            *reversed
-                        }
-                    } else if reach(*forward) <= reach(*reversed) {
-                        *forward
-                    } else {
-                        *reversed
-                    };
-                    (take, *range)
-                }
-                _ => return Ok(None),
+                } => take(*forward, *range)? && take(*reversed, *range)?,
+                _ => false,
             };
-            let Some(pcurve) = model.geometry().pcurve(id) else {
+            if !read {
                 return Ok(None);
-            };
-            let (from, to) = if backwards {
-                (range.1, range.0)
-            } else {
-                (range.0, range.1)
-            };
-            for step in 0..=STATIONS {
-                #[allow(clippy::cast_precision_loss)]
-                let t = from + (to - from) * (step as f64 / STATIONS as f64);
-                ring.push(pcurve.point_at(t, tol)?);
             }
         }
-        if ring.len() >= 3 {
-            outline.push(ring);
-        }
     }
-    Ok((!outline.is_empty()).then_some(outline))
+    Ok(window.and_then(|(lo, hi)| {
+        [lo.x, lo.y, hi.x, hi.y]
+            .iter()
+            .all(|c| c.is_finite())
+            .then_some(((lo.x, hi.x), (lo.y, hi.y)))
+    }))
 }
 
-/// Whether a point of the chart stands inside an outline, by crossings.
-///
-/// Every ring counts, so a hole cancels the boundary it is a hole in, which
-/// is the even-odd rule and all a bulge needs of it.
-fn inside_outline(outline: &[Vec<ogeom_math::Point2>], at: ogeom_math::Point2) -> bool {
-    let mut crossings = 0_usize;
-    for ring in outline {
-        for pair in ring.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if (a.y > at.y) == (b.y > at.y) {
-                continue;
-            }
-            let span = b.y - a.y;
-            if span.abs() <= f64::MIN_POSITIVE {
-                continue;
-            }
-            let x = (b.x - a.x).mul_add((at.y - a.y) / span, a.x);
-            if x > at.x {
-                crossings += 1;
-            }
+/// A guaranteed bound, as its low and high corners, of `curve` over
+/// `range` of its own parameter: a segment by its ends, a conic by its
+/// centre and its largest radius, a spline by its control points, a
+/// trigonometric trace by its ends and its swing, a trim by its basis
+/// over the range read there, an offset by its basis widened by its
+/// distance. `None` for a hyperbola.
+fn planar_bounds(
+    curve: &ogeom_geom::PlanarCurve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Option<(Point2, Point2)>> {
+    use ogeom_geom::{Curve2d as _, PlanarCurve};
+    let ends = || -> OgeomResult<(Point2, Point2)> {
+        let (a, b) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
+        Ok((
+            Point2::new(a.x.min(b.x), a.y.min(b.y)),
+            Point2::new(a.x.max(b.x), a.y.max(b.y)),
+        ))
+    };
+    let around = |centre: Point2, reach: f64| {
+        (
+            Point2::new(centre.x - reach, centre.y - reach),
+            Point2::new(centre.x + reach, centre.y + reach),
+        )
+    };
+    Ok(match curve {
+        PlanarCurve::Line(_) => Some(ends()?),
+        PlanarCurve::Circle(c) => Some(around(c.circle().centre(), c.circle().radius())),
+        PlanarCurve::Ellipse(e) => {
+            let ellipse = e.ellipse();
+            let reach = ellipse.major_radius().max(ellipse.minor_radius());
+            Some(around(ellipse.centre(), reach))
         }
-        // Rings arrive open (the sampling walks each edge), so the closing
-        // step is counted too.
-        if let (Some(first), Some(last)) = (ring.first(), ring.last())
-            && (first.y > at.y) != (last.y > at.y)
-        {
-            let span = first.y - last.y;
-            if span.abs() > f64::MIN_POSITIVE {
-                let x = (first.x - last.x).mul_add((at.y - last.y) / span, last.x);
-                if x > at.x {
-                    crossings += 1;
-                }
+        PlanarCurve::Hyperbola(_) => None,
+        PlanarCurve::BSpline(b) => {
+            let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+            let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for w in b.control_points() {
+                let p = w.point();
+                lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
+                hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
             }
+            Some((lo, hi))
         }
-    }
-    crossings % 2 == 1
+        // `c + d t + a cos t + b sin t`: its straight part runs between
+        // where it stands at the ends, each within the swing `|a| + |b|`
+        // of the curve there, and the curve stands within that swing of it.
+        PlanarCurve::Trig(t) => {
+            let (lo, hi) = ends()?;
+            let swing =
+                |k: fn(ogeom_math::Vector2) -> f64| 2.0 * (k(t.cosine()).abs() + k(t.sine()).abs());
+            let (sx, sy) = (swing(|v| v.x), swing(|v| v.y));
+            Some((
+                Point2::new(lo.x - sx, lo.y - sy),
+                Point2::new(hi.x + sx, hi.y + sy),
+            ))
+        }
+        // A trim runs on its basis's parameter, mirrored across its own
+        // domain where it runs backwards.
+        PlanarCurve::Trimmed(t) => {
+            let (a, b) = curve.domain();
+            let on_basis = if t.is_reversed() {
+                (a + b - range.1, a + b - range.0)
+            } else {
+                range
+            };
+            planar_bounds(t.basis(), on_basis, tol)?
+        }
+        // An offset runs on its basis's own parameter.
+        PlanarCurve::Offset(o) => match o.basis() {
+            // A line's offset is a line: its own ends.
+            PlanarCurve::Line(_) => Some(ends()?),
+            basis => planar_bounds(basis, range, tol)?.map(|(lo, hi)| {
+                let d = o.distance().abs();
+                (
+                    Point2::new(lo.x - d, lo.y - d),
+                    Point2::new(hi.x + d, hi.y + d),
+                )
+            }),
+        },
+    })
 }
 
 /// A bound for a shape built only from its vertices.
@@ -2407,6 +2637,34 @@ mod tests {
     }
 
     #[test]
+    fn a_planar_faces_tolerance_widens_its_bound_past_its_edges() {
+        // A plane's own bound is empty, so the face's band can only come
+        // from widening its boundary: a face of the box at z = 4 with a
+        // tolerance of 0.01 holds points up to z = 4.01, past the band its
+        // edges and vertices carry.
+        let mut model = Model::new();
+        let built = make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T).unwrap();
+        let top = explore_unique(&model, &built.shape, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .find(|f| {
+                let b = shape_bounds(&model, f, T).unwrap();
+                b.low().unwrap().z > 3.9
+            })
+            .unwrap();
+        let wide = ogeom_core::Tolerance::new(0.01).unwrap();
+        model.node_mut(&top).unwrap().data_mut().widen(wide);
+        let face = shape_bounds(&model, &top, T).unwrap();
+        let whole = shape_bounds(&model, &built.shape, T).unwrap();
+        for bound in [face, whole] {
+            assert!(bound.high().unwrap().z >= 4.01, "{bound}");
+            assert!(bound.high().unwrap().x >= 2.01, "{bound}");
+        }
+        // The faces beside it keep their own bands.
+        assert!(whole.low().unwrap().z > -0.01, "{whole}");
+    }
+
+    #[test]
     fn the_vertex_bound_of_a_box_is_tight_and_the_full_bound_contains_it() {
         // A box's faces sit on planes trimmed to the box, so the two agree
         // closely here, but the vertex bound is documented as an estimate, and
@@ -2704,6 +2962,495 @@ mod tests {
         // cut narrows the bound, it does not pretend the patch is smaller.
         let across = spline_hull_over(&patch, (-40.0, 1.0), (0.0, 1.0), T);
         assert!(across.low().unwrap().y < -400.0, "half of it is still far");
+    }
+
+    /// A cubic patch of 9 by 9 control points, flat but for one tall point
+    /// whose basis along `u` lives on `[0.9416, 0.9499]`, trimmed by a
+    /// circle of radius 0.45 about the chart's middle whose parameter starts
+    /// a sixteenth of a half turn round. The bump stands inside the circle's
+    /// reach (0.95) and wholly past what the trim reads at evenly spaced
+    /// stations from that start (0.5 + 0.45 cos(pi/16) < 0.9414), and its
+    /// top, at `(0.9455, 0.5)`, 0.4455 from the centre, stands taller than
+    /// the rim beside it: the face's bound holds it.
+    #[test]
+    fn a_patch_trimmed_by_a_turned_circle_is_bounded_to_the_circles_reach() {
+        use ogeom_geom::{BSplineSurface, Circle2d, Surface as _};
+        use ogeom_math::{Circle2, ControlGrid, Direction2, Frame2, Point2};
+        let n = 9;
+        let mut points = Vec::with_capacity(n * n);
+        for i in 0..n {
+            for j in 0..n {
+                let z = if (i, j) == (4, 4) { 1000.0 } else { 0.0 };
+                #[allow(clippy::cast_precision_loss)]
+                points.push(Point::new(i as f64, j as f64, z));
+            }
+        }
+        let grid = ControlGrid::new(points, n, n).unwrap();
+        let mut u = vec![0.0; 4];
+        u.extend([0.9416, 0.943, 0.9445, 0.946, 0.9499]);
+        u.extend([1.0; 4]);
+        let patch = BSplineSurface::new(
+            KnotVector::new(u, 3).unwrap(),
+            KnotVector::clamped_uniform(3, n).unwrap(),
+            &grid,
+            T,
+        )
+        .unwrap();
+        let surface = SurfaceGeometry::BSpline(patch);
+        let start = core::f64::consts::PI / 16.0;
+        let frame = Frame2::new(
+            Point2::new(0.5, 0.5),
+            Direction2::from_coords(start.cos(), start.sin(), T).unwrap(),
+        );
+        let circle = Circle2::new(frame, 0.45, T).unwrap();
+
+        let mut model = Model::new();
+        // The edge in space: the trim lifted at many stations, a polyline
+        // through points of the face's own boundary.
+        let stations = 256;
+        let mut lifted = Vec::with_capacity(stations + 1);
+        for k in 0..=stations {
+            #[allow(clippy::cast_precision_loss)]
+            let t = core::f64::consts::TAU * k as f64 / stations as f64;
+            let at = ogeom_geom::Curve2d::point_at(&Circle2d::new(circle), t, T).unwrap();
+            lifted.push(surface.point_at(at.x, at.y, T).unwrap());
+        }
+        let polyline = ogeom_geom::BSplineCurve::new(
+            KnotVector::clamped_uniform(1, stations + 1).unwrap(),
+            lifted.clone(),
+            T,
+        )
+        .unwrap();
+        let curve = model.geometry_mut().add_curve(Curve::BSpline(polyline));
+        let surface_id = model.geometry_mut().add_surface(surface.clone());
+        let pcurve = model
+            .geometry_mut()
+            .add_pcurve(Circle2d::new(circle).into());
+        let vertex = model.add_vertex(ogeom_topo::VertexData::new_in(lifted[0], T));
+        let mut data = ogeom_topo::EdgeData::on_curve_in(
+            curve,
+            ogeom_topo::Location::identity(),
+            (0.0, 1.0),
+            T,
+        );
+        data.add(ogeom_topo::EdgeRepr::PCurve {
+            curve: pcurve,
+            surface: surface_id,
+            location: ogeom_topo::Location::identity(),
+            range: (0.0, core::f64::consts::TAU),
+        });
+        let edge = model.add_edge(data, &[vertex.clone(), vertex]).unwrap();
+        let wire = crate::make_wire(&mut model, &[edge], T).unwrap().shape;
+        let face = crate::make_face_on(&mut model, surface_id, &[wire], T)
+            .unwrap()
+            .shape;
+
+        let (apex_u, apex_v) = (0.9455, 0.5);
+        assert!(Point2::new(apex_u, apex_v).distance(circle.centre()) < circle.radius());
+        let apex = surface.point_at(apex_u, apex_v, T).unwrap();
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        assert!(
+            bound.contains(apex),
+            "the bound {bound:?} misses the face's point {apex:?}"
+        );
+    }
+
+    /// A face on `surface` trimmed by the chart polygon `corners`: each
+    /// side a straight pcurve, and its edge in space the side lifted by
+    /// `lift` at 64 stations as a polyline. A chord between two points of
+    /// a side stays within the side's reach along every axis, so the
+    /// boundary holds no more than the side does.
+    fn chart_polygon_face(
+        model: &mut Model,
+        surface: SurfaceGeometry,
+        corners: &[ogeom_math::Point2],
+        lift: &dyn Fn(ogeom_math::Point2) -> Point,
+    ) -> Shape {
+        use ogeom_geom::Line2d;
+        let surface_id = model.geometry_mut().add_surface(surface);
+        let vertices: Vec<Shape> = corners
+            .iter()
+            .map(|c| model.add_vertex(ogeom_topo::VertexData::new_in(lift(*c), T)))
+            .collect();
+        let stations = 64;
+        let mut edges = Vec::with_capacity(corners.len());
+        for k in 0..corners.len() {
+            let (a, b) = (corners[k], corners[(k + 1) % corners.len()]);
+            let lifted: Vec<Point> = (0..=stations)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = i as f64 / stations as f64;
+                    lift(a + (b - a) * t)
+                })
+                .collect();
+            let polyline = BSplineCurve::new(
+                KnotVector::clamped_uniform(1, stations + 1).unwrap(),
+                lifted,
+                T,
+            )
+            .unwrap();
+            let curve = model.geometry_mut().add_curve(Curve::BSpline(polyline));
+            let side = Line2d::segment(a, b, T).unwrap();
+            let length = a.distance(b);
+            let pcurve = model.geometry_mut().add_pcurve(side.into());
+            let mut data = ogeom_topo::EdgeData::on_curve_in(
+                curve,
+                ogeom_topo::Location::identity(),
+                (0.0, 1.0),
+                T,
+            );
+            data.add(ogeom_topo::EdgeRepr::PCurve {
+                curve: pcurve,
+                surface: surface_id,
+                location: ogeom_topo::Location::identity(),
+                range: (0.0, length),
+            });
+            let ends = [
+                vertices[k].clone(),
+                vertices[(k + 1) % corners.len()].clone(),
+            ];
+            edges.push(model.add_edge(data, &ends).unwrap());
+        }
+        let wire = crate::make_wire(model, &edges, T).unwrap().shape;
+        crate::make_face_on(model, surface_id, &[wire], T)
+            .unwrap()
+            .shape
+    }
+
+    /// The torus of major radius `major` and minor radius `minor` about
+    /// the world's z.
+    fn world_torus(major: f64, minor: f64) -> SurfaceGeometry {
+        TorusSurface::new(Torus::new(Frame::WORLD, major, minor, T).unwrap()).into()
+    }
+
+    /// The chart rectangle `[u0, u1] x [v0, v1]`, counterclockwise.
+    fn chart_rectangle(u: (f64, f64), v: (f64, f64)) -> Vec<ogeom_math::Point2> {
+        use ogeom_math::Point2;
+        vec![
+            Point2::new(u.0, v.0),
+            Point2::new(u.1, v.0),
+            Point2::new(u.1, v.1),
+            Point2::new(u.0, v.1),
+        ]
+    }
+
+    /// A spindle torus (minor radius 5 past major radius 2) trimmed to
+    /// its inner patch `[pi - 0.5, pi + 0.5]^2`. There the ring's radius
+    /// `2 + 5 cos v` is negative, and `x = (2 + 5 cos v) cos u` is 3 at
+    /// `(pi, pi)`: the patch's largest `x`, a maximum inside it, where its
+    /// boundary reaches only `3 cos 0.5 < 2.64` (sides `u = pi +- 0.5`)
+    /// and `5 cos 0.5 - 2 < 2.39` (sides `v = pi +- 0.5`).
+    #[test]
+    fn a_spindle_toruss_inner_patch_holds_its_inner_maximum() {
+        use ogeom_geom::Surface as _;
+        use std::f64::consts::PI;
+        let surface = world_torus(2.0, 5.0);
+        let mut model = Model::new();
+        let lifted = surface.clone();
+        let face = chart_polygon_face(
+            &mut model,
+            surface.clone(),
+            &chart_rectangle((PI - 0.5, PI + 0.5), (PI - 0.5, PI + 0.5)),
+            &|p| lifted.point_at(p.x, p.y, T).unwrap(),
+        );
+        let apex = surface.point_at(PI, PI, T).unwrap();
+        assert_relative_eq!(apex.x, 3.0, epsilon = 1e-12);
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        assert!(bound.high().unwrap().x >= 3.0, "{bound}");
+    }
+
+    /// A closed patch of degree 1 along `u` on `[0, 1]`, its last column
+    /// its first, trimmed across the seam to `u` in `[-0.3, 0.2]`: the
+    /// chart window wraps to `[0.7, 1]` and `[0, 0.2]`. Its middle row
+    /// dips to `y = -20` at `u = 0.75`, a point of the face, while its
+    /// boundary reaches only `y = -16` (the side `u = -0.3`, read at 0.7).
+    #[test]
+    fn a_closed_patch_trimmed_across_its_seam_holds_the_wrapped_side() {
+        use ogeom_geom::{BSplineSurface, Surface as _};
+        use ogeom_math::{ControlGrid, Point2};
+        // Columns at u = 0, 0.25, 0.5, 0.75, 1; rows at z = 0, 1, 2.
+        let column = |x: f64, middle_y: f64| {
+            [
+                Point::new(x, 0.0, 0.0),
+                Point::new(x, middle_y, 1.0),
+                Point::new(x, 0.0, 2.0),
+            ]
+        };
+        let mut points = Vec::new();
+        for (x, y) in [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (20.0, 0.0),
+            (10.0, -20.0),
+            (0.0, 0.0),
+        ] {
+            points.extend(column(x, y));
+        }
+        let grid = ControlGrid::new(points, 5, 3).unwrap();
+        let patch = BSplineSurface::new(
+            KnotVector::new(vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0], 1).unwrap(),
+            KnotVector::new(vec![0.0, 0.0, 0.5, 1.0, 1.0], 1).unwrap(),
+            &grid,
+            T,
+        )
+        .unwrap();
+        let surface = SurfaceGeometry::BSpline(patch);
+        let mut model = Model::new();
+        let lifted = surface.clone();
+        let face = chart_polygon_face(
+            &mut model,
+            surface.clone(),
+            &chart_rectangle((-0.3, 0.2), (0.0, 1.0)),
+            &|p: Point2| lifted.point_at(p.x.rem_euclid(1.0), p.y, T).unwrap(),
+        );
+        let dip = surface.point_at(0.75, 0.5, T).unwrap();
+        assert_relative_eq!(dip.y, -20.0, epsilon = 1e-12);
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        assert!(bound.low().unwrap().y <= -20.0, "{bound}");
+    }
+
+    /// A torus of radii 10 and 3 trimmed to `u` in `[-0.5, 0.5]` and `v`
+    /// two turns over, `[4 pi - 0.5, 4 pi + 0.5]`: the outer equator's
+    /// point `(13, 0, 0)` at `(0, 4 pi)` is the patch's largest `x`, where
+    /// its boundary reaches `10 + 3 cos 0.5 < 12.64`.
+    #[test]
+    fn a_torus_patch_two_turns_over_holds_its_extreme() {
+        use ogeom_geom::Surface as _;
+        use std::f64::consts::PI;
+        let surface = world_torus(10.0, 3.0);
+        let mut model = Model::new();
+        let lifted = surface.clone();
+        let face = chart_polygon_face(
+            &mut model,
+            surface,
+            &chart_rectangle((-0.5, 0.5), (4.0 * PI - 0.5, 4.0 * PI + 0.5)),
+            &|p| lifted.point_at(p.x, p.y, T).unwrap(),
+        );
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        assert!(bound.high().unwrap().x >= 13.0, "{bound}");
+    }
+
+    /// A torus of radii 10 and 3 trimmed by the chart triangle `(-0.2, 2)`,
+    /// `(2, -0.2)`, `(2 pi + 0.5, 2 pi + 0.5)`. The point `(13, 0, 0)`, the
+    /// face's largest `x`, is `(0, 0)` in the chart, outside the triangle
+    /// (`u + v = 0` is below its side `u + v = 1.8`), and `(2 pi, 2 pi)`, a
+    /// turn over in both directions at once, inside it; no copy a turn over
+    /// in one direction alone is.
+    #[test]
+    fn a_torus_triangle_a_turn_over_both_ways_holds_its_centre() {
+        use ogeom_geom::Surface as _;
+        use ogeom_math::Point2;
+        use std::f64::consts::TAU;
+        let surface = world_torus(10.0, 3.0);
+        let corners: Vec<Point2> = [(-0.2, 2.0), (2.0, -0.2), (TAU + 0.5, TAU + 0.5)]
+            .iter()
+            .map(|(u, v)| Point2::new(*u, *v))
+            .collect();
+        let mut model = Model::new();
+        let lifted = surface.clone();
+        let face = chart_polygon_face(&mut model, surface, &corners, &|p| {
+            lifted.point_at(p.x, p.y, T).unwrap()
+        });
+        let centre = Point::new(13.0, 0.0, 0.0);
+        let at = crate::classify_on_face(
+            &model,
+            &face,
+            centre,
+            ogeom_mesh::Deflection::for_tolerances(T),
+            T,
+        )
+        .unwrap();
+        assert_eq!(at, crate::Containment::In);
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        assert!(bound.high().unwrap().x >= 13.0, "{bound}");
+    }
+
+    /// A sphere of radius 10 trimmed to the chart rectangle `u` in
+    /// `[0.2, 0.8]`, `v` in `[-0.3, 0.3]`, whose side `u = 0.2` carries a
+    /// lobe out to `u = -0.3` over `v` in `[-0.15, 0.15]`, run through in
+    /// a fiftieth of the side's parameter. The lobe holds `(0, 0)`, the
+    /// point `(10, 0, 0)` and the face's largest `x`; a boundary drawn by
+    /// checking each chord at a few parameters steps over the lobe.
+    #[test]
+    fn a_lobe_run_through_quickly_keeps_the_extreme_it_holds() {
+        use ogeom_geom::{BSpline2d, Surface as _};
+        use ogeom_math::Point2;
+        let surface: SurfaceGeometry =
+            SphereSurface::new(Sphere::new(Frame::WORLD, 10.0, T).unwrap()).into();
+        let mut model = Model::new();
+        let surface_id = model.geometry_mut().add_surface(surface.clone());
+        let lift = |p: Point2| surface.point_at(p.x, p.y, T).unwrap();
+        // A chart path through `points` at `params`, the same polyline of
+        // degree 1 in the chart and, lifted, in space.
+        let polyline = |model: &mut Model, points: &[Point2], params: &[f64], ends: [&Shape; 2]| {
+            let mut knots = vec![params[0]];
+            knots.extend_from_slice(params);
+            knots.push(params[params.len() - 1]);
+            let knots = KnotVector::new(knots, 1).unwrap();
+            let lifted: Vec<Point> = points.iter().map(|p| lift(*p)).collect();
+            let curve = BSplineCurve::new(knots.clone(), lifted, T).unwrap();
+            let curve = model.geometry_mut().add_curve(Curve::BSpline(curve));
+            let trace = BSpline2d::new(knots, points.to_vec(), T).unwrap();
+            let pcurve = model.geometry_mut().add_pcurve(trace.into());
+            let range = (params[0], params[params.len() - 1]);
+            let mut data = ogeom_topo::EdgeData::on_curve_in(
+                curve,
+                ogeom_topo::Location::identity(),
+                range,
+                T,
+            );
+            data.add(ogeom_topo::EdgeRepr::PCurve {
+                curve: pcurve,
+                surface: surface_id,
+                location: ogeom_topo::Location::identity(),
+                range,
+            });
+            model
+                .add_edge(data, &[ends[0].clone(), ends[1].clone()])
+                .unwrap()
+        };
+        // `steps` even steps from `a` to `b`, at parameters `t0` to `t1`.
+        let run = |a: Point2, b: Point2, steps: u32, (t0, t1): (f64, f64)| -> Vec<(Point2, f64)> {
+            (0..=steps)
+                .map(|i| {
+                    let f = f64::from(i) / f64::from(steps);
+                    (a + (b - a) * f, t0 + (t1 - t0) * f)
+                })
+                .collect()
+        };
+        let p = Point2::new;
+        let corners = [p(0.2, -0.3), p(0.8, -0.3), p(0.8, 0.3), p(0.2, 0.3)];
+        let vertices: Vec<Shape> = corners
+            .iter()
+            .map(|c| model.add_vertex(ogeom_topo::VertexData::new_in(lift(*c), T)))
+            .collect();
+        let mut edges = Vec::new();
+        for k in 0..3 {
+            let path = run(corners[k], corners[k + 1], 60, (0.0, 1.0));
+            let (points, params): (Vec<Point2>, Vec<f64>) = path.into_iter().unzip();
+            edges.push(polyline(
+                &mut model,
+                &points,
+                &params,
+                [&vertices[k], &vertices[k + 1]],
+            ));
+        }
+        // Down the side `u = 0.2`, out along `v = 0.15` to `u = -0.3`, down
+        // to `v = -0.15`, back, and on down; the lobe takes `t` in
+        // `[0.6, 0.62]`, split by length.
+        let (t0, t1) = (0.6, 0.62);
+        let (k1, k2) = (t0 + (t1 - t0) * 0.5 / 1.3, t0 + (t1 - t0) * 0.8 / 1.3);
+        let mut path = run(p(0.2, 0.3), p(0.2, 0.15), 30, (0.0, t0));
+        for leg in [
+            run(p(0.2, 0.15), p(-0.3, 0.15), 60, (t0, k1)),
+            run(p(-0.3, 0.15), p(-0.3, -0.15), 30, (k1, k2)),
+            run(p(-0.3, -0.15), p(0.2, -0.15), 60, (k2, t1)),
+            run(p(0.2, -0.15), p(0.2, -0.3), 30, (t1, 1.0)),
+        ] {
+            path.extend_from_slice(&leg[1..]);
+        }
+        let (points, params): (Vec<Point2>, Vec<f64>) = path.into_iter().unzip();
+        edges.push(polyline(
+            &mut model,
+            &points,
+            &params,
+            [&vertices[3], &vertices[0]],
+        ));
+        let wire = crate::make_wire(&mut model, &edges, T).unwrap().shape;
+        let face = crate::make_face_on(&mut model, surface_id, &[wire], T)
+            .unwrap()
+            .shape;
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        assert!(bound.high().unwrap().x >= 10.0, "{bound}");
+    }
+
+    /// A sphere of radius 10 trimmed by the chart triangle `(-0.5, -0.4)`,
+    /// `(0.4, 0.5)`, `(-0.5, 0.5)`, whose window holds `(0, 0)`, the
+    /// sphere's largest `x`, below its long side `v = u + 0.1`. The face
+    /// reaches `x = 10 cos(u) cos(u + 0.1)` along that side at most, a
+    /// little under 9.98 at `u = -0.05`: the bound leaves the sphere's
+    /// extreme out, proved from the sides themselves.
+    #[test]
+    fn a_sphere_extreme_outside_the_trim_is_left_out() {
+        use ogeom_geom::Surface as _;
+        use ogeom_math::Point2;
+        let surface: SurfaceGeometry =
+            SphereSurface::new(Sphere::new(Frame::WORLD, 10.0, T).unwrap()).into();
+        let corners = [
+            Point2::new(-0.5, -0.4),
+            Point2::new(0.4, 0.5),
+            Point2::new(-0.5, 0.5),
+        ];
+        let mut model = Model::new();
+        let lifted = surface.clone();
+        let face = chart_polygon_face(&mut model, surface, &corners, &|p| {
+            lifted.point_at(p.x, p.y, T).unwrap()
+        });
+        let reach = 10.0 * 0.05_f64.cos().powi(2);
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        let high = bound.high().unwrap().x;
+        assert!(high >= reach - 1e-9 && high < reach + 1e-3, "{bound}");
+    }
+
+    /// A trim running backwards along an offset of the straight trace
+    /// `(t, 0)` on `[0, 10]`, offset 1 to its left: its own parameter `s`
+    /// stands at basis parameter `10 - s`, so over its first unit it runs
+    /// at `x` in `[9, 10]`. Its bound holds its points there, read at its
+    /// own parameter.
+    #[test]
+    fn a_reversed_trim_of_an_offset_is_bounded_where_it_runs() {
+        use ogeom_geom::{Curve2d as _, Offset2d, PlanarCurve, Reversible as _, Trig2d, Trimmed2d};
+        use ogeom_math::{Point2, Vector2};
+        let trace = Trig2d::new(
+            Point2::new(0.0, 0.0),
+            Vector2::new(1.0, 0.0),
+            Vector2::ZERO,
+            Vector2::ZERO,
+            (0.0, 10.0),
+        )
+        .unwrap();
+        let offset = Offset2d::new(PlanarCurve::Trig(trace), 1.0).unwrap();
+        let trim: PlanarCurve = Trimmed2d::new(PlanarCurve::Offset(Box::new(offset)), 0.0, 10.0, T)
+            .unwrap()
+            .into();
+        let backwards = trim.reversed();
+        let (lo, hi) = planar_bounds(&backwards, (0.0, 1.0), T).unwrap().unwrap();
+        for s in [0.0, 0.5, 1.0] {
+            let p = backwards.point_at(s, T).unwrap();
+            assert!(
+                p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y,
+                "{p:?} outside {lo:?}..{hi:?}"
+            );
+        }
+    }
+
+    /// An edge whose curve is placed by its own location, and a face whose
+    /// surface is: each is bounded where it stands, a translation of 100
+    /// along x away from where the stored geometry lies.
+    #[test]
+    fn a_located_curve_or_surface_is_bounded_where_it_is_placed() {
+        use ogeom_math::Transform;
+        let mut model = Model::new();
+        let shift = model.add_datum(Transform::translation(Vector::new(100.0, 0.0, 0.0)));
+        let moved = ogeom_topo::Location::of(shift);
+        let line = LineCurve::segment(Point::ORIGIN, Point::new(1.0, 0.0, 0.0), T).unwrap();
+        let curve = model.geometry_mut().add_curve(Curve::Line(line));
+        // No vertices: the bound is the curve's alone.
+        let data = ogeom_topo::EdgeData::on_curve_in(curve, moved.clone(), (0.0, 1.0), T);
+        let bare = model.add_edge(data, &[]).unwrap();
+        let bound = shape_bounds(&model, &bare, T).unwrap();
+        assert!(bound.low().unwrap().x >= 99.0, "{bound}");
+        assert!(bound.high().unwrap().x >= 101.0, "{bound}");
+
+        let sphere: SurfaceGeometry =
+            SphereSurface::new(Sphere::new(Frame::WORLD, 2.0, T).unwrap()).into();
+        let id = model.geometry_mut().add_surface(sphere);
+        let face = model
+            .add_face(ogeom_topo::FaceData::natural_in(id, moved, T), &[])
+            .unwrap();
+        let bound = shape_bounds(&model, &face, T).unwrap();
+        assert!(bound.low().unwrap().x >= 97.9, "{bound}");
+        assert!(bound.high().unwrap().x >= 102.0, "{bound}");
     }
 
     /// A thread flank: a cubic strip from radius 3 to 4, swept `turns`

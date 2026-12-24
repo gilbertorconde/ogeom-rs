@@ -211,6 +211,14 @@ pub(super) fn round(
         }
         let mut walls: Vec<(Vector, Point)> = tip.planes.iter().map(|&p| (m[p], corner)).collect();
         walls.extend(edges.iter().map(|(direction, _)| (-*direction, tip.centre)));
+        let cell = super::vertex_setbacks::Cell {
+            corner,
+            planes: m,
+            walls: &walls,
+            extent: 2.0 * tip.centre.distance(corner) + radius,
+            named: "the ball's corner cell",
+        };
+        super::vertex_setbacks::guard_cell_walls(model, solid, vertex, &cell, &|_| false, tol)?;
         let tool = super::vertex_tools::ball_polytope(model, &walls, tip.centre, radius, tol)?;
         let cut = ogeom_bool::cut(model, &rounded, &tool, tol).map_err(|e| {
             ogeom_core::ogeom_err!(
@@ -253,6 +261,25 @@ pub(super) fn round(
                 "the ridge's host plane is no longer a face of the solid"
             )
         };
+        // The strip's cell: between the two planes, square to the ridge
+        // at its ends, and on the crease's side of the plane through the
+        // ridge square to the way from the crease to it.
+        let toward = (v1 - on_crease(v1)).normalized(tol)?;
+        let walls = [
+            (m[a], corner),
+            (m[c], corner),
+            (along, v1),
+            (-along, v2),
+            (-toward, v1),
+        ];
+        let cell = super::vertex_setbacks::Cell {
+            corner,
+            planes: m,
+            walls: &walls,
+            extent: 2.0 * v1.distance(corner).max(v2.distance(corner)) + radius,
+            named: "the ball's corner cell",
+        };
+        super::vertex_setbacks::guard_cell_walls(model, solid, vertex, &cell, &|_| false, tol)?;
         let faces = [face_on(model, m[a])?, face_on(model, m[c])?];
         let seat = crate::support::Seat {
             start: on_crease(v1),

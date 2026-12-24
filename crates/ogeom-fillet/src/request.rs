@@ -279,8 +279,118 @@ impl BlendRequest {
         // A route that met the cancel may give way to one that asks no
         // checkpoint after it, and still build.
         ogeom_core::progress::finished(ogeom_bool::sharing_sections(|| {
-            self.build_each(model, solid, tol)
+            let edges = self.asked_edges();
+            let refused = match crate::engine::aside_after(solid, &edges, || {
+                self.build_each(model, solid, tol)
+            }) {
+                Err(refused @ (OgeomError::Construction(_) | OgeomError::NotDone(_))) => refused,
+                done => return done,
+            };
+            self.aside(model, solid, &edges, tol)?.ok_or(refused)
         }))
+    }
+
+    /// Every edge the request asks, in request order.
+    fn asked_edges(&self) -> Vec<Shape> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.edges.iter().cloned())
+            .collect()
+    }
+
+    /// The request built on a copy of `solid` with the features none of
+    /// its edges stands on taken off, those features put back after
+    /// (amendment "features standing apart"): what every reading of a
+    /// request refused on the solid as given tries, so that each builds
+    /// where the others do. `None` where that does not build.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Cancelled`] where the work is cancelled; as reading
+    /// the shapes.
+    fn aside(
+        &self,
+        model: &mut Model,
+        solid: &Shape,
+        edges: &[Shape],
+        tol: Tolerances,
+    ) -> OgeomResult<Option<Built>> {
+        crate::engine::features_aside(
+            model,
+            solid,
+            edges,
+            &mut |model, copy, images| {
+                let Some(request) = self.on_images(images) else {
+                    return Ok(None);
+                };
+                request.build_each(model, copy, tol).map(Some)
+            },
+            tol,
+        )
+    }
+
+    /// This request on the images of its shapes; `None` where one has none.
+    fn on_images(&self, images: &crate::engine::Images) -> Option<Self> {
+        let face = |f: &Shape| images.of(f);
+        let section = |section: &BlendSection| -> Option<BlendSection> {
+            Some(match section {
+                BlendSection::RoundDistances {
+                    face: f,
+                    on_face,
+                    on_other,
+                    profile,
+                } => BlendSection::RoundDistances {
+                    face: face(f)?,
+                    on_face: *on_face,
+                    on_other: *on_other,
+                    profile: *profile,
+                },
+                BlendSection::DistanceLaws {
+                    face: f,
+                    on_face,
+                    on_other,
+                    profile,
+                } => BlendSection::DistanceLaws {
+                    face: face(f)?,
+                    on_face: on_face.clone(),
+                    on_other: on_other.clone(),
+                    profile: *profile,
+                },
+                BlendSection::Chamfer(spec) => BlendSection::Chamfer(spec.on(face)?),
+                other => other.clone(),
+            })
+        };
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            entries.push(Entry {
+                edges: entry
+                    .edges
+                    .iter()
+                    .map(|e| images.of(e))
+                    .collect::<Option<_>>()?,
+                section: section(&entry.section)?,
+            });
+        }
+        let mut setbacks = Vec::with_capacity(self.setbacks.len());
+        for (vertex, at) in &self.setbacks {
+            setbacks.push((
+                images.of(vertex)?,
+                Setbacks {
+                    per_edge: at
+                        .per_edge
+                        .iter()
+                        .map(|(e, d)| Some((images.of(e)?, *d)))
+                        .collect::<Option<_>>()?,
+                    default: at.default,
+                    continuity: at.continuity,
+                },
+            ));
+        }
+        Some(Self {
+            entries,
+            setbacks,
+            ..self.clone()
+        })
     }
 
     /// [`build`](Self::build), each boolean asking its own sections.
@@ -440,7 +550,28 @@ impl BlendRequest {
         solid: &Shape,
         tol: Tolerances,
     ) -> Result<Built, BlendRefusal> {
-        let built = ogeom_bool::sharing_sections(|| self.build_checked_each(model, solid, tol));
+        let built = ogeom_bool::sharing_sections(|| {
+            let edges = self.asked_edges();
+            let refusal = match crate::engine::aside_after(solid, &edges, || {
+                self.build_checked_each(model, solid, tol)
+            }) {
+                Err(refusal)
+                    if matches!(
+                        refusal.error,
+                        OgeomError::Construction(_) | OgeomError::NotDone(_)
+                    ) =>
+                {
+                    refusal
+                }
+                done => return done,
+            };
+            // As the build reads it: the features set aside.
+            match self.aside(model, solid, &edges, tol) {
+                Ok(Some(built)) => Ok(built),
+                Ok(None) => Err(refusal),
+                Err(e) => Err(BlendRefusal::whole(e)),
+            }
+        });
         match ogeom_core::progress::checkpoint() {
             Ok(()) => built,
             Err(cancelled) => Err(BlendRefusal::whole(cancelled)),
@@ -512,6 +643,35 @@ impl BlendRequest {
         solid: &Shape,
         tol: Tolerances,
     ) -> OgeomResult<(Built, Vec<BlendRefusal>)> {
+        let edges = self.asked_edges();
+        let partial = crate::engine::aside_after(solid, &edges, || {
+            self.build_partial_each(model, solid, tol)
+        });
+        let refused = match partial {
+            Ok((_, ref refusals)) if refusals.is_empty() => None,
+            Ok(_) | Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => Some(()),
+            Err(_) => None,
+        };
+        // An edge left sharp, or none built: the whole request as the build
+        // reads it, the features set aside, before a subset.
+        let partial = match refused {
+            Some(()) => match self.aside(model, solid, &edges, tol)? {
+                Some(built) => Ok((built, Vec::new())),
+                None => partial,
+            },
+            None => partial,
+        };
+        ogeom_core::progress::checkpoint()?;
+        partial
+    }
+
+    /// [`build_partial`](Self::build_partial) on the solid as given.
+    fn build_partial_each(
+        &self,
+        model: &mut Model,
+        solid: &Shape,
+        tol: Tolerances,
+    ) -> OgeomResult<(Built, Vec<BlendRefusal>)> {
         match self.without_seams(model, solid, tol)? {
             PastSeams::Unchanged => {}
             PastSeams::Nothing => {
@@ -562,8 +722,8 @@ impl BlendRequest {
     /// distances the scale on both), and under a law station that
     /// station's value.
     ///
-    /// The seat is read first, without building, as [`seat`](Self::seat)
-    /// reads it alone; then the request is built on a copy of the model,
+    /// The seat is read first, as [`seat`](Self::seat) reads it alone;
+    /// then the request is built on a copy of the model,
     /// first at the
     /// seat reading (at `up_to` where the seat cannot be read) and a
     /// [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) past it, then doubling or halving the size until
@@ -606,7 +766,13 @@ impl BlendRequest {
         tol: Tolerances,
     ) -> OgeomResult<BlendLimit> {
         self.reading(vary, |sizing, unit| {
-            let limit = crate::limit::limit_of(model, solid, sizing, up_to * unit, tol)?;
+            let aside_seat = || {
+                Ok(self
+                    .aside_seat(model, solid, vary, up_to, tol)?
+                    .map(|seat| seat * unit))
+            };
+            let limit =
+                crate::limit::limit_of(model, solid, sizing, up_to * unit, aside_seat, tol)?;
             Ok(BlendLimit {
                 size: per(limit.size, unit),
                 refused: per(limit.refused, unit),
@@ -633,10 +799,16 @@ impl BlendRequest {
         Ok(self.limit(model, solid, vary, up_to, tol)?.size)
     }
 
-    /// The seat reading [`limit`](Self::limit) starts from, without
-    /// building: the size where a contact of the blend first leaves its
-    /// face, at most `up_to`, in the request's own measure. `None` where no
-    /// size above the confusion distance stays seated.
+    /// The seat reading [`limit`](Self::limit) starts from, read without
+    /// building on the solid as given: the size where a contact of the
+    /// blend first leaves its face, at most `up_to`, in the request's own measure. `None` where no
+    /// size above the confusion distance stays seated. Where the solid as
+    /// given refuses the reading, it is read as the build reads a refused
+    /// request, on a copy with the features none of its edges stands on
+    /// set aside (amendment "features standing apart"), and answers only
+    /// where the request then builds at that seat, the features put back,
+    /// as [`limit`](Self::limit)'s probes build it; otherwise the refusal
+    /// on the solid stands. [`limit`](Self::limit) reads the same seat.
     ///
     /// # Errors
     ///
@@ -649,12 +821,66 @@ impl BlendRequest {
         up_to: f64,
         tol: Tolerances,
     ) -> OgeomResult<Option<f64>> {
-        self.reading(vary, |sizing, unit| {
+        let refused = match self.reading(vary, |sizing, unit| {
             Ok(per(
                 crate::limit::seat_of(model, solid, sizing, up_to * unit, tol)?,
                 unit,
             ))
-        })
+        }) {
+            Err(refused @ (OgeomError::Construction(_) | OgeomError::NotDone(_))) => refused,
+            done => return done,
+        };
+        match self.aside_seat(model, solid, vary, up_to, tol)? {
+            Some(seat) => Ok(Some(seat)),
+            None => Err(refused),
+        }
+    }
+
+    /// The seat read on a copy of `solid` with the features none of the
+    /// request's edges stands on set aside, in the request's own measure,
+    /// where the request builds at it on `solid` itself as a build reads it
+    /// (on the solid, or with the features set aside and put back); `None`
+    /// where the copy cannot be made, its seat is refused or holds no size,
+    /// or the request does not build there.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Cancelled`] where the work is cancelled; as reading
+    /// the shapes.
+    fn aside_seat(
+        &self,
+        model: &Model,
+        solid: &Shape,
+        vary: Vary,
+        up_to: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<f64>> {
+        let edges = self.asked_edges();
+        let Some(aside) = crate::engine::set_aside(model, solid, &edges, tol)? else {
+            return Ok(None);
+        };
+        let Some(request) = self.on_images(&aside.images) else {
+            return Ok(None);
+        };
+        let seat = match request.reading(vary, |sizing, unit| {
+            Ok(per(
+                crate::limit::seat_of(&aside.model, &aside.copy.shape, sizing, up_to * unit, tol)?,
+                unit,
+            ))
+        }) {
+            Ok(Some(seat)) => seat,
+            Ok(None) | Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        match self.reading(vary, |sizing, unit| {
+            crate::limit::builds_at(model, solid, sizing, seat * unit, tol)
+        }) {
+            Ok(true) => Ok(Some(seat)),
+            Ok(false) | Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The request read as the [`BlendSizing`] its reading takes, and the

@@ -422,3 +422,109 @@ fn sheet_booleans_refuse_what_they_do_not_resolve() {
     );
     assert!(said(split_sheet(&mut model, &sheet, &overlapping, T)).contains("lie on one surface"));
 }
+
+/// A spindle torus, minor radius 5 past major radius 2, trimmed to its
+/// inner patch `[pi - 0.5, pi + 0.5]^2` of its chart: each side a straight
+/// pcurve, its edge the side lifted at 256 stations as a polyline, which
+/// keeps within `5 (1 - cos(1 / 512)) < 1e-5` of the surface, the edge's
+/// tolerance here. The patch reaches `x = 3` at `(pi, pi)`, inside it,
+/// and its boundary only `3 cos 0.5 < 2.64`.
+fn spindle_patch(model: &mut Model) -> Shape {
+    use ogeom_geom::{BSplineCurve, Line2d, Surface as _, TorusSurface};
+    use ogeom_math::{KnotVector, Point2, Torus};
+    let surface: SurfaceGeometry =
+        TorusSurface::new(Torus::new(Frame::WORLD, 2.0, 5.0, T).unwrap()).into();
+    let corners = [
+        Point2::new(PI - 0.5, PI - 0.5),
+        Point2::new(PI + 0.5, PI - 0.5),
+        Point2::new(PI + 0.5, PI + 0.5),
+        Point2::new(PI - 0.5, PI + 0.5),
+    ];
+    let lift = |p: Point2| surface.point_at(p.x, p.y, T).unwrap();
+    let surface_id = model.geometry_mut().add_surface(surface.clone());
+    let vertices: Vec<Shape> = corners
+        .iter()
+        .map(|c| model.add_vertex(ogeom_topo::VertexData::new_in(lift(*c), T)))
+        .collect();
+    let stations = 256;
+    let loose = ogeom_core::Tolerance::new(1e-5).unwrap();
+    let mut edges = Vec::new();
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let lifted: Vec<Point> = (0..=stations)
+            .map(|i| lift(a + (b - a) * (f64::from(i) / f64::from(stations))))
+            .collect();
+        let polyline = BSplineCurve::new(
+            KnotVector::clamped_uniform(1, lifted.len()).unwrap(),
+            lifted,
+            T,
+        )
+        .unwrap();
+        let curve = model.geometry_mut().add_curve(Curve::BSpline(polyline));
+        let pcurve = model
+            .geometry_mut()
+            .add_pcurve(Line2d::segment(a, b, T).unwrap().into());
+        let mut data = ogeom_topo::EdgeData::on_curve_in(
+            curve,
+            ogeom_topo::Location::identity(),
+            (0.0, 1.0),
+            T,
+        );
+        data.add(ogeom_topo::EdgeRepr::PCurve {
+            curve: pcurve,
+            surface: surface_id,
+            location: ogeom_topo::Location::identity(),
+            range: (0.0, a.distance(b)),
+        });
+        let edge = model
+            .add_edge(data, &[vertices[k].clone(), vertices[(k + 1) % 4].clone()])
+            .unwrap();
+        model.node_mut(&edge).unwrap().data_mut().widen(loose);
+        edges.push(edge);
+    }
+    let wire = make_wire(model, &edges, T).unwrap().shape;
+    ogeom_algo::make_face_on(model, surface_id, &[wire], T)
+        .unwrap()
+        .shape
+}
+
+/// The spindle patch against the half space `x <= 2.7` and a box over
+/// `x` in `[2.7, 3.7]`, wide enough across that the patch's points past
+/// `x = 2.7` (`|y| < 1.4`, `|z| < 1.8`) stay inside it. The patch crosses
+/// the plane `x = 2.7` in a loop of its own, though its boundary stops
+/// short of it: the section is that loop, and the box keeps the cap
+/// inside the loop.
+#[test]
+fn a_spindle_patch_crossing_a_plane_inside_its_boundary_has_a_section() {
+    let mut model = Model::new();
+    let patch = spindle_patch(&mut model);
+    let bound = shape_bounds(&model, &patch, T).unwrap();
+    assert!(bound.high().unwrap().x >= 3.0, "{bound}");
+    let below = below_x(&mut model, 2.7);
+    let section = ogeom_bool::section(&mut model, &patch, &below, T).unwrap();
+    let edges = explore_unique(&model, &section.shape, ShapeType::Edge).unwrap();
+    assert!(!edges.is_empty(), "the patch crosses the plane");
+    for edge in &edges {
+        let (curve, (a, b)) = ogeom_algo::placed_edge_curve(&model, edge, T)
+            .unwrap()
+            .unwrap();
+        let at = ogeom_geom::Curve3d::point_at(&curve, f64::midpoint(a, b), T).unwrap();
+        assert!(
+            (at.x - 2.7).abs() <= T.intersection(),
+            "{at:?} off the plane"
+        );
+    }
+    let block = make_box(
+        &mut model,
+        Frame::new(Point::new(2.7, -2.0, -2.0), Direction::Z, Direction::X, T).unwrap(),
+        (1.0, 4.0, 4.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let kept = common(&mut model, &patch, &block, T).unwrap();
+    assert!(
+        !faces(&model, &kept.shape).is_empty(),
+        "the box holds a cap"
+    );
+}

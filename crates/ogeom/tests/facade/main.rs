@@ -47,6 +47,7 @@ mod boolean_shared_sections;
 mod boolean_tangent_bands;
 mod boolean_tangent_profile;
 mod bore_rim;
+mod bounds_placed;
 mod brep_format;
 mod brep_saved;
 mod built_by_hand;

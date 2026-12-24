@@ -53,6 +53,34 @@ pub enum Chamfer {
     },
 }
 
+impl Chamfer {
+    /// This chamfer with its face read through `on`; `None` where the face
+    /// has no image there.
+    pub(crate) fn on(&self, on: impl Fn(&Shape) -> Option<Shape>) -> Option<Self> {
+        Some(match self {
+            Self::Symmetric(d) => Self::Symmetric(*d),
+            Self::Distances {
+                face,
+                on_face,
+                on_other,
+            } => Self::Distances {
+                face: on(face)?,
+                on_face: *on_face,
+                on_other: *on_other,
+            },
+            Self::Angle {
+                face,
+                distance,
+                angle,
+            } => Self::Angle {
+                face: on(face)?,
+                distance: *distance,
+                angle: *angle,
+            },
+        })
+    }
+}
+
 /// Bevel several edges of a solid as one operation, each with its own chamfer:
 /// the construction of a [`BlendRequest`](crate::BlendRequest) of bevels alone
 /// at the default options.

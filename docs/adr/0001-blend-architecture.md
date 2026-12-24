@@ -6960,6 +6960,81 @@ refused at 10.01 as its contact leaves the side face, and
 `tests/fillet/exact_limits.rs` reads its largest radius as 10, the side's
 height.
 
+### Amendment: features standing apart (#1898)
+
+The polyhedral engine closes corners no other route closes (a convex and a
+concave round meeting, bevels at such a corner, a round beside a bevel), but
+only on a solid bounded by planes. A hole or a boss anywhere on the part,
+however far from the corner, made those requests refuse, though every face
+at the corner is a plane.
+
+**Rule.**
+
+- A request refused on a solid as given is built on a copy with every
+  feature none of its edges stands on taken off: each face on a curved
+  surface not beside a requested edge, with the faces joined to it along
+  their outer rings and inner rings read as holes
+  ([`ogeom_bool::remove_faces`], one feature at a time). The solid is
+  first baked where it is placed. Only a single solid with one shell is
+  read, and a solid with voids keeps its refusal. The rounds engine reads
+  a compound solid by solid, so rounds set aside each solid's features;
+  bevels and mixed requests on a compound keep their refusal.
+- With `S` the solid, `C` the copy and `B` the blended copy, `D-` is `C - S`
+  (what the features take) and `D+` is `S - C` (what they add). The result
+  is `(B - D-) + D+`, cut and fused one feature solid at a time.
+- That equals the solid less the blends' cut `C - B` with their fill
+  `B - C` where neither comes within the confusion distance of `D-` or
+  `D+`. The booleans between `C` and `B` refuse at the very corners this
+  route is for, so the separation is read without them: each solid of `D-`
+  and `D+` is boxed on guaranteed bounds, widened by 100 confusion
+  distances, and `C` and `B` cut down to the box must be the same solid,
+  face for face. Then the blends do not reach into the box.
+- The blends' faces are read from the history of the build on the copy,
+  never guessed from the result; a build that records none is refused.
+  The result must be one solid with one shell. Every blend face comes
+  through putting the features back as one image, the same face, and
+  every face the features took off comes back matched one to one to a
+  face of the result, the same surface and the same edges. The result is
+  checked valid.
+- Every reading of a request goes the same way: building; building with
+  refusals named per blend, each set its probes build (rounds under either
+  corner, bevels) set aside alike; building partly, each set likewise; the
+  largest size, each probe; the seat reading, read on the copy where the
+  solid as given refuses it and kept only where the request builds at
+  that seat, the features put back (the largest size reads the same
+  seat); setback corners at a vertex
+  (`round_vertex_setback`, `round_vertex_setback_sharp`), set aside over
+  the corner's edges; and the rounds engine's own last route (so a request
+  whose rounds stand apart in groups, a corner's edges and a hole's rim,
+  builds each group on its own copy). The features are set aside once per
+  request; a cancel met on the way is passed on, never read as a refusal.
+- A vertex round (`round_vertex`) sets nothing aside. It cuts a cell at
+  the corner (the block its one ball, an envelope's tip or ridge, or a
+  curved corner's cone is cut from) and fills it, so it reads more than
+  the faces at its vertex: it is refused by name where a face of the
+  solid other than the corner's own, or the bands carried to it, may
+  reach inside a cell it cuts, and where the result holds other than as
+  many solids and shells as the solid did (a boss standing on a face the
+  cut takes away would be left loose). A planar face is read
+  from its own vertices, edges and trim: a vertex inside the cell, an
+  edge entering it, or the cell's section by its plane inside its trim.
+  A curved face can reach in through its interior with its whole
+  boundary outside, so it is refused unless it is proved clear of the
+  cell: its guaranteed bound wholly past one wall or apart from the box
+  of a closed cell's corners, or a cylinder, cone, sphere or torus
+  clear of the corners in closed form. Setback corners read
+  the same guard.
+- Elsewhere the request keeps its own refusal.
+
+**Not covered.** A feature beside a requested edge (a hole rim asked with
+the corner's edges and no group apart from them), a feature the blends
+reach or touch, a curved face the request stands on, solids with voids,
+and bevels or mixed requests on a compound. Under facet bevel corners the
+culprits a checked refusal names are read on the solid as given; only the
+edges it removes are read with the features aside. The boxes are
+axis-aligned, so on a turned part a feature the blends miss may still
+refuse. Rounding every edge of a bracket with holes is still refused.
+
 ## 12. Acceptance corpus
 
 From #902:

@@ -21,7 +21,6 @@ pub(crate) fn guard(
     setback: &[f64],
     tol: Tolerances,
 ) -> OgeomResult<()> {
-    let near = tol.confusion() * 100.0;
     let mut walls: Vec<_> = frame.m.iter().map(|m| (*m, frame.corner)).collect();
     walls.extend(
         frame
@@ -30,17 +29,66 @@ pub(crate) fn guard(
             .zip(setback)
             .map(|(d, s)| (-d.vector(), frame.corner + d.vector() * *s)),
     );
+    let extent = setback.iter().copied().fold(1.0, f64::max) * 2.0;
+    let cell = Cell {
+        corner: frame.corner,
+        planes: &frame.m,
+        walls: &walls,
+        extent,
+        named: "the setback corner's cell",
+    };
+    guard_cell_walls(model, solid, vertex, &cell, &|_| false, tol)
+}
+
+/// A convex cell a corner's tool cuts from a solid: `walls`, each an
+/// inward normal and a point, the half spaces it is the common part of.
+pub(crate) struct Cell<'a> {
+    /// The corner's vertex.
+    pub(crate) corner: Point,
+    /// The inward normals of the corner's own planes through `corner`: a
+    /// planar face on one of them is the corner's, not foreign.
+    pub(crate) planes: &'a [Vector],
+    pub(crate) walls: &'a [(Vector, Point)],
+    /// Half the side of a square about each wall's point holding the
+    /// cell's section by that wall.
+    pub(crate) extent: f64,
+    /// What the refusal calls the cell.
+    pub(crate) named: &'static str,
+}
+
+/// Refused by name where a face of `solid` that does not meet `vertex`,
+/// lies on none of `cell`'s planes and is not one `own` names (the
+/// corner's own bands) may reach inside `cell`. A planar face is read from
+/// its own vertices, edges and trim: a vertex of it inside, an edge
+/// crossing a wall inside, or the cell's section by its plane inside its
+/// trim. A curved face can reach in through its interior alone, its whole
+/// boundary outside, so it is refused unless it is proved clear of the
+/// cell: its guaranteed bound ([`ogeom_algo::shape_bounds`]) wholly past
+/// one wall or, where the walls close the cell, apart from the box holding
+/// the cell's corners; or a cylinder, cone, sphere or torus standing clear
+/// of the corners in closed form ([`turned_clear`]). Geometry only, nothing
+/// built.
+pub(crate) fn guard_cell_walls(
+    model: &Model,
+    solid: &Shape,
+    vertex: &Shape,
+    cell: &Cell<'_>,
+    own: &dyn Fn(&Shape) -> bool,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let near = tol.confusion() * 100.0;
+    let (walls, extent) = (cell.walls, cell.extent);
     let inside = |p: Point| walls.iter().all(|(n, at)| n.dot(p - *at) >= -near);
     let refused = || {
         ogeom_core::ogeom_err!(
             Construction,
-            "another feature of the solid lies inside the setback corner's cell"
+            "another feature of the solid lies inside {}",
+            cell.named
         )
     };
-    let extent = setback.iter().copied().fold(1.0, f64::max) * 2.0;
     for face in explore_unique(model, solid, ShapeType::Face)? {
         let vertices = explore_unique(model, &face, ShapeType::Vertex)?;
-        if vertices.iter().any(|v| v.is_same(vertex)) {
+        if vertices.iter().any(|v| v.is_same(vertex)) || own(&face) {
             continue;
         }
         let planar = model
@@ -48,11 +96,28 @@ pub(crate) fn guard(
             .and_then(|n| n.data().as_face())
             .and_then(|d| model.geometry().surface(d.surface))
             .is_some_and(|s| matches!(s, SurfaceGeometry::Plane(_)));
+        if !planar {
+            // The bound holds the face's vertices and edges too.
+            let bound = ogeom_algo::shape_bounds(model, &face, tol)?;
+            if past_a_wall(&bound, cell, near) {
+                continue;
+            }
+            let Some(corners) = cell_corners(cell, near) else {
+                return Err(refused());
+            };
+            let hull: ogeom_math::Aabb = corners.iter().copied().collect();
+            if hull.expanded(near).intersects(&bound.expanded(near))
+                && !turned_clear(model, &face, &bound, &corners, near)?
+            {
+                return Err(refused());
+            }
+            continue;
+        }
         let (at, normal) = ogeom_algo::face_normal(model, &face, tol)?;
         if planar
-            && frame.m.iter().any(|m| {
+            && cell.planes.iter().any(|m| {
                 normal.cross(*m).magnitude() <= tol.angular() * 10.0
-                    && m.dot(at - frame.corner).abs() <= near
+                    && m.dot(at - cell.corner).abs() <= near
             })
         {
             continue;
@@ -70,7 +135,7 @@ pub(crate) fn guard(
                 let a = curve.point_at(lo, tol)?;
                 let b = curve.point_at(hi, tol)?;
                 let mut range = (0.0_f64, 1.0_f64);
-                for (n, at) in &walls {
+                for (n, at) in walls {
                     let (da, db) = (n.dot(a - *at) + near, n.dot(b - *at) + near);
                     if da < 0.0 && db < 0.0 {
                         range = (1.0, 0.0);
@@ -87,7 +152,7 @@ pub(crate) fn guard(
                     return Err(refused());
                 }
             } else {
-                for (n, at) in &walls {
+                for (n, at) in walls {
                     let plane =
                         ogeom_math::Plane::through(*at, ogeom_math::Direction::new(*n, tol)?);
                     let surface = ogeom_geom::PlaneSurface::over(
@@ -123,12 +188,12 @@ pub(crate) fn guard(
                 for j in i + 1..walls.len() {
                     let normals = [normal, walls[i].0, walls[j].0];
                     let offsets = [
-                        normal.dot(at - frame.corner),
-                        walls[i].0.dot(walls[i].1 - frame.corner),
-                        walls[j].0.dot(walls[j].1 - frame.corner),
+                        normal.dot(at - cell.corner),
+                        walls[i].0.dot(walls[i].1 - cell.corner),
+                        walls[j].0.dot(walls[j].1 - cell.corner),
                     ];
                     let Some(p) =
-                        super::vertex_geometry::solve3(&normals, offsets).map(|p| frame.corner + p)
+                        super::vertex_geometry::solve3(&normals, offsets).map(|p| cell.corner + p)
                     else {
                         continue;
                     };
@@ -149,6 +214,201 @@ pub(crate) fn guard(
         }
     }
     Ok(())
+}
+
+/// Whether `face`, a stretch of a cylinder, a cone, a sphere or a torus, is
+/// proved clear of the hull of `corners` in closed form.
+///
+/// The surface lies within `reach` of its axis over the stretch of it the
+/// face's guaranteed bound spans, or of its centre for a sphere. Where some
+/// direction square to the axis (any, from a centre) has every corner
+/// farther along it than `reach`, a plane stands between the two: the hull
+/// is on one side of it and the face on the other. Such a direction is
+/// looked for towards the hull's corners, sides and faces; one found is a
+/// proof however it was found. The face's boundary may stand off the
+/// surface by its tolerances, which `reach` takes in.
+fn turned_clear(
+    model: &Model,
+    face: &Shape,
+    bound: &ogeom_math::Aabb,
+    corners: &[Point],
+    near: f64,
+) -> OgeomResult<bool> {
+    let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
+        return Ok(false);
+    };
+    let Some(mut surface) = model.geometry().surface(data.surface) else {
+        return Ok(false);
+    };
+    while let SurfaceGeometry::Trimmed(t) = surface {
+        surface = t.basis();
+    }
+    let placed = face.transform(model.datums())?;
+    let size = placed.scale_factor().abs();
+    let (centre, axis, reach) = match surface {
+        SurfaceGeometry::Sphere(s) => (s.sphere().centre(), None, s.sphere().radius() * size),
+        SurfaceGeometry::Cylinder(c) => {
+            let frame = c.cylinder().frame();
+            let reach = c.cylinder().radius() * size;
+            (frame.origin(), Some(frame.z()), reach)
+        }
+        SurfaceGeometry::Torus(t) => {
+            let t = t.torus();
+            let reach = (t.major_radius() + t.minor_radius()) * size;
+            (t.centre(), Some(t.frame().z()), reach)
+        }
+        SurfaceGeometry::Cone(c) => {
+            let cone = c.cone();
+            let frame = cone.frame();
+            let (origin, along) = (
+                placed.apply(frame.origin()),
+                placed.apply_vector(frame.z().vector()),
+            );
+            // The radius is linear along the axis, so it is greatest in
+            // size at an end of the stretch the bound spans.
+            let reach = bound
+                .corners()
+                .into_iter()
+                .map(|p| {
+                    let height = (p - origin).dot(along) / along.dot(along);
+                    cone.radius_at(height).abs() * size
+                })
+                .fold(0.0, f64::max);
+            (frame.origin(), Some(frame.z()), reach)
+        }
+        _ => return Ok(false),
+    };
+    let mut slack = data.tolerance.get();
+    for edge in explore_unique(model, face, ShapeType::Edge)? {
+        if let Some(e) = model.node(&edge).and_then(|n| n.data().as_edge()) {
+            slack = slack.max(e.tolerance.get());
+        }
+    }
+    for vertex in explore_unique(model, face, ShapeType::Vertex)? {
+        if let Some(v) = model.node(&vertex).and_then(|n| n.data().as_vertex()) {
+            slack = slack.max(v.tolerance.get());
+        }
+    }
+    let reach = reach + slack + near;
+    if !reach.is_finite() {
+        return Ok(false);
+    }
+    let centre = placed.apply(centre);
+    let axis = axis.map(|z| placed.apply_vector(z.vector()));
+    let square = |v: Vector| match axis {
+        Some(z) => v - z * (v.dot(z) / z.dot(z)),
+        None => v,
+    };
+    let from: Vec<Vector> = corners.iter().map(|p| square(*p - centre)).collect();
+    let parts = |d: Vector| {
+        let length = d.magnitude();
+        length > reach && from.iter().all(|p| p.dot(d) > reach * length)
+    };
+    for (i, a) in from.iter().enumerate() {
+        if parts(*a) {
+            return Ok(true);
+        }
+        for (j, b) in from.iter().enumerate().skip(i + 1) {
+            // The foot on the line through two corners.
+            let side = *b - *a;
+            let run = side.dot(side);
+            if run > 0.0 && parts(*a - side * (a.dot(side) / run)) {
+                return Ok(true);
+            }
+            if axis.is_some() {
+                continue;
+            }
+            for c in &from[j + 1..] {
+                // The foot on the plane through three.
+                let normal = side.cross(*c - *a);
+                let run = normal.dot(normal);
+                if run > 0.0 && parts(normal * (a.dot(normal) / run)) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every corner of `bound`, widened by `near`, lies more than
+/// `near` past one wall of `cell`.
+fn past_a_wall(bound: &ogeom_math::Aabb, cell: &Cell<'_>, near: f64) -> bool {
+    let (Some(low), Some(high)) = (bound.low(), bound.high()) else {
+        return true;
+    };
+    let finite = [low.x, low.y, low.z, high.x, high.y, high.z]
+        .iter()
+        .all(|c| c.is_finite());
+    let corners = bound.expanded(near).corners();
+    finite
+        && cell.walls.iter().any(|(n, at)| {
+            let reach = near * n.magnitude();
+            corners.iter().all(|c| n.dot(*c - *at) < -reach)
+        })
+}
+
+/// The corners of `cell`, whose hull it is where its walls close it; `None`
+/// where they do not, or where a corner cannot be read.
+fn cell_corners(cell: &Cell<'_>, near: f64) -> Option<Vec<Point>> {
+    let walls = cell.walls;
+    // The walls close the cell where no direction runs inside every one
+    // of them: such a direction, were there one, would run along a line
+    // two walls share, or every normal would lie in one plane. Read
+    // loosely, so a cell nearly open counts as open.
+    let parallel = |a: Vector, b: Vector| {
+        a.cross(b).magnitude() <= f64::EPSILON.sqrt() * a.magnitude() * b.magnitude()
+    };
+    let mut rays = Vec::new();
+    for i in 0..walls.len() {
+        for j in i + 1..walls.len() {
+            if !parallel(walls[i].0, walls[j].0) {
+                let r = walls[i].0.cross(walls[j].0);
+                rays.extend([r, -r]);
+            }
+        }
+    }
+    let open = rays.is_empty()
+        || rays.iter().any(|r| {
+            walls
+                .iter()
+                .all(|(n, _)| n.dot(*r) >= -1e-6 * n.magnitude() * r.magnitude())
+        });
+    if open {
+        return None;
+    }
+    // A closed cell is the hull of its corners, each where three walls
+    // meet inside the rest. Three walls no two of them parallel whose
+    // meeting the solve cannot read may hide a corner: nothing is proved.
+    let inside = |p: Point| {
+        walls
+            .iter()
+            .all(|(n, at)| n.dot(p - *at) >= -near * n.magnitude())
+    };
+    let mut hull = vec![cell.corner];
+    for i in 0..walls.len() {
+        for j in i + 1..walls.len() {
+            for k in j + 1..walls.len() {
+                let normals = [walls[i].0, walls[j].0, walls[k].0];
+                let offsets = [
+                    walls[i].0.dot(walls[i].1 - cell.corner),
+                    walls[j].0.dot(walls[j].1 - cell.corner),
+                    walls[k].0.dot(walls[k].1 - cell.corner),
+                ];
+                match super::vertex_geometry::solve3(&normals, offsets) {
+                    Some(p) if inside(cell.corner + p) => hull.push(cell.corner + p),
+                    Some(_) => {}
+                    None => {
+                        let [a, b, c] = normals;
+                        if !(parallel(a, b) || parallel(a, c) || parallel(b, c)) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(hull)
 }
 
 /// Refused by name unless the cell cut from `banded` at `vertex` holds

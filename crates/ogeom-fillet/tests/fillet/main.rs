@@ -57,6 +57,7 @@ mod dome_on_block;
 mod exact_limits;
 mod extrusion_cap;
 mod failing_alone;
+mod features_apart;
 mod fillet;
 mod fillet_cost;
 mod fillet_faces_old_round;

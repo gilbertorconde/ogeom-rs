@@ -1727,7 +1727,26 @@ distance, sampled more finely across and fitted tighter where it tilts. In \
 such a chain a plane against a drum along it is rounded by its exact \
 prism, and a band ending on a convex pipe's sections is marched only \
 just past its crease. Any other such chain is refused by name, naming \
-the vertex (a rib's root short of one of its uprights)."""
+the vertex (a rib's root short of one of its uprights). A request \
+refused on a solid whose curved faces are features standing apart from \
+it (a hole through the base of a bracket, a boss on a plate) is built on \
+a copy with those features taken off and the features put back after, \
+rounds, bevels and mixed requests alike, in every reading of the request \
+(building; partly and with refusals named, each set a probe builds; at \
+the largest size and its seat; setback corners at a vertex): where each \
+feature's guaranteed box, widened well past the confusion distance, cuts \
+the copy and the blended copy down to the same solid, the blend faces the \
+build records come through untouched, each feature's faces come back one \
+to one and the result is one solid with one shell, so a bracket with \
+holes rounds its corner of both kinds as the plain bracket does. A \
+feature beside a requested edge with no group of the request apart from \
+it, one the blends reach or touch, a solid with voids, and bevels or \
+mixed requests on a compound keep the refusal. A vertex round sets \
+nothing aside: it is refused by name where another feature of the solid \
+may reach inside the cell it cuts at the corner (a curved face unless its \
+guaranteed bound, or a cylinder's, cone's, sphere's or torus's own surface, \
+is proved clear of the cell), or where its result would \
+not hold as many solids and shells as the solid."""
 symbols = [
     "ogeom_fillet::BlendRequest",
     "ogeom_fillet::BlendSection",
@@ -1745,6 +1764,7 @@ tests = [
     "crates/ogeom/tests/facade/blends.rs",
     "crates/ogeom/tests/facade/sheet_fillets.rs",
     "crates/ogeom-fillet/tests/fillet/bridge.rs",
+    "crates/ogeom-fillet/tests/fillet/features_apart.rs",
     "crates/ogeom-fillet/tests/fillet/pierced_corner.rs",
     "crates/ogeom-fillet/tests/fillet/marched_blend.rs",
     "crates/ogeom-fillet/tests/fillet/marched_fillet.rs",
@@ -2563,8 +2583,11 @@ build: distance laws check their contacts at the \
 interior sixteenths only, so a distance freed at an edge's end reads \
 what that check lets build, past the face's side at the end itself. \
 BlendRequest::seat answers the seat reading alone for any request \
-BlendRequest::limit reads, without building: limit's seat, by the same \
-code, with the seat reading's own refusal."""
+BlendRequest::limit reads, without building on the solid as given: \
+limit's seat, by the same \
+code, with the seat reading's own refusal. Where the solid as given \
+refuses the reading and it is read with features set aside, the seat \
+answers only where the request builds at it, the features put back."""
 symbols = [
     "ogeom_fillet::BlendRequest",
     "ogeom_fillet::Vary",
@@ -3429,6 +3452,11 @@ symbols = [
 ]
 tests = [
     "crates/ogeom-algo/src/measure.rs::every_curves_bound_contains_the_curve",
+    "crates/ogeom-algo/src/measure.rs::a_patch_trimmed_by_a_turned_circle_is_bounded_to_the_circles_reach",
+    "crates/ogeom-algo/src/measure.rs::a_planar_faces_tolerance_widens_its_bound_past_its_edges",
+    "crates/ogeom-algo/src/measure.rs::a_lobe_run_through_quickly_keeps_the_extreme_it_holds",
+    "crates/ogeom-algo/src/measure.rs::a_sphere_extreme_outside_the_trim_is_left_out",
+    "crates/ogeom/tests/facade/bounds_placed.rs",
     "crates/ogeom/tests/facade/tight_bounds.rs",
     "crates/ogeom/tests/facade/make_thread.rs::a_cylinder_face_extends_its_height_along_its_axis",
     "crates/ogeom/tests/facade/make_thread.rs::a_cone_face_extends_between_its_end_circles",

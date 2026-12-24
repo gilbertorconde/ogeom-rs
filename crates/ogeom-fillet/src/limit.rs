@@ -14,7 +14,8 @@
 
 use crate::law::Profile;
 use crate::{Chamfer, ChamferCorner, FilletCorner, Overflow, RadiusLaw, RoundProfile};
-use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
+use ogeom_algo::Built;
+use ogeom_core::{OgeomError, OgeomResult, Tolerances, ogeom_bail};
 use ogeom_topo::{Model, Shape};
 
 /// The relative tolerance a confirmed limit is bisected to: the smallest
@@ -254,21 +255,63 @@ pub(crate) enum DistanceLawSize {
 /// [`BlendRequest::limit`](crate::BlendRequest::limit), which documents
 /// the search, through the sizing the request lowers to.
 ///
+/// Where the seat is refused on the solid as given, `aside_seat` is asked
+/// for the seat read with features set aside and confirmed by a build
+/// ([`BlendRequest::seat`](crate::BlendRequest::seat)), in the sizing's
+/// measure, so that this reading's seat is the one that answers; `None`
+/// keeps the refusal.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if
 /// `up_to`, an edge list or a distance is not usable; where the seat
-/// itself is refused and no size builds, that refusal.
+/// itself is refused and no size builds, that refusal; `aside_seat`'s own.
 pub(crate) fn limit_of(
     model: &Model,
     solid: &Shape,
     sizing: &BlendSizing<'_>,
     up_to: f64,
+    aside_seat: impl FnOnce() -> OgeomResult<Option<f64>>,
     tol: Tolerances,
 ) -> OgeomResult<BlendLimit> {
     read_seat(model, solid, sizing, up_to, tol, |seat, floor, builds| {
+        let seat = match seat {
+            Err(refusal @ (OgeomError::Construction(_) | OgeomError::NotDone(_))) => {
+                match aside_seat()? {
+                    Some(seat) => Ok(Some(seat)),
+                    None => Err(refusal),
+                }
+            }
+            seat => seat,
+        };
         settle(seat, up_to, floor, builds)
     })
+}
+
+/// Whether `sizing`'s blend call builds at `size`, asked as [`limit_of`]'s
+/// probes ask it: on a copy of the model, on the solid or, refused there,
+/// with the features set aside and put back.
+///
+/// # Errors
+///
+/// [`OgeomError::Cancelled`] where the work is cancelled; as [`limit_of`]
+/// refuses a sizing it cannot read.
+pub(crate) fn builds_at(
+    model: &Model,
+    solid: &Shape,
+    sizing: &BlendSizing<'_>,
+    size: f64,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    match *sizing {
+        // A law's probe is made with its reading.
+        BlendSizing::RoundLaw { .. }
+        | BlendSizing::RoundLawOverflow { .. }
+        | BlendSizing::DistanceLaws { .. } => {
+            read_seat(model, solid, sizing, size, tol, |_, _, builds| builds(size))
+        }
+        _ => probe(model, solid, sizing, size, tol),
+    }
 }
 
 /// The size where a contact of `sizing`'s blend first leaves its face, at most
@@ -294,8 +337,9 @@ pub(crate) fn seat_of(
     read_seat(model, solid, sizing, up_to, tol, |seat, _, _| seat)
 }
 
-/// The probe [`read_seat`] hands on: whether the request builds at a size.
-type Builds<'b> = &'b mut dyn FnMut(f64) -> bool;
+/// The probe [`read_seat`] hands on: whether the request builds at a size,
+/// a cancel passed on.
+type Builds<'b> = &'b mut dyn FnMut(f64) -> OgeomResult<bool>;
 
 /// `sizing`'s seat reading, the smallest size worth probing and the probe,
 /// handed to `then`: [`limit_of`] confirms the seat with the probe,
@@ -419,12 +463,12 @@ fn settle(
     seat: OgeomResult<Option<f64>>,
     up_to: f64,
     floor: f64,
-    builds: impl FnMut(f64) -> bool,
+    builds: impl FnMut(f64) -> OgeomResult<bool>,
 ) -> OgeomResult<BlendLimit> {
     match seat {
-        Ok(seat) => Ok(confirm(Some(seat), up_to, floor, builds)),
+        Ok(seat) => confirm(Some(seat), up_to, floor, builds),
         Err(refusal) => {
-            let found = confirm(None, up_to, floor, builds);
+            let found = confirm(None, up_to, floor, builds)?;
             if found.size.is_none() {
                 return Err(refusal);
             }
@@ -434,118 +478,189 @@ fn settle(
 }
 
 /// Whether `sizing`'s blend call builds at `size`, asked on a copy of the
-/// model as the request asks it.
+/// model as the request asks it: on the solid, or where that refuses, on a
+/// copy with the features its edges do not stand on set aside, as
+/// [`BlendRequest::build`](crate::BlendRequest::build) reads it.
 fn probe(
     model: &Model,
     solid: &Shape,
     sizing: &BlendSizing<'_>,
     size: f64,
     tol: Tolerances,
-) -> bool {
+) -> OgeomResult<bool> {
+    let edges = sizing_edges(sizing);
     crate::fillet::probing(|| {
-        let mut scratch = model.clone();
-        match *sizing {
-            BlendSizing::Rounds { edges, corner } => crate::fillet::rounds_corner(
-                &mut scratch,
-                solid,
-                edges,
-                size,
-                corner,
-                Overflow::default(),
-                tol,
-            )
-            .is_ok(),
-            BlendSizing::RoundsCornerOverflow {
-                edges,
-                corner,
-                overflow,
-            } => crate::fillet::rounds_corner(
-                &mut scratch,
-                solid,
-                edges,
-                size,
-                corner,
-                overflow,
-                tol,
-            )
-            .is_ok(),
-            BlendSizing::RoundDistances {
-                edge,
-                face,
-                on_face,
-                on_other,
-                profile,
-            } => crate::asym::distance_round(
-                &mut scratch,
-                solid,
-                edge,
-                face,
-                size * on_face,
-                size * on_other,
-                profile,
-                Overflow::default(),
-                tol,
-            )
-            .is_ok(),
-            BlendSizing::RoundDistancesOverflow {
-                edge,
-                face,
-                on_face,
-                on_other,
-                profile,
-                overflow,
-            } => crate::asym::distance_round(
-                &mut scratch,
-                solid,
-                edge,
-                face,
-                size * on_face,
-                size * on_other,
-                profile,
-                overflow,
-                tol,
-            )
-            .is_ok(),
-            BlendSizing::Chamfer { edge, spec, corner } => {
-                let specs = [(edge.clone(), scaled(spec, size))];
-                crate::chamfer_overflow::bevels_overflow(
-                    &mut scratch,
-                    solid,
-                    &specs,
-                    corner,
-                    Overflow::default(),
-                    tol,
-                )
-                .is_ok()
-            }
-            BlendSizing::RoundsOverflow { edges, overflow } => {
-                crate::fillet::rounds(&mut scratch, solid, edges, size, overflow, tol).is_ok()
-            }
-            BlendSizing::Chamfers {
-                specs,
-                corner,
-                overflow,
-            } => {
-                let specs: Vec<(Shape, Chamfer)> = specs
-                    .iter()
-                    .map(|(edge, spec)| (edge.clone(), scaled(spec, size)))
-                    .collect();
-                crate::chamfer_overflow::bevels_overflow(
-                    &mut scratch,
-                    solid,
-                    &specs,
-                    corner,
-                    overflow,
-                    tol,
-                )
-                .is_ok()
-            }
-            // Read by `law_seat_reading`, which probes them itself.
-            BlendSizing::RoundLaw { .. }
-            | BlendSizing::RoundLawOverflow { .. }
-            | BlendSizing::DistanceLaws { .. } => false,
-        }
+        builds_or_aside(
+            model,
+            solid,
+            &edges,
+            |model, solid, on| route_at(model, solid, sizing, size, on, tol),
+            tol,
+        )
     })
+}
+
+/// Where a blend call reads the shapes it is asked on: each through `on`,
+/// `None` where one has no image there.
+type On<'a> = &'a dyn Fn(&Shape) -> Option<Shape>;
+
+/// Whether `route` builds on a copy of `model`'s `solid`, or, refused, on
+/// a copy of it with the features none of `edges` stands on set aside
+/// ([`crate::engine::features_aside`]), the one reading every route of a
+/// request shares. A refusal of another kind reads as not building.
+///
+/// # Errors
+///
+/// [`OgeomError::Cancelled`] where the work is cancelled.
+pub(crate) fn builds_or_aside(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    route: impl Fn(&mut Model, &Shape, On<'_>) -> OgeomResult<Option<Built>>,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let mut scratch = model.clone();
+    let same = |s: &Shape| Some(s.clone());
+    match crate::engine::aside_after(solid, edges, || route(&mut scratch, solid, &same)) {
+        Ok(built) => return Ok(built.is_some()),
+        Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => {}
+        Err(e @ OgeomError::Cancelled) => return Err(e),
+        Err(_) => return Ok(false),
+    }
+    let mut scratch = model.clone();
+    match crate::engine::features_aside(
+        &mut scratch,
+        solid,
+        edges,
+        &mut |model, copy, images| route(model, copy, &|s: &Shape| images.of(s)),
+        tol,
+    ) {
+        Ok(built) => Ok(built.is_some()),
+        Err(e @ OgeomError::Cancelled) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The edges `sizing` blends.
+fn sizing_edges(sizing: &BlendSizing<'_>) -> Vec<Shape> {
+    match *sizing {
+        BlendSizing::Rounds { edges, .. }
+        | BlendSizing::RoundsCornerOverflow { edges, .. }
+        | BlendSizing::RoundsOverflow { edges, .. } => edges.to_vec(),
+        BlendSizing::RoundDistances { edge, .. }
+        | BlendSizing::RoundDistancesOverflow { edge, .. }
+        | BlendSizing::Chamfer { edge, .. }
+        | BlendSizing::DistanceLaws { edge, .. } => vec![edge.clone()],
+        BlendSizing::Chamfers { specs, .. } => specs.iter().map(|(e, _)| e.clone()).collect(),
+        BlendSizing::RoundLaw { chain, .. } | BlendSizing::RoundLawOverflow { chain, .. } => {
+            chain.to_vec()
+        }
+    }
+}
+
+/// `spec` at the measure `size` with its face read through `on`.
+fn scaled_on(spec: &Chamfer, size: f64, on: On<'_>) -> Option<Chamfer> {
+    scaled(spec, size).on(on)
+}
+
+/// `sizing`'s blend call at `size` on `solid`, its shapes read through
+/// `on`; `None` where one has no image, and for a law, which
+/// [`law_seat_reading`] probes itself.
+fn route_at(
+    model: &mut Model,
+    solid: &Shape,
+    sizing: &BlendSizing<'_>,
+    size: f64,
+    on: On<'_>,
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    let all = |edges: &[Shape]| edges.iter().map(on).collect::<Option<Vec<Shape>>>();
+    let (corner, overflow) = match *sizing {
+        BlendSizing::Rounds { corner, .. } => (corner, Overflow::default()),
+        BlendSizing::RoundsCornerOverflow {
+            corner, overflow, ..
+        } => (corner, overflow),
+        _ => (FilletCorner::Setback, Overflow::default()),
+    };
+    Ok(Some(match *sizing {
+        BlendSizing::Rounds { edges, .. } | BlendSizing::RoundsCornerOverflow { edges, .. } => {
+            let Some(edges) = all(edges) else {
+                return Ok(None);
+            };
+            crate::fillet::rounds_corner(model, solid, &edges, size, corner, overflow, tol)?
+        }
+        BlendSizing::RoundDistances {
+            edge,
+            face,
+            on_face,
+            on_other,
+            profile,
+        }
+        | BlendSizing::RoundDistancesOverflow {
+            edge,
+            face,
+            on_face,
+            on_other,
+            profile,
+            ..
+        } => {
+            let overflow = match *sizing {
+                BlendSizing::RoundDistancesOverflow { overflow, .. } => overflow,
+                _ => Overflow::default(),
+            };
+            let (Some(edge), Some(face)) = (on(edge), on(face)) else {
+                return Ok(None);
+            };
+            crate::asym::distance_round(
+                model,
+                solid,
+                &edge,
+                &face,
+                size * on_face,
+                size * on_other,
+                profile,
+                overflow,
+                tol,
+            )?
+        }
+        BlendSizing::Chamfer { edge, spec, corner } => {
+            let (Some(edge), Some(spec)) = (on(edge), scaled_on(spec, size, on)) else {
+                return Ok(None);
+            };
+            crate::chamfer_overflow::bevels_overflow(
+                model,
+                solid,
+                &[(edge, spec)],
+                corner,
+                Overflow::default(),
+                tol,
+            )?
+        }
+        BlendSizing::RoundsOverflow { edges, overflow } => {
+            let Some(edges) = all(edges) else {
+                return Ok(None);
+            };
+            crate::fillet::rounds(model, solid, &edges, size, overflow, tol)?
+        }
+        BlendSizing::Chamfers {
+            specs,
+            corner,
+            overflow,
+        } => {
+            let Some(specs) = specs
+                .iter()
+                .map(|(edge, spec)| Some((on(edge)?, scaled_on(spec, size, on)?)))
+                .collect::<Option<Vec<(Shape, Chamfer)>>>()
+            else {
+                return Ok(None);
+            };
+            crate::chamfer_overflow::bevels_overflow(model, solid, &specs, corner, overflow, tol)?
+        }
+        // Read by `law_seat_reading`, which probes them itself.
+        BlendSizing::RoundLaw { .. }
+        | BlendSizing::RoundLawOverflow { .. }
+        | BlendSizing::DistanceLaws { .. } => return Ok(None),
+    }))
 }
 
 /// `spec` at the measure `size`: the distance, the scale of both distances, or the distance at the
@@ -755,7 +870,9 @@ fn law_floor(laws: &[(&RadiusLaw, Option<Free>)], conf: f64) -> f64 {
 
 /// `builds`, each call counted under test, so a test can tell how many
 /// builds a reading asked.
-fn counted(mut builds: impl FnMut(f64) -> bool) -> impl FnMut(f64) -> bool {
+fn counted(
+    mut builds: impl FnMut(f64) -> OgeomResult<bool>,
+) -> impl FnMut(f64) -> OgeomResult<bool> {
     move |size| {
         #[cfg(test)]
         tests::BUILDS.with(|n| n.set(n.get() + 1));
@@ -834,18 +951,21 @@ fn law_seat_reading<R>(
             })();
             let builds = |v: f64| {
                 let [a, b] = at(v);
-                let mut scratch = model.clone();
-                crate::asym_law::distance_law_round(
-                    &mut scratch,
+                builds_or_aside(
+                    model,
                     solid,
-                    edge,
-                    face,
-                    &a,
-                    &b,
-                    profile,
+                    std::slice::from_ref(edge),
+                    |model, solid, on| {
+                        let (Some(edge), Some(face)) = (on(edge), on(face)) else {
+                            return Ok(None);
+                        };
+                        crate::asym_law::distance_law_round(
+                            model, solid, &edge, &face, &a, &b, profile, tol,
+                        )
+                        .map(Some)
+                    },
                     tol,
                 )
-                .is_ok()
             };
             then(seat, law_floor(&laws, conf), &mut counted(builds))
         }
@@ -887,9 +1007,19 @@ fn round_law_reading<R>(
     let laws = [(law, free)];
     let seat = round_law_seat(model, solid, chain, closed, &laws, &at, up_to, tol);
     let builds = |v: f64| {
-        let mut scratch = model.clone();
         crate::fillet::probing(|| {
-            crate::fillet::law_rounds(&mut scratch, solid, chain, &at(v), overflow, tol).is_ok()
+            builds_or_aside(
+                model,
+                solid,
+                chain,
+                |model, solid, on| {
+                    let Some(chain) = chain.iter().map(on).collect::<Option<Vec<Shape>>>() else {
+                        return Ok(None);
+                    };
+                    crate::fillet::law_rounds(model, solid, &chain, &at(v), overflow, tol).map(Some)
+                },
+                tol,
+            )
         })
     };
     then(seat, law_floor(&laws, conf), &mut counted(builds))
@@ -947,19 +1077,19 @@ struct Probes<F> {
     asked: Vec<(f64, bool)>,
 }
 
-impl<F: FnMut(f64) -> bool> Probes<F> {
+impl<F: FnMut(f64) -> OgeomResult<bool>> Probes<F> {
     /// Whether the call builds at `size`; None once [`LIMIT_PROBES`] are
     /// spent.
-    fn ask(&mut self, size: f64) -> Option<bool> {
+    fn ask(&mut self, size: f64) -> OgeomResult<Option<bool>> {
         if let Some(&(_, built)) = self.asked.iter().find(|(s, _)| *s == size) {
-            return Some(built);
+            return Ok(Some(built));
         }
         if self.spent() >= LIMIT_PROBES {
-            return None;
+            return Ok(None);
         }
-        let built = (self.builds)(size);
+        let built = (self.builds)(size)?;
         self.asked.push((size, built));
-        Some(built)
+        Ok(Some(built))
     }
 
     fn spent(&self) -> u32 {
@@ -974,51 +1104,64 @@ fn close(lo: f64, hi: f64) -> bool {
 
 /// Bisect between `lo`, which built, and `hi`, which was refused, until
 /// they are [`close`] or the probes are spent.
-fn bisect<F: FnMut(f64) -> bool>(probes: &mut Probes<F>, mut lo: f64, mut hi: f64) -> (f64, f64) {
+fn bisect<F: FnMut(f64) -> OgeomResult<bool>>(
+    probes: &mut Probes<F>,
+    mut lo: f64,
+    mut hi: f64,
+) -> OgeomResult<(f64, f64)> {
     while !close(lo, hi) {
         let mid = f64::midpoint(lo, hi);
-        match probes.ask(mid) {
+        match probes.ask(mid)? {
             Some(true) => lo = mid,
             Some(false) => hi = mid,
             None => break,
         }
     }
-    (lo, hi)
+    Ok((lo, hi))
 }
 
 /// Search down from `hi`, refused, halving until a size above `floor`
 /// builds, then bisect: the boundary below `hi`, or None with the smallest
 /// size refused where none builds.
-fn below<F: FnMut(f64) -> bool>(probes: &mut Probes<F>, hi: f64, floor: f64) -> (Option<f64>, f64) {
+fn below<F: FnMut(f64) -> OgeomResult<bool>>(
+    probes: &mut Probes<F>,
+    hi: f64,
+    floor: f64,
+) -> OgeomResult<(Option<f64>, f64)> {
     let mut hi = hi;
     let mut t = hi * 0.5;
     loop {
         if t <= floor {
-            return (None, hi);
+            return Ok((None, hi));
         }
-        match probes.ask(t) {
+        match probes.ask(t)? {
             Some(true) => break,
             Some(false) => {
                 hi = t;
                 t *= 0.5;
             }
-            None => return (None, hi),
+            None => return Ok((None, hi)),
         }
     }
-    let (lo, hi) = bisect(probes, t, hi);
-    (Some(lo), hi)
+    let (lo, hi) = bisect(probes, t, hi)?;
+    Ok((Some(lo), hi))
 }
 
 /// The shared confirmation every largest-size reading ends in: the
 /// boundary between sizes that build and sizes refused, by `builds`,
 /// started from the `seat` reading where there is one, sizes at or below
 /// `floor` never asked. See [`limit_of`] for the search.
+///
+/// # Errors
+///
+/// [`OgeomError::Cancelled`] where a probe is cancelled: the search stops
+/// there.
 pub(crate) fn confirm(
     seat: Option<Option<f64>>,
     up_to: f64,
     floor: f64,
-    builds: impl FnMut(f64) -> bool,
-) -> BlendLimit {
+    builds: impl FnMut(f64) -> OgeomResult<bool>,
+) -> OgeomResult<BlendLimit> {
     let mut probes = Probes {
         builds,
         asked: Vec::new(),
@@ -1030,7 +1173,7 @@ pub(crate) fn confirm(
         Some(Some(s)) => s.min(up_to).max(floor * 2.0).min(up_to),
         None => up_to,
     };
-    let (mut lo, mut hi): (Option<f64>, Option<f64>) = match probes.ask(start) {
+    let (mut lo, mut hi): (Option<f64>, Option<f64>) = match probes.ask(start)? {
         Some(true) => {
             // The seat can stand short of what builds (a bevel notching
             // past its face's far side): step just past it, then double.
@@ -1038,7 +1181,7 @@ pub(crate) fn confirm(
             let mut hi = None;
             let mut t = (start * (1.0 + LIMIT_TOLERANCE)).min(up_to);
             while lo < up_to {
-                match probes.ask(t) {
+                match probes.ask(t)? {
                     Some(true) => {
                         lo = t;
                         t = (t * 2.0).min(up_to);
@@ -1052,14 +1195,14 @@ pub(crate) fn confirm(
             }
             match hi {
                 Some(h) => {
-                    let (l, h) = bisect(&mut probes, lo, h);
+                    let (l, h) = bisect(&mut probes, lo, h)?;
                     (Some(l), Some(h))
                 }
                 None => (Some(lo), None),
             }
         }
         Some(false) => {
-            let (l, h) = below(&mut probes, start, floor);
+            let (l, h) = below(&mut probes, start, floor)?;
             (l, Some(h))
         }
         None => (None, None),
@@ -1074,7 +1217,7 @@ pub(crate) fn confirm(
         let mut first_refused = None;
         let mut built_below = None;
         for s in samples {
-            match probes.ask(s) {
+            match probes.ask(s)? {
                 Some(true) if first_refused.is_none() => built_below = Some(s),
                 Some(false) if first_refused.is_none() => first_refused = Some(s),
                 _ => {}
@@ -1084,10 +1227,10 @@ pub(crate) fn confirm(
             builds_again = Some(l);
             let (l2, h2) = match built_below {
                 Some(b) => {
-                    let (l2, h2) = bisect(&mut probes, b, r);
+                    let (l2, h2) = bisect(&mut probes, b, r)?;
                     (Some(l2), h2)
                 }
-                None => below(&mut probes, r, floor),
+                None => below(&mut probes, r, floor)?,
             };
             lo = l2;
             hi = Some(h2);
@@ -1098,20 +1241,20 @@ pub(crate) fn confirm(
         if h < up_to {
             for k in 1..=LIMIT_SAMPLES {
                 let s = h * (up_to / h).powf(f64::from(k) / f64::from(LIMIT_SAMPLES));
-                if probes.ask(s) == Some(true) {
+                if probes.ask(s)? == Some(true) {
                     builds_again = Some(s);
                     break;
                 }
             }
         }
     }
-    BlendLimit {
+    Ok(BlendLimit {
         size: lo,
         refused: hi,
         builds_again,
         seat: seat_size,
         probes: probes.spent(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1170,7 +1313,7 @@ mod tests {
         BUILDS.with(|n| n.set(0));
         let seat = seat_of(m, s, sizing, up_to, T).unwrap();
         assert_eq!(BUILDS.with(Cell::get), 0, "the seat reading built");
-        let limit = limit_of(m, s, sizing, up_to, T).unwrap();
+        let limit = limit_of(m, s, sizing, up_to, || Ok(None), T).unwrap();
         assert_eq!(BUILDS.with(Cell::get), limit.probes);
         assert!(limit.probes > 0);
         assert_eq!(seat, limit.seat);
@@ -1344,12 +1487,30 @@ mod tests {
             corner: FilletCorner::Setback,
         };
         let seat = seat_of(&m, &s, &sizing, 0.0, T).unwrap_err();
-        let limit = limit_of(&m, &s, &sizing, 0.0, T).unwrap_err();
+        let limit = limit_of(&m, &s, &sizing, 0.0, || Ok(None), T).unwrap_err();
         assert_eq!(seat.to_string(), limit.to_string());
     }
 
     fn run(seat: Option<Option<f64>>, up_to: f64, builds: impl Fn(f64) -> bool) -> BlendLimit {
-        confirm(seat, up_to, 1e-7, builds)
+        confirm(seat, up_to, 1e-7, |size| Ok(builds(size))).unwrap()
+    }
+
+    /// A probe that meets the cancel ends the search with it: no further
+    /// size is asked and the search does not read the cancel as a size
+    /// refused.
+    #[test]
+    fn a_cancel_met_by_a_probe_ends_the_search() {
+        let mut asked = 0;
+        let got = confirm(Some(Some(4.0)), 10.0, 1e-7, |size| {
+            asked += 1;
+            if asked == 2 {
+                Err(OgeomError::Cancelled)
+            } else {
+                Ok(size <= 5.0)
+            }
+        });
+        assert!(matches!(got, Err(OgeomError::Cancelled)), "{got:?}");
+        assert_eq!(asked, 2);
     }
 
     #[test]
