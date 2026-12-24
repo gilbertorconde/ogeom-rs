@@ -1,6 +1,7 @@
 //! The integration tests of `ogeom-io`, in one test program so the
 //! crate links once.
 
+mod brep_cone_trims;
 mod brep_construction;
 mod dxf;
 mod hostile_input;

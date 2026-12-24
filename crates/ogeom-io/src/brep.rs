@@ -45,6 +45,17 @@
 //! edge is written at the same shift, and the chart of a surface swept from
 //! it moves with it, so the edge's curves still agree at each parameter.
 //!
+//! ## Trimmed and offset cones
+//!
+//! The format states a cone's `v`, its window and its charts along the
+//! generator, and so does [`write()`]. Under a trim or an offset, this
+//! crate's writer from 0.11.3 to 0.27.0 stated them along the axis, and
+//! nothing in a file says which writer wrote it. [`read`] follows the
+//! format; [`read_with_cone_trims`] reads either way on the caller's word,
+//! or with [`ConeTrims::Detect`] tells the two apart from the file's own
+//! edges, refusing by name a file whose edges do not tell, and
+//! [`read_reporting_cone_trims`] says which way it read.
+//!
 //! ## What does not
 //!
 //! One thing the reader deliberately does *not* take on faith: whether an
@@ -1326,9 +1337,9 @@ fn along_ruling(v: f64, along: f64) -> f64 {
 /// trims along `trims`: a bare cone's chart runs along its ruling either
 /// way, and a trimmed or an offset cone's along the axis in a file that
 /// states them so, which is this kernel's `v` already.
-fn chart_scale_in(surface: &SurfaceGeometry, trims: ConeTrims) -> f64 {
+fn chart_scale_in(surface: &SurfaceGeometry, trims: Along) -> f64 {
     match (surface, trims) {
-        (SurfaceGeometry::Cone(_), _) | (_, ConeTrims::Ruling) => ruling_scale(surface),
+        (SurfaceGeometry::Cone(_), _) | (_, Along::Ruling) => ruling_scale(surface),
         _ => 1.0,
     }
 }
@@ -1408,6 +1419,8 @@ fn edge_shift(model: &Model, data: &EdgeData, tol: Tolerances) -> OgeomResult<f6
 
 // --- reading -----------------------------------------------------------------
 
+mod detect;
+
 /// Read a shape from interchange text, into a model of its own.
 ///
 /// # Errors
@@ -1444,6 +1457,7 @@ pub struct Numbering {
 /// window stated along the axis and read along the ruling is shorter by the
 /// cosine of the cone's half angle, its charts with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ConeTrims {
     /// The cone's ruling: what the format states, and what [`write()`] writes.
     #[default]
@@ -1451,6 +1465,61 @@ pub enum ConeTrims {
     /// The cone's axis: what a file written by this crate from 0.11.3 to
     /// 0.27.0 states.
     Axis,
+    /// Whichever of the two the file's own geometry fits, told from its
+    /// edges ([`read_reporting_cone_trims`]), and refused by name where
+    /// the geometry does not tell.
+    Detect,
+}
+
+/// How a read took the window and the charts of the file's trimmed and
+/// offset cones ([`read_reporting_cone_trims`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConeTrimsRead {
+    /// What they were read along: [`ConeTrims::Ruling`] or
+    /// [`ConeTrims::Axis`], never [`ConeTrims::Detect`]. Stored and passed
+    /// to [`read_with_cone_trims`] again, it reads the same file the same
+    /// way without deciding again.
+    pub along: ConeTrims,
+    /// Whether the shape read has a face on a trimmed or an offset cone.
+    pub cones: bool,
+    /// What settled [`along`](Self::along).
+    pub by: ConeTrimsBy,
+}
+
+/// What settled the way a file's cone trims were read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConeTrimsBy {
+    /// The caller named it.
+    Caller,
+    /// Nothing in the file asked: it has no trimmed or offset cone, or the
+    /// two ways read the same within the tolerance read at (a half angle so
+    /// small, or charts so near the reference circle, that the cosine moves
+    /// nothing). Read as the format states it, along the ruling.
+    Format,
+    /// The file's edges: on a trimmed or an offset cone, an edge's curve in
+    /// space stays within its tolerance of its chart curve lifted one way
+    /// over its whole range, and leaves it the other way, and no edge
+    /// says otherwise.
+    Edges,
+}
+
+/// Which of the two ways the reader carries a cone's trims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Along {
+    #[default]
+    Ruling,
+    Axis,
+}
+
+impl Along {
+    const fn named(self) -> ConeTrims {
+        match self {
+            Self::Ruling => ConeTrims::Ruling,
+            Self::Axis => ConeTrims::Axis,
+        }
+    }
 }
 
 /// [`read`], with the edges and faces as the file numbers them.
@@ -1459,22 +1528,86 @@ pub enum ConeTrims {
 ///
 /// As [`read`].
 pub fn read_numbered(text: &str, tol: Tolerances) -> OgeomResult<(Model, Shape, Numbering)> {
-    read_with_cone_trims(text, tol, ConeTrims::Ruling)
+    read_along(text, tol, Along::Ruling)
 }
 
 /// [`read_numbered`], a trimmed or an offset cone's window and charts read
 /// as running along `trims`: [`ConeTrims::Axis`] for a file written by this
 /// crate from 0.11.3 to 0.27.0, which reads then as the shape that was
-/// written.
+/// written; [`ConeTrims::Detect`] for a file that may be either.
 ///
 /// # Errors
 ///
-/// As [`read`].
+/// As [`read`], and for [`ConeTrims::Detect`] as
+/// [`read_reporting_cone_trims`].
 pub fn read_with_cone_trims(
     text: &str,
     tol: Tolerances,
     trims: ConeTrims,
 ) -> OgeomResult<(Model, Shape, Numbering)> {
+    match trims {
+        ConeTrims::Ruling => read_along(text, tol, Along::Ruling),
+        ConeTrims::Axis => read_along(text, tol, Along::Axis),
+        ConeTrims::Detect => {
+            let (model, shape, numbering, _) = detect::read_detecting(text, tol)?;
+            Ok((model, shape, numbering))
+        }
+    }
+}
+
+/// [`read_with_cone_trims`], saying how the file's cone trims were read.
+///
+/// With [`ConeTrims::Detect`] the file's geometry decides: an edge on a
+/// trimmed or an offset cone states a curve in space and a chart curve,
+/// and read the right way the chart curve, lifted through the surface,
+/// stays on the curve within the edge's tolerance over its whole range,
+/// shown by a bound over the range rather than at samples. The file is
+/// read the way every such edge that tells fits; one writer wrote it, so
+/// one way serves the whole file. Where the two ways read every point the
+/// file states within the tolerance read at, or the file has no such cone, there is nothing to decide, and it is read as the format
+/// states. The report says which way was read and why, for a caller to
+/// store and read the file by again. What is told is how the file states
+/// its cones: one written by the format, read by 0.27.0 or before and
+/// saved unchanged still states them along the generator, and reads as it
+/// was first written, not as that version showed it.
+///
+/// # Errors
+///
+/// As [`read`]. With [`ConeTrims::Detect`], also
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction),
+/// by name, where the two ways read apart and the geometry does not tell:
+/// an edge's curve is shown to leave its chart curve both ways, by more
+/// than twice its tolerance, edges leave it one way each, or no edge that
+/// leaves one way is shown to fit the other (a face whose edges state no
+/// curve in space, a natural face on a trimmed cone, a tolerance wide
+/// enough that both fit). [`ConeTrims::Ruling`] or [`ConeTrims::Axis`] still reads
+/// such a file, as the caller says.
+pub fn read_reporting_cone_trims(
+    text: &str,
+    tol: Tolerances,
+    trims: ConeTrims,
+) -> OgeomResult<(Model, Shape, Numbering, ConeTrimsRead)> {
+    let along = match trims {
+        ConeTrims::Ruling => Along::Ruling,
+        ConeTrims::Axis => Along::Axis,
+        ConeTrims::Detect => return detect::read_detecting(text, tol),
+    };
+    let (model, shape, numbering) = read_along(text, tol, along)?;
+    let cones = detect::holds_cones(&model, &shape)?;
+    Ok((
+        model,
+        shape,
+        numbering,
+        ConeTrimsRead {
+            along: trims,
+            cones,
+            by: ConeTrimsBy::Caller,
+        },
+    ))
+}
+
+/// [`read_numbered`], a trimmed or an offset cone's trims read `along`.
+fn read_along(text: &str, tol: Tolerances, trims: Along) -> OgeomResult<(Model, Shape, Numbering)> {
     // A file written for the drawing tool opens with the content-type line;
     // one written straight from a shape (what project archives hold) opens
     // with the version line, often after a blank one.
@@ -2406,7 +2539,7 @@ struct Built {
     /// placement.
     settled: FastMap<(TShapeId, Location), TShapeId>,
     /// What the file's cone trims run along.
-    cone_trims: ConeTrims,
+    cone_trims: Along,
     /// Surfaces a placement carries with a parameter of their chart
     /// rescaled ([`rescaled`]).
     scaled_surfaces: FastSet<SurfaceId>,
@@ -3338,7 +3471,7 @@ struct Cursor<'a> {
     /// How many trim and offset records the one being read sits under.
     depth: usize,
     /// What the file's cone trims run along.
-    cone_trims: ConeTrims,
+    cone_trims: Along,
 }
 
 impl<'a> Cursor<'a> {
@@ -3347,7 +3480,7 @@ impl<'a> Cursor<'a> {
             tokens: text.split_whitespace().flat_map(split_continuity).collect(),
             at: 0,
             depth: 0,
-            cone_trims: ConeTrims::Ruling,
+            cone_trims: Along::Ruling,
         }
     }
 
@@ -3758,8 +3891,8 @@ impl<'a> Cursor<'a> {
                 // along the ruling as the trims above it are read
                 // ([`ConeTrims`], [`ruling_scale`]).
                 let along = match self.cone_trims {
-                    ConeTrims::Ruling => cone.half_angle().cos(),
-                    ConeTrims::Axis => 1.0,
+                    Along::Ruling => cone.half_angle().cos(),
+                    Along::Axis => 1.0,
                 };
                 let held = (v_stated.0 * along, v_stated.1 * along);
                 ConeSurface::new(cone, clear_of(REACH, held))?.into()
@@ -3840,8 +3973,8 @@ impl<'a> Cursor<'a> {
                 // axis, wherever the trim sits; a file stating its cone
                 // trims along the axis states this kernel's `v` already.
                 let along = match self.cone_trims {
-                    ConeTrims::Ruling => ruling_scale(&basis),
-                    ConeTrims::Axis => 1.0,
+                    Along::Ruling => ruling_scale(&basis),
+                    Along::Axis => 1.0,
                 };
                 let carried = |bound: f64, end: f64, open: f64, runs_on: bool| {
                     let read = open_end(bound, end, open, runs_on);

@@ -80,6 +80,17 @@ tests = [
     "crates/ogeom/tests/facade/saved_views.rs",
 ]
 
+[[capability]]
+id = "io.brep-cone-trims"
+title = "`.brep` trimmed and offset cones read whichever way a file states their trims, told from its own edges where the caller cannot say"
+crate = "ogeom-io"
+verdict = "covered"
+symbols = [
+    "ogeom_io::read_reporting_cone_trims", "ogeom_io::read_with_cone_trims",
+    "ogeom_io::ConeTrims", "ogeom_io::ConeTrimsRead", "ogeom_io::ConeTrimsBy",
+]
+tests = ["crates/ogeom-io/tests/io/brep_cone_trims.rs"]
+
 # --- ogeom-core -----------------------------------------------------------
 
 [[capability]]

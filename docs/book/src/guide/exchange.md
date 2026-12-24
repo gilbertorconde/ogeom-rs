@@ -77,7 +77,10 @@ handling is error-prone.
   archives save in that format, which leave out the header line.
 - `brep::read_with_cone_trims` reads a file this crate wrote from 0.11.3 to
   0.27.0, which states a trimmed or an offset cone's window and charts along the
-  axis rather than along the ruling as the format does.
+  axis rather than along the ruling as the format does. Nothing in a file says
+  which it is. `ConeTrims::Detect` tells from the file's edges, and refuses by
+  name a file whose edges do not tell; `brep::read_reporting_cone_trims` also
+  says which way it read, so the answer can be stored with the file.
 - `brep::read_numbered` also returns the file's own numbering of edges and
   faces. Use it when an application names subshapes by their number in
   the file, since reading walks a wire's edges end to end and so changes
