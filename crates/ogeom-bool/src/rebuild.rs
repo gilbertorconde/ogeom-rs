@@ -22,10 +22,9 @@ pub(crate) struct Rebuild<'m> {
     /// of one goes through [`Rebuild::vertex`] or [`Rebuild::widen`], so an
     /// end is compared only with the vertices this far and a weld from it.
     widest: f64,
-    /// How far two honest descriptions of one junction may sit apart: a
-    /// hundred confusions as the floor, widened to three times the loosest
-    /// contact edge's or fitted section's own tolerance when one took part:
-    /// the strand's own, the crossing's, and the edge's it stopped on.
+    /// How far two honest descriptions of one junction may sit apart past
+    /// the floor of a hundred confusions: by [`Weld`], three times the
+    /// loosest contact edge's or fitted section's own tolerance, or nothing.
     weld: f64,
     /// The paving's junctions, each minted as a vertex the first time a
     /// strand end lands inside it.
@@ -1048,11 +1047,32 @@ pub(crate) fn pcurve_onto_ends(
     Ok(PlanarCurve::BSpline(fitted.curve))
 }
 
+/// How far [`rebuilt_pieces`] welds the ends of the kept pieces into one
+/// vertex, past each junction's reach and each vertex's own tolerance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Weld {
+    /// Within three times the loosest contact edge's or fitted section's
+    /// own tolerance, wherever the end stands.
+    Loosest,
+    /// Within the floor of a hundred confusions alone.
+    Floor,
+}
+
 /// Sew kept pieces, demand closure, and nest shells into solids and voids.
 ///
 /// The faces each solid set aside come through as they are where
 /// `keep_aside` keeps that solid's outside, and are deleted where it does
 /// not.
+///
+/// The ends are welded within the loosest weld first. Two ends that weld
+/// may still be two features standing a weld apart: the outline of a ring
+/// and the section bounding it, closer than a loose contact's tolerance.
+/// Where that leaves a face whose wires share an edge, and the result is not
+/// valid as it stands (a slit in a face that is one region is), it is built
+/// again from the same arrangement with the floor weld, and the first
+/// result's widenings undone. A second result that does not close is
+/// refused. One whose wires still share an edge owes it to something other
+/// than the weld, and the first result is built again and returned.
 pub(crate) fn assemble_result(
     model: &mut Model,
     fused: &GeneralFused,
@@ -1060,6 +1080,84 @@ pub(crate) fn assemble_result(
     keep_aside: [bool; 2],
     a: &Shape,
     b: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Built> {
+    let assemble = |model: &mut Model, welding: Weld| {
+        let mark = model.note_widened();
+        let built =
+            assemble_welded(model, fused, kept, keep_aside, a, b, welding, tol).and_then(|built| {
+                let pinched = wires_share_an_edge(model, &built.shape)?
+                    && !ogeom_algo::check(model, &built.shape, tol)?.is_valid();
+                Ok((pinched, built))
+            });
+        match built {
+            Ok((false, built)) => {
+                model.keep_widened(mark);
+                Ok(Some(built))
+            }
+            Ok((true, _)) => {
+                model.undo_widened(mark);
+                Ok(None)
+            }
+            Err(e) => {
+                model.undo_widened(mark);
+                Err(e)
+            }
+        }
+    };
+    if let Some(built) = assemble(model, Weld::Loosest)? {
+        return Ok(built);
+    }
+    match assemble(model, Weld::Floor) {
+        Ok(Some(built)) => return Ok(built),
+        Ok(None) => {}
+        Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
+            return Err(e);
+        }
+        Err(_) => ogeom_bail!(
+            NotDone,
+            "welding the kept pieces within the loosest tolerance leaves a face whose \
+             wires share an edge, and welding them within the floor does not close"
+        ),
+    }
+    assemble_welded(model, fused, kept, keep_aside, a, b, Weld::Loosest, tol)
+}
+
+/// Whether a face of `shape` has two wires holding one edge: a ring pinched
+/// shut along it.
+fn wires_share_an_edge(model: &Model, shape: &Shape) -> OgeomResult<bool> {
+    let mut wire_of: ogeom_core::FastMap<ogeom_topo::TShapeId, usize> =
+        ogeom_core::FastMap::default();
+    for face in explore_unique(model, shape, ShapeType::Face)? {
+        let wires = model.children_of(&face)?;
+        if wires.len() < 2 {
+            continue;
+        }
+        wire_of.clear();
+        for (index, wire) in wires.iter().enumerate() {
+            for edge in model.children_of(wire)? {
+                if *wire_of.entry(edge.node()).or_insert(index) != index {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// [`assemble_result`] with the ends welded as `welding` says.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments of assemble_result and the weld"
+)]
+fn assemble_welded(
+    model: &mut Model,
+    fused: &GeneralFused,
+    kept: &[(usize, bool)],
+    keep_aside: [bool; 2],
+    a: &Shape,
+    b: &Shape,
+    welding: Weld,
     tol: Tolerances,
 ) -> OgeomResult<Built> {
     ogeom_core::progress::stage("boolean: assemble");
@@ -1098,7 +1196,7 @@ pub(crate) fn assemble_result(
         weld: floor,
         holes,
         kept: built_from,
-    } = rebuilt_pieces(model, fused, kept, &mut history, tol)?;
+    } = rebuilt_pieces(model, fused, kept, &mut history, welding, tol)?;
     let sewn = sew_around_within(model, &faces, &settled, SEW_ACROSS.get(), tol)?;
     // Sewing rebuilds the pieces onto shared edges: the result's faces are
     // its faces, reached from the inputs through both steps.
@@ -1429,7 +1527,8 @@ pub(crate) fn assemble_sheet(
         return Ok(Built::new(empty, history));
     }
     let kept: Vec<(usize, bool)> = kept.iter().map(|&i| (i, false)).collect();
-    let Rebuilt { faces, settled, .. } = rebuilt_pieces(model, fused, &kept, &mut history, tol)?;
+    let Rebuilt { faces, settled, .. } =
+        rebuilt_pieces(model, fused, &kept, &mut history, Weld::Loosest, tol)?;
     let mut sewn = sew_around(model, &faces, &settled, tol)?;
     history = history.followed_by(&sewn.history);
     let joined = seam_join::join_across_seams(
@@ -1459,6 +1558,7 @@ pub(crate) fn rebuilt_pieces(
     fused: &GeneralFused,
     kept: &[(usize, bool)],
     history: &mut History,
+    welding: Weld,
     tol: Tolerances,
 ) -> OgeomResult<Rebuilt> {
     let source_face = |piece: &FacePiece| -> Shape {
@@ -1474,7 +1574,13 @@ pub(crate) fn rebuilt_pieces(
         .map(|c| c.tolerance)
         .chain(fused.sections.iter().map(|s| s.tolerance))
         .fold(0.0_f64, |acc, t| acc.max(honest(t, tol) * 3.0));
+    // The bins, the copies and the membranes are sized by the loosest weld
+    // whichever is asked: the narrower welds no further.
     let floor = weld.max(tol.confusion() * 1e2);
+    let weld = match welding {
+        Weld::Loosest => weld,
+        Weld::Floor => 0.0,
+    };
     let junction_reach = fused
         .junctions
         .iter()
