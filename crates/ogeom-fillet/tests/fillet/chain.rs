@@ -3010,22 +3010,25 @@ fn rounds_at_a_drum_drafted_foot_out_meeting_a_wall_take_all_above_both() {
 /// - the crease after the rim runs on along the top and the piece of the
 ///   wall the rim's flush end left, one edge, until the rim's band trims
 ///   it (amendments "M5e" and "a later round reaching an earlier band at
-///   its end"), its section kept short of the band's tube;
-/// - the rim after the crease is refused by name: the block's wall leans
-///   as the drum is drafted (0.1 each), so the crease's band and the rim's
-///   meet their walls at one depth, and the rim's band run on past the
-///   corner leaves the block's sliver and the drum touching along an edge
-///   there, the gap between them closing to it (zero thickness, which
-///   SOLIDWORKS does not allow either; amendment "M5e", bullet "not
-///   built").
+///   its end"), its section kept short of the band's tube.
+///
+/// The rim after the crease is refused by name. The crease's band ends
+/// flush on the drum's wall, and with the block's wall leaning out its end
+/// stands inside the rim's arc, crossing the strip of the wall between the
+/// rim and the ball's contact: the rim's ball leaves the wall there, and
+/// its band would have to run on over the crease's, which no route builds.
+/// A band rolled on the cap and the wall over the arc alone leaves out what
+/// that run-on takes. The same holds with the drum narrower to the corner,
+/// upright, or drafted with its foot in.
 #[test]
-fn a_cone_rim_that_meets_unresolved_is_rounded_fitted() {
+fn a_cone_rim_and_a_leaning_crease_round_in_either_order() {
     let r = 0.5;
     let half = 1.2;
     let mut model = ogeom_topo::Model::new();
     let (solid, at, edges) = drum_on_a_leaning_block(&mut model, 2.0, -0.1_f64.atan(), 0.1);
-    let window = |model: &mut ogeom_topo::Model| {
-        ogeom_algo::make_box(
+    let [rim, crease] = edges;
+    let within = |model: &mut ogeom_topo::Model, shape: &ogeom_topo::Shape| {
+        let window = ogeom_algo::make_box(
             model,
             Frame::new(
                 Point::new(at.x - half, at.y - half, -1.0),
@@ -3038,10 +3041,7 @@ fn a_cone_rim_that_meets_unresolved_is_rounded_fitted() {
             T,
         )
         .unwrap()
-        .shape
-    };
-    let within = |model: &mut ogeom_topo::Model, shape: &ogeom_topo::Shape| {
-        let window = window(model);
+        .shape;
         let kept = ogeom_bool::common(model, shape, &window, T).unwrap().shape;
         volume(model, &kept, 1e-4)
     };
@@ -3051,49 +3051,85 @@ fn a_cone_rim_that_meets_unresolved_is_rounded_fitted() {
     let close = |what: &str, got: f64, want: f64| {
         assert!((got - want).abs() < 1e-6, "{what}: {got} against {want}");
     };
-    for order in [[1, 0], [0, 1]] {
-        let mut model = model.clone();
-        let once = ogeom_fillet::BlendRequest::new()
-            .round([edges[order[0]].clone()], r)
-            .build(&mut model, &solid, T)
-            .unwrap();
-        let first = before - within(&mut model, &once.shape);
-        if order[0] == 1 {
-            close("the crease alone", first, want(ConeRimCorner::CreaseAlone));
-        } else {
-            close("the rim alone", first, want(ConeRimCorner::RimAlone));
-        }
-        let [later] = once.history.trace(&edges[order[1]]) else {
-            panic!("the later crease is not one edge after the first round");
-        };
-        let later = later.clone();
-        let rounded = ogeom_fillet::BlendRequest::new()
-            .round([later.clone()], r)
-            .build(&mut model, &once.shape, T);
-        if order[0] == 1 {
-            let refused = rounded.expect_err("the rim after the crease touches itself");
-            assert!(
-                refused.to_string().contains("zero thickness"),
-                "refused by name: {refused}"
-            );
-            continue;
-        }
-        let rounded = rounded.unwrap();
-        assert!(
-            ogeom_algo::check(&model, &rounded.shape, T)
+    let round =
+        |model: &mut ogeom_topo::Model, shape: &ogeom_topo::Shape, edge: &ogeom_topo::Shape| {
+            ogeom_fillet::BlendRequest::new()
+                .round([edge.clone()], r)
+                .build(model, shape, T)
                 .unwrap()
-                .is_valid()
-        );
-        let both = before - within(&mut model, &rounded.shape);
-        close(
-            "the crease after the rim",
-            both,
-            want(ConeRimCorner::CreaseAfterRim),
-        );
+        };
+    let valid = |model: &ogeom_topo::Model, shape: &ogeom_topo::Shape| {
+        let found = ogeom_algo::check(model, shape, T).unwrap();
+        assert!(found.is_valid(), "{found}");
+    };
+
+    let mut after_crease = model.clone();
+    let crease_first = round(&mut after_crease, &solid, &crease);
+    let crease_alone = before - within(&mut after_crease, &crease_first.shape);
+    close(
+        "the crease alone",
+        crease_alone,
+        want(ConeRimCorner::CreaseAlone),
+    );
+
+    let mut after_rim = model.clone();
+    let rim_first = round(&mut after_rim, &solid, &rim);
+    let rim_alone = before - within(&mut after_rim, &rim_first.shape);
+    close("the rim alone", rim_alone, want(ConeRimCorner::RimAlone));
+
+    let [later] = rim_first.history.trace(&crease) else {
+        panic!("the crease is not one edge after the rim's round");
+    };
+    let both = round(&mut after_rim, &rim_first.shape, &later.clone());
+    valid(&after_rim, &both.shape);
+    let taken = before - within(&mut after_rim, &both.shape);
+    close(
+        "the crease after the rim",
+        taken,
+        want(ConeRimCorner::CreaseAfterRim),
+    );
+
+    rim_after_crease_refused(2.0, 0.1);
+}
+
+/// The rim after the crease, on the drum `b` from the corner drafted `k`,
+/// under the wall leaning out: refused by name.
+fn rim_after_crease_refused(b: f64, k: f64) {
+    let r = 0.5;
+    let mut model = ogeom_topo::Model::new();
+    let (solid, _, [rim, crease]) = drum_on_a_leaning_block(&mut model, b, -0.1_f64.atan(), k);
+    let first = ogeom_fillet::BlendRequest::new()
+        .round([crease], r)
+        .build(&mut model, &solid, T)
+        .unwrap();
+    let [later] = first.history.trace(&rim) else {
+        panic!("the rim is not one edge after the crease's round");
+    };
+    let Err(e) = ogeom_fillet::BlendRequest::new()
+        .round([later.clone()], r)
+        .build(&mut model, &first.shape, T)
+    else {
+        panic!("b {b}, draft {k}: the rim after the crease is built");
+    };
+    assert!(
+        e.to_string()
+            .contains("a rim's ball leaves its faces along the arc"),
+        "b {b}, draft {k}: refused otherwise: {e}"
+    );
+}
+
+/// [`a_cone_rim_and_a_leaning_crease_round_in_either_order`]'s rim after
+/// the crease with the drum narrower to the corner, upright, or drafted
+/// with its foot in: refused by name as there.
+#[test]
+#[ignore = "heavy"]
+fn a_rim_after_a_leaning_crease_is_refused_whatever_the_drum_s_draft() {
+    for (b, k) in [(1.0, 0.1), (2.0, 0.0), (1.0, 0.0), (2.0, -0.1)] {
+        rim_after_crease_refused(b, k);
     }
 }
 
-/// Which step of [`a_cone_rim_that_meets_unresolved_is_rounded_fitted`]
+/// Which step of [`a_cone_rim_and_a_leaning_crease_round_in_either_order`]
 /// [`cone_rim_corner_removed`] reads.
 #[derive(Clone, Copy)]
 enum ConeRimCorner {
@@ -3102,7 +3138,7 @@ enum ConeRimCorner {
     CreaseAfterRim,
 }
 
-/// What a step of [`a_cone_rim_that_meets_unresolved_is_rounded_fitted`]
+/// What a step of [`a_cone_rim_and_a_leaning_crease_round_in_either_order`]
 /// takes within the square of half side `half` round the corner `at`, a
 /// column at a time. The drum's radius is `3 + 0.1 (2 - z)`; the block's
 /// wall through the crease `y = 2` leans by `atan 0.1` with its foot out.

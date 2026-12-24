@@ -904,9 +904,9 @@ fn a_ring_closed_within_confusion_far_from_the_spine_keeps_its_winding() {
         &mut m,
         &[
             Point::new(0.0, -4e-8, 1.0),
-            Point::new(0.0, -4e-8, 3.0),
-            Point::new(0.0, 2.0, 3.0),
             Point::new(0.0, 2.0, 1.0),
+            Point::new(0.0, 2.0, 3.0),
+            Point::new(0.0, -4e-8, 3.0),
         ],
         true,
         T,

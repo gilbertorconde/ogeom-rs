@@ -59,12 +59,11 @@ struct Rim {
     radius: f64,
     /// The arc's vertices, at its range's start and end.
     ends: (Id, Id),
+    /// Whether the rim is concave (its wall standing up off the cap, as a
+    /// pocket's rounded corner stands on its floor): the ball then rolls in
+    /// the air outside both faces, and the band fills.
+    concave: bool,
 }
-
-/// How many stations along a rim its ball's contacts are read at, ends
-/// apart, and how many points across the way to each.
-const ALONG: u32 = 16;
-const ACROSS: u32 = 8;
 
 /// The rounds of `asked` on `solid` where some asked edge is a convex rim
 /// between a plane square to its axis and a coaxial cylinder or cone,
@@ -89,6 +88,7 @@ pub(crate) fn rounds(
     let Some(curved) = read(model, solid, tol)? else {
         return Ok(None);
     };
+    let asked_ids: Vec<Id> = asked.iter().map(|(e, _)| id(e)).collect();
     let mut rims: Vec<Planned> = Vec::new();
     let mut others: Vec<(Shape, f64)> = Vec::new();
     for (edge, radius) in asked {
@@ -97,7 +97,7 @@ pub(crate) fn rounds(
             continue;
         };
         if collapsed(&curved, &rim, tol)? {
-            if !seated(model, solid, &curved, &rim, tol)?
+            if !seat_held(&curved, &rim, &asked_ids, tol)?
                 || !runs_on_asked(&curved, &rim, asked, tol)?
             {
                 return Ok(None);
@@ -106,7 +106,13 @@ pub(crate) fn rounds(
             rims.push((rim, range, Vec::new(), Vec::new()));
             continue;
         }
-        if !seated(model, solid, &curved, &rim, tol)? || !ends_apart(&curved, &rim, id(edge), tol) {
+        // A concave rim's band is built here only where it is a piece of a
+        // ball; its torus is the curved engine's.
+        if rim.concave {
+            return Ok(None);
+        }
+        if !seat_held(&curved, &rim, &asked_ids, tol)? || !ends_apart(&curved, &rim, id(edge), tol)
+        {
             return Ok(None);
         }
         let Some((span, longer)) = span(model, solid, &curved, &rim, tol)? else {
@@ -140,7 +146,6 @@ pub(crate) fn rounds(
     // one ball); this route rounds the rim on past a vertex holding an edge
     // left sharp (amendment "corners where a round's rail misses"), or
     // through a vertex where two asked arcs continue one another.
-    let asked_ids: Vec<Id> = asked.iter().map(|(e, _)| id(e)).collect();
     for (rim, ..) in &rims {
         for v in [rim.ends.0, rim.ends.1] {
             let at: Vec<Id> = curved
@@ -168,7 +173,7 @@ pub(crate) fn rounds(
                 rim,
                 *span,
                 (planes, clips),
-                solid,
+                (solid, solid),
                 tol,
             )?
             else {
@@ -233,7 +238,7 @@ pub(crate) fn rounds(
             rim,
             *span,
             (planes, clips),
-            solid,
+            (solid, &base.shape),
             tol,
         )?
         else {
@@ -314,6 +319,182 @@ pub(crate) fn rounds(
     }
 }
 
+/// The refusal's words for an asked open rim whose round is wider than its
+/// wall: a convex rim of a cylinder holding its material inside (a box's
+/// top loop over its rounded uprights). No ball of the round's radius fits
+/// inside the wall, so none touches the cap and the wall together along
+/// the arc. `None` where no asked edge is such a rim. A solid with voids is
+/// read whole; a compound solid by solid, each with the asked edges it
+/// holds.
+///
+/// # Errors
+///
+/// As reading the solid.
+pub(crate) fn wider_than_wall(
+    model: &Model,
+    solid: &Shape,
+    asked: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<String>> {
+    if model.kind_of(solid)? == ShapeType::Compound {
+        for part in explore_unique(model, solid, ShapeType::Solid)? {
+            let held = explore_unique(model, &part, ShapeType::Edge)?;
+            let own: Vec<(Shape, f64)> = asked
+                .iter()
+                .filter(|(edge, _)| held.iter().any(|h| h.is_same(edge)))
+                .cloned()
+                .collect();
+            if own.is_empty() {
+                continue;
+            }
+            if let Some(why) = wider_than_wall(model, &part, &own, tol)? {
+                return Ok(Some(why));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(curved) = super::curved::read_shells(model, solid, tol)? else {
+        return Ok(None);
+    };
+    for (edge, radius) in asked {
+        let Some(rim) = rim_of(model, solid, &curved, id(edge), edge, *radius, tol)? else {
+            continue;
+        };
+        let SurfaceGeometry::Cylinder(wall) = &curved.faces[rim.wall].surface else {
+            continue;
+        };
+        let wall_radius = wall.cylinder().radius();
+        let p = CircleCurve::new(rim.circle).point_at(0.5 * (rim.range.0 + rim.range.1), tol)?;
+        let Some(nw) = outward(&curved, rim.wall, p) else {
+            continue;
+        };
+        // At a convex rim the ball stands behind the wall: inside the
+        // cylinder where the wall faces away from the axis.
+        let away = (p - rim.circle.centre()).dot(nw) > 0.0;
+        if !rim.concave && away && *radius > wall_radius + tol.confusion() {
+            return Ok(Some(format!(
+                "a round of radius {radius} over an open arc of radius {wall_radius} (a rim \
+                 between a cap and a coaxial cylindrical wall, such as an earlier round's \
+                 foot) is wider than its wall: no ball of that radius touches the cap and \
+                 the wall together along the arc; see docs/CAPABILITIES.md, \
+                 fillet.edge-blends"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The refusal's words for an asked concave open rim wider than its wall:
+/// an arc between a cap and a coaxial cylindrical wall holding the air
+/// inside it (a pocket's floor at an upright corner rounded earlier),
+/// asked at a radius past the wall's. No ball of that radius fits inside
+/// the wall, so none touches the cap and the wall together along the arc:
+/// the ball rolling along the floor stops against both walls beside the
+/// corner, and the corner it would round there is not built. A radius
+/// past the wall's by more than its rounding is refused, as no ball of it
+/// fits. Only an arc the cap's edges leave tangent at both ends is such a
+/// corner: one meeting its walls at kinks stops the ball there whatever
+/// its radius, and an arc of a half turn or more (a stadium's end) has
+/// walls either side closer than the ball; both are narrow passages.
+/// `None` where no asked edge is such a rim, or `solid` is no solid of one
+/// shell.
+///
+/// # Errors
+///
+/// As reading the solid.
+pub(crate) fn concave_wider_than_wall(
+    model: &Model,
+    solid: &Shape,
+    asked: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<String>> {
+    let arcs: Vec<(&Shape, f64)> = asked
+        .iter()
+        .filter(|(edge, _)| {
+            matches!(
+                crate::support::edge_curve(model, edge, tol),
+                Ok((Curve::Circle(_), _))
+            )
+        })
+        .map(|(edge, radius)| (edge, *radius))
+        .collect();
+    if arcs.is_empty() {
+        return Ok(None);
+    }
+    let Some(curved) = read(model, solid, tol)? else {
+        return Ok(None);
+    };
+    for (edge, radius) in arcs {
+        let Some(rim) = rim_of(model, solid, &curved, id(edge), edge, radius, tol)? else {
+            continue;
+        };
+        let SurfaceGeometry::Cylinder(wall) = &curved.faces[rim.wall].surface else {
+            continue;
+        };
+        let wall_radius = wall.cylinder().radius();
+        let p = CircleCurve::new(rim.circle).point_at(0.5 * (rim.range.0 + rim.range.1), tol)?;
+        let Some(nw) = outward(&curved, rim.wall, p) else {
+            continue;
+        };
+        // The air inside the cylinder: the wall faces the axis. Under a half
+        // turn the walls either side of the corner part, so a ball resting
+        // on the floor stops against both; a half turn or more closes a
+        // passage narrower than the ball, whose rounds the narrow-passage
+        // strategies run on through it.
+        let toward = (p - rim.circle.centre()).dot(nw) < 0.0;
+        let corner = rim.range.1 - rim.range.0 < core::f64::consts::PI - tol.angular();
+        if rim.concave
+            && toward
+            && corner
+            && radius > wall_radius * (1.0 + 4.0 * f64::EPSILON)
+            && runs_on_tangent(&curved, &rim, tol)?
+        {
+            return Ok(Some(format!(
+                "a round of radius {radius} over a concave open arc of radius {wall_radius} \
+                 (a pocket's floor at a corner rounded earlier) is wider than the corner's \
+                 round: no ball of that radius fits inside its wall to touch the floor and the \
+                 wall together along the arc, and the corner where the ball stops against \
+                 both walls is not built; see docs/CAPABILITIES.md, fillet.edge-blends"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the cap's edges leaving `rim`'s arc at both its vertices run on
+/// from it tangent: the arc rounds a corner of the cap's outline, as against
+/// meeting its neighbours at a kink, where a ball stops against two walls
+/// whatever its radius.
+fn runs_on_tangent(curved: &Curved, rim: &Rim, tol: Tolerances) -> OgeomResult<bool> {
+    let arc = CircleCurve::new(rim.circle);
+    let mut tangent = true;
+    for (vertex, at) in [(rim.ends.0, rim.range.0), (rim.ends.1, rim.range.1)] {
+        let along = arc.derivatives_at(at, 1, tol)?[1];
+        let mut met = false;
+        for (edge, _) in curved.faces[rim.top].loops.iter().flatten() {
+            let Some(next) = curved.edges.get(edge) else {
+                continue;
+            };
+            if next.shape == rim.shape {
+                continue;
+            }
+            let from = if next.ends.0 == vertex {
+                next.range.0
+            } else if next.ends.1 == vertex {
+                next.range.1
+            } else {
+                continue;
+            };
+            met = true;
+            let leaves = next.curve.derivatives_at(from, 1, tol)?[1];
+            let scale = along.magnitude() * leaves.magnitude();
+            tangent &= scale > 0.0 && along.cross(leaves).magnitude() <= tol.angular() * scale;
+        }
+        tangent &= met;
+    }
+    Ok(tangent)
+}
+
 /// Whether `face` lies on the plane `end` a band ends flush on.
 fn on_end_plane(model: &Model, face: &Shape, end: &EndSurface, tol: Tolerances) -> bool {
     let EndSurface::Plane { at, keep } = end else {
@@ -367,7 +548,7 @@ fn rim_tool(
     rim: &Rim,
     span: (f64, f64),
     (planes, clips): (&[EndCut], &[EndCut]),
-    solid: &Shape,
+    (solid, onto): (&Shape, &Shape),
     tol: Tolerances,
 ) -> OgeomResult<Option<Vec<Tool>>> {
     let pieces = [
@@ -383,7 +564,32 @@ fn rim_tool(
         if t1 - t0 <= least.max(tol.angular()) {
             continue;
         }
-        let Some((mut made, mut band)) = tool(model, curved, rim, (t0, t1), standoff, tol)? else {
+        // A concave rim's tool is fused on: what it holds besides the fill
+        // stands back into the material behind the wall, a quarter radius
+        // where the shape it is fused onto holds that much there, else a
+        // twentieth, else the rim is not built here. Only a standoff over
+        // the arc is read: past the arc the section stands into the cap.
+        let back = if rim.concave {
+            if !standoff {
+                return Ok(None);
+            }
+            let mut found = None;
+            for share in [0.25, 0.05] {
+                let back = share * rim.radius;
+                if standoff_inside(model, curved, rim, (t0, t1), back, onto, tol)? {
+                    found = Some(back);
+                    break;
+                }
+            }
+            let Some(back) = found else {
+                return Ok(None);
+            };
+            back
+        } else {
+            0.25 * rim.radius
+        };
+        let Some((mut made, mut band)) = tool(model, curved, rim, (t0, t1), standoff, back, tol)?
+        else {
             return Ok(None);
         };
         // Cut flush on each inside corner's end plane, the crease's side
@@ -411,7 +617,7 @@ fn rim_tool(
         }
         out.push(Tool {
             solid: made,
-            sense: Sense::Cut,
+            sense: if rim.concave { Sense::Fuse } else { Sense::Cut },
             faces: band.into_iter().map(|f| (f, rim.shape.clone())).collect(),
         });
     }
@@ -419,7 +625,8 @@ fn rim_tool(
 }
 
 /// `edge` as a rim: an open arc of a circle between a planar cap square to
-/// its axis and a coaxial cylinder or cone, convex; `None` otherwise.
+/// its axis and a coaxial cylinder or cone, convex or concave; `None`
+/// otherwise.
 fn rim_of(
     model: &Model,
     solid: &Shape,
@@ -492,13 +699,20 @@ fn rim_of(
     if nt.cross(axis).magnitude() > tol.angular() {
         return Ok(None);
     }
-    // Convex: just in from the rim, behind both faces, the material.
-    let inside = mid - (nt + nw) * (0.1 * radius);
+    // Just in from the rim, behind both faces, the material: so at a
+    // convex rim and at a concave one alike. Read ten times the exact
+    // classifier's boundary band in (a tenth of the radius where that is
+    // less), so a floor or a wall thinner than the round still reads.
+    let depth = (0.1 * radius).min(1e5 * tol.confusion());
+    let inside = mid - (nt + nw) * depth;
     if ogeom_algo::classify_in_solid_exact(model, solid, inside, tol)?
         != ogeom_algo::Containment::In
     {
         return Ok(None);
     }
+    let Some(concave) = wall_rises(curved, wall, edge, (nt, nw), tol)? else {
+        return Ok(None);
+    };
     Ok(Some(Rim {
         shape: shape.clone(),
         circle,
@@ -507,8 +721,49 @@ fn rim_of(
         wall,
         radius,
         ends: c.ends,
+        concave,
     }))
 }
+
+/// Whether the wall rises off the cap from the rim (along the cap's
+/// outward normal `nt`, a concave rim) rather than falling from it (a
+/// convex one). Read exactly at the arc's middle, where the cap's and the
+/// wall's outward normals `nt` and `nw` are taken: the wall lies on the
+/// left of the rim as its loop walks it (every loop walks with its face on
+/// its left, under the face's sense). A wall leaves its rim square to the
+/// cap's plane on a cylinder and leaning on a cone, never along it. `None`
+/// where the walk reads nothing: the rim not in the wall's loops, or the
+/// wall leaving along the cap's plane to within the sine [`LEAVING`].
+fn wall_rises(
+    curved: &Curved,
+    wall: usize,
+    edge: Id,
+    (nt, nw): (ogeom_math::Vector, ogeom_math::Vector),
+    tol: Tolerances,
+) -> OgeomResult<Option<bool>> {
+    let Some(&(_, forward)) = curved.faces[wall]
+        .loops
+        .iter()
+        .flatten()
+        .find(|(e, _)| *e == edge)
+    else {
+        return Ok(None);
+    };
+    let c = &curved.edges[&edge];
+    let tangent = c.curve.d1_at(0.5 * (c.range.0 + c.range.1), tol)?;
+    let along = if forward { tangent } else { -tangent };
+    let into = nw.cross(along);
+    let rise = into.dot(nt);
+    let size = into.magnitude() * nt.magnitude();
+    if rise.abs() <= LEAVING * size.max(f64::MIN_POSITIVE) {
+        return Ok(None);
+    }
+    Ok(Some(rise > 0.0))
+}
+
+/// How far off the cap's plane a wall must leave its rim, as a sine, to
+/// tell which side of the plane it stands.
+const LEAVING: f64 = 1e-3;
 
 /// The rim's ball at parameter `t` of its circle, the faces' surfaces
 /// carried on past the arc: the rim's point, the centre, and the contacts
@@ -522,12 +777,15 @@ fn ball(curved: &Curved, rim: &Rim, t: f64, tol: Tolerances) -> OgeomResult<Opti
     if (1.0 + g).abs() <= tol.angular() {
         return Ok(None);
     }
-    let centre = p - (nt + nw) * (rim.radius / (1.0 + g));
+    // The ball stands behind both faces at a convex rim and in front of
+    // them at a concave one.
+    let side = if rim.concave { 1.0 } else { -1.0 };
+    let centre = p + (nt + nw) * (side * rim.radius / (1.0 + g));
     Ok(Some([
         p,
         centre,
-        centre + nt * rim.radius,
-        centre + nw * rim.radius,
+        centre - nt * (side * rim.radius),
+        centre - nw * (side * rim.radius),
     ]))
 }
 
@@ -584,34 +842,185 @@ fn runs_on_asked(
     Ok(true)
 }
 
-/// Whether the rim's ball sits on both its faces along its arc: each
-/// contact, and the way to it from the rim across its face, on the
-/// solid's boundary.
-fn seated(
-    model: &Model,
-    solid: &Shape,
-    curved: &Curved,
-    rim: &Rim,
-    tol: Tolerances,
-) -> OgeomResult<bool> {
+/// Whether the rim's ball sits on both its faces along its arc: the way
+/// from the rim to each contact across its face, swept over the arc, lies
+/// on that face. On the cap that is the sector of the annulus between the
+/// rim and the contact ring (the whole sector to the axis where the
+/// contact is the axis's point); on the wall the band between the rim and
+/// the contact's circle. Each lies on the face's side of the rim, as the
+/// contacts do, so it lies on the face where no other edge of the face's
+/// loops enters it.
+///
+/// Proved on the edges' exact curves ([`ogeom_algo::certify_curve_within`]),
+/// a quarter turn of the arc at a time, against the open region grown by
+/// the proof's fit, so the fit lets no edge in. An edge leaving one of the
+/// rim's vertices (the next edge of the cap's or the wall's loop) bounds
+/// the face that ends the band there: where it crosses the strip near
+/// that end is what [`end_cuts`] and [`wall_clips`] read, cutting the band
+/// flush or clear of the material, so it is read only over the quarter
+/// turns away from that end, against the region as it stands, within the
+/// fit.
+///
+/// A curve the proof cannot convert or clear leaves the seat unproved. An
+/// edge not in `asked` with a point standing in the strip by more than the
+/// fit is a [`Seat::Entered`]: the ball leaves its faces there.
+///
+/// # Errors
+///
+/// As reading the curves, other than a curve the proof cannot convert.
+fn seated(curved: &Curved, rim: &Rim, asked: &[Id], tol: Tolerances) -> OgeomResult<Seat> {
+    use ogeom_algo::HalfSpaces;
     let (a, b) = rim.range;
-    for i in 1..ALONG {
-        let t = a + (b - a) * f64::from(i) / f64::from(ALONG);
-        let Some([p, _, on_top, on_wall]) = ball(curved, rim, t, tol)? else {
-            return Ok(false);
-        };
-        for contact in [on_top, on_wall] {
-            for j in 1..=ACROSS {
-                let q = p + (contact - p) * (f64::from(j) / f64::from(ACROSS));
-                if ogeom_algo::classify_in_solid_exact(model, solid, q, tol)?
-                    != ogeom_algo::Containment::On
+    let Some([p, _, on_top, on_wall]) = ball(curved, rim, 0.5 * (a + b), tol)? else {
+        return Ok(Seat::Unproved);
+    };
+    let c = rim.circle.centre();
+    let up = rim.circle.frame().z().vector();
+    let rho = |q: Point| {
+        let d = q - c;
+        (d - up * d.dot(up)).magnitude()
+    };
+    let height = |q: Point| (q - c).dot(up);
+    let (near, far) = {
+        let (r0, r1) = (rho(p), rho(on_top));
+        (r0.min(r1), r0.max(r1))
+    };
+    let (low, high) = {
+        let (h0, h1) = (height(p), height(on_wall));
+        (h0.min(h1), h0.max(h1))
+    };
+    let fit = crate::marched::band_fit_target(tol);
+    let arc = CircleCurve::new(rim.circle);
+    let pieces = ((b - a) / core::f64::consts::FRAC_PI_2).ceil().max(1.0);
+    let step = (b - a) / pieces;
+    // Counted, not stepped: a sum of steps can stop an ulp short of the
+    // arc's end and leave the last piece unread as last.
+    let mut unproved = false;
+    let mut i = 0.0;
+    while i < pieces - 0.5 {
+        let (first, last) = (i < 0.5, i + 1.5 > pieces);
+        let s0 = if first { a } else { step.mul_add(i, a) };
+        let s1 = if last { b } else { step.mul_add(i + 1.0, a) };
+        i += 1.0;
+        let (ta, tb) = (arc.d1_at(s0, tol)?, arc.d1_at(s1, tol)?);
+        let ends = [
+            HalfSpaces::Below {
+                normal: ta / ta.magnitude(),
+                at: c,
+            },
+            HalfSpaces::Below {
+                normal: -(tb / tb.magnitude()),
+                at: c,
+            },
+        ];
+        // Outside the cap's sector: past either end's plane, off the
+        // annulus on either side.
+        let mut cap = ends.to_vec();
+        cap.push(HalfSpaces::Revolved {
+            at: c,
+            axis: up,
+            radius: far,
+            slope: 0.0,
+            inside: false,
+        });
+        if near > tol.confusion() {
+            cap.push(HalfSpaces::Revolved {
+                at: c,
+                axis: up,
+                radius: near,
+                slope: 0.0,
+                inside: true,
+            });
+        }
+        // Outside the wall's band: past either end's plane, under or over
+        // the band's heights.
+        let mut wall = ends.to_vec();
+        wall.push(HalfSpaces::Below {
+            normal: up,
+            at: c + up * low,
+        });
+        wall.push(HalfSpaces::Below {
+            normal: -up,
+            at: c + up * high,
+        });
+        for (face, region) in [
+            (rim.top, HalfSpaces::Any(cap)),
+            (rim.wall, HalfSpaces::Any(wall)),
+        ] {
+            let grown = region.shrunk(fit);
+            let walked = &curved.faces[face].loops;
+            for (x, _) in walked.iter().flatten() {
+                // The rim itself, and a seam the face walks both ways.
+                if *x == id(&rim.shape)
+                    || walked.iter().flatten().filter(|(y, _)| y == x).count() > 1
                 {
-                    return Ok(false);
+                    continue;
+                }
+                let e = &curved.edges[x];
+                let at = |v: Id| e.ends.0 == v || e.ends.1 == v;
+                if (at(rim.ends.0) && first) || (at(rim.ends.1) && last) {
+                    continue;
+                }
+                let touching = at(rim.ends.0) || at(rim.ends.1);
+                let against = if touching { &region } else { &grown };
+                match ogeom_algo::certify_curve_within(&e.curve, e.range, against, fit, tol) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) if asked.contains(x) => unproved = true,
+                    // Searched again against the strip as it stands: a
+                    // point found there stands in it by more than the fit.
+                    Ok(Err(_)) => {
+                        match ogeom_algo::certify_curve_within(&e.curve, e.range, &region, fit, tol)
+                        {
+                            Ok(Err(why)) if why.found => return Ok(Seat::Entered),
+                            Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+                            _ => unproved = true,
+                        }
+                    }
+                    Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
+                    Err(_) => unproved = true,
                 }
             }
         }
     }
-    Ok(true)
+    Ok(if unproved { Seat::Unproved } else { Seat::Held })
+}
+
+/// Whether [`seated`] holds the rim's ball on its faces along its arc.
+///
+/// # Errors
+///
+/// A convex rim whose ball an edge not asked sends off its faces is
+/// refused by name: the band would have to run on over what that edge
+/// bounds (an earlier round's band crossing the strip, the rim rounded
+/// after it), and no route builds that run-on, while each later route's
+/// band, rolled on the cap's and the wall's surfaces over the arc, leaves
+/// it out. A concave rim's fill over a hole in its strip is the general
+/// routes' and only declines here. Else as [`seated`].
+fn seat_held(curved: &Curved, rim: &Rim, asked: &[Id], tol: Tolerances) -> OgeomResult<bool> {
+    match seated(curved, rim, asked, tol)? {
+        Seat::Held => Ok(true),
+        Seat::Unproved => Ok(false),
+        Seat::Entered if rim.concave => Ok(false),
+        Seat::Entered => ogeom_core::ogeom_bail!(
+            Construction,
+            "a rim's ball leaves its faces along the arc: another edge of the cap or \
+             the wall (an earlier round's band) crosses the strip between the rim and \
+             the ball's contacts, and the round run on over it is not built; see \
+             docs/CAPABILITIES.md, fillet.edge-blends"
+        ),
+    }
+}
+
+/// What [`seated`] proves of a rim's ball along its arc.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seat {
+    /// On both its faces the whole way.
+    Held,
+    /// Not proved either way.
+    Unproved,
+    /// Off a face somewhere: an edge of the cap's or the wall's loops, not
+    /// asked, stands in the strip between the rim and a contact.
+    Entered,
 }
 
 /// Whether each end of the rim's arc stands on the solid's own faces, each
@@ -1024,7 +1433,9 @@ fn cap_boundary(
     let off = on_top - frame.origin();
     let radius = (off - axis * axis.dot(off)).magnitude();
     let height = axis.dot(off);
-    let at = Frame::new(frame.origin() + axis * height, frame.z(), frame.x(), tol)?;
+    // The rim's own frame raised, its handedness kept: the contact circle's
+    // parameter turns as the rim's does, on a mirrored rim too.
+    let at = frame.with_origin(frame.origin() + axis * height);
     let contact_circle = ogeom_math::Circle::new(at, radius, tol)?;
     let contact: Curve = CircleCurve::new(contact_circle).into();
     let period = core::f64::consts::TAU;
@@ -1156,17 +1567,188 @@ fn circle_meets_plane(
     }
 }
 
+/// Whether what a concave rim's tool over `(t0, t1)` holds behind its wall
+/// (the section's quadrilateral from the rim's point up the wall to the
+/// wall's contact, `back` behind it, and down to the cap, turned over the
+/// span) lies inside `onto`. Proved over a box holding it, a quarter turn
+/// of the span at a time: between the cap's plane and the plane through
+/// the higher of the contact and its standoff, between the wall's surface
+/// and the surface of revolution of the standoff's far side, between the
+/// planes through the axis at the piece's ends.
+///
+/// No face of `onto` but the cap's and the wall's reaches into any piece's
+/// box, so each box is wholly in or wholly out, as a point inside it is;
+/// each piece's middle is read. A face is proved against the box grown by
+/// the fit the proof allows on every side, so the fit lets no face in.
+/// One that touches the box (a wall running on tangent from the arc's
+/// end, a band the solid was rounded with first ending on an end's plane)
+/// leaves the proof no margin; it is proved against the box as it stands
+/// to a hundredth of the fit instead, so it enters the box by no more than
+/// that, a hundredth of what the band itself is built to. The standoff is
+/// at least twice the fit, so a box grown by it is still a box.
+///
+/// # Errors
+///
+/// As reading the faces and classifying the points.
+fn standoff_inside(
+    model: &Model,
+    curved: &Curved,
+    rim: &Rim,
+    (t0, t1): (f64, f64),
+    back: f64,
+    onto: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_algo::HalfSpaces;
+    let fit = crate::marched::band_fit_target(tol);
+    if back <= 2.0 * fit {
+        return Ok(false);
+    }
+    let Some([p, _, on_top, on_wall]) = ball(curved, rim, t0, tol)? else {
+        return Ok(false);
+    };
+    let (Some(nw), Some(nt)) = (outward(curved, rim.wall, p), outward(curved, rim.top, p)) else {
+        return Ok(false);
+    };
+    let out = on_wall - nw * back;
+    let past = p + (p - on_top) / p.distance(on_top) * back;
+    let c = rim.circle.centre();
+    let up = nt / nt.magnitude();
+    let height = |q: Point| (q - c).dot(up);
+    let rho = |q: Point| {
+        let d = q - c;
+        (d - up * d.dot(up)).magnitude()
+    };
+    let top = height(on_wall).max(height(out));
+    let (h_wall, h_out) = (height(on_wall) - height(p), height(out) - height(past));
+    if top <= tol.confusion() || h_wall <= tol.confusion() || h_out <= tol.confusion() {
+        return Ok(false);
+    }
+    // Each side as a wall of revolution through its two points: its
+    // radius at the cap's plane and its slope along `up`.
+    let side = |a: Point, b: Point, inside: bool| {
+        let slope = (rho(b) - rho(a)) / (height(b) - height(a));
+        HalfSpaces::Revolved {
+            at: c,
+            axis: up,
+            radius: rho(a) - slope * height(a),
+            slope,
+            inside,
+        }
+    };
+    // Behind a wall the material holds farther off the axis than the wall,
+    // or nearer it.
+    let farther = rho(past) > rho(p);
+    let (wall_side, far_side) = (side(p, on_wall, farther), side(past, out, !farther));
+    let cap_side = HalfSpaces::Below { normal: up, at: c };
+    let arc = CircleCurve::new(rim.circle);
+    let pieces = ((t1 - t0) / core::f64::consts::FRAC_PI_2).ceil().max(1.0);
+    let step = (t1 - t0) / pieces;
+    let carriers = [
+        &curved.faces[rim.top].surface,
+        &curved.faces[rim.wall].surface,
+    ];
+    // Each face of `onto` off the carriers.
+    let faces = explore_unique(model, onto, ShapeType::Face)?;
+    let others: Vec<&Shape> = faces
+        .iter()
+        .filter(|face| {
+            !model
+                .node(face)
+                .and_then(|n| n.data().as_face())
+                .and_then(|d| model.geometry().surface(d.surface))
+                .is_some_and(|g| face.location().is_identity() && carriers.contains(&g))
+        })
+        .collect();
+    let mut a = t0;
+    while a < t1 - 0.5 * step {
+        let b = (a + step).min(t1);
+        let (ta, tb) = (arc.d1_at(a, tol)?, arc.d1_at(b, tol)?);
+        // Outside the box: under the cap's plane, in front of the wall,
+        // over its top, past its far side, or past either end's plane.
+        let rest = [
+            HalfSpaces::Below {
+                normal: -up,
+                at: c + up * top,
+            },
+            far_side.clone(),
+            HalfSpaces::Below {
+                normal: ta / ta.magnitude(),
+                at: c,
+            },
+            HalfSpaces::Below {
+                normal: -(tb / tb.magnitude()),
+                at: c,
+            },
+        ];
+        let as_stands = HalfSpaces::Any(
+            [cap_side.clone(), wall_side.clone()]
+                .into_iter()
+                .chain(rest.iter().cloned())
+                .collect(),
+        );
+        let grown = as_stands.shrunk(fit);
+        // Grown on every side but its two end planes.
+        let [over, far, start, end] = &rest;
+        let grown_between = HalfSpaces::Any(vec![
+            cap_side.shrunk(fit),
+            wall_side.shrunk(fit),
+            over.shrunk(fit),
+            far.shrunk(fit),
+            start.clone(),
+            end.clone(),
+        ]);
+        for face in &others {
+            if ogeom_algo::certify_face_within(model, face, &grown, fit, tol)?.is_ok() {
+                continue;
+            }
+            // A face touching the box from outside (a band the solid was
+            // rounded with first, ending on the plane through the axis at
+            // the arc's end, a wall running on past it) is no farther out
+            // than that plane, so the fit's margin cannot be proved for it.
+            // It is proved past the end planes to a hundredth of the fit
+            // instead; the other sides keep the whole margin, so a wall's
+            // far side is never let nearer.
+            if ogeom_algo::certify_face_within(model, face, &grown_between, 1e-2 * fit, tol)?
+                .is_err()
+            {
+                return Ok(false);
+            }
+        }
+        // The piece's middle: half the standoff behind the wall at half
+        // the wall's contact's height, over the piece's middle; inside the
+        // box as it stands, or nothing is read.
+        let mid = 0.5 * (a + b);
+        let Some([q, _, _, q_wall]) = ball(curved, rim, mid, tol)? else {
+            return Ok(false);
+        };
+        let Some(qw) = outward(curved, rim.wall, q) else {
+            return Ok(false);
+        };
+        let probe = q + (q_wall - q) * 0.5 - qw * (0.5 * back);
+        if as_stands.height(probe).0 <= 0.0
+            || ogeom_algo::classify_in_solid_exact(model, onto, probe, tol)?
+                != ogeom_algo::Containment::In
+        {
+            return Ok(false);
+        }
+        a = b;
+    }
+    Ok(true)
+}
+
 /// The rim's band over `span` of its circle: its section at the span's
 /// start, from the rim's point by its two contacts and the ball's arc,
 /// turned about the axis to the span's end; with the band's faces in it.
-/// The section's other sides stand off the faces' surfaces, a quarter
-/// radius out, so no tool face lies on the solid's own.
+/// The section's other sides stand off the faces' surfaces, `back` out, so
+/// no tool face lies on the solid's own.
 fn tool(
     model: &mut Model,
     curved: &Curved,
     rim: &Rim,
     (t0, t1): (f64, f64),
     standoff: bool,
+    back: f64,
     tol: Tolerances,
 ) -> OgeomResult<Option<(Shape, Vec<Shape>)>> {
     let built = (|| -> OgeomResult<Option<(Shape, Vec<Shape>)>> {
@@ -1185,8 +1767,11 @@ fn tool(
         let Some(nt) = outward(curved, rim.top, p) else {
             return Ok(None);
         };
-        let off = r * 0.25;
-        let past = p + (p - on_top) / p.distance(on_top) * off;
+        // A convex rim's tool takes material off, its sides standing out
+        // into the air; a concave rim's fills, its sides standing back into
+        // the material.
+        let off = if rim.concave { -back } else { back };
+        let past = p + (p - on_top) / p.distance(on_top) * back;
         let out = on_wall + nw * off;
         // Past the arc the cap's side stands off the cap, above it (no tool
         // face on the solid's own cap there either), and the wall's side on
@@ -1247,12 +1832,19 @@ fn tool(
         let tangent = CircleCurve::new(rim.circle).d1_at(t0, tol)?;
         let plane = PlaneSurface::new(ogeom_math::Plane::through(p, Direction::new(tangent, tol)?));
         let face = ogeom_algo::make_face(model, plane.into(), &[wire], tol)?.shape;
+        // Turned the way the circle's parameter runs: against its frame's
+        // third axis where the frame is left-handed (a mirrored rim).
+        let frame = rim.circle.frame();
+        let direction = match frame.handedness() {
+            ogeom_math::Handedness::Right => frame.z(),
+            ogeom_math::Handedness::Left => -frame.z(),
+        };
         let turned = ogeom_algo::make_revolution(
             model,
             &face,
             Axis {
                 location: rim.circle.centre(),
-                direction: rim.circle.frame().z(),
+                direction,
             },
             t1 - t0,
             tol,

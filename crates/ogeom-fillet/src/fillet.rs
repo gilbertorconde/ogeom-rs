@@ -242,11 +242,12 @@ fn far_edge_at_convex(
     Ok(None)
 }
 
-/// A request of two edges or more that passed its check and that no route
-/// built, refused by name where its reading says why: a convex and a
-/// concave round meeting beside an edge left sharp whose setbacks do not
-/// fit there ([`crate::engine::mixed_corner_unfit`]), or an edge of it
-/// failing, asked alone, the check of a request of one edge
+/// A request that passed its check and that no route built, refused by
+/// name where its reading says why: an open rim whose round is wider than
+/// its wall ([`crate::engine::rim_wider_than_wall`]), and for two edges or
+/// more a convex and a concave round meeting beside an edge left sharp
+/// whose setbacks do not fit there ([`crate::engine::mixed_corner_unfit`]),
+/// or an edge of it failing, asked alone, the check of a request of one edge
 /// ([`refused_alone`]), in that check's words. Not read while a search
 /// probes builds ([`probing`]), whose refusals no one reads; a reading
 /// that fails other than by a refusal or a cancel leaves the request to
@@ -271,6 +272,29 @@ fn refused_as_declined(
             asked.push((edge.clone(), *radius));
         }
     }
+    // Read where the solid stands, baked into a copy of the model: the
+    // readers below take no placed shape, and a reading leaves the
+    // caller's model as it was.
+    let scratch;
+    let (model, solid, asked) = if ogeom_algo::holds_placements(model, solid)? {
+        let mut copy = model.clone();
+        match where_placed(&mut copy, solid, &asked, tol) {
+            Ok(Some((baked, traced))) => {
+                scratch = copy;
+                (&scratch, baked.shape, traced)
+            }
+            Err(OgeomError::Cancelled) => return Err(OgeomError::Cancelled),
+            Ok(None) | Err(_) => return Ok(()),
+        }
+    } else {
+        (model, solid.clone(), asked)
+    };
+    let solid = &solid;
+    match crate::engine::rim_wider_than_wall(model, solid, &asked, tol) {
+        Ok(Some(why)) => ogeom_bail!(Construction, "{why}"),
+        Err(OgeomError::Cancelled) => return Err(OgeomError::Cancelled),
+        Ok(None) | Err(_) => {}
+    }
     if asked.len() < 2 {
         return Ok(());
     }
@@ -291,6 +315,77 @@ fn refused_as_declined(
         }
     }
     Ok(())
+}
+
+/// A solid with its placements baked in, and the request's edges traced
+/// onto it with their radii.
+type Baked = (Built, Vec<(Shape, f64)>);
+
+/// `solid` with its placements baked in, and `asked` traced onto it: the
+/// solid as given, and its edges, where nothing in it is placed. `None`
+/// where an asked edge does not trace to one edge. Baking adds to `model`:
+/// a caller that may hand the request back bakes into a copy.
+///
+/// # Errors
+///
+/// As [`ogeom_algo::baked_where_placed`].
+fn where_placed(
+    model: &mut Model,
+    solid: &Shape,
+    asked: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<Baked>> {
+    let baked = ogeom_algo::baked_where_placed(model, solid, tol)?;
+    if baked.shape.is_same(solid) {
+        return Ok(Some((baked, asked.to_vec())));
+    }
+    let mut traced = Vec::with_capacity(asked.len());
+    for (edge, radius) in asked {
+        let [only] = baked.history.trace(edge) else {
+            return Ok(None);
+        };
+        traced.push((only.clone(), *radius));
+    }
+    Ok(Some((baked, traced)))
+}
+
+/// The refusal of a floor arc asked wider than the corner round it runs
+/// in, where a ball would stop against both walls beside it
+/// ([`crate::engine::rim_concave_wider_than_wall`]): read before any route
+/// or overflow strategy builds the bands mitred in its place, the solid
+/// read where it is placed, baked into a copy of the model.
+///
+/// # Errors
+///
+/// The refusal, or [`OgeomError::Cancelled`].
+fn refused_as_wider_floor(
+    model: &Model,
+    solid: &Shape,
+    asked: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    let scratch;
+    let (model, solid, asked) = if ogeom_algo::holds_placements(model, solid)? {
+        let mut copy = model.clone();
+        match where_placed(&mut copy, solid, asked, tol) {
+            Ok(Some((baked, traced))) => {
+                scratch = copy;
+                (&scratch, baked.shape, traced)
+            }
+            Err(OgeomError::Cancelled) => return Err(OgeomError::Cancelled),
+            Ok(None) | Err(_) => return Ok(()),
+        }
+    } else {
+        (model, solid.clone(), asked.to_vec())
+    };
+    if model.kind_of(&solid)? != ShapeType::Solid {
+        return Ok(());
+    }
+    match crate::engine::rim_concave_wider_than_wall(model, &solid, &asked, tol) {
+        Ok(Some(why)) => ogeom_bail!(Construction, "{why}"),
+        Err(OgeomError::Cancelled) => Err(OgeomError::Cancelled),
+        Ok(None) | Err(_) => Ok(()),
+    }
 }
 
 thread_local! {
@@ -524,7 +619,7 @@ fn route(
 /// the tight zone may be made of; each takes what the ones before it take:
 ///
 /// - `narrow_blend_made`: constant-radius rounds only (the request's own
-///   rounds over a narrow floor, corner faces tangent to both walls);
+///   rounds over a narrow floor, a stadium's ends tangent to both walls);
 /// - `narrow_whole_face`: also one whole corner face no round made (a
 ///   cylinder meeting its walls at kinks);
 /// - `narrow_partial_face`: also a zone covering part of a wall's face
@@ -535,7 +630,11 @@ fn route(
 /// at sharp corners of any angle, at square corners through a corner face,
 /// or by a half cylinder between facing walls, and open ends flush on end
 /// faces. Facing walls may stand closer than the radius. A passage that
-/// the strategies switched on do not take is refused by name.
+/// the strategies switched on do not take is refused by name, and so is a
+/// square corner through a circular corner face tangent to both walls (a
+/// pocket's corner rounded earlier), whatever is switched on: the ball
+/// stops against the next wall clear of the corner face, and that corner
+/// is not built.
 ///
 /// A chamfer takes the same options
 /// (a [`BlendRequest`](crate::BlendRequest) of bevels): blend into
@@ -744,6 +843,7 @@ pub(crate) fn rounds(
         ogeom_bail!(Construction, "a fillet of radius {radius} rounds nothing");
     }
     let asked: Vec<(Shape, f64)> = edges.iter().map(|e| (e.clone(), radius)).collect();
+    refused_as_wider_floor(model, solid, &asked, tol)?;
     if let Some(built) = piped_or_refused(model, solid, &asked, tol)? {
         return Ok(built);
     }
@@ -1161,6 +1261,7 @@ pub(crate) fn rounds_with(
             );
         }
     }
+    refused_as_wider_floor(model, solid, edges, tol)?;
     if let Some(built) = piped_or_refused(model, solid, edges, tol)? {
         return Ok(built);
     }
@@ -1195,6 +1296,32 @@ fn piped_or_refused(
     edges: &[(Shape, f64)],
     tol: Tolerances,
 ) -> OgeomResult<Option<Built>> {
+    if !ogeom_algo::holds_placements(model, solid)? {
+        return piped_where_it_stands(model, solid, edges, tol);
+    }
+    // Read where the solid stands, baked into a copy of the model that
+    // replaces the caller's only once a pipe is built.
+    let mut scratch = model.clone();
+    let Some((baked, edges)) = where_placed(&mut scratch, solid, edges, tol)? else {
+        return Ok(None);
+    };
+    let Some(built) = piped_where_it_stands(&mut scratch, &baked.shape, &edges, tol)? else {
+        return Ok(None);
+    };
+    *model = scratch;
+    Ok(Some(Built::new(
+        built.shape,
+        baked.history.then(&built.history),
+    )))
+}
+
+/// [`piped_or_refused`] on a solid with nothing in it placed.
+fn piped_where_it_stands(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[(Shape, f64)],
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
     if let Some(off) = crate::engine::switch_over::off_vertex(model, solid, edges, tol)? {
         if let Some(built) = crate::engine::piped_rounds(model, solid, edges, true, tol)? {
             return crate::engine::merged(model, solid, built, tol).map(Some);
@@ -1212,6 +1339,32 @@ fn piped_or_refused(
         );
     }
     Ok(None)
+}
+
+/// A non-local round's `tools` applied by booleans on `solid`
+/// ([`crate::engine::apply_tools`]), the result kept only where it passes
+/// its check: a boolean that reads a shallow crossing of a hole's wire
+/// with the band's edge as a touch leaves the hole's wire crossing its
+/// face's outer wire, which the check reads on the exact curves. `None`
+/// where a boolean refuses or the check fails.
+///
+/// # Errors
+///
+/// As applying the tools and checking the result.
+fn checked_tools(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[Shape],
+    tools: &[crate::engine::Tool],
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    let Some(built) = crate::engine::apply_tools(model, solid, edges, tools, tol)? else {
+        return Ok(None);
+    };
+    if !ogeom_algo::check(model, &built.shape, tol)?.is_valid() {
+        return Ok(None);
+    }
+    Ok(Some(built))
 }
 
 /// The refusal of a round the blend engine does not build: by name, not
@@ -1286,20 +1439,19 @@ fn rounds_by_engine_pieces(
     // moved, the same nodes standing twice) is read with its placements
     // baked in, the request traced onto the baked shapes and the history
     // carried back.
-    let baked = ogeom_algo::baked_where_placed(model, solid, tol)?;
-    if baked.shape.is_same(solid) {
+    // Baked into a copy of the model that replaces the caller's only once
+    // the rounds are built.
+    if !ogeom_algo::holds_placements(model, solid)? {
         return rounds_by_engine_unplaced(model, solid, edges, tol);
     }
-    let mut traced = Vec::with_capacity(edges.len());
-    for (edge, radius) in edges {
-        let [only] = baked.history.trace(edge) else {
-            return Ok(None);
-        };
-        traced.push((only.clone(), *radius));
-    }
-    let Some(built) = rounds_by_engine_unplaced(model, &baked.shape, &traced, tol)? else {
+    let mut scratch = model.clone();
+    let Some((baked, traced)) = where_placed(&mut scratch, solid, edges, tol)? else {
         return Ok(None);
     };
+    let Some(built) = rounds_by_engine_unplaced(&mut scratch, &baked.shape, &traced, tol)? else {
+        return Ok(None);
+    };
+    *model = scratch;
     Ok(Some(Built::new(
         built.shape,
         baked.history.then(&built.history),
@@ -1880,8 +2032,7 @@ fn rounds_by_engine_routes(
                 })
                 .collect();
             let edges: Vec<Shape> = once.iter().map(|(e, _)| e.clone()).collect();
-            let Some(built) = crate::engine::apply_tools(&mut scratch, solid, &edges, &tools, tol)?
-            else {
+            let Some(built) = checked_tools(&mut scratch, solid, &edges, &tools, tol)? else {
                 return Ok(None);
             };
             *model = scratch;
@@ -1908,8 +2059,7 @@ fn rounds_by_engine_routes(
                 return Ok(Some(built));
             };
             let edges: Vec<Shape> = once.iter().map(|(e, _)| e.clone()).collect();
-            let Some(built) = crate::engine::apply_tools(&mut scratch, solid, &edges, &tools, tol)?
-            else {
+            let Some(built) = checked_tools(&mut scratch, solid, &edges, &tools, tol)? else {
                 return Ok(None);
             };
             *model = scratch;
@@ -1937,7 +2087,7 @@ fn rounds_defeatured(
         return Ok(None);
     };
     let edges: Vec<Shape> = once.iter().map(|(e, _)| e.clone()).collect();
-    crate::engine::apply_tools(model, solid, &edges, &tools, tol)
+    checked_tools(model, solid, &edges, &tools, tol)
 }
 
 /// A vertex of the request and the request's edges there with their radii.

@@ -1,5 +1,6 @@
 //! A face on a surface that covers its points twice: a half circle from
-//! pole to pole turned a whole turn about the axis through its centre.
+//! pole to pole turned a whole turn about the axis through its centre, on
+//! the surface of revolution of its whole circle.
 //!
 //! The surface's chart is periodic both ways, and its profile is the whole
 //! circle: the point at `(u, v)` is also at `(u + pi, pi - v)`, on the far
@@ -25,9 +26,12 @@ const R: f64 = 4.0;
 const CLEAR: f64 = 0.25;
 
 /// A ball of radius `R` about the origin: the half circle from the south
-/// pole up to the north turned a whole turn about Z, one face.
+/// pole up to the north turned a whole turn about Z, one face. The turn
+/// names that face's surface a sphere; the surface of revolution of the
+/// circle charts it the same way (`u` the turn, `v` the circle's angle,
+/// its latitude), so put in its place it keeps the face's pcurves.
 fn turned_ball(model: &mut Model) -> Shape {
-    use ogeom::geom::CircleCurve;
+    use ogeom::geom::{CircleCurve, RevolutionSurface};
     use ogeom::math::{Axis, Circle};
     let frame = Frame::new(Point::ORIGIN, -Direction::Y, Direction::X, T).unwrap();
     let arc = CircleCurve::new(Circle::new(frame, R, T).unwrap());
@@ -44,6 +48,12 @@ fn turned_ball(model: &mut Model) -> Shape {
         .shape;
     let faces = explore_unique(model, &turned, ShapeType::Face).unwrap();
     assert_eq!(faces.len(), 1);
+    let Some(NodeData::Face(data)) = model.node(&faces[0]).map(|n| n.data()) else {
+        panic!("not a face");
+    };
+    let id = data.surface;
+    let revolution = RevolutionSurface::new(arc.into(), axis, core::f64::consts::TAU).unwrap();
+    *model.geometry_mut().surface_mut(id).unwrap() = revolution.into();
     faces[0].clone()
 }
 

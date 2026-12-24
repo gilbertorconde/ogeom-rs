@@ -22,6 +22,20 @@ first, then refusals, then cost.
 
 ### Booleans
 
+**A fuse keeps a sliver in pieces as one face.** A pad three deep into the
+drafted slab of `pads_into_a_slab_drafted_a_hundred_thousandth_cut_and_fuse`
+with rows of eight, at the converter's coplanar distance, leaves the pad's
+floor standing out of the slab's corner wall by a sliver about 50 nm wide.
+The wall's section runs along the floor's arc edges over part of the corner
+and beside them elsewhere. The fuse keeps one face: the floor's outline as
+its outer wire and the section as its hole, the two sharing the arc edges
+they run along, so the face is in two slivers joined at those edges, which
+bound neither. `check` reads it broken ("its wires touch round a loop");
+the volume is the mesh's. Each sliver should be a face of its own and the
+shared edges dropped
+(`a_pad_three_deep_into_a_slab_drafted_a_hundred_thousandth_fuses_in_pieces`
+fails once the face is whole). Not yet diagnosed.
+
 **A section passing a pole within its tolerance, beyond its chord, is
 refused.** A marched branch through a pole of either surface's chart, the
 pole lying on the other surface within the trace's chord, is cut there

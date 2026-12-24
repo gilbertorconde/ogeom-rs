@@ -193,6 +193,276 @@ fn arranged(
     Ok((PlanarFaces { faces, wire_of }, probe.tests))
 }
 
+/// What is wrong with how the wires of a planar face nest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Nesting {
+    /// The wire, by its index among the face's wires as stored, lies
+    /// outside the outer wire: it cuts nothing away from the face.
+    Outside(usize),
+    /// The two largest wires enclose the same area to within the
+    /// confusion distance squared: neither holds the other, so the face
+    /// has no one outer wire.
+    NoOuter(usize, usize),
+    /// Two wires cross or run along each other, in the reading's words.
+    Crossing(String),
+    /// No ray from a point of a wire crossed another cleanly: the nesting
+    /// is not proved.
+    Unproved(String),
+    /// The first hole lies inside the second: what the first cuts away is
+    /// already gone.
+    Nested(usize, usize),
+    /// The hole is walked the way the outer wire is, so it bounds the face
+    /// on its outside rather than its inside.
+    Wound(usize),
+    /// The slits shared by the two wires close a loop: the face on its
+    /// inside and on its outside are apart.
+    SlitLoop(usize, usize),
+    /// Where the wires touch one another (at a shared vertex or along a
+    /// slit), the touches close a loop through the two wires: the face falls
+    /// apart into pieces there.
+    Apart(usize, usize),
+}
+
+/// How the wires of the planar `face` fail to nest, each fault once: the
+/// outer is the wire that encloses the most, every other is a hole in it,
+/// and no two wires cross or run along each other. Nesting and crossing
+/// are decided on the exact curves, as [`faces_from_planar_wires`] decides
+/// them, so a crossing under any angle is found, however shallow. An edge
+/// the face walks once each way in two wires is a slit between them and is
+/// not read against the other ([`mark_slits`]). A placed face is read where
+/// it stands.
+///
+/// Nothing is read on a face not on a plane (its wires bound regions of
+/// its own chart, which [`crate::chart_crossings`] reads), on one of a
+/// single wire, or on one whose wires do not read exactly in its plane (an
+/// edge farther off the plane than the confusion distance, or a curve with
+/// no exact image there): the checks of each edge on its face, with the
+/// edge's own tolerance, are those wires'.
+///
+/// # Errors
+///
+/// [`OgeomError::Cancelled`](ogeom_core::OgeomError::Cancelled) where the
+/// reading is cancelled, and as placing the face's surface.
+pub(crate) fn nesting_faults(
+    model: &Model,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Nesting>> {
+    use ogeom_core::OgeomError;
+    let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
+        return Ok(Vec::new());
+    };
+    let Some(SurfaceGeometry::Plane(on)) = model.geometry().surface(data.surface) else {
+        return Ok(Vec::new());
+    };
+    let wires = model.children_of(face)?;
+    if wires.len() < 2 {
+        return Ok(Vec::new());
+    }
+    // The wires' edges come back placed in the world; the plane is placed
+    // with them.
+    let plane = if face.location().is_identity() && data.location.is_identity() {
+        on.plane()
+    } else {
+        let placement = face.transform(model.datums())? * data.location.composed(model.datums())?;
+        Plane::new(placement.apply_frame(&on.plane().frame(), tol)?)
+    };
+    let plane = right_handed(plane, tol)?;
+    let surface = SurfaceGeometry::Plane(PlaneSurface::new(plane));
+    let mut rings = Vec::with_capacity(wires.len());
+    for (i, wire) in wires.iter().enumerate() {
+        match ring_of(model, i, wire, plane, &surface, tol) {
+            Ok(ring) => rings.push(ring),
+            Err(e @ OgeomError::Cancelled) => return Err(e),
+            Err(_) => return Ok(Vec::new()),
+        }
+    }
+    mark_slits(&mut rings);
+    let mut order: Vec<usize> = (0..rings.len()).collect();
+    order.sort_by(|a, b| rings[*b].area.abs().total_cmp(&rings[*a].area.abs()));
+    let (outer, next) = (order[0], order[1]);
+    let slack = tol.confusion() * tol.confusion().max(rings[outer].bound.diagonal());
+    if rings[outer].area.abs() - rings[next].area.abs() <= slack {
+        return Ok(vec![Nesting::NoOuter(outer.min(next), outer.max(next))]);
+    }
+    let mut found = touch_faults(model, &wires, &rings)?;
+    // A hole turns against the outer wire. A hole of no area (a slit
+    // wire walked out and back) turns neither way and is read by the
+    // rest.
+    for &i in &order[1..] {
+        if rings[i].area.abs() > slack && rings[i].area.signum() == rings[outer].area.signum() {
+            found.push(Nesting::Wound(i));
+        }
+    }
+    let mut probe = Probe {
+        margin: tol.confusion(),
+        tests: 0,
+        tol,
+    };
+    // Every pair whose boxes meet, the smaller read against the larger: a
+    // hole against the outer wire says inside or out, two holes only
+    // whether they cross.
+    for (a, b) in overlapping_pairs(&rings, probe.margin) {
+        let (inner, larger) = if rings[a].area.abs() <= rings[b].area.abs() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        match probe.meet((inner, &rings[inner]), (larger, &rings[larger])) {
+            Ok(met) => {
+                if larger == outer && !met.inside {
+                    found.push(Nesting::Outside(inner));
+                } else if larger != outer && met.inside {
+                    found.push(Nesting::Nested(inner, larger));
+                }
+            }
+            Err(e @ OgeomError::Cancelled) => return Err(e),
+            Err(OgeomError::NotDone(why)) => found.push(Nesting::Unproved(why.to_string())),
+            Err(e) => found.push(Nesting::Crossing(e.to_string())),
+        }
+    }
+    // A hole whose box misses the outer wire's lies outside it.
+    for &i in &order[1..] {
+        if !rings[i].bound.overlaps(&rings[outer].bound, probe.margin) {
+            found.push(Nesting::Outside(i));
+        }
+    }
+    Ok(found)
+}
+
+/// How the wires' touches split the face: each touch (a vertex two wires
+/// or more share, joined to the slits running from it, [`mark_slits`]) ties
+/// the wires through it together, and the face stays one piece only while
+/// those ties close no loop. A loop of ties (a hole touching the outer wire
+/// at two places, two slits between one pair of wires, a chain of holes
+/// touching each other and the outer wire round to where it started)
+/// fences off the face between them; so does a loop of slits inside one
+/// touch. Touches are read from the topology: wires meeting at a point with
+/// no vertex there cross or run along each other, which the probe reads.
+///
+/// # Errors
+///
+/// As exploring the wires and edges.
+fn touch_faults(model: &Model, wires: &[Shape], rings: &[Ring]) -> OgeomResult<Vec<Nesting>> {
+    use ogeom_core::{FastMap, FastSet};
+    use ogeom_topo::{SameKey, explore_unique};
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    // The wires through each vertex.
+    let mut through: FastMap<SameKey, Vec<usize>> = FastMap::default();
+    for (i, wire) in wires.iter().enumerate() {
+        for v in explore_unique(model, wire, ShapeType::Vertex)? {
+            through.entry(SameKey(v)).or_default().push(i);
+        }
+    }
+    let shared: Vec<SameKey> = through
+        .iter()
+        .filter(|(_, ws)| ws.len() > 1)
+        .map(|(v, _)| v.clone())
+        .collect();
+    let index: FastMap<SameKey, usize> = shared
+        .iter()
+        .enumerate()
+        .map(|(k, v)| (v.clone(), k))
+        .collect();
+    // Touches: the shared vertices, joined along the slits between them.
+    let mut touch: Vec<usize> = (0..shared.len()).collect();
+    let mut slits: FastSet<SameKey> = FastSet::default();
+    let mut found = Vec::new();
+    let mut looped: FastSet<(usize, usize)> = FastSet::default();
+    for (i, ring) in rings.iter().enumerate() {
+        for piece in &ring.pieces {
+            let Some(j) = piece.slit_with else {
+                continue;
+            };
+            if !slits.insert(SameKey(piece.edge.clone())) {
+                continue;
+            }
+            let ends = explore_unique(model, &piece.edge, ShapeType::Vertex)?;
+            let ends: Vec<usize> = ends
+                .into_iter()
+                .filter_map(|v| index.get(&SameKey(v)).copied())
+                .collect();
+            let &[a, b] = ends.as_slice() else {
+                continue;
+            };
+            let (ra, rb) = (root(&mut touch, a), root(&mut touch, b));
+            if ra == rb {
+                if looped.insert((i.min(j), i.max(j))) {
+                    found.push(Nesting::SlitLoop(i.min(j), i.max(j)));
+                }
+            } else {
+                touch[ra] = rb;
+            }
+        }
+    }
+    let mut wires_of: FastMap<usize, FastSet<usize>> = FastMap::default();
+    for (k, v) in shared.iter().enumerate() {
+        let t = root(&mut touch, k);
+        wires_of
+            .entry(t)
+            .or_default()
+            .extend(through[v].iter().copied());
+    }
+    let mut parts: Vec<usize> = (0..wires.len()).collect();
+    let mut touches: Vec<(usize, Vec<usize>)> = wires_of
+        .into_iter()
+        .map(|(t, ws)| {
+            let mut ws: Vec<usize> = ws.into_iter().collect();
+            ws.sort_unstable();
+            (t, ws)
+        })
+        .collect();
+    touches.sort();
+    for (_, ws) in touches {
+        let Some((&first, rest)) = ws.split_first() else {
+            continue;
+        };
+        for &w in rest {
+            let (a, b) = (root(&mut parts, first), root(&mut parts, w));
+            if a == b {
+                found.push(Nesting::Apart(first, w));
+            } else {
+                parts[a] = b;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Marks each edge the face walks exactly twice, once in each of two
+/// wires and the two walks opposite, as a slit between those wires. The
+/// region on either side of it belongs to neither wire's reading, so it
+/// says nothing about how they nest; the rest of both wires still does.
+/// An edge two wires walk the same way bounds two regions side by side,
+/// and stays for the reading to refuse.
+fn mark_slits(rings: &mut [Ring]) {
+    let mut walks: ogeom_core::FastMap<ogeom_topo::SameKey, Vec<(usize, usize)>> =
+        ogeom_core::FastMap::default();
+    for (i, ring) in rings.iter().enumerate() {
+        for (k, piece) in ring.pieces.iter().enumerate() {
+            walks
+                .entry(ogeom_topo::SameKey(piece.edge.clone()))
+                .or_default()
+                .push((i, k));
+        }
+    }
+    for walked in walks.values() {
+        let &[(i, k), (j, l)] = walked.as_slice() else {
+            continue;
+        };
+        if i != j && rings[i].pieces[k].reversed != rings[j].pieces[l].reversed {
+            rings[i].pieces[k].slit_with = Some(j);
+            rings[j].pieces[l].slit_with = Some(i);
+        }
+    }
+}
+
 /// `plane` with a right-handed frame and the same normal, so that the
 /// plane's chart runs counterclockwise about the normal and a face on it
 /// faces that normal.
@@ -255,6 +525,12 @@ struct Piece {
     range: (f64, f64),
     /// Whether the wire walks the edge from `range.1` to `range.0`.
     reversed: bool,
+    /// The edge, as the wire walks it.
+    edge: Shape,
+    /// The other wire, by its index, that walks this edge once the other
+    /// way: a slit, which bounds no region of the face. Its stretch is not
+    /// read against that wire.
+    slit_with: Option<usize>,
     /// Where the stretch starts and ends, in the image's parameter order.
     ends: [Point2; 2],
     bound: Bound,
@@ -347,6 +623,8 @@ fn ring_of(
             curve: curve2,
             range,
             reversed: edge.orientation() == Orientation::Reversed,
+            edge: edge.clone(),
+            slit_with: None,
             ends,
             bound,
         });
@@ -630,6 +908,9 @@ impl Probe {
         let mut stretches: Vec<(&Piece, (f64, f64))> = Vec::new();
         let mut met_any = false;
         for piece in &small.pieces {
+            if piece.slit_with == Some(j) {
+                continue;
+            }
             let mut cuts = vec![piece.range.0, piece.range.1];
             if piece.bound.overlaps(&large.bound, self.margin) {
                 for other in &large.pieces {
@@ -663,17 +944,32 @@ impl Probe {
             // Clear of each other: any one point of the inner ring decides.
             stretches.truncate(1);
         }
-        let mut found: Option<Side> = None;
+        let mut sides: Vec<(Point2, Side)> = Vec::new();
         for (piece, (a, b)) in stretches {
             let p = piece.curve.point_at(f64::midpoint(a, b), tol)?;
             match self.side_of(p, large)? {
                 Side::On => {}
-                side if found.is_some_and(|f| f != side) => {
-                    ogeom_bail!(Construction, "wires {} and {} cross", i.min(j), i.max(j))
-                }
-                side => found = Some(side),
+                side => sides.push((p, side)),
             }
         }
+        // Two stretches on either side: a crossing, unless one of them
+        // stands within the margin of the other wire (a touch read past
+        // the rounding of the curves' images, the ray's parity reading
+        // the hair's breadth between). Only a point of the wire found that
+        // near clears it.
+        if sides.iter().any(|(_, s)| *s != sides[0].1) {
+            let mut kept = Vec::with_capacity(sides.len());
+            for (p, side) in sides {
+                if !self.within_margin(p, large)? {
+                    kept.push((p, side));
+                }
+            }
+            sides = kept;
+            if sides.iter().any(|(_, s)| *s != sides[0].1) {
+                ogeom_bail!(Construction, "wires {} and {} cross", i.min(j), i.max(j))
+            }
+        }
+        let found = sides.first().map(|(_, s)| *s);
         match found {
             Some(side) => Ok(Met {
                 inside: side == Side::In,
@@ -686,6 +982,28 @@ impl Probe {
                 i.max(j)
             ),
         }
+    }
+
+    /// Whether a point of one of `ring`'s stretches lies within the margin
+    /// of `p`: found by projection, so a `true` is witnessed by that point
+    /// and a `false` only says none was found.
+    fn within_margin(&self, p: Point2, ring: &Ring) -> OgeomResult<bool> {
+        let tol = self.tol;
+        for piece in &ring.pieces {
+            if !piece.bound.overlaps(&Bound::of([p]), self.margin) {
+                continue;
+            }
+            let (t, _, distance) =
+                crate::measure::project_on_planar_curve(&piece.curve, p, 16, tol)?;
+            let (lo, hi) = piece.range;
+            if distance <= self.margin
+                && t >= lo.min(hi) - tol.parametric()
+                && t <= lo.max(hi) + tol.parametric()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Where `p` stands against `ring`, by the signed crossings of a ray

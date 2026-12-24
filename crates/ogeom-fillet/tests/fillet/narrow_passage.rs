@@ -502,18 +502,22 @@ fn a_stadium_pocket_narrower_than_twice_the_radius() {
     assert!(!floor_left(&m, &built.shape), "the floor is taken whole");
 }
 
+/// A pocket whose corners are rounded tangent to both walls, tighter than
+/// the radius: the ball rolling along a wall's floor stops against the
+/// next wall clear of the corner's round, and the corner where it stops is
+/// not built. The bands mitred there would leave air under that ball that
+/// no ball resting on the floor reaches, and would remove less than the
+/// round at the corners' own radius, where the ball rolls round them; the
+/// request is refused by name with every strategy on.
 #[test]
-fn a_pocket_whose_corner_rounds_are_tighter_than_the_radius() {
+fn a_pocket_whose_corner_rounds_are_tighter_than_the_radius_is_refused_by_name() {
     let mut m = Model::new();
     let s = cornered(&mut m, 2.0, 2.0);
     assert_eq!(rim(&m, &s).len(), 8);
-    let oracle = reference(|n| rectangle_fill(20.0, 14.0, n) - 4.0 * corner_fill(2.0, 2.0, n));
-    check_case(
-        "pocket corners rc 2",
-        &mut m,
-        &s,
-        Overflow::default(),
-        oracle,
+    let why = refusal(&mut m, &s, Overflow::default());
+    assert!(
+        why.contains("is wider than the corner's round: no ball of that radius fits"),
+        "{why}"
     );
 }
 

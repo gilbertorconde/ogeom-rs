@@ -10,6 +10,7 @@ mod swept;
 
 mod apart_marched;
 mod asymmetric;
+mod band_over_holes;
 mod blame;
 mod blend_again;
 mod blend_corpus_curved;
@@ -92,6 +93,7 @@ mod notch_under_feature;
 mod overflow;
 mod periodic_pad;
 mod pierced_corner;
+mod pocket_standoff;
 mod polyhedral_chamfer;
 mod radius_per_edge;
 mod refit_round;

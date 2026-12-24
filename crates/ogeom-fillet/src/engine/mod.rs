@@ -128,7 +128,9 @@ pub(crate) use overflow::{
 };
 pub(crate) use planar_tools::varying_distances;
 pub(crate) use request::{Request, Section};
+pub(crate) use rim_runs_on::concave_wider_than_wall as rim_concave_wider_than_wall;
 pub(crate) use rim_runs_on::rounds as rim_runs_on_rounds;
+pub(crate) use rim_runs_on::wider_than_wall as rim_wider_than_wall;
 pub(crate) use rims::{RimSection, assemble as round_rims, assemble_with as round_rims_with};
 pub(crate) use rolling::rounds as rolling_rounds;
 pub(crate) use round_strips::{

@@ -172,12 +172,35 @@ pub fn baked_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomRe
 ///
 /// As [`baked_shape`].
 pub fn baked_where_placed(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Built> {
-    let mut placed = !shape.location().is_identity();
+    if holds_placements(model, shape)? {
+        baked_shape(model, shape, tol)
+    } else {
+        Ok(Built::new(shape.clone(), History::identity()))
+    }
+}
+
+/// Whether the shape, or any face, surface, edge, curve or vertex
+/// occurrence in it, is placed: whether [`baked_where_placed`] rebuilds
+/// it. A reader that bakes only to read asks this first, and bakes into a
+/// copy of the model, leaving the caller's untouched.
+///
+/// # Errors
+///
+/// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a face or
+/// an edge of it is not in `model`, and
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if an
+/// edge node holds no edge data.
+pub fn holds_placements(model: &Model, shape: &Shape) -> OgeomResult<bool> {
+    if !shape.location().is_identity() {
+        return Ok(true);
+    }
     for face in explore(model, shape, Filter::OfType(ShapeType::Face))? {
         let Some(NodeData::Face(data)) = model.node(&face).map(|n| n.data()) else {
             ogeom_bail!(Dangling, "face is not in this model");
         };
-        placed |= !face.location().is_identity() || !data.location.is_identity();
+        if !face.location().is_identity() || !data.location.is_identity() {
+            return Ok(true);
+        }
     }
     for edge in explore(model, shape, Filter::OfType(ShapeType::Edge))? {
         let Some(node) = model.node(&edge) else {
@@ -186,15 +209,14 @@ pub fn baked_where_placed(model: &mut Model, shape: &Shape, tol: Tolerances) -> 
         let Some(data) = node.data().as_edge() else {
             ogeom_bail!(Construction, "edge node holds no edge data");
         };
-        placed |= !edge.location().is_identity()
+        if !edge.location().is_identity()
             || node.children().iter().any(|v| !v.location().is_identity())
-            || matches!(data.curve3d(), Some(EdgeRepr::Curve3d { location, .. }) if !location.is_identity());
+            || matches!(data.curve3d(), Some(EdgeRepr::Curve3d { location, .. }) if !location.is_identity())
+        {
+            return Ok(true);
+        }
     }
-    if placed {
-        baked_shape(model, shape, tol)
-    } else {
-        Ok(Built::new(shape.clone(), History::identity()))
-    }
+    Ok(false)
 }
 
 /// Rebuild a solid, a shell, a face, or a compound of them, under a

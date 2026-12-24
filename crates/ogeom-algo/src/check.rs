@@ -1386,7 +1386,9 @@ pub fn check_wire(
 /// boundary those pcurves draw must not cross itself in the surface's chart
 /// ([`chart_crossings`](crate::chart_crossings)): a figure eight encloses no
 /// single region, and the mesher, the classifier and a boolean each read it
-/// differently.
+/// differently. A planar face's wires must nest, read on their exact
+/// curves: one outer wire holding every other, no two crossing however
+/// shallowly.
 fn check_face(
     model: &Model,
     face: &Shape,
@@ -1434,6 +1436,67 @@ fn check_face(
                 );
             }
         }
+    }
+    for fault in crate::planar_faces::nesting_faults(model, face, tol)? {
+        use crate::planar_faces::Nesting;
+        let (severity, what) = match fault {
+            Nesting::Outside(hole) => (
+                Severity::Broken,
+                format!(
+                    "its wire {hole} bounds a hole lying outside its outer wire: what \
+                 the wire cuts away is not in the face, and the face encloses no \
+                 single region"
+                ),
+            ),
+            Nesting::NoOuter(a, b) => (
+                Severity::Broken,
+                format!(
+                    "its wires {a} and {b} enclose the same area, so neither holds the \
+                 other: the face has no one outer wire and encloses no single region"
+                ),
+            ),
+            Nesting::Crossing(why) => (
+                Severity::Broken,
+                format!("its wires do not nest ({why}): the face encloses no single region"),
+            ),
+            Nesting::Nested(hole, larger) => (
+                Severity::Broken,
+                format!(
+                    "its wire {hole} bounds a hole inside its hole {larger}: what the wire \
+                 cuts away is not in the face, and the face encloses no single region"
+                ),
+            ),
+            Nesting::Wound(hole) => (
+                Severity::Broken,
+                format!(
+                    "its hole {hole} is wound the way its outer wire is: it bounds the face \
+                 on its outside, and the face encloses no single region"
+                ),
+            ),
+            Nesting::SlitLoop(a, b) => (
+                Severity::Broken,
+                format!(
+                    "the slits its wires {a} and {b} share close a loop: the face falls \
+                 apart there and encloses no single region"
+                ),
+            ),
+            Nesting::Apart(a, b) => (
+                Severity::Broken,
+                format!(
+                    "its wires touch round a loop through its wires {a} and {b} (at shared \
+                 vertices or along slits): the face falls apart there and encloses no \
+                 single region"
+                ),
+            ),
+            Nesting::Unproved(why) => (
+                Severity::Suspect,
+                format!(
+                    "how its wires nest is not proved ({why}): the mesher, the classifier \
+                 and a boolean may each read its region differently"
+                ),
+            ),
+        };
+        found.note(severity, face, ShapeType::Face, what);
     }
     for crossing in crate::chart_crossings(model, face, tol)? {
         let at = crossing.at;
@@ -2930,6 +2993,410 @@ mod tests {
             1,
             "the moved pcurve leaves the square open"
         );
+    }
+
+    #[test]
+    fn a_planar_hole_outside_its_outer_wire_is_reported() {
+        // A ten-unit square with a six-unit square hole, inside it and then
+        // moved twenty units off: the moved hole's wire draws no crossing,
+        // and still cuts away nothing of the face.
+        let holed = |dx: f64| {
+            let mut model = Model::new();
+            let square = |model: &mut Model, x0: f64, y0: f64, side: f64| {
+                let at = [(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)]
+                    .map(|(x, y)| Point::new(x0 + x, y0 + y, 0.0));
+                crate::make_polygon(model, &at, true, T).unwrap().shape
+            };
+            let outer = square(&mut model, 0.0, 0.0, 10.0);
+            let hole = square(&mut model, 2.0 + dx, 2.0, 6.0);
+            let plane = ogeom_geom::PlaneSurface::new(ogeom_math::Plane::new(Frame::WORLD));
+            let face = crate::make_face(&mut model, plane.into(), &[outer, hole], T)
+                .unwrap()
+                .shape;
+            crate::build::trimmed_where_bare(&mut model, &face, T).unwrap();
+            check(&model, &face, T).unwrap()
+        };
+        let inside = holed(0.0);
+        assert!(inside.is_valid(), "{inside}");
+        let outside = holed(20.0);
+        assert!(
+            outside
+                .problems
+                .iter()
+                .any(|p| p.what.contains("lying outside its outer wire")),
+            "{outside}"
+        );
+    }
+
+    /// A hole's wire: a polygon, or a circle (centre, radius).
+    type Hole = Result<Vec<(f64, f64)>, (Point, f64)>;
+
+    /// A ten-unit square face on `z = 0` bounded by `outer`, with the
+    /// closed wires `holes`.
+    fn planar_face(model: &mut Model, outer: &[(f64, f64)], holes: &[Hole]) -> Shape {
+        use ogeom_math::Direction;
+        let polygon = |model: &mut Model, at: &[(f64, f64)]| {
+            let at: Vec<Point> = at.iter().map(|&(x, y)| Point::new(x, y, 0.0)).collect();
+            crate::make_polygon(model, &at, true, T).unwrap().shape
+        };
+        let mut wires = vec![polygon(model, outer)];
+        for hole in holes {
+            wires.push(match hole {
+                Ok(at) => polygon(model, at),
+                Err((centre, radius)) => {
+                    let frame = Frame::new(*centre, Direction::Z, Direction::X, T).unwrap();
+                    let circle = ogeom_math::Circle::new(frame, *radius, T).unwrap();
+                    let curve = ogeom_geom::Curve::Circle(ogeom_geom::CircleCurve::new(circle));
+                    let edge = crate::make_edge(model, curve, (0.0, core::f64::consts::TAU), T)
+                        .unwrap()
+                        .shape;
+                    crate::make_wire(model, &[edge], T).unwrap().shape
+                }
+            });
+        }
+        let plane = ogeom_geom::PlaneSurface::new(ogeom_math::Plane::new(Frame::WORLD));
+        let face = crate::make_face(model, plane.into(), &wires, T)
+            .unwrap()
+            .shape;
+        crate::build::trimmed_where_bare(model, &face, T).unwrap();
+        face
+    }
+
+    const SQUARE: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+
+    #[test]
+    fn a_hole_crossing_its_outer_wire_under_a_shallow_angle_is_reported() {
+        // A unit circle reaching five hundredths of a micron past the
+        // square's side at x = 10: it crosses the side under about a
+        // hundredth of a radian, the angle a chart reading takes for a
+        // touch.
+        let mut model = Model::new();
+        let inside = planar_face(
+            &mut model,
+            &SQUARE,
+            &[Err((Point::new(8.0, 5.0, 0.0), 1.0))],
+        );
+        let found = check(&model, &inside, T).unwrap();
+        assert!(found.is_valid(), "{found}");
+        let past = 5e-5;
+        let crossing = planar_face(
+            &mut model,
+            &SQUARE,
+            &[Err((Point::new(9.0 + past, 5.0, 0.0), 1.0))],
+        );
+        let found = check(&model, &crossing, T).unwrap();
+        assert!(
+            found
+                .problems
+                .iter()
+                .any(|p| p.severity == Severity::Broken && p.what.contains("do not nest")),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn two_holes_crossing_each_other_are_reported() {
+        let mut model = Model::new();
+        let face = planar_face(
+            &mut model,
+            &SQUARE,
+            &[
+                Err((Point::new(4.0, 5.0, 0.0), 1.0)),
+                Err((Point::new(6.0 - 1e-5, 5.0, 0.0), 1.0)),
+            ],
+        );
+        let found = check(&model, &face, T).unwrap();
+        assert!(
+            found
+                .problems
+                .iter()
+                .any(|p| p.what.contains("do not nest")),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn two_wires_of_one_area_apart_are_reported() {
+        // Two four-unit squares side by side: neither holds the other.
+        let mut model = Model::new();
+        let left = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+        let right = [(6.0, 0.0), (10.0, 0.0), (10.0, 4.0), (6.0, 4.0)];
+        let face = planar_face(&mut model, &left, &[Ok(right.to_vec())]);
+        let found = check(&model, &face, T).unwrap();
+        assert!(
+            found
+                .problems
+                .iter()
+                .any(|p| p.severity == Severity::Broken && p.what.contains("same area")),
+            "{found}"
+        );
+    }
+
+    /// A ten-unit square face on `z = 0` whose hole is the triangle from
+    /// `(4, 0)` to `(6, 0)` to `apex`, the hole's side on `y = 0` being the
+    /// very edge the square walks there, the other way round: a slit
+    /// between the two wires, the face pinched to nothing along it.
+    fn face_with_a_slit(model: &mut Model, apex: (f64, f64)) -> Shape {
+        let at = |x: f64, y: f64| Point::new(x, y, 0.0);
+        let outer = [
+            at(0.0, 0.0),
+            at(4.0, 0.0),
+            at(6.0, 0.0),
+            at(10.0, 0.0),
+            at(10.0, 10.0),
+            at(0.0, 10.0),
+        ];
+        let vertices: Vec<Shape> = outer
+            .iter()
+            .map(|p| model.add_vertex(VertexData::new_in(*p, T)))
+            .collect();
+        let segment = |model: &mut Model, from: (&Shape, Point), to: (&Shape, Point)| {
+            let curve: ogeom_geom::Curve = ogeom_geom::LineCurve::segment(from.1, to.1, T)
+                .unwrap()
+                .into();
+            crate::make_edge_between(model, curve, (0.0, from.1.distance(to.1)), from.0, to.0, T)
+                .unwrap()
+                .shape
+        };
+        let edges: Vec<Shape> = (0..outer.len())
+            .map(|i| {
+                let j = (i + 1) % outer.len();
+                segment(model, (&vertices[i], outer[i]), (&vertices[j], outer[j]))
+            })
+            .collect();
+        let slit = edges[1].clone();
+        let outer = crate::make_wire(model, &edges, T).unwrap().shape;
+        let tip = at(apex.0, apex.1);
+        let top = model.add_vertex(VertexData::new_in(tip, T));
+        let hole = [
+            slit.reversed(),
+            segment(model, (&vertices[1], at(4.0, 0.0)), (&top, tip)),
+            segment(model, (&top, tip), (&vertices[2], at(6.0, 0.0))),
+        ];
+        let hole = crate::make_wire(model, &hole, T).unwrap().shape;
+        let plane = ogeom_geom::PlaneSurface::new(ogeom_math::Plane::new(Frame::WORLD));
+        let face = crate::make_face(model, plane.into(), &[outer, hole], T)
+            .unwrap()
+            .shape;
+        crate::build::trimmed_where_bare(model, &face, T).unwrap();
+        face
+    }
+
+    #[test]
+    fn a_slit_shared_by_a_face_s_outer_wire_and_its_hole_is_not_a_crossing() {
+        let mut model = Model::new();
+        let face = face_with_a_slit(&mut model, (5.0, 3.0));
+        let found = check(&model, &face, T).unwrap();
+        assert!(
+            !found.problems.iter().any(|p| p.what.contains("nest")),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn a_hole_sharing_a_slit_with_its_outer_wire_and_crossing_it_is_reported() {
+        // The triangle's apex stands a unit past the square's top side,
+        // so its two other sides cross that side.
+        let mut model = Model::new();
+        let face = face_with_a_slit(&mut model, (5.0, 11.0));
+        let found = check(&model, &face, T).unwrap();
+        assert!(
+            found
+                .problems
+                .iter()
+                .any(|p| p.severity == Severity::Broken && p.what.contains("do not nest")),
+            "{found}"
+        );
+    }
+
+    #[test]
+    fn a_placed_face_with_a_hole_outside_is_reported_where_it_stands() {
+        use ogeom_math::{Direction, Vector};
+        let mut model = Model::new();
+        let hole = [(22.0, 2.0), (28.0, 2.0), (28.0, 8.0), (22.0, 8.0)];
+        let face = planar_face(&mut model, &SQUARE, &[Ok(hole.to_vec())]);
+        let turn = ogeom_math::Transform::rotation(
+            ogeom_math::Axis {
+                location: Point::new(1.0, 2.0, 3.0),
+                direction: Direction::new(Vector::new(1.0, 1.0, 0.5), T).unwrap(),
+            },
+            0.7,
+        );
+        let placed = model.placed(&face, turn);
+        let found = check(&model, &placed, T).unwrap();
+        assert!(
+            found
+                .problems
+                .iter()
+                .any(|p| p.what.contains("lying outside its outer wire")),
+            "{found}"
+        );
+        let inside = [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)];
+        let face = planar_face(&mut model, &SQUARE, &[Ok(inside.to_vec())]);
+        let placed = model.placed(&face, turn);
+        let found = check(&model, &placed, T).unwrap();
+        assert!(found.is_valid(), "{found}");
+    }
+
+    /// A face on `z = 0` bounded by the closed polygons `wires` as walked,
+    /// the first its outer wire, none turned to fit its role: wires meeting
+    /// at a point share its vertex, and a side two wires run between the
+    /// same two points is one edge, walked reversed by the second.
+    fn sketched_face(model: &mut Model, wires: &[&[(f64, f64)]]) -> Shape {
+        let mut vertices: Vec<(Point, Shape)> = Vec::new();
+        let mut edges: Vec<([Point; 2], Shape)> = Vec::new();
+        let mut walked = Vec::with_capacity(wires.len());
+        for at in wires {
+            let at: Vec<Point> = at.iter().map(|&(x, y)| Point::new(x, y, 0.0)).collect();
+            let mut vertex = |model: &mut Model, p: Point| {
+                if let Some((_, v)) = vertices.iter().find(|(q, _)| q.distance(p) < 1e-12) {
+                    return v.clone();
+                }
+                let v = model.add_vertex(VertexData::new_in(p, T));
+                vertices.push((p, v.clone()));
+                v
+            };
+            let mut ring = Vec::with_capacity(at.len());
+            for i in 0..at.len() {
+                let (a, b) = (at[i], at[(i + 1) % at.len()]);
+                let same = |q: Point, r: Point| q.distance(r) < 1e-12;
+                if let Some((_, e)) = edges.iter().find(|(k, _)| same(k[0], a) && same(k[1], b)) {
+                    ring.push(e.clone());
+                } else if let Some((_, e)) =
+                    edges.iter().find(|(k, _)| same(k[0], b) && same(k[1], a))
+                {
+                    ring.push(e.reversed());
+                } else {
+                    let (va, vb) = (vertex(model, a), vertex(model, b));
+                    let curve: ogeom_geom::Curve =
+                        ogeom_geom::LineCurve::segment(a, b, T).unwrap().into();
+                    let e =
+                        crate::make_edge_between(model, curve, (0.0, a.distance(b)), &va, &vb, T)
+                            .unwrap()
+                            .shape;
+                    edges.push(([a, b], e.clone()));
+                    ring.push(e);
+                }
+            }
+            walked.push(crate::make_wire(model, &ring, T).unwrap().shape);
+        }
+        let plane = ogeom_geom::PlaneSurface::new(ogeom_math::Plane::new(Frame::WORLD));
+        let id = model.geometry_mut().add_surface(plane.into());
+        let face = crate::make_face_on(model, id, &walked, T).unwrap().shape;
+        crate::build::trimmed_where_bare(model, &face, T).unwrap();
+        face
+    }
+
+    /// Whether `check` reads the sketched face broken in words holding
+    /// `words`.
+    fn broken_as(wires: &[&[(f64, f64)]], words: &str) -> bool {
+        let mut model = Model::new();
+        let face = sketched_face(&mut model, wires);
+        let found = check(&model, &face, T).unwrap();
+        found
+            .problems
+            .iter()
+            .any(|p| p.severity == Severity::Broken && p.what.contains(words))
+    }
+
+    #[test]
+    fn a_face_its_holes_touches_split_in_two_is_reported() {
+        let apart = "falls apart";
+        // A strip from the bottom side to the top: a slit at each end.
+        let strip = [(6.0, 0.0), (4.0, 0.0), (4.0, 10.0), (6.0, 10.0)];
+        let outer = [
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (6.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (6.0, 10.0),
+            (4.0, 10.0),
+            (0.0, 10.0),
+        ];
+        assert!(broken_as(&[&outer, &strip], apart));
+        // A diamond touching the bottom side and the top at a vertex each.
+        let outer = [
+            (0.0, 0.0),
+            (5.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (5.0, 10.0),
+            (0.0, 10.0),
+        ];
+        let diamond = [(5.0, 0.0), (4.0, 5.0), (5.0, 10.0), (6.0, 5.0)];
+        assert!(broken_as(&[&outer, &diamond], apart));
+        // Two triangles, one on the bottom side, the other on the right,
+        // touching each other at a corner.
+        let outer = [
+            (0.0, 0.0),
+            (5.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 5.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ];
+        let low = [(5.0, 0.0), (3.0, 3.0), (7.0, 3.0)];
+        let right = [(7.0, 3.0), (8.0, 6.0), (10.0, 5.0)];
+        assert!(broken_as(&[&outer, &low, &right], apart));
+        // Two holes on one square, walked opposite ways: four slits round
+        // a loop.
+        let square = [(2.0, 2.0), (2.0, 8.0), (8.0, 8.0), (8.0, 2.0)];
+        let back = [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)];
+        assert!(broken_as(&[&SQUARE, &square, &back], "close a loop"));
+    }
+
+    #[test]
+    fn a_hole_inside_a_hole_or_wound_as_the_outer_wire_is_reported() {
+        let big = [(2.0, 2.0), (2.0, 8.0), (8.0, 8.0), (8.0, 2.0)];
+        let small = [(4.0, 4.0), (4.0, 6.0), (6.0, 6.0), (6.0, 4.0)];
+        assert!(broken_as(&[&SQUARE, &big, &small], "inside its hole"));
+        let turned = [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)];
+        assert!(broken_as(
+            &[&SQUARE, &turned],
+            "wound the way its outer wire is"
+        ));
+    }
+
+    #[test]
+    fn a_face_whose_holes_touch_without_splitting_it_is_valid() {
+        let valid = |wires: &[&[(f64, f64)]]| {
+            let mut model = Model::new();
+            let face = sketched_face(&mut model, wires);
+            let found = check(&model, &face, T).unwrap();
+            assert!(found.is_valid(), "{found}");
+        };
+        // One slit: a triangle on the bottom side's middle edge.
+        let outer = [
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (6.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ];
+        valid(&[&outer, &[(6.0, 0.0), (4.0, 0.0), (5.0, 3.0)]]);
+        // One touch: a triangle standing on a vertex of the bottom side.
+        let outer = [
+            (0.0, 0.0),
+            (5.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ];
+        valid(&[&outer, &[(5.0, 0.0), (4.0, 5.0), (6.0, 5.0)]]);
+        // Two triangles on that vertex: three wires through one point.
+        valid(&[
+            &outer,
+            &[(5.0, 0.0), (2.0, 3.0), (4.0, 3.0)],
+            &[(5.0, 0.0), (6.0, 3.0), (8.0, 3.0)],
+        ]);
+        // Two holes touching each other once, clear of the outer wire.
+        valid(&[
+            &SQUARE,
+            &[(2.0, 2.0), (2.0, 5.0), (5.0, 5.0), (5.0, 2.0)],
+            &[(5.0, 5.0), (5.0, 8.0), (8.0, 8.0), (8.0, 5.0)],
+        ]);
     }
 
     #[test]

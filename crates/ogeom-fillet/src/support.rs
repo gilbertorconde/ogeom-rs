@@ -14,7 +14,7 @@ use ogeom_geom::{
     CircleCurve, ConeSurface, Curve, CylinderSurface, LineCurve, PlaneSurface, SurfaceGeometry,
 };
 use ogeom_math::{Circle, Cone, Cylinder, Direction, Frame, Plane, Point, Vector};
-use ogeom_topo::{EdgeRepr, Filter, Model, NodeData, Orientation, Shape, ShapeType, explore};
+use ogeom_topo::{Filter, Model, NodeData, Orientation, Shape, ShapeType, explore};
 
 /// Where a blend sits on a solid: a straight edge and the two planar faces
 /// meeting there, reduced to the numbers the wedge construction runs on.
@@ -89,32 +89,25 @@ pub(crate) fn same_occurrence(
     .all(|p| a.apply(p).distance(b.apply(p)) <= tol.confusion())
 }
 
-/// An edge's 3D curve and range, placed in the world.
+/// An edge's 3D curve and range, placed in the world: the curve moved by
+/// its own location and the occurrence's, the range carried with it where
+/// a placement with a scale rescales the curve's parameter
+/// ([`ogeom_algo::placed_edge_curve`]).
 pub(crate) fn edge_curve(
     model: &Model,
     edge: &Shape,
     tol: Tolerances,
 ) -> OgeomResult<(Curve, (f64, f64))> {
-    let Some(node) = model.node(edge) else {
-        ogeom_bail!(Dangling, "edge is not in this model");
-    };
-    let NodeData::Edge(data) = node.data() else {
+    if model.node(edge).and_then(|n| n.data().as_edge()).is_none() {
+        if model.node(edge).is_none() {
+            ogeom_bail!(Dangling, "edge is not in this model");
+        }
         ogeom_bail!(Construction, "expected an edge");
-    };
-    let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+    }
+    let Some(placed) = ogeom_algo::placed_edge_curve(model, edge, tol)? else {
         ogeom_bail!(Construction, "the edge has no curve to blend along");
     };
-    let Some(geometry) = model.geometry().curve(*curve) else {
-        ogeom_bail!(Dangling, "curve is not in this model");
-    };
-    // Baked into the world: the edge lives wherever its placement puts it,
-    // and every seat is measured there. A rigid placement preserves the
-    // parameterization, so the stored range carries over unchanged.
-    use ogeom_geom::Transformable as _;
-    let placed = geometry
-        .clone()
-        .transformed(&edge.transform(model.datums())?, tol)?;
-    Ok((placed, *range))
+    Ok(placed)
 }
 
 /// A straight edge's line, placed in the world, as a point on it and its

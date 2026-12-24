@@ -1032,9 +1032,11 @@ only who builds it does.
   instead, fitted through the ball's arcs, and the request goes through
   these seats as above. This is the current path's retry
   (`with_fitted_rims`): the boolean resolves some meetings of the fitted
-  band, within its fit of the torus, that it does not of the exact one
-  (a drum drafted out, on a block whose leaning crease an earlier round
-  has rounded).
+  band, within its fit of the torus, that it does not of the exact one.
+  A rim whose ball leaves its faces along the arc (another edge, such as
+  an earlier round's flush end, crossing the strip between the rim and a
+  contact) is refused by name before this retry: the band it builds over
+  the arc alone leaves out the run-on over that edge.
 
 ### Amendment: mixed rolling corners (#902)
 
@@ -1823,9 +1825,13 @@ and capping there left the corner standing.
   - **Figures that change.** The current path capped a rim's band in the
     plane through the axis at such an end, so the keyhole's rounds lost
     the whole corner over their arcs (`chain.rs`). Rounded one edge at a
-    time, the drafted drum on a leaning block takes a corner in each order
-    by that order's own rule. Separate rounds depend on their order, as in
-    every application.
+    time, the drafted drum on a leaning block takes its corner by the
+    crease's rule when the rim is rounded first. With the crease first, the
+    crease's band ends flush on the drum and, the block's wall leaning
+    out, that end crosses the strip of the drum between the rim and its
+    ball's contact; the rim's band would have to run on over the crease's,
+    which no route builds, so the rim is refused by name. Separate rounds
+    depend on their order, as in every application.
   - **A crease past a rim's flush end.** A rim's band ending flush on a
     plane leaves a piece of that plane beside the face it ended on; the
     route merges the two, and the crease along them is one edge again, to
@@ -4141,19 +4147,26 @@ rule settled here is the second statement's, carried across the zone:
   radius, a corner face) are buried where the fill covers them. Each round
   still meets its own wall G1.
 - At a square corner whose corner face is a cylinder tangent to both
-  walls and tighter than the radius, the ball at the bands' meeting stands
-  clear of that face, so the union is the rolling ball's own fill there,
-  the two bands mitred as at a sharp corner. Across a narrow floor no ball
-  is clear of the far wall, and the union is the trimmed intersection
-  above.
+  walls and tighter than the radius (a pocket's corner rounded earlier),
+  the request is refused by name. The ball rolling along a wall stops
+  against the next wall clear of the corner face, and the material
+  between that ball, the floor, both walls and the corner face is what no
+  ball resting on the floor reaches. The two bands mitred there leave
+  part of it air, as they do at a sharp corner; what rules them out here
+  is that they fill less than the round at the corner's own radius, where
+  the ball rolls round the corner face, so the result would jump as the
+  radius passes the corner's. The corner where the ball stops is not
+  built. A corner face meeting a wall at a kink, on one side or both, has
+  no such round to jump from and gets the union. Across a narrow floor no ball is clear of the far wall,
+  and the union is the trimmed intersection above.
 - **The strategies** are the three switches `narrow_blend_made`,
   `narrow_whole_face` and `narrow_partial_face`, on by default and tried
   cheapest first. They say what the tight zone may be made of, and each
   takes what the ones before it take:
   - **blend-made only**: constant-radius rounds only. These are the
     request's own rounds crossing over a narrow floor, and corner faces
-    that are cylinders tangent to both their walls (a pocket's corner
-    rounds, a stadium's ends);
+    that are cylinders tangent to both their walls closing a narrow floor
+    (a stadium's ends);
   - **whole face**: also one whole corner face that no constant-radius
     round made, such as a cylinder meeting its walls at kinks;
   - **partial face**: also a zone covering part of a face, the band split
@@ -4170,7 +4183,8 @@ rule settled here is the second statement's, carried across the zone:
   floor. Each pair of neighbouring walls meets in one of these ways:
   - at a square corner, sharp or through a cylindrical corner face square
     to the floor and tighter than the radius, which stands within the
-    radius of both walls;
+    radius of both walls and meets them at kinks (one tangent to both is
+    refused by name, above);
   - across a half cylinder tangent to two facing walls.
 
   Open ends must be flush on end faces square to the edge. There must be a
@@ -4214,11 +4228,14 @@ every case. A through slot has a closed form.
 |---|---|---|---|---|
 | through slot 6 wide, 20 long | 135.662523995 | 135.662523995 | 1.1e-12 | 0 rad |
 | stadium pocket 20 by 6, ends r 3 | 119.916295109 | 119.916295109 | 1.5e-12 | 0 rad |
-| pocket 20 by 14, corner rounds r 2 | 198.927647132 | 198.927647132 | 6.1e-12 | 0 rad |
 | pocket 20 by 14, corners r 3 at kinks 2 in | 194.342573041 | 194.342573041 | 2.9e-12 | 0 rad |
 | through slot 8 wide (twice the radius), 20 long | 137.345175426 | 137.345175426 | below 1e-6 | 0 rad |
 
 - Each result is valid and closed. The narrow floor is taken whole.
+- The pocket 20 by 14 whose corners are rounded at 2, tangent to both
+  walls, was built with its bands mitred at the corners (fill
+  198.927647132). It is now refused by name, as the corner rule above
+  says.
 - With blend-made off, a blend-made passage gets the same solid from
   whole face, and with whole face off too, from partial face. With all
   three off it is refused by name. The kinked corners with whole face and
@@ -4327,7 +4344,8 @@ the floor, its rim edge an arc of an ellipse in the floor's plane.
   is no tight zone there: the ball touching the floor rolls along the arc,
   and the round is the rolling ball's own, which this rule does not give.
   Such a corner is refused by name.
-- **Read as the circular corner.** At a square corner the arc must stand
+- **Read as the circular corner that meets its walls at kinks**, tangent
+  to them or not. At a square corner the arc must stand
   within the radius of both walls, and each band runs on to the next
   wall's plane, mitred with the other. Between two facing walls the arc
   must be tangent to both, and each band runs on to the plane square to

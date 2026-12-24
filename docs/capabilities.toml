@@ -710,6 +710,7 @@ crate = "ogeom-heal"
 verdict = "covered"
 symbols = [
     "ogeom_algo::baked_shape", "ogeom_algo::baked_where_placed",
+    "ogeom_algo::holds_placements",
     "ogeom_algo::to_nurbs",
     "ogeom_algo::restate_geometry",
     "ogeom_heal::restrict_degree",
@@ -1368,7 +1369,28 @@ no other edge of the request there, runs its torus band on past the end \
 until the ball's section has left the solid across that face within four \
 radii, as a straight band's run-out is read (a fill cut back to the \
 face's plane), where a cap in the meridian there would leave a sliver of \
-the corner. \
+the corner. A loop of such arcs and the straight edges between them asked \
+at the arcs' walls' radius (a box's bottom loop over its rounded uprights, \
+a pocket's floor loop over its rounded corners) closes each arc on the \
+piece of a ball its ball sweeps there, convex or concave; a concave \
+arc's fill is fused on standing back into the material behind its wall a \
+quarter or a twentieth of the radius, more than twice the band's fit, \
+only where every face of the solid is proved to keep the fit clear of \
+that region (a face touching it on the arc's end planes alone, such as an \
+earlier band ending there, to within a hundredth of the fit) and its arc and cap \
+edges are proved on their seats, and is not built by this route \
+otherwise. A floor loop asked wider than its \
+corners' rounds (no ball touches the floor and a round together) \
+is refused by name, however little wider: the ball stops against both \
+walls clear of the corner's round, and that corner is not built. A \
+convex round wider than the round under such an arc (a box's \
+top loop over its rounded uprights) is refused by name, the solid read \
+where it is placed. A rim whose ball leaves its faces along the arc (an \
+earlier round's band ending flush inside the strip between the rim and a \
+contact, as a crease's band on a drum drafted out beside a wall leaning \
+out) is refused by name: the run-on over that band is not built. A concave straight band between two planes that \
+covers the mouth of a hole or notch in either plane is a round reaching \
+a face it does not end at, not built by rebuilding the planes' loops. \
 a corner blend applied through the boolean's tangency at a face's own vertex. The marched fillet carries the \
 rolling ball to topology on seats no closed form speaks (a fitted seam \
 between two analytic walls, a conic seat re-opened to its full loop), with \
@@ -1808,6 +1830,8 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/contact_regressions.rs",
     "crates/ogeom-fillet/tests/fillet/rim_bounds.rs",
     "crates/ogeom-fillet/tests/fillet/loop_over_rounds.rs",
+    "crates/ogeom-fillet/tests/fillet/pocket_standoff.rs",
+    "crates/ogeom-fillet/tests/fillet/band_over_holes.rs",
     "crates/ogeom-fillet/tests/fillet/seam_edges.rs",
     "crates/ogeom-fillet/tests/fillet/cap_history.rs",
     "crates/ogeom-fillet/tests/fillet/corner_history.rs",
@@ -2349,8 +2373,12 @@ circular or elliptic cylinder) standing within the radius of both walls, \
 or across a half cylinder or half elliptic cylinder tangent to two facing \
 walls, with open ends flush on end faces square to the edge: each wall's band keeps its constant section and runs on \
 through the zone, its spandrel prism fused into the solid, so the rounds \
-meet where they cross (a G0 crease) and meet their walls G1. Blend-made \
-only takes corner faces tangent to both walls and floors no wider than \
+meet where they cross (a G0 crease) and meet their walls G1. A square \
+corner through a circular corner face tangent to both walls and tighter \
+than the radius (a pocket's corner rounded earlier) is refused by name: \
+the ball stops against the next wall clear of the corner face, and that \
+corner is not built. Blend-made \
+only takes stadium ends tangent to both walls and floors no wider than \
 twice the radius (exactly twice gives the half-circle trough; no wider \
 than the radius, each band crosses the wall it faces); whole face also \
 takes a cylindrical corner face meeting its walls at kinks and an \
@@ -2534,7 +2562,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_through_slot_narrower_than_twice_the_radius",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_stadium_pocket_narrower_than_twice_the_radius",
-    "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_pocket_whose_corner_rounds_are_tighter_than_the_radius",
+    "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_pocket_whose_corner_rounds_are_tighter_than_the_radius_is_refused_by_name",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_pocket_whose_corners_are_kinked_arcs",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::each_strategy_off_passes_a_blend_made_passage_on",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_kinked_corner_needs_whole_face_or_partial_face",
