@@ -160,10 +160,37 @@ impl Location {
         Self { chain }
     }
 
-    /// Whether this is the identity.
+    /// Whether the chain is empty, the structural identity. A chain of
+    /// datums can still compose to the identity transform:
+    /// [`Location::moves_nothing`] asks that.
     #[must_use]
     pub fn is_identity(&self) -> bool {
         self.chain.is_empty()
+    }
+
+    /// Whether the placement moves nothing: the chain is empty, or it
+    /// composes to exactly the identity transform, every entry of its
+    /// matrix, its scale and its translation exactly as the identity's. A
+    /// datum holding the identity is one.
+    ///
+    /// Exactly, not within a tolerance: the identity's entries are zeros
+    /// and ones, so applying it, or composing it with another transform,
+    /// gives back every coordinate unchanged in floating point. A transform
+    /// merely near the identity moves what it places by its rounding.
+    ///
+    /// # Errors
+    ///
+    /// As [`Location::composed`].
+    pub fn moves_nothing(&self, store: &DatumStore) -> OgeomResult<bool> {
+        if self.chain.is_empty() {
+            return Ok(true);
+        }
+        let composed = self.composed(store)?;
+        #[allow(clippy::float_cmp, reason = "the identity is asked for exactly")]
+        let exact = composed.linear() == ogeom_math::Matrix3::IDENTITY
+            && composed.scale_factor() == 1.0
+            && composed.translation_vector() == ogeom_math::Vector::ZERO;
+        Ok(exact)
     }
 
     /// Whether this placement is `inner` with further placements outside
@@ -366,6 +393,48 @@ mod tests {
         let a = s.insert(Transform::translation(Vector::new(1.0, 0.0, 0.0)));
         let b = s.insert(Transform::rotation(Axis::Z, core::f64::consts::FRAC_PI_2));
         (s, a, b)
+    }
+
+    /// A datum holding the identity, and chains that compose to it
+    /// exactly, move nothing; a chain merely near the identity does.
+    #[test]
+    fn a_chain_composing_exactly_to_the_identity_moves_nothing() {
+        let mut s = DatumStore::new();
+        let held = s.insert(Transform::IDENTITY);
+        let there = s.insert(Transform::translation(Vector::new(1.0, 0.0, 0.0)));
+        let back = s.insert(Transform::translation(Vector::new(-1.0, 0.0, 0.0)));
+        let half = s.insert(Transform::rotation(Axis::Z, core::f64::consts::PI));
+        let quarter = s.insert(Transform::rotation(Axis::Z, core::f64::consts::FRAC_PI_2));
+        let a = s.insert(Transform::translation(Vector::new(0.1, 0.0, 0.0)));
+        let b = s.insert(Transform::translation(Vector::new(0.2, 0.0, 0.0)));
+        let c = s.insert(Transform::translation(Vector::new(-0.3, 0.0, 0.0)));
+        let chain = |entries: &[(DatumId, i32)]| {
+            entries.iter().fold(Location::identity(), |l, &(d, p)| {
+                l.then(&Location::powered(d, p))
+            })
+        };
+        assert!(Location::identity().moves_nothing(&s).unwrap());
+        assert!(Location::of(held).moves_nothing(&s).unwrap());
+        assert!(chain(&[(there, 1), (back, 1)]).moves_nothing(&s).unwrap());
+        assert!(
+            chain(&[(there, 1), (held, 3), (there, -1)])
+                .moves_nothing(&s)
+                .unwrap()
+        );
+        assert!(!Location::of(there).moves_nothing(&s).unwrap());
+        assert!(!Location::of(half).moves_nothing(&s).unwrap());
+        // A quarter turn's cosine is not exactly zero, so four of them come
+        // out near the identity, not at it.
+        let four = Location::powered(quarter, 4);
+        assert_eq!(four.kind(&s).unwrap(), TransformKind::Identity);
+        assert!(!four.moves_nothing(&s).unwrap());
+        // 0.1 + 0.2 - 0.3 is not exactly zero either.
+        let near = chain(&[(a, 1), (b, 1), (c, 1)]);
+        assert_ne!(
+            near.composed(&s).unwrap().translation_vector(),
+            Vector::ZERO
+        );
+        assert!(!near.moves_nothing(&s).unwrap());
     }
 
     #[test]

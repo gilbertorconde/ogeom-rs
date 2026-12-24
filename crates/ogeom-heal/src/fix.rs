@@ -237,7 +237,7 @@ fn fit_trim(
 /// Attach a face's fitted trims in wire order, counting into `report`. A
 /// use that has gained its pcurve since it was planned (an edge the wire
 /// walks twice, or that a face on the same surface fixed first) is left
-/// alone.
+/// alone. Returns each edge given a trim, with the surface it is on.
 ///
 /// # Errors
 ///
@@ -248,7 +248,8 @@ pub(crate) fn attach_trims(
     fits: Vec<Option<OgeomResult<TrimFit>>>,
     tol: Tolerances,
     report: &mut FixedTrims,
-) -> OgeomResult<()> {
+) -> OgeomResult<Vec<(ogeom_topo::TShapeId, ogeom_topo::SurfaceId)>> {
+    let mut trimmed = Vec::new();
     for ((edge, job), fit) in plan.uses.into_iter().zip(fits) {
         let attached = model
             .node(&edge)
@@ -265,6 +266,7 @@ pub(crate) fn attach_trims(
                 off,
             } => {
                 report.fitted += 1;
+                trimmed.push((edge.node(), plan.surface_id));
                 report.worst = report.worst.max(worst_off);
                 // Its vertices widen with it: what bounds the edge is never
                 // tighter than the edge.
@@ -286,7 +288,7 @@ pub(crate) fn attach_trims(
             TrimFit::Refused(off) => report.refused.push((edge, off)),
         }
     }
-    Ok(())
+    Ok(trimmed)
 }
 
 /// What [`reanchor_boundaries`] did.

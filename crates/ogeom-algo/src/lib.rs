@@ -62,13 +62,14 @@ pub mod volume_difference;
 mod winding;
 
 pub use build::{
-    attach_pcurve, attach_seam, belted_wire, chain_wire_branches, closed_at_poles,
+    ColumnCut, attach_pcurve, attach_seam, belted_wire, chain_wire_branches, closed_at_poles,
     covers_whole_surface, edge_vertices, edges_turn, find_plane, is_shell_closed, is_wire_closed,
     make_apex_band, make_band_between, make_band_of_rings, make_compound, make_compsolid,
     make_edge, make_edge_between, make_face, make_face_on, make_face_with_pcurves,
     make_natural_face, make_polygon, make_profile_revolution_band, make_revolution_band,
     make_shell, make_solid, make_vertex, make_wire, outer_solid, placed_edge_curve,
-    rings_are_parallels, split_ring_on_column, surface_iso_u_curve, trimmed_or_fitted_where_bare,
+    ring_column_cut, ring_start_point, rings_are_parallels, shortest_kept_piece, split_ring_at,
+    split_ring_on_column, surface_iso_u_curve, trimmed_or_fitted_where_bare,
 };
 pub use certify::{HalfSpaces, Uncertified, certify_face_within};
 pub use chart_cross::{ChartCrossing, chart_crossings};
@@ -145,7 +146,7 @@ pub use mass::{VolumeKept, volume_as_flagged};
 pub use self_cross::{crossings as self_crossings_kept, crossings_of_faces};
 pub use sew::{
     Agreement, Sewn, agreeing_orientation, make_wire_unordered, make_wire_welded, order_edges, sew,
-    sew_around, sew_around_within, sew_within,
+    sew_around, sew_around_within, sew_measured, sew_within,
 };
 pub use sheet::{SheetDistortion, SheetMethod, SheetPlacement, SurfaceSheet};
 pub use sphere_chart::{POLE_MARGIN, Recharted, rechart_clear_of_poles};

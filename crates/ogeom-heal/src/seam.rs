@@ -34,6 +34,921 @@ use ogeom_topo::{
 
 use crate::reanchor::{attach_face_pcurves, circle_parameter};
 
+struct Rim {
+    edges: Vec<Shape>,
+    /// Where each edge's curve starts, which fixes its column, and the
+    /// column's angle about the carrier's axis.
+    points: Vec<Point>,
+    columns: Vec<f64>,
+    /// The carrier's radius on the rim's row.
+    radius: f64,
+    /// The radius of the rim's own circle, the last edge's.
+    circle_radius: f64,
+    row: f64,
+    forward: bool,
+}
+
+/// The angle about the carrier's axis of each point.
+fn columns_of(surface: &SurfaceGeometry, points: &[Point]) -> OgeomResult<Vec<f64>> {
+    let frame = rim_frame(surface)?;
+    Ok(points
+        .iter()
+        .map(|p| {
+            let p = frame.to_local(*p);
+            p.y.atan2(p.x)
+        })
+        .collect())
+}
+
+// Classify both wires before checking either against the wall. An open
+// arc or an independently placed trim need not lie on a local parallel.
+fn rim_edges(
+    model: &Model,
+    surface: &SurfaceGeometry,
+    wire: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<Shape>>> {
+    if !wire.location().is_identity() {
+        return Ok(None);
+    }
+    let edges = model.ordered_children_of(wire)?;
+    let Some(last) = edges.last() else {
+        return Ok(None);
+    };
+    let Some((_, mut at)) = ogeom_algo::edge_vertices(model, last)? else {
+        return Ok(None);
+    };
+    for edge in &edges {
+        let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+            ogeom_bail!(Dangling, "missing seam: rim is not an edge");
+        };
+        let Some(EdgeRepr::Curve3d { location, .. }) = data.curve3d() else {
+            return Ok(None);
+        };
+        let Some((a, b)) = ogeom_algo::edge_vertices(model, edge)? else {
+            return Ok(None);
+        };
+        if data.degenerate
+            || !edge.location().is_identity()
+            || !location.is_identity()
+            || !a.location().is_identity()
+            || !b.location().is_identity()
+            || !at.is_same(&a)
+            || !ogeom_algo::rings_are_parallels(model, surface, &[edge], tol)?
+        {
+            return Ok(None);
+        }
+        at = b;
+    }
+    Ok(Some(edges))
+}
+
+fn rim_frame(surface: &SurfaceGeometry) -> OgeomResult<ogeom_math::Frame> {
+    match surface {
+        SurfaceGeometry::Cylinder(s) => Ok(s.cylinder().frame()),
+        SurfaceGeometry::Cone(s) => Ok(s.cone().frame()),
+        _ => ogeom_bail!(Construction, "missing seam: not a cylinder or cone"),
+    }
+}
+
+/// The circle's axis alone does not put it on the wall. Bound the departure
+/// of the entire arc by the offset of its centre, the radius error and the
+/// chord swept by tilting its plane onto the parallel's.
+fn circular_rim(
+    model: &Model,
+    surface: &SurfaceGeometry,
+    edges: Vec<Shape>,
+    tol: Tolerances,
+) -> OgeomResult<Rim> {
+    use core::f64::consts::TAU;
+    use ogeom_topo::Orientation;
+
+    let frame = rim_frame(surface)?;
+    let axis = frame.x().vector().cross(frame.y().vector());
+    let mut points = Vec::with_capacity(edges.len());
+    let mut turn: f64 = 0.0;
+    let mut row = None;
+    let mut radius = 0.0;
+    let mut circle_radius = 0.0;
+    for edge in &edges {
+        let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+            ogeom_bail!(Dangling, "missing seam: rim is not an edge");
+        };
+        let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+            ogeom_bail!(Construction, "missing seam: rim has no space curve");
+        };
+        let Some(Curve::Circle(c)) = model.geometry().curve(*curve) else {
+            ogeom_bail!(Construction, "missing seam: rim is not circular");
+        };
+        let Some((a, b)) = ogeom_algo::edge_vertices(model, edge)? else {
+            ogeom_bail!(Construction, "missing seam: rim has no vertex");
+        };
+        if range.1 <= range.0 {
+            ogeom_bail!(Construction, "missing seam: empty circular arc");
+        }
+        let reversed = edge.orientation() == Orientation::Reversed;
+        let (from, to) = if reversed { (range.1, range.0) } else { *range };
+        let vertex = |v: &Shape, t: f64| -> OgeomResult<()> {
+            let Some(d) = model.node(v).and_then(|n| n.data().as_vertex()) else {
+                ogeom_bail!(Dangling, "missing seam: rim vertex is absent");
+            };
+            // A curve end may miss its vertex by the stated modelling
+            // error of either entity, with confusion as the resolution floor.
+            let reach = d
+                .tolerance
+                .get()
+                .max(data.tolerance.get())
+                .max(tol.confusion());
+            if c.point_at(t, tol)?.distance(d.point) > reach {
+                ogeom_bail!(Construction, "missing seam: rim vertex is off its arc");
+            }
+            Ok(())
+        };
+        vertex(&a, from)?;
+        vertex(&b, to)?;
+        let circle = c.circle();
+        let centre = frame.to_local(circle.centre());
+        let z = *row.get_or_insert(centre.z);
+        let expected = match surface {
+            SurfaceGeometry::Cylinder(s) => s.cylinder().radius(),
+            SurfaceGeometry::Cone(s) => s.cone().radius_at(z),
+            _ => ogeom_bail!(Construction, "missing seam: not a cylinder or cone"),
+        };
+        let spin = circle
+            .frame()
+            .x()
+            .vector()
+            .cross(circle.frame().y().vector());
+        let along = spin.dot(axis) > 0.0;
+        let tilt = if along { spin - axis } else { spin + axis };
+        let miss = centre.x.hypot(centre.y).hypot(centre.z - z)
+            + (circle.radius() - expected).abs()
+            + circle.radius() * tilt.magnitude();
+        // Stay on the positive nappe, off the singular row. No new trim is
+        // allowed to move the rim even by the wider tolerance of a loose edge.
+        if expected <= tol.confusion() || miss > tol.confusion() {
+            ogeom_bail!(Construction, "missing seam: rim is off the wall");
+        }
+        let forward = along ^ c.is_reversed() ^ reversed;
+        if turn != 0.0 && (turn > 0.0) != forward {
+            ogeom_bail!(Construction, "missing seam: rim doubles back");
+        }
+        turn += if forward {
+            range.1 - range.0
+        } else {
+            range.0 - range.1
+        };
+        // The column is where the curve starts, which the vertex may miss
+        // along the circle by its tolerance. A direction below linear
+        // resolution cannot define a column.
+        let start = ogeom_algo::ring_start_point(model, edge, tol)?;
+        let local = frame.to_local(start);
+        if local.x.hypot(local.y) <= tol.confusion() {
+            ogeom_bail!(Construction, "missing seam: rim vertex on the axis");
+        }
+        points.push(start);
+        radius = expected;
+        circle_radius = circle.radius();
+    }
+    // The endpoints already meet within their own tolerances. Accumulated
+    // arc ranges need the builder's millionth-of-a-turn winding test, not
+    // the angular threshold for parallel axes.
+    if (turn.abs() - TAU).abs() > 1e-6 * TAU {
+        ogeom_bail!(Construction, "missing seam: rim is not one closed turn");
+    }
+    let Some(row) = row else {
+        ogeom_bail!(Construction, "missing seam: empty rim")
+    };
+    Ok(Rim {
+        edges,
+        columns: columns_of(surface, &points)?,
+        points,
+        radius,
+        circle_radius,
+        row,
+        forward: turn > 0.0,
+    })
+}
+
+type Cuts = FastMap<TShapeId, Vec<Shape>>;
+
+impl Rim {
+    // Start at the old vertex in either direction, so a later cut cannot
+    // invalidate the column an earlier band selected. Adjacent faces need
+    // not have the same chart origin.
+    fn use_cut(
+        &mut self,
+        model: &Model,
+        surface: &SurfaceGeometry,
+        cuts: &Cuts,
+        tol: Tolerances,
+    ) -> OgeomResult<()> {
+        let [edge] = self.edges.as_slice() else {
+            return Ok(());
+        };
+        let Some(pieces) = cuts.get(&edge.node()) else {
+            return Ok(());
+        };
+        let reversed = edge.orientation() == ogeom_topo::Orientation::Reversed;
+        self.edges.clear();
+        if reversed {
+            self.edges.extend(pieces.iter().rev().map(Shape::reversed));
+        } else {
+            self.edges.extend_from_slice(pieces);
+        }
+        self.points = self
+            .edges
+            .iter()
+            .map(|e| ogeom_algo::ring_start_point(model, e, tol))
+            .collect::<OgeomResult<_>>()?;
+        self.columns = columns_of(surface, &self.points)?;
+        Ok(())
+    }
+
+    /// The columns both rims stand on, as an index into each: of those,
+    /// the one least far round from the carrier's x axis, so the seam does
+    /// not depend on where either wire starts.
+    ///
+    /// A pair of columns is ranked by how far round each stands, as an
+    /// angle in (-π, π], the lower rim's and the upper's together: first the
+    /// sum of their sizes, then the counterclockwise side, then the lower
+    /// rim's angle. The comparison is exact, so the ranking is a total order
+    /// that depends on the geometry alone, not on which rim or wire comes
+    /// first; a column a hair either side of the x axis ranks first either
+    /// way. Rows are distinct, checked before.
+    fn common_column(&self, other: &Rim, tol: Tolerances) -> Option<(usize, usize)> {
+        use core::f64::consts::{PI, TAU};
+        let radius = self.radius.min(other.radius);
+        // `atan2` gives [-π, π]: -π is the column π.
+        let round = |angle: f64| if angle <= -PI { angle + TAU } else { angle };
+        let lower_first = self.row < other.row;
+        let mut least: Option<([f64; 3], usize, usize)> = None;
+        for (i, u) in self.columns.iter().enumerate() {
+            for (j, v) in other.columns.iter().enumerate() {
+                if !ogeom_algo::build::same_ring_column(u - v, radius, tol) {
+                    continue;
+                }
+                let (lower, upper) = if lower_first {
+                    (round(*u), round(*v))
+                } else {
+                    (round(*v), round(*u))
+                };
+                let rank = [lower.abs() + upper.abs(), -(lower + upper), -lower];
+                if least.is_none_or(|(at, ..)| rank < at) {
+                    least = Some((rank, i, j));
+                }
+            }
+        }
+        least.map(|(_, i, j)| (i, j))
+    }
+}
+
+/// A seamless band: its face, its stored surface and its two rims.
+type Band = (TShapeId, ogeom_topo::SurfaceId, SurfaceGeometry, [Rim; 2]);
+
+/// The faces holding each edge, in their stored frames.
+type Holders = FastMap<TShapeId, Vec<Shape>>;
+
+fn held<'a>(holders: &'a Holders, edge: &Shape) -> &'a [Shape] {
+    holders.get(&edge.node()).map_or(&[], Vec::as_slice)
+}
+
+/// What [`stage_band_seams`] did.
+#[derive(Default)]
+pub(crate) struct BandSeams {
+    /// Bands given a seam.
+    pub(crate) made: usize,
+    /// Seamless two-wire faces whose wires each go round, left as they were.
+    pub(crate) skipped: usize,
+    /// The stored surfaces of the bands replaced.
+    replaced: ogeom_core::FastSet<ogeom_topo::SurfaceId>,
+    /// Edges whose trim on such a surface a neighbour on it still holds.
+    retained: ogeom_core::FastSet<(TShapeId, ogeom_topo::SurfaceId)>,
+}
+
+impl BandSeams {
+    /// Whether a trim of `edge` on `surface` outlasts the repair: a band
+    /// given its seam takes trims on a chart of its own.
+    pub(crate) fn keeps(&self, edge: TShapeId, surface: ogeom_topo::SurfaceId) -> bool {
+        !self.replaced.contains(&surface) || self.retained.contains(&(edge, surface))
+    }
+}
+
+/// Restore missing seams without moving a rim vertex. Work in the stored
+/// face's frame: a placement of the whole part carries the repair with it.
+/// The rims, their neighbours and the cuts are all checked and planned
+/// before anything is built.
+pub(crate) fn stage_band_seams(
+    model: &mut Model,
+    shape: &Shape,
+    reshape: &mut crate::Reshape,
+    tol: Tolerances,
+) -> OgeomResult<BandSeams> {
+    use ogeom_topo::Orientation;
+
+    let mut faces = explore(model, shape, Filter::OfType(ShapeType::Face))?;
+    let mut seen = ogeom_core::FastSet::default();
+    faces.retain(|face| seen.insert(face.node()));
+    let mut bands: Vec<Band> = Vec::new();
+    let mut skipped = 0;
+    let mut neighbours = Vec::new();
+    for face in &mut faces {
+        *face = Shape::new(face.node(), Location::identity(), Orientation::Forward);
+        let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
+            ogeom_bail!(Dangling, "face is not in this model");
+        };
+        let surface = model.geometry().surface(data.surface);
+        let Some(surface @ (SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_))) = surface
+        else {
+            neighbours.push(face.node());
+            continue;
+        };
+        let wires = model.children_of(face)?;
+        let [a, b] = wires.as_slice() else {
+            neighbours.push(face.node());
+            continue;
+        };
+        if has_seam(model, &wires, data.surface)? {
+            neighbours.push(face.node());
+            continue;
+        }
+        let rims = if data.location.is_identity() {
+            (
+                rim_edges(model, surface, a, tol)?,
+                rim_edges(model, surface, b, tol)?,
+            )
+        } else {
+            (None, None)
+        };
+        let (Some(a), Some(b)) = rims else {
+            // Only a face both of whose wires go round is a band left as
+            // it was; a patch of the wall with a hole is none.
+            let mut round = true;
+            for wire in &wires {
+                let ring = model.ordered_children_of(wire)?;
+                round &= walk(model, data.surface, surface, &ring, tol)?.is_some_and(|w| w.wraps);
+            }
+            skipped += usize::from(round);
+            neighbours.push(face.node());
+            continue;
+        };
+        let a = circular_rim(model, surface, a, tol)?;
+        let b = circular_rim(model, surface, b, tol)?;
+        let (za, zb) = (a.row, b.row);
+        // Distinct rows are necessary for a seam with resolvable length.
+        if (za - zb).abs() <= tol.confusion() {
+            ogeom_bail!(Construction, "missing seam: coincident rim rows");
+        }
+        if a.forward == b.forward {
+            ogeom_bail!(Construction, "missing seam: inconsistent rim winding");
+        }
+        bands.push((face.node(), data.surface, surface.clone(), [a, b]));
+    }
+    let mut done = BandSeams {
+        skipped,
+        ..BandSeams::default()
+    };
+    if bands.is_empty() {
+        return Ok(done);
+    }
+    let mut holders = Holders::default();
+    for face in &faces {
+        for edge in explore_unique(model, face, ShapeType::Edge)? {
+            holders.entry(edge.node()).or_default().push(face.clone());
+        }
+    }
+
+    // A neighbour must take a cut rim's pieces: only a plane in the
+    // stored frame holding the whole circle on it can.
+    let stored = |id| Shape::new(id, Location::identity(), Orientation::Forward);
+    let mut blocked = ogeom_core::FastSet::default();
+    let mut retained = ogeom_core::FastSet::default();
+    for &id in &neighbours {
+        let face = stored(id);
+        let Some(data) = model.node(&face).and_then(|n| n.data().as_face()) else {
+            ogeom_bail!(Dangling, "missing seam: neighbour is not a face");
+        };
+        let surface = data.surface;
+        for edge in explore_unique(model, &face, ShapeType::Edge)? {
+            match cap_for_split(model, &face, &edge, held(&holders, &edge), tol)? {
+                Cap::Takes => {}
+                Cap::Misses => {
+                    blocked.insert(edge.node());
+                }
+                Cap::Other => {
+                    blocked.insert(edge.node());
+                    retained.insert((edge.node(), surface));
+                }
+            }
+        }
+    }
+    let plan = plan_cuts(model, &bands, &blocked, &holders, tol)?;
+    build_bands(
+        model,
+        &mut bands,
+        &plan,
+        &neighbours,
+        (&retained, &holders),
+        reshape,
+        tol,
+    )?;
+    done.made = bands.len();
+    done.replaced = bands.iter().map(|band| band.1).collect();
+    done.retained = retained;
+    Ok(done)
+}
+
+fn build_bands(
+    model: &mut Model,
+    bands: &mut [Band],
+    plan: &[(Shape, f64)],
+    neighbours: &[TShapeId],
+    (retained, holders): (
+        &ogeom_core::FastSet<(TShapeId, ogeom_topo::SurfaceId)>,
+        &Holders,
+    ),
+    reshape: &mut crate::Reshape,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    use ogeom_topo::Orientation;
+
+    let stored = |id| Shape::new(id, Location::identity(), Orientation::Forward);
+    let mut cuts = Cuts::default();
+    for (edge, t) in plan {
+        let built = ogeom_algo::split_ring_at(model, edge, *t, tol)?;
+        // The split wire starts at the cut, substitutions at the old vertex.
+        let mut pieces = model.ordered_children_of(&built.shape)?;
+        pieces.reverse();
+        cuts.insert(edge.node(), pieces);
+    }
+    for (id, old_surface, surface, [a, b]) in bands.iter_mut() {
+        a.use_cut(model, surface, &cuts, tol)?;
+        b.use_cut(model, surface, &cuts, tol)?;
+        // Anchor the seam on the larger radius, so only the shorter arc
+        // must be absorbed at the opposite end.
+        if b.radius > a.radius {
+            core::mem::swap(a, b);
+        }
+        let Some((i, j)) = a.common_column(b, tol) else {
+            ogeom_bail!(Construction, "missing seam: unresolved rim column");
+        };
+        a.edges.rotate_left(i);
+        b.edges.rotate_left(j);
+        let built = make_band_of_rings(model, surface, &a.edges, &b.edges, tol)?;
+        // The new chart owns the band's trims. A neighbouring face on
+        // the same carrier can still need the old one on a shared edge.
+        for edge in a.edges.iter().chain(&b.edges) {
+            if !retained.contains(&(edge.node(), *old_surface)) {
+                let Some(NodeData::Edge(data)) = model.node_mut(edge).map(|n| n.data_mut()) else {
+                    ogeom_bail!(Dangling, "missing seam: rim edge is absent");
+                };
+                data.representations
+                    .retain(|r| r.surface() != Some(*old_surface));
+            }
+        }
+        reshape.replace(&stored(*id), built);
+    }
+    if !cuts.is_empty() {
+        for &id in neighbours {
+            let face = stored(id);
+            for edge in explore_unique(model, &face, ShapeType::Edge)? {
+                if let Some(pieces) = cuts.get(&edge.node()) {
+                    trim_split_rim(model, &face, &edge, pieces, held(holders, &edge), tol)?;
+                }
+            }
+        }
+    }
+    for (id, pieces) in cuts {
+        reshape.split(&stored(id), pieces);
+    }
+    Ok(())
+}
+
+/// Whether a neighbour can take the pieces of a cut in an edge it holds.
+enum Cap {
+    /// A plane in the stored frame, holding the whole circle within reach.
+    Takes,
+    /// A plane in the stored frame not holding the edge as a whole
+    /// circle within reach.
+    Misses,
+    /// Anything else, which may also need the edge's trim on the band's
+    /// carrier.
+    Other,
+}
+
+/// A plane has one chart branch. A neighbouring periodic face may need
+/// a different cut, so never project a split onto it independently.
+fn cap_for_split(
+    model: &Model,
+    face: &Shape,
+    edge: &Shape,
+    holders: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Cap> {
+    let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
+        ogeom_bail!(Dangling, "missing seam: neighbour is not a face");
+    };
+    let Some(SurfaceGeometry::Plane(plane)) = model.geometry().surface(data.surface) else {
+        return Ok(Cap::Other);
+    };
+    if !edge.location().is_identity() || !data.location.is_identity() {
+        return Ok(Cap::Other);
+    }
+    let Some((Curve::Circle(c), _)) = lone_circle(model, std::slice::from_ref(edge)) else {
+        return Ok(Cap::Misses);
+    };
+    let circle = c.circle();
+    let normal = plane.plane().normal().vector();
+    let tilt = circle.frame().z().vector().cross(normal).magnitude();
+    // The extreme signed distances are the centre's plus or minus r sin tilt.
+    // The pieces' trims on the cap stand off them by as much, which their
+    // edges then state: the reach that also bounds how short a piece the
+    // cut may leave, so no stated gap outgrows a piece kept.
+    let reach = ogeom_algo::shortest_kept_piece(model, edge, holders, tol)?;
+    if plane.plane().distance_to(circle.centre()) + circle.radius() * tilt > reach {
+        return Ok(Cap::Misses);
+    }
+    Ok(Cap::Takes)
+}
+
+fn trim_split_rim(
+    model: &mut Model,
+    face: &Shape,
+    edge: &Shape,
+    pieces: &[Shape],
+    holders: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    if !matches!(cap_for_split(model, face, edge, holders, tol)?, Cap::Takes) {
+        ogeom_bail!(
+            Construction,
+            "missing seam: split rim's neighbour cannot take it"
+        );
+    }
+    let Some(id) = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .map(|d| d.surface)
+    else {
+        ogeom_bail!(Dangling, "missing seam: neighbour is not a face");
+    };
+    let Some(plane @ SurfaceGeometry::Plane(_)) = model.geometry().surface(id).cloned() else {
+        ogeom_bail!(
+            Construction,
+            "missing seam: split rim has a non-planar neighbour"
+        );
+    };
+    attach_face_pcurves(model, &plane, id, pieces, tol)?;
+    for piece in pieces {
+        if model
+            .node(piece)
+            .and_then(|n| n.data().as_edge())
+            .and_then(|e| e.pcurve_on(id))
+            .is_none()
+        {
+            ogeom_bail!(Construction, "missing seam: no exact trim on the cap");
+        }
+    }
+    Ok(())
+}
+
+/// Most search steps one plan may take. Stacks of bands chain their rims,
+/// and with every value checked against its neighbours first a chain is
+/// solved without going back; this bounds what a ring of bands may cost.
+const PLAN_STEPS: usize = 1 << 16;
+
+/// A whole circle free to take one cut.
+struct Slot {
+    edge: Shape,
+    /// The circle's own radius.
+    radius: f64,
+    /// The band holding it with the least face handle, whose carrier the
+    /// cut is checked against, whatever order the faces come in.
+    band: usize,
+}
+
+/// A band's rims as the plan sees them: the vertices each has, and the
+/// slot, if it is one, that may add a column to them.
+struct Link {
+    frame: ogeom_math::Frame,
+    radius: f64,
+    ends: [(Vec<usize>, Option<usize>); 2],
+}
+
+/// A slot's choice: no cut, or a cut on the column of an anchor vertex.
+type Choice = Option<usize>;
+
+struct Planner<'a> {
+    points: Vec<Point>,
+    slots: Vec<Slot>,
+    links: Vec<Link>,
+    /// The links each slot is in.
+    holding: Vec<Vec<usize>>,
+    /// The links of the group being planned.
+    active: Vec<usize>,
+    tol: Tolerances,
+    steps: &'a mut usize,
+}
+
+impl Planner<'_> {
+    fn angle(&self, link: usize, anchor: usize) -> f64 {
+        let p = self.links[link].frame.to_local(self.points[anchor]);
+        p.y.atan2(p.x)
+    }
+
+    /// Whether the band's rims, with these choices, have a column in common.
+    fn meets(&self, k: usize, choice: [Choice; 2]) -> bool {
+        let link = &self.links[k];
+        let columns = |e: usize| link.ends[e].0.iter().copied().chain(choice[e]);
+        columns(0).any(|u| {
+            columns(1).any(|v| {
+                ogeom_algo::build::same_ring_column(
+                    self.angle(k, u) - self.angle(k, v),
+                    link.radius,
+                    self.tol,
+                )
+            })
+        })
+    }
+
+    /// Strike every choice no choice of a band's other slot supports.
+    fn prune(&self, domains: &mut [Vec<Choice>]) -> bool {
+        if domains.iter().any(Vec::is_empty) {
+            return false;
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &k in &self.active {
+                let [(_, Some(s)), (_, Some(t))] = &self.links[k].ends else {
+                    continue;
+                };
+                let (s, t) = (*s, *t);
+                let before = (domains[s].len(), domains[t].len());
+                let theirs = domains[t].clone();
+                domains[s].retain(|&v| theirs.iter().any(|&w| self.meets(k, [v, w])));
+                let ours = domains[s].clone();
+                domains[t].retain(|&w| ours.iter().any(|&v| self.meets(k, [v, w])));
+                if domains[s].is_empty() || domains[t].is_empty() {
+                    return false;
+                }
+                changed |= before != (domains[s].len(), domains[t].len());
+            }
+        }
+        true
+    }
+
+    /// The first plan, in a fixed order of slots and choices, under which
+    /// every band meets: the slot with fewest choices first, then the
+    /// smaller circle, so a cut falls on the larger and longer arc.
+    fn solve(&mut self, mut domains: Vec<Vec<Choice>>) -> OgeomResult<Option<Vec<Choice>>> {
+        if !self.prune(&mut domains) {
+            return Ok(None);
+        }
+        let open = (0..domains.len())
+            .filter(|&s| domains[s].len() > 1)
+            .min_by(|&a, &b| {
+                domains[a]
+                    .len()
+                    .cmp(&domains[b].len())
+                    .then(self.slots[a].radius.total_cmp(&self.slots[b].radius))
+                    .then(self.slots[a].edge.node().cmp(&self.slots[b].edge.node()))
+            });
+        let Some(s) = open else {
+            return Ok(Some(domains.into_iter().map(|d| d[0]).collect()));
+        };
+        for v in domains[s].clone() {
+            *self.steps += 1;
+            if *self.steps > PLAN_STEPS {
+                ogeom_bail!(
+                    Construction,
+                    "missing seam: rim cut plan exceeds its step bound"
+                );
+            }
+            let mut next = domains.clone();
+            next[s] = vec![v];
+            if let Some(found) = self.solve(next)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Which whole circles to cut, and where, so that every band's rims share
+/// a column. A circle that is not blocked takes at most one cut, shared by
+/// every band holding it; segmented and blocked rims keep their vertices.
+/// Slots linked through bands are planned together, each choosing among
+/// the columns of the vertices of their bands' rims, so the plan does not
+/// depend on the order the faces come in. Returns each cut circle and the
+/// parameter of its curve where it is cut.
+fn plan_cuts(
+    model: &Model,
+    bands: &[Band],
+    blocked: &ogeom_core::FastSet<TShapeId>,
+    holders: &Holders,
+    tol: Tolerances,
+) -> OgeomResult<Vec<(Shape, f64)>> {
+    let mut anchors: Vec<Shape> = Vec::new();
+    // Each vertex's column point, and the edge whose curve start gave it:
+    // where curves meeting at a vertex start apart, the least edge handle
+    // decides.
+    let mut points: Vec<(Point, TShapeId)> = Vec::new();
+    let mut anchor_of: FastMap<TShapeId, usize> = FastMap::default();
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut slot_of: FastMap<TShapeId, usize> = FastMap::default();
+    let mut links = Vec::with_capacity(bands.len());
+    for (k, (face, _, surface, rims)) in bands.iter().enumerate() {
+        let mut ends: [(Vec<usize>, Option<usize>); 2] = Default::default();
+        for (end, rim) in ends.iter_mut().zip(rims) {
+            for (edge, point) in rim.edges.iter().zip(&rim.points) {
+                let Some((vertex, _)) = ogeom_algo::edge_vertices(model, edge)? else {
+                    ogeom_bail!(Construction, "missing seam: rim has no vertex");
+                };
+                let index = if let Some(&index) = anchor_of.get(&vertex.node()) {
+                    if edge.node() < points[index].1 {
+                        points[index] = (*point, edge.node());
+                    }
+                    index
+                } else {
+                    anchors.push(vertex.clone());
+                    points.push((*point, edge.node()));
+                    anchor_of.insert(vertex.node(), anchors.len() - 1);
+                    anchors.len() - 1
+                };
+                end.0.push(index);
+            }
+            if let [edge] = rim.edges.as_slice()
+                && !blocked.contains(&edge.node())
+            {
+                let slot = if let Some(&slot) = slot_of.get(&edge.node()) {
+                    if *face < bands[slots[slot].band].0 {
+                        slots[slot].band = k;
+                    }
+                    slot
+                } else {
+                    slots.push(Slot {
+                        edge: edge.clone(),
+                        radius: rim.circle_radius,
+                        band: k,
+                    });
+                    slot_of.insert(edge.node(), slots.len() - 1);
+                    slots.len() - 1
+                };
+                end.1 = Some(slot);
+            }
+        }
+        links.push(Link {
+            frame: rim_frame(surface)?,
+            radius: rims[0].radius.min(rims[1].radius),
+            ends,
+        });
+    }
+
+    // Slots joined through bands, each group planned on its own.
+    let mut group: Vec<usize> = (0..slots.len()).collect();
+    fn root(group: &mut [usize], mut s: usize) -> usize {
+        while group[s] != s {
+            group[s] = group[group[s]];
+            s = group[s];
+        }
+        s
+    }
+    for link in &links {
+        if let [(_, Some(s)), (_, Some(t))] = &link.ends {
+            let (s, t) = (root(&mut group, *s), root(&mut group, *t));
+            group[s.max(t)] = s.min(t);
+        }
+    }
+    let mut holding = vec![Vec::new(); slots.len()];
+    for (k, link) in links.iter().enumerate() {
+        for slot in link.ends.iter().filter_map(|e| e.1) {
+            if !holding[slot].contains(&k) {
+                holding[slot].push(k);
+            }
+        }
+    }
+    let mut steps = 0;
+    let mut planner = Planner {
+        points: points.iter().map(|p| p.0).collect(),
+        slots,
+        links,
+        holding,
+        active: Vec::new(),
+        tol,
+        steps: &mut steps,
+    };
+
+    // Bands with no slot must meet as they stand.
+    for (k, link) in planner.links.iter().enumerate() {
+        if link.ends.iter().all(|e| e.1.is_none()) && !planner.meets(k, [None, None]) {
+            let single = link.ends.iter().any(|e| e.0.len() == 1);
+            if single {
+                ogeom_bail!(
+                    Construction,
+                    "missing seam: split rim has a non-planar neighbour, placed trim or off-cap circle"
+                );
+            }
+            ogeom_bail!(
+                Construction,
+                "missing seam: segmented rims have no common column"
+            );
+        }
+    }
+
+    let count = planner.slots.len();
+    let groups: Vec<usize> = (0..count).map(|s| root(&mut group, s)).collect();
+    let mut plan = Vec::new();
+    for head in 0..count {
+        if groups[head] != head {
+            continue;
+        }
+        let members: Vec<usize> = (0..count).filter(|&s| groups[s] == head).collect();
+        // Every vertex on a rim of the group's bands.
+        let mut candidates: Vec<usize> = members
+            .iter()
+            .flat_map(|&s| &planner.holding[s])
+            .flat_map(|&k| {
+                planner.links[k]
+                    .ends
+                    .iter()
+                    .flat_map(|e| e.0.iter().copied())
+            })
+            .collect();
+        candidates.sort_by_key(|&a| anchors[a].node());
+        candidates.dedup();
+        // The cuts each slot can take, and those too near its own vertex
+        // to keep a piece, which only say why a plan failed.
+        let mut cut_at: FastMap<(usize, usize), f64> = FastMap::default();
+        let mut domains = vec![vec![None]; count];
+        let mut near = vec![vec![None]; count];
+        for &s in &members {
+            let slot = &planner.slots[s];
+            let surface = &bands[slot.band].2;
+            let reach = held(holders, &slot.edge);
+            let (mut domain, mut wider) = (vec![None], vec![None]);
+            for &a in &candidates {
+                let at = planner.points[a];
+                match ogeom_algo::ring_column_cut(model, surface, &slot.edge, at, reach, tol)? {
+                    ogeom_algo::ColumnCut::Cut(t) => {
+                        cut_at.insert((s, a), t);
+                        domain.push(Some(a));
+                        wider.push(Some(a));
+                    }
+                    ogeom_algo::ColumnCut::TooClose => wider.push(Some(a)),
+                    ogeom_algo::ColumnCut::OnColumn => {}
+                }
+            }
+            // A band whose other rim is fixed admits only what meets it.
+            for &k in &planner.holding[s] {
+                let link = &planner.links[k];
+                if link.ends.iter().any(|e| e.1.is_none()) {
+                    let side = usize::from(link.ends[1].1 == Some(s));
+                    let fits = |v: &Choice| {
+                        let mut choice = [None, None];
+                        choice[side] = *v;
+                        planner.meets(k, choice)
+                    };
+                    domain.retain(fits);
+                    wider.retain(fits);
+                }
+            }
+            domains[s] = domain;
+            near[s] = wider;
+        }
+        let mut active: Vec<usize> = members
+            .iter()
+            .flat_map(|&s| planner.holding[s].iter().copied())
+            .collect();
+        active.sort_unstable();
+        active.dedup();
+        planner.active = active;
+        let Some(found) = planner.solve(domains)? else {
+            // Allowed the cuts too near to keep, a plan that then exists
+            // failed for want of them; otherwise no cuts could serve.
+            if planner.solve(near)?.is_some() {
+                ogeom_bail!(
+                    Construction,
+                    "missing seam: rim columns differ within a stated tolerance"
+                );
+            }
+            ogeom_bail!(
+                Construction,
+                "missing seam: no rim cuts give every band a common column"
+            );
+        };
+        for &s in &members {
+            if let Some(a) = found[s] {
+                let Some(&t) = cut_at.get(&(s, a)) else {
+                    ogeom_bail!(Construction, "missing seam: a planned cut has no parameter");
+                };
+                plan.push((planner.slots[s].edge.clone(), t));
+            }
+        }
+    }
+    Ok(plan)
+}
+
 /// Give every seamless periodic face of a solid the seam or pole edge its
 /// chart needs to close.
 ///
@@ -253,23 +1168,30 @@ fn seamless_periodic(
     {
         return Ok(None);
     }
-    for wire in model.ordered_children_of(face)? {
-        let edges = model.ordered_children_of(&wire)?;
+    if has_seam(model, &model.ordered_children_of(face)?, data.surface)? {
+        return Ok(None);
+    }
+    Ok(Some((data.surface, surface.clone())))
+}
+
+fn has_seam(model: &Model, wires: &[Shape], surface: ogeom_topo::SurfaceId) -> OgeomResult<bool> {
+    for wire in wires {
+        let edges = model.ordered_children_of(wire)?;
         for edge in &edges {
             if edges.iter().filter(|e| e.node() == edge.node()).count() > 1 {
-                return Ok(None);
+                return Ok(true);
             }
             let seam = model
                 .node(edge)
                 .and_then(|n| n.data().as_edge())
-                .and_then(|d| d.pcurve_for(data.surface, edge.location()))
+                .and_then(|d| d.pcurve_for(surface, edge.location()))
                 .is_some_and(|r| matches!(r, EdgeRepr::Seam { .. }));
             if seam {
-                return Ok(None);
+                return Ok(true);
             }
         }
     }
-    Ok(Some((data.surface, surface.clone())))
+    Ok(false)
 }
 
 /// A ring walked through its stored pcurves, each piece moved by whole

@@ -49,7 +49,10 @@ pub use revolution::{
     make_apex_band, make_profile_revolution_band, make_revolution_band, rings_are_parallels,
 };
 use ring_band::circle_crossing_of;
-pub use ring_band::{make_band_between, make_band_of_rings, split_ring_on_column};
+pub use ring_band::{
+    ColumnCut, make_band_between, make_band_of_rings, ring_column_cut, ring_start_point,
+    same_ring_column, shortest_kept_piece, split_ring_at, split_ring_on_column,
+};
 #[cfg(test)]
 use solid::enclosed_volume;
 pub use solid::{

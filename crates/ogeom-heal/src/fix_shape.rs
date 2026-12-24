@@ -10,11 +10,16 @@
 //!
 //! What is mended, in order:
 //!
+//! - a placement that moves nothing, its chain composing to exactly the
+//!   identity (a datum holding the identity, as a reader makes for every
+//!   instance), is dropped, from an occurrence, a face's surface or an
+//!   edge's curves, where every occurrence then stands placed exactly as
+//!   before;
 //! - a wire whose edges are not end to end is put in the order that
 //!   walks them, where one exists;
-//! - an edge shorter than its own vertices' tolerances (the two ends
-//!   the same point by the model's own admission) is collapsed, its two
-//!   vertices made one;
+//! - an edge shorter than the tolerance of it, its vertices or the faces
+//!   holding it (the two ends the same point by the model's own
+//!   admission) is collapsed, its two vertices made one;
 //! - where one edge of a wire ends at a vertex and the next begins at
 //!   another, no farther apart than a fitted trim may stand off its
 //!   surface, the two vertices are made one, wide enough to reach both:
@@ -34,7 +39,8 @@
 //!   walked once each way on two columns a period apart, is made a seam
 //!   of the surface ([`join_seam_columns`](ogeom_algo::join_seam_columns));
 //! - an edge with no pcurve on a face it bounds is given the trim
-//!   projection can honestly fit, as the readers do;
+//!   projection can honestly fit; a seamless circular band's are
+//!   provisional, replaced by exact trims with its seam after sewing;
 //! - a wire that runs out along an edge and straight back along the same
 //!   curve, within the tolerance either edge states and on one copy of
 //!   the chart, with no other face walking either edge, loses the pair (a
@@ -67,6 +73,10 @@
 //!   other vertex as near their ends, first state that gap, each edge and
 //!   vertex as wide as its own, where sewing a copy of the shape shows the
 //!   pair joins (see `free_gaps`);
+//! - a cylindrical or conical band bounded by two circular rims gets a
+//!   seam on a shared vertex column. Where there is none, whole circles
+//!   are split, each at most once, on columns planned for every band
+//!   sharing them, in every face holding them. A refusal changes nothing;
 //! - faces two of which walk an edge they share the same way are turned
 //!   until each such edge is walked once each way, a shell's as sewing
 //!   turns them, a solid's keeping the orientation most of each run of
@@ -93,11 +103,14 @@ use ogeom_core::FastMap;
 
 use ogeom_algo::{
     Diagnosis, History, ProbeCache, check_kept, edge_pcurve_gap, edge_vertices, linear_properties,
-    order_edges, sew,
+    order_edges, sew_measured,
 };
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_mesh::Deflection;
-use ogeom_topo::{Model, Shape, ShapeType, TShapeId, explore_unique};
+use ogeom_topo::{
+    EdgeRepr, Filter, Location, Model, NodeData, Shape, ShapeType, TShapeId, explore,
+    explore_unique,
+};
 
 use crate::{Reshape, reduce_tolerances};
 
@@ -120,7 +133,14 @@ pub struct FixReport {
     pub lacking_edges_made: usize,
     /// Degenerate edges made where a boundary crosses a pole.
     pub pole_edges_made: usize,
-    /// Edges given a pcurve on a face they bound.
+    /// Cylindrical and conical bands given a missing seam between their rims.
+    pub band_seams_made: usize,
+    /// Seamless two-wire cylinder and cone faces whose wires each go once
+    /// round, outside the circular-rim repair.
+    pub band_seams_skipped: usize,
+    /// Edges given a pcurve on a face they bound, not counting the
+    /// provisional trims of a seamless circular band, which its seam
+    /// replaces.
     pub edges_trimmed: usize,
     /// Edge pairs sewn, and edges still free after, when sewing ran.
     pub sewn: Option<(usize, usize)>,
@@ -168,7 +188,8 @@ pub struct FixReport {
 /// A fixed shape: the result, its history, and the report.
 #[derive(Debug, Clone)]
 pub struct Fixed {
-    /// The shape as mended. The input where nothing was.
+    /// The shape as mended. The input where nothing was and no placement
+    /// that moves nothing was dropped.
     pub shape: Shape,
     /// What became of every input node.
     pub history: History,
@@ -188,8 +209,16 @@ const TRIM_CAP: f64 = 1e7;
 ///
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle
 /// fails to resolve; [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
-/// if a rebuilt container comes out empty.
+/// if a rebuilt container comes out empty or a two-circle band cannot
+/// be seamed without changing its boundary or a neighbour's trim. On an
+/// error the model is left exactly as it was given.
 pub fn fix_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Fixed> {
+    // The mends edit in place, and a later one can still refuse; what the
+    // earlier ones wrote is then put back.
+    model.atomically(|model| fix_in(model, shape, tol))
+}
+
+fn fix_in(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResult<Fixed> {
     // Every mend below edits in place what it reaches, so what other
     // shapes hold as well is copied first, and the copies recorded.
     let mut history = ogeom_algo::unshare(model, shape)?;
@@ -198,6 +227,13 @@ pub fn fix_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResu
     let kept = ProbeCache::new();
     let before = check_kept(model, shape, tol, &kept)?;
     let mut current = shape.clone();
+
+    // The mends below leave a placed shape alone; one placed where it
+    // stands unplaced is made unplaced first.
+    if let Some((unplaced, step)) = without_null_placements(model, &current)? {
+        history = history.then(&step);
+        current = unplaced;
+    }
 
     // Wires and small edges, in one rebuild.
     let mut reshape = Reshape::new();
@@ -249,19 +285,22 @@ pub fn fix_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResu
     // Seams stored as plain pcurves, joined.
     ogeom_algo::join_seam_columns(model, &current, tol)?;
 
-    // Trims for edges that have none on a face they bound.
-    // Every face planned, the fits made side by side, then attached face
-    // by face in order.
+    // Tails and crossings are told by trims, and sewing orients a closed
+    // shell by meshing it, so every face takes its trims before either. A
+    // seamless circular band's are provisional: its seam brings exact
+    // ones on a chart of its own, and these go uncounted.
     let plans = explore_unique(model, &current, ShapeType::Face)?
         .iter()
         .map(|face| crate::fix::plan_trims(model, face, tol))
         .collect::<OgeomResult<Vec<_>>>()?;
     let fits = crate::fix::fit_trims(&plans, tol.confusion() * TRIM_CAP, tol);
     let mut trims = crate::FixedTrims::default();
+    let mut trimmed = Vec::new();
     for (plan, fits) in plans.into_iter().zip(fits) {
-        crate::fix::attach_trims(model, plan, fits, tol, &mut trims)?;
+        trimmed.extend(crate::fix::attach_trims(
+            model, plan, fits, tol, &mut trims,
+        )?);
     }
-    let edges_trimmed = trims.fitted;
 
     // Tails, on the wires as trimmed: a tail is told by its pcurves, and
     // is stripped before sewing could join one of its edges to a
@@ -328,7 +367,9 @@ pub fn fix_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResu
             crate::free_gaps::state_free_gaps(model, &current, tol.confusion() * TRIM_CAP, tol)?;
         let faces = explore_unique(model, &current, ShapeType::Face)?;
         if !faces.is_empty() {
-            let result = sew(model, &faces, tol)?;
+            // A shell handed back must face out of what it bounds, so an
+            // orientation the mesh cannot confirm is refused.
+            let result = sew_measured(model, &faces, tol)?;
             sewn = Some((result.joined, result.free_edges.len()));
             // Rebuilt when sewing joined anything, when the faces already
             // closed among themselves and only the container said
@@ -352,6 +393,21 @@ pub fn fix_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResu
                 current = rebuilt;
             }
         }
+    }
+
+    // Sewing matches whole circles. Only cut a rim once the two faces
+    // that must take its pieces actually share the edge.
+    let mut bands = Reshape::new();
+    let seams = crate::seam::stage_band_seams(model, &current, &mut bands, tol)?;
+    let (band_seams_made, band_seams_skipped) = (seams.made, seams.skipped);
+    let edges_trimmed = trimmed
+        .iter()
+        .filter(|(edge, surface)| seams.keeps(*edge, *surface))
+        .count();
+    if !bands.is_empty() {
+        let built = bands.apply(model, &current)?;
+        history = history.then(&built.history);
+        current = built.shape;
     }
 
     // The faces of each solid turned, first by the topology alone, then
@@ -401,6 +457,8 @@ pub fn fix_shape(model: &mut Model, shape: &Shape, tol: Tolerances) -> OgeomResu
             gap_vertices_merged,
             lacking_edges_made,
             pole_edges_made,
+            band_seams_made,
+            band_seams_skipped,
             edges_trimmed,
             sewn,
             free_gaps_stated,
@@ -661,8 +719,10 @@ fn one_place(model: &Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomResul
     Ok(points[0].distance(points[1]) <= reach)
 }
 
-/// Stage the collapse of every edge shorter than its vertices' tolerances:
-/// the edge goes, and its far vertex becomes its near one.
+/// Stage the collapse of every edge no longer than
+/// [`ogeom_algo::shortest_kept_piece`] of it and the faces holding it: its
+/// ends within that reach of each other, and its length too. The edge
+/// goes, and its far vertex becomes its near one.
 ///
 /// A run of such edges collapses to one vertex, not a chain of
 /// substitutions: the survivor of each merge is found through the merges
@@ -685,6 +745,12 @@ fn collapse_small_edges(
         current
     }
     let mut count = 0;
+    let mut holders: FastMap<TShapeId, Vec<Shape>> = FastMap::default();
+    for face in explore_unique(model, shape, ShapeType::Face)? {
+        for edge in explore_unique(model, &face, ShapeType::Edge)? {
+            holders.entry(edge.node()).or_default().push(face.clone());
+        }
+    }
     for edge in explore_unique(model, shape, ShapeType::Edge)? {
         let Some((a, b)) = edge_vertices(model, &edge)? else {
             continue;
@@ -693,11 +759,10 @@ fn collapse_small_edges(
             // A closed edge is a loop, however short.
             continue;
         }
-        let reach = [&a, &b]
-            .iter()
-            .filter_map(|v| model.tolerance_of(v).ok().flatten())
-            .map(|t| t.get())
-            .fold(tol.confusion(), f64::max);
+        // The reach a cut elsewhere in the repair keeps pieces past, so a
+        // piece kept there is never collapsed here on a second pass.
+        let held = holders.get(&edge.node()).map_or(&[][..], Vec::as_slice);
+        let reach = ogeom_algo::shortest_kept_piece(model, &edge, held, tol)?;
         // An edge is at least as long as the gap between its ends: where
         // that alone passes the reach, nothing needs measuring.
         let ends = |v: &Shape| -> OgeomResult<Option<ogeom_math::Point>> {
@@ -955,4 +1020,161 @@ fn turned_face(model: &mut Model, face: &Shape) -> OgeomResult<Shape> {
     Ok(model
         .add_face(data, &wires)?
         .located(face.location().clone()))
+}
+
+/// Per node and the children it is rebuilt with, the node made.
+type Unplaced = FastMap<(TShapeId, Vec<Shape>), Shape>;
+
+/// `shape` with every placement that moves nothing
+/// ([`Location::moves_nothing`]) dropped, and what became of each
+/// occurrence: an occurrence whose chain from `shape` composes to exactly
+/// the identity is made unplaced, and so is a face's surface or an edge's
+/// curve placed that way. `None` where there is none, where an occurrence
+/// of the rebuilt shape would not be placed by exactly the transform it
+/// was (the shape is checked, occurrence by occurrence, to stand where it
+/// stood), or where two occurrences of a face told apart only by such
+/// placements would become one: copies in one place stay two.
+fn without_null_placements(
+    model: &mut Model,
+    shape: &Shape,
+) -> OgeomResult<Option<(Shape, ogeom_algo::History)>> {
+    let occurrences = explore(model, shape, Filter::All)?;
+    let mut any = false;
+    for occurrence in &occurrences {
+        let null = |l: &Location| -> OgeomResult<bool> {
+            Ok(!l.is_identity() && l.moves_nothing(model.datums())?)
+        };
+        if null(occurrence.location())? || null_data(model, occurrence, &null)?.is_some() {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let mut made = Unplaced::default();
+    let none = Location::identity();
+    let rebuilt = unplaced(model, shape, &none, &none, &mut made)?;
+    let after = explore(model, &rebuilt, Filter::All)?;
+    if after.len() != occurrences.len() {
+        return Ok(None);
+    }
+    let mut history = ogeom_algo::History::new();
+    let mut from: FastMap<Shape, &Shape> = FastMap::default();
+    for (old, new) in occurrences.iter().zip(&after) {
+        let datums = model.datums();
+        if old.location().composed(datums)? != new.location().composed(datums)? {
+            return Ok(None);
+        }
+        if model.kind_of(old)? == ShapeType::Face && *from.entry(new.clone()).or_insert(old) != old
+        {
+            return Ok(None);
+        }
+        if old != new {
+            history.modify(old, new.clone());
+        }
+    }
+    Ok(Some((rebuilt, history)))
+}
+
+/// The occurrence linked as `link` below a parent placed by `outer` in the
+/// given shape and by `new_outer` in the rebuilt one, rebuilt with every
+/// placement that moves nothing dropped: the link of an occurrence placed
+/// by nothing undoes what is outside it, and any other link stays. A node
+/// whose children and geometry stay is shared.
+fn unplaced(
+    model: &mut Model,
+    link: &Shape,
+    outer: &Location,
+    new_outer: &Location,
+    made: &mut Unplaced,
+) -> OgeomResult<Shape> {
+    let here = outer.then(link.location());
+    let placement = if here.moves_nothing(model.datums())? {
+        new_outer.inverted()
+    } else {
+        link.location().clone()
+    };
+    let new_here = new_outer.then(&placement);
+    let Some(node) = model.node(link) else {
+        ogeom_bail!(Dangling, "a shape is not in this model");
+    };
+    let children = node.children().to_vec();
+    let data = node.data().clone();
+    let mut fresh = Vec::with_capacity(children.len());
+    for child in &children {
+        fresh.push(unplaced(model, child, &here, &new_here, made)?);
+    }
+    let null = |l: &Location| -> OgeomResult<bool> {
+        Ok(!l.is_identity() && l.moves_nothing(model.datums())?)
+    };
+    let fresh_data = null_data(model, link, &null)?;
+    let built = if fresh == children && fresh_data.is_none() {
+        Shape::of(link.node())
+    } else if let Some(done) = made.get(&(link.node(), fresh.clone())) {
+        done.clone()
+    } else {
+        let built = match (model.kind_of(link)?, fresh_data.unwrap_or(data)) {
+            (_, NodeData::Face(face)) => model.add_face(*face, &fresh)?,
+            (_, NodeData::Edge(edge)) => model.add_edge(*edge, &fresh)?,
+            (ShapeType::Wire, NodeData::Container) => model.add_wire(&fresh)?,
+            (ShapeType::Shell, NodeData::Container) => model.add_shell(&fresh)?,
+            (ShapeType::Solid, NodeData::Container) => model.add_solid(&fresh)?,
+            (ShapeType::CompSolid, NodeData::Container) => model.add_compsolid(&fresh)?,
+            (ShapeType::Compound, NodeData::Container) => model.add_compound(&fresh)?,
+            (kind, _) => ogeom_bail!(Construction, "a {kind:?} cannot be rebuilt unplaced"),
+        };
+        made.insert((link.node(), fresh), built.clone());
+        built
+    };
+    Ok(Shape::new(built.node(), placement, link.orientation()))
+}
+
+/// The node's data with every placement that `null` names dropped: a
+/// face's surface's, or an edge's curves'. `None` where it has none.
+fn null_data(
+    model: &Model,
+    shape: &Shape,
+    null: &impl Fn(&Location) -> OgeomResult<bool>,
+) -> OgeomResult<Option<NodeData>> {
+    let Some(node) = model.node(shape) else {
+        ogeom_bail!(Dangling, "a shape is not in this model");
+    };
+    match node.data() {
+        NodeData::Face(face) if null(&face.location)? => {
+            let mut face = face.clone();
+            face.location = Location::identity();
+            Ok(Some(NodeData::Face(face)))
+        }
+        NodeData::Edge(edge) => {
+            let mut any = false;
+            for repr in &edge.representations {
+                if let Some(location) = repr.location()
+                    && null(location)?
+                {
+                    any = true;
+                    break;
+                }
+            }
+            if !any {
+                return Ok(None);
+            }
+            let mut edge = edge.clone();
+            for repr in &mut edge.representations {
+                let location = match repr {
+                    EdgeRepr::Curve3d { location, .. }
+                    | EdgeRepr::PCurve { location, .. }
+                    | EdgeRepr::Seam { location, .. }
+                    | EdgeRepr::PolygonOnTriangulation { location, .. }
+                    | EdgeRepr::Polyline { location, .. } => location,
+                    _ => continue,
+                };
+                if null(location)? {
+                    *location = Location::identity();
+                }
+            }
+            Ok(Some(NodeData::Edge(edge)))
+        }
+        _ => Ok(None),
+    }
 }

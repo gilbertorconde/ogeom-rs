@@ -390,7 +390,8 @@ pub struct Sewn {
     pub shells: Vec<Shape>,
     /// How many pairs of edges were found to be the same edge.
     pub joined: usize,
-    /// Edges still used by exactly one face after sewing.
+    /// Edges still used by exactly one face after sewing, each where it
+    /// stands: placed as the face holding it places it.
     ///
     /// Zero means every shell is closed. Anything else is the boundary that
     /// remains, and a caller that needs a solid needs this to be empty.
@@ -462,12 +463,15 @@ impl Sewn {
 /// first across their shared edges until each is walked once each way,
 /// keeping the orientation most of them already have (open shells too);
 /// a closed shell whose faces were turned is then made to face out of the
-/// volume it bounds. A closed shell whose faces already agree is kept as
-/// given, facing in or out: it may bound a void, which only the solid it
-/// joins can say, and [`make_solid`](crate::make_solid) turns it to face
-/// out as an outer shell or in as a void. A shell that admits no such
-/// orientation (a band with a half twist) keeps its faces as given, and
-/// [`Sewn::edges_walked_one_way`] names the edges that show it.
+/// volume it bounds, where it can be meshed to measure that volume. One
+/// that cannot keeps the orientation most of its faces had, unmeasured;
+/// [`sew_measured`] refuses it instead. A closed shell whose faces already
+/// agree is kept as given, facing in or out: it may bound a void, which
+/// only the solid it joins can say, and [`make_solid`](crate::make_solid)
+/// turns it to face out as an outer shell or in as a void. A shell that
+/// admits no such orientation (a band with a half twist) keeps its faces
+/// as given, and [`Sewn::edges_walked_one_way`] names the edges that show
+/// it.
 ///
 /// Nothing is moved. See the module documentation. What the faces share
 /// with other shapes is copied before the sewing edits it
@@ -480,7 +484,30 @@ impl Sewn {
 /// [`OgeomError::Dangling`](ogeom_core::OgeomError::Dangling) if a handle fails to
 /// resolve.
 pub fn sew(model: &mut Model, faces: &[Shape], tol: Tolerances) -> OgeomResult<Sewn> {
-    sew_with(model, faces, 0.0, tol)
+    sew_with(model, faces, 0.0, false, tol)
+}
+
+/// Sew faces as [`sew`] does, refusing a closed shell whose faces it
+/// turned where the shell cannot be meshed to tell which way it faces.
+///
+/// [`sew`] keeps such a shell as most of its faces had it, which may face
+/// into what it bounds. A repair that must hand back a shell facing out
+/// sews with this instead.
+///
+/// A face baked out of its placements (one holding edges under different
+/// placements) is handed back as given where the sewing changes none of
+/// its edges and vertices. A placement that moves nothing
+/// ([`Location::moves_nothing`]) counts as none.
+///
+/// # Errors
+///
+/// As [`sew`], and [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
+/// if a closed shell whose faces were turned cannot be meshed, if a face
+/// placed as a whole (by its own location or its surface's) would be
+/// rebuilt, which would leave its placement out, or if the sewing would
+/// change an edge or a vertex of a face baked out of its placements.
+pub fn sew_measured(model: &mut Model, faces: &[Shape], tol: Tolerances) -> OgeomResult<Sewn> {
+    sew_with(model, faces, 0.0, true, tol)
 }
 
 /// Sew faces whose edges meet across a gap of up to `gap`.
@@ -516,7 +543,7 @@ pub fn sew_within(
             "the gap to sew across, {gap}, is not finite and non-negative"
         );
     }
-    sew_with(model, faces, gap, tol)
+    sew_with(model, faces, gap, false, tol)
 }
 
 /// Sew faces of which some already share their edges and vertices with
@@ -575,11 +602,11 @@ pub fn sew_around_within(
     }
     check_faces(model, faces)?;
     model.begin_operation();
-    if let Some(sewn) = sew_faces(model, faces, settled, gap, tol)? {
+    if let Some(sewn) = sew_faces(model, faces, settled, gap, false, tol)? {
         return Ok(sewn);
     }
     let none = vec![false; faces.len()];
-    match sew_faces(model, faces, &none, gap, tol)? {
+    match sew_faces(model, faces, &none, gap, false, tol)? {
         Some(sewn) => Ok(sewn),
         None => ogeom_bail!(
             Construction,
@@ -600,7 +627,13 @@ fn check_faces(model: &Model, faces: &[Shape]) -> OgeomResult<()> {
     Ok(())
 }
 
-fn sew_with(model: &mut Model, faces: &[Shape], gap: f64, tol: Tolerances) -> OgeomResult<Sewn> {
+fn sew_with(
+    model: &mut Model,
+    faces: &[Shape],
+    gap: f64,
+    measured: bool,
+    tol: Tolerances,
+) -> OgeomResult<Sewn> {
     check_faces(model, faces)?;
     model.begin_operation();
     // Sewing widens and describes the edges and vertices it keeps where
@@ -609,7 +642,7 @@ fn sew_with(model: &mut Model, faces: &[Shape], gap: f64, tol: Tolerances) -> Og
     let given = faces;
     let faces = model.unshare_each(given)?.shapes;
     let none = vec![false; faces.len()];
-    let Some(mut sewn) = sew_faces(model, &faces, &none, gap, tol)? else {
+    let Some(mut sewn) = sew_faces(model, &faces, &none, gap, measured, tol)? else {
         ogeom_bail!(
             Construction,
             "sewing with no face settled moved a settled face"
@@ -635,6 +668,7 @@ fn sew_faces(
     all: &[Shape],
     settled: &[bool],
     gap: f64,
+    measured: bool,
     tol: Tolerances,
 ) -> OgeomResult<Option<Sewn>> {
     let reach = gap.max(tol.confusion());
@@ -907,6 +941,55 @@ fn sew_faces(
     for (dropped, kept) in &merged {
         substitution.entry(*dropped).or_insert(*kept);
     }
+    // A face placed as a whole, by its own location or its surface's, is
+    // rebuilt below on its stored surface if any of its edges changes: the
+    // face loses its placement and its edges keep theirs, so it stands, and
+    // faces, where nothing put it. A placement that moves nothing loses
+    // nothing. A face baked out of its placements may hold a closed curve
+    // whose trim no longer starts where its edge does, which nothing
+    // checks. A measured sewing refuses to hand back the first, and hands
+    // back the second's original, unbaked, where the sewing changes none of
+    // its edges and vertices, refusing it where it changes one.
+    let mut unbaked: FastSet<usize> = FastSet::default();
+    if measured {
+        let mut changed: FastSet<TShapeId> = substitution
+            .iter()
+            .flat_map(|(dropped, (kept, _))| [*dropped, *kept])
+            .collect();
+        changed.extend(vertices.iter().flat_map(|(gone, kept)| [*gone, *kept]));
+        for (index, (face, original)) in faces.iter().zip(&originals).enumerate() {
+            if face.node() != original.node() {
+                let holds = |kind| -> OgeomResult<bool> {
+                    Ok(explore_unique(model, face, kind)?
+                        .iter()
+                        .any(|s| changed.contains(&s.node())))
+                };
+                if holds(ShapeType::Edge)? || holds(ShapeType::Vertex)? {
+                    ogeom_bail!(
+                        Construction,
+                        "sewing would change a face baked out of its placement"
+                    );
+                }
+                unbaked.insert(index);
+                continue;
+            }
+            let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
+                ogeom_bail!(Construction, "expected a face");
+            };
+            let whole = !face.location().moves_nothing(model.datums())?
+                || !data.location.moves_nothing(model.datums())?;
+            if whole
+                && explore_unique(model, face, ShapeType::Edge)?
+                    .iter()
+                    .any(|e| substitution.contains_key(&e.node()))
+            {
+                ogeom_bail!(
+                    Construction,
+                    "sewing would rebuild a face placed as a whole without its placement"
+                );
+            }
+        }
+    }
     // An edge whose two ends were merged into one vertex, all of it within
     // the reach of that vertex, has shrunk to the point: no ring walks it.
     let mut collapsed: FastSet<TShapeId> = FastSet::default();
@@ -950,7 +1033,7 @@ fn sew_faces(
     let mut rebuilt = Vec::with_capacity(all.len());
     // Each rebuilt face's original, and whether it is that original's copy.
     let mut sources: Vec<(Shape, bool)> = Vec::with_capacity(all.len());
-    let mut sewing = faces.iter().zip(&originals);
+    let mut sewing = faces.iter().zip(&originals).enumerate();
     for (face, settled) in all.iter().zip(settled) {
         if *settled {
             // Its edges and vertices stay as they were: the face is its own
@@ -960,9 +1043,16 @@ fn sew_faces(
             sources.push((face.clone(), true));
             continue;
         }
-        let Some((face, original)) = sewing.next() else {
+        let Some((index, (face, original))) = sewing.next() else {
             ogeom_bail!(Construction, "a face to sew was lost");
         };
+        if unbaked.contains(&index) {
+            // Nothing of it changed: the face as given, its own copy.
+            model.set_derived(original, std::slice::from_ref(original), roles::SEWN_FACE)?;
+            rebuilt.push(original.clone());
+            sources.push((original.clone(), true));
+            continue;
+        }
         let Some((sewn, whole)) = rebuild_face(model, face, &substitution, &collapsed, tol)? else {
             history.delete(original);
             continue;
@@ -982,7 +1072,7 @@ fn sew_faces(
     for group in groups {
         let members: Vec<Shape> = group.iter().map(|&i| rebuilt[i].clone()).collect();
         let mut shell = make_shell(model, &members)?.shape;
-        if orient_group(model, &mut rebuilt, &group, tol)? {
+        if orient_group(model, &mut rebuilt, &group, measured, tol)? {
             let members: Vec<Shape> = group.iter().map(|&i| rebuilt[i].clone()).collect();
             shell = make_shell(model, &members)?.shape;
         }
@@ -1113,7 +1203,9 @@ pub fn agreeing_orientation(model: &Model, faces: &[Shape]) -> OgeomResult<Optio
 /// Turn the faces of one group (indices into `faces`) as
 /// [`agreeing_orientation`] says; whether any was turned. A closed group
 /// whose faces were turned is then made to face out of what it bounds:
-/// where its meshed volume comes out negative, every face is turned.
+/// where its meshed volume comes out negative, every face is turned. Where
+/// it cannot be meshed, `measured` refuses it, and otherwise it keeps the
+/// orientation most of its faces had.
 /// Where the faces admit no consistent orientation, every face is left
 /// as given, and [`Sewn::edges_walked_one_way`] names the edges that say
 /// so.
@@ -1121,6 +1213,7 @@ fn orient_group(
     model: &mut Model,
     faces: &mut [Shape],
     group: &[usize],
+    measured: bool,
     tol: Tolerances,
 ) -> OgeomResult<bool> {
     let uses = walks(model, group.iter().map(|&i| &faces[i]))?;
@@ -1148,13 +1241,19 @@ fn orient_group(
         .collect();
     if closed {
         let candidate = model.add_shell(&turned)?;
-        if let Ok(mesh) =
-            ogeom_mesh::triangulate(model, &candidate, ogeom_mesh::Deflection::default(), tol)
-            && mesh.volume() < 0.0
-        {
-            for face in &mut turned {
-                *face = face.reversed();
+        match ogeom_mesh::triangulate(model, &candidate, ogeom_mesh::Deflection::default(), tol) {
+            Ok(mesh) => {
+                if mesh.volume() < 0.0 {
+                    for face in &mut turned {
+                        *face = face.reversed();
+                    }
+                }
             }
+            Err(e) if measured => ogeom_bail!(
+                Construction,
+                "sewing cannot tell which way a turned closed shell faces: {e}"
+            ),
+            Err(_) => {}
         }
     }
     let mut changed = false;
@@ -1180,14 +1279,18 @@ fn unshared(model: &mut Model, faces: &[Shape], tol: Tolerances) -> OgeomResult<
         let mut nodes = Vec::new();
         let mut moved = false;
         for edge in ogeom_topo::explore(model, face, ogeom_topo::Filter::OfType(ShapeType::Edge))? {
+            // An edge is placed twice, placements are mixed and a face is
+            // moved by where edges stand: a placement that moves nothing
+            // is none.
+            let at = standing(model, edge.location())?;
             let list = placements.entry(edge.node()).or_default();
-            if !list.contains(edge.location()) {
-                list.push(edge.location().clone());
+            if !list.contains(&at) {
+                list.push(at.clone());
             }
-            if !seen.contains(edge.location()) {
-                seen.push(edge.location().clone());
+            moved |= !at.is_identity();
+            if !seen.contains(&at) {
+                seen.push(at);
             }
-            moved |= !edge.location().is_identity();
             nodes.push(edge.node());
         }
         held.push(nodes);
@@ -2730,7 +2833,7 @@ fn walks<'a>(
                 continue;
             }
             let walk = uses
-                .entry((edge.node(), edge.location().clone()))
+                .entry((edge.node(), standing(model, edge.location())?))
                 .or_default();
             walk.0 += 1;
             if edge.orientation() == Orientation::Forward {
@@ -2747,7 +2850,18 @@ fn walked_each_way(uses: &FastMap<(TShapeId, ogeom_topo::Location), (usize, usiz
         .all(|(count, forward)| *count != 2 || *forward == 1)
 }
 
-/// Group faces by whether they share an edge, transitively.
+/// Where an edge occurrence stands, as sewing tells two edges of one node
+/// apart: its placement, where a placement that moves nothing is none.
+fn standing(model: &Model, location: &Location) -> OgeomResult<Location> {
+    Ok(if location.moves_nothing(model.datums())? {
+        Location::identity()
+    } else {
+        location.clone()
+    })
+}
+
+/// Group faces by whether they share an edge where it stands,
+/// transitively.
 fn connected_groups(model: &Model, faces: &[Shape]) -> OgeomResult<Vec<Vec<usize>>> {
     let mut group_of: Vec<usize> = (0..faces.len()).collect();
     let mut edges_of = Vec::with_capacity(faces.len());
@@ -2755,17 +2869,17 @@ fn connected_groups(model: &Model, faces: &[Shape]) -> OgeomResult<Vec<Vec<usize
         edges_of.push(
             explore_unique(model, face, ShapeType::Edge)?
                 .into_iter()
-                .map(|e| e.node())
-                .collect::<Vec<_>>(),
+                .map(|e| Ok((e.node(), standing(model, e.location())?)))
+                .collect::<OgeomResult<Vec<_>>>()?,
         );
     }
 
     // Union-find: each face joins the first face seen with each of its
     // edges, which joins it to every face sharing that edge transitively.
-    let mut first_user: FastMap<TShapeId, usize> = FastMap::default();
+    let mut first_user: FastMap<(TShapeId, Location), usize> = FastMap::default();
     for (i, edges) in edges_of.iter().enumerate() {
         for edge in edges {
-            let j = *first_user.entry(*edge).or_insert(i);
+            let j = *first_user.entry(edge.clone()).or_insert(i);
             let (a, b) = (find(&mut group_of, j), find(&mut group_of, i));
             if a != b {
                 group_of[b] = a;
@@ -2794,22 +2908,21 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// Edges still used by exactly one face.
+/// Edges still used by exactly one face where they stand.
 fn free_edges(model: &Model, faces: &[Shape]) -> OgeomResult<Vec<Shape>> {
-    let mut uses: FastMap<TShapeId, (usize, Shape)> = FastMap::default();
+    let mut uses: FastMap<(TShapeId, Location), (usize, Shape)> = FastMap::default();
     for face in faces {
-        for wire in model.children_of(face)? {
-            for edge in model.children_of(&wire)? {
-                if model
-                    .node(&edge)
-                    .and_then(|n| n.data().as_edge())
-                    .is_some_and(|d| d.degenerate)
-                {
-                    continue;
-                }
-                let entry = uses.entry(edge.node()).or_insert((0, edge.clone()));
-                entry.0 += 1;
+        for edge in explore(model, face, Filter::OfType(ShapeType::Edge))? {
+            if model
+                .node(&edge)
+                .and_then(|n| n.data().as_edge())
+                .is_some_and(|d| d.degenerate)
+            {
+                continue;
             }
+            let at = standing(model, edge.location())?;
+            let entry = uses.entry((edge.node(), at)).or_insert((0, edge.clone()));
+            entry.0 += 1;
         }
     }
     let mut out: Vec<Shape> = uses
@@ -2878,6 +2991,108 @@ mod tests {
         crate::make_face_on(model, surface, std::slice::from_ref(&wire), T)
             .unwrap()
             .shape
+    }
+
+    /// A mirrored box beside two loose squares that join: the placements
+    /// are mixed, so the box's faces are baked to be told apart, but
+    /// nothing of them joins, and a measured sewing hands each back as
+    /// given, not baked. A placed square that would join an unplaced one is
+    /// refused by name.
+    #[test]
+    fn a_measured_sewing_hands_back_a_baked_face_it_did_not_change() {
+        let at = |x: f64, y: f64| Point::new(x, y, 0.0);
+        let mut model = Model::new();
+        let solid = make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T)
+            .unwrap()
+            .shape;
+        let mirror = ogeom_math::Transform::plane_mirror(
+            Point::new(-5.0, 0.0, 0.0),
+            ogeom_math::Direction::X,
+        );
+        let placement = Location::of(model.add_datum(mirror));
+        let placed: Vec<Shape> = explore_unique(&model, &solid, ShapeType::Face)
+            .unwrap()
+            .iter()
+            .map(|f| f.moved(&placement))
+            .collect();
+        let mut faces = placed.clone();
+        faces.push(loose_polygon(
+            &mut model,
+            [at(20.0, 0.0), at(21.0, 0.0), at(21.0, 1.0), at(20.0, 1.0)],
+        ));
+        faces.push(loose_polygon(
+            &mut model,
+            [at(21.0, 0.0), at(22.0, 0.0), at(22.0, 1.0), at(21.0, 1.0)],
+        ));
+        let sewn = sew_measured(&mut model, &faces, T).unwrap();
+        assert_eq!(sewn.joined, 1);
+        let held: Vec<Shape> = sewn
+            .shells
+            .iter()
+            .flat_map(|s| explore_unique(&model, s, ShapeType::Face).unwrap())
+            .collect();
+        for face in &placed {
+            assert!(held.contains(face), "a placed face came back changed");
+        }
+
+        let mut model = Model::new();
+        let first = loose_polygon(
+            &mut model,
+            [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)],
+        );
+        let second = loose_polygon(
+            &mut model,
+            [at(11.0, 0.0), at(12.0, 0.0), at(12.0, 1.0), at(11.0, 1.0)],
+        );
+        let shift = ogeom_math::Transform::translation(Vector::new(-10.0, 0.0, 0.0));
+        let second = second.moved(&Location::of(model.add_datum(shift)));
+        let refused = sew_measured(&mut model, &[first, second], T).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("would change a face baked out of its placement"),
+            "{refused}"
+        );
+    }
+
+    /// A box with one face placed by a datum holding the identity and
+    /// another swapped for a loose copy: the edges the placed face shares
+    /// stand where they stood, so nothing is baked and the copy joins as it
+    /// does beside the unplaced box.
+    #[test]
+    fn a_placement_that_moves_nothing_does_not_place_an_edge_twice() {
+        for placed in [false, true] {
+            let mut model = Model::new();
+            let solid = make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T)
+                .unwrap()
+                .shape;
+            let mut faces = explore_unique(&model, &solid, ShapeType::Face).unwrap();
+            let on_top = |model: &Model, f: &Shape| {
+                explore_unique(model, f, ShapeType::Vertex)
+                    .unwrap()
+                    .iter()
+                    .all(|v| model.node(v).unwrap().data().as_vertex().unwrap().point.z > 3.9)
+            };
+            let top = faces.iter().position(|f| on_top(&model, f)).unwrap();
+            faces[top] = loose_polygon(
+                &mut model,
+                [
+                    Point::new(0.0, 0.0, 4.0),
+                    Point::new(2.0, 0.0, 4.0),
+                    Point::new(2.0, 3.0, 4.0),
+                    Point::new(0.0, 3.0, 4.0),
+                ],
+            );
+            if placed {
+                let still = Location::of(model.add_datum(ogeom_math::Transform::IDENTITY));
+                let other = usize::from(top == 0);
+                faces[other] = faces[other].moved(&still);
+            }
+            let sewn = sew_measured(&mut model, &faces, T).unwrap();
+            assert_eq!(sewn.shells.len(), 1, "{placed}");
+            assert_eq!(sewn.joined, 4, "{placed}");
+            assert!(sewn.free_edges.is_empty(), "{placed}");
+        }
     }
 
     /// Two unit squares side by side, the second a twentieth of a
