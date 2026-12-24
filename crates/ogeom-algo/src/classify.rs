@@ -3923,18 +3923,21 @@ mod tests {
     }
 
     /// A trim that is its chart box's sides answers every point as its rings
-    /// do, and in space at the same chart place: on a turned ball (one ring,
-    /// the chart window), a drum's side and a sphere's, against the same trim
+    /// do, and in space at the same chart place: on a turned spheroid (a
+    /// surface of revolution, one ring, the chart window), a drum's side and
+    /// a sphere's, against the same trim
     /// with the box left out, over a grid across three periods each way, a
     /// band of chart points hugging each side at the band's edge, and reaches
     /// from nothing to a tenth.
     #[test]
     fn a_trim_that_is_its_chart_box_answers_as_its_rings_do() {
-        use ogeom_geom::{CircleCurve, Curve};
-        use ogeom_math::{Axis, Circle, Direction};
+        use ogeom_geom::{Curve, EllipseCurve};
+        use ogeom_math::{Axis, Direction, Ellipse};
         let mut model = Model::new();
+        // A half ellipse from pole to pole, 4 out and 3 up: no canonical
+        // surface's profile, so its turn stays a surface of revolution.
         let frame = Frame::new(Point::ORIGIN, -Direction::Y, Direction::X, T).unwrap();
-        let arc = Curve::Circle(CircleCurve::new(Circle::new(frame, 4.0, T).unwrap()));
+        let arc = Curve::Ellipse(EllipseCurve::new(Ellipse::new(frame, 4.0, 3.0, T).unwrap()));
         let half = core::f64::consts::FRAC_PI_2;
         let edge = crate::make_edge(&mut model, arc, (-half, half), T)
             .unwrap()
@@ -3946,6 +3949,19 @@ mod tests {
         let ball = crate::make_revolution(&mut model, &edge, axis, core::f64::consts::TAU, T)
             .unwrap()
             .shape;
+        assert!(
+            ogeom_topo::explore_unique(&model, &ball, ShapeType::Face)
+                .unwrap()
+                .iter()
+                .all(|f| matches!(
+                    model.node(f).map(|n| n.data()),
+                    Some(NodeData::Face(d)) if matches!(
+                        model.geometry().surface(d.surface),
+                        Some(ogeom_geom::SurfaceGeometry::Revolution(_))
+                    )
+                )),
+            "the spheroid is a surface of revolution"
+        );
         let drum = crate::make_cylinder(&mut model, Frame::WORLD, 3.0, 5.0, T)
             .unwrap()
             .shape;

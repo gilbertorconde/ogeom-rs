@@ -17,8 +17,10 @@
 //! on to the next wall's plane and is cut there; a convex one: the ball
 //! pivots on the walls' edge and the spandrel is turned about it), at a
 //! square corner through a corner face tighter than the radius all along
-//! (a circular or elliptic cylinder square to the floor), or across such a
-//! face closing two facing walls, tangent to both; open ends are
+//! (a circular cylinder square to the floor meeting the walls at kinks, or
+//! an elliptic one; a circular one tangent to both walls is refused before
+//! this, at the request), or across such a face closing two facing walls,
+//! tangent to both; open ends are
 //! flush on end faces square to their edge. Facing walls may stand closer
 //! than the radius, each band then crossing the wall it faces. Pieces are
 //! kept only where nothing else of the solid stands in their room, a

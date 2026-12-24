@@ -72,7 +72,7 @@ pub use build::{
     ring_column_cut, ring_start_point, rings_are_parallels, shortest_kept_piece, split_ring_at,
     split_ring_on_column, surface_iso_u_curve, trimmed_or_fitted_where_bare,
 };
-pub use certify::{HalfSpaces, Uncertified, certify_face_within};
+pub use certify::{HalfSpaces, Uncertified, certify_curve_within, certify_face_within};
 pub use chart_cross::{ChartCrossing, chart_crossings};
 #[cfg(feature = "test-hooks")]
 pub use check::{CrossingWork, crossing_work_counted};
@@ -87,7 +87,8 @@ pub use classify::{
 };
 pub use convert::{
     CurveRestatement, SurfaceRestatement, baked_shape, baked_where_placed,
-    general_transformed_shape, normals_oppose, restate_geometry, to_nurbs, to_nurbs_within,
+    general_transformed_shape, holds_placements, normals_oppose, restate_geometry, to_nurbs,
+    to_nurbs_within,
 };
 pub use extend::{Extension, extend_face};
 pub use fill_n::{FillBoundary, FillSide, Filled, make_filling_n};

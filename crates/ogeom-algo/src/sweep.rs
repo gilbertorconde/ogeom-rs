@@ -1383,7 +1383,20 @@ fn revolution_over_edge(
         return flat_revolution(model, rails, edge, &geometry, (lo, hi), turn, tol);
     }
 
-    let canonical = canonical_revolution(&geometry, (lo, hi), turn, tol)?;
+    // Which ends of the range stand on the axis, read off the vertices as
+    // their rails read them ([`revolved_rail`]): a degenerate rail there.
+    let reversed = edge.orientation() == Orientation::Reversed;
+    let poles = match crate::build::edge_vertices(model, edge)? {
+        Some((start, end)) => {
+            let (start, end) = (
+                on_axis(model, &start, turn, tol)?,
+                on_axis(model, &end, turn, tol)?,
+            );
+            if reversed { (end, start) } else { (start, end) }
+        }
+        None => (false, false),
+    };
+    let canonical = canonical_revolution(&geometry, (lo, hi), poles, turn, tol)?;
 
     // Where the profile runs *against* the chart's own `v`, the canonical
     // surface's normal is the revolution's reversed. A rectangular profile has
@@ -1400,7 +1413,6 @@ fn revolution_over_edge(
         ),
     };
 
-    let reversed = edge.orientation() == Orientation::Reversed;
     let (v_start, v_end) = if reversed { (hi, lo) } else { (lo, hi) };
     let (near, far) = (0.0, turn.angle);
     // Whether the walk runs down the chart's `v`: the ring is then walked
@@ -1543,6 +1555,7 @@ fn revolution_over_edge(
 fn canonical_revolution(
     geometry: &ogeom_geom::Curve,
     (lo, hi): (f64, f64),
+    poles: (bool, bool),
     turn: &Turn,
     tol: Tolerances,
 ) -> OgeomResult<Option<(ogeom_geom::SurfaceGeometry, (f64, f64))>> {
@@ -1609,6 +1622,14 @@ fn canonical_revolution(
             let (centre, normal) = (circle.frame().origin(), circle.frame().z().vector());
             let offset = radius_of(centre);
             let (major, minor) = (offset.magnitude(), circle.radius());
+            // In a meridian plane to within the angle and, at the circle's
+            // reach, the distance: tilted past either, its points leave the
+            // meridian the profile edge's chart line stands on.
+            let tilt = normal.dot(along).abs();
+            if tilt <= tol.angular() && tilt * minor <= tol.confusion() && major <= tol.confusion()
+            {
+                return sphere_revolution(geometry, minor, centre, (lo, hi), poles, turn, tol);
+            }
             // The circle's plane must contain the axis (its normal square to
             // the axis and to the offset), or the sweep is no torus. A tube
             // that reaches its own axis is a spindle, which this vocabulary
@@ -1645,6 +1666,77 @@ fn canonical_revolution(
         }
         _ => Ok(None),
     }
+}
+
+/// The sphere a circle in a meridian plane, centred on the axis, sweeps,
+/// with the profile's range read in its latitude: `v = atan2(z, radial)`
+/// about the centre, which the circle's angle moves by a turn and possibly
+/// a sign, as round a torus's tube. The sphere's frame takes the profile's
+/// own meridian for its `x`, so its longitude is the angle turned. An end
+/// on the axis (`poles`, read as its rail reads it) takes its pole's
+/// latitude exactly. `None` where the profile leaves that half of its
+/// meridian plane (its latitudes past a pole), where it turns too little
+/// round the centre to read its sense, or where an end off the axis stands
+/// within the angular tolerance of a pole: no one longitude then charts it,
+/// or the chart cannot tell that end from the pole.
+fn sphere_revolution(
+    geometry: &ogeom_geom::Curve,
+    radius: f64,
+    centre: Point,
+    (lo, hi): (f64, f64),
+    poles: (bool, bool),
+    turn: &Turn,
+    tol: Tolerances,
+) -> OgeomResult<Option<(ogeom_geom::SurfaceGeometry, (f64, f64))>> {
+    use core::f64::consts::FRAC_PI_2;
+    let axis = turn.axis;
+    let along = axis.direction.vector();
+    let centre = axis.project(centre);
+    let middle = geometry.point_at(0.5 * (lo + hi), tol)?;
+    let Ok(radial) = Direction::new(middle - axis.project(middle), tol) else {
+        return Ok(None);
+    };
+    let (at, tangent) = (geometry.point_at(lo, tol)?, geometry.d1_at(lo, tol)?);
+    let spoke = at - centre;
+    let (a, b) = (spoke.dot(radial.vector()), spoke.dot(along));
+    let (da, db) = (tangent.dot(radial.vector()), tangent.dot(along));
+    // The spoke and the tangent are each the radius long: their cross
+    // product is the sine of the angle between them, times the radius
+    // squared.
+    let sense = a.mul_add(db, -(b * da));
+    if (sense / (radius * radius)).abs() <= tol.angular() {
+        return Ok(None);
+    }
+    let v_lo = b.atan2(a);
+    let v_hi = (hi - lo).copysign(sense) + v_lo;
+    // The latitudes are exact up to rounding: past a pole by more than the
+    // angular tolerance the profile has crossed the axis.
+    if v_lo.min(v_hi) < -FRAC_PI_2 - tol.angular() || v_lo.max(v_hi) > FRAC_PI_2 + tol.angular() {
+        return Ok(None);
+    }
+    // An end on the axis sweeps a degenerate rail, which the chart holds
+    // at the pole's latitude exactly; the sum above can round an ulp short
+    // of it, which leaves the pole a hair outside the face. An end off the
+    // axis sweeps a circle, which a latitude within the angular tolerance
+    // of the pole's does not chart apart from it.
+    let at_pole = |v: f64, on_axis: bool| {
+        if on_axis {
+            Some(FRAC_PI_2.copysign(v))
+        } else if FRAC_PI_2 - v.abs() <= tol.angular() {
+            None
+        } else {
+            Some(v)
+        }
+    };
+    let (Some(v_lo), Some(v_hi)) = (at_pole(v_lo, poles.0), at_pole(v_hi, poles.1)) else {
+        return Ok(None);
+    };
+    let frame = Frame::new(centre, axis.direction, radial, tol)?;
+    let sphere = ogeom_math::Sphere::new(frame, radius, tol)?;
+    Ok(Some((
+        ogeom_geom::SphereSurface::new(sphere).into(),
+        (v_lo, v_hi),
+    )))
 }
 
 /// The planar face a radial profile line sweeps: a disc, an annulus or a
@@ -1818,13 +1910,7 @@ fn revolved_rail(
         return Ok(existing.clone());
     }
 
-    let Some(node) = model.node(&base) else {
-        ogeom_bail!(Dangling, "vertex is not in this model");
-    };
-    let Some(data) = node.data().as_vertex() else {
-        ogeom_bail!(Construction, "vertex node holds no point");
-    };
-    let from = base.transform(model.datums())?.apply(data.point);
+    let from = vertex_point(model, &base)?;
 
     // A full turn brings the endpoint back to itself, so the rail is one closed
     // edge named twice by the same vertex, which is what keeps "walk to the
@@ -1865,6 +1951,24 @@ fn revolved_rail(
     model.set_derived(&built, std::slice::from_ref(&base), roles::SWEEP_RAIL)?;
     rails.insert(SameKey(base.clone()), built.clone());
     Ok(built)
+}
+
+/// Where `vertex` stands, its placement applied.
+fn vertex_point(model: &Model, vertex: &Shape) -> OgeomResult<Point> {
+    let Some(node) = model.node(vertex) else {
+        ogeom_bail!(Dangling, "vertex is not in this model");
+    };
+    let Some(data) = node.data().as_vertex() else {
+        ogeom_bail!(Construction, "vertex node holds no point");
+    };
+    Ok(vertex.transform(model.datums())?.apply(data.point))
+}
+
+/// Whether `vertex` stands on the turn's axis, so its rail is degenerate
+/// ([`revolved_rail`]).
+fn on_axis(model: &Model, vertex: &Shape, turn: &Turn, tol: Tolerances) -> OgeomResult<bool> {
+    let at = vertex_point(model, vertex)?;
+    Ok((at - turn.axis.project(at)).magnitude() <= tol.confusion())
 }
 
 /// How many places along an edge are checked against the axis.
@@ -3526,6 +3630,186 @@ mod tests {
             "{} against {exact}",
             mesh.volume()
         );
+    }
+
+    #[test]
+    fn a_half_disc_on_the_axis_revolved_a_full_turn_is_a_sphere() {
+        // A circle centred on the axis is a torus whose spine has shrunk to
+        // a point: the sphere `make_sphere` builds. Its arc's latitude runs
+        // from pole to pole, and the diameter lying on the axis sweeps
+        // nothing.
+        let radius = 3.0_f64;
+        let mut model = Model::new();
+        let frame = Frame::new(
+            Point::ORIGIN,
+            -ogeom_math::Direction::Y,
+            ogeom_math::Direction::X,
+            T,
+        )
+        .unwrap();
+        let circle = ogeom_math::Circle::new(frame, radius, T).unwrap();
+        let [south, north] = [-radius, radius]
+            .map(|z| model.add_vertex(ogeom_topo::VertexData::new(Point::new(0.0, 0.0, z))));
+        let half = core::f64::consts::FRAC_PI_2;
+        let arc = crate::build::make_edge_between(
+            &mut model,
+            ogeom_geom::CircleCurve::new(circle).into(),
+            (-half, half),
+            &south,
+            &north,
+            T,
+        )
+        .unwrap()
+        .shape;
+        let diameter = crate::build::make_edge_between(
+            &mut model,
+            ogeom_geom::LineCurve::segment(
+                Point::new(0.0, 0.0, radius),
+                Point::new(0.0, 0.0, -radius),
+                T,
+            )
+            .unwrap()
+            .into(),
+            (0.0, 2.0 * radius),
+            &north,
+            &south,
+            T,
+        )
+        .unwrap()
+        .shape;
+        let surface = model
+            .geometry_mut()
+            .add_surface(ogeom_geom::PlaneSurface::new(ogeom_math::Plane::new(frame)).into());
+        crate::attach_pcurve(
+            &mut model,
+            &arc,
+            ogeom_geom::Circle2d::new(
+                ogeom_math::Circle2::new(
+                    ogeom_math::Frame2::new(Point2::ORIGIN, ogeom_math::Direction2::X),
+                    radius,
+                    T,
+                )
+                .unwrap(),
+            )
+            .into(),
+            surface,
+            ogeom_topo::Location::identity(),
+            (-half, half),
+        )
+        .unwrap();
+        crate::attach_pcurve(
+            &mut model,
+            &diameter,
+            Line2d::segment(Point2::new(0.0, radius), Point2::new(0.0, -radius), T)
+                .unwrap()
+                .into(),
+            surface,
+            ogeom_topo::Location::identity(),
+            (0.0, 2.0 * radius),
+        )
+        .unwrap();
+        let wire = crate::make_wire(&mut model, &[arc, diameter], T)
+            .unwrap()
+            .shape;
+        let profile = crate::make_face_on(&mut model, surface, std::slice::from_ref(&wire), T)
+            .unwrap()
+            .shape;
+
+        let built = make_revolution(&mut model, &profile, Axis::Z, TAU, T).unwrap();
+        assert_eq!(
+            surface_kinds(&model, &built.shape),
+            vec![SurfaceKind::Sphere]
+        );
+        let faces = explore_unique(&model, &built.shape, ShapeType::Face).unwrap();
+        let data = model.node(&faces[0]).unwrap().data().as_face().unwrap();
+        let Some(ogeom_geom::SurfaceGeometry::Sphere(sphere)) =
+            model.geometry().surface(data.surface)
+        else {
+            panic!("the face is not on a sphere");
+        };
+        assert!(sphere.sphere().centre().distance(Point::ORIGIN) <= T.confusion());
+        assert!((sphere.sphere().radius() - radius).abs() <= T.confusion());
+        assert!(
+            crate::check(&model, &built.shape, T).unwrap().is_valid(),
+            "{}",
+            crate::check(&model, &built.shape, T).unwrap()
+        );
+        // The ball's volume, 4 pi r^3 / 3, to the frustum test's bound for
+        // the same mesh deflection.
+        let exact = 4.0 / 3.0 * std::f64::consts::PI * radius.powi(3);
+        let measured = volume_properties(&model, &built.shape, deflection(0.005), T)
+            .unwrap()
+            .mass;
+        assert!(
+            (measured - exact).abs() < exact * 1e-3,
+            "ball volume {measured} against {exact}"
+        );
+    }
+
+    /// The face a full turn about `z` sweeps from the arc over `range` of
+    /// the circle of `radius` about the origin, in the meridian plane `xz`
+    /// tilted about `x` by `tilt`, under `tol`; and whether it lies on a
+    /// sphere.
+    fn turned_arc(
+        radius: f64,
+        tilt: f64,
+        range: (f64, f64),
+        tol: Tolerances,
+    ) -> (Model, Shape, bool) {
+        let mut model = Model::new();
+        let normal =
+            ogeom_math::Direction::new(ogeom_math::Vector::new(0.0, -tilt.cos(), tilt.sin()), tol)
+                .unwrap();
+        let frame = Frame::new(Point::ORIGIN, normal, ogeom_math::Direction::X, tol).unwrap();
+        let circle = ogeom_math::Circle::new(frame, radius, tol).unwrap();
+        let curve: ogeom_geom::Curve = ogeom_geom::CircleCurve::new(circle).into();
+        let [from, to] = [range.0, range.1].map(|t| {
+            let at = curve.point_at(t, tol).unwrap();
+            model.add_vertex(ogeom_topo::VertexData::new(at))
+        });
+        let arc = crate::build::make_edge_between(&mut model, curve, range, &from, &to, tol)
+            .unwrap()
+            .shape;
+        let built = make_revolution(&mut model, &arc, Axis::Z, TAU, tol).unwrap();
+        let on_sphere = surface_kinds(&model, &built.shape).contains(&SurfaceKind::Sphere);
+        (model, built.shape, on_sphere)
+    }
+
+    /// A sphere's chart holds a pole only for an end on the axis, and the
+    /// profile's own meridian only for a circle in it: an end standing off
+    /// the axis by more than the confusion distance at a latitude within
+    /// the angular tolerance of a pole, or a plane tilted within the
+    /// angular tolerance but past the confusion distance at the circle's
+    /// reach, is no sphere's face. Each turned face is valid where it is
+    /// built on a sphere; at a radius of a thousand kilometres in
+    /// millimetres and of a kilometre in metres, the end half an angular
+    /// tolerance short of the pole stands 5e-7 off the axis, five times the
+    /// confusion distance, as the tilted circle's points stand off its
+    /// meridian.
+    #[test]
+    fn a_turned_arc_near_a_pole_or_off_its_meridian_is_a_sphere_only_where_valid() {
+        use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+        let half = 0.5 * T.angular();
+        for (radius, tol) in [(1e6, T), (1000.0, Tolerances::metres())] {
+            let cases = [
+                ("short of the pole", 0.0, (-FRAC_PI_4, FRAC_PI_2 - half)),
+                ("tilted", half, (-FRAC_PI_4, FRAC_PI_4)),
+                ("to the pole", 0.0, (-FRAC_PI_4, FRAC_PI_2)),
+            ];
+            for (what, tilt, range) in cases {
+                let (model, face, on_sphere) = turned_arc(radius, tilt, range, tol);
+                let diagnosis = crate::check(&model, &face, tol).unwrap();
+                assert!(
+                    !on_sphere || diagnosis.is_valid(),
+                    "radius {radius}, {what}: {diagnosis}"
+                );
+                if what == "to the pole" {
+                    assert!(on_sphere, "radius {radius}, {what}: not a sphere");
+                } else {
+                    assert!(!on_sphere, "radius {radius}, {what}: a sphere");
+                }
+            }
+        }
     }
 
     #[test]

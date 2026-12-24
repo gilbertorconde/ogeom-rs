@@ -354,9 +354,7 @@ fn strip_of(
         return Ok(None);
     }
     match &e.curve {
-        Curve::Line(_) => {
-            Ok(straight(curved, edge, e, [f0, f1], radius, tol)?.map(|(s, c)| (s, c, Vec::new())))
-        }
+        Curve::Line(_) => straight(model, curved, edge, e, [f0, f1], radius, tol),
         Curve::Circle(circle) => Ok(rim(model, curved, edge, circle, [f0, f1], radius, tol)?
             .map(|(s, c, u)| (s, Some(c), u))),
         _ => Ok(None),
@@ -406,15 +404,21 @@ fn wall_way(
 /// farther from the spine than the edge stands, which holds the whole fill
 /// (from the ball's centre the fill's boundary is farthest at the edge:
 /// along the plane, and along the cylinder, whose nearest point is the
-/// foot).
+/// foot); between two planes also behind either plane, or past the chord
+/// between the contacts. Those last hold a hole's bore or a notch's sides
+/// hanging from either plane's own loops, whose mouth the band may cover:
+/// such a face is read alone, and an edge of it on the plane is under the
+/// round where the face is not proved past the edge's ends, outside the
+/// spine's cylinder or past the contact on that plane.
 fn straight(
+    model: &Model,
     curved: &Curved,
     edge: Id,
     e: &CurvedEdge,
     faces: [usize; 2],
     radius: f64,
     tol: Tolerances,
-) -> OgeomResult<Option<(Strip, Option<ogeom_algo::HalfSpaces>)>> {
+) -> OgeomResult<Option<Seated>> {
     // Read on the edge's own line: a vertex a boolean left within its
     // tolerance off the line (an earlier band's end meeting the edge) tilts
     // the edge read through its vertices.
@@ -457,7 +461,10 @@ fn straight(
         .iter()
         .any(|fi| matches!(curved.faces[*fi].surface, SurfaceGeometry::Cone(_)))
     {
-        return fitted_straight(curved, edge, e, faces, [n0, n1], side, radius, tol);
+        return Ok(
+            fitted_straight(curved, edge, e, faces, [n0, n1], side, radius, tol)?
+                .map(|(s, c)| (s, c, Vec::new())),
+        );
     }
     // Each face as the ball's centre sees it: a plane's offset, or a
     // cylinder's axis and the radius its centre stands at.
@@ -605,6 +612,7 @@ fn straight(
     // spine's cylinder through the edge; at a convex edge also on the
     // edge's side of the spine and inside both faces' tangent planes there
     // (the spandrel lies in that wedge).
+    let mut under = Vec::new();
     let clear = {
         let at = centre + (a - mid);
         let mut outside = vec![
@@ -618,6 +626,27 @@ fn straight(
                 inside: false,
             },
         ];
+        if !convex && matches!(offsets[..], [Offset::Plane(_), Offset::Plane(_)]) {
+            under = hung_under(model, curved, edge, e, faces, (&outside, into, feet), tol)?;
+            // Between two planes the fill is the triangle the edge and its
+            // contacts span less the ball's segment: the arc between the
+            // contacts bows toward the edge, off the chord. So behind
+            // either face's plane, or past the chord (square to the line
+            // from the edge to the ball's centre, the planes' bisector) is
+            // clear too.
+            let w = centre - mid;
+            let w = w / w.magnitude();
+            outside.push(ogeom_algo::HalfSpaces::Below {
+                normal: -w,
+                at: feet[0],
+            });
+            for n in [n0, n1] {
+                outside.push(ogeom_algo::HalfSpaces::Below {
+                    normal: n / n.magnitude(),
+                    at: mid,
+                });
+            }
+        }
         if convex {
             let w = mid - centre;
             let w = w / w.magnitude();
@@ -645,7 +674,71 @@ fn straight(
             },
         },
         clear,
+        under,
     )))
+}
+
+/// The edges of a concave straight strip's two planar faces, other than
+/// the strip's and those meeting its ends, whose other face is not proved
+/// within `outside` (past the edge's ends, or outside the spine's cylinder
+/// through the edge) or past the contact on that plane (`feet`, with
+/// `into` each face from the edge), its boundary included: the mouth of a
+/// hole or a notch the band may cover, which the face's rebuilt loops
+/// would keep where the band fills.
+///
+/// # Errors
+///
+/// As certifying the faces.
+fn hung_under(
+    model: &Model,
+    curved: &Curved,
+    edge: Id,
+    e: &CurvedEdge,
+    faces: [usize; 2],
+    (outside, into, feet): (&[ogeom_algo::HalfSpaces], [Vector; 2], [Point; 2]),
+    tol: Tolerances,
+) -> OgeomResult<Vec<Id>> {
+    let fit = crate::marched::band_fit_target(tol);
+    let mut under = Vec::new();
+    for k in 0..2 {
+        let mut region = outside.to_vec();
+        region.push(ogeom_algo::HalfSpaces::Below {
+            normal: -(into[k] / into[k].magnitude()),
+            at: feet[k],
+        });
+        // Grown by the proof's fit, so the fit lets no face in: a face
+        // reaching past the contact or the spine's cylinder by less than
+        // the fit is under the round too.
+        let region = ogeom_algo::HalfSpaces::Any(region).shrunk(fit);
+        for (x, _) in curved.faces[faces[k]].loops.iter().flatten() {
+            let c = &curved.edges[x];
+            if *x == edge
+                || [c.ends.0, c.ends.1]
+                    .iter()
+                    .any(|v| *v == e.ends.0 || *v == e.ends.1)
+            {
+                continue;
+            }
+            for g in faces_of(curved, *x) {
+                if faces.contains(&g) {
+                    continue;
+                }
+                if ogeom_algo::certify_face_within(
+                    model,
+                    &curved.faces[g].shape,
+                    &region,
+                    fit,
+                    tol,
+                )?
+                .is_err()
+                {
+                    under.push(*x);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(under)
 }
 
 /// How far off a straight edge's line another edge must leave it, as a
@@ -1625,5 +1718,101 @@ mod tests {
         let foreign = explore_unique(&m, &block, ShapeType::Edge).unwrap()[0].clone();
         let r = round(&mut m, &drum, &[(foreign, 1.0)], T);
         assert!(matches!(r, Err(OgeomError::Dangling(_))), "{r:?}");
+    }
+
+    /// The concave edge between a pocket's floor and wall at radius 5, a
+    /// hole of radius 1 through the floor two in from the edge, inside the
+    /// band the round fills on the floor (between the edge and the contact
+    /// five in): the floor's loops rebuilt about the band would keep the
+    /// hole's loop outside the floor's shrunk outer loop. Built here only
+    /// as a valid solid whose mesh closes, every planar face's wires within
+    /// its outer wire's box, of the block less the pocket and the hole
+    /// under the band, plus the fill's prism `R^2 (1 - pi/4)` over the
+    /// edge's length 20; else handed back.
+    #[test]
+    fn a_concave_band_over_a_hole_in_its_floor_is_not_rebuilt_about_the_hole() {
+        use core::f64::consts::{FRAC_PI_4, PI};
+        use ogeom_geom::Curve3d as _;
+        let mut m = Model::new();
+        let block = ogeom_algo::make_box(&mut m, Frame::WORLD, (60.0, 40.0, 20.0), T)
+            .unwrap()
+            .shape;
+        let at = Frame::new(Point::new(15.0, 10.0, 12.0), Direction::Z, Direction::X, T).unwrap();
+        let cavity = ogeom_algo::make_box(&mut m, at, (30.0, 20.0, 10.0), T)
+            .unwrap()
+            .shape;
+        let pocket = ogeom_bool::cut(&mut m, &block, &cavity, T).unwrap().shape;
+        let at = Frame::new(Point::new(17.0, 20.0, -1.0), Direction::Z, Direction::X, T).unwrap();
+        let bore = ogeom_algo::make_cylinder(&mut m, at, 1.0, 13.5, T)
+            .unwrap()
+            .shape;
+        let solid = ogeom_bool::cut(&mut m, &pocket, &bore, T).unwrap().shape;
+        let edges: Vec<Shape> = explore_unique(&m, &solid, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                let (c, (a, b)) = ogeom_algo::placed_edge_curve(&m, e, T).unwrap().unwrap();
+                [a, 0.5 * (a + b), b].iter().all(|t| {
+                    let p = c.point_at(*t, T).unwrap();
+                    (p.x - 15.0).abs() < 1e-9 && (p.z - 12.0).abs() < 1e-9
+                })
+            })
+            .collect();
+        assert_eq!(edges.len(), 1);
+        let big = 5.0;
+        let built = match round(&mut m, &solid, &[(edges[0].clone(), big)], T) {
+            Ok(Some(built)) => built,
+            Ok(None) | Err(OgeomError::Construction(_)) => return,
+            Err(e) => panic!("{e}"),
+        };
+        // Each planar face's other wires within the box of the one whose
+        // box is the largest, its outer wire: a hole outside it is no hole.
+        for f in explore_unique(&m, &built.shape, ShapeType::Face).unwrap() {
+            let data = m.node(&f).unwrap().data().as_face().unwrap();
+            if !matches!(
+                m.geometry().surface(data.surface),
+                Some(SurfaceGeometry::Plane(_))
+            ) {
+                continue;
+            }
+            let boxes: Vec<ogeom_math::Aabb> = m
+                .children_of(&f)
+                .unwrap()
+                .iter()
+                .map(|w| ogeom_algo::shape_bounds(&m, w, T).unwrap())
+                .collect();
+            let size = |b: &ogeom_math::Aabb| b.high().unwrap() - b.low().unwrap();
+            let outer = boxes
+                .iter()
+                .max_by(|a, b| size(a).magnitude().total_cmp(&size(b).magnitude()))
+                .unwrap();
+            let (lo, hi) = (outer.low().unwrap(), outer.high().unwrap());
+            for b in &boxes {
+                let (l, h) = (b.low().unwrap(), b.high().unwrap());
+                assert!(
+                    l.x >= lo.x - 1e-6
+                        && l.y >= lo.y - 1e-6
+                        && l.z >= lo.z - 1e-6
+                        && h.x <= hi.x + 1e-6
+                        && h.y <= hi.y + 1e-6
+                        && h.z <= hi.z + 1e-6,
+                    "a wire {l:?}..{h:?} outside its face's outer wire {lo:?}..{hi:?}"
+                );
+            }
+        }
+        let diagnosis = ogeom_algo::check(&m, &built.shape, T).unwrap();
+        assert!(diagnosis.is_valid(), "{diagnosis}");
+        let deflection = ogeom_mesh::Deflection::default();
+        let mesh = ogeom_algo::check_tessellation(&m, &built.shape, deflection, T).unwrap();
+        assert!(mesh.is_valid(), "{mesh}");
+        let got = ogeom_algo::volume_properties(&m, &built.shape, deflection, T)
+            .unwrap()
+            .mass;
+        let want = 60.0 * 40.0 * 20.0 - 30.0 * 20.0 * 8.0 - PI * 12.0
+            + big * big * (1.0 - FRAC_PI_4) * 20.0;
+        assert!(
+            (got - want).abs() < 1e-6 * want,
+            "volume {got}, by hand {want}"
+        );
     }
 }

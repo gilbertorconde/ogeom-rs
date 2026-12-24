@@ -338,6 +338,68 @@ impl HalfSpaces {
     }
 }
 
+impl HalfSpaces {
+    /// The region every height of which is this one's raised by `by`: the
+    /// points standing `by` or more inside it, for a non-negative `by`.
+    /// Proving a shape within `fit` of the region shrunk by `fit` proves it
+    /// within the region itself, its boundary included: each plane moves in
+    /// along its normal, each wall, sphere and tube in along its own, and
+    /// the least and the greatest of pieces raise with their pieces.
+    #[must_use]
+    pub fn shrunk(&self, by: f64) -> Self {
+        match self {
+            Self::Below { normal, at } => Self::Below {
+                normal: *normal,
+                at: *at - *normal * by,
+            },
+            Self::Revolved {
+                at,
+                axis,
+                radius,
+                slope,
+                inside,
+            } => {
+                let step = by * slope.hypot(1.0);
+                Self::Revolved {
+                    at: *at,
+                    axis: *axis,
+                    radius: if *inside {
+                        radius - step
+                    } else {
+                        radius + step
+                    },
+                    slope: *slope,
+                    inside: *inside,
+                }
+            }
+            Self::Ball {
+                centre,
+                radius,
+                inside,
+            } => Self::Ball {
+                centre: *centre,
+                radius: if *inside { radius - by } else { radius + by },
+                inside: *inside,
+            },
+            Self::Tube {
+                centre,
+                axis,
+                major,
+                minor,
+                inside,
+            } => Self::Tube {
+                centre: *centre,
+                axis: *axis,
+                major: *major,
+                minor: if *inside { minor - by } else { minor + by },
+                inside: *inside,
+            },
+            Self::Every(pieces) => Self::Every(pieces.iter().map(|r| r.shrunk(by)).collect()),
+            Self::Any(pieces) => Self::Any(pieces.iter().map(|r| r.shrunk(by)).collect()),
+        }
+    }
+}
+
 /// What kept a face from being proved within its region.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Uncertified {
@@ -495,6 +557,124 @@ pub fn certify_face_within(
                 ));
             }
         }
+    }
+    Ok(Ok(()))
+}
+
+/// Whether every point of `curve` over `range` stands within `fit` of
+/// `region`: `Ok(())` when proved, else what kept it from being proved.
+///
+/// The same argument as [`certify_face_within`]'s, along one parameter and
+/// with no trim to read: the piece converts exactly to a B-spline, which
+/// lies in the convex hull of its control points while its weights are
+/// positive; a piece whose bound is within the fit is cleared, the rest is
+/// halved and tried again, down to [`DEPTH`] halvings and [`BUDGET`]
+/// pieces in all.
+///
+/// On a periodic B-spline the range may run past its domain or across
+/// where it repeats: each period's share of it is read in the domain.
+///
+/// # Errors
+///
+/// As converting the curve over `range` to a B-spline and cutting it.
+pub fn certify_curve_within(
+    curve: &ogeom_geom::Curve,
+    range: (f64, f64),
+    region: &HalfSpaces,
+    fit: f64,
+    tol: Tolerances,
+) -> OgeomResult<Result<(), Uncertified>> {
+    use ogeom_geom::Curve3d as _;
+    let ogeom_geom::Curve::BSpline(spline) = curve else {
+        return spline_within(curve.to_bspline_over(range, tol)?, region, fit, tol);
+    };
+    let (d0, d1) = spline.domain();
+    let period = d1 - d0;
+    let (lo, hi) = range;
+    if !spline.is_periodic()
+        || period <= 0.0
+        || !lo.is_finite()
+        || !hi.is_finite()
+        || (lo >= d0 - tol.parametric() && hi <= d1 + tol.parametric())
+    {
+        return spline_within(curve.to_bspline_over(range, tol)?, region, fit, tol);
+    }
+    // The range's start moved into the domain, then walked a period's
+    // share at a time.
+    let turns = ((lo - d0) / period).floor();
+    let (mut from, mut left) = (period.mul_add(-turns, lo), hi - lo);
+    while left > tol.parametric() {
+        let to = (from + left).min(d1);
+        if to - from > tol.parametric()
+            && let Err(why) =
+                spline_within(curve.to_bspline_over((from, to), tol)?, region, fit, tol)?
+        {
+            return Ok(Err(why));
+        }
+        left -= to - from;
+        from = d0;
+    }
+    Ok(Ok(()))
+}
+
+/// [`certify_curve_within`] over the whole of `whole`, its exact B-spline,
+/// read a Bezier piece at a time: each piece is clamped at both its ends,
+/// as a periodic spline's knots at its domain's ends are not, so its hull
+/// shrinks onto it as it is halved.
+fn spline_within(
+    whole: ogeom_geom::BSplineCurve,
+    region: &HalfSpaces,
+    fit: f64,
+    tol: Tolerances,
+) -> OgeomResult<Result<(), Uncertified>> {
+    use ogeom_geom::Curve3d as _;
+    let degree = whole.knots().degree();
+    let mut pending = Vec::new();
+    for ((a, b), control) in
+        ogeom_math::bspline::to_bezier_segments(whole.knots(), whole.control_points(), tol)?
+    {
+        let mut knots = vec![a; degree + 1];
+        knots.extend(core::iter::repeat_n(b, degree + 1));
+        let piece = ogeom_geom::BSplineCurve::rational(
+            ogeom_math::KnotVector::new(knots, degree)?,
+            control,
+        )?;
+        pending.push((a, b, 0_u32, piece));
+    }
+    let mut tried = 0usize;
+    while let Some((a, b, depth, piece)) = pending.pop() {
+        tried += 1;
+        let net = piece.control_points();
+        let bound = if net.iter().all(|w| w.weight > 0.0) {
+            let hull: Vec<Point> = net.iter().map(|w| w.point()).collect();
+            region.bound_over(&hull)
+        } else {
+            f64::INFINITY
+        };
+        if bound <= fit {
+            continue;
+        }
+        let mid = f64::midpoint(a, b);
+        let at = piece.point_at(mid, tol)?;
+        let (past, _) = region.height(at);
+        if past > fit {
+            return Ok(Err(Uncertified {
+                past,
+                at,
+                found: true,
+            }));
+        }
+        // A piece too short to halve within the parametric confusion is
+        // as far as the halvings go.
+        if depth >= DEPTH || tried >= BUDGET || mid - a <= 2.0 * tol.parametric() {
+            return Ok(Err(Uncertified {
+                past: bound,
+                at,
+                found: false,
+            }));
+        }
+        pending.push((a, mid, depth + 1, piece.segment((a, mid), tol)?));
+        pending.push((mid, b, depth + 1, piece.segment((mid, b), tol)?));
     }
     Ok(Ok(()))
 }
@@ -1131,5 +1311,158 @@ mod tests {
             "{out:?}"
         );
         assert!((out.past - (2.05 - rho)).abs() < 1e-12, "{out:?}");
+    }
+
+    /// Shrinking raises every kind's height by the amount, at points on
+    /// either side: planes, walls of both senses, balls, tubes, and their
+    /// least and greatest.
+    #[test]
+    fn a_shrunk_region_raises_every_height_by_its_amount() {
+        let pieces = vec![
+            below(Vector::new(0.6, 0.0, 0.8), Point::new(1.0, 2.0, 3.0)),
+            HalfSpaces::Revolved {
+                at: Point::new(0.5, -1.0, 0.0),
+                axis: Vector::Z,
+                radius: 3.0,
+                slope: 0.4,
+                inside: true,
+            },
+            HalfSpaces::Revolved {
+                at: Point::ORIGIN,
+                axis: Vector::X,
+                radius: 2.0,
+                slope: -0.3,
+                inside: false,
+            },
+            HalfSpaces::Ball {
+                centre: Point::new(1.0, 1.0, 1.0),
+                radius: 2.5,
+                inside: false,
+            },
+            HalfSpaces::Tube {
+                centre: Point::ORIGIN,
+                axis: Vector::Z,
+                major: 4.0,
+                minor: 1.0,
+                inside: true,
+            },
+        ];
+        let regions = [
+            pieces.clone(),
+            vec![HalfSpaces::Any(pieces.clone()), HalfSpaces::Every(pieces)],
+        ]
+        .concat();
+        let by = 0.125;
+        for region in &regions {
+            let shrunk = region.shrunk(by);
+            for p in [
+                Point::new(0.3, -2.0, 1.7),
+                Point::new(5.0, 4.0, -3.0),
+                Point::new(-1.5, 0.25, 0.5),
+            ] {
+                let (h, _) = region.height(p);
+                let (g, _) = shrunk.height(p);
+                assert!((g - (h + by)).abs() < 1e-12, "{region:?} at {p:?}: {h} {g}");
+            }
+        }
+    }
+
+    /// A segment and a quarter circle proved within the planes they keep
+    /// to, and found past one they cross by a hundredth.
+    #[test]
+    fn a_curve_within_its_region_is_proved_and_one_past_it_found() {
+        use ogeom_geom::{CircleCurve, Curve, LineCurve};
+        let line: Curve = LineCurve::segment(Point::ORIGIN, Point::new(3.0, 4.0, 0.0), T)
+            .unwrap()
+            .into();
+        let length = 5.0;
+        let keep = below(Vector::X, Point::new(3.0, 0.0, 0.0));
+        assert!(
+            certify_curve_within(&line, (0.0, length), &keep, FIT, T)
+                .unwrap()
+                .is_ok()
+        );
+        let short = below(Vector::X, Point::new(2.99, 0.0, 0.0));
+        let out = certify_curve_within(&line, (0.0, length), &short, FIT, T)
+            .unwrap()
+            .unwrap_err();
+        assert!(out.past > FIT, "{out:?}");
+        // The unit circle's first quadrant keeps within `x + y <= sqrt 2`
+        // (touching it at 45 degrees) and inside the unit ball.
+        let circle: Curve =
+            CircleCurve::new(ogeom_math::Circle::new(Frame::WORLD, 1.0, T).unwrap()).into();
+        let quarter = (0.0, core::f64::consts::FRAC_PI_2);
+        let s = 0.5_f64.sqrt();
+        let chord = below(Vector::new(s, s, 0.0), Point::new(s, s, 0.0));
+        assert!(
+            certify_curve_within(&circle, quarter, &chord, FIT, T)
+                .unwrap()
+                .is_ok()
+        );
+        let ball = HalfSpaces::Ball {
+            centre: Point::ORIGIN,
+            radius: 1.0,
+            inside: true,
+        };
+        assert!(
+            certify_curve_within(&circle, quarter, &ball, FIT, T)
+                .unwrap()
+                .is_ok()
+        );
+        let crossed = below(Vector::new(s, s, 0.0), Point::new(s - 0.01, s - 0.01, 0.0));
+        let out = certify_curve_within(&circle, quarter, &crossed, FIT, T)
+            .unwrap()
+            .unwrap_err();
+        assert!(out.found && out.past > FIT, "{out:?}");
+    }
+
+    /// A periodic quadratic ring on the square of corners `(+-1, +-1)`,
+    /// its domain `[2, 6]`, passing `(1, 0)` at 5 and every period on: a
+    /// range across the seam, or a period past the domain, is read whole,
+    /// so the point past the plane `x = 0.9` is found wherever the range
+    /// holds it.
+    #[test]
+    fn a_range_across_a_periodic_spline_s_seam_is_read_whole() {
+        use ogeom_geom::{BSplineCurve, Curve, Curve3d as _};
+        let ring = [
+            Point::new(1.0, 1.0, 0.0),
+            Point::new(-1.0, 1.0, 0.0),
+            Point::new(-1.0, -1.0, 0.0),
+            Point::new(1.0, -1.0, 0.0),
+        ];
+        let spline = BSplineCurve::periodic(&ring, 2, T).unwrap();
+        assert_eq!(spline.domain(), (2.0, 6.0));
+        assert!(
+            spline
+                .point_at(5.0, T)
+                .unwrap()
+                .distance(Point::new(1.0, 0.0, 0.0))
+                < 1e-12
+        );
+        let curve = Curve::BSpline(spline);
+        let keep = below(Vector::X, Point::new(1.0, 0.0, 0.0));
+        let short = below(Vector::X, Point::new(0.9, 0.0, 0.0));
+        for range in [(5.5, 6.5), (5.8, 9.2), (8.5, 9.5), (-3.5, -2.5)] {
+            assert!(
+                certify_curve_within(&curve, range, &keep, FIT, T)
+                    .unwrap()
+                    .is_ok(),
+                "{range:?}"
+            );
+        }
+        // Each holds a point where the ring passes `(1, 0)`: 9 and -3 are
+        // 5 a period on and two back.
+        for range in [(4.5, 5.5), (5.8, 9.2), (8.5, 9.5), (-3.5, -2.5)] {
+            let out = certify_curve_within(&curve, range, &short, FIT, T)
+                .unwrap()
+                .unwrap_err();
+            assert!(out.found && out.past > FIT, "{range:?}: {out:?}");
+        }
+        // The two quarters either side of the seam keep to `x <= 0.9`.
+        assert!(
+            certify_curve_within(&curve, (5.9, 6.1), &short, FIT, T)
+                .unwrap()
+                .is_ok()
+        );
     }
 }

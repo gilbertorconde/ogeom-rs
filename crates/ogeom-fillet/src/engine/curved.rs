@@ -61,6 +61,25 @@ pub(crate) fn read(model: &Model, solid: &Shape, tol: Tolerances) -> OgeomResult
     {
         return Ok(None);
     }
+    read_shells(model, solid, tol)
+}
+
+/// [`read`] of a solid of one shell or more, a void's faces among them
+/// turned to face out of the material: for a reader that takes each edge
+/// with the faces walking it, all in one shell. `None` where `solid` is no
+/// solid, or as [`read`].
+///
+/// # Errors
+///
+/// As [`read`].
+pub(crate) fn read_shells(
+    model: &Model,
+    solid: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<Curved>> {
+    if model.kind_of(solid)? != ShapeType::Solid {
+        return Ok(None);
+    }
     let placed = |s: &Shape| !s.location().is_identity();
     let mut points: FastMap<Id, Point> = FastMap::default();
     let mut shapes: FastMap<Id, Shape> = FastMap::default();

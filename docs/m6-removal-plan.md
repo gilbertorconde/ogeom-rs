@@ -426,7 +426,7 @@ changes. These are also the test callers for the round entry-point table.
 | `tests/fillet/chain.rs:785` — `blends_at_an_inside_corner_whose_vertex_stands_off_the_wall_meet_at_the_wall` | 2 | fillet_edges × 2 |
 | `tests/fillet/chain.rs:1570` — `rounds_at_inside_corners_off_square_or_leaning_both_ways_take_all_above_both` | 4 | fillet_edges × 4 |
 | `tests/fillet/chain.rs:1915` — `rounds_at_a_curved_crease_turning_nearly_back_on_itself` | 4 | fillet_edges × 4 |
-| `tests/fillet/chain.rs:2650` — `a_cone_rim_that_meets_unresolved_is_rounded_fitted` | 4 | fillet_edge × 4 |
+| `tests/fillet/chain.rs:3024` — `a_cone_rim_and_a_leaning_crease_round_in_either_order` | 5 | fillet_edge × 5 |
 | `tests/fillet/chain.rs:2705` — `rounds_at_a_bore_meeting_a_drafted_chord_take_all_above_both` | 2 | fillet_edges × 2 |
 | `tests/fillet/chain.rs:2739` — `a_pocket_of_a_disc_and_its_chord_meets_at_both_corners` | 1 | fillet_edges × 1 |
 | `tests/fillet/chain.rs:2840` — `rounds_of_a_d_shaped_block_take_both_bands_as_alone` | 4 | fillet_edges × 4 |
