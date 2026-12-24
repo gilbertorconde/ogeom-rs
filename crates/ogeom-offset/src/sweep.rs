@@ -29,6 +29,7 @@ use ogeom_topo::{EdgeData, EdgeRepr, Filter, Model, Shape, ShapeType, VertexData
 
 mod about_axis;
 mod both_sides;
+mod certified;
 mod corners;
 mod evolved;
 mod evolving;
@@ -55,6 +56,7 @@ pub(crate) mod traced;
 pub(crate) use about_axis::counting_run_walls;
 pub(crate) use about_axis::{SharedStrips, helical_fit_target, make_helical_sweep_sharing};
 pub use about_axis::{make_helical_sweep, make_revolution_until};
+pub use certified::{CertifiedPipe, make_pipe_shell_certified};
 pub use evolved::make_evolved;
 use evolved::{fuse_in_order, wire_ends};
 pub use evolving::{
@@ -752,6 +754,46 @@ fn ring_turning(model: &Model, ring: &[Shape], axis: Vector, tol: Tolerances) ->
                 .dot(axis)
         })
         .sum())
+}
+
+/// The curve under any chain of trims. A trim keeps its basis's parameter,
+/// mirrored when reversed, so the kind, the conic's geometry and the length
+/// of a parameter interval carry through every layer.
+fn trim_basis(curve: &Curve) -> &Curve {
+    let mut curve = curve;
+    while let Curve::Trimmed(t) = curve {
+        curve = t.basis();
+    }
+    curve
+}
+
+/// A trim restricts its basis to its own interval and, when reversed,
+/// mirrors the parameter across that interval. The basis, the edge's
+/// interval in the basis parameter, and whether the walk turned round.
+fn untrimmed(
+    mut curve: Curve,
+    mut range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<(Curve, (f64, f64), bool)> {
+    let mut mirrored = false;
+    loop {
+        let Curve::Trimmed(trim) = &curve else {
+            return Ok((curve, range, mirrored));
+        };
+        let (a, b) = trim.domain();
+        let eps = tol.parametric();
+        if range.0 < a - eps || range.1 > b + eps {
+            ogeom_bail!(Construction, "an edge runs past its trimmed curve");
+        }
+        let (lo, hi) = (range.0.max(a), range.1.min(b));
+        range = if trim.is_reversed() {
+            (a + b - hi, a + b - lo)
+        } else {
+            (lo, hi)
+        };
+        mirrored ^= trim.is_reversed();
+        curve = trim.basis().clone();
+    }
 }
 
 /// Profile edges come straight from the caller, unlike a spine whose

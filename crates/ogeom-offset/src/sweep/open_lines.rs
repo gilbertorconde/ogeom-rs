@@ -80,6 +80,7 @@ use super::{
     DOUBLED_BACK, PipeCorners, PipeLaw, SpineStation, frenet_normals, law_normals,
     realized_profile_wound, realized_rings, rmf_normals, spine_curve_of, walk_curves, wire_ends,
 };
+use super::{trim_basis, untrimmed};
 
 /// How a leg carries the section: down a line by its displacement, or
 /// round an arc about its axis through its angle.
@@ -118,10 +119,7 @@ type Turn = Option<(Axis, f64)>;
 pub(super) fn lines_and_arcs(model: &Model, spine: &Shape) -> OgeomResult<bool> {
     for edge in spine_edges(model, spine)? {
         let (curve, _) = spine_curve_of(model, &edge)?;
-        let basis = match &curve {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
-        };
+        let basis = trim_basis(&curve);
         if !matches!(basis, Curve::Line(_) | Curve::Circle(_)) {
             return Ok(false);
         }
@@ -295,7 +293,7 @@ pub(super) fn face_legs(
     let Some(plane) = ogeom_algo::find_plane(model, profile, tol)? else {
         return Ok(None);
     };
-    if plane_square_at_start(&plane, first.start, first.heading_in, tol).is_err() {
+    if plane_off_square(&plane, first.start, first.heading_in, tol).is_some() {
         return Ok(None);
     }
     let rings = explore(model, profile, Filter::OfType(ShapeType::Wire))?;
@@ -1706,10 +1704,7 @@ fn placed_legs(model: &Model, spine: &Shape, tol: Tolerances) -> OgeomResult<Vec
             Ok(d / m)
         };
         let (heading_in, heading_out) = (heading(t0)?, heading(t1)?);
-        let basis = match &placed {
-            Curve::Trimmed(t) => t.basis().clone(),
-            other => other.clone(),
-        };
+        let basis = trim_basis(&placed);
         let along = match basis {
             Curve::Line(_) => Along::Line(b - a),
             Curve::Circle(c) => {
@@ -1743,44 +1738,41 @@ fn placed_legs(model: &Model, spine: &Shape, tol: Tolerances) -> OgeomResult<Vec
     Ok(legs)
 }
 
-/// Refuse a profile on `plane` that does not stand square to the spine at
-/// its start `at`, heading `heading`: square to the heading to an angle's
-/// tolerance, and through the start, as [`profile_square_at_start`] asks.
+const LEANS: &str = "the profile leans along its spine; a pipe shell runs square to the start";
+const OFF_START: &str = "the profile does not sit at the spine's start";
+
+/// Why a profile on `plane` does not stand square to the spine at its
+/// start `at`, heading `heading`, if it does not: square to the heading to
+/// an angle's tolerance, and through the start, as
+/// [`profile_square_at_start`] asks.
 ///
 /// [`profile_square_at_start`]: super::profile_square_at_start
-pub(super) fn plane_square_at_start(
+fn plane_off_square(
     plane: &Plane,
     at: Point,
     heading: Vector,
     tol: Tolerances,
-) -> OgeomResult<()> {
+) -> Option<&'static str> {
     if plane.normal().vector().cross(heading).magnitude() > tol.angular() {
-        ogeom_bail!(
-            Construction,
-            "the profile leans along its spine; a pipe shell runs square to \
-             the start"
-        );
+        Some(LEANS)
+    } else if plane.distance_to(at) > tol.confusion() * 100.0 {
+        Some(OFF_START)
+    } else {
+        None
     }
-    if plane.distance_to(at) > tol.confusion() * 100.0 {
-        ogeom_bail!(
-            Construction,
-            "the profile does not sit at the spine's start"
-        );
-    }
-    Ok(())
 }
 
-/// Refuse a profile of lines spanning no plane that does not lie in the
-/// plane square to the spine at its start `at`, heading `heading`: each
-/// line square to the heading to an angle's tolerance, and through that
-/// plane, as [`plane_square_at_start`] asks of a planar profile.
-pub(super) fn lines_square_at_start(
+/// Why a profile of lines spanning no plane does not lie in the plane
+/// square to the spine at its start `at`, heading `heading`, if it does
+/// not: each line square to the heading to an angle's tolerance, and
+/// through that plane, as [`plane_off_square`] asks of a planar profile.
+fn lines_off_square(
     model: &Model,
     profile: &Shape,
     at: Point,
     heading: Vector,
     tol: Tolerances,
-) -> OgeomResult<()> {
+) -> OgeomResult<Option<&'static str>> {
     for edge in model.ordered_children_of(profile)? {
         let (a, b) = match placed_line(model, &edge, tol)? {
             Some(ends) => ends,
@@ -1788,20 +1780,59 @@ pub(super) fn lines_square_at_start(
         };
         let along = b - a;
         if along.dot(heading).abs() > tol.angular() * along.magnitude() {
-            ogeom_bail!(
-                Construction,
-                "the profile leans along its spine; a pipe shell runs square to \
-                 the start"
-            );
+            return Ok(Some(LEANS));
         }
         if (a - at).dot(heading).abs() > tol.confusion() * 100.0 {
-            ogeom_bail!(
-                Construction,
-                "the profile does not sit at the spine's start"
-            );
+            return Ok(Some(OFF_START));
         }
     }
+    Ok(None)
+}
+
+/// Refuse a profile on `plane` that [`plane_off_square`] finds off square.
+pub(super) fn plane_square_at_start(
+    plane: &Plane,
+    at: Point,
+    heading: Vector,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    if let Some(why) = plane_off_square(plane, at, heading, tol) {
+        ogeom_bail!(Construction, "{why}");
+    }
     Ok(())
+}
+
+/// Refuse a profile of lines that [`lines_off_square`] finds off square.
+pub(super) fn lines_square_at_start(
+    model: &Model,
+    profile: &Shape,
+    at: Point,
+    heading: Vector,
+    tol: Tolerances,
+) -> OgeomResult<()> {
+    if let Some(why) = lines_off_square(model, profile, at, heading, tol)? {
+        ogeom_bail!(Construction, "{why}");
+    }
+    Ok(())
+}
+
+/// Whether `profile` stands square to the start of `spine` as
+/// [`open_wire_legs`] requires, judged exactly as it judges it.
+pub(super) fn open_wire_square(
+    model: &Model,
+    profile: &Shape,
+    spine: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    let legs = placed_legs(model, spine, tol)?;
+    let Some(first) = legs.first() else {
+        return Ok(false);
+    };
+    let off = match ogeom_algo::find_plane(model, profile, tol)? {
+        Some(plane) => plane_off_square(&plane, first.start, first.heading_in, tol),
+        None => lines_off_square(model, profile, first.start, first.heading_in, tol)?,
+    };
+    Ok(off.is_none())
 }
 
 /// A line edge's ends where it stands; `None` for any other curve.
@@ -1811,10 +1842,7 @@ fn placed_line(
     tol: Tolerances,
 ) -> OgeomResult<Option<(Point, Point)>> {
     let (curve, range) = spine_curve_of(model, edge)?;
-    let basis = match &curve {
-        Curve::Trimmed(t) => t.basis().clone(),
-        other => other.clone(),
-    };
+    let basis = trim_basis(&curve);
     if !matches!(basis, Curve::Line(_)) {
         return Ok(None);
     }
@@ -1841,28 +1869,33 @@ fn hull_points(model: &Model, profile: &Shape, tol: Tolerances) -> OgeomResult<V
 /// The piece of a curve from `from` to `to` as a curve of its own: a
 /// circle's arc framed anew to start at naught, the same points run the
 /// same way over `(0, |to - from|)`, so the walls it sweeps hold it in one
-/// period of their chart; a spline's piece cut out exactly, its parameters
-/// kept, so a surface it sweeps ends where the piece does. `None` for any
+/// period of their chart; a spline's piece cut out exactly, in its basis
+/// parameters, so a surface it sweeps ends where the piece does. Trims
+/// shift the parameter or mirror it, so the piece's ends are the basis
+/// interval's, swapped when the trims turn the walk round. `None` for any
 /// other curve.
 fn own_piece(
     curve: &Curve,
     (from, to): (f64, f64),
     tol: Tolerances,
 ) -> OgeomResult<Option<(Curve, (f64, f64))>> {
-    let basis = match curve {
-        Curve::Trimmed(t) => t.basis().clone(),
-        other => other.clone(),
-    };
+    let (basis, (lo, hi), mirrored) = untrimmed(curve.clone(), (from.min(to), from.max(to)), tol)?;
+    // Whether the piece runs from `from` to `to` the way its basis does.
+    let ahead = (from <= to) != mirrored;
     if let Curve::BSpline(spline) = &basis {
-        let piece = spline.segment((from.min(to), from.max(to)), tol)?;
-        return Ok(Some((piece.into(), (from, to))));
+        let piece = spline_piece(spline, (lo, hi), tol)?;
+        return Ok(Some((
+            piece.into(),
+            if ahead { (lo, hi) } else { (hi, lo) },
+        )));
     }
     let Curve::Circle(circle) = basis else {
         return Ok(None);
     };
-    let circle = circle.forward(tol)?.circle();
+    let forward = circle.forward(tol)?;
+    let start = forward.point_at(lo, tol)?;
+    let circle = forward.circle();
     let frame = circle.frame();
-    let start = curve.point_at(from.min(to), tol)?;
     let framed = ogeom_math::Frame::new(
         frame.origin(),
         frame.z(),
@@ -1871,11 +1904,92 @@ fn own_piece(
     )?;
     let arc: Curve =
         ogeom_geom::CircleCurve::new(ogeom_math::Circle::new(framed, circle.radius(), tol)?).into();
-    let span = (to - from).abs();
-    Ok(Some((
-        arc,
-        if from <= to { (0.0, span) } else { (span, 0.0) },
-    )))
+    let span = hi - lo;
+    Ok(Some((arc, if ahead { (0.0, span) } else { (span, 0.0) })))
+}
+
+/// The piece of a spline over `(lo, hi)`, cut from its end-clamped form so
+/// a piece that reaches an unclamped end still ends at its own end pole. A
+/// periodic spline's range may lie whole periods off its domain or run
+/// past its seam: the piece keeps the range's parameters, the stretches
+/// either side of the seam joined there.
+fn spline_piece(
+    spline: &ogeom_geom::BSplineCurve,
+    (lo, hi): (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<ogeom_geom::BSplineCurve> {
+    let whole = clamped(spline, tol)?;
+    if !spline.is_periodic() {
+        return whole.segment((lo, hi), tol);
+    }
+    let (a, b) = whole.knots().domain();
+    let (period, eps) = (b - a, tol.parametric());
+    if hi - lo > period + eps {
+        ogeom_bail!(
+            Construction,
+            "a piece of a periodic spline runs past one period"
+        );
+    }
+    let mut shift = ((lo - a) / period).floor() * period;
+    if lo - shift >= b - eps {
+        shift += period;
+    }
+    let (from, to) = (lo - shift, hi - shift);
+    // Across the seam, cut the curve reseamed where the piece starts: a
+    // stretch past the seam too short to cut on its own is kept, not
+    // dropped. A piece from the domain's start already spans the period.
+    let piece = if to <= b || from <= a + eps {
+        whole.segment((from, to.min(b)), tol)?
+    } else {
+        whole.reseamed_at(from, tol)?.segment((from, to), tol)?
+    };
+    if shift == 0.0 {
+        return Ok(piece);
+    }
+    let knots = piece.knots().knots().iter().map(|k| k + shift).collect();
+    ogeom_geom::BSplineCurve::rational(
+        ogeom_math::KnotVector::new(knots, piece.degree())?,
+        piece.control_points().to_vec(),
+    )
+}
+
+/// The same spline over the same domain with both end knots at full
+/// multiplicity: each end raised by insertion, then the knots and poles
+/// past it dropped, whose basis functions vanish across the domain.
+fn clamped(
+    spline: &ogeom_geom::BSplineCurve,
+    tol: Tolerances,
+) -> OgeomResult<ogeom_geom::BSplineCurve> {
+    use ogeom_math::bspline::insert_knot;
+    let p = spline.degree();
+    let (a, b) = spline.knots().domain();
+    let kv = spline.knots();
+    let (kv, control) = insert_knot(
+        kv,
+        spline.control_points(),
+        a,
+        p.saturating_sub(kv.multiplicity_of(a)),
+        tol,
+    )?;
+    let past = kv.knots().partition_point(|&k| k <= a);
+    let mut knots = vec![a; p + 1];
+    knots.extend_from_slice(&kv.knots()[past..]);
+    let control = control[past - p - 1..].to_vec();
+    let kv = ogeom_math::KnotVector::new(knots, p)?;
+    let (kv, control) = insert_knot(
+        &kv,
+        &control,
+        b,
+        p.saturating_sub(kv.multiplicity_of(b)),
+        tol,
+    )?;
+    let before = kv.knots().partition_point(|&k| k < b);
+    let mut knots = kv.knots()[..before].to_vec();
+    knots.extend(std::iter::repeat_n(b, p + 1));
+    ogeom_geom::BSplineCurve::rational(
+        ogeom_math::KnotVector::new(knots, p)?,
+        control[..before].to_vec(),
+    )
 }
 
 /// Points along every edge of `profile` where it stands: a line's ends, and
@@ -1909,10 +2023,7 @@ pub(super) fn crossings(
 ) -> OgeomResult<Vec<f64>> {
     let (lo, hi) = (from.min(to), from.max(to));
     let inside = |t: f64| t > lo + tol.parametric() && t < hi - tol.parametric();
-    let basis = match curve {
-        Curve::Trimmed(t) => t.basis().clone(),
-        other => other.clone(),
-    };
+    let basis = trim_basis(curve);
     if matches!(basis, Curve::Line(_)) {
         let (a, b) = (curve.point_at(from, tol)?, curve.point_at(to, tol)?);
         let (ua, ub) = ((a - origin).dot(across), (b - origin).dot(across));

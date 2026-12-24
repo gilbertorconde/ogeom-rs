@@ -13,14 +13,19 @@
 //! profile's two ends.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
+use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI};
 
-use ogeom_algo::{check, curve_length, make_polygon, make_prism, make_wire, surface_properties};
+use ogeom_algo::{
+    check, curve_length, make_edge, make_edge_between, make_polygon, make_prism, make_vertex,
+    make_wire, placed_edge_curve, surface_properties,
+};
 use ogeom_core::{FastMap, Tolerances};
-use ogeom_geom::Curve3d as _;
-use ogeom_math::{Axis, Direction, Point, Transform, Vector};
+use ogeom_geom::{
+    BSplineCurve, CircleCurve, Curve, Curve3d as _, LineCurve, Reversible as _, TrimmedCurve,
+};
+use ogeom_math::{Axis, Circle, Direction, Frame, Point, Transform, Vector};
 use ogeom_mesh::Deflection;
-use ogeom_offset::{PipeCorners, PipeLaw, make_pipe_shell_with};
+use ogeom_offset::{PipeCorners, PipeLaw, make_pipe_shell, make_pipe_shell_with};
 use ogeom_topo::{EdgeRepr, Filter, Location, Model, Shape, ShapeType, explore};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -1824,4 +1829,174 @@ fn two_open_halves_inside_a_corner_against_an_arc_bound_the_face_swept() {
             );
         }
     }
+}
+
+/// Ten along X, then a quarter of a radius-20 circle setting off 45 degrees
+/// toward +Y: a sharp corner against an arc.
+fn line_then_arc(model: &mut Model) -> Shape {
+    let s = FRAC_PI_4.sin();
+    let corner = Point::new(10.0, 0.0, 0.0);
+    let ends = [Point::ORIGIN, corner].map(|p| make_vertex(model, p).shape);
+    let leg = LineCurve::segment(Point::ORIGIN, corner, T).unwrap();
+    let leg = make_edge_between(model, leg.into(), (0.0, 10.0), &ends[0], &ends[1], T)
+        .unwrap()
+        .shape;
+    let x = Direction::new(Vector::new(s, -s, 0.0), T).unwrap();
+    let frame = Frame::new(
+        Point::new(10.0 - 20.0 * s, 20.0 * s, 0.0),
+        Direction::Z,
+        x,
+        T,
+    )
+    .unwrap();
+    let arc: Curve = CircleCurve::new(Circle::new(frame, 20.0, T).unwrap()).into();
+    let far = make_vertex(model, arc.point_at(FRAC_PI_2, T).unwrap()).shape;
+    let arc = make_edge_between(model, arc, (0.0, FRAC_PI_2), &ends[1], &far, T)
+        .unwrap()
+        .shape;
+    make_wire(model, &[leg, arc], T).unwrap().shape
+}
+
+#[test]
+fn a_reversed_or_twice_trimmed_arc_is_cut_where_it_stands() {
+    let mut model = Model::new();
+    let spine = line_then_arc(&mut model);
+    // The upper half of the circle of radius 0.5 about (0, 1.5, 0) in the
+    // start plane, reaching across the axis of the corner's inside.
+    let frame = Frame::new(Point::new(0.0, 1.5, 0.0), Direction::X, Direction::Y, T).unwrap();
+    let circle: Curve = CircleCurve::new(Circle::new(frame, 0.5, T).unwrap()).into();
+    let trim = |c: Curve, a: f64, b: f64| Curve::from(TrimmedCurve::new(c, a, b, T).unwrap());
+    let rational: Curve = circle.to_bspline_over((0.0, PI), T).unwrap().into();
+    let (a, b) = rational.domain();
+    let arcs = [
+        trim(circle.clone(), 0.0, PI).reversed(),
+        trim(trim(circle, -1.0, 4.0), 0.0, PI).reversed(),
+        trim(rational.clone(), a, b).reversed(),
+        trim(trim(rational, a, b).reversed(), a, b).reversed(),
+    ];
+    let failed: Vec<String> = arcs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(k, arc)| {
+            cut_short(&mut model, &spine, arc)
+                .err()
+                .map(|e| format!("arc {k}: {e}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Sweep `arc` over less than its domain and off its middle, so the same
+/// stretch mirrored across the arc stands elsewhere: every edge in the
+/// start plane must run on the circle between the edge's ends, and
+/// together they reach both.
+fn cut_short(model: &mut Model, spine: &Shape, arc: Curve) -> Result<(), String> {
+    let (lo, hi) = arc.domain();
+    let range = (lo + 0.1 * (hi - lo), lo + 0.7 * (hi - lo));
+    let ends = [range.0, range.1].map(|u| arc.point_at(u, T).unwrap());
+    let angle = |p: Point| p.z.atan2(p.y - 1.5);
+    let (least, most) = (
+        angle(ends[0]).min(angle(ends[1])),
+        angle(ends[0]).max(angle(ends[1])),
+    );
+    let edge = make_edge(model, arc, range, T).unwrap().shape;
+    let profile = make_wire(model, &[edge], T).unwrap().shape;
+    let sheet = make_pipe_shell(model, &profile, spine, false, 1e-3, T)
+        .map_err(|e| e.to_string())?
+        .shape;
+    let mut reach = [f64::INFINITY; 2];
+    for e in explore(model, &sheet, Filter::OfType(ShapeType::Edge)).unwrap() {
+        let (c, (lo, hi)) = placed_edge_curve(model, &e, T).unwrap().unwrap();
+        let span = [c.point_at(lo, T).unwrap(), c.point_at(hi, T).unwrap()];
+        if span.iter().any(|p| p.x.abs() > EXACT) {
+            continue;
+        }
+        for i in 0..=16 {
+            let p = c.point_at(lo + (hi - lo) * f64::from(i) / 16.0, T).unwrap();
+            let off = (p - Point::new(0.0, 1.5, 0.0)).magnitude() - 0.5;
+            let a = angle(p);
+            if off.abs() > EXACT || a < least - 4.0 * EXACT || a > most + 4.0 * EXACT {
+                return Err(format!("{p:?} off the edge"));
+            }
+        }
+        for (r, end) in reach.iter_mut().zip(ends) {
+            *r = r.min(span[0].distance(end)).min(span[1].distance(end));
+        }
+    }
+    if reach.iter().any(|&r| r > EXACT) {
+        return Err(format!("ends missed by {reach:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_trim_of_a_periodic_spline_across_its_seam_is_cut_where_it_stands() {
+    let mut model = Model::new();
+    let spine = line_then_arc(&mut model);
+    let ring = [
+        Point::new(0.0, 2.0, 0.0),
+        Point::new(0.0, 1.5, 0.6),
+        Point::new(0.0, 0.8, 0.4),
+        Point::new(0.0, 0.8, -0.4),
+        Point::new(0.0, 1.5, -0.6),
+    ];
+    let periodic = BSplineCurve::periodic(&ring, 3, T).unwrap();
+    assert_eq!(periodic.domain(), (3.0, 8.0));
+    // From 7 on past the seam at 8, to 9.5: 4.5 once round.
+    let range = (7.0, 9.5);
+    let trim =
+        Curve::from(TrimmedCurve::new(periodic.clone().into(), range.0, range.1, T).unwrap());
+    let edge = make_edge(&mut model, trim, range, T).unwrap().shape;
+    let profile = make_wire(&mut model, &[edge], T).unwrap().shape;
+    let sheet = make_pipe_shell(&mut model, &profile, &spine, false, 1e-3, T)
+        .unwrap()
+        .shape;
+    // Each point of the sheet's edges in the start plane lies on the
+    // trimmed ring: its distance to one point of the ring bounds that
+    // from above. Their ends reach both ends of the trim.
+    let on = |u: f64| periodic.point_at(u, T).unwrap();
+    let nearest = |p: Point| {
+        let mut best = (f64::INFINITY, range.0);
+        for i in 0..=2000 {
+            let u = range.0 + (range.1 - range.0) * f64::from(i) / 2000.0;
+            let d = p.distance(on(u));
+            if d < best.0 {
+                best = (d, u);
+            }
+        }
+        // Golden-section refinement about the best grid point.
+        let step = (range.1 - range.0) / 2000.0;
+        let (mut a, mut b) = ((best.1 - step).max(range.0), (best.1 + step).min(range.1));
+        for _ in 0..80 {
+            let (c, d) = (b - 0.618 * (b - a), a + 0.618 * (b - a));
+            if p.distance(on(c)) < p.distance(on(d)) {
+                b = d;
+            } else {
+                a = c;
+            }
+        }
+        best.0.min(p.distance(on(f64::midpoint(a, b))))
+    };
+    let (mut first, mut last) = (f64::INFINITY, f64::INFINITY);
+    let mut edges = 0;
+    for e in explore(&model, &sheet, Filter::OfType(ShapeType::Edge)).unwrap() {
+        let (c, (lo, hi)) = placed_edge_curve(&model, &e, T).unwrap().unwrap();
+        let ends = [c.point_at(lo, T).unwrap(), c.point_at(hi, T).unwrap()];
+        if ends.iter().any(|p| p.x.abs() > EXACT) {
+            continue;
+        }
+        edges += 1;
+        for i in 0..=16 {
+            let p = c.point_at(lo + (hi - lo) * f64::from(i) / 16.0, T).unwrap();
+            assert!(nearest(p) <= EXACT, "{p:?}");
+        }
+        for p in ends {
+            first = first.min(p.distance(on(range.0)));
+            last = last.min(p.distance(on(range.1)));
+        }
+    }
+    assert!(
+        edges > 0 && first <= EXACT && last <= EXACT,
+        "{edges} {first} {last}"
+    );
 }

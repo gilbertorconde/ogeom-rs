@@ -46,7 +46,7 @@ use super::meeting::{self, Meeting};
 use super::{
     DOUBLED_BACK, LEAST_TURN_SINE, PipeCorners, PipeLaw, bounded_face, fuse_in_order, law_normals,
     outside_half, pipe_shell_ends, profile_square_at_start, realized_profile_wound, rmf_normals,
-    sample_wire, spine_curve_of, station_frame, walls_of, whole_ring,
+    sample_wire, spine_curve_of, station_frame, trim_basis, walls_of, whole_ring,
 };
 
 /// A spine edge's ends and its unit tangents there, in the direction of
@@ -622,10 +622,7 @@ fn legs_of(model: &Model, spine: &Shape, tol: Tolerances) -> OgeomResult<Vec<Leg
             }
             Ok(d / m)
         };
-        let straight = match &curve {
-            ogeom_geom::Curve::Trimmed(t) => matches!(t.basis(), ogeom_geom::Curve::Line(_)),
-            other => matches!(other, ogeom_geom::Curve::Line(_)),
-        };
+        let straight = matches!(trim_basis(&curve), ogeom_geom::Curve::Line(_));
         legs.push(Leg {
             straight,
             start: curve.point_at(t0, tol)?,

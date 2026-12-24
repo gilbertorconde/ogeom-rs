@@ -28,6 +28,7 @@
 //! the profile's; the end cap a plane face through the sweep's end that
 //! holds no rail.
 
+use super::trim_basis;
 use ogeom_algo::frames::PathStation;
 use ogeom_algo::sweep::roles;
 use ogeom_algo::{Built, Containment, classify_on_face, edge_vertices, placed_edge_curve};
@@ -716,10 +717,7 @@ fn crosses(
     let Some((curve, range)) = placed_edge_curve(model, edge, tol)? else {
         return Ok(false);
     };
-    let basis = match &curve {
-        Curve::Trimmed(t) => t.basis(),
-        other => other,
-    };
+    let basis = trim_basis(&curve);
     Ok(match basis {
         Curve::Line(_) => false,
         Curve::Circle(c) => {
@@ -731,10 +729,7 @@ fn crosses(
             let Some((axis, _)) = placed_edge_curve(model, spine, tol)? else {
                 return Ok(false);
             };
-            let axis = match &axis {
-                Curve::Trimmed(t) => t.basis(),
-                other => other,
-            };
+            let axis = trim_basis(&axis);
             match axis {
                 Curve::Line(line) => line.axis().distance_to(centre) <= near,
                 Curve::Circle(c) => {
@@ -896,10 +891,7 @@ impl Graph {
                 let Some((curve, _)) = placed_edge_curve(model, &self.edges[e], tol)? else {
                     continue;
                 };
-                let basis = match &curve {
-                    Curve::Trimmed(t) => t.basis(),
-                    other => other,
-                };
+                let basis = trim_basis(&curve);
                 let (centre, r) = match basis {
                     Curve::Circle(c) => (c.circle().centre(), c.circle().radius()),
                     Curve::Ellipse(c) => (c.ellipse().centre(), c.ellipse().minor_radius()),

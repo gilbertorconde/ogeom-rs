@@ -195,10 +195,7 @@ fn centred_circle(
     let mut radius: Option<f64> = None;
     for edge in model.ordered_children_of(ring)? {
         let (curve, _) = profile_curve(model, &edge, tol)?;
-        let basis = match &curve {
-            Curve::Trimmed(t) => t.basis(),
-            other => other,
-        };
+        let basis = trim_basis(&curve);
         let Curve::Circle(c) = basis else {
             return Ok(false);
         };
@@ -451,6 +448,10 @@ pub(super) fn law_normals_on(
     tol: Tolerances,
 ) -> OgeomResult<Vec<Vector>> {
     match law {
+        PipeLaw::SurfaceNormal(_) | PipeLaw::FaceNormal(_) => ogeom_bail!(
+            Construction,
+            "a support normal requires a certified spine on the support surface"
+        ),
         // Carried by translation, the section has no frame turning with the
         // spine; the fixed pipe is built without stations.
         PipeLaw::Fixed => ogeom_bail!(
