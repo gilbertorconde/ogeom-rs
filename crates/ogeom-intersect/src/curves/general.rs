@@ -191,6 +191,9 @@ pub(super) fn general_3d(
             let seed_b = sb.parameters[j - 1] + (sb.parameters[j] - sb.parameters[j - 1]) * tb;
             if let Some(found) = polish_3d(a, b, seed_a, seed_b, options, tol) {
                 push_unique_3d(a, &mut crossings, found, tol);
+            } else {
+                unpolishable(a, seed_a, tol)?;
+                unpolishable(b, seed_b, tol)?;
             }
         }
     }
@@ -305,6 +308,23 @@ pub(super) fn general_3d(
         crossings,
         overlaps,
     })
+}
+
+/// Refuses where `curve` is evaluated at `t` but carries no second
+/// derivative there, which the polish needs: a crossing within reach of
+/// the seed would otherwise be dropped unseen.
+fn unpolishable(curve: &Curve, t: f64, tol: Tolerances) -> OgeomResult<()> {
+    let t = clamp_3d(curve, t);
+    if curve.d1_at(t, tol).is_ok()
+        && let Err(why) = curve.derivatives_at(t, 2, tol)
+    {
+        ogeom_bail!(
+            NotDone,
+            "a crossing of two curves cannot be polished where one carries no \
+             second derivative: {why}"
+        );
+    }
+    Ok(())
 }
 
 /// Whether the first curve stays within the gap of the second all the way

@@ -583,7 +583,19 @@ pub(crate) fn gather(
                  from under its pcurves; bake the scale before a boolean"
             );
         }
-        let surface = stored.transformed(&placement, tol)?;
+        let placed = stored.transformed(&placement, tol)?;
+        // An offset of an analytic surface is gathered as that surface: one
+        // surface chart for chart, so the face's trims mean on it what they
+        // meant, and its sections take the closed forms. Its pieces are
+        // rebuilt on it.
+        let spelled = match &placed {
+            SurfaceGeometry::Offset(o) => o.analytic(tol).ok().flatten(),
+            _ => None,
+        };
+        let (surface, as_offset) = match spelled {
+            Some(spelled) => (spelled, Some(placed)),
+            None => (placed, None),
+        };
         let chart_snap = param_snap(&surface, tol);
         let surface_id = data.surface;
         let tolerance = data.tolerance.get();
@@ -1009,7 +1021,14 @@ pub(crate) fn gather(
             bound = bound.with_point(pole.point);
         }
         let bound = bound.expanded(tol.confusion() * 1e2);
-        let filter = kept_filter(model, &face, &surface, bound, tol);
+        // The kept box is the stored face's, found on its stored surface.
+        let filter = kept_filter(
+            model,
+            &face,
+            as_offset.as_ref().unwrap_or(&surface),
+            bound,
+            tol,
+        );
         let carrier = (surface_id, face.location().clone());
         faces.push(GFace {
             poles,

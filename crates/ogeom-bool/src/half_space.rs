@@ -143,8 +143,10 @@ fn world_surface(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Su
     Ok(seen_through(&placed, tol).unwrap_or(placed))
 }
 
-/// A trimmed surface's basis, and an offset of a drum, ball or ring as the
-/// drum, ball or ring it is. `None` where there is nothing to see through.
+/// A trimmed surface's basis, and an offset of an analytic surface as the
+/// analytic surface it is, grown or shrunk the way its basis's normal
+/// leads ([`ogeom_geom::OffsetSurface::analytic`]). `None` where there is
+/// nothing to see through.
 fn seen_through(surface: &SurfaceGeometry, tol: Tolerances) -> Option<SurfaceGeometry> {
     match surface {
         SurfaceGeometry::Trimmed(t) => {
@@ -152,37 +154,11 @@ fn seen_through(surface: &SurfaceGeometry, tol: Tolerances) -> Option<SurfaceGeo
         }
         SurfaceGeometry::Offset(o) => {
             let basis = seen_through(o.basis(), tol).unwrap_or_else(|| o.basis().clone());
-            let d = o.distance();
-            match basis {
-                SurfaceGeometry::Cylinder(c) => {
-                    let cyl = c.cylinder();
-                    let grown =
-                        ogeom_math::Cylinder::new(cyl.frame(), cyl.radius() + d, tol).ok()?;
-                    Some(
-                        ogeom_geom::CylinderSurface::new(grown, c.domain().1)
-                            .ok()?
-                            .into(),
-                    )
-                }
-                SurfaceGeometry::Sphere(s) => {
-                    let ball = s.sphere();
-                    let grown =
-                        ogeom_math::Sphere::new(ball.frame(), ball.radius() + d, tol).ok()?;
-                    Some(ogeom_geom::SphereSurface::new(grown).into())
-                }
-                SurfaceGeometry::Torus(t) => {
-                    let ring = t.torus();
-                    let grown = ogeom_math::Torus::new(
-                        ring.frame(),
-                        ring.major_radius(),
-                        ring.minor_radius() + d,
-                        tol,
-                    )
-                    .ok()?;
-                    Some(ogeom_geom::TorusSurface::new(grown).into())
-                }
-                _ => None,
-            }
+            ogeom_geom::OffsetSurface::new(basis, o.distance())
+                .ok()?
+                .analytic(tol)
+                .ok()
+                .flatten()
         }
         _ => None,
     }
@@ -219,7 +195,14 @@ fn framed_box(
     high: Point,
     tol: Tolerances,
 ) -> OgeomResult<Shape> {
-    let corner = Frame::new(frame.to_world(low), frame.z(), frame.x(), tol)?;
+    // The box stands on the right-handed frame with `frame`'s `x` and `z`,
+    // whose `y` runs against a left-handed frame's: its corner is then the
+    // one at `frame`'s highest `y`.
+    let start = match frame.handedness() {
+        ogeom_math::Handedness::Right => low,
+        ogeom_math::Handedness::Left => Point::new(low.x, high.y, low.z),
+    };
+    let corner = Frame::new(frame.to_world(start), frame.z(), frame.x(), tol)?;
     let size = (high.x - low.x, high.y - low.y, high.z - low.z);
     Ok(ogeom_algo::make_box(model, corner, size, tol)?.shape)
 }
