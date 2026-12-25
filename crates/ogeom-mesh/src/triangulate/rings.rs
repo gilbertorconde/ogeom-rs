@@ -146,6 +146,10 @@ pub(super) fn trimming_rings(
     let mut walked = Vec::new();
     let placement = face.transform(model.datums())?;
     let to_chart = placement.inverse()?;
+    // Whether each chart direction comes back on itself, as every reader
+    // of the rings folds by: asked once, since closure on a spline is a
+    // walk down its control net.
+    let (wraps_u, wraps_v) = super::chart_periods(surface, tol);
     for wire in wires {
         let (ring, anchors, ring_met, folds, ties) = boundary_ring(
             model,
@@ -185,218 +189,80 @@ pub(super) fn trimming_rings(
         &ogeom_math::Transform::IDENTITY
     };
 
-    // A band between two *wound* rings: each boundary winds a periodic
-    // direction once (a bore wall whose ends are a full rim and a
-    // staircase of arcs, a torus band between two parallels, a ball's
-    // belt between two latitudes), and neither ring closes on its own. In
-    // the unrolled chart the face is the strip between the two chains, so
-    // the pair is merged into one ring by two joining runs standing
-    // exactly one period apart: their lifted points are the same 3D
-    // points, and the weld closes them the way it closes a seam. Paired
+    // A band between two *wound* rings: each boundary winds a direction
+    // of the chart that comes back on itself once (a bore wall whose ends
+    // are a full rim and a staircase of arcs, a torus band between two
+    // parallels, a ball's belt between two latitudes, a drum's wall on a
+    // spline patch closing round its axis), and neither ring closes on its
+    // own. In the unrolled chart the face is the strip between the two
+    // chains, so the pair is merged into one ring by two joining runs
+    // standing exactly one period apart: their lifted points are the same
+    // 3D points, and the weld closes them the way it closes a seam. Paired
     // before either is closed on its own: a rim closed alone spans the
-    // whole surface, and two of those cancel where they overlap.
+    // whole surface, and two of those cancel where they overlap. Which
+    // rims pair, and which strip between two the face is, the rings'
+    // senses and the face's orientation say ([`read_bands`]); where they
+    // say nothing, two rims winding a repeating direction the opposite
+    // ways are paired as they stand.
     {
         use ogeom_geom::Surface as _;
+        let flip = if face.orientation() == Orientation::Reversed {
+            -1.0
+        } else {
+            1.0
+        };
+        let mut paired = None;
+        if let Some(bands) = read_bands(&rings, (wraps_u, wraps_v), flip) {
+            if let Some((j, by)) = bands.carry {
+                let axis = bands.axis;
+                for p in &mut rings[j] {
+                    if axis == 0 {
+                        p.y += by;
+                    } else {
+                        p.x += by;
+                    }
+                }
+            }
+            paired = Some((bands.axis, bands.period, bands.pairs));
+        }
         let ((ua, ub), (va, vb)) = surface.domain();
         let axes = [
             (surface.is_periodic_u(), ub - ua),
             (surface.is_periodic_v(), vb - va),
         ];
-        for (axis, (periodic, period)) in axes.into_iter().enumerate() {
-            if !periodic || period <= 0.0 {
-                continue;
-            }
-            let along = |p: Point2| if axis == 0 { p.x } else { p.y };
-            let across = |p: Point2| if axis == 0 { p.y } else { p.x };
-            let make = |a: f64, c: f64| {
-                if axis == 0 {
-                    Point2::new(a, c)
-                } else {
-                    Point2::new(c, a)
-                }
-            };
-            let d_of = |ring: &[Point2]| -> f64 {
-                ring.last().map_or(0.0, |l| along(*l) - along(ring[0]))
-            };
-            let open_wound: Vec<usize> = rings
-                .iter()
-                .enumerate()
-                .filter(|(_, ring)| {
-                    ring.len() >= 3
-                        && (d_of(ring).abs() - period).abs() <= period * 1e-3
-                        && ring
-                            .last()
-                            .is_some_and(|l| ring[0].distance(*l) > period * 0.5)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            let [i, j] = open_wound[..] else {
-                continue;
-            };
-            if d_of(&rings[i]).signum() == d_of(&rings[j]).signum() {
-                continue;
-            }
-            let sign = d_of(&rings[i]).signum();
-            // The column the joining runs stand on. Wherever the first rim's
-            // chain happens to end is as good as anywhere for the rims
-            // themselves, and no good at all when a third ring lies there:
-            // a cross hole through a bore wall, whose loop the runs would
-            // then cut through, two constraints refused and the face never
-            // drawn whole. So the column is chosen where no other ring is,
-            // in the widest gap the others leave round the period, and
-            // both rims are re-cut to begin there: the same chains, the
-            // same lifted points, begun a turn's fraction round.
-            let column = {
-                let mut spans: Vec<(f64, f64)> = Vec::new();
-                for (k, ring) in rings.iter().enumerate() {
-                    if k == i || k == j {
-                        continue;
-                    }
-                    let (lo, hi) = ring
-                        .iter()
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-                            (lo.min(along(*p)), hi.max(along(*p)))
-                        });
-                    if lo.is_finite() && hi - lo < period {
-                        spans.push((lo.rem_euclid(period), hi - lo));
-                    }
-                }
-                let fallback = rings[i].last().map_or(0.0, |l| along(*l));
-                if spans.is_empty() {
-                    fallback
-                } else {
-                    // The widest gap between the spans' images on one turn.
-                    let mut edges: Vec<(f64, f64)> =
-                        spans.iter().map(|(lo, len)| (*lo, lo + len)).collect();
-                    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    let mut best = (f64::NEG_INFINITY, fallback);
-                    for k in 0..edges.len() {
-                        let end = edges[k].1;
-                        let next = if k + 1 < edges.len() {
-                            edges[k + 1].0
-                        } else {
-                            edges[0].0 + period
-                        };
-                        if next - end > best.0 {
-                            best = (next - end, f64::midpoint(end, next));
-                        }
-                    }
-                    best.1
-                }
-            };
-            let recut = |chain: &mut Vec<Point2>, anchors: &mut Vec<Option<Point>>| {
-                // The chain runs one period from its first point, either way
-                // round; it is cut where it first reaches the column in its
-                // own direction, and its head carried a period on to the
-                // tail, closing on the same lifted point.
-                let n = chain.len();
-                if n < 3 {
-                    return;
-                }
-                let forward = d_of(chain) > 0.0;
-                let start = along(chain[0]);
-                let target = if forward {
-                    start + (column - start).rem_euclid(period)
-                } else {
-                    start - (start - column).rem_euclid(period)
-                };
-                let reached = |k: usize| {
-                    if forward {
-                        along(chain[k]) >= target
-                    } else {
-                        along(chain[k]) <= target
-                    }
-                };
-                let Some(k) = (1..n - 1).find(|&k| reached(k)) else {
-                    return;
-                };
-                if k <= 1 {
-                    return;
-                }
-                let carry = if forward { period } else { -period };
-                let mut turned: Vec<Point2> = chain[k..].to_vec();
-                let mut turned_anchors: Vec<Option<Point>> = anchors[k..].to_vec();
-                for (p, a) in chain[1..=k].iter().zip(&anchors[1..=k]) {
-                    turned.push(make(along(*p) + carry, across(*p)));
-                    turned_anchors.push(*a);
-                }
-                *chain = turned;
-                *anchors = turned_anchors;
-            };
-            recut(&mut rings[i], &mut ring_anchors[i]);
-            recut(&mut rings[j], &mut ring_anchors[j]);
-            let b = rings.remove(j);
-            let b_anchors = ring_anchors.remove(j);
-            ring_folds.remove(j);
-            ring_ties.remove(j);
-            ring_wires.remove(j);
-            let a = &mut rings[i];
-            let a_anchors = &mut ring_anchors[i];
-            let a_last = a.last().copied().unwrap_or(a[0]);
-            // Whole periods only: the second chain slides along the unrolled
-            // chart until its start stands nearest the first chain's end.
-            let shift = ((along(a_last) - along(b[0])) / period).round() * period;
-            let b_first = make(along(b[0]) + shift, across(b[0]));
-            // The run is no edge of the file's, so nothing else draws it to
-            // the chord: it is drawn here, as the grid's lines are.
-            let run_met = std::cell::Cell::new(true);
-            let fractions = joining_run(
-                surface,
-                a_last,
-                b_first,
-                seam_placement,
-                deflection,
-                &run_met,
-                tol,
-            );
-            met &= run_met.get();
-            let inner = &fractions[1..fractions.len() - 1];
-            for &f in inner {
-                a.push(make(
-                    along(a_last) + (along(b_first) - along(a_last)) * f,
-                    across(a_last) + (across(b_first) - across(a_last)) * f,
-                ));
-                a_anchors.push(None);
-            }
-            for (p, anchor) in b.iter().zip(&b_anchors) {
-                a.push(make(along(*p) + shift, across(*p)));
-                a_anchors.push(*anchor);
-            }
-            // The way back: the same run, one period over, walked the other
-            // way; the two runs lift to identical points.
-            for &f in inner.iter().rev() {
-                a.push(make(
-                    along(a_last) + (along(b_first) - along(a_last)) * f - sign * period,
-                    across(a_last) + (across(b_first) - across(a_last)) * f,
-                ));
-                a_anchors.push(None);
-            }
-            // The band now stands on one stretch of the chart, a period wide
-            // from where the first rim was cut; every other ring (a hole
-            // through the wall) is slid by whole periods into that stretch,
-            // the same lifted points, or it stands outside the band it
-            // belongs in.
-            let (band_lo, band_hi) = a
-                .iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-                    (lo.min(along(*p)), hi.max(along(*p)))
-                });
-            for (k, ring) in rings.iter_mut().enumerate() {
-                if k == i || ring.is_empty() {
+        let mut joined = Joined {
+            rings: &mut rings,
+            anchors: &mut ring_anchors,
+            folds: &mut ring_folds,
+            ties: &mut ring_ties,
+            wires: &mut ring_wires,
+        };
+        let drawn = (seam_placement, deflection);
+        if let Some((axis, period, pairs)) = paired {
+            met &= join_bands(&mut joined, surface, (axis, period), &pairs, drawn, tol);
+        } else {
+            for (axis, (periodic, period)) in axes.into_iter().enumerate() {
+                if !periodic || period <= 0.0 {
                     continue;
                 }
-                #[allow(clippy::cast_precision_loss)]
-                let mean = ring.iter().map(|p| along(*p)).sum::<f64>() / ring.len() as f64;
-                if mean >= band_lo && mean <= band_hi {
+                let along = |p: Point2| if axis == 0 { p.x } else { p.y };
+                let d_of = |ring: &[Point2]| -> f64 {
+                    ring.last().map_or(0.0, |l| along(*l) - along(ring[0]))
+                };
+                let open_wound: Vec<usize> = joined
+                    .rings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ring)| winds_once(ring, axis, period))
+                    .map(|(i, _)| i)
+                    .collect();
+                let [i, j] = open_wound[..] else {
+                    continue;
+                };
+                if d_of(&joined.rings[i]).signum() == d_of(&joined.rings[j]).signum() {
                     continue;
                 }
-                let turns = ((mean - band_lo) / period).floor();
-                if turns == 0.0 {
-                    continue;
-                }
-                for p in ring.iter_mut() {
-                    *p = make(along(*p) - turns * period, across(*p));
-                }
+                met &= join_bands(&mut joined, surface, (axis, period), &[(i, j)], drawn, tol);
             }
         }
     }
@@ -406,11 +272,12 @@ pub(super) fn trimming_rings(
     // same 3D point, and the greedy fold that zeroed it may have wound the
     // ring instead. Undoing one such ambiguous fold (translating the walk
     // from there on by a period) closes the ring; the join it reopens
-    // still lifts to a single point.
-    if geometry_winds(surface) {
-        use ogeom_geom::Surface as _;
-        let ((ua, ub), _) = surface.domain();
-        let period = ub - ua;
+    // still lifts to a single point. So on a chart that comes back on
+    // itself along `u` and does not repeat along `v`, where a wound ring
+    // cannot close against a translate of itself and needs a partner.
+    if let Some(period) = wraps_u
+        && !surface.is_periodic_v()
+    {
         for ((ring, folds), ties) in rings.iter_mut().zip(&ring_folds).zip(&ring_ties) {
             let Some(last) = ring.last().copied() else {
                 continue;
@@ -468,8 +335,8 @@ pub(super) fn trimming_rings(
             ring,
             anchors,
             surface,
-            seam_placement,
-            deflection,
+            (wraps_u, wraps_v),
+            (seam_placement, deflection),
             &closure_met,
             tol,
         );
@@ -489,13 +356,13 @@ pub(super) fn trimming_rings(
     // wall drawn from -pi to pi. Left there it lies outside the face's
     // region, which is then drawn whole and the hole drawn again as a disc
     // of its own. So each ring is slid by whole periods, the same lifted
-    // points, to stand where the roomiest ring (the face's own bound) does.
-    {
-        use ogeom_geom::Surface as _;
-        let ((ua, ub), (va, vb)) = surface.domain();
+    // points, to stand where the roomiest ring (the face's own bound) does:
+    // along a direction that repeats, or that closes on itself as a
+    // spline patch's can without repeating.
+    let bound = {
         let axes = [
-            (surface.is_periodic_u(), ub - ua),
-            (surface.is_periodic_v(), vb - va),
+            (wraps_u.is_some(), wraps_u.unwrap_or(0.0)),
+            (wraps_v.is_some(), wraps_v.unwrap_or(0.0)),
         ];
         let area = |ring: &[Point2]| -> f64 {
             let Some(&o) = ring.first() else {
@@ -547,19 +414,19 @@ pub(super) fn trimming_rings(
                 }
             }
         }
-    }
-    // Folded across a join, a ring on a *closed* surface can come to rest a
-    // whole period outside the domain. A periodic surface would not mind
-    // (it wraps), but a surface that merely closes on itself evaluates only
-    // where its knots are and refuses everywhere else, so a ring every
-    // point of which lies a turn past the end does not lift at all. The
-    // fold keeps the ring continuous, which is the part that matters, and
-    // a rigid slide by whole periods keeps it so: the same points on the
-    // surface, named inside the chart.
+        bound
+    };
+    // Folded across a join, the rings on a *closed* surface can come to
+    // rest a whole period outside the domain. The fold keeps each ring
+    // continuous, which is the part that matters, and a rigid slide by
+    // whole periods keeps it so: the same points on the surface, named
+    // inside the chart. The rings slide together, by the whole periods
+    // that carry the face's bound into the domain, so that a hole stays
+    // where the slide above set it, inside the ring that bounds it; where
+    // the bound spans more than the domain, none slides.
     {
         use ogeom_geom::Surface as _;
         let ((ua, ub), (va, vb)) = surface.domain();
-        let (wraps_u, wraps_v) = super::chart_periods(surface, tol);
         let slides = [
             (!surface.is_periodic_u() && wraps_u.is_some(), ua, ub),
             (!surface.is_periodic_v() && wraps_v.is_some(), va, vb),
@@ -569,20 +436,23 @@ pub(super) fn trimming_rings(
                 continue;
             }
             let span = hi - lo;
+            let read = |p: &Point2| if across { p.x } else { p.y };
+            let Some(held) = bound.and_then(|k| rings.get(k)) else {
+                continue;
+            };
+            let (least, most) = held
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    (a.min(read(p)), b.max(read(p)))
+                });
+            if !(least.is_finite() && most.is_finite()) || most - least > span * (1.0 + 1e-9) {
+                continue;
+            }
+            let turns = turns_into_domain((least, most), (lo, hi));
+            if turns == 0.0 {
+                continue;
+            }
             for ring in &mut rings {
-                let read = |p: &Point2| if across { p.x } else { p.y };
-                let (least, most) = ring
-                    .iter()
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
-                        (a.min(read(p)), b.max(read(p)))
-                    });
-                if !(least.is_finite() && most.is_finite()) || most - least > span * (1.0 + 1e-9) {
-                    continue;
-                }
-                let turns = turns_into_domain((least, most), (lo, hi));
-                if turns == 0.0 {
-                    continue;
-                }
                 for p in ring.iter_mut() {
                     if across {
                         p.x += turns * span;
@@ -673,6 +543,376 @@ pub(super) fn trimming_rings(
         shortfall: shortfalls.named(),
         walked,
     })
+}
+
+/// Whether `ring` winds once along chart direction `axis`, whose period
+/// is `period`: its ends stand a whole period apart along it, to a
+/// thousandth, and more than half a period apart in the chart.
+fn winds_once(ring: &[Point2], axis: usize, period: f64) -> bool {
+    let along = |p: Point2| if axis == 0 { p.x } else { p.y };
+    ring.len() >= 3
+        && ring.last().is_some_and(|l| {
+            ((along(*l) - along(ring[0])).abs() - period).abs() <= period * 1e-3
+                && ring[0].distance(*l) > period * 0.5
+        })
+}
+
+/// The bands a face's wound rings bound, as [`chart_regions`] reads them.
+struct Bands {
+    /// The chart direction the rims wind along: 0 for `u`, 1 for `v`.
+    axis: usize,
+    /// Its period.
+    period: f64,
+    /// The rims in pairs, each pair bounding one strip of the face.
+    pairs: Vec<(usize, usize)>,
+    /// A rim to carry across the band, and by how much, so that the strip
+    /// between the two as they stand is the face's: on a chart that closes
+    /// across the band, where the rims as stated bound the other strip.
+    carry: Option<(usize, f64)>,
+}
+
+/// The bands `rings` bound on a chart closing over `periods`, the face
+/// using its surface reversed where `flip` is `-1`, as [`chart_regions`]
+/// reads them from each ring's walked area and the whole periods it is
+/// closed across; `None` where no ring winds, or the rings bound no
+/// region that reading can say.
+///
+/// A ring winds along a direction that comes back on itself where its
+/// ends stand a whole period apart along it, as [`winds_once`] reads
+/// them, and close as they stand across it, to a thousandth of the ring's
+/// extent. A ring whose ends stand two or more periods apart, or that
+/// winds without closing across, is left to the rings' other readings.
+///
+/// The walked areas are the polylines' own, each closing junction less
+/// the periods it is closed across, about the rings' common lower corner:
+/// the same `∮ x dy` the reading takes, on the points the rings are drawn
+/// through.
+fn read_bands(
+    rings: &[Vec<Point2>],
+    (wraps_u, wraps_v): (Option<f64>, Option<f64>),
+    flip: f64,
+) -> Option<Bands> {
+    let periods = [wraps_u.unwrap_or(0.0), wraps_v.unwrap_or(0.0)];
+    if periods == [0.0, 0.0] {
+        return None;
+    }
+    let read = |p: Point2, axis: usize| if axis == 0 { p.x } else { p.y };
+    let mut windings = Vec::with_capacity(rings.len());
+    let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+    for ring in rings {
+        let (Some(&first), Some(&last)) = (ring.first(), ring.last()) else {
+            windings.push(ogeom_math::Vector2::new(0.0, 0.0));
+            continue;
+        };
+        let (mut low, mut high) = (first, first);
+        for p in ring {
+            low = Point2::new(low.x.min(p.x), low.y.min(p.y));
+            high = Point2::new(high.x.max(p.x), high.y.max(p.y));
+        }
+        lo = Point2::new(lo.x.min(low.x), lo.y.min(low.y));
+        let extent = (high.x - low.x).max(high.y - low.y);
+        let mut whole = [0.0; 2];
+        for (axis, &period) in periods.iter().enumerate() {
+            if period <= 0.0 {
+                continue;
+            }
+            let gap = read(last, axis) - read(first, axis);
+            if winds_once(ring, axis, period) {
+                whole[axis] = -gap.signum() * period;
+            } else {
+                let turns = (gap / period).round();
+                if turns.abs() >= 2.0 && (gap - turns * period).abs() <= period * 1e-3 {
+                    return None;
+                }
+            }
+        }
+        for axis in 0..2 {
+            let other = 1 - axis;
+            if whole[axis] != 0.0
+                && whole[other] == 0.0
+                && (read(last, other) - read(first, other)).abs() > extent * 1e-3
+            {
+                return None;
+            }
+        }
+        windings.push(ogeom_math::Vector2::new(whole[0], whole[1]));
+    }
+    if windings.iter().all(|w| w.x == 0.0 && w.y == 0.0) {
+        return None;
+    }
+    let areas: Vec<f64> = rings
+        .iter()
+        .zip(&windings)
+        .map(|(ring, whole)| walked_area(ring, *whole, lo))
+        .collect();
+    let periods = ogeom_math::Vector2::new(periods[0], periods[1]);
+    let regions = crate::chart_regions::chart_regions(&areas, &windings, periods, flip)?;
+    let (a, b) = *regions.bands.first()?;
+    let axis = usize::from(windings[a].x == 0.0);
+    let period = if axis == 0 { periods.x } else { periods.y };
+    let mut carry = None;
+    if regions.cells != 0.0 {
+        // Carried `by` across, a rim winding along `u` moves its closing
+        // junction's term `w (y - y_0)` by `w by`, and one winding along
+        // `v` its chain's `∮ x dy` by `by` times its rise, `-w`: whole
+        // cells of `p_u p_v` each, which `by` is chosen to make `cells`.
+        let cell = periods.x * periods.y;
+        let (w, sign) = if axis == 0 {
+            (windings[b].x, 1.0)
+        } else {
+            (windings[b].y, -1.0)
+        };
+        let by = sign * regions.cells * cell / (flip * w);
+        let mut moved = areas.clone();
+        moved[b] += sign * w * by;
+        let again = crate::chart_regions::chart_regions(&moved, &windings, periods, flip)?;
+        if again.cells != 0.0 || again.bands != regions.bands {
+            return None;
+        }
+        carry = Some((b, by));
+    }
+    Some(Bands {
+        axis,
+        period,
+        pairs: regions.bands,
+        carry,
+    })
+}
+
+/// `∮ x dy` round `ring`, its closing junction from its last point to its
+/// first less `whole`, the periods it is closed across, and a junction
+/// closed `w` along `u` adding `w (y - lo.y)`; read about `lo`, the lower
+/// corner every ring of the face shares, so that far from the chart's
+/// origin the sum is not a difference of huge products.
+fn walked_area(ring: &[Point2], whole: ogeom_math::Vector2, lo: Point2) -> f64 {
+    let (Some(&first), Some(&last)) = (ring.first(), ring.last()) else {
+        return 0.0;
+    };
+    let x = |p: Point2| p.x - lo.x;
+    let mut area = 0.0;
+    for pair in ring.windows(2) {
+        area += f64::midpoint(x(pair[0]), x(pair[1])) * (pair[1].y - pair[0].y);
+    }
+    let step = (first - last) - whole;
+    area += step.x.mul_add(0.5, x(last)) * step.y;
+    area + whole.x * (first.y - lo.y)
+}
+
+/// A face's rings and what is kept beside each, in step.
+struct Joined<'a> {
+    rings: &'a mut Vec<Vec<Point2>>,
+    anchors: &'a mut Vec<Vec<Option<Point>>>,
+    folds: &'a mut Vec<Vec<(usize, f64)>>,
+    ties: &'a mut Vec<Vec<usize>>,
+    wires: &'a mut Vec<Shape>,
+}
+
+/// Merge each pair of rims in `pairs`, winding along chart direction
+/// `axis` of period `period`, into one ring round the strip between them;
+/// every other ring (a hole through the band) is slid by whole periods
+/// into the stretch the bands stand on. The joining runs are drawn to the
+/// chord as `drawn` places and sizes it. Whether every run kept within
+/// the chord.
+fn join_bands(
+    joined: &mut Joined<'_>,
+    surface: &SurfaceGeometry,
+    (axis, period): (usize, f64),
+    pairs: &[(usize, usize)],
+    (seam_placement, deflection): (&ogeom_math::Transform, Deflection),
+    tol: Tolerances,
+) -> bool {
+    let mut met = true;
+    let along = |p: Point2| if axis == 0 { p.x } else { p.y };
+    let across = |p: Point2| if axis == 0 { p.y } else { p.x };
+    let make = |a: f64, c: f64| {
+        if axis == 0 {
+            Point2::new(a, c)
+        } else {
+            Point2::new(c, a)
+        }
+    };
+    let d_of = |ring: &[Point2]| -> f64 { ring.last().map_or(0.0, |l| along(*l) - along(ring[0])) };
+    let rims: Vec<usize> = pairs.iter().flat_map(|&(i, j)| [i, j]).collect();
+    let Some(&(first_rim, _)) = pairs.first() else {
+        return met;
+    };
+    let rings = &mut *joined.rings;
+    let ring_anchors = &mut *joined.anchors;
+    // The column the joining runs stand on. Wherever the first rim's
+    // chain happens to end is as good as anywhere for the rims
+    // themselves, and no good at all when a third ring lies there: a
+    // cross hole through a bore wall, whose loop the runs would then cut
+    // through, two constraints refused and the face never drawn whole. So
+    // the column is chosen where no other ring is, in the widest gap the
+    // others leave round the period, and every rim is re-cut to begin
+    // there: the same chains, the same lifted points, begun a turn's
+    // fraction round.
+    let column = {
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for (k, ring) in rings.iter().enumerate() {
+            if rims.contains(&k) {
+                continue;
+            }
+            let (lo, hi) = ring
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(along(*p)), hi.max(along(*p)))
+                });
+            if lo.is_finite() && hi - lo < period {
+                spans.push((lo.rem_euclid(period), hi - lo));
+            }
+        }
+        let fallback = rings[first_rim].last().map_or(0.0, |l| along(*l));
+        if spans.is_empty() {
+            fallback
+        } else {
+            // The widest gap between the spans' images on one turn.
+            let mut edges: Vec<(f64, f64)> =
+                spans.iter().map(|(lo, len)| (*lo, lo + len)).collect();
+            edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut best = (f64::NEG_INFINITY, fallback);
+            for k in 0..edges.len() {
+                let end = edges[k].1;
+                let next = if k + 1 < edges.len() {
+                    edges[k + 1].0
+                } else {
+                    edges[0].0 + period
+                };
+                if next - end > best.0 {
+                    best = (next - end, f64::midpoint(end, next));
+                }
+            }
+            best.1
+        }
+    };
+    let recut = |chain: &mut Vec<Point2>, anchors: &mut Vec<Option<Point>>| {
+        // The chain runs one period from its first point, either way
+        // round; it is cut where it first reaches the column in its own
+        // direction, and its head carried a period on to the tail, closing
+        // on the same lifted point.
+        let n = chain.len();
+        if n < 3 {
+            return;
+        }
+        let forward = d_of(chain) > 0.0;
+        let start = along(chain[0]);
+        let target = if forward {
+            start + (column - start).rem_euclid(period)
+        } else {
+            start - (start - column).rem_euclid(period)
+        };
+        let reached = |k: usize| {
+            if forward {
+                along(chain[k]) >= target
+            } else {
+                along(chain[k]) <= target
+            }
+        };
+        let Some(k) = (1..n - 1).find(|&k| reached(k)) else {
+            return;
+        };
+        if k <= 1 {
+            return;
+        }
+        let carry = if forward { period } else { -period };
+        let mut turned: Vec<Point2> = chain[k..].to_vec();
+        let mut turned_anchors: Vec<Option<Point>> = anchors[k..].to_vec();
+        for (p, a) in chain[1..=k].iter().zip(&anchors[1..=k]) {
+            turned.push(make(along(*p) + carry, across(*p)));
+            turned_anchors.push(*a);
+        }
+        *chain = turned;
+        *anchors = turned_anchors;
+    };
+    let mut gone = Vec::with_capacity(pairs.len());
+    let mut band = None;
+    for &(i, j) in pairs {
+        recut(&mut rings[i], &mut ring_anchors[i]);
+        recut(&mut rings[j], &mut ring_anchors[j]);
+        let sign = d_of(&rings[i]).signum();
+        let b = std::mem::take(&mut rings[j]);
+        let b_anchors = std::mem::take(&mut ring_anchors[j]);
+        gone.push(j);
+        let a = &mut rings[i];
+        let a_anchors = &mut ring_anchors[i];
+        let a_last = a.last().copied().unwrap_or(a[0]);
+        // Whole periods only: the second chain slides along the unrolled
+        // chart until its start stands nearest the first chain's end.
+        let shift = ((along(a_last) - along(b[0])) / period).round() * period;
+        let b_first = make(along(b[0]) + shift, across(b[0]));
+        // The run is no edge of the file's, so nothing else draws it to
+        // the chord: it is drawn here, as the grid's lines are.
+        let run_met = std::cell::Cell::new(true);
+        let fractions = joining_run(
+            surface,
+            a_last,
+            b_first,
+            seam_placement,
+            deflection,
+            &run_met,
+            tol,
+        );
+        met &= run_met.get();
+        let inner = &fractions[1..fractions.len() - 1];
+        for &f in inner {
+            a.push(make(
+                along(a_last) + (along(b_first) - along(a_last)) * f,
+                across(a_last) + (across(b_first) - across(a_last)) * f,
+            ));
+            a_anchors.push(None);
+        }
+        for (p, anchor) in b.iter().zip(&b_anchors) {
+            a.push(make(along(*p) + shift, across(*p)));
+            a_anchors.push(*anchor);
+        }
+        // The way back: the same run, one period over, walked the other
+        // way; the two runs lift to identical points.
+        for &f in inner.iter().rev() {
+            a.push(make(
+                along(a_last) + (along(b_first) - along(a_last)) * f - sign * period,
+                across(a_last) + (across(b_first) - across(a_last)) * f,
+            ));
+            a_anchors.push(None);
+        }
+        band.get_or_insert(i);
+    }
+    // The bands now stand on one stretch of the chart, a period wide from
+    // where the rims were cut; every other ring (a hole through the wall)
+    // is slid by whole periods into that stretch, the same lifted points,
+    // or it stands outside the band it belongs in.
+    let (band_lo, band_hi) = band.map_or((f64::INFINITY, f64::NEG_INFINITY), |i| {
+        rings[i]
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(along(*p)), hi.max(along(*p)))
+            })
+    });
+    for (k, ring) in rings.iter_mut().enumerate() {
+        if rims.contains(&k) || ring.is_empty() {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let mean = ring.iter().map(|p| along(*p)).sum::<f64>() / ring.len() as f64;
+        if mean >= band_lo && mean <= band_hi {
+            continue;
+        }
+        let turns = ((mean - band_lo) / period).floor();
+        if turns == 0.0 {
+            continue;
+        }
+        for p in ring.iter_mut() {
+            *p = make(along(*p) - turns * period, across(*p));
+        }
+    }
+    gone.sort_unstable_by(|a, b| b.cmp(a));
+    for j in gone {
+        rings.remove(j);
+        ring_anchors.remove(j);
+        joined.folds.remove(j);
+        joined.ties.remove(j);
+        joined.wires.remove(j);
+    }
+    met
 }
 
 /// Collapse a ring's consecutive near-duplicate points, its closing one
@@ -1067,11 +1307,4 @@ pub(super) fn junction_candidates<'a>(
     } else {
         ys
     }
-}
-
-/// Whether a surface is periodic in `u` alone: the charts on which a wound
-/// ring cannot close against a translate of itself and needs a partner.
-fn geometry_winds(surface: &SurfaceGeometry) -> bool {
-    use ogeom_geom::Surface as _;
-    surface.is_periodic_u() && !surface.is_periodic_v()
 }

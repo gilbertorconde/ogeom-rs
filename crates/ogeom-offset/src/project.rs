@@ -90,6 +90,7 @@ pub fn normal_projection(
         seats.push(Seat {
             face,
             surface_id: data.surface,
+            periods: ogeom_mesh::chart_periods(&surface, tol),
             surface: surface.transformed(&placement, tol)?,
             rings,
         });
@@ -155,7 +156,7 @@ pub fn normal_projection(
             // surface's own window, so a run crossing the seam arrives torn,
             // and a fit through a tear is a fit through a jump it cannot
             // make. Unwrapped, the run is continuous again.
-            unwrap(&mut chart, &seats[seat].surface);
+            unwrap(&mut chart, seats[seat].periods);
             // The run over [0, 1]: its stations where the walk left them,
             // and the foot anywhere between, landed on the run's own face
             // and unwrapped against the station before it.
@@ -173,7 +174,7 @@ pub fn normal_projection(
                     chart[k],
                     Point2::new(projection.parameters.0, projection.parameters.1),
                 ];
-                unwrap(&mut uv, surface);
+                unwrap(&mut uv, seats[seat].periods);
                 Ok((surface.point_at(uv[1].x, uv[1].y, tol)?, uv[1]))
             };
             // Fitted together, so the two descriptions share a parameter:
@@ -229,12 +230,16 @@ struct Seat {
     surface_id: SurfaceId,
     /// The surface in world space.
     surface: SurfaceGeometry,
+    /// What the surface's chart comes back on itself by, each way.
+    periods: (Option<f64>, Option<f64>),
     /// The face's trim, as chart rings.
     rings: Vec<Vec<Point2>>,
 }
 
 /// The nearest face whose *trim* holds the foot, with the foot and its
-/// chart position.
+/// chart position: where the face's rings stand, which on a chart that
+/// comes back on itself may be whole periods from where the projection
+/// answers it.
 fn nearest_seat(
     seats: &[Seat],
     at: Point,
@@ -244,11 +249,12 @@ fn nearest_seat(
     for (i, seat) in seats.iter().enumerate() {
         let projection = ogeom_algo::project_on_surface(&seat.surface, at, 24, tol)?;
         let (u, v) = projection.parameters;
-        let uv = Point2::new(u, v);
+        let uv =
+            ogeom_algo::classify::carried_to_rings(seat.periods, &seat.rings, Point2::new(u, v));
         if !inside_rings(&seat.rings, uv) {
             continue;
         }
-        let foot = seat.surface.point_at(u, v, tol)?;
+        let foot = seat.surface.point_at(uv.x, uv.y, tol)?;
         let distance = foot.distance(at);
         if best.as_ref().is_none_or(|(.., held)| distance < *held) {
             best = Some((i, foot, uv, distance));
@@ -257,22 +263,11 @@ fn nearest_seat(
     Ok(best.map(|(i, foot, uv, _)| (i, foot, uv)))
 }
 
-/// Undo the folding a periodic chart applies: every step longer than half a
-/// period is that period the other way.
-fn unwrap(chart: &mut [Point2], surface: &SurfaceGeometry) {
-    let ((u0, u1), (v0, v1)) = surface.domain();
-    let periods = [
-        if surface.is_periodic_u() {
-            u1 - u0
-        } else {
-            0.0
-        },
-        if surface.is_periodic_v() {
-            v1 - v0
-        } else {
-            0.0
-        },
-    ];
+/// Undo the folding a chart that comes back on itself applies, `periods`
+/// each way: every step longer than half a period is that period the
+/// other way.
+fn unwrap(chart: &mut [Point2], (wraps_u, wraps_v): (Option<f64>, Option<f64>)) {
+    let periods = [wraps_u.unwrap_or(0.0), wraps_v.unwrap_or(0.0)];
     for k in 1..chart.len() {
         let previous = chart[k - 1];
         let mut here = chart[k];

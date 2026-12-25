@@ -21,3 +21,4 @@ mod thickness;
 mod tight;
 mod torus_bands;
 mod welded_wire;
+mod wound_rims;
