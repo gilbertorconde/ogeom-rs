@@ -11,7 +11,9 @@
 //! plane, cylinder, cone, sphere or torus bounded by a chart rectangle or a
 //! full circle has a closed form; any other face with pcurves is integrated
 //! round its chart boundary by Green's theorem. Either way the result
-//! reports a deflection of zero.
+//! reports a deflection of zero: exact to rounding where the pcurves are
+//! the edges' own curves on the surface, and within what the edges'
+//! stated tolerances allow where a pcurve was fitted to its edge.
 //!
 //! A face's placement may scale: it is integrated on its surface placed
 //! rigidly, and each sample is carried out by the scale.
@@ -68,6 +70,13 @@ pub struct MassProperties {
     /// The honest statement of accuracy. For a shape with only planar faces
     /// and straight edges the result is exact whatever this says, because the
     /// tessellation is exact.
+    ///
+    /// Zero where every face was integrated on its own surface, bounded by
+    /// its pcurves: to rounding where the pcurves are the edges' own
+    /// curves on the surface. A pcurve fitted to its edge stands off it by
+    /// up to the edge's stated tolerance, and the region it bounds by as
+    /// much, so the result then holds to what the edges' tolerances allow:
+    /// the boundary's length times the tolerance, for an area.
     pub deflection: f64,
 }
 
@@ -752,6 +761,19 @@ fn exact_volume_properties(
     // facing in that `turning` does not turn.
     let mut turned: ogeom_core::FastSet<Occurrence> = ogeom_core::FastSet::default();
     if !flags.sets.is_empty() {
+        // A band whose region its edges' senses chose between the two its
+        // rims bound (a torus's, see `mass_chart`) stands in the walks as
+        // that region; the probe reads the solid as point classification
+        // does, which need not pair the rims the same way. Turning such a
+        // solid's faces on the probe's word could turn the band's set, or
+        // its neighbours', against what the band's region needs, and is
+        // left to the mesh.
+        if exact
+            .iter()
+            .any(|face| matches!(face, ExactFace::Chart(chart) if chart.sensed()))
+        {
+            return Ok(None);
+        }
         if turning == Turning::WholeShells
             && flags.sets.iter().flatten().any(|(_, against)| *against)
         {
@@ -1340,31 +1362,38 @@ fn integrate_face<A: Clone>(
                 | ogeom_geom::SurfaceGeometry::Extrusion(_) => (true, false),
                 _ => (true, true),
             };
-            let breaks =
-                |lo: f64, hi: f64, angular: bool, knots: Option<&ogeom_math::KnotVector>| {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let panels = if angular {
-                        ((hi - lo) / QUARTER).ceil().clamp(1.0, 64.0) as usize
-                    } else {
-                        1
-                    };
-                    #[allow(clippy::cast_precision_loss)]
-                    let mut out: Vec<f64> = (0..=panels)
-                        .map(|i| lo + (hi - lo) * i as f64 / panels as f64)
-                        .collect();
-                    if let Some(knots) = knots {
-                        out.extend(
-                            knots
-                                .distinct()
-                                .into_iter()
-                                .map(|(k, _)| k)
-                                .filter(|k| *k > lo && *k < hi),
-                        );
-                        out.sort_by(f64::total_cmp);
-                        out.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
-                    }
-                    out
+            // A chart that closes repeats its knot lines every period, and a
+            // rectangle across the join meets the copies.
+            let (u_period, v_period) = ogeom_mesh::chart_periods(surface, tol);
+            let breaks = |lo: f64,
+                          hi: f64,
+                          angular: bool,
+                          knots: Option<&ogeom_math::KnotVector>,
+                          period: Option<f64>|
+             -> OgeomResult<Vec<f64>> {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let panels = if angular {
+                    ((hi - lo) / QUARTER).ceil().clamp(1.0, 64.0) as usize
+                } else {
+                    1
                 };
+                #[allow(clippy::cast_precision_loss)]
+                let mut out: Vec<f64> = (0..=panels)
+                    .map(|i| lo + (hi - lo) * i as f64 / panels as f64)
+                    .collect();
+                if let Some(knots) = knots {
+                    let lines: Vec<f64> = knots.distinct().into_iter().map(|(k, _)| k).collect();
+                    out.extend(crate::mass_chart::lines_between(
+                        &lines,
+                        period.unwrap_or(0.0),
+                        lo,
+                        hi,
+                    )?);
+                    out.sort_by(f64::total_cmp);
+                    out.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
+                }
+                Ok(out)
+            };
             // A swept curve's knots stand across its sweep: in `u` for an
             // extrusion, in `v` for a revolution.
             fn curve_knots(curve: &ogeom_geom::Curve) -> Option<&ogeom_math::KnotVector> {
@@ -1381,8 +1410,8 @@ fn integrate_face<A: Clone>(
                 _ => (None, None),
             };
             let (u_breaks, v_breaks) = (
-                breaks(u0, u1, angular_u, u_knots),
-                breaks(v0, v1, angular_v, v_knots),
+                breaks(u0, u1, angular_u, u_knots, u_period)?,
+                breaks(v0, v1, angular_v, v_knots, v_period)?,
             );
             let mut failure = None;
             for uw in u_breaks.windows(2) {
@@ -1609,7 +1638,9 @@ type PlacedCurves = ogeom_core::FastMap<Occurrence, (ogeom_geom::Curve, (f64, f6
 /// The comparison ties faces into sets, and says nothing about one set
 /// against another: a face the walks cannot be read on (a station at a
 /// cone's apex, where the surface has no normal, a trim that is no closed
-/// loop) is a set of its own, and so is each closed shell. Turning a whole
+/// loop) is a set of its own, and so is each closed shell. A face with a
+/// wire winding its chart that its loops cannot read (see
+/// [`FaceWalk::Wound`]) is reported as disagreeing. Turning a whole
 /// set over turns its share of the volume over without any edge noticing,
 /// so where there is more than one set, or a set holds faces turned
 /// against each other, [`Flags::sets`] lists the faces of each, for the
@@ -1635,17 +1666,28 @@ pub(crate) fn flags_agree(model: &Model, shape: &Shape, tol: Tolerances) -> Ogeo
     });
     for (index, (face, found)) in faces.iter().zip(walked).enumerate() {
         match found? {
-            Some(found) => {
+            FaceWalk::Read(found) => {
                 for (edge, ahead, outer) in found {
                     walks.entry(edge).or_default().push((ahead, index, outer));
                 }
             }
-            None => {
+            FaceWalk::Unread => {
                 ogeom_core::diag!(
                     Channel::Mass,
                     "MASS face {:?} cannot be walked",
                     face.node()
                 );
+            }
+            FaceWalk::Wound => {
+                ogeom_core::diag!(
+                    Channel::Mass,
+                    "MASS face {:?} has a wire winding its chart",
+                    face.node()
+                );
+                return Ok(Flags {
+                    agree: false,
+                    sets: Vec::new(),
+                });
             }
         }
     }
@@ -1761,8 +1803,9 @@ fn set_of(parent: &mut [(usize, bool)], at: usize) -> (usize, bool) {
 /// What [`flags_agree`] found.
 pub(crate) struct Flags {
     /// Whether the walks tie every face consistently: no loop of faces
-    /// round which the turns between neighbours fail to cancel, and no
-    /// edge walked unevenly by three faces or more.
+    /// round which the turns between neighbours fail to cancel, no edge
+    /// walked unevenly by three faces or more, and no face wound as
+    /// [`FaceWalk::Wound`] says.
     pub agree: bool,
     /// Where the faces fall into more than one set, or a set holds faces
     /// turned against each other, the faces of each set, each with whether
@@ -1776,23 +1819,37 @@ pub(crate) struct Flags {
 /// the station is on the face's outer boundary.
 type EdgeWalk = (Occurrence, bool, bool);
 
-/// Each station of `face`'s walk along its edges; `None` where the walk
-/// cannot be read on it.
+/// What [`face_walks`] reads off a face.
+enum FaceWalk {
+    /// Each station of the walk.
+    Read(Vec<EdgeWalk>),
+    /// Nothing: the face stands in a set of its own, for the probe.
+    Unread,
+    /// Nothing, and the shell's walks are not to be trusted either: a
+    /// wire of the face winds a chart that closes, and the closed forms
+    /// take none of the face's loops (they wind both ways round, their
+    /// senses name no region, a pcurve runs the far way round its
+    /// surface's closure), so neither the loops nor the wire's middle say
+    /// which side the face is on.
+    Wound,
+}
+
+/// Each station of `face`'s walk along its edges, or why there is none.
 fn face_walks(
     model: &Model,
     face: &Shape,
     curves: &mut PlacedCurves,
     tol: Tolerances,
-) -> OgeomResult<Option<Vec<EdgeWalk>>> {
+) -> OgeomResult<FaceWalk> {
     use ogeom_geom::Curve2d as _;
     use ogeom_geom::Surface as _;
     let placed_at = ogeom_topo::Location::default();
     let mut walks = Vec::new();
     let Some(data) = model.node(face).and_then(|n| n.data().as_face()).cloned() else {
-        return Ok(None);
+        return Ok(FaceWalk::Unread);
     };
     let Some(surface) = model.geometry().surface(data.surface) else {
-        return Ok(None);
+        return Ok(FaceWalk::Unread);
     };
     let placement = face.transform(model.datums())?;
     let placed = surface.clone().transformed(&placement, tol)?;
@@ -1816,13 +1873,13 @@ fn face_walks(
             let raw = du.cross(dv);
             let inward = du * toward.x + dv * toward.y;
             if raw.magnitude() <= tol.angular() || inward.magnitude() <= tol.angular() {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             }
             let out = raw / raw.magnitude() * flag;
             let walk = out.cross(inward / inward.magnitude());
             let station = placed.point_at(at.x, at.y, tol)?;
             let Some(along) = edge_heading(model, &edge, station, curves, tol)? else {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             };
             walks.push((
                 (edge.node(), edge.location().clone()),
@@ -1830,11 +1887,11 @@ fn face_walks(
                 true,
             ));
         }
-        return Ok(Some(walks));
+        return Ok(FaceWalk::Read(walks));
     }
     // The pcurves read below are the unplaced face's.
     if face.location() != &placed_at {
-        return Ok(None);
+        return Ok(FaceWalk::Unread);
     }
     // Otherwise each wire's middle in the chart stands in for the side
     // the face lies on, and which wire is the boundary:
@@ -1855,7 +1912,19 @@ fn face_walks(
             *uses.entry(edge.node()).or_default() += 1;
         }
     }
-    for wire in &wires {
+    // A wire wrapping a chart that closes (a rim running a whole turn round
+    // a band, its ends a period apart) has no middle inside what it
+    // bounds: its middle lies on it, and reads the material along the rim
+    // instead of across it. Whether one does is read off its junctions as
+    // the chart integration reads them, not off where its ends stand. Such
+    // a face leaves the whole shape to the mesh rather than stand in a set
+    // of its own: what its loops do not say, its own mesh, drawn off the
+    // same pcurves, need not say rightly either.
+    let wraps = crate::mass_chart::wire_wraps(model, face, tol)?;
+    for (index, wire) in wires.iter().enumerate() {
+        if wraps.get(index) == Some(&Some(true)) {
+            return Ok(FaceWalk::Wound);
+        }
         let mut here = Vec::new();
         let mut sum = ogeom_math::Vector2::new(0.0, 0.0);
         let (mut lo, mut hi) = (
@@ -1869,14 +1938,14 @@ fn face_walks(
         let mut ends: Vec<ogeom_math::Point2> = Vec::new();
         for edge in model.ordered_children_of(wire)? {
             if edge.location() != &placed_at {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             }
             let Some(repr) = model
                 .node(&edge)
                 .and_then(|n| n.data().as_edge())
                 .and_then(|d| d.pcurve_for(data.surface, edge.location()))
             else {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             };
             // A seam bounds its face twice, once down each column.
             let sides: Vec<(ogeom_topo::PCurveId, (f64, f64))> = match repr {
@@ -1896,11 +1965,11 @@ fn face_walks(
                     range,
                     ..
                 } => vec![(*forward, *range), (*reversed, *range)],
-                _ => return Ok(None),
+                _ => return Ok(FaceWalk::Unread),
             };
             for (id, range) in sides {
                 let Some(pcurve) = model.geometry().pcurve(id) else {
-                    return Ok(None);
+                    return Ok(FaceWalk::Unread);
                 };
                 ends.push(pcurve.point_at(range.0, tol)?);
                 ends.push(pcurve.point_at(range.1, tol)?);
@@ -1920,14 +1989,14 @@ fn face_walks(
             }
         }
         if here.is_empty() && once.is_empty() {
-            return Ok(None);
+            return Ok(FaceWalk::Unread);
         }
         // A seam used once runs down the column its neighbours meet.
         for (edge, sides, range) in once {
             let mut best: Option<(f64, ogeom_topo::PCurveId)> = None;
             for id in sides {
                 let Some(pcurve) = model.geometry().pcurve(id) else {
-                    return Ok(None);
+                    return Ok(FaceWalk::Unread);
                 };
                 let mut d = f64::INFINITY;
                 for t in [range.0, range.1] {
@@ -1941,10 +2010,10 @@ fn face_walks(
                 }
             }
             let Some((_, id)) = best else {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             };
             let Some(pcurve) = model.geometry().pcurve(id) else {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             };
             const STATIONS: usize = 4;
             for step in 1..=STATIONS {
@@ -1964,7 +2033,7 @@ fn face_walks(
     }
     let Some(outer) = (0..middles.len()).max_by(|a, b| middles[*a].1.total_cmp(&middles[*b].1))
     else {
-        return Ok(None);
+        return Ok(FaceWalk::Unread);
     };
     for (index, here) in stations.into_iter().enumerate() {
         let (middle, _) = middles[index];
@@ -1973,7 +2042,7 @@ fn face_walks(
             let (du, dv) = placed.d1_at(at.x, at.y, tol)?;
             let raw = du.cross(dv);
             if raw.magnitude() <= tol.angular() {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             }
             let out = raw / raw.magnitude() * flag;
             // Which way the material lies from this point of the
@@ -1983,7 +2052,7 @@ fn face_walks(
             let toward = if index == outer { toward } else { -toward };
             let inward = du * toward.x + dv * toward.y;
             if inward.magnitude() <= tol.angular() {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             }
             let walk = out.cross(inward / inward.magnitude());
             // Against the edge's own direction, so the two faces'
@@ -1993,7 +2062,7 @@ fn face_walks(
             // need be its curve's.
             let station = placed.point_at(at.x, at.y, tol)?;
             let Some(along) = edge_heading(model, &edge, station, curves, tol)? else {
-                return Ok(None);
+                return Ok(FaceWalk::Unread);
             };
             walks.push((
                 (edge.node(), edge.location().clone()),
@@ -2002,7 +2071,7 @@ fn face_walks(
             ));
         }
     }
-    Ok(Some(walks))
+    Ok(FaceWalk::Read(walks))
 }
 
 /// Whether the first face of each of `sets` faces into the solid it
@@ -3078,6 +3147,46 @@ mod tests {
         assert!(volume_properties(&model, &built.shape, bad, T).is_err());
         assert!(surface_properties(&model, &built.shape, bad, T).is_err());
         assert!(linear_properties(&model, &built.shape, bad, T).is_err());
+    }
+
+    /// A face of a cylinder of radius 2 bounded by one rim alone, where the
+    /// plane `z = 3 + 15 x` cuts it: one loop winding the chart gives the
+    /// chart's loops no region, and the walk falls back to the wire's
+    /// middle. In the chart the rim runs a whole turn round and some sixty
+    /// along the axis, its ends a period apart, a tenth of its reach: its
+    /// middle lies on the rim itself, and says nothing of which side the
+    /// face is on. The walk is refused rather than read off it, and the
+    /// shell's flags with it.
+    #[test]
+    fn a_rim_winding_the_chart_gives_no_middle_to_walk_from() {
+        use ogeom_geom::{CylinderSurface, EllipseCurve, SurfaceGeometry};
+        use ogeom_math::{Cylinder, Ellipse, Frame};
+        let (r, k) = (2.0, 15.0);
+        let mut model = Model::new();
+        let normal = Direction::new(Vector::new(-k, 0.0, 1.0), T).unwrap();
+        let major = Direction::new(Vector::new(1.0, 0.0, k), T).unwrap();
+        let frame = Frame::new(Point::new(0.0, 0.0, 3.0), normal, major, T).unwrap();
+        let ellipse = Ellipse::new(frame, r * k.hypot(1.0), r, T).unwrap();
+        let rim = crate::make_edge(
+            &mut model,
+            EllipseCurve::new(ellipse).into(),
+            (0.0, core::f64::consts::TAU),
+            T,
+        )
+        .unwrap()
+        .shape;
+        let wall: SurfaceGeometry =
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, r, T).unwrap(), (-50.0, 50.0))
+                .unwrap()
+                .into();
+        let face = crate::make_face_with_pcurves(&mut model, wall, &[vec![rim]], T)
+            .unwrap()
+            .shape;
+        let mut curves = PlacedCurves::default();
+        assert!(matches!(
+            face_walks(&model, &face, &mut curves, T).unwrap(),
+            FaceWalk::Wound
+        ));
     }
 }
 

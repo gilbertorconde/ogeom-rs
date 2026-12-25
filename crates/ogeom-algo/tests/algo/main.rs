@@ -1,6 +1,7 @@
 //! The integration tests of `ogeom-algo`, in one test program so the
 //! crate links once.
 
+mod across_joins;
 mod curve_hit;
 mod deviation;
 mod distance;
@@ -14,7 +15,9 @@ mod nearest_local;
 mod periodic_projection;
 mod placed_sewing;
 mod scaled_trims;
+mod seamless_bands;
 mod tapered_prism_history;
 mod thickness;
 mod tight;
+mod torus_bands;
 mod welded_wire;
