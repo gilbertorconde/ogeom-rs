@@ -14,7 +14,7 @@ use ogeom::algo::{
     MeshSolidOptions, Severity, check, solid_from_mesh, tight_bounds, volume_properties,
 };
 use ogeom::core::Tolerances;
-use ogeom::math::{Direction, Frame, Point, Vector};
+use ogeom::math::{Direction, Frame, Point, Transform, Vector};
 use ogeom::mesh::Deflection;
 use ogeom::topo::{Model, Shape, ShapeType, Triangulation, explore_unique};
 use walks::edges_walked_one_way;
@@ -3580,6 +3580,31 @@ fn plan_area(polygon: &[(f64, f64)]) -> f64 {
         / 2.0
 }
 
+/// How far apart two straight-sided outlines in plan stand, each given by
+/// its sides: the nearest two points of two outlines that do not cross lie
+/// one at a corner of either.
+fn outlines_apart(a: &[[(f64, f64); 2]], b: &[[(f64, f64); 2]]) -> f64 {
+    let to_side = |p: (f64, f64), [q, r]: [(f64, f64); 2]| {
+        let (dx, dy) = (r.0 - q.0, r.1 - q.1);
+        let t = (((p.0 - q.0) * dx + (p.1 - q.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        (p.0 - q.0 - t * dx).hypot(p.1 - q.1 - t * dy)
+    };
+    let one_way = |a: &[[(f64, f64); 2]], b: &[[(f64, f64); 2]]| {
+        a.iter()
+            .flatten()
+            .flat_map(|&p| b.iter().map(move |&side| to_side(p, side)))
+            .fold(f64::INFINITY, f64::min)
+    };
+    one_way(a, b).min(one_way(b, a))
+}
+
+/// The sides of a closed polygon.
+fn sides_of(polygon: &[(f64, f64)]) -> Vec<[(f64, f64); 2]> {
+    (0..polygon.len())
+        .map(|i| [polygon[i], polygon[(i + 1) % polygon.len()]])
+        .collect()
+}
+
 /// `subject` clipped to the convex anticlockwise polygon `window`.
 fn clip_to_convex(subject: &[(f64, f64)], window: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut out = subject.to_vec();
@@ -3732,6 +3757,13 @@ fn standoff_inside(
 /// the cut are what is left of the three. A result's volume is its exact
 /// one, run round each face's own chart.
 ///
+/// Where the pad's floor lies inside the slab between rows of as many
+/// segments as the top's, the fuse's floor is one face whose two wires
+/// stand apart by the draft there ([`floor_ring`]).
+///
+/// Each operation runs in a model of its own, so none sees the operands
+/// another widened.
+///
 /// Where rows that lean alike merge into one face on a fitted plane, its
 /// vertices stand off the plane by up to their tolerance. That standoff
 /// times the area of each face the pad's floor crosses is returned.
@@ -3741,21 +3773,19 @@ fn pad_on_a_drafted_slab(
     counts: [u32; 7],
     rows_kept: bool,
 ) -> Result<f64, String> {
-    pad_on_a_drafted_slab_split(depth, draft, counts, rows_kept, None)
+    pad_on_a_drafted_slab_in(depth, draft, counts, rows_kept, &Frame::WORLD, false)
 }
 
-/// As [`pad_on_a_drafted_slab`], with `split` naming the one operation
-/// whose result is known to keep a face whose wires touch round a loop (a
-/// face in pieces, which [`check`] reads as broken): that operation's
-/// result must read as that and nothing else, and its volume and its
-/// tessellation are read as the others' are. Where the face is whole, the
-/// case belongs with the others again.
-fn pad_on_a_drafted_slab_split(
+/// As [`pad_on_a_drafted_slab`], with the converted slab moved from the
+/// world into `frame` before the pad is made, and the pad the first operand
+/// where `swap` says so: the cut is then the pad less the slab.
+fn pad_on_a_drafted_slab_in(
     depth: f64,
     draft: f64,
     counts: [u32; 7],
     rows_kept: bool,
-    split: Option<&str>,
+    frame: &Frame,
+    swap: bool,
 ) -> Result<f64, String> {
     let rows = [0.0_f64, 1.5, 3.0, 4.5, 5.8333, 7.1667, 8.5];
     let top = 8.5;
@@ -3844,9 +3874,8 @@ fn pad_on_a_drafted_slab_split(
         })
         .collect();
     let pad_volume = plan_area(&window) * depth;
-    let section = |band: &[(u32, u32)], z: f64| -> f64 {
-        let polygon: Vec<(f64, f64)> = band
-            .iter()
+    let band_at = |band: &[(u32, u32)], z: f64| -> Vec<(f64, f64)> {
+        band.iter()
             .map(|&(l, h)| {
                 let (p, q) = (
                     local(mesh.positions[l as usize]),
@@ -3855,8 +3884,10 @@ fn pad_on_a_drafted_slab_split(
                 let t = (z - p.z) / (q.z - p.z);
                 (p.x + t * (q.x - p.x), p.y + t * (q.y - p.y))
             })
-            .collect();
-        plan_area(&clip_to_convex(&polygon, &window))
+            .collect()
+    };
+    let section = |band: &[(u32, u32)], z: f64| -> f64 {
+        plan_area(&clip_to_convex(&band_at(band, z), &window))
     };
     let floor = mesh.positions[upper[0] as usize].z - depth;
     let mut common_volume = 0.0;
@@ -3888,19 +3919,8 @@ fn pad_on_a_drafted_slab_split(
     let slab = solid_from_mesh(&mut model, &mesh, &options, T)
         .unwrap()
         .shape;
-    let lid = explore_unique(&model, &slab, ShapeType::Face)
-        .unwrap()
-        .into_iter()
-        .find(|f| {
-            let (p, n) = ogeom::algo::face_normal(&model, f, T).unwrap();
-            n.z > 0.999 && (p.z - top).abs() < 1e-3
-        })
-        .unwrap();
-    let pad = ogeom::algo::make_prism(&mut model, &lid, Vector::new(0.0, 0.0, -depth), T)
-        .unwrap()
-        .shape;
     let fine = Deflection::with_chord(1e-3).unwrap();
-    let mut doubt = 0.0;
+    let (mut doubt, mut floor_off) = (0.0, 0.0_f64);
     for face in explore_unique(&model, &slab, ShapeType::Face).unwrap() {
         let (on, normal) = ogeom::algo::face_normal(&model, &face, T).unwrap();
         let (mut off, mut low, mut high) = (0.0_f64, f64::MAX, f64::MIN);
@@ -3916,6 +3936,7 @@ fn pad_on_a_drafted_slab_split(
             (low, high) = (low.min(p.z), high.max(p.z));
         }
         if low < floor && high > floor {
+            floor_off = floor_off.max(off);
             let area = ogeom::algo::surface_properties(&model, &face, fine, T)
                 .unwrap()
                 .mass;
@@ -3933,33 +3954,86 @@ fn pad_on_a_drafted_slab_split(
             .unwrap();
         halves.push((out, out.x * a.0 + out.y * a.1));
     }
+    // Where the floor lies inside the slab between two rows of as many
+    // segments as the top's, each rung joins corners at the same place
+    // round the corner, and the mesh's own section there stands inside the
+    // pad's outline by the draft at that height. Rows of other counts put
+    // corners outside the top's chords, and the section crosses the
+    // outline.
+    // The walls stand within a degree of upright, so the section of a
+    // face's plane at the floor stands within twice its standoff of the
+    // mesh's section in plan, and the ring's area within that times the
+    // section's perimeter of the mesh's ring.
+    let floor_ring_of = (0..rows.len() - 1)
+        .find(|&j| {
+            let z = |row: &[u32]| mesh.positions[row[0] as usize].z;
+            z(&rings[j]) < floor && floor < z(&rings[j + 1])
+        })
+        .filter(|&j| counts[j] == counts[6] && counts[j + 1] == counts[6])
+        .map(|j| {
+            let section = band_at(&rungs[j], floor);
+            let perimeter: f64 = sides_of(&section)
+                .iter()
+                .map(|[a, b]| (b.0 - a.0).hypot(b.1 - a.1))
+                .sum();
+            Ring {
+                apart: outlines_apart(&sides_of(&section), &sides_of(&window)) - 2.0 * floor_off,
+                area: plan_area(&window) - plan_area(&section),
+                area_doubt: 2.0 * floor_off * perimeter,
+            }
+        });
     let (inside, whole, standoff_doubt) = standoff_inside(&model, &slab, &mesh, &halves, local);
     let outside = whole - inside;
+    let pad_less_slab = pad_volume - common_volume - inside;
     for (name, expected) in [
         ("fuse", slab_volume + pad_volume - common_volume + outside),
         ("common", common_volume + inside),
-        ("cut", slab_volume - common_volume + outside),
+        (
+            "cut",
+            if swap {
+                pad_less_slab
+            } else {
+                slab_volume - common_volume + outside
+            },
+        ),
     ] {
+        let mut model = model.clone();
+        let slab = if *frame == Frame::WORLD {
+            slab.clone()
+        } else {
+            ogeom::algo::transformed(&mut model, &slab, Transform::from_frame(frame))
+                .unwrap()
+                .shape
+        };
+        let up: Vector = frame.z().into();
+        let lid = explore_unique(&model, &slab, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .find(|f| {
+                let (p, n) = ogeom::algo::face_normal(&model, f, T).unwrap();
+                n.dot(up) > 0.999 && (frame.to_local(p).z - top).abs() < 1e-3
+            })
+            .unwrap();
+        let pad = ogeom::algo::make_prism(&mut model, &lid, up * -depth, T)
+            .unwrap()
+            .shape;
+        let (a, b) = if swap { (&pad, &slab) } else { (&slab, &pad) };
         let made = match name {
-            "fuse" => ogeom::boolean::fuse(&mut model, &slab, &pad, T),
-            "common" => ogeom::boolean::common(&mut model, &slab, &pad, T),
-            _ => ogeom::boolean::cut(&mut model, &slab, &pad, T),
+            "fuse" => ogeom::boolean::fuse(&mut model, a, b, T),
+            "common" => ogeom::boolean::common(&mut model, a, b, T),
+            _ => ogeom::boolean::cut(&mut model, a, b, T),
         }
         .map_err(|e| format!("depth {depth}: {name}: {e}"))?
         .shape;
         let diagnosis = check(&model, &made, T).unwrap();
-        if split == Some(name) {
-            let in_pieces = |p: &ogeom::algo::Problem| {
-                p.kind == ShapeType::Face && p.what.contains("the face falls apart there")
-            };
-            if diagnosis.is_valid() {
-                return Err(format!("depth {depth}: {name}: its faces are whole now"));
-            }
-            if !diagnosis.problems.iter().all(in_pieces) {
-                return Err(format!("depth {depth}: {name}: {diagnosis}"));
-            }
-        } else if !diagnosis.is_valid() {
+        if !diagnosis.is_valid() {
             return Err(format!("depth {depth}: {name}: {diagnosis}"));
+        }
+        if name == "fuse"
+            && let Some(ring) = &floor_ring_of
+        {
+            floor_ring(&model, &made, frame, floor, ring)
+                .map_err(|e| format!("depth {depth}: fuse: {e}"))?;
         }
         // A cut of a slab the pad holds whole leaves nothing, and nothing
         // is closed with no volume.
@@ -3981,6 +4055,85 @@ fn pad_on_a_drafted_slab_split(
         }
     }
     Ok(doubt)
+}
+
+/// What the mesh says of the fuse's floor ring: how far apart its two
+/// wires stand at the least, its area, and how far the area may stand off
+/// that.
+struct Ring {
+    apart: f64,
+    area: f64,
+    area_doubt: f64,
+}
+
+/// The fuse's floor at height `floor` in `frame`, where the pad stands out
+/// of the slab's drafted walls: one face, the pad's outline and the walls'
+/// section its two wires, sharing no vertex, standing apart by at least
+/// `ring.apart`, its area `ring.area` within `ring.area_doubt`.
+fn floor_ring(
+    model: &Model,
+    fused: &Shape,
+    frame: &Frame,
+    floor: f64,
+    ring: &Ring,
+) -> Result<(), String> {
+    let up: Vector = frame.z().into();
+    let faces: Vec<Shape> = explore_unique(model, fused, ShapeType::Face)
+        .unwrap()
+        .into_iter()
+        .filter(|f| {
+            let (at, n) = ogeom::algo::face_normal(model, f, T).unwrap();
+            n.dot(up) < -0.999 && (frame.to_local(at).z - floor).abs() < 1e-9
+        })
+        .collect();
+    let [face] = faces.as_slice() else {
+        return Err(format!("{} faces on the floor, where one is", faces.len()));
+    };
+    let wires = model.children_of(face).unwrap();
+    let [outline, hole] = wires.as_slice() else {
+        return Err(format!("a floor of {} wires, where two are", wires.len()));
+    };
+    let point =
+        |v: &Shape| frame.to_local(model.node(v).unwrap().data().as_vertex().unwrap().point);
+    let sides = |wire: &Shape| -> Vec<[(f64, f64); 2]> {
+        explore_unique(model, wire, ShapeType::Edge)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let (a, b) = ogeom::algo::edge_vertices(model, e).unwrap().unwrap();
+                let (a, b) = (point(&a), point(&b));
+                [(a.x, a.y), (b.x, b.y)]
+            })
+            .collect()
+    };
+    let corners = |wire: &Shape| -> Vec<_> {
+        explore_unique(model, wire, ShapeType::Vertex)
+            .unwrap()
+            .iter()
+            .map(Shape::node)
+            .collect()
+    };
+    let shared = corners(outline);
+    if corners(hole).iter().any(|v| shared.contains(v)) {
+        return Err("the floor's outline and its hole share a vertex".into());
+    }
+    let gap = outlines_apart(&sides(outline), &sides(hole));
+    if gap < ring.apart {
+        return Err(format!(
+            "the floor's wires stand {gap:.3e} apart, where the draft leaves {:.3e}",
+            ring.apart
+        ));
+    }
+    let area = ogeom::algo::surface_properties(model, face, Deflection::default(), T)
+        .unwrap()
+        .mass;
+    if (area - ring.area).abs() > ring.area_doubt {
+        return Err(format!(
+            "the floor's area {area:.6e}, where the mesh's ring is {:.6e} within {:.1e}",
+            ring.area, ring.area_doubt
+        ));
+    }
+    Ok(())
 }
 
 /// Each wall of the pad stands on the facet just under the top edge they
@@ -4200,20 +4353,6 @@ fn pads_into_a_slab_drafted_a_hundred_thousandth_with_rows_kept_cut_and_fuse() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The same slab at the converter's own coplanar distance with rows of
-/// eight, the pad three deep: the pad's floor stands out of the slab's
-/// drafted corner wall by a sliver a few hundredths of a micron wide, the
-/// wall's section running along the floor's arc edges over part of the
-/// corner and beside them elsewhere. The fuse keeps the sliver as one face
-/// whose outer wire is the floor's outline and whose hole is the section,
-/// the two sharing the arc edges they run along: the face is in pieces
-/// there. The cut and the common are whole, and the fuse's volume is the
-/// mesh's.
-#[test]
-fn a_pad_three_deep_into_a_slab_drafted_a_hundred_thousandth_fuses_in_pieces() {
-    pad_on_a_drafted_slab_split(3.0, 0.00001, [8; 7], false, Some("fuse")).unwrap();
-}
-
 /// The same slab at the converter's own coplanar distance, where rows merge
 /// into faces on fitted planes: the top facets touch their walls only at
 /// corners shared to rounding, and are cut and fused alike.
@@ -4247,6 +4386,43 @@ fn pads_into_a_slab_drafted_a_hundred_thousandth_cut_and_fuse() {
     ] {
         if let Err(e) = pad_on_a_drafted_slab(depth, 0.00001, counts, false) {
             failed.push(format!("{counts:?}: {e}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The same slab with rows of eight and the pad three deep, moved into each
+/// of four frames before the pad is made, with either operand first. The
+/// pad's floor stands out of the slab's walls by about fifty nanometres
+/// all round, and the fuse's floor is that ring: its outline and its hole
+/// share no vertex. Two descriptions of a point within a loose contact's
+/// tolerance of each other are not welded into one where that would pinch
+/// a face shut, in any frame.
+#[test]
+fn a_pad_three_deep_into_a_slab_drafted_a_hundred_thousandth_in_every_frame() {
+    let n = |x: f64, y: f64, z: f64| Direction::from_coords(x, y, z, T).unwrap();
+    let at = Point::new(0.0, 0.0, 0.0);
+    let frames = [
+        ("world", Frame::WORLD),
+        (
+            "turned",
+            Frame::new(at, Direction::Z, n(3.0_f64.sqrt(), 1.0, 0.0), T).unwrap(),
+        ),
+        (
+            "diagonal",
+            Frame::new(at, n(1.0, 1.0, 1.0), n(1.0, -1.0, 0.0), T).unwrap(),
+        ),
+        (
+            "moved",
+            Frame::new(Point::new(1e3, -2e3, 5e2), Direction::Z, Direction::X, T).unwrap(),
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (name, frame) in &frames {
+        for swap in [false, true] {
+            if let Err(e) = pad_on_a_drafted_slab_in(3.0, 0.00001, [8; 7], false, frame, swap) {
+                failed.push(format!("{name}, swapped {swap}: {e}"));
+            }
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
