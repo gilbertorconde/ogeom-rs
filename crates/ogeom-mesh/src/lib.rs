@@ -21,6 +21,7 @@
 pub mod attach;
 pub mod boolean;
 pub mod bvh;
+mod chart_regions;
 pub mod curvature;
 pub mod discretize;
 pub mod editable;

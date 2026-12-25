@@ -110,6 +110,7 @@ mod rounded_corner_booleans;
 mod seam_edges;
 mod setback;
 mod shaved_corner_rim;
+mod sides_across_the_join;
 mod signed_corner_beside_bevel;
 mod signed_trim;
 mod sphere_corner_arcs;

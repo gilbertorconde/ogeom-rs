@@ -19,6 +19,7 @@ mod placed_readers;
 mod placed_spine;
 mod prism_until;
 mod reversed_section;
+mod seats_past_the_join;
 mod shape;
 mod sheet_section_history;
 mod shell_past_rounds;
