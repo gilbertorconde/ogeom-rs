@@ -137,16 +137,34 @@ pub struct TrimmedSurface {
 ///
 /// Point and derivatives are exact. The normal's derivatives are the
 /// projection formula over the basis's second derivatives, and over its
-/// third for the offset's second derivative. Every basis carries its third
-/// partials except an offset with no analytic spelling, so `d2_at` refuses
-/// by name for an offset of such an offset rather than differencing
-/// quietly. For an analytic basis the offset is itself analytic and the
-/// direct type is the better spelling ([`OffsetSurface::analytic`]). This
-/// type exists for the free-form bases that have no such spelling.
-#[derive(Debug, Clone, PartialEq)]
+/// third for the offset's second derivative. Every basis carries its third partials except an offset with no
+/// analytic spelling, so `d2_at` refuses by name for an offset of such an
+/// offset rather than differencing quietly. For an analytic basis whose
+/// normal keeps to one side over its window the offset is itself analytic
+/// and the direct type is the better spelling ([`OffsetSurface::analytic`]).
+/// This type exists for the bases that have no such spelling.
+#[derive(Clone)]
 pub struct OffsetSurface {
     basis: SurfaceGeometry,
     distance: f64,
+    /// The analytic spelling, read once at the tolerances it was first
+    /// asked for: not part of the surface's value.
+    spelling: std::sync::OnceLock<Box<(Tolerances, Option<SurfaceGeometry>)>>,
+}
+
+impl PartialEq for OffsetSurface {
+    fn eq(&self, other: &Self) -> bool {
+        self.basis == other.basis && self.distance == other.distance
+    }
+}
+
+impl core::fmt::Debug for OffsetSurface {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OffsetSurface")
+            .field("basis", &self.basis)
+            .field("distance", &self.distance)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Reject an empty or non-finite parameter range.
@@ -763,7 +781,11 @@ impl OffsetSurface {
                 "an offset of {distance} is not a displacement"
             );
         }
-        Ok(Self { basis, distance })
+        Ok(Self {
+            basis,
+            distance,
+            spelling: std::sync::OnceLock::new(),
+        })
     }
 
     /// The surface being offset.
@@ -778,49 +800,74 @@ impl OffsetSurface {
         self.distance
     }
 
-    /// The offset as the analytic surface it is, where the basis is one: a
-    /// plane moved along its normal, a drum, ball or ring's tube grown or
-    /// shrunk, a cone's reference radius changed by `d / cos α` over the
-    /// same half-angle, a revolved circle in a plane through its axis
-    /// revolved again with its radius grown or shrunk, and an offset of an
-    /// offset spelled so. Which way the offset grows is read off the
-    /// basis's own normal at a point, not assumed from its
-    /// parameterization. `None` for any other basis, or for an offset that
-    /// would turn the surface inside out (a radius through zero).
+    /// The offset as the analytic surface it is, chart for chart, where the
+    /// basis is one: a plane moved along its normal, a drum, ball or ring's
+    /// tube grown or shrunk, a cone's reference radius changed by
+    /// `d cos α` and its frame moved along the axis by `d sin α`, a revolved
+    /// circle in a plane through its axis revolved again with its radius
+    /// grown or shrunk, an offset of a trim as the trim of its basis's
+    /// spelling over the trim's window, and an offset of an offset spelled
+    /// so. The offset
+    /// at `(u, v)` is `B + d n` with `n` the unit `Su x Sv`, so which way it
+    /// grows is read off the basis's frame and the sign of its radius over
+    /// its window, never off a sampled point.
+    ///
+    /// `None` where no analytic surface is that offset at every parameter of
+    /// the window: where the normal turns over inside it (a cone's window
+    /// passing its apex, a ring whose tube crosses its axis, a revolved
+    /// circle crossing the axis), where the radius would pass through zero,
+    /// and for any other basis. A cone's window wholly past its apex is
+    /// spelled, the far nappe's radius shrinking where the near one's grows.
     ///
     /// # Errors
     ///
-    /// As the basis's evaluation, or as the analytic constructors.
+    /// As the analytic constructors.
     pub fn analytic(&self, tol: Tolerances) -> OgeomResult<Option<SurfaceGeometry>> {
+        Ok(self.spelling(tol)?.map(std::borrow::Cow::into_owned))
+    }
+
+    /// [`Self::analytic`], read once per surface at the tolerances first
+    /// asked for and borrowed from then on.
+    fn spelling(
+        &self,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<std::borrow::Cow<'_, SurfaceGeometry>>> {
+        use std::borrow::Cow;
+        if self.spelling.get().is_none() {
+            let spelled = self.spell(tol)?;
+            // Another thread may have read it first, at the same or other
+            // tolerances: either way the stored value stands.
+            let _ = self.spelling.set(Box::new((tol, spelled)));
+        }
+        match self.spelling.get() {
+            Some(known) if known.0 == tol => Ok(known.1.as_ref().map(Cow::Borrowed)),
+            _ => Ok(self.spell(tol)?.map(Cow::Owned)),
+        }
+    }
+
+    /// The analytic spelling, worked out afresh ([`Self::analytic`]).
+    fn spell(&self, tol: Tolerances) -> OgeomResult<Option<SurfaceGeometry>> {
         let d = self.distance;
         // An offset of an offset spelled analytically is the offset of
         // that spelling: the two are one surface, chart for chart.
         if let SurfaceGeometry::Offset(inner) = &self.basis {
-            return match inner.analytic(tol)? {
-                Some(spelled) => OffsetSurface::new(spelled, d)?.analytic(tol),
+            return match inner.spelling(tol)? {
+                Some(spelled) => OffsetSurface::new(spelled.into_owned(), d)?.spell(tol),
                 None => Ok(None),
             };
         }
-        let ((u0, u1), (v0, v1)) = self.basis.domain();
-        let clamp = |lo: f64, hi: f64| {
-            if lo.is_finite() && hi.is_finite() {
-                f64::midpoint(lo, hi)
-            } else {
-                0.0
-            }
+        // `x × y = hand · z`: a left-handed frame turns every elementary
+        // surface's normal over.
+        let hand = |frame: &ogeom_math::Frame| match frame.handedness() {
+            ogeom_math::Handedness::Right => 1.0,
+            ogeom_math::Handedness::Left => -1.0,
         };
-        let (u, v) = (clamp(u0, u1), clamp(v0, v1));
-        let at = self.basis.point_at(u, v, tol)?;
-        let normal = self.basis.normal_at(u, v, tol)?.vector();
-        // Whether the basis normal points away from the axis or centre it
-        // is measured from: the offset then grows the radius.
-        let outward = |from_axis: Vector| normal.dot(from_axis) > 0.0;
         Ok(match &self.basis {
             SurfaceGeometry::Plane(p) => {
-                let plane = p.plane();
-                let frame = plane.frame();
-                // The plane's own frame moved, of whichever hand it is: a
-                // mirrored plane's normal and `v` stay as they were.
+                // `Su x Sv = x × y`: the plane's own frame moved along it,
+                // of whichever hand it is.
+                let frame = p.plane().frame();
+                let normal = frame.z().vector() * hand(&frame);
                 let moved = ogeom_math::Frame::from_axes(
                     frame.origin() + normal * d,
                     frame.x(),
@@ -828,40 +875,55 @@ impl OffsetSurface {
                     frame.z(),
                     tol,
                 )?;
-                Some(PlaneSurface::over(ogeom_math::Plane::new(moved), (u0, u1), (v0, v1))?.into())
+                let (u, v) = p.domain();
+                Some(PlaneSurface::over(ogeom_math::Plane::new(moved), u, v)?.into())
             }
             SurfaceGeometry::Cylinder(c) => {
+                // `Su x Sv = R · hand · e(u)`, `e` the chart's radial.
                 let cylinder = c.cylinder();
                 let frame = cylinder.frame();
-                let radial = at - frame.origin();
-                let radial = radial - frame.z().vector() * radial.dot(frame.z().vector());
-                let radius = cylinder.radius() + if outward(radial) { d } else { -d };
+                let radius = cylinder.radius() + hand(&frame) * d;
                 if radius <= tol.confusion() {
                     return Ok(None);
                 }
                 Some(
-                    CylinderSurface::new(ogeom_math::Cylinder::new(frame, radius, tol)?, (v0, v1))?
-                        .into(),
+                    CylinderSurface::new(
+                        ogeom_math::Cylinder::new(frame, radius, tol)?,
+                        c.domain().1,
+                    )?
+                    .into(),
                 )
             }
             SurfaceGeometry::Cone(c) => {
+                // `Su x Sv = r(v) · hand · (e(u) - tan α z)` with `r(v)` the
+                // signed radius, negative past the apex: the unit normal is
+                // `s (cos α e - sin α z)` with `s = hand · sign r`, so the
+                // offset is `(r + s d cos α) e + (v - s d sin α) z`, a cone
+                // over the same chart while `s` holds over the window.
                 let cone = c.cone();
                 let frame = cone.frame();
-                let radial = at - frame.origin();
-                let radial = radial - frame.z().vector() * radial.dot(frame.z().vector());
-                let grow = if outward(radial) { d } else { -d };
-                // A point of the offset stands the offset's axial part higher
-                // than its basis point: the frame rises by it, so each
-                // `(u, v)` names the offset of the point it names on the
-                // basis, and the radius there is the basis's grown by the
-                // offset's radial part.
-                let rise = normal.dot(frame.z().vector()) * d;
-                let radius = cone.reference_radius() + grow * cone.half_angle().cos();
-                if radius <= tol.confusion() {
+                // A window's end whose radius is zero to within its own
+                // rounding is the apex: past it by no more than a unit in
+                // the last place of its height.
+                let tan = cone.half_angle().tan();
+                let radius_at = |v: f64| {
+                    let r = cone.radius_at(v);
+                    let rounding = 4.0 * f64::EPSILON * (cone.reference_radius() + (v * tan).abs());
+                    if r.abs() <= rounding { 0.0 } else { r }
+                };
+                let (v0, v1) = c.domain().1;
+                let (r0, r1) = (radius_at(v0), radius_at(v1));
+                if r0 * r1 < 0.0 || r0 + r1 == 0.0 {
+                    return Ok(None);
+                }
+                let s = hand(&frame) * (r0 + r1).signum();
+                let (sin, cos) = cone.half_angle().sin_cos();
+                let radius = (s * d).mul_add(cos, cone.reference_radius());
+                if radius < 0.0 {
                     return Ok(None);
                 }
                 let raised = ogeom_math::Frame::from_axes(
-                    frame.origin() + frame.z().vector() * rise,
+                    frame.origin() - frame.z().vector() * (s * d * sin),
                     frame.x(),
                     frame.y(),
                     frame.z(),
@@ -876,13 +938,10 @@ impl OffsetSurface {
                 )
             }
             SurfaceGeometry::Sphere(s) => {
+                // `Su x Sv = hand · R² cos v · (the outward radial)`, and
+                // `cos v >= 0` over the latitudes.
                 let sphere = s.sphere();
-                let grow = if outward(at - sphere.frame().origin()) {
-                    d
-                } else {
-                    -d
-                };
-                let radius = sphere.radius() + grow;
+                let radius = sphere.radius() + hand(&sphere.frame()) * d;
                 if radius <= tol.confusion() {
                     return Ok(None);
                 }
@@ -892,39 +951,49 @@ impl OffsetSurface {
                 )
             }
             SurfaceGeometry::Torus(t) => {
+                // `Su x Sv = hand · ρ r · (cos v e + sin v z)` with
+                // `ρ = R + r cos v` the distance from the axis, signed: over
+                // the whole tube it keeps its sign only where the tube
+                // stays off the axis, `R >= r`.
                 let torus = t.torus();
                 let frame = torus.frame();
-                // From the tube's own centre circle.
-                let flat = at - frame.origin();
-                let flat = flat - frame.z().vector() * flat.dot(frame.z().vector());
-                let ring = frame.origin() + flat * (torus.major_radius() / flat.magnitude());
-                let grow = if outward(at - ring) { d } else { -d };
-                let minor = torus.minor_radius() + grow;
+                let (major, minor) = (torus.major_radius(), torus.minor_radius());
+                if major < minor {
+                    return Ok(None);
+                }
+                let minor = minor + hand(&frame) * d;
                 if minor <= tol.confusion() {
                     return Ok(None);
                 }
-                Some(
-                    TorusSurface::new(ogeom_math::Torus::new(
-                        frame,
-                        torus.major_radius(),
-                        minor,
-                        tol,
-                    )?)
-                    .into(),
-                )
+                Some(TorusSurface::new(ogeom_math::Torus::new(frame, major, minor, tol)?).into())
             }
             SurfaceGeometry::Revolution(r) => self.revolved_circle_offset(r, tol)?,
+            SurfaceGeometry::Trimmed(t) => {
+                // The offset of a trim is the trim of the basis's offset
+                // over the same window, spelled where that offset is over
+                // the window: a cone's read over the trim's heights alone.
+                let (u, v) = t.domain();
+                let within: SurfaceGeometry = match t.basis() {
+                    SurfaceGeometry::Cone(c) => ConeSurface::new(c.cone(), v)?.into(),
+                    other => other.clone(),
+                };
+                match OffsetSurface::new(within, d)?.spell(tol)? {
+                    Some(spelled) => TrimmedSurface::new(spelled, u, v, tol).ok().map(Into::into),
+                    None => None,
+                }
+            }
             _ => None,
         })
     }
 
     /// The offset of a revolution whose profile is a circle in a plane
-    /// through the axis: each meridian's normal is its circle's radius, so
-    /// the offset is the concentric circle revolved over the same angle,
-    /// and each `(u, v)` names the offset of the point it names on the
-    /// basis. A circle centred on the axis makes a sphere, any other a
-    /// stretch of a torus. `None` for any other profile, or where the
-    /// radius would pass through zero.
+    /// through the axis, where that circle stays on one side of the axis:
+    /// each meridian's normal is then its circle's radius, the same way
+    /// round all along, so the offset is the concentric circle revolved
+    /// over the same angle, and each `(u, v)` names the offset of the point
+    /// it names on the basis. `None` for any other profile, for a circle
+    /// crossing the axis (its normal turns over there), or where the radius
+    /// would pass through zero.
     fn revolved_circle_offset(
         &self,
         r: &RevolutionSurface,
@@ -937,36 +1006,28 @@ impl OffsetSurface {
         let circle = profile.forward(tol)?.circle();
         let frame = circle.frame();
         let axis = r.axis();
-        let normal = frame.z().vector();
+        let (x, y, z) = (frame.x().vector(), frame.y().vector(), frame.z().vector());
+        let along = axis.direction.vector();
         // The profile's plane holds the axis: its normal is square to the
         // axis and the axis's point lies in it.
-        if normal.dot(axis.direction.vector()).abs() > tol.angular()
-            || (axis.location - frame.origin()).dot(normal).abs() > tol.confusion()
+        if z.dot(along).abs() > tol.angular()
+            || (axis.location - frame.origin()).dot(z).abs() > tol.confusion()
         {
             return Ok(None);
         }
-        // Which way the basis normal points against the circle's radius,
-        // read where the meridian stands clear of the axis.
-        let ((u0, u1), (v0, v1)) = r.domain();
-        let u = f64::midpoint(u0, u1);
-        let mut grow = None;
-        for k in 1..8 {
-            let v = v0 + (v1 - v0) * f64::from(k) / 8.0;
-            let Ok(n) = r.normal_at(u, v, tol) else {
-                continue;
-            };
-            let at = r.point_at(u, v, tol)?;
-            let centre = Transform::rotation(axis, u).apply(frame.origin());
-            let along = n.vector().dot(at - centre);
-            if along.abs() > 0.5 * circle.radius() {
-                grow = Some(if along > 0.0 { 1.0 } else { -1.0 });
-                break;
-            }
-        }
-        let Some(grow) = grow else {
+        // At `u = 0`, `Su x Sv = (a × (C - A)) × C' = q (z × C')` with
+        // `q = (a × (C - A)) · z` the profile point's signed distance from
+        // the axis, and `z × C'` the circle's radius times `k` and its
+        // speed, `k = (z × y) · x` the same at every point of a circle
+        // running forward. Over the circle `q` is `q0` plus at most
+        // `reach`, so it keeps its sign where `|q0| >= reach`.
+        let q0 = along.cross(frame.origin() - axis.location).dot(z);
+        let reach = circle.radius() * along.cross(x).dot(z).hypot(along.cross(y).dot(z));
+        if q0.abs() < reach || q0 == 0.0 {
             return Ok(None);
-        };
-        let radius = circle.radius() + grow * self.distance;
+        }
+        let k = z.cross(y).dot(x).signum();
+        let radius = (q0.signum() * k * self.distance) + circle.radius();
         if radius <= tol.confusion() {
             return Ok(None);
         }
@@ -975,6 +1036,15 @@ impl OffsetSurface {
         Ok(Some(
             RevolutionSurface::over(curve.into(), axis, angle)?.into(),
         ))
+    }
+
+    /// The analytic spelling of an offset whose basis is itself an offset,
+    /// borrowed from the one read for this surface.
+    fn nested_spelling(&self, tol: Tolerances) -> Option<std::borrow::Cow<'_, SurfaceGeometry>> {
+        match self.basis {
+            SurfaceGeometry::Offset(_) => self.spelling(tol).ok().flatten(),
+            _ => None,
+        }
     }
 
     /// The point by the basis's normal, where the basis has one.
@@ -1051,14 +1121,6 @@ impl OffsetSurface {
         let d = self.distance;
         Ok((suu + nuu * d, suv + nuv * d, svv + nvv * d))
     }
-
-    /// The analytic spelling of an offset whose basis is itself an offset.
-    fn nested_spelling(&self, tol: Tolerances) -> Option<SurfaceGeometry> {
-        match self.basis {
-            SurfaceGeometry::Offset(_) => self.analytic(tol).ok().flatten(),
-            _ => None,
-        }
-    }
 }
 
 impl Surface for OffsetSurface {
@@ -1076,7 +1138,7 @@ impl Surface for OffsetSurface {
             return spelled.point_at(u, v, tol);
         }
         self.direct_point_at(u, v, tol)
-            .or_else(|why| match self.analytic(tol) {
+            .or_else(|why| match self.spelling(tol) {
                 Ok(Some(spelled)) => spelled.point_at(u, v, tol),
                 _ => Err(why),
             })
@@ -1087,7 +1149,7 @@ impl Surface for OffsetSurface {
             return spelled.d1_at(u, v, tol);
         }
         self.direct_d1_at(u, v, tol)
-            .or_else(|why| match self.analytic(tol) {
+            .or_else(|why| match self.spelling(tol) {
                 Ok(Some(spelled)) => spelled.d1_at(u, v, tol),
                 _ => Err(why),
             })
@@ -1098,7 +1160,7 @@ impl Surface for OffsetSurface {
             return spelled.d2_at(u, v, tol);
         }
         self.direct_d2_at(u, v, tol)
-            .or_else(|why| match self.analytic(tol) {
+            .or_else(|why| match self.spelling(tol) {
                 Ok(Some(spelled)) => spelled.d2_at(u, v, tol),
                 _ => Err(why),
             })
@@ -1242,7 +1304,7 @@ fn third_partials(
         }
         SurfaceGeometry::Extrusion(e) => [e.curve.derivatives_at(u, 3, tol)?[3], zero, zero, zero],
         SurfaceGeometry::Trimmed(t) => third_partials(&t.basis, u, v, tol)?,
-        SurfaceGeometry::Offset(o) => match o.analytic(tol)? {
+        SurfaceGeometry::Offset(o) => match o.spelling(tol)? {
             Some(spelled) => third_partials(&spelled, u, v, tol)?,
             None => ogeom_bail!(
                 Construction,
@@ -1989,10 +2051,10 @@ impl Transformable for SurfaceGeometry {
             }),
             // The basis's normal is the cross of its two tangents, which a
             // reflection turns to the other side: the offset goes with it.
-            Self::Offset(s) => Self::Offset(Box::new(OffsetSurface {
-                basis: s.basis.transformed(t, tol)?,
-                distance: s.distance * scale * if t.preserves_handedness() { 1.0 } else { -1.0 },
-            })),
+            Self::Offset(s) => Self::Offset(Box::new(OffsetSurface::new(
+                s.basis.transformed(t, tol)?,
+                s.distance * scale * if t.preserves_handedness() { 1.0 } else { -1.0 },
+            )?)),
             Self::Cone(s) => Self::Cone(ConeSurface {
                 cone: s.cone.transformed(t, tol)?,
                 height: (s.height.0 * scale, s.height.1 * scale),

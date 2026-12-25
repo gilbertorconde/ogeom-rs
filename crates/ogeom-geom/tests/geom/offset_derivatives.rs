@@ -4,7 +4,7 @@
 //! at every parameter.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom_core::Tolerances;
+use ogeom_core::{OgeomError, Tolerances};
 use ogeom_geom::{
     BSplineSurface, CircleCurve, Curve, CylinderSurface, ExtrusionSurface, OffsetSurface,
     PlaneSurface, RevolutionSurface, Surface, SurfaceGeometry, TorusSurface, TrimmedSurface,
@@ -15,6 +15,7 @@ use ogeom_math::{
 };
 
 const T: Tolerances = Tolerances::millimetres();
+const PI: f64 = core::f64::consts::PI;
 
 fn offset(basis: SurfaceGeometry, d: f64) -> SurfaceGeometry {
     SurfaceGeometry::Offset(Box::new(OffsetSurface::new(basis, d).unwrap()))
@@ -42,6 +43,34 @@ fn same_jet(name: &str, offset: &SurfaceGeometry, twin: &SurfaceGeometry, at: &[
         close(a, x, "d2/du2");
         close(b, y, "d2/dudv");
         close(c, z, "d2/dv2");
+    }
+}
+
+/// `offset` and `twin` agree in point and first derivatives at each of
+/// `at`, and `offset`'s second derivative is refused by name: an offset of
+/// an offset with no spelling, whose second derivative would need its
+/// basis's fourth.
+fn same_first(name: &str, offset: &SurfaceGeometry, twin: &SurfaceGeometry, at: &[(f64, f64)]) {
+    for &(u, v) in at {
+        let close = |a: Vector, b: Vector, what: &str| {
+            let off = (a - b).magnitude();
+            assert!(off < 1e-9, "{name} {what} at ({u}, {v}): {off:e}");
+        };
+        close(
+            offset.point_at(u, v, T).unwrap().to_vector(),
+            twin.point_at(u, v, T).unwrap().to_vector(),
+            "point",
+        );
+        let (a, b) = offset.d1_at(u, v, T).unwrap();
+        let (x, y) = twin.d1_at(u, v, T).unwrap();
+        close(a, x, "d/du");
+        close(b, y, "d/dv");
+        match offset.d2_at(u, v, T) {
+            Err(OgeomError::Construction(why)) => {
+                assert!(why.to_string().contains("fourth"), "{name}: {why}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
     }
 }
 
@@ -225,4 +254,264 @@ fn an_offset_of_a_trimmed_or_offset_drum_is_the_larger_drum() {
         &drum(3.0),
         &AT,
     );
+}
+
+/// The cone of reference radius `radius` and half-angle 0.3 about `frame`,
+/// over the chart heights `window`.
+fn cone_over(frame: Frame, radius: f64, window: (f64, f64)) -> SurfaceGeometry {
+    ogeom_geom::ConeSurface::new(
+        ogeom_math::Cone::new(frame, radius, 0.3, T).unwrap(),
+        window,
+    )
+    .unwrap()
+    .into()
+}
+
+/// `frame` moved `by` along its own `z`.
+fn raised(frame: Frame, by: f64) -> Frame {
+    frame.with_origin(frame.origin() + frame.z().vector() * by)
+}
+
+/// Chart points over `u` from 0.3 to 6 and over `v`, clear of the window's
+/// ends.
+fn chart_points(v: (f64, f64)) -> Vec<(f64, f64)> {
+    let mut at = Vec::new();
+    for i in 0..4 {
+        for j in 0..5 {
+            let u = 0.3 + 1.9 * f64::from(i);
+            let v = v.0 + (v.1 - v.0) * (0.1 + 0.2 * f64::from(j));
+            at.push((u, v));
+        }
+    }
+    at
+}
+
+#[test]
+fn an_offset_past_a_cone_s_apex_is_the_cone_its_far_nappe_makes() {
+    // Past the apex at height -2 / tan 0.3 the radius `2 + v tan 0.3` runs
+    // negative and `Su x Sv` turns over with it: the offset by `d` grows
+    // the far nappe away from the axis, so its chart's radius is
+    // `2 - d cos 0.3` with the frame raised by `d sin 0.3`, where the
+    // near nappe's would be `2 + d cos 0.3` lowered by `d sin 0.3`.
+    let (sin, cos) = 0.3f64.sin_cos();
+    let window = (-20.0, -10.0);
+    let at = chart_points(window);
+    for frame in [Frame::WORLD, tilted(Point::new(1.0, -2.0, 0.5))] {
+        for d in [0.5, -0.5, 1.0] {
+            let far = cone_over(frame, 2.0, window);
+            let twin = cone_over(raised(frame, d * sin), d.mul_add(-cos, 2.0), window);
+            let generic = offset(far.clone(), d);
+            same_jet("far nappe", &generic, &twin, &at);
+            let SurfaceGeometry::Offset(o) = &generic else {
+                unreachable!()
+            };
+            let spelled = o
+                .analytic(T)
+                .unwrap()
+                .expect("a window wholly past the apex");
+            same_jet("far nappe's spelling", &spelled, &twin, &at);
+            // An offset of the offset, read through its spelling.
+            let half = offset(offset(far, d / 2.0), d / 2.0);
+            same_jet("far nappe offset twice", &half, &twin, &at);
+        }
+    }
+    // On a left-handed frame `Su x Sv` turns over again: the far nappe
+    // shrinks towards the axis.
+    let left = mirrored(Frame::WORLD);
+    let twin = cone_over(raised(left, -0.5 * sin), 0.5f64.mul_add(cos, 2.0), window);
+    same_jet(
+        "far nappe, left-handed",
+        &offset(offset(cone_over(left, 2.0, window), 0.25), 0.25),
+        &twin,
+        &at,
+    );
+}
+
+/// The torus of radii `major` and `minor` about the world `z`.
+fn ring(major: f64, minor: f64) -> SurfaceGeometry {
+    TorusSurface::new(Torus::new(Frame::WORLD, major, minor, T).unwrap()).into()
+}
+
+/// A circle of `radius` centred `from_axis` along `x` from the world `z`,
+/// in the plane `y = 0`, revolved a full turn about `z`: its chart is the
+/// torus of radii `from_axis` and `radius`.
+fn revolved_circle(from_axis: f64, radius: f64) -> SurfaceGeometry {
+    let frame = Frame::new(
+        Point::new(from_axis, 0.0, 0.0),
+        Direction::new(-Vector::Y, T).unwrap(),
+        Direction::X,
+        T,
+    )
+    .unwrap();
+    let profile: Curve = CircleCurve::new(Circle::new(frame, radius, T).unwrap()).into();
+    RevolutionSurface::over(profile, Axis::new(Point::ORIGIN, Direction::Z), (0.0, 6.0))
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn an_offset_whose_basis_s_normal_turns_over_has_no_spelling_and_is_the_offset_each_side() {
+    let (sin, cos) = 0.3f64.sin_cos();
+    let apex = -2.0 / 0.3f64.tan();
+    // A cone's window passing its apex: each nappe's points offset as that
+    // nappe's cone does, and no one cone is the offset at both.
+    let span = cone_over(Frame::WORLD, 2.0, (-20.0, 5.0));
+    let near = |d: f64| {
+        cone_over(
+            raised(Frame::WORLD, -d * sin),
+            d.mul_add(cos, 2.0),
+            (-20.0, 5.0),
+        )
+    };
+    let far = |d: f64| {
+        cone_over(
+            raised(Frame::WORLD, d * sin),
+            d.mul_add(-cos, 2.0),
+            (-20.0, 5.0),
+        )
+    };
+    let at_near: Vec<(f64, f64)> = chart_points((apex + 0.5, 5.0));
+    let at_far: Vec<(f64, f64)> = chart_points((-20.0, apex - 0.5));
+    // A spindle ring of radii 1.5 and 2 and a circle of radius 2 centred 1
+    // from the axis, revolved: where the tube's distance from the axis
+    // `R + r cos v` runs negative the normal turns towards the tube's
+    // circle, and the tube there shrinks.
+    let crossing = (2.0f64 / 3.0).acos();
+    let at_out = chart_points((-crossing + 0.2, crossing - 0.2));
+    let at_in = chart_points((PI - 0.5, PI + 0.5));
+    // The basis, the surface its offset is on each side, and the chart
+    // points of each side.
+    type Twin<'a> = Box<dyn Fn(f64) -> SurfaceGeometry + 'a>;
+    type Case<'a> = (
+        &'a str,
+        SurfaceGeometry,
+        Twin<'a>,
+        Twin<'a>,
+        &'a [(f64, f64)],
+        &'a [(f64, f64)],
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "cone past its apex",
+            span,
+            Box::new(near),
+            Box::new(far),
+            &at_near,
+            &at_far,
+        ),
+        (
+            "spindle ring",
+            ring(1.5, 2.0),
+            Box::new(|d| ring(1.5, 2.0 + d)),
+            Box::new(|d| ring(1.5, 2.0 - d)),
+            &at_out,
+            &at_in,
+        ),
+    ];
+    for (name, basis, grown, shrunk, at_grown, at_shrunk) in cases {
+        let once = offset(basis.clone(), 0.3);
+        let SurfaceGeometry::Offset(o) = &once else {
+            unreachable!()
+        };
+        assert!(o.analytic(T).unwrap().is_none(), "{name}: a spelling");
+        same_jet(name, &once, &grown(0.3), at_grown);
+        same_jet(name, &once, &shrunk(0.3), at_shrunk);
+        let twice = offset(offset(basis, 0.3), 0.3);
+        same_first(name, &twice, &grown(0.6), at_grown);
+        same_first(name, &twice, &shrunk(0.6), at_shrunk);
+    }
+    // The revolved circle, on its own chart: the circles of radii 2.3 and
+    // 1.7 about the same centre, revolved.
+    let crossing = 0.5f64.acos() * 2.0;
+    let at_out = chart_points((0.3, crossing - 0.3));
+    let at_in = chart_points((PI - 0.4, PI + 0.4));
+    let basis = revolved_circle(1.0, 2.0);
+    let once = offset(basis.clone(), 0.3);
+    let SurfaceGeometry::Offset(o) = &once else {
+        unreachable!()
+    };
+    assert!(
+        o.analytic(T).unwrap().is_none(),
+        "revolved circle: a spelling"
+    );
+    same_jet(
+        "revolved circle",
+        &once,
+        &revolved_circle(1.0, 2.3),
+        &at_out,
+    );
+    same_jet("revolved circle", &once, &revolved_circle(1.0, 1.7), &at_in);
+    let twice = offset(offset(basis, 0.15), 0.15);
+    same_first(
+        "revolved circle",
+        &twice,
+        &revolved_circle(1.0, 2.3),
+        &at_out,
+    );
+    same_first(
+        "revolved circle",
+        &twice,
+        &revolved_circle(1.0, 1.7),
+        &at_in,
+    );
+}
+
+#[test]
+fn a_horn_ring_s_offset_is_the_ring_grown() {
+    // The tube touches the axis at `v = pi` and keeps to one side of it:
+    // its offset is the ring with the tube grown, read at every parameter
+    // but that one point, where the basis has no normal.
+    let generic = offset(ring(2.0, 2.0), 0.3);
+    let SurfaceGeometry::Offset(o) = &generic else {
+        unreachable!()
+    };
+    let twin = o.analytic(T).unwrap().expect("a ring off its axis");
+    same_jet(
+        "horn ring",
+        &generic,
+        &ring(2.0, 2.3),
+        &chart_points((0.3, 2.8)),
+    );
+    same_jet(
+        "horn ring's spelling",
+        &twin,
+        &ring(2.0, 2.3),
+        &chart_points((0.3, 6.0)),
+    );
+}
+
+#[test]
+fn an_offset_of_a_trim_is_the_trim_of_its_basis_s_offset_over_the_trim_s_window() {
+    // A cone whose window passes its apex, trimmed to the heights from the
+    // apex up: over the trim the normal keeps to the near nappe's side, so
+    // the offset by 0.5 is the near nappe's grown cone over those heights,
+    // read on the apex's row too, where the basis has no normal.
+    let (sin, cos) = 0.3f64.sin_cos();
+    let apex = -2.0 / 0.3f64.tan();
+    let window = ((0.0, 2.0 * PI), (apex, 1.0));
+    let trimmed: SurfaceGeometry = TrimmedSurface::new(
+        cone_over(Frame::WORLD, 2.0, (-20.0, 5.0)),
+        window.0,
+        window.1,
+        T,
+    )
+    .unwrap()
+    .into();
+    let generic = offset(trimmed, 0.5);
+    let grown = cone_over(
+        raised(Frame::WORLD, -0.5 * sin),
+        0.5f64.mul_add(cos, 2.0),
+        window.1,
+    );
+    let twin: SurfaceGeometry = TrimmedSurface::new(grown, window.0, window.1, T)
+        .unwrap()
+        .into();
+    let mut at = chart_points(window.1);
+    at.extend([(0.4, apex), (2.5, apex)]);
+    same_jet("trimmed cone", &generic, &twin, &at);
+    let SurfaceGeometry::Offset(o) = &generic else {
+        unreachable!()
+    };
+    let spelled = o.analytic(T).unwrap().expect("a trim on the near nappe");
+    same_jet("trimmed cone's spelling", &spelled, &twin, &at);
 }
