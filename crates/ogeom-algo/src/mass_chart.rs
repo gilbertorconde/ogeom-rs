@@ -32,6 +32,21 @@
 //! area's inner panel across such a dip is graded towards its bottom
 //! instead.
 //!
+//! A loop may wrap a chart that closes, a band's rim running a whole turn
+//! round, or step whole periods between pieces where the trim crosses the
+//! join. Unrolled, the loop is continuous; a piece moved `n` periods along
+//! `u` moves its inner integrals by `n` turns of the integrand, which the
+//! integral up a chart column a period past `u_ref` gives, from the
+//! chart's foot to where the step is taken. Between a band's two rims
+//! those columns are the seam the band has no edge for. Where the chart
+//! closes across the band too (a torus), the rims bound two strips, and the
+//! face is the one its edges' senses name, whichever period each rim's
+//! pcurve is stated in: the strip between the rims as stated is moved by
+//! whole cells of the chart onto it, each cell a column a period wide up a
+//! whole period. A loop wrapping the chart along both directions is not
+//! taken. The surface's knot lines repeat every period, and panels break
+//! at the copies too.
+//!
 //! A pcurve that lifts off its edge's own curve by more than a confusion
 //! distance, while its neighbour across the edge runs along the curve,
 //! would leave a slit in the boundary the divergence theorem closes over.
@@ -341,6 +356,12 @@ pub(crate) struct ChartFace {
     /// The surface's own knot lines in `u` and in `v`, where panels break:
     /// read once, not once per inner integral.
     knot_lines: (Vec<f64>, Vec<f64>),
+    /// What the chart closes over in each direction, or zero: the knot
+    /// lines repeat every period.
+    periods: Vector2,
+    /// Whether the face is a band whose region the edges' senses chose
+    /// between two (see [`regions_of`]).
+    sensed: bool,
     /// The straight chart steps closing each junction where one piece ends
     /// short of where the next begins, as their start, their step and their
     /// loop's sign. A fitted pcurve may end anywhere within its edge's
@@ -432,47 +453,76 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
     let Some(walked) = walked(model, face, true, tol)? else {
         return Ok(None);
     };
-    let ((u0, u1), (v0, v1)) = surface.domain();
+    let (u0, u1) = surface.domain().0;
     let u_ref = if surface.is_periodic_u() {
         walked.lo.x
     } else {
         walked.lo.x.clamp(u0, u1)
     };
     let knot_lines = knot_lines(&walked.placed);
-    let period = Vector2::new(
-        if surface.is_periodic_u() {
-            u1 - u0
-        } else {
-            0.0
-        },
-        if surface.is_periodic_v() {
-            v1 - v0
-        } else {
-            0.0
-        },
-    );
     let Walked {
         placed,
         split,
         loops,
+        wholes,
+        periods,
+        turns,
+        cells,
+        sensed,
+        lo,
         scale,
-        ..
     } = walked;
     let mut bridges = Vec::new();
-    for (segments, region) in &loops {
+    // The columns up the chart a turn or a cell asks for, which run as far
+    // as a whole period, where a junction's step spans only what the
+    // junction leaves open.
+    let mut columns = Vec::new();
+    for (((segments, region), turns), whole) in loops.iter().zip(&turns).zip(&wholes) {
         for (k, segment) in segments.iter().enumerate() {
             let next = &segments[(k + 1) % segments.len()];
             let (end, _) = segment.at(segment.t1, tol)?;
             let (start, _) = next.at(next.t0, tol)?;
-            // A loop wrapping round a periodic chart closes a whole period
-            // from where it began; only what is left over is a step.
-            let gap = start - end;
-            let step = gap - fold(gap, period);
+            // A loop wrapping a closed chart closes whole periods from
+            // where it began; only what is left over is a step.
+            let step = start - end - whole[k];
             if step.y != 0.0 {
                 bridges.push((end, step, *region));
             }
         }
+        // Unrolled, a junction stepping `n` periods along `u` at `v` moves
+        // every piece after it `n` periods over, which moves its inner
+        // integrals by `n` whole turns of the integrand along `u`: summed
+        // over the pieces, `n` turns integrated up `v` from `lo.y` to the
+        // junction. That is the integral up a chart column a period past
+        // `u_ref`, where the inner integral is the whole turn, `n` times.
+        // A band's two rims wrap opposite ways, and their columns together
+        // run from one rim to the other: the seam the band has no edge for.
+        for &(v, n) in turns {
+            if v != lo.y {
+                columns.push((
+                    Point2::new(u_ref + periods.x, lo.y),
+                    Vector2::new(0.0, v - lo.y),
+                    region * n,
+                ));
+            }
+        }
     }
+    // A band's strip whole cells of the chart past its rims as they stand
+    // (see [`regions_of`]): the integrand's own cell, a column a period
+    // wide up a whole period from the chart's foot, that many times.
+    if cells != 0.0 {
+        columns.push((
+            Point2::new(u_ref + periods.x, lo.y),
+            Vector2::new(0.0, periods.y),
+            cells,
+        ));
+    }
+    bridges.extend(panels_of_bridges(
+        &placed,
+        &columns,
+        &knot_lines.1,
+        periods.y,
+    )?);
     let sign = split.handedness()
         * if face.orientation() == Orientation::Reversed {
             -1.0
@@ -480,16 +530,18 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
             1.0
         };
     let mut corners = Vec::new();
-    for (segments, region) in &loops {
+    for ((segments, region), whole) in loops.iter().zip(&wholes) {
         for (k, segment) in segments.iter().enumerate() {
             let next = &segments[(k + 1) % segments.len()];
-            if let Some(polygon) = corner(&placed, segment, next, period, tol) {
+            if let Some(polygon) = corner(&placed, segment, next, whole[k], tol) {
                 corners.push((polygon, sign * region));
             }
         }
     }
     Ok(Some(ChartFace {
         knot_lines,
+        periods,
+        sensed,
         bridges,
         corners,
         surface: placed,
@@ -501,8 +553,52 @@ fn loops_of(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Option<
     }))
 }
 
-/// The polygon closing a face's boundary where `segment` meets `next`
-/// and either has a strip, or `None` where neither has one.
+/// `bridges`, each a column straight up the chart from its start with its
+/// weight, cut where its integrand changes piece: at every quarter turn
+/// across `v` where `v` may be an angle (see [`quarter_turns`]), and where
+/// it crosses one of the surface's knot lines across `v`, `v_lines`, or
+/// their copies every `v_period` where the chart closes. On a plane, a
+/// cylinder, a cone and an extrusion `v` is a length the integrand is a
+/// polynomial of low degree in, which one ten-point panel takes exactly at
+/// any height. The ten-point rule integrates each cut to rounding where it
+/// does a boundary piece's panel.
+fn panels_of_bridges(
+    placed: &SurfaceGeometry,
+    bridges: &[(Point2, Vector2, f64)],
+    v_lines: &[f64],
+    v_period: f64,
+) -> OgeomResult<Vec<(Point2, Vector2, f64)>> {
+    let mut out = Vec::with_capacity(bridges.len());
+    for &(start, step, weight) in bridges {
+        let mut cuts = vec![0.0, 1.0];
+        if !matches!(
+            placed,
+            SurfaceGeometry::Plane(_)
+                | SurfaceGeometry::Cylinder(_)
+                | SurfaceGeometry::Cone(_)
+                | SurfaceGeometry::Extrusion(_)
+        ) {
+            let pieces = quarter_turns(step.y, v_period)?;
+            cuts.extend((1..pieces).map(|k| f64::from(k) / f64::from(pieces)));
+        }
+        let (a, b) = (start.y.min(start.y + step.y), start.y.max(start.y + step.y));
+        cuts.extend(
+            lines_between(v_lines, v_period, a, b)?
+                .into_iter()
+                .map(|line| (line - start.y) / step.y),
+        );
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            out.push((start + step * pair[0], step * (pair[1] - pair[0]), weight));
+        }
+    }
+    Ok(out)
+}
+
+/// The polygon closing a face's boundary where `segment` meets `next`,
+/// across the whole periods `whole` the junction is closed over, and
+/// either has a strip, or `None` where neither has one.
 ///
 /// Walked as the face's boundary runs, the strips end in rulings from the
 /// lifted pieces' ends to their feet on the curves, and the face's own
@@ -518,7 +614,7 @@ fn corner(
     placed: &SurfaceGeometry,
     segment: &Segment,
     next: &Segment,
-    period: Vector2,
+    whole: Vector2,
     tol: Tolerances,
 ) -> Option<Vec<Point>> {
     const PIECES: u32 = 4;
@@ -554,8 +650,7 @@ fn corner(
     }
     polygon.push(first);
     // Back across the step from the next piece's start to this one's end.
-    let gap = start - end;
-    let step = gap - fold(gap, period);
+    let step = start - end - whole;
     for j in 1..PIECES {
         polygon.push(lift(end + step * (1.0 - f64::from(j) / f64::from(PIECES)))?);
     }
@@ -833,6 +928,20 @@ struct Walked {
     /// Each loop, with the sign that turns it round its region: `1` where
     /// the face lies to the left of the walk, `-1` where to the right.
     loops: Vec<(Vec<Segment>, f64)>,
+    /// Each loop's junctions, from each piece to the next, as the whole
+    /// periods the junction is closed across: what is left is its step.
+    wholes: Vec<Vec<Vector2>>,
+    /// What the chart closes over in each direction, or zero: a whole turn
+    /// of an angle, a patch's span where it closes on itself.
+    periods: Vector2,
+    /// Each loop's junctions that step whole periods along `u`: the `v`
+    /// the step is taken at, and how many periods it steps, signed.
+    turns: Vec<Vec<(f64, f64)>>,
+    /// How many whole cells of the chart the face's region takes beyond
+    /// its loops as they stand (see [`regions_of`]).
+    cells: f64,
+    /// Whether the edges' senses chose the face's region between two.
+    sensed: bool,
     /// The chart's lower corner and its size.
     lo: Point2,
     scale: f64,
@@ -851,7 +960,7 @@ pub(crate) fn material_sides(
     let mut out = Vec::new();
     for (segments, region) in &walked.loops {
         for segment in segments {
-            let mut breaks = knot_breaks(segment, &lines, tol).ok()?;
+            let mut breaks = knot_breaks(segment, &lines, walked.periods, tol).ok()?;
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
             for k in 1..=4 {
@@ -867,10 +976,12 @@ pub(crate) fn material_sides(
 }
 
 /// Where a boundary piece changes piece: its own ends, its pcurve's knots
-/// and where it crosses the surface's knot lines `knot_lines`, unsorted.
+/// and where it crosses the surface's knot lines `knot_lines`, repeated
+/// every period of `periods` where the chart closes, unsorted.
 fn knot_breaks(
     segment: &Segment,
     knot_lines: &(Vec<f64>, Vec<f64>),
+    periods: Vector2,
     tol: Tolerances,
 ) -> OgeomResult<Vec<f64>> {
     let (t0, t1) = (segment.t0, segment.t1);
@@ -888,14 +999,38 @@ fn knot_breaks(
     breaks.extend(knots.into_iter().filter(|k| *k > lo && *k < hi));
     // Where the piece crosses the surface's own knot lines, found on a
     // sampling and settled by bisection.
-    let (u_knots, v_knots) = knot_lines;
-    if !u_knots.is_empty() || !v_knots.is_empty() {
+    if !knot_lines.0.is_empty() || !knot_lines.1.is_empty() {
         const N: usize = 32;
-        let mut prev: Option<(f64, Point2)> = None;
+        let mut samples = Vec::with_capacity(N + 1);
+        let (mut lo, mut hi) = (
+            Point2::new(f64::INFINITY, f64::INFINITY),
+            Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
         for k in 0..=N {
             #[allow(clippy::cast_precision_loss)]
             let t = t0 + (t1 - t0) * k as f64 / N as f64;
             let (p, _) = segment.at(t, tol)?;
+            lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
+            hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
+            samples.push((t, p));
+        }
+        // The lines the samples reach, a hair past them either way so that
+        // a line through a sample is still crossed.
+        let pad = |a: f64, b: f64| (b - a).abs().max(1.0) * 1e-12;
+        let u_knots = lines_between(
+            &knot_lines.0,
+            periods.x,
+            lo.x - pad(lo.x, hi.x),
+            hi.x + pad(lo.x, hi.x),
+        )?;
+        let v_knots = lines_between(
+            &knot_lines.1,
+            periods.y,
+            lo.y - pad(lo.y, hi.y),
+            hi.y + pad(lo.y, hi.y),
+        )?;
+        let mut prev: Option<(f64, Point2)> = None;
+        for (t, p) in samples {
             if let Some((tp, pp)) = prev {
                 for (lines, read) in [(&u_knots, 0usize), (&v_knots, 1usize)] {
                     let coord = |q: Point2| if read == 0 { q.x } else { q.y };
@@ -941,15 +1076,26 @@ fn off_breaks(t: f64, breaks: &[f64], length: f64) -> f64 {
     }
 }
 
-/// A face's loops in its chart, or `None` where they cannot be had: an
-/// edge without a pcurve on the face, or a loop whose pieces do not meet;
-/// and where `strict`, a pcurve straying from its edge.
-fn walked(
-    model: &Model,
-    face: &Shape,
-    strict: bool,
-    tol: Tolerances,
-) -> OgeomResult<Option<Walked>> {
+/// A face's wires walked into chart pieces, one entry per wire in the
+/// face's order, `None` for a wire that cannot be walked: an edge without
+/// a pcurve on the face, and where `strict`, a pcurve straying from its
+/// edge. With the chart's extent over the wires walked.
+struct Walks {
+    placed: SurfaceGeometry,
+    split: Split,
+    /// What the chart repeats over in each direction, or zero.
+    period: Vector2,
+    /// What the chart closes over in each direction, or zero: a whole turn
+    /// of an angle, a patch's span where it closes on itself.
+    periods: Vector2,
+    loops: Vec<Option<Vec<Segment>>>,
+    lo: Point2,
+    scale: f64,
+}
+
+/// [`Walks`] of `face`, or `None` where its surface or placement cannot be
+/// read, or no wire walks.
+fn walks(model: &Model, face: &Shape, strict: bool, tol: Tolerances) -> OgeomResult<Option<Walks>> {
     let Some(NodeData::Face(data)) = model.node(face).map(|n| n.data()) else {
         return Ok(None);
     };
@@ -975,10 +1121,11 @@ fn walked(
             0.0
         },
     );
+    let periods = closure_periods(surface, tol);
 
     let mut loops = Vec::new();
     for wire in model.ordered_children_of(face)? {
-        let Some(segments) = walk(
+        loops.push(walk(
             model,
             data.surface,
             &placed,
@@ -987,14 +1134,7 @@ fn walked(
             period,
             strict,
             tol,
-        )?
-        else {
-            return Ok(None);
-        };
-        loops.push(segments);
-    }
-    if loops.is_empty() {
-        return Ok(None);
+        )?);
     }
 
     // The chart's extent, from a few points of every piece.
@@ -1002,7 +1142,7 @@ fn walked(
         Point2::new(f64::INFINITY, f64::INFINITY),
         Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
     );
-    for segments in &loops {
+    for segments in loops.iter().flatten() {
         for segment in segments {
             for k in 0..=4 {
                 let t = segment.t0 + (segment.t1 - segment.t0) * f64::from(k) / 4.0;
@@ -1016,14 +1156,44 @@ fn walked(
     if !scale.is_finite() || scale <= 0.0 {
         return Ok(None);
     }
+    Ok(Some(Walks {
+        placed,
+        split,
+        period,
+        periods,
+        loops,
+        lo,
+        scale,
+    }))
+}
 
-    // Each loop must close, piece to piece, to a millionth of the chart, or
-    // to what the two edges meeting there own: fitted sections each miss
-    // their junction by up to their stated tolerance, possibly opposite
-    // ways, and the vertex there holds both ends within its tolerance, so
-    // they may stand its diameter apart. The chart reads that slack
-    // through the surface's stretch there.
-    let reach = scale * 1e-6 + tol.parametric();
+/// How each junction of `segments`, a loop of `face` walked on `placed`,
+/// closes, from each piece to the next: the whole periods it is closed
+/// across, and whether it closes only across them, the loop wrapping a
+/// chart that closes there. `None` where a junction closes neither as its
+/// ends stand nor whole periods over.
+///
+/// A junction closes to `reach` of the chart, or to what the two edges
+/// meeting there own: fitted sections each miss their junction by up to
+/// their stated tolerance, possibly opposite ways, and the vertex there
+/// holds both ends within its tolerance, so they may stand its diameter
+/// apart. The chart reads that slack through the surface's stretch there.
+/// Where a junction closes as its ends stand (a stretch of chart that stays
+/// at one vertex, such as a step along a sphere's pole), it is closed
+/// there, less any whole period `period` of a repeating chart, which names
+/// the same points. Where it closes only a whole number of the periods
+/// `periods` over, on a chart that closes, the loop wraps the chart there.
+#[allow(clippy::too_many_arguments)]
+fn read_junctions(
+    model: &Model,
+    face: &Shape,
+    surface: &SurfaceGeometry,
+    placed: &SurfaceGeometry,
+    segments: &[Segment],
+    (period, periods): (Vector2, Vector2),
+    reach: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<Vec<(Vector2, bool)>>> {
     let owned = |edge: &Shape| {
         let own = model
             .node(edge)
@@ -1041,39 +1211,175 @@ fn walked(
             });
         (own, ends)
     };
-    for segments in &loops {
-        for (k, segment) in segments.iter().enumerate() {
-            let next = &segments[(k + 1) % segments.len()];
-            let (end, _) = segment.at(segment.t1, tol)?;
-            let (start, _) = next.at(next.t0, tol)?;
-            let (a, b) = (owned(&segment.edge), owned(&next.edge));
-            let slack = (a.0 + b.0).max(2.0 * a.1).max(2.0 * b.1);
-            let stretch = placed.d1_at(end.x, end.y, tol).map_or(1.0, |(du, dv)| {
-                du.magnitude().min(dv.magnitude()).max(tol.confusion())
-            });
-            if end.distance(start) > reach + slack / stretch
-                && !within_one_vertex(
+    let mut read = Vec::with_capacity(segments.len());
+    for (k, segment) in segments.iter().enumerate() {
+        let next = &segments[(k + 1) % segments.len()];
+        let (end, _) = segment.at(segment.t1, tol)?;
+        let (start, _) = next.at(next.t0, tol)?;
+        let (a, b) = (owned(&segment.edge), owned(&next.edge));
+        let slack = (a.0 + b.0).max(2.0 * a.1).max(2.0 * b.1);
+        let stretch = placed.d1_at(end.x, end.y, tol).map_or(1.0, |(du, dv)| {
+            du.magnitude().min(dv.magnitude()).max(tol.confusion())
+        });
+        let closes = |start: Point2| -> OgeomResult<bool> {
+            Ok(end.distance(start) <= reach + slack / stretch
+                || within_one_vertex(
                     model,
                     face,
                     surface,
                     (&segment.edge, &next.edge),
                     (end, start),
                     tol,
-                )?
-            {
-                return Ok(None);
-            }
+                )?)
+        };
+        let gap = start - end;
+        if closes(start)? {
+            read.push((fold(gap, period), false));
+            continue;
         }
+        let turn = fold(gap, periods);
+        if turn == Vector2::new(0.0, 0.0) || !closes(start - turn)? {
+            return Ok(None);
+        }
+        read.push((turn, true));
+    }
+    Ok(Some(read))
+}
+
+/// How much a loop may miss closing, against the chart's size.
+fn reach_of(scale: f64, tol: Tolerances) -> f64 {
+    scale * 1e-6 + tol.parametric()
+}
+
+/// Whether each of `face`'s wires, in the face's order, wraps a chart that
+/// closes, as [`walked`] reads its junctions: `Some(true)` where one of
+/// them closes only whole periods over, `Some(false)` where every one
+/// closes as its ends stand, `None` where the wire cannot be walked or a
+/// junction closes neither way.
+pub(crate) fn wire_wraps(
+    model: &Model,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Vec<Option<bool>>> {
+    let Some(surface) = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .and_then(|data| model.geometry().surface(data.surface))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(walks) = walks(model, face, false, tol)? else {
+        return Ok(Vec::new());
+    };
+    let reach = reach_of(walks.scale, tol);
+    let mut out = Vec::with_capacity(walks.loops.len());
+    for segments in &walks.loops {
+        let Some(segments) = segments else {
+            out.push(None);
+            continue;
+        };
+        let read = read_junctions(
+            model,
+            face,
+            surface,
+            &walks.placed,
+            segments,
+            (walks.period, walks.periods),
+            reach,
+            tol,
+        )?;
+        out.push(read.map(|read| read.iter().any(|&(_, wraps)| wraps)));
+    }
+    Ok(out)
+}
+
+/// A face's loops in its chart, or `None` where they cannot be had: an
+/// edge without a pcurve on the face, or a loop whose pieces do not meet;
+/// and where `strict`, a pcurve straying from its edge.
+fn walked(
+    model: &Model,
+    face: &Shape,
+    strict: bool,
+    tol: Tolerances,
+) -> OgeomResult<Option<Walked>> {
+    let Some(surface) = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .and_then(|data| model.geometry().surface(data.surface))
+    else {
+        return Ok(None);
+    };
+    let Some(Walks {
+        placed,
+        split,
+        period,
+        periods,
+        loops,
+        lo,
+        scale,
+    }) = walks(model, face, strict, tol)?
+    else {
+        return Ok(None);
+    };
+    let Some(loops) = loops.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    if loops.is_empty() {
+        return Ok(None);
     }
 
-    // Which loop is the boundary and which the holes: the boundary encloses
-    // the most chart, whichever way each was wound, and its winding says
-    // which side of the walk the face lies on. A spline is integrated
-    // knot span by knot span: one rule across a closed spline of many spans
-    // can miss its area entirely and give the wrong winding.
-    let mut areas = Vec::with_capacity(loops.len());
+    // Each loop must close, piece to piece, to a millionth of the chart, or
+    // to what its edges own (see [`read_junctions`]).
+    let reach = reach_of(scale, tol);
+    let mut wholes = Vec::with_capacity(loops.len());
+    let mut wraps = Vec::with_capacity(loops.len());
     for segments in &loops {
+        let Some(read) = read_junctions(
+            model,
+            face,
+            surface,
+            &placed,
+            segments,
+            (period, periods),
+            reach,
+            tol,
+        )?
+        else {
+            return Ok(None);
+        };
+        let (whole, wrap): (Vec<Vector2>, Vec<bool>) = read.into_iter().unzip();
+        // A loop wrapping the chart along both `u` and `v`, at one junction
+        // or at several, is refused. Unrolled along `u`, each piece moved
+        // whole periods along `u` moves its inner integrals by whole turns
+        // of the integrand, read below from the chart's foot to where the
+        // turn is taken; a turn along `v` there stands whole periods
+        // further up than the junction says, by a whole cell of the chart
+        // for each, which a band winding once each way, between two
+        // curves `v = u + c`, would count.
+        let along = |pick: fn(&Vector2) -> f64| {
+            whole
+                .iter()
+                .zip(&wrap)
+                .any(|(w, &wraps)| wraps && pick(w) != 0.0)
+        };
+        if along(|w| w.x) && along(|w| w.y) {
+            return Ok(None);
+        }
+        wholes.push(whole);
+        wraps.push(wrap);
+    }
+
+    // Which loop is the boundary and which the holes (see [`regions_of`]),
+    // from each loop's chart area signed as it is walked. A spline is
+    // integrated knot span by knot span: one rule across a closed spline of
+    // many spans can miss its area entirely and give the wrong winding.
+    let mut areas = Vec::with_capacity(loops.len());
+    let mut turns = Vec::with_capacity(loops.len());
+    let mut windings = Vec::with_capacity(loops.len());
+    for ((segments, whole), wrap) in loops.iter().zip(&wholes).zip(&wraps) {
         let mut area = 0.0;
+        let mut stepped = Vec::new();
+        let mut winding = Vector2::new(0.0, 0.0);
         for segment in segments {
             let (lo, hi) = (segment.t0.min(segment.t1), segment.t0.max(segment.t1));
             let mut breaks = vec![segment.t0, segment.t1];
@@ -1099,41 +1405,289 @@ fn walked(
             }
         }
         // Closed as the integrand closes it: each junction's step, less
-        // any whole period a loop round a periodic chart wraps by. The
-        // pieces alone are an open path, whose `x dy` hangs on where the
-        // chart's origin lies by the junctions' gaps times their distance
-        // from it, which on a narrow face far from the origin is more than
-        // the face's own area, and turns its winding.
+        // any whole period it is closed across. The pieces alone are an
+        // open path, whose `x dy` hangs on where the chart's origin lies by
+        // the junctions' gaps times their distance from it, which on a
+        // narrow face far from the origin is more than the face's own
+        // area, and turns its winding. A junction wrapping `n` whole
+        // periods along `u` at `v` leaves out the strip of chart from
+        // `lo.y` up to `v` that many periods wide, which the seams it
+        // stands for close: in the chart unrolled the loop is continuous,
+        // and each piece moved by whole periods to be so moves its `x dy`
+        // by the period times its rise. A loop wrapping along `v` alone
+        // moves no `x dy`: its pieces keep their `x`, and the integrand
+        // repeats along `v`.
         for (k, segment) in segments.iter().enumerate() {
             let next = &segments[(k + 1) % segments.len()];
             let (end, _) = segment.at(segment.t1, tol)?;
             let (start, _) = next.at(next.t0, tol)?;
-            let gap = start - end;
-            let step = gap - fold(gap, period);
+            let step = start - end - whole[k];
             area += step.x.mul_add(0.5, end.x) * step.y;
+            if !wrap[k] {
+                continue;
+            }
+            if whole[k].x != 0.0 {
+                area += whole[k].x * (start.y - lo.y);
+                stepped.push((start.y, (whole[k].x / periods.x).round()));
+            }
+            winding += whole[k];
         }
         areas.push(area);
+        turns.push(stepped);
+        windings.push(winding);
     }
-    let Some(outer) = (0..areas.len()).max_by(|a, b| areas[*a].abs().total_cmp(&areas[*b].abs()))
+    let flip = if face.orientation() == Orientation::Reversed {
+        -1.0
+    } else {
+        1.0
+    };
+    let Some(Regions {
+        signs,
+        cells,
+        sensed,
+    }) = regions_of(&areas, &windings, periods, flip)
     else {
         return Ok(None);
     };
-    let loops = loops
-        .into_iter()
-        .zip(&areas)
-        .enumerate()
-        .map(|(k, (segments, area))| {
-            let region = if k == outer { 1.0 } else { -1.0 };
-            (segments, region * area.signum())
-        })
-        .collect();
+    let loops = loops.into_iter().zip(signs).collect();
     Ok(Some(Walked {
         placed,
         split,
         loops,
+        wholes,
+        periods,
+        turns,
+        cells,
+        sensed,
         lo,
         scale,
     }))
+}
+
+/// What [`regions_of`] reads off a face's loops.
+struct Regions {
+    /// The sign that turns each loop round its region.
+    signs: Vec<f64>,
+    /// How many whole cells of the chart the face's region takes beyond
+    /// its loops as they stand.
+    cells: f64,
+    /// Whether the edges' senses chose the region between two.
+    sensed: bool,
+}
+
+/// How much of a chart cell a band's strip must leave either side of it
+/// for the strip to be told from nothing and from the whole cell.
+const BAND_MARGIN: f64 = 1e-9;
+
+/// Each loop's sign round its region, from each loop's chart area signed
+/// as it is walked and the whole periods it winds the chart by, the
+/// chart's periods `periods`, and `flip`, `-1` where the face uses its
+/// surface reversed; `None` where the loops bound no one region the chart
+/// can say.
+///
+/// Where no loop winds, the boundary encloses the most chart, whichever
+/// way each was wound, and its winding says which side of the walk the
+/// face lies on; every other loop is a hole. Where loops wind, each winds
+/// once round along the same direction, and the face is the band, or the
+/// bands, between them; every loop that does not wind is a hole in it.
+///
+/// On a chart that does not close across the band (a cylinder's along its
+/// axis), two rims bound one strip, and the band is it: both rims are
+/// turned alike so that the strip counts positive, as the face's mesh
+/// pairs them. On a chart that closes across the band as well (a torus),
+/// two rims cut the chart into two strips, and the face is the one its
+/// edges' senses name: to the left of its walk where the face uses its
+/// surface forward, to the right where reversed, the walk running the other
+/// way then too. Moving one rim whole periods across the band moves the
+/// strip between the rims by whole cells of the chart, and the walked
+/// area of the strip with it; the strip the senses name is the one whose
+/// area, signed by `flip`, lies strictly between nothing and one cell.
+/// `cells` says how many cells that is from the rims as they stand, as the
+/// integrand's own cells are added to them. A strip within [`BAND_MARGIN`]
+/// of a cell of nothing or of the whole is refused: its rims cannot be
+/// told apart.
+///
+/// More rims than two, on a chart that does not close across them, bound
+/// several bands: each rim's walked area, signed by its sense, grows with
+/// how far across it stands, so the areas order the rims, and the face is
+/// taken only where the senses name the strips between alternate pairs,
+/// the first rim's side the one past it.
+///
+/// A loop winding along both `u` and `v`, more than once round, or rims
+/// whose windings do not cancel, bound none; nor do more than two rims on
+/// a chart that closes across them.
+fn regions_of(areas: &[f64], windings: &[Vector2], periods: Vector2, flip: f64) -> Option<Regions> {
+    let winds = |k: usize| windings[k].x != 0.0 || windings[k].y != 0.0;
+    let hole = |k: usize| -areas[k].signum();
+    let wound: Vec<usize> = (0..areas.len()).filter(|&k| winds(k)).collect();
+    if wound.is_empty() {
+        let outer = (0..areas.len()).max_by(|a, b| areas[*a].abs().total_cmp(&areas[*b].abs()))?;
+        return Some(Regions {
+            signs: (0..areas.len())
+                .map(|k| {
+                    if k == outer {
+                        areas[k].signum()
+                    } else {
+                        hole(k)
+                    }
+                })
+                .collect(),
+            cells: 0.0,
+            sensed: false,
+        });
+    }
+    // Each winding loop once round, all along the one direction, with its
+    // sense: `1` where it runs against `u` (a loop winding along `u`) or
+    // along `v` (winding along `v`), so that its walked area grows with
+    // how far across the band it stands.
+    let once = |w: f64, p: f64| if p > 0.0 { (w / p).round() } else { 0.0 };
+    let mut along_u = None;
+    let mut senses = Vec::with_capacity(wound.len());
+    for &k in &wound {
+        let (on_u, sense) = match (
+            once(windings[k].x, periods.x),
+            once(windings[k].y, periods.y),
+        ) {
+            (n, 0.0) if n.abs() == 1.0 => (true, n),
+            (0.0, n) if n.abs() == 1.0 => (false, -n),
+            _ => return None,
+        };
+        if along_u.is_some_and(|held| held != on_u) {
+            return None;
+        }
+        along_u = Some(on_u);
+        senses.push(sense);
+    }
+    if senses.iter().sum::<f64>() != 0.0 {
+        return None;
+    }
+    let across = if along_u == Some(true) {
+        periods.y
+    } else {
+        periods.x
+    };
+    let (turn, cells, sensed) = if let [a, b] = wound[..] {
+        let strip = areas[a] + areas[b];
+        if !strip.is_finite() {
+            return None;
+        }
+        if across > 0.0 {
+            let share = flip * strip / (periods.x * periods.y);
+            let cells = -share.floor();
+            let left = share + cells;
+            if !(BAND_MARGIN..=1.0 - BAND_MARGIN).contains(&left) {
+                return None;
+            }
+            (flip, cells, true)
+        } else {
+            if strip == 0.0 {
+                return None;
+            }
+            (strip.signum(), 0.0, false)
+        }
+    } else {
+        // Several bands on a chart that does not close across them: the
+        // rims, disjoint and each winding once, stand one past another
+        // across the band, in the order of their walked areas signed by
+        // their senses, and the face is the strips between alternate
+        // pairs, each the face's side of both its rims.
+        if across > 0.0 {
+            return None;
+        }
+        let mut order: Vec<(f64, f64)> = wound
+            .iter()
+            .zip(&senses)
+            .map(|(&k, &sense)| (areas[k] * sense, flip * sense))
+            .collect();
+        if order.iter().any(|(at, _)| !at.is_finite()) {
+            return None;
+        }
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let alternate = order
+            .iter()
+            .enumerate()
+            .all(|(k, &(_, sense))| sense == if k % 2 == 0 { -1.0 } else { 1.0 });
+        if !alternate || order.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return None;
+        }
+        (flip, 0.0, false)
+    };
+    Some(Regions {
+        signs: (0..areas.len())
+            .map(|k| if winds(k) { turn } else { hole(k) })
+            .collect(),
+        cells,
+        sensed,
+    })
+}
+
+/// What `surface`'s chart closes over in each direction, or zero where it
+/// does not: a whole turn of an angle, a patch's span where it closes on
+/// itself, as the ring walk wraps it.
+fn closure_periods(surface: &SurfaceGeometry, tol: Tolerances) -> Vector2 {
+    let (u, v) = ogeom_mesh::chart_periods(surface, tol);
+    Vector2::new(u.unwrap_or(0.0), v.unwrap_or(0.0))
+}
+
+/// How many periods [`lines_between`] reads a knot line across at most,
+/// and an inner integral or a bridge runs across at most.
+const MAX_TURNS: f64 = 4096.0;
+
+/// How many panels a stretch of `span` along a chart coordinate takes, one
+/// at least, each no wider than a quarter turn where the coordinate is an
+/// angle. Where the chart closes along it, over `period`, a stretch of more
+/// than [`MAX_TURNS`] turns is an error. Where it does not (`period` zero)
+/// an angle spans one turn at most, and a longer stretch is a length, cut
+/// into 64.
+fn quarter_turns(span: f64, period: f64) -> OgeomResult<u32> {
+    let mut quarters = (span.abs() / QUARTER).ceil();
+    if period <= 0.0 {
+        quarters = quarters.min(64.0);
+    }
+    if quarters.is_nan() || quarters > 4.0 * MAX_TURNS {
+        ogeom_core::ogeom_bail!(
+            NotDone,
+            "an integral reaching over more than {MAX_TURNS} periods of its chart"
+        );
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(quarters.max(1.0) as u32)
+}
+
+/// Each of `lines` strictly between `lo` and `hi`, and where `period` is
+/// positive each copy of one a whole number of periods over: a chart that
+/// closes repeats its knot lines every period, and a trim running past the
+/// join meets the copies. An error where that reads more than
+/// [`MAX_TURNS`] periods.
+pub(crate) fn lines_between(lines: &[f64], period: f64, lo: f64, hi: f64) -> OgeomResult<Vec<f64>> {
+    if period.is_nan() || period <= 0.0 {
+        return Ok(lines
+            .iter()
+            .copied()
+            .filter(|k| *k > lo && *k < hi)
+            .collect());
+    }
+    let turns = (hi - lo) / period;
+    if turns.is_nan() || turns > MAX_TURNS {
+        ogeom_core::ogeom_bail!(
+            NotDone,
+            "a trim reaching over more than {MAX_TURNS} periods of its chart"
+        );
+    }
+    let mut out = Vec::new();
+    for &k in lines {
+        let first = ((lo - k) / period).floor();
+        let last = ((hi - k) / period).ceil();
+        let mut m = first;
+        while m <= last {
+            let at = m.mul_add(period, k);
+            if at > lo && at < hi {
+                out.push(at);
+            }
+            m += 1.0;
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a joint's two chart ends, `ends`, are the one vertex the two
@@ -1877,6 +2431,12 @@ fn kronrod_7(a: f64, b: f64) -> [(f64, f64, f64); 7] {
 }
 
 impl ChartFace {
+    /// Whether the face is a band whose region its edges' senses chose
+    /// between the two its rims bound (see [`regions_of`]).
+    pub(crate) const fn sensed(&self) -> bool {
+        self.sensed
+    }
+
     /// A point of the face's surface, to take moments from.
     pub(crate) fn anchor(&self, tol: Tolerances) -> OgeomResult<Point> {
         let segment = &self.loops[0].0[0];
@@ -2364,7 +2924,7 @@ impl ChartFace {
     /// every quarter turn it makes in an angular chart.
     fn outer_breaks(&self, segment: &Segment, tol: Tolerances) -> OgeomResult<Vec<f64>> {
         let (t0, t1) = (segment.t0, segment.t1);
-        let mut breaks = knot_breaks(segment, &self.knot_lines, tol)?;
+        let mut breaks = knot_breaks(segment, &self.knot_lines, self.periods, tol)?;
         // How far the piece reaches across the chart, in quarter turns of
         // whichever parameters are angles.
         let mut pieces = match segment.curve {
@@ -2503,18 +3063,16 @@ impl ChartFace {
         if ua == ub {
             return Ok(());
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let pieces = if matches!(self.surface, SurfaceGeometry::Plane(_)) {
             1
         } else {
-            ((ub - ua).abs() / QUARTER).ceil().clamp(1.0, 64.0) as u32
+            quarter_turns(ub - ua, self.periods.x)?
         } << level;
-        let u_knots = &self.knot_lines.0;
         let (lo, hi) = (ua.min(ub), ua.max(ub));
         let mut cuts: Vec<f64> = (0..=pieces)
             .map(|k| ua + (ub - ua) * f64::from(k) / f64::from(pieces))
             .collect();
-        cuts.extend(u_knots.iter().copied().filter(|k| *k > lo && *k < hi));
+        cuts.extend(lines_between(&self.knot_lines.0, self.periods.x, lo, hi)?);
         cuts.sort_by(f64::total_cmp);
         if ub < ua {
             cuts.reverse();
