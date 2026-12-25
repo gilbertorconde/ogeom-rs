@@ -63,6 +63,8 @@ INTERNAL: set[str] = {
     "ogeom_mesh::hold_chart_spans",
     "ogeom_mesh::hold_curve_spans",
     "ogeom_mesh::curve_hull",
+    # A rebuild bounds a kept surface to the hulls of the trims it carries.
+    "ogeom_mesh::chart_curve_hull",
     # Classification retries a ring under a raised ceiling only where the
     # ceiling stopped it.
     "ogeom_mesh::RingShortfall",

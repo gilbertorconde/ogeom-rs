@@ -34,7 +34,7 @@ pub mod section;
 pub mod shadow;
 pub mod simplify;
 mod span_hull;
-pub use span_hull::{curve_hull, hold_chart_spans, hold_curve_spans};
+pub use span_hull::{chart_curve_hull, curve_hull, hold_chart_spans, hold_curve_spans};
 mod sphere_trim;
 mod tails;
 pub mod thicken;
