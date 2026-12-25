@@ -127,6 +127,7 @@ mod native_subset;
 mod near_closed_torus;
 mod network;
 mod nonmanifold;
+mod nurbs_chart_period;
 mod offset_conic_trims;
 mod offset_solid;
 mod parting_draft;
