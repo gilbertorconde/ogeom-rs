@@ -36,8 +36,8 @@
 //! held off zero over the box, a weight that is not positive) there is no
 //! bound, and `None` is answered.
 
+use crate::{Curve, Curve3d as _, CurveOnSurface, PlanarCurve, Surface as _, SurfaceGeometry};
 use ogeom_core::Tolerances;
-use ogeom_geom::{Curve, Curve3d as _, CurveOnSurface, PlanarCurve, Surface as _, SurfaceGeometry};
 use ogeom_math::{KnotVector, Point, Point2, Vector};
 
 /// Bounds on a surface's tangent lengths over a box, and whether its two
@@ -504,7 +504,7 @@ fn surface_curve_bounds(
 
 /// [`curve_bounds`] for a chart curve.
 fn planar_bounds(curve: &PlanarCurve, range: (f64, f64), tol: Tolerances) -> Option<CurveBounds> {
-    use ogeom_geom::Curve2d as _;
+    use crate::Curve2d as _;
     let (a, b) = if range.0 <= range.1 {
         range
     } else {
@@ -593,7 +593,7 @@ fn planar_bounds(curve: &PlanarCurve, range: (f64, f64), tol: Tolerances) -> Opt
 /// and `|m|` bounded from below by its length at the range's middle less
 /// `|c''|` times the half-range. No bound on its acceleration.
 fn offset_bounds(
-    offset: &ogeom_geom::OffsetCurve,
+    offset: &crate::OffsetCurve,
     (a, b): (f64, f64),
     tol: Tolerances,
 ) -> Option<CurveBounds> {
@@ -854,7 +854,7 @@ impl SurfaceNet {
     /// widened by a millionth of the domain there, both sides of a knot it
     /// stands on read. The window's own net ([`SurfaceNet::over`]) where
     /// the box covers more than [`MOST_PIECES`] pairs of spans.
-    fn pieces(s: &ogeom_geom::BSplineSurface, (u, v): ChartBox) -> Option<Vec<Self>> {
+    fn pieces(s: &crate::BSplineSurface, (u, v): ChartBox) -> Option<Vec<Self>> {
         let (uk, vk) = (s.u_knots(), s.v_knots());
         let (p, q) = (uk.degree(), vk.degree());
         let grid = s.grid();
@@ -1020,7 +1020,7 @@ impl SurfaceNet {
         })
     }
 
-    fn over(s: &ogeom_geom::BSplineSurface, (u, v): ChartBox) -> Option<Self> {
+    fn over(s: &crate::BSplineSurface, (u, v): ChartBox) -> Option<Self> {
         let (uk, vk) = (s.u_knots(), s.v_knots());
         let (p, q) = (uk.degree(), vk.degree());
         let grid = s.grid();

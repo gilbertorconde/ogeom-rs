@@ -1101,3 +1101,48 @@ fn a_near_miss_is_found_at_its_gap_in_every_unit() {
         );
     }
 }
+
+/// A polyline spline along `x = 0.2` with a lobe out to `x = 0.1` over
+/// `|y| < 0.15`, the lobe spanning a ten-thousandth of its parameter, and
+/// the line `x = 0.15` across it: two crossings on the lobe's sides, which
+/// even samples of the spline step over.
+#[test]
+fn a_line_crosses_a_lobe_over_a_ten_thousandth_of_a_spline() {
+    let third = 1e-4 / 3.0;
+    let knots = KnotVector::new(
+        vec![
+            0.0,
+            0.0,
+            0.51,
+            0.51 + third,
+            0.51 + 2.0 * third,
+            0.5101,
+            1.0,
+            1.0,
+        ],
+        1,
+    )
+    .unwrap();
+    let points = [
+        (0.2, 0.3),
+        (0.2, 0.15),
+        (0.1, 0.15),
+        (0.1, -0.15),
+        (0.2, -0.15),
+        (0.2, -0.3),
+    ]
+    .map(|(x, y)| Point2::new(x, y))
+    .to_vec();
+    let lobed: PlanarCurve = BSpline2d::new(knots, points, T).unwrap().into();
+    let across = line2(Point2::new(0.15, -1.0), Point2::new(0.15, 1.0));
+    for (a, b) in [(&lobed, &across), (&across, &lobed)] {
+        let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+        let mut at: Vec<f64> = found.crossings.iter().map(|c| c.point.y).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at.len(), 2, "{at:?}");
+        assert!(
+            (at[0] + 0.15).abs() < 1e-12 && (at[1] - 0.15).abs() < 1e-12,
+            "{at:?}"
+        );
+    }
+}

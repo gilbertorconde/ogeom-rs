@@ -2950,6 +2950,28 @@ pub(crate) fn chart_polyline(
     sagged: bool,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Point2>> {
+    chart_parameters(pcurve, prange, crange, sub, surface, sagged, tol)?
+        .into_iter()
+        .map(|t| pcurve.point_at(t, tol))
+        .collect()
+}
+
+/// How many [`strand_sag`]s a curved trim's chart polyline is held to
+/// its pcurve by the pcurve's hull, wherever the hull holds it: a point
+/// farther than that from the polyline lies on the side of the trim the
+/// polyline puts it.
+pub(crate) const HELD_SAGS: f64 = 16.0;
+
+/// The pcurve parameters [`chart_polyline`] samples.
+pub(crate) fn chart_parameters(
+    pcurve: &PlanarCurve,
+    prange: (f64, f64),
+    crange: (f64, f64),
+    sub: (f64, f64),
+    surface: &SurfaceGeometry,
+    sagged: bool,
+    tol: Tolerances,
+) -> OgeomResult<Vec<f64>> {
     let lo = rescale(sub.0, crange, prange);
     let hi = rescale(sub.1, crange, prange);
     // Enough samples that the first step approximates the tangent and the
@@ -2996,6 +3018,7 @@ pub(crate) fn chart_polyline(
     let mut parameters: Vec<f64> = (0..=count)
         .map(|i| lo + (hi - lo) * i as f64 / count as f64)
         .collect();
+    with_kinks(pcurve, &mut parameters, tol);
     // The samples' chords keep to the pcurve at the samples (and, where
     // `sagged`, within the strand sag at their middles); the pcurve's hull
     // holds every step within sixteen strand sags between them, where a
@@ -3003,13 +3026,49 @@ pub(crate) fn chart_polyline(
     // strand on the side it meets the trim. A step the hull does not hold
     // is split where it stands; steps no hull can hold stay as sampled.
     if !matches!(pcurve, PlanarCurve::Line(_)) {
-        let within = strand_sag(surface, tol) * 16.0;
+        let within = strand_sag(surface, tol) * HELD_SAGS;
         ogeom_mesh::hold_chart_spans(pcurve, &mut parameters, [1.0, 1.0], within, 4096, tol);
     }
-    parameters
-        .into_iter()
-        .map(|t| pcurve.point_at(t, tol))
-        .collect()
+    Ok(parameters)
+}
+
+/// `parameters`, running either way along `pcurve`, with the pcurve's
+/// corners between their ends added in order. Even samples step over a
+/// corner, and the chord across it cuts off the turn: a notch a few
+/// hundredths of the parameter wide is missed outright. A piecewise
+/// linear pcurve sampled at its corners is its own polyline.
+pub(crate) fn with_kinks(pcurve: &PlanarCurve, parameters: &mut Vec<f64>, tol: Tolerances) {
+    let (Some(&first), Some(&last)) = (parameters.first(), parameters.last()) else {
+        return;
+    };
+    let mut kinks = ogeom_geom::span_hull::planar_kinks(pcurve, (first, last));
+    if kinks.is_empty() {
+        return;
+    }
+    let forward = first <= last;
+    if !forward {
+        kinks.reverse();
+    }
+    let ahead = |x: f64, y: f64| if forward { x < y } else { x > y };
+    let mut merged = Vec::with_capacity(parameters.len() + kinks.len());
+    let mut kinks = kinks.into_iter().peekable();
+    for &t in parameters.iter() {
+        while let Some(&k) = kinks.peek() {
+            if !ahead(k, t) {
+                break;
+            }
+            if merged
+                .last()
+                .is_none_or(|&m: &f64| (k - m).abs() > tol.parametric())
+                && (t - k).abs() > tol.parametric()
+            {
+                merged.push(k);
+            }
+            kinks.next();
+        }
+        merged.push(t);
+    }
+    *parameters = merged;
 }
 
 #[cfg(test)]

@@ -63,6 +63,9 @@ INTERNAL: set[str] = {
     "ogeom_mesh::hold_chart_spans",
     "ogeom_mesh::hold_curve_spans",
     "ogeom_mesh::curve_hull",
+    # The hulls themselves, which the intersections hold their samples by
+    # as well.
+    "ogeom_geom::span_hull",
     # Classification retries a ring under a raised ceiling only where the
     # ceiling stopped it.
     "ogeom_mesh::RingShortfall",

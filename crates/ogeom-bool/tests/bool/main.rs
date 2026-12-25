@@ -24,6 +24,7 @@ mod pole_joint;
 mod revolution_booleans;
 mod ring_lobes;
 mod self_union;
+mod shallow_lobes;
 mod sheet_booleans;
 mod sized_cut_drum;
 mod spline_extrusion;

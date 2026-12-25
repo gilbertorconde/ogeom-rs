@@ -1139,7 +1139,7 @@ fn to_pcurve_parameter(u: f64, data: &ogeom_topo::EdgeData, pcurve_range: (f64, 
 /// in the chart than in space (a parabola on a cone) the chart's straight
 /// chords stand off its pcurve by many chords.
 ///
-/// Each span is held by its pcurve's hull ([`span_hull`](crate::span_hull)),
+/// Each span is held by its pcurve's hull ([`span_hull`](ogeom_geom::span_hull)),
 /// its distances read with the largest tangent lengths the surface has over
 /// the box of each hull piece and its chord, and split where the hull
 /// reaches past the chord: at the pcurve's knot nearest the middle where it
@@ -1160,7 +1160,7 @@ fn refine_in_chart(
     deflection: Deflection,
     tol: Tolerances,
 ) -> (Vec<f64>, Shortfalls) {
-    use crate::span_hull::{ChartScales, Verdict, planar_break, planar_within};
+    use ogeom_geom::span_hull::{ChartScales, Verdict, planar_break, planar_within};
     let mut short = Shortfalls::default();
     if crate::discretize::is_straight_planar(pcurve) || parameters.len() < 2 {
         return (parameters, short);

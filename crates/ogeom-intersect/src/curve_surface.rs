@@ -396,6 +396,13 @@ fn intersect_with<'c>(
             options,
             tol,
         )),
+        (Curve::Line(_), SurfaceGeometry::Extrusion(e)) => {
+            if let Some(found) = crate::extrusion::line_extrusion(curve, e, options.gap, tol) {
+                return Ok(found);
+            }
+            let (cells, tree) = cells();
+            general(curve, surface, &cells, &tree, options, tol)
+        }
         _ => {
             let (cells, tree) = cells();
             general(curve, surface, &cells, &tree, options, tol)

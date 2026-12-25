@@ -1,6 +1,7 @@
 //! The general path: curves sampled into segments, seeded, and polished onto crossings.
 
 use super::*;
+use ogeom_math::Aabb;
 
 // --- the general path --------------------------------------------------------
 
@@ -10,34 +11,185 @@ pub(super) struct Sampled<P> {
     pub(super) parameters: Vec<f64>,
 }
 
-fn sample_2d(curve: &PlanarCurve, n: usize, tol: Tolerances) -> Sampled<Point2> {
-    let (lo, hi) = curve.domain();
-    let mut points = Vec::with_capacity(n + 1);
-    let mut parameters = Vec::with_capacity(n + 1);
-    for i in 0..=n {
-        #[allow(clippy::cast_precision_loss)]
-        let t = lo + (hi - lo) * i as f64 / n as f64;
-        if let Ok(p) = curve.point_at(t, tol) {
-            points.push(p);
-            parameters.push(t);
-        }
+/// How far a sampled segment may stand from its piece of curve, as a
+/// share of the segment's length: a piece that flat runs along its
+/// segment, so two pieces meet only where their segments come within the
+/// share of each other's lengths, and a solve started there stays on them.
+pub(super) const FLAT_SHARE: f64 = 0.125;
+
+/// The most samples a curve is held by.
+const MOST_SAMPLES: usize = 4096;
+
+/// `n` even steps over `(lo, hi)`, with the corners `kinks` among them.
+fn even_with(lo: f64, hi: f64, n: usize, kinks: Vec<f64>, tol: Tolerances) -> Vec<f64> {
+    #[allow(clippy::cast_precision_loss)]
+    let mut parameters: Vec<f64> = (0..=n)
+        .map(|i| lo + (hi - lo) * i as f64 / n as f64)
+        .collect();
+    if !kinks.is_empty() {
+        parameters.extend(kinks);
+        parameters.sort_by(f64::total_cmp);
+        parameters.dedup_by(|x, y| (*x - *y).abs() <= tol.parametric());
     }
-    Sampled { points, parameters }
+    parameters
 }
 
-pub(super) fn sample_3d(curve: &Curve, n: usize, tol: Tolerances) -> Sampled<Point> {
+/// How many runs of a curve's samples are boxed by its hull, to tell
+/// which runs come near the other curve.
+const RUNS: usize = 8;
+
+/// The curve's even samples with its corners: `n` even steps and every
+/// corner between them.
+fn even_2d(curve: &PlanarCurve, n: usize, tol: Tolerances) -> Vec<f64> {
     let (lo, hi) = curve.domain();
-    let mut points = Vec::with_capacity(n + 1);
-    let mut parameters = Vec::with_capacity(n + 1);
-    for i in 0..=n {
-        #[allow(clippy::cast_precision_loss)]
-        let t = lo + (hi - lo) * i as f64 / n as f64;
-        if let Ok(p) = curve.point_at(t, tol) {
-            points.push(p);
-            parameters.push(t);
+    even_with(
+        lo,
+        hi,
+        n,
+        ogeom_geom::span_hull::planar_kinks(curve, (lo, hi)),
+        tol,
+    )
+}
+
+/// [`even_2d`] for a curve in space.
+fn even_3d(curve: &Curve, n: usize, tol: Tolerances) -> Vec<f64> {
+    let (lo, hi) = curve.domain();
+    even_with(
+        lo,
+        hi,
+        n,
+        ogeom_geom::span_hull::space_kinks(curve, (lo, hi)),
+        tol,
+    )
+}
+
+/// The index ranges of `RUNS` runs of `count` samples, each sharing its
+/// last sample with the next run's first.
+fn runs(count: usize) -> Vec<(usize, usize)> {
+    if count < 2 {
+        return Vec::new();
+    }
+    let steps = count - 1;
+    let each = steps.div_ceil(RUNS).max(1);
+    (0..steps)
+        .step_by(each)
+        .map(|s| (s, (s + each).min(steps)))
+        .collect()
+}
+
+/// A box holding the curve over each run of `parameters`, as `bound`
+/// gives it, grown by `grow`; `None`, standing for all space,
+/// where it has none.
+fn run_boxes(
+    parameters: &[f64],
+    bound: impl Fn((f64, f64)) -> Option<Aabb>,
+    grow: f64,
+) -> Vec<(usize, usize, Option<Aabb>)> {
+    runs(parameters.len())
+        .into_iter()
+        .map(|(s, e)| {
+            let boxed = bound((parameters[s], parameters[e])).map(|b| b.expanded(grow));
+            (s, e, boxed)
+        })
+        .collect()
+}
+
+/// `parameters` with the steps of every run whose box meets one of
+/// `other`'s split by `hold`, which holds a run's pieces flat. Pieces in
+/// runs whose hulls stand apart cannot meet, so how flat they lie there
+/// tells nothing.
+fn held_near(
+    parameters: Vec<f64>,
+    mine: &[(usize, usize, Option<Aabb>)],
+    other: &[(usize, usize, Option<Aabb>)],
+    hold: impl Fn(&mut Vec<f64>),
+) -> Vec<f64> {
+    let Some(&first) = parameters.first() else {
+        return parameters;
+    };
+    let mut held = Vec::with_capacity(parameters.len());
+    held.push(first);
+    for &(s, e, boxed) in mine {
+        let run = &parameters[s..=e];
+        let meets = |b: &Option<Aabb>| match (b, &boxed) {
+            (Some(b), Some(boxed)) => b.intersects(boxed),
+            _ => true,
+        };
+        if other.iter().any(|(_, _, b)| meets(b)) {
+            let mut run = run.to_vec();
+            hold(&mut run);
+            held.extend_from_slice(&run[1..]);
+        } else {
+            held.extend_from_slice(&run[1..]);
         }
     }
-    Sampled { points, parameters }
+    held
+}
+
+/// The points at `parameters`, those the curve gives.
+fn sampled<P>(parameters: Vec<f64>, at: impl Fn(f64) -> Option<P>) -> Sampled<P> {
+    let mut points = Vec::with_capacity(parameters.len());
+    let mut kept = Vec::with_capacity(parameters.len());
+    for t in parameters {
+        if let Some(p) = at(t) {
+            points.push(p);
+            kept.push(t);
+        }
+    }
+    Sampled {
+        points,
+        parameters: kept,
+    }
+}
+
+/// Both curves' samples: `n` even steps and every corner, and where a run
+/// of one comes near the other, by bounds on both, the steps split until
+/// each piece of the curve lies within [`FLAT_SHARE`] of its segment's
+/// length of it. Even steps alone read a lobe narrower than a step as the
+/// straight segment across it.
+fn sample_2d_pair(
+    a: &PlanarCurve,
+    b: &PlanarCurve,
+    n: usize,
+    tol: Tolerances,
+) -> (Sampled<Point2>, Sampled<Point2>) {
+    let boxes = |c: &PlanarCurve, parameters: &[f64]| {
+        run_boxes(
+            parameters,
+            |range| {
+                ogeom_geom::span_hull::chart_hull(c, range, tol).map(|points| {
+                    let lifted: Vec<Point> =
+                        points.iter().map(|p| Point::new(p.x, p.y, 0.0)).collect();
+                    Aabb::of_points(&lifted)
+                })
+            },
+            tol.confusion(),
+        )
+    };
+    let hold = |c: &PlanarCurve, run: &mut Vec<f64>| {
+        ogeom_geom::span_hull::hold_chart_spans_flat(
+            c,
+            run,
+            FLAT_SHARE,
+            tol.confusion(),
+            MOST_SAMPLES / RUNS,
+            tol,
+        );
+    };
+    let (pa, pb) = (even_2d(a, n, tol), even_2d(b, n, tol));
+    let (ba, bb) = (boxes(a, &pa), boxes(b, &pb));
+    let pa = held_near(pa, &ba, &bb, |run| hold(a, run));
+    let pb = held_near(pb, &bb, &ba, |run| hold(b, run));
+    (
+        sampled(pa, |t| a.point_at(t, tol).ok()),
+        sampled(pb, |t| b.point_at(t, tol).ok()),
+    )
+}
+
+/// A curve in space's samples: `n` even steps and every corner between
+/// them.
+pub(super) fn sample_3d(curve: &Curve, n: usize, tol: Tolerances) -> Sampled<Point> {
+    sampled(even_3d(curve, n, tol), |t| curve.point_at(t, tol).ok())
 }
 
 pub(super) fn general_2d(
@@ -46,21 +198,78 @@ pub(super) fn general_2d(
     options: CurveCurveOptions,
     tol: Tolerances,
 ) -> OgeomResult<CurveIntersection<Point2>> {
-    let sa = sample_2d(a, options.samples, tol);
-    let sb = sample_2d(b, options.samples, tol);
+    let (sa, sb) = sample_2d_pair(a, b, options.samples, tol);
 
+    let segment = |s: &Sampled<Point2>, i: usize| (s.points[i - 1], s.points[i]);
+    let seed = |s: &Sampled<Point2>, i: usize, t: f64| {
+        s.parameters[i - 1] + (s.parameters[i] - s.parameters[i - 1]) * t
+    };
     let mut crossings: Vec<Crossing<Point2>> = Vec::new();
     for i in 1..sa.points.len() {
         for j in 1..sb.points.len() {
-            let Some((ta, tb)) = segments_cross_2d(
-                (sa.points[i - 1], sa.points[i]),
-                (sb.points[j - 1], sb.points[j]),
-            ) else {
+            let Some((ta, tb)) = segments_cross_2d(segment(&sa, i), segment(&sb, j)) else {
                 continue;
             };
-            let seed_a = sa.parameters[i - 1] + (sa.parameters[i] - sa.parameters[i - 1]) * ta;
-            let seed_b = sb.parameters[j - 1] + (sb.parameters[j] - sb.parameters[j - 1]) * tb;
-            if let Some(found) = polish_2d(a, b, seed_a, seed_b, options, tol) {
+            if let Some(found) = polish_2d(a, b, seed(&sa, i, ta), seed(&sb, j, tb), options, tol) {
+                push_unique_2d(&mut crossings, found, tol);
+            }
+        }
+    }
+
+    // Each piece lies within its share of its segment, so two pieces that
+    // meet have segments that cross or come within the two shares of each
+    // other: a crossing where the pieces bow past each other between
+    // samples leaves the segments apart. Such a pair is seeded at its
+    // closest approach, where that is the nearest among its neighbours and
+    // no crossing found already lies within the two segments' reach.
+    let slack = |s: &Sampled<Point2>, i: usize| {
+        FLAT_SHARE.mul_add(s.points[i - 1].distance(s.points[i]), tol.confusion())
+    };
+    let lift = |p: Point2| Point::new(p.x, p.y, 0.0);
+    let apart = |(a0, a1): (Point2, Point2), (b0, b1): (Point2, Point2), within: f64| {
+        a0.x.max(a1.x) + within < b0.x.min(b1.x)
+            || b0.x.max(b1.x) + within < a0.x.min(a1.x)
+            || a0.y.max(a1.y) + within < b0.y.min(b1.y)
+            || b0.y.max(b1.y) + within < a0.y.min(a1.y)
+    };
+    let approach = |i: usize, j: usize| -> Option<(f64, f64, f64)> {
+        if i == 0 || j == 0 || i >= sa.points.len() || j >= sb.points.len() {
+            return None;
+        }
+        let (pa, pb) = (segment(&sa, i), segment(&sb, j));
+        let within = slack(&sa, i) + slack(&sb, j);
+        if apart(pa, pb, within) {
+            return Some((0.0, 0.0, f64::INFINITY));
+        }
+        if segments_cross_2d(pa, pb).is_some() {
+            return Some((0.0, 0.0, 0.0));
+        }
+        let (ta, tb, gap) =
+            segments_approach_3d((lift(pa.0), lift(pa.1)), (lift(pb.0), lift(pb.1)));
+        Some((ta, tb, gap))
+    };
+    for i in 1..sa.points.len() {
+        for j in 1..sb.points.len() {
+            let Some((ta, tb, gap)) = approach(i, j) else {
+                continue;
+            };
+            if gap == 0.0 || gap > slack(&sa, i) + slack(&sb, j) {
+                continue;
+            }
+            let lowest = [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)]
+                .into_iter()
+                .filter_map(|(x, y)| approach(x, y))
+                .all(|(_, _, other)| other >= gap);
+            if !lowest {
+                continue;
+            }
+            let (pa, pb) = (segment(&sa, i), segment(&sb, j));
+            let near = pa.0.distance(pa.1) + pb.0.distance(pb.1);
+            let at = pa.0 + (pa.1 - pa.0) * ta;
+            if crossings.iter().any(|c| c.point.distance(at) <= near) {
+                continue;
+            }
+            if let Some(found) = polish_2d(a, b, seed(&sa, i, ta), seed(&sb, j, tb), options, tol) {
                 push_unique_2d(&mut crossings, found, tol);
             }
         }
