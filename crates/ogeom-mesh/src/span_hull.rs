@@ -1366,6 +1366,22 @@ pub(crate) fn planar_hull(
     hull_points(planar_pieces(curve, (a, b), tol)?, (p2(start), p2(end)))
 }
 
+/// Points whose convex hull holds the chart curve `curve` over `(a, b)`,
+/// as [`curve_hull`] gives them for a curve in space; `None` where the
+/// curve has none there.
+pub fn chart_curve_hull(
+    curve: &PlanarCurve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<Point2>> {
+    planar_hull(curve, range, tol).map(|points| {
+        points
+            .into_iter()
+            .map(|p| Point2::new(p[0], p[1]))
+            .collect()
+    })
+}
+
 /// The knot of a planar curve strictly inside `(a, b)` nearest the
 /// middle, where a span the hull finds too coarse is best split: the
 /// curve's pieces meet there.
