@@ -191,9 +191,17 @@ pub(super) fn general_3d(
             let seed_b = sb.parameters[j - 1] + (sb.parameters[j] - sb.parameters[j - 1]) * tb;
             if let Some(found) = polish_3d(a, b, seed_a, seed_b, options, tol) {
                 push_unique_3d(a, &mut crossings, found, tol);
-            } else {
-                unpolishable(a, seed_a, tol)?;
-                unpolishable(b, seed_b, tol)?;
+            } else if lacks_second(a, seed_a, tol) || lacks_second(b, seed_b, tol) {
+                // The polish needs both curves' second derivatives, so it
+                // could not run here: the seed is settled with first
+                // derivatives alone, or refused.
+                let span = (sa.parameters[i] - sa.parameters[i - 1])
+                    .abs()
+                    .max((sb.parameters[j] - sb.parameters[j - 1]).abs());
+                if let Some(found) = settle_first_order(a, b, (seed_a, seed_b), span, options, tol)?
+                {
+                    push_unique_3d(a, &mut crossings, found, tol);
+                }
             }
         }
     }
@@ -310,21 +318,284 @@ pub(super) fn general_3d(
     })
 }
 
-/// Refuses where `curve` is evaluated at `t` but carries no second
-/// derivative there, which the polish needs: a crossing within reach of
-/// the seed would otherwise be dropped unseen.
-fn unpolishable(curve: &Curve, t: f64, tol: Tolerances) -> OgeomResult<()> {
+/// Whether `curve` is evaluated at `t` but carries no second derivative
+/// there, which the polish needs.
+fn lacks_second(curve: &Curve, t: f64, tol: Tolerances) -> bool {
     let t = clamp_3d(curve, t);
-    if curve.d1_at(t, tol).is_ok()
-        && let Err(why) = curve.derivatives_at(t, 2, tol)
-    {
-        ogeom_bail!(
-            NotDone,
-            "a crossing of two curves cannot be polished where one carries no \
-             second derivative: {why}"
-        );
+    curve.d1_at(t, tol).is_ok() && curve.derivatives_at(t, 2, tol).is_err()
+}
+
+/// A seed settled with first derivatives only, for a pair one of which has
+/// no second derivative there.
+///
+/// Levenberg-Marquardt on the gap vector `a(t) - b(s)`, each step one the
+/// gap falls along. A pair of points within the gap is a crossing, the
+/// nearest found. Otherwise the descent ends where the gap's gradient
+/// `(gap · a', -gap · b')`, read square to any domain end the pair sits on,
+/// falls within the polish's stationarity tolerance, or where no step
+/// lowers the gap and the gradient is within the gap's own rounding. Such a
+/// pair is stationary, but the first-order model sees only the matrix
+/// `J^T J` of the two tangents, which is singular where they run together:
+/// there a pair between two crossings close by (a line just inside a
+/// circle it is all but tangent to) is stationary and no closest approach.
+/// So the gap is read along that matrix's weakest direction, both ways, at
+/// each of thirteen scales from the seed's segment down by fours,
+/// and the descent goes on from the first reading lower than the
+/// stationary pair's by more than the points' rounding. A stationary pair
+/// no reading falls below is the local closest approach, and the seed is
+/// dropped. A tangent crossing is reached by the same descent: the damping
+/// keeps each step defined where the matrix is singular, and the gap falls
+/// to the contact along the valley.
+///
+/// # Errors
+///
+/// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where neither
+/// a pair within the gap nor a closest approach beyond it is reached.
+fn settle_first_order(
+    a: &Curve,
+    b: &Curve,
+    seed: (f64, f64),
+    span: f64,
+    options: CurveCurveOptions,
+    tol: Tolerances,
+) -> OgeomResult<Option<Crossing<Point>>> {
+    let mut start = (clamp_3d(a, seed.0), clamp_3d(b, seed.1));
+    for _ in 0..8 {
+        match descend(a, b, start, options, tol) {
+            Descent::Within(found) => return Ok(Some(found)),
+            Descent::Stationary { t, s, gap, matrix } => {
+                match lower_along_weakest(a, b, (t, s), gap, matrix, span, tol) {
+                    Some(lower) => start = lower,
+                    None => return Ok(None),
+                }
+            }
+            Descent::Stalled { t, s } => ogeom_bail!(
+                NotDone,
+                "a crossing of two curves cannot be settled near ({t}, {s}): one \
+                 carries no second derivative there, and with first derivatives \
+                 alone the gap reached neither the tolerance nor a stationary point"
+            ),
+        }
     }
-    Ok(())
+    ogeom_bail!(
+        NotDone,
+        "a crossing of two curves cannot be settled near ({}, {}): one carries no \
+         second derivative there, and with first derivatives alone the gap kept \
+         falling past each stationary pair",
+        start.0,
+        start.1
+    )
+}
+
+/// Where a first-order descent of the gap between two curves ends.
+enum Descent {
+    /// A pair within the gap, the nearest found.
+    Within(Crossing<Point>),
+    /// A stationary pair beyond the gap, with its gap and the matrix
+    /// `J^T J` of its tangents, `(a' · a', -a' · b', b' · b')`.
+    Stationary {
+        t: f64,
+        s: f64,
+        gap: f64,
+        matrix: (f64, f64, f64),
+    },
+    /// Neither.
+    Stalled { t: f64, s: f64 },
+}
+
+/// The descent of [`settle_first_order`] from `(t, s)`.
+fn descend(
+    a: &Curve,
+    b: &Curve,
+    (mut t, mut s): (f64, f64),
+    options: CurveCurveOptions,
+    tol: Tolerances,
+) -> Descent {
+    use ogeom_math::Vector;
+    let at = |t: f64, s: f64| -> Option<(Point, Vector, Vector, Vector)> {
+        let pa = a.point_at(t, tol).ok()?;
+        let pb = b.point_at(s, tol).ok()?;
+        Some((pa, pa - pb, a.d1_at(t, tol).ok()?, b.d1_at(s, tol).ok()?))
+    };
+    // Which way the parameter may not move at a domain end: the gradient's
+    // part pushing past it is no descent the pair can take.
+    let blocked = |curve: &Curve, x: f64, g: f64| {
+        if curve.is_periodic() {
+            return false;
+        }
+        let (lo, hi) = curve.domain();
+        (x <= lo && g > 0.0) || (x >= hi && g < 0.0)
+    };
+    let stationary = tol.confusion() * 0.01 / tol.unit();
+    let Some(mut here) = at(t, s) else {
+        return Descent::Stalled { t, s };
+    };
+    let mut best: Option<Crossing<Point>> = None;
+    let mut damping = 1e-3;
+    for _ in 0..200 {
+        let (pa, gap, da, db) = here;
+        let size = gap.magnitude();
+        if size <= options.gap && best.is_none_or(|c| size < c.gap) {
+            best = Some(Crossing {
+                on_a: t,
+                on_b: s,
+                point: pa,
+                gap: size,
+                reach: 0.0,
+            });
+        }
+        let mut grad = [gap.dot(da), -gap.dot(db)];
+        if blocked(a, t, grad[0]) {
+            grad[0] = 0.0;
+        }
+        if blocked(b, s, grad[1]) {
+            grad[1] = 0.0;
+        }
+        let (a11, a12, a22) = (da.dot(da), -da.dot(db), db.dot(db));
+        let settled = move |best: Option<Crossing<Point>>| match best {
+            Some(found) => Descent::Within(found),
+            None => Descent::Stationary {
+                t,
+                s,
+                gap: size,
+                matrix: (a11, a12, a22),
+            },
+        };
+        if grad[0].hypot(grad[1]) <= stationary {
+            return settled(best);
+        }
+        let floor = f64::EPSILON * (a11 + a22);
+        let mut moved = None;
+        for _ in 0..40 {
+            let (d11, d22) = (a11 + damping * (a11 + floor), a22 + damping * (a22 + floor));
+            let det = d11.mul_add(d22, -(a12 * a12));
+            if det > 0.0 && det.is_finite() {
+                let step_t = (-grad[0]).mul_add(d22, grad[1] * a12) / det;
+                let step_s = (-grad[1]).mul_add(d11, grad[0] * a12) / det;
+                let (nt, ns) = (clamp_3d(a, t + step_t), clamp_3d(b, s + step_s));
+                if let Some(next) = at(nt, ns)
+                    && next.1.magnitude() < size
+                {
+                    moved = Some((nt, ns, next));
+                    damping = (damping / 3.0).max(1e-12);
+                    break;
+                }
+            }
+            damping *= 4.0;
+        }
+        let Some((nt, ns, next)) = moved else {
+            // No step lowers the gap: stationary to the gap's own rounding
+            // where the gradient is no larger than that rounding lets it
+            // be resolved, the gap carrying a relative error of `ε` and so
+            // its gradient one of `√ε` of the gap times the tangents.
+            let floor = f64::EPSILON.sqrt() * size * (da.magnitude() + db.magnitude());
+            if best.is_some() || grad[0].hypot(grad[1]) <= floor {
+                return settled(best);
+            }
+            return Descent::Stalled { t, s };
+        };
+        let step = (nt - t).hypot(ns - s);
+        (t, s, here) = (nt, ns, next);
+        if step <= tol.parametric() * 1e-3 && best.is_some() {
+            return settled(best);
+        }
+    }
+    match best {
+        Some(found) => Descent::Within(found),
+        None => Descent::Stalled { t, s },
+    }
+}
+
+/// A pair along the weakest direction of the tangents' matrix from the
+/// stationary pair `(t, s)`, either way, at the first of the scales from
+/// `span` down by fours whose gap reads lower than `gap` by more than the
+/// rounding of the two points; `None` where none does.
+fn lower_along_weakest(
+    a: &Curve,
+    b: &Curve,
+    (t, s): (f64, f64),
+    gap: f64,
+    (a11, a12, a22): (f64, f64, f64),
+    span: f64,
+    tol: Tolerances,
+) -> Option<(f64, f64)> {
+    // The eigenvector of the smaller eigenvalue of the symmetric matrix.
+    let least = 0.5 * (a11 + a22 - (a11 - a22).hypot(2.0 * a12));
+    let (p, q) = ((a12, least - a11), (least - a22, a12));
+    let (wx, wy) = if p.0.hypot(p.1) >= q.0.hypot(q.1) {
+        p
+    } else {
+        q
+    };
+    let length = wx.hypot(wy);
+    let (wx, wy) = if length > 0.0 {
+        (wx / length, wy / length)
+    } else {
+        (1.0, 0.0)
+    };
+    // The gap is the distance of two points each rounded to a few units
+    // in the last place of its own coordinates.
+    let rounding = |pa: Point, pb: Point| {
+        16.0 * f64::EPSILON * ((pa - Point::ORIGIN).magnitude() + (pb - Point::ORIGIN).magnitude())
+    };
+    let (Ok(pa), Ok(pb)) = (a.point_at(t, tol), b.point_at(s, tol)) else {
+        return None;
+    };
+    let below = gap - rounding(pa, pb);
+    let pair = |h: f64| (clamp_3d(a, t + h * wx), clamp_3d(b, s + h * wy));
+    let gap_at = |h: f64| {
+        let (pt, ps) = pair(h);
+        match (a.point_at(pt, tol), b.point_at(ps, tol)) {
+            (Ok(pa), Ok(pb)) => pa.distance(pb),
+            _ => f64::INFINITY,
+        }
+    };
+    let mut h = span;
+    for _ in 0..13 {
+        for sign in [1.0, -1.0] {
+            if gap_at(sign * h) < below {
+                return Some(pair(lowest_between(&gap_at, sign * h)));
+            }
+        }
+        h *= 0.25;
+    }
+    None
+}
+
+/// The parameter of the lowest `gap_at` found along `[0, 2^k h]`, from `h`
+/// lower than at zero: the bracket doubled while the gap keeps falling,
+/// then narrowed by golden sections to the gap's rounding.
+fn lowest_between(gap_at: &dyn Fn(f64) -> f64, h: f64) -> f64 {
+    let (mut low, mut mid, mut high) = (0.0, h, 2.0 * h);
+    let mut at_mid = gap_at(mid);
+    for _ in 0..40 {
+        let at_high = gap_at(high);
+        if at_high >= at_mid {
+            break;
+        }
+        (low, mid, high, at_mid) = (mid, high, 2.0 * high, at_high);
+    }
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let (mut x0, mut x1) = (low, high);
+    let mut best = (mid, at_mid);
+    for _ in 0..80 {
+        let (p, q) = (x1 - ratio * (x1 - x0), x0 + ratio * (x1 - x0));
+        let (gp, gq) = (gap_at(p), gap_at(q));
+        for (x, g) in [(p, gp), (q, gq)] {
+            if g < best.1 {
+                best = (x, g);
+            }
+        }
+        if gp <= gq {
+            x1 = q;
+        } else {
+            x0 = p;
+        }
+        if (x1 - x0).abs() <= f64::EPSILON * x0.abs().max(x1.abs()) {
+            break;
+        }
+    }
+    best.0
 }
 
 /// Whether the first curve stays within the gap of the second all the way
@@ -630,8 +901,21 @@ pub(super) fn foot_on_3d(
 ) -> Option<(f64, f64)> {
     let mut s = clamp_3d(curve, seed);
     let mut best = (s, curve.point_at(s, tol).ok()?.distance(p));
-    for _ in 0..30 {
-        let d = curve.derivatives_at(s, 2, tol).ok()?;
+    // Where the curve has no second derivative the step is Gauss-Newton's,
+    // the curvature term dropped: slower, still a step the foot condition
+    // falls along.
+    let mut rounds = 30;
+    for round in 0..100 {
+        if round >= rounds {
+            break;
+        }
+        let d = match curve.derivatives_at(s, 2, tol) {
+            Ok(d) => d,
+            Err(_) => {
+                rounds = 100;
+                curve.derivatives_at(s, 1, tol).ok()?
+            }
+        };
         let zero = ogeom_math::Vector::ZERO;
         let (c, d1, d2) = (
             d.first().copied().unwrap_or(zero),

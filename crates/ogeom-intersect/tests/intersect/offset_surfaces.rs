@@ -1,20 +1,21 @@
-//! Offset surfaces in the intersector: an offset of an analytic surface
-//! meets another surface in the closed form that surface would, and a
-//! curve drawn on an offset of a free-form surface is crossed where it
-//! crosses, or refused by name where it carries no second derivative.
+//! Offset surfaces and curves in the intersector: an offset of an analytic
+//! surface meets another surface in the closed form that surface would,
+//! and a curve drawn on an offset of a free-form surface, or an offset of
+//! an offset curve, is crossed where it crosses and missed where it
+//! misses, settled with first derivatives where it carries no second.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use ogeom_core::{OgeomError, Tolerances};
+use ogeom_core::Tolerances;
 use ogeom_geom::{
-    BSpline2d, BSplineSurface, Curve, CurveOnSurface, CylinderSurface, LineCurve, OffsetSurface,
-    PlanarCurve, PlaneSurface, Surface as _, SurfaceGeometry,
+    BSpline2d, BSplineSurface, CircleCurve, Curve, CurveOnSurface, CylinderSurface, LineCurve,
+    OffsetCurve, OffsetSurface, PlanarCurve, PlaneSurface, Surface as _, SurfaceGeometry,
 };
 use ogeom_intersect::{
     CurveCurveOptions, IntersectOptions, SurfaceIntersection, intersect_curves, intersect_surfaces,
 };
 use ogeom_math::{
-    Axis, ControlGrid, Cylinder, Direction, Frame, KnotVector, Plane, Point, Point2, Vector,
-    Weighted,
+    Axis, Circle, ControlGrid, Cylinder, Direction, Frame, KnotVector, Plane, Point, Point2,
+    Vector, Weighted,
 };
 
 const T: Tolerances = Tolerances::millimetres();
@@ -120,17 +121,99 @@ fn a_curve_on_an_offset_patch_is_crossed_where_it_crosses() {
     }
 }
 
+/// The vertical line at angle 0.6 and distance `radius` from the world
+/// `z`, from height -1 to 4.
+fn vertical_at(radius: f64) -> Curve {
+    let (sin, cos) = 0.6f64.sin_cos();
+    LineCurve::over(
+        Axis::new(Point::new(radius * cos, radius * sin, 0.0), Direction::Z),
+        -1.0,
+        4.0,
+    )
+    .unwrap()
+    .into()
+}
+
 #[test]
-fn a_curve_on_an_offset_of_an_offset_patch_is_refused_by_name() {
-    // Its crossing is the same, by the same closed form, but no second
-    // derivative carries the polish to it.
+fn a_curve_on_an_offset_of_an_offset_patch_is_crossed_or_missed_with_first_derivatives() {
+    // The offset by 1 of the offset by 1 of the rational quarter drum of
+    // radius 4 is the quarter drum of radius 6, its chart's row at 0.5 the
+    // arc at z = 1.5: the vertical at angle 0.6 and radius 6 crosses it at
+    // (6 cos 0.6, 6 sin 0.6, 1.5), and those at radius 6.05 and 6.3 pass
+    // it by 0.05 and 0.3. No second derivative carries the polish there.
     let row = row_on(&offset(offset(quarter_drum(4.0), 1.0), 1.0), 0.5);
-    for (a, b) in [(&ruling(), &row), (&row, &ruling())] {
-        match intersect_curves(a, b, CurveCurveOptions::default(), T) {
-            Err(OgeomError::NotDone(why)) => {
-                assert!(why.to_string().contains("second derivative"), "{why}");
+    let (sin, cos) = 0.6f64.sin_cos();
+    for (radius, crossings) in [(6.0, 1), (6.05, 0), (6.3, 0)] {
+        let line = vertical_at(radius);
+        for (a, b) in [(&line, &row), (&row, &line)] {
+            let found = intersect_curves(a, b, CurveCurveOptions::default(), T)
+                .unwrap_or_else(|e| panic!("at radius {radius}: {e}"));
+            assert_eq!(
+                found.crossings.len(),
+                crossings,
+                "at radius {radius}: {found:?}"
+            );
+            for c in &found.crossings {
+                let want = Point::new(6.0 * cos, 6.0 * sin, 1.5);
+                assert!(c.point.distance(want) < 1e-7, "{c:?}");
             }
-            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_offset_of_an_offset_circle_is_crossed_touched_or_missed_as_its_closed_form_says() {
+    // The circle of radius 5 offset by 1 twice in its plane is the circle
+    // of radius 7. The vertical line `x = 7 + dx` crosses it at
+    // `y = ±√(49 - (7 + dx)²)` for `dx < 0`, touches it at (7, 0) for
+    // `dx = 0`, and misses it by `dx` for `dx > 0`. A line just inside
+    // meets it twice either side of a pair of points where the gap is
+    // stationary between them; a line just outside, beyond the gap, has
+    // its closest approach there. The twice offset circle has no second
+    // derivative: each seed is settled with first derivatives.
+    let circle: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 5.0, T).unwrap()).into();
+    let once = Curve::Offset(Box::new(
+        OffsetCurve::new(circle, 1.0, Direction::Z).unwrap(),
+    ));
+    let twice = Curve::Offset(Box::new(OffsetCurve::new(once, 1.0, Direction::Z).unwrap()));
+    let options = CurveCurveOptions::default();
+    for dx in [-1e-3, -1e-6, 0.0, 2e-7, 1e-5, 0.05, 0.5] {
+        let x: f64 = 7.0 + dx;
+        let line: Curve = LineCurve::over(
+            Axis::new(Point::new(x, -10.0, 0.0), Direction::Y),
+            0.0,
+            20.0,
+        )
+        .unwrap()
+        .into();
+        for (a, b) in [(&twice, &line), (&line, &twice)] {
+            let found =
+                intersect_curves(a, b, options, T).unwrap_or_else(|e| panic!("at dx {dx:e}: {e}"));
+            let mut ys: Vec<f64> = found.crossings.iter().map(|c| c.point.y).collect();
+            ys.sort_by(f64::total_cmp);
+            if dx < 0.0 {
+                let y = x.mul_add(-x, 49.0).sqrt();
+                assert_eq!(ys.len(), 2, "at dx {dx:e}: {found:?}");
+                for (got, want) in ys.iter().zip([-y, y]) {
+                    // A crossing this shallow is placed to the gap over
+                    // the slope the line meets the circle at.
+                    let slack = options.gap * 7.0 / y;
+                    assert!(
+                        (got - want).abs() <= slack,
+                        "at dx {dx:e}: {got} for {want}"
+                    );
+                }
+            } else if dx == 0.0 {
+                // One contact, its point within its stated reach of (7, 0).
+                assert_eq!(ys.len(), 1, "at dx {dx:e}: {found:?}");
+                let c = found.crossings[0];
+                assert!(
+                    c.point.distance(Point::new(7.0, 0.0, 0.0)) <= c.reach.max(1e-7),
+                    "{c:?}"
+                );
+            } else {
+                assert!(ys.is_empty(), "at dx {dx:e}: {found:?}");
+            }
         }
     }
 }

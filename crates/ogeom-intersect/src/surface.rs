@@ -106,10 +106,12 @@ pub fn surface_surface(
 }
 
 /// `surface` as the analytic surface it is where it is an offset of one
-/// ([`ogeom_geom::OffsetSurface::analytic`]), and as it is otherwise. The
-/// two are one surface chart for chart, so a pcurve or a window means on
-/// the one what it means on the other, and the pair finds its closed form.
-/// An offset whose spelling cannot be read keeps the general path.
+/// that [`ogeom_geom::OffsetSurface::analytic`] spells, and as it is
+/// otherwise. A spelling is one surface with the offset chart for chart
+/// over the whole window, so a pcurve or a window means on the one what it
+/// means on the other, and the pair finds its closed form. An offset with
+/// no spelling (its basis's normal turning over inside the window, as past
+/// a cone's apex, or a free-form basis) keeps the general path.
 pub(crate) fn spelled(surface: &SurfaceGeometry, tol: Tolerances) -> Cow<'_, SurfaceGeometry> {
     match surface {
         SurfaceGeometry::Offset(o) => match o.analytic(tol) {
