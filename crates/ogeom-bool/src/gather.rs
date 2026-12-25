@@ -584,10 +584,12 @@ pub(crate) fn gather(
             );
         }
         let placed = stored.transformed(&placement, tol)?;
-        // An offset of an analytic surface is gathered as that surface: one
-        // surface chart for chart, so the face's trims mean on it what they
-        // meant, and its sections take the closed forms. Its pieces are
-        // rebuilt on it.
+        // An offset spelled as an analytic surface is gathered as that
+        // surface, which is the offset chart for chart over its whole
+        // window: the face's trims mean on it what they meant, and its
+        // sections take the closed forms. Its pieces are rebuilt on it. An
+        // offset with no spelling, as where its basis's normal turns over
+        // inside the window, is gathered as it is, on the general path.
         let spelled = match &placed {
             SurfaceGeometry::Offset(o) => o.analytic(tol).ok().flatten(),
             _ => None,

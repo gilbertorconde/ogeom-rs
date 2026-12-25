@@ -10,8 +10,9 @@
 //! ring is resolved into its own primitive where the material is inside
 //! it, and into a box with the primitive cut out where the material is
 //! outside. The primitive's surface is the face's own, so the result is
-//! exact on it. A drum and a cone are read as unbounded along their axes,
-//! whatever height their surfaces declare.
+//! exact on it. A drum is read as unbounded along its axis and a cone's
+//! nappe as unbounded away from its apex, whatever heights their surfaces
+//! declare.
 //!
 //! An open surface (a spline patch, an extrusion, a revolution, a trimmed
 //! or offset surface of those) divides space only across its extent. It is
@@ -144,9 +145,9 @@ fn world_surface(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Su
 }
 
 /// A trimmed surface's basis, and an offset of an analytic surface as the
-/// analytic surface it is, grown or shrunk the way its basis's normal
-/// leads ([`ogeom_geom::OffsetSurface::analytic`]). `None` where there is
-/// nothing to see through.
+/// analytic surface it is where [`ogeom_geom::OffsetSurface::analytic`]
+/// spells it, grown or shrunk the way its basis's normal leads. `None`
+/// where there is nothing to see through.
 fn seen_through(surface: &SurfaceGeometry, tol: Tolerances) -> Option<SurfaceGeometry> {
     match surface {
         SurfaceGeometry::Trimmed(t) => {
@@ -229,8 +230,9 @@ fn raised(frame: &Frame, height: f64, tol: Tolerances) -> OgeomResult<Frame> {
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
 /// the surface is open and `other` reaches past it, or it folds back over
-/// itself along the direction into the material; or where `other` lies
-/// wholly beyond a cone's apex, on the side the cone does not reach.
+/// itself along the direction into the material; where a cone's face
+/// reaches both its nappes; or where `other` lies wholly beyond a cone's
+/// apex, on the side the face's nappe does not reach.
 pub(crate) fn resolved(
     model: &mut Model,
     face: &Shape,
@@ -340,7 +342,38 @@ pub(crate) fn resolved(
             let frame = cone.frame();
             let slope = cone.half_angle().tan();
             let apex = -cone.reference_radius() / slope;
-            let radius_at = |h: f64| (cone.reference_radius() + h * slope).max(0.0);
+            // Each nappe is a cone of its own, read as unbounded away from
+            // the apex: the face's is the one its window lies on, or, where
+            // its surface's window passes the apex, the one its bound lies
+            // on.
+            let side = |lo: f64, hi: f64| {
+                if lo >= apex - tol.confusion() {
+                    Some(1.0)
+                } else if hi <= apex + tol.confusion() {
+                    Some(-1.0)
+                } else {
+                    None
+                }
+            };
+            let (v0, v1) = c.domain().1;
+            let face_side = match side(v0, v1) {
+                Some(side) => side,
+                None => {
+                    let held = ogeom_algo::shape_bounds(model, face, tol)?;
+                    let Some(side) =
+                        local_extent(&frame, &held).and_then(|(lo, hi)| side(lo.z, hi.z))
+                    else {
+                        ogeom_bail!(
+                            Construction,
+                            "the half space's face reaches both nappes of its cone, \
+                             which together do not bound one side of it"
+                        );
+                    };
+                    side
+                }
+            };
+            // The distance from the axis at each height, on either nappe.
+            let radius_at = |h: f64| slope.mul_add(h, cone.reference_radius()).abs();
             let local = frame.to_local(at);
             let radial = world_vector(&frame, Vector::new(local.x, local.y, 0.0));
             let Some((low, high)) = local_extent(&frame, &bound) else {
@@ -349,8 +382,12 @@ pub(crate) fn resolved(
                     "the other argument has no bound to fill against"
                 );
             };
-            let (h0, h1) = ((low.z - 2.0 * margin).max(apex), high.z + 2.0 * margin);
-            if h1 <= apex + tol.confusion() {
+            let (h0, h1) = if face_side > 0.0 {
+                ((low.z - 2.0 * margin).max(apex), high.z + 2.0 * margin)
+            } else {
+                (low.z - 2.0 * margin, (high.z + 2.0 * margin).min(apex))
+            };
+            if h1 <= h0 + tol.confusion() {
                 ogeom_bail!(
                     Construction,
                     "the other argument lies wholly beyond the cone's apex, where \
@@ -364,7 +401,7 @@ pub(crate) fn resolved(
             if inside_of(radial) {
                 return Ok(frustum);
             }
-            let reach = radius_at(h1);
+            let reach = radius_at(h0).max(radius_at(h1));
             let pad = Vector::new(margin, margin, margin);
             let low = Point::new(low.x.min(-reach), low.y.min(-reach), low.z) - pad;
             let high = Point::new(high.x.max(reach), high.y.max(reach), high.z) + pad;
