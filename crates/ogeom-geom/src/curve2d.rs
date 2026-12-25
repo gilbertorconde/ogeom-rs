@@ -354,6 +354,13 @@ impl Curve2d for Offset2d {
             let m2 = unit1.dot(w1) + unit.dot(w2);
             let unit2 = (w2 - unit * m2 - unit1 * (2.0 * m1)) / m;
             let reach = self.distance;
+            crate::rounding::within_budget(
+                [d[1], d[2], d[3]].map(Vector2::magnitude),
+                (m, m1, m2),
+                (unit1.magnitude(), unit2.magnitude()),
+                reach,
+                u,
+            )?;
             return Ok(vec![
                 d[0] + unit * reach,
                 d[1] + unit1 * reach,

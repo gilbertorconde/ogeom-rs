@@ -480,6 +480,131 @@ fn a_horn_ring_s_offset_is_the_ring_grown() {
     );
 }
 
+/// `got` against `want`, to a billionth of `want`'s scale.
+fn same_second(name: &str, got: (Vector, Vector, Vector), want: (Vector, Vector, Vector)) {
+    let scale = want
+        .0
+        .magnitude()
+        .max(want.1.magnitude())
+        .max(want.2.magnitude());
+    for (a, b) in [(got.0, want.0), (got.1, want.1), (got.2, want.2)] {
+        let off = (a - b).magnitude();
+        assert!(
+            off <= 1e-9 * scale,
+            "{name}: {off:e} off a scale of {scale}"
+        );
+    }
+}
+
+#[test]
+fn an_offset_s_second_derivative_near_a_pole_is_its_twin_s_or_refused_by_name() {
+    // `Su x Sv` shortens to nothing at a ball's pole, and the second
+    // derivative's two divisions by its length lose every digit near one:
+    // given only where its rounding is bounded small, else read off the
+    // spelling. The offset by 0.6 of the ball of radius 2 is the ball of
+    // radius 2.6.
+    let frame = tilted(Point::new(1.0, -2.0, 0.5));
+    let ball = |r: f64| -> SurfaceGeometry {
+        ogeom_geom::SphereSurface::new(ogeom_math::Sphere::new(frame, r, T).unwrap()).into()
+    };
+    let generic = offset(ball(2.0), 0.6);
+    for e in [1e-2, 1e-4, 1e-6, 1e-8, 1e-10, 0.0] {
+        let v = core::f64::consts::FRAC_PI_2 - e;
+        same_second(
+            &format!("ball at {e:e} from its pole"),
+            generic.d2_at(0.7, v, T).unwrap(),
+            ball(2.6).d2_at(0.7, v, T).unwrap(),
+        );
+    }
+    // A line from the axis revolved about it is a cone with no spelling:
+    // near its apex the second derivative is the revolved line's moved by
+    // the distance along its normal, or refused by name.
+    let z = Axis::new(Point::ORIGIN, Direction::Z);
+    let (sin, cos) = 0.3f64.sin_cos();
+    let ruling = |from: Point| -> Curve {
+        ogeom_geom::LineCurve::over(
+            Axis::new(from, Direction::new(Vector::new(sin, 0.0, cos), T).unwrap()),
+            0.0,
+            5.0,
+        )
+        .unwrap()
+        .into()
+    };
+    let basis: SurfaceGeometry = RevolutionSurface::over(ruling(Point::ORIGIN), z, (0.0, 6.0))
+        .unwrap()
+        .into();
+    // `Su x Sv` at `u = 0` is `(z × r x) × (sin, 0, cos)`, which leads
+    // along `(cos, 0, -sin)`: the line moved that way by the distance.
+    let moved: SurfaceGeometry = RevolutionSurface::over(
+        ruling(Point::new(0.5 * cos, 0.0, -0.5 * sin)),
+        z,
+        (0.0, 6.0),
+    )
+    .unwrap()
+    .into();
+    let generic = offset(basis, 0.5);
+    let mut refused = 0;
+    for e in [1e-1, 1e-3, 1e-5, 1e-7, 1e-9] {
+        match generic.d2_at(0.7, e, T) {
+            Ok(got) => same_second(
+                &format!("revolved line at {e:e} from its apex"),
+                got,
+                moved.d2_at(0.7, e, T).unwrap(),
+            ),
+            Err(OgeomError::Construction(why)) => {
+                assert!(why.to_string().contains("rounding bound"), "{why}");
+                refused += 1;
+            }
+            Err(other) => panic!("{other}"),
+        }
+    }
+    assert!(refused > 0, "no refusal near the apex");
+    assert!(
+        generic.d2_at(0.7, 1e-1, T).is_ok(),
+        "refused clear of the apex"
+    );
+}
+
+#[test]
+fn an_offset_curve_s_second_derivative_where_its_direction_is_short_is_exact_or_refused() {
+    // A circle whose tangent runs along the reference at angle 0: with the
+    // reference the frame's `y`, `B' x y` is `-3 sin t (x × y)`, so the
+    // offset direction is the circle's normal either side, turned over
+    // across 0, each side is the circle moved along it, and its second
+    // derivative is the circle's.
+    let frame = Frame::new(
+        Point::new(0.3, -0.2, 0.5),
+        Direction::new(Vector::new(0.2, 1.0, -0.4), T).unwrap(),
+        Direction::new(Vector::new(1.0, 0.0, 0.5), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let circle: Curve = CircleCurve::new(Circle::new(frame, 3.0, T).unwrap()).into();
+    let generic = Curve::Offset(Box::new(
+        ogeom_geom::OffsetCurve::new(circle.clone(), 0.5, frame.y()).unwrap(),
+    ));
+    let mut refused = 0;
+    for e in [1e-1, 1e-3, 1e-5, 1e-7, 1e-9] {
+        let want = ogeom_geom::Curve3d::derivatives_at(&circle, e, 2, T).unwrap()[2];
+        match ogeom_geom::Curve3d::derivatives_at(&generic, e, 2, T) {
+            Ok(got) => {
+                let off = (got[2] - want).magnitude();
+                assert!(off <= 1e-9 * want.magnitude(), "at {e:e}: {off:e}");
+            }
+            Err(OgeomError::Construction(why)) => {
+                let why = why.to_string();
+                assert!(
+                    why.contains("rounding bound") || why.contains("runs along the reference"),
+                    "{why}"
+                );
+                refused += 1;
+            }
+            Err(other) => panic!("{other}"),
+        }
+    }
+    assert!(refused > 0, "no refusal where the direction shortens");
+}
+
 #[test]
 fn an_offset_of_a_trim_is_the_trim_of_its_basis_s_offset_over_the_trim_s_window() {
     // A cone whose window passes its apex, trimmed to the heights from the

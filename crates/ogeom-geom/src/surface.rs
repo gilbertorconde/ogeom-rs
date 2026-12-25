@@ -137,7 +137,11 @@ pub struct TrimmedSurface {
 ///
 /// Point and derivatives are exact. The normal's derivatives are the
 /// projection formula over the basis's second derivatives, and over its
-/// third for the offset's second derivative. Every basis carries its third partials except an offset with no
+/// third for the offset's second derivative. That second derivative divides
+/// by the length of the basis's normal twice over, so near a point where
+/// the basis has no normal it is given only where its rounding is bounded
+/// small, and read off the analytic spelling, or refused by name, where it
+/// is not. Every basis carries its third partials except an offset with no
 /// analytic spelling, so `d2_at` refuses by name for an offset of such an
 /// offset rather than differencing quietly. For an analytic basis whose
 /// normal keeps to one side over its window the offset is itself analytic
@@ -1119,6 +1123,65 @@ impl OffsetSurface {
         let nuv = (cuv - n * muv - nu * mv - nv * mu) / m;
         let nvv = (cvv - n * mvv - nv * (2.0 * mv)) / m;
         let d = self.distance;
+
+        // Given only where the rounding bound stays within budget of the
+        // result's scale: the basis's second partials and the distance
+        // times the normal's.
+        use crate::rounding::{BUDGET, First, PARTIAL, PRODUCT, Second, unit_second};
+        let size = Vector::magnitude;
+        let (a, b) = (size(su), size(sv));
+        let error = PRODUCT * a * b;
+        let first = |c: Vector, terms: f64, m: f64, n: Vector| First {
+            c: size(c),
+            error: PRODUCT * terms,
+            m: m.abs(),
+            n: size(n),
+        };
+        let fu = first(cu, size(suu) * b + a * size(suv), mu, nu);
+        let fv = first(cv, size(suv) * b + a * size(svv), mv, nv);
+        let second = |c: Vector, terms: f64, m: f64, n: Vector| Second {
+            c: size(c),
+            error: PRODUCT * terms,
+            m: m.abs(),
+            n: size(n),
+        };
+        let guu = second(
+            cuu,
+            size(suuu) * b + 2.0 * size(suu) * size(suv) + a * size(suuv),
+            muu,
+            nuu,
+        );
+        let guv = second(
+            cuv,
+            size(suuv) * b + size(suu) * size(svv) + a * size(suvv),
+            muv,
+            nuv,
+        );
+        let gvv = second(
+            cvv,
+            size(suvv) * b + 2.0 * size(suv) * size(svv) + a * size(svvv),
+            mvv,
+            nvv,
+        );
+        let rounding = unit_second(m, error, fu, fu, guu)
+            .max(unit_second(m, error, fu, fv, guv))
+            .max(unit_second(m, error, fv, fv, gvv));
+        let basis_scale = size(suu).max(size(suv)).max(size(svv));
+        let normal_scale = size(nuu)
+            .max(size(nuv))
+            .max(size(nvv))
+            .max(size(nu) * size(nu))
+            .max(size(nv) * size(nv));
+        let scale = basis_scale + d.abs() * normal_scale;
+        if PARTIAL * basis_scale + d.abs() * rounding > BUDGET * scale {
+            ogeom_bail!(
+                Construction,
+                "the offset's second derivative at ({u}, {v}) is not given: the basis's \
+                 normal is short there against its derivatives, and the rounding bound \
+                 on the result, {:.1e} of its scale, passes the budget of {BUDGET:.0e}",
+                (PARTIAL * basis_scale + d.abs() * rounding) / scale
+            );
+        }
         Ok((suu + nuu * d, suv + nuv * d, svv + nvv * d))
     }
 }
@@ -1131,7 +1194,8 @@ impl Surface for OffsetSurface {
     // An offset of an offset is read as the analytic surface it spells,
     // where it spells one: read directly, each level would evaluate its
     // basis's derivatives twice over. Where the basis has no normal (a
-    // ball's pole, a cone's apex) an offset spelling an analytic surface is
+    // ball's pole, a cone's apex), or the second derivative's rounding is
+    // not bounded small near one, an offset spelling an analytic surface is
     // read there as that surface too.
     fn point_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<Point> {
         if let Some(spelled) = self.nested_spelling(tol) {
