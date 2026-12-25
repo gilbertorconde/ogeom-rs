@@ -15,6 +15,8 @@
 //! converted shape survive the transform untouched, including every fitted
 //! pcurve, which is the point of converting first.
 
+mod chart_cut;
+
 use crate::build::{attach_pcurve, attach_seam, make_edge_between, make_face_on};
 use crate::{Built, History, make_compound, make_shell, make_solid, make_vertex, make_wire};
 use ogeom_core::FastMap;
@@ -109,7 +111,7 @@ pub fn to_nurbs_within(
         }
         Ok(Some((fitted.curve.into(), range)))
     };
-    rebuild(model, shape, None, Restate::With(&surface, &curve), tol)
+    rebuild(model, shape, None, Restate::Splines(&surface, &curve), tol)
 }
 
 /// Whether `new`'s normal points against `old`'s where they meet, read
@@ -301,6 +303,10 @@ enum Restate<'a> {
     Nurbs,
     /// As the caller says.
     With(SurfaceRestatement<'a>, CurveRestatement<'a>),
+    /// As the caller says, each surface handed over prepared as
+    /// [`Restate::Nurbs`] prepares it: held to the rows its face uses and
+    /// taken over the period its face's trims sit inside.
+    Splines(SurfaceRestatement<'a>, CurveRestatement<'a>),
 }
 
 /// The shared engine: convert, refit, optionally move control points.
@@ -420,9 +426,16 @@ impl Rebuild<'_> {
         // the map moves it, where the old surface's normal still means
         // something, and the map's own reflection goes on top.
         let mut turned_before_affine = None;
+        // Where the new chart closes, read in the old one, where the
+        // surface is restated over the period its face's trims sit in.
+        let mut closure = chart_cut::Closure::default();
         let patch_surface: SurfaceGeometry = match restate {
             Restate::Nurbs => {
-                let mut patch = profile_held(&placed, old_window, tol).to_bspline(tol)?;
+                let held = profile_held(model, &face, surface_id_old, &placed, old_window, tol)?;
+                let charted =
+                    chart_cut::over_the_face_s_period(model, &face, surface_id_old, &held, tol)?;
+                closure = charted.closure;
+                let mut patch = charted.surface.to_bspline(tol)?;
                 if let Some(t) = affine {
                     let unmapped: SurfaceGeometry = patch.clone().into();
                     turned_before_affine =
@@ -440,6 +453,19 @@ impl Rebuild<'_> {
                 }
                 None => placed.clone(),
             },
+            Restate::Splines(surface, _) => {
+                let held = profile_held(model, &face, surface_id_old, &placed, old_window, tol)?;
+                let charted =
+                    chart_cut::over_the_face_s_period(model, &face, surface_id_old, &held, tol)?;
+                match surface(&charted.surface)? {
+                    Some((restated, flip)) => {
+                        flipped = flip;
+                        closure = charted.closure;
+                        restated
+                    }
+                    None => placed.clone(),
+                }
+            }
         };
         let surface_id = model.geometry_mut().add_surface(patch_surface.clone());
 
@@ -472,6 +498,25 @@ impl Rebuild<'_> {
         // are walked back to keep the face on their left in it.
         let walked_back = affine.is_none() && reflecting != reflected;
 
+        // The new chart is cut on the reading that keeps the face on the
+        // left of its wires, where a wire crossing a pole of a repeating
+        // row with no edge there may cross it the long way; whoever reads
+        // the new face takes the short way. So a wire crossing a pole the
+        // long way is rebuilt with a degenerate edge stating the crossing.
+        let pole_stated = if matches!(restate, Restate::Nurbs | Restate::Splines(..)) {
+            crate::pole::pole_crossings(model, &face, tol)?
+        } else {
+            Vec::new()
+        };
+        let mut pole_edges: Vec<TShapeId> = Vec::new();
+        for (old, new) in &pole_stated {
+            let had = model.ordered_children_of(old)?;
+            for edge in model.ordered_children_of(new)? {
+                if !had.iter().any(|e| e.node() == edge.node()) {
+                    pole_edges.push(edge.node());
+                }
+            }
+        }
         let mut rings = Vec::new();
         let mut old_wires = Vec::new();
         let mut corner_uv: FastMap<TShapeId, Point2> = FastMap::default();
@@ -480,9 +525,13 @@ impl Rebuild<'_> {
         // them under it as well would turn every ring of a reversed face
         // around.
         for wire in model.ordered_children_of(&face.oriented(Orientation::Forward))? {
+            let walked = pole_stated
+                .iter()
+                .find(|(old, _)| old.is_same(&wire))
+                .map_or_else(|| wire.clone(), |(_, new)| new.clone());
             let mut ring = Vec::new();
             let mut seams_done: Vec<TShapeId> = Vec::new();
-            for edge in model.ordered_children_of(&wire)? {
+            for edge in model.ordered_children_of(&walked)? {
                 let edge_placement = edge.transform(model.datums())?;
                 let key = (edge.node(), placement_bits(&edge_placement));
                 let data = {
@@ -523,8 +572,10 @@ impl Rebuild<'_> {
                     if data.tolerance.get() > tol.least_tolerance() {
                         model.widen(&new_edge, data.tolerance)?;
                     }
-                    record(history, &edge, &new_edge);
-                    record_vertices(model, &edge, &map, new_vertices, history, tol)?;
+                    if !pole_edges.contains(&edge.node()) {
+                        record(history, &edge, &new_edge);
+                        record_vertices(model, &edge, &map, new_vertices, history, tol)?;
+                    }
                     let row = degenerate_row(
                         model,
                         &data,
@@ -532,6 +583,7 @@ impl Rebuild<'_> {
                         &edge,
                         &placed,
                         &patch_surface,
+                        &closure,
                         at,
                         walked_back,
                         tol,
@@ -643,7 +695,7 @@ impl Rebuild<'_> {
                     let iso = exact_iso_pcurve(
                         model,
                         old_repr.as_ref(),
-                        old_window,
+                        &closure,
                         &new_curve,
                         new_range,
                         &patch_surface,
@@ -964,7 +1016,7 @@ fn convert_edge(
         let curve: Curve = spline.into();
         let range = curve.domain();
         (curve, range)
-    } else if let Restate::With(_, restated) = restate {
+    } else if let Restate::With(_, restated) | Restate::Splines(_, restated) = restate {
         restated(&placed, range_on_placed)?.unwrap_or((placed, range_on_placed))
     } else {
         (placed, range_on_placed)
@@ -1192,12 +1244,14 @@ fn fit_pcurve_at(
 /// direction share one parameterization. `None` for anything that was not an
 /// axis-aligned chart line, which takes the fitted path. `along` says
 /// whether the face's ring, which keeps the face on its left in the new
-/// chart, runs the edge the way its curve does.
+/// chart, runs the edge the way its curve does. `closure` says, in the old
+/// chart, where the new one closes: an end the old chart states beside the
+/// closure stays beside it, however near.
 #[allow(clippy::too_many_arguments)]
 fn exact_iso_pcurve(
     model: &Model,
     old_repr: Option<&EdgeRepr>,
-    _old_window: ChartWindow,
+    closure: &chart_cut::Closure,
     curve: &Curve,
     range: (f64, f64),
     surface: &SurfaceGeometry,
@@ -1220,6 +1274,25 @@ fn exact_iso_pcurve(
     let Some(row) = iso_direction(old_pcurve, *old_range, tol)? else {
         return Ok(None);
     };
+    let (old_a, old_b) = (
+        old_pcurve.point_at(old_range.0, tol)?,
+        old_pcurve.point_at(old_range.1, tol)?,
+    );
+    // Where the old chart states each end, and the line's own coordinate.
+    let (ends_stated, line_stated) = if row {
+        (
+            [closure.stated(true, old_a.x), closure.stated(true, old_b.x)],
+            closure.stated(false, f64::midpoint(old_a.y, old_b.y)),
+        )
+    } else {
+        (
+            [
+                closure.stated(false, old_a.y),
+                closure.stated(false, old_b.y),
+            ],
+            closure.stated(true, f64::midpoint(old_a.x, old_b.x)),
+        )
+    };
     let ((nu0, nu1), (nv0, nv1)) = surface.domain();
     let start = curve.point_at(range.0, tol)?;
     let end = curve.point_at(range.1, tol)?;
@@ -1232,35 +1305,53 @@ fn exact_iso_pcurve(
     if row {
         // A row's v is one value; the endpoints agree up to projection noise.
         let mut v = f64::midpoint(a.y, b.y);
-        (a.x, b.x) = run_ends(
-            (a.x, b.x),
-            (nu0, nu1),
-            closed_u,
-            range,
-            |t| Ok(inside(t)?.x),
-        )?;
+        (a.x, b.x) = run_ends((a.x, b.x), (nu0, nu1), closed_u, range, ends_stated, |t| {
+            Ok(inside(t)?.x)
+        })?;
         // A row the ring runs along the chart has the face above it in `v`.
-        if let Some(side) = beside_face(&[a.y, b.y], (nv0, nv1), closed_v, (b.x > a.x) == along) {
+        if let Some(side) = beside_face(
+            &[a.y, b.y],
+            (nv0, nv1),
+            closed_v,
+            (b.x > a.x) == along,
+            line_stated,
+        ) {
             v = side;
         }
         a.y = v;
         b.y = v;
     } else {
         // A column's end on a pole images to every u there, and the
-        // projection answers with any of them; the edge's middle images
-        // to its own column. Of the three, the median is the column
-        // whichever end, if either, stands on a pole.
-        let m = inside(f64::midpoint(range.0, range.1))?.x;
-        let mut u = a.x.max(b.x).min(m).max(a.x.min(b.x));
-        (a.y, b.y) = run_ends(
-            (a.y, b.y),
-            (nv0, nv1),
-            closed_v,
-            range,
-            |t| Ok(inside(t)?.y),
-        )?;
+        // projection answers with any of them, the same wrong one for a
+        // column running from pole to pole; the edge's middle images to
+        // its own column, unless it is a pole itself (a tube round a torus
+        // that touches its axis), where a quarter of the way along does.
+        let middle = inside(f64::midpoint(range.0, range.1))?;
+        let turning = |v: f64| {
+            surface
+                .jet_at(middle.x, v, tol)
+                .map(|jet| jet.du.magnitude())
+        };
+        let at_a_pole = matches!(
+            (turning(middle.y), turning(f64::midpoint(a.y, middle.y))),
+            (Ok(there), Ok(beside)) if there < 0.5 * beside
+        );
+        let mut u = if at_a_pole {
+            inside(0.25f64.mul_add(range.1 - range.0, range.0))?.x
+        } else {
+            middle.x
+        };
+        (a.y, b.y) = run_ends((a.y, b.y), (nv0, nv1), closed_v, range, ends_stated, |t| {
+            Ok(inside(t)?.y)
+        })?;
         // A column the ring runs up the chart has the face below it in `u`.
-        if let Some(side) = beside_face(&[u], (nu0, nu1), closed_u, (b.y > a.y) != along) {
+        if let Some(side) = beside_face(
+            &[u],
+            (nu0, nu1),
+            closed_u,
+            (b.y > a.y) != along,
+            line_stated,
+        ) {
             u = side;
         }
         a.x = u;
@@ -1304,7 +1395,10 @@ fn foot(surface: &SurfaceGeometry, p: Point, tol: Tolerances) -> OgeomResult<Poi
             (r[0] * j[1][1] - r[1] * j[0][1]) / det,
             (r[1] * j[0][0] - r[0] * j[1][0]) / det,
         );
-        let (nu, nv) = (u - du, v - dv);
+        let (nu, nv) = (
+            across_closure(surface, u - du, true, tol),
+            across_closure(surface, v - dv, false, tol),
+        );
         let closer = surface
             .point_at(nu, nv, tol)
             .is_ok_and(|q| q.distance(p) <= jet.point.distance(p));
@@ -1317,6 +1411,29 @@ fn foot(surface: &SurfaceGeometry, p: Point, tol: Tolerances) -> OgeomResult<Poi
         }
     }
     Ok(Point2::new(u, v))
+}
+
+/// `x`, a `u` (`in_u`) or `v` a step has taken past an end of `surface`'s
+/// chart, carried back across where the chart closes that way, where the
+/// point past one end is the point just inside the other; `x` itself
+/// anywhere else.
+fn across_closure(surface: &SurfaceGeometry, x: f64, in_u: bool, tol: Tolerances) -> f64 {
+    use ogeom_geom::Surface as _;
+    let ((u0, u1), (v0, v1)) = surface.domain();
+    let (lo, hi) = if in_u { (u0, u1) } else { (v0, v1) };
+    if !(lo.is_finite() && hi.is_finite()) || (lo..=hi).contains(&x) {
+        return x;
+    }
+    let closes = if in_u {
+        surface.is_periodic_u() || surface.is_closed_u(tol)
+    } else {
+        surface.is_periodic_v() || surface.is_closed_v(tol)
+    };
+    if !closes {
+        return x;
+    }
+    let span = hi - lo;
+    x - span * ((x - lo) / span).floor()
 }
 
 /// Whether `pcurve` over `range` is a row (`Some(true)`: every point at one
@@ -1363,11 +1480,17 @@ fn iso_direction(
 /// period from where the curve starts, the way the curve goes: a rim whose
 /// curve starts half way round starts its trim there too, at the parameter
 /// its vertex stands at.
+///
+/// An end near the closure is taken onto it unless `stated` says the old
+/// chart has it beside the closure, where it stays as far beside it. The
+/// side is the interior's there too: a rim may be stated a hair past the
+/// seam it ends on, within its own tolerance.
 fn run_ends(
     ends: (f64, f64),
     (lo, hi): (f64, f64),
     closed: bool,
     range: (f64, f64),
+    stated: [Option<chart_cut::Stated>; 2],
     at: impl Fn(f64) -> OgeomResult<f64>,
 ) -> OgeomResult<(f64, f64)> {
     let (mut from, mut to) = ends;
@@ -1375,11 +1498,21 @@ fn run_ends(
     let on_closure = |x: f64| (x - lo).abs() < span * 1e-6 || (x - hi).abs() < span * 1e-6;
     let middle = f64::midpoint(lo, hi);
     let step = (range.1 - range.0) * 0.02;
+    // An end on the closure, on the chart edge on the side the point a
+    // little way in at `inward` images to.
+    let onto = |x: f64, stated: Option<chart_cut::Stated>, inward: f64| -> OgeomResult<f64> {
+        let after_start = at(inward)? < middle;
+        Ok(match stated {
+            Some(chart_cut::Stated::Beside { .. }) => beside_closure(x, (lo, hi), after_start),
+            _ if after_start => lo,
+            _ => hi,
+        })
+    };
     if closed && on_closure(from) {
-        from = if at(range.0 + step)? < middle { lo } else { hi };
+        from = onto(from, stated[0], range.0 + step)?;
     }
     if closed && on_closure(to) {
-        to = if at(range.1 - step)? < middle { lo } else { hi };
+        to = onto(to, stated[1], range.1 - step)?;
     }
     if (from - to).abs() < span * 1e-9 {
         if !closed {
@@ -1407,10 +1540,41 @@ fn run_ends(
 /// keeps it on its left, so the line stands on the chart's first edge
 /// across it where the face lies above it (`face_above`) and on the last
 /// where the face lies below.
-fn beside_face(at: &[f64], (lo, hi): (f64, f64), closed: bool, face_above: bool) -> Option<f64> {
+///
+/// A line the old chart has beside the closure (`stated`) stays beside it.
+fn beside_face(
+    at: &[f64],
+    (lo, hi): (f64, f64),
+    closed: bool,
+    face_above: bool,
+    stated: Option<chart_cut::Stated>,
+) -> Option<f64> {
     let span = hi - lo;
     let on_closure = |x: &f64| (x - lo).abs() < span * 1e-6 || (x - hi).abs() < span * 1e-6;
-    (closed && at.iter().any(on_closure)).then_some(if face_above { lo } else { hi })
+    if !(closed && at.iter().any(on_closure)) {
+        return None;
+    }
+    let Some(chart_cut::Stated::Beside { after_start }) = stated else {
+        return Some(if face_above { lo } else { hi });
+    };
+    let placed = at.iter().map(|x| {
+        if on_closure(x) {
+            beside_closure(*x, (lo, hi), after_start)
+        } else {
+            *x
+        }
+    });
+    #[allow(clippy::cast_precision_loss)]
+    Some(placed.sum::<f64>() / at.len() as f64)
+}
+
+/// Where `x`, the image near a closed chart's closure `(lo, hi)` of a point
+/// the old chart states beside it, stands: as far in from the closure as
+/// the image is from it, after the chart's start (`after_start`) or before
+/// its end, as the old chart has it.
+fn beside_closure(x: f64, (lo, hi): (f64, f64), after_start: bool) -> f64 {
+    let off = (x - lo).abs().min((x - hi).abs());
+    if after_start { lo + off } else { hi - off }
 }
 
 /// Exact seam pcurves for a closed patch: the chart's two edges the seam
@@ -1567,6 +1731,7 @@ fn seam_lines(
         along,
         closes_along,
         range,
+        [None, None],
         free,
     )?;
     if (b - a).abs() <= tol.parametric() {
@@ -1644,6 +1809,7 @@ fn degenerate_row(
     edge: &Shape,
     old: &SurfaceGeometry,
     new: &SurfaceGeometry,
+    closure: &chart_cut::Closure,
     pole: Point,
     walked_back: bool,
     tol: Tolerances,
@@ -1700,6 +1866,7 @@ fn degenerate_row(
             (nu0, nu1),
             closed_u,
             row_range,
+            [closure.stated(true, row_u0), closure.stated(true, row_u1)],
             column,
         )?;
         return ogeom_geom::Line2d::segment(Point2::new(a, v_new), Point2::new(b, v_new), tol);
@@ -1767,25 +1934,41 @@ fn turned_by_rebuild(
 /// A revolution's profile held to the rows the face uses, exactly, for
 /// converting: a profile running on past a pole (a whole circle turned)
 /// would put the pole inside the converted chart, where no row of it is an
-/// end. The turn stays whole. Any other surface is itself.
+/// end. The turn stays whole. A profile that closes on itself is held to
+/// the rows the face's trims take, read off their forms and wherever round
+/// the profile they are stated, and kept whole where the face has a seam
+/// round it or its trims take all of it. Any other surface is itself.
 fn profile_held(
+    model: &Model,
+    face: &Shape,
+    surface_id: ogeom_topo::SurfaceId,
     surface: &SurfaceGeometry,
     window: ChartWindow,
     tol: Tolerances,
-) -> SurfaceGeometry {
+) -> OgeomResult<SurfaceGeometry> {
     let SurfaceGeometry::Revolution(_) = surface else {
-        return surface.clone();
+        return Ok(surface.clone());
     };
     let ((du0, du1), (dv0, dv1)) = surface.domain();
-    let (_, (v0, v1)) = window;
-    if !(v0.is_finite() && v1.is_finite()) || v1 - v0 <= tol.parametric() {
-        return surface.clone();
-    }
-    ogeom_geom::TrimmedSurface::new(surface.clone(), (du0, du1), (v0.max(dv0), v1.min(dv1)), tol)
-        .map_or_else(
+    let held = |rows: (f64, f64)| {
+        ogeom_geom::TrimmedSurface::new(surface.clone(), (du0, du1), rows, tol).map_or_else(
             |_| surface.clone(),
             |t| SurfaceGeometry::Trimmed(Box::new(t)),
         )
+    };
+    if surface.is_periodic_v() {
+        return Ok(
+            match chart_cut::rows_of_a_closed_profile(model, face, surface_id, dv1 - dv0, tol)? {
+                Some(rows) if rows.1 - rows.0 > tol.parametric() => held(rows),
+                _ => surface.clone(),
+            },
+        );
+    }
+    let (_, (v0, v1)) = window;
+    if !(v0.is_finite() && v1.is_finite()) || v1 - v0 <= tol.parametric() {
+        return Ok(surface.clone());
+    }
+    Ok(held((v0.max(dv0), v1.min(dv1))))
 }
 
 /// The surface shrunk to the face's own chart region, with a margin.
