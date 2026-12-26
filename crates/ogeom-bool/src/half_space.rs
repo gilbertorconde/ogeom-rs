@@ -10,8 +10,9 @@
 //! ring is resolved into its own primitive where the material is inside
 //! it, and into a box with the primitive cut out where the material is
 //! outside. The primitive's surface is the face's own, so the result is
-//! exact on it. A drum and a cone are read as unbounded along their axes,
-//! whatever height their surfaces declare.
+//! exact on it. A drum is read as unbounded along its axis and a cone's
+//! nappe as unbounded away from its apex, whatever heights their surfaces
+//! declare.
 //!
 //! An open surface (a spline patch, an extrusion, a revolution, a trimmed
 //! or offset surface of those) divides space only across its extent. It is
@@ -143,8 +144,10 @@ fn world_surface(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<Su
     Ok(seen_through(&placed, tol).unwrap_or(placed))
 }
 
-/// A trimmed surface's basis, and an offset of a drum, ball or ring as the
-/// drum, ball or ring it is. `None` where there is nothing to see through.
+/// A trimmed surface's basis, and an offset of an analytic surface as the
+/// analytic surface it is where [`ogeom_geom::OffsetSurface::analytic`]
+/// spells it, grown or shrunk the way its basis's normal leads. `None`
+/// where there is nothing to see through.
 fn seen_through(surface: &SurfaceGeometry, tol: Tolerances) -> Option<SurfaceGeometry> {
     match surface {
         SurfaceGeometry::Trimmed(t) => {
@@ -152,37 +155,11 @@ fn seen_through(surface: &SurfaceGeometry, tol: Tolerances) -> Option<SurfaceGeo
         }
         SurfaceGeometry::Offset(o) => {
             let basis = seen_through(o.basis(), tol).unwrap_or_else(|| o.basis().clone());
-            let d = o.distance();
-            match basis {
-                SurfaceGeometry::Cylinder(c) => {
-                    let cyl = c.cylinder();
-                    let grown =
-                        ogeom_math::Cylinder::new(cyl.frame(), cyl.radius() + d, tol).ok()?;
-                    Some(
-                        ogeom_geom::CylinderSurface::new(grown, c.domain().1)
-                            .ok()?
-                            .into(),
-                    )
-                }
-                SurfaceGeometry::Sphere(s) => {
-                    let ball = s.sphere();
-                    let grown =
-                        ogeom_math::Sphere::new(ball.frame(), ball.radius() + d, tol).ok()?;
-                    Some(ogeom_geom::SphereSurface::new(grown).into())
-                }
-                SurfaceGeometry::Torus(t) => {
-                    let ring = t.torus();
-                    let grown = ogeom_math::Torus::new(
-                        ring.frame(),
-                        ring.major_radius(),
-                        ring.minor_radius() + d,
-                        tol,
-                    )
-                    .ok()?;
-                    Some(ogeom_geom::TorusSurface::new(grown).into())
-                }
-                _ => None,
-            }
+            ogeom_geom::OffsetSurface::new(basis, o.distance())
+                .ok()?
+                .analytic(tol)
+                .ok()
+                .flatten()
         }
         _ => None,
     }
@@ -211,6 +188,109 @@ fn local_extent(frame: &Frame, bound: &ogeom_math::Aabb) -> Option<(Point, Point
     Some((low, high))
 }
 
+/// The least and greatest heights along `frame`'s `z` that a face on a
+/// cone about that axis reaches, and the slack about them: its tolerances
+/// and the rounding of carrying its edges into `frame`. `None` where the
+/// face has no edge, or an edge of length has no curve in space.
+///
+/// A cone's height has no extreme on its surface but at its apex, so a
+/// face's heights are its boundary's unless the apex lies inside it, and
+/// then the face reaches both nappes, which its boundary does too. The
+/// edges are carried into `frame` before they are bounded: a world box
+/// turned into a tilted frame reaches past them.
+fn face_heights(
+    model: &Model,
+    face: &Shape,
+    frame: &Frame,
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, f64, f64)>> {
+    use ogeom_geom::Curve;
+    // The heights a stretch of an edge's curve reaches: a segment's are
+    // its ends', rounding being monotone in the parameter, and any other
+    // curve's are held by its whole bound.
+    fn reach(curve: &Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<ogeom_math::Aabb> {
+        use ogeom_geom::Curve3d as _;
+        Ok(match curve {
+            Curve::Line(_) => ogeom_math::Aabb::of_corners(
+                curve.point_at(range.0, tol)?,
+                curve.point_at(range.1, tol)?,
+            ),
+            Curve::Trimmed(t) => {
+                let (a, b) = t.domain();
+                let range = if t.is_reversed() {
+                    (a + b - range.1, a + b - range.0)
+                } else {
+                    range
+                };
+                reach(t.basis(), range, tol)?
+            }
+            _ => ogeom_algo::curve_bounds(curve, tol)?,
+        })
+    }
+    let into = ogeom_math::Transform::to_frame(frame);
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut loose = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .map_or(0.0, |f| f.tolerance.get());
+    let mut size = frame.origin().to_vector().magnitude();
+    let edges = ogeom_topo::explore_unique(model, face, ShapeType::Edge)?;
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    for edge in &edges {
+        let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+            return Ok(None);
+        };
+        loose = loose.max(data.tolerance.get());
+        let placement = edge.transform(model.datums())?;
+        let mut drawn = false;
+        for repr in &data.representations {
+            if let ogeom_topo::EdgeRepr::Curve3d {
+                curve,
+                range,
+                location,
+            } = repr
+                && let Some(geometry) = model.geometry().curve(*curve)
+            {
+                let at = into * placement * location.composed(model.datums())?;
+                let held = reach(&geometry.transformed(&at, tol)?, *range, tol)?;
+                let (Some(lo), Some(hi)) = (held.low(), held.high()) else {
+                    return Ok(None);
+                };
+                low = low.min(lo.z);
+                high = high.max(hi.z);
+                size = size
+                    .max(lo.to_vector().magnitude())
+                    .max(hi.to_vector().magnitude());
+                drawn = true;
+            }
+        }
+        if !drawn && !data.degenerate {
+            return Ok(None);
+        }
+    }
+    for vertex in ogeom_topo::explore_unique(model, face, ShapeType::Vertex)? {
+        let Some(v) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
+            return Ok(None);
+        };
+        let at = frame.to_local(vertex.transform(model.datums())?.apply(v.point));
+        low = low.min(at.z);
+        high = high.max(at.z);
+        loose = loose.max(v.tolerance.get());
+        size = size.max(at.to_vector().magnitude());
+    }
+    if !(low.is_finite() && high.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some((
+        low,
+        high,
+        loose.mul_add(2.0, 64.0 * f64::EPSILON * size),
+    )))
+}
+
 /// A box in `frame` from `low` to `high` in its coordinates.
 fn framed_box(
     model: &mut Model,
@@ -219,7 +299,14 @@ fn framed_box(
     high: Point,
     tol: Tolerances,
 ) -> OgeomResult<Shape> {
-    let corner = Frame::new(frame.to_world(low), frame.z(), frame.x(), tol)?;
+    // The box stands on the right-handed frame with `frame`'s `x` and `z`,
+    // whose `y` runs against a left-handed frame's: its corner is then the
+    // one at `frame`'s highest `y`.
+    let start = match frame.handedness() {
+        ogeom_math::Handedness::Right => low,
+        ogeom_math::Handedness::Left => Point::new(low.x, high.y, low.z),
+    };
+    let corner = Frame::new(frame.to_world(start), frame.z(), frame.x(), tol)?;
     let size = (high.x - low.x, high.y - low.y, high.z - low.z);
     Ok(ogeom_algo::make_box(model, corner, size, tol)?.shape)
 }
@@ -246,8 +333,9 @@ fn raised(frame: &Frame, height: f64, tol: Tolerances) -> OgeomResult<Frame> {
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) where
 /// the surface is open and `other` reaches past it, or it folds back over
-/// itself along the direction into the material; or where `other` lies
-/// wholly beyond a cone's apex, on the side the cone does not reach.
+/// itself along the direction into the material; where a cone's face
+/// reaches both its nappes; or where `other` lies wholly beyond a cone's
+/// apex, on the side the face's nappe does not reach.
 pub(crate) fn resolved(
     model: &mut Model,
     face: &Shape,
@@ -357,7 +445,44 @@ pub(crate) fn resolved(
             let frame = cone.frame();
             let slope = cone.half_angle().tan();
             let apex = -cone.reference_radius() / slope;
-            let radius_at = |h: f64| (cone.reference_radius() + h * slope).max(0.0);
+            // Each nappe is a cone of its own, read as unbounded away from
+            // the apex: the face's is the one its window lies on, or, where
+            // its surface's window passes the apex, the one its edges'
+            // heights lie on, within their slack of the apex.
+            let side = |lo: f64, hi: f64, slack: f64| {
+                if lo >= apex - slack {
+                    Some(1.0)
+                } else if hi <= apex + slack {
+                    Some(-1.0)
+                } else {
+                    None
+                }
+            };
+            let (v0, v1) = c.domain().1;
+            let face_side = match side(v0, v1, tol.confusion()) {
+                Some(side) => side,
+                None => {
+                    // A face with an edge drawn only in a chart is read off
+                    // its world bound, which holds it.
+                    let heights = match face_heights(model, face, &frame, tol)? {
+                        Some(heights) => Some(heights),
+                        None => local_extent(&frame, &ogeom_algo::shape_bounds(model, face, tol)?)
+                            .map(|(lo, hi)| (lo.z, hi.z, tol.confusion())),
+                    };
+                    let Some(side) = heights.and_then(|(lo, hi, slack)| {
+                        side(lo, hi, slack + 64.0 * f64::EPSILON * apex.abs())
+                    }) else {
+                        ogeom_bail!(
+                            Construction,
+                            "the half space's face reaches both nappes of its cone, \
+                             which together do not bound one side of it"
+                        );
+                    };
+                    side
+                }
+            };
+            // The distance from the axis at each height, on either nappe.
+            let radius_at = |h: f64| slope.mul_add(h, cone.reference_radius()).abs();
             let local = frame.to_local(at);
             let radial = world_vector(&frame, Vector::new(local.x, local.y, 0.0));
             let Some((low, high)) = local_extent(&frame, &bound) else {
@@ -366,8 +491,12 @@ pub(crate) fn resolved(
                     "the other argument has no bound to fill against"
                 );
             };
-            let (h0, h1) = ((low.z - 2.0 * margin).max(apex), high.z + 2.0 * margin);
-            if h1 <= apex + tol.confusion() {
+            let (h0, h1) = if face_side > 0.0 {
+                ((low.z - 2.0 * margin).max(apex), high.z + 2.0 * margin)
+            } else {
+                (low.z - 2.0 * margin, (high.z + 2.0 * margin).min(apex))
+            };
+            if h1 <= h0 + tol.confusion() {
                 ogeom_bail!(
                     Construction,
                     "the other argument lies wholly beyond the cone's apex, where \
@@ -381,7 +510,7 @@ pub(crate) fn resolved(
             if inside_of(radial) {
                 return Ok(frustum);
             }
-            let reach = radius_at(h1);
+            let reach = radius_at(h0).max(radius_at(h1));
             let pad = Vector::new(margin, margin, margin);
             let low = Point::new(low.x.min(-reach), low.y.min(-reach), low.z) - pad;
             let high = Point::new(high.x.max(reach), high.y.max(reach), high.z) + pad;

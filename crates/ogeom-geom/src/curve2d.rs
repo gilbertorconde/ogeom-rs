@@ -251,9 +251,9 @@ impl Curve2d for Trig2d {
 /// left normal (the tangent turned a quarter left), sharing the basis's
 /// parameterization.
 ///
-/// Point and first derivative are exact from the basis's first and second
-/// derivatives. The second would need the basis's third, which the
-/// vocabulary does not carry, so `d2_at` refuses by name. Where the basis's
+/// Point and derivatives to the second are exact from the basis's first
+/// three derivatives; `derivatives_at` beyond order two refuses by name, as
+/// it does where the basis carries no third derivative. Where the basis's
 /// tangent vanishes the offset direction is undefined and evaluation
 /// refuses.
 #[derive(Debug, Clone, PartialEq)]
@@ -329,12 +329,60 @@ impl Curve2d for Offset2d {
     }
 
     fn derivatives_at(&self, u: f64, n: usize, tol: Tolerances) -> OgeomResult<Vec<Vector2>> {
-        if n >= 2 {
+        if n >= 3 {
             ogeom_bail!(
                 Construction,
-                "an offset curve's second derivative needs its basis's third, which the \
+                "an offset curve's third derivative needs its basis's fourth, which the \
                  vocabulary does not carry"
             );
+        }
+        if n == 2 {
+            // n = w/m with w the tangent turned left, differentiated twice
+            // through m n' = w' - m' n, all from one evaluation of the
+            // basis's first three derivatives, and for a spline their
+            // rounding from the same reading.
+            let (d, loses) = if let PlanarCurve::BSpline(b) = &self.basis {
+                let at = clamp_to_domain(u, self.basis.domain(), false, tol)?;
+                let size = |p: Point2| (p - Point2::ORIGIN).magnitude();
+                let (points, loses) = crate::rounding::spline_curve_jet(
+                    &b.knots, &b.control, b.rational, at, size, tol,
+                )?;
+                (points.map(Point2::to_vector), loses)
+            } else {
+                let d = self.basis.derivatives_at(u, 3, tol)?;
+                let zero = Vector2::new(0.0, 0.0);
+                let d = [0, 1, 2, 3].map(|k| d.get(k).copied().unwrap_or(zero));
+                (d, derivative_rounding(&self.basis, u, tol)?)
+            };
+            let rot = |v: Vector2| Vector2::new(-v.y, v.x);
+            let (w, w1, w2) = (rot(d[1]), rot(d[2]), rot(d[3]));
+            let m = w.magnitude();
+            if m <= tol.confusion() {
+                ogeom_bail!(
+                    Construction,
+                    "the basis has no tangent at {u}; the offset direction is undefined"
+                );
+            }
+            let unit = w / m;
+            let m1 = unit.dot(w1);
+            let unit1 = (w1 - unit * m1) / m;
+            let m2 = unit1.dot(w1) + unit.dot(w2);
+            let unit2 = (w2 - unit * m2 - unit1 * (2.0 * m1)) / m;
+            let reach = self.distance;
+            let sizes = [d[1], d[2], d[3]].map(Vector2::magnitude);
+            crate::rounding::within_budget(
+                sizes,
+                [0, 1, 2].map(|k| crate::rounding::PARTIAL.mul_add(sizes[k], loses[k + 1])),
+                (m, m1, m2),
+                (unit1.magnitude(), unit2.magnitude()),
+                reach,
+                u,
+            )?;
+            return Ok(vec![
+                d[0] + unit * reach,
+                d[1] + unit1 * reach,
+                d[2] + unit2 * reach,
+            ]);
         }
         let mut out = vec![self.point_at(u, tol)?.to_vector()];
         if n >= 1 {
@@ -1227,6 +1275,70 @@ impl From<Trimmed2d> for PlanarCurve {
     }
 }
 
+/// Bounds on the rounding of a chart curve's point and first three
+/// derivatives at `u`, past a [`PARTIAL`](crate::rounding::PARTIAL) of each
+/// one's own size, as [`crate::curve::derivative_rounding`] gives a space
+/// curve's. A trigonometric trace's terms need not be square, so its
+/// derivatives round to the size of its terms. An offset has no third
+/// derivative, and bounds nothing.
+///
+/// # Errors
+///
+/// Where the parameter cannot be normalized into the curve's domain.
+pub(crate) fn derivative_rounding(
+    curve: &PlanarCurve,
+    u: f64,
+    tol: Tolerances,
+) -> OgeomResult<[f64; 4]> {
+    use crate::rounding::{PARTIAL, spline_curve_jet};
+    let placed = |p: Point2, origin: Point2| {
+        PARTIAL * ((p - Point2::ORIGIN).magnitude() + 2.0 * (origin - Point2::ORIGIN).magnitude())
+    };
+    Ok(match curve {
+        PlanarCurve::Line(l) => {
+            let origin = l.axis.location;
+            [placed(origin, origin) + PARTIAL * u.abs(), 0.0, 0.0, 0.0]
+        }
+        PlanarCurve::Circle(c) => [
+            placed(curve.point_at(u, tol)?, c.circle.centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        PlanarCurve::Ellipse(e) => [
+            placed(curve.point_at(u, tol)?, e.ellipse.centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        PlanarCurve::Hyperbola(h) => [
+            placed(curve.point_at(u, tol)?, h.hyperbola.centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        // `c + d t + a cos t + b sin t`, whose terms need not be square.
+        PlanarCurve::Trig(c) => {
+            let t = clamp_to_domain(u, curve.domain(), false, tol)?;
+            let swing = c.a.magnitude() + c.b.magnitude();
+            let size = |v: Vector2| v.magnitude();
+            [
+                PARTIAL * ((c.c - Point2::ORIGIN).magnitude() + size(c.d) * t.abs() + swing),
+                PARTIAL * (swing + size(c.d)),
+                PARTIAL * swing,
+                PARTIAL * swing,
+            ]
+        }
+        PlanarCurve::BSpline(b) => {
+            let t = clamp_to_domain(u, curve.domain(), false, tol)?;
+            let size = |p: Point2| (p - Point2::ORIGIN).magnitude();
+            spline_curve_jet(&b.knots, &b.control, b.rational, t, size, tol)?.1
+        }
+        PlanarCurve::Trimmed(t) => derivative_rounding(&t.basis, t.basis_parameter(u, tol)?, tol)?,
+        PlanarCurve::Offset(_) => [f64::INFINITY; 4],
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1279,7 +1391,14 @@ mod tests {
         let fd = (offset.point_at(1.0 + h, T).unwrap() - offset.point_at(1.0 - h, T).unwrap())
             / (2.0 * h);
         assert!((d - fd).magnitude() < 1e-5);
-        assert!(offset.derivatives_at(1.0, 2, T).is_err());
+        // The second derivative is the larger circle's at the same angle.
+        let larger = Circle2d::new(Circle2::new(frame, 3.0, T).unwrap());
+        for t in [0.0, 1.0, 4.0] {
+            let got = offset.derivatives_at(t, 2, T).unwrap();
+            let want = larger.derivatives_at(t, 2, T).unwrap();
+            assert!((got[2] - want[2]).magnitude() < 1e-12);
+        }
+        assert!(offset.derivatives_at(1.0, 3, T).is_err());
     }
 
     const T: Tolerances = Tolerances::millimetres();

@@ -1288,12 +1288,30 @@ pub fn rational_derivatives<P: Blend>(
     tol: Tolerances,
 ) -> OgeomResult<Vec<P>> {
     let homogeneous: SmallVec<[Weighted<P>; 4]> = derivative_sums(knots, control, u, n, tol)?;
-    if homogeneous[0].weight.abs() <= tol.confusion() {
+    project_derivatives(&homogeneous, tol)
+}
+
+/// A rational curve's derivatives from its homogeneous ones, as
+/// [`derivatives`] gives them over the weighted control points: the
+/// quotient rule of [`rational_derivatives`], for a caller that reads the
+/// homogeneous ones too.
+///
+/// # Errors
+///
+/// Where the weight at the point vanishes, or `homogeneous` is empty.
+pub fn project_derivatives<P: Blend>(
+    homogeneous: &[Weighted<P>],
+    tol: Tolerances,
+) -> OgeomResult<Vec<P>> {
+    let Some(first) = homogeneous.first() else {
+        ogeom_bail!(Numeric, "no homogeneous derivatives to project");
+    };
+    if first.weight.abs() <= tol.confusion() {
         ogeom_bail!(Numeric, "rational evaluation produced a vanishing weight");
     }
 
     // C^(k) = ( A^(k) - sum_{i=1..k} C(k,i) w^(i) C^(k-i) ) / w
-    let mut out: Vec<P> = Vec::with_capacity(n + 1);
+    let mut out: Vec<P> = Vec::with_capacity(homogeneous.len());
     for (order, term) in homogeneous.iter().enumerate() {
         let mut value = term.scaled;
         for i in 1..=order {
@@ -1301,7 +1319,7 @@ pub fn rational_derivatives<P: Blend>(
             let binomial = binomial_coefficient(order, i) as f64;
             value = value.sub(out[order - i].scale(binomial * homogeneous[i].weight));
         }
-        out.push(value.scale(1.0 / homogeneous[0].weight));
+        out.push(value.scale(1.0 / first.weight));
     }
     Ok(out)
 }
@@ -2151,10 +2169,10 @@ fn zero_table<P: Blend>(order: usize) -> DerivativeGrid<P> {
 
 /// Fill `out`, a [`zero_table`] of `order`, with [`surface_derivatives`]'
 /// table as summed. Where the span stands far, every entry, the point's
-/// too, is that of the controls taken relative to the span's first point,
-/// and the point summed over the controls themselves is returned; nearer,
-/// the plain table and `None`. The table is filled in place: it is held
-/// inline, and each move of it is a copy.
+/// too, is that of the controls taken relative to the span's first
+/// control, and the point summed over the controls themselves is returned
+/// with that control; nearer, the plain table and `None`. The table is
+/// filled in place: it is held inline, and each move of it is a copy.
 #[allow(clippy::too_many_arguments)]
 fn sum_table<P: Blend>(
     out: &mut DerivativeGrid<P>,
@@ -2165,7 +2183,7 @@ fn sum_table<P: Blend>(
     v: f64,
     order: usize,
     tol: Tolerances,
-) -> OgeomResult<Option<P>> {
+) -> OgeomResult<Option<(P, P)>> {
     check_grid_shape(ku, kv, grid)?;
     let (p, q) = (ku.degree(), kv.degree());
     let (su, sv) = (ku.span(u, tol)?, kv.span(v, tol)?);
@@ -2173,7 +2191,8 @@ fn sum_table<P: Blend>(
     let dv = kv.basis_derivatives(sv, v, order);
     let window = |i: usize| grid.row_window(su - p + i, sv, q);
     if stands_far(window, p) {
-        return Ok(Some(far_table(out, &du, &dv, window, order)));
+        let point = far_table(out, &du, &dv, window, order);
+        return Ok(Some((point, window(0)[0])));
     }
     plain_table(out, &du, &dv, window, order);
     Ok(None)
@@ -2314,7 +2333,102 @@ pub fn rational_surface_derivatives<P: Blend>(
     // relative to the span's first point, the surface moved by it, so that
     // no term carries the point itself; the point is the one summed whole.
     let mut h = zero_table(order);
-    let point = sum_table(&mut h, ku, kv, grid, u, v, order, tol)?;
+    let far = sum_table(&mut h, ku, kv, grid, u, v, order, tol)?;
+    quotient(&h, far.map(|(point, _)| point), order, tol)
+}
+
+/// A surface's derivative table as [`surface_derivatives`] sums it, with
+/// what it is summed relative to: the one input the quotient rule of
+/// [`SurfaceSums::derivatives`] reads.
+#[derive(Clone, Debug)]
+pub struct SurfaceSums<P> {
+    table: DerivativeGrid<P>,
+    origin: Option<P>,
+    point: P,
+}
+
+impl<P: Blend> SurfaceSums<P> {
+    /// The derivatives up to total order `order`, `[k][l]` taken `k` times
+    /// in `u` and `l` in `v`, every entry, the point's too, summed over the
+    /// span's controls taken relative to [`origin`](Self::origin)
+    /// ([`Blend::relative_to`]) where it is given, and over the controls
+    /// themselves where not. For weighted controls the weights are summed
+    /// as they are in either case.
+    #[must_use]
+    pub fn table(&self) -> &DerivativeGrid<P> {
+        &self.table
+    }
+
+    /// The span's first control, where the span stands far from the
+    /// origin as [`surface_derivatives`] reads it; `None` nearer.
+    #[must_use]
+    pub fn origin(&self) -> Option<P> {
+        self.origin
+    }
+
+    /// The point summed over the controls themselves, as
+    /// [`evaluate_surface`] sums it.
+    #[must_use]
+    pub fn point(&self) -> P {
+        self.point
+    }
+}
+
+impl<P: Blend> SurfaceSums<Weighted<P>> {
+    /// The rational surface's derivatives from these sums, bit for bit
+    /// those of [`rational_surface_derivatives`]: the quotient rule run on
+    /// the table as summed, which far out is the surface moved by the
+    /// origin's point and has the same derivatives, and the whole point
+    /// put in at the end.
+    ///
+    /// # Errors
+    ///
+    /// As [`rational_surface_derivatives`].
+    pub fn derivatives(&self, tol: Tolerances) -> OgeomResult<DerivativeGrid<P>> {
+        let whole = self.origin.map(|_| self.point);
+        quotient(&self.table, whole, self.table.len() - 1, tol)
+    }
+}
+
+/// A surface's [`SurfaceSums`] at `(u, v)` up to total order `order`.
+///
+/// # Errors
+///
+/// As [`evaluate_surface`].
+pub fn surface_sums<P: Blend>(
+    ku: &KnotVector,
+    kv: &KnotVector,
+    grid: &ControlGrid<P>,
+    u: f64,
+    v: f64,
+    order: usize,
+    tol: Tolerances,
+) -> OgeomResult<SurfaceSums<P>> {
+    let mut sums = SurfaceSums {
+        table: zero_table(order),
+        origin: None,
+        point: P::zero(),
+    };
+    match sum_table(&mut sums.table, ku, kv, grid, u, v, order, tol)? {
+        Some((point, origin)) => {
+            sums.point = point;
+            sums.origin = Some(origin);
+        }
+        None => sums.point = sums.table[0][0],
+    }
+    Ok(sums)
+}
+
+/// The quotient rule of [`rational_surface_derivatives`] on `h`, a
+/// homogeneous table up to total order `order` as [`sum_table`] fills it,
+/// `whole` the point summed whole where `h` is summed relative to the
+/// span's first control.
+fn quotient<P: Blend>(
+    h: &DerivativeGrid<Weighted<P>>,
+    whole: Option<Weighted<P>>,
+    order: usize,
+    tol: Tolerances,
+) -> OgeomResult<DerivativeGrid<P>> {
     let w0 = h[0][0].weight;
     if w0.abs() <= tol.confusion() {
         ogeom_bail!(
@@ -2353,7 +2467,7 @@ pub fn rational_surface_derivatives<P: Blend>(
             s[k][l] = value.scale(1.0 / w0);
         }
     }
-    if let Some(point) = point {
+    if let Some(point) = whole {
         s[0][0] = point.scaled.scale(1.0 / w0);
     }
     Ok(s)

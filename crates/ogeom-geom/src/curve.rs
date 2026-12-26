@@ -700,11 +700,11 @@ impl Curve3d for HelixCurve {
 /// reference direction: the offset direction at `t` is the unit vector of
 /// `tangent x reference`, the classical spelling.
 ///
-/// Point and first derivative are exact from the basis's first two
-/// derivatives. The second would need the basis's third, which the
-/// vocabulary does not carry, so `derivatives_at` beyond order one refuses
-/// by name. Where the tangent runs along the reference the offset direction
-/// is undefined and evaluation refuses.
+/// Point and derivatives to the second are exact from the basis's first
+/// three derivatives; `derivatives_at` beyond order two refuses by name, as
+/// it does where the basis carries no third derivative. Where the tangent
+/// runs along the reference the offset direction is undefined and
+/// evaluation refuses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OffsetCurve {
     basis: Curve,
@@ -768,6 +768,55 @@ impl OffsetCurve {
         let np = (wp - n * n.dot(wp)) / m;
         Ok((n, np))
     }
+
+    /// The point and its first two derivatives at `t`, all from one
+    /// evaluation of the basis's first three: the unit offset direction
+    /// `w / |w|` with `w = B' x r` is differentiated twice through
+    /// `|w| n' = w' - |w|' n`.
+    fn second_jet(&self, t: f64, tol: Tolerances) -> OgeomResult<Vec<Vector>> {
+        // A spline's derivatives and their rounding come from one reading
+        // of its basis.
+        let (d, loses) = if let Curve::BSpline(b) = &self.basis {
+            let at = self.basis.normalize_parameter(t, tol)?;
+            let size = |p: Point| (p - Point::ORIGIN).magnitude();
+            let (points, loses) =
+                crate::rounding::spline_curve_jet(&b.knots, &b.control, b.rational, at, size, tol)?;
+            (points.map(Point::to_vector), loses)
+        } else {
+            let d = self.basis.derivatives_at(t, 3, tol)?;
+            let d = [0, 1, 2, 3].map(|k| d.get(k).copied().unwrap_or(Vector::ZERO));
+            (d, derivative_rounding(&self.basis, t, tol)?)
+        };
+        let r = self.reference.vector();
+        let (w, w1, w2) = (d[1].cross(r), d[2].cross(r), d[3].cross(r));
+        let m = w.magnitude();
+        if m <= tol.confusion() * d[1].magnitude().max(1.0) {
+            ogeom_bail!(
+                Construction,
+                "the tangent at {t} runs along the reference; the offset direction is undefined"
+            );
+        }
+        let unit = w / m;
+        let m1 = unit.dot(w1);
+        let unit1 = (w1 - unit * m1) / m;
+        let m2 = unit1.dot(w1) + unit.dot(w2);
+        let unit2 = (w2 - unit * m2 - unit1 * (2.0 * m1)) / m;
+        let reach = self.distance;
+        let sizes = [d[1], d[2], d[3]].map(Vector::magnitude);
+        crate::rounding::within_budget(
+            sizes,
+            [0, 1, 2].map(|k| crate::rounding::PARTIAL.mul_add(sizes[k], loses[k + 1])),
+            (m, m1, m2),
+            (unit1.magnitude(), unit2.magnitude()),
+            reach,
+            t,
+        )?;
+        Ok(vec![
+            d[0] + unit * reach,
+            d[1] + unit1 * reach,
+            d[2] + unit2 * reach,
+        ])
+    }
 }
 
 impl Curve3d for OffsetCurve {
@@ -788,18 +837,21 @@ impl Curve3d for OffsetCurve {
     }
 
     fn derivatives_at(&self, u: f64, n: usize, tol: Tolerances) -> OgeomResult<Vec<Vector>> {
-        if n >= 2 {
-            ogeom_bail!(
+        match n {
+            0 | 1 => {
+                let mut out = vec![self.point_at(u, tol)?.to_vector()];
+                if n == 1 {
+                    out.push(self.d1_at(u, tol)?);
+                }
+                Ok(out)
+            }
+            2 => self.second_jet(u, tol),
+            _ => ogeom_bail!(
                 Construction,
-                "an offset curve's second derivative needs its basis's third, which the \
+                "an offset curve's third derivative needs its basis's fourth, which the \
                  vocabulary does not carry"
-            );
+            ),
         }
-        let mut out = vec![self.point_at(u, tol)?.to_vector()];
-        if n >= 1 {
-            out.push(self.d1_at(u, tol)?);
-        }
-        Ok(out)
     }
 
     fn kind(&self) -> CurveKind {
@@ -2527,6 +2579,76 @@ mod reseam_tests {
     }
 }
 
+/// Bounds on the rounding of `curve`'s point and first three derivatives at
+/// `u`, past a [`PARTIAL`](crate::rounding::PARTIAL) of each one's own
+/// size: what their evaluation loses for the curve's kind and placement.
+///
+/// A conic's or a helix's derivatives are sums of a few products along its
+/// frame's orthogonal axes, which round to a few units of their own size,
+/// but a helix's radius runs linearly and cancels towards its apex. A
+/// spline's are sums over control points as large as its placement
+/// ([`crate::rounding::spline_rounding`]). A point is rounded to its
+/// placement's size. An offset or a surface curve has no third derivative,
+/// and bounds nothing.
+///
+/// # Errors
+///
+/// Where the parameter cannot be normalized into the curve's domain.
+pub(crate) fn derivative_rounding(curve: &Curve, u: f64, tol: Tolerances) -> OgeomResult<[f64; 4]> {
+    use crate::rounding::{PARTIAL, spline_curve_jet};
+    let placed = |p: Point, origin: Point| {
+        PARTIAL * ((p - Point::ORIGIN).magnitude() + 2.0 * (origin - Point::ORIGIN).magnitude())
+    };
+    Ok(match curve {
+        Curve::Line(l) => {
+            let origin = l.axis().location;
+            [placed(origin, origin) + PARTIAL * u.abs(), 0.0, 0.0, 0.0]
+        }
+        Curve::Circle(c) => [
+            placed(curve.point_at(u, tol)?, c.circle().centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Ellipse(e) => [
+            placed(curve.point_at(u, tol)?, e.ellipse().centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Hyperbola(h) => [
+            placed(curve.point_at(u, tol)?, h.hyperbola().centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Parabola(p) => [
+            placed(curve.point_at(u, tol)?, p.parabola().frame().origin()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Helix(h) => {
+            let t = curve.normalize_parameter(u, tol)?;
+            let terms =
+                PARTIAL * (h.radius.abs() + h.taper.abs() * (t.abs() + 3.0) + h.pitch.abs());
+            [
+                placed(curve.point_at(u, tol)?, h.frame.origin()) + terms * (1.0 + t.abs()),
+                terms,
+                terms,
+                terms,
+            ]
+        }
+        Curve::BSpline(b) => {
+            let t = curve.normalize_parameter(u, tol)?;
+            let size = |p: Point| (p - Point::ORIGIN).magnitude();
+            spline_curve_jet(&b.knots, &b.control, b.rational, t, size, tol)?.1
+        }
+        Curve::Trimmed(t) => derivative_rounding(&t.basis, t.basis_parameter(u, tol)?, tol)?,
+        Curve::Offset(_) | Curve::OnSurface(_) => [f64::INFINITY; 4],
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -2831,8 +2953,15 @@ mod tests {
         let fd = (offset.point_at(1.0 + h, T).unwrap() - offset.point_at(1.0 - h, T).unwrap())
             / (2.0 * h);
         assert_relative_eq!((d - fd).magnitude(), 0.0, epsilon = 1e-5);
-        // The second derivative is refused by name, not differenced quietly.
-        assert!(offset.derivatives_at(1.0, 2, T).is_err());
+        // The second derivative is the larger circle's at the same angle,
+        // and the third is refused by name, not differenced quietly.
+        let larger: Curve = CircleCurve::new(bigger).into();
+        for t in [0.0, 1.0, 4.0] {
+            let got = offset.derivatives_at(t, 2, T).unwrap();
+            let want = larger.derivatives_at(t, 2, T).unwrap();
+            assert_relative_eq!((got[2] - want[2]).magnitude(), 0.0, epsilon = 1e-12);
+        }
+        assert!(offset.derivatives_at(1.0, 3, T).is_err());
     }
 
     #[test]

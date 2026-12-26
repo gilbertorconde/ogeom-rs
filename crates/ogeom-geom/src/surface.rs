@@ -135,17 +135,40 @@ pub struct TrimmedSurface {
 /// A surface displaced a constant signed distance along its basis's normal,
 /// sharing the basis's parameterization.
 ///
-/// Point and first derivatives are exact. The normal's derivative is the
-/// projection formula over the basis's second derivatives. The *second*
-/// derivative would need the basis's third, which the vocabulary does not
-/// carry, so `d2_at` refuses by name rather than differencing quietly. For
-/// an analytic basis the offset is itself analytic and the direct type is
-/// the better spelling. This type exists for the free-form bases that have
-/// no such spelling.
-#[derive(Debug, Clone, PartialEq)]
+/// Point and derivatives are exact. The normal's derivatives are the
+/// projection formula over the basis's second derivatives, and over its
+/// third for the offset's second derivative. That second derivative divides
+/// by the length of the basis's normal twice over, so near a point where
+/// the basis has no normal it is given only where its rounding is bounded
+/// small, and read off the analytic spelling, or refused by name, where it
+/// is not. Every basis carries its third partials except an offset with no
+/// analytic spelling, so `d2_at` refuses by name for an offset of such an
+/// offset rather than differencing quietly. For an analytic basis whose
+/// normal keeps to one side over its window the offset is itself analytic
+/// and the direct type is the better spelling ([`OffsetSurface::analytic`]).
+/// This type exists for the bases that have no such spelling.
+#[derive(Clone)]
 pub struct OffsetSurface {
     basis: SurfaceGeometry,
     distance: f64,
+    /// The analytic spelling, read once at the tolerances it was first
+    /// asked for: not part of the surface's value.
+    spelling: std::sync::OnceLock<Box<(Tolerances, Option<SurfaceGeometry>)>>,
+}
+
+impl PartialEq for OffsetSurface {
+    fn eq(&self, other: &Self) -> bool {
+        self.basis == other.basis && self.distance == other.distance
+    }
+}
+
+impl core::fmt::Debug for OffsetSurface {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OffsetSurface")
+            .field("basis", &self.basis)
+            .field("distance", &self.distance)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Reject an empty or non-finite parameter range.
@@ -762,7 +785,11 @@ impl OffsetSurface {
                 "an offset of {distance} is not a displacement"
             );
         }
-        Ok(Self { basis, distance })
+        Ok(Self {
+            basis,
+            distance,
+            spelling: std::sync::OnceLock::new(),
+        })
     }
 
     /// The surface being offset.
@@ -777,41 +804,74 @@ impl OffsetSurface {
         self.distance
     }
 
-    /// The offset as the analytic surface it is, where the basis is one: a
-    /// plane moved along its normal, a drum, ball or ring's tube grown or
-    /// shrunk, a cone's reference radius changed by `d / cos α` over the
-    /// same half-angle, a revolved circle in a plane through its axis
-    /// revolved again with its radius grown or shrunk. Which way the offset
-    /// grows is read off the basis's
-    /// own normal at a point, not assumed from its parameterization. `None`
-    /// for any other basis, or for an offset that would turn the surface
-    /// inside out (a radius through zero).
+    /// The offset as the analytic surface it is, chart for chart, where the
+    /// basis is one: a plane moved along its normal, a drum, ball or ring's
+    /// tube grown or shrunk, a cone's reference radius changed by
+    /// `d cos α` and its frame moved along the axis by `d sin α`, a revolved
+    /// circle in a plane through its axis revolved again with its radius
+    /// grown or shrunk, an offset of a trim as the trim of its basis's
+    /// spelling over the trim's window, and an offset of an offset spelled
+    /// so. The offset
+    /// at `(u, v)` is `B + d n` with `n` the unit `Su x Sv`, so which way it
+    /// grows is read off the basis's frame and the sign of its radius over
+    /// its window, never off a sampled point.
+    ///
+    /// `None` where no analytic surface is that offset at every parameter of
+    /// the window: where the normal turns over inside it (a cone's window
+    /// passing its apex, a ring whose tube crosses its axis, a revolved
+    /// circle crossing the axis), where the radius would pass through zero,
+    /// and for any other basis. A cone's window wholly past its apex is
+    /// spelled, the far nappe's radius shrinking where the near one's grows.
     ///
     /// # Errors
     ///
-    /// As the basis's evaluation, or as the analytic constructors.
+    /// As the analytic constructors.
     pub fn analytic(&self, tol: Tolerances) -> OgeomResult<Option<SurfaceGeometry>> {
-        let ((u0, u1), (v0, v1)) = self.basis.domain();
-        let clamp = |lo: f64, hi: f64| {
-            if lo.is_finite() && hi.is_finite() {
-                f64::midpoint(lo, hi)
-            } else {
-                0.0
-            }
-        };
-        let (u, v) = (clamp(u0, u1), clamp(v0, v1));
-        let at = self.basis.point_at(u, v, tol)?;
-        let normal = self.basis.normal_at(u, v, tol)?.vector();
+        Ok(self.spelling(tol)?.map(std::borrow::Cow::into_owned))
+    }
+
+    /// [`Self::analytic`], read once per surface at the tolerances first
+    /// asked for and borrowed from then on.
+    fn spelling(
+        &self,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<std::borrow::Cow<'_, SurfaceGeometry>>> {
+        use std::borrow::Cow;
+        if self.spelling.get().is_none() {
+            let spelled = self.spell(tol)?;
+            // Another thread may have read it first, at the same or other
+            // tolerances: either way the stored value stands.
+            let _ = self.spelling.set(Box::new((tol, spelled)));
+        }
+        match self.spelling.get() {
+            Some(known) if known.0 == tol => Ok(known.1.as_ref().map(Cow::Borrowed)),
+            _ => Ok(self.spell(tol)?.map(Cow::Owned)),
+        }
+    }
+
+    /// The analytic spelling, worked out afresh ([`Self::analytic`]).
+    fn spell(&self, tol: Tolerances) -> OgeomResult<Option<SurfaceGeometry>> {
         let d = self.distance;
-        // Whether the basis normal points away from the axis or centre it
-        // is measured from: the offset then grows the radius.
-        let outward = |from_axis: Vector| normal.dot(from_axis) > 0.0;
+        // An offset of an offset spelled analytically is the offset of
+        // that spelling: the two are one surface, chart for chart.
+        if let SurfaceGeometry::Offset(inner) = &self.basis {
+            return match inner.spelling(tol)? {
+                Some(spelled) => OffsetSurface::new(spelled.into_owned(), d)?.spell(tol),
+                None => Ok(None),
+            };
+        }
+        // `x × y = hand · z`: a left-handed frame turns every elementary
+        // surface's normal over.
+        let hand = |frame: &ogeom_math::Frame| match frame.handedness() {
+            ogeom_math::Handedness::Right => 1.0,
+            ogeom_math::Handedness::Left => -1.0,
+        };
         Ok(match &self.basis {
             SurfaceGeometry::Plane(p) => {
-                let plane = p.plane();
-                let frame = plane.frame();
-                // The plane's own frame moved, of whichever hand it is: a
-                // mirrored plane's normal and `v` stay as they were.
+                // `Su x Sv = x × y`: the plane's own frame moved along it,
+                // of whichever hand it is.
+                let frame = p.plane().frame();
+                let normal = frame.z().vector() * hand(&frame);
                 let moved = ogeom_math::Frame::from_axes(
                     frame.origin() + normal * d,
                     frame.x(),
@@ -819,40 +879,55 @@ impl OffsetSurface {
                     frame.z(),
                     tol,
                 )?;
-                Some(PlaneSurface::over(ogeom_math::Plane::new(moved), (u0, u1), (v0, v1))?.into())
+                let (u, v) = p.domain();
+                Some(PlaneSurface::over(ogeom_math::Plane::new(moved), u, v)?.into())
             }
             SurfaceGeometry::Cylinder(c) => {
+                // `Su x Sv = R · hand · e(u)`, `e` the chart's radial.
                 let cylinder = c.cylinder();
                 let frame = cylinder.frame();
-                let radial = at - frame.origin();
-                let radial = radial - frame.z().vector() * radial.dot(frame.z().vector());
-                let radius = cylinder.radius() + if outward(radial) { d } else { -d };
+                let radius = cylinder.radius() + hand(&frame) * d;
                 if radius <= tol.confusion() {
                     return Ok(None);
                 }
                 Some(
-                    CylinderSurface::new(ogeom_math::Cylinder::new(frame, radius, tol)?, (v0, v1))?
-                        .into(),
+                    CylinderSurface::new(
+                        ogeom_math::Cylinder::new(frame, radius, tol)?,
+                        c.domain().1,
+                    )?
+                    .into(),
                 )
             }
             SurfaceGeometry::Cone(c) => {
+                // `Su x Sv = r(v) · hand · (e(u) - tan α z)` with `r(v)` the
+                // signed radius, negative past the apex: the unit normal is
+                // `s (cos α e - sin α z)` with `s = hand · sign r`, so the
+                // offset is `(r + s d cos α) e + (v - s d sin α) z`, a cone
+                // over the same chart while `s` holds over the window.
                 let cone = c.cone();
                 let frame = cone.frame();
-                let radial = at - frame.origin();
-                let radial = radial - frame.z().vector() * radial.dot(frame.z().vector());
-                let grow = if outward(radial) { d } else { -d };
-                // A point of the offset stands the offset's axial part higher
-                // than its basis point: the frame rises by it, so each
-                // `(u, v)` names the offset of the point it names on the
-                // basis, and the radius there is the basis's grown by the
-                // offset's radial part.
-                let rise = normal.dot(frame.z().vector()) * d;
-                let radius = cone.reference_radius() + grow * cone.half_angle().cos();
-                if radius <= tol.confusion() {
+                // A window's end whose radius is zero to within its own
+                // rounding is the apex: past it by no more than a unit in
+                // the last place of its height.
+                let tan = cone.half_angle().tan();
+                let radius_at = |v: f64| {
+                    let r = cone.radius_at(v);
+                    let rounding = 4.0 * f64::EPSILON * (cone.reference_radius() + (v * tan).abs());
+                    if r.abs() <= rounding { 0.0 } else { r }
+                };
+                let (v0, v1) = c.domain().1;
+                let (r0, r1) = (radius_at(v0), radius_at(v1));
+                if r0 * r1 < 0.0 || r0 + r1 == 0.0 {
+                    return Ok(None);
+                }
+                let s = hand(&frame) * (r0 + r1).signum();
+                let (sin, cos) = cone.half_angle().sin_cos();
+                let radius = (s * d).mul_add(cos, cone.reference_radius());
+                if radius < 0.0 {
                     return Ok(None);
                 }
                 let raised = ogeom_math::Frame::from_axes(
-                    frame.origin() + frame.z().vector() * rise,
+                    frame.origin() - frame.z().vector() * (s * d * sin),
                     frame.x(),
                     frame.y(),
                     frame.z(),
@@ -867,13 +942,10 @@ impl OffsetSurface {
                 )
             }
             SurfaceGeometry::Sphere(s) => {
+                // `Su x Sv = hand · R² cos v · (the outward radial)`, and
+                // `cos v >= 0` over the latitudes.
                 let sphere = s.sphere();
-                let grow = if outward(at - sphere.frame().origin()) {
-                    d
-                } else {
-                    -d
-                };
-                let radius = sphere.radius() + grow;
+                let radius = sphere.radius() + hand(&sphere.frame()) * d;
                 if radius <= tol.confusion() {
                     return Ok(None);
                 }
@@ -883,39 +955,49 @@ impl OffsetSurface {
                 )
             }
             SurfaceGeometry::Torus(t) => {
+                // `Su x Sv = hand · ρ r · (cos v e + sin v z)` with
+                // `ρ = R + r cos v` the distance from the axis, signed: over
+                // the whole tube it keeps its sign only where the tube
+                // stays off the axis, `R >= r`.
                 let torus = t.torus();
                 let frame = torus.frame();
-                // From the tube's own centre circle.
-                let flat = at - frame.origin();
-                let flat = flat - frame.z().vector() * flat.dot(frame.z().vector());
-                let ring = frame.origin() + flat * (torus.major_radius() / flat.magnitude());
-                let grow = if outward(at - ring) { d } else { -d };
-                let minor = torus.minor_radius() + grow;
+                let (major, minor) = (torus.major_radius(), torus.minor_radius());
+                if major < minor {
+                    return Ok(None);
+                }
+                let minor = minor + hand(&frame) * d;
                 if minor <= tol.confusion() {
                     return Ok(None);
                 }
-                Some(
-                    TorusSurface::new(ogeom_math::Torus::new(
-                        frame,
-                        torus.major_radius(),
-                        minor,
-                        tol,
-                    )?)
-                    .into(),
-                )
+                Some(TorusSurface::new(ogeom_math::Torus::new(frame, major, minor, tol)?).into())
             }
             SurfaceGeometry::Revolution(r) => self.revolved_circle_offset(r, tol)?,
+            SurfaceGeometry::Trimmed(t) => {
+                // The offset of a trim is the trim of the basis's offset
+                // over the same window, spelled where that offset is over
+                // the window: a cone's read over the trim's heights alone.
+                let (u, v) = t.domain();
+                let within: SurfaceGeometry = match t.basis() {
+                    SurfaceGeometry::Cone(c) => ConeSurface::new(c.cone(), v)?.into(),
+                    other => other.clone(),
+                };
+                match OffsetSurface::new(within, d)?.spell(tol)? {
+                    Some(spelled) => TrimmedSurface::new(spelled, u, v, tol).ok().map(Into::into),
+                    None => None,
+                }
+            }
             _ => None,
         })
     }
 
     /// The offset of a revolution whose profile is a circle in a plane
-    /// through the axis: each meridian's normal is its circle's radius, so
-    /// the offset is the concentric circle revolved over the same angle,
-    /// and each `(u, v)` names the offset of the point it names on the
-    /// basis. A circle centred on the axis makes a sphere, any other a
-    /// stretch of a torus. `None` for any other profile, or where the
-    /// radius would pass through zero.
+    /// through the axis, where that circle stays on one side of the axis:
+    /// each meridian's normal is then its circle's radius, the same way
+    /// round all along, so the offset is the concentric circle revolved
+    /// over the same angle, and each `(u, v)` names the offset of the point
+    /// it names on the basis. `None` for any other profile, for a circle
+    /// crossing the axis (its normal turns over there), or where the radius
+    /// would pass through zero.
     fn revolved_circle_offset(
         &self,
         r: &RevolutionSurface,
@@ -928,36 +1010,28 @@ impl OffsetSurface {
         let circle = profile.forward(tol)?.circle();
         let frame = circle.frame();
         let axis = r.axis();
-        let normal = frame.z().vector();
+        let (x, y, z) = (frame.x().vector(), frame.y().vector(), frame.z().vector());
+        let along = axis.direction.vector();
         // The profile's plane holds the axis: its normal is square to the
         // axis and the axis's point lies in it.
-        if normal.dot(axis.direction.vector()).abs() > tol.angular()
-            || (axis.location - frame.origin()).dot(normal).abs() > tol.confusion()
+        if z.dot(along).abs() > tol.angular()
+            || (axis.location - frame.origin()).dot(z).abs() > tol.confusion()
         {
             return Ok(None);
         }
-        // Which way the basis normal points against the circle's radius,
-        // read where the meridian stands clear of the axis.
-        let ((u0, u1), (v0, v1)) = r.domain();
-        let u = f64::midpoint(u0, u1);
-        let mut grow = None;
-        for k in 1..8 {
-            let v = v0 + (v1 - v0) * f64::from(k) / 8.0;
-            let Ok(n) = r.normal_at(u, v, tol) else {
-                continue;
-            };
-            let at = r.point_at(u, v, tol)?;
-            let centre = Transform::rotation(axis, u).apply(frame.origin());
-            let along = n.vector().dot(at - centre);
-            if along.abs() > 0.5 * circle.radius() {
-                grow = Some(if along > 0.0 { 1.0 } else { -1.0 });
-                break;
-            }
-        }
-        let Some(grow) = grow else {
+        // At `u = 0`, `Su x Sv = (a × (C - A)) × C' = q (z × C')` with
+        // `q = (a × (C - A)) · z` the profile point's signed distance from
+        // the axis, and `z × C'` the circle's radius times `k` and its
+        // speed, `k = (z × y) · x` the same at every point of a circle
+        // running forward. Over the circle `q` is `q0` plus at most
+        // `reach`, so it keeps its sign where `|q0| >= reach`.
+        let q0 = along.cross(frame.origin() - axis.location).dot(z);
+        let reach = circle.radius() * along.cross(x).dot(z).hypot(along.cross(y).dot(z));
+        if q0.abs() < reach || q0 == 0.0 {
             return Ok(None);
-        };
-        let radius = circle.radius() + grow * self.distance;
+        }
+        let k = z.cross(y).dot(x).signum();
+        let radius = (q0.signum() * k * self.distance) + circle.radius();
         if radius <= tol.confusion() {
             return Ok(None);
         }
@@ -967,20 +1041,25 @@ impl OffsetSurface {
             RevolutionSurface::over(curve.into(), axis, angle)?.into(),
         ))
     }
-}
 
-impl Surface for OffsetSurface {
-    fn domain(&self) -> ((f64, f64), (f64, f64)) {
-        self.basis.domain()
+    /// The analytic spelling of an offset whose basis is itself an offset,
+    /// borrowed from the one read for this surface.
+    fn nested_spelling(&self, tol: Tolerances) -> Option<std::borrow::Cow<'_, SurfaceGeometry>> {
+        match self.basis {
+            SurfaceGeometry::Offset(_) => self.spelling(tol).ok().flatten(),
+            _ => None,
+        }
     }
 
-    fn point_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<Point> {
+    /// The point by the basis's normal, where the basis has one.
+    fn direct_point_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<Point> {
         let base = self.basis.point_at(u, v, tol)?;
         let normal = self.basis.normal_at(u, v, tol)?;
         Ok(base + normal.vector() * self.distance)
     }
 
-    fn d1_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<(Vector, Vector)> {
+    /// The first derivatives by the basis's normal, where it has one.
+    fn direct_d1_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<(Vector, Vector)> {
         // Differentiate S + d·c/|c| with c = Su x Sv: the unit normal's
         // derivative is the tangential projection of c's derivative, scaled
         // by the magnitude, exact from the basis's first and second
@@ -1004,11 +1083,209 @@ impl Surface for OffsetSurface {
         Ok((su + nu * self.distance, sv + nv * self.distance))
     }
 
-    fn d2_at(&self, _u: f64, _v: f64, _tol: Tolerances) -> OgeomResult<(Vector, Vector, Vector)> {
-        ogeom_bail!(
-            Construction,
-            "an offset surface's second derivative needs its basis's third, which the              vocabulary does not carry; offset the basis analytically or fit at a stated              tolerance instead"
-        )
+    /// The second derivatives by the basis's normal, where it has one.
+    fn direct_d2_at(
+        &self,
+        u: f64,
+        v: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<(Vector, Vector, Vector)> {
+        // Differentiate the unit normal n = c/m, m = |c|, twice: m n = c
+        // gives n_x = (c_x - m_x n)/m with m_x = n.c_x, and once more
+        // n_xy = (c_xy - m_xy n - m_x n_y - m_y n_x)/m with
+        // m_xy = n_y.c_x + n.c_xy, each c derivative a sum of crossed
+        // basis partials up to the third.
+        // An offset basis is read as the surface it spells throughout, as
+        // its third partials are.
+        let spelled = match &self.basis {
+            SurfaceGeometry::Offset(o) => o.spelling(tol)?,
+            _ => None,
+        };
+        let basis: &SurfaceGeometry = spelled.as_deref().unwrap_or(&self.basis);
+        // A spline's partials and their rounding come from one table.
+        let (partials, loses) = if let SurfaceGeometry::BSpline(b) = basis {
+            let (u, v) = basis.normalize_parameters(u, v, tol)?;
+            let (table, loses) = spline_partials(b, u, v, tol)?;
+            let at = |k: usize, l: usize| table[k][l] - Point::ORIGIN;
+            let partials = [
+                at(1, 0),
+                at(0, 1),
+                at(2, 0),
+                at(1, 1),
+                at(0, 2),
+                at(3, 0),
+                at(2, 1),
+                at(1, 2),
+                at(0, 3),
+            ];
+            (partials, loses)
+        } else {
+            let [suuu, suuv, suvv, svvv] = third_partials(basis, u, v, tol)?;
+            let (su, sv) = basis.d1_at(u, v, tol)?;
+            let (suu, suv, svv) = basis.d2_at(u, v, tol)?;
+            let partials = [su, sv, suu, suv, svv, suuu, suuv, suvv, svvv];
+            (partials, partial_rounding(basis, u, v, tol)?)
+        };
+        let [su, sv, suu, suv, svv, suuu, suuv, suvv, svvv] = partials;
+        let c = su.cross(sv);
+        let m = c.magnitude();
+        let scale = su.magnitude().max(sv.magnitude());
+        if m <= tol.angular() * scale * scale {
+            ogeom_bail!(
+                Construction,
+                "the basis is degenerate at ({u}, {v}); the offset has no tangent plane there"
+            );
+        }
+        let n = c / m;
+        let cu = suu.cross(sv) + su.cross(suv);
+        let cv = suv.cross(sv) + su.cross(svv);
+        let cuu = suuu.cross(sv) + suu.cross(suv) * 2.0 + su.cross(suuv);
+        let cuv = suuv.cross(sv) + suu.cross(svv) + su.cross(suvv);
+        let cvv = suvv.cross(sv) + suv.cross(svv) * 2.0 + su.cross(svvv);
+        let (mu, mv) = (n.dot(cu), n.dot(cv));
+        let nu = (cu - n * mu) / m;
+        let nv = (cv - n * mv) / m;
+        let muu = nu.dot(cu) + n.dot(cuu);
+        let muv = nv.dot(cu) + n.dot(cuv);
+        let mvv = nv.dot(cv) + n.dot(cvv);
+        let nuu = (cuu - n * muu - nu * (2.0 * mu)) / m;
+        let nuv = (cuv - n * muv - nu * mv - nv * mu) / m;
+        let nvv = (cvv - n * mvv - nv * (2.0 * mv)) / m;
+        let d = self.distance;
+
+        // Given only where the rounding bound stays within budget of the
+        // result's scale: the basis's second partials and the distance
+        // times the normal's. Each partial rounds to a few units of its own
+        // size and what its kind and placement lose past that.
+        use crate::rounding::{BUDGET, First, PARTIAL, Second, product, unit_second};
+        let size = Vector::magnitude;
+        let own = |k: usize, l: usize, x: Vector| PARTIAL.mul_add(size(x), loses[k][l]);
+        let (a, b) = (size(su), size(sv));
+        let (ea, eb) = (own(1, 0, su), own(0, 1, sv));
+        let (euu, euv, evv) = (own(2, 0, suu), own(1, 1, suv), own(0, 2, svv));
+        let (euuu, euuv, euvv, evvv) = (
+            own(3, 0, suuu),
+            own(2, 1, suuv),
+            own(1, 2, suvv),
+            own(0, 3, svvv),
+        );
+        let (auu, auv, avv) = (size(suu), size(suv), size(svv));
+        let error = product(ea, a, eb, b);
+        let first = |c: Vector, error: f64, m: f64, n: Vector| First {
+            c: size(c),
+            error,
+            m: m.abs(),
+            n: size(n),
+        };
+        let fu = first(
+            cu,
+            product(euu, auu, eb, b) + product(ea, a, euv, auv),
+            mu,
+            nu,
+        );
+        let fv = first(
+            cv,
+            product(euv, auv, eb, b) + product(ea, a, evv, avv),
+            mv,
+            nv,
+        );
+        let second = |c: Vector, error: f64, m: f64, n: Vector| Second {
+            c: size(c),
+            error,
+            m: m.abs(),
+            n: size(n),
+        };
+        let guu = second(
+            cuu,
+            product(euuu, size(suuu), eb, b)
+                + 2.0 * product(euu, auu, euv, auv)
+                + product(ea, a, euuv, size(suuv)),
+            muu,
+            nuu,
+        );
+        let guv = second(
+            cuv,
+            product(euuv, size(suuv), eb, b)
+                + product(euu, auu, evv, avv)
+                + product(ea, a, euvv, size(suvv)),
+            muv,
+            nuv,
+        );
+        let gvv = second(
+            cvv,
+            product(euvv, size(suvv), eb, b)
+                + 2.0 * product(euv, auv, evv, avv)
+                + product(ea, a, evvv, size(svvv)),
+            mvv,
+            nvv,
+        );
+        let rounding = unit_second(m, error, fu, fu, guu)
+            .max(unit_second(m, error, fu, fv, guv))
+            .max(unit_second(m, error, fv, fv, gvv));
+        let basis_scale = size(suu).max(size(suv)).max(size(svv));
+        let normal_scale = size(nuu)
+            .max(size(nuv))
+            .max(size(nvv))
+            .max(size(nu) * size(nu))
+            .max(size(nv) * size(nv));
+        let scale = basis_scale + d.abs() * normal_scale;
+        let bound = euu.max(euv).max(evv) + d.abs() * rounding;
+        if bound.is_nan() || bound > BUDGET * scale {
+            ogeom_bail!(
+                Construction,
+                "the offset's second derivative at ({u}, {v}) is not given: the basis's \
+                 normal is short there against its derivatives, or the basis is \
+                 evaluated far from its own size, and the rounding bound on the \
+                 result, {:.1e} of its scale, passes the budget of {BUDGET:.0e}",
+                bound / scale
+            );
+        }
+        Ok((suu + nuu * d, suv + nuv * d, svv + nvv * d))
+    }
+}
+
+impl Surface for OffsetSurface {
+    fn domain(&self) -> ((f64, f64), (f64, f64)) {
+        self.basis.domain()
+    }
+
+    // An offset of an offset is read as the analytic surface it spells,
+    // where it spells one: read directly, each level would evaluate its
+    // basis's derivatives twice over. Where the basis has no normal (a
+    // ball's pole, a cone's apex), or the second derivative's rounding is
+    // not bounded small near one, an offset spelling an analytic surface is
+    // read there as that surface too.
+    fn point_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<Point> {
+        if let Some(spelled) = self.nested_spelling(tol) {
+            return spelled.point_at(u, v, tol);
+        }
+        self.direct_point_at(u, v, tol)
+            .or_else(|why| match self.spelling(tol) {
+                Ok(Some(spelled)) => spelled.point_at(u, v, tol),
+                _ => Err(why),
+            })
+    }
+
+    fn d1_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<(Vector, Vector)> {
+        if let Some(spelled) = self.nested_spelling(tol) {
+            return spelled.d1_at(u, v, tol);
+        }
+        self.direct_d1_at(u, v, tol)
+            .or_else(|why| match self.spelling(tol) {
+                Ok(Some(spelled)) => spelled.d1_at(u, v, tol),
+                _ => Err(why),
+            })
+    }
+
+    fn d2_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<(Vector, Vector, Vector)> {
+        if let Some(spelled) = self.nested_spelling(tol) {
+            return spelled.d2_at(u, v, tol);
+        }
+        self.direct_d2_at(u, v, tol)
+            .or_else(|why| match self.spelling(tol) {
+                Ok(Some(spelled)) => spelled.d2_at(u, v, tol),
+                _ => Err(why),
+            })
     }
 
     fn kind(&self) -> SurfaceKind {
@@ -1039,6 +1316,294 @@ impl Surface for OffsetSurface {
     fn is_periodic_v(&self) -> bool {
         self.basis.is_periodic_v()
     }
+}
+
+/// The third partials `[Suuu, Suuv, Suvv, Svvv]` of `surface` at `(u, v)`,
+/// which an offset of it needs for its own second derivative: closed forms
+/// for the elementary surfaces, the derivative table for a patch, and the
+/// generating curve's third derivative for a revolution or an extrusion.
+///
+/// # Errors
+///
+/// As the surface's evaluation, and
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) for an
+/// offset with no analytic spelling, whose third partials would need its
+/// basis's fourth.
+fn third_partials(
+    surface: &SurfaceGeometry,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<[Vector; 4]> {
+    let zero = Vector::ZERO;
+    // A plane is evaluated anywhere, past its window as well.
+    if let SurfaceGeometry::Plane(_) = surface {
+        finite_parameters(u, v)?;
+        return Ok([zero; 4]);
+    }
+    let (u, v) = surface.normalize_parameters(u, v, tol)?;
+    // Round a frame's axis: e(u) = x cos u + y sin u and its turn e'(u).
+    let round = |f: &ogeom_math::Frame| {
+        let (sin, cos) = u.sin_cos();
+        let (x, y) = (f.x().vector(), f.y().vector());
+        (x * cos + y * sin, x * -sin + y * cos, f.z().vector())
+    };
+    Ok(match surface {
+        SurfaceGeometry::Plane(_) => [zero; 4],
+        SurfaceGeometry::Cylinder(c) => {
+            let (_, turn, _) = round(&c.cylinder().frame());
+            [turn * -c.cylinder().radius(), zero, zero, zero]
+        }
+        SurfaceGeometry::Cone(c) => {
+            // r(v) e(u) + v z, the radius linear in the height.
+            let cone = c.cone();
+            let (out, turn, _) = round(&cone.frame());
+            [
+                turn * -cone.radius_at(v),
+                out * -cone.half_angle().tan(),
+                zero,
+                zero,
+            ]
+        }
+        SurfaceGeometry::Sphere(s) => {
+            // R cos v e(u) + R sin v z.
+            let sphere = s.sphere();
+            let (out, turn, z) = round(&sphere.frame());
+            let r = sphere.radius();
+            let (sin_v, cos_v) = v.sin_cos();
+            [
+                turn * (-r * cos_v),
+                out * (r * sin_v),
+                turn * (-r * cos_v),
+                out * (r * sin_v) + z * (-r * cos_v),
+            ]
+        }
+        SurfaceGeometry::Torus(t) => {
+            // (R + r cos v) e(u) + r sin v z.
+            let torus = t.torus();
+            let (out, turn, z) = round(&torus.frame());
+            let (major, minor) = (torus.major_radius(), torus.minor_radius());
+            let (sin_v, cos_v) = v.sin_cos();
+            [
+                turn * -minor.mul_add(cos_v, major),
+                out * (minor * sin_v),
+                turn * (-minor * cos_v),
+                out * (minor * sin_v) + z * (-minor * cos_v),
+            ]
+        }
+        SurfaceGeometry::BSpline(b) => {
+            let d: Vec<Vec<Vector>> = if b.rational {
+                bspline::rational_surface_derivatives(
+                    &b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol,
+                )?
+                .iter()
+                .map(|row| row.iter().map(|p| p.to_vector()).collect())
+                .collect()
+            } else {
+                bspline::surface_derivatives(&b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol)?
+                    .iter()
+                    .map(|row| row.iter().map(|p| p.scaled.to_vector()).collect())
+                    .collect()
+            };
+            [d[3][0], d[2][1], d[1][2], d[0][3]]
+        }
+        SurfaceGeometry::Revolution(r) => {
+            // Turning about the axis differentiates a vector w to a x w,
+            // so the u partials of the rotated curve's derivatives are
+            // crossings with the axis.
+            let rotate = Transform::rotation(r.axis, u);
+            let p = rotate.apply(r.curve.point_at(v, tol)?);
+            let radius = p - r.axis.project(p);
+            let d = r.curve.derivatives_at(v, 3, tol)?;
+            let axis = r.axis.direction;
+            let c1 = rotate.apply_vector(d[1]);
+            [
+                -axis.cross_with(radius),
+                axis.vector() * axis.vector().dot(c1) - c1,
+                axis.cross_with(rotate.apply_vector(d[2])),
+                rotate.apply_vector(d[3]),
+            ]
+        }
+        SurfaceGeometry::Extrusion(e) => [e.curve.derivatives_at(u, 3, tol)?[3], zero, zero, zero],
+        SurfaceGeometry::Trimmed(t) => third_partials(&t.basis, u, v, tol)?,
+        SurfaceGeometry::Offset(o) => match o.spelling(tol)? {
+            Some(spelled) => third_partials(&spelled, u, v, tol)?,
+            None => ogeom_bail!(
+                Construction,
+                "an offset of an offset surface has no second derivative here: \
+                 it needs the inner offset's third, its basis's fourth, which \
+                 the vocabulary does not carry"
+            ),
+        },
+    })
+}
+
+/// Bounds on the rounding of `surface`'s partials at `(u, v)` past a
+/// [`PARTIAL`](crate::rounding::PARTIAL) of each one's own size, `[k][l]`
+/// for the partial taken `k` times in `u` and `l` in `v`, `1 <= k + l <= 3`:
+/// what their evaluation loses for the surface's kind and placement.
+///
+/// A plane's, a drum's and a ball's partials are sums of a few products
+/// along their frames' orthogonal axes, and round to a few units of their
+/// own size. A cone's radius `r0 + v tan` and a ring's `R + r cos v` cancel
+/// towards the apex or the axis, so the partials they scale round to the
+/// size of their terms. A spline's are sums over its control points, far
+/// from the origin taken relative to one of them
+/// ([`crate::rounding::spline_rounding`]). A swept
+/// surface's are its curve's, and a revolved curve's distance from the
+/// axis rounds to the size of its point and the axis's placement. An
+/// offset is read through the surface it spells, and one that spells none
+/// bounds nothing.
+///
+/// # Errors
+///
+/// Where the parameters cannot be normalized into the surface's domain, or
+/// a revolved curve cannot be evaluated there.
+fn partial_rounding(
+    surface: &SurfaceGeometry,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<[[f64; 4]; 4]> {
+    use crate::rounding::PARTIAL;
+    let mut out = [[0.0; 4]; 4];
+    let along_u = |out: &mut [[f64; 4]; 4], e: f64| {
+        for row in out.iter_mut().skip(1) {
+            row[0] = e;
+        }
+    };
+    match surface {
+        SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Sphere(_) => {}
+        SurfaceGeometry::Cone(c) => {
+            let (_, v) = surface.normalize_parameters(u, v, tol)?;
+            let cone = c.cone();
+            let terms = cone.reference_radius().abs() + v.abs() * cone.half_angle().tan().abs();
+            along_u(&mut out, PARTIAL * terms);
+        }
+        SurfaceGeometry::Torus(t) => {
+            let ring = t.torus();
+            along_u(
+                &mut out,
+                PARTIAL * (ring.major_radius().abs() + ring.minor_radius().abs()),
+            );
+        }
+        SurfaceGeometry::BSpline(b) => {
+            let (u, v) = surface.normalize_parameters(u, v, tol)?;
+            out = spline_partials(b, u, v, tol)?.1;
+        }
+        SurfaceGeometry::Revolution(r) => {
+            let (_, v) = surface.normalize_parameters(u, v, tol)?;
+            let curve = crate::curve::derivative_rounding(&r.curve, v, tol)?;
+            let p = r.curve.point_at(v, tol)?;
+            let reach =
+                (p - Point::ORIGIN).magnitude() + (r.axis.location - Point::ORIGIN).magnitude();
+            along_u(&mut out, PARTIAL.mul_add(reach, curve[0]));
+            for (k, row) in out.iter_mut().enumerate() {
+                for (l, slot) in row.iter_mut().enumerate().take(4 - k).skip(1) {
+                    *slot = curve[l];
+                }
+            }
+        }
+        SurfaceGeometry::Extrusion(e) => {
+            let (u, _) = surface.normalize_parameters(u, v, tol)?;
+            let curve = crate::curve::derivative_rounding(&e.curve, u, tol)?;
+            for (k, row) in out.iter_mut().enumerate().skip(1) {
+                row[0] = curve[k];
+            }
+        }
+        SurfaceGeometry::Trimmed(t) => out = partial_rounding(&t.basis, u, v, tol)?,
+        SurfaceGeometry::Offset(o) => {
+            out = match o.spelling(tol)? {
+                Some(spelled) => partial_rounding(&spelled, u, v, tol)?,
+                None => [[f64::INFINITY; 4]; 4],
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// A bound or size per partial, `[k][l]` taken `k` times in `u` and `l` in `v`.
+type Table = [[f64; 4]; 4];
+
+/// A spline's partials up to the third at normalized `(u, v)`, as points
+/// (`[0][0]` the point itself), and the bounds on their rounding past a
+/// [`PARTIAL`](crate::rounding::PARTIAL) of each one's own size, as
+/// [`partial_rounding`] gives them, from one homogeneous table.
+///
+/// Far from the origin the table is summed over the controls taken
+/// relative to the span's first one ([`bspline::SurfaceSums`]), each moved
+/// in one rounding: the surface moved by that point, whose partials are
+/// the same. The bounds read the controls as summed, so far out they are
+/// of the controls' spread, not their placement. The bound at `[0][0]` is
+/// the point's as the sums read it, relative to that control's far out;
+/// only the partials' bounds are read.
+fn spline_partials(
+    b: &BSplineSurface,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<([[Point; 4]; 4], Table)> {
+    use crate::rounding::{Quotient, basis_bounds, spline_rounding};
+    use ogeom_math::bspline::Blend as _;
+    let (p, q) = (b.u_knots.degree(), b.v_knots.degree());
+    let (su, sv) = (b.u_knots.span(u, tol)?, b.v_knots.span(v, tol)?);
+    let along = basis_bounds(&b.u_knots, u, tol)?;
+    let across = basis_bounds(&b.v_knots, v, tol)?;
+    let sums = bspline::surface_sums(&b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol)?;
+    let origin = sums.origin();
+    let size = |p: Point| (p - Point::ORIGIN).magnitude();
+    let window = (su - p..=su).flat_map(|i| {
+        (sv - q..=sv).filter_map(move |j| {
+            b.grid.get(i, j).map(|w| {
+                let w = origin.map_or(w, |first| w.relative_to(first));
+                (size(w.scaled), w.weight)
+            })
+        })
+    });
+    let h = sums.table();
+    let fill = |f: &dyn Fn(usize, usize) -> Point| {
+        let mut t = [[Point::ORIGIN; 4]; 4];
+        for (k, row) in t.iter_mut().enumerate() {
+            for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
+                *slot = f(k, l);
+            }
+        }
+        t
+    };
+    let table = |f: &dyn Fn(usize, usize) -> f64| {
+        let mut t = [[0.0; 4]; 4];
+        for (k, row) in t.iter_mut().enumerate() {
+            for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
+                *slot = f(k, l);
+            }
+        }
+        t
+    };
+    if !b.rational {
+        let mut partials = fill(&|k, l| h[k][l].scaled);
+        partials[0][0] = sums.point().scaled;
+        return Ok((partials, spline_rounding(along, across, window, None)));
+    }
+    let s = sums.derivatives(tol)?;
+    // The quotient rule's terms as it reads them: its point is the table's
+    // divided through, relative to the first control's far out.
+    let w0 = h[0][0].weight;
+    let quotient = Quotient {
+        scaled: table(&|k, l| size(h[k][l].scaled)),
+        weight: table(&|k, l| h[k][l].weight),
+        point: table(&|k, l| {
+            if k + l == 0 {
+                size(h[0][0].scaled) / w0
+            } else {
+                size(s[k][l])
+            }
+        }),
+    };
+    let partials = fill(&|k, l| s[k][l]);
+    Ok((
+        partials,
+        spline_rounding(along, across, window, Some(&quotient)),
+    ))
 }
 
 fn finite_parameters(u: f64, v: f64) -> OgeomResult<()> {
@@ -1776,10 +2341,10 @@ impl Transformable for SurfaceGeometry {
             }),
             // The basis's normal is the cross of its two tangents, which a
             // reflection turns to the other side: the offset goes with it.
-            Self::Offset(s) => Self::Offset(Box::new(OffsetSurface {
-                basis: s.basis.transformed(t, tol)?,
-                distance: s.distance * scale * if t.preserves_handedness() { 1.0 } else { -1.0 },
-            })),
+            Self::Offset(s) => Self::Offset(Box::new(OffsetSurface::new(
+                s.basis.transformed(t, tol)?,
+                s.distance * scale * if t.preserves_handedness() { 1.0 } else { -1.0 },
+            )?)),
             Self::Cone(s) => Self::Cone(ConeSurface {
                 cone: s.cone.transformed(t, tol)?,
                 height: (s.height.0 * scale, s.height.1 * scale),
@@ -2213,8 +2778,16 @@ mod tests {
             / (2.0 * h);
         assert_relative_eq!((du - fdu).magnitude(), 0.0, epsilon = 1e-5);
         assert_relative_eq!((dv - fdv).magnitude(), 0.0, epsilon = 1e-5);
-        // The second derivative refuses by name.
-        assert!(offset.d2_at(1.0, 2.0, T).is_err());
+        // The second derivatives are the larger cylinder's.
+        let larger =
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, 3.5, T).unwrap(), (0.0, 5.0)).unwrap();
+        for (u, v) in [(0.0, 0.0), (1.0, 2.0), (3.5, 4.5)] {
+            let (a, b, c) = offset.d2_at(u, v, T).unwrap();
+            let (x, y, z) = larger.d2_at(u, v, T).unwrap();
+            for (got, want) in [(a, x), (b, y), (c, z)] {
+                assert_relative_eq!((got - want).magnitude(), 0.0, epsilon = 1e-12);
+            }
+        }
     }
 
     fn tilted() -> Frame {
@@ -2782,6 +3355,134 @@ mod tests {
             assert_eq!(surface.is_periodic_u(), pu, "{kind:?} periodic u");
             assert_eq!(surface.is_periodic_v(), pv, "{kind:?} periodic v");
         }
+    }
+
+    /// A rational patch of unequal weights a million out has the partials
+    /// of its twin at the origin, and its partials' rounding bounds hold
+    /// them. Far out the sums run on the controls taken relative to the
+    /// span's first one, the surface moved by it, whose partials are the
+    /// same; a quotient rule fed the whole point beside the moved partials
+    /// would be off by that point times the weights' derivatives.
+    ///
+    /// First the points lie on a grid of 1/1024 and the weights have a few
+    /// bits, so each control moved by the span's first is exact and the
+    /// twin made of the moved controls is summed from the same numbers: its
+    /// partials are the far ones bit for bit, and its bounds, those of
+    /// controls the size of the patch, are the far ones too. Then the
+    /// weights and the shift have any digits, and the twin is the far
+    /// patch's controls each moved back by the shift in one rounding. Moved
+    /// by the shift or by the first control, each is the surface moved, its
+    /// controls rounded once on the way, which both bounds count: the two
+    /// differ by no more than both bounds and a
+    /// [`PARTIAL`](crate::rounding::PARTIAL) of each. Both patches' partials
+    /// are throughout those of [`bspline::rational_surface_derivatives`],
+    /// bit for bit.
+    #[test]
+    fn a_rational_patch_a_million_out_has_its_twin_s_partials_within_their_bounds() {
+        use crate::rounding::PARTIAL;
+        let (nu, nv) = (5, 4);
+        let (ku, kv) = (
+            KnotVector::clamped_uniform(3, nu).unwrap(),
+            KnotVector::clamped_uniform(2, nv).unwrap(),
+        );
+        let patch = |controls: Vec<Weighted<Point>>| {
+            let grid = ControlGrid::new(controls, nu, nv).unwrap();
+            BSplineSurface::rational(ku.clone(), kv.clone(), grid).unwrap()
+        };
+        let at = [
+            (0.37, 0.21),
+            (0.5, 0.5),
+            (0.93, 0.77),
+            (0.0, 1.0),
+            (1.0, 0.0),
+        ];
+        let orders = (1..=3usize).flat_map(|n| (0..=n).map(move |k| (k, n - k)));
+        let size = |p: Point| (p - Point::ORIGIN).magnitude();
+        let check =
+            |far: &BSplineSurface, twin: &dyn Fn(f64, f64) -> BSplineSurface, exact: bool| {
+                for (u, v) in at {
+                    let near = twin(u, v);
+                    let (a, ea) = spline_partials(far, u, v, T).unwrap();
+                    let (b, eb) = spline_partials(&near, u, v, T).unwrap();
+                    for (surface, got) in [(far, a), (&near, b)] {
+                        let want = bspline::rational_surface_derivatives(
+                            &surface.u_knots,
+                            &surface.v_knots,
+                            &surface.grid,
+                            u,
+                            v,
+                            3,
+                            T,
+                        )
+                        .unwrap();
+                        for (k, l) in orders.clone().chain([(0, 0)]) {
+                            assert_eq!(got[k][l], want[k][l], "d{k}{l} at ({u}, {v})");
+                        }
+                    }
+                    for (k, l) in orders.clone() {
+                        let (x, y) = (a[k][l] - Point::ORIGIN, b[k][l] - Point::ORIGIN);
+                        if exact {
+                            assert_eq!(x, y, "d{k}{l} at ({u}, {v})");
+                            assert_eq!(ea[k][l], eb[k][l], "bound on d{k}{l} at ({u}, {v})");
+                        }
+                        let bound = ea[k][l] + eb[k][l] + PARTIAL * (size(a[k][l]) + size(b[k][l]));
+                        assert!(
+                            (x - y).magnitude() <= bound,
+                            "d{k}{l} at ({u}, {v}): {x:?} far, {y:?} near, bound {bound:e}"
+                        );
+                    }
+                }
+            };
+
+        // On a grid of 1/1024, weights of a few bits, 2^20 out each way.
+        let shape = |i: usize, j: usize| {
+            #[allow(clippy::cast_precision_loss)]
+            let (x, y) = (i as f64, j as f64);
+            Vector::new(0.25 * x, 0.375 * y, (x - 2.0) * (y - 1.5) / 1024.0 * 37.0)
+        };
+        let weights = [1.0, 0.75, 1.5, 0.5, 1.25];
+        let weight = |i: usize, j: usize| weights[i] * if j % 2 == 1 { 2.0 } else { 1.0 };
+        let shift = Point::new(1_048_576.0, 1_048_576.0, -1_048_576.0);
+        let controls = |by: Point, less: Vector| {
+            (0..nu)
+                .flat_map(|i| (0..nv).map(move |j| (i, j)))
+                .map(|(i, j)| Weighted::new(by + (shape(i, j) - less), weight(i, j), T).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let far = patch(controls(shift, Vector::ZERO));
+        let twin = |u: f64, v: f64| {
+            let i = ku.span(u, T).unwrap() - 3;
+            let j = kv.span(v, T).unwrap() - 2;
+            patch(controls(Point::ORIGIN, shape(i, j)))
+        };
+        check(&far, &twin, true);
+
+        // Weights and shift of any digits.
+        let weights = [0.73, 0.3, 1.7, 0.9, 1.1];
+        let shift = Vector::new(1.14e6, -0.72e6, 0.58e6);
+        let mut stored = Vec::with_capacity(nu * nv);
+        for (i, w) in weights.iter().enumerate() {
+            for j in 0..nv {
+                #[allow(clippy::cast_precision_loss)]
+                let (x, y) = (i as f64, j as f64);
+                let p = Point::new(0.31 * x, 0.37 * y, 0.11 * (x - 2.0) * (y - 1.3));
+                let w = if j % 2 == 1 { w * 1.3 } else { *w };
+                stored.push(Weighted::new(p + shift, w, T).unwrap());
+            }
+        }
+        let moved = stored
+            .iter()
+            .map(|c| Weighted {
+                scaled: Point::new(
+                    (-c.weight).mul_add(shift.x, c.scaled.x),
+                    (-c.weight).mul_add(shift.y, c.scaled.y),
+                    (-c.weight).mul_add(shift.z, c.scaled.z),
+                ),
+                weight: c.weight,
+            })
+            .collect();
+        let moved = patch(moved);
+        check(&patch(stored), &|_, _| moved.clone(), false);
     }
 
     #[test]
