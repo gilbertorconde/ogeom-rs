@@ -30,4 +30,5 @@ mod sized_cut_drum;
 mod spline_extrusion;
 mod stated_vertex;
 mod stub_edges;
+mod thin_layers;
 mod volume_difference;

@@ -274,7 +274,11 @@ pub(crate) fn merge_junctions(junctions: Vec<Junction>) -> Vec<Junction> {
                 break;
             }
             let gap = junctions[i].at.distance(junctions[j].at)
-                - (junctions[i].reach + junctions[j].reach);
+                - if stated() {
+                    junctions[i].reach.max(junctions[j].reach)
+                } else {
+                    junctions[i].reach + junctions[j].reach
+                };
             if gap <= 0.0 {
                 pairs.push((gap, i.min(j), i.max(j)));
             }
@@ -450,7 +454,7 @@ pub(crate) fn pave_junctions(
         // on either side of the edge.
         let tolerant = e.tolerance > tol.confusion() * 1e2;
         let floor = if tolerant {
-            e.tolerance * 2.0
+            e.tolerance * if stated() { 1.0 } else { 2.0 }
         } else {
             e.tolerance
         }
@@ -1739,6 +1743,14 @@ thread_local! {
     /// its area. Off but for the attempt after kept pieces fail to close.
     /// Read once per boolean on the calling thread.
     pub(crate) static PROBE_AT_CENTRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether two features are one only within the looser of what each
+    /// states (see [`stated`]). On for the first attempt [`settled`] makes,
+    /// off elsewhere. Read on the calling thread.
+    static STATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether an attempt [`settled`] made at the confusion as given kept a
+    /// piece: one that reads clear of the other solid by more than either
+    /// states. Read by the retries at a wider confusion.
+    static KEPT_AS_GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The farthest apart a contact and a boundary edge it was read along
     /// stand, where that is past what either edge states: the paving takes
     /// the two for one edge and splits neither face along them, so only the
@@ -1780,6 +1792,17 @@ thread_local! {
     /// default ones too. Off but for the attempt [`settled`] makes last.
     /// Read once per assembly on the calling thread.
     pub(crate) static AS_STATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this attempt takes two features for one only within the looser
+/// of what each states: a vertex within its radius or its edge's
+/// tolerance, an edge within its standoff, two balls only where one holds
+/// the other's centre. Elsewhere, as for every attempt but the first
+/// [`settled`] makes, within the sum of what the two state: twice an
+/// edge's standoff, a vertex's radius and its edge's tolerance together,
+/// balls that overlap at all.
+pub(crate) fn stated() -> bool {
+    STATED.get()
 }
 
 /// An operation run once, and where it refuses, again in three steps. Where
@@ -1858,17 +1881,19 @@ thread_local! {
 pub(crate) fn settled(
     model: &mut Model,
     tol: Tolerances,
+    operands: [&Shape; 2],
     attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
 ) -> OgeomResult<Built> {
     // An attempt that met the cancel may have fallen back on a route that
     // asks no checkpoint after it, and still built.
-    ogeom_core::progress::finished(settled_through(model, tol, attempt))
+    ogeom_core::progress::finished(settled_through(model, tol, operands, attempt))
 }
 
 /// [`settled`], before the watch is asked whether it was cancelled.
 fn settled_through(
     model: &mut Model,
     tol: Tolerances,
+    operands: [&Shape; 2],
     mut attempt: impl FnMut(&mut Model, Tolerances) -> OgeomResult<Built>,
 ) -> OgeomResult<Built> {
     // The attempts ask many of the same sections; a boolean nested in one
@@ -1890,6 +1915,65 @@ fn settled_through(
         }
         outermost
     }));
+    // A result holding a solid that encloses nothing is a layer welded or
+    // built flat, not an answer: none is taken. A face of an operand that
+    // came through whole stands clear of the other solid by more than
+    // either states, so a solid holding one is not measured: it encloses
+    // nothing only where a layer thinner than two confusion distances lies
+    // behind that face.
+    let whole: ogeom_core::FastSet<_> = operands
+        .iter()
+        .map(|operand| explore_unique(model, operand, ShapeType::Face))
+        .collect::<OgeomResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .map(|face| face.node())
+        .collect();
+    let mut attempt = |model: &mut Model, tol: Tolerances| {
+        let built = attempt(model, tol)?;
+        if encloses_nothing(model, &built.shape, &whole, tol)? {
+            ogeom_bail!(
+                NotDone,
+                "the result holds a solid whose boundary encloses no volume: a layer \
+                 thinner than two confusion distances, or one welded flat over part \
+                 of its extent"
+            );
+        }
+        Ok(built)
+    };
+    // Whether the attempts at the confusion as given keep a piece, kept
+    // apart from those of a boolean this one runs within.
+    struct Kept(bool, bool);
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            KEPT_AS_GIVEN.set(self.1);
+            // What the enclosing run kept before this one began stays kept,
+            // and so does what this one kept.
+            let inner = crate::take_kept();
+            crate::mark_kept(self.0 || inner);
+        }
+    }
+    let _kept = Kept(crate::take_kept(), KEPT_AS_GIVEN.replace(false));
+    // First with every feature one only within what it states, then, where
+    // that refuses, the attempts below as they ran before it.
+    {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                STATED.set(self.0);
+            }
+        }
+        let _restore = Restore(STATED.replace(true));
+        RIM_CROSSED.set(false);
+        ALONG_APART.set(0.0);
+        match attempt(model, tol) {
+            Ok(built) => return Ok(built),
+            Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+    }
     RIM_CROSSED.set(false);
     ALONG_APART.set(0.0);
     let refusal = match attempt(model, tol) {
@@ -1899,6 +1983,7 @@ fn settled_through(
         }
         Err(e) => e,
     };
+    KEPT_AS_GIVEN.set(crate::take_kept());
     let apart = ALONG_APART.get();
     if let Some(built) = resettled(model, tol, &refusal, &mut attempt)? {
         return Ok(built);
@@ -1941,6 +2026,60 @@ fn settled_through(
         }
     }
     Err(refusal)
+}
+
+/// Whether a solid of `shape`, its boundary closed, encloses no volume:
+/// its faces' meshes, each as oriented, sum to within a confusion-thick
+/// layer of their area from nothing, as [`ogeom_algo::check`] reads it.
+/// A solid holding a face of `whole` is not asked. A face that does not
+/// mesh says nothing.
+fn encloses_nothing(
+    model: &Model,
+    shape: &Shape,
+    whole: &ogeom_core::FastSet<ogeom_topo::TShapeId>,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    for solid in explore_unique(model, shape, ShapeType::Solid)? {
+        if explore_unique(model, &solid, ShapeType::Face)?
+            .iter()
+            .any(|face| whole.contains(&face.node()))
+        {
+            continue;
+        }
+        let faces =
+            ogeom_topo::explore(model, &solid, ogeom_topo::Filter::OfType(ShapeType::Face))?;
+        let mut apex: Option<Point> = None;
+        let (mut volume, mut area) = (0.0, 0.0);
+        for face in &faces {
+            let mesh = match ogeom_mesh::triangulate_face(
+                model,
+                face,
+                ogeom_mesh::Deflection::default(),
+                tol,
+            ) {
+                Ok(mesh) => mesh,
+                Err(
+                    e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_)),
+                ) => {
+                    return Err(e);
+                }
+                Err(_) => return Ok(false),
+            };
+            let Some(&first) = mesh.positions.first() else {
+                continue;
+            };
+            let apex = *apex.get_or_insert(first);
+            for triangle in &mesh.triangles {
+                let [a, b, c] = triangle.map(|i| mesh.positions[i as usize]);
+                volume += (a - apex).dot((b - apex).cross(c - apex)) / 6.0;
+                area += (b - a).cross(c - a).magnitude() / 2.0;
+            }
+        }
+        if area > 0.0 && f64::abs(volume) <= tol.confusion() * area {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The retries [`settled`] runs after the first attempt refused with
@@ -2071,7 +2210,15 @@ pub(crate) fn retried(
             continue;
         };
         match attempt(model, wider) {
-            Ok(built) if welded_within(model, &built.shape, limit)? => return Ok(Some(built)),
+            // Nothing left, where the confusion as given kept a piece clear
+            // of the other solid, is no weld of a sliver: the wider
+            // confusion took that piece's whole layer for one surface.
+            Ok(built)
+                if (!KEPT_AS_GIVEN.get() || !crate::holds_nothing(model, &built.shape)?)
+                    && welded_within(model, &built.shape, limit)? =>
+            {
+                return Ok(Some(built));
+            }
             Err(ogeom_core::OgeomError::Cancelled) => {
                 return Err(ogeom_core::OgeomError::Cancelled);
             }

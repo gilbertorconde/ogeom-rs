@@ -13,7 +13,7 @@ pub(crate) struct Rebuild<'m> {
     /// Vertices shared by position: a wire's connectivity is checked by node
     /// identity, so two sub-edges meeting at a point must *name* the same
     /// vertex, not merely coincide there.
-    vertices: Vec<(Point, Shape)>,
+    vertices: Vec<(Point, Shape, f64)>,
     /// `vertices` binned by position.
     vertex_bins: bins::Bins,
     /// The entries a bin query found, kept between queries.
@@ -22,10 +22,14 @@ pub(crate) struct Rebuild<'m> {
     /// of one goes through [`Rebuild::vertex`] or [`Rebuild::widen`], so an
     /// end is compared only with the vertices this far and a weld from it.
     widest: f64,
+    /// The widest tolerance any description in `vertices` states.
+    widest_stated: f64,
     /// How far two honest descriptions of one junction may sit apart past
     /// the floor of a hundred confusions: by [`Weld`], three times the
-    /// loosest contact edge's or fitted section's own tolerance, or nothing.
-    weld: f64,
+    /// loosest contact edge's or fitted section's own tolerance, or
+    /// nothing. `None` where [`Weld::Stated`] welds two descriptions only
+    /// within what they state.
+    weld: Option<f64>,
     /// The paving's junctions, each minted as a vertex the first time a
     /// strand end lands inside it.
     junctions: Vec<(Junction, Option<Shape>)>,
@@ -49,18 +53,23 @@ pub(crate) struct Rebuild<'m> {
 }
 
 impl Rebuild<'_> {
-    fn vertex(&mut self, p: Point, tol: Tolerances) -> Shape {
+    fn vertex(&mut self, p: Point, stated: f64, tol: Tolerances) -> Shape {
+        let stated = stated.max(tol.confusion());
         // A junction several paves described is one vertex owning the span
         // they disagree by, and every strand end inside it names that
         // vertex, whichever pave its own trim stopped at.
         // The rim is as generous as the positional weld below: two strand
         // ends a weld apart must not fall on opposite sides of it.
-        let slack = self.weld.max(tol.confusion() * 1e2);
         ogeom_core::diag!(Channel::Wire, "VERTEX ask {p:?}");
         let reach = self.junction_reach;
+        let slack = self.weld.map(|weld| weld.max(tol.confusion() * 1e2));
         let inside = |slot: &usize| {
             let j = &self.junctions[*slot].0;
-            j.at.distance(p) <= j.reach + slack
+            j.at.distance(p)
+                <= match slack {
+                    Some(slack) => j.reach + slack,
+                    None => j.reach.max(stated),
+                }
         };
         // Of the junctions holding the point, one it stands inside without
         // the slack, then the one whose centre is nearest, whatever order
@@ -77,7 +86,11 @@ impl Rebuild<'_> {
                 .unwrap_or(core::cmp::Ordering::Equal)
         };
         let mut near = core::mem::take(&mut self.near);
-        let first = if self.junction_bins.near_into(p, reach + slack, &mut near) {
+        let around = match slack {
+            Some(slack) => reach + slack,
+            None => reach.max(stated),
+        };
+        let first = if self.junction_bins.near_into(p, around, &mut near) {
             near.iter().copied().filter(inside).min_by(nearest)
         } else {
             (0..self.junctions.len()).filter(inside).min_by(nearest)
@@ -89,7 +102,7 @@ impl Rebuild<'_> {
                 None => {
                     let shape = make_vertex(self.model, junction.at).shape;
                     self.junctions[slot].1 = Some(shape.clone());
-                    self.remember(junction.at, &shape);
+                    self.remember(junction.at, &shape, junction.reach);
                     shape
                 }
             };
@@ -130,24 +143,28 @@ impl Rebuild<'_> {
         // the band's end has two vertices where it needs one. So every end
         // taken in is remembered where it arrived, and the next end is
         // measured from the description nearest it.
-        let floor = self.weld.max(tol.confusion() * 1e2);
-        if !self
-            .vertex_bins
-            .near_into(p, floor + self.widest, &mut near)
-        {
+        let around = match slack {
+            Some(floor) => floor + self.widest,
+            None => stated.max(self.widest).max(self.widest_stated),
+        };
+        if !self.vertex_bins.near_into(p, around, &mut near) {
             near.extend(0..self.vertices.len());
         }
         let found = near
             .iter()
             .filter_map(|&index| {
-                let (q, shape) = &self.vertices[index];
-                let own = self
+                let (q, shape, said) = &self.vertices[index];
+                let (at, own) = self
                     .model
                     .node(shape)
                     .and_then(|n| n.data().as_vertex())
-                    .map_or(0.0, |d| d.tolerance.get());
+                    .map_or((*q, 0.0), |d| (d.point, d.tolerance.get()));
                 let gap = q.distance(p);
-                (gap <= floor.max(own + floor)).then_some((gap, index))
+                let one = match slack {
+                    Some(floor) => gap <= floor.max(own + floor),
+                    None => gap <= stated.max(*said) || at.distance(p) <= stated.max(own),
+                };
+                one.then_some((gap, index))
             })
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal))
             .map(|(gap, index)| (gap, self.vertices[index].1.clone()));
@@ -176,19 +193,21 @@ impl Rebuild<'_> {
             }
             self.note_tolerance(&shape);
             if gap > tol.confusion() {
-                self.remember(p, &shape);
+                self.remember(p, &shape, stated);
             }
             return shape;
         }
         let shape = make_vertex(self.model, p).shape;
-        self.remember(p, &shape);
+        self.remember(p, &shape, stated);
         shape
     }
 
-    /// Take in `shape` as described at `p`.
-    fn remember(&mut self, p: Point, shape: &Shape) {
+    /// Take in `shape` as described at `p`, the description stating
+    /// `stated`.
+    fn remember(&mut self, p: Point, shape: &Shape, stated: f64) {
         self.vertex_bins.insert(p, self.vertices.len());
-        self.vertices.push((p, shape.clone()));
+        self.vertices.push((p, shape.clone(), stated));
+        self.widest_stated = self.widest_stated.max(stated);
         self.note_tolerance(shape);
     }
 
@@ -272,11 +291,12 @@ pub(crate) fn build_piece(
     let mut cache: StrandEdges = ogeom_core::FastMap::default();
     let mut wires = Vec::new();
     for ring in &piece.rings {
+        let corners = ring_corners(fused, face, ring, tol);
         let mut edges = Vec::with_capacity(ring.len());
         // The edges shared with faces set aside this ring has taken, each
         // the way it runs.
         let mut taken: Vec<(EdgeKey, bool)> = Vec::new();
-        for traversal in ring {
+        for (at, traversal) in ring.iter().enumerate() {
             // An edge shared with a face set aside is itself, whole: nothing
             // reaches it to split it, and it carries its pcurve on the
             // face's own surface already. Its strands (a closed edge's two
@@ -333,7 +353,11 @@ pub(crate) fn build_piece(
                     piece.from_a,
                     face,
                     surface_id,
-                    (&traversal.tag, traversal.nodes),
+                    (
+                        &traversal.tag,
+                        traversal.nodes,
+                        corners_along(&corners, at, traversal.reversed),
+                    ),
                     tol,
                 )?;
                 cache
@@ -502,15 +526,74 @@ pub(crate) fn build_piece(
     ))
 }
 
+/// What a strand states at its two ends, in its own curve's order: a
+/// boundary edge its tolerance, and at the edge's own end the radius its
+/// vertex states as well; a section, a contact and a pole what each
+/// states. Each at least the confusion distance.
+fn strand_states(fused: &GeneralFused, face: &GFace, tag: &Tag, tol: Tolerances) -> [f64; 2] {
+    let at_least = |t: f64| t.max(tol.confusion());
+    match tag {
+        Tag::Boundary { edge, range } => {
+            let e = &face.edges[*edge];
+            let at_end = |t: f64, k: usize| {
+                let end = if k == 0 { e.crange.0 } else { e.crange.1 };
+                if (t - end).abs() <= tol.parametric() {
+                    e.tolerance.max(e.vertex_radii[k])
+                } else {
+                    e.tolerance
+                }
+            };
+            let end_of = |t: f64| at_end(t, 0).max(at_end(t, 1));
+            [at_least(end_of(range.0)), at_least(end_of(range.1))]
+        }
+        Tag::Section { section, .. } => {
+            [at_least(honest(fused.sections[*section].tolerance, tol)); 2]
+        }
+        Tag::Contact { contact, .. } => {
+            [at_least(honest(fused.contacts[*contact].tolerance, tol)); 2]
+        }
+        Tag::Pole { pole, .. } => [at_least(face.poles[*pole].radius); 2],
+    }
+}
+
+/// What each corner of `ring` states, where traversal `k - 1` ends and
+/// traversal `k` starts: the looser of what the two strands state there.
+/// Two descriptions of one corner are one vertex only within that.
+fn ring_corners(
+    fused: &GeneralFused,
+    face: &GFace,
+    ring: &[Traversal<Tag>],
+    tol: Tolerances,
+) -> Vec<f64> {
+    let walked: Vec<[f64; 2]> = ring
+        .iter()
+        .map(|t| {
+            let [from, to] = strand_states(fused, face, &t.tag, tol);
+            if t.reversed { [to, from] } else { [from, to] }
+        })
+        .collect();
+    (0..ring.len())
+        .map(|k| walked[(k + ring.len() - 1) % ring.len()][1].max(walked[k][0]))
+        .collect()
+}
+
+/// What traversal `at` of a ring states at its ends, in its curve's
+/// order, from the ring's `corners`.
+fn corners_along(corners: &[f64], at: usize, reversed: bool) -> [f64; 2] {
+    let (start, end) = (corners[at], corners[(at + 1) % corners.len()]);
+    if reversed { [end, start] } else { [start, end] }
+}
+
 /// Build the exact sub-edge a tag names, pcurves attached, with the nodes
-/// the face's arrangement closed its ring on at the strand's two ends.
+/// the face's arrangement closed its ring on at the strand's two ends and
+/// what those ends state.
 pub(crate) fn build_sub_edge(
     rebuild: &mut Rebuild,
     fused: &GeneralFused,
     from_a: bool,
     face: &GFace,
     surface_id: ogeom_topo::SurfaceId,
-    (tag, nodes): (&Tag, Option<[Point2; 2]>),
+    (tag, nodes, stated): (&Tag, Option<[Point2; 2]>, [f64; 2]),
     tol: Tolerances,
 ) -> OgeomResult<Shape> {
     match tag {
@@ -519,7 +602,7 @@ pub(crate) fn build_sub_edge(
             // curve bounded by it twice, and the chart line that says where
             // it runs in this face's parameters.
             let p = &face.poles[*pole];
-            let at = rebuild.vertex(p.point, tol);
+            let at = rebuild.vertex(p.point, stated[0].max(stated[1]), tol);
             let model = &mut *rebuild.model;
             let mut data = ogeom_topo::EdgeData::new_in(tol);
             data.degenerate = true;
@@ -581,8 +664,8 @@ pub(crate) fn build_sub_edge(
             }
             let from = e.curve.point_at(range.0, tol)?;
             let to = e.curve.point_at(range.1, tol)?;
-            let v0 = rebuild.vertex(from, tol);
-            let v1 = rebuild.vertex(to, tol);
+            let v0 = rebuild.vertex(from, stated[0], tol);
+            let v1 = rebuild.vertex(to, stated[1], tol);
             let model = &mut *rebuild.model;
             let built = make_edge_between(model, (*e.curve).clone(), *range, &v0, &v1, tol)?.shape;
             // A piece of a tolerant edge is the same curve with the same
@@ -671,8 +754,8 @@ pub(crate) fn build_sub_edge(
             let c = &fused.contacts[*contact];
             let from = c.curve.point_at(range.0, tol)?;
             let to = c.curve.point_at(range.1, tol)?;
-            let v0 = rebuild.vertex(from, tol);
-            let v1 = rebuild.vertex(to, tol);
+            let v0 = rebuild.vertex(from, stated[0], tol);
+            let v1 = rebuild.vertex(to, stated[1], tol);
             let model = &mut *rebuild.model;
             let built = make_edge_between(model, c.curve.clone(), *range, &v0, &v1, tol)?.shape;
             // A tolerant contact's pieces and ends own its stated slop, as a
@@ -735,8 +818,8 @@ pub(crate) fn build_sub_edge(
             let (f0, f1) = folded_range(*range, domain, s.closed);
             let from = s.curve.point_at(at_param(f0, domain, s.closed), tol)?;
             let to = s.curve.point_at(at_param(f1, domain, s.closed), tol)?;
-            let v0 = rebuild.vertex(from, tol);
-            let v1 = rebuild.vertex(to, tol);
+            let v0 = rebuild.vertex(from, stated[0], tol);
+            let v1 = rebuild.vertex(to, stated[1], tol);
             let model = &mut *rebuild.model;
             let built = make_edge_between(model, s.curve.clone(), (f0, f1), &v0, &v1, tol)?.shape;
             // A piece welded into a junction some way off its own end (a
@@ -1051,6 +1134,10 @@ pub(crate) fn pcurve_onto_ends(
 /// vertex, past each junction's reach and each vertex's own tolerance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Weld {
+    /// Two descriptions of a corner within the looser of what each states:
+    /// the strands meeting there, the junction it lies in, the vertex it
+    /// joins.
+    Stated,
     /// Within three times the loosest contact edge's or fitted section's
     /// own tolerance, wherever the end stands.
     Loosest,
@@ -1105,6 +1192,19 @@ pub(crate) fn assemble_result(
             }
         }
     };
+    // Where every feature is one only within what it states, the corners
+    // are too, and a rebuild that cannot close at that refuses: the
+    // attempts after it weld as before.
+    if crate::pieces::stated() {
+        return match assemble(model, Weld::Stated)? {
+            Some(built) => Ok(built),
+            None => ogeom_bail!(
+                NotDone,
+                "welding the kept pieces within what their corners state leaves a face \
+                 whose wires share an edge"
+            ),
+        };
+    }
     if let Some(built) = assemble(model, Weld::Loosest)? {
         return Ok(built);
     }
@@ -1578,8 +1678,9 @@ pub(crate) fn rebuilt_pieces(
     // whichever is asked: the narrower welds no further.
     let floor = weld.max(tol.confusion() * 1e2);
     let weld = match welding {
-        Weld::Loosest => weld,
-        Weld::Floor => 0.0,
+        Weld::Stated => None,
+        Weld::Loosest => Some(weld),
+        Weld::Floor => Some(0.0),
     };
     let junction_reach = fused
         .junctions
@@ -1609,6 +1710,7 @@ pub(crate) fn rebuilt_pieces(
         vertex_bins: bins::Bins::new(floor + loosest),
         near: Vec::new(),
         widest: 0.0,
+        widest_stated: 0.0,
         weld,
         junctions: fused.junctions.iter().map(|j| (*j, None)).collect(),
         junction_bins,
@@ -1624,7 +1726,12 @@ pub(crate) fn rebuilt_pieces(
         .iter()
         .chain(&fused.b.shared_vertices)
     {
-        rebuild.remember(*at, vertex);
+        let own = rebuild
+            .model
+            .node(vertex)
+            .and_then(|n| n.data().as_vertex())
+            .map_or(0.0, |d| d.tolerance.get());
+        rebuild.remember(*at, vertex, own);
         rebuild.kept.insert(vertex.node(), *at);
     }
     // A face the operation never touched (nothing crosses it, no edge of it
@@ -1779,7 +1886,13 @@ pub(crate) fn rebuilt_pieces(
     Ok(Rebuilt {
         faces,
         settled,
-        weld: floor,
+        // Welding corners only within what they state, the rebuild joins
+        // no two faces' ends further apart than their vertices record.
+        weld: if weld.is_none() {
+            tol.confusion()
+        } else {
+            floor
+        },
         holes,
         kept: kept.to_vec(),
     })

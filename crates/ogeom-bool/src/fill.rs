@@ -238,6 +238,9 @@ pub(crate) fn fill(
         CurveCurveOptions, IntersectOptions, SurfaceIntersection, intersect_curves,
         intersect_surfaces_within,
     };
+    // Read here, on the caller's thread: the sections are paved on worker
+    // threads, which do not share it.
+    let within_stated = crate::pieces::stated();
     let mut sections: Vec<SectionRec> = Vec::new();
     let mut contacts: Vec<ContactRec> = Vec::new();
     let mut tangents: Vec<TangentRec> = Vec::new();
@@ -2107,7 +2110,7 @@ pub(crate) fn fill(
                                 .fold(None, |most: Option<f64>, t| {
                                     Some(most.map_or(t, |m| m.max(t)))
                                 });
-                            let doubt = doubt_at(beside, crossing.point, tol)?
+                            let doubt = doubt_at(beside, crossing.point, within_stated, tol)?
                                 .max(both)
                                 .max(tol.confusion() * 1e3)
                                 + loose.unwrap_or(0.0);
