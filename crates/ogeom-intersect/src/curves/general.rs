@@ -638,10 +638,19 @@ fn contact_between_3d(
     if (to.on_a - from.on_a).abs() <= tol.parametric() {
         return true;
     }
-    // The second curve's parameters taken the short way round its period,
-    // so a contact astride its seam is seeded along the contact.
+    // A crossing the polish found sits at its root, and two copies of one
+    // root stand at one point. One settled with first derivatives stops
+    // anywhere within the gap, so where either curve has no second
+    // derivative the second curve's parameters are taken the short way
+    // round its period, and a contact astride its seam is seeded along the
+    // contact. Polished crossings astride the seam are left apart: a run
+    // of them can be a stretch the curves share that the overlap pass did
+    // not catch, and its end at the seam a vertex the caller needs.
+    let settled = [(from.on_a, from.on_b), (to.on_a, to.on_b)]
+        .iter()
+        .any(|&(t, s)| lacks_second(a, t, tol) || lacks_second(b, s, tol));
     let mut run_b = to.on_b - from.on_b;
-    if b.is_periodic() {
+    if settled && b.is_periodic() {
         let (lo, hi) = b.domain();
         let period = hi - lo;
         if run_b.abs() > 0.5 * period {

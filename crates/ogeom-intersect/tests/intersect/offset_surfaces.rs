@@ -282,10 +282,17 @@ fn an_offset_of_an_offset_circle_large_or_far_out_is_crossed_or_missed_as_its_cl
             }
         }
     }
-    // A line inside the circle of radius 7000 by less than the gap stays
-    // within the gap of it between its two crossings, which are one
-    // contact in either order, astride the circle's seam too.
-    let circle: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 7000.0, T).unwrap()).into();
+    // A line inside the offset of an offset circle of radius 7000 by less
+    // than the gap stays within the gap of it between its two crossings,
+    // which are one contact in either order, astride the circle's seam
+    // too.
+    let base: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 5000.0, T).unwrap()).into();
+    let once = Curve::Offset(Box::new(
+        OffsetCurve::new(base, 1000.0, Direction::Z).unwrap(),
+    ));
+    let circle = Curve::Offset(Box::new(
+        OffsetCurve::new(once, 1000.0, Direction::Z).unwrap(),
+    ));
     let x: f64 = 7000.0 - 5e-8;
     let line: Curve = LineCurve::over(
         Axis::new(Point::new(x, -100.0, 0.0), Direction::Y),
