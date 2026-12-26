@@ -337,8 +337,21 @@ impl Curve2d for Offset2d {
         if n == 2 {
             // n = w/m with w the tangent turned left, differentiated twice
             // through m n' = w' - m' n, all from one evaluation of the
-            // basis's first three derivatives.
-            let d = self.basis.derivatives_at(u, 3, tol)?;
+            // basis's first three derivatives, and for a spline their
+            // rounding from the same reading.
+            let (d, loses) = if let PlanarCurve::BSpline(b) = &self.basis {
+                let at = clamp_to_domain(u, self.basis.domain(), false, tol)?;
+                let size = |p: Point2| (p - Point2::ORIGIN).magnitude();
+                let (points, loses) = crate::rounding::spline_curve_jet(
+                    &b.knots, &b.control, b.rational, at, size, tol,
+                )?;
+                (points.map(Point2::to_vector), loses)
+            } else {
+                let d = self.basis.derivatives_at(u, 3, tol)?;
+                let zero = Vector2::new(0.0, 0.0);
+                let d = [0, 1, 2, 3].map(|k| d.get(k).copied().unwrap_or(zero));
+                (d, derivative_rounding(&self.basis, u, tol)?)
+            };
             let rot = |v: Vector2| Vector2::new(-v.y, v.x);
             let (w, w1, w2) = (rot(d[1]), rot(d[2]), rot(d[3]));
             let m = w.magnitude();
@@ -355,7 +368,6 @@ impl Curve2d for Offset2d {
             let unit2 = (w2 - unit * m2 - unit1 * (2.0 * m1)) / m;
             let reach = self.distance;
             let sizes = [d[1], d[2], d[3]].map(Vector2::magnitude);
-            let loses = derivative_rounding(&self.basis, u, tol)?;
             crate::rounding::within_budget(
                 sizes,
                 [0, 1, 2].map(|k| crate::rounding::PARTIAL.mul_add(sizes[k], loses[k + 1])),
@@ -1276,7 +1288,7 @@ pub(crate) fn derivative_rounding(
     u: f64,
     tol: Tolerances,
 ) -> OgeomResult<[f64; 4]> {
-    use crate::rounding::{PARTIAL, Quotient, basis_bounds, spline_rounding};
+    use crate::rounding::{PARTIAL, spline_curve_jet};
     let placed = |p: Point2, origin: Point2| {
         PARTIAL * ((p - Point2::ORIGIN).magnitude() + 2.0 * (origin - Point2::ORIGIN).magnitude())
     };
@@ -1317,37 +1329,8 @@ pub(crate) fn derivative_rounding(
         }
         PlanarCurve::BSpline(b) => {
             let t = clamp_to_domain(u, curve.domain(), false, tol)?;
-            let along = basis_bounds(&b.knots, t, tol)?;
-            let span = b.knots.span(t, tol)?;
-            let p = b.knots.degree();
-            let window = b.control[span - p..=span]
-                .iter()
-                .map(|w| ((w.scaled - Point2::ORIGIN).magnitude(), w.weight));
-            let quotient = if b.rational {
-                let h = ogeom_math::bspline::derivatives(&b.knots, &b.control, t, 3, tol)?;
-                let q = ogeom_math::bspline::project_derivatives(&h, tol)?;
-                let column = |f: &dyn Fn(usize) -> f64| {
-                    let mut c = [[0.0; 4]; 4];
-                    for (k, row) in c.iter_mut().enumerate() {
-                        row[0] = f(k);
-                    }
-                    c
-                };
-                Some(Quotient {
-                    scaled: column(&|k| (h[k].scaled - Point2::ORIGIN).magnitude()),
-                    weight: column(&|k| h[k].weight),
-                    point: column(&|k| (q[k] - Point2::ORIGIN).magnitude()),
-                })
-            } else {
-                None
-            };
-            let out = spline_rounding(
-                along,
-                ([1.0, 0.0, 0.0, 0.0], [0.0; 4]),
-                window,
-                quotient.as_ref(),
-            );
-            [out[0][0], out[1][0], out[2][0], out[3][0]]
+            let size = |p: Point2| (p - Point2::ORIGIN).magnitude();
+            spline_curve_jet(&b.knots, &b.control, b.rational, t, size, tol)?.1
         }
         PlanarCurve::Trimmed(t) => derivative_rounding(&t.basis, t.basis_parameter(u, tol)?, tol)?,
         PlanarCurve::Offset(_) => [f64::INFINITY; 4],

@@ -162,13 +162,26 @@ pub(crate) fn basis_bounds(
     tol: ogeom_core::Tolerances,
 ) -> ogeom_core::OgeomResult<([f64; 4], [f64; 4])> {
     let span = knots.span(u, tol)?;
+    Ok(span_bounds(
+        knots,
+        span,
+        &knots.basis_derivatives(span, u, 3),
+    ))
+}
+
+/// [`basis_bounds`] in a span whose basis derivatives up to the third,
+/// `rows`, the caller holds.
+fn span_bounds(
+    knots: &ogeom_math::KnotVector,
+    span: usize,
+    rows: &ogeom_math::knots::DerivativeRows,
+) -> ([f64; 4], [f64; 4]) {
     let p = knots.degree();
     let k = knots.knots();
     let length = k.get(span + 1).map_or(0.0, |next| next - k[span]);
     if !(length > 0.0 && length.is_finite()) {
-        return Ok(([f64::INFINITY; 4], [f64::INFINITY; 4]));
+        return ([f64::INFINITY; 4], [f64::INFINITY; 4]);
     }
-    let rows = knots.basis_derivatives(span, u, 3);
     #[allow(clippy::cast_precision_loss)]
     let count = (p + 1) as f64;
     let mut sizes = [0.0; 4];
@@ -188,7 +201,77 @@ pub(crate) fn basis_bounds(
             .map_or(0.0, |row| row.iter().map(|n| n.abs()).sum());
         sizes[order] = computed + errors[order];
     }
-    Ok((sizes, errors))
+    (sizes, errors)
+}
+
+/// A curve's second direction for [`spline_rounding`]: nothing along it.
+const CURVE: ([f64; 4], [f64; 4]) = ([1.0, 0.0, 0.0, 0.0], [0.0; 4]);
+
+/// `n` choose `k` for `n` up to three.
+const BINOMIAL: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0],
+    [1.0, 2.0, 1.0, 0.0],
+    [1.0, 3.0, 3.0, 1.0],
+];
+
+/// A spline curve's derivatives up to the third at the normalized `t`, the
+/// point first, as its own evaluation gives them, and the bounds on their
+/// rounding past a [`PARTIAL`] of each one's own size, as
+/// [`spline_rounding`] gives them: both from one evaluation of its basis.
+/// `size` reads a point's distance from the origin.
+///
+/// # Errors
+///
+/// As [`ogeom_math::KnotVector::span`], where the control points do not
+/// cover the span, or where the weight at the point vanishes.
+pub(crate) fn spline_curve_jet<P: ogeom_math::bspline::Blend>(
+    knots: &ogeom_math::KnotVector,
+    control: &[ogeom_math::Weighted<P>],
+    rational: bool,
+    t: f64,
+    size: impl Fn(P) -> f64,
+    tol: ogeom_core::Tolerances,
+) -> ogeom_core::OgeomResult<([P; 4], [f64; 4])> {
+    use ogeom_math::Weighted;
+    use ogeom_math::bspline::Blend as _;
+    let span = knots.span(t, tol)?;
+    let Some(window) = span
+        .checked_sub(knots.degree())
+        .and_then(|first| control.get(first..=span))
+    else {
+        ogeom_core::ogeom_bail!(Dimension, "the control points do not cover span {span}");
+    };
+    let rows = knots.basis_derivatives(span, t, 3);
+    let mut homogeneous = [Weighted::<P>::zero(); 4];
+    for (slot, row) in homogeneous.iter_mut().zip(&rows) {
+        let mut sum = Weighted::<P>::zero();
+        for (&point, &weight) in window.iter().zip(row) {
+            sum = sum.add(point.scale(weight));
+        }
+        *slot = sum;
+    }
+    let projected = ogeom_math::bspline::project_derivatives(&homogeneous, tol)?;
+    let points = [0, 1, 2, 3].map(|k| projected.get(k).copied().unwrap_or_else(P::zero));
+    let column = |f: &dyn Fn(usize) -> f64| {
+        let mut c = [[0.0; 4]; 4];
+        for (k, row) in c.iter_mut().enumerate() {
+            row[0] = f(k);
+        }
+        c
+    };
+    let quotient = rational.then(|| Quotient {
+        scaled: column(&|k| size(homogeneous[k].scaled)),
+        weight: column(&|k| homogeneous[k].weight),
+        point: column(&|k| size(points[k])),
+    });
+    let out = spline_rounding(
+        span_bounds(knots, span, &rows),
+        CURVE,
+        window.iter().map(|w| (size(w.scaled), w.weight)),
+        quotient.as_ref(),
+    );
+    Ok((points, [out[0][0], out[1][0], out[2][0], out[3][0]]))
 }
 
 /// The sizes of a rational spline's derivatives at a parameter, `[k][l]`
@@ -237,10 +320,15 @@ pub(crate) fn spline_rounding(
     let (su, eu) = along;
     let (sv, ev) = across;
     let product = |k: usize, l: usize| eu[k] * sv[l] + su[k] * ev[l] + sum * su[k] * sv[l];
+    // A curve has nothing across, and every entry past its first column is
+    // zero; a rational surface's quotient has derivatives across past its
+    // basis's degree there, so all are read.
+    let flat = sv[1..].iter().chain(&ev).all(|&x| x == 0.0);
+    let deepest = if flat { 0 } else { 3 };
     let mut out = [[0.0; 4]; 4];
     let Some(q) = rational else {
         for (k, row) in out.iter_mut().enumerate() {
-            for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
+            for (l, slot) in row.iter_mut().enumerate().take((4 - k).min(deepest + 1)) {
                 *slot = point * product(k, l);
             }
         }
@@ -251,18 +339,15 @@ pub(crate) fn spline_rounding(
         return [[f64::INFINITY; 4]; 4];
     }
     let error_w = |k: usize, l: usize| heaviest * product(k, l);
-    #[allow(clippy::cast_precision_loss)]
     for k in 0..=3usize {
-        for l in 0..=(3 - k) {
+        for l in 0..=(3 - k).min(deepest) {
             let (mut magnitude, mut error) = (q.scaled[k][l], held * product(k, l));
             for i in 0..=k {
                 for j in 0..=l {
                     if i == 0 && j == 0 {
                         continue;
                     }
-                    let c = (ogeom_math::bspline::binomial_coefficient(k, i)
-                        * ogeom_math::bspline::binomial_coefficient(l, j))
-                        as f64;
+                    let c = BINOMIAL[k][i] * BINOMIAL[l][j];
                     let (s, e) = (q.point[k - i][l - j], out[k - i][l - j]);
                     let w = q.weight[i][j].abs();
                     magnitude += c * s * w;
