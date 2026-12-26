@@ -421,14 +421,40 @@ pub(crate) fn rings_near(outlines: &[Vec<Point2>], probes: &[Point2]) -> Vec<boo
 /// width of a sliver beside it (the annulus a drum a few hundredths of a
 /// millimetre wider leaves on a cap), and a point in that sliver reads
 /// outside the polyline. On a curved face the outline's chords stand within
-/// about [`strand_sag`] of the pcurves in the chart, so only a point that
-/// near `outline` is counted again. `None` for a face with no curved edge,
+/// [`HELD_SAGS`] strand sags of the pcurves in the chart, so only a point
+/// within twice that of `outline` is counted again. `None` for a face with no curved edge,
 /// a curved face's point clear of its outline, or where every ray tried
 /// meets the boundary at an end, a tangency or the start.
 pub(crate) fn inside_exactly(
     face: &GFace,
     p: Point2,
     outline: &[&[Point2]],
+    tol: Tolerances,
+) -> Option<bool> {
+    inside_exactly_past(face, p, outline, tol.confusion() * 75.0, tol)
+}
+
+/// [`inside_exactly`] for a point within the weld distance of a curved
+/// rim, where the outline cannot answer for it: its chords stand off the
+/// rim by more than the point does. Only a point within an edge's own
+/// doubt of it, or four times the confusion distance, is left to the
+/// outline.
+pub(crate) fn inside_exactly_near_rim(
+    face: &GFace,
+    p: Point2,
+    outline: &[&[Point2]],
+    tol: Tolerances,
+) -> Option<bool> {
+    inside_exactly_past(face, p, outline, tol.confusion() * 4.0, tol)
+}
+
+/// [`inside_exactly`], a point within `floor` of an edge (or its own doubt
+/// where wider) left to the outline.
+fn inside_exactly_past(
+    face: &GFace,
+    p: Point2,
+    outline: &[&[Point2]],
+    floor: f64,
     tol: Tolerances,
 ) -> Option<bool> {
     // A boundary of straight edges is its own polyline: nothing to correct.
@@ -440,7 +466,7 @@ pub(crate) fn inside_exactly(
         return None;
     }
     let plane = matches!(face.surface, SurfaceGeometry::Plane(_));
-    if !plane && !near_outline(outline, p, 4.0 * strand_sag(&face.surface, tol)) {
+    if !plane && !near_outline(outline, p, 2.0 * HELD_SAGS * strand_sag(&face.surface, tol)) {
         return None;
     }
     // On the boundary to well within the weld distance (three quarters of
@@ -450,7 +476,7 @@ pub(crate) fn inside_exactly(
     // that far apart are sectioned.
     let at = face.surface.point_at(p.x, p.y, tol).ok()?;
     for e in &face.edges {
-        let doubt = (e.standoff * 2.0).max(tol.confusion() * 75.0);
+        let doubt = (e.standoff * 2.0).max(floor);
         if !e.bound.expanded(doubt).contains(at) {
             continue;
         }

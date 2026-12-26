@@ -1101,3 +1101,469 @@ fn a_near_miss_is_found_at_its_gap_in_every_unit() {
         );
     }
 }
+
+/// A polyline spline along `x = 0.2` with a lobe out to `x = 0.1` over
+/// `|y| < 0.15`, the lobe spanning a ten-thousandth of its parameter, and
+/// the line `x = 0.15` across it: two crossings on the lobe's sides, which
+/// even samples of the spline step over.
+#[test]
+fn a_line_crosses_a_lobe_over_a_ten_thousandth_of_a_spline() {
+    let third = 1e-4 / 3.0;
+    let knots = KnotVector::new(
+        vec![
+            0.0,
+            0.0,
+            0.51,
+            0.51 + third,
+            0.51 + 2.0 * third,
+            0.5101,
+            1.0,
+            1.0,
+        ],
+        1,
+    )
+    .unwrap();
+    let points = [
+        (0.2, 0.3),
+        (0.2, 0.15),
+        (0.1, 0.15),
+        (0.1, -0.15),
+        (0.2, -0.15),
+        (0.2, -0.3),
+    ]
+    .map(|(x, y)| Point2::new(x, y))
+    .to_vec();
+    let lobed: PlanarCurve = BSpline2d::new(knots, points, T).unwrap().into();
+    let across = line2(Point2::new(0.15, -1.0), Point2::new(0.15, 1.0));
+    for (a, b) in [(&lobed, &across), (&across, &lobed)] {
+        let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+        let mut at: Vec<f64> = found.crossings.iter().map(|c| c.point.y).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at.len(), 2, "{at:?}");
+        assert!(
+            (at[0] + 0.15).abs() < 1e-12 && (at[1] - 0.15).abs() < 1e-12,
+            "{at:?}"
+        );
+    }
+}
+
+/// The Bezier over `x` in `[-1, 1]` of the polynomial `y = Σ c[i] x^i`.
+#[allow(clippy::cast_precision_loss)]
+fn polynomial2(c: &[f64]) -> PlanarCurve {
+    let n = c.len() - 1;
+    let choose = |n: usize, k: usize| -> f64 {
+        (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
+    };
+    // y(t) with x = 2t - 1, in powers of t.
+    let mut a = vec![0.0; n + 1];
+    for (i, &ci) in c.iter().enumerate() {
+        for (j, aj) in a.iter_mut().enumerate().take(i + 1) {
+            let sign = if (i - j) % 2 == 0 { 1.0 } else { -1.0 };
+            *aj += ci * choose(i, j) * 2f64.powi(i32::try_from(j).unwrap()) * sign;
+        }
+    }
+    let points = (0..=n)
+        .map(|k| {
+            let y = (0..=k).map(|j| choose(k, j) / choose(n, j) * a[j]).sum();
+            Point2::new(-1.0 + 2.0 * k as f64 / n as f64, y)
+        })
+        .collect();
+    let mut knots = vec![0.0; n + 1];
+    knots.extend(vec![1.0; n + 1]);
+    BSpline2d::new(KnotVector::new(knots, n).unwrap(), points, T)
+        .unwrap()
+        .into()
+}
+
+/// The parabola `y = x^2` against its tangent at `x0` raised by `eps`, and
+/// against the parabola `y = tangent + eps - (x - x0)^2 / 10` bowing the
+/// other way.
+fn dip_partners(x0: f64, eps: f64) -> [(PlanarCurve, f64); 2] {
+    let line = line2(
+        Point2::new(-2.0, -4.0 * x0 - x0 * x0 + eps),
+        Point2::new(2.0, 4.0 * x0 - x0 * x0 + eps),
+    );
+    let bowed = polynomial2(&[-1.1 * x0 * x0 + eps, 2.2 * x0, -0.1]);
+    [(line, eps.sqrt()), (bowed, (eps / 1.1).sqrt())]
+}
+
+/// A parabola dipping `eps` below a line, or a curve bowing the other way,
+/// crosses it twice, at `x0 ± sqrt(eps)` (`sqrt(eps / 1.1)` for the
+/// curve): two crossings inside one sample step, whose segments do not
+/// cross, from a dip a thousandth of a step deep down to a ten-millionth.
+/// A crossing that near a tangency sits within the polish's residual over
+/// the sine of the angle between the curves, `2 sqrt(eps)`.
+#[test]
+fn a_shallow_dip_between_two_samples_crosses_twice_in_either_order() {
+    let parabola = polynomial2(&[0.0, 0.0, 1.0]);
+    for x0 in [1.0 / 128.0, 3.0 / 256.0, 0.3 + 1.0 / 300.0] {
+        for eps in [1e-5, 1e-6, 1e-7, 1e-8] {
+            for (other, half) in dip_partners(x0, eps) {
+                for (a, b) in [(&parabola, &other), (&other, &parabola)] {
+                    let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+                    let mut at: Vec<f64> = found.crossings.iter().map(|c| c.point.x).collect();
+                    at.sort_by(f64::total_cmp);
+                    let near = 1e-9 / eps.sqrt();
+                    assert!(
+                        at.len() == 2
+                            && (at[0] - (x0 - half)).abs() < near
+                            && (at[1] - (x0 + half)).abs() < near,
+                        "x0 {x0}, eps {eps}: {at:?}, want {} and {}",
+                        x0 - half,
+                        x0 + half
+                    );
+                    assert!(found.crossings.iter().all(|c| c.reach == 0.0), "{found:?}");
+                }
+            }
+        }
+    }
+}
+
+/// `y = A ((x - x0)^2 - w^2)^2 - e` against the line `y = 0`: two dips a
+/// third of a sample step apart, both inside one step, each crossing the
+/// line twice, at `x0 ± sqrt(w^2 ± sqrt(e / A))`.
+#[test]
+fn two_dips_inside_one_sample_step_cross_a_line_four_times() {
+    let (big, w, e) = (1e4, 0.005, 3e-6);
+    let x0 = 8.5 / 64.0;
+    // A ((x - x0)^2 - w^2)^2 - e expanded in powers of x.
+    let (u, v) = (x0 * x0 - w * w, -2.0 * x0);
+    // (x^2 + v x + u)^2 = x^4 + 2v x^3 + (v^2 + 2u) x^2 + 2uv x + u^2
+    let quartic = polynomial2(&[
+        big * u * u - e,
+        big * 2.0 * u * v,
+        big * (v * v + 2.0 * u),
+        big * 2.0 * v,
+        big,
+    ]);
+    let line = line2(Point2::new(-2.0, 0.0), Point2::new(2.0, 0.0));
+    let root = (e / big).sqrt();
+    let mut want = [
+        x0 - (w * w + root).sqrt(),
+        x0 - (w * w - root).sqrt(),
+        x0 + (w * w - root).sqrt(),
+        x0 + (w * w + root).sqrt(),
+    ];
+    want.sort_by(f64::total_cmp);
+    for (a, b) in [(&quartic, &line), (&line, &quartic)] {
+        let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+        let mut at: Vec<f64> = found.crossings.iter().map(|c| c.point.x).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at.len(), 4, "{at:?}, want {want:?}");
+        for (got, want) in at.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6, "{at:?}, want {want:?}");
+        }
+    }
+}
+
+/// Where the parabola touches the raised tangent, or passes under it by
+/// less than a hundredth of the confusion distance, the answer is one
+/// crossing near the tangent point whose reach says the curves touch
+/// along a stretch. Where it dips that little below, the two crossings are
+/// either told apart, each within the polish's residual over the angle
+/// between the curves, or answered as such a touch: never as one crossing
+/// a parity count would read. A tangent raised a ten-millionth clear of
+/// the parabola does not meet it.
+#[test]
+fn a_dip_shallower_than_the_polish_can_tell_is_a_touch_or_two_crossings() {
+    let parabola = polynomial2(&[0.0, 0.0, 1.0]);
+    for x0 in [1.0 / 128.0, 3.0 / 256.0, 0.3 + 1.0 / 300.0] {
+        for eps in [1e-11, 1e-12, 0.0, -1e-11, -1e-12] {
+            for (other, half) in dip_partners(x0, eps) {
+                for (a, b) in [(&parabola, &other), (&other, &parabola)] {
+                    let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+                    let touches: Vec<_> =
+                        found.crossings.iter().filter(|c| c.reach > 0.0).collect();
+                    if eps > 0.0 && touches.is_empty() {
+                        let mut at: Vec<f64> = found.crossings.iter().map(|c| c.point.x).collect();
+                        at.sort_by(f64::total_cmp);
+                        let near = 1e-9 / eps.sqrt();
+                        assert!(
+                            at.len() == 2
+                                && (at[0] - (x0 - half)).abs() < near
+                                && (at[1] - (x0 + half)).abs() < near,
+                            "x0 {x0}, eps {eps}: {at:?}"
+                        );
+                        continue;
+                    }
+                    assert_eq!(found.crossings.len(), 1, "x0 {x0}, eps {eps}: {found:?}");
+                    // Within the stretch where the curves stay within a
+                    // hundredth of the confusion distance of each other,
+                    // |x - x0| <= sqrt(1e-9 + eps).
+                    let touch = found.crossings[0];
+                    assert!(
+                        touch.reach > 0.0 && (touch.point.x - x0).abs() < 1e-4,
+                        "x0 {x0}, eps {eps}: {touch:?}"
+                    );
+                }
+            }
+        }
+        for (other, _) in dip_partners(x0, -1e-7) {
+            for (a, b) in [(&parabola, &other), (&other, &parabola)] {
+                let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+                assert!(found.is_empty(), "x0 {x0}: {found:?}");
+            }
+        }
+    }
+}
+
+/// A steep parabola `y = k (x - x0)^2 - d` over `x0 ± 1e-6`, its vertex
+/// `d = 1e-10` below a line, crosses it twice, `2 sqrt(d / k)`, about
+/// `6.3e-8`, apart: closer than the confusion distance, at a slope of
+/// `2 sqrt(k d)`, about `0.0063`, each crossing on its own clear of the
+/// other curve. Two crossings or one touch, never one crossing.
+#[test]
+fn two_crossings_closer_than_the_confusion_distance_are_two_or_a_touch() {
+    let (k, d, h): (f64, f64, f64) = (1e5, 1e-10, 1e-6);
+    let half = (d / k).sqrt();
+    for x0 in [0.0, 1.0 / 3.0] {
+        let points = vec![
+            Point2::new(x0 - h, k * h * h - d),
+            Point2::new(x0, -k * h * h - d),
+            Point2::new(x0 + h, k * h * h - d),
+        ];
+        let knots = KnotVector::new(vec![0., 0., 0., 1., 1., 1.], 2).unwrap();
+        let parabola: PlanarCurve = BSpline2d::new(knots, points, T).unwrap().into();
+        let line = line2(Point2::new(-1.0, 0.0), Point2::new(1.0, 0.0));
+        for (a, b) in [(&parabola, &line), (&line, &parabola)] {
+            let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+            let mut at: Vec<f64> = found.crossings.iter().map(|c| c.point.x).collect();
+            at.sort_by(f64::total_cmp);
+            let two = at.len() == 2
+                && (at[0] - (x0 - half)).abs() < 1e-12
+                && (at[1] - (x0 + half)).abs() < 1e-12;
+            let touch = found.crossings.len() == 1 && found.crossings[0].reach > 0.0;
+            assert!(two || touch, "x0 {x0}: {found:?}");
+        }
+    }
+}
+
+/// A uniform cubic spline over a zigzag of `spans + 3` alternating poles
+/// `±amplitude`, poles evenly spaced in `x` over `[0, 1]`: each knot span
+/// runs monotonically from one side of `y = 0` to the other, through it
+/// at the span's middle, `x = (j + 0.5 - 2) / (spans + 2)` for knot `j`.
+#[allow(clippy::cast_precision_loss)]
+fn zigzag(spans: usize, amplitude: f64) -> PlanarCurve {
+    let poles = spans + 3;
+    let scale = 1.0 / (poles - 1) as f64;
+    let points = (0..poles)
+        .map(|i| {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            Point2::new(i as f64 * scale, sign * amplitude)
+        })
+        .collect();
+    let knots = (0..poles + 4).map(|k| k as f64).collect();
+    BSpline2d::new(KnotVector::new(knots, 3).unwrap(), points, T)
+        .unwrap()
+        .into()
+}
+
+/// A spline with so many wiggles that no run of its samples can be held
+/// flat within the most samples a run may take (sixteen thousand spans,
+/// two thousand to a run) crosses `y = 0` once in each knot span, every
+/// crossing found: where the hold stops short, the pieces are bounded by
+/// their hulls rather than taken as flat.
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn a_spline_too_wiggly_to_hold_flat_crosses_a_line_in_every_span() {
+    let spans = 16000;
+    let wiggly = zigzag(spans, 0.01);
+    let line = line2(Point2::new(-1.0, 0.0), Point2::new(2.0, 0.0));
+    let scale = 1.0 / (spans + 2) as f64;
+    for (a, b) in [(&wiggly, &line), (&line, &wiggly)] {
+        let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+        assert_eq!(found.crossings.len(), spans);
+        let mut at: Vec<f64> = found.crossings.iter().map(|c| c.point.x).collect();
+        at.sort_by(f64::total_cmp);
+        for (k, x) in at.iter().enumerate() {
+            let want = (k as f64 + 3.0 + 0.5 - 2.0) * scale;
+            assert!((x - want).abs() < 1e-9, "crossing {k} at {x}, want {want}");
+        }
+    }
+}
+
+/// A trig trace, the sinusoid `(t, sin t)` over `t` in `[0.3, 6]`, crosses
+/// the line `y = 1/2` at `t = π/6` and `5π/6`, plain crossings with no
+/// reach: its pieces have a hull but no tangent bound, so it is read by its
+/// segments, not split down into touches.
+#[test]
+fn a_trig_trace_crosses_a_line_plainly() {
+    use core::f64::consts::PI;
+    let wave = PlanarCurve::Trig(
+        ogeom_geom::Trig2d::new(
+            Point2::new(0.0, 0.0),
+            Vector2::new(1.0, 0.0),
+            Vector2::new(0.0, 0.0),
+            Vector2::new(0.0, 1.0),
+            (0.3, 6.0),
+        )
+        .unwrap(),
+    );
+    let line = line2(Point2::new(-1.0, 0.5), Point2::new(7.0, 0.5));
+    for (a, b) in [(&wave, &line), (&line, &wave)] {
+        let found = intersect_curves_2d(a, b, CurveCurveOptions::default(), T).unwrap();
+        let mut at: Vec<(f64, f64)> = found
+            .crossings
+            .iter()
+            .map(|c| (c.point.x, c.reach))
+            .collect();
+        at.sort_by(|x, y| x.0.total_cmp(&y.0));
+        assert!(
+            at.len() == 2
+                && (at[0].0 - PI / 6.0).abs() < 1e-9
+                && (at[1].0 - 5.0 * PI / 6.0).abs() < 1e-9
+                && at.iter().all(|&(_, reach)| reach == 0.0),
+            "{at:?}"
+        );
+    }
+}
+
+/// The parabola `y = x²` over `−1 ≤ x ≤ 1` as a quadratic Bezier, moved
+/// by `off`.
+fn parabola2(off: Vector2) -> PlanarCurve {
+    let at = |x: f64, y: f64| Point2::new(x + off.x, y + off.y);
+    BSpline2d::new(
+        KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+        vec![at(-1.0, 1.0), at(0.0, -1.0), at(1.0, 1.0)],
+        T,
+    )
+    .unwrap()
+    .into()
+}
+
+/// A full circle of radius `r` about `centre` as four rational quadratic
+/// arcs over `0 ≤ t ≤ 4`, joined at `centre + (r, 0)`.
+fn rational_circle2(centre: Point2, r: f64) -> PlanarCurve {
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let poles: Vec<ogeom_math::Weighted<Point2>> = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ]
+    .iter()
+    .map(|&(x, y, weight)| {
+        ogeom_math::Weighted::new(
+            Point2::new(r.mul_add(x, centre.x), r.mul_add(y, centre.y)),
+            weight,
+            T,
+        )
+        .unwrap()
+    })
+    .collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    BSpline2d::rational(KnotVector::new(knots, 2).unwrap(), poles)
+        .unwrap()
+        .into()
+}
+
+/// The crossings of `a` and `b` asked both ways round, each as its point
+/// and reach, in order along `x` then `y`.
+fn met_both_ways(a: &PlanarCurve, b: &PlanarCurve) -> [Vec<(Point2, f64)>; 2] {
+    [(a, b), (b, a)].map(|(x, y)| {
+        let found = intersect_curves_2d(x, y, CurveCurveOptions::default(), T).unwrap();
+        let mut at: Vec<(Point2, f64)> =
+            found.crossings.iter().map(|c| (c.point, c.reach)).collect();
+        at.sort_by(|p, q| p.0.x.total_cmp(&q.0.x).then(p.0.y.total_cmp(&q.0.y)));
+        at
+    })
+}
+
+/// A line ending on the parabola `y = x²` at `(0.3, 0.09)`, from either
+/// side, near the origin and moved out to `1e8`; a line through a closed
+/// rational circle's join `(1, 0)` and on through `(−1, 0)`; and a line
+/// starting at the join: each meeting is one plain crossing where algebra
+/// puts it. The pieces about a curve's end, or about a closed curve's
+/// join, head in directions apart, so they meet only there.
+#[test]
+fn a_meeting_at_a_curves_end_or_across_its_join_is_one_plain_crossing() {
+    for off in [Vector2::new(0.0, 0.0), Vector2::new(1e8, 7e7)] {
+        let par = parabola2(off);
+        let foot = Point2::new(0.3 + off.x, 0.09 + off.y);
+        for top in [1.0, -1.0] {
+            let line = line2(foot, Point2::new(foot.x, foot.y + top));
+            for at in met_both_ways(&par, &line) {
+                assert!(
+                    at.len() == 1
+                        && at[0].0.distance(foot) < 1e-9 * foot.x.max(1.0)
+                        && at[0].1 == 0.0,
+                    "off {off:?}, top {top}: {at:?}"
+                );
+            }
+        }
+    }
+    let circle = rational_circle2(Point2::new(0.0, 0.0), 1.0);
+    let across = line2(Point2::new(-2.0, 0.0), Point2::new(2.0, 0.0));
+    for at in met_both_ways(&circle, &across) {
+        assert!(
+            at.len() == 2
+                && at[0].0.distance(Point2::new(-1.0, 0.0)) < 1e-12
+                && at[1].0.distance(Point2::new(1.0, 0.0)) < 1e-12
+                && at.iter().all(|&(_, reach)| reach == 0.0),
+            "{at:?}"
+        );
+    }
+    let from_join = line2(Point2::new(1.0, 0.0), Point2::new(2.0, 0.3));
+    for at in met_both_ways(&circle, &from_join) {
+        assert!(
+            at.len() == 1 && at[0].0.distance(Point2::new(1.0, 0.0)) < 1e-12 && at[0].1 == 0.0,
+            "{at:?}"
+        );
+    }
+}
+
+/// Concentric rational circles a little apart, and the parabola `y = x²`
+/// against its copy moved up a little: no point lies on both, and there
+/// are no crossings, though the curves run within a sample's sag of each
+/// other all along. A circle's level function tells them apart.
+#[test]
+fn curves_running_along_each_other_a_little_apart_do_not_meet() {
+    let o = Point2::new(0.0, 0.0);
+    for (r, gap) in [
+        (1.0, 1e-5),
+        (1.0, 1e-6),
+        (1.0, 3e-7),
+        (100.0, 1e-3),
+        (100.0, 1e-5),
+    ] {
+        let (a, b) = (rational_circle2(o, r), rational_circle2(o, r + gap));
+        for at in met_both_ways(&a, &b) {
+            assert!(at.is_empty(), "r {r}, gap {gap}: {at:?}");
+        }
+    }
+    for gap in [1e-6, 2e-7] {
+        let (a, b) = (
+            parabola2(Vector2::new(0.0, 0.0)),
+            parabola2(Vector2::new(0.0, gap)),
+        );
+        for at in met_both_ways(&a, &b) {
+            assert!(at.is_empty(), "gap {gap}: {at:?}");
+        }
+    }
+}
+
+/// A spline against its own copy shares its whole support, which the
+/// general path does not read as an overlap: every pair of pieces along it
+/// is neither apart nor shown to cross, and it says so by name rather than
+/// answer with touches or crossings.
+#[test]
+fn a_spline_against_its_own_copy_is_refused_by_name() {
+    for curve in [
+        parabola2(Vector2::new(0.0, 0.0)),
+        rational_circle2(Point2::new(0.0, 0.0), 1.0),
+    ] {
+        let e = intersect_curves_2d(&curve, &curve.clone(), CurveCurveOptions::default(), T)
+            .unwrap_err();
+        assert!(
+            matches!(e, ogeom_core::OgeomError::NotDone(_))
+                && e.to_string()
+                    .contains("neither shown apart nor shown to cross"),
+            "{e}"
+        );
+    }
+}

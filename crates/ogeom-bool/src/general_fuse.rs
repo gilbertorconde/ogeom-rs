@@ -1885,6 +1885,7 @@ fn fused_as(
                     keep
                 });
             }
+            clear::hold_boundary_clear(&mut strands, face, face_snap, tol)?;
             // A hole nothing comes near is walked on its own, and the face's
             // walk is spared it: a face crossed by a small tool can hold
             // hundreds of holes the tool never reaches.

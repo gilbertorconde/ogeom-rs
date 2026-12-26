@@ -100,6 +100,99 @@ pub fn crosses_extrusion_rim(a: &SurfaceGeometry, b: &SurfaceGeometry, tol: Tole
         .any(|&end| heights.iter().any(|&v| v < end) && heights.iter().any(|&v| v > end))
 }
 
+/// Where the straight `curve` pierces `extrusion`, exactly: `None` where
+/// the closed form does not hold cleanly, and the pair is left to the
+/// general path.
+///
+/// The segment `a + t r` and the sweep direction `d` span a plane through
+/// `a` with normal `n = r × d / |r × d|`, and a point `C(u) + v d` of the
+/// extrusion lies on the segment only if `C(u)` lies in that plane. So the
+/// piercings are the profile's crossings with the plane, each a root of a
+/// closed form or isolated with its pieces' Bernstein coefficients (see
+/// [`level_crossings`]), whatever the profile does between them: a narrow
+/// lobe of a spline profile is a pair of roots like any other. At each,
+/// `C(u) − a = t r − v d` gives `t` and `v`. A root isolated so is
+/// simple, the profile crossing the plane at an angle, and then the
+/// segment crosses the surface there at an angle as well, since its
+/// normal there is `C′(u) × d` and `(C′(u) × d) · r = C′(u) · (d × r)`.
+///
+/// Left to the general path: a segment running within a microradian of
+/// `d`, where the plane is not defined to the confusion distance, a
+/// profile this does not map, and a crossing that does not settle (a
+/// profile touching the plane, lying in it along a stretch, or meeting it
+/// at a joint of its pieces to rounding).
+pub(crate) fn line_extrusion(
+    curve: &Curve,
+    extrusion: &ogeom_geom::ExtrusionSurface,
+    gap: f64,
+    tol: Tolerances,
+) -> Option<crate::CurveSurfaceIntersection> {
+    let Curve::Line(line) = curve else {
+        return None;
+    };
+    let axis = line.axis();
+    let (a, r) = (axis.location, axis.direction.vector());
+    let d = extrusion.direction().vector();
+    let normal = r.cross(d);
+    let sine = normal.magnitude();
+    if sine < 1e-6 {
+        return None;
+    }
+    let n = normal / sine;
+    let k = n.dot(a.to_vector());
+    let (window, sweep) = extrusion.domain();
+    let profile = extrusion.curve();
+    let mut roots = if let Some(spline) = SplineProfile::of(profile, window, tol) {
+        spline.plane_crossings(n, k, tol)?
+    } else {
+        let (closed, window, _) = Profile::of(profile, window, tol)?;
+        closed.crossings(n, k, window, tol)?
+    };
+    // An end of the profile on the plane is the extrusion's border there,
+    // its side rounding's.
+    for end in [window.0, window.1] {
+        let at = profile.point_at(end, tol).ok()?;
+        if (n.dot(at.to_vector()) - k).abs() <= tol.confusion() {
+            return None;
+        }
+    }
+    roots.sort_by(f64::total_cmp);
+    let (lo, hi) = line.domain();
+    let c = r.dot(d);
+    let square = sine * sine;
+    let mut crossings = Vec::with_capacity(roots.len());
+    for u in roots {
+        let on = profile.point_at(u, tol).ok()?;
+        let w = on - a;
+        let t = (w.dot(r) - c * w.dot(d)) / square;
+        let v = (c * w.dot(r) - w.dot(d)) / square;
+        if t < lo - tol.parametric() || t > hi + tol.parametric() {
+            continue;
+        }
+        if v < sweep.0 - tol.confusion() || v > sweep.1 + tol.confusion() {
+            continue;
+        }
+        let (t, v) = (t.clamp(lo, hi), v.clamp(sweep.0, sweep.1));
+        let point = curve.point_at(t, tol).ok()?;
+        let surface_point = on + d * v;
+        let gap_here = point.distance(surface_point);
+        if gap_here > gap {
+            return None;
+        }
+        crossings.push(crate::Piercing {
+            on_curve: t,
+            on_surface: (u, v),
+            point,
+            gap: gap_here,
+        });
+    }
+    crossings.sort_by(|x, y| x.on_curve.total_cmp(&y.on_curve));
+    Some(crate::CurveSurfaceIntersection {
+        crossings,
+        lying: Vec::new(),
+    })
+}
+
 /// The carry of a plane across an extrusion of a B-spline profile, the
 /// profile and the sweep, where the pair is one and the plane crosses the
 /// sweep.
@@ -308,12 +401,17 @@ fn plane_extrusion_with(
     let (window, sweep) = extrusion.domain();
     let along = n.dot(d);
     let sections = if let Some(spline) = SplineProfile::of(extrusion.curve(), window, tol) {
-        // A spline profile's crossings with a plane holding `d` have no
-        // closed form, so its rulings are not taken here.
-        if along.abs() < TANGENTIAL_SINE {
+        // A plane holding `d` meets the extrusion in the rulings through
+        // the profile's crossings with it; one leaning off `d` by less
+        // than the tangent sine is left to the marcher.
+        let reach = sweep.0.abs().max(sweep.1.abs());
+        if along.abs() * reach <= tol.confusion() {
+            spline_rulings(&spline, (n, o), extrusion, tol)?
+        } else if along.abs() < TANGENTIAL_SINE {
             return None;
+        } else {
+            spline.carried(&Carry { n, o, d, along }, sweep, at_rims, tol)?
         }
-        spline.carried(&Carry { n, o, d, along }, sweep, at_rims, tol)?
     } else {
         let (profile, window, whole_turn) = Profile::of(extrusion.curve(), window, tol)?;
         planar_sections(&profile, window, whole_turn, (n, o, d), extrusion, tol)?
@@ -635,6 +733,29 @@ impl SplineProfile {
         Some(out)
     }
 
+    /// Where `n·C(u) = k`, in order: the profile's crossings with the
+    /// plane, isolated as [`level_crossings`] isolates them, since the
+    /// signed distance to a plane is affine and the weights positive.
+    /// `None` where a crossing does not settle cleanly (a profile touching
+    /// the plane, lying in it, or meeting it at an end or a joint of its
+    /// pieces to rounding).
+    fn plane_crossings(&self, n: Vector, k: f64, tol: Tolerances) -> Option<Vec<f64>> {
+        signed_crossings(
+            &self.knots,
+            &self.control,
+            |p| {
+                let size = (n.x * p.x).abs() + (n.y * p.y).abs() + (n.z * p.z).abs();
+                (n.dot(p.to_vector()) - k, size + k.abs())
+            },
+            tol,
+        )
+    }
+
+    /// The profile's point at `u`.
+    fn point(&self, u: f64, tol: Tolerances) -> Option<Point> {
+        bspline::evaluate_rational(&self.knots, &self.control, u, tol).ok()
+    }
+
     /// Each control point's height to the plane.
     fn heights(&self, carry: &Carry) -> Vec<f64> {
         self.control
@@ -740,10 +861,14 @@ fn cut_to<P: bspline::Blend>(
 /// blend of the control points' heights with their weights. Over each
 /// Bézier piece its values lie within its coefficients' hull, and the
 /// number of the coefficients' sign changes bounds its roots from above
-/// with the same parity (Bernstein's form of Descartes' rule). A piece
-/// whose coefficients keep one sign holds no root, one with a single sign
-/// change and its ends of opposite signs holds exactly one, bisected down
-/// to rounding, and any other is halved by de Casteljau's construction.
+/// with the same parity (Bernstein's form of Descartes' rule). Each
+/// coefficient is known only to the rounding it was computed to, so a
+/// piece settles only on what that rounding cannot change: one whose
+/// coefficients all stand clear of it on one side holds no root, one whose
+/// ends stand clear of it on opposite sides and whose coefficients keep a
+/// single sign change, or rise or fall by more than it at every step,
+/// holds exactly one, bisected down to rounding, and any other is halved by
+/// de Casteljau's construction.
 /// `None` where a piece is halved down to the parametric confusion
 /// without settling (a profile touching the level there, or meeting it at
 /// a piece's joint), or where every coefficient of a piece is within the
@@ -755,18 +880,39 @@ fn level_crossings(
     level: f64,
     tol: Tolerances,
 ) -> Option<Vec<f64>> {
+    // Each coefficient is a difference of two heights, rounded to the
+    // larger's last bits, and so is every blend of them.
+    signed_crossings(
+        knots,
+        control,
+        |p| {
+            let height = carry.height(p);
+            (height - level, height.abs() + level.abs())
+        },
+        tol,
+    )
+}
+
+/// Where the polynomial B-spline with coefficients `wₖ f(Pₖ)` changes
+/// sign, `f` an affine function of the control points `Pₖ` giving its
+/// value and the size its rounding is read against, roots isolated as
+/// [`level_crossings`] isolates them.
+fn signed_crossings(
+    knots: &KnotVector,
+    control: &[Weighted<Point>],
+    value: impl Fn(Point) -> (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<f64>> {
     let signed: Vec<Weighted<f64>> = control
         .iter()
         .map(|w| Weighted {
-            scaled: w.weight * (carry.height(w.point()) - level),
+            scaled: w.weight * value(w.point()).0,
             weight: w.weight,
         })
         .collect();
-    // Each coefficient is a difference of two heights, rounded to the
-    // larger's last bits, and so is every blend of them.
     let noise = control
         .iter()
-        .map(|w| w.weight * (carry.height(w.point()).abs() + level.abs()))
+        .map(|w| w.weight * value(w.point()).1)
         .fold(0.0, f64::max)
         * f64::EPSILON
         * 64.0;
@@ -790,18 +936,17 @@ fn bezier_roots(
     tol: Tolerances,
     found: &mut Vec<f64>,
 ) -> Option<()> {
-    if values.iter().all(|&c| c > 0.0) || values.iter().all(|&c| c < 0.0) {
+    // Every coefficient clear of the rounding and of one sign: no root,
+    // wherever rounding put them. One within the rounding may hide a
+    // touch, and is halved until it settles.
+    if values.iter().all(|&c| c > noise) || values.iter().all(|&c| c < -noise) {
         return Some(());
     }
     if values.iter().all(|&c| c.abs() <= noise) {
         return None;
     }
     let (first, last) = (values[0], values[values.len() - 1]);
-    let changes = values
-        .windows(2)
-        .filter(|pair| pair[0] * pair[1] < 0.0)
-        .count();
-    if changes == 1 && first * last < 0.0 && values.iter().all(|&c| c != 0.0) {
+    if first.abs() > noise && last.abs() > noise && first * last < 0.0 && one_root(values, noise) {
         let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
         loop {
             let mid = f64::midpoint(lo, hi);
@@ -824,6 +969,27 @@ fn bezier_roots(
     let mid = f64::midpoint(a, b);
     bezier_roots(&left, (a, mid), noise, tol, found)?;
     bezier_roots(&right, (mid, b), noise, tol, found)
+}
+
+/// Whether every polynomial whose Bernstein coefficients lie within
+/// `noise` of `values`, whose ends stand clear of it on opposite sides,
+/// has exactly one root: every coefficient clear of the noise with a
+/// single sign change among them, or each step between neighbours clear of
+/// twice the noise and all of one sign, so the polynomial is monotone.
+fn one_root(values: &[f64], noise: f64) -> bool {
+    let clear = values.iter().all(|&c| c.abs() > noise)
+        && values
+            .windows(2)
+            .filter(|pair| pair[0] * pair[1] < 0.0)
+            .count()
+            == 1;
+    let rising = values
+        .windows(2)
+        .all(|pair| pair[1] - pair[0] > 2.0 * noise);
+    let falling = values
+        .windows(2)
+        .all(|pair| pair[0] - pair[1] > 2.0 * noise);
+    clear || rising || falling
 }
 
 /// Bernstein coefficients split at `s` by de Casteljau's construction:
@@ -859,14 +1025,63 @@ fn rulings(
     extrusion: &ogeom_geom::ExtrusionSurface,
     tol: Tolerances,
 ) -> Option<Vec<(Curve, PlanarCurve)>> {
+    let k = n.dot(o.to_vector());
+    let roots = profile.crossings(n, k, window, tol)?;
+    rulings_through(
+        roots,
+        &|u| Some(profile.point(u)),
+        &|u| Some(profile.tangent(u)),
+        window,
+        whole_turn,
+        (n, o),
+        extrusion,
+        tol,
+    )
+}
+
+/// [`rulings`] for a B-spline profile, its crossings with the plane
+/// isolated by [`SplineProfile::plane_crossings`].
+fn spline_rulings(
+    spline: &SplineProfile,
+    (n, o): (Vector, Point),
+    extrusion: &ogeom_geom::ExtrusionSurface,
+    tol: Tolerances,
+) -> Option<Vec<(Curve, PlanarCurve)>> {
+    let roots = spline.plane_crossings(n, n.dot(o.to_vector()), tol)?;
+    let profile = extrusion.curve();
+    rulings_through(
+        roots,
+        &|u| spline.point(u, tol),
+        &|u| profile.d1_at(u, tol).ok(),
+        spline.knots.domain(),
+        false,
+        (n, o),
+        extrusion,
+        tol,
+    )
+}
+
+/// The rulings through the profile's crossings `roots` with the plane
+/// through `o` with normal `n`, which holds the sweep, the profile read by
+/// `point` and `tangent` over `window`.
+#[allow(clippy::too_many_arguments, reason = "the profile read two ways")]
+fn rulings_through(
+    mut roots: Vec<f64>,
+    point: &dyn Fn(f64) -> Option<Point>,
+    tangent: &dyn Fn(f64) -> Option<Vector>,
+    window: (f64, f64),
+    whole_turn: bool,
+    (n, o): (Vector, Point),
+    extrusion: &ogeom_geom::ExtrusionSurface,
+    tol: Tolerances,
+) -> Option<Vec<(Curve, PlanarCurve)>> {
     let d = extrusion.direction();
     let (_, sweep) = extrusion.domain();
     let k = n.dot(o.to_vector());
-    let mut roots = profile.crossings(n, k, window, tol)?;
     // An end of the profile on the plane to within the confusion distance
     // is a crossing there, whichever side rounding left it.
     for end in [window.0, window.1] {
-        let gap = n.dot(profile.point(end).to_vector()) - k;
+        let gap = n.dot(point(end)?.to_vector()) - k;
         if gap.abs() <= tol.confusion()
             && !roots.iter().any(|r| (r - end).abs() <= tol.parametric())
         {
@@ -883,14 +1098,14 @@ fn rulings(
     }
     let mut out = Vec::with_capacity(roots.len());
     for u in roots {
-        let tangent = profile.tangent(u);
+        let tangent = tangent(u)?;
         let across = tangent - d.vector() * tangent.dot(d.vector());
         let size = across.magnitude();
         if size <= tol.confusion() || n.dot(tangent).abs() < TANGENTIAL_SINE * size {
             return None;
         }
         let axis = Axis {
-            location: profile.point(u),
+            location: point(u)?,
             direction: d,
         };
         let line: Curve = LineCurve::over(axis, sweep.0, sweep.1).ok()?.into();
@@ -1941,5 +2156,118 @@ mod tests {
         }
         let (drum, swept) = drum_and_side(20.5);
         assert!(super::drum_extrusion(&drum, &swept, T).unwrap().is_empty());
+    }
+
+    /// A polyline profile in `z = 0` along `x = 0.2` with a lobe out to
+    /// `x = 0.1` over `|y| < 0.15`, the lobe spanning a ten-thousandth of
+    /// the spline's parameter.
+    fn lobed_profile() -> Curve {
+        let third = 1e-4 / 3.0;
+        let knots = KnotVector::new(
+            vec![
+                0.0,
+                0.0,
+                0.51,
+                0.51 + third,
+                0.51 + 2.0 * third,
+                0.5101,
+                1.0,
+                1.0,
+            ],
+            1,
+        )
+        .unwrap();
+        let points = [
+            (0.2, 0.3),
+            (0.2, 0.15),
+            (0.1, 0.15),
+            (0.1, -0.15),
+            (0.2, -0.15),
+            (0.2, -0.3),
+        ]
+        .map(|(x, y)| Point::new(x, y, 0.0))
+        .to_vec();
+        BSplineCurve::new(knots, points, T).unwrap().into()
+    }
+
+    /// The plane `x = 0.15` holds the sweep and crosses the lobe's two
+    /// sides at `y = 0.15` and `y = -0.15`: two rulings there, though even
+    /// samples of the profile step over the lobe.
+    #[test]
+    fn a_plane_along_the_sweep_cuts_a_narrow_lobe_of_a_spline_in_rulings() {
+        let (found, plane, extrusion) = cut(
+            lobed_profile(),
+            Direction::Z,
+            (0.0, 2.0),
+            Point::new(0.15, 0.0, 0.0),
+            Direction::X,
+        );
+        exact_on_both(&found, &plane, &extrusion);
+        let mut at: Vec<f64> = found
+            .iter()
+            .map(|section| {
+                let Curve::Line(line) = &section.curve else {
+                    panic!("not a ruling: {:?}", section.curve);
+                };
+                assert!(line.axis().direction.is_parallel(Direction::Z, T));
+                let start = section.curve.point_at(section.curve.domain().0, T).unwrap();
+                assert!((start.x - 0.15).abs() < 1e-12);
+                start.y
+            })
+            .collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at.len(), 2, "{at:?}");
+        assert!((at[0] + 0.15).abs() < 1e-12 && (at[1] - 0.15).abs() < 1e-12);
+    }
+
+    /// A line along `y` at `x = 0.15`, `z = 1` pierces the swept profile
+    /// where it crosses the lobe's two sides, and nowhere else.
+    #[test]
+    fn a_line_pierces_a_narrow_lobe_of_a_swept_spline() {
+        let extrusion: SurfaceGeometry =
+            ExtrusionSurface::over(lobed_profile(), Direction::Z, (0.0, 2.0))
+                .unwrap()
+                .into();
+        let line: Curve =
+            LineCurve::segment(Point::new(0.15, -1.0, 1.0), Point::new(0.15, 1.0, 1.0), T)
+                .unwrap()
+                .into();
+        let found = crate::intersect_curve_surface(
+            &line,
+            &extrusion,
+            crate::CurveSurfaceOptions::default(),
+            T,
+        )
+        .unwrap();
+        assert!(found.lying.is_empty());
+        let at: Vec<Point> = found.crossings.iter().map(|c| c.point).collect();
+        assert_eq!(at.len(), 2, "{at:?}");
+        for (p, y) in at.iter().zip([-0.15, 0.15]) {
+            assert!(p.distance(Point::new(0.15, y, 1.0)) < 1e-12, "{p:?}");
+        }
+    }
+
+    /// Bernstein coefficients each within the rounding `noise` of those
+    /// of `noise/2 (1 − 2t)²`, `(noise/2, −noise/2, noise/2)`, which has a
+    /// double root at `t = 1/2`: rounding may have put them all above
+    /// zero, and the piece is not settled as holding no root. Moved clear
+    /// of the rounding, their hull keeps every polynomial within it above
+    /// zero, and the piece holds none.
+    #[test]
+    fn a_touch_hidden_in_rounding_is_not_read_as_no_root() {
+        let noise = 1e-9;
+        let mut found = Vec::new();
+        let within = [0.5 * noise, 0.4 * noise, 0.5 * noise];
+        assert_eq!(
+            super::bezier_roots(&within, (0.0, 1.0), noise, T, &mut found),
+            None
+        );
+        let clear = [2.0 * noise, 1.5 * noise, 2.0 * noise];
+        found.clear();
+        assert_eq!(
+            super::bezier_roots(&clear, (0.0, 1.0), noise, T, &mut found),
+            Some(())
+        );
+        assert!(found.is_empty(), "{found:?}");
     }
 }

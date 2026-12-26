@@ -35,7 +35,7 @@
 //! - an offset of a line is a line, and in the plane an offset of a circle
 //!   a circle. Any other offset point is its basis point moved `d` along a
 //!   unit normal, so it lies in the basis's hull plus `d` times the hull of
-//!   the arc of normals the piece can have ([`offset_hull`]). That arc is
+//!   the arc of normals the piece can have (`offset_hull`). That arc is
 //!   bounded by the cone the piece's tangents lie in: the differences of a
 //!   polynomial net's control points (its hodograph), every difference of
 //!   a later control point less an earlier one for a rational net, the two
@@ -45,7 +45,7 @@
 //!
 //! A chart curve is read in space through the surface's tangent lengths,
 //! bounded over the box of each piece's hull and its chord (see
-//! [`bounds`]): between a point of the curve and a point of the chord the
+//! `bounds`): between a point of the curve and a point of the chord the
 //! surface moves at most `|S_u| du + |S_v| dv`, which is the scaled
 //! distance itself on a chart whose tangents stand at right angles, and
 //! within `sqrt(2)` times it on any other.
@@ -54,9 +54,9 @@
 
 mod bounds;
 
+use crate::{Curve, Curve2d as _, Curve3d as _, PlanarCurve, SurfaceGeometry};
 use ogeom_core::Tolerances;
-use ogeom_geom::{Curve, Curve2d as _, Curve3d as _, PlanarCurve, SurfaceGeometry};
-use ogeom_math::{Point, Point2, Weighted};
+use ogeom_math::{Point, Point2, Vector2, Weighted};
 
 pub(crate) use bounds::tangent_scales;
 
@@ -76,7 +76,7 @@ const MAX_ARCS: usize = 64;
 
 /// What the hull says of one span against a target distance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict {
+pub enum Verdict {
     /// Every point of the curve over the span lies within the target of
     /// its chord.
     Within,
@@ -839,7 +839,7 @@ fn planar_pieces(
 
 /// A bound on the length of a trig trace's second derivative,
 /// `-a cos t - b sin t`: at most `sqrt(|a|^2 + |b|^2)` by Cauchy-Schwarz.
-fn trig_curvature(c: &ogeom_geom::Trig2d) -> f64 {
+fn trig_curvature(c: &crate::Trig2d) -> f64 {
     let (ca, cb) = (c.cosine(), c.sine());
     (ca.x * ca.x + ca.y * ca.y + cb.x * cb.x + cb.y * cb.y).sqrt()
 }
@@ -927,7 +927,7 @@ fn planar_offset_pieces<'c>(
 /// along an arc of the ellipse `-a sin t + b cos t` moved by `d`, held by
 /// that arc's trapezoid while the piece is under half a turn.
 fn trig_offset_pieces(
-    c: &ogeom_geom::Trig2d,
+    c: &crate::Trig2d,
     range: (f64, f64),
     offset: Offset<2>,
 ) -> Option<Pieces<'_, 2>> {
@@ -1080,7 +1080,7 @@ fn parabola_net(curve: &Curve, (a, b): (f64, f64), tol: Tolerances) -> Option<We
 /// the tangent's part across `V` counts, and the cone of those parts is the
 /// cone of the tangents' cone seen there.
 fn space_offset_pieces(
-    offset: &ogeom_geom::OffsetCurve,
+    offset: &crate::OffsetCurve,
     (a, b): (f64, f64),
     tol: Tolerances,
 ) -> Option<Pieces<'_, 3>> {
@@ -1160,8 +1160,8 @@ fn space_offset_pieces(
 }
 
 /// The scales a chart span is read in space through.
-#[derive(Clone, Copy)]
-pub(crate) enum ChartScales<'s> {
+#[derive(Debug, Clone, Copy)]
+pub enum ChartScales<'s> {
     /// The same scales everywhere.
     Fixed([f64; 2]),
     /// The surface's tangent lengths bounded over each piece's box, times
@@ -1258,7 +1258,7 @@ fn sagitta_within(r: f64, turn: f64, reach: f64, target: f64) -> Option<Verdict>
 
 /// Whether the planar `curve` over `(a, b)` keeps within `target` of the
 /// chord between its points at `a` and `b`, distances read in `scales`.
-pub(crate) fn planar_within(
+pub fn planar_within(
     curve: &PlanarCurve,
     (a, b): (f64, f64),
     scales: ChartScales<'_>,
@@ -1292,12 +1292,7 @@ pub(crate) fn planar_within(
 /// A surface curve is read as its chart curve through the surface's
 /// tangent lengths: what is bounded is how far it stands from the image of
 /// its chart chord, not from the straight chord in space.
-pub(crate) fn space_within(
-    curve: &Curve,
-    (a, b): (f64, f64),
-    target: f64,
-    tol: Tolerances,
-) -> Verdict {
+pub fn space_within(curve: &Curve, (a, b): (f64, f64), target: f64, tol: Tolerances) -> Verdict {
     let (a, b) = if a <= b { (a, b) } else { (b, a) };
     if matches!(curve, Curve::Line(_)) {
         return Verdict::Within;
@@ -1382,10 +1377,142 @@ pub fn chart_curve_hull(
     })
 }
 
+/// Vectors whose cone holds every tangent of the planar `curve` over
+/// `(a, b)`, either way along it: a line's direction, an arc of a circle
+/// or an ellipse under half a turn of parameter by its end tangents (its
+/// tangent turns one way, by less than half a turn), a spline by its
+/// Bezier nets' [`net_tangents`]. `None` for any other curve, or a net
+/// with a weight that is not positive.
+///
+/// Two pieces whose tangents' double cones share no line meet at most
+/// once: two meetings would put the chord between them in both.
+#[must_use]
+pub fn chart_tangents(
+    curve: &PlanarCurve,
+    (a, b): (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<Vector2>> {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    match curve {
+        PlanarCurve::Line(_) => Some(vec![curve.d1_at(a, tol).ok()?]),
+        PlanarCurve::Circle(_) | PlanarCurve::Ellipse(_) => {
+            if b - a >= core::f64::consts::FRAC_PI_2 * 1.9 {
+                return None;
+            }
+            Some(vec![curve.d1_at(a, tol).ok()?, curve.d1_at(b, tol).ok()?])
+        }
+        PlanarCurve::BSpline(s) => {
+            let poles = s.control_points();
+            let pole = |i: usize| {
+                let w: &Weighted<Point2> = &poles[i];
+                (p2(w.scaled), w.weight)
+            };
+            let rational = poles.iter().any(|w| w.weight != poles[0].weight);
+            let mut out = Vec::new();
+            for net in spline_nets(s.knots(), poles.len(), pole, (a, b), tol)? {
+                let points = dehomogenized(&net)?;
+                out.extend(
+                    net_tangents(&points, rational)
+                        .into_iter()
+                        .map(|t| Vector2::new(t[0], t[1])),
+                );
+            }
+            Some(out)
+        }
+        PlanarCurve::Trimmed(t) => {
+            let range = trim_range((a, b), t.domain(), t.is_reversed(), tol)?;
+            chart_tangents(t.basis(), range, tol)
+        }
+        _ => None,
+    }
+}
+
+/// A rational Bezier net in homogeneous form: each pole times its weight,
+/// with the weight.
+pub type ChartNet = Vec<(Point2, f64)>;
+
+/// Rational Bezier nets, every weight positive, whose pieces together are
+/// the planar `curve` over `(a, b)`: a line's chord; a circle or an
+/// ellipse arc cut into pieces of at most [`MAX_TURN`], each the quadratic
+/// whose middle pole is where its end tangents meet, weighted by the
+/// cosine of its half turn (an affine image of a circle's arc); a spline's
+/// Bezier nets. `None` for any other curve, or a net with a weight that is
+/// not positive.
+#[must_use]
+pub fn chart_nets(
+    curve: &PlanarCurve,
+    (a, b): (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<ChartNet>> {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    match curve {
+        PlanarCurve::Line(_) => Some(vec![vec![
+            (curve.point_at(a, tol).ok()?, 1.0),
+            (curve.point_at(b, tol).ok()?, 1.0),
+        ]]),
+        PlanarCurve::Circle(_) | PlanarCurve::Ellipse(_) => {
+            let centre = match curve {
+                PlanarCurve::Circle(c) => c.circle().centre(),
+                PlanarCurve::Ellipse(e) => e.ellipse().centre(),
+                _ => return None,
+            };
+            let turn = b - a;
+            if !turn.is_finite() {
+                return None;
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "a small positive count"
+            )]
+            let count = ((turn / MAX_TURN).ceil() as usize).max(1);
+            if count > MAX_ARCS {
+                return None;
+            }
+            #[allow(clippy::cast_precision_loss, reason = "a small count")]
+            (0..count)
+                .map(|i| {
+                    let s = a + turn * (i as f64 / count as f64);
+                    let e = a + turn * ((i + 1) as f64 / count as f64);
+                    let w = (0.5 * (e - s)).cos();
+                    let middle = curve.point_at(f64::midpoint(s, e), tol).ok()?;
+                    let apex = centre + (middle - centre) * (1.0 / w);
+                    Some(vec![
+                        (curve.point_at(s, tol).ok()?, 1.0),
+                        (Point2::new(apex.x * w, apex.y * w), w),
+                        (curve.point_at(e, tol).ok()?, 1.0),
+                    ])
+                })
+                .collect()
+        }
+        PlanarCurve::BSpline(s) => {
+            let poles = s.control_points();
+            let pole = |i: usize| {
+                let w: &Weighted<Point2> = &poles[i];
+                (p2(w.scaled), w.weight)
+            };
+            spline_nets(s.knots(), poles.len(), pole, (a, b), tol)?
+                .into_iter()
+                .map(|net| {
+                    net.into_iter()
+                        .map(|(q, w)| (w > 0.0).then(|| (Point2::new(q[0], q[1]), w)))
+                        .collect()
+                })
+                .collect()
+        }
+        PlanarCurve::Trimmed(t) => {
+            let range = trim_range((a, b), t.domain(), t.is_reversed(), tol)?;
+            chart_nets(t.basis(), range, tol)
+        }
+        _ => None,
+    }
+}
+
 /// The knot of a planar curve strictly inside `(a, b)` nearest the
 /// middle, where a span the hull finds too coarse is best split: the
 /// curve's pieces meet there.
-pub(crate) fn planar_break(curve: &PlanarCurve, (a, b): (f64, f64)) -> Option<f64> {
+pub fn planar_break(curve: &PlanarCurve, (a, b): (f64, f64)) -> Option<f64> {
     let (a, b) = if a <= b { (a, b) } else { (b, a) };
     match curve {
         PlanarCurve::BSpline(s) => nearest_knot(s.knots(), (a, b)),
@@ -1403,7 +1530,7 @@ pub(crate) fn planar_break(curve: &PlanarCurve, (a, b): (f64, f64)) -> Option<f6
 }
 
 /// [`planar_break`] for a curve in space.
-pub(crate) fn space_break(curve: &Curve, (a, b): (f64, f64)) -> Option<f64> {
+pub fn space_break(curve: &Curve, (a, b): (f64, f64)) -> Option<f64> {
     let (a, b) = if a <= b { (a, b) } else { (b, a) };
     match curve {
         Curve::BSpline(s) => nearest_knot(s.knots(), (a, b)),
@@ -1473,6 +1600,124 @@ pub fn hold_curve_spans(
         most,
         |span| space_within(curve, span, target, tol),
         |span| space_break(curve, span),
+    )
+}
+
+/// The knots of the planar `curve` strictly inside `(a, b)` where it may
+/// turn a corner: those repeated as often as its degree, where the
+/// pieces either side meet with no shared tangent. A degree-one spline's
+/// every corner is one.
+#[must_use]
+pub fn planar_kinks(curve: &PlanarCurve, (a, b): (f64, f64)) -> Vec<f64> {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    match curve {
+        PlanarCurve::BSpline(s) => kinks_within(s.knots(), (a, b)),
+        PlanarCurve::Trimmed(t) => {
+            let (d0, d1) = t.domain();
+            if t.is_reversed() {
+                let mut kinks: Vec<f64> = planar_kinks(t.basis(), (d0 + d1 - b, d0 + d1 - a))
+                    .into_iter()
+                    .map(|k| d0 + d1 - k)
+                    .collect();
+                kinks.reverse();
+                kinks
+            } else {
+                planar_kinks(t.basis(), (a, b))
+            }
+        }
+        PlanarCurve::Offset(o) => planar_kinks(o.basis(), (a, b)),
+        _ => Vec::new(),
+    }
+}
+
+/// [`planar_kinks`] for a curve in space.
+#[must_use]
+pub fn space_kinks(curve: &Curve, (a, b): (f64, f64)) -> Vec<f64> {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    match curve {
+        Curve::BSpline(s) => kinks_within(s.knots(), (a, b)),
+        Curve::Trimmed(t) => {
+            let (d0, d1) = t.domain();
+            if t.is_reversed() {
+                let mut kinks: Vec<f64> = space_kinks(t.basis(), (d0 + d1 - b, d0 + d1 - a))
+                    .into_iter()
+                    .map(|k| d0 + d1 - k)
+                    .collect();
+                kinks.reverse();
+                kinks
+            } else {
+                space_kinks(t.basis(), (a, b))
+            }
+        }
+        Curve::Offset(o) => space_kinks(o.basis(), (a, b)),
+        Curve::OnSurface(s) => planar_kinks(s.pcurve(), (a, b)),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the chart point `(u, v)` of `surface` lies within `ru` in `u`
+/// or `rv` in `v` of a crease: a parameter line where two pieces of the
+/// surface meet with no shared tangent plane, at a knot of its curve or
+/// patch repeated as often as its degree. The surface's normal there is
+/// one piece's, and says nothing of the other's.
+#[must_use]
+pub fn near_crease(surface: &SurfaceGeometry, (u, v): (f64, f64), (ru, rv): (f64, f64)) -> bool {
+    let near = |kinks: Vec<f64>| !kinks.is_empty();
+    match surface {
+        SurfaceGeometry::Extrusion(e) => near(space_kinks(e.curve(), (u - ru, u + ru))),
+        SurfaceGeometry::Revolution(r) => near(space_kinks(r.curve(), (v - rv, v + rv))),
+        SurfaceGeometry::BSpline(s) => {
+            near(kinks_within(s.u_knots(), (u - ru, u + ru)))
+                || near(kinks_within(s.v_knots(), (v - rv, v + rv)))
+        }
+        SurfaceGeometry::Trimmed(t) => near_crease(t.basis(), (u, v), (ru, rv)),
+        SurfaceGeometry::Offset(o) => near_crease(o.basis(), (u, v), (ru, rv)),
+        _ => false,
+    }
+}
+
+/// The distinct knots strictly inside `(a, b)` repeated at least as often
+/// as the degree.
+fn kinks_within(knots: &ogeom_math::KnotVector, (a, b): (f64, f64)) -> Vec<f64> {
+    let degree = knots.degree();
+    knots
+        .distinct()
+        .into_iter()
+        .filter(|&(k, m)| k > a && k < b && m >= degree)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Split the spans of `parameters` along the planar `curve` until its hull
+/// holds each within `share` of the straight chord between the span's
+/// ends, or within `floor` where that is wider, no more than `most`
+/// parameters in all, distances read in the curve's own plane.
+///
+/// Each span is then a flat piece of the curve: every point of it lies
+/// within that distance of its segment, however the curve runs between
+/// the two parameters, so a test of how near two curves come can be read
+/// off their segments with that slack. `false` where a span stays beyond
+/// because `most` or the resolution of `f64` stopped the splitting, or
+/// where the curve has no hull there (those spans are left as they are).
+pub fn hold_chart_spans_flat(
+    curve: &PlanarCurve,
+    parameters: &mut Vec<f64>,
+    share: f64,
+    floor: f64,
+    most: usize,
+    tol: Tolerances,
+) -> bool {
+    hold_spans(
+        parameters,
+        most,
+        |(a, b)| {
+            let (Ok(start), Ok(end)) = (curve.point_at(a, tol), curve.point_at(b, tol)) else {
+                return Verdict::Unknown;
+            };
+            let target = floor.max(share * start.distance(end));
+            planar_within(curve, (a, b), ChartScales::Fixed([1.0, 1.0]), target, tol)
+        },
+        |span| planar_break(curve, span),
     )
 }
 

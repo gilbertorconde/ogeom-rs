@@ -459,7 +459,7 @@ fn certify_spans(
     stops: &mut Stops,
     tol: Tolerances,
 ) -> OgeomResult<Polyline> {
-    use crate::span_hull::{Verdict, space_break, space_within};
+    use ogeom_geom::span_hull::{Verdict, space_break, space_within};
     // A conic's farthest point from a chord under half a turn is at the
     // span's parametric middle, where its tangent is parallel to the
     // chord, and that point is the one the bisection reads.

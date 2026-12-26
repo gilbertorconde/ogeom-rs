@@ -1,5 +1,5 @@
 use super::*;
-use ogeom_geom::{BSpline2d, Circle2d, Line2d, Offset2d};
+use crate::{BSpline2d, Circle2d, Line2d, Offset2d};
 use ogeom_math::{Circle2, KnotVector};
 
 const T: Tolerances = Tolerances::millimetres();
@@ -191,7 +191,7 @@ fn quarters((a, b): (f64, f64)) -> Vec<f64> {
 /// no point of the curve between the samples then stands past it.
 #[test]
 fn offsets_of_conics_rational_splines_and_trig_traces_are_held_by_their_hulls() {
-    use ogeom_geom::{Ellipse2d, Hyperbola2d, Trig2d, Trimmed2d};
+    use crate::{Ellipse2d, Hyperbola2d, Trig2d, Trimmed2d};
     use ogeom_math::{Ellipse2, Frame2, Hyperbola2, Vector2, Weighted};
     let pi = core::f64::consts::PI;
     let ellipse: PlanarCurve =
@@ -224,7 +224,7 @@ fn offsets_of_conics_rational_splines_and_trig_traces_are_held_by_their_hulls() 
     .map(PlanarCurve::Trig)
     .unwrap();
     let reversed: PlanarCurve = {
-        use ogeom_geom::Reversible as _;
+        use crate::Reversible as _;
         PlanarCurve::from(Trimmed2d::new(ellipse.clone(), 0.3, 2.5, T).unwrap()).reversed()
     };
     let offset = |basis: &PlanarCurve, d: f64| -> PlanarCurve {
@@ -254,7 +254,7 @@ fn offsets_of_conics_rational_splines_and_trig_traces_are_held_by_their_hulls() 
 /// direction turns its tangents to, is held as in the plane.
 #[test]
 fn an_offset_of_an_ellipse_in_space_is_held_by_its_hull() {
-    use ogeom_geom::{EllipseCurve, OffsetCurve};
+    use crate::{EllipseCurve, OffsetCurve};
     use ogeom_math::{Direction, Ellipse, Frame};
     let ellipse: Curve = EllipseCurve::new(Ellipse::new(Frame::WORLD, 3.0, 1.0, T).unwrap()).into();
     for (d, reference) in [
@@ -283,7 +283,7 @@ fn an_offset_of_an_ellipse_in_space_is_held_by_its_hull() {
 /// periodic spline in space; one past that has no hull.
 #[test]
 fn a_range_past_the_knots_by_rounding_is_held_as_evaluation_clamps_it() {
-    use ogeom_geom::{BSplineCurve, Trimmed2d};
+    use crate::{BSplineCurve, Trimmed2d};
     use ogeom_math::Point;
     let control = [(0.2, 0.3), (0.1, 0.1), (0.1, -0.1), (0.2, -0.3)];
     let knots = KnotVector::new(vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0], 2).unwrap();
@@ -355,7 +355,7 @@ fn a_range_past_the_knots_by_rounding_is_held_as_evaluation_clamps_it() {
 /// its share of each period, and a chord far off the ring is found so.
 #[test]
 fn a_range_round_a_periodic_spline_past_its_knots_is_held() {
-    use ogeom_geom::BSplineCurve;
+    use crate::BSplineCurve;
     use ogeom_math::Point;
     let ring: Vec<Point> = (0..6)
         .map(|i| {
@@ -401,7 +401,7 @@ fn a_range_round_a_periodic_spline_past_its_knots_is_held() {
 /// surface with a bound.
 #[test]
 fn tangent_scales_hold_every_tangent_over_the_box() {
-    use ogeom_geom::{
+    use crate::{
         BSplineCurve, BSplineSurface, ConeSurface, EllipseCurve, ExtrusionSurface, OffsetSurface,
         RevolutionSurface, SphereSurface, Surface as _, TorusSurface,
     };
@@ -473,10 +473,9 @@ fn tangent_scales_hold_every_tangent_over_the_box() {
     // A curve across the stretched patch, through its fast part, as the
     // profile of a sweep: its speed is the patch's there.
     let on_patch = || -> Curve {
-        Curve::OnSurface(Box::new(ogeom_geom::CurveOnSurface::new(
+        Curve::OnSurface(Box::new(crate::CurveOnSurface::new(
             PlanarCurve::Line(
-                ogeom_geom::Line2d::segment(Point2::new(0.02, -0.9), Point2::new(0.95, 0.8), T)
-                    .unwrap(),
+                crate::Line2d::segment(Point2::new(0.02, -0.9), Point2::new(0.95, 0.8), T).unwrap(),
             ),
             stretched.clone(),
         )))
@@ -590,7 +589,7 @@ fn tangent_scales_hold_every_tangent_over_the_box() {
 /// A cubic patch over `[0, 1]^2` with knots at the quarters, its poles
 /// raised unevenly so that its second derivatives are large.
 fn knotted_patch() -> SurfaceGeometry {
-    use ogeom_geom::BSplineSurface;
+    use crate::BSplineSurface;
     use ogeom_math::ControlGrid;
     let knots = KnotVector::new(
         vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0],
@@ -619,7 +618,7 @@ fn knotted_patch() -> SurfaceGeometry {
 /// thousands of times too long, and the offset's not at all.
 #[test]
 fn a_box_a_rounding_past_a_knot_is_bounded_as_one_short_of_it() {
-    use ogeom_geom::OffsetSurface;
+    use crate::OffsetSurface;
     let patch = knotted_patch();
     let offset = SurfaceGeometry::Offset(Box::new(OffsetSurface::new(patch.clone(), 0.5).unwrap()));
     let knot = 0.75_f64;
@@ -652,7 +651,7 @@ fn a_box_a_rounding_past_a_knot_is_bounded_as_one_short_of_it() {
 /// before the corner runs at 6.
 #[test]
 fn a_box_ending_in_a_short_span_past_a_corner_is_bounded_by_that_span() {
-    use ogeom_geom::BSplineSurface;
+    use crate::BSplineSurface;
     use ogeom_math::ControlGrid;
     let row = [
         (0.0, 0.0),
@@ -703,4 +702,31 @@ fn a_box_ending_in_a_short_span_past_a_corner_is_bounded_by_that_span() {
             );
         }
     }
+}
+
+/// A polyline swept along z folds along the rulings over its corners and
+/// nowhere else; a smooth quadratic profile through the same points does
+/// not fold at all.
+#[test]
+fn a_swept_polyline_creases_along_its_corners_rulings_only() {
+    let points = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0)]
+        .map(|(x, y)| Point::new(x, y, 0.0))
+        .to_vec();
+    let corners = KnotVector::new(vec![0.0, 0.0, 0.25, 0.5, 1.0, 1.0], 1).unwrap();
+    let smooth = KnotVector::new(vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0], 2).unwrap();
+    let swept = |knots: KnotVector| -> SurfaceGeometry {
+        let profile: Curve = crate::BSplineCurve::new(knots, points.clone(), T)
+            .unwrap()
+            .into();
+        crate::ExtrusionSurface::over(profile, ogeom_math::Direction::Z, (0.0, 1.0))
+            .unwrap()
+            .into()
+    };
+    let folded = swept(corners);
+    let reach = (1e-9, 1e-9);
+    assert!(near_crease(&folded, (0.25, 0.5), reach));
+    assert!(near_crease(&folded, (0.5 + 5e-10, 0.3), reach));
+    assert!(!near_crease(&folded, (0.25 + 1e-6, 0.5), reach));
+    assert!(!near_crease(&folded, (0.75, 0.5), reach));
+    assert!(!near_crease(&swept(smooth), (0.5, 0.5), reach));
 }

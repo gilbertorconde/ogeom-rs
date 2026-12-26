@@ -2317,6 +2317,15 @@ pub(crate) fn fill(
                         held[1] = inside_exactly(face_b, vb, &lb, tol);
                     }
                 }
+                // Every point within the weld distance of a curved rim: the
+                // outline's chords stand further off it than that, and the
+                // pcurves are counted at the middle after all.
+                if held[0].is_none() {
+                    held[0] = inside_exactly_near_rim(face_a, ua, &la, tol);
+                }
+                if held[1].is_none() {
+                    held[1] = inside_exactly_near_rim(face_b, ub, &lb, tol);
+                }
                 Ok([
                     held[0].unwrap_or_else(|| inside_many(&la, ua)),
                     held[1].unwrap_or_else(|| inside_many(&lb, ub)),

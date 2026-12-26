@@ -54,6 +54,7 @@ mod aside;
 mod ball_chart;
 mod bins;
 mod box_tree;
+mod clear;
 mod defeature;
 mod fill;
 mod fine;

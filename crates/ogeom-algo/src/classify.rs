@@ -2109,6 +2109,22 @@ impl SolidBoundary {
                         // needs zero or two; abandon the ray rather than guess.
                         continue 'directions;
                     }
+                    // Through a crease inside the face (the ruling of a kink
+                    // in an extruded profile), whose two sides may face the
+                    // ray either way: the ray can pass a reflex fold from
+                    // material into material. The normal read there is one
+                    // side's, so the crossing is not counted on it.
+                    let creased = ogeom_geom::span_hull::near_crease(
+                        surface,
+                        (u, v),
+                        (
+                            reach / du.magnitude().max(f64::MIN_POSITIVE),
+                            reach / dv.magnitude().max(f64::MIN_POSITIVE),
+                        ),
+                    );
+                    if creased {
+                        continue 'directions;
+                    }
                     let mut rings = prepared.rings(model, ring_deflection, tol)?;
                     let mut at = rings.place(surface, Point2::new(u, v), tol);
                     let band = parametric_band(
@@ -2213,6 +2229,16 @@ impl SolidBoundary {
                 };
                 let normal = du.cross(dv);
                 if normal.magnitude() <= tol.confusion() {
+                    continue;
+                }
+                // A foot on a crease (a probe's nearest point in a reflex
+                // fold often is) has one side's normal, which says nothing
+                // of the side the probe stands on.
+                let reaches = (
+                    reach / du.magnitude().max(f64::MIN_POSITIVE),
+                    reach / dv.magnitude().max(f64::MIN_POSITIVE),
+                );
+                if ogeom_geom::span_hull::near_crease(surface, (u, v), reaches) {
                     continue;
                 }
                 let at = rings.place(surface, Point2::new(u, v), tol);

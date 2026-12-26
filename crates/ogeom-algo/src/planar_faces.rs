@@ -869,9 +869,12 @@ impl Probe {
                 if !a.bound.overlaps(&b.bound, self.margin) {
                     continue;
                 }
-                let at_shared_end = |p: Point2| {
-                    a.ends.iter().any(|e| (p - *e).magnitude() <= self.margin)
-                        && b.ends.iter().any(|e| (p - *e).magnitude() <= self.margin)
+                // Whether a shared end lies within `within` of `p`.
+                let near_shared_end = |p: Point2, within: f64| {
+                    a.ends.iter().any(|e| {
+                        (p - *e).magnitude() <= within
+                            && b.ends.iter().any(|f| (*f - *e).magnitude() <= self.margin)
+                    })
                 };
                 let met = intersect_curves_2d(&a.curve, &b.curve, self.options(), tol)?;
                 for overlap in &met.overlaps {
@@ -879,8 +882,23 @@ impl Probe {
                         ogeom_bail!(Construction, "wire {i} runs back over itself");
                     }
                 }
-                if met.crossings.iter().any(|c| !at_shared_end(c.point)) {
-                    ogeom_bail!(Construction, "wire {i} crosses itself");
+                for c in &met.crossings {
+                    if near_shared_end(c.point, self.margin) {
+                        continue;
+                    }
+                    if c.reach == 0.0 {
+                        ogeom_bail!(Construction, "wire {i} crosses itself");
+                    }
+                    // A touch whose stretch runs into the end the two edges
+                    // share is that end, drawn out where they leave it
+                    // nearly together. Anywhere else a touch may hide a
+                    // crossing, so it cannot be passed over.
+                    if !near_shared_end(c.point, c.reach + self.margin) {
+                        ogeom_bail!(
+                            Construction,
+                            "wire {i} touches itself where no crossing can be told apart"
+                        );
+                    }
                 }
             }
         }
@@ -1054,6 +1072,11 @@ impl Probe {
                 for crossing in &met.crossings {
                     if crossing.on_a <= self.margin {
                         return Ok(Side::On);
+                    }
+                    // A touch, or crossings too near together to tell
+                    // apart, has no parity of its own.
+                    if crossing.reach > 0.0 {
+                        continue 'ray;
                     }
                     let mut tangent = piece.curve.d1_at(crossing.on_b, tol)?;
                     if piece.reversed {

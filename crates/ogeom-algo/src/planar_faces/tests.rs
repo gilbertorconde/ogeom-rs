@@ -699,3 +699,155 @@ fn make_edge_between_refuses_a_circle_too_large_to_evaluate() {
         "{err}"
     );
 }
+
+/// An outer wire whose top edge is the parabola `n = 0.3 + (s - s0)^2`
+/// over `s` in `[-1, 1]`, a square hole whose top edge runs along
+/// `n = 0.3 + eps`, all turned by 0.3 rad. A ray along the hole's top edge
+/// crosses the parabola twice, at `s0 ± sqrt(eps)`, inside one sample
+/// step; read as one crossing it would put the hole outside. Down to a
+/// dip too shallow to tell the two apart, the hole stays one.
+#[test]
+fn a_hole_whose_ray_grazes_a_shallow_dip_of_the_outer_wire_is_a_hole() {
+    let theta: f64 = 0.3;
+    let turned = |s: f64, n: f64| {
+        p(
+            s * theta.cos() - n * theta.sin(),
+            s * theta.sin() + n * theta.cos(),
+        )
+    };
+    for s0 in [1.0 / 128.0, 3.0 / 256.0] {
+        for eps in [1e-5, 1e-6, 1e-7, 1e-8, 1e-12] {
+            let mut m = Model::new();
+            let top = |s: f64| 0.3 + (s - s0) * (s - s0);
+            let middle = (4.0 * top(0.0) - top(1.0) - top(-1.0)) / 2.0;
+            let knots = KnotVector::new(vec![0., 0., 0., 1., 1., 1.], 2).unwrap();
+            let dip: Curve = BSplineCurve::new(
+                knots,
+                vec![
+                    turned(1.0, top(1.0)),
+                    turned(0.0, middle),
+                    turned(-1.0, top(-1.0)),
+                ],
+                tol(),
+            )
+            .unwrap()
+            .into();
+            let outer = chained(
+                &mut m,
+                vec![
+                    segment(turned(-1.0, -1.0), turned(1.0, -1.0)),
+                    segment(turned(1.0, -1.0), turned(1.0, top(1.0))),
+                    (dip, (0.0, 1.0)),
+                    segment(turned(-1.0, top(-1.0)), turned(-1.0, -1.0)),
+                ],
+            );
+            // The hole's first edge runs along the ray: its middle is the
+            // point read against the outer wire.
+            let n = 0.3 + eps;
+            let hole = polygon(
+                &mut m,
+                &[
+                    turned(-0.6, n),
+                    turned(-0.4, n),
+                    turned(-0.4, n - 0.2),
+                    turned(-0.6, n - 0.2),
+                ],
+            );
+            let built = faces_from_planar_wires(&mut m, Plane::XY, &[outer, hole], tol()).unwrap();
+            assert_eq!(built.wire_of, vec![vec![0, 1]], "s0 {s0}, eps {eps}");
+        }
+    }
+}
+
+/// A wire with a quadratic spline `y = x(x − 2)` from `(0, 0)` to `(2, 0)`,
+/// then straight edges up to `(2, 1)`, down to the point `V` on the
+/// spline at `x = vx`, on to `(0.5, −2)` below the spline and back to the
+/// start: its edges pass from above the spline to below it through `V`, a
+/// vertex of the wire that is no end of the spline, so the wire crosses
+/// itself there, turned about the origin or not.
+#[test]
+fn a_wire_crossing_its_own_spline_at_a_vertex_is_refused() {
+    for vx in [1.0_f64, 0.6, 1.3] {
+        for turn in [0.0_f64, 0.3] {
+            let (sin, cos) = turn.sin_cos();
+            let at = |x: f64, y: f64| p(x * cos - y * sin, x * sin + y * cos);
+            let mut m = Model::new();
+            let spline: Curve = BSplineCurve::new(
+                KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+                vec![at(0.0, 0.0), at(1.0, -2.0), at(2.0, 0.0)],
+                tol(),
+            )
+            .unwrap()
+            .into();
+            let v = at(vx, vx * (vx - 2.0));
+            let wire = chained(
+                &mut m,
+                vec![
+                    (spline, (0.0, 1.0)),
+                    segment(at(2.0, 0.0), at(2.0, 1.0)),
+                    segment(at(2.0, 1.0), v),
+                    segment(v, at(0.5, -2.0)),
+                    segment(at(0.5, -2.0), at(0.0, 0.0)),
+                ],
+            );
+            let e = refusal(faces_from_planar_wires(&mut m, Plane::XY, &[wire], tol()));
+            assert!(
+                e.contains("wire 0 crosses itself"),
+                "vx {vx}, turn {turn}: {e}"
+            );
+        }
+    }
+}
+
+/// A full circle of radius `r` about `centre` as four rational quadratic
+/// arcs, joined where it starts at `centre + (r, 0)`.
+fn rational_circle_wire(m: &mut Model, centre: Point, r: f64) -> Shape {
+    let w = FRAC_1_SQRT_2;
+    let poles: Vec<Weighted<Point>> = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ]
+    .iter()
+    .map(|&(x, y, weight)| {
+        Weighted::new(p(centre.x + r * x, centre.y + r * y), weight, tol()).unwrap()
+    })
+    .collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    let curve: Curve = BSplineCurve::rational(KnotVector::new(knots, 2).unwrap(), poles)
+        .unwrap()
+        .into();
+    let v = make_vertex(m, p(centre.x + r, centre.y)).shape;
+    let edge = make_edge_between(m, curve, (0.0, 4.0), &v, &v, tol())
+        .unwrap()
+        .shape;
+    make_wire(m, &[edge], tol()).unwrap().shape
+}
+
+/// Two rational circles a little apart, one inside the other: one face
+/// with a hole, its area `π (r² − ρ²)` for radii `r` and `ρ`, the inner
+/// one about its own centre where it is moved off (still clear inside).
+#[test]
+fn a_thin_annulus_of_rational_circles_is_one_face_with_a_hole() {
+    for (r, gap, off) in [
+        (1.0, 1e-5, 0.0),
+        (1.0, 1e-6, 0.0),
+        (10.0, 1e-4, 0.0),
+        (100.0, 1e-3, 0.0),
+        (1.0, 2e-5, 1e-5),
+    ] {
+        let mut m = Model::new();
+        let outer = rational_circle_wire(&mut m, p(0.0, 0.0), r);
+        let inner = rational_circle_wire(&mut m, p(off, 0.0), r - gap);
+        let built = faces_from_planar_wires(&mut m, Plane::XY, &[outer, inner], tol()).unwrap();
+        assert_eq!(built.wire_of, vec![vec![0, 1]], "r {r}, gap {gap}");
+        let areas = checked(&m, &built, Vector::Z);
+        close(areas[0], PI * (r * r - (r - gap) * (r - gap)));
+    }
+}
