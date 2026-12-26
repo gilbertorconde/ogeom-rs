@@ -331,13 +331,15 @@ fn lacks_second(curve: &Curve, t: f64, tol: Tolerances) -> bool {
 /// Levenberg-Marquardt on the gap vector `a(t) - b(s)`, each step one the
 /// gap falls along. A pair of points within the gap is a crossing, the
 /// nearest found. Otherwise the descent ends where the gap's gradient
-/// `(gap · a', -gap · b')`, read square to any domain end the pair sits on,
-/// falls within the polish's stationarity tolerance, or where no step
-/// lowers the gap and the gradient is within the gap's own rounding. Such a
-/// pair is stationary, but the first-order model sees only the matrix
-/// `J^T J` of the two tangents, which is singular where they run together:
-/// there a pair between two crossings close by (a line just inside a
-/// circle it is all but tangent to) is stationary and no closest approach.
+/// `(gap · a', -gap · b')`, read square to any domain end the pair sits on
+/// or lies within the parametric tolerance of, falls within the rounding of
+/// the points and tangents it is made of, or where no step lowers the gap
+/// and the gradient is too small for the gap's rounding to show a descent
+/// along it. Such a pair is stationary, but the first-order model sees only
+/// the matrix `J^T J` of the two tangents, which is singular where they run
+/// together: there a pair between two crossings close by (a line just
+/// inside a circle it is all but tangent to) is stationary and no closest
+/// approach.
 /// So the gap is read along that matrix's weakest direction, both ways, at
 /// each of thirteen scales from the seed's segment down by fours,
 /// and the descent goes on from the first reading lower than the
@@ -417,16 +419,16 @@ fn descend(
         let pb = b.point_at(s, tol).ok()?;
         Some((pa, pa - pb, a.d1_at(t, tol).ok()?, b.d1_at(s, tol).ok()?))
     };
-    // Which way the parameter may not move at a domain end: the gradient's
+    // Which way the parameter may not move at a domain end, a parameter
+    // within the parametric tolerance of it being at it: the gradient's
     // part pushing past it is no descent the pair can take.
     let blocked = |curve: &Curve, x: f64, g: f64| {
         if curve.is_periodic() {
             return false;
         }
         let (lo, hi) = curve.domain();
-        (x <= lo && g > 0.0) || (x >= hi && g < 0.0)
+        (x <= lo + tol.parametric() && g > 0.0) || (x >= hi - tol.parametric() && g < 0.0)
     };
-    let stationary = tol.confusion() * 0.01 / tol.unit();
     let Some(mut here) = at(t, s) else {
         return Descent::Stalled { t, s };
     };
@@ -461,7 +463,21 @@ fn descend(
                 matrix: (a11, a12, a22),
             },
         };
-        if grad[0].hypot(grad[1]) <= stationary {
+        // The gap vector is the difference of two points, each rounded to a
+        // few units in the last place of its own coordinates, and the
+        // gradient is it times the tangents, rounded to as many of their
+        // own size: a gradient within that rounding is stationary. And a
+        // step against a gradient `g` lowers the half square of the gap
+        // by at most `|g|^2 / (2 |J|^2)`, which shows past that square's
+        // rounding, the gap times `δ`, only where `|g|` passes
+        // `|J| sqrt(2 |gap| δ)`: below that no descent can be read.
+        let pb = pa - gap;
+        let delta = 16.0
+            * f64::EPSILON
+            * ((pa - Point::ORIGIN).magnitude() + (pb - Point::ORIGIN).magnitude() + size);
+        let reach = da.magnitude() + db.magnitude();
+        let gradient = grad[0].hypot(grad[1]);
+        if gradient <= 2.0 * reach * delta {
             return settled(best);
         }
         let floor = f64::EPSILON * (a11 + a22);
@@ -485,11 +501,10 @@ fn descend(
         }
         let Some((nt, ns, next)) = moved else {
             // No step lowers the gap: stationary to the gap's own rounding
-            // where the gradient is no larger than that rounding lets it
-            // be resolved, the gap carrying a relative error of `ε` and so
-            // its gradient one of `√ε` of the gap times the tangents.
-            let floor = f64::EPSILON.sqrt() * size * (da.magnitude() + db.magnitude());
-            if best.is_some() || grad[0].hypot(grad[1]) <= floor {
+            // where the gradient is no larger than that rounding lets a
+            // descent along it be read.
+            let floor = reach * (2.0 * size * delta).sqrt();
+            if best.is_some() || gradient <= floor {
                 return settled(best);
             }
             return Descent::Stalled { t, s };
@@ -612,10 +627,20 @@ fn contact_between_3d(
     if (to.on_a - from.on_a).abs() <= tol.parametric() {
         return true;
     }
+    // The second curve's parameters taken the short way round its period,
+    // so a contact astride its seam is seeded along the contact.
+    let mut run_b = to.on_b - from.on_b;
+    if b.is_periodic() {
+        let (lo, hi) = b.domain();
+        let period = hi - lo;
+        if run_b.abs() > 0.5 * period {
+            run_b -= period.copysign(run_b);
+        }
+    }
     (1..=3).all(|k| {
         let f = f64::from(k) / 4.0;
         let t = from.on_a + (to.on_a - from.on_a) * f;
-        let seed = from.on_b + (to.on_b - from.on_b) * f;
+        let seed = clamp_3d(b, from.on_b + run_b * f);
         a.point_at(t, tol)
             .ok()
             .and_then(|p| foot_on_3d(b, p, seed, tol))

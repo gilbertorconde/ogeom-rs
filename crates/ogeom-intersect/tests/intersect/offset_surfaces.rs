@@ -217,3 +217,107 @@ fn an_offset_of_an_offset_circle_is_crossed_touched_or_missed_as_its_closed_form
         }
     }
 }
+
+#[test]
+fn an_offset_of_an_offset_circle_large_or_far_out_is_crossed_or_missed_as_its_closed_form_says() {
+    // The circle of radius `5 s` offset by `s` twice is the circle of
+    // radius `r = 7 s`. A line square to the radius at angle `a`, `r + dx`
+    // from the centre, crosses it `√(r² - (r + dx)²)` either side of that
+    // radius for `dx < 0` and misses it by `dx` for `dx > 0`. Far out or
+    // large, the points' rounding passes any absolute stationarity bound,
+    // and a miss just beyond the gap was refused as never settling.
+    let options = CurveCurveOptions::default();
+    let far = Point::new(1.234_567e6, -0.765_432_1e6, 0.3e6);
+    let cases: [(Point, f64, f64, &[f64]); 4] = [
+        (Point::ORIGIN, 1e3, 0.0, &[-1e-4, 1.1e-7, 2e-7, 1e-6]),
+        (Point::ORIGIN, 1e3, 0.6, &[-1e-4, 2e-7, 1e-6, 1e-3]),
+        (far, 1.0, 0.0, &[-1e-4, 1e-3]),
+        (Point::ORIGIN, 1.0, 0.6, &[-1e-6, 2e-7, 1e-3]),
+    ];
+    for (centre, s, angle, shifts) in cases {
+        let frame = Frame::new(centre, Direction::Z, Direction::X, T).unwrap();
+        let circle: Curve = CircleCurve::new(Circle::new(frame, 5.0 * s, T).unwrap()).into();
+        let once = Curve::Offset(Box::new(OffsetCurve::new(circle, s, Direction::Z).unwrap()));
+        let twice = Curve::Offset(Box::new(OffsetCurve::new(once, s, Direction::Z).unwrap()));
+        let r = 7.0 * s;
+        let (sin, cos) = f64::sin_cos(angle);
+        let radial = Vector::new(cos, sin, 0.0);
+        let along = Vector::new(-sin, cos, 0.0);
+        for &dx in shifts {
+            let foot = centre + radial * (r + dx);
+            let line: Curve = LineCurve::over(
+                Axis::new(foot - along * (2.0 * r), Direction::new(along, T).unwrap()),
+                0.0,
+                4.0 * r,
+            )
+            .unwrap()
+            .into();
+            for (a, b) in [(&twice, &line), (&line, &twice)] {
+                let label = format!("radius {r}, centre {centre:?}, angle {angle}, dx {dx:e}");
+                let found =
+                    intersect_curves(a, b, options, T).unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert!(found.overlaps.is_empty(), "{label}: {found:?}");
+                if dx > 0.0 {
+                    assert!(found.crossings.is_empty(), "{label}: {found:?}");
+                    continue;
+                }
+                let y = (r + dx).mul_add(-(r + dx), r * r).sqrt();
+                let mut offs: Vec<f64> = found
+                    .crossings
+                    .iter()
+                    .map(|c| (c.point - foot).dot(along))
+                    .collect();
+                offs.sort_by(f64::total_cmp);
+                assert_eq!(offs.len(), 2, "{label}: {found:?}");
+                // A crossing this shallow is placed to the gap over the
+                // slope the line meets the circle at.
+                let slack = 4.0 * options.gap * r / y;
+                for (got, want) in offs.iter().zip([-y, y]) {
+                    assert!((got - want).abs() <= slack, "{label}: {got} for {want}");
+                }
+            }
+        }
+    }
+    // A line inside the circle of radius 7000 by less than the gap stays
+    // within the gap of it between its two crossings, which are one
+    // contact in either order, astride the circle's seam too.
+    let circle: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 7000.0, T).unwrap()).into();
+    let x: f64 = 7000.0 - 5e-8;
+    let line: Curve = LineCurve::over(
+        Axis::new(Point::new(x, -100.0, 0.0), Direction::Y),
+        0.0,
+        200.0,
+    )
+    .unwrap()
+    .into();
+    let y = x.mul_add(-x, 7000.0 * 7000.0).sqrt();
+    for (a, b) in [(&circle, &line), (&line, &circle)] {
+        let found = intersect_curves(a, b, options, T).unwrap();
+        let [contact] = found.crossings.as_slice() else {
+            panic!("a contact within the gap: {found:?}");
+        };
+        for want in [Point::new(x, -y, 0.0), Point::new(x, y, 0.0)] {
+            assert!(contact.point.distance(want) <= contact.reach, "{contact:?}");
+        }
+    }
+    // A radial segment starting `1e-6` outside the circle of radius 7, its
+    // start the stationary pair, at the end of its domain.
+    let circle: Curve = CircleCurve::new(Circle::new(Frame::WORLD, 5.0, T).unwrap()).into();
+    let once = Curve::Offset(Box::new(
+        OffsetCurve::new(circle, 1.0, Direction::Z).unwrap(),
+    ));
+    let twice = Curve::Offset(Box::new(OffsetCurve::new(once, 1.0, Direction::Z).unwrap()));
+    let (sin, cos) = f64::sin_cos(0.6);
+    let radial = Direction::new(Vector::new(cos, sin, 0.0), T).unwrap();
+    let start = Point::ORIGIN + radial.vector() * (7.0 + 1e-6);
+    let segment: Curve = LineCurve::over(Axis::new(start, radial), 0.0, 3.0)
+        .unwrap()
+        .into();
+    for (a, b) in [(&twice, &segment), (&segment, &twice)] {
+        let found = intersect_curves(a, b, options, T).unwrap();
+        assert!(
+            found.crossings.is_empty() && found.overlaps.is_empty(),
+            "{found:?}"
+        );
+    }
+}
