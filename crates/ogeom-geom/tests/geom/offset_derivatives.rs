@@ -668,11 +668,10 @@ fn refused_by_bound(why: &OgeomError) -> bool {
 fn an_offset_of_a_spline_far_out_is_its_twin_s_to_the_budget_or_refused_by_name() {
     // The offset by 0.3 of the exact octant of the unit ball is the octant
     // of the ball of radius 1.3, whose derivatives do not depend on where it
-    // stands: read about the origin, its spline's sums are as small as its
-    // terms. A million out, the spline's partials are sums over control
-    // points a million long, which cancel to the size of the ball: they
-    // keep the digits the placement leaves, and towards the pole the
-    // normal's two divisions magnify those past the result.
+    // stands. A million out, the spline's partials are summed over its
+    // controls taken relative to one of them, and the rounding bound must
+    // read them as summed; towards the pole the normal's two divisions
+    // magnify any rounding past the result, and the bound refuses there.
     let far = Point::new(1.141_592_6e6, -0.718_281_8e6, 0.577_215_6e6);
     let twin = octant(Point::ORIGIN, 1.3);
     let mut refused = 0;

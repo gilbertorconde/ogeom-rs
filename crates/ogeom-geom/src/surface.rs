@@ -3357,6 +3357,134 @@ mod tests {
         }
     }
 
+    /// A rational patch of unequal weights a million out has the partials
+    /// of its twin at the origin, and its partials' rounding bounds hold
+    /// them. Far out the sums run on the controls taken relative to the
+    /// span's first one, the surface moved by it, whose partials are the
+    /// same; a quotient rule fed the whole point beside the moved partials
+    /// would be off by that point times the weights' derivatives.
+    ///
+    /// First the points lie on a grid of 1/1024 and the weights have a few
+    /// bits, so each control moved by the span's first is exact and the
+    /// twin made of the moved controls is summed from the same numbers: its
+    /// partials are the far ones bit for bit, and its bounds, those of
+    /// controls the size of the patch, are the far ones too. Then the
+    /// weights and the shift have any digits, and the twin is the far
+    /// patch's controls each moved back by the shift in one rounding. Moved
+    /// by the shift or by the first control, each is the surface moved, its
+    /// controls rounded once on the way, which both bounds count: the two
+    /// differ by no more than both bounds and a
+    /// [`PARTIAL`](crate::rounding::PARTIAL) of each. Both patches' partials
+    /// are throughout those of [`bspline::rational_surface_derivatives`],
+    /// bit for bit.
+    #[test]
+    fn a_rational_patch_a_million_out_has_its_twin_s_partials_within_their_bounds() {
+        use crate::rounding::PARTIAL;
+        let (nu, nv) = (5, 4);
+        let (ku, kv) = (
+            KnotVector::clamped_uniform(3, nu).unwrap(),
+            KnotVector::clamped_uniform(2, nv).unwrap(),
+        );
+        let patch = |controls: Vec<Weighted<Point>>| {
+            let grid = ControlGrid::new(controls, nu, nv).unwrap();
+            BSplineSurface::rational(ku.clone(), kv.clone(), grid).unwrap()
+        };
+        let at = [
+            (0.37, 0.21),
+            (0.5, 0.5),
+            (0.93, 0.77),
+            (0.0, 1.0),
+            (1.0, 0.0),
+        ];
+        let orders = (1..=3usize).flat_map(|n| (0..=n).map(move |k| (k, n - k)));
+        let size = |p: Point| (p - Point::ORIGIN).magnitude();
+        let check =
+            |far: &BSplineSurface, twin: &dyn Fn(f64, f64) -> BSplineSurface, exact: bool| {
+                for (u, v) in at {
+                    let near = twin(u, v);
+                    let (a, ea) = spline_partials(far, u, v, T).unwrap();
+                    let (b, eb) = spline_partials(&near, u, v, T).unwrap();
+                    for (surface, got) in [(far, a), (&near, b)] {
+                        let want = bspline::rational_surface_derivatives(
+                            &surface.u_knots,
+                            &surface.v_knots,
+                            &surface.grid,
+                            u,
+                            v,
+                            3,
+                            T,
+                        )
+                        .unwrap();
+                        for (k, l) in orders.clone().chain([(0, 0)]) {
+                            assert_eq!(got[k][l], want[k][l], "d{k}{l} at ({u}, {v})");
+                        }
+                    }
+                    for (k, l) in orders.clone() {
+                        let (x, y) = (a[k][l] - Point::ORIGIN, b[k][l] - Point::ORIGIN);
+                        if exact {
+                            assert_eq!(x, y, "d{k}{l} at ({u}, {v})");
+                            assert_eq!(ea[k][l], eb[k][l], "bound on d{k}{l} at ({u}, {v})");
+                        }
+                        let bound = ea[k][l] + eb[k][l] + PARTIAL * (size(a[k][l]) + size(b[k][l]));
+                        assert!(
+                            (x - y).magnitude() <= bound,
+                            "d{k}{l} at ({u}, {v}): {x:?} far, {y:?} near, bound {bound:e}"
+                        );
+                    }
+                }
+            };
+
+        // On a grid of 1/1024, weights of a few bits, 2^20 out each way.
+        let shape = |i: usize, j: usize| {
+            #[allow(clippy::cast_precision_loss)]
+            let (x, y) = (i as f64, j as f64);
+            Vector::new(0.25 * x, 0.375 * y, (x - 2.0) * (y - 1.5) / 1024.0 * 37.0)
+        };
+        let weights = [1.0, 0.75, 1.5, 0.5, 1.25];
+        let weight = |i: usize, j: usize| weights[i] * if j % 2 == 1 { 2.0 } else { 1.0 };
+        let shift = Point::new(1_048_576.0, 1_048_576.0, -1_048_576.0);
+        let controls = |by: Point, less: Vector| {
+            (0..nu)
+                .flat_map(|i| (0..nv).map(move |j| (i, j)))
+                .map(|(i, j)| Weighted::new(by + (shape(i, j) - less), weight(i, j), T).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let far = patch(controls(shift, Vector::ZERO));
+        let twin = |u: f64, v: f64| {
+            let i = ku.span(u, T).unwrap() - 3;
+            let j = kv.span(v, T).unwrap() - 2;
+            patch(controls(Point::ORIGIN, shape(i, j)))
+        };
+        check(&far, &twin, true);
+
+        // Weights and shift of any digits.
+        let weights = [0.73, 0.3, 1.7, 0.9, 1.1];
+        let shift = Vector::new(1.14e6, -0.72e6, 0.58e6);
+        let mut stored = Vec::with_capacity(nu * nv);
+        for (i, w) in weights.iter().enumerate() {
+            for j in 0..nv {
+                #[allow(clippy::cast_precision_loss)]
+                let (x, y) = (i as f64, j as f64);
+                let p = Point::new(0.31 * x, 0.37 * y, 0.11 * (x - 2.0) * (y - 1.3));
+                let w = if j % 2 == 1 { w * 1.3 } else { *w };
+                stored.push(Weighted::new(p + shift, w, T).unwrap());
+            }
+        }
+        let moved = stored
+            .iter()
+            .map(|c| Weighted {
+                scaled: Point::new(
+                    (-c.weight).mul_add(shift.x, c.scaled.x),
+                    (-c.weight).mul_add(shift.y, c.scaled.y),
+                    (-c.weight).mul_add(shift.z, c.scaled.z),
+                ),
+                weight: c.weight,
+            })
+            .collect();
+        let moved = patch(moved);
+        check(&patch(stored), &|_, _| moved.clone(), false);
+    }
+
     #[test]
     fn a_sphere_is_not_periodic_in_latitude() {
         // Wrapping past a pole would land on the far side of the sphere, which
