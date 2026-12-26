@@ -441,15 +441,15 @@ pub(super) fn boundary_ring(
                 }
                 // Beside a degenerate row (a cone's apex, a sphere's pole)
                 // the surface barely moves along it, and a step there runs
-                // the parameter any number of periods off. A periodic
-                // direction comes back on itself, so the copy nearest the
-                // start is the same point of the surface. Where the surface
+                // the parameter any number of periods off. A direction that
+                // repeats, or closes on itself, comes back on itself, so the
+                // copy nearest the start is the same point of the surface. Where the surface
                 // refuses the point, the solve has left it. A plane's window
                 // is only where its face was built, and a face merged from
                 // two keeps one's: the plane is asked, not its window.
                 {
                     let ((ua, ub), (va, vb)) = geometry.domain();
-                    let periodic = [geometry.is_periodic_u(), geometry.is_periodic_v()];
+                    let periodic = [wraps_u, wraps_v];
                     let near = |x: f64, from: f64, lo: f64, hi: f64, periodic: bool| {
                         if periodic && hi > lo {
                             x - ((x - from) / (hi - lo)).round() * (hi - lo)
@@ -885,13 +885,15 @@ fn unfold_feet(ring: &mut [Point2], at_feet: &[(usize, Point2)]) {
     }
 }
 
-/// Close a ring that winds a periodic direction of its chart and found no
-/// partner to pair with.
+/// Close a ring that winds a direction of its chart that comes back on
+/// itself, `periods` as [`chart_periods`](super::chart_periods) reads
+/// them, and found no partner to pair with; its closing columns drawn to
+/// `deflection` where the face stands at `placement`.
 ///
-/// A ring that winds one periodic direction of a doubly-periodic surface
-/// (a diagonal loop on a torus) ends a whole period from where it
+/// A ring that winds one direction of a chart closing both ways (a
+/// diagonal loop on a torus) ends a whole period from where it
 /// began, and the face is the band between the chain and its own
-/// translate one period over in the *other* periodic direction, joined
+/// translate one period over in the *other* direction, joined
 /// at the ends by columns that lift to one 3D circle. The translate's
 /// anchors are the same 3D points, and the joining columns' two copies
 /// lift identically, so the weld closes them exactly as it closes a seam.
@@ -906,8 +908,8 @@ pub(super) fn close_wound_ring(
     ring: &mut Vec<Point2>,
     anchors: &mut Vec<Option<Point>>,
     geometry: &SurfaceGeometry,
-    placement: &ogeom_math::Transform,
-    deflection: Deflection,
+    (wraps_u, wraps_v): (Option<f64>, Option<f64>),
+    (placement, deflection): (&ogeom_math::Transform, Deflection),
     met: &std::cell::Cell<bool>,
     tol: Tolerances,
 ) {
@@ -916,17 +918,18 @@ pub(super) fn close_wound_ring(
     };
     use ogeom_geom::Surface as _;
     let ((ua, ub), (va, vb)) = geometry.domain();
+    let (closes_u, closes_v) = (wraps_u.is_some(), wraps_v.is_some());
     let du = last.x - first.x;
     let dv = last.y - first.y;
-    let winds_u = geometry.is_periodic_u()
+    let winds_u = closes_u
         && (du.abs() - (ub - ua)).abs() <= (ub - ua) * 1e-3
         && dv.abs() <= (vb - va).max(1.0) * 1e-3;
-    let winds_v = geometry.is_periodic_u()
-        && geometry.is_periodic_v()
+    let winds_v = closes_u
+        && closes_v
         && (dv.abs() - (vb - va)).abs() <= (vb - va) * 1e-3
         && du.abs() <= (ub - ua).max(1.0) * 1e-3;
-    // Where does a u-winding ring close against? On a doubly
-    // periodic surface, its own translate one v-period over. On a
+    // Where does a u-winding ring close against? On a chart closing
+    // both ways, its own translate one v-period over. On a
     // cone or sphere, the row where the surface collapses to a point
     // (the apex or the pole), which every u reaches: the closure
     // costs no area error because the row has none.
@@ -940,7 +943,7 @@ pub(super) fn close_wound_ring(
         };
         p.distance(q) <= tol.confusion() * 10.0 && p.distance(r) <= tol.confusion() * 10.0
     };
-    let target_v = if winds_u && !geometry.is_periodic_v() {
+    let target_v = if winds_u && !closes_v {
         // The nearer degenerate row, if either end has one.
         let mid_v = f64::midpoint(first.y, last.y);
         // A cone's domain can extend past its apex. Its v coordinate
@@ -991,7 +994,7 @@ pub(super) fn close_wound_ring(
             ring.push(Point2::new(first.x, first.y + (v_apex - first.y) * f));
             anchors.push(None);
         }
-    } else if (winds_u && geometry.is_periodic_v()) || winds_v {
+    } else if (winds_u && closes_v) || winds_v {
         let shift = if winds_u {
             Point2::new(0.0, -(vb - va))
         } else {

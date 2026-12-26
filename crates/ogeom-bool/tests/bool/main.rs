@@ -1,6 +1,7 @@
 //! The integration tests of `ogeom-bool`, in one test program so the
 //! crate links once.
 
+mod baked_lobes;
 mod boolean_ball_drill;
 mod boolean_border_section;
 mod boolean_chain;

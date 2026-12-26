@@ -1447,8 +1447,9 @@ fn third_partials(
 /// along their frames' orthogonal axes, and round to a few units of their
 /// own size. A cone's radius `r0 + v tan` and a ring's `R + r cos v` cancel
 /// towards the apex or the axis, so the partials they scale round to the
-/// size of their terms. A spline's are sums over control points as large
-/// as its placement ([`crate::rounding::spline_rounding`]). A swept
+/// size of their terms. A spline's are sums over its control points, far
+/// from the origin taken relative to one of them
+/// ([`crate::rounding::spline_rounding`]). A swept
 /// surface's are its curve's, and a revolved curve's distance from the
 /// axis rounds to the size of its point and the axis's placement. An
 /// offset is read through the surface it spells, and one that spells none
@@ -1528,6 +1529,14 @@ type Table = [[f64; 4]; 4];
 /// (`[0][0]` the point itself), and the bounds on their rounding past a
 /// [`PARTIAL`](crate::rounding::PARTIAL) of each one's own size, as
 /// [`partial_rounding`] gives them, from one homogeneous table.
+///
+/// Far from the origin the table is summed over the controls taken
+/// relative to the span's first one ([`bspline::SurfaceSums`]), each moved
+/// in one rounding: the surface moved by that point, whose partials are
+/// the same. The bounds read the controls as summed, so far out they are
+/// of the controls' spread, not their placement. The bound at `[0][0]` is
+/// the point's as the sums read it, relative to that control's far out;
+/// only the partials' bounds are read.
 fn spline_partials(
     b: &BSplineSurface,
     u: f64,
@@ -1535,18 +1544,23 @@ fn spline_partials(
     tol: Tolerances,
 ) -> OgeomResult<([[Point; 4]; 4], Table)> {
     use crate::rounding::{Quotient, basis_bounds, spline_rounding};
+    use ogeom_math::bspline::Blend as _;
     let (p, q) = (b.u_knots.degree(), b.v_knots.degree());
     let (su, sv) = (b.u_knots.span(u, tol)?, b.v_knots.span(v, tol)?);
     let along = basis_bounds(&b.u_knots, u, tol)?;
     let across = basis_bounds(&b.v_knots, v, tol)?;
+    let sums = bspline::surface_sums(&b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol)?;
+    let origin = sums.origin();
+    let size = |p: Point| (p - Point::ORIGIN).magnitude();
     let window = (su - p..=su).flat_map(|i| {
         (sv - q..=sv).filter_map(move |j| {
-            b.grid
-                .get(i, j)
-                .map(|w| ((w.scaled - Point::ORIGIN).magnitude(), w.weight))
+            b.grid.get(i, j).map(|w| {
+                let w = origin.map_or(w, |first| w.relative_to(first));
+                (size(w.scaled), w.weight)
+            })
         })
     });
-    let h = bspline::surface_derivatives(&b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol)?;
+    let h = sums.table();
     let fill = |f: &dyn Fn(usize, usize) -> Point| {
         let mut t = [[Point::ORIGIN; 4]; 4];
         for (k, row) in t.iter_mut().enumerate() {
@@ -1566,14 +1580,24 @@ fn spline_partials(
         t
     };
     if !b.rational {
-        let partials = fill(&|k, l| h[k][l].scaled);
+        let mut partials = fill(&|k, l| h[k][l].scaled);
+        partials[0][0] = sums.point().scaled;
         return Ok((partials, spline_rounding(along, across, window, None)));
     }
-    let s = bspline::project_surface_derivatives(&h, 3, tol)?;
+    let s = sums.derivatives(tol)?;
+    // The quotient rule's terms as it reads them: its point is the table's
+    // divided through, relative to the first control's far out.
+    let w0 = h[0][0].weight;
     let quotient = Quotient {
-        scaled: table(&|k, l| (h[k][l].scaled - Point::ORIGIN).magnitude()),
+        scaled: table(&|k, l| size(h[k][l].scaled)),
         weight: table(&|k, l| h[k][l].weight),
-        point: table(&|k, l| (s[k][l] - Point::ORIGIN).magnitude()),
+        point: table(&|k, l| {
+            if k + l == 0 {
+                size(h[0][0].scaled) / w0
+            } else {
+                size(s[k][l])
+            }
+        }),
     };
     let partials = fill(&|k, l| s[k][l]);
     Ok((

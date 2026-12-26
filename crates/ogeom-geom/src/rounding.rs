@@ -10,8 +10,9 @@
 //! propagation of each term's rounding through those divisions. Each
 //! partial of the basis is taken to carry a rounding error of [`PARTIAL`]
 //! of its own size, and past that what its evaluation loses for its kind
-//! and placement: a spline's partials are sums over control points as
-//! large as its placement ([`spline_rounding`]), a cone's and a ring's
+//! and placement: a spline's partials are sums over its control points,
+//! as large as its placement, or for a surface far from the origin their
+//! spread about one of them ([`spline_rounding`]), a cone's and a ring's
 //! radius terms cancel towards the apex or the axis, a swept curve's
 //! rounding is its curve's. The arithmetic forming `c` and its derivatives
 //! adds a few units in the last place of the products it sums.
@@ -276,7 +277,9 @@ pub(crate) fn spline_curve_jet<P: ogeom_math::bspline::Blend>(
 
 /// The sizes of a rational spline's derivatives at a parameter, `[k][l]`
 /// as [`spline_rounding`] reads them: of its homogeneous derivatives'
-/// weighted points, of their weights, and of the quotient's derivatives.
+/// weighted points, of their weights, and of the quotient's derivatives,
+/// all as the quotient rule reads them (for a surface far out, summed
+/// relative to a control, point included).
 pub(crate) struct Quotient {
     pub(crate) scaled: [[f64; 4]; 4],
     pub(crate) weight: [[f64; 4]; 4],
@@ -287,8 +290,8 @@ pub(crate) struct Quotient {
 /// `[k][l]` for the derivative taken `k` times along the first direction
 /// and `l` along the second, `k + l` up to three: from [`basis_bounds`]
 /// along each direction (a curve's second is `([1, 0, 0, 0], [0; 4])`), and
-/// the window of control points the parameter's spans read, each its
-/// weighted point's size and its weight.
+/// the window of control points the parameter's spans read, as the sums
+/// read them, each its weighted point's size and its weight.
 ///
 /// A homogeneous derivative is a sum of products of two basis derivatives
 /// and a weighted point, so its rounding is at most the largest such point
@@ -297,6 +300,19 @@ pub(crate) struct Quotient {
 /// rule, `s_kl = (h_kl - sum C(k,i) C(l,j) s_(k-i)(l-j) w_ij) / w_00`, each
 /// term read with its size in `rational` and its bound, and the weight at
 /// the point dividing it.
+///
+/// A surface's derivatives far from the origin are summed over its
+/// controls taken relative to the span's first point `f`: each weighted
+/// point `w p` replaced by `w p - w f` in one rounding, the weights kept
+/// (`ogeom_math::bspline::SurfaceSums`). Whatever `f` is, rounded or not,
+/// those controls make the surface moved by `-f`: its homogeneous
+/// derivatives are `h_kl - f w_kl` and its quotient `s - f`, whose partials
+/// past the point are `s`'s exactly; a polynomial one's weights are all
+/// one, so `w_kl` is nought past the point and `h_kl` is unchanged. The
+/// computed table is then that surface's, summed over controls each
+/// rounded once from it, and the bound for any controls holds with the
+/// moved ones read here: the one rounding of each is one more along each
+/// term, within the count below.
 pub(crate) fn spline_rounding(
     along: ([f64; 4], [f64; 4]),
     across: ([f64; 4], [f64; 4]),
@@ -310,11 +326,14 @@ pub(crate) fn spline_rounding(
         heaviest = heaviest.max(weight);
         terms += 1;
     }
-    // Twice the largest point also holds the points' spread about any one
-    // point of their hull, which an evaluation about a local origin there
-    // sums instead.
-    let held = 2.0 * held.max(heaviest * point);
-    let point = 2.0 * point;
+    // Twice the sizes as read: they are of the controls as rounded, and the
+    // bound is first order.
+    let (held, point) = (2.0 * held, 2.0 * point);
+    // Each term of a sum is rounded at most `p + q + 3` times: once moved
+    // far out, once by each basis factor, and once by each of the `p + q`
+    // additions, `p + q + 1` being no more than `terms`. A unit `EPSILON`
+    // per rounding is twice the unit roundoff, which holds what the
+    // rounding of the rounded terms adds.
     #[allow(clippy::cast_precision_loss)]
     let sum = (terms + 6) as f64 * f64::EPSILON;
     let (su, eu) = along;

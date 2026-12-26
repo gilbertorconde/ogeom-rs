@@ -853,14 +853,14 @@ fn patch_bulge(
         // scene to, so the part draws as a speck. The trim says which part
         // of the net can matter.
         SurfaceGeometry::BSpline(spline) => {
-            let Some((u, v)) = chart_window(model, face, surface_id, tol)? else {
+            let Some((u, v)) = chart_window(model, face, surface_id, surface, tol)? else {
                 return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
             };
             return carried(spline_hull_over(spline, u, v, tol));
         }
         _ => return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY)),
     };
-    let Some(((ua, ub), (va, vb))) = chart_window(model, face, surface_id, tol)? else {
+    let Some(((ua, ub), (va, vb))) = chart_window(model, face, surface_id, surface, tol)? else {
         return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
     };
     // Both surfaces read the same way: a ring about the frame's z of
@@ -1125,12 +1125,16 @@ type Window = ((f64, f64), (f64, f64));
 
 /// A window of a face's chart its trim stays inside, as `(u, v)` ranges:
 /// the union of a guaranteed bound of each pcurve of its boundary, both
-/// images of a seam. `None` where an edge has no pcurve on the face's
-/// surface or one that is not bounded so.
+/// images of a seam. Across a band whose rims wind round a chart closing
+/// both ways, the band's own strip instead ([`wound_strip`]). `None`
+/// where an edge has no pcurve on the face's surface or one that is not
+/// bounded so, or where wires wind round the chart other than as one
+/// band's two rims.
 fn chart_window(
     model: &Model,
     face: &Shape,
     surface_id: ogeom_topo::SurfaceId,
+    surface: &SurfaceGeometry,
     tol: Tolerances,
 ) -> OgeomResult<Option<Window>> {
     let mut window: Option<(Point2, Point2)> = None;
@@ -1174,12 +1178,187 @@ fn chart_window(
             }
         }
     }
-    Ok(window.and_then(|(lo, hi)| {
+    let Some(window) = window.and_then(|(lo, hi)| {
         [lo.x, lo.y, hi.x, hi.y]
             .iter()
             .all(|c| c.is_finite())
             .then_some(((lo.x, hi.x), (lo.y, hi.y)))
-    }))
+    }) else {
+        return Ok(None);
+    };
+    Ok(match wound_strip(model, face, surface_id, surface, tol)? {
+        Strip::Stated => Some(window),
+        Strip::Across(0, range) => Some((range, window.1)),
+        Strip::Across(_, range) => Some((window.0, range)),
+        Strip::Whole => None,
+    })
+}
+
+/// How the wires of a face bound it across the direction they wind round,
+/// on a chart that closes both ways.
+enum Strip {
+    /// No wire winds, the chart does not close both ways, or a wire's walk
+    /// cannot be read: the pcurves' own bound holds the face.
+    Stated,
+    /// The face's strip across its two rims, along chart direction `0`
+    /// (`u`) or `1` (`v`).
+    Across(usize, (f64, f64)),
+    /// Wires wind round the chart, but not as one band's two rims.
+    Whole,
+}
+
+/// The strip a band's two rims bound across them, where they wind round a
+/// chart that closes across them too.
+///
+/// There the pcurves' bound can be the wrong strip: a rim stated a period
+/// over, or a band that is the complement of the strip its rims' pcurves
+/// span, lies outside it. A rim winding along `u` has the face on its left
+/// in the chart (`+v`) or, the face reversed, its right; so one rim is the
+/// floor the band stands on and the other its ceiling. The ceiling stands
+/// over the floor everywhere and under the floor's next copy, so its true
+/// extent across lies in `(floor low, floor high + period)`: every copy of
+/// its bound meeting that is a candidate, and the strip runs from the
+/// floor's low to the highest candidate's high.
+fn wound_strip(
+    model: &Model,
+    face: &Shape,
+    surface_id: ogeom_topo::SurfaceId,
+    surface: &SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<Strip> {
+    let (Some(pu), Some(pv)) = ogeom_mesh::chart_periods(surface, tol) else {
+        return Ok(Strip::Stated);
+    };
+    let periods = [pu, pv];
+    let flip = if face.orientation() == Orientation::Reversed {
+        -1.0
+    } else {
+        1.0
+    };
+    // (direction wound along, floor (+1) or ceiling (-1), extent across)
+    let mut rims: Vec<(usize, f64, (f64, f64))> = Vec::new();
+    for wire in model.children_of(face)? {
+        let Some((moved, lo, hi)) = walked(model, &wire, surface_id, periods, tol)? else {
+            return Ok(Strip::Stated);
+        };
+        let turns = [moved.x / pu, moved.y / pv];
+        let whole = turns.map(f64::round);
+        // A wire closes within a small part of a period, or it is not a
+        // walk this reads.
+        if (0..2).any(|k| {
+            let off = (turns[k] - whole[k]).abs();
+            off.is_nan() || off > 0.25
+        }) {
+            return Ok(Strip::Stated);
+        }
+        match (whole[0] != 0.0, whole[1] != 0.0) {
+            (false, false) => {}
+            (true, false) if whole[0].abs() == 1.0 => {
+                rims.push((0, whole[0] * flip, (lo.y, hi.y)));
+            }
+            // Travel along `+v` has `-u` on its left.
+            (false, true) if whole[1].abs() == 1.0 => {
+                rims.push((1, -whole[1] * flip, (lo.x, hi.x)));
+            }
+            _ => return Ok(Strip::Whole),
+        }
+    }
+    let [(along, a, first), (other, b, second)] = rims[..] else {
+        return Ok(if rims.is_empty() {
+            Strip::Stated
+        } else {
+            Strip::Whole
+        });
+    };
+    if along != other || a == b {
+        return Ok(Strip::Whole);
+    }
+    let ((fl, fh), (cl, ch)) = if a > 0.0 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let period = periods[1 - along];
+    // Copies `n` of the ceiling's bound meeting `(fl, fh + period)`.
+    let highest = ((fh + period - cl) / period).ceil() - 1.0;
+    let lowest = ((fl - ch) / period).floor() + 1.0;
+    if !(highest.is_finite() && lowest <= highest) {
+        return Ok(Strip::Whole);
+    }
+    Ok(Strip::Across(1 - along, (fl, highest.mul_add(period, ch))))
+}
+
+/// A wire's walk through its pcurves on `surface_id`, each one moved by the
+/// whole periods that continue the walk from the one before: how far the
+/// walk ends from where it starts, and a guaranteed bound of it. `None`
+/// where an edge has no pcurve there or one that is not bounded so.
+fn walked(
+    model: &Model,
+    wire: &Shape,
+    surface_id: ogeom_topo::SurfaceId,
+    periods: [f64; 2],
+    tol: Tolerances,
+) -> OgeomResult<Option<(ogeom_math::Vector2, Point2, Point2)>> {
+    use ogeom_geom::Curve2d as _;
+    use ogeom_math::Vector2;
+    let whole = |d: Vector2| {
+        Vector2::new(
+            (d.x / periods[0]).round() * periods[0],
+            (d.y / periods[1]).round() * periods[1],
+        )
+    };
+    let mut ends: Option<(Point2, Point2)> = None;
+    let (mut lo, mut hi) = (
+        Point2::new(f64::INFINITY, f64::INFINITY),
+        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for edge in model.ordered_children_of(wire)? {
+        let Some(repr) = model
+            .node(&edge)
+            .and_then(|n| n.data().as_edge())
+            .and_then(|d| d.pcurve_for(surface_id, edge.location()))
+        else {
+            return Ok(None);
+        };
+        let (sides, range) = match repr {
+            EdgeRepr::PCurve { curve, range, .. } => ([Some(*curve), None], *range),
+            EdgeRepr::Seam {
+                forward,
+                reversed,
+                range,
+                ..
+            } => ([Some(*forward), Some(*reversed)], *range),
+            _ => return Ok(None),
+        };
+        let (from, to) = if edge.orientation() == Orientation::Reversed {
+            (range.1, range.0)
+        } else {
+            range
+        };
+        // A seam's side is the one whose start lies nearest the walk's end.
+        let mut best: Option<(f64, &ogeom_geom::PlanarCurve, Vector2, Point2, Point2)> = None;
+        for id in sides.into_iter().flatten() {
+            let Some(curve) = model.geometry().pcurve(id) else {
+                return Ok(None);
+            };
+            let (a, b) = (curve.point_at(from, tol)?, curve.point_at(to, tol)?);
+            let shift = ends.map_or(Vector2::new(0.0, 0.0), |(_, end)| whole(end - a));
+            let gap = ends.map_or(0.0, |(_, end)| (end - (a + shift)).magnitude());
+            if best.is_none_or(|(g, ..)| gap < g) {
+                best = Some((gap, curve, shift, a + shift, b + shift));
+            }
+        }
+        let Some((_, curve, shift, a, b)) = best else {
+            return Ok(None);
+        };
+        let Some((l, h)) = planar_bounds(curve, range, tol)? else {
+            return Ok(None);
+        };
+        lo = Point2::new(lo.x.min(l.x + shift.x), lo.y.min(l.y + shift.y));
+        hi = Point2::new(hi.x.max(h.x + shift.x), hi.y.max(h.y + shift.y));
+        ends = Some((ends.map_or(a, |(start, _)| start), b));
+    }
+    Ok(ends.map(|(start, end)| (end - start, lo, hi)))
 }
 
 /// A guaranteed bound, as its low and high corners, of `curve` over

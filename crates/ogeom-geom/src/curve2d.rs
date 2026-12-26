@@ -20,6 +20,8 @@ use ogeom_math::{
 
 use crate::traits::{Curve2d, CurveKind, Reversible};
 
+mod affine;
+
 const TAU: f64 = core::f64::consts::TAU;
 
 /// A curve in the plane.

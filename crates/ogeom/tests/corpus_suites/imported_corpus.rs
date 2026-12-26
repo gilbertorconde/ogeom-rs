@@ -2083,6 +2083,53 @@ fn a_bake_s_pcurve_round_the_back_of_its_chart_is_suspect() {
     assert!(edge.tolerance.get() > 2.4, "{diagnosis}");
 }
 
+/// The same part baked at a placement comes back sound: the pcurve that
+/// runs the far way round is not carried onto the new chart but derived
+/// from the edge's curve, so the solid holds what the mirror image it was
+/// baked from holds, scaled.
+#[test]
+fn a_pcurve_round_the_back_of_its_chart_is_not_carried_by_a_bake() {
+    let volume_of = |model: &ogeom::topo::Model, shape: &ogeom::topo::Shape| {
+        ogeom::algo::volume_properties(model, shape, ogeom::mesh::Deflection::default(), T)
+            .unwrap()
+            .mass
+    };
+    let (twin, twin_roots) =
+        ogeom::io::native::read(&corpus("half_channel_on_the_mirror_plane.ogeom")).unwrap();
+    let whole = volume_of(&twin, &twin_roots[0]);
+    let centre = ogeom::math::Point::new(0.3, -0.2, 0.1);
+    for (scale, placement) in [
+        (
+            1.0,
+            ogeom::math::Transform::translation(ogeom::math::Vector::new(1.0, -2.0, 0.5)),
+        ),
+        (
+            3.0,
+            ogeom::math::Transform::scaling(centre, 3.0, T).unwrap(),
+        ),
+        (
+            1.0,
+            ogeom::math::Transform::plane_mirror(centre, ogeom::math::Direction::X),
+        ),
+    ] {
+        let (mut model, roots) =
+            ogeom::io::native::read(&corpus("half_channel_mirror_baked_round_the_back.ogeom"))
+                .unwrap();
+        let placed = model.placed(&roots[0], placement);
+        let baked = ogeom::algo::baked_shape(&mut model, &placed, T)
+            .unwrap()
+            .shape;
+        let diagnosis = ogeom::algo::check(&model, &baked, T).unwrap();
+        assert!(diagnosis.is_valid(), "at scale {scale}: {diagnosis}");
+        let want = whole * scale * scale * scale;
+        let got = volume_of(&model, &baked);
+        assert!(
+            (got - want).abs() <= want * 1e-3,
+            "at scale {scale} the bake holds {got}, not {want}"
+        );
+    }
+}
+
 /// What a ball of `radius` holds outside one octant: seven eighths of it.
 fn ball_less_an_octant(radius: f64) -> f64 {
     7.0 / 6.0 * std::f64::consts::PI * radius.powi(3)

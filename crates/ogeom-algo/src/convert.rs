@@ -409,7 +409,7 @@ impl Rebuild<'_> {
             (data.surface, surface.clone(), data.tolerance)
         };
         use ogeom_geom::Transformable as _;
-        let placed = old_surface.transformed(&placement, tol)?;
+        let whole = old_surface.transformed(&placement, tol)?;
         // Bounded to the face's own chart region first: a plane declares
         // an enormous domain, and a patch over all of it would map the
         // face to a dot in its chart.
@@ -417,7 +417,7 @@ impl Rebuild<'_> {
             model,
             &face,
             surface_id_old,
-            &placed,
+            &whole,
             placement.scale_factor().abs(),
             tol,
         )?;
@@ -467,6 +467,22 @@ impl Rebuild<'_> {
                 }
             }
         };
+        // Where the surface is kept as the placement carries it, its chart
+        // moves by an affine map and every trim is carried across exactly.
+        let chart = carry::face_chart(
+            model,
+            &face,
+            restate,
+            affine.is_some(),
+            &old_surface,
+            &placement,
+            (&whole, &placed, &patch_surface),
+            tol,
+        )?;
+        let (patch_surface, chart) = match chart {
+            Some((surface, map)) => (surface, Some(map)),
+            None => (patch_surface, None),
+        };
         let surface_id = model.geometry_mut().add_surface(patch_surface.clone());
 
         // The rebuilt chart is right-handed wherever the old one stood;
@@ -497,6 +513,14 @@ impl Rebuild<'_> {
         // turned under a placement that does not reflect, and the rings
         // are walked back to keep the face on their left in it.
         let walked_back = affine.is_none() && reflecting != reflected;
+        // A carried chart says both outright: the rings keep the face on
+        // their right where the map turns the chart over, and the natural
+        // normal turns against the carried one where that and the
+        // placement's reflection disagree.
+        let (reflected, walked_back) = match &chart {
+            Some(map) => (map.turns_over() != reflecting, map.turns_over()),
+            None => (reflected, walked_back),
+        };
 
         // The new chart is cut on the reading that keeps the face on the
         // left of its wires, where a wire crossing a pole of a repeating
@@ -576,6 +600,26 @@ impl Rebuild<'_> {
                         record(history, &edge, &new_edge);
                         record_vertices(model, &edge, &map, new_vertices, history, tol)?;
                     }
+                    let old_row = data.pcurve_for(surface_id_old, edge.location());
+                    if let Some(chart) = &chart
+                        && let Some(carry::Carried::One(row, range)) =
+                            carry::carried(model, old_row, chart, 1.0, None, tol)?
+                    {
+                        attach_pcurve(
+                            model,
+                            &new_edge,
+                            row,
+                            surface_id,
+                            Location::identity(),
+                            range,
+                        )?;
+                        ring.push(if edge.orientation() == Orientation::Reversed {
+                            new_edge.reversed()
+                        } else {
+                            new_edge
+                        });
+                        continue;
+                    }
                     let row = degenerate_row(
                         model,
                         &data,
@@ -640,6 +684,55 @@ impl Rebuild<'_> {
                 // half of the chart.
                 let old_repr = data.pcurve_for(surface_id_old, edge.location()).cloned();
                 let was_seam = matches!(old_repr, Some(EdgeRepr::Seam { .. }));
+                if let Some(chart) = &chart
+                    && !seams_done.contains(&new_edge.node())
+                    && let Some(carry::Occurrence {
+                        alpha,
+                        old_range,
+                        scale,
+                    }) =
+                        carry::occurrence_scale(model, &edge, &data, (&new_curve, new_range), tol)?
+                    && let Some(carried) = carry::carried(
+                        model,
+                        old_repr.as_ref(),
+                        chart,
+                        alpha,
+                        Some((old_range, new_range)),
+                        tol,
+                    )?
+                {
+                    match carried {
+                        carry::Carried::One(pcurve, range) => {
+                            attach_pcurve(
+                                model,
+                                &new_edge,
+                                pcurve,
+                                surface_id,
+                                Location::identity(),
+                                range,
+                            )?;
+                        }
+                        carry::Carried::Seam(forward, reversed, range) => {
+                            seams_done.push(new_edge.node());
+                            attach_seam(
+                                model,
+                                &new_edge,
+                                forward,
+                                reversed,
+                                surface_id,
+                                Location::identity(),
+                                range,
+                            )?;
+                        }
+                    }
+                    carry::widen_by_scale(model, &new_edge, data.tolerance, scale, tol)?;
+                    ring.push(if edge.orientation() == Orientation::Reversed {
+                        new_edge.reversed()
+                    } else {
+                        new_edge
+                    });
+                    continue;
+                }
                 if was_seam {
                     if !seams_done.contains(&new_edge.node()) {
                         seams_done.push(new_edge.node());
@@ -2032,7 +2125,17 @@ fn bounded_to_face(
         SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_) => (1.0, stretch),
         _ => (1.0, 1.0),
     };
-    let (u0, u1, v0, v1) = (u0 * su, u1 * su, v0 * sv, v1 * sv);
+    bounded_over(placed, (u0 * su, u1 * su), (v0 * sv, v1 * sv), tol)
+}
+
+/// The surface shrunk to the chart window `[u0, u1] x [v0, v1]`, read in
+/// its own chart, with a margin, as [`bounded_to_face`] holds it.
+fn bounded_over(
+    placed: &SurfaceGeometry,
+    (u0, u1): (f64, f64),
+    (v0, v1): (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<(SurfaceGeometry, ChartWindow)> {
     let margin = ((u1 - u0) + (v1 - v0)) * 0.05 + tol.confusion();
     let bounded: SurfaceGeometry = match placed {
         SurfaceGeometry::Plane(p) => ogeom_geom::PlaneSurface::over(
@@ -2189,6 +2292,8 @@ fn placement_bits(t: &ogeom_math::Transform) -> [u64; 3] {
 fn point_bits(p: Point) -> [u64; 3] {
     [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
 }
+
+mod carry;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
