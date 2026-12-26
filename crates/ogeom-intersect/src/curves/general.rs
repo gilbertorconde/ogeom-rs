@@ -623,7 +623,10 @@ fn lowest_between(gap_at: &dyn Fn(f64) -> f64, h: f64) -> f64 {
 
 /// Whether the first curve stays within the gap of the second all the way
 /// from one crossing to the next: three stations between them, each foot
-/// seeded from the crossings' own parameters.
+/// seeded from the crossings' own parameters. Each station's distance is
+/// the difference of two points rounded to a few units in the last place
+/// of their own coordinates, and one within that of the gap is not told
+/// from one inside it.
 fn contact_between_3d(
     a: &Curve,
     b: &Curve,
@@ -649,10 +652,10 @@ fn contact_between_3d(
         let f = f64::from(k) / 4.0;
         let t = from.on_a + (to.on_a - from.on_a) * f;
         let seed = clamp_3d(b, from.on_b + run_b * f);
-        a.point_at(t, tol)
-            .ok()
-            .and_then(|p| foot_on_3d(b, p, seed, tol))
-            .is_some_and(|(_, gap)| gap <= options.gap)
+        a.point_at(t, tol).ok().is_some_and(|p| {
+            let rounding = 4.0 * f64::EPSILON * (p - Point::ORIGIN).magnitude();
+            foot_on_3d(b, p, seed, tol).is_some_and(|(_, gap)| gap <= options.gap + rounding)
+        })
     })
 }
 

@@ -225,13 +225,17 @@ fn an_offset_of_an_offset_circle_large_or_far_out_is_crossed_or_missed_as_its_cl
     // from the centre, crosses it `√(r² - (r + dx)²)` either side of that
     // radius for `dx < 0` and misses it by `dx` for `dx > 0`. Far out or
     // large, the points' rounding passes any absolute stationarity bound,
-    // and a miss just beyond the gap was refused as never settling.
+    // and a miss just beyond the gap was refused as never settling. At
+    // `1e8` the most rounding the points can carry passes the gap itself.
     let options = CurveCurveOptions::default();
     let far = Point::new(1.234_567e6, -0.765_432_1e6, 0.3e6);
-    let cases: [(Point, f64, f64, &[f64]); 4] = [
+    let farther = Point::new(0.8e8, -0.5e8, 0.3e8);
+    let cases: [(Point, f64, f64, &[f64]); 6] = [
         (Point::ORIGIN, 1e3, 0.0, &[-1e-4, 1.1e-7, 2e-7, 1e-6]),
         (Point::ORIGIN, 1e3, 0.6, &[-1e-4, 2e-7, 1e-6, 1e-3]),
         (far, 1.0, 0.0, &[-1e-4, 1e-3]),
+        (farther, 0.1, 0.0, &[-1e-6, 1e-3]),
+        (farther, 1.0, 0.6, &[-1e-6, 1e-3]),
         (Point::ORIGIN, 1.0, 0.6, &[-1e-6, 2e-7, 1e-3]),
     ];
     for (centre, s, angle, shifts) in cases {
