@@ -46,6 +46,7 @@ mod boolean_seated_slab_wrapped;
 mod boolean_shared_sections;
 mod boolean_tangent_bands;
 mod boolean_tangent_profile;
+mod boolean_thin_skins;
 mod boolean_weld_reach;
 mod bore_rim;
 mod bounds_placed;

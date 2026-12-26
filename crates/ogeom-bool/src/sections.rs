@@ -2308,12 +2308,16 @@ pub(crate) fn at_param(t: f64, domain: (f64, f64), closed: bool) -> f64 {
 /// How far apart a face's chart holds two of its edges' ends as one point:
 /// its loosest edge, the vertices that edge ends at, and the holes set
 /// aside from it.
-pub(crate) fn doubt_of(face: &GFace) -> f64 {
+pub(crate) fn doubt_of(face: &GFace, stated: bool) -> f64 {
     face.edges
         .iter()
         .fold(0.0_f64, |acc, e| {
-            acc.max(e.standoff * 2.0)
-                .max(e.ends_tolerance + e.tolerance)
+            if stated {
+                acc.max(e.standoff).max(e.ends_tolerance.max(e.tolerance))
+            } else {
+                acc.max(e.standoff * 2.0)
+                    .max(e.ends_tolerance + e.tolerance)
+            }
         })
         .max(
             face.holes_aside
@@ -2329,19 +2333,23 @@ pub(crate) fn doubt_of(face: &GFace) -> f64 {
 /// crosses or ends near it, and leaves a crossing of a tight edge elsewhere
 /// on the face where it is. Never more than [`doubt_of`], the face's
 /// loosest.
-pub(crate) fn doubt_at(face: &GFace, p: Point, tol: Tolerances) -> OgeomResult<f64> {
+pub(crate) fn doubt_at(face: &GFace, p: Point, stated: bool, tol: Tolerances) -> OgeomResult<f64> {
     let mut doubt = face
         .holes_aside
         .iter()
         .fold(face.tolerance, |acc, hole| acc.max(hole.doubt));
     for e in &face.edges {
         for (end, radius) in e.ends {
-            let reach = radius + e.tolerance;
+            let reach = if stated {
+                radius.max(e.tolerance)
+            } else {
+                radius + e.tolerance
+            };
             if p.distance(end) <= reach {
                 doubt = doubt.max(reach);
             }
         }
-        let along = e.standoff * 2.0;
+        let along = e.standoff * if stated { 1.0 } else { 2.0 };
         if along > doubt
             && e.bound.distance_to(p) <= along
             && distance_to_edge_curve(&e.curve, e.crange, p, tol)? <= along
@@ -2349,7 +2357,7 @@ pub(crate) fn doubt_at(face: &GFace, p: Point, tol: Tolerances) -> OgeomResult<f
             doubt = along;
         }
     }
-    Ok(doubt.min(doubt_of(face)))
+    Ok(doubt.min(doubt_of(face, stated)))
 }
 
 /// One hug decision for each stretch of an edge, shared by every section
@@ -2386,16 +2394,25 @@ pub(crate) fn share_hugs(
             .point_at(at_param(t, domain, section.closed), tol)
     };
     let face_of = |s: &SectionRec, side: usize| if side == 0 { s.face_a } else { s.face_b };
+    let stated = crate::pieces::stated();
     // Each face's weld: its own doubt and that of every face its sections
     // end on.
     let mut weld: [Vec<f64>; 2] = [
-        solids[0].faces.iter().map(doubt_of).collect(),
-        solids[1].faces.iter().map(doubt_of).collect(),
+        solids[0]
+            .faces
+            .iter()
+            .map(|f| doubt_of(f, stated))
+            .collect(),
+        solids[1]
+            .faces
+            .iter()
+            .map(|f| doubt_of(f, stated))
+            .collect(),
     ];
     for s in sections {
         let (a, b) = (
-            doubt_of(&solids[0].faces[s.face_a]),
-            doubt_of(&solids[1].faces[s.face_b]),
+            doubt_of(&solids[0].faces[s.face_a], stated),
+            doubt_of(&solids[1].faces[s.face_b], stated),
         );
         weld[0][s.face_a] = weld[0][s.face_a].max(b);
         weld[1][s.face_b] = weld[1][s.face_b].max(a);
@@ -2468,7 +2485,7 @@ pub(crate) fn share_hugs(
                 let welded = |at: Point| -> OgeomResult<f64> {
                     let mut near: f64 = 0.0;
                     for face in faces {
-                        near = near.max(doubt_at(face, at, tol)?);
+                        near = near.max(doubt_at(face, at, stated, tol)?);
                     }
                     Ok(near)
                 };

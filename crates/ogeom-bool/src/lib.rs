@@ -722,7 +722,7 @@ pub fn fuse(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRe
     }
     let built = noting_held(model, |model| {
         ball_chart::with_poles_clear(model, a, b, tol, |model, a, b| {
-            settled(model, tol, |model, tol| fuse_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| fuse_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1086,6 +1086,7 @@ fn or_nested(
         Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
             return Err(e);
         }
+        Err(e) if welded_shut(&e) => return Err(e),
         Err(e) => e,
     };
     let Some(b_in_a) = nested(model, a, b, tol)? else {
@@ -1130,7 +1131,9 @@ pub fn common(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeom
         (false, false) => {
             let built = noting_held(model, |model| {
                 ball_chart::with_poles_clear(model, a, b, tol, |model, a, b| {
-                    settled(model, tol, |model, tol| common_once(model, a, b, tol))
+                    settled(model, tol, [a, b], |model, tol| {
+                        common_once(model, a, b, tol)
+                    })
                 })
             })?;
             sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1171,6 +1174,38 @@ fn common_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> Ogeo
 /// The faces each solid has clear of the other are set aside first and
 /// come through untouched. Where that cannot be assembled (an edge the
 /// faces set aside share would have to move), every face is taken.
+/// The refusal of a run whose rebuild left nothing of the pieces it kept.
+const WELDED_SHUT: &str = "the rebuild welded shut every piece the operation kept: a layer thinner than \
+     the weld and thicker than the tolerances its faces state";
+
+thread_local! {
+    /// Whether a run of [`fused_and_assembled`] on this thread kept a
+    /// piece, since the last began: a piece of the first solid out of the
+    /// second, or of the second within the first, which no first solid
+    /// lying within the second has.
+    static KEPT_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether any run on this thread kept a piece since [`take_kept`] last
+    /// read it.
+    static KEPT_SINCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a run of [`fused_and_assembled`] on this thread kept a piece
+/// since this was last asked, and from now none has.
+pub(crate) fn take_kept() -> bool {
+    KEPT_SINCE.replace(false)
+}
+
+/// Marks a piece kept on this thread, where `kept`, for [`take_kept`].
+pub(crate) fn mark_kept(kept: bool) {
+    KEPT_SINCE.set(KEPT_SINCE.get() || kept);
+}
+
+/// Whether `e` is [`WELDED_SHUT`]: the operands are not nested, whatever
+/// their samples read, since a kept piece stands clear of the other solid.
+fn welded_shut(e: &ogeom_core::OgeomError) -> bool {
+    matches!(e, ogeom_core::OgeomError::NotDone(ogeom_core::Cause::Static(m)) if *m == WELDED_SHUT)
+}
+
 fn fused_and_assembled(
     model: &mut Model,
     a: &Shape,
@@ -1179,6 +1214,7 @@ fn fused_and_assembled(
     tol: Tolerances,
     keep: impl Fn(&FacePiece) -> Option<bool>,
 ) -> OgeomResult<Built> {
+    KEPT_ANY.set(false);
     let run = |model: &mut Model, aside: Option<&[aside::Aside; 2]>, apart: Option<&KeptApart>| {
         let fused = general_fuse_classified(model, a, b, aside, apart, tol)?;
         let kept: Vec<(usize, bool)> = fused
@@ -1187,7 +1223,21 @@ fn fused_and_assembled(
             .enumerate()
             .filter_map(|(i, p)| keep(p).map(|flip| (i, flip)))
             .collect();
-        assemble_result(model, &fused, &kept, keep_aside, a, b, tol)
+        KEPT_ANY.set(KEPT_ANY.get() || !kept.is_empty());
+        KEPT_SINCE.set(KEPT_SINCE.get() || !kept.is_empty());
+        let built = assemble_result(model, &fused, &kept, keep_aside, a, b, tol)?;
+        // A piece is kept where it reads clear of the other solid by more
+        // than either states at its probe. Every one of them gone from the
+        // result is a layer thicker than that welded shut along its whole
+        // extent, not an answer, unless the rebuild welded only corners
+        // within what they state: then each piece lay within that of the
+        // other solid, and is dropped whole.
+        if !kept.is_empty() && !pieces::stated() && holds_nothing(model, &built.shape)? {
+            return Err(ogeom_core::OgeomError::NotDone(ogeom_core::Cause::Static(
+                WELDED_SHUT,
+            )));
+        }
+        Ok(built)
     };
     // A crossing the fill kept apart from a corner is checked in the
     // result: where the rebuild folded it into the corner's vertex anyway,
@@ -1333,7 +1383,7 @@ fn folded_apart(
 
 /// Whether a boolean's result has no face: an empty compound, or one of
 /// empty shells.
-fn holds_nothing(model: &Model, shape: &Shape) -> OgeomResult<bool> {
+pub(crate) fn holds_nothing(model: &Model, shape: &Shape) -> OgeomResult<bool> {
     // Down from the shape until the first face, which settles it.
     let mut stack = vec![shape.clone()];
     while let Some(at) = stack.pop() {
@@ -1378,7 +1428,7 @@ pub fn cut(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRes
     }
     let built = noting_held(model, |model| {
         ball_chart::with_poles_clear(model, a, b, tol, |model, a, b| {
-            settled(model, tol, |model, tol| cut_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| cut_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1429,7 +1479,7 @@ pub fn cut_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> O
                 Ok(None) | Err(_) => {}
             }
             let rest = |model: &mut Model, a: &Shape, b: &Shape| {
-                settled(model, tol, |model, tol| cut_once(model, a, b, tol))
+                settled(model, tol, [a, b], |model, tol| cut_once(model, a, b, tol))
             };
             match seated::rings_first(model, a, b, false, tol, rest) {
                 Ok(Some(built)) => return Ok(built),
@@ -1440,7 +1490,7 @@ pub fn cut_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> O
                 }
                 Ok(None) | Err(_) => {}
             }
-            settled(model, tol, |model, tol| cut_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| cut_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1487,7 +1537,7 @@ pub fn fuse_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> 
                 Ok(None) | Err(_) => {}
             }
             let rest = |model: &mut Model, a: &Shape, b: &Shape| {
-                settled(model, tol, |model, tol| fuse_once(model, a, b, tol))
+                settled(model, tol, [a, b], |model, tol| fuse_once(model, a, b, tol))
             };
             match seated::rings_first(model, a, b, true, tol, rest) {
                 Ok(Some(built)) => return Ok(built),
@@ -1498,7 +1548,7 @@ pub fn fuse_seated(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> 
                 }
                 Ok(None) | Err(_) => {}
             }
-            settled(model, tol, |model, tol| fuse_once(model, a, b, tol))
+            settled(model, tol, [a, b], |model, tol| fuse_once(model, a, b, tol))
         })
     })?;
     sub_shapes::with_sub_shapes(model, [a, b], built, tol)
@@ -1521,7 +1571,7 @@ fn trimmed_sheet(
     }
     trim_sheet_edges(model, sheet, tol)?;
     let built = noting_held(model, |model| {
-        settled(model, tol, |model, tol| {
+        settled(model, tol, [sheet, tool], |model, tol| {
             let tool = &resolved_half_space(model, tool, sheet, tol)?;
             let (sheet, tool, bake) = &baked_pair(model, sheet, tool, tol)?;
             let fused = general_fuse_as(model, sheet, tool, Operands::SheetBySolid, None, tol)?;
@@ -1589,7 +1639,7 @@ pub fn split_sheet(
         trim_sheet_edges(model, shape, tol)?;
     }
     let built = noting_held(model, |model| {
-        settled(model, tol, |model, tol| {
+        settled(model, tol, [sheet, by], |model, tol| {
             let (sheet, by, bake) = &baked_pair(model, sheet, by, tol)?;
             let fused = general_fuse_as(model, sheet, by, Operands::SheetBySheet, None, tol)?;
             let kept: Vec<usize> = (0..fused.pieces.len()).collect();
@@ -1637,6 +1687,7 @@ fn cut_once(model: &mut Model, a: &Shape, b: &Shape, tol: Tolerances) -> OgeomRe
         Err(e @ (ogeom_core::OgeomError::Cancelled | ogeom_core::OgeomError::Dangling(_))) => {
             return Err(e);
         }
+        Err(e) if welded_shut(&e) || KEPT_ANY.get() => return Err(e),
         Err(e) => e,
     };
     // A solid lying within the tool, whatever contact their boundaries

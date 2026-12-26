@@ -1073,7 +1073,9 @@ fn a_prism_through_a_chamfered_slot_splits_its_walls_once() {
 /// side meets the wall along their shared top edge and parts from it by the
 /// lean. The side's edges run beside the wall's, not along them, and the
 /// three operations come out sound at a lean of a micron, ten, and a
-/// hundred, either way.
+/// hundred, either way, but for the cut at the outward lean of 1e-6, which
+/// leaves a wedge ten confusion distances at its thickest and may be
+/// refused by name.
 #[test]
 fn a_prism_beside_a_leaning_wall_parts_from_it() {
     let p = Point::new;
@@ -1125,8 +1127,22 @@ fn a_prism_beside_a_leaning_wall_parts_from_it() {
                 ("cut", ogeom::boolean::cut),
                 ("common", ogeom::boolean::common),
             ] {
-                let out = op(&mut model, &part, &pad, T)
-                    .unwrap_or_else(|e| panic!("{name}, lean {delta}, depth {depth}: {e}"));
+                let out = match op(&mut model, &part, &pad, T) {
+                    Ok(out) => out,
+                    // The cut leaves a wedge running from nothing at the
+                    // top edge to the lean at the bottom: at 1e-6, ten
+                    // confusion distances at its thickest, it is kept or
+                    // refused by name, never welded away.
+                    Err(e) if name == "cut" && delta > 0.0 && delta <= 1e-6 => {
+                        assert!(
+                            e.to_string().contains("welded shut every piece"),
+                            "{name}, lean {delta}, depth {depth}: {e}"
+                        );
+                        got.push(f64::NAN);
+                        continue;
+                    }
+                    Err(e) => panic!("{name}, lean {delta}, depth {depth}: {e}"),
+                };
                 let diagnosis = ogeom::algo::check(&model, &out.shape, T).unwrap();
                 assert!(
                     diagnosis.is_valid(),
@@ -1143,7 +1159,7 @@ fn a_prism_beside_a_leaning_wall_parts_from_it() {
                 "lean {delta}, depth {depth}: fuse {fused} + common {common} against {scale}"
             );
             assert!(
-                (cut + common - v_part).abs() < 1e-6 * scale,
+                cut.is_nan() || (cut + common - v_part).abs() < 1e-6 * scale,
                 "lean {delta}, depth {depth}: cut {cut} + common {common} against {v_part}"
             );
         }
