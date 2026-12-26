@@ -2928,6 +2928,34 @@ pub(crate) fn fold_toward_rings(periods: Periods, rings: &[Vec<Point2>], at: Poi
     at
 }
 
+/// The chart point `at` carried by whole periods toward `rings`, a face's
+/// trim as [`ogeom_mesh::face_boundary`] draws it, as classification
+/// carries the points it places: `periods` are what the chart comes back
+/// on itself by, as [`ogeom_mesh::chart_periods`] reads its surface's.
+///
+/// A projection or a pcurve answers a parameter where its surface or the
+/// file states it, and a face's rings may stand any whole number of
+/// periods from there: across the join of a band, or of a patch closing on
+/// itself without repeating. The point is carried into the rings' extent,
+/// and where it is not inside them there, to the nearest copy a whole
+/// period over in either direction or both that is; where none is, it is
+/// left in the extent.
+#[must_use]
+pub fn carried_to_rings(
+    periods: (Option<f64>, Option<f64>),
+    rings: &[Vec<Point2>],
+    at: Point2,
+) -> Point2 {
+    fold_toward_rings(
+        Periods {
+            u: periods.0,
+            v: periods.1,
+        },
+        rings,
+        at,
+    )
+}
+
 /// [`fold_toward_rings`], and where the point folds outside them on a
 /// revolution, its other place in the chart.
 ///

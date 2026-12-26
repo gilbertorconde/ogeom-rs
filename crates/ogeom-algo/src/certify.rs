@@ -30,7 +30,7 @@
 
 use ogeom_core::{OgeomResult, Tolerances};
 use ogeom_geom::{BSplineSurface, Surface as _, SurfaceGeometry, TrimmedSurface};
-use ogeom_math::{Point, Point2, Vector};
+use ogeom_math::{Point, Point2, Vector, Vector2};
 use ogeom_topo::{Model, Shape};
 
 /// A region of space bounded by planes and walls of revolution, as a tree of
@@ -467,36 +467,54 @@ pub fn certify_face_within(
     };
     // A B-spline's pieces are cut from their parent's, keeping its
     // parameters; any other surface's converted afresh over each rectangle.
-    let spline = match &surface {
+    // A spline patch is cut only within its domain, and its rings stand a
+    // period past it wherever they run across a join where the patch
+    // closes on itself or repeats: the box is read a period's share at a
+    // time, each share cut where the patch has it and the trim read where
+    // the rings stand, so that the proof covers the whole face.
+    let mut pending: Vec<Pending> = Vec::new();
+    match &surface {
         SurfaceGeometry::BSpline(s) => {
             let ((u0, u1), (v0, v1)) = s.domain();
-            let (lo, hi) = (trim.lo, trim.hi);
-            Some(s.segment(
-                (lo.x.max(u0), hi.x.min(u1)),
-                (lo.y.max(v0), hi.y.min(v1)),
-                tol,
-            )?)
+            let (wraps_u, wraps_v) = ogeom_mesh::chart_periods(&surface, tol);
+            let (Some(us), Some(vs)) = (
+                shares(trim.lo.x, trim.hi.x, (u0, u1), wraps_u, tol),
+                shares(trim.lo.y, trim.hi.y, (v0, v1), wraps_v, tol),
+            ) else {
+                return Ok(Err(Uncertified {
+                    past: f64::INFINITY,
+                    at: place.apply(surface.point_at(u0, v0, tol)?),
+                    found: false,
+                }));
+            };
+            for &(xa, xb, ox) in &us {
+                for &(ya, yb, oy) in &vs {
+                    let piece = s.segment((xa, xb), (ya, yb), tol)?;
+                    let ((pa, pb), (qa, qb)) = piece.domain();
+                    let by = Vector2::new(ox, oy);
+                    pending.push((
+                        Point2::new(pa, qa) + by,
+                        Point2::new(pb, qb) + by,
+                        0,
+                        Some((piece, by)),
+                    ));
+                }
+            }
         }
-        _ => None,
-    };
-    let start = match &spline {
-        Some(s) => {
-            let ((u0, u1), (v0, v1)) = s.domain();
-            (Point2::new(u0, v0), Point2::new(u1, v1))
-        }
-        None => (trim.lo, trim.hi),
-    };
-    let mut pending: Vec<(Point2, Point2, u32, Option<BSplineSurface>)> =
-        vec![(start.0, start.1, 0, spline)];
+        _ => pending.push((trim.lo, trim.hi, 0, None)),
+    }
     let mut tried = 0usize;
     while let Some((a, b, depth, parent)) = pending.pop() {
         tried += 1;
         let centre = Point2::new(f64::midpoint(a.x, b.x), f64::midpoint(a.y, b.y));
+        // Where the surface has the centre: a spline share's own
+        // parameters, the rings' less the periods it stands over.
+        let own = parent.as_ref().map_or(centre, |(_, by)| centre - *by);
         let inside = trim.inside(centre);
         if !inside {
             // The chart's slack at the centre: chords of space read back
             // through the tangent scales there.
-            let (du, dv) = surface.d1_at(centre.x, centre.y, tol)?;
+            let (du, dv) = surface.d1_at(own.x, own.y, tol)?;
             let scale = du.magnitude().min(dv.magnitude());
             let slack = if scale > 0.0 {
                 SLACK * chord / scale
@@ -509,7 +527,7 @@ pub fn certify_face_within(
             }
         }
         let piece = match &parent {
-            Some(p) => p.segment((a.x, b.x), (a.y, b.y), tol)?,
+            Some((p, by)) => p.segment((a.x - by.x, b.x - by.x), (a.y - by.y, b.y - by.y), tol)?,
             None => SurfaceGeometry::Trimmed(Box::new(TrimmedSurface::new(
                 surface.clone(),
                 (a.x, b.x),
@@ -528,7 +546,7 @@ pub fn certify_face_within(
         if bound <= fit {
             continue;
         }
-        let at = place.apply(surface.point_at(centre.x, centre.y, tol)?);
+        let at = place.apply(surface.point_at(own.x, own.y, tol)?);
         if inside {
             let (past, _) = region.height(at);
             if past > fit {
@@ -539,16 +557,26 @@ pub fn certify_face_within(
                 }));
             }
         }
-        if depth >= DEPTH || tried >= BUDGET {
+        // A share of the trim can be a sliver along one direction: it is
+        // halved along the other, and kept whole along its own, a patch
+        // having no piece narrower than the parametric confusion. The
+        // piece's hull bounds it either way.
+        let narrowest = 4.0 * tol.parametric();
+        let (wide_u, wide_v) = (b.x - a.x > narrowest, b.y - a.y > narrowest);
+        if depth >= DEPTH || tried >= BUDGET || !(wide_u || wide_v) {
             return Ok(Err(Uncertified {
                 past: bound,
                 at,
                 found: false,
             }));
         }
-        let carried = parent.is_some().then_some(piece);
-        for (x0, x1) in [(a.x, centre.x), (centre.x, b.x)] {
-            for (y0, y1) in [(a.y, centre.y), (centre.y, b.y)] {
+        let carried = parent.map(|(_, by)| (piece, by));
+        let halves = |lo: f64, mid: f64, hi: f64, wide: bool| {
+            let first = if wide { (lo, mid) } else { (lo, hi) };
+            core::iter::once(first).chain(wide.then_some((mid, hi)))
+        };
+        for (x0, x1) in halves(a.x, centre.x, b.x, wide_u) {
+            for (y0, y1) in halves(a.y, centre.y, b.y, wide_v) {
                 pending.push((
                     Point2::new(x0, y0),
                     Point2::new(x1, y1),
@@ -560,6 +588,54 @@ pub fn certify_face_within(
     }
     Ok(Ok(()))
 }
+
+/// A rectangle still to prove: its corners where the rings stand, how
+/// many halvings it is in, and for a spline patch the piece of it cut over
+/// the rectangle and the periods the rectangle stands past the piece's own
+/// parameters.
+type Pending = (Point2, Point2, u32, Option<(BSplineSurface, Vector2)>);
+
+/// The shares of the trim's extent `lo..hi` along one direction of a
+/// spline patch's domain `d0..d1`: each `(a, b, by)` the part of the extent
+/// standing `by` past the domain, read in the domain as `a..b`. Along a
+/// direction that comes back on itself every `period` the extent is read
+/// a period at a time. Along any other the surface has no points past its
+/// domain, and the extent is clamped to it; so it is where the extent is
+/// within the domain to the parametric confusion. `None` where the extent
+/// runs over more than [`MAX_PERIODS`] periods.
+fn shares(
+    lo: f64,
+    hi: f64,
+    (d0, d1): (f64, f64),
+    period: Option<f64>,
+    tol: Tolerances,
+) -> Option<Vec<(f64, f64, f64)>> {
+    let slack = tol.parametric();
+    let span = d1 - d0;
+    let wraps = period.filter(|p| *p > 0.0 && (*p - span).abs() <= slack);
+    let Some(period) = wraps.filter(|_| lo < d0 - slack || hi > d1 + slack) else {
+        return Some(vec![(lo.max(d0), hi.min(d1), 0.0)]);
+    };
+    let first = ((lo - d0) / period).floor();
+    let last = ((hi - d0) / period).floor();
+    if !(first.is_finite() && last.is_finite()) || last - first > MAX_PERIODS {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut turn = first;
+    while turn <= last {
+        let by = turn * period;
+        let (a, b) = ((lo - by).max(d0), (hi - by).min(d1));
+        if b - a > slack {
+            out.push((a, b, by));
+        }
+        turn += 1.0;
+    }
+    Some(out)
+}
+
+/// The most periods of a patch [`shares`] reads a trim across.
+const MAX_PERIODS: f64 = 4096.0;
 
 /// Whether every point of `curve` over `range` stands within `fit` of
 /// `region`: `Ok(())` when proved, else what kept it from being proved.

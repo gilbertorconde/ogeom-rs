@@ -21,6 +21,7 @@
 pub mod attach;
 pub mod boolean;
 pub mod bvh;
+mod chart_regions;
 pub mod curvature;
 pub mod discretize;
 pub mod editable;
@@ -33,7 +34,7 @@ mod quantum;
 pub mod section;
 pub mod shadow;
 pub mod simplify;
-pub use ogeom_geom::span_hull::{curve_hull, hold_chart_spans, hold_curve_spans};
+pub use ogeom_geom::span_hull::{chart_curve_hull, curve_hull, hold_chart_spans, hold_curve_spans};
 mod sphere_trim;
 mod tails;
 pub mod thicken;

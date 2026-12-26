@@ -1361,15 +1361,20 @@ pub(crate) fn planar_hull(
     hull_points(planar_pieces(curve, (a, b), tol)?, (p2(start), p2(end)))
 }
 
-/// Points whose hull holds the planar `curve` over `(a, b)`; `None` where
-/// the curve has none there.
-pub fn chart_hull(curve: &PlanarCurve, (a, b): (f64, f64), tol: Tolerances) -> Option<Vec<Point2>> {
-    Some(
-        planar_hull(curve, (a, b), tol)?
+/// Points whose convex hull holds the chart curve `curve` over `(a, b)`,
+/// as [`curve_hull`] gives them for a curve in space; `None` where the
+/// curve has none there.
+pub fn chart_curve_hull(
+    curve: &PlanarCurve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<Point2>> {
+    planar_hull(curve, range, tol).map(|points| {
+        points
             .into_iter()
             .map(|p| Point2::new(p[0], p[1]))
-            .collect(),
-    )
+            .collect()
+    })
 }
 
 /// Vectors whose cone holds every tangent of the planar `curve` over

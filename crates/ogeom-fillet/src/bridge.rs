@@ -526,7 +526,14 @@ fn off_sign(model: &Model, face: &Shape, side: &Side, tol: Tolerances) -> OgeomR
     let size = lo.distance(hi);
     let (pcurve, prange) = &side.trim;
     let p = f64::midpoint(prange.0, prange.1);
-    let uv = pcurve.point_at(p, tol)?;
+    // The pcurve's point where the rings stand, whole periods from where
+    // the pcurve states it on a chart that comes back on itself.
+    let periods = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .and_then(|data| model.geometry().surface(data.surface))
+        .map_or((None, None), |s| ogeom_mesh::chart_periods(s, tol));
+    let uv = ogeom_algo::classify::carried_to_rings(periods, &rings, pcurve.point_at(p, tol)?);
     let heading = pcurve.d1_at(p, tol)?;
     let across = Vector2::new(-heading.y, heading.x);
     let Ok(across) = across.normalized(tol) else {

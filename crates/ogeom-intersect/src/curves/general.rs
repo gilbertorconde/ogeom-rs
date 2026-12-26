@@ -186,7 +186,7 @@ fn sample_2d_pair(a: &PlanarCurve, b: &PlanarCurve, n: usize, tol: Tolerances) -
         run_boxes(
             parameters,
             |range| {
-                ogeom_geom::span_hull::chart_hull(c, range, tol).map(|points| {
+                ogeom_geom::span_hull::chart_curve_hull(c, range, tol).map(|points| {
                     let lifted: Vec<Point> =
                         points.iter().map(|p| Point::new(p.x, p.y, 0.0)).collect();
                     Aabb::of_points(&lifted)
@@ -257,11 +257,12 @@ impl Piece {
     /// The piece of `curve` over `span` with its ends `ends`; its sag is
     /// infinite where the curve has no hull there.
     fn of(curve: &PlanarCurve, span: (f64, f64), ends: (Point2, Point2), tol: Tolerances) -> Self {
-        let sag = ogeom_geom::span_hull::chart_hull(curve, span, tol).map_or(f64::INFINITY, |h| {
-            h.iter()
-                .map(|q| point_segment_distance_2d(*q, ends))
-                .fold(0.0, f64::max)
-        });
+        let sag =
+            ogeom_geom::span_hull::chart_curve_hull(curve, span, tol).map_or(f64::INFINITY, |h| {
+                h.iter()
+                    .map(|q| point_segment_distance_2d(*q, ends))
+                    .fold(0.0, f64::max)
+            });
         Self { span, ends, sag }
     }
 
