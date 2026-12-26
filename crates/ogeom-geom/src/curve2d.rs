@@ -354,8 +354,11 @@ impl Curve2d for Offset2d {
             let m2 = unit1.dot(w1) + unit.dot(w2);
             let unit2 = (w2 - unit * m2 - unit1 * (2.0 * m1)) / m;
             let reach = self.distance;
+            let sizes = [d[1], d[2], d[3]].map(Vector2::magnitude);
+            let loses = derivative_rounding(&self.basis, u, tol)?;
             crate::rounding::within_budget(
-                [d[1], d[2], d[3]].map(Vector2::magnitude),
+                sizes,
+                [0, 1, 2].map(|k| crate::rounding::PARTIAL.mul_add(sizes[k], loses[k + 1])),
                 (m, m1, m2),
                 (unit1.magnitude(), unit2.magnitude()),
                 reach,
@@ -1256,6 +1259,99 @@ impl From<Trimmed2d> for PlanarCurve {
     fn from(c: Trimmed2d) -> Self {
         Self::Trimmed(Box::new(c))
     }
+}
+
+/// Bounds on the rounding of a chart curve's point and first three
+/// derivatives at `u`, past a [`PARTIAL`](crate::rounding::PARTIAL) of each
+/// one's own size, as [`crate::curve::derivative_rounding`] gives a space
+/// curve's. A trigonometric trace's terms need not be square, so its
+/// derivatives round to the size of its terms. An offset has no third
+/// derivative, and bounds nothing.
+///
+/// # Errors
+///
+/// Where the parameter cannot be normalized into the curve's domain.
+pub(crate) fn derivative_rounding(
+    curve: &PlanarCurve,
+    u: f64,
+    tol: Tolerances,
+) -> OgeomResult<[f64; 4]> {
+    use crate::rounding::{PARTIAL, Quotient, basis_bounds, spline_rounding};
+    let placed = |p: Point2, origin: Point2| {
+        PARTIAL * ((p - Point2::ORIGIN).magnitude() + 2.0 * (origin - Point2::ORIGIN).magnitude())
+    };
+    Ok(match curve {
+        PlanarCurve::Line(l) => {
+            let origin = l.axis.location;
+            [placed(origin, origin) + PARTIAL * u.abs(), 0.0, 0.0, 0.0]
+        }
+        PlanarCurve::Circle(c) => [
+            placed(curve.point_at(u, tol)?, c.circle.centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        PlanarCurve::Ellipse(e) => [
+            placed(curve.point_at(u, tol)?, e.ellipse.centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        PlanarCurve::Hyperbola(h) => [
+            placed(curve.point_at(u, tol)?, h.hyperbola.centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        // `c + d t + a cos t + b sin t`, whose terms need not be square.
+        PlanarCurve::Trig(c) => {
+            let t = clamp_to_domain(u, curve.domain(), false, tol)?;
+            let swing = c.a.magnitude() + c.b.magnitude();
+            let size = |v: Vector2| v.magnitude();
+            [
+                PARTIAL * ((c.c - Point2::ORIGIN).magnitude() + size(c.d) * t.abs() + swing),
+                PARTIAL * (swing + size(c.d)),
+                PARTIAL * swing,
+                PARTIAL * swing,
+            ]
+        }
+        PlanarCurve::BSpline(b) => {
+            let t = clamp_to_domain(u, curve.domain(), false, tol)?;
+            let along = basis_bounds(&b.knots, t, tol)?;
+            let span = b.knots.span(t, tol)?;
+            let p = b.knots.degree();
+            let window = b.control[span - p..=span]
+                .iter()
+                .map(|w| ((w.scaled - Point2::ORIGIN).magnitude(), w.weight));
+            let quotient = if b.rational {
+                let h = ogeom_math::bspline::derivatives(&b.knots, &b.control, t, 3, tol)?;
+                let q = ogeom_math::bspline::rational_derivatives(&b.knots, &b.control, t, 3, tol)?;
+                let column = |f: &dyn Fn(usize) -> f64| {
+                    let mut c = [[0.0; 4]; 4];
+                    for (k, row) in c.iter_mut().enumerate() {
+                        row[0] = f(k);
+                    }
+                    c
+                };
+                Some(Quotient {
+                    scaled: column(&|k| (h[k].scaled - Point2::ORIGIN).magnitude()),
+                    weight: column(&|k| h[k].weight),
+                    point: column(&|k| (q[k] - Point2::ORIGIN).magnitude()),
+                })
+            } else {
+                None
+            };
+            let out = spline_rounding(
+                along,
+                ([1.0, 0.0, 0.0, 0.0], [0.0; 4]),
+                window,
+                quotient.as_ref(),
+            );
+            [out[0][0], out[1][0], out[2][0], out[3][0]]
+        }
+        PlanarCurve::Trimmed(t) => derivative_rounding(&t.basis, t.basis_parameter(u, tol)?, tol)?,
+        PlanarCurve::Offset(_) => [f64::INFINITY; 4],
+    })
 }
 
 #[cfg(test)]

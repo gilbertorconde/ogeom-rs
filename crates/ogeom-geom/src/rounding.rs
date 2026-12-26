@@ -7,19 +7,34 @@
 //! where `|c|` is small against the terms that make up its derivatives the
 //! rounding in those terms is magnified past the result: near a ball's pole
 //! or a cone's apex every digit goes. The bound here is the first-order
-//! propagation of each term's rounding through those divisions. It takes
-//! every partial of the basis to carry a rounding error of at most
-//! [`PARTIAL`] of its own size, and the arithmetic forming `c` and its
-//! derivatives to add a few units in the last place of the products it
-//! sums.
+//! propagation of each term's rounding through those divisions. Each
+//! partial of the basis is taken to carry a rounding error of [`PARTIAL`]
+//! of its own size, and past that what its evaluation loses for its kind
+//! and placement: a spline's partials are sums over control points as
+//! large as its placement ([`spline_rounding`]), a cone's and a ring's
+//! radius terms cancel towards the apex or the axis, a swept curve's
+//! rounding is its curve's. The arithmetic forming `c` and its derivatives
+//! adds a few units in the last place of the products it sums.
+//!
+//! The bound is first order with a factor of two for what that drops, not
+//! an interval enclosure. Near a point where the basis slows to a stop (a
+//! curve's zero speed, a ball's pole) it grows as the inverse square of
+//! the speed, so it refuses there even where the rounding it bounds is
+//! small: a straight curve's direction does not turn, but the bound
+//! cannot see that.
 
 /// The relative error taken for each partial of the basis.
 pub(crate) const PARTIAL: f64 = 16.0 * f64::EPSILON;
 
-/// The relative error of a cross product or a sum of them, over the sum of
-/// the products of their factors' sizes: each factor's [`PARTIAL`], and the
-/// arithmetic's own rounding.
-pub(crate) const PRODUCT: f64 = 2.0 * PARTIAL + 4.0 * f64::EPSILON;
+/// The rounding a cross product or a sum of them adds, against the sum of
+/// the products of their factors' sizes.
+pub(crate) const PRODUCT: f64 = 5.0 * f64::EPSILON;
+
+/// The rounding of a product of factors of sizes `x` and `y` with errors
+/// `ex` and `ey`.
+pub(crate) fn product(ex: f64, x: f64, ey: f64, y: f64) -> f64 {
+    ex.mul_add(y, x.mul_add(ey, PRODUCT * x * y))
+}
 
 /// The largest share of the second derivative's scale the bound may reach
 /// for the derivative to be given.
@@ -74,10 +89,11 @@ pub(crate) fn unit_second(m: f64, error: f64, x: First, y: First, xy: Second) ->
 
 /// Refuses an offset curve's second derivative at `t` where its rounding
 /// bound passes [`BUDGET`] of its scale. `sizes` are the basis's first three
-/// derivatives' sizes, the unit offset direction being `w / m` with `w`
-/// the first derivative crossed with a unit vector or turned a quarter, so
-/// `w`'s derivatives are as large as the basis's next ones; `(m, m1, m2)`
-/// are `|w|` and its derivatives, `(n1, n2)` the sizes of the direction's.
+/// derivatives' sizes and `errors` the bounds on their rounding, the unit
+/// offset direction being `w / m` with `w` the first derivative crossed
+/// with a unit vector or turned a quarter, so `w`'s derivatives are as
+/// large as the basis's next ones; `(m, m1, m2)` are `|w|` and its
+/// derivatives, `(n1, n2)` the sizes of the direction's.
 ///
 /// # Errors
 ///
@@ -85,35 +101,176 @@ pub(crate) fn unit_second(m: f64, error: f64, x: First, y: First, xy: Second) ->
 /// the bound passes the budget.
 pub(crate) fn within_budget(
     sizes: [f64; 3],
+    errors: [f64; 3],
     (m, m1, m2): (f64, f64, f64),
     (n1, n2): (f64, f64),
     distance: f64,
     t: f64,
 ) -> ogeom_core::OgeomResult<()> {
     let [s1, s2, s3] = sizes;
+    let [e1, e2, e3] = errors;
+    // Crossed with a unit vector or turned: the factor's own rounding and
+    // the product's.
+    let turned = |e: f64, s: f64| product(e, s, f64::EPSILON, 1.0);
     let x = First {
         c: s2,
-        error: PRODUCT * s2,
+        error: turned(e2, s2),
         m: m1.abs(),
         n: n1,
     };
     let xx = Second {
         c: s3,
-        error: PRODUCT * s3,
+        error: turned(e3, s3),
         m: m2.abs(),
         n: n2,
     };
-    let rounding = unit_second(m, PRODUCT * s1, x, x, xx);
+    let rounding = unit_second(m, turned(e1, s1), x, x, xx);
     let scale = s2 + distance.abs() * n2.max(n1 * n1);
-    let bound = PARTIAL * s2 + distance.abs() * rounding;
-    if bound > BUDGET * scale {
+    let bound = e2 + distance.abs() * rounding;
+    if bound.is_nan() || bound > BUDGET * scale {
         ogeom_core::ogeom_bail!(
             Construction,
             "the offset curve's second derivative at {t} is not given: its offset \
-             direction is short there against its derivatives, and the rounding \
-             bound on the result, {:.1e} of its scale, passes the budget of {BUDGET:.0e}",
+             direction is short there against its derivatives, or its basis is \
+             evaluated far from its own size, and the rounding bound on the \
+             result, {:.1e} of its scale, passes the budget of {BUDGET:.0e}",
             bound / scale
         );
     }
     Ok(())
+}
+
+/// Bounds along one direction of a spline at `u`, for each order of
+/// derivative `k` up to three: on the sum of the sizes of its basis
+/// functions' `k`th derivatives there, and on the sum of their rounding.
+///
+/// The derivatives are formed by the triangular recurrence over the span
+/// holding `u`. Each of its divisions is by a knot difference spanning that
+/// span, so no smaller than its length `L`, and each of its `k` levels of
+/// differences at most doubles the coefficients: every basis function's
+/// `k`th derivative is formed from terms of at most `p! / (p - k)! (2 / L)^k`,
+/// rounded at most `6 k + 3 p + 3` times relative to them. The sizes are the
+/// computed derivatives' plus that rounding. Orders past the degree are
+/// zero. A span of no length bounds nothing.
+///
+/// # Errors
+///
+/// As [`ogeom_math::KnotVector::span`].
+pub(crate) fn basis_bounds(
+    knots: &ogeom_math::KnotVector,
+    u: f64,
+    tol: ogeom_core::Tolerances,
+) -> ogeom_core::OgeomResult<([f64; 4], [f64; 4])> {
+    let span = knots.span(u, tol)?;
+    let p = knots.degree();
+    let k = knots.knots();
+    let length = k.get(span + 1).map_or(0.0, |next| next - k[span]);
+    if !(length > 0.0 && length.is_finite()) {
+        return Ok(([f64::INFINITY; 4], [f64::INFINITY; 4]));
+    }
+    let rows = knots.basis_derivatives(span, u, 3);
+    #[allow(clippy::cast_precision_loss)]
+    let count = (p + 1) as f64;
+    let mut sizes = [0.0; 4];
+    let mut errors = [0.0; 4];
+    let mut falling = 1.0;
+    for order in 0..=3usize.min(p) {
+        if order > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let next = (p + 1 - order) as f64;
+            falling *= next * 2.0 / length;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let steps = (6 * order + 3 * p + 3) as f64 * f64::EPSILON;
+        errors[order] = count * falling * steps;
+        let computed: f64 = rows
+            .get(order)
+            .map_or(0.0, |row| row.iter().map(|n| n.abs()).sum());
+        sizes[order] = computed + errors[order];
+    }
+    Ok((sizes, errors))
+}
+
+/// The sizes of a rational spline's derivatives at a parameter, `[k][l]`
+/// as [`spline_rounding`] reads them: of its homogeneous derivatives'
+/// weighted points, of their weights, and of the quotient's derivatives.
+pub(crate) struct Quotient {
+    pub(crate) scaled: [[f64; 4]; 4],
+    pub(crate) weight: [[f64; 4]; 4],
+    pub(crate) point: [[f64; 4]; 4],
+}
+
+/// Bounds on the rounding of a spline's derivatives at a parameter,
+/// `[k][l]` for the derivative taken `k` times along the first direction
+/// and `l` along the second, `k + l` up to three: from [`basis_bounds`]
+/// along each direction (a curve's second is `([1, 0, 0, 0], [0; 4])`), and
+/// the window of control points the parameter's spans read, each its
+/// weighted point's size and its weight.
+///
+/// A homogeneous derivative is a sum of products of two basis derivatives
+/// and a weighted point, so its rounding is at most the largest such point
+/// times each factor's rounding against the other's size, and the sum's
+/// own. A rational spline's derivatives come from those by the quotient
+/// rule, `s_kl = (h_kl - sum C(k,i) C(l,j) s_(k-i)(l-j) w_ij) / w_00`, each
+/// term read with its size in `rational` and its bound, and the weight at
+/// the point dividing it.
+pub(crate) fn spline_rounding(
+    along: ([f64; 4], [f64; 4]),
+    across: ([f64; 4], [f64; 4]),
+    window: impl Iterator<Item = (f64, f64)>,
+    rational: Option<&Quotient>,
+) -> [[f64; 4]; 4] {
+    let (mut held, mut point, mut heaviest, mut terms) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    for (scaled, weight) in window {
+        held = held.max(scaled);
+        point = point.max(scaled / weight);
+        heaviest = heaviest.max(weight);
+        terms += 1;
+    }
+    // Twice the largest point also holds the points' spread about any one
+    // point of their hull, which an evaluation about a local origin there
+    // sums instead.
+    let held = 2.0 * held.max(heaviest * point);
+    let point = 2.0 * point;
+    #[allow(clippy::cast_precision_loss)]
+    let sum = (terms + 6) as f64 * f64::EPSILON;
+    let (su, eu) = along;
+    let (sv, ev) = across;
+    let product = |k: usize, l: usize| eu[k] * sv[l] + su[k] * ev[l] + sum * su[k] * sv[l];
+    let mut out = [[0.0; 4]; 4];
+    let Some(q) = rational else {
+        for (k, row) in out.iter_mut().enumerate() {
+            for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
+                *slot = point * product(k, l);
+            }
+        }
+        return out;
+    };
+    let w0 = q.weight[0][0];
+    if w0.is_nan() || w0 <= 0.0 {
+        return [[f64::INFINITY; 4]; 4];
+    }
+    let error_w = |k: usize, l: usize| heaviest * product(k, l);
+    #[allow(clippy::cast_precision_loss)]
+    for k in 0..=3usize {
+        for l in 0..=(3 - k) {
+            let (mut magnitude, mut error) = (q.scaled[k][l], held * product(k, l));
+            for i in 0..=k {
+                for j in 0..=l {
+                    if i == 0 && j == 0 {
+                        continue;
+                    }
+                    let c = (ogeom_math::bspline::binomial_coefficient(k, i)
+                        * ogeom_math::bspline::binomial_coefficient(l, j))
+                        as f64;
+                    let (s, e) = (q.point[k - i][l - j], out[k - i][l - j]);
+                    let w = q.weight[i][j].abs();
+                    magnitude += c * s * w;
+                    error += c * e.mul_add(w, s * error_w(i, j));
+                }
+            }
+            out[k][l] = sum.mul_add(magnitude, error) / w0 + q.point[k][l] * error_w(0, 0) / w0;
+        }
+    }
+    out
 }

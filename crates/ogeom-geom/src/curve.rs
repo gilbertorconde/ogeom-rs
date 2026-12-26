@@ -790,8 +790,11 @@ impl OffsetCurve {
         let m2 = unit1.dot(w1) + unit.dot(w2);
         let unit2 = (w2 - unit * m2 - unit1 * (2.0 * m1)) / m;
         let reach = self.distance;
+        let sizes = [d[1], d[2], d[3]].map(Vector::magnitude);
+        let loses = derivative_rounding(&self.basis, t, tol)?;
         crate::rounding::within_budget(
-            [d[1], d[2], d[3]].map(Vector::magnitude),
+            sizes,
+            [0, 1, 2].map(|k| crate::rounding::PARTIAL.mul_add(sizes[k], loses[k + 1])),
             (m, m1, m2),
             (unit1.magnitude(), unit2.magnitude()),
             reach,
@@ -2563,6 +2566,105 @@ mod reseam_tests {
             assert!(a.is_equal(b, tol), "at {s} along: {a:?} against {b:?}");
         }
     }
+}
+
+/// Bounds on the rounding of `curve`'s point and first three derivatives at
+/// `u`, past a [`PARTIAL`](crate::rounding::PARTIAL) of each one's own
+/// size: what their evaluation loses for the curve's kind and placement.
+///
+/// A conic's or a helix's derivatives are sums of a few products along its
+/// frame's orthogonal axes, which round to a few units of their own size,
+/// but a helix's radius runs linearly and cancels towards its apex. A
+/// spline's are sums over control points as large as its placement
+/// ([`crate::rounding::spline_rounding`]). A point is rounded to its
+/// placement's size. An offset or a surface curve has no third derivative,
+/// and bounds nothing.
+///
+/// # Errors
+///
+/// Where the parameter cannot be normalized into the curve's domain.
+pub(crate) fn derivative_rounding(curve: &Curve, u: f64, tol: Tolerances) -> OgeomResult<[f64; 4]> {
+    use crate::rounding::{PARTIAL, Quotient, basis_bounds, spline_rounding};
+    let placed = |p: Point, origin: Point| {
+        PARTIAL * ((p - Point::ORIGIN).magnitude() + 2.0 * (origin - Point::ORIGIN).magnitude())
+    };
+    Ok(match curve {
+        Curve::Line(l) => {
+            let origin = l.axis().location;
+            [placed(origin, origin) + PARTIAL * u.abs(), 0.0, 0.0, 0.0]
+        }
+        Curve::Circle(c) => [
+            placed(curve.point_at(u, tol)?, c.circle().centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Ellipse(e) => [
+            placed(curve.point_at(u, tol)?, e.ellipse().centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Hyperbola(h) => [
+            placed(curve.point_at(u, tol)?, h.hyperbola().centre()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Parabola(p) => [
+            placed(curve.point_at(u, tol)?, p.parabola().frame().origin()),
+            0.0,
+            0.0,
+            0.0,
+        ],
+        Curve::Helix(h) => {
+            let t = curve.normalize_parameter(u, tol)?;
+            let terms =
+                PARTIAL * (h.radius.abs() + h.taper.abs() * (t.abs() + 3.0) + h.pitch.abs());
+            [
+                placed(curve.point_at(u, tol)?, h.frame.origin()) + terms * (1.0 + t.abs()),
+                terms,
+                terms,
+                terms,
+            ]
+        }
+        Curve::BSpline(b) => {
+            let t = curve.normalize_parameter(u, tol)?;
+            let along = basis_bounds(&b.knots, t, tol)?;
+            let span = b.knots.span(t, tol)?;
+            let p = b.knots.degree();
+            let window = b.control[span - p..=span]
+                .iter()
+                .map(|w| ((w.scaled - Point::ORIGIN).magnitude(), w.weight));
+            let quotient = if b.rational {
+                let h = ogeom_math::bspline::derivatives(&b.knots, &b.control, t, 3, tol)?;
+                let q = ogeom_math::bspline::rational_derivatives(&b.knots, &b.control, t, 3, tol)?;
+                let column = |f: &dyn Fn(usize) -> f64| {
+                    let mut c = [[0.0; 4]; 4];
+                    for (k, row) in c.iter_mut().enumerate() {
+                        row[0] = f(k);
+                    }
+                    c
+                };
+                Some(Quotient {
+                    scaled: column(&|k| (h[k].scaled - Point::ORIGIN).magnitude()),
+                    weight: column(&|k| h[k].weight),
+                    point: column(&|k| (q[k] - Point::ORIGIN).magnitude()),
+                })
+            } else {
+                None
+            };
+            let out = spline_rounding(
+                along,
+                ([1.0, 0.0, 0.0, 0.0], [0.0; 4]),
+                window,
+                quotient.as_ref(),
+            );
+            [out[0][0], out[1][0], out[2][0], out[3][0]]
+        }
+        Curve::Trimmed(t) => derivative_rounding(&t.basis, t.basis_parameter(u, tol)?, tol)?,
+        Curve::Offset(_) | Curve::OnSurface(_) => [f64::INFINITY; 4],
+    })
 }
 
 #[cfg(test)]

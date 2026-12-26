@@ -1095,9 +1095,16 @@ impl OffsetSurface {
         // n_xy = (c_xy - m_xy n - m_x n_y - m_y n_x)/m with
         // m_xy = n_y.c_x + n.c_xy, each c derivative a sum of crossed
         // basis partials up to the third.
-        let [suuu, suuv, suvv, svvv] = third_partials(&self.basis, u, v, tol)?;
-        let (su, sv) = self.basis.d1_at(u, v, tol)?;
-        let (suu, suv, svv) = self.basis.d2_at(u, v, tol)?;
+        // An offset basis is read as the surface it spells throughout, as
+        // its third partials are.
+        let spelled = match &self.basis {
+            SurfaceGeometry::Offset(o) => o.spelling(tol)?,
+            _ => None,
+        };
+        let basis: &SurfaceGeometry = spelled.as_deref().unwrap_or(&self.basis);
+        let [suuu, suuv, suvv, svvv] = third_partials(basis, u, v, tol)?;
+        let (su, sv) = basis.d1_at(u, v, tol)?;
+        let (suu, suv, svv) = basis.d2_at(u, v, tol)?;
         let c = su.cross(sv);
         let m = c.magnitude();
         let scale = su.magnitude().max(sv.magnitude());
@@ -1126,40 +1133,68 @@ impl OffsetSurface {
 
         // Given only where the rounding bound stays within budget of the
         // result's scale: the basis's second partials and the distance
-        // times the normal's.
-        use crate::rounding::{BUDGET, First, PARTIAL, PRODUCT, Second, unit_second};
+        // times the normal's. Each partial rounds to a few units of its own
+        // size and what its kind and placement lose past that.
+        use crate::rounding::{BUDGET, First, PARTIAL, Second, product, unit_second};
         let size = Vector::magnitude;
+        let loses = partial_rounding(basis, u, v, tol)?;
+        let own = |k: usize, l: usize, x: Vector| PARTIAL.mul_add(size(x), loses[k][l]);
         let (a, b) = (size(su), size(sv));
-        let error = PRODUCT * a * b;
-        let first = |c: Vector, terms: f64, m: f64, n: Vector| First {
+        let (ea, eb) = (own(1, 0, su), own(0, 1, sv));
+        let (euu, euv, evv) = (own(2, 0, suu), own(1, 1, suv), own(0, 2, svv));
+        let (euuu, euuv, euvv, evvv) = (
+            own(3, 0, suuu),
+            own(2, 1, suuv),
+            own(1, 2, suvv),
+            own(0, 3, svvv),
+        );
+        let (auu, auv, avv) = (size(suu), size(suv), size(svv));
+        let error = product(ea, a, eb, b);
+        let first = |c: Vector, error: f64, m: f64, n: Vector| First {
             c: size(c),
-            error: PRODUCT * terms,
+            error,
             m: m.abs(),
             n: size(n),
         };
-        let fu = first(cu, size(suu) * b + a * size(suv), mu, nu);
-        let fv = first(cv, size(suv) * b + a * size(svv), mv, nv);
-        let second = |c: Vector, terms: f64, m: f64, n: Vector| Second {
+        let fu = first(
+            cu,
+            product(euu, auu, eb, b) + product(ea, a, euv, auv),
+            mu,
+            nu,
+        );
+        let fv = first(
+            cv,
+            product(euv, auv, eb, b) + product(ea, a, evv, avv),
+            mv,
+            nv,
+        );
+        let second = |c: Vector, error: f64, m: f64, n: Vector| Second {
             c: size(c),
-            error: PRODUCT * terms,
+            error,
             m: m.abs(),
             n: size(n),
         };
         let guu = second(
             cuu,
-            size(suuu) * b + 2.0 * size(suu) * size(suv) + a * size(suuv),
+            product(euuu, size(suuu), eb, b)
+                + 2.0 * product(euu, auu, euv, auv)
+                + product(ea, a, euuv, size(suuv)),
             muu,
             nuu,
         );
         let guv = second(
             cuv,
-            size(suuv) * b + size(suu) * size(svv) + a * size(suvv),
+            product(euuv, size(suuv), eb, b)
+                + product(euu, auu, evv, avv)
+                + product(ea, a, euvv, size(suvv)),
             muv,
             nuv,
         );
         let gvv = second(
             cvv,
-            size(suvv) * b + 2.0 * size(suv) * size(svv) + a * size(svvv),
+            product(euvv, size(suvv), eb, b)
+                + 2.0 * product(euv, auv, evv, avv)
+                + product(ea, a, evvv, size(svvv)),
             mvv,
             nvv,
         );
@@ -1173,13 +1208,15 @@ impl OffsetSurface {
             .max(size(nu) * size(nu))
             .max(size(nv) * size(nv));
         let scale = basis_scale + d.abs() * normal_scale;
-        if PARTIAL * basis_scale + d.abs() * rounding > BUDGET * scale {
+        let bound = euu.max(euv).max(evv) + d.abs() * rounding;
+        if bound.is_nan() || bound > BUDGET * scale {
             ogeom_bail!(
                 Construction,
                 "the offset's second derivative at ({u}, {v}) is not given: the basis's \
-                 normal is short there against its derivatives, and the rounding bound \
-                 on the result, {:.1e} of its scale, passes the budget of {BUDGET:.0e}",
-                (PARTIAL * basis_scale + d.abs() * rounding) / scale
+                 normal is short there against its derivatives, or the basis is \
+                 evaluated far from its own size, and the rounding bound on the \
+                 result, {:.1e} of its scale, passes the budget of {BUDGET:.0e}",
+                bound / scale
             );
         }
         Ok((suu + nuu * d, suv + nuv * d, svv + nvv * d))
@@ -1378,6 +1415,124 @@ fn third_partials(
             ),
         },
     })
+}
+
+/// Bounds on the rounding of `surface`'s partials at `(u, v)` past a
+/// [`PARTIAL`](crate::rounding::PARTIAL) of each one's own size, `[k][l]`
+/// for the partial taken `k` times in `u` and `l` in `v`, `1 <= k + l <= 3`:
+/// what their evaluation loses for the surface's kind and placement.
+///
+/// A plane's, a drum's and a ball's partials are sums of a few products
+/// along their frames' orthogonal axes, and round to a few units of their
+/// own size. A cone's radius `r0 + v tan` and a ring's `R + r cos v` cancel
+/// towards the apex or the axis, so the partials they scale round to the
+/// size of their terms. A spline's are sums over control points as large
+/// as its placement ([`crate::rounding::spline_rounding`]). A swept
+/// surface's are its curve's, and a revolved curve's distance from the
+/// axis rounds to the size of its point and the axis's placement. An
+/// offset is read through the surface it spells, and one that spells none
+/// bounds nothing.
+///
+/// # Errors
+///
+/// Where the parameters cannot be normalized into the surface's domain, or
+/// a revolved curve cannot be evaluated there.
+fn partial_rounding(
+    surface: &SurfaceGeometry,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<[[f64; 4]; 4]> {
+    use crate::rounding::{PARTIAL, Quotient, basis_bounds, spline_rounding};
+    let mut out = [[0.0; 4]; 4];
+    let along_u = |out: &mut [[f64; 4]; 4], e: f64| {
+        for row in out.iter_mut().skip(1) {
+            row[0] = e;
+        }
+    };
+    match surface {
+        SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Sphere(_) => {}
+        SurfaceGeometry::Cone(c) => {
+            let (_, v) = surface.normalize_parameters(u, v, tol)?;
+            let cone = c.cone();
+            let terms = cone.reference_radius().abs() + v.abs() * cone.half_angle().tan().abs();
+            along_u(&mut out, PARTIAL * terms);
+        }
+        SurfaceGeometry::Torus(t) => {
+            let ring = t.torus();
+            along_u(
+                &mut out,
+                PARTIAL * (ring.major_radius().abs() + ring.minor_radius().abs()),
+            );
+        }
+        SurfaceGeometry::BSpline(b) => {
+            let (u, v) = surface.normalize_parameters(u, v, tol)?;
+            let (p, q) = (b.u_knots.degree(), b.v_knots.degree());
+            let (su, sv) = (b.u_knots.span(u, tol)?, b.v_knots.span(v, tol)?);
+            let along = basis_bounds(&b.u_knots, u, tol)?;
+            let across = basis_bounds(&b.v_knots, v, tol)?;
+            let window = (su - p..=su).flat_map(|i| {
+                (sv - q..=sv).filter_map(move |j| {
+                    b.grid
+                        .get(i, j)
+                        .map(|w| ((w.scaled - Point::ORIGIN).magnitude(), w.weight))
+                })
+            });
+            let quotient = if b.rational {
+                let h = ogeom_math::bspline::surface_derivatives(
+                    &b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol,
+                )?;
+                let q = ogeom_math::bspline::rational_surface_derivatives(
+                    &b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol,
+                )?;
+                let table = |f: &dyn Fn(usize, usize) -> f64| {
+                    let mut t = [[0.0; 4]; 4];
+                    for (k, row) in t.iter_mut().enumerate() {
+                        for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
+                            *slot = f(k, l);
+                        }
+                    }
+                    t
+                };
+                Some(Quotient {
+                    scaled: table(&|k, l| (h[k][l].scaled - Point::ORIGIN).magnitude()),
+                    weight: table(&|k, l| h[k][l].weight),
+                    point: table(&|k, l| (q[k][l] - Point::ORIGIN).magnitude()),
+                })
+            } else {
+                None
+            };
+            out = spline_rounding(along, across, window, quotient.as_ref());
+        }
+        SurfaceGeometry::Revolution(r) => {
+            let (_, v) = surface.normalize_parameters(u, v, tol)?;
+            let curve = crate::curve::derivative_rounding(&r.curve, v, tol)?;
+            let p = r.curve.point_at(v, tol)?;
+            let reach =
+                (p - Point::ORIGIN).magnitude() + (r.axis.location - Point::ORIGIN).magnitude();
+            along_u(&mut out, PARTIAL.mul_add(reach, curve[0]));
+            for (k, row) in out.iter_mut().enumerate() {
+                for (l, slot) in row.iter_mut().enumerate().take(4 - k).skip(1) {
+                    *slot = curve[l];
+                }
+            }
+        }
+        SurfaceGeometry::Extrusion(e) => {
+            let (u, _) = surface.normalize_parameters(u, v, tol)?;
+            let curve = crate::curve::derivative_rounding(&e.curve, u, tol)?;
+            for (k, row) in out.iter_mut().enumerate().skip(1) {
+                row[0] = curve[k];
+            }
+        }
+        SurfaceGeometry::Trimmed(t) => out = partial_rounding(&t.basis, u, v, tol)?,
+        SurfaceGeometry::Offset(o) => {
+            out = match o.spelling(tol)? {
+                Some(spelled) => partial_rounding(&spelled, u, v, tol)?,
+                None => [[f64::INFINITY; 4]; 4],
+            };
+        }
+    }
+    Ok(out)
 }
 
 fn finite_parameters(u: f64, v: f64) -> OgeomResult<()> {
