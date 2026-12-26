@@ -466,18 +466,23 @@ fn descend(
         // The gap vector is the difference of two points, each rounded to a
         // few units in the last place of its own coordinates, and the
         // gradient is it times the tangents, rounded to as many of their
-        // own size: a gradient within that rounding is stationary. And a
+        // own size. A gradient within two units of that rounding is
+        // stationary where no step lowers the gap by more than two units
+        // either: read at the least rounding the points carry, so a pair
+        // still descending is not taken for one that has stopped. And a
         // step against a gradient `g` lowers the half square of the gap
         // by at most `|g|^2 / (2 |J|^2)`, which shows past that square's
-        // rounding, the gap times `δ`, only where `|g|` passes
-        // `|J| sqrt(2 |gap| δ)`: below that no descent can be read.
+        // rounding, the gap times `δ` at the most the points carry, only
+        // where `|g|` passes `|J| sqrt(2 |gap| δ)`: below that no descent
+        // can be read.
         let pb = pa - gap;
-        let delta = 16.0
-            * f64::EPSILON
+        let units = f64::EPSILON
             * ((pa - Point::ORIGIN).magnitude() + (pb - Point::ORIGIN).magnitude() + size);
+        let delta = 16.0 * units;
         let reach = da.magnitude() + db.magnitude();
         let gradient = grad[0].hypot(grad[1]);
-        if gradient <= 2.0 * reach * delta {
+        let still = gradient <= 2.0 * reach * units;
+        if still && best.is_some() {
             return settled(best);
         }
         let floor = f64::EPSILON * (a11 + a22);
@@ -509,6 +514,9 @@ fn descend(
             }
             return Descent::Stalled { t, s };
         };
+        if still && next.1.magnitude() >= 2.0f64.mul_add(-units, size) {
+            return settled(best);
+        }
         let step = (nt - t).hypot(ns - s);
         (t, s, here) = (nt, ns, next);
         if step <= tol.parametric() * 1e-3 && best.is_some() {
