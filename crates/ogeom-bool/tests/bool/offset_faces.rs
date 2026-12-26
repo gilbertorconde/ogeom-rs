@@ -1070,3 +1070,88 @@ fn a_face_on_an_offset_of_a_trimmed_cone_ending_at_its_apex_is_split_as_the_grow
         1e-5,
     );
 }
+
+#[test]
+fn a_half_space_bounded_by_a_tilted_cone_s_face_reads_its_nappe_off_its_edges() {
+    // A tilted cone of base radius 2 and height 3, pointed or ending at
+    // radius 0.1, its wall's window widened past the apex as a file's cone
+    // comes. Across the slab from height 0.5 to 2.5 in the cone's frame the
+    // wall stands `r0 + z tan` from its axis, so the part inside it holds
+    // `pi * integral of r^2`. A world box about the tilted pointed wall
+    // reaches below its apex, and the nappe was read off that box.
+    let tilted = Frame::new(
+        Point::new(0.3, -0.2, 0.4),
+        Direction::new(Vector::new(0.5, 0.2, 1.0), T).unwrap(),
+        Direction::new(Vector::new(1.0, 0.0, -0.5), T).unwrap(),
+        T,
+    )
+    .unwrap();
+    let heights = (0.5, 2.5);
+    for top in [0.0, 0.1] {
+        let mut model = Model::new();
+        let solid = ogeom_algo::make_cone(&mut model, tilted, 2.0, top, 3.0, T)
+            .unwrap()
+            .shape;
+        let (face, id, cone) = explore_unique(&model, &solid, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .find_map(|f| {
+                let id = model.node(&f)?.data().as_face()?.surface;
+                match model.geometry().surface(id)? {
+                    SurfaceGeometry::Cone(c) => Some((f, id, c.cone())),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        *model.geometry_mut().surface_mut(id).unwrap() =
+            ConeSurface::new(cone, (-1e5, 1e5)).unwrap().into();
+        let frame = cone.frame();
+        let slope = cone.half_angle().tan();
+        let inside = PI * squared_linear(cone.reference_radius(), slope, heights);
+        let corner = frame.to_world(Point::new(-5.0, -5.0, heights.0));
+        let slab = Frame::from_axes(corner, frame.x(), frame.y(), frame.z(), T).unwrap();
+        let held = 10.0 * 10.0 * (heights.1 - heights.0);
+        let mid = 0.5 * (heights.0 + heights.1);
+        for (material, kept) in [
+            (frame.to_world(Point::new(0.0, 0.0, mid)), inside),
+            (frame.to_world(Point::new(4.5, 4.5, mid)), held - inside),
+        ] {
+            let mut model = model.clone();
+            let half = ogeom_algo::make_half_space(&mut model, &face, material, T)
+                .unwrap()
+                .shape;
+            let tool = ogeom_algo::make_box(&mut model, slab, (10.0, 10.0, 2.0), T)
+                .unwrap()
+                .shape;
+            let common = ogeom_bool::common(&mut model, &tool, &half, T)
+                .unwrap_or_else(|e| panic!("top {top} common: {e}"))
+                .shape;
+            let got = volume(&model, &common, 1e-5);
+            assert!(
+                (got - kept).abs() <= 1e-9 * kept,
+                "top {top}, material at {material:?}: volume {got}, the closed form {kept}"
+            );
+        }
+    }
+    // A face across the apex still reaches both nappes.
+    let mut model = Model::new();
+    let face = ogeom_algo::make_natural_face(&mut model, cone_over((-10.0, 5.0)))
+        .unwrap()
+        .shape;
+    let half = ogeom_algo::make_half_space(&mut model, &face, Point::new(0.0, 0.0, 1.0), T)
+        .unwrap()
+        .shape;
+    let slab = ogeom_algo::make_box(
+        &mut model,
+        Frame::WORLD.with_origin(Point::new(-5.0, -5.0, 0.0)),
+        (10.0, 10.0, 2.0),
+        T,
+    )
+    .unwrap()
+    .shape;
+    let refused = ogeom_bool::common(&mut model, &slab, &half, T).unwrap_err();
+    assert!(
+        refused.to_string().contains("reaches both nappes"),
+        "a face across the apex: {refused}"
+    );
+}

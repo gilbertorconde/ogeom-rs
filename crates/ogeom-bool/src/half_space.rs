@@ -188,6 +188,109 @@ fn local_extent(frame: &Frame, bound: &ogeom_math::Aabb) -> Option<(Point, Point
     Some((low, high))
 }
 
+/// The least and greatest heights along `frame`'s `z` that a face on a
+/// cone about that axis reaches, and the slack about them: its tolerances
+/// and the rounding of carrying its edges into `frame`. `None` where the
+/// face has no edge, or an edge of length has no curve in space.
+///
+/// A cone's height has no extreme on its surface but at its apex, so a
+/// face's heights are its boundary's unless the apex lies inside it, and
+/// then the face reaches both nappes, which its boundary does too. The
+/// edges are carried into `frame` before they are bounded: a world box
+/// turned into a tilted frame reaches past them.
+fn face_heights(
+    model: &Model,
+    face: &Shape,
+    frame: &Frame,
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, f64, f64)>> {
+    use ogeom_geom::Curve;
+    // The heights a stretch of an edge's curve reaches: a segment's are
+    // its ends', rounding being monotone in the parameter, and any other
+    // curve's are held by its whole bound.
+    fn reach(curve: &Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<ogeom_math::Aabb> {
+        use ogeom_geom::Curve3d as _;
+        Ok(match curve {
+            Curve::Line(_) => ogeom_math::Aabb::of_corners(
+                curve.point_at(range.0, tol)?,
+                curve.point_at(range.1, tol)?,
+            ),
+            Curve::Trimmed(t) => {
+                let (a, b) = t.domain();
+                let range = if t.is_reversed() {
+                    (a + b - range.1, a + b - range.0)
+                } else {
+                    range
+                };
+                reach(t.basis(), range, tol)?
+            }
+            _ => ogeom_algo::curve_bounds(curve, tol)?,
+        })
+    }
+    let into = ogeom_math::Transform::to_frame(frame);
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut loose = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .map_or(0.0, |f| f.tolerance.get());
+    let mut size = frame.origin().to_vector().magnitude();
+    let edges = ogeom_topo::explore_unique(model, face, ShapeType::Edge)?;
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    for edge in &edges {
+        let Some(data) = model.node(edge).and_then(|n| n.data().as_edge()) else {
+            return Ok(None);
+        };
+        loose = loose.max(data.tolerance.get());
+        let placement = edge.transform(model.datums())?;
+        let mut drawn = false;
+        for repr in &data.representations {
+            if let ogeom_topo::EdgeRepr::Curve3d {
+                curve,
+                range,
+                location,
+            } = repr
+                && let Some(geometry) = model.geometry().curve(*curve)
+            {
+                let at = into * placement * location.composed(model.datums())?;
+                let held = reach(&geometry.transformed(&at, tol)?, *range, tol)?;
+                let (Some(lo), Some(hi)) = (held.low(), held.high()) else {
+                    return Ok(None);
+                };
+                low = low.min(lo.z);
+                high = high.max(hi.z);
+                size = size
+                    .max(lo.to_vector().magnitude())
+                    .max(hi.to_vector().magnitude());
+                drawn = true;
+            }
+        }
+        if !drawn && !data.degenerate {
+            return Ok(None);
+        }
+    }
+    for vertex in ogeom_topo::explore_unique(model, face, ShapeType::Vertex)? {
+        let Some(v) = model.node(&vertex).and_then(|n| n.data().as_vertex()) else {
+            return Ok(None);
+        };
+        let at = frame.to_local(vertex.transform(model.datums())?.apply(v.point));
+        low = low.min(at.z);
+        high = high.max(at.z);
+        loose = loose.max(v.tolerance.get());
+        size = size.max(at.to_vector().magnitude());
+    }
+    if !(low.is_finite() && high.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some((
+        low,
+        high,
+        loose.mul_add(2.0, 64.0 * f64::EPSILON * size),
+    )))
+}
+
 /// A box in `frame` from `low` to `high` in its coordinates.
 fn framed_box(
     model: &mut Model,
@@ -344,25 +447,31 @@ pub(crate) fn resolved(
             let apex = -cone.reference_radius() / slope;
             // Each nappe is a cone of its own, read as unbounded away from
             // the apex: the face's is the one its window lies on, or, where
-            // its surface's window passes the apex, the one its bound lies
-            // on.
-            let side = |lo: f64, hi: f64| {
-                if lo >= apex - tol.confusion() {
+            // its surface's window passes the apex, the one its edges'
+            // heights lie on, within their slack of the apex.
+            let side = |lo: f64, hi: f64, slack: f64| {
+                if lo >= apex - slack {
                     Some(1.0)
-                } else if hi <= apex + tol.confusion() {
+                } else if hi <= apex + slack {
                     Some(-1.0)
                 } else {
                     None
                 }
             };
             let (v0, v1) = c.domain().1;
-            let face_side = match side(v0, v1) {
+            let face_side = match side(v0, v1, tol.confusion()) {
                 Some(side) => side,
                 None => {
-                    let held = ogeom_algo::shape_bounds(model, face, tol)?;
-                    let Some(side) =
-                        local_extent(&frame, &held).and_then(|(lo, hi)| side(lo.z, hi.z))
-                    else {
+                    // A face with an edge drawn only in a chart is read off
+                    // its world bound, which holds it.
+                    let heights = match face_heights(model, face, &frame, tol)? {
+                        Some(heights) => Some(heights),
+                        None => local_extent(&frame, &ogeom_algo::shape_bounds(model, face, tol)?)
+                            .map(|(lo, hi)| (lo.z, hi.z, tol.confusion())),
+                    };
+                    let Some(side) = heights.and_then(|(lo, hi, slack)| {
+                        side(lo, hi, slack + 64.0 * f64::EPSILON * apex.abs())
+                    }) else {
                         ogeom_bail!(
                             Construction,
                             "the half space's face reaches both nappes of its cone, \
