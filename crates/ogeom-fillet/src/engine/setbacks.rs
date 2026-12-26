@@ -1457,8 +1457,8 @@ mod curved_tests {
         assert!(sharp.to_string().contains("rounds every edge"), "{sharp}");
     }
 
-    /// The cube corner's setback opening closed by the M4 corner patch, the
-    /// round side's stand-in until its 2n-sided patch lands: the three end
+    /// The cube corner's setback opening closed by the corner patch, as a
+    /// setback corner closes it: the three end
     /// arcs, each on its strip's cylinder, and the three face trims, each
     /// on its face, walked as one loop of six sides; the patch meets every
     /// side and support within the corner patch's own fit target.

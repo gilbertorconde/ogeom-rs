@@ -38,7 +38,12 @@
 //! distances to the fourth: a setback corner's face trims are planar
 //! sides, whose ribbons are their faces' planes running on past the
 //! corner's other faces, and cubed those entered beside a neighbouring
-//! trim at second order, the exact patch standing 2e-4 past its face.
+//! trim at second order, the exact patch standing 2e-4 past its face. A
+//! setback corner's opening ([`setback_patch`]) takes them to the sixth:
+//! to the fourth they still entered at third order across the middle of a
+//! trim set back far beyond the radius, the patch standing past its face
+//! there (1e-3 at a cube's corner of radius 1 set back 9); to the sixth
+//! they enter at fifth.
 //!
 //! The patch is not a tensor product, so the face carries it interpolated:
 //! a clamped bicubic B-spline taking it at [`NET`] by [`NET`] points of the
@@ -49,7 +54,14 @@
 //! face as three sides' are, its pole at the centre; neighbours take the
 //! line between them from the same points and derivatives along it, so
 //! they share it exactly, and the derivatives across it and at the centre
-//! come from the one exact patch. What the interpolated surface
+//! come from the one exact patch. A patch that misses the bands' fit
+//! target on its net is fitted again on finer ones, whatever its sides.
+//! A setback corner's patch is built in coordinates relative to its
+//! vertex and moved back, as a signed corner's is: the differences its
+//! derivatives are read by, and its net's points crowding towards the
+//! centre, are spoiled by the rounding of coordinates far from the origin
+//! (a cube's corner moved ten thousand away missed the angle target by
+//! twice). What the interpolated surface
 //! achieves is measured on it, never assumed from the exact patch: its gap
 //! to each side's curve, its angle to each side's support, and how far it
 //! stands from the exact patch inside.
@@ -71,8 +83,11 @@
 //! its side; on a square-like hole both leave the patch as it was.
 
 use ogeom_core::{OgeomResult, Tolerance, Tolerances, ogeom_bail};
-use ogeom_geom::{BSpline2d, BSplineSurface, Curve, Curve3d as _, Surface as _, SurfaceGeometry};
-use ogeom_math::{ControlGrid, KnotVector, Point, Point2, Vector};
+use ogeom_geom::{
+    BSpline2d, BSplineSurface, Curve, Curve3d as _, Surface as _, SurfaceGeometry,
+    Transformable as _,
+};
+use ogeom_math::{ControlGrid, KnotVector, Point, Point2, Transform, Vector};
 use ogeom_topo::{EdgeData, Location, Model, Shape};
 
 mod cap;
@@ -188,6 +203,16 @@ struct Ribbon {
     /// A point side: a corner whose two sides' tangent planes differ (a
     /// crease ending in the patch) opened into a side of no length.
     fan: Option<Fan>,
+    /// The normal curvature added to the support's across the side at its
+    /// start and end, carried between them by a cubic of no slope at
+    /// either: at each corner the neighbour's curve's own less the
+    /// support's in its direction, so the ribbon bends there as the curve
+    /// it runs onto does. Nought but on a setback corner's opening.
+    corner_bends: [f64; 2],
+    /// What carries the curve's start and end onto the corners it shares
+    /// with its neighbours, added along the side in proportion: nought but
+    /// on a setback corner's opening (see [`close_corners`]).
+    closing: [Vector; 2],
 }
 
 /// A point side's ribbon: the point, and its cross tangent turning from
@@ -220,7 +245,18 @@ impl Ribbon {
         if let Some(fan) = &self.fan {
             return Ok(fan.at);
         }
-        self.side.curve.point_at(self.parameter(s), tol)
+        let [a, b] = self.closing;
+        Ok(self.side.curve.point_at(self.parameter(s), tol)? + a * (1.0 - s) + b * s)
+    }
+
+    /// The curve's second derivative in `s`.
+    fn acceleration(&self, s: f64, tol: Tolerances) -> OgeomResult<Vector> {
+        if self.fan.is_some() {
+            return Ok(Vector::ZERO);
+        }
+        let (a, b) = self.side.range;
+        let d = self.side.curve.derivatives_at(self.parameter(s), 2, tol)?;
+        Ok(d[2] * ((b - a) * (b - a)))
     }
 
     /// The curve's derivative in `s`.
@@ -230,7 +266,8 @@ impl Ribbon {
         }
         let (a, b) = self.side.range;
         let scale = if self.side.forward { b - a } else { a - b };
-        Ok(self.side.curve.d1_at(self.parameter(s), tol)? * scale)
+        let [start, end] = self.closing;
+        Ok(self.side.curve.d1_at(self.parameter(s), tol)? * scale + (end - start))
     }
 
     /// The unit tangent and the unit direction into the hole in the
@@ -246,6 +283,37 @@ impl Ribbon {
         Ok((t, across))
     }
 
+    /// The cross tangent's part into the hole at `s`, as [`Ribbon::cross`]
+    /// carries it, without the bump of a side of four.
+    fn inward(&self, s: f64) -> f64 {
+        let [(_, b0), (_, b1)] = self.ends;
+        let [(_, db0), (_, db1)] = self.slopes;
+        let h = self.hermite(s);
+        h[0] * b0 + h[1] * db0 + h[2] * b1 + h[3] * db1
+    }
+
+    /// The four bases [`Ribbon::cross`] carries the components with: the
+    /// cubic Hermite values', and the slopes' over their reach.
+    fn hermite(&self, s: f64) -> [f64; 4] {
+        let (s2, s3) = (s * s, s * s * s);
+        // A slope's basis `x (1 - x)^2` over its reach from its corner: its
+        // value nought and its slope one there, both nought where it ends.
+        let slope = |x: f64, reach: f64| {
+            let x = x / reach;
+            if x < 1.0 {
+                reach * x * (1.0 - x) * (1.0 - x)
+            } else {
+                0.0
+            }
+        };
+        [
+            2.0 * s3 - 3.0 * s2 + 1.0,
+            slope(s, self.reach[0]),
+            -2.0 * s3 + 3.0 * s2,
+            -slope(1.0 - s, self.reach[1]),
+        ]
+    }
+
     /// The cross tangent at `s`: its components carried between the
     /// corners' by cubic Hermite interpolation of their values and slopes,
     /// in the frame there.
@@ -258,28 +326,12 @@ impl Ribbon {
                 + fan.v[1] * (s3 - s2));
         }
         let (t, across) = self.frame(s, self.sign, tol)?;
-        let [(a0, b0), (a1, b1)] = self.ends;
-        let [(da0, db0), (da1, db1)] = self.slopes;
-        let (s2, s3) = (s * s, s * s * s);
-        // A slope's basis `x (1 - x)^2` over its reach from its corner: its
-        // value nought and its slope one there, both nought where it ends.
-        let slope = |x: f64, reach: f64| {
-            let x = x / reach;
-            if x < 1.0 {
-                reach * x * (1.0 - x) * (1.0 - x)
-            } else {
-                0.0
-            }
-        };
-        let h = [
-            2.0 * s3 - 3.0 * s2 + 1.0,
-            slope(s, self.reach[0]),
-            -2.0 * s3 + 3.0 * s2,
-            -slope(1.0 - s, self.reach[1]),
-        ];
+        let [(a0, _), (a1, _)] = self.ends;
+        let [(da0, _), (da1, _)] = self.slopes;
+        let h = self.hermite(s);
         let along = h[0] * a0 + h[1] * da0 + h[2] * a1 + h[3] * da1;
-        let bump = 16.0 * s2 * (1.0 - s) * (1.0 - s);
-        let into = h[0] * b0 + h[1] * db0 + h[2] * b1 + h[3] * db1 + bump * self.lift;
+        let bump = 16.0 * s * s * (1.0 - s) * (1.0 - s);
+        let into = self.inward(s) + bump * self.lift;
         Ok(t * along + across * into)
     }
 
@@ -313,6 +365,21 @@ impl Ribbon {
     /// surfaces carried evenly from the one's bend to the other's, so the
     /// ribbon holds together across it.
     fn bend(&self, s: f64, p: Point, t: Vector, tol: Tolerances) -> OgeomResult<Vector> {
+        let support = self.own_bend(s, p, t, tol)?;
+        let [k0, k1] = self.corner_bends;
+        if k0 == 0.0 && k1 == 0.0 {
+            return Ok(support);
+        }
+        let x = 1.0 - s;
+        let kappa =
+            k0 * (2.0 * s * s * s - 3.0 * s * s + 1.0) + k1 * (2.0 * x * x * x - 3.0 * x * x + 1.0);
+        let n = support_normal(self.side.support_at(s), p, tol)?;
+        Ok(support + n * (kappa * t.dot(t)))
+    }
+
+    /// The support's own bend at `s` along `t`: as [`Ribbon::bend`] without
+    /// [`Ribbon::corner_bends`].
+    fn own_bend(&self, s: f64, p: Point, t: Vector, tol: Tolerances) -> OgeomResult<Vector> {
         for pair in self.side.pieces.windows(2) {
             let at = pair[0].along.1;
             if (s - at).abs() < JOIN_REACH {
@@ -341,6 +408,42 @@ impl Ribbon {
         let (f0, f1, f2) = (at(steps[0])?, at(steps[1])?, at(steps[2])?);
         let d = |a: Vector, b: Vector, c: Vector| (b * 4.0 - a * 3.0 - c) * (scale / (2.0 * h));
         Ok((d(f0.0, f1.0, f2.0), d(f0.1, f1.1, f2.1)))
+    }
+}
+
+/// Where a ribbon's part into the hole, carried with its slopes over the
+/// whole side, turns back out of the hole between the corners (the patch
+/// folding over its side), each slope reaches only as far as its basis,
+/// lowering the part by at most 4/27 of its reach times the slope, takes a
+/// quarter of it off.
+fn limit_reach(ribbons: &mut [Ribbon]) {
+    for r in ribbons {
+        if r.fan.is_some() {
+            continue;
+        }
+        r.reach = [1.0; 2];
+        let (b0, b1) = (r.ends[0].1, r.ends[1].1);
+        let mut folds = false;
+        for i in 1..32 {
+            let s = f64::from(i) / 32.0;
+            let (s2, s3) = (s * s, s * s * s);
+            let into = (2.0 * s3 - 3.0 * s2 + 1.0) * b0
+                + (s3 - 2.0 * s2 + s) * r.slopes[0].1
+                + (-2.0 * s3 + 3.0 * s2) * b1
+                + (s3 - s2) * r.slopes[1].1;
+            if into * b0.signum() < 0.0 && b0 * b1 > 0.0 {
+                folds = true;
+            }
+        }
+        if !folds {
+            continue;
+        }
+        for k in 0..2 {
+            let (into, rate) = (r.ends[k].1.abs(), r.slopes[k].1.abs());
+            if rate > 0.0 {
+                r.reach[k] = (27.0 / 16.0 * into / rate).min(1.0);
+            }
+        }
     }
 }
 
@@ -510,6 +613,144 @@ pub(crate) struct Transfinite {
     /// the mean length of the first and third sides, and of the second and
     /// fourth.
     extent: [f64; 2],
+    /// For five sides or more, the power of the distances in the weights.
+    power: i32,
+    /// For a setback corner's opening, the polygon its ribbons and weights
+    /// read their coordinates on, each point of the regular polygon carried
+    /// there by Wachspress's coordinates.
+    shaped: Option<Shaped>,
+}
+
+/// The convex polygon a setback corner's opening blends over: inscribed in
+/// the unit circle, its sides in proportion to the opening's sides'
+/// lengths. Side `i` runs from corner `i` to corner `i + 1`.
+///
+/// The patch's sectors stay on the regular polygon, one per side, each
+/// point of it carried onto this one by its Wachspress coordinates (which
+/// map one convex polygon onto another one to one, each side onto its
+/// side in proportion). There the ribbons and the weights read this
+/// polygon's coordinates. On the regular polygon every side reaches as
+/// far into the hole as every other, so the plane of a short face trim
+/// beside a long band end closes as much of it as the band does and dents
+/// the patch; here a side's reach into the hole grows with its length. On side
+/// `i + 1` the distance `1 - l_i - l_{i+1}` reads `s_{i+1}`, the parameter
+/// along it, on any convex polygon, so neighbouring ribbons still agree at
+/// their corners whatever the polygon's angles.
+#[derive(Debug, Clone)]
+struct Shaped {
+    corners: Vec<Point2>,
+    /// At each corner, twice the area of the triangle it makes with its
+    /// two neighbours: Wachspress's constant factor there, `l_i l_{i-1}`
+    /// times its angle's sine.
+    spans: Vec<f64>,
+}
+
+impl Shaped {
+    /// The polygon inscribed in a circle whose sides are in proportion to
+    /// `lengths`, all positive, scaled into the unit circle. It exists and is
+    /// unique for any lengths whose longest is shorter than the others
+    /// together; a side so long that the circle's centre would fall outside
+    /// the polygon is shortened until the centre lies on it, the side then a
+    /// diameter, so the polygon never flattens. Its sides turned round, or
+    /// walked the other way, give the same polygon turned or mirrored.
+    fn inscribed(lengths: &[f64]) -> OgeomResult<Self> {
+        let n = lengths.len();
+        if n < 3 || lengths.iter().any(|l| !(l.is_finite() && *l > 0.0)) {
+            ogeom_bail!(
+                Construction,
+                "a setback corner's opening has a side of no length"
+            );
+        }
+        // Summed in one order whatever side the walk starts at.
+        let mut sorted = lengths.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let longest = sorted[n - 1];
+        let turn = |r: f64, of: &[f64]| -> f64 {
+            of.iter()
+                .map(|l| 2.0 * (l / (2.0 * r)).min(1.0).asin())
+                .sum::<f64>()
+        };
+        // The radius at which `of` subtends `angle`, between `low` (where it
+        // subtends more) and the radius where it subtends less.
+        let radius = |of: &[f64], angle: f64, low: f64| -> f64 {
+            let mut lo = low;
+            let mut hi = of.iter().sum::<f64>();
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if turn(mid, of) > angle {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let tau = core::f64::consts::TAU;
+        let mut lengths = lengths.to_vec();
+        let r = if turn(0.5 * longest, &sorted) >= tau {
+            radius(&sorted, tau, 0.5 * longest)
+        } else {
+            // The others alone subtend half the circle at the radius sought.
+            let others = &sorted[..n - 1];
+            let low = 0.5 * others[n - 2];
+            let r = radius(others, core::f64::consts::PI, low);
+            let k = lengths
+                .iter()
+                .position(|l| *l == longest)
+                .unwrap_or_default();
+            lengths[k] = 2.0 * r;
+            r
+        };
+        let mut at = 0.0f64;
+        let mut corners = Vec::with_capacity(n);
+        for l in &lengths {
+            corners.push(Point2::new(at.cos(), at.sin()));
+            at += 2.0 * (l / (2.0 * r)).min(1.0).asin();
+        }
+        let spans: Vec<f64> = (0..n)
+            .map(|k| {
+                let (a, b, c) = (corners[(k + n - 1) % n], corners[k], corners[(k + 1) % n]);
+                (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            })
+            .collect();
+        if spans.iter().any(|s| s.is_nan() || *s <= 0.0) {
+            ogeom_bail!(Construction, "a setback corner's polygon is not convex");
+        }
+        Ok(Self { corners, spans })
+    }
+}
+
+/// Wachspress's coordinates of `p` in the convex polygon `corners`: each
+/// corner's constant factor (`factors`, all one on a regular polygon) times
+/// the product of the areas `p` makes with the sides not meeting at it,
+/// normalised.
+fn wachspress(corners: &[Point2], factors: Option<&[f64]>, p: Point2) -> Vec<f64> {
+    let n = corners.len();
+    // Twice the area of the triangle `p` makes with side `j`: nought on that
+    // side, positive inside.
+    let areas: Vec<f64> = (0..n)
+        .map(|j| {
+            let (a, b) = (corners[j], corners[(j + 1) % n]);
+            ((a.x - p.x) * (b.y - p.y) - (a.y - p.y) * (b.x - p.x)).max(0.0)
+        })
+        .collect();
+    let mut l: Vec<f64> = (0..n)
+        .map(|i| {
+            factors.map_or(1.0, |f| f[i])
+                * (0..n)
+                    .filter(|j| *j != i && *j != (i + n - 1) % n)
+                    .map(|j| areas[j])
+                    .product::<f64>()
+        })
+        .collect();
+    let sum: f64 = l.iter().sum();
+    for x in &mut l {
+        *x /= sum;
+    }
+    l
 }
 
 impl Transfinite {
@@ -550,6 +791,8 @@ impl Transfinite {
                 lift: 0.0,
                 turns: Vec::new(),
                 fan: None,
+                corner_bends: [0.0; 2],
+                closing: [Vector::ZERO; 2],
             })
             .collect();
         for r in &mut ribbons {
@@ -658,38 +901,7 @@ impl Transfinite {
             ribbons[i].slopes[1] = (half.dot(t_end), half.dot(across_end));
             ribbons[next].slopes[0] = (half.dot(t_start), half.dot(across_start));
         }
-        // Where the part into the hole, carried with its slopes over the
-        // whole side, turns back out of the hole between the corners (the
-        // patch folding over its side), each slope reaches only as far as
-        // its basis, lowering the part by at most 4/27 of its reach times
-        // the slope, takes a quarter of it off.
-        for r in &mut ribbons {
-            if r.fan.is_some() {
-                continue;
-            }
-            let (b0, b1) = (r.ends[0].1, r.ends[1].1);
-            let mut folds = false;
-            for i in 1..32 {
-                let s = f64::from(i) / 32.0;
-                let (s2, s3) = (s * s, s * s * s);
-                let into = (2.0 * s3 - 3.0 * s2 + 1.0) * b0
-                    + (s3 - 2.0 * s2 + s) * r.slopes[0].1
-                    + (-2.0 * s3 + 3.0 * s2) * b1
-                    + (s3 - s2) * r.slopes[1].1;
-                if into * b0.signum() < 0.0 && b0 * b1 > 0.0 {
-                    folds = true;
-                }
-            }
-            if !folds {
-                continue;
-            }
-            for k in 0..2 {
-                let (into, rate) = (r.ends[k].1.abs(), r.slopes[k].1.abs());
-                if rate > 0.0 {
-                    r.reach[k] = (27.0 / 16.0 * into / rate).min(1.0);
-                }
-            }
-        }
+        limit_reach(&mut ribbons);
         if n == 4 {
             for i in 0..4 {
                 let r = &ribbons[i];
@@ -725,6 +937,8 @@ impl Transfinite {
             ribbons,
             through: None,
             extent,
+            power: FOURTH,
+            shaped: None,
         })
     }
 
@@ -835,29 +1049,18 @@ impl Transfinite {
     ///
     /// As evaluating the sides' curves.
     fn point_polygon(&self, p: Point2, tol: Tolerances) -> OgeomResult<Point> {
-        let corners = self.polygon();
-        let n = corners.len();
-        // Twice the area of the triangle `p` makes with side `j`: nought on
-        // that side, positive inside.
-        let area = |j: usize| {
-            let (a, b) = (corners[j], corners[(j + 1) % n]);
-            (a.x - p.x) * (b.y - p.y) - (a.y - p.y) * (b.x - p.x)
-        };
-        let areas: Vec<f64> = (0..n).map(|j| area(j).max(0.0)).collect();
-        // Wachspress's coordinates, the corners' constant factors equal on
-        // a regular polygon: each the product of the areas over the sides
-        // not meeting at its corner.
-        let mut l: Vec<f64> = (0..n)
-            .map(|i| {
-                (0..n)
-                    .filter(|j| *j != i && *j != (i + n - 1) % n)
-                    .map(|j| areas[j])
-                    .product::<f64>()
-            })
-            .collect();
-        let sum: f64 = l.iter().sum();
-        for x in &mut l {
-            *x /= sum;
+        let mut l = wachspress(&self.polygon(), None, p);
+        let n = l.len();
+        if let Some(shaped) = &self.shaped {
+            // Carried onto the shaped polygon by the same coordinates.
+            let q = shaped
+                .corners
+                .iter()
+                .zip(&l)
+                .fold(Point2::new(0.0, 0.0), |q, (c, w)| {
+                    Point2::new(q.x + c.x * w, q.y + c.y * w)
+                });
+            l = wachspress(&shaped.corners, Some(&shaped.spans), q);
         }
         if let Some(corners) = &self.through {
             // The corners' blend, and each side's departure from its chord
@@ -889,7 +1092,7 @@ impl Transfinite {
             .map(|k| {
                 (0..n)
                     .filter(|j| *j != k)
-                    .map(|j| d[j].powi(4))
+                    .map(|j| d[j].powi(self.power))
                     .product::<f64>()
             })
             .collect();
@@ -937,8 +1140,10 @@ pub(crate) struct CornerPatch {
     /// between two of its faces along the line they share.
     pub angle: f64,
     /// The farthest the surface stands from the exact patch at the middles
-    /// of its interpolation cells.
-    pub off: f64,
+    /// of its interpolation cells; `None` for five sides or more where
+    /// nothing reads it (only a corner fitted by projection and a patch
+    /// through its corners are held to it).
+    pub off: Option<f64>,
 }
 
 /// The vertex patch over the hole `sides` (walked corner to corner, wound
@@ -1054,8 +1259,210 @@ pub(crate) fn corner_patch(
         faces: vec![face],
         gap,
         angle,
-        off,
+        off: Some(off),
     })
+}
+
+/// The power of the distances in the weights of a patch of five sides or
+/// more.
+const FOURTH: i32 = 4;
+
+/// [`corner_patch`] over a setback corner's opening about `vertex`: five
+/// sides or more, blended over the polygon of their lengths
+/// ([`setback_exact`]) and fitted in a face on each side's sector. The
+/// patch is built in coordinates relative to the vertex and its surfaces
+/// moved to where the solid stands, where its fit is measured again on the
+/// surfaces as stored.
+///
+/// # Errors
+///
+/// As [`corner_patch`];
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
+/// where the opening has fewer than five sides or a side runs over
+/// several edges; [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone)
+/// where the patch meets the fit target as built but not as stored,
+/// rounding where the solid stands turning it.
+pub(crate) fn setback_patch(
+    model: &mut Model,
+    sides: &[HoleSide],
+    vertex: Point,
+    tol: Tolerances,
+) -> OgeomResult<CornerPatch> {
+    if sides.len() < 5 || sides.iter().any(|s| !s.pieces.is_empty()) {
+        ogeom_bail!(
+            Construction,
+            "a setback corner's opening takes five sides or more, each of one edge"
+        );
+    }
+    let back = Transform::translation(-vertex.to_vector());
+    let moved = sides
+        .iter()
+        .map(|side| {
+            Ok(HoleSide {
+                curve: side.curve.transformed(&back, tol)?,
+                support: side.support.transformed(&back, tol)?,
+                ..side.clone()
+            })
+        })
+        .collect::<OgeomResult<Vec<_>>>()?;
+    let exact = setback_exact(&moved, tol)?;
+    let placed = Placed {
+        origin: vertex,
+        wall: None,
+    };
+    sector_patch(model, &moved, &exact, None, None, Some(placed), tol)
+}
+
+/// The exact patch over a setback corner's opening `moved`, relative to
+/// its vertex: its sides' ribbons, their reach held to the opening's depth
+/// ([`limit_depth`]), blended over the polygon whose sides are in
+/// proportion to their lengths ([`Shaped`]) with their distances to the
+/// sixth power in the weights. Each ribbon bends across its side, at each
+/// corner, as its neighbour's curve does there (its normal curvature
+/// along the neighbour's tangent, less the ribbon's own bend that way),
+/// eased to nothing along the side: the patch then meets each corner to
+/// second order. Without it the flat ribbon of a short face trim beside a
+/// band's end dents the patch there.
+fn setback_exact(moved: &[HoleSide], tol: Tolerances) -> OgeomResult<Transfinite> {
+    let mut exact = Transfinite::opening(moved, true, tol)?;
+    if exact.ribbons.iter().any(|r| r.fan.is_some()) {
+        ogeom_bail!(
+            Construction,
+            "a setback corner's opening turns its tangent plane at a corner"
+        );
+    }
+    close_corners(&mut exact.ribbons, tol)?;
+    let lengths = exact
+        .ribbons
+        .iter()
+        .map(|r| length(r, tol))
+        .collect::<OgeomResult<Vec<_>>>()?;
+    let shaped = Shaped::inscribed(&lengths)?;
+    limit_depth(&mut exact.ribbons, &shaped, tol)?;
+    let n = exact.ribbons.len();
+    let mut bends = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = &exact.ribbons[i];
+        let mut at = [0.0; 2];
+        for (k, (s, next, from)) in [(0.0, (i + n - 1) % n, 1.0), (1.0, (i + 1) % n, 0.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let other = &exact.ribbons[next];
+            let p = r.point(s, tol)?;
+            let normal = support_normal(r.side.support_at(s), p, tol)?;
+            let speed = other.tangent(from, tol)?;
+            let along = speed.normalized(tol)?;
+            let curve = normal.dot(other.acceleration(from, tol)?) / speed.dot(speed);
+            let own = normal.dot(r.own_bend(s, p, along, tol)?);
+            at[k] = curve - own;
+        }
+        bends.push(at);
+    }
+    for (r, at) in exact.ribbons.iter_mut().zip(bends) {
+        r.corner_bends = at;
+    }
+    exact.shaped = Some(shaped);
+    exact.power = SETBACK_POWER;
+    Ok(exact)
+}
+
+/// Carries each side's ends onto one corner shared with its neighbour, the
+/// mean of the two curves' ends there. Edges meet within their tolerance,
+/// and far from the origin the rounding of each curve's coordinates parts
+/// them by many units in the last place. The blend passes from one side's
+/// ribbon to the next within a distance of the corner of the order of that
+/// distance, so a gap `g` between their ends enters its derivatives `k`
+/// from the corner as `g / k`, its twist there as `g / k^2`: the twists
+/// read from it would carry the gap in place of the patch's.
+///
+/// # Errors
+///
+/// As evaluating the sides' curves.
+fn close_corners(ribbons: &mut [Ribbon], tol: Tolerances) -> OgeomResult<()> {
+    let n = ribbons.len();
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let (end, start) = (ribbons[i].point(1.0, tol)?, ribbons[next].point(0.0, tol)?);
+        let corner = end + (start - end) * 0.5;
+        ribbons[i].closing[1] += corner - end;
+        ribbons[next].closing[0] += corner - start;
+    }
+    Ok(())
+}
+
+/// Where a setback corner's ribbon, carried to the patch's centre, would
+/// stand past the opening's middle: its part into the hole times its
+/// distance there (`1 - l_i - l_{i+1}` at the polygon's centre, the image
+/// of the regular polygon's) more than the side's middle stands from the
+/// opening's (the mean of its corners). A short neighbour's twist, carried
+/// over a long side by the slopes, can raise the part to many times the
+/// opening across. Both slopes' reach is then shortened by the one factor,
+/// found by halving, that brings the part's peak there; the slopes at the
+/// corners, and so the twists they match, are kept.
+///
+/// # Errors
+///
+/// As evaluating the sides' curves.
+fn limit_depth(ribbons: &mut [Ribbon], shaped: &Shaped, tol: Tolerances) -> OgeomResult<()> {
+    let n = ribbons.len();
+    let mut middle = Vector::ZERO;
+    for r in ribbons.iter() {
+        middle += r.point(0.0, tol)?.to_vector();
+    }
+    #[expect(clippy::cast_precision_loss, reason = "a handful of sides")]
+    let middle = Point::from_vector(middle / n as f64);
+    #[expect(clippy::cast_precision_loss, reason = "a handful of sides")]
+    let centre = shaped.corners.iter().fold(Point2::new(0.0, 0.0), |c, p| {
+        Point2::new(c.x + p.x / n as f64, c.y + p.y / n as f64)
+    });
+    let l = wachspress(&shaped.corners, Some(&shaped.spans), centre);
+    for (i, r) in ribbons.iter_mut().enumerate() {
+        let across = 1.0 - l[i] - l[(i + 1) % n];
+        let bound = r.point(0.5, tol)?.distance(middle) / across;
+        let peak = |r: &Ribbon| {
+            (0..=64)
+                .map(|k| r.inward(f64::from(k) / 64.0).abs())
+                .fold(0.0, f64::max)
+        };
+        if peak(r) <= bound {
+            continue;
+        }
+        let full = r.reach;
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            r.reach = [full[0] * mid, full[1] * mid];
+            if peak(r) > bound {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        r.reach = [full[0] * lo, full[1] * lo];
+    }
+    Ok(())
+}
+
+/// The power of the distances in the weights of a setback corner's patch.
+const SETBACK_POWER: i32 = 6;
+
+/// The length of a ribbon's side, by Simpson's rule on its speed over 64
+/// spans.
+fn length(r: &Ribbon, tol: Tolerances) -> OgeomResult<f64> {
+    let spans = 64;
+    let mut sum = 0.0;
+    for k in 0..=spans {
+        let weight = if k == 0 || k == spans {
+            1.0
+        } else if k % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += weight * r.tangent(f64::from(k) / f64::from(spans), tol)?.magnitude();
+    }
+    Ok(sum / (3.0 * f64::from(spans)))
 }
 
 /// The signed corner whose sharp side changes neighbours. The walk
@@ -1204,6 +1611,11 @@ trait Data {
     /// agree (a pole's corners) their common value, and at the hole's own
     /// corners, where they need not, the mean of the two.
     fn twist(&self, u: f64, v: f64) -> OgeomResult<Vector> {
+        self.twist_by_differences(u, v)
+    }
+
+    /// [`Data::twist`] read by differences of the sides' derivatives.
+    fn twist_by_differences(&self, u: f64, v: f64) -> OgeomResult<Vector> {
         let h = 1e-6;
         let along_u = |f: &dyn Fn(f64) -> OgeomResult<Vector>, at: f64| -> OgeomResult<Vector> {
             let (a, b) = if at <= 0.0 { (0.0, h) } else { (1.0 - h, 1.0) };
@@ -1278,43 +1690,52 @@ fn interpolated(across: &dyn Data, tol: Tolerances) -> OgeomResult<BSplineSurfac
 
 /// [`interpolated`] on a net of `net` by `net` points.
 fn interpolated_on(across: &dyn Data, net: usize, tol: Tolerances) -> OgeomResult<BSplineSurface> {
-    interpolated_at(across, &net_parameters_of(net), tol)
+    let params = net_parameters_of(net);
+    interpolated_at(across, &params, &params, tol)
 }
 
 fn interpolated_at(
     across: &dyn Data,
-    params: &[f64],
+    params_u: &[f64],
+    params_v: &[f64],
     tol: Tolerances,
 ) -> OgeomResult<BSplineSurface> {
-    let net = params.len();
-    let mut knots = vec![0.0; 4];
-    knots.extend_from_slice(&params[1..net - 1]);
-    knots.extend_from_slice(&[1.0; 4]);
-    let knots = KnotVector::new(knots, 3)?;
-    let count = net + 2;
-    // Rows: the point at the first parameter, the derivative there, the
-    // points between, the derivative at the last, the point there.
-    let mut a = vec![vec![0.0; count]; count];
-    let mut rows: Vec<(f64, usize)> = Vec::with_capacity(count);
-    rows.push((0.0, 0));
-    rows.push((0.0, 1));
-    for &t in &params[1..net - 1] {
-        rows.push((t, 0));
-    }
-    rows.push((1.0, 1));
-    rows.push((1.0, 0));
-    for (row, &(t, order)) in a.iter_mut().zip(&rows) {
-        let span = knots.span(t, tol)?;
-        let values = knots.basis_derivatives(span, t, 1);
-        for k in 0..=3 {
-            row[span - 3 + k] = values[order][k];
+    // The knots and the collocation solve along one direction.
+    let solver = |params: &[f64]| -> OgeomResult<(KnotVector, Collocation)> {
+        let net = params.len();
+        let mut knots = vec![0.0; 4];
+        knots.extend_from_slice(&params[1..net - 1]);
+        knots.extend_from_slice(&[1.0; 4]);
+        let knots = KnotVector::new(knots, 3)?;
+        let count = net + 2;
+        // Rows: the point at the first parameter, the derivative there, the
+        // points between, the derivative at the last, the point there.
+        let mut a = vec![vec![0.0; count]; count];
+        let mut rows: Vec<(f64, usize)> = Vec::with_capacity(count);
+        rows.push((0.0, 0));
+        rows.push((0.0, 1));
+        for &t in &params[1..net - 1] {
+            rows.push((t, 0));
         }
-    }
-    let solve = Collocation::factor(a)?;
-    // The right-hand side along one line: its points at `params` and the
-    // derivatives at its two ends, in the rows' order.
-    let line = |points: Vec<Point>, start: Vector, end: Vector| -> Vec<Point> {
-        let mut rhs = Vec::with_capacity(count);
+        rows.push((1.0, 1));
+        rows.push((1.0, 0));
+        for (row, &(t, order)) in a.iter_mut().zip(&rows) {
+            let span = knots.span(t, tol)?;
+            let values = knots.basis_derivatives(span, t, 1);
+            for k in 0..=3 {
+                row[span - 3 + k] = values[order][k];
+            }
+        }
+        Ok((knots, Collocation::factor(a)?))
+    };
+    let (knots_u, solve_u) = solver(params_u)?;
+    let (knots_v, solve_v) = solver(params_v)?;
+    let (count_u, count_v) = (params_u.len() + 2, params_v.len() + 2);
+    // The right-hand side along one line: its points at the parameters and
+    // the derivatives at its two ends, in the rows' order.
+    let line = |solve: &Collocation, points: Vec<Point>, start: Vector, end: Vector| {
+        let net = points.len();
+        let mut rhs = Vec::with_capacity(net + 2);
         rhs.push(points[0]);
         rhs.push(Point::from_vector(start));
         rhs.extend_from_slice(&points[1..net - 1]);
@@ -1324,19 +1745,24 @@ fn interpolated_at(
     };
     // Along `u` at each sampled `v`, the derivatives across `u = 0` and
     // `u = 1` at its ends.
-    let mut along_u: Vec<Vec<Point>> = Vec::with_capacity(count);
-    let mut rows_u: Vec<Vec<Point>> = Vec::with_capacity(net);
-    for &v in params {
-        let points = params
+    let mut along_u: Vec<Vec<Point>> = Vec::with_capacity(count_v);
+    for &v in params_v {
+        let points = params_u
             .iter()
             .map(|&u| across.point(u, v))
             .collect::<OgeomResult<Vec<_>>>()?;
-        rows_u.push(line(points, across.du_left(v)?, across.du_right(v)?));
+        along_u.push(line(
+            &solve_u,
+            points,
+            across.du_left(v)?,
+            across.du_right(v)?,
+        ));
     }
     // The derivatives across `v = 0` and `v = 1`, carried along `u` the
     // same way, the twists at their ends.
     let bottom = line(
-        params
+        &solve_u,
+        params_u
             .iter()
             .map(|&u| across.dv_bottom(u).map(Point::from_vector))
             .collect::<OgeomResult<Vec<_>>>()?,
@@ -1344,33 +1770,33 @@ fn interpolated_at(
         across.twist(1.0, 0.0)?,
     );
     let top = line(
-        params
+        &solve_u,
+        params_u
             .iter()
             .map(|&u| across.dv_top(u).map(Point::from_vector))
             .collect::<OgeomResult<Vec<_>>>()?,
         across.twist(0.0, 1.0)?,
         across.twist(1.0, 1.0)?,
     );
-    along_u.extend(rows_u);
     // Then along `v` for each control column.
-    let mut control = vec![Point::ORIGIN; count * count];
+    let mut control = vec![Point::ORIGIN; count_u * count_v];
     let poles = across.poles();
-    for i in 0..count {
+    for i in 0..count_u {
         let column: Vec<Point> = along_u.iter().map(|row| row[i]).collect();
-        let solved = line(column, bottom[i].to_vector(), top[i].to_vector());
+        let solved = line(&solve_v, column, bottom[i].to_vector(), top[i].to_vector());
         for (j, p) in solved.into_iter().enumerate() {
-            control[i * count + j] = p;
+            control[i * count_v + j] = p;
         }
-        for (j, pole) in [0, count - 1].into_iter().zip(poles) {
+        for (j, pole) in [0, count_v - 1].into_iter().zip(poles) {
             if let Some(p) = pole {
-                control[i * count + j] = p;
+                control[i * count_v + j] = p;
             }
         }
     }
     BSplineSurface::new(
-        knots.clone(),
-        knots,
-        &ControlGrid::new(control, count, count)?,
+        knots_u,
+        knots_v,
+        &ControlGrid::new(control, count_u, count_v)?,
         tol,
     )
 }
@@ -1470,6 +1896,20 @@ impl Data for Sector<'_> {
     fn du_right(&self, v: f64) -> OgeomResult<Vector> {
         self.rate((1.0, v), true, -1.0)
     }
+
+    /// At the pole the twist is the centre's derivative along the side,
+    /// `dv_top` being linear in `u`: read by differences there, `du_left`
+    /// a millionth from the pole is the difference of points a millionth
+    /// of a step apart, and its rounding, over that millionth, would stand
+    /// in for it. A setback corner's rows stand nearly evenly spaced at the
+    /// pole, where it would reach the nearest controls a whole span out.
+    fn twist(&self, u: f64, v: f64) -> OgeomResult<Vector> {
+        if v >= 1.0 && self.exact.shaped.is_some() {
+            let [a, b] = self.corners;
+            return Ok(-(self.centre.0 * (b.x - a.x) + self.centre.1 * (b.y - a.y)));
+        }
+        Data::twist_by_differences(self, u, v)
+    }
 }
 
 /// A bicubic sector's projected Jacobian has degree (5,5). Positive
@@ -1567,23 +2007,129 @@ pub(crate) fn signed_patch(
     if exact.ribbons.len() != sides.len() + 1 || sides.len() != 4 {
         ogeom_bail!(Construction, "the signed corner has no single point fan");
     }
-    sector_patch(model, sides, &exact, None, None, Some((origin, wall)), tol)
+    let placed = Placed { origin, wall };
+    sector_patch(model, sides, &exact, None, None, Some(placed), tol)
+}
+
+/// A patch built relative to `origin` and moved there once fitted: a
+/// signed corner's, with its underside `wall` to prove material above, or
+/// a setback corner's.
+struct Placed {
+    origin: Point,
+    wall: Option<Wall>,
 }
 
 /// The patch of five sides or more: a face on each side's sector, and
 /// what they achieved, measured on the faces: each against its side's
 /// curve and support, and each against its neighbour along the line they
-/// share.
+/// share. A patch that misses the bands' fit target on [`SECTOR_NET`] is
+/// fitted again on finer nets, each twice as fine as the last, up to
+/// [`FINEST_SECTOR_NET`], as a patch of three or four sides is; one through
+/// its corners, which meets its supports at whatever angle they stand,
+/// only where it misses its sides.
 fn sector_patch(
     model: &mut Model,
     sides: &[HoleSide],
     exact: &Transfinite,
     projection: Option<Vector>,
     cap: Option<&mut Cap>,
-    signed: Option<(Point, Option<Wall>)>,
+    placed: Option<Placed>,
     tol: Tolerances,
 ) -> OgeomResult<CornerPatch> {
+    let fit = crate::marched::band_fit_target(tol);
+    let wall = placed.as_ref().and_then(|p| p.wall);
+    let mut net = SECTOR_NET;
+    let Fitted {
+        mut surfaces,
+        mut gap,
+        mut angle,
+        off,
+    } = loop {
+        let fitted = sectors_on(exact, projection, wall, net, tol)?;
+        let met = fitted.gap <= fit && (exact.through.is_some() || fitted.angle <= fit);
+        if met || net >= FINEST_SECTOR_NET {
+            break fitted;
+        }
+        net = 2 * (net - 1) + 1;
+    };
+    if projection.is_some()
+        && let Some(off) = off.filter(|off| *off > fit)
+    {
+        ogeom_bail!(
+            Construction,
+            "the fitted signed corner stands {off:.1e} off its ribbons"
+        );
+    }
+    if let Some(Placed { origin, wall }) = placed {
+        for s in &mut surfaces {
+            let g = s.grid();
+            let points = g
+                .points()
+                .iter()
+                .map(|q| origin + q.point().to_vector())
+                .collect();
+            *s = BSplineSurface::new(
+                s.u_knots().clone(),
+                s.v_knots().clone(),
+                &ControlGrid::new(points, g.u_count(), g.v_count())?,
+                tol,
+            )?;
+            if wall.is_some_and(|w| !w.above(s, tol)) {
+                ogeom_bail!(
+                    Construction,
+                    "the signed corner cannot prove material above the underside"
+                );
+            }
+        }
+        // A setback corner's fit read again on the surfaces as stored,
+        // where rounding their coordinates may turn them.
+        if wall.is_none() {
+            let (world_gap, world_angle) = fit_of(exact, &surfaces, origin.to_vector(), net, tol)?;
+            if gap <= fit && angle <= fit && !(world_gap <= fit && world_angle <= fit) {
+                ogeom_bail!(
+                    NotDone,
+                    "a setback corner's patch, moved to where the solid stands, misses the \
+                     bands' fit target: rounding there leaves {world_gap:.1e} off its sides, \
+                     {world_angle:.1e} rad off their supports"
+                );
+            }
+            (gap, angle) = (gap.max(world_gap), angle.max(world_angle));
+        }
+    }
+    let faces = sector_faces(model, sides, exact, &surfaces, gap, cap, tol)?;
+    Ok(CornerPatch {
+        faces,
+        gap,
+        angle,
+        off,
+    })
+}
+
+/// The finest net each sector of a patch of five sides or more is fitted
+/// on where [`SECTOR_NET`] misses.
+const FINEST_SECTOR_NET: usize = 4 * (SECTOR_NET - 1) + 1;
+
+/// A patch's sector surfaces as fitted, and what they achieved.
+struct Fitted {
+    surfaces: Vec<BSplineSurface>,
+    gap: f64,
+    angle: f64,
+    off: Option<f64>,
+}
+
+/// The sector surfaces of a patch of five sides or more, each interpolated
+/// on `net` by `net` points, and what they achieve (see [`sector_patch`]).
+fn sectors_on(
+    exact: &Transfinite,
+    projection: Option<Vector>,
+    wall: Option<Wall>,
+    net: usize,
+    tol: Tolerances,
+) -> OgeomResult<Fitted> {
     let n = exact.ribbons.len();
+    // How far the fit stands off the exact patch, read only where it
+    // decides.
+    let read_off = projection.is_some() || exact.through.is_some();
     let corners = exact.polygon();
     let h = STEP;
     let at = |x: f64, y: f64| exact.point_polygon(Point2::new(x, y), tol);
@@ -1591,26 +2137,56 @@ fn sector_patch(
         (at(h, 0.0)? - at(-h, 0.0)?) / (2.0 * h),
         (at(0.0, h)? - at(0.0, -h)?) / (2.0 * h),
     );
-    let count = 8 * (SECTOR_NET - 1);
-    #[expect(clippy::cast_precision_loss, reason = "a few hundred samples")]
-    let sample = |i: usize| i as f64 / count as f64;
-    let (mut gap, mut angle, mut off) = (0.0f64, 0.0f64, 0.0f64);
-    let sine = |a: Vector, b: Vector| {
-        (a.cross(b).magnitude() / (a.magnitude() * b.magnitude()))
-            .clamp(0.0, 1.0)
-            .asin()
-    };
+    let mut off = 0.0f64;
     // At a sector's pole the cross derivative vanishes. With double
     // cosine spacing the first span is O(h⁴), so the first two poles
     // across a spoke differ by only O(h⁵) one sample from the centre.
     // Rounding their world coordinates can then turn the normal. The
     // quintic with zero slope and curvature at both ends clusters as
     // O(h³), still resolving the different twists at the outer corners.
-    let params: [f64; SECTOR_NET] = std::array::from_fn(|i| {
-        #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
-        let t = i as f64 / (SECTOR_NET - 1) as f64;
-        t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
-    });
+    let params: Vec<f64> = (0..net)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "a net of a few hundred")]
+            let t = i as f64 / (net - 1) as f64;
+            t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+        })
+        .collect();
+    // A setback corner's sectors are moved to where the solid stands after
+    // they are fitted, and each coordinate is rounded there. Their nets are
+    // spaced so that the controls beside the pole and the spokes stay far
+    // enough apart for that rounding not to turn the tangent plane they
+    // carry. Across `v`, rows cluster as the square at the side,
+    // `t^2 (3 - 3 t + t^2)`, the row next to it `3 / (net - 1)^2` of the way
+    // across, close enough to resolve the corners' twists and far enough
+    // apart beside a short face trim; at the pole they stand evenly, a
+    // whole span from it, where the sector's width shrinks to nothing and
+    // its tangent plane is the centre's derivatives, given as the end
+    // condition. Across `u`, half the spacing is even and
+    // half clusters as `3 t^2 - 2 t^3`, so each spoke's first span is at
+    // least half an even one, which keeps the spoke's tangent beside the
+    // pole clear of rounding.
+    let params_v: Vec<f64> = if exact.shaped.is_some() {
+        (0..net)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "a net of a few hundred")]
+                let t = i as f64 / (net - 1) as f64;
+                t * t * (3.0 + t * (t - 3.0))
+            })
+            .collect()
+    } else {
+        params.clone()
+    };
+    let params_u: Vec<f64> = if exact.shaped.is_some() {
+        (0..net)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "a net of a few hundred")]
+                let t = i as f64 / (net - 1) as f64;
+                0.5 * (t + t * t * (3.0 - 2.0 * t))
+            })
+            .collect()
+    } else {
+        params.clone()
+    };
     let mut surfaces = Vec::with_capacity(n);
     let pole = at(0.0, 0.0)?;
     // Only a fan between straight sides has two fixed tangent planes.
@@ -1636,26 +2212,77 @@ fn sector_patch(
             lift: [spoke(k), spoke((k + 1) % n)],
             tol,
         };
-        let mut surface = interpolated_at(&sector, &params, tol)?;
+        let mut surface = interpolated_at(&sector, &params_u, &params_v, tol)?;
         if projection.is_some_and(|out| !faces_out(&surface, out, sector.poles)) {
             ogeom_bail!(
                 Construction,
                 "the signed corner's sector {k} is not proved free of folds"
             );
         }
-        if let Some((_, Some(wall))) = signed
+        if let Some(wall) = wall
             && exact.ribbons[k].fan.is_none()
             && exact.ribbons[k].side.pieces.len() > 1
         {
             surface = wall.lift(surface, tol)?;
         }
+        #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
+        let step = 1.0 / (SECTOR_NET - 1) as f64;
+        let cells = if read_off { SECTOR_NET - 1 } else { 0 };
+        for i in 0..cells {
+            for j in 0..cells {
+                #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
+                let (u, v) = ((i as f64 + 0.5) * step, (j as f64 + 0.5) * step);
+                let p = surface.point_at(u, v, tol)?;
+                off = off.max(p.distance(exact.point_polygon(sector.at(u, v), tol)?));
+            }
+        }
+        surfaces.push(surface);
+    }
+    let (gap, angle) = fit_of(exact, &surfaces, Vector::ZERO, net, tol)?;
+    Ok(Fitted {
+        surfaces,
+        gap,
+        angle,
+        off: read_off.then_some(off),
+    })
+}
+
+/// How far the sector surfaces `surfaces`, standing `shift` off the exact
+/// patch's coordinates, miss it (see [`sectors_on`]): the widest gap to a
+/// side's curve, where the exact patch is the curve at the same parameter,
+/// or between two sectors along the line from their shared corner to the
+/// centre; and the widest angle to a side's support, read short of the
+/// corners, or between two sectors there, read off the corner and short of
+/// the pole.
+///
+/// # Errors
+///
+/// As evaluating the surfaces and the ribbons.
+fn fit_of(
+    exact: &Transfinite,
+    surfaces: &[BSplineSurface],
+    shift: Vector,
+    net: usize,
+    tol: Tolerances,
+) -> OgeomResult<(f64, f64)> {
+    let n = exact.ribbons.len();
+    let count = 8 * (SECTOR_NET - 1);
+    #[expect(clippy::cast_precision_loss, reason = "a few hundred samples")]
+    let sample = |i: usize| i as f64 / count as f64;
+    let (mut gap, mut angle) = (0.0f64, 0.0f64);
+    let sine = |a: Vector, b: Vector| {
+        (a.cross(b).magnitude() / (a.magnitude() * b.magnitude()))
+            .clamp(0.0, 1.0)
+            .asin()
+    };
+    for k in 0..n {
         // Along its side, where the exact patch is the side's curve at the
         // same parameter; the angle read short of the corners.
-        let ribbon = &exact.ribbons[k];
+        let (surface, ribbon) = (&surfaces[k], &exact.ribbons[k]);
         for i in 0..=count {
             let t = sample(i);
             let on = ribbon.point(t, tol)?;
-            gap = gap.max(surface.point_at(t, 0.0, tol)?.distance(on));
+            gap = gap.max(surface.point_at(t, 0.0, tol)?.distance(on + shift));
             if i == 0 || i == count {
                 continue;
             }
@@ -1664,8 +2291,8 @@ fn sector_patch(
             }
             // Beside a point side the tangent plane turns at the corner:
             // the net's first span there cannot follow it, read past it.
-            #[expect(clippy::cast_precision_loss, reason = "a net of sixty-five")]
-            let first = 1.0 / (SECTOR_NET - 1) as f64;
+            #[expect(clippy::cast_precision_loss, reason = "a net of a few hundred")]
+            let first = 1.0 / (net - 1) as f64;
             if (exact.ribbons[(k + n - 1) % n].fan.is_some() && t < first)
                 || (exact.ribbons[(k + 1) % n].fan.is_some() && t > 1.0 - first)
             {
@@ -1675,17 +2302,6 @@ fn sector_patch(
             let support = support_normal(ribbon.side.support_at(t), on, tol)?;
             angle = angle.max(sine(du.cross(dv), support));
         }
-        #[expect(clippy::cast_precision_loss, reason = "a net of thirty-three")]
-        let step = 1.0 / (SECTOR_NET - 1) as f64;
-        for i in 0..SECTOR_NET - 1 {
-            for j in 0..SECTOR_NET - 1 {
-                #[expect(clippy::cast_precision_loss, reason = "a net of thirty-three")]
-                let (u, v) = ((i as f64 + 0.5) * step, (j as f64 + 0.5) * step);
-                let p = surface.point_at(u, v, tol)?;
-                off = off.max(p.distance(exact.point_polygon(sector.at(u, v), tol)?));
-            }
-        }
-        surfaces.push(surface);
     }
     // Each sector against the next along the line from their shared corner
     // to the centre, the angle read off the corner and short of the pole.
@@ -1702,41 +2318,7 @@ fn sector_patch(
             angle = angle.max(sine(du.cross(dv), eu.cross(ev)));
         }
     }
-    if projection.is_some() && off > crate::marched::band_fit_target(tol) {
-        ogeom_bail!(
-            Construction,
-            "the fitted signed corner stands {off:.1e} off its ribbons"
-        );
-    }
-    if let Some((origin, wall)) = signed {
-        for s in &mut surfaces {
-            let g = s.grid();
-            let points = g
-                .points()
-                .iter()
-                .map(|q| origin + q.point().to_vector())
-                .collect();
-            *s = BSplineSurface::new(
-                s.u_knots().clone(),
-                s.v_knots().clone(),
-                &ControlGrid::new(points, g.u_count(), g.v_count())?,
-                tol,
-            )?;
-            if wall.is_some_and(|w| !w.above(s, tol)) {
-                ogeom_bail!(
-                    Construction,
-                    "the signed corner cannot prove material above the underside"
-                );
-            }
-        }
-    }
-    let faces = sector_faces(model, sides, exact, &surfaces, gap, cap, tol)?;
-    Ok(CornerPatch {
-        faces,
-        gap,
-        angle,
-        off,
-    })
+    Ok((gap, angle))
 }
 
 /// The faces on `surfaces`, one on each side's sector: bounded by the
@@ -2296,7 +2878,7 @@ fn knotted_patch(
         faces: vec![face],
         gap,
         angle,
-        off,
+        off: Some(off),
     })
 }
 
@@ -2390,7 +2972,7 @@ fn split_patch(
         faces,
         gap,
         angle,
-        off,
+        off: Some(off),
     })
 }
 
@@ -2950,7 +3532,7 @@ mod tests {
         assert!(patch.angle <= FIT, "angle {}", patch.angle);
         let proved =
             ogeom_algo::certify_face_within(&m, &patch.faces[0], &octant(), FIT, T).unwrap();
-        assert_eq!(proved, Ok(()), "off the exact patch {}", patch.off);
+        assert_eq!(proved, Ok(()), "off the exact patch {:?}", patch.off);
     }
 
     /// A corner rounded at 1, 3 and 2 along `x`, `y` and `z`: the strips'
@@ -2968,7 +3550,7 @@ mod tests {
         assert!(patch.angle <= FIT, "angle {}", patch.angle);
         let proved =
             ogeom_algo::certify_face_within(&m, &patch.faces[0], &octant(), FIT, T).unwrap();
-        assert_eq!(proved, Ok(()), "off the exact patch {}", patch.off);
+        assert_eq!(proved, Ok(()), "off the exact patch {:?}", patch.off);
     }
 
     /// The inner vertex of an L-shaped prism, its cap `z = 0` (material
@@ -3033,6 +3615,6 @@ mod tests {
             ]),
         ]);
         let proved = ogeom_algo::certify_face_within(&m, &patch.faces[0], &region, FIT, T).unwrap();
-        assert_eq!(proved, Ok(()), "off the exact patch {}", patch.off);
+        assert_eq!(proved, Ok(()), "off the exact patch {:?}", patch.off);
     }
 }

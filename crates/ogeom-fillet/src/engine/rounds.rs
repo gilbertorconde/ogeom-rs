@@ -2116,7 +2116,7 @@ pub(super) fn assemble(
             if corner.ends.iter().any(|end| end.radius == 0.0) {
                 super::vertex_setbacks::opening(model, &sides, &supports, &within, tol)?
             } else {
-                super::vertex_setbacks::filled_opening(model, &sides, &supports, &within, tol)?
+                super::vertex_setbacks::filled_opening(model, &sides, planar.points[&v], tol)?
             }
         } else {
             let patch = crate::round::transfinite::corner_patch(model, &sides, tol)?;
@@ -2391,28 +2391,67 @@ pub(super) fn assemble(
                 }
             }
         };
-        if let Err(out) = ogeom_algo::certify_face_within(model, face, &region, fit, tol)? {
+        let filled_setback = setbacks
+            .get(element)
+            .is_some_and(|corner| corner.ends.iter().all(|end| end.radius != 0.0));
+        let proved = if hull_within(model, face, &region, fit) {
+            Ok(())
+        } else {
+            ogeom_algo::certify_face_within(model, face, &region, fit, tol)?
+        };
+        let net_held = proved.is_err();
+        if let Err(out) = proved {
             // A corner's patch over a convex corner not proved within it
             // (interpolated, it can lean past a face it is tangent to along
             // its side): its net held within the corner's planes, the
             // surface within them by the hull of its net, then proved again.
-            if edge_seat.get(element).is_none()
+            let held = edge_seat.get(element).is_none()
                 && held_within(model, face, &region, fit)?
-                && ogeom_algo::certify_face_within(model, face, &region, fit, tol)?.is_ok()
+                && ogeom_algo::certify_face_within(model, face, &region, fit, tol)?.is_ok();
+            if !held {
+                // Not proved either way (a patch tangent to a face only to
+                // its fit, its bound stalling there): handed back.
+                if !out.found {
+                    return Ok(None);
+                }
+                ogeom_core::ogeom_bail!(
+                    Construction,
+                    "a round's face stands {:.1e} past the material it blends, at {:?}",
+                    out.past,
+                    out.at,
+                );
+            }
+        }
+        // A setback corner's patch over bands alone is proved free of folds
+        // as it is built, a net held since proved so again, and at a convex
+        // corner its normal proved within the cone of its faces'.
+        if filled_setback
+            && let Some(ogeom_geom::SurfaceGeometry::BSpline(surface)) = model
+                .node(face)
+                .and_then(|n| n.data().as_face())
+                .and_then(|f| model.geometry().surface(f.surface))
+        {
+            if net_held && !super::vertex_setbacks::regular(surface) {
+                ogeom_core::ogeom_bail!(
+                    NotDone,
+                    "a setback corner's patch is not proved free of folds"
+                );
+            }
+            let convex = seats_at(&keys, seats, *element).iter().all(|s| s.convex);
+            let normals: Vec<Vector> = faces_round(&planar.faces, *element)
+                .unwrap_or_default()
+                .iter()
+                .map(|fi| planar.faces[*fi].normal)
+                .collect();
+            if convex
+                && let Some((axis, half)) = super::vertex_setbacks::smallest_cone(&normals)
+                && !super::vertex_setbacks::within_cone(surface, axis, half + fit)
             {
-                continue;
+                ogeom_core::ogeom_bail!(
+                    NotDone,
+                    "a setback corner's patch is not proved within its faces' normals"
+                );
             }
-            // Not proved either way (a patch tangent to a face only to its
-            // fit, its bound stalling there): handed back.
-            if !out.found {
-                return Ok(None);
-            }
-            ogeom_core::ogeom_bail!(
-                Construction,
-                "a round's face stands {:.1e} past the material it blends, at {:?}",
-                out.past,
-                out.at,
-            );
         }
     }
 
@@ -2666,6 +2705,31 @@ pub(super) fn signed_faces(
         );
     }
     Ok(patch.faces)
+}
+
+/// Whether the face `face` is proved within `fit` of `region` by its
+/// surface's net alone: a B-spline of positive weights lies in its net's
+/// hull, and [`HalfSpaces::bound_over`](ogeom_algo::HalfSpaces::bound_over)
+/// bounds the region's height over a hull.
+fn hull_within(
+    model: &Model,
+    face: &ogeom_topo::Shape,
+    region: &ogeom_algo::HalfSpaces,
+    fit: f64,
+) -> bool {
+    let Some(ogeom_geom::SurfaceGeometry::BSpline(surface)) = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .and_then(|f| model.geometry().surface(f.surface))
+    else {
+        return false;
+    };
+    let net = surface.grid().points();
+    if !net.iter().all(|c| c.weight > 0.0) {
+        return false;
+    }
+    let hull: Vec<Point> = net.iter().map(|c| c.point()).collect();
+    region.bound_over(&hull) <= fit
 }
 
 /// The corner patch `face` held within the convex `region` (every one of
