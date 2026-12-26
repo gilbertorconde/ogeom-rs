@@ -879,7 +879,12 @@ impl Probe {
                         ogeom_bail!(Construction, "wire {i} runs back over itself");
                     }
                 }
-                if met.crossings.iter().any(|c| !at_shared_end(c.point)) {
+                // A touch with no crossing told apart in it is no crossing.
+                if met
+                    .crossings
+                    .iter()
+                    .any(|c| c.reach == 0.0 && !at_shared_end(c.point))
+                {
                     ogeom_bail!(Construction, "wire {i} crosses itself");
                 }
             }
@@ -1054,6 +1059,11 @@ impl Probe {
                 for crossing in &met.crossings {
                     if crossing.on_a <= self.margin {
                         return Ok(Side::On);
+                    }
+                    // A touch, or crossings too near together to tell
+                    // apart, has no parity of its own.
+                    if crossing.reach > 0.0 {
+                        continue 'ray;
                     }
                     let mut tangent = piece.curve.d1_at(crossing.on_b, tol)?;
                     if piece.reversed {

@@ -699,3 +699,62 @@ fn make_edge_between_refuses_a_circle_too_large_to_evaluate() {
         "{err}"
     );
 }
+
+/// An outer wire whose top edge is the parabola `n = 0.3 + (s - s0)^2`
+/// over `s` in `[-1, 1]`, a square hole whose top edge runs along
+/// `n = 0.3 + eps`, all turned by 0.3 rad. A ray along the hole's top edge
+/// crosses the parabola twice, at `s0 ± sqrt(eps)`, inside one sample
+/// step; read as one crossing it would put the hole outside. Down to a
+/// dip too shallow to tell the two apart, the hole stays one.
+#[test]
+fn a_hole_whose_ray_grazes_a_shallow_dip_of_the_outer_wire_is_a_hole() {
+    let theta: f64 = 0.3;
+    let turned = |s: f64, n: f64| {
+        p(
+            s * theta.cos() - n * theta.sin(),
+            s * theta.sin() + n * theta.cos(),
+        )
+    };
+    for s0 in [1.0 / 128.0, 3.0 / 256.0] {
+        for eps in [1e-5, 1e-6, 1e-7, 1e-8, 1e-12] {
+            let mut m = Model::new();
+            let top = |s: f64| 0.3 + (s - s0) * (s - s0);
+            let middle = (4.0 * top(0.0) - top(1.0) - top(-1.0)) / 2.0;
+            let knots = KnotVector::new(vec![0., 0., 0., 1., 1., 1.], 2).unwrap();
+            let dip: Curve = BSplineCurve::new(
+                knots,
+                vec![
+                    turned(1.0, top(1.0)),
+                    turned(0.0, middle),
+                    turned(-1.0, top(-1.0)),
+                ],
+                tol(),
+            )
+            .unwrap()
+            .into();
+            let outer = chained(
+                &mut m,
+                vec![
+                    segment(turned(-1.0, -1.0), turned(1.0, -1.0)),
+                    segment(turned(1.0, -1.0), turned(1.0, top(1.0))),
+                    (dip, (0.0, 1.0)),
+                    segment(turned(-1.0, top(-1.0)), turned(-1.0, -1.0)),
+                ],
+            );
+            // The hole's first edge runs along the ray: its middle is the
+            // point read against the outer wire.
+            let n = 0.3 + eps;
+            let hole = polygon(
+                &mut m,
+                &[
+                    turned(-0.6, n),
+                    turned(-0.4, n),
+                    turned(-0.4, n - 0.2),
+                    turned(-0.6, n - 0.2),
+                ],
+            );
+            let built = faces_from_planar_wires(&mut m, Plane::XY, &[outer, hole], tol()).unwrap();
+            assert_eq!(built.wire_of, vec![vec![0, 1]], "s0 {s0}, eps {eps}");
+        }
+    }
+}

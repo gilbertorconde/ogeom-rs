@@ -28,10 +28,15 @@
 //! # The general path is honest about resolution
 //!
 //! Non-analytic pairs are seeded by sampling both curves into segments and
-//! testing the pairs, then polished by Newton onto the true crossing. Like the
-//! surface seeding it mirrors, it finds what the sampling resolves: two
-//! crossings closer together than a sample step can read as one. The sampling
-//! density is a stated knob, not a hidden constant.
+//! testing the pairs, then polished by Newton onto the true crossing. In
+//! space, like the surface seeding it mirrors, it finds what the sampling
+//! resolves: two crossings closer together than a sample step can read as
+//! one. The sampling density is a stated knob, not a hidden constant. In the
+//! plane, pieces near each other are split by their hulls until each pair is
+//! shown apart or shown to cross once; where the curves stay within a
+//! hundredth of the confusion distance of each other over a stretch that
+//! splitting cannot tell, the stretch is one crossing with a `reach`. A
+//! hyperbola, a trig trace or an offset is read by its samples, as in space.
 
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, Curve2d, Curve3d, PlanarCurve};
@@ -46,9 +51,9 @@ use closed_form::{circle_circle_2d, line_circle_2d, line_line_2d, line_line_3d};
 use conics::{analytic_3d, same_curve_3d, tangent_line_conic_3d};
 use general::{Sampled, Segments, foot_on_3d, general_2d, general_3d, sample_3d};
 use helpers::{
-    clamp_2d, clamp_3d, distance_to_curve_3d, one_crossing_radius, order, push_unique_2d,
-    push_unique_3d, segments_approach_3d, segments_cross_2d, sort_crossings, valley_ends_3d,
-    valley_span_3d,
+    clamp_2d, clamp_3d, distance_to_curve_3d, one_crossing_radius, order,
+    point_segment_distance_2d, push_unique_3d, segments_approach_3d, segments_cross_2d,
+    segments_gap_2d, sort_crossings, valley_ends_3d, valley_span_3d,
 };
 
 /// One crossing of two curves.
@@ -70,7 +75,10 @@ pub struct Crossing<P> {
     /// transversal crossing, the length of the touching run where the curves
     /// meet tangentially: there the closest approach is anywhere in a
     /// valley the width of the gap, and a consumer placing a vertex at it
-    /// owns that much doubt.
+    /// owns that much doubt. In the plane, a stretch where the curves stay
+    /// within a hundredth of the confusion distance of each other and their
+    /// crossings there, if any, cannot be told apart: a count of crossings
+    /// for parity cannot count it.
     pub reach: f64,
 }
 
@@ -122,7 +130,9 @@ impl<P> CurveIntersection<P> {
 pub struct CurveCurveOptions {
     /// How many segments each curve is sampled into when seeding.
     ///
-    /// The resolution knob: two crossings inside one segment read as one.
+    /// The resolution knob in space: two crossings inside one segment read
+    /// as one. In the plane, segments that come near each other are split
+    /// further by the curves' hulls.
     pub samples: usize,
     /// The widest gap that still counts as a crossing, in space.
     ///
@@ -159,7 +169,16 @@ impl CurveCurveOptions {
 /// Where two planar curves meet.
 ///
 /// Analytic pairs (lines and circles) are answered in closed form, overlaps
-/// included. Everything else goes through sampling and Newton.
+/// included. Everything else goes through sampling, the curves' hulls and
+/// Newton: each crossing comes from a pair of pieces shown to cross once,
+/// and every other pair of pieces is shown apart, except where the curves
+/// stay within a hundredth of the confusion distance of each other over a
+/// stretch, answered as one crossing whose `reach` is the stretch's length.
+/// So the crossings without a reach count every crossing, and a parity
+/// count is right whenever none has one, where both curves are lines,
+/// circles, ellipses or splines with positive weights. A hyperbola, a trig
+/// trace, an offset, or a piece with no hull is read by its segments
+/// alone, so two crossings closer than a sample step may read as one.
 ///
 /// # Errors
 ///

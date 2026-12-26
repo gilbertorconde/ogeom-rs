@@ -56,7 +56,7 @@ mod bounds;
 
 use crate::{Curve, Curve2d as _, Curve3d as _, PlanarCurve, SurfaceGeometry};
 use ogeom_core::Tolerances;
-use ogeom_math::{Point, Point2, Weighted};
+use ogeom_math::{Point, Point2, Vector2, Weighted};
 
 pub(crate) use bounds::tangent_scales;
 
@@ -1370,6 +1370,56 @@ pub fn chart_hull(curve: &PlanarCurve, (a, b): (f64, f64), tol: Tolerances) -> O
             .map(|p| Point2::new(p[0], p[1]))
             .collect(),
     )
+}
+
+/// Vectors whose cone holds every tangent of the planar `curve` over
+/// `(a, b)`, either way along it: a line's direction, an arc of a circle
+/// or an ellipse under half a turn of parameter by its end tangents (its
+/// tangent turns one way, by less than half a turn), a spline by its
+/// Bezier nets' [`net_tangents`]. `None` for any other curve, or a net
+/// with a weight that is not positive.
+///
+/// Two pieces whose tangents' double cones share no line meet at most
+/// once: two meetings would put the chord between them in both.
+#[must_use]
+pub fn chart_tangents(
+    curve: &PlanarCurve,
+    (a, b): (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<Vector2>> {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    match curve {
+        PlanarCurve::Line(_) => Some(vec![curve.d1_at(a, tol).ok()?]),
+        PlanarCurve::Circle(_) | PlanarCurve::Ellipse(_) => {
+            if b - a >= core::f64::consts::FRAC_PI_2 * 1.9 {
+                return None;
+            }
+            Some(vec![curve.d1_at(a, tol).ok()?, curve.d1_at(b, tol).ok()?])
+        }
+        PlanarCurve::BSpline(s) => {
+            let poles = s.control_points();
+            let pole = |i: usize| {
+                let w: &Weighted<Point2> = &poles[i];
+                (p2(w.scaled), w.weight)
+            };
+            let rational = poles.iter().any(|w| w.weight != poles[0].weight);
+            let mut out = Vec::new();
+            for net in spline_nets(s.knots(), poles.len(), pole, (a, b), tol)? {
+                let points = dehomogenized(&net)?;
+                out.extend(
+                    net_tangents(&points, rational)
+                        .into_iter()
+                        .map(|t| Vector2::new(t[0], t[1])),
+                );
+            }
+            Some(out)
+        }
+        PlanarCurve::Trimmed(t) => {
+            let range = trim_range((a, b), t.domain(), t.is_reversed(), tol)?;
+            chart_tangents(t.basis(), range, tol)
+        }
+        _ => None,
+    }
 }
 
 /// The knot of a planar curve strictly inside `(a, b)` nearest the
