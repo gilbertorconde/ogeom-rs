@@ -1427,6 +1427,88 @@ pub fn chart_tangents(
     }
 }
 
+/// A rational Bezier net in homogeneous form: each pole times its weight,
+/// with the weight.
+pub type ChartNet = Vec<(Point2, f64)>;
+
+/// Rational Bezier nets, every weight positive, whose pieces together are
+/// the planar `curve` over `(a, b)`: a line's chord; a circle or an
+/// ellipse arc cut into pieces of at most [`MAX_TURN`], each the quadratic
+/// whose middle pole is where its end tangents meet, weighted by the
+/// cosine of its half turn (an affine image of a circle's arc); a spline's
+/// Bezier nets. `None` for any other curve, or a net with a weight that is
+/// not positive.
+#[must_use]
+pub fn chart_nets(
+    curve: &PlanarCurve,
+    (a, b): (f64, f64),
+    tol: Tolerances,
+) -> Option<Vec<ChartNet>> {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    match curve {
+        PlanarCurve::Line(_) => Some(vec![vec![
+            (curve.point_at(a, tol).ok()?, 1.0),
+            (curve.point_at(b, tol).ok()?, 1.0),
+        ]]),
+        PlanarCurve::Circle(_) | PlanarCurve::Ellipse(_) => {
+            let centre = match curve {
+                PlanarCurve::Circle(c) => c.circle().centre(),
+                PlanarCurve::Ellipse(e) => e.ellipse().centre(),
+                _ => return None,
+            };
+            let turn = b - a;
+            if !turn.is_finite() {
+                return None;
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss,
+                reason = "a small positive count"
+            )]
+            let count = ((turn / MAX_TURN).ceil() as usize).max(1);
+            if count > MAX_ARCS {
+                return None;
+            }
+            #[allow(clippy::cast_precision_loss, reason = "a small count")]
+            (0..count)
+                .map(|i| {
+                    let s = a + turn * (i as f64 / count as f64);
+                    let e = a + turn * ((i + 1) as f64 / count as f64);
+                    let w = (0.5 * (e - s)).cos();
+                    let middle = curve.point_at(f64::midpoint(s, e), tol).ok()?;
+                    let apex = centre + (middle - centre) * (1.0 / w);
+                    Some(vec![
+                        (curve.point_at(s, tol).ok()?, 1.0),
+                        (Point2::new(apex.x * w, apex.y * w), w),
+                        (curve.point_at(e, tol).ok()?, 1.0),
+                    ])
+                })
+                .collect()
+        }
+        PlanarCurve::BSpline(s) => {
+            let poles = s.control_points();
+            let pole = |i: usize| {
+                let w: &Weighted<Point2> = &poles[i];
+                (p2(w.scaled), w.weight)
+            };
+            spline_nets(s.knots(), poles.len(), pole, (a, b), tol)?
+                .into_iter()
+                .map(|net| {
+                    net.into_iter()
+                        .map(|(q, w)| (w > 0.0).then(|| (Point2::new(q[0], q[1]), w)))
+                        .collect()
+                })
+                .collect()
+        }
+        PlanarCurve::Trimmed(t) => {
+            let range = trim_range((a, b), t.domain(), t.is_reversed(), tol)?;
+            chart_nets(t.basis(), range, tol)
+        }
+        _ => None,
+    }
+}
+
 /// The knot of a planar curve strictly inside `(a, b)` nearest the
 /// middle, where a span the hull finds too coarse is best split: the
 /// curve's pieces meet there.

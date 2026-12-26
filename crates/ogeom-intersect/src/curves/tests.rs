@@ -1417,3 +1417,153 @@ fn a_trig_trace_crosses_a_line_plainly() {
         );
     }
 }
+
+/// The parabola `y = x²` over `−1 ≤ x ≤ 1` as a quadratic Bezier, moved
+/// by `off`.
+fn parabola2(off: Vector2) -> PlanarCurve {
+    let at = |x: f64, y: f64| Point2::new(x + off.x, y + off.y);
+    BSpline2d::new(
+        KnotVector::new(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap(),
+        vec![at(-1.0, 1.0), at(0.0, -1.0), at(1.0, 1.0)],
+        T,
+    )
+    .unwrap()
+    .into()
+}
+
+/// A full circle of radius `r` about `centre` as four rational quadratic
+/// arcs over `0 ≤ t ≤ 4`, joined at `centre + (r, 0)`.
+fn rational_circle2(centre: Point2, r: f64) -> PlanarCurve {
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let poles: Vec<ogeom_math::Weighted<Point2>> = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ]
+    .iter()
+    .map(|&(x, y, weight)| {
+        ogeom_math::Weighted::new(
+            Point2::new(r.mul_add(x, centre.x), r.mul_add(y, centre.y)),
+            weight,
+            T,
+        )
+        .unwrap()
+    })
+    .collect();
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    BSpline2d::rational(KnotVector::new(knots, 2).unwrap(), poles)
+        .unwrap()
+        .into()
+}
+
+/// The crossings of `a` and `b` asked both ways round, each as its point
+/// and reach, in order along `x` then `y`.
+fn met_both_ways(a: &PlanarCurve, b: &PlanarCurve) -> [Vec<(Point2, f64)>; 2] {
+    [(a, b), (b, a)].map(|(x, y)| {
+        let found = intersect_curves_2d(x, y, CurveCurveOptions::default(), T).unwrap();
+        let mut at: Vec<(Point2, f64)> =
+            found.crossings.iter().map(|c| (c.point, c.reach)).collect();
+        at.sort_by(|p, q| p.0.x.total_cmp(&q.0.x).then(p.0.y.total_cmp(&q.0.y)));
+        at
+    })
+}
+
+/// A line ending on the parabola `y = x²` at `(0.3, 0.09)`, from either
+/// side, near the origin and moved out to `1e8`; a line through a closed
+/// rational circle's join `(1, 0)` and on through `(−1, 0)`; and a line
+/// starting at the join: each meeting is one plain crossing where algebra
+/// puts it. The pieces about a curve's end, or about a closed curve's
+/// join, head in directions apart, so they meet only there.
+#[test]
+fn a_meeting_at_a_curves_end_or_across_its_join_is_one_plain_crossing() {
+    for off in [Vector2::new(0.0, 0.0), Vector2::new(1e8, 7e7)] {
+        let par = parabola2(off);
+        let foot = Point2::new(0.3 + off.x, 0.09 + off.y);
+        for top in [1.0, -1.0] {
+            let line = line2(foot, Point2::new(foot.x, foot.y + top));
+            for at in met_both_ways(&par, &line) {
+                assert!(
+                    at.len() == 1
+                        && at[0].0.distance(foot) < 1e-9 * foot.x.max(1.0)
+                        && at[0].1 == 0.0,
+                    "off {off:?}, top {top}: {at:?}"
+                );
+            }
+        }
+    }
+    let circle = rational_circle2(Point2::new(0.0, 0.0), 1.0);
+    let across = line2(Point2::new(-2.0, 0.0), Point2::new(2.0, 0.0));
+    for at in met_both_ways(&circle, &across) {
+        assert!(
+            at.len() == 2
+                && at[0].0.distance(Point2::new(-1.0, 0.0)) < 1e-12
+                && at[1].0.distance(Point2::new(1.0, 0.0)) < 1e-12
+                && at.iter().all(|&(_, reach)| reach == 0.0),
+            "{at:?}"
+        );
+    }
+    let from_join = line2(Point2::new(1.0, 0.0), Point2::new(2.0, 0.3));
+    for at in met_both_ways(&circle, &from_join) {
+        assert!(
+            at.len() == 1 && at[0].0.distance(Point2::new(1.0, 0.0)) < 1e-12 && at[0].1 == 0.0,
+            "{at:?}"
+        );
+    }
+}
+
+/// Concentric rational circles a little apart, and the parabola `y = x²`
+/// against its copy moved up a little: no point lies on both, and there
+/// are no crossings, though the curves run within a sample's sag of each
+/// other all along. A circle's level function tells them apart.
+#[test]
+fn curves_running_along_each_other_a_little_apart_do_not_meet() {
+    let o = Point2::new(0.0, 0.0);
+    for (r, gap) in [
+        (1.0, 1e-5),
+        (1.0, 1e-6),
+        (1.0, 3e-7),
+        (100.0, 1e-3),
+        (100.0, 1e-5),
+    ] {
+        let (a, b) = (rational_circle2(o, r), rational_circle2(o, r + gap));
+        for at in met_both_ways(&a, &b) {
+            assert!(at.is_empty(), "r {r}, gap {gap}: {at:?}");
+        }
+    }
+    for gap in [1e-6, 2e-7] {
+        let (a, b) = (
+            parabola2(Vector2::new(0.0, 0.0)),
+            parabola2(Vector2::new(0.0, gap)),
+        );
+        for at in met_both_ways(&a, &b) {
+            assert!(at.is_empty(), "gap {gap}: {at:?}");
+        }
+    }
+}
+
+/// A spline against its own copy shares its whole support, which the
+/// general path does not read as an overlap: every pair of pieces along it
+/// is neither apart nor shown to cross, and it says so by name rather than
+/// answer with touches or crossings.
+#[test]
+fn a_spline_against_its_own_copy_is_refused_by_name() {
+    for curve in [
+        parabola2(Vector2::new(0.0, 0.0)),
+        rational_circle2(Point2::new(0.0, 0.0), 1.0),
+    ] {
+        let e = intersect_curves_2d(&curve, &curve.clone(), CurveCurveOptions::default(), T)
+            .unwrap_err();
+        assert!(
+            matches!(e, ogeom_core::OgeomError::NotDone(_))
+                && e.to_string()
+                    .contains("neither shown apart nor shown to cross"),
+            "{e}"
+        );
+    }
+}

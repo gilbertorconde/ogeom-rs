@@ -244,26 +244,62 @@ const SPLIT_AT: f64 = 0.5 + 1.0 / 77.0;
 const CELLS_PER_SAMPLE: usize = 32;
 const MOST_CELLS: usize = 1 << 14;
 
-/// A piece of a planar curve between two parameters: its ends, and how far
-/// from the segment between them its hull lets it stand.
+/// A piece of a planar curve between two parameters: its ends, how far
+/// from the segment between them its hull lets it stand, and its curve's
+/// [`weight_spread`].
 #[derive(Clone, Copy)]
 struct Piece {
     span: (f64, f64),
     ends: (Point2, Point2),
     sag: f64,
+    spread: f64,
+}
+
+/// How much a curve's weights magnify the rounding of its points: the
+/// largest weight over the smallest for a rational spline, whose point is
+/// a blend of poles scaled by their weights divided by the blend of the
+/// weights, and one for any other curve.
+fn weight_spread(curve: &PlanarCurve) -> f64 {
+    match curve {
+        PlanarCurve::BSpline(s) => {
+            let weights = s.control_points().iter().map(|w| w.weight);
+            let (lo, hi) = weights.fold((f64::INFINITY, 0.0_f64), |(lo, hi), w| {
+                (lo.min(w), hi.max(w))
+            });
+            if lo > 0.0 && hi.is_finite() {
+                hi / lo
+            } else {
+                1.0
+            }
+        }
+        PlanarCurve::Trimmed(t) => weight_spread(t.basis()),
+        PlanarCurve::Offset(o) => weight_spread(o.basis()),
+        _ => 1.0,
+    }
 }
 
 impl Piece {
     /// The piece of `curve` over `span` with its ends `ends`; its sag is
     /// infinite where the curve has no hull there.
-    fn of(curve: &PlanarCurve, span: (f64, f64), ends: (Point2, Point2), tol: Tolerances) -> Self {
+    fn of(
+        curve: &PlanarCurve,
+        span: (f64, f64),
+        ends: (Point2, Point2),
+        spread: f64,
+        tol: Tolerances,
+    ) -> Self {
         let sag =
             ogeom_geom::span_hull::chart_curve_hull(curve, span, tol).map_or(f64::INFINITY, |h| {
                 h.iter()
                     .map(|q| point_segment_distance_2d(*q, ends))
                     .fold(0.0, f64::max)
             });
-        Self { span, ends, sag }
+        Self {
+            span,
+            ends,
+            sag,
+            spread,
+        }
     }
 
     /// The two parts at the curve's knot nearest the middle, or a little
@@ -280,8 +316,8 @@ impl Piece {
         }
         let at = curve.point_at(m, tol).ok()?;
         Some((
-            Self::of(curve, (t0, m), (self.ends.0, at), tol),
-            Self::of(curve, (m, t1), (at, self.ends.1), tol),
+            Self::of(curve, (t0, m), (self.ends.0, at), self.spread, tol),
+            Self::of(curve, (m, t1), (at, self.ends.1), self.spread, tol),
         ))
     }
 
@@ -331,14 +367,23 @@ struct Resolved {
     touches: Vec<Cell>,
 }
 
-/// The rounding of a test on the four ends of two segments.
+/// The rounding of a test on the four ends of two segments, each point
+/// rounded to its size times its curve's [`weight_spread`].
 fn rounding_of(p: &Piece, q: &Piece) -> f64 {
     [p.ends.0, p.ends.1, q.ends.0, q.ends.1]
         .iter()
         .map(|e| e.x.abs().max(e.y.abs()))
         .fold(0.0, f64::max)
+        * p.spread.max(q.spread)
         * 64.0
         * f64::EPSILON
+}
+
+/// How near two planar curves come before their pieces can no longer tell
+/// their crossings apart: [`TOUCH_SHARE`] of the confusion distance, or
+/// `rounding` where the points are rounded more coarsely than that.
+fn touch_floor(rounding: f64, tol: Tolerances) -> f64 {
+    (tol.confusion() * TOUCH_SHARE).max(rounding)
 }
 
 /// Whether the pieces `p` and `q` are shown to cross: each one's ends
@@ -409,6 +454,166 @@ fn shown_once(a: &PlanarCurve, b: &PlanarCurve, p: &Piece, q: &Piece, tol: Toler
     w + v < PI && d > w + margin && d + v < PI - margin
 }
 
+/// The level function of the circle through three points, `start`,
+/// `middle` and `end`: `G(X) = n·(X − middle) + κ/2 |X − middle|²`, `κ`
+/// the circle's curvature and `n` its normal at `middle` pointing away
+/// from its centre. That is `(|X − C|² − R²) / 2R` for the circle about
+/// `C` of radius `R`, and the signed distance to the line through the
+/// points where they stand in one, `κ` nothing.
+#[derive(Clone, Copy)]
+struct Level {
+    at: Point2,
+    normal: ogeom_math::Vector2,
+    curvature: f64,
+}
+
+impl Level {
+    fn through(start: Point2, middle: Point2, end: Point2) -> Option<Self> {
+        let (u, w) = (start - middle, end - middle);
+        let cross = u.x.mul_add(w.y, -(u.y * w.x));
+        // The centre stands at `-towards / 2 cross` from `middle`.
+        let towards = ogeom_math::Vector2::new(
+            u.y.mul_add(w.dot(w), -(w.y * u.dot(u))),
+            w.x.mul_add(u.dot(u), -(u.x * w.dot(w))),
+        );
+        let size = towards.magnitude();
+        if size.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) || !size.is_finite() {
+            return None;
+        }
+        Some(Self {
+            at: middle,
+            normal: towards * (cross.signum() / size),
+            curvature: 2.0 * cross.abs() / size,
+        })
+    }
+
+    /// The least and greatest of `G` over the rational Bezier piece `net`
+    /// (homogeneous, weights positive): `G` on it is `N / D`, with
+    /// `D = (Σ Bᵢ wᵢ)²` and `N = (Σ Bᵢ wᵢ)(Σ Bⱼ n·Uⱼ) + κ/2 |Σ Bᵢ Uᵢ|²`,
+    /// `Uᵢ` the pole less `middle`, times its weight. Both are polynomials
+    /// of twice the degree, `Bᵢ Bⱼ` the Bernstein polynomial of `i + j` times
+    /// `C(n, i) C(n, j) / C(2n, i + j)`, and `D`'s coefficients are positive,
+    /// so `G` is a blend of the ratios of their coefficients and lies between
+    /// the least and the greatest. `None` where a weight is not positive.
+    fn range(&self, net: &[(Point2, f64)]) -> Option<(f64, f64)> {
+        let n = net.len().checked_sub(1)?;
+        let poles: Vec<(ogeom_math::Vector2, f64)> = net
+            .iter()
+            .map(|&(q, w)| {
+                (
+                    ogeom_math::Vector2::new(
+                        w.mul_add(-self.at.x, q.x),
+                        w.mul_add(-self.at.y, q.y),
+                    ),
+                    w,
+                )
+            })
+            .collect();
+        let choose = |m: usize, k: usize| -> f64 {
+            #[allow(clippy::cast_precision_loss, reason = "a small degree")]
+            (0..k).fold(1.0, |acc, i| acc * (m - i) as f64 / (i + 1) as f64)
+        };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for k in 0..=2 * n {
+            let (mut num, mut den) = (0.0, 0.0);
+            for i in k.saturating_sub(n)..=k.min(n) {
+                let j = k - i;
+                let c = choose(n, i) * choose(n, j);
+                let (ui, wi) = poles[i];
+                let (uj, wj) = poles[j];
+                num += c * (0.5 * self.curvature).mul_add(ui.dot(uj), wi * self.normal.dot(uj));
+                den += c * wi * wj;
+            }
+            if den.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                return None;
+            }
+            let g = num / den;
+            lo = lo.min(g);
+            hi = hi.max(g);
+        }
+        Some((lo, hi))
+    }
+}
+
+/// Whether the pieces `p` and `q` are shown apart by a circle's level
+/// function ([`Level`]): the one through each piece's ends and middle
+/// takes values on that piece within a band about nothing that closes on
+/// it as the cube of the piece's length, and where the other piece's
+/// values all stand clear of the band, no point lies on both. Two curves
+/// running along each other a little apart (two arcs about one centre,
+/// a curve and its copy moved off) are told apart this way by pieces whose
+/// length goes with the cube root of the gap, where chords and sags need
+/// the square root. `false` where either curve has no Bezier pieces
+/// ([`chart_nets`](ogeom_geom::span_hull::chart_nets)).
+fn levels_apart(a: &PlanarCurve, b: &PlanarCurve, p: &Piece, q: &Piece, tol: Tolerances) -> bool {
+    use ogeom_geom::span_hull::chart_nets;
+    let (Some(nets_a), Some(nets_b)) = (chart_nets(a, p.span, tol), chart_nets(b, q.span, tol))
+    else {
+        return false;
+    };
+    let middle =
+        |c: &PlanarCurve, x: &Piece| c.point_at(f64::midpoint(x.span.0, x.span.1), tol).ok();
+    let (Some(ma), Some(mb)) = (middle(a, p), middle(b, q)) else {
+        return false;
+    };
+    let poles = || {
+        nets_a
+            .iter()
+            .chain(&nets_b)
+            .flatten()
+            .map(|&(w, weight)| Point2::new(w.x / weight, w.y / weight))
+    };
+    let size = poles()
+        .chain([ma, mb])
+        .map(|x| x.x.abs().max(x.y.abs()))
+        .fold(0.0, f64::max);
+    let degree = nets_a
+        .iter()
+        .chain(&nets_b)
+        .map(Vec::len)
+        .max()
+        .unwrap_or(1);
+    let spread = p.spread.max(q.spread);
+    let apart = |level: Option<Level>,
+                 mine: &[ogeom_geom::span_hull::ChartNet],
+                 other: &[ogeom_geom::span_hull::ChartNet]| {
+        let Some(level) = level else {
+            return false;
+        };
+        let range = |nets: &[ogeom_geom::span_hull::ChartNet]| {
+            nets.iter()
+                .try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), net| {
+                    level.range(net).map(|(l, h)| (lo.min(l), hi.max(h)))
+                })
+        };
+        let (Some(m), Some(o)) = (range(mine), range(other)) else {
+            return false;
+        };
+        let reach = poles().map(|x| x.distance(level.at)).fold(0.0, f64::max);
+        // Each pole is rounded to its size times the weights' spread, and
+        // every coefficient is a sum of `degree` squared such products.
+        #[allow(clippy::cast_precision_loss, reason = "a small degree")]
+        let slack = 64.0
+            * f64::EPSILON
+            * spread
+            * spread
+            * (size + reach)
+            * level.curvature.mul_add(reach, 1.0)
+            * (degree * degree) as f64;
+        o.0 > m.1 + slack || o.1 < m.0 - slack
+    };
+    apart(Level::through(p.ends.0, ma, p.ends.1), &nets_a, &nets_b)
+        || apart(Level::through(q.ends.0, mb, q.ends.1), &nets_b, &nets_a)
+}
+
+/// Whether the chords of `p` and `q` run within half a right angle of
+/// each other, where pieces near each other may run along each other.
+fn chords_along(p: &Piece, q: &Piece) -> bool {
+    let (u, w) = (p.ends.1 - p.ends.0, q.ends.1 - q.ends.0);
+    let size = u.magnitude() * w.magnitude();
+    size > 0.0 && u.x.mul_add(w.y, -(u.y * w.x)).abs() < size * core::f64::consts::FRAC_1_SQRT_2
+}
+
 /// One crossing for the pair `p`, `q` shown to cross: the polish from
 /// where their chords cross where it lands on the two pieces, or, once
 /// both lie within the touch floor of their chords, where the chords
@@ -442,12 +647,13 @@ fn crossing_in(
     })
 }
 
-/// A crossing near the flat pair `p`, `q` that pieces centred on it show:
-/// the polish from the chords' nearest approach, where it lands within a
-/// span's length of the pair, and pieces as long as theirs on either side
-/// of it shown to cross once. A crossing near a corner of the pair is
-/// shown by no part of the pair, its ends standing too near the other
-/// curve.
+/// A crossing near the flat pair `p`, `q`: the polish from the chords'
+/// nearest approach, where it lands within a span's length of the pair,
+/// and the pieces about it, each as long as its piece on either side of it
+/// and holding all of it, either shown to cross once or meeting only
+/// there ([`meets_only_at`]). A crossing at a curve's end, or across a
+/// closed curve's join, is shown by no pair of pieces crossing, the end
+/// standing on the other curve.
 fn crossing_about(
     a: &PlanarCurve,
     b: &PlanarCurve,
@@ -464,28 +670,154 @@ fn crossing_about(
             return None;
         }
         let (d0, d1) = curve.domain();
-        let span = ((at - half).max(d0), (at + half).min(d1));
+        let span = ((at - half).min(lo).max(d0), (at + half).max(hi).min(d1));
         let ends = (
             curve.point_at(span.0, tol).ok()?,
             curve.point_at(span.1, tol).ok()?,
         );
-        Some(Piece::of(curve, span, ends, tol))
+        Some(Piece::of(curve, span, ends, piece.spread, tol))
     };
     let (pc, qc) = (around(a, p, found.on_a)?, around(b, q, found.on_b)?);
-    (pc.sag.is_finite()
+    let crosses_once = pc.sag.is_finite()
         && qc.sag.is_finite()
         && shown_to_cross(&pc, &qc, rounding_of(&pc, &qc))
-        && shown_once(a, b, &pc, &qc, tol))
-    .then_some(found)
+        && shown_once(a, b, &pc, &qc, tol);
+    (crosses_once || meets_only_at(a, b, (&pc, &qc), &found, tol)).then_some(found)
+}
+
+/// The arc of directions a stretch of `curve` over `span` heads in, away
+/// from its start (or, `back`, from its end): the start of the arc, as an
+/// angle, and its width, under half a turn. `None` where the curve's
+/// tangents have no bound there, or turn half a turn.
+fn heading(
+    curve: &PlanarCurve,
+    span: (f64, f64),
+    back: bool,
+    tol: Tolerances,
+) -> Option<(f64, f64)> {
+    use core::f64::consts::PI;
+    // A reversed trim's tangents come back along its basis.
+    let mut flip = back;
+    let mut inner = curve;
+    while let PlanarCurve::Trimmed(t) = inner {
+        flip ^= t.is_reversed();
+        inner = t.basis();
+    }
+    let sign = if flip { -1.0 } else { 1.0 };
+    let tangents = ogeom_geom::span_hull::chart_tangents(curve, span, tol)?;
+    let mut angles = tangents
+        .iter()
+        .filter(|t| t.x != 0.0 || t.y != 0.0)
+        .map(|t| (sign * t.y).atan2(sign * t.x));
+    let first = angles.next()?;
+    let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
+    for angle in angles {
+        let off = (angle - first + PI).rem_euclid(2.0 * PI) - PI;
+        lo = lo.min(off);
+        hi = hi.max(off);
+    }
+    (hi - lo < PI).then(|| ((first + lo).rem_euclid(2.0 * PI), hi - lo))
+}
+
+/// A stretch of a curve from a point: its span, whether it runs back
+/// from the point, and how far its start stands from the point.
+type Stretch = ((f64, f64), bool, f64);
+
+/// The stretches of the piece `piece` of `curve` on either side of `at`,
+/// each with whether it runs back from `at`, and how far its start stands
+/// from the curve's point at `at`: before and after it, and past a closed
+/// curve's join where `at` is one of its ends.
+fn stretches_from(
+    curve: &PlanarCurve,
+    piece: &Piece,
+    at: f64,
+    tol: Tolerances,
+) -> Option<Vec<Stretch>> {
+    let (lo, hi) = order(piece.span.0, piece.span.1);
+    let (d0, d1) = curve.domain();
+    let slack = tol.parametric();
+    let mut out = Vec::with_capacity(2);
+    if at - lo > slack {
+        out.push(((lo, at.min(hi)), true, 0.0));
+    }
+    if hi - at > slack {
+        out.push(((at.max(lo), hi), false, 0.0));
+    }
+    if curve.is_closed(tol) {
+        let width = (hi - lo).min(d1 - d0);
+        let join = curve
+            .point_at(d0, tol)
+            .ok()?
+            .distance(curve.point_at(d1, tol).ok()?);
+        if at - d0 <= slack {
+            out.push(((d1 - width, d1), true, join));
+        }
+        if d1 - at <= slack {
+            out.push(((d0, d0 + width), false, join));
+        }
+    }
+    Some(out)
+}
+
+/// Whether the pieces `p` of `a` and `q` of `b` meet only at `found` (the
+/// same crossing within a hundred confusion distances): every stretch of
+/// one from `found` heads in directions apart from every stretch of the
+/// other's. A stretch from a point heading within an arc of directions
+/// stays within the cone of that arc from the point, its every point the
+/// start plus a blend of its tangents, so two stretches whose arcs stand
+/// an angle `δ` apart, starting a gap `g` apart, can only meet within
+/// `g / sin δ` of their starts. Shown at a curve's end, a crossing whose
+/// pieces cannot cross the other's chord with both ends, and across a
+/// closed curve's join.
+fn meets_only_at(
+    a: &PlanarCurve,
+    b: &PlanarCurve,
+    (p, q): (&Piece, &Piece),
+    found: &Crossing<Point2>,
+    tol: Tolerances,
+) -> bool {
+    use core::f64::consts::{FRAC_PI_2, PI};
+    let (Some(on_a), Some(on_b)) = (
+        stretches_from(a, p, found.on_a, tol),
+        stretches_from(b, q, found.on_b, tol),
+    ) else {
+        return false;
+    };
+    if on_a.is_empty() || on_b.is_empty() {
+        return false;
+    }
+    let heads = |curve: &PlanarCurve, stretches: &[Stretch]| {
+        stretches
+            .iter()
+            .map(|&(span, back, join)| heading(curve, span, back, tol).map(|h| (h, join)))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(heads_a), Some(heads_b)) = (heads(a, &on_a), heads(b, &on_b)) else {
+        return false;
+    };
+    let near = tol.confusion() * 100.0;
+    heads_a.iter().all(|&((s, w), join_a)| {
+        heads_b.iter().all(|&((t, v), join_b)| {
+            let d = (t - s).rem_euclid(2.0 * PI);
+            let apart = (d - w).min(2.0 * PI - d - v);
+            apart > 0.0 && (found.gap + join_a + join_b) <= near * apart.min(FRAC_PI_2).sin()
+        })
+    })
 }
 
 /// Split the pieces `p` of the first curve and `q` of the second until
 /// every pair of their pieces is shown apart (its chords further from each
-/// other than the two sags), or shown to cross ([`shown_to_cross`]) with a
-/// crossing found on it, or both pieces lie within [`TOUCH_SHARE`] of the
-/// confusion distance of their chords, where the pair is a touch. A pair
-/// still unsplit when `budget` runs out is a touch too: the curves come
-/// within its sags of each other and were not told apart there.
+/// other than the two sags, or its pieces on either side of a circle's
+/// level set, [`levels_apart`]), or shown to cross ([`shown_to_cross`])
+/// with a crossing found on it, or both pieces lie within the touch floor
+/// of their chords, where the pair is a crossing ([`crossing_about`]) or a
+/// touch.
+///
+/// # Errors
+///
+/// [`NotDone`](ogeom_core::OgeomError::NotDone) where a pair still
+/// neither shown apart nor settled is left when `budget` runs out, or a
+/// piece has no hull: the pair may hold crossings it cannot tell.
 fn resolve_2d(
     a: &PlanarCurve,
     b: &PlanarCurve,
@@ -494,24 +826,32 @@ fn resolve_2d(
     budget: &mut usize,
     out: &mut Resolved,
     tol: Tolerances,
-) {
-    let floor = tol.confusion() * TOUCH_SHARE;
+) -> OgeomResult<()> {
     let mut stack = vec![(p, q)];
     while let Some((p, q)) = stack.pop() {
         if !(p.sag.is_finite() && q.sag.is_finite()) {
-            continue;
+            ogeom_bail!(
+                NotDone,
+                "a piece of a planar curve near another has no hull to tell their crossings by"
+            );
         }
-        if *budget == 0 {
-            out.touches.push(Cell::of(&p, &q));
-            continue;
-        }
-        *budget -= 1;
         let rounding = rounding_of(&p, &q);
         if segments_gap_2d(p.ends, q.ends) > p.sag + q.sag + rounding {
             continue;
         }
-        let flat = p.sag + q.sag <= floor;
+        let flat = p.sag + q.sag <= touch_floor(rounding, tol);
         let crosses = shown_to_cross(&p, &q, rounding);
+        if !crosses && !flat && chords_along(&p, &q) && levels_apart(a, b, &p, &q, tol) {
+            continue;
+        }
+        if *budget == 0 {
+            ogeom_bail!(
+                NotDone,
+                "two planar curves come near each other over more pairs of pieces than one \
+                 intersection splits, and a pair was neither shown apart nor shown to cross"
+            );
+        }
+        *budget -= 1;
         let once = crosses && shown_once(a, b, &p, &q, tol);
         if once && let Some(found) = crossing_in(a, b, (&p, &q), flat, options, tol) {
             out.crossings.push(found);
@@ -534,48 +874,94 @@ fn resolve_2d(
             None => match once
                 .then(|| crossing_in(a, b, (&p, &q), true, options, tol))
                 .flatten()
+                .or_else(|| crossing_about(a, b, (&p, &q), options, tol))
             {
                 Some(found) => out.crossings.push(found),
                 None => out.touches.push(Cell::of(&p, &q)),
             },
         }
     }
+    Ok(())
+}
+
+/// The parameter halfway between `x` and `y` along `curve`, the short way
+/// round across a closed curve's join.
+fn halfway(curve: &PlanarCurve, x: f64, y: f64, tol: Tolerances) -> f64 {
+    let middle = f64::midpoint(x, y);
+    if !curve.is_closed(tol) {
+        return middle;
+    }
+    let (d0, d1) = curve.domain();
+    let period = d1 - d0;
+    if (x - y).abs() <= 0.5 * period {
+        return middle;
+    }
+    let across = middle + 0.5 * period;
+    if across > d1 { across - period } else { across }
+}
+
+/// Whether the parameter spans `x` and `y` of `curve` meet, to `slack`:
+/// overlapping, or one ending at a closed curve's join where the other
+/// starts.
+fn spans_meet(
+    curve: &PlanarCurve,
+    x: (f64, f64),
+    y: (f64, f64),
+    slack: f64,
+    tol: Tolerances,
+) -> bool {
+    if x.0 <= y.1 + slack && y.0 <= x.1 + slack {
+        return true;
+    }
+    if !curve.is_closed(tol) {
+        return false;
+    }
+    let (d0, d1) = curve.domain();
+    let at_start = |s: (f64, f64)| s.0 <= d0 + slack;
+    let at_end = |s: (f64, f64)| s.1 >= d1 - slack;
+    (at_start(x) && at_end(y)) || (at_end(x) && at_start(y))
 }
 
 /// Keep `found` among `crossings` unless it is one already held: within
 /// a hundred confusion distances of it, with the curves staying within
-/// [`TOUCH_SHARE`] of the confusion distance of each other halfway
-/// between the two. Two crossings with the curves parting more than that
-/// between them are two. Where the two kept as one stand further apart
-/// than that hundredth, the curves touch along the stretch between them,
-/// or cross twice too near together to tell, and the crossing's reach
-/// grows to hold it: one root found from two cells polishes to within
-/// rounding of itself.
+/// the touch floor ([`touch_floor`], at the rounding of the points there)
+/// of each other halfway between the two, the short way round a closed
+/// curve. Two crossings with the curves parting more than that between
+/// them are two. Where the two kept as one stand further apart than the
+/// floor, the curves touch along the stretch between them, or cross twice
+/// too near together to tell, and the crossing's reach grows to hold it:
+/// one root found from two cells polishes to within rounding of itself.
 fn keep_2d(
     a: &PlanarCurve,
     b: &PlanarCurve,
     crossings: &mut Vec<Crossing<Point2>>,
     found: Crossing<Point2>,
+    spread: f64,
     tol: Tolerances,
 ) {
-    let floor = tol.confusion() * TOUCH_SHARE;
+    let floor = |at: Point2| {
+        touch_floor(
+            at.x.abs().max(at.y.abs()) * spread * 64.0 * f64::EPSILON,
+            tol,
+        )
+    };
     let near = tol.confusion() * 100.0;
     let same = |c: &Crossing<Point2>| {
         if c.point.distance(found.point) > near {
             return false;
         }
         let mid = (
-            f64::midpoint(c.on_a, found.on_a),
-            f64::midpoint(c.on_b, found.on_b),
+            halfway(a, c.on_a, found.on_a, tol),
+            halfway(b, c.on_b, found.on_b, tol),
         );
         match (a.point_at(mid.0, tol), b.point_at(mid.1, tol)) {
-            (Ok(pa), Ok(pb)) => pa.distance(pb) <= floor,
+            (Ok(pa), Ok(pb)) => pa.distance(pb) <= floor(pa),
             _ => true,
         }
     };
     if let Some(held) = crossings.iter_mut().find(|c| same(c)) {
         let apart = held.point.distance(found.point);
-        if apart > floor {
+        if apart > floor(found.point) {
             held.reach = held.reach.max(apart);
         }
         return;
@@ -584,9 +970,10 @@ fn keep_2d(
 }
 
 /// The touches among `cells` as contacts: cells whose spans on both curves
-/// meet are one stretch, answered by one crossing at its nearest cell's
-/// approach, its reach the stretch's length on the first curve. A crossing
-/// polished inside a stretch is the touch's, and leaves the list.
+/// meet (across a closed curve's join too) are one stretch, answered by
+/// one crossing at its nearest cell's approach, its reach the stretch's
+/// length on the first curve. A crossing polished inside a stretch is the
+/// touch's, and leaves the list.
 fn touches_2d(
     a: &PlanarCurve,
     b: &PlanarCurve,
@@ -599,30 +986,67 @@ fn touches_2d(
     }
     cells.sort_by(|x, y| x.on_a.0.total_cmp(&y.on_a.0));
     let slack = tol.parametric();
-    let meets = |x: (f64, f64), y: (f64, f64)| x.0 <= y.1 + slack && y.0 <= x.1 + slack;
-    let mut stretches: Vec<(Cell, Cell)> = Vec::new();
+    let meets = |x: &Cell, y: &Cell| {
+        spans_meet(a, x.on_a, y.on_a, slack, tol) && spans_meet(b, x.on_b, y.on_b, slack, tol)
+    };
+    // Each stretch: its nearest cell, and its cells.
+    let mut stretches: Vec<(Cell, Vec<Cell>)> = Vec::new();
     for cell in cells {
-        if let Some((whole, best)) = stretches.last_mut()
-            && meets(whole.on_a, cell.on_a)
-            && meets(whole.on_b, cell.on_b)
+        if let Some((best, members)) = stretches.last_mut()
+            && members.iter().rev().any(|m| meets(m, &cell))
         {
-            whole.on_a = (whole.on_a.0.min(cell.on_a.0), whole.on_a.1.max(cell.on_a.1));
-            whole.on_b = (whole.on_b.0.min(cell.on_b.0), whole.on_b.1.max(cell.on_b.1));
             if cell.gap < best.gap {
                 *best = cell;
             }
+            members.push(cell);
             continue;
         }
-        stretches.push((cell, cell));
+        stretches.push((cell, vec![cell]));
     }
-    for (whole, best) in stretches {
+    // The last stretch along the first curve may meet the first across its
+    // join.
+    if stretches.len() > 1 {
+        let last = stretches.len() - 1;
+        let wraps = stretches[last]
+            .1
+            .iter()
+            .any(|m| stretches[0].1.iter().any(|f| meets(m, f)));
+        if wraps && let Some((best, members)) = stretches.pop() {
+            let first = &mut stretches[0];
+            if best.gap < first.0.gap {
+                first.0 = best;
+            }
+            first.1.extend(members);
+        }
+    }
+    for (best, members) in stretches {
         let inside = |c: &Crossing<Point2>| {
-            meets(whole.on_a, (c.on_a, c.on_a)) && meets(whole.on_b, (c.on_b, c.on_b))
+            let at = Cell {
+                on_a: (c.on_a, c.on_a),
+                on_b: (c.on_b, c.on_b),
+                seed: (c.on_a, c.on_b),
+                gap: c.gap,
+            };
+            members.iter().any(|m| meets(m, &at))
         };
-        let mut reach = match (a.point_at(whole.on_a.0, tol), a.point_at(whole.on_a.1, tol)) {
-            (Ok(p), Ok(q)) => p.distance(q),
-            _ => 0.0,
-        };
+        // The stretch's length on the first curve: the chords of its
+        // cells' spans, overlapping spans taken once.
+        let mut spans: Vec<(f64, f64)> = members.iter().map(|m| m.on_a).collect();
+        spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+        for span in spans {
+            match merged.last_mut() {
+                Some(last) if span.0 <= last.1 => last.1 = last.1.max(span.1),
+                _ => merged.push(span),
+            }
+        }
+        let mut reach = merged
+            .iter()
+            .filter_map(|m| match (a.point_at(m.0, tol), a.point_at(m.1, tol)) {
+                (Ok(p), Ok(q)) => Some(p.distance(q)),
+                _ => None,
+            })
+            .sum::<f64>();
         let (Ok(pa), Ok(pb)) = (a.point_at(best.seed.0, tol), b.point_at(best.seed.1, tol)) else {
             continue;
         };
@@ -645,16 +1069,25 @@ fn touches_2d(
 /// Two pieces that meet have segments within the pieces' sags of each
 /// other, so every pair of segments that comes that near is split by the
 /// pieces' hulls ([`resolve_2d`]) until each pair of its pieces is shown
-/// apart or shown to cross once, and that crossing is polished from where
-/// the chords cross. Most pairs that cross are shown so on their first
-/// bounds and never split. Where the curves come within a hundredth of
-/// the confusion distance of each other over a stretch the chords cannot
-/// split (a tangency, or two crossings closer than the pieces can tell),
-/// the stretch is one crossing whose `reach` is its length: a reader
-/// counting crossings for parity cannot count it, and casts again. A
-/// piece with no hull, or of a curve with no tangent bound
-/// ([`tangent_bounded`]), is read by its segments alone: where they
-/// cross, the polish from there is kept.
+/// apart, by its chords or by a circle's level function
+/// ([`levels_apart`]), or shown to cross once, and that crossing is
+/// polished from where the chords cross. Most pairs that cross are shown
+/// so on their first bounds and never split. A pair whose pieces both lie
+/// within the touch floor of their chords is one crossing where the
+/// pieces about the polish meet only there ([`crossing_about`]: a curve's
+/// end on the other, a closed curve's join), and otherwise a touch: one
+/// crossing for the stretch, its `reach` the stretch's length, which a
+/// reader counting crossings for parity cannot count. A piece with no
+/// hull, or of a curve with no tangent bound ([`tangent_bounded`]), is
+/// read by its segments alone: where they cross, the polish from there is
+/// kept.
+///
+/// # Errors
+///
+/// [`NotDone`](ogeom_core::OgeomError::NotDone) where pairs are left that
+/// splitting has not settled when its budget runs out, or where a split
+/// leaves a piece with no hull: the curves may cross there in ways the
+/// pieces have not told, and no answer is guessed.
 pub(super) fn general_2d(
     a: &PlanarCurve,
     b: &PlanarCurve,
@@ -664,11 +1097,12 @@ pub(super) fn general_2d(
     let (ha, hb) = sample_2d_pair(a, b, options.samples, tol);
     let (sa, sb) = (&ha.sampled, &hb.sampled);
     let bounded = tangent_bounded(a) && tangent_bounded(b);
+    let (spread_a, spread_b) = (weight_spread(a), weight_spread(b));
 
     // How far each segment's piece may stand from it, as a bound: its
     // share where its run was held flat, what its hull says where the hold
     // stopped short, and nothing known where it has no hull.
-    let bounds = |c: &PlanarCurve, h: &Held| -> Vec<Piece> {
+    let bounds = |c: &PlanarCurve, h: &Held, spread: f64| -> Vec<Piece> {
         let s = &h.sampled;
         (0..s.points.len())
             .map(|i| {
@@ -678,15 +1112,21 @@ pub(super) fn general_2d(
                         span: (s.parameters[0], s.parameters[0]),
                         ends: (s.points[0], s.points[0]),
                         sag: f64::INFINITY,
+                        spread,
                     };
                 }
                 let span = (s.parameters[k - 1], s.parameters[k]);
                 let ends = (s.points[k - 1], s.points[k]);
                 if h.whole[k] && h.runs[h.run_of[k]].held {
                     let sag = FLAT_SHARE.mul_add(ends.0.distance(ends.1), tol.confusion());
-                    Piece { span, ends, sag }
+                    Piece {
+                        span,
+                        ends,
+                        sag,
+                        spread,
+                    }
                 } else {
-                    Piece::of(c, span, ends, tol)
+                    Piece::of(c, span, ends, spread, tol)
                 }
             })
             .collect()
@@ -699,7 +1139,7 @@ pub(super) fn general_2d(
     let (mut bound_a, mut bound_b) = (None, None);
     let (mut hulled_a, mut hulled_b) = (vec![None; sa.points.len()], vec![None; sb.points.len()]);
     let hulled = |c: &PlanarCurve, cache: &mut Vec<Option<Piece>>, p: Piece, i: usize| {
-        *cache[i].get_or_insert_with(|| Piece::of(c, p.span, p.ends, tol))
+        *cache[i].get_or_insert_with(|| Piece::of(c, p.span, p.ends, p.spread, tol))
     };
     let mut budget = MOST_CELLS.max(CELLS_PER_SAMPLE * (sa.points.len() + sb.points.len()));
     let mut resolved = Resolved::default();
@@ -715,8 +1155,8 @@ pub(super) fn general_2d(
             let (pa, pb) = (sa.points[i - 1], sa.points[i]);
             let (qa, qb) = (sb.points[j - 1], sb.points[j]);
             let (p, q) = (
-                bound_a.get_or_insert_with(|| bounds(a, &ha))[i],
-                bound_b.get_or_insert_with(|| bounds(b, &hb))[j],
+                bound_a.get_or_insert_with(|| bounds(a, &ha, spread_a))[i],
+                bound_b.get_or_insert_with(|| bounds(b, &hb, spread_b))[j],
             );
             let within = p.sag + q.sag;
             let boxed_apart = pa.x.max(pb.x) + within < qa.x.min(qb.x)
@@ -743,16 +1183,16 @@ pub(super) fn general_2d(
                 if let Some((u, v)) = segments_cross_2d(p.ends, q.ends)
                     && let Some(found) = polish_2d(a, b, p.at(u), q.at(v), options, tol)
                 {
-                    keep_2d(a, b, &mut loose, found, tol);
+                    keep_2d(a, b, &mut loose, found, spread_a.max(spread_b), tol);
                 }
                 continue;
             }
-            resolve_2d(a, b, (p, q), options, &mut budget, &mut resolved, tol);
+            resolve_2d(a, b, (p, q), options, &mut budget, &mut resolved, tol)?;
         }
     }
     let mut crossings = Vec::with_capacity(resolved.crossings.len());
     for found in resolved.crossings.into_iter().chain(loose) {
-        keep_2d(a, b, &mut crossings, found, tol);
+        keep_2d(a, b, &mut crossings, found, spread_a.max(spread_b), tol);
     }
     touches_2d(a, b, resolved.touches, &mut crossings, tol);
     sort_crossings(&mut crossings);

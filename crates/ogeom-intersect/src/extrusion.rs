@@ -861,10 +861,14 @@ fn cut_to<P: bspline::Blend>(
 /// blend of the control points' heights with their weights. Over each
 /// Bézier piece its values lie within its coefficients' hull, and the
 /// number of the coefficients' sign changes bounds its roots from above
-/// with the same parity (Bernstein's form of Descartes' rule). A piece
-/// whose coefficients keep one sign holds no root, one with a single sign
-/// change and its ends of opposite signs holds exactly one, bisected down
-/// to rounding, and any other is halved by de Casteljau's construction.
+/// with the same parity (Bernstein's form of Descartes' rule). Each
+/// coefficient is known only to the rounding it was computed to, so a
+/// piece settles only on what that rounding cannot change: one whose
+/// coefficients all stand clear of it on one side holds no root, one whose
+/// ends stand clear of it on opposite sides and whose coefficients keep a
+/// single sign change, or rise or fall by more than it at every step,
+/// holds exactly one, bisected down to rounding, and any other is halved by
+/// de Casteljau's construction.
 /// `None` where a piece is halved down to the parametric confusion
 /// without settling (a profile touching the level there, or meeting it at
 /// a piece's joint), or where every coefficient of a piece is within the
@@ -932,18 +936,17 @@ fn bezier_roots(
     tol: Tolerances,
     found: &mut Vec<f64>,
 ) -> Option<()> {
-    if values.iter().all(|&c| c > 0.0) || values.iter().all(|&c| c < 0.0) {
+    // Every coefficient clear of the rounding and of one sign: no root,
+    // wherever rounding put them. One within the rounding may hide a
+    // touch, and is halved until it settles.
+    if values.iter().all(|&c| c > noise) || values.iter().all(|&c| c < -noise) {
         return Some(());
     }
     if values.iter().all(|&c| c.abs() <= noise) {
         return None;
     }
     let (first, last) = (values[0], values[values.len() - 1]);
-    let changes = values
-        .windows(2)
-        .filter(|pair| pair[0] * pair[1] < 0.0)
-        .count();
-    if changes == 1 && first * last < 0.0 && values.iter().all(|&c| c != 0.0) {
+    if first.abs() > noise && last.abs() > noise && first * last < 0.0 && one_root(values, noise) {
         let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
         loop {
             let mid = f64::midpoint(lo, hi);
@@ -966,6 +969,27 @@ fn bezier_roots(
     let mid = f64::midpoint(a, b);
     bezier_roots(&left, (a, mid), noise, tol, found)?;
     bezier_roots(&right, (mid, b), noise, tol, found)
+}
+
+/// Whether every polynomial whose Bernstein coefficients lie within
+/// `noise` of `values`, whose ends stand clear of it on opposite sides,
+/// has exactly one root: every coefficient clear of the noise with a
+/// single sign change among them, or each step between neighbours clear of
+/// twice the noise and all of one sign, so the polynomial is monotone.
+fn one_root(values: &[f64], noise: f64) -> bool {
+    let clear = values.iter().all(|&c| c.abs() > noise)
+        && values
+            .windows(2)
+            .filter(|pair| pair[0] * pair[1] < 0.0)
+            .count()
+            == 1;
+    let rising = values
+        .windows(2)
+        .all(|pair| pair[1] - pair[0] > 2.0 * noise);
+    let falling = values
+        .windows(2)
+        .all(|pair| pair[0] - pair[1] > 2.0 * noise);
+    clear || rising || falling
 }
 
 /// Bernstein coefficients split at `s` by de Casteljau's construction:
@@ -2221,5 +2245,29 @@ mod tests {
         for (p, y) in at.iter().zip([-0.15, 0.15]) {
             assert!(p.distance(Point::new(0.15, y, 1.0)) < 1e-12, "{p:?}");
         }
+    }
+
+    /// Bernstein coefficients each within the rounding `noise` of those
+    /// of `noise/2 (1 − 2t)²`, `(noise/2, −noise/2, noise/2)`, which has a
+    /// double root at `t = 1/2`: rounding may have put them all above
+    /// zero, and the piece is not settled as holding no root. Moved clear
+    /// of the rounding, their hull keeps every polynomial within it above
+    /// zero, and the piece holds none.
+    #[test]
+    fn a_touch_hidden_in_rounding_is_not_read_as_no_root() {
+        let noise = 1e-9;
+        let mut found = Vec::new();
+        let within = [0.5 * noise, 0.4 * noise, 0.5 * noise];
+        assert_eq!(
+            super::bezier_roots(&within, (0.0, 1.0), noise, T, &mut found),
+            None
+        );
+        let clear = [2.0 * noise, 1.5 * noise, 2.0 * noise];
+        found.clear();
+        assert_eq!(
+            super::bezier_roots(&clear, (0.0, 1.0), noise, T, &mut found),
+            Some(())
+        );
+        assert!(found.is_empty(), "{found:?}");
     }
 }

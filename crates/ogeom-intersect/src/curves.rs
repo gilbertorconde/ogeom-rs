@@ -33,10 +33,13 @@
 //! resolves: two crossings closer together than a sample step can read as
 //! one. The sampling density is a stated knob, not a hidden constant. In the
 //! plane, pieces near each other are split by their hulls until each pair is
-//! shown apart or shown to cross once; where the curves stay within a
-//! hundredth of the confusion distance of each other over a stretch that
-//! splitting cannot tell, the stretch is one crossing with a `reach`. A
-//! hyperbola, a trig trace or an offset is read by its samples, as in space.
+//! shown apart or shown to cross once; where both pieces of a pair lie
+//! within a hundredth of the confusion distance of their chords (or the
+//! rounding there, where coarser) and their meeting is not shown to be a
+//! single point, the stretch is one crossing with a `reach`. Where the
+//! pairs outrun what one intersection splits, it says so rather than
+//! guess. A hyperbola, a trig trace or an offset is read by its samples,
+//! as in space.
 
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, Curve2d, Curve3d, PlanarCurve};
@@ -75,10 +78,13 @@ pub struct Crossing<P> {
     /// transversal crossing, the length of the touching run where the curves
     /// meet tangentially: there the closest approach is anywhere in a
     /// valley the width of the gap, and a consumer placing a vertex at it
-    /// owns that much doubt. In the plane, a stretch where the curves stay
-    /// within a hundredth of the confusion distance of each other and their
-    /// crossings there, if any, cannot be told apart: a count of crossings
-    /// for parity cannot count it.
+    /// owns that much doubt. In the plane, the length of a stretch where
+    /// the pieces of both curves lie within a hundredth of the confusion
+    /// distance of their chords (or the rounding there, where coarser),
+    /// the chords that near each other, and the pieces were neither shown
+    /// to cross once nor shown to meet at one point only: the curves touch
+    /// there or cross in ways the pieces cannot tell apart, and a count of
+    /// crossings for parity cannot count it.
     pub reach: f64,
 }
 
@@ -132,7 +138,8 @@ pub struct CurveCurveOptions {
     ///
     /// The resolution knob in space: two crossings inside one segment read
     /// as one. In the plane, segments that come near each other are split
-    /// further by the curves' hulls.
+    /// further by the curves' hulls, into at most 32 pairs of pieces for
+    /// each sample of the two curves (and at least 16384).
     pub samples: usize,
     /// The widest gap that still counts as a crossing, in space.
     ///
@@ -171,19 +178,25 @@ impl CurveCurveOptions {
 /// Analytic pairs (lines and circles) are answered in closed form, overlaps
 /// included. Everything else goes through sampling, the curves' hulls and
 /// Newton: each crossing comes from a pair of pieces shown to cross once,
-/// and every other pair of pieces is shown apart, except where the curves
-/// stay within a hundredth of the confusion distance of each other over a
-/// stretch, answered as one crossing whose `reach` is the stretch's length.
-/// So the crossings without a reach count every crossing, and a parity
-/// count is right whenever none has one, where both curves are lines,
-/// circles, ellipses or splines with positive weights. A hyperbola, a trig
-/// trace, an offset, or a piece with no hull is read by its segments
-/// alone, so two crossings closer than a sample step may read as one.
+/// or shown to meet at that one point only (a curve's end on the other, a
+/// closed curve's join), and every other pair of pieces is shown apart,
+/// except where both pieces lie within a hundredth of the confusion
+/// distance of their chords with neither shown: that stretch is one
+/// crossing whose `reach` is its length ([`Crossing::reach`]). So the
+/// crossings without a reach count every crossing, and a parity count is
+/// right whenever none has one, where both curves are lines, circles,
+/// ellipses or splines with positive weights. A hyperbola, a trig trace,
+/// an offset, or a piece with no hull is read by its segments alone, so
+/// two crossings closer than a sample step may read as one.
 ///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the options
-/// are unusable.
+/// are unusable, and [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone)
+/// where the curves come near each other over more pairs of pieces than
+/// one intersection splits and a pair is left neither shown apart nor
+/// settled, or a split leaves a piece with no hull: two splines traced
+/// along each other, which are not read as an overlap.
 pub fn intersect_curves_2d(
     a: &PlanarCurve,
     b: &PlanarCurve,
