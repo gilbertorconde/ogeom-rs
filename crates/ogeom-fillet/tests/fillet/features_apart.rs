@@ -932,10 +932,9 @@ fn a_vertex_round_builds_beside_turned_features_clear_of_its_cell() {
 /// `[14, 20] x [0, 6] x [14, 20]` the cube keeps `8000 - 216`, less the
 /// hole's `pi 1.5^2 20`, less each band's `(4 - pi)` a unit (a quarter
 /// circle of radius 2 off a square) over the 14 of its edge outside the
-/// cell. Inside the cell the corner's patch is fitted from the corner's
-/// first face on, so its volume moves with the faces' order: with one edge
-/// left sharp it does not, and the whole solid is then the same corner on
-/// the cube `make_box` builds, less the hole.
+/// cell. Inside the cell the corner is the one the cube `make_box` builds
+/// closes, the hole far from it: the whole solid is that cube's, less the
+/// hole.
 #[test]
 fn setback_corners_build_beside_a_far_hole_as_on_the_plain_cube() {
     let setbacks = ogeom_fillet::Setbacks {
@@ -982,15 +981,13 @@ fn setback_corners_build_beside_a_far_hole_as_on_the_plain_cube() {
             (got - expected).abs() <= 1e-3,
             "sharp {sharp}: {got} outside the corner's cell, not {expected}"
         );
-        if sharp {
-            let plain = cube(&mut m, false);
-            let plain = built(&mut m, &plain);
-            let (plain, holed) = (volume(&m, &plain), volume(&m, &holed));
-            assert!(
-                (plain - hole - holed).abs() <= 1e-3,
-                "plain {plain} less the hole {hole} is not {holed}"
-            );
-        }
+        let plain = cube(&mut m, false);
+        let plain = built(&mut m, &plain);
+        let (plain, holed) = (volume(&m, &plain), volume(&m, &holed));
+        assert!(
+            (plain - hole - holed).abs() <= 1e-3,
+            "sharp {sharp}: plain {plain} less the hole {hole} is not {holed}"
+        );
     }
     let mut m = Model::new();
     let s = cube(&mut m, true);

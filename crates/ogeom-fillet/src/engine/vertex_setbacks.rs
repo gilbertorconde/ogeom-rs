@@ -791,31 +791,407 @@ pub(super) fn opening(
     Ok(vec![point, rest])
 }
 
-/// A vertex API's single face over its setback opening, tangent to every
-/// strip and host face and held within the corner's material half-spaces.
+/// The patch over a setback corner's opening about `vertex`: the
+/// transfinite blend of its sides' ribbons over the polygon of their
+/// lengths ([`setback_patch`](crate::round::transfinite::setback_patch)),
+/// in a face on each side's sector, tangent to every band end and face
+/// trim. The polygon and the sectors turn and mirror with the loop, so the
+/// patch is the opening's own, whichever side the loop starts at. Refused
+/// by name where it misses the bands' fit target, as built or as stored
+/// where the solid stands, or is not proved free of folds ([`regular`]).
+/// Like every corner's patch it is then proved within the corner's
+/// material, its net held within the corner's planes where it is not, and
+/// at a convex corner its normal proved within the narrowest cone holding
+/// its faces' ([`within_cone`]).
 pub(super) fn filled_opening(
     model: &mut Model,
     sides: &[crate::round::transfinite::HoleSide],
-    supports: &[Shape],
-    within: &[(Vector, Point)],
+    vertex: Point,
     tol: Tolerances,
 ) -> OgeomResult<Vec<Shape>> {
-    let boundary: Vec<_> = sides
+    let fit = crate::marched::band_fit_target(tol);
+    let patch = crate::round::transfinite::setback_patch(model, sides, vertex, tol)?;
+    if !(patch.gap <= fit && patch.angle <= fit) {
+        ogeom_bail!(
+            NotDone,
+            "a setback corner's patch misses the bands' fit target: {:.1e} off its \
+             sides, {:.1e} rad off their supports",
+            patch.gap,
+            patch.angle
+        );
+    }
+    for face in &patch.faces {
+        if let Some(ogeom_geom::SurfaceGeometry::BSpline(surface)) = model
+            .node(face)
+            .and_then(|n| n.data().as_face())
+            .and_then(|f| model.geometry().surface(f.surface))
+            && !regular(surface)
+        {
+            ogeom_bail!(
+                NotDone,
+                "a setback corner's patch is not proved free of folds"
+            );
+        }
+    }
+    Ok(patch.faces)
+}
+
+/// How many times [`regular`] halves a piece of a surface its Bernstein
+/// coefficients do not prove.
+const HALVINGS: usize = 4;
+
+/// How far a normal coefficient as computed may stand from the stored
+/// piece's, per unit of its binomials (`C(5, i) C(5, j)` for coefficient
+/// `(i, j)`, the sum of the weights of its terms) and of the square of the
+/// piece's size `S`, the largest of its Bézier controls and of its
+/// B-spline block's, both less the block's first (exact differences of the
+/// stored controls).
+/// Each control is a convex blend of the block's, off by under 36 eps S
+/// after the conversion and four halvings (each a few averages); each of
+/// a coefficient's terms is the cross product of two differences of them,
+/// each at most 2 S long and off by under 72 eps S, so each term per unit
+/// of its weight is off by under 288 eps S^2 through the controls and some
+/// 40 eps S^2 through its own products, its sums and the dot product read
+/// of it. 1024 eps holds both with room.
+const ROUNDING: f64 = 1024.0 * f64::EPSILON;
+
+/// The binomials of degree five, the weights a normal coefficient's terms
+/// sum to along each parameter.
+const BINOMIALS: [f64; 6] = [1.0, 5.0, 10.0, 10.0, 5.0, 1.0];
+
+/// The rounding [`ROUNDING`] allows a piece's coefficients, per unit of
+/// their binomials: of the stored piece's by more than this, no coefficient
+/// as computed stands off.
+fn slack(size: f64) -> f64 {
+    ROUNDING * size * size
+}
+
+/// The largest of a net's controls.
+fn size_of(net: &[[Vector; 4]; 4]) -> f64 {
+    net.iter()
+        .flatten()
+        .map(|p| p.magnitude())
+        .fold(0.0, f64::max)
+}
+
+/// Whether a polynomial bicubic (or a rational one of equal weights) is
+/// proved regular away from rows collapsed to a pole, so it does not fold:
+/// on each knot rectangle, its normal `du x dv` read along the rectangle's
+/// own mean normal is a polynomial of degree (5, 5) whose Bernstein
+/// coefficients, formed from its Bézier controls' differences, are all
+/// positive but those along a pole's row, which vanish there: each past
+/// the rounding its computation may carry ([`ROUNDING`]), so the stored
+/// piece's are too. A rectangle whose coefficients do not prove it is
+/// halved both ways by de Casteljau's rule, each quarter read along its
+/// own normal, at most [`HALVINGS`] times.
+pub(super) fn regular(surface: &ogeom_geom::BSplineSurface) -> bool {
+    bezier_pieces(surface).is_some_and(|pieces| {
+        pieces
+            .iter()
+            .all(|(net, pole, size)| regular_piece(net, *pole, slack(*size), HALVINGS))
+    })
+}
+
+/// A bicubic Bézier piece's controls less its block's first, which of its
+/// rows along `u` at `v = 0` and `v = 1` is collapsed to a pole, and its
+/// size as [`ROUNDING`] takes it.
+type Piece = ([[Vector; 4]; 4], [bool; 2], f64);
+
+/// A polynomial bicubic's (or a rational one's of equal weights) Bézier
+/// pieces, one per knot rectangle, each as a [`Piece`]. `None` for any other surface.
+fn bezier_pieces(surface: &ogeom_geom::BSplineSurface) -> Option<Vec<Piece>> {
+    let grid = surface.grid();
+    let (count_u, count_v) = (grid.u_count(), grid.v_count());
+    let (ku, kv) = (surface.u_knots(), surface.v_knots());
+    // A net held within planes comes back rational, its weights all one.
+    let first = grid.points()[0].weight;
+    let polynomial = !surface.is_rational()
+        || grid
+            .points()
+            .iter()
+            .all(|c| c.weight.total_cmp(&first).is_eq());
+    if !polynomial || ku.degree() != 3 || kv.degree() != 3 {
+        return None;
+    }
+    let point = |i: usize, j: usize| grid.points()[i * count_v + j].point();
+    let collapsed = |j: usize| (1..count_u).all(|i| point(i, j) == point(0, j));
+    let poles = [collapsed(0), collapsed(count_v - 1)];
+    let spans_u = bezier_spans(ku);
+    let spans_v = bezier_spans(kv);
+    let last = spans_v.len() - 1;
+    let mut pieces = Vec::with_capacity(spans_u.len() * spans_v.len());
+    for (iu, mu) in &spans_u {
+        for (k, (iv, mv)) in spans_v.iter().enumerate() {
+            let origin = point(*iu, *iv);
+            let block: [[Vector; 4]; 4] =
+                std::array::from_fn(|a| std::array::from_fn(|b| point(iu + a, iv + b) - origin));
+            let rows: [[Vector; 4]; 4] = std::array::from_fn(|a| {
+                std::array::from_fn(|b| {
+                    (0..4).fold(Vector::ZERO, |sum, m| sum + block[m][b] * mu[a][m])
+                })
+            });
+            let bezier: [[Vector; 4]; 4] = std::array::from_fn(|a| {
+                std::array::from_fn(|b| {
+                    (0..4).fold(Vector::ZERO, |sum, m| sum + rows[a][m] * mv[b][m])
+                })
+            });
+            pieces.push((
+                bezier,
+                [k == 0 && poles[0], k == last && poles[1]],
+                size_of(&bezier).max(size_of(&block)),
+            ));
+        }
+    }
+    Some(pieces)
+}
+
+/// The Bernstein coefficients of a bicubic Bézier piece's normal
+/// `du x dv`, a polynomial of degree (5, 5), each times its two
+/// binomials, a positive factor shared by every coefficient dropped.
+fn normal_coefficients(net: &[[Vector; 4]; 4]) -> [[Vector; 6]; 6] {
+    let mut out = [[Vector::ZERO; 6]; 6];
+    let quadratic = [1.0, 2.0, 1.0];
+    let cubic = [1.0, 3.0, 3.0, 1.0];
+    for (a, qa) in quadratic.iter().enumerate() {
+        for (b, cb) in cubic.iter().enumerate() {
+            let du = (net[a + 1][b] - net[a][b]) * (qa * cb);
+            for (c, cc) in cubic.iter().enumerate() {
+                for (d, qd) in quadratic.iter().enumerate() {
+                    let dv = net[c][d + 1] - net[c][d];
+                    out[a + c][b + d] += du.cross(dv) * (cc * qd);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A bicubic Bézier piece halved both ways by de Casteljau's rule, its four
+/// quarters low `u` low `v`, low `u` high `v`, high `u` low `v`, high `u`
+/// high `v`.
+fn quarters(net: &[[Vector; 4]; 4]) -> [[[Vector; 4]; 4]; 4] {
+    let split = |p: [Vector; 4]| -> ([Vector; 4], [Vector; 4]) {
+        let a = [
+            (p[0] + p[1]) * 0.5,
+            (p[1] + p[2]) * 0.5,
+            (p[2] + p[3]) * 0.5,
+        ];
+        let b = [(a[0] + a[1]) * 0.5, (a[1] + a[2]) * 0.5];
+        let m = (b[0] + b[1]) * 0.5;
+        ([p[0], a[0], b[0], m], [m, b[1], a[2], p[3]])
+    };
+    let mut halves = [[[Vector::ZERO; 4]; 4]; 2];
+    for j in 0..4 {
+        let (l, h) = split([net[0][j], net[1][j], net[2][j], net[3][j]]);
+        for i in 0..4 {
+            halves[0][i][j] = l[i];
+            halves[1][i][j] = h[i];
+        }
+    }
+    let mut out = [[[Vector::ZERO; 4]; 4]; 4];
+    for (k, half) in halves.iter().enumerate() {
+        for i in 0..4 {
+            (out[2 * k][i], out[2 * k + 1][i]) = split(half[i]);
+        }
+    }
+    out
+}
+
+/// The smallest circular cone holding the unit `normals`, as its axis and
+/// half-angle: the narrowest of those through two of them (the axis their
+/// bisector) or three (the axis equidistant from all three) that holds
+/// every one. `None` where none holds them within a right angle, the
+/// normals not in one open half-space.
+pub(super) fn smallest_cone(normals: &[Vector]) -> Option<(Vector, f64)> {
+    let n = normals.len();
+    let mut best: Option<(Vector, f64)> = None;
+    let mut consider = |axis: Vector| {
+        let Some(size) = Some(axis.magnitude()).filter(|m| *m > 0.0) else {
+            return;
+        };
+        let axis = axis / size;
+        let half = normals
+            .iter()
+            .map(|m| m.cross(axis).magnitude().atan2(m.dot(axis)))
+            .fold(0.0, f64::max);
+        if half < core::f64::consts::FRAC_PI_2 && best.is_none_or(|(_, h)| half < h) {
+            best = Some((axis, half));
+        }
+    };
+    for i in 0..n {
+        for j in i + 1..n {
+            consider(normals[i] + normals[j]);
+            for k in j + 1..n {
+                let axis = (normals[j] - normals[i]).cross(normals[k] - normals[i]);
+                let axis = if axis.dot(normals[i]) < 0.0 {
+                    -axis
+                } else {
+                    axis
+                };
+                consider(axis);
+            }
+        }
+    }
+    best
+}
+
+/// Whether a bicubic's normal is proved within `half` of `axis` (or of its
+/// opposite, over the whole surface), `half` under a right angle: on each
+/// knot rectangle the normal is a positive blend of its Bernstein
+/// coefficients ([`normal_coefficients`]), so it lies in any convex cone
+/// holding them all, each held inside it by more than the rounding its
+/// computation may carry ([`ROUNDING`]). A rectangle they do not prove is
+/// halved both ways, at most [`HALVINGS`] times.
+pub(super) fn within_cone(surface: &ogeom_geom::BSplineSurface, axis: Vector, half: f64) -> bool {
+    let Some(pieces) = bezier_pieces(surface) else {
+        return false;
+    };
+    let cos = half.cos();
+    let sense = pieces
         .iter()
-        .zip(supports)
-        .map(|(side, support)| ogeom_algo::FillBoundary {
-            edge: side.edge.clone(),
-            support: Some(support.clone()),
-            continuity: ogeom_geom::Continuity::G1,
+        .flat_map(|(net, ..)| normal_coefficients(net).into_iter().flatten())
+        .fold(Vector::ZERO, |sum, w| sum + w)
+        .dot(axis)
+        .signum();
+    let axis = axis * sense;
+    pieces
+        .iter()
+        .all(|(net, pole, size)| cone_piece(net, *pole, (axis, cos), slack(*size), HALVINGS))
+}
+
+/// Whether one bicubic Bézier piece's normal is proved within the cone of
+/// `axis` whose half-angle has cosine `cos` (see [`within_cone`]), `pole`
+/// as in [`regular_piece`]: the coefficients along a pole's row, nought
+/// but for the rounding of the piece's controls, are the cone's apex. A
+/// coefficient off the stored one by `e` moves `w . axis` and `|w| cos` by
+/// at most `e` and `e cos`, so it is held inside by `e (1 + cos)`.
+fn cone_piece(
+    net: &[[Vector; 4]; 4],
+    pole: [bool; 2],
+    (axis, cos): (Vector, f64),
+    slack: f64,
+    left: usize,
+) -> bool {
+    let start = usize::from(pole[0]);
+    let end = 6 - usize::from(pole[1]);
+    let inside = normal_coefficients(net).iter().enumerate().all(|(i, row)| {
+        (start..end).all(|j| {
+            let w = row[j];
+            let e = slack * BINOMIALS[i] * BINOMIALS[j];
+            w.dot(axis) - w.magnitude() * cos > e * (1.0 + cos)
         })
-        .collect();
-    let filled = ogeom_algo::make_filling_n_within(
-        model,
-        &boundary,
-        &[],
-        crate::marched::band_fit_target(tol),
-        within,
-        tol,
-    )?;
-    Ok(vec![filled.built.shape])
+    });
+    if inside {
+        return true;
+    }
+    if left == 0 {
+        return false;
+    }
+    let [a, b, c, d] = quarters(net);
+    let cone = (axis, cos);
+    cone_piece(&a, [pole[0], false], cone, slack, left - 1)
+        && cone_piece(&b, [false, pole[1]], cone, slack, left - 1)
+        && cone_piece(&c, [pole[0], false], cone, slack, left - 1)
+        && cone_piece(&d, [false, pole[1]], cone, slack, left - 1)
+}
+
+/// Whether one bicubic Bézier piece is proved regular (see [`regular`]),
+/// `pole` saying which of its rows along `u` at `v = 0` and `v = 1` is
+/// collapsed, and `slack` the rounding its top piece's coefficients may
+/// carry per unit of their binomials ([`slack`]), which its quarters keep:
+/// their controls carry the top piece's rounding.
+fn regular_piece(net: &[[Vector; 4]; 4], pole: [bool; 2], slack: f64, left: usize) -> bool {
+    let across = (net[3][0] - net[0][0]) + (net[3][3] - net[0][3]);
+    let along = (net[0][3] - net[0][0]) + (net[3][3] - net[3][0]);
+    let normal = across.cross(along);
+    let size = normal.magnitude();
+    if size > 0.0 {
+        let normal = normal / size;
+        let start = usize::from(pole[0]);
+        let end = 6 - usize::from(pole[1]);
+        // The normal as computed is a fixed direction: what is proved is
+        // the stored coefficients' positivity along it, whatever its own
+        // rounding.
+        if normal_coefficients(net).iter().enumerate().all(|(i, row)| {
+            (start..end).all(|j| row[j].dot(normal) > slack * BINOMIALS[i] * BINOMIALS[j])
+        }) {
+            return true;
+        }
+    }
+    if left == 0 {
+        return false;
+    }
+    let [a, b, c, d] = quarters(net);
+    regular_piece(&a, [pole[0], false], slack, left - 1)
+        && regular_piece(&b, [false, pole[1]], slack, left - 1)
+        && regular_piece(&c, [pole[0], false], slack, left - 1)
+        && regular_piece(&d, [false, pole[1]], slack, left - 1)
+}
+
+/// For each knot span of a clamped cubic, the index of its first control
+/// and the matrix taking its four controls to its Bézier coefficients: the
+/// span's ends and the cubic Hermite handles there.
+fn bezier_spans(knots: &ogeom_math::KnotVector) -> Vec<(usize, [[f64; 4]; 4])> {
+    (3..knots.control_point_count())
+        .filter_map(|i| {
+            let (a, b) = (knots.knots()[i], knots.knots()[i + 1]);
+            if b <= a {
+                return None;
+            }
+            let start = knots.basis_derivatives(i, a, 1);
+            let end = knots.basis_derivatives(i, b, 1);
+            let h = (b - a) / 3.0;
+            Some((
+                i - 3,
+                [
+                    std::array::from_fn(|k| start[0][k]),
+                    std::array::from_fn(|k| start[0][k] + h * start[1][k]),
+                    std::array::from_fn(|k| end[0][k] - h * end[1][k]),
+                    std::array::from_fn(|k| end[0][k]),
+                ],
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bicubic Bézier piece on the plane `z = 0`, its controls on the
+    /// unit grid but its corner control along `u` at `pinch` from the
+    /// first: there its normal `du x dv` is `pinch` long, along `z`.
+    fn pinched(pinch: f64) -> [[Vector; 4]; 4] {
+        let mut net: [[Vector; 4]; 4] = std::array::from_fn(|a| {
+            std::array::from_fn(|b| {
+                #[expect(clippy::cast_precision_loss, reason = "a grid of four")]
+                Vector::new(a as f64, b as f64, 0.0)
+            })
+        });
+        net[1][0] = Vector::new(pinch, 0.0, 0.0);
+        net
+    }
+
+    /// A normal coefficient no larger than the rounding its computation may
+    /// carry proves nothing, its sign or its direction: a piece pinched at
+    /// a corner to a millionth of a millionth of its size there is neither
+    /// proved regular nor proved within a cone round its own normal, as it
+    /// is pinched only by a thousandth.
+    #[test]
+    fn a_coefficient_inside_its_rounding_proves_nothing() {
+        let cone = (Vector::new(0.0, 0.0, 1.0), 0.5f64.cos());
+        for (pinch, proved) in [(1e-12, false), (1e-3, true)] {
+            let net = pinched(pinch);
+            assert_eq!(
+                regular_piece(&net, [false, false], slack(size_of(&net)), HALVINGS),
+                proved,
+                "regular at {pinch}"
+            );
+            assert_eq!(
+                cone_piece(&net, [false, false], cone, slack(size_of(&net)), HALVINGS),
+                proved,
+                "within the cone at {pinch}"
+            );
+        }
+    }
 }

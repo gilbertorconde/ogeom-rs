@@ -794,7 +794,21 @@ fn refine_foot(
             (true, true) => 0.0,
             (true, false) => along(r[1], dv),
             (false, true) => along(r[0], du),
-            (false, false) => along(r[0], du).hypot(along(r[1], dv)),
+            (false, false) => {
+                // Read along each tangent alone, the gap's part in a skewed
+                // chart reads short by up to the root of one less the
+                // cosine between them (0.71 in a fan's sector beside its
+                // pole, at a sixth of a turn): its part in the tangent
+                // plane is held as well.
+                let each = along(r[0], du).hypot(along(r[1], dv));
+                let normal = du.cross(dv);
+                let size = normal.square_magnitude();
+                if size > f64::MIN_POSITIVE {
+                    each.max((gap - normal * (gap.dot(normal) / size)).magnitude())
+                } else {
+                    each
+                }
+            }
         };
         if free_norm <= tol.confusion() && free_gap <= tol.confusion() {
             break;
@@ -1251,6 +1265,42 @@ mod tests {
                 found.parameters
             );
         }
+    }
+
+    /// A foot in a skewed chart is found on the surface: a flat bilinear
+    /// patch a millimetre across whose parameter directions stand a twelfth
+    /// of a turn apart, a point on it sought from a guess twice the
+    /// confusion off it, square in the plane to the bisector of the two
+    /// directions. Read along each direction alone, that gap shows at under
+    /// two fifths of its length, under the confusion.
+    #[test]
+    fn a_foot_in_a_skewed_chart_is_found_on_the_surface() {
+        let turn = 30f64.to_radians();
+        let (a, b) = (
+            ogeom_math::Vector::new(1.0, 0.0, 0.0),
+            ogeom_math::Vector::new(turn.cos(), turn.sin(), 0.0),
+        );
+        let flat = patch((1, 1), None, (2, 2), |s, t| {
+            (Point::ORIGIN + a * s + b * t, 1.0)
+        });
+        let (u, v) = (0.4, 0.3);
+        let target = flat.point_at(u, v, T).unwrap();
+        let half = (turn / 2.0).sin_cos();
+        let off = ogeom_math::Vector::new(-half.0, half.1, 0.0) * (2.0 * T.confusion());
+        let det = a.x * b.y - a.y * b.x;
+        let guess = (
+            u + (off.x * b.y - off.y * b.x) / det,
+            v + (a.x * off.y - a.y * off.x) / det,
+        );
+        let start = flat.point_at(guess.0, guess.1, T).unwrap();
+        assert!(start.distance(target) > 1.5 * T.confusion());
+        let found = project_on_surface_from(&flat, target, guess, T).unwrap();
+        assert!(
+            found.distance <= T.confusion(),
+            "stopped {:.2e} off at {:?}",
+            found.distance,
+            found.parameters
+        );
     }
 
     /// What the span boxes say is farther than a distance is: every point

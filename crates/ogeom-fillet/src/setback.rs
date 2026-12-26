@@ -9,7 +9,10 @@
 //! opening is closed by a conic from one band's rail end to the next one's,
 //! tangent to both rails, so the face's trim turns smoothly where the
 //! bands leave it. The opening is then a loop of arcs and conics, filled
-//! by one patch meeting each band and each face at the continuity asked.
+//! by one patch meeting each band and each face at the continuity asked:
+//! the transfinite blend of its sides over the polygon of their lengths,
+//! which turns and mirrors with the opening, so the corner is the same
+//! whatever order the solid stores its faces in.
 
 use ogeom_algo::Built;
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
@@ -39,11 +42,31 @@ pub struct Setbacks {
 /// vertex along the edge. On each face between two bands the trim runs
 /// from one band's rail end to the next one's on a conic tangent to both
 /// rails. The opening those arcs and conics bound is filled by one patch
-/// meeting each band end and each face at `setbacks.continuity`, fitted
-/// to the bands' own fit target. A setback equal to the ball's own (the
-/// distance along the edge to the foot of the ball's centre, the radius at
-/// a square corner) on every edge is the corner a
-/// [`BlendRequest`](crate::BlendRequest) of rounds closes without setbacks.
+/// meeting each band end and each face at `setbacks.continuity`, within
+/// the bands' own fit target: the transfinite blend of its sides' ribbons
+/// over the polygon inscribed in a circle with sides in proportion to
+/// theirs, a face on each side, built in coordinates relative to the vertex
+/// and moved to where the solid stands, where its fit is read again on the
+/// surfaces as stored. Each face is proved free of folds and, at a convex
+/// corner, its normal within the narrowest cone holding the faces'
+/// normals, to the fit target: no normal leaves that cone, so the patch
+/// nowhere turns past a face. That does not exclude a shallow dimple whose
+/// normals stay inside the cone. Each face is proved within the bands' fit
+/// target of the vertex's planes, its net held inside them where it is not
+/// and proved again. Nothing is proved of the
+/// patch against the solid's other faces. It is the same patch, each
+/// control within a tenth of the confusion tolerance, whatever order the
+/// solid stores its faces in and on the solid turned or mirrored; it has
+/// the symmetries of its corner. Its sides are first carried onto one
+/// corner shared by each two, so on the solid moved far from the origin it
+/// is the corner near the origin moved, but for what rounding there changes
+/// in the bands it meets. Where the rounding of its own coordinates there
+/// turns it past the fit target, as at a corner set back a thousandth past
+/// its radius some ten million radii out, it is refused by name.
+/// A setback equal to the ball's own (the distance along the edge to the
+/// foot of the ball's centre, the radius at a square corner) on every edge
+/// is the corner a [`BlendRequest`](crate::BlendRequest) of rounds closes
+/// without setbacks.
 ///
 /// What `solid` shares with other shapes is copied before it is worked on
 /// ([`ogeom_algo::on_own_nodes`]), which leaves them as they are.
@@ -56,9 +79,13 @@ pub struct Setbacks {
 /// the continuity is neither G1 nor G2, the vertex is not a convex planar
 /// corner one ball touches every face of (a curved face meeting it, or
 /// planes sharing no tangent ball, are still owed), or the opening does not
-/// close as a loop of the bands' arcs and the faces' conics;
+/// close as a loop of the bands' arcs and the faces' conics, or the patch
+/// is not proved within the vertex's planes and no net held inside them
+/// keeps its sides;
 /// [`OgeomError::NotDone`](ogeom_core::OgeomError::NotDone) where the
-/// patch misses its target.
+/// patch misses its target, as built or as stored where the solid stands,
+/// is not proved free of folds, or at a convex corner is not proved within
+/// its faces' normals.
 pub fn round_vertex_setback(
     model: &mut Model,
     solid: &Shape,

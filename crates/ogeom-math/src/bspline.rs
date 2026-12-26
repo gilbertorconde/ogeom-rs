@@ -48,7 +48,49 @@ pub trait Blend: Copy {
     fn sub(self, other: Self) -> Self {
         self.add(other.scale(-1.0))
     }
+
+    /// The largest magnitude among the value's coordinates. Nought by
+    /// default, which leaves [`surface_derivatives`] summing the controls
+    /// themselves.
+    #[must_use]
+    fn reach(self) -> f64 {
+        0.0
+    }
+
+    /// Whether `first` stands farther from the origin than `factor` times
+    /// its distance from this value, both read by [`reach`](Self::reach):
+    /// for weighted controls, their points'. Never, with the default
+    /// `reach`.
+    #[must_use]
+    fn beside(self, first: Self, factor: f64) -> bool {
+        first.reach() > factor * self.sub(first).reach()
+    }
+
+    /// This value less `other` times `k`: of the coordinate types here,
+    /// each coordinate rounded once, so what is left of two large terms is
+    /// as true as the terms are. Two roundings with the default.
+    #[must_use]
+    fn less_scaled(self, other: Self, k: f64) -> Self {
+        self.sub(other.scale(k))
+    }
+
+    /// The value taken relative to `first`: for a weighted control, the
+    /// control of its point less `first`'s, at its own weight; for any
+    /// other, the difference.
+    #[must_use]
+    fn relative_to(self, first: Self) -> Self {
+        self.sub(first)
+    }
 }
+
+/// How many times their spread a surface span's controls stand from the
+/// origin before [`surface_derivatives`] sums them relative to the span:
+/// summed plainly, the derivatives lose up to this factor of the
+/// coordinates' precision, 16 of their 53 bits. A weighted control's
+/// weight is no coordinate here ([`Blend::beside`]), so a small patch at
+/// the origin keeps the plain sums: only how far it stands, in its own
+/// size, moves it off them.
+const FAR: f64 = 65_536.0;
 
 impl Blend for f64 {
     fn zero() -> Self {
@@ -59,6 +101,12 @@ impl Blend for f64 {
     }
     fn add(self, other: Self) -> Self {
         self + other
+    }
+    fn less_scaled(self, other: Self, k: f64) -> Self {
+        (-k).mul_add(other, self)
+    }
+    fn reach(self) -> f64 {
+        self.abs()
     }
 }
 
@@ -72,6 +120,16 @@ impl Blend for Vector {
     fn add(self, other: Self) -> Self {
         self + other
     }
+    fn less_scaled(self, other: Self, k: f64) -> Self {
+        Self::new(
+            (-k).mul_add(other.x, self.x),
+            (-k).mul_add(other.y, self.y),
+            (-k).mul_add(other.z, self.z),
+        )
+    }
+    fn reach(self) -> f64 {
+        self.x.abs().max(self.y.abs()).max(self.z.abs())
+    }
 }
 
 impl Blend for Vector2 {
@@ -83,6 +141,12 @@ impl Blend for Vector2 {
     }
     fn add(self, other: Self) -> Self {
         self + other
+    }
+    fn less_scaled(self, other: Self, k: f64) -> Self {
+        Self::new((-k).mul_add(other.x, self.x), (-k).mul_add(other.y, self.y))
+    }
+    fn reach(self) -> f64 {
+        self.x.abs().max(self.y.abs())
     }
 }
 
@@ -96,6 +160,16 @@ impl Blend for Point {
     fn add(self, other: Self) -> Self {
         Self::from_vector(self.to_vector() + other.to_vector())
     }
+    fn less_scaled(self, other: Self, k: f64) -> Self {
+        Self::new(
+            (-k).mul_add(other.x, self.x),
+            (-k).mul_add(other.y, self.y),
+            (-k).mul_add(other.z, self.z),
+        )
+    }
+    fn reach(self) -> f64 {
+        self.x.abs().max(self.y.abs()).max(self.z.abs())
+    }
 }
 
 impl Blend for Point2 {
@@ -107,6 +181,12 @@ impl Blend for Point2 {
     }
     fn add(self, other: Self) -> Self {
         Self::from_vector(self.to_vector() + other.to_vector())
+    }
+    fn less_scaled(self, other: Self, k: f64) -> Self {
+        Self::new((-k).mul_add(other.x, self.x), (-k).mul_add(other.y, self.y))
+    }
+    fn reach(self) -> f64 {
+        self.x.abs().max(self.y.abs())
     }
 }
 
@@ -169,6 +249,28 @@ impl<P: Blend> Blend for Weighted<P> {
         Self {
             scaled: self.scaled.add(other.scaled),
             weight: self.weight + other.weight,
+        }
+    }
+    fn reach(self) -> f64 {
+        self.scaled.reach()
+    }
+    // Cross-multiplied by both weights, so no division: `w_i |w_0 p_0| >
+    // k |w_0 w_i p_i - w_i w_0 p_0|` is `|p_0| > k |p_i - p_0|`.
+    fn beside(self, first: Self, factor: f64) -> bool {
+        let apart = self
+            .scaled
+            .scale(first.weight)
+            .sub(first.scaled.scale(self.weight));
+        self.weight * first.scaled.reach() > factor * apart.reach()
+    }
+    // Every control is moved by the one point `first` reads as, rounded or
+    // not, and its product with the weight is not rounded on its own: a
+    // rounding of either per control is one of the point's size, which the
+    // derivatives would carry.
+    fn relative_to(self, first: Self) -> Self {
+        Self {
+            scaled: self.scaled.less_scaled(first.point(), self.weight),
+            weight: self.weight,
         }
     }
 }
@@ -1999,6 +2101,19 @@ pub fn evaluate_surface<P: Blend>(
 /// so `result[0][0]` is the point itself, for `k + l <= order`; entries of
 /// higher total order are left zero rather than computed.
 ///
+/// Where the span's first control stands farther from the origin than
+/// 2^16 times its distance from any of the span's controls
+/// ([`Blend::beside`]; for weighted controls, their points'), the
+/// derivatives are summed over the controls taken relative to it
+/// ([`Blend::relative_to`]): the surface moved
+/// by that point, whose derivatives are the same, but which summed over
+/// the controls themselves would be the small difference of large terms,
+/// and beside a pole, where the derivative shrinks to nothing, rounding
+/// alone. For weighted controls the move is of their points, so the
+/// weights' own derivatives carry no multiple of the point either. The
+/// point is summed over the controls as [`evaluate_surface`] sums it.
+/// Nearer, the sums are the plain ones, bit for bit.
+///
 /// # Errors
 ///
 /// As [`evaluate_surface`].
@@ -2016,25 +2131,87 @@ pub fn surface_derivatives<P: Blend>(
     let (su, sv) = (ku.span(u, tol)?, kv.span(v, tol)?);
     let du = ku.basis_derivatives(su, u, order);
     let dv = kv.basis_derivatives(sv, v, order);
+    let window = |i: usize| grid.row_window(su - p + i, sv, q);
+    let mut out = zero_table(order);
+    if stands_far(window, p) {
+        out[0][0] = far_table(&mut out, &du, &dv, window, order);
+    } else {
+        plain_table(&mut out, &du, &dv, window, order);
+    }
+    Ok(out)
+}
 
-    let mut out: DerivativeGrid<P> =
-        core::iter::repeat_with(|| core::iter::repeat_with(P::zero).take(order + 1).collect())
-            .take(order + 1)
-            .collect();
+/// A table of zeros for derivatives up to total order `order`.
+#[inline(always)]
+fn zero_table<P: Blend>(order: usize) -> DerivativeGrid<P> {
+    core::iter::repeat_with(|| core::iter::repeat_with(P::zero).take(order + 1).collect())
+        .take(order + 1)
+        .collect()
+}
+
+/// Fill `out`, a [`zero_table`] of `order`, with [`surface_derivatives`]'
+/// table as summed. Where the span stands far, every entry, the point's
+/// too, is that of the controls taken relative to the span's first point,
+/// and the point summed over the controls themselves is returned; nearer,
+/// the plain table and `None`. The table is filled in place: it is held
+/// inline, and each move of it is a copy.
+#[allow(clippy::too_many_arguments)]
+fn sum_table<P: Blend>(
+    out: &mut DerivativeGrid<P>,
+    ku: &KnotVector,
+    kv: &KnotVector,
+    grid: &ControlGrid<P>,
+    u: f64,
+    v: f64,
+    order: usize,
+    tol: Tolerances,
+) -> OgeomResult<Option<P>> {
+    check_grid_shape(ku, kv, grid)?;
+    let (p, q) = (ku.degree(), kv.degree());
+    let (su, sv) = (ku.span(u, tol)?, kv.span(v, tol)?);
+    let du = ku.basis_derivatives(su, u, order);
+    let dv = kv.basis_derivatives(sv, v, order);
+    let window = |i: usize| grid.row_window(su - p + i, sv, q);
+    if stands_far(window, p) {
+        return Ok(Some(far_table(out, &du, &dv, window, order)));
+    }
+    plain_table(out, &du, &dv, window, order);
+    Ok(None)
+}
+
+/// Whether the span's first control stands far from the origin beside
+/// each of the span's controls ([`Blend::beside`]), the span's rows given
+/// by `window`. Near the origin the second control already says no.
+#[inline(always)]
+fn stands_far<'a, P: Blend + 'a>(window: impl Fn(usize) -> &'a [P], p: usize) -> bool {
+    let row = window(0);
+    let first = row[0];
+    row[1..].iter().all(|control| control.beside(first, FAR))
+        && (1..=p).all(|i| window(i).iter().all(|control| control.beside(first, FAR)))
+}
+
+/// The plain sums of the span's rows, given by `window`, into `out`.
+#[inline(always)]
+fn plain_table<'a, P: Blend + 'a>(
+    out: &mut DerivativeGrid<P>,
+    du: &crate::knots::DerivativeRows,
+    dv: &crate::knots::DerivativeRows,
+    window: impl Fn(usize) -> &'a [P],
+    order: usize,
+) {
     // All u orders use the same row sums for a given v order. Finish
     // that column before reusing the scratch for the next one.
-    let mut across = SmallVec::<[P; 8]>::with_capacity(p + 1);
+    let mut across = SmallVec::<[P; 8]>::with_capacity(du[0].len());
     for (l, weights_v) in dv.iter().enumerate() {
         across.clear();
-        for i in 0..=p {
+        for i in 0..du[0].len() {
             let mut inner = P::zero();
-            let points = grid.row_window(su - p + i, sv, q);
-            for (&point, &weight_v) in points.iter().zip(weights_v) {
+            for (&point, &weight_v) in window(i).iter().zip(weights_v) {
                 inner = inner.add(point.scale(weight_v));
             }
             across.push(inner);
         }
-        for (row, weights_u) in out.iter_mut().zip(&du).take(order + 1 - l) {
+        for (row, weights_u) in out.iter_mut().zip(du).take(order + 1 - l) {
             let mut total = P::zero();
             for (&value, &weight_u) in across.iter().zip(weights_u) {
                 total = total.add(value.scale(weight_u));
@@ -2042,7 +2219,48 @@ pub fn surface_derivatives<P: Blend>(
             row[l] = total;
         }
     }
-    Ok(out)
+}
+
+/// [`sum_table`] far from the origin: `out` filled from the controls
+/// taken relative to `first`, and the point summed over the controls
+/// themselves returned. Kept apart so the plain sums compile as they
+/// would alone.
+#[inline(never)]
+fn far_table<'a, P: Blend + 'a>(
+    out: &mut DerivativeGrid<P>,
+    du: &crate::knots::DerivativeRows,
+    dv: &crate::knots::DerivativeRows,
+    window: impl Fn(usize) -> &'a [P],
+    order: usize,
+) -> P {
+    let first = window(0)[0];
+    let mut across = SmallVec::<[P; 8]>::with_capacity(du[0].len());
+    let mut point = P::zero();
+    for (l, weights_v) in dv.iter().enumerate() {
+        across.clear();
+        for (i, &weight_u) in du[0].iter().enumerate() {
+            let mut inner = P::zero();
+            let mut whole = P::zero();
+            for (&control, &weight_v) in window(i).iter().zip(weights_v) {
+                inner = inner.add(control.relative_to(first).scale(weight_v));
+                if l == 0 {
+                    whole = whole.add(control.scale(weight_v));
+                }
+            }
+            if l == 0 {
+                point = point.add(whole.scale(weight_u));
+            }
+            across.push(inner);
+        }
+        for (row, weights_u) in out.iter_mut().zip(du).take(order + 1 - l) {
+            let mut total = P::zero();
+            for (&value, &weight_u) in across.iter().zip(weights_u) {
+                total = total.add(value.scale(weight_u));
+            }
+            row[l] = total;
+        }
+    }
+    point
 }
 
 /// Evaluate a rational tensor-product surface: homogeneous evaluation, then
@@ -2092,7 +2310,11 @@ pub fn rational_surface_derivatives<P: Blend>(
     order: usize,
     tol: Tolerances,
 ) -> OgeomResult<DerivativeGrid<P>> {
-    let h = surface_derivatives(ku, kv, grid, u, v, order, tol)?;
+    // Far from the origin the quotient rule runs on the controls taken
+    // relative to the span's first point, the surface moved by it, so that
+    // no term carries the point itself; the point is the one summed whole.
+    let mut h = zero_table(order);
+    let point = sum_table(&mut h, ku, kv, grid, u, v, order, tol)?;
     let w0 = h[0][0].weight;
     if w0.abs() <= tol.confusion() {
         ogeom_bail!(
@@ -2131,6 +2353,9 @@ pub fn rational_surface_derivatives<P: Blend>(
             s[k][l] = value.scale(1.0 / w0);
         }
     }
+    if let Some(point) = point {
+        s[0][0] = point.scaled.scale(1.0 / w0);
+    }
     Ok(s)
 }
 
@@ -2158,6 +2383,221 @@ mod surface_tests {
             KnotVector::clamped_uniform(2, nv).unwrap(),
             ControlGrid::new(points, nu, nv).unwrap(),
         )
+    }
+
+    /// A surface's derivatives are the same moved however far: here a
+    /// bicubic whose last row is a pole, its controls on a grid of 1/1024
+    /// so that moving them by 2^20 each way, or moving the pole to the
+    /// origin, is exact. Beside the pole the derivative along `u` shrinks
+    /// to nothing; summed over the moved controls themselves it would be
+    /// rounding of their million-sized coordinates. The derivatives are
+    /// measured against the surface moved so that its pole is the origin,
+    /// whose pole row then adds nothing to any sum, to the rounding of the
+    /// controls' spread. The point is the one
+    /// [`evaluate_surface`] gives.
+    #[test]
+    fn derivatives_beside_a_pole_are_the_same_moved_a_million_away() {
+        // A few units in the last place of the controls' spread, some 4;
+        // summed plainly, the moved controls' own last place is 2^-32.
+        const ROUNDING: f64 = 64.0 * f64::EPSILON;
+        let (nu, nv) = (5, 4);
+        let shift = Point::new(1_048_576.0, 1_048_576.0, -1_048_576.0);
+        let grid = |by: Point| {
+            let mut points = Vec::with_capacity(nu * nv);
+            for i in 0..nu {
+                for j in 0..nv {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (x, y) = (i as f64, j as f64);
+                    let p = if j == nv - 1 {
+                        Point::new(2.0, 3.0, 1.5)
+                    } else {
+                        let k = f64::from(u32::try_from(nv - 1 - j).unwrap());
+                        Point::new(
+                            2.0 + (x - 2.0) * k * 0.25,
+                            3.0 + 0.5 * k,
+                            1.5 - (x * 0.75 + y) / 1024.0 * 37.0,
+                        )
+                    };
+                    points.push(Point::new(p.x + by.x, p.y + by.y, p.z + by.z));
+                }
+            }
+            ControlGrid::new(points, nu, nv).unwrap()
+        };
+        let (ku, kv) = (
+            KnotVector::clamped_uniform(3, nu).unwrap(),
+            KnotVector::clamped_uniform(3, nv).unwrap(),
+        );
+        let (near, far) = (grid(Point::new(-2.0, -3.0, -1.5)), grid(shift));
+        for v in [1.0 - 1e-4, 1.0 - 1e-6, 1.0 - 1e-8] {
+            let a = surface_derivatives(&ku, &kv, &near, 0.37, v, 1, T).unwrap();
+            let b = surface_derivatives(&ku, &kv, &far, 0.37, v, 1, T).unwrap();
+            for (x, y) in [(a[1][0], b[1][0]), (a[0][1], b[0][1])] {
+                let (x, y) = (x.to_vector(), y.to_vector());
+                assert!(
+                    (x - y).magnitude() <= ROUNDING,
+                    "at v = {v}: {x:?} near, {y:?} far"
+                );
+            }
+            assert_eq!(
+                b[0][0],
+                evaluate_surface(&ku, &kv, &far, 0.37, v, T).unwrap()
+            );
+        }
+    }
+
+    /// A patch a millionth across at the origin keeps the plain sums, as a
+    /// polynomial spline surface stores it (weighted controls of weight
+    /// one): its derivatives are, bit for bit, those of the same patch a
+    /// million times larger scaled back, scaling by a power of two being
+    /// exact in every product and sum the plain table takes. Its weights
+    /// are not its coordinates, so how small it is does not move it off
+    /// them.
+    #[test]
+    fn a_small_patch_at_the_origin_keeps_the_plain_sums() {
+        let (nu, nv) = (5, 4);
+        let grid = |scale: f64| {
+            let mut points = Vec::with_capacity(nu * nv);
+            for i in 0..nu {
+                for j in 0..nv {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (x, y) = (i as f64, j as f64);
+                    let p = Point::new(
+                        0.3 + x * 0.71,
+                        -0.2 + y * 0.93 + (x * 0.4).sin() * 0.1,
+                        (x * 0.7).sin() * (y * 0.5).cos(),
+                    );
+                    let p = Point::new(p.x * scale, p.y * scale, p.z * scale);
+                    points.push(Weighted::new(p, 1.0, T).unwrap());
+                }
+            }
+            ControlGrid::new(points, nu, nv).unwrap()
+        };
+        let (ku, kv) = (
+            KnotVector::clamped_uniform(3, nu).unwrap(),
+            KnotVector::clamped_uniform(3, nv).unwrap(),
+        );
+        let small = 1.0 / 1_048_576.0;
+        let (a, b) = (grid(small), grid(1.0));
+        for (u, v) in [(0.37, 0.61), (0.05, 0.93), (0.81, 0.12)] {
+            let x = surface_derivatives(&ku, &kv, &a, u, v, 2, T).unwrap();
+            let y = surface_derivatives(&ku, &kv, &b, u, v, 2, T).unwrap();
+            for (k, l) in [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2)] {
+                let (x, y) = (x[k][l].scaled, y[k][l].scaled.scale(small));
+                assert_eq!(x, y, "d{k}{l} at ({u}, {v})");
+            }
+        }
+    }
+
+    /// A rational patch of unequal weights is the same moved a million
+    /// away: a biquadratic whose last row is a pole, its points on a grid
+    /// of 1/1024 and its weights powers of two and their sums, so every
+    /// weighted control is exact near and far. Taken relative to the span's
+    /// first control as they are stored, the weights' differences would
+    /// carry that many multiples of the million-sized point into every sum;
+    /// taken relative to its point they carry none. Its first and second
+    /// derivatives are measured against the surface moved so that its pole
+    /// is the origin, to the rounding of the controls' spread, and the point
+    /// is the one [`evaluate_rational_surface`] gives.
+    #[test]
+    fn a_rational_patch_beside_a_pole_is_the_same_moved_a_million_away() {
+        // A few units in the last place of the derivatives' own size.
+        const ROUNDING: f64 = 64.0 * f64::EPSILON;
+        let (nu, nv) = (5, 4);
+        let weights = [1.0, 0.75, 1.5, 0.5, 1.25];
+        let shift = Vector::new(1_048_576.0, 1_048_576.0, -1_048_576.0);
+        let grid = |by: Vector| {
+            let mut points = Vec::with_capacity(nu * nv);
+            for (i, w) in weights.iter().enumerate() {
+                for j in 0..nv {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (x, y) = (i as f64, j as f64);
+                    let p = if j == nv - 1 {
+                        Point::ORIGIN
+                    } else {
+                        let k = f64::from(u32::try_from(nv - 1 - j).unwrap());
+                        Point::new(
+                            (x - 2.0) * k * 0.25,
+                            0.5 * k,
+                            -(x * 0.75 + y) / 1024.0 * 37.0,
+                        )
+                    };
+                    let w = if j == 1 { w * 2.0 } else { *w };
+                    points.push(Weighted::new(p + by, w, T).unwrap());
+                }
+            }
+            ControlGrid::new(points, nu, nv).unwrap()
+        };
+        let (ku, kv) = (
+            KnotVector::clamped_uniform(2, nu).unwrap(),
+            KnotVector::clamped_uniform(2, nv).unwrap(),
+        );
+        let (near, far) = (grid(Vector::ZERO), grid(shift));
+        for v in [0.5, 1.0 - 1e-4, 1.0 - 1e-6, 1.0 - 1e-8] {
+            let a = rational_surface_derivatives(&ku, &kv, &near, 0.37, v, 2, T).unwrap();
+            let b = rational_surface_derivatives(&ku, &kv, &far, 0.37, v, 2, T).unwrap();
+            for (k, l) in [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2)] {
+                let (x, y) = (a[k][l].to_vector(), b[k][l].to_vector());
+                assert!(
+                    (x - y).magnitude() <= ROUNDING * x.magnitude().max(1.0),
+                    "d{k}{l} at v = {v}: {x:?} near, {y:?} far"
+                );
+            }
+            assert_eq!(
+                b[0][0],
+                evaluate_rational_surface(&ku, &kv, &far, 0.37, v, T).unwrap()
+            );
+        }
+    }
+
+    /// A rational patch whose weights are no powers of two, nor its first
+    /// one, is the same moved a million away. Its controls as stored far out
+    /// are the surface measured, so the near one is made of them, each moved
+    /// back in one rounding of its own size.
+    #[test]
+    fn a_rational_patch_of_any_weights_is_the_same_moved_a_million_away() {
+        const ROUNDING: f64 = 256.0 * f64::EPSILON;
+        let (nu, nv) = (5, 4);
+        let weights = [0.73, 0.3, 1.7, 0.9, 1.1];
+        let shift = Vector::new(1.14e6, -0.72e6, 0.58e6);
+        let mut far = Vec::with_capacity(nu * nv);
+        for (i, w) in weights.iter().enumerate() {
+            for j in 0..nv {
+                #[allow(clippy::cast_precision_loss)]
+                let (x, y) = (i as f64, j as f64);
+                let p = Point::new(0.31 * x, 0.37 * y, 0.11 * (x - 2.0) * (y - 1.3));
+                let w = if j % 2 == 1 { w * 1.3 } else { *w };
+                far.push(Weighted::new(p + shift, w, T).unwrap());
+            }
+        }
+        let near: Vec<Weighted<Point>> = far
+            .iter()
+            .map(|c| Weighted {
+                scaled: Point::new(
+                    (-c.weight).mul_add(shift.x, c.scaled.x),
+                    (-c.weight).mul_add(shift.y, c.scaled.y),
+                    (-c.weight).mul_add(shift.z, c.scaled.z),
+                ),
+                weight: c.weight,
+            })
+            .collect();
+        let near = ControlGrid::new(near, nu, nv).unwrap();
+        let far = ControlGrid::new(far, nu, nv).unwrap();
+        let (ku, kv) = (
+            KnotVector::clamped_uniform(3, nu).unwrap(),
+            KnotVector::clamped_uniform(2, nv).unwrap(),
+        );
+        for (u, v) in [(0.37, 0.21), (0.5, 0.5), (0.93, 0.77), (0.0, 1.0)] {
+            let a = rational_surface_derivatives(&ku, &kv, &near, u, v, 2, T).unwrap();
+            let b = rational_surface_derivatives(&ku, &kv, &far, u, v, 2, T).unwrap();
+            let size = a[1][0].to_vector().magnitude() + a[0][1].to_vector().magnitude();
+            for (k, l) in [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2)] {
+                let (x, y) = (a[k][l].to_vector(), b[k][l].to_vector());
+                assert!(
+                    (x - y).magnitude() <= ROUNDING * x.magnitude().max(size),
+                    "d{k}{l} at ({u}, {v}): {x:?} near, {y:?} far"
+                );
+            }
+        }
     }
 
     #[test]

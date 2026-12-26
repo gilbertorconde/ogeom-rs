@@ -2504,7 +2504,7 @@ pub(super) fn assemble_widened(
                 Err(e @ ogeom_core::OgeomError::Cancelled) => return Err(e),
                 Err(_) => return Ok(None),
             };
-        if !(patch.gap <= fit && patch.off <= fit) {
+        if !(patch.gap <= fit && patch.off.is_some_and(|off| off <= fit)) {
             return Ok(None);
         }
         polygon_faces.push((*v, patch.faces));
