@@ -1885,10 +1885,10 @@ fn fused_as(
                     keep
                 });
             }
+            clear::hold_boundary_clear(&mut strands, face, face_snap, tol)?;
             // A hole nothing comes near is walked on its own, and the face's
             // walk is spared it: a face crossed by a small tool can hold
             // hundreds of holes the tool never reaches.
-            clear::hold_boundary_clear(&mut strands, face, face_snap, tol)?;
             let lone = lone_holes(model, face, &strands, face_snap)?;
             let every: Vec<usize>;
             let (walked, places, lone): (&[Strand<Tag>], &[usize], &[arrange::Lone<Tag>]) =
