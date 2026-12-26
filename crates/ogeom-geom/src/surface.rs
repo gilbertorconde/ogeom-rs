@@ -1102,9 +1102,31 @@ impl OffsetSurface {
             _ => None,
         };
         let basis: &SurfaceGeometry = spelled.as_deref().unwrap_or(&self.basis);
-        let [suuu, suuv, suvv, svvv] = third_partials(basis, u, v, tol)?;
-        let (su, sv) = basis.d1_at(u, v, tol)?;
-        let (suu, suv, svv) = basis.d2_at(u, v, tol)?;
+        // A spline's partials and their rounding come from one table.
+        let (partials, loses) = if let SurfaceGeometry::BSpline(b) = basis {
+            let (u, v) = basis.normalize_parameters(u, v, tol)?;
+            let (table, loses) = spline_partials(b, u, v, tol)?;
+            let at = |k: usize, l: usize| table[k][l] - Point::ORIGIN;
+            let partials = [
+                at(1, 0),
+                at(0, 1),
+                at(2, 0),
+                at(1, 1),
+                at(0, 2),
+                at(3, 0),
+                at(2, 1),
+                at(1, 2),
+                at(0, 3),
+            ];
+            (partials, loses)
+        } else {
+            let [suuu, suuv, suvv, svvv] = third_partials(basis, u, v, tol)?;
+            let (su, sv) = basis.d1_at(u, v, tol)?;
+            let (suu, suv, svv) = basis.d2_at(u, v, tol)?;
+            let partials = [su, sv, suu, suv, svv, suuu, suuv, suvv, svvv];
+            (partials, partial_rounding(basis, u, v, tol)?)
+        };
+        let [su, sv, suu, suv, svv, suuu, suuv, suvv, svvv] = partials;
         let c = su.cross(sv);
         let m = c.magnitude();
         let scale = su.magnitude().max(sv.magnitude());
@@ -1137,7 +1159,6 @@ impl OffsetSurface {
         // size and what its kind and placement lose past that.
         use crate::rounding::{BUDGET, First, PARTIAL, Second, product, unit_second};
         let size = Vector::magnitude;
-        let loses = partial_rounding(basis, u, v, tol)?;
         let own = |k: usize, l: usize, x: Vector| PARTIAL.mul_add(size(x), loses[k][l]);
         let (a, b) = (size(su), size(sv));
         let (ea, eb) = (own(1, 0, su), own(0, 1, sv));
@@ -1443,7 +1464,7 @@ fn partial_rounding(
     v: f64,
     tol: Tolerances,
 ) -> OgeomResult<[[f64; 4]; 4]> {
-    use crate::rounding::{PARTIAL, Quotient, basis_bounds, spline_rounding};
+    use crate::rounding::PARTIAL;
     let mut out = [[0.0; 4]; 4];
     let along_u = |out: &mut [[f64; 4]; 4], e: f64| {
         for row in out.iter_mut().skip(1) {
@@ -1467,42 +1488,7 @@ fn partial_rounding(
         }
         SurfaceGeometry::BSpline(b) => {
             let (u, v) = surface.normalize_parameters(u, v, tol)?;
-            let (p, q) = (b.u_knots.degree(), b.v_knots.degree());
-            let (su, sv) = (b.u_knots.span(u, tol)?, b.v_knots.span(v, tol)?);
-            let along = basis_bounds(&b.u_knots, u, tol)?;
-            let across = basis_bounds(&b.v_knots, v, tol)?;
-            let window = (su - p..=su).flat_map(|i| {
-                (sv - q..=sv).filter_map(move |j| {
-                    b.grid
-                        .get(i, j)
-                        .map(|w| ((w.scaled - Point::ORIGIN).magnitude(), w.weight))
-                })
-            });
-            let quotient = if b.rational {
-                let h = ogeom_math::bspline::surface_derivatives(
-                    &b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol,
-                )?;
-                let q = ogeom_math::bspline::rational_surface_derivatives(
-                    &b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol,
-                )?;
-                let table = |f: &dyn Fn(usize, usize) -> f64| {
-                    let mut t = [[0.0; 4]; 4];
-                    for (k, row) in t.iter_mut().enumerate() {
-                        for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
-                            *slot = f(k, l);
-                        }
-                    }
-                    t
-                };
-                Some(Quotient {
-                    scaled: table(&|k, l| (h[k][l].scaled - Point::ORIGIN).magnitude()),
-                    weight: table(&|k, l| h[k][l].weight),
-                    point: table(&|k, l| (q[k][l] - Point::ORIGIN).magnitude()),
-                })
-            } else {
-                None
-            };
-            out = spline_rounding(along, across, window, quotient.as_ref());
+            out = spline_partials(b, u, v, tol)?.1;
         }
         SurfaceGeometry::Revolution(r) => {
             let (_, v) = surface.normalize_parameters(u, v, tol)?;
@@ -1533,6 +1519,67 @@ fn partial_rounding(
         }
     }
     Ok(out)
+}
+
+/// A bound or size per partial, `[k][l]` taken `k` times in `u` and `l` in `v`.
+type Table = [[f64; 4]; 4];
+
+/// A spline's partials up to the third at normalized `(u, v)`, as points
+/// (`[0][0]` the point itself), and the bounds on their rounding past a
+/// [`PARTIAL`](crate::rounding::PARTIAL) of each one's own size, as
+/// [`partial_rounding`] gives them, from one homogeneous table.
+fn spline_partials(
+    b: &BSplineSurface,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<([[Point; 4]; 4], Table)> {
+    use crate::rounding::{Quotient, basis_bounds, spline_rounding};
+    let (p, q) = (b.u_knots.degree(), b.v_knots.degree());
+    let (su, sv) = (b.u_knots.span(u, tol)?, b.v_knots.span(v, tol)?);
+    let along = basis_bounds(&b.u_knots, u, tol)?;
+    let across = basis_bounds(&b.v_knots, v, tol)?;
+    let window = (su - p..=su).flat_map(|i| {
+        (sv - q..=sv).filter_map(move |j| {
+            b.grid
+                .get(i, j)
+                .map(|w| ((w.scaled - Point::ORIGIN).magnitude(), w.weight))
+        })
+    });
+    let h = bspline::surface_derivatives(&b.u_knots, &b.v_knots, &b.grid, u, v, 3, tol)?;
+    let fill = |f: &dyn Fn(usize, usize) -> Point| {
+        let mut t = [[Point::ORIGIN; 4]; 4];
+        for (k, row) in t.iter_mut().enumerate() {
+            for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
+                *slot = f(k, l);
+            }
+        }
+        t
+    };
+    let table = |f: &dyn Fn(usize, usize) -> f64| {
+        let mut t = [[0.0; 4]; 4];
+        for (k, row) in t.iter_mut().enumerate() {
+            for (l, slot) in row.iter_mut().enumerate().take(4 - k) {
+                *slot = f(k, l);
+            }
+        }
+        t
+    };
+    if !b.rational {
+        let partials = fill(&|k, l| h[k][l].scaled);
+        return Ok((partials, spline_rounding(along, across, window, None)));
+    }
+    let s = bspline::project_surface_derivatives(&h, 3, tol)?;
+    let quotient = Quotient {
+        scaled: table(&|k, l| (h[k][l].scaled - Point::ORIGIN).magnitude()),
+        weight: table(&|k, l| h[k][l].weight),
+        point: table(&|k, l| (s[k][l] - Point::ORIGIN).magnitude()),
+    };
+    let partials = fill(&|k, l| s[k][l]);
+    Ok((
+        partials,
+        spline_rounding(along, across, window, Some(&quotient)),
+    ))
 }
 
 fn finite_parameters(u: f64, v: f64) -> OgeomResult<()> {

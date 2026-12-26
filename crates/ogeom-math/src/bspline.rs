@@ -1186,12 +1186,30 @@ pub fn rational_derivatives<P: Blend>(
     tol: Tolerances,
 ) -> OgeomResult<Vec<P>> {
     let homogeneous: SmallVec<[Weighted<P>; 4]> = derivative_sums(knots, control, u, n, tol)?;
-    if homogeneous[0].weight.abs() <= tol.confusion() {
+    project_derivatives(&homogeneous, tol)
+}
+
+/// A rational curve's derivatives from its homogeneous ones, as
+/// [`derivatives`] gives them over the weighted control points: the
+/// quotient rule of [`rational_derivatives`], for a caller that reads the
+/// homogeneous ones too.
+///
+/// # Errors
+///
+/// Where the weight at the point vanishes, or `homogeneous` is empty.
+pub fn project_derivatives<P: Blend>(
+    homogeneous: &[Weighted<P>],
+    tol: Tolerances,
+) -> OgeomResult<Vec<P>> {
+    let Some(first) = homogeneous.first() else {
+        ogeom_bail!(Numeric, "no homogeneous derivatives to project");
+    };
+    if first.weight.abs() <= tol.confusion() {
         ogeom_bail!(Numeric, "rational evaluation produced a vanishing weight");
     }
 
     // C^(k) = ( A^(k) - sum_{i=1..k} C(k,i) w^(i) C^(k-i) ) / w
-    let mut out: Vec<P> = Vec::with_capacity(n + 1);
+    let mut out: Vec<P> = Vec::with_capacity(homogeneous.len());
     for (order, term) in homogeneous.iter().enumerate() {
         let mut value = term.scaled;
         for i in 1..=order {
@@ -1199,7 +1217,7 @@ pub fn rational_derivatives<P: Blend>(
             let binomial = binomial_coefficient(order, i) as f64;
             value = value.sub(out[order - i].scale(binomial * homogeneous[i].weight));
         }
-        out.push(value.scale(1.0 / homogeneous[0].weight));
+        out.push(value.scale(1.0 / first.weight));
     }
     Ok(out)
 }
@@ -2093,6 +2111,22 @@ pub fn rational_surface_derivatives<P: Blend>(
     tol: Tolerances,
 ) -> OgeomResult<DerivativeGrid<P>> {
     let h = surface_derivatives(ku, kv, grid, u, v, order, tol)?;
+    project_surface_derivatives(&h, order, tol)
+}
+
+/// A rational surface's partial derivatives up to total order `order` from
+/// its homogeneous ones, `h` as [`surface_derivatives`] gives them: the
+/// quotient rule of [`rational_surface_derivatives`], for a caller that
+/// reads the homogeneous table too.
+///
+/// # Errors
+///
+/// Where the weight at the point vanishes.
+pub fn project_surface_derivatives<P: Blend>(
+    h: &DerivativeGrid<Weighted<P>>,
+    order: usize,
+    tol: Tolerances,
+) -> OgeomResult<DerivativeGrid<P>> {
     let w0 = h[0][0].weight;
     if w0.abs() <= tol.confusion() {
         ogeom_bail!(

@@ -2638,7 +2638,7 @@ pub(crate) fn derivative_rounding(curve: &Curve, u: f64, tol: Tolerances) -> Oge
                 .map(|w| ((w.scaled - Point::ORIGIN).magnitude(), w.weight));
             let quotient = if b.rational {
                 let h = ogeom_math::bspline::derivatives(&b.knots, &b.control, t, 3, tol)?;
-                let q = ogeom_math::bspline::rational_derivatives(&b.knots, &b.control, t, 3, tol)?;
+                let q = ogeom_math::bspline::project_derivatives(&h, tol)?;
                 let column = |f: &dyn Fn(usize) -> f64| {
                     let mut c = [[0.0; 4]; 4];
                     for (k, row) in c.iter_mut().enumerate() {
