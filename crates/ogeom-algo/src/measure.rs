@@ -12,7 +12,15 @@
 //!   property: the curve never leaves the hull of its control polygon;
 //! - an analytic curve or surface's is computed from its own definition;
 //! - a *trimmed* piece falls back to the bound of the whole, which is loose but
-//!   never wrong.
+//!   never wrong;
+//! - a curve on a surface is its surface's bound over the stretch of the chart
+//!   its chart curve covers.
+//!
+//! Each holds the points the kernel *evaluates*, not only the exact ones:
+//! where evaluation rounds, the bound is widened by a margin proved from the
+//! operations the evaluation takes, counted in each function's docs. Where a
+//! rule is monotone in the parameters the evaluation rounds the same way (a
+//! line, a plane's corners, a sweep along a direction), it needs none.
 //!
 //! Sampling a curve at a few parameters and taking the extremes is the obvious
 //! alternative and is not sound: the curve bulges between the samples, and the
@@ -63,9 +71,8 @@ pub fn curve_bounds(curve: &Curve, tol: Tolerances) -> OgeomResult<Aabb> {
         // An offset never strays farther than its distance from the basis.
         Curve::Offset(o) => offset_reach(&curve_bounds(o.basis(), tol)?, o.distance()),
 
-        // A surface curve never leaves its surface, whose bound is already
-        // guaranteed.
-        Curve::OnSurface(c) => surface_bounds(c.surface(), tol)?,
+        // A surface curve is its surface read along its chart curve.
+        Curve::OnSurface(c) => on_surface_reach(c, curve.domain(), tol)?,
 
         // A hyperbola and a parabola are unbounded, so only the trimmed extent
         // has a bound at all: the stretch over the whole domain.
@@ -94,11 +101,13 @@ pub fn curve_bounds(curve: &Curve, tol: Tolerances) -> OgeomResult<Aabb> {
 /// - a B-spline by the control hull of its piece over the range;
 /// - an offset by its basis's bound over the range grown by the distance;
 /// - a trim by its basis over the range carried through the trim, which a
-///   reversed trim mirrors across its domain, layer by layer.
+///   reversed trim mirrors across its domain, layer by layer;
+/// - a curve on a surface by its surface over the window of its chart its
+///   chart curve takes over the range.
 ///
-/// A curve on a surface keeps its surface's bound, and a periodic spline
-/// its whole hull. The parameters the curve has are those of its domain,
-/// where it does not repeat, so the range is cut to that.
+/// A periodic spline keeps its whole hull. The parameters the curve has
+/// are those of its domain, where it does not repeat, so the range is cut
+/// to that.
 ///
 /// # Errors
 ///
@@ -158,7 +167,7 @@ pub fn curve_bounds_over(curve: &Curve, range: (f64, f64), tol: Tolerances) -> O
             Curve::Offset(o) => {
                 offset_reach(&curve_bounds_over(o.basis(), range, tol)?, o.distance())
             }
-            Curve::OnSurface(c) => surface_bounds(c.surface(), tol)?,
+            Curve::OnSurface(c) => on_surface_reach(c, range, tol)?,
         });
     }
 }
@@ -451,9 +460,7 @@ fn whole_hull(spline: &ogeom_geom::BSplineCurve) -> Aabb {
 /// ulps of the largest coordinate of its control points for each of `2p + 1`
 /// blends.
 fn blend_rounding(spline: &ogeom_geom::BSplineCurve, hull: &Aabb) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let blends = 2.0 * spline.degree() as f64 + 1.0;
-    8.0 * f64::EPSILON * blends * magnitude(hull)
+    blends_rounding(spline.degree(), magnitude(hull))
 }
 
 /// A B-spline over `(lo, hi)`: the control hull of its piece there.
@@ -500,127 +507,602 @@ fn spline_reach(spline: &ogeom_geom::BSplineCurve, (lo, hi): (f64, f64), tol: To
         .intersection(&whole)
 }
 
-/// A guaranteed bound for a surface.
+/// A guaranteed bound for every point a surface evaluates to over its own
+/// domain: [`surface_bounds_over`] its domain.
 ///
 /// # Errors
 ///
-/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if the surface cannot be
-/// evaluated over its own domain.
+/// As [`surface_bounds_over`]: a plane whose domain runs to the ends of the
+/// world has no finite bound.
 pub fn surface_bounds(surface: &SurfaceGeometry, tol: Tolerances) -> OgeomResult<Aabb> {
-    Ok(match surface {
-        // An offset never strays farther than its distance from the basis.
-        SurfaceGeometry::Offset(o) => surface_bounds(o.basis(), tol)?.expanded(o.distance().abs()),
+    surface_bounds_over(surface, surface.domain(), tol)
+}
 
-        // A plane is unbounded; its declared domain is what there is to bound,
-        // and the four corners span it exactly.
+/// A guaranteed bound for every point a surface evaluates to over the
+/// window `(u, v)` of its chart, each a `(least, greatest)` range.
+///
+/// Evaluation brings a parameter into the domain first: along a direction
+/// that repeats it wraps it, and along any other it clamps one within the
+/// parametric confusion of the domain and otherwise wraps it into the
+/// domain or refuses it. So along a direction that does not repeat the
+/// window is cut to the domain where it stays that near it and is the
+/// whole domain otherwise. A plane is evaluated
+/// anywhere and takes the window as it stands. Each kind is then bounded
+/// in closed form:
+///
+/// - a plane by its window's four corners;
+/// - a drum or a cone, along each world axis, by its two rings at the
+///   window's heights;
+/// - a sphere or a torus by its centre and its reach along each world
+///   axis;
+/// - a patch by the control hull of its piece over the window;
+/// - a revolution by its generatrix's bound over the window's `v` turned
+///   about the axis;
+/// - an extrusion by its curve's bound over the window's `u` swept to both
+///   ends of its `v`;
+/// - an offset by its basis's bound grown by the distance;
+/// - a trim by its basis over the window cut to the trim.
+///
+/// Each is widened by what evaluating a point rounds, stated beside it, so
+/// a point the surface evaluates to lies inside however it rounds.
+///
+/// # Errors
+///
+/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if the window is
+/// not finite, or for a plane, runs to [`LINE_EXTENT`] along `u`, as an
+/// untrimmed plane's does: it has no finite bound until trimmed. Whatever
+/// the surface's curves report when asked for a point.
+pub fn surface_bounds_over(
+    surface: &SurfaceGeometry,
+    (u, v): Window,
+    tol: Tolerances,
+) -> OgeomResult<Aabb> {
+    let window = (ordered(u.0, u.1), ordered(v.0, v.1));
+    if ![window.0.0, window.0.1, window.1.0, window.1.1]
+        .iter()
+        .all(|x| x.is_finite())
+    {
+        ogeom_bail!(Domain, "surface window {window:?} is not finite");
+    }
+    let (u, v) = match surface {
+        SurfaceGeometry::Plane(_) => window,
+        _ => evaluated_window(surface, window, tol),
+    };
+    Ok(match surface {
+        // Each coordinate is `o + x u + y v` rounded step by step, which
+        // rounding keeps monotone in `u` and in `v`, so the evaluated
+        // corners bound every point evaluated inside the window, exactly.
         SurfaceGeometry::Plane(p) => {
-            let ((ua, ub), (va, vb)) = p.domain();
-            if ua <= -LINE_EXTENT || ub >= LINE_EXTENT {
+            if u.0 <= -LINE_EXTENT || u.1 >= LINE_EXTENT {
                 ogeom_bail!(
                     Domain,
                     "an unbounded plane has no finite bound; trim it before asking"
                 );
             }
             let mut out = Aabb::EMPTY;
-            for (u, v) in [(ua, va), (ua, vb), (ub, va), (ub, vb)] {
-                out = out.with_point(p.point_at(u, v, tol)?);
+            for (a, b) in [(u.0, v.0), (u.0, v.1), (u.1, v.0), (u.1, v.1)] {
+                out = out.with_point(p.point_at(a, b, tol)?);
             }
             out
         }
-
         SurfaceGeometry::Cylinder(c) => {
-            let cyl = c.cylinder();
-            let ((_, _), (va, vb)) = c.domain();
-            let frame = cyl.frame();
-            let base = frame.origin() + frame.z() * va;
-            let top = frame.origin() + frame.z() * vb;
-            let radial = frame_bounds(base, frame, (cyl.radius(), cyl.radius(), 0.0));
-            radial.union(&frame_bounds(top, frame, (cyl.radius(), cyl.radius(), 0.0)))
+            let cylinder = c.cylinder();
+            ring_reach(cylinder.frame(), v, (cylinder.radius(), cylinder.radius()))
         }
-
         SurfaceGeometry::Cone(c) => {
             let cone = c.cone();
-            let ((_, _), (va, vb)) = c.domain();
-            let frame = cone.frame();
-            let mut out = Aabb::EMPTY;
-            for height in [va, vb] {
-                let radius = cone.radius_at(height).abs();
-                let centre = frame.origin() + frame.z() * height;
-                out = out.union(&frame_bounds(centre, frame, (radius, radius, 0.0)));
-            }
-            out
+            ring_reach(cone.frame(), v, (cone.radius_at(v.0), cone.radius_at(v.1)))
         }
-
-        // A sphere's bound is its centre plus its radius on every axis, whatever
-        // patch of it is in use.
-        SurfaceGeometry::Sphere(s) => {
-            let sphere = s.sphere();
-            let r = Vector::splat(sphere.radius());
-            Aabb::of_corners(sphere.centre() - r, sphere.centre() + r)
+        SurfaceGeometry::Sphere(s) => sphere_reach(&s.sphere()),
+        SurfaceGeometry::Torus(t) => torus_reach(&t.torus()),
+        SurfaceGeometry::BSpline(s) => patch_reach(s, (u, v), tol),
+        SurfaceGeometry::Revolution(r) => revolution_reach(r, v, tol)?,
+        // Each coordinate is the curve's plus the direction's part times
+        // `v`, both rounded, which rounding keeps monotone in each: the
+        // curve's bound moved to either end of the window, rounded as the
+        // surface rounds it, holds every point exactly.
+        SurfaceGeometry::Extrusion(e) => {
+            let base = curve_bounds_over(e.curve(), u, tol)?;
+            let at =
+                |s: f64| base.transformed(&ogeom_math::Transform::translation(e.direction() * s));
+            at(v.0).union(&at(v.1))
         }
+        SurfaceGeometry::Offset(o) => {
+            offset_reach(&surface_bounds_over(o.basis(), (u, v), tol)?, o.distance())
+        }
+        SurfaceGeometry::Trimmed(t) => surface_bounds_over(t.basis(), (u, v), tol)?,
+    })
+}
 
-        SurfaceGeometry::Torus(t) => {
-            let torus = t.torus();
-            let reach = torus.major_radius() + torus.minor_radius();
-            frame_bounds(
-                torus.centre(),
-                torus.frame(),
-                (reach, reach, torus.minor_radius()),
+/// The window a surface's evaluation reads `(u, v)` over, along each
+/// direction that does not repeat: cut to the domain where it stays
+/// within the parametric confusion of it, where evaluation clamps, and
+/// the whole domain otherwise, where it wraps or refuses. A direction that
+/// repeats keeps the window; every bound above is the same over any turn
+/// of it, or reads the curve that repeats with it.
+fn evaluated_window(surface: &SurfaceGeometry, (u, v): Window, tol: Tolerances) -> Window {
+    let (du, dv) = surface.domain();
+    let slack = tol.parametric();
+    let held = |(lo, hi): (f64, f64), (a, b): (f64, f64), repeats: bool| {
+        if repeats {
+            (lo, hi)
+        } else if lo >= a - slack && hi <= b + slack {
+            (lo.clamp(a, b), hi.clamp(a, b))
+        } else {
+            (a, b)
+        }
+    };
+    (
+        held(u, du, surface.is_periodic_u()),
+        held(v, dv, surface.is_periodic_v()),
+    )
+}
+
+/// A drum or a cone about `frame`'s `z` between the heights `(h0, h1)`,
+/// of signed radii `(r0, r1)` there.
+///
+/// Along a world axis a point's coordinate is `o + r(h) (x cos u + y sin
+/// u) + z h`, `x`, `y`, `z` the frame axes' parts along it. The bracket
+/// reaches `hypot(x, y)` at some angle and never more, and the radius is
+/// linear in `h`, so the coordinate's greatest, `o + z h + |r(h)| hypot(x,
+/// y)`, is convex in `h` and its least concave: both are at the window's
+/// ends.
+///
+/// Evaluation sums four terms, each the product of at most three rounded
+/// factors (a sine or a cosine within an ulp, the radius at the height one
+/// rounding off the line it lies on), so it is off by under eight
+/// roundings of the sum of the terms' magnitudes, the scale here; the
+/// margin is twice that, [`ROUNDING`].
+///
+/// Two kinds of axis need no margin. Along one the frame's `x` and `y`
+/// have no part in, the coordinate is `o + z h` rounded the same way at
+/// every angle, monotone in `h`: the same sum at the two heights bounds it
+/// exactly. Along one only `x` or only `y` has a part `p` in, the
+/// coordinate is `o` plus `p (r(h) cos u)` or its sine, the other terms
+/// exact zeros: each rounded factor is no larger than exactly, the radius
+/// at a height no larger than at an end (a fused step, monotone in `h`),
+/// so `o` plus or minus `|p|` times the greater radius, rounded the same
+/// way, bounds it exactly.
+fn ring_reach(frame: Frame, (h0, h1): (f64, f64), (r0, r1): (f64, f64)) -> Aabb {
+    let (o, x, y, z) = (
+        frame.origin().to_array(),
+        frame.x().vector().to_array(),
+        frame.y().vector().to_array(),
+        frame.z().vector().to_array(),
+    );
+    let (r0, r1) = (r0.abs(), r1.abs());
+    let (rise, radius) = (h0.abs().max(h1.abs()), r0.max(r1));
+    per_axis(|k| {
+        if x[k] == 0.0 && y[k] == 0.0 {
+            let (least, most) = ordered(o[k] + z[k] * h0, o[k] + z[k] * h1);
+            return (least, most, 0.0);
+        }
+        if z[k] == 0.0 && (x[k] == 0.0 || y[k] == 0.0) {
+            let reach = (x[k] + y[k]).abs() * radius;
+            return (o[k] - reach, o[k] + reach, 0.0);
+        }
+        let swing = x[k].hypot(y[k]);
+        let (c0, c1) = (z[k].mul_add(h0, o[k]), z[k].mul_add(h1, o[k]));
+        let least = r0.mul_add(-swing, c0).min(r1.mul_add(-swing, c1));
+        let most = r0.mul_add(swing, c0).max(r1.mul_add(swing, c1));
+        let scale = radius.mul_add(
+            x[k].abs() + y[k].abs(),
+            z[k].abs().mul_add(rise, o[k].abs()),
+        );
+        (least, most, scale)
+    })
+}
+
+/// A sphere: along a world axis a point's coordinate is the centre's plus
+/// `r` times the frame axes' parts along it dotted with a unit vector,
+/// which the length of those parts bounds (Cauchy-Schwarz), whatever the
+/// frame.
+///
+/// Evaluation sums four terms, each the product of at most four rounded
+/// factors, two of them sines or cosines within an ulp: under eight
+/// roundings of the terms' magnitudes, and the margin twice that. Along an
+/// axis only one frame axis has a part `p` in, the coordinate is the
+/// centre's plus one product of factors each rounded no larger than
+/// exactly, the other terms exact zeros: the centre's plus or minus
+/// `|p| r`, rounded the same way, bounds it with no margin.
+fn sphere_reach(sphere: &ogeom_math::Sphere) -> Aabb {
+    let frame = sphere.frame();
+    let (c, x, y, z) = (
+        sphere.centre().to_array(),
+        frame.x().vector().to_array(),
+        frame.y().vector().to_array(),
+        frame.z().vector().to_array(),
+    );
+    let r = sphere.radius();
+    per_axis(|k| {
+        if [x[k], y[k], z[k]].iter().filter(|p| **p != 0.0).count() <= 1 {
+            let reach = (x[k] + y[k] + z[k]).abs() * r;
+            return (c[k] - reach, c[k] + reach, 0.0);
+        }
+        let reach = r * x[k].hypot(y[k]).hypot(z[k]);
+        let scale = r.mul_add(x[k].abs() + y[k].abs() + z[k].abs(), c[k].abs());
+        (c[k] - reach, c[k] + reach, scale)
+    })
+}
+
+/// A torus of major radius `R` and minor `r`: along a world axis a point's
+/// coordinate is the centre's plus `(R + r cos v) w + r z sin v`, `w` the
+/// frame's `x cos u + y sin u` part, no larger than `s = hypot(x, y)`. With
+/// `R` no less than nought, `|R + r cos v| s + r z sin v` is at most
+/// `R s + r hypot(s, z)` (Cauchy-Schwarz in `v`), on either branch of the
+/// absolute value.
+///
+/// Evaluation sums three terms, each the product of at most three rounded
+/// factors, the ring's radius one fused rounding off and the bracket two:
+/// under eight roundings of the terms' magnitudes, and the margin twice
+/// that. Along an axis only `z`, or only `x` or only `y`, has a part `p`
+/// in, the coordinate is the centre's plus one product of factors each
+/// rounded no larger than exactly (the ring's radius no larger than `R +
+/// r` rounded), the other terms exact zeros: the centre's plus or minus
+/// `|p| r`, or `|p| (R + r)`, rounded the same way, bounds it with no
+/// margin.
+fn torus_reach(torus: &ogeom_math::Torus) -> Aabb {
+    let frame = torus.frame();
+    let (c, x, y, z) = (
+        torus.centre().to_array(),
+        frame.x().vector().to_array(),
+        frame.y().vector().to_array(),
+        frame.z().vector().to_array(),
+    );
+    let (major, minor) = (torus.major_radius().abs(), torus.minor_radius().abs());
+    per_axis(|k| {
+        if x[k] == 0.0 && y[k] == 0.0 {
+            let reach = z[k].abs() * minor;
+            return (c[k] - reach, c[k] + reach, 0.0);
+        }
+        if z[k] == 0.0 && (x[k] == 0.0 || y[k] == 0.0) {
+            let reach = (x[k] + y[k]).abs() * (major + minor);
+            return (c[k] - reach, c[k] + reach, 0.0);
+        }
+        let side = x[k].hypot(y[k]);
+        let reach = major.mul_add(side, minor * side.hypot(z[k]));
+        let scale = (major + minor).mul_add(
+            x[k].abs() + y[k].abs(),
+            minor.mul_add(z[k].abs(), c[k].abs()),
+        );
+        (c[k] - reach, c[k] + reach, scale)
+    })
+}
+
+/// What the products and sums of a blend over `levels` levels of a
+/// spline's knots round, twice over: eight ulps of `reach`, the largest
+/// coordinate of the points blended, for each of `2 levels + 1` blends.
+fn blends_rounding(levels: usize, reach: f64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let blends = 2.0 * levels as f64 + 1.0;
+    8.0 * f64::EPSILON * blends * reach
+}
+
+/// A patch over the window `(u, v)`: the control hull of its piece there.
+///
+/// A point of a patch is a sum of its control points weighted by the
+/// products of a `u` part and a `v` part, each no less than nought however
+/// it rounds, over the sum of the same weighted products: a point of the
+/// hull but for the rounding of the products and the sums, as on a curve
+/// ([`whole_hull`]), over the `p + q` levels of the two directions. So the
+/// whole hull, widened by [`blends_rounding`] over `p + q` levels, holds
+/// every point.
+///
+/// A window inside the domain cuts the patch down to it, along `u` and
+/// then along `v` ([`spline_hull_over`]), knot insertion keeping its
+/// points and parameters. The cut blends other knots' parts than the
+/// evaluation does, so, as for a curve's piece ([`spline_reach`]), over the
+/// `p + q` levels of an evaluation and the at most `2 (p + q)` of the cuts
+/// a part's rounding moves a point by under twice the ratio of the
+/// greatest weight to the least times twice the largest coordinate: the
+/// piece's hull is widened by twice the whole hull's margin times that
+/// ratio, and kept within the whole hull.
+fn patch_reach(spline: &ogeom_geom::BSplineSurface, (u, v): Window, tol: Tolerances) -> Aabb {
+    let grid = spline.grid();
+    let net = control_hull(grid.points());
+    let levels = spline.u_knots().degree() + spline.v_knots().degree();
+    let margin = blends_rounding(levels, magnitude(&net));
+    let whole = net.expanded(margin);
+    let ((ua, ub), (va, vb)) = spline.domain();
+    if u.0 <= ua && u.1 >= ub && v.0 <= va && v.1 >= vb {
+        return whole;
+    }
+    let (least, most) = grid
+        .points()
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(least, most), w| {
+            (least.min(w.weight), most.max(w.weight))
+        });
+    spline_hull_over(spline, u, v, tol)
+        .expanded(2.0 * margin * (most / least))
+        .intersection(&whole)
+}
+
+/// A surface of revolution over its generatrix's parameters `v`, turned
+/// through every angle.
+///
+/// Every point lies on a circle about the axis through a point of the
+/// generatrix's bound, no farther from the axis than that bound's farthest
+/// corner (distance to a line is convex), and at a height along it between
+/// the corners' (projection is linear).
+///
+/// A point is the generatrix's turned by a rotation whose entries are each
+/// within four ulps of the exact ones (a sine or a cosine within an ulp and
+/// at most three roundings of terms below one), applied as the matrix times
+/// the point plus a translation that is the axis point less the matrix
+/// times it. That is off the exact turn by under eighteen ulps of `m + a`,
+/// `m` the largest coordinate of the point and `a` of the axis point, and
+/// the distance and the projection here round by under ten more: the
+/// margin, [`ROUNDING`] of twice `m + a`, holds both.
+fn revolution_reach(
+    r: &ogeom_geom::RevolutionSurface,
+    v: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Aabb> {
+    let curve = curve_bounds_over(r.curve(), v, tol)?;
+    // A generatrix bounded past what `f64` holds (a branch over a domain as
+    // long as a format's stand-in for an unbounded one) leaves the surface
+    // unbounded on every side: the distances and projections below would
+    // read its corners as `NaN`.
+    if !curve
+        .corners()
+        .iter()
+        .all(|c| c.to_array().iter().all(|x| x.is_finite()))
+    {
+        let everywhere = Vector::splat(f64::INFINITY);
+        return Ok(Aabb::of_corners(
+            Point::ORIGIN - everywhere,
+            Point::ORIGIN + everywhere,
+        ));
+    }
+    let axis = r.axis();
+    let mut reach: f64 = 0.0;
+    let mut along = Aabb::EMPTY;
+    for corner in curve.corners() {
+        reach = reach.max(axis.distance_to(corner));
+        along = along.with_point(axis.project(corner));
+    }
+    let radial = Vector::splat(reach);
+    let turned = along.union(&Aabb::of_corners(
+        along.low().unwrap_or(axis.location) - radial,
+        along.high().unwrap_or(axis.location) + radial,
+    ));
+    let pivot = magnitude(&Aabb::of_point(axis.location));
+    Ok(turned.expanded(ROUNDING * 2.0 * (magnitude(&curve) + pivot)))
+}
+
+/// A curve on a surface over `range` of its chart curve: its surface's
+/// bound over the window of the chart its chart curve's points take there
+/// ([`chart_reach`]), which holds every parameter the surface is asked at
+/// however the chart curve rounds. Where that window reaches past what
+/// `f64` holds, the surface's whole bound.
+///
+/// # Errors
+///
+/// As [`chart_reach`] and [`surface_bounds_over`].
+fn on_surface_reach(
+    c: &ogeom_geom::CurveOnSurface,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Aabb> {
+    let (lo, hi) = chart_reach(c.pcurve(), range, tol)?;
+    if [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite()) {
+        surface_bounds_over(c.surface(), ((lo.x, hi.x), (lo.y, hi.y)), tol)
+    } else {
+        surface_bounds(c.surface(), tol)
+    }
+}
+
+/// A chart curve's bound over `range`, before rounding: its least and
+/// greatest along each chart axis, and the margin evaluating a point
+/// along each axis takes, twice over, from [`ROUNDING`] of the scale of
+/// the terms a coordinate is summed from.
+struct ChartReach {
+    lo: [f64; 2],
+    hi: [f64; 2],
+    margin: [f64; 2],
+}
+
+impl ChartReach {
+    /// Along each axis `extent` gives the least, the greatest and the
+    /// scale of the terms.
+    fn per_axis(mut extent: impl FnMut(usize) -> (f64, f64, f64)) -> Self {
+        let (mut lo, mut hi, mut margin) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+        for k in 0..2 {
+            let (least, most, scale) = extent(k);
+            (lo[k], hi[k], margin[k]) = (least, most, ROUNDING * scale);
+        }
+        Self { lo, hi, margin }
+    }
+
+    /// The box widened by its margin; a side that cannot be computed is
+    /// left unbounded, never `NaN`.
+    fn rounded(&self) -> (Point2, Point2) {
+        let side = |x: f64, far: f64| if x.is_nan() { far } else { x };
+        (
+            Point2::new(
+                side(self.lo[0] - self.margin[0], f64::NEG_INFINITY),
+                side(self.lo[1] - self.margin[1], f64::NEG_INFINITY),
+            ),
+            Point2::new(
+                side(self.hi[0] + self.margin[0], f64::INFINITY),
+                side(self.hi[1] + self.margin[1], f64::INFINITY),
+            ),
+        )
+    }
+}
+
+/// A guaranteed bound, as its low and high corners, for every point a
+/// chart curve evaluates to over `range` of its parameter, and for the
+/// exact curve there.
+///
+/// # Errors
+///
+/// As [`chart_parts`].
+fn chart_reach(
+    curve: &PlanarCurve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<(Point2, Point2)> {
+    Ok(chart_parts(curve, range, tol)?.rounded())
+}
+
+/// [`chart_reach`] before its margin, kind by kind. A chart curve's
+/// evaluation clamps a parameter to its domain, or wraps one round a
+/// circle or an ellipse, so the range is cut to the domain first:
+///
+/// - a segment by its two ends, each coordinate `o + d t` rounded, which
+///   rounding keeps monotone;
+/// - a circle or an ellipse, along each axis, by its centre and
+///   `hypot(a, b)`, `a` and `b` the radii times the frame axes' parts;
+/// - a hyperbola's branch over the parameters `t` it takes by its centre
+///   and `(|a| + |b|) cosh t` at the larger `|t|`, the most `a cosh t +
+///   b sinh t` can be;
+/// - a spline by its control hull ([`whole_hull`]'s argument);
+/// - a trigonometric trace `c + d t + a cos t + b sin t` by its ends and
+///   twice its swing `|a| + |b|`: its straight part runs between where it
+///   stands at the ends, each within the swing of the curve there, and the
+///   curve stands within the swing of it;
+/// - a trim by its basis over the range carried through it, mirrored
+///   across its domain when it runs backwards, as it evaluates;
+/// - an offset by its basis grown by the distance.
+///
+/// Every coordinate is summed from at most four terms of at most three
+/// rounded factors (a sine, a cosine or a hyperbolic function within an
+/// ulp or two): off by under eight roundings of the terms' magnitudes, the
+/// scale each margin is [`ROUNDING`] of.
+///
+/// # Errors
+///
+/// [`OgeomError::Domain`](ogeom_core::OgeomError::Domain) if the range is
+/// not finite; whatever the curve reports when asked for a point.
+fn chart_parts(curve: &PlanarCurve, range: (f64, f64), tol: Tolerances) -> OgeomResult<ChartReach> {
+    use ogeom_geom::Curve2d as _;
+    let (lo, hi) = ordered(range.0, range.1);
+    if !lo.is_finite() || !hi.is_finite() {
+        ogeom_bail!(Domain, "chart curve range [{lo}, {hi}] is not finite");
+    }
+    let (a, b) = curve.domain();
+    let (lo, hi) = if curve.is_periodic() {
+        (lo, hi)
+    } else {
+        (lo.clamp(a, b), hi.clamp(a, b))
+    };
+    // The parameters a curve that runs backwards over its domain evaluates.
+    let mirrored = |reversed: bool| {
+        if reversed {
+            (a + b - hi, a + b - lo)
+        } else {
+            (lo, hi)
+        }
+    };
+    let ellipse = |centre: Point2, frame: ogeom_math::Frame2, (rx, ry): (f64, f64)| {
+        let (c, x, y) = (centre.to_array(), frame.x().vector(), frame.y().vector());
+        let (x, y) = ([x.x, x.y], [y.x, y.y]);
+        ChartReach::per_axis(|k| {
+            let (p, q) = (rx * x[k], ry * y[k]);
+            let swing = p.hypot(q);
+            (c[k] - swing, c[k] + swing, p.abs() + q.abs() + c[k].abs())
+        })
+    };
+    Ok(match curve {
+        PlanarCurve::Line(l) => {
+            let (p, q) = (curve.point_at(lo, tol)?, curve.point_at(hi, tol)?);
+            let axis = l.axis();
+            let (o, d) = (axis.location, axis.direction.vector());
+            let far = lo.abs().max(hi.abs());
+            let (o, d, p, q) = ([o.x, o.y], [d.x, d.y], [p.x, p.y], [q.x, q.y]);
+            ChartReach::per_axis(|k| {
+                let (least, most) = ordered(p[k], q[k]);
+                (least, most, d[k].abs().mul_add(far, o[k].abs()))
+            })
+        }
+        PlanarCurve::Circle(c) => {
+            let circle = c.circle();
+            ellipse(
+                circle.centre(),
+                circle.frame(),
+                (circle.radius(), circle.radius()),
             )
         }
-
-        // Convex hull property again, in two directions.
-        SurfaceGeometry::BSpline(s) => Aabb::of_points(
-            &s.grid()
-                .points()
-                .iter()
-                .map(|w| w.point())
-                .collect::<Vec<_>>(),
-        ),
-
-        // A revolved curve reaches at most its own furthest distance from the
-        // axis, in every direction around it.
-        SurfaceGeometry::Revolution(r) => {
-            let curve = curve_bounds(r.curve(), tol)?;
-            // A generatrix bounded past what `f64` holds (a branch over a
-            // domain as long as a format's stand-in for an unbounded one)
-            // leaves the surface unbounded on every side: the distances
-            // and projections below would read its corners as `NaN`.
-            if !curve
-                .corners()
-                .iter()
-                .all(|c| c.to_array().iter().all(|x| x.is_finite()))
-            {
-                let everywhere = Vector::splat(f64::INFINITY);
-                return Ok(Aabb::of_corners(
-                    Point::ORIGIN - everywhere,
-                    Point::ORIGIN + everywhere,
-                ));
-            }
-            let axis = r.axis();
-            let mut reach: f64 = 0.0;
-            let mut along = Aabb::EMPTY;
-            for corner in curve.corners() {
-                reach = reach.max(axis.distance_to(corner));
-                along = along.with_point(axis.project(corner));
-            }
-            let radial = Vector::splat(reach);
-            along.expanded(0.0).union(&Aabb::of_corners(
-                along.low().unwrap_or(axis.location) - radial,
-                along.high().unwrap_or(axis.location) + radial,
-            ))
+        PlanarCurve::Ellipse(e) => {
+            let shape = e.ellipse();
+            ellipse(
+                shape.centre(),
+                shape.frame(),
+                (shape.major_radius(), shape.minor_radius()),
+            )
         }
-
-        // A swept curve reaches the curve's bound at each end of the sweep.
-        SurfaceGeometry::Extrusion(e) => {
-            let base = curve_bounds(e.curve(), tol)?;
-            let ((_, _), (va, vb)) = e.domain();
-            let start = base.transformed(&ogeom_math::Transform::translation(e.direction() * va));
-            let end = base.transformed(&ogeom_math::Transform::translation(e.direction() * vb));
-            start.union(&end)
+        PlanarCurve::Hyperbola(h) => {
+            let branch = h.hyperbola();
+            let (t0, t1) = mirrored(h.is_reversed());
+            let far = t0.abs().max(t1.abs()).cosh();
+            let (c, x, y) = (
+                branch.centre().to_array(),
+                branch.frame().x().vector(),
+                branch.frame().y().vector(),
+            );
+            let (x, y) = ([x.x, x.y], [y.x, y.y]);
+            let (major, minor) = (branch.major_radius(), branch.minor_radius());
+            ChartReach::per_axis(|k| {
+                let swing = (major * x[k]).abs() + (minor * y[k]).abs();
+                let reach = if swing == 0.0 { 0.0 } else { swing * far };
+                (c[k] - reach, c[k] + reach, reach + c[k].abs())
+            })
         }
-
-        SurfaceGeometry::Trimmed(t) => surface_bounds(t.basis(), tol)?,
+        PlanarCurve::BSpline(s) => {
+            let (mut least, mut most) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for w in s.control_points() {
+                let p = w.point();
+                for (k, x) in [p.x, p.y].into_iter().enumerate() {
+                    least[k] = least[k].min(x);
+                    most[k] = most[k].max(x);
+                }
+            }
+            let reach = least
+                .iter()
+                .chain(&most)
+                .fold(0.0_f64, |m, x| m.max(x.abs()));
+            let margin = blends_rounding(s.knots().degree(), reach);
+            ChartReach {
+                lo: least,
+                hi: most,
+                margin: [margin; 2],
+            }
+        }
+        PlanarCurve::Trig(t) => {
+            let (t0, t1) = mirrored(t.is_reversed());
+            let (p, q) = (curve.point_at(lo, tol)?, curve.point_at(hi, tol)?);
+            let far = t0.abs().max(t1.abs());
+            let (c, d, a, b) = (t.constant(), t.linear(), t.cosine(), t.sine());
+            let (c, d, a, b) = ([c.x, c.y], [d.x, d.y], [a.x, a.y], [b.x, b.y]);
+            let (p, q) = ([p.x, p.y], [q.x, q.y]);
+            ChartReach::per_axis(|k| {
+                let swing = 2.0 * (a[k].abs() + b[k].abs());
+                let (least, most) = ordered(p[k], q[k]);
+                let scale = d[k]
+                    .abs()
+                    .mul_add(far, c[k].abs() + a[k].abs() + b[k].abs());
+                (least - swing, most + swing, scale)
+            })
+        }
+        PlanarCurve::Trimmed(t) => chart_parts(t.basis(), mirrored(t.is_reversed()), tol)?,
+        // A point is its basis's moved the distance along a unit normal,
+        // which rounds to within a few ulps of each.
+        PlanarCurve::Offset(o) => {
+            let basis = chart_parts(o.basis(), (lo, hi), tol)?;
+            let d = o.distance().abs();
+            let reach = basis
+                .lo
+                .iter()
+                .chain(&basis.hi)
+                .fold(0.0_f64, |m, x| m.max(x.abs()));
+            ChartReach {
+                lo: basis.lo.map(|x| x - d),
+                hi: basis.hi.map(|x| x + d),
+                margin: basis.margin.map(|m| ROUNDING.mul_add(d + reach, m)),
+            }
+        }
     })
 }
 
@@ -687,6 +1169,9 @@ fn bounds_within(
     // Heights along one world axis a face reaches inside itself, where all
     // else about the points there is already bounded ([`patch_bulge`]).
     let mut reaches: Vec<(usize, f64)> = Vec::new();
+    // A face whose bound is read off its boundary, with the surface and
+    // placement its points' rounding is read from ([`face_rounding`]).
+    let mut rounds = None;
     let own = match node.data() {
         NodeData::Vertex(v) => Aabb::of_point(placement.apply(v.point)).expanded(v.tolerance.get()),
         NodeData::Edge(e) => {
@@ -727,6 +1212,7 @@ fn bounds_within(
                     let (own, levels) =
                         patch_bulge(model, shape, surface, f.surface, &carrier, tol)?;
                     reaches = levels;
+                    rounds = Some((surface, carrier));
                     own
                 }
                 Some(surface) => surface_bounds(surface, tol)
@@ -750,18 +1236,26 @@ fn bounds_within(
         NodeData::Vertex(_) | NodeData::Container => 0.0,
     };
 
-    let own = own.expanded(widened_by);
     let mut held = Aabb::EMPTY;
     let mut least = f64::INFINITY;
     for child in model.children_of(shape)? {
         held = held.union(&bounds_within(model, &child, tol, seen)?);
-        if widened_by > 0.0 {
+        if widened_by > 0.0 || rounds.is_some() {
             least = least.min(carried(model, &child)?);
         }
     }
-    let mut out = own.union(&held.expanded((widened_by - least).max(0.0)));
+    // A face's points round off the exact face its boundary and bulges
+    // bound, and the boundary's least band holds that much of it already.
+    let rounding = rounds.map_or([0.0; 3], |(surface, carrier)| {
+        face_rounding(surface, &carrier, &held)
+    });
+    let own = grown(own.expanded(widened_by), rounding);
+    let mut out = own.union(&grown(
+        held,
+        rounding.map(|r| (widened_by + r - least).max(0.0)),
+    ));
     for (axis, level) in reaches {
-        out = match reaching(out, axis, level, widened_by) {
+        out = match reaching(out, axis, level, widened_by + rounding[axis]) {
             Some(stretched) => stretched,
             // Nothing else bounded to stretch: the carrier's whole bound.
             None => match node.data() {
@@ -824,10 +1318,14 @@ fn reaching(bound: Aabb, axis: usize, level: f64, by: f64) -> Option<Aabb> {
 /// sphere zone's apex is a bulge between its rims, past the hull of every
 /// vertex it has), and for those the bulge is where the surface reaches its
 /// own extreme along each world axis, when that point lies inside the face.
+/// What evaluating those faces' points rounds past this is
+/// [`face_rounding`].
 ///
-/// A patch is bounded by its control hull over the chart window its trim
-/// stays in, cut down to it. Anything else keeps its surface's whole bound:
-/// a revolution's carrier is the only bound there is for it.
+/// An extrusion is ruled too, where [`swept_rounding`] bounds what its
+/// points round; of another curve, it is bounded as a patch is. A patch is
+/// bounded by its surface's bound over the chart window its trim stays in
+/// ([`surface_bounds_over`]). Anything else keeps its surface's whole
+/// bound: a revolution's carrier is the only bound there is for it.
 fn patch_bulge(
     model: &Model,
     face: &Shape,
@@ -838,12 +1336,15 @@ fn patch_bulge(
 ) -> OgeomResult<(Aabb, Vec<(usize, f64)>)> {
     use ogeom_geom::Surface as _;
     let carried = |local: Aabb| Ok((local.transformed(placement), Vec::new()));
-    let frame = match surface {
+    let ruled = match surface {
+        SurfaceGeometry::Extrusion(e) => swept_rounding(e, [0.0; 3]).is_some(),
+        other => flat_or_drum(other),
+    };
+    if ruled {
         // Flat, or ruled along a straight generator: the boundary says all.
-        SurfaceGeometry::Plane(_)
-        | SurfaceGeometry::Cylinder(_)
-        | SurfaceGeometry::Cone(_)
-        | SurfaceGeometry::Extrusion(_) => return Ok((Aabb::EMPTY, Vec::new())),
+        return Ok((Aabb::EMPTY, Vec::new()));
+    }
+    let frame = match surface {
         SurfaceGeometry::Sphere(s) => s.sphere().frame(),
         SurfaceGeometry::Torus(t) => t.torus().frame(),
         // A patch's whole net is honest and can still be useless. A patch
@@ -852,11 +1353,15 @@ fn patch_bulge(
         // at the size of the enormous one, which is what a viewer frames a
         // scene to, so the part draws as a speck. The trim says which part
         // of the net can matter.
-        SurfaceGeometry::BSpline(spline) => {
-            let Some((u, v)) = chart_window(model, face, surface_id, surface, tol)? else {
+        SurfaceGeometry::BSpline(_) | SurfaceGeometry::Extrusion(_) => {
+            let Some(window) = chart_window(model, face, surface_id, surface, tol)? else {
                 return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
             };
-            return carried(spline_hull_over(spline, u, v, tol));
+            return carried(
+                surface_bounds_over(surface, window, tol)
+                    .or_else(|_| surface_bounds(surface, tol))
+                    .unwrap_or(Aabb::EMPTY),
+            );
         }
         _ => return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY)),
     };
@@ -942,6 +1447,283 @@ fn patch_bulge(
         }
     }
     Ok((out, levels))
+}
+
+/// Whether a face on `surface` lies in the hull of its boundary: a plane,
+/// a drum or a cone, or a trim of one, which shares its chart.
+fn flat_or_drum(surface: &SurfaceGeometry) -> bool {
+    match surface {
+        SurfaceGeometry::Plane(_) | SurfaceGeometry::Cylinder(_) | SurfaceGeometry::Cone(_) => true,
+        SurfaceGeometry::Trimmed(t) => flat_or_drum(t.basis()),
+        _ => false,
+    }
+}
+
+/// `bound` grown along each world axis by its own amount.
+fn grown(bound: Aabb, by: [f64; 3]) -> Aabb {
+    let (Some(low), Some(high)) = (bound.low(), bound.high()) else {
+        return bound;
+    };
+    let by = Vector::from_array(by);
+    Aabb::of_corners(low - by, high + by)
+}
+
+/// What evaluating a point of a face rounds, along each world axis, past
+/// the bound of the exact face [`bounds_within`] builds from its boundary
+/// and [`patch_bulge`]'s bulges, for a face on a plane, a drum, a cone, a
+/// trim of one, a sphere or a torus; nought on any other surface, whose
+/// own bound holds every point it evaluates to. An extrusion's is
+/// [`swept_rounding`]'s.
+///
+/// Along a local axis a point's coordinate is the frame origin's plus
+/// terms each a frame axis's part times a radius or a parameter, rounded
+/// as [`surface_bounds_over`] counts: under eight roundings of the sum of
+/// the terms' magnitudes. A plane's parameters, a drum's or a cone's
+/// height and its radius at a point are each no more than the point's
+/// distance from the origin along the frame axis it goes with
+/// ([`parameter_reach`]), over the face's reach in its own frame
+/// ([`local_reach`]); a sphere's and a torus's terms are their radii. The
+/// margin is [`ROUNDING`] of that sum: twice an evaluation's rounding, as
+/// an exact extreme is read through an evaluated point. An axis no frame
+/// axis has a part in is the origin's coordinate, exactly.
+///
+/// Carried into the world by `carrier` ([`placed_rounding`]).
+fn face_rounding(
+    surface: &SurfaceGeometry,
+    carrier: &ogeom_math::Transform,
+    held: &Aabb,
+) -> [f64; 3] {
+    let surface = match surface {
+        SurfaceGeometry::Trimmed(t) if flat_or_drum(t.basis()) => t.basis(),
+        other => other,
+    };
+    let reach = local_reach(carrier, held);
+    if let SurfaceGeometry::Extrusion(e) = surface {
+        return swept_rounding(e, reach)
+            .map_or([0.0; 3], |local| placed_rounding(carrier, local, reach));
+    }
+    let parts = |frame: Frame| {
+        (
+            frame.origin().to_array(),
+            frame.x().vector().to_array(),
+            frame.y().vector().to_array(),
+            frame.z().vector().to_array(),
+        )
+    };
+    let scale: [f64; 3] = match surface {
+        SurfaceGeometry::Plane(p) => {
+            let (o, x, y, _) = parts(p.plane().frame());
+            let (u, v) = (parameter_reach(x, o, reach), parameter_reach(y, o, reach));
+            core::array::from_fn(|k| {
+                if x[k] == 0.0 && y[k] == 0.0 {
+                    0.0
+                } else {
+                    x[k].abs().mul_add(u, y[k].abs().mul_add(v, o[k].abs()))
+                }
+            })
+        }
+        SurfaceGeometry::Cylinder(c) => {
+            let cylinder = c.cylinder();
+            let (o, x, y, z) = parts(cylinder.frame());
+            let h = parameter_reach(z, o, reach);
+            core::array::from_fn(|k| {
+                cylinder
+                    .radius()
+                    .mul_add(x[k].abs() + y[k].abs(), z[k].abs().mul_add(h, o[k].abs()))
+            })
+        }
+        SurfaceGeometry::Cone(c) => {
+            let cone = c.cone();
+            let (o, x, y, z) = parts(cone.frame());
+            let h = parameter_reach(z, o, reach);
+            let radius = cone.radius_at(h).abs().max(cone.radius_at(-h).abs());
+            core::array::from_fn(|k| {
+                radius.mul_add(x[k].abs() + y[k].abs(), z[k].abs().mul_add(h, o[k].abs()))
+            })
+        }
+        SurfaceGeometry::Sphere(s) => {
+            let sphere = s.sphere();
+            let (_, x, y, z) = parts(sphere.frame());
+            let c = sphere.centre().to_array();
+            core::array::from_fn(|k| {
+                sphere
+                    .radius()
+                    .mul_add(x[k].abs() + y[k].abs() + z[k].abs(), c[k].abs())
+            })
+        }
+        SurfaceGeometry::Torus(t) => {
+            let torus = t.torus();
+            let (_, x, y, z) = parts(torus.frame());
+            let c = torus.centre().to_array();
+            let (major, minor) = (torus.major_radius().abs(), torus.minor_radius().abs());
+            core::array::from_fn(|k| {
+                (major + minor).mul_add(
+                    x[k].abs() + y[k].abs(),
+                    minor.mul_add(z[k].abs(), c[k].abs()),
+                )
+            })
+        }
+        _ => return [0.0; 3],
+    };
+    placed_rounding(carrier, scale.map(|s| ROUNDING * s), reach)
+}
+
+/// What evaluating a point of a face on the extrusion `e` rounds, along
+/// each of its own axes, past the exact face, for a face reaching `reach`
+/// there; `None` where the curve is not a line, a circle, an ellipse, a
+/// spline or a trim of one, or is a line along the sweep.
+///
+/// A point is the curve's at `u` plus the direction times `v`, its two
+/// last steps rounding by two roundings of the sum of the two terms'
+/// magnitudes. The curve's own point rounds as its kind does:
+///
+/// - a line's, `o + d u`, by two roundings of `|o| + |d u|`. A point less
+///   `o` is `d u + w v`, `w` the sweep, so with `c = d . w`, `u` and `v`
+///   are each at most its length over `1 - |c|` (solve the two dot
+///   products), its length at most the sum of the face's reach and `|o|`
+///   over the axes;
+/// - a circle's or an ellipse's, the centre plus the radii times a cosine
+///   and a sine, by under eight roundings of `|c| + a |x| + b |y|` along
+///   an axis, each such sum `s` bounding the curve's coordinate;
+/// - a spline's by [`blends_rounding`] of its control points' largest
+///   coordinate `m`, which bounds the curve's coordinates;
+/// - a trim's as its basis's, at its basis's parameters.
+///
+/// Off a line, `v` is the distance from the curve's point to the face's,
+/// at most the sum of the face's reach and the curve's bound over the
+/// axes. Each rounding counted is under eight roundings of its sum, and
+/// [`ROUNDING`] of it holds twice that.
+fn swept_rounding(e: &ogeom_geom::ExtrusionSurface, reach: [f64; 3]) -> Option<[f64; 3]> {
+    let w = e.direction().vector().to_array();
+    let mut curve = e.curve();
+    while let Curve::Trimmed(t) = curve {
+        curve = t.basis();
+    }
+    let ring = |c: Point, frame: Frame, (a, b): (f64, f64)| -> Vec<f64> {
+        let (c, x, y) = (
+            c.to_array(),
+            frame.x().vector().to_array(),
+            frame.y().vector().to_array(),
+        );
+        let s: [f64; 3] = core::array::from_fn(|k| {
+            a.abs()
+                .mul_add(x[k].abs(), b.abs().mul_add(y[k].abs(), c[k].abs()))
+        });
+        let far = (0..3).fold(0.0, |sum, j| sum + reach[j] + s[j]);
+        (0..3)
+            .map(|k| ROUNDING * w[k].abs().mul_add(far, s[k]))
+            .collect()
+    };
+    let local: Vec<f64> = match curve {
+        Curve::Line(l) => {
+            let axis = l.axis();
+            let (o, d) = (axis.location.to_array(), axis.direction.vector().to_array());
+            let c = (0..3).fold(0.0, |sum, k| d[k].mul_add(w[k], sum)).abs();
+            if c >= 1.0 {
+                return None;
+            }
+            let far = (0..3).fold(0.0, |sum, j| sum + reach[j] + o[j].abs()) / (1.0 - c);
+            (0..3)
+                .map(|k| ROUNDING * (d[k].abs() + w[k].abs()).mul_add(far, o[k].abs()))
+                .collect()
+        }
+        Curve::Circle(c) => {
+            let circle = c.circle();
+            ring(
+                circle.centre(),
+                circle.frame(),
+                (circle.radius(), circle.radius()),
+            )
+        }
+        Curve::Ellipse(e) => {
+            let ellipse = e.ellipse();
+            ring(
+                ellipse.centre(),
+                ellipse.frame(),
+                (ellipse.major_radius(), ellipse.minor_radius()),
+            )
+        }
+        Curve::BSpline(s) => {
+            let m = s.control_points().iter().fold(0.0_f64, |m, p| {
+                p.point().to_array().iter().fold(m, |m, x| m.max(x.abs()))
+            });
+            let own = blends_rounding(s.knots().degree(), m);
+            let far = (0..3).fold(0.0, |sum, j| sum + reach[j] + m);
+            (0..3)
+                .map(|k| ROUNDING.mul_add(w[k].abs().mul_add(far, m), own))
+                .collect()
+        }
+        _ => return None,
+    };
+    let local: [f64; 3] = local.try_into().ok()?;
+    local.iter().all(|x| x.is_finite()).then_some(local)
+}
+
+/// The most a parameter running along the frame axis whose parts are
+/// `axis` can be at a point of a face: the point's distance from the
+/// origin `o` along it, no more than the sum of `|axis_j| (reach_j +
+/// |o_j|)` over the local axes.
+fn parameter_reach(axis: [f64; 3], o: [f64; 3], reach: [f64; 3]) -> f64 {
+    (0..3).fold(0.0, |sum, j| {
+        axis[j].abs().mul_add(reach[j] + o[j].abs(), sum)
+    })
+}
+
+/// The linear part and the scale `carrier` applies a point with, as
+/// [`ogeom_math::Transform::apply`] reads them per kind.
+fn applied_parts(carrier: &ogeom_math::Transform) -> ([[f64; 3]; 3], f64) {
+    use ogeom_math::TransformKind as K;
+    let identity = ogeom_math::Matrix3::IDENTITY.rows;
+    match carrier.kind() {
+        K::Identity | K::Translation => (identity, 1.0),
+        K::PointMirror | K::Scale => (identity, carrier.scale_factor()),
+        K::Rotation | K::PlaneMirror => (carrier.linear().rows, 1.0),
+        _ => (carrier.linear().rows, carrier.scale_factor()),
+    }
+}
+
+/// The most each local coordinate of a point of the world box `held` can
+/// be in the frame `carrier` places from. A point is `s M p + t` with `M`
+/// orthonormal, so `p` is `M^T (w - t) / s`, each coordinate no more than
+/// the sum of `|M_kj| (|w_k| + |t_k|)` over the world axes, over `|s|`.
+fn local_reach(carrier: &ogeom_math::Transform, held: &Aabb) -> [f64; 3] {
+    let (Some(low), Some(high)) = (held.low(), held.high()) else {
+        return [0.0; 3];
+    };
+    let (low, high) = (low.to_array(), high.to_array());
+    let world: [f64; 3] = core::array::from_fn(|k| low[k].abs().max(high[k].abs()));
+    if carrier.kind() == ogeom_math::TransformKind::Identity {
+        return world;
+    }
+    let (rows, scale) = applied_parts(carrier);
+    let t = carrier.translation_vector().to_array();
+    core::array::from_fn(|j| {
+        (0..3).fold(0.0, |sum, k| {
+            rows[k][j].abs().mul_add(world[k] + t[k].abs(), sum)
+        }) / scale.abs()
+    })
+}
+
+/// Local margins `local` carried into the world by `carrier`, about a face
+/// reaching `reach` in its own frame: each world axis takes the local
+/// margins times the most the linear part moves along it, plus what
+/// applying the placement rounds, under three roundings of the moved
+/// coordinates' and the translation's magnitudes, held twice over by
+/// [`ROUNDING`] of them.
+fn placed_rounding(carrier: &ogeom_math::Transform, local: [f64; 3], reach: [f64; 3]) -> [f64; 3] {
+    if carrier.kind() == ogeom_math::TransformKind::Identity {
+        return local;
+    }
+    let (rows, scale) = applied_parts(carrier);
+    let t = carrier.translation_vector().to_array();
+    let scale = scale.abs();
+    core::array::from_fn(|k| {
+        let (moved, far) = (0..3).fold((0.0, 0.0), |(moved, far), j| {
+            let part = rows[k][j].abs() * scale;
+            (part.mul_add(local[j], moved), part.mul_add(reach[j], far))
+        });
+        ROUNDING.mul_add(far + t[k].abs(), moved)
+    })
 }
 
 /// The first copy `x + k period` within `[lo - slack, hi + slack]`, every
@@ -1125,10 +1907,12 @@ type Window = ((f64, f64), (f64, f64));
 
 /// A window of a face's chart its trim stays inside, as `(u, v)` ranges:
 /// the union of a guaranteed bound of each pcurve of its boundary, both
-/// images of a seam. Across a band whose rims wind round a chart closing
-/// both ways, the band's own strip instead ([`wound_strip`]). `None`
-/// where an edge has no pcurve on the face's surface or one that is not
-/// bounded so, or where wires wind round the chart other than as one
+/// images of a seam, holding the points each evaluates to too
+/// ([`chart_reach`]). Across a band whose rims wind round a chart closing
+/// both ways, the band's own strip instead ([`wound_strip`]), widened by
+/// the most any pcurve's evaluation rounds across it. `None` where an edge
+/// has no pcurve on the face's surface, where a bound reaches past what
+/// `f64` holds, or where wires wind round the chart other than as one
 /// band's two rims.
 fn chart_window(
     model: &Model,
@@ -1138,13 +1922,20 @@ fn chart_window(
     tol: Tolerances,
 ) -> OgeomResult<Option<Window>> {
     let mut window: Option<(Point2, Point2)> = None;
+    let mut rounds = [0.0_f64; 2];
     let mut take = |id: ogeom_topo::PCurveId, range: (f64, f64)| -> OgeomResult<bool> {
         let Some(pcurve) = model.geometry().pcurve(id) else {
             return Ok(false);
         };
-        let Some((lo, hi)) = planar_bounds(pcurve, range, tol)? else {
+        if !(range.0.is_finite() && range.1.is_finite()) {
             return Ok(false);
-        };
+        }
+        let parts = chart_parts(pcurve, range, tol)?;
+        rounds = [
+            rounds[0].max(parts.margin[0]),
+            rounds[1].max(parts.margin[1]),
+        ];
+        let (lo, hi) = parts.rounded();
         window = Some(match window {
             None => (lo, hi),
             Some((a, b)) => (
@@ -1186,10 +1977,16 @@ fn chart_window(
     }) else {
         return Ok(None);
     };
+    // A strip's ends are a rim's bound moved by whole periods, each one
+    // rounding of its own size off.
+    let widened = |(lo, hi): (f64, f64), by: f64| {
+        let off = ROUNDING.mul_add(lo.abs().max(hi.abs()), by);
+        (lo - off, hi + off)
+    };
     Ok(match wound_strip(model, face, surface_id, surface, tol)? {
         Strip::Stated => Some(window),
-        Strip::Across(0, range) => Some((range, window.1)),
-        Strip::Across(_, range) => Some((window.0, range)),
+        Strip::Across(0, range) => Some((widened(range, rounds[0]), window.1)),
+        Strip::Across(_, range) => Some((window.0, widened(range, rounds[1]))),
         Strip::Whole => None,
     })
 }
@@ -3357,6 +4154,55 @@ mod tests {
             .shape
     }
 
+    /// A triangular face so far out that its tolerance is below an ulp of
+    /// its coordinates, its long side along a line of the chart where the
+    /// surface's `z` is constant: the points the surface evaluates to along
+    /// that side all have one exact `z`, and round to either side of the
+    /// side's own evaluated ends. Its bound must hold them, being within
+    /// the face's tolerance of the face. On a tilted plane, and on the
+    /// same plane swept from a line.
+    #[test]
+    fn a_face_too_far_out_for_its_tolerance_holds_the_points_its_surface_evaluates_to() {
+        let far = 3e12;
+        let frame = Frame::new(
+            Point::new(far, -0.7 * far, 0.3 * far),
+            Direction::from_coords(1.0, 2.0, 3.0, T).unwrap(),
+            Direction::from_coords(3.0, 0.0, -1.0, T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let plane: SurfaceGeometry = PlaneSurface::new(Plane::new(frame)).into();
+        let line: Curve =
+            ogeom_geom::LineCurve::new(ogeom_math::Axis::new(frame.origin(), frame.x())).into();
+        let swept: SurfaceGeometry = SurfaceGeometry::Extrusion(Box::new(
+            ogeom_geom::ExtrusionSurface::over(line, frame.y(), (-10.0, 10.0)).unwrap(),
+        ));
+        for surface in [plane, swept] {
+            let lift = |c: Point2| surface.point_at(c.x, c.y, T).unwrap();
+            // Along `(y_z, -x_z)` in the chart the surface's `z` is constant.
+            let (xz, yz) = (frame.x().vector().z, frame.y().vector().z);
+            let level = ogeom_math::Vector2::new(yz, -xz) * (3.0 / xz.hypot(yz));
+            let (a, b) = (Point2::new(0.0, 0.0), Point2::new(2.0, 0.0));
+            let c = b + level;
+            let mut model = Model::new();
+            let wire = crate::make_polygon(&mut model, &[lift(a), lift(b), lift(c)], true, T)
+                .unwrap()
+                .shape;
+            let face = crate::make_face(&mut model, surface.clone(), &[wire], T)
+                .unwrap()
+                .shape;
+            let bound = shape_bounds(&model, &face, T).unwrap();
+            for i in 0..=1000 {
+                let p = lift(b + level * (f64::from(i) / 1000.0));
+                assert!(
+                    bound.contains(p),
+                    "{:?}: {p:?} escaped {bound}",
+                    surface.kind()
+                );
+            }
+        }
+    }
+
     /// The torus of major radius `major` and minor radius `minor` about
     /// the world's z.
     fn world_torus(major: f64, minor: f64) -> SurfaceGeometry {
@@ -3938,6 +4784,561 @@ mod deflection_tests {
         assert!(
             hi.distance(ogeom_math::Point::new(8.0, 6.0, 4.0)) < 1e-3,
             "{hi:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod surface_bound_tests {
+    use super::*;
+    use core::f64::consts::{PI, TAU};
+    use ogeom_geom::Reversible as _;
+    use ogeom_geom::{
+        BSpline2d, BSplineSurface, Circle2d, ConeSurface, CurveOnSurface, CylinderSurface,
+        Ellipse2d, ExtrusionSurface, Hyperbola2d, Line2d, LineCurve, Offset2d, OffsetSurface,
+        PlaneSurface, RevolutionSurface, SphereSurface, TorusSurface, Trig2d, Trimmed2d,
+        TrimmedSurface,
+    };
+    use ogeom_math::{
+        Axis, Circle2, Cone, ControlGrid, Cylinder, Direction2, Ellipse2, Frame2, Hyperbola2,
+        KnotVector, Plane, Sphere, Torus, Vector2, Weighted,
+    };
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// Whether every point `surface` evaluates to near each `(u, v)` of
+    /// `at` (offsets of a few hundred ulps of the angle about it) lies in
+    /// `bound`: the first that does not, if any.
+    fn escaping(surface: &SurfaceGeometry, at: &[(f64, f64)], bound: &Aabb) -> Option<Point> {
+        for &(u0, v0) in at {
+            for i in -30..=30 {
+                for j in -30..=30 {
+                    let (u, v) = (u0 + f64::from(i) * 1e-11, v0 + f64::from(j) * 1e-11);
+                    if let Ok(p) = surface.point_at(u, v, T)
+                        && !bound.contains(p)
+                    {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The angles about a frame's `z` where a world axis's coordinate on a
+    /// ring about it is greatest and least: `atan2(y, x)` of the frame
+    /// axes' parts along it, and half a turn on.
+    fn ring_extremes(frame: Frame) -> Vec<f64> {
+        let mut out = Vec::new();
+        for axis in [Vector::X, Vector::Y, Vector::Z] {
+            let (a, b) = (frame.x().vector().dot(axis), frame.y().vector().dot(axis));
+            let top = b.atan2(a);
+            out.extend([top, top + PI]);
+        }
+        out
+    }
+
+    /// The latitudes where a world axis's coordinate on a sphere about
+    /// `frame` is greatest and least, beside [`ring_extremes`].
+    fn sphere_extremes(frame: Frame) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for axis in [Vector::X, Vector::Y, Vector::Z] {
+            let (a, b, c) = (
+                frame.x().vector().dot(axis),
+                frame.y().vector().dot(axis),
+                frame.z().vector().dot(axis),
+            );
+            let (top, rise) = (b.atan2(a), c.atan2(a.hypot(b)));
+            out.extend([(top, rise), (top + PI, -rise)]);
+        }
+        out
+    }
+
+    /// The frames below sit far from the origin and are tilted, so that a
+    /// coordinate is summed from terms in another order than its exact box
+    /// is: the points a surface evaluates to at its closed-form extremes
+    /// round past that box by an ulp.
+    const FAR: Point = Point::new(1e7, -3e7, 7e6);
+
+    fn tilted(x: f64, y: f64, z: f64) -> Frame {
+        Frame::about(FAR, Direction::from_coords(x, y, z, T).unwrap())
+    }
+
+    /// The `(u, v)` pairs at each of `heights` at the ring's extremes.
+    fn ring_corners(frame: Frame, heights: [f64; 2]) -> Vec<(f64, f64)> {
+        ring_extremes(frame)
+            .into_iter()
+            .flat_map(|u| heights.map(|v| (u, v)))
+            .collect()
+    }
+
+    fn far_sphere() -> (SurfaceGeometry, Frame) {
+        let frame = tilted(1.0, 2.0, 3.0);
+        let sphere = Sphere::new(frame, 1.3, T).unwrap();
+        (SurfaceGeometry::Sphere(SphereSurface::new(sphere)), frame)
+    }
+
+    #[test]
+    fn a_sphere_far_out_holds_the_points_it_evaluates_to() {
+        let (sphere, frame) = far_sphere();
+        let bound = surface_bounds(&sphere, T).unwrap();
+        assert_eq!(escaping(&sphere, &sphere_extremes(frame), &bound), None);
+    }
+
+    #[test]
+    fn a_cone_far_out_holds_the_points_it_evaluates_to() {
+        let frame = tilted(0.0, 3.0, 4.0);
+        let cone = SurfaceGeometry::Cone(
+            ConeSurface::new(Cone::new(frame, 1.3, 0.4, T).unwrap(), (-2.0, 3.0)).unwrap(),
+        );
+        let bound = surface_bounds(&cone, T).unwrap();
+        assert_eq!(
+            escaping(&cone, &ring_corners(frame, [-2.0, 3.0]), &bound),
+            None
+        );
+    }
+
+    /// A drum just past `2^24` on two axes, where a sum's last bit depends
+    /// on the order of its terms.
+    #[test]
+    fn a_drum_far_out_holds_the_points_it_evaluates_to() {
+        let frame = Frame::new(
+            Point::new(1e7, 16_777_216.822_765, -16_777_216.780_005),
+            Direction::from_coords(0.0, 0.6, 0.8, T).unwrap(),
+            Direction::X,
+            T,
+        )
+        .unwrap();
+        let drum = SurfaceGeometry::Cylinder(
+            CylinderSurface::new(Cylinder::new(frame, 1.3, T).unwrap(), (-2.3, 3.7)).unwrap(),
+        );
+        let bound = surface_bounds(&drum, T).unwrap();
+        assert_eq!(
+            escaping(&drum, &ring_corners(frame, [-2.3, 3.7]), &bound),
+            None
+        );
+    }
+
+    /// A torus far out, at the parameters where each coordinate is at its
+    /// extreme. The torus's former box held these too, being loose by its
+    /// minor radius wherever it was not exact; this guards the exact reach
+    /// (`R s + r hypot(s, z)`) that replaced it.
+    #[test]
+    fn a_torus_far_out_holds_the_points_it_evaluates_to() {
+        let frame = tilted(1.0, 2.0, 3.0);
+        let torus =
+            SurfaceGeometry::Torus(TorusSurface::new(Torus::new(frame, 2.1, 0.7, T).unwrap()));
+        let bound = surface_bounds(&torus, T).unwrap();
+        let mut at = Vec::new();
+        for axis in [Vector::X, Vector::Y, Vector::Z] {
+            let (a, b, c) = (
+                frame.x().vector().dot(axis),
+                frame.y().vector().dot(axis),
+                frame.z().vector().dot(axis),
+            );
+            let (top, rise) = (b.atan2(a), c.atan2(a.hypot(b)));
+            at.extend([
+                (top, rise),
+                (top + PI, PI - rise),
+                (top, rise + PI),
+                (top + PI, -rise),
+            ]);
+        }
+        assert_eq!(escaping(&torus, &at, &bound), None);
+    }
+
+    /// A bicubic patch whose control points all have `x = 1e7`, over its
+    /// whole domain and over a window: the exact patch lies in that plane,
+    /// and blending equal numbers need not give them back.
+    fn holds_its_rounded_points(patch: BSplineSurface) {
+        let patch = SurfaceGeometry::BSpline(patch);
+        let whole = surface_bounds(&patch, T).unwrap();
+        let window = ((0.2, 0.7), (0.1, 0.45));
+        let over = surface_bounds_over(&patch, window, T).unwrap();
+        let mut rounded_off = false;
+        for i in 0..=120 {
+            for j in 0..=120 {
+                let (u, v) = (f64::from(i) / 120.0, f64::from(j) / 120.0);
+                let p = patch.point_at(u, v, T).unwrap();
+                rounded_off |= p.x != 1e7;
+                assert!(whole.contains(p), "{p:?} escaped {whole}");
+                let inside =
+                    u >= window.0.0 && u <= window.0.1 && v >= window.1.0 && v <= window.1.1;
+                assert!(!inside || over.contains(p), "{p:?} escaped {over}");
+            }
+        }
+        assert!(rounded_off, "no point rounded off the plane");
+    }
+
+    fn far_poles() -> Vec<Point> {
+        (0..16)
+            .map(|k| {
+                let (i, j) = (f64::from(k / 4), f64::from(k % 4));
+                Point::new(1e7, i * 1.7 - j * 0.3, i * j * 0.9 + j)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_patch_whose_poles_share_a_far_coordinate_holds_its_rounded_points() {
+        let knots = || KnotVector::clamped_uniform(3, 4).unwrap();
+        let grid = ControlGrid::new(far_poles(), 4, 4).unwrap();
+        holds_its_rounded_points(BSplineSurface::new(knots(), knots(), &grid, T).unwrap());
+    }
+
+    #[test]
+    fn a_rational_patch_whose_poles_share_a_far_coordinate_holds_its_rounded_points() {
+        let knots = || KnotVector::clamped_uniform(3, 4).unwrap();
+        let weighted = far_poles()
+            .into_iter()
+            .zip([0.5, 1.25, 2.0, 2.75, 3.5].into_iter().cycle())
+            .map(|(p, w)| Weighted::new(p, w, T).unwrap())
+            .collect();
+        let grid = ControlGrid::new(weighted, 4, 4).unwrap();
+        holds_its_rounded_points(BSplineSurface::rational(knots(), knots(), grid).unwrap());
+    }
+
+    /// A segment from `(1.3, 0.2, -1)` to `(2.1, 0.7, 3)` about `FAR`.
+    fn far_segment() -> Curve {
+        let at = |x: f64, y: f64, z: f64| Point::new(FAR.x + x, FAR.y + y, FAR.z + z);
+        LineCurve::segment(at(1.3, 0.2, -1.0), at(2.1, 0.7, 3.0), T)
+            .unwrap()
+            .into()
+    }
+
+    /// The segment turned about a vertical axis far out, at the turns where
+    /// each end is at its extreme along `x` or `y`: the rotation rounds.
+    #[test]
+    fn a_revolution_far_out_holds_the_points_it_evaluates_to() {
+        let segment = far_segment();
+        let (a, b) = segment.domain();
+        let axis = Axis::new(FAR, Direction::Z);
+        let turned = SurfaceGeometry::Revolution(Box::new(
+            RevolutionSurface::new(segment.clone(), axis, TAU).unwrap(),
+        ));
+        let bound = surface_bounds(&turned, T).unwrap();
+        let mut at = Vec::new();
+        for v in [a, b] {
+            let p = segment.point_at(v, T).unwrap();
+            let base = (p.y - FAR.y).atan2(p.x - FAR.x);
+            for quarter in 0..4 {
+                at.push(((f64::from(quarter) * 0.5 * PI - base).rem_euclid(TAU), v));
+            }
+        }
+        assert_eq!(escaping(&turned, &at, &bound), None);
+    }
+
+    /// The far sphere offset outwards: its basis's points round.
+    #[test]
+    fn an_offset_far_out_holds_the_points_it_evaluates_to() {
+        let (sphere, frame) = far_sphere();
+        let offset = SurfaceGeometry::Offset(Box::new(OffsetSurface::new(sphere, 0.45).unwrap()));
+        let bound = surface_bounds(&offset, T).unwrap();
+        assert_eq!(escaping(&offset, &sphere_extremes(frame), &bound), None);
+    }
+
+    /// The segment swept along a tilted direction, at its corners. A sweep
+    /// adds the same rounded step to a curve and to the curve's bound, so
+    /// the former box already held it; this guards the window it is now
+    /// asked over.
+    #[test]
+    fn an_extrusion_far_out_holds_the_points_it_evaluates_to() {
+        let segment = far_segment();
+        let (a, b) = segment.domain();
+        let direction = Direction::from_coords(1.0, 2.0, 2.0, T).unwrap();
+        let swept = SurfaceGeometry::Extrusion(Box::new(
+            ExtrusionSurface::over(segment, direction, (-1.5, 2.5)).unwrap(),
+        ));
+        let bound = surface_bounds(&swept, T).unwrap();
+        let corners = [(a, -1.5), (a, 2.5), (b, -1.5), (b, 2.5)];
+        assert_eq!(escaping(&swept, &corners, &bound), None);
+    }
+
+    /// The box of `points`, grown by `by`.
+    fn around(points: &[Point], by: f64) -> Aabb {
+        Aabb::of_points(points).expanded(by)
+    }
+
+    /// Whether `bound` holds every point `curve` evaluates to at 400 steps
+    /// over `range` and lies within `within`.
+    fn holds_and_within(curve: &Curve, range: (f64, f64), within: &Aabb, name: &str) {
+        let bound = curve_bounds_over(curve, range, T).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for i in 0..=400 {
+            let t = range.0 + (range.1 - range.0) * f64::from(i) / 400.0;
+            let p = curve.point_at(t, T).unwrap();
+            assert!(bound.contains(p), "{name}: {p:?} escaped {bound}");
+        }
+        let (Some(low), Some(high)) = (bound.low(), bound.high()) else {
+            panic!("{name}: an empty bound");
+        };
+        assert!(
+            within.contains(low) && within.contains(high),
+            "{name}: {bound} is not within {within}"
+        );
+    }
+
+    /// A curve of every kind of chart curve on a plane that runs to the
+    /// ends of the world is bounded by its own stretch of the plane: the
+    /// plane is `z = 0` with its chart the world's `x` and `y`, so the
+    /// stretch's box is the chart curve's, worked out here in closed form.
+    #[test]
+    fn a_curve_of_each_chart_kind_on_an_unbounded_plane_is_bounded_by_its_stretch() {
+        let plane = SurfaceGeometry::Plane(PlaneSurface::new(Plane::new(Frame::WORLD)));
+        let on = |chart: PlanarCurve| -> Curve {
+            Curve::OnSurface(Box::new(CurveOnSurface::new(chart, plane.clone())))
+        };
+        let flat = |lo: (f64, f64), hi: (f64, f64)| {
+            around(
+                &[Point::new(lo.0, lo.1, 0.0), Point::new(hi.0, hi.1, 0.0)],
+                1e-9,
+            )
+        };
+        let segment: PlanarCurve = Line2d::segment(Point2::new(1.0, 2.0), Point2::new(3.0, 5.0), T)
+            .unwrap()
+            .into();
+        let length = 13.0_f64.sqrt();
+        holds_and_within(
+            &on(segment.clone()),
+            (0.0, length),
+            &flat((1.0, 2.0), (3.0, 5.0)),
+            "line",
+        );
+
+        let centred = Frame2::new(Point2::new(4.0, -1.0), Direction2::X);
+        let circle: PlanarCurve = Circle2d::new(Circle2::new(centred, 2.0, T).unwrap()).into();
+        holds_and_within(
+            &on(circle),
+            (0.0, TAU),
+            &flat((2.0, -3.0), (6.0, 1.0)),
+            "circle",
+        );
+
+        let ellipse: PlanarCurve =
+            Ellipse2d::new(Ellipse2::new(centred, 3.0, 1.5, T).unwrap()).into();
+        holds_and_within(
+            &on(ellipse),
+            (0.0, TAU),
+            &flat((1.0, -2.5), (7.0, 0.5)),
+            "ellipse",
+        );
+
+        // `(4 + 2 cosh t, -1 + sinh t)` over `t` in `[-1, 1]`: within each
+        // axis's amplitude times `cosh 1` of the centre.
+        let hyperbola: PlanarCurve =
+            Hyperbola2d::over(Hyperbola2::new(centred, 2.0, 1.0, T).unwrap(), -1.0, 1.0)
+                .unwrap()
+                .into();
+        let c1 = 1.0_f64.cosh();
+        holds_and_within(
+            &on(hyperbola),
+            (-1.0, 1.0),
+            &flat((4.0 - 2.0 * c1, -1.0 - c1), (4.0 + 2.0 * c1, -1.0 + c1)),
+            "hyperbola",
+        );
+
+        let control = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(1.0, 3.0),
+            Point2::new(2.0, -1.0),
+            Point2::new(3.0, 0.5),
+        ];
+        let spline: PlanarCurve =
+            BSpline2d::new(KnotVector::clamped_uniform(3, 4).unwrap(), control, T)
+                .unwrap()
+                .into();
+        holds_and_within(
+            &on(spline),
+            (0.0, 1.0),
+            &flat((0.0, -1.0), (3.0, 3.0)),
+            "spline",
+        );
+
+        // The middle of the segment, run backwards.
+        let trimmed = PlanarCurve::Trimmed(Box::new(
+            Trimmed2d::new(segment.clone(), 0.25 * length, 0.75 * length, T).unwrap(),
+        ))
+        .reversed();
+        holds_and_within(
+            &on(trimmed),
+            (0.25 * length, 0.75 * length),
+            &flat((1.5, 2.75), (2.5, 4.25)),
+            "trimmed",
+        );
+
+        // The segment moved one along its left normal: within its box grown
+        // by one.
+        let offset = PlanarCurve::Offset(Box::new(Offset2d::new(segment, 1.0).unwrap()));
+        holds_and_within(
+            &on(offset),
+            (0.0, length),
+            &flat((0.0, 1.0), (4.0, 6.0)),
+            "offset",
+        );
+
+        // `(1 + t / 2 + cos t, 2 - sin t)` over `[0, pi]`: its ends are
+        // `(2, 2)` and `(pi / 2, 2)`, and the waves move it at most twice
+        // their amplitudes from either.
+        let trig = PlanarCurve::Trig(
+            Trig2d::new(
+                Point2::new(1.0, 2.0),
+                Vector2::new(0.5, 0.0),
+                Vector2::new(1.0, 0.0),
+                Vector2::new(0.0, -1.0),
+                (0.0, PI),
+            )
+            .unwrap(),
+        );
+        holds_and_within(
+            &on(trig),
+            (0.0, PI),
+            &flat((0.5 * PI - 2.0, 0.0), (4.0, 4.0)),
+            "trig",
+        );
+    }
+
+    /// A short stretch of a curve on a surface of each kind is bounded by
+    /// its own part of the surface, not the surface's whole bound: a line
+    /// of its chart over `[0, 1]` in the height, or the parameter, a
+    /// surface reaches thousands along. A sphere and a torus keep their
+    /// whole bound, which is small.
+    #[test]
+    fn a_curve_on_each_kind_of_surface_is_bounded_by_its_stretch() {
+        let chart = |from: (f64, f64), to: (f64, f64)| -> PlanarCurve {
+            Line2d::segment(Point2::new(from.0, from.1), Point2::new(to.0, to.1), T)
+                .unwrap()
+                .into()
+        };
+        let bounded = |surface: SurfaceGeometry, line: PlanarCurve, within: Aabb, name: &str| {
+            use ogeom_geom::Curve2d as _;
+            let range = line.domain();
+            let curve = Curve::OnSurface(Box::new(CurveOnSurface::new(line, surface)));
+            holds_and_within(&curve, range, &within, name);
+        };
+        let ring = |r: f64, (h0, h1): (f64, f64)| {
+            around(&[Point::new(-r, -r, h0), Point::new(r, r, h1)], 1e-9)
+        };
+
+        let plane = SurfaceGeometry::Plane(PlaneSurface::new(Plane::new(Frame::WORLD)));
+        bounded(
+            plane.clone(),
+            chart((0.0, 0.0), (1.0, 1.0)),
+            around(&[Point::ORIGIN, Point::new(1.0, 1.0, 0.0)], 1e-9),
+            "plane",
+        );
+        let drum = SurfaceGeometry::Cylinder(
+            CylinderSurface::new(Cylinder::new(Frame::WORLD, 2.0, T).unwrap(), (-1e3, 1e3))
+                .unwrap(),
+        );
+        bounded(
+            drum,
+            chart((0.1, 0.0), (0.2, 1.0)),
+            ring(2.0, (0.0, 1.0)),
+            "drum",
+        );
+        let cone = SurfaceGeometry::Cone(
+            ConeSurface::new(Cone::new(Frame::WORLD, 2.0, 0.3, T).unwrap(), (-1e3, 1e3)).unwrap(),
+        );
+        let top = 2.0 + 0.3_f64.tan();
+        bounded(
+            cone,
+            chart((0.1, 0.0), (0.2, 1.0)),
+            ring(top, (0.0, 1.0)),
+            "cone",
+        );
+        let sphere = SurfaceGeometry::Sphere(SphereSurface::new(
+            Sphere::new(Frame::WORLD, 2.0, T).unwrap(),
+        ));
+        bounded(
+            sphere,
+            chart((0.1, 0.0), (0.2, 0.5)),
+            ring(2.0, (-2.0, 2.0)),
+            "sphere",
+        );
+        let torus = SurfaceGeometry::Torus(TorusSurface::new(
+            Torus::new(Frame::WORLD, 3.0, 1.0, T).unwrap(),
+        ));
+        bounded(
+            torus,
+            chart((0.1, 0.0), (0.2, 0.5)),
+            ring(4.0, (-1.0, 1.0)),
+            "torus",
+        );
+
+        // `(u, v) -> (1000 u, 1000 v, 0)`, bilinear.
+        let corners = vec![
+            Point::new(0.0, 0.0, 0.0),
+            Point::new(0.0, 1e3, 0.0),
+            Point::new(1e3, 0.0, 0.0),
+            Point::new(1e3, 1e3, 0.0),
+        ];
+        let patch = SurfaceGeometry::BSpline(
+            BSplineSurface::new(
+                KnotVector::clamped_uniform(1, 2).unwrap(),
+                KnotVector::clamped_uniform(1, 2).unwrap(),
+                &ControlGrid::new(corners, 2, 2).unwrap(),
+                T,
+            )
+            .unwrap(),
+        );
+        bounded(
+            patch,
+            chart((0.0, 0.0), (0.001, 0.001)),
+            around(&[Point::ORIGIN, Point::new(1.0, 1.0, 0.0)], 1e-9),
+            "patch",
+        );
+
+        let rod: Curve =
+            LineCurve::segment(Point::new(2.0, 0.0, 0.0), Point::new(2.0, 0.0, 1e3), T)
+                .unwrap()
+                .into();
+        let turned = SurfaceGeometry::Revolution(Box::new(
+            RevolutionSurface::new(rod.clone(), Axis::new(Point::ORIGIN, Direction::Z), TAU)
+                .unwrap(),
+        ));
+        // A turn is bounded by its stretch of the axis grown by its reach
+        // on every side.
+        bounded(
+            turned,
+            chart((0.1, 0.0), (0.2, 1.0)),
+            ring(2.0, (-2.0, 3.0)),
+            "revolution",
+        );
+
+        let floor: Curve = LineCurve::segment(Point::ORIGIN, Point::new(1e3, 0.0, 0.0), T)
+            .unwrap()
+            .into();
+        let swept = SurfaceGeometry::Extrusion(Box::new(
+            ExtrusionSurface::over(floor, Direction::Z, (0.0, 1e3)).unwrap(),
+        ));
+        bounded(
+            swept,
+            chart((0.0, 0.0), (1.0, 1.0)),
+            around(&[Point::ORIGIN, Point::new(1.0, 0.0, 1.0)], 1e-9),
+            "extrusion",
+        );
+
+        let lifted =
+            SurfaceGeometry::Offset(Box::new(OffsetSurface::new(plane.clone(), 0.5).unwrap()));
+        bounded(
+            lifted,
+            chart((0.0, 0.0), (1.0, 1.0)),
+            // Its basis's stretch grown by the distance on every side.
+            around(
+                &[Point::new(-0.5, -0.5, -0.5), Point::new(1.5, 1.5, 0.5)],
+                1e-9,
+            ),
+            "offset",
+        );
+
+        let trimmed = SurfaceGeometry::Trimmed(Box::new(
+            TrimmedSurface::new(plane, (-1e3, 1e3), (-1e3, 1e3), T).unwrap(),
+        ));
+        bounded(
+            trimmed,
+            chart((0.0, 0.0), (1.0, 1.0)),
+            around(&[Point::ORIGIN, Point::new(1.0, 1.0, 0.0)], 1e-9),
+            "trimmed",
         );
     }
 }

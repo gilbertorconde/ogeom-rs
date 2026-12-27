@@ -2134,8 +2134,9 @@ fn wall_boxes(model: &Model, slab: &Slab, tol: Tolerances) -> OgeomResult<Vec<Wa
 /// The boxes of a B-spline net's spans: over each knot span of each
 /// direction, the box of the degree plus one rows of control points the
 /// net there is a weighted mean of, which holds it there where every
-/// weight is positive. The spans together cover the net's domain. `None`
-/// where a weight is not positive or the knots do not fit the grid.
+/// weight is positive, widened by what evaluating the mean rounds
+/// ([`blended`]). The spans together cover the net's domain. `None` where
+/// a weight is not positive or the knots do not fit the grid.
 fn span_boxes(net: &ogeom_geom::BSplineSurface) -> Option<Vec<Aabb>> {
     let grid = net.grid();
     let spans = |knots: &ogeom_math::KnotVector, count: usize| -> Option<Vec<usize>> {
@@ -2153,6 +2154,7 @@ fn span_boxes(net: &ogeom_geom::BSplineSurface) -> Option<Vec<Aabb>> {
         spans(net.v_knots(), grid.v_count())?,
     );
     let (pu, pv) = (net.u_knots().degree(), net.v_knots().degree());
+    let margin = blended(pu + pv, net_bounds(net)?);
     let mut boxes = Vec::with_capacity(us.len() * vs.len());
     for &i in &us {
         for &j in &vs {
@@ -2166,7 +2168,7 @@ fn span_boxes(net: &ogeom_geom::BSplineSurface) -> Option<Vec<Aabb>> {
                     points.push(p.point());
                 }
             }
-            boxes.push(Aabb::of_points(&points));
+            boxes.push(Aabb::of_points(&points).expanded(margin));
         }
     }
     Some(boxes)
@@ -2300,7 +2302,8 @@ fn face_window(model: &Model, face: &Shape, tol: Tolerances) -> Option<((f64, f6
 }
 
 /// The box of a B-spline net's control points, which hold it in their hull
-/// where every weight is positive.
+/// where every weight is positive, widened by what evaluating it rounds
+/// ([`blended`]).
 fn net_bounds(net: &ogeom_geom::BSplineSurface) -> Option<Aabb> {
     let grid = net.grid();
     let mut points = Vec::with_capacity(grid.u_count() * grid.v_count());
@@ -2313,18 +2316,41 @@ fn net_bounds(net: &ogeom_geom::BSplineSurface) -> Option<Aabb> {
             points.push(p.point());
         }
     }
-    Some(Aabb::of_points(&points))
+    let hull = Aabb::of_points(&points);
+    let levels = net.u_knots().degree() + net.v_knots().degree();
+    Some(hull.expanded(blended(levels, hull)))
+}
+
+/// What evaluating a spline over `levels` levels of its knots may round,
+/// twice over, at a point of the hull `hull` of its control points: a
+/// point is a mean of the control points, weights no less than nought
+/// however they round, and each of the `2 levels + 1` blends (products and
+/// sums) is off by under four ulps of the largest coordinate of the hull,
+/// so eight ulps of it each.
+fn blended(levels: usize, hull: Aabb) -> f64 {
+    let reach = hull.low().zip(hull.high()).map_or(0.0, |(l, h)| {
+        l.to_array()
+            .into_iter()
+            .chain(h.to_array())
+            .fold(0.0_f64, |m, x| m.max(x.abs()))
+    });
+    #[allow(clippy::cast_precision_loss, reason = "a small degree")]
+    let blends = 2.0 * levels as f64 + 1.0;
+    8.0 * f64::EPSILON * blends * reach
 }
 
 /// The window of the chart `pcurve` covers over `range`, widened by the
-/// parametric slack a surface clamps to its domain: a line's ends, or a
+/// parametric slack a surface clamps to its domain: a line's ends, between
+/// which its evaluated points lie (a point is its origin plus its
+/// direction times the parameter, monotone in it however it rounds), or a
 /// B-spline's control points, which hold it in their hull where every
-/// weight is positive.
+/// weight is positive, widened by what evaluating it rounds ([`blended`]).
 fn chart_window(
     pcurve: &PlanarCurve,
     range: (f64, f64),
     tol: Tolerances,
 ) -> Option<((f64, f64), (f64, f64))> {
+    let mut rounds = 0.0;
     let points: Vec<ogeom_math::Point2> = match pcurve {
         PlanarCurve::Line(_) => vec![
             pcurve.point_at(range.0, tol).ok()?,
@@ -2338,11 +2364,17 @@ fn chart_window(
                 }
                 points.push(p.point());
             }
+            let reach = points
+                .iter()
+                .fold(0.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+            #[allow(clippy::cast_precision_loss, reason = "a small degree")]
+            let blends = 2.0 * spline.knots().degree() as f64 + 1.0;
+            rounds = 8.0 * f64::EPSILON * blends * reach;
             points
         }
         _ => return None,
     };
-    let slack = tol.parametric();
+    let slack = tol.parametric() + rounds;
     let mut window = (
         (f64::INFINITY, f64::NEG_INFINITY),
         (f64::INFINITY, f64::NEG_INFINITY),
@@ -2363,6 +2395,14 @@ fn chart_window(
 /// radius they are greatest and least at the window's ends or where the
 /// angle crosses an axis of the frame, so the box of those points is the
 /// part's in the frame, and that box carried into space holds it.
+///
+/// A point a drum or a cone evaluates to is `o + x a + y b + z c` with `a`
+/// and `b` the radius times a cosine and a sine, summed in the order a
+/// corner here is, each step monotone in `a`, `b` and `c` however it
+/// rounds: so the corners bound every point whose `a` and `b` lie between
+/// the extremes read. A sine or a cosine is within an ulp of its value,
+/// which runs between its values at the angles read, so the extremes are
+/// widened by four ulps of the radius.
 fn sector_bounds(
     frame: &ogeom_math::Frame,
     radii: (f64, f64),
@@ -2392,6 +2432,11 @@ fn sector_bounds(
             high = (high.0.max(a), high.1.max(b));
         }
     }
+    let slack = 4.0 * f64::EPSILON * radii.0.abs().max(radii.1.abs());
+    let (low, high) = (
+        (low.0 - slack, low.1 - slack),
+        (high.0 + slack, high.1 + slack),
+    );
     let mut corners = Vec::with_capacity(8);
     for a in [low.0, high.0] {
         for b in [low.1, high.1] {
@@ -2525,5 +2570,39 @@ mod tests {
         assert!(!swept(&net(still, nudged, false)));
         // Both rows lifted 1e-6 up the axis, off the cone.
         assert!(!swept(&net(nudge, along_normal(1.5), false)));
+    }
+
+    /// A bicubic net whose control points all have `x = 1e7`: the exact
+    /// net lies in that plane, and blending equal numbers need not give
+    /// them back. Its box and its spans' boxes hold the points it
+    /// evaluates to.
+    #[test]
+    fn a_net_whose_poles_share_a_far_coordinate_is_held_by_its_boxes() {
+        use ogeom_geom::Surface as _;
+        let points = (0..16)
+            .map(|k| {
+                let (i, j) = (f64::from(k / 4), f64::from(k % 4));
+                Point::new(1e7, i * 1.7 - j * 0.3, i * j * 0.9 + j)
+            })
+            .collect();
+        let knots = || KnotVector::clamped_uniform(3, 4).unwrap();
+        let grid = ControlGrid::new(points, 4, 4).unwrap();
+        let net = BSplineSurface::new(knots(), knots(), &grid, T).unwrap();
+        let whole = super::net_bounds(&net).unwrap();
+        let spans = super::span_boxes(&net).unwrap();
+        let mut rounded_off = false;
+        for i in 0..=120 {
+            for j in 0..=120 {
+                let (u, v) = (f64::from(i) / 120.0, f64::from(j) / 120.0);
+                let p = net.point_at(u, v, T).unwrap();
+                rounded_off |= p.x != 1e7;
+                assert!(whole.contains(p), "{p:?} escaped {whole}");
+                assert!(
+                    spans.iter().any(|b| b.contains(p)),
+                    "{p:?} escaped the spans"
+                );
+            }
+        }
+        assert!(rounded_off, "no point rounded off the plane");
     }
 }

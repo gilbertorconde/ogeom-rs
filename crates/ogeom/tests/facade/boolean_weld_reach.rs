@@ -365,9 +365,9 @@ fn a_cylinder_passing_a_block_corner_with_a_loose_top_in_every_frame() {
 /// top plane's chart, the rectangle's edges curves on that plane, the two
 /// tops then widened loose, and a box twelve by twelve by two standing on
 /// the top over the rectangle and beyond. The fuse is the two side by
-/// side and the cut either one whole. The two share no volume: a common
-/// part that is made holds nothing. It is refused in every frame, as it
-/// was before the weld was narrowed anywhere.
+/// side and the cut either one whole. The two share no volume: the common
+/// part is made in every frame and holds nothing. The rectangle's edges
+/// are bounded by their stretch of the plane, which runs on without end.
 #[test]
 fn a_box_on_a_top_split_along_its_chart_with_loose_tops_in_every_frame() {
     use ogeom::algo::{SheetMethod, SheetPlacement, SurfaceSheet};
@@ -428,7 +428,9 @@ fn a_box_on_a_top_split_along_its_chart_with_loose_tops_in_every_frame() {
                     Ok(())
                 }
                 Ok(_) => Err("a common part of two solids sharing no volume".into()),
-                Err(_) => Ok(()),
+                Err(e) => Err(format!(
+                    "the common of solids that only touch is refused: {e}"
+                )),
             };
         }
         valid_of_volume(model, &made?, expected(name, swap, 1000.0, 288.0, 0.0))
