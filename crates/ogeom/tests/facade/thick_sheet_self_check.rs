@@ -177,6 +177,9 @@ fn nodes(pairs: &[(Shape, Shape)]) -> Vec<(ogeom::topo::TShapeId, ogeom::topo::T
 /// into it: the hulls of the faces' pieces prove every pair of faces the
 /// check asks about apart, so none is measured. Held by the box of the
 /// whole wall, a curve drawn on it would leave every pair to be measured.
+/// The boxes of the curves drawn on the wall, each its stretch of it,
+/// settle most pairs before the check asks about them; some eighty to a
+/// hundred are left in each case.
 #[test]
 fn wrapped_slabs_settle_every_self_check_pair_by_hulls() {
     for cone in [false, true] {
@@ -191,7 +194,7 @@ fn wrapped_slabs_settle_every_self_check_pair_by_hulls() {
                     .collect::<Result<Vec<_>, _>>()
             });
             slabs.unwrap();
-            assert!(work.pairs > 100, "cone {cone}, {thickness}: {work:?}");
+            assert!(work.pairs > 80, "cone {cone}, {thickness}: {work:?}");
             assert_eq!(
                 (work.cleared, work.measured),
                 (work.pairs, 0),

@@ -2417,8 +2417,12 @@ fn window_bounds(
             tol,
         )?,
         SurfaceGeometry::Sphere(_) | SurfaceGeometry::Torus(_) => surface_bounds(surface, tol)?,
+        // A point is its basis's moved the distance along a unit normal,
+        // which rounds to within a few ulps of each.
         SurfaceGeometry::Offset(o) => {
-            window_bounds(o.basis(), u, v, tol)?.expanded(o.distance().abs())
+            let basis = window_bounds(o.basis(), u, v, tol)?;
+            let d = o.distance().abs();
+            basis.expanded(TURN_ROUNDING.mul_add(d + largest(&basis), d))
         }
         SurfaceGeometry::Extrusion(e) => {
             let base = curve_window_bounds(e.curve(), u, tol)?;
@@ -2427,7 +2431,10 @@ fn window_bounds(
         }
         // Every point of the window lies on a circle about the axis through
         // a point of the curve's window, no farther from the axis than the
-        // farthest corner of that window's box.
+        // farthest corner of that window's box. The turn rounds by under
+        // eighteen ulps of the largest coordinate of the curve's point and
+        // of the axis point together, the distance and the projection by
+        // under ten more: twice [`TURN_ROUNDING`] of that sum holds both.
         SurfaceGeometry::Revolution(r) => {
             let curve = curve_window_bounds(r.curve(), v, tol)?;
             let axis = r.axis();
@@ -2438,8 +2445,10 @@ fn window_bounds(
                 along = along.with_point(axis.project(corner));
             }
             let radial = Vector::splat(reach);
+            let pivot = largest(&Aabb::of_point(axis.location));
             match (along.low(), along.high()) {
-                (Some(low), Some(high)) => Aabb::of_corners(low - radial, high + radial),
+                (Some(low), Some(high)) => Aabb::of_corners(low - radial, high + radial)
+                    .expanded(2.0 * TURN_ROUNDING * (largest(&curve) + pivot)),
                 _ => Aabb::EMPTY,
             }
         }
@@ -2448,6 +2457,20 @@ fn window_bounds(
             surface_bounds(surface, tol)?
         }
         SurfaceGeometry::Trimmed(t) => window_bounds(t.basis(), u, v, tol)?,
+    })
+}
+
+/// Sixteen ulps, relative: twice the eight roundings a coordinate summed
+/// from at most four terms, each of at most three rounded factors, carries.
+const TURN_ROUNDING: f64 = 16.0 * f64::EPSILON;
+
+/// The largest magnitude of any coordinate of `bound`.
+fn largest(bound: &ogeom_math::Aabb) -> f64 {
+    bound.low().zip(bound.high()).map_or(0.0, |(low, high)| {
+        low.to_array()
+            .into_iter()
+            .chain(high.to_array())
+            .fold(0.0, |m, x| m.max(x.abs()))
     })
 }
 
