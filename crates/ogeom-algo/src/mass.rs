@@ -1707,6 +1707,34 @@ pub(crate) fn flags_agree(model: &Model, shape: &Shape, tol: Tolerances) -> Ogeo
         if uses.iter().all(|(_, owner, _)| *owner == uses[0].1) {
             continue;
         }
+        // A face walking the edge each way equally often walks it out and
+        // back: a slit the booleans leave in it. Its walks tie it to the
+        // faces beside it, and are kept where the uses balance. Where they
+        // do not, another face holding the edge is unread (a sphere holding
+        // its pole) or turned against its neighbour, or its own walks are
+        // misread, and the slit's walks are set aside: walking the edge both
+        // ways, they say nothing about which way that face or its
+        // neighbours face.
+        let ahead = uses.iter().filter(|(ahead, ..)| *ahead).count();
+        let kept: Vec<(bool, usize, bool)>;
+        let uses = if ahead * 2 == uses.len() {
+            uses
+        } else {
+            let balanced = |owner: usize| {
+                let mine = uses.iter().filter(|(_, at, _)| *at == owner);
+                let ahead = mine.clone().filter(|(ahead, ..)| *ahead).count();
+                ahead * 2 == mine.count()
+            };
+            kept = uses
+                .iter()
+                .copied()
+                .filter(|(_, owner, _)| !balanced(*owner))
+                .collect();
+            if kept.iter().all(|(_, owner, _)| *owner == kept[0].1) {
+                continue;
+            }
+            &kept
+        };
         // An edge between two faces that each walk it one way only ties
         // them: as they stand where they walk it opposite ways, one turned
         // against the other where they walk it the same way.

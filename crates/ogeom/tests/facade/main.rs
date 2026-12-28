@@ -169,6 +169,7 @@ mod step_geometry_kinds;
 mod step_pmi_rules;
 mod step_surface_curves;
 mod step_unseamed_faces;
+mod stopped_ball_exchange;
 mod surface_curve_sweeps;
 mod surface_lofts;
 mod sweep_ends;

@@ -114,6 +114,7 @@ mod sides_across_the_join;
 mod signed_corner_beside_bevel;
 mod signed_trim;
 mod sphere_corner_arcs;
+mod stopped_ball;
 mod swallowtail;
 mod switch_over;
 mod tangent_chain;

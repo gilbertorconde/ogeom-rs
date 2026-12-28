@@ -4146,19 +4146,19 @@ rule settled here is the second statement's, carried across the zone:
   crease, and the faces of the tight zone (a floor narrower than twice the
   radius, a corner face) are buried where the fill covers them. Each round
   still meets its own wall G1.
-- At a square corner whose corner face is a cylinder tangent to both
-  walls and tighter than the radius (a pocket's corner rounded earlier),
-  the request is refused by name. The ball rolling along a wall stops
-  against the next wall clear of the corner face, and the material
-  between that ball, the floor, both walls and the corner face is what no
-  ball resting on the floor reaches. The two bands mitred there leave
-  part of it air, as they do at a sharp corner; what rules them out here
-  is that they fill less than the round at the corner's own radius, where
-  the ball rolls round the corner face, so the result would jump as the
-  radius passes the corner's. The corner where the ball stops is not
-  built. A corner face meeting a wall at a kink, on one side or both, has
-  no such round to jump from and gets the union. Across a narrow floor no ball is clear of the far wall,
-  and the union is the trimmed intersection above.
+- At a corner face tighter than the radius between two planar walls
+  neither parallel nor in line (a pocket's corner rounded earlier, a
+  cylinder meeting its walls at kinks, an elliptic corner), the ball
+  rolling along a wall stops where it touches the other wall's plane too,
+  clear of the corner face. The material between that ball, the floor,
+  both walls and the corner face is what no ball resting on the floor
+  reaches, and it is filled (amendment "the ball stopped against both
+  walls"). The bands mitred there would leave part of it air and fill
+  less than the round at a tangent corner's own radius, where the ball
+  rolls round the corner face. Across a narrow floor no ball is clear of
+  the far wall, no ball stops, and the union is the trimmed intersection
+  above, but at a circular corner face tangent to both walls, which is
+  refused by name.
 - **The strategies** are the three switches `narrow_blend_made`,
   `narrow_whole_face` and `narrow_partial_face`, on by default and tried
   cheapest first. They say what the tight zone may be made of, and each
@@ -7052,6 +7052,125 @@ culprits a checked refusal names are read on the solid as given; only the
 edges it removes are read with the features aside. The boxes are
 axis-aligned, so on a turned part a feature the blends miss may still
 refuse. Rounding every edge of a bracket with holes is still refused.
+
+### Amendment: the ball stopped against both walls (#1962)
+
+A pocket's floor loop asked wider than its corner rounds was refused by
+name, however little wider, and a corner arc meeting its walls a hair off
+tangent built the two bands mitred at the corner. That mitre leaves air
+under the ball no ball reaches, and the result jumped as the arc passed
+from a kink to tangent.
+
+**Rule.**
+
+- At a corner face of a planar floor's rim tighter than the radius all
+  along, between two planar walls square to the floor that are neither
+  parallel nor in line, the ball resting on the floor rolls along each
+  wall until it touches the other wall's plane too, and stops there. Its
+  centre `c` stands the radius `r` above the floor and from both planes;
+  its feet on the walls lie past the corner face's ends.
+- In plan, the kite `K` with corners at the walls' meeting point `V`, the
+  two feet and `c`'s foot has square angles at the feet, the walls' angle
+  `theta` at `V`, `pi - theta` at `c`, and area `r^2 cot(theta / 2)`. No
+  ball resting on the floor reaches into `K` below `c`'s height but the
+  stopped one, so the fill there is the prism `K x [floor, floor + r]`
+  less the ball, in the air: the sphere about `c`, and a flat shelf at
+  `c`'s height where the corner face stands back from the ball's equator.
+  Above that height the walls and the corner face are kept, as each band
+  keeps its wall above its contact.
+- Each wall's band runs from its edge's end at the corner face, and the
+  corner's piece fills past it. Inside `K` a band's fill lies in the
+  piece, the ball's centre lying on the band's axis; outside `K`, past the
+  plane through `c` square to the other wall, it lies in the other band's
+  fill (it stands nearer the other wall than its own) or in the solid.
+  The result is the bands and the corner pieces fused in turn.
+- The ball is proved outside every face of the solid but the floor and
+  its two walls, each by its surface's hull; a face may touch it (beside a
+  tangent arc it passes the arc's ends `sqrt(r^2 + d^2) - r` off, `d` how
+  far its feet stand past them). A ball standing in another wall of the
+  passage stops nowhere: there a corner face meeting its walls at kinks
+  or an elliptic one keeps the union of a narrow passage, and a circular
+  one tangent to both walls is refused by name as a floor loop asked
+  wider than its corners' rounds, whether or not the ball stops at
+  another corner of the loop (an L whose narrow end is narrower than the
+  ball). A ball meeting the corner face or any other face is refused by
+  name, and so is one a face's hull cannot prove clear of it, giving how
+  far off the corner face's ends it passes. A feature standing apart from
+  the passage is set aside first and put back where the blends stay clear
+  of it (amendment "features standing apart"); one in the corner's room
+  is refused by name.
+- A sharp corner keeps its two bands mitred. They leave air under the
+  ball the stopped ball's fill holds: at a square corner they fill
+  `r^3 (2/3 - pi/6)` less than the corner rounded at a radius closing on
+  nothing, so the result jumps by that much per square corner as a corner
+  round grows from nothing (36.63 over a rectangular pocket at `r` = 4).
+- The piece is fused grown behind both walls and under the floor by a
+  quarter or a twentieth of the radius, more than twice the band's fit,
+  only where every face but the floor, the two walls and the corner face
+  is proved by its hull to keep that fit clear of the grown piece and a
+  point of it under the floor is in the solid; otherwise it is refused by
+  name. Two balls stopped at one wall's ends whose feet meet or cross are
+  refused by name.
+- Feet within the confusion distance of a corner face's end make no stop.
+  Near it the ball passes the end `sqrt(r^2 + d^2) - r` off, `d` how far
+  its feet stand past it, and the flat at its centre's height pinches to
+  that width there. Where the fill then does not build or prove, the
+  request is refused by name, naming what failed and giving the width.
+  Swept from a tenth to 1e-7 under the radius and 1e-7 and 1e-3 over it,
+  at `r` = 4 and 2 square and at `r` = 4 between walls at 63.4 and 116.6
+  degrees, every case builds to the closed form within 1e-6 of the
+  block's volume, measured on its faces at the default chord and at 1e-3,
+  or is refused by name: a tenth and a
+  hundredth under build in every case; from about 5e-3 to 5e-6 under, the
+  boolean fusing a band or a piece refuses at some corner radii (a
+  contact over faces it does not read as coincident) and builds at the
+  others; 1e-6 under, the ball passes the ends 1.25e-13 off and is not
+  proved clear; 1e-7 under, the feet are within the confusion distance;
+  1e-7 over, no round of this kind builds, as before. At a tangent arc's
+  radius the closed form below gives
+  `pi r^3 / 12` at a square corner, the fill under the eighth of a ball
+  of amendment "a rim's round at its wall's radius", and as a kink closes
+  on tangent it
+  closes on the tangent corner's: the fill is continuous across both,
+  and the builds on either side of that narrow band agree with it.
+- The rooms of the passage's pieces are read square to the walls: a face
+  or an edge whose box meets a room's box stands in it only where it is
+  not proved by its hull outside the room's own box, so a turned part
+  reads as it does unturned.
+- The narrow-passage switches apply: a circular corner face tangent to
+  both walls takes blend-made only, one meeting them at kinks or an
+  elliptic one whole face.
+
+**Oracle** (`tests/fillet/stopped_ball.rs`, `narrow_passage.rs`,
+`loop_over_rounds.rs`). Each corner fills `r A - (pi - theta) r^3 / 3`,
+`A` the kite's area in the air: `(r^2 - R^2) cot(theta / 2) + (pi -
+theta) R^2 / 2` beside an arc of radius `R` tangent to both walls; `r^2
+- (f m - phi R^2 / 2)` at a square corner beside an arc through both
+walls `f` from the corner about the point `m` in from both, with `cos(phi)
+= -2 m (f - m) / R^2`; `r^2 - a b (1 - pi / 4)` beside a quarter ellipse
+of semi-axes `a` and `b`. Each band fills `r^2 (1 - pi / 4)` per unit
+between the planes `r cot(theta / 2)` from each stopped corner's `V`; a
+sharp square corner's two bands cross over `r^3 (5 / 3 - pi / 2)`, and
+a reflex corner's pivot fills `pi / 2` times the spandrel's first moment
+about the wall, `r^3 (5 / 6 - pi / 4)`. Square corners rounded from 0.01
+to 3.99 under `r` = 4 and the sweep above, walls at 63.4 and 116.6
+degrees, triangles with corners of 30, 60 and 90 and of 45, 45 and 90
+degrees rounded at 1, four different corner radii, one corner rounded
+beside three sharp ones, an L with a reflex corner, arcs 5e-5 and 5e-3
+rad off tangent, an elliptic corner, two balls stopped at one short
+wall's ends, islands beside a stopped ball, and the pocket mirrored,
+moved 1e5 and turned a third of a turn about a slanted axis, its corners
+tangent or kinked: valid, the volume within 1e-6 of the block's,
+measured on the faces, one sphere about each `c`; the same pocket
+through STEP; and a loop at 3.99, 4, 4.01 and 4.1 over corners rounded
+at 4, the torus bands, the eighth of a ball and the stopped corner in
+turn. Each floor edge's history names the faces made from it: a wall's
+edge its band, a corner's arc the flat and the sphere.
+
+**Not covered.** Rounds of several radii keep the refusal. Walls leaning
+from square to the floor, a curved floor, and a corner face looser than
+the radius somewhere along it are not read as stops. A boss's foot has
+no stop: the ball rolls round its convex corner face.
 
 ## 12. Acceptance corpus
 

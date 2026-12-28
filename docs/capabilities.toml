@@ -245,6 +245,7 @@ symbols = [
 tests = [
     "crates/ogeom/tests/facade/built_by_hand.rs::a_hand_built_prism_closes_and_measures_its_closed_form",
     "crates/ogeom/tests/facade/trimmed_hole_mass.rs::a_trimmed_cylinder_bore_anywhere_gives_the_closed_form_moments",
+    "crates/ogeom-bool/tests/bool/slit_beside_a_pole.rs::a_slit_beside_a_sphere_holding_its_pole_measures_on_the_faces",
 ]
 
 [[capability]]
@@ -1397,9 +1398,12 @@ that region (a face touching it on the arc's end planes alone, such as an \
 earlier band ending there, to within a hundredth of the fit) and its arc and cap \
 edges are proved on their seats, and is not built by this route \
 otherwise. A floor loop asked wider than its \
-corners' rounds (no ball touches the floor and a round together) \
-is refused by name, however little wider: the ball stops against both \
-walls clear of the corner's round, and that corner is not built. A \
+corners' rounds (no ball touches the floor and a round together) stops \
+the ball against both walls clear of the corner's round, as the narrow \
+passages below read it; where it is not built (the arc asked alone, the \
+ball standing in another wall, its feet within the confusion distance \
+of the arc's ends, the fill not built or not proved clear where the \
+corner's round is a hair under the radius) it is refused by name. A \
 convex round wider than the round under such an arc (a box's \
 top loop over its rounded uprights) is refused by name, the solid read \
 where it is placed. A rim whose ball leaves its faces along the arc (an \
@@ -1847,6 +1851,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/contact_regressions.rs",
     "crates/ogeom-fillet/tests/fillet/rim_bounds.rs",
     "crates/ogeom-fillet/tests/fillet/loop_over_rounds.rs",
+    "crates/ogeom-fillet/tests/fillet/stopped_ball.rs",
     "crates/ogeom-fillet/tests/fillet/pocket_standoff.rs",
     "crates/ogeom-fillet/tests/fillet/band_over_holes.rs",
     "crates/ogeom-fillet/tests/fillet/seam_edges.rs",
@@ -2410,13 +2415,24 @@ circular or elliptic cylinder) standing within the radius of both walls, \
 or across a half cylinder or half elliptic cylinder tangent to two facing \
 walls, with open ends flush on end faces square to the edge: each wall's band keeps its constant section and runs on \
 through the zone, its spandrel prism fused into the solid, so the rounds \
-meet where they cross (a G0 crease) and meet their walls G1. A square \
-corner through a circular corner face tangent to both walls and tighter \
-than the radius (a pocket's corner rounded earlier) is refused by name: \
-the ball stops against the next wall clear of the corner face, and that \
-corner is not built. Blend-made \
-only takes stadium ends tangent to both walls and floors no wider than \
-twice the radius (exactly twice gives the half-circle trough; no wider \
+meet where they cross (a G0 crease) and meet their walls G1. At a \
+corner face tighter than the radius between walls at any angle neither \
+parallel nor in line (a pocket's corner rounded earlier, tangent or at \
+kinks, or elliptic), the ball rolling along a wall stops against the \
+other wall too, clear of the corner face: each band runs from its edge's \
+end and the corner fills the kite between the walls and the ball's \
+centre, the ball's height tall, less the ball (a sphere and a flat shelf \
+at the height of its centre), fused standing back into the material only \
+where the ball and that room are proved clear of every other face by \
+their hulls; a ball meeting another face or not proved clear of it is \
+refused by name, a feature apart from the passage is set aside and put \
+back, and where the ball would stand in another wall of the passage a \
+kinked or elliptic corner keeps the union while a tangent circular one \
+is refused by name. A sharp corner keeps its bands mitred, \
+`r^3 (2/3 - pi/6)` less per square corner than one rounded at a radius \
+closing on nothing. Blend-made \
+only takes stadium ends and corner arcs tangent to both walls, and \
+floors no wider than twice the radius (exactly twice gives the half-circle trough; no wider \
 than the radius, each band crosses the wall it faces); whole face also \
 takes a cylindrical corner face meeting its walls at kinks and an \
 elliptic corner face; partial face \
@@ -2599,7 +2615,7 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_through_slot_narrower_than_twice_the_radius",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_stadium_pocket_narrower_than_twice_the_radius",
-    "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_pocket_whose_corner_rounds_are_tighter_than_the_radius_is_refused_by_name",
+    "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_pocket_whose_corner_rounds_are_tighter_than_the_radius_stops_the_ball",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_pocket_whose_corners_are_kinked_arcs",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::each_strategy_off_passes_a_blend_made_passage_on",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_kinked_corner_needs_whole_face_or_partial_face",
@@ -2616,7 +2632,6 @@ tests = [
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_stadium_pocket_whose_ends_are_half_ellipses",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::an_elliptic_corner_needs_whole_face",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::an_elliptic_corner_looser_than_the_radius_is_refused_by_name",
-    "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::the_ellipse_reference_reads_a_circle_as_the_circle_s",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_band_crossing_a_thin_rib_rounds_through_it",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::the_rib_reference_holds_its_pieces",
     "crates/ogeom-fillet/tests/fillet/narrow_passage.rs::a_rib_whose_far_side_is_not_rounded_is_refused_by_name",

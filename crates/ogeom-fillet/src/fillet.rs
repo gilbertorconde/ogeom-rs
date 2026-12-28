@@ -350,10 +350,11 @@ fn where_placed(
 }
 
 /// The refusal of a floor arc asked wider than the corner round it runs
-/// in, where a ball would stop against both walls beside it
-/// ([`crate::engine::rim_concave_wider_than_wall`]): read before any route
-/// or overflow strategy builds the bands mitred in its place, the solid
-/// read where it is placed, baked into a copy of the model.
+/// in, where a ball would stop against both walls beside it and the
+/// stopped corner was not built ([`crate::engine::rim_concave_wider_than_wall`]):
+/// read before any route or overflow strategy builds the bands mitred in
+/// its place, the solid read where it is placed, baked into a copy of the
+/// model.
 ///
 /// # Errors
 ///
@@ -619,7 +620,8 @@ fn route(
 /// the tight zone may be made of; each takes what the ones before it take:
 ///
 /// - `narrow_blend_made`: constant-radius rounds only (the request's own
-///   rounds over a narrow floor, a stadium's ends tangent to both walls);
+///   rounds over a narrow floor, a stadium's ends or a pocket's corner
+///   arcs tangent to both walls);
 /// - `narrow_whole_face`: also one whole corner face no round made (a
 ///   cylinder meeting its walls at kinks);
 /// - `narrow_partial_face`: also a zone covering part of a wall's face
@@ -630,11 +632,25 @@ fn route(
 /// at sharp corners of any angle, at square corners through a corner face,
 /// or by a half cylinder between facing walls, and open ends flush on end
 /// faces. Facing walls may stand closer than the radius. A passage that
-/// the strategies switched on do not take is refused by name, and so is a
-/// square corner through a circular corner face tangent to both walls (a
-/// pocket's corner rounded earlier), whatever is switched on: the ball
-/// stops against the next wall clear of the corner face, and that corner
-/// is not built.
+/// the strategies switched on do not take is refused by name.
+///
+/// At a corner face tighter than the radius between two planar walls
+/// neither parallel nor in line (a pocket's corner rounded earlier, at any
+/// angle), the ball rolling along a wall stops where it touches the other
+/// wall too, clear of the corner face, and the fill there is the kite
+/// between the walls and the ball's centre, the ball's height tall, less
+/// the ball: a sphere and a flat shelf at the height of its centre. A
+/// circular corner face tangent to both walls takes blend-made only, one
+/// meeting them at kinks or an elliptic one whole face. Where the stopped
+/// ball would stand in another wall (a floor narrower than the ball) a
+/// corner face meeting its walls at kinks or an elliptic one keeps the
+/// union above, and a tangent circular corner face is refused by name, as
+/// a floor loop asked wider than its corners' rounds, whether or not the
+/// ball stops at another corner of the loop. A sharp corner keeps its two
+/// bands mitred, leaving air under the ball there that the stopped ball's
+/// fill holds: the fill at a square corner is `r^3 (2/3 - pi/6)` less
+/// sharp than rounded at a radius closing on nothing, so the result jumps
+/// by that much as a corner round grows from nothing.
 ///
 /// A chamfer takes the same options
 /// (a [`BlendRequest`](crate::BlendRequest) of bevels): blend into
@@ -843,6 +859,9 @@ pub(crate) fn rounds(
         ogeom_bail!(Construction, "a fillet of radius {radius} rounds nothing");
     }
     let asked: Vec<(Shape, f64)> = edges.iter().map(|e| (e.clone(), radius)).collect();
+    if let Some(built) = stopped_or_on(model, solid, edges, radius, overflow, tol)? {
+        return Ok(built);
+    }
     refused_as_wider_floor(model, solid, &asked, tol)?;
     if let Some(built) = piped_or_refused(model, solid, &asked, tol)? {
         return Ok(built);
@@ -852,6 +871,121 @@ pub(crate) fn rounds(
     }
     let built = rounded_as_today(model, solid, edges, radius, overflow, tol);
     trimmed_through(model, solid, &asked, built, overflow, tol)
+}
+
+/// The round of a floor's rim at one `radius` where the ball stops against
+/// both walls beside a corner face tighter than the radius
+/// ([`crate::engine::narrow_reach`]), read and built before any other
+/// route, the solid read where it is placed, baked into a copy of the model
+/// that replaces the caller's once built. `None` where no ball stops so.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`], by name, where a ball stops so and the
+/// corner is not built: the narrow-passage strategy it needs is off, or its
+/// fill will not build or prove; as reading the stop.
+fn stopped_or_on(
+    model: &mut Model,
+    solid: &Shape,
+    edges: &[Shape],
+    radius: f64,
+    overflow: Overflow,
+    tol: Tolerances,
+) -> OgeomResult<Option<Built>> {
+    // A stop needs a corner face's arc and the walls beside it.
+    if edges.len() < 3
+        || !edges.iter().any(|e| {
+            matches!(
+                crate::support::edge_curve(model, e, tol),
+                Ok((
+                    ogeom_geom::Curve::Circle(_) | ogeom_geom::Curve::Ellipse(_),
+                    _
+                ))
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let mut scratch = model.clone();
+    let asked: Vec<(Shape, f64)> = edges.iter().map(|e| (e.clone(), radius)).collect();
+    let Some((baked, traced)) = where_placed(&mut scratch, solid, &asked, tol)? else {
+        return Ok(None);
+    };
+    if scratch.kind_of(&baked.shape)? != ShapeType::Solid {
+        return Ok(None);
+    }
+    let traced: Vec<Shape> = traced.into_iter().map(|(e, _)| e).collect();
+    let Some(narrow) = crate::engine::narrow_reach(&scratch, &baked.shape, &traced, radius, tol)?
+    else {
+        return Ok(None);
+    };
+    if !narrow.stopped() {
+        return Ok(None);
+    }
+    if !narrow_taken(narrow.needs, overflow) {
+        narrow_refused(narrow.needs)?;
+    }
+    let built =
+        match crate::engine::narrow_built(&mut scratch, &baked.shape, &traced, &narrow, tol)? {
+            Ok(built) => built,
+            Err(declined) => ogeom_bail!(
+                Construction,
+                "a round of radius {radius} stops against both walls at a corner face tighter \
+             than the radius, and the fill between the ball, the floor, the walls and the \
+             corner does not build here: {} (the ball passes a corner face's end {:.3e} \
+             off, the width of the flat at its centre's height there); the corner where it \
+             stops is not built; see docs/CAPABILITIES.md, fillet.edge-blends",
+                declined.what(),
+                narrow.pinch()
+            ),
+        };
+    *model = scratch;
+    Ok(Some(Built::new(
+        built.shape,
+        baked.history.then(&built.history),
+    )))
+}
+
+/// Whether the narrow-passage strategies of `overflow` take a passage that
+/// `needs` so much.
+const fn narrow_taken(needs: crate::engine::NarrowNeeds, overflow: Overflow) -> bool {
+    match needs {
+        crate::engine::NarrowNeeds::BlendMade => {
+            overflow.narrow_blend_made || overflow.narrow_whole_face || overflow.narrow_partial_face
+        }
+        crate::engine::NarrowNeeds::WholeFace => {
+            overflow.narrow_whole_face || overflow.narrow_partial_face
+        }
+        crate::engine::NarrowNeeds::PartialFace => overflow.narrow_partial_face,
+    }
+}
+
+/// The refusal of a narrow passage that `needs` a strategy that is off.
+///
+/// # Errors
+///
+/// Always: [`OgeomError::Construction`], naming the strategy.
+fn narrow_refused(needs: crate::engine::NarrowNeeds) -> OgeomResult<()> {
+    match needs {
+        crate::engine::NarrowNeeds::BlendMade => ogeom_bail!(
+            Construction,
+            "the round passes a narrow passage, a concave zone tighter than \
+             the radius, and every narrow-passage strategy is off; see \
+             docs/CAPABILITIES.md, fillet.overflow"
+        ),
+        crate::engine::NarrowNeeds::WholeFace => ogeom_bail!(
+            Construction,
+            "the round passes a narrow passage spanning a face no \
+             constant-radius round made, and whole face and partial face \
+             are off; see docs/CAPABILITIES.md, fillet.overflow"
+        ),
+        crate::engine::NarrowNeeds::PartialFace => ogeom_bail!(
+            Construction,
+            "the round passes a narrow passage covering part of a wall's \
+             face, and partial face is off; see docs/CAPABILITIES.md, \
+             fillet.overflow"
+        ),
+    }
 }
 
 /// The behaviours of `overflow` tried before trim through on a round of
@@ -874,42 +1008,12 @@ fn before_trim_through(
     if model.kind_of(solid)? == ShapeType::Solid
         && let Some(narrow) = crate::engine::narrow_reach(model, solid, edges, radius, tol)?
     {
-        let taken = match narrow.needs {
-            crate::engine::NarrowNeeds::BlendMade => {
-                overflow.narrow_blend_made
-                    || overflow.narrow_whole_face
-                    || overflow.narrow_partial_face
-            }
-            crate::engine::NarrowNeeds::WholeFace => {
-                overflow.narrow_whole_face || overflow.narrow_partial_face
-            }
-            crate::engine::NarrowNeeds::PartialFace => overflow.narrow_partial_face,
-        };
-        if taken {
-            if let Some(built) = crate::engine::narrow_built(model, solid, edges, &narrow, tol)? {
+        if narrow_taken(narrow.needs, overflow) {
+            if let Ok(built) = crate::engine::narrow_built(model, solid, edges, &narrow, tol)? {
                 return Ok(Some(built));
             }
         } else {
-            match narrow.needs {
-                crate::engine::NarrowNeeds::BlendMade => ogeom_bail!(
-                    Construction,
-                    "the round passes a narrow passage, a concave zone tighter than \
-                     the radius, and every narrow-passage strategy is off; see \
-                     docs/CAPABILITIES.md, fillet.overflow"
-                ),
-                crate::engine::NarrowNeeds::WholeFace => ogeom_bail!(
-                    Construction,
-                    "the round passes a narrow passage spanning a face no \
-                     constant-radius round made, and whole face and partial face \
-                     are off; see docs/CAPABILITIES.md, fillet.overflow"
-                ),
-                crate::engine::NarrowNeeds::PartialFace => ogeom_bail!(
-                    Construction,
-                    "the round passes a narrow passage covering part of a wall's \
-                     face, and partial face is off; see docs/CAPABILITIES.md, \
-                     fillet.overflow"
-                ),
-            }
+            narrow_refused(narrow.needs)?;
         }
     }
     if let Some(built) = blend_into_round_step(model, solid, edges, radius, overflow, tol)? {

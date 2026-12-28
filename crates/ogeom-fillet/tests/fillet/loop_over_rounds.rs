@@ -732,19 +732,21 @@ fn a_top_loop_wider_than_its_upright_rounds_in_a_compound_or_round_a_void_is_ref
     wider_than_wall("voided", refused, small, big);
 }
 
-/// A pocket's floor loop asked wider than its rounded corners (5): no ball
-/// of that radius fits inside a corner's round to touch the floor and the
-/// round together. The ball rolling along a wall's floor stops against the
-/// next wall, its centre at `(15 + r, 10 + r, 12 + r)` beside the first
-/// corner, and the material between that ball and the corner's round is
-/// what no ball of air reaches; that corner is not built, so the loop is
-/// refused by name, however little wider than the corners it is asked.
-/// The corners' own radius and a hair under it still close on their balls
-/// ([`pocket_corners_close_on_balls`]).
+/// A pocket's floor loop asked wider than its rounded corners (5): the
+/// ball rolling along the floor stops against both walls at each corner,
+/// its centre `r` above the floor and from both walls, clear of the
+/// corner's round. Each corner fills the `r` by `r` kite less the corner's
+/// material, `r` tall, less the quarter of the ball's lower half:
+/// `r (r^2 - (1 - pi/4) 25) - pi r^3 / 6`; each straight band runs between the
+/// two balls' planes, `2 r` shorter than its wall. A hair wider than the
+/// corners the ball passes the arcs' ends `sqrt(r^2 + d^2) - r` off, `d`
+/// how far its feet stand past them, and the flat at its centre's height
+/// pinches to that: from 1e-7 there down the loop is refused by name. So
+/// is any arc asked alone, its walls' edges not asked with it.
 #[test]
-fn a_pocket_floor_loop_wider_than_its_corners_is_refused_by_name() {
+fn a_pocket_floor_loop_wider_than_its_corners_stops_the_ball() {
     let corner = 5.0_f64;
-    for wider in [6.0, 5.001, 5.00001, 5.000_000_1] {
+    for wider in [6.0, 5.5, 5.001, 5.00001, 5.000_000_1] {
         let mut m = Model::new();
         let p = pocket(&mut m);
         let uprights = pocket_uprights(&m, &p);
@@ -760,18 +762,43 @@ fn a_pocket_floor_loop_wider_than_its_corners_is_refused_by_name() {
             .cloned()
             .collect();
         assert_eq!(arcs.len(), 4);
-        for request in [
-            BlendRequest::new().round(floor.clone(), wider),
-            BlendRequest::new().round([arcs[0].clone()], wider),
-        ] {
+        let mut requests = vec![BlendRequest::new().round([arcs[0].clone()], wider)];
+        if wider - corner > 0.1 {
+            let mut scratch = m.clone();
+            let s = BlendRequest::new()
+                .round(floor.clone(), wider)
+                .build(&mut scratch, &f, T)
+                .unwrap_or_else(|e| panic!("r {wider}: {e}"))
+                .shape;
+            let found = ogeom_algo::check(&scratch, &s, T).unwrap();
+            assert!(found.is_valid(), "r {wider}: {found}");
+            let r = wider;
+            let section = r * r * (1.0 - FRAC_PI_4);
+            let corner_material = corner * corner * (1.0 - FRAC_PI_4);
+            let want = 60.0 * 40.0 * 20.0 - 30.0 * 20.0 * 8.0
+                + 4.0 * corner_material * 8.0
+                + section * 2.0f64.mul_add(20.0 - 2.0 * r, 2.0 * (30.0 - 2.0 * r))
+                + 4.0 * r.mul_add(r * r - corner_material, -PI * r.powi(3) / 6.0);
+            let got = volume(&scratch, &s);
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "r {wider}: volume {got}, by hand {want}"
+            );
+            let (_, _, spheres) = faces_by_kind(&scratch, &s);
+            assert_eq!(spheres.len(), 4, "r {wider}");
+        } else {
+            requests.push(BlendRequest::new().round(floor.clone(), wider));
+        }
+        for request in requests {
             let mut scratch = m.clone();
             let got = request.build(&mut scratch, &f, T);
             let Err(e) = got else {
                 panic!("r {wider}: built");
             };
+            let e = e.to_string();
             assert!(
-                e.to_string()
-                    .contains("is wider than the corner's round: no ball of that radius fits"),
+                e.contains("is wider than the corner's round: no ball of that radius fits")
+                    || e.contains("the width of the flat at its centre's height"),
                 "r {wider}: refused otherwise: {e}"
             );
         }

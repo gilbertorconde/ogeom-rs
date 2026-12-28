@@ -2223,9 +2223,10 @@ pub(crate) fn ball_fits_within(
                 ogeom_bail!(
                     Construction,
                     "a concave blend of radius {radius} on the edge through {p:?} sets \
-                     back {setback} across a face that does not reach so far, and would \
-                     lay its fill past that face's side over nothing; see \
-                     docs/CAPABILITIES.md, fillet.edge-blends"
+                     back {setback:.6} across a face that does not reach so far (its contact \
+                     falls past the face's side or in an opening of it), and would lay its \
+                     fill past that face's side over nothing; see docs/CAPABILITIES.md, \
+                     fillet.edge-blends"
                 );
             }
             if probing {
@@ -2239,8 +2240,9 @@ pub(crate) fn ball_fits_within(
                     continue;
                 }
                 let refusal = format!(
-                    "a blend of radius {radius} on the edge through {p:?} sets back {setback} \
-                     across a face that does not reach so far"
+                    "a blend of radius {radius} on the edge through {p:?} sets back \
+                     {setback:.6} across a face that does not reach so far (its contact falls \
+                     past the face's side or in an opening of it)"
                 );
                 // A solid that bounds no inside says nothing of where the
                 // contact stands, and the station is let run off.
