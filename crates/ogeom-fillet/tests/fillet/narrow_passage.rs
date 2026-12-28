@@ -5,7 +5,7 @@
 //! where they cross: the fill is the union of the bands' fills.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
-use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use ogeom_core::Tolerances;
 use ogeom_fillet::{BlendRequest, Overflow};
@@ -340,15 +340,6 @@ fn rectangle_fill(wide: f64, long: f64, n: usize) -> f64 {
     integral(|s| h(s) * 8.0f64.mul_add(-s, 2.0 * (wide + long)), R, n)
 }
 
-/// The fill over one corner's material, where an arc of radius `rc` about
-/// the point `m` in from both walls bounds it: by symmetry twice the part
-/// nearer the first wall, its height `H` of the distance `a` to it.
-fn corner_fill(rc: f64, m: f64, n: usize) -> f64 {
-    let diagonal = rc.mul_add(-FRAC_1_SQRT_2, m);
-    let below = |a: f64| m - (rc * rc - (a - m).powi(2)).max(0.0).sqrt();
-    2.0 * integral(|a| h(a) * (below(a) - a).max(0.0), diagonal, n)
-}
-
 /// The largest angle between the normals either side of each edge where a
 /// round (a cylinder of radius `R`) meets a wall (a plane square to the
 /// floor and holding the round's axis direction), sampled along the edge; and the joins' count. These are G1.
@@ -502,22 +493,35 @@ fn a_stadium_pocket_narrower_than_twice_the_radius() {
     assert!(!floor_left(&m, &built.shape), "the floor is taken whole");
 }
 
+/// The fill of the 20 by 14 pocket whose four square corners stop the
+/// ball against both walls (ADR 0001, amendment "the ball stopped against
+/// both walls"), each corner's face leaving `material` of the `R` by `R`
+/// kite in the solid: each band runs between the planes through the
+/// stopped balls' centres, `2 R` shorter than its wall, and each corner
+/// takes the kite in the air times `R` less the quarter of the lower half
+/// ball, `R (R^2 - material) - pi R^3 / 6`.
+fn stopped_fill(material: f64) -> f64 {
+    let section = R * R * (1.0 - FRAC_PI_4);
+    let bands = section * 2.0f64.mul_add(14.0 - 2.0 * R, 2.0 * (20.0 - 2.0 * R));
+    4.0f64.mul_add(R.mul_add(R * R - material, -PI * R.powi(3) / 6.0), bands)
+}
+
 /// A pocket whose corners are rounded tangent to both walls, tighter than
 /// the radius: the ball rolling along a wall's floor stops against the
-/// next wall clear of the corner's round, and the corner where it stops is
-/// not built. The bands mitred there would leave air under that ball that
-/// no ball resting on the floor reaches, and would remove less than the
-/// round at the corners' own radius, where the ball rolls round them; the
-/// request is refused by name with every strategy on.
+/// next wall clear of the corner's round, and the fill there is the kite
+/// between the walls and the ball less the ball. The corner face leaves
+/// `rc^2 (1 - pi / 4)` of the kite in the solid.
 #[test]
-fn a_pocket_whose_corner_rounds_are_tighter_than_the_radius_is_refused_by_name() {
+fn a_pocket_whose_corner_rounds_are_tighter_than_the_radius_stops_the_ball() {
     let mut m = Model::new();
     let s = cornered(&mut m, 2.0, 2.0);
     assert_eq!(rim(&m, &s).len(), 8);
-    let why = refusal(&mut m, &s, Overflow::default());
-    assert!(
-        why.contains("is wider than the corner's round: no ball of that radius fits"),
-        "{why}"
+    check_case(
+        "pocket tangent corners rc 2",
+        &mut m,
+        &s,
+        Overflow::default(),
+        (stopped_fill(4.0 * (1.0 - FRAC_PI_4)), 0.0),
     );
 }
 
@@ -527,19 +531,26 @@ fn kinked_centre() -> f64 {
     (k + 2.0f64.mul_add(rc * rc, -(k * k)).sqrt()) / 2.0
 }
 
+/// The kinked corner's material: the two `2` by `m` rectangles between the
+/// walls and the arc's centre less the sector of radius 3 between the
+/// kinks, `2 m - phi 9 / 2` with `cos(phi) = -2 m (2 - m) / 9`.
+fn kinked_material() -> f64 {
+    let m = kinked_centre();
+    let phi = (-2.0 * m * (2.0 - m) / 9.0).acos();
+    2.0f64.mul_add(m, -phi * 4.5)
+}
+
 #[test]
 fn a_pocket_whose_corners_are_kinked_arcs() {
     let mut m = Model::new();
     let s = cornered(&mut m, kinked_centre(), 2.0);
     assert_eq!(rim(&m, &s).len(), 8);
-    let oracle =
-        reference(|n| rectangle_fill(20.0, 14.0, n) - 4.0 * corner_fill(3.0, kinked_centre(), n));
     check_case(
         "pocket kinked corners rc 3",
         &mut m,
         &s,
         Overflow::default(),
-        oracle,
+        (stopped_fill(kinked_material()), 0.0),
     );
 }
 
@@ -622,8 +633,8 @@ fn a_kinked_corner_needs_whole_face_or_partial_face() {
         .overflow(partial_only)
         .build(&mut m, &s, T)
         .unwrap();
-    let expected = rectangle_fill(20.0, 14.0, 48) - 4.0 * corner_fill(3.0, kinked_centre(), 48);
-    assert!((volume(&m, &built.shape) - before - expected).abs() < 1e-5);
+    let expected = stopped_fill(kinked_material());
+    assert!((volume(&m, &built.shape) - before - expected).abs() < 1e-6);
     let mut m = Model::new();
     let s = cornered(&mut m, kinked_centre(), 2.0);
     let why = refusal(&mut m, &s, narrow_off());
@@ -642,25 +653,10 @@ fn plain(f: impl Fn(f64) -> f64, lo: f64, hi: f64, n: usize) -> f64 {
 #[test]
 fn the_reference_reproduces_the_closed_forms() {
     // Walls with no corner faces: the strip integral of the walls'
-    // perimeter against its spandrels' closed form, before the corners.
+    // perimeter against its spandrels' closed form.
     let spandrel = R * R - PI * R * R / 4.0;
     let along = integral(|s| h(s) * 2.0 * (20.0 + 14.0), R, 48);
     assert!((along - 2.0 * (20.0 + 14.0) * spandrel).abs() < 1e-9);
-    // A corner's material: the symmetric reading against both halves
-    // integrated directly, `H(min(a, c))` over `c` under the arc at each
-    // `a`, split where the arc crosses the diagonal.
-    for (rc, m, k) in [(2.0, 2.0, 2.0), (3.0, kinked_centre(), 2.0)] {
-        let under = |a: f64| m - (rc * rc - (a - m).powi(2)).max(0.0).sqrt();
-        let column = |a: f64| {
-            let top = under(a);
-            let low = integral(h, a.min(top), 24);
-            low + h(a) * (top - a).max(0.0)
-        };
-        let diagonal = rc.mul_add(-FRAC_1_SQRT_2, m);
-        let direct = integral(column, diagonal, 48) + plain(column, diagonal, k, 48);
-        let symmetric = corner_fill(rc, m, 48);
-        assert!((symmetric - direct).abs() < 1e-9, "{symmetric} {direct}");
-    }
 }
 
 /// Where the ball resting on the floor and on the top edge of a wall `h`
@@ -1372,50 +1368,6 @@ fn elliptic_stadium(m: &mut Model, a: f64) -> Shape {
     )
 }
 
-/// The integral of `H` from 0 to `x`, in closed form: `R x` less the
-/// quarter circle's area over `[R - x, R]`.
-fn h_integral(x: f64) -> f64 {
-    let g = |w: f64| (w * (R * R - w * w).max(0.0).sqrt() + R * R * (w / R).asin()) / 2.0;
-    R.mul_add(x, -(g(R) - g(R - x)))
-}
-
-/// The fill over one corner's material, where a quarter ellipse about the
-/// point `(a, b)` from the corner, its semi-axis `a` along the distance
-/// `u` to the first wall and `b` along the distance `v` to the second,
-/// bounds it. Over each point the fill stands `H(min(u, v))` tall; each
-/// column `u` runs up to the arc, split where the arc crosses the
-/// diagonal.
-fn ellipse_corner_fill(a: f64, b: f64, n: usize) -> f64 {
-    let below = |u: f64| b - b * (1.0 - ((a - u) / a).powi(2)).max(0.0).sqrt();
-    let (mut lo, mut hi) = (0.0, a);
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        if below(mid) > mid {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let diagonal = 0.5 * (lo + hi);
-    integral(|u| h(u).mul_add(below(u) - u, h_integral(u)), diagonal, n)
-        + plain(|u| h_integral(below(u)), diagonal, a, n)
-}
-
-#[test]
-fn the_ellipse_reference_reads_a_circle_as_the_circle_s() {
-    // The elliptic corner's reference with both semi-axes equal against the
-    // circular corner's, which the closed forms above check; and the closed
-    // form of `H`'s integral against quadrature.
-    for rc in [2.0, 3.0] {
-        let (ellipse, circle) = (ellipse_corner_fill(rc, rc, 48), corner_fill(rc, rc, 48));
-        assert!((ellipse - circle).abs() < 1e-9, "{ellipse} {circle}");
-    }
-    for x in [0.5, 2.0, R] {
-        let direct = integral(h, x, 48);
-        assert!((h_integral(x) - direct).abs() < 1e-12, "{x}");
-    }
-}
-
 #[test]
 fn a_pocket_whose_corners_are_elliptic_arcs() {
     // Each corner a quarter ellipse, 2.5 along `x` and 2 along `y`: its
@@ -1425,14 +1377,50 @@ fn a_pocket_whose_corners_are_elliptic_arcs() {
     let mut m = Model::new();
     let s = elliptic_corners(&mut m, a, b);
     assert_eq!(rim(&m, &s).len(), 8);
-    let oracle = reference(|n| rectangle_fill(20.0, 14.0, n) - 4.0 * ellipse_corner_fill(a, b, n));
+    // The ball touching both walls stops there, and the quarter ellipse
+    // leaves `a b (1 - pi / 4)` of the kite in the solid.
     check_case(
         "pocket elliptic corners 2.5 by 2",
         &mut m,
         &s,
         Overflow::default(),
-        oracle,
+        (stopped_fill(a * b * (1.0 - FRAC_PI_4)), 0.0),
     );
+}
+
+/// The quarter ellipses' stopped balls: one sphere of radius `R` about
+/// each corner's centre, `R` above the floor and from both walls, once
+/// each, and the volume integrated on the faces' own surfaces, not on a
+/// mesh.
+#[test]
+fn an_elliptic_corner_stops_the_ball_about_its_centre() {
+    let mut m = Model::new();
+    let s = elliptic_corners(&mut m, 2.5, 2.0);
+    let built = BlendRequest::new()
+        .round(rim(&m, &s), R)
+        .build(&mut m, &s, T)
+        .unwrap();
+    let mut spheres = Vec::new();
+    for f in explore_unique(&m, &built.shape, ShapeType::Face).unwrap() {
+        let data = m.node(&f).unwrap().data().as_face().unwrap();
+        if let ogeom_geom::SurfaceGeometry::Sphere(b) = m.geometry().surface(data.surface).unwrap()
+        {
+            spheres.push((b.sphere().centre(), b.sphere().radius()));
+        }
+    }
+    assert_eq!(spheres.len(), 4, "{spheres:?}");
+    for (x, y) in [(14.0, 12.0), (26.0, 12.0), (26.0, 18.0), (14.0, 18.0)] {
+        let c = Point::new(x, y, FLOOR + R);
+        let on = spheres
+            .iter()
+            .filter(|(at, radius)| at.distance(c) < 1e-6 && (radius - R).abs() < 1e-9)
+            .count();
+        assert_eq!(on, 1, "one ball about {c:?} in {spheres:?}");
+    }
+    let measured =
+        ogeom_algo::volume_properties(&m, &built.shape, ogeom_mesh::Deflection::default(), T)
+            .unwrap();
+    assert!(measured.deflection == 0.0, "{}", measured.deflection);
 }
 
 #[test]
@@ -1488,7 +1476,7 @@ fn an_elliptic_corner_needs_whole_face() {
         .overflow(whole)
         .build(&mut m, &s, T)
         .unwrap();
-    let expected = rectangle_fill(20.0, 14.0, 48) - 4.0 * ellipse_corner_fill(2.5, 2.0, 48);
+    let expected = stopped_fill(2.5 * 2.0 * (1.0 - FRAC_PI_4));
     assert!((volume(&m, &built.shape) - before - expected).abs() < 1e-6);
 }
 

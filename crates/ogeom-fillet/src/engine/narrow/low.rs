@@ -228,6 +228,7 @@ pub(super) fn reach(
         bands,
         pivots: Vec::new(),
         corners: Vec::new(),
+        stops: Vec::new(),
         shapes: ids.iter().copied().zip(edges.iter().cloned()).collect(),
     }))
 }

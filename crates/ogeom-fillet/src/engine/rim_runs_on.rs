@@ -390,9 +390,13 @@ pub(crate) fn wider_than_wall(
 /// asked at a radius past the wall's. No ball of that radius fits inside
 /// the wall, so none touches the cap and the wall together along the arc:
 /// the ball rolling along the floor stops against both walls beside the
-/// corner, and the corner it would round there is not built. A radius
-/// past the wall's by more than its rounding is refused, as no ball of it
-/// fits. Only an arc the cap's edges leave tangent at both ends is such a
+/// corner. That corner is built before this is read, where the walls'
+/// floor edges are asked with the arc at one radius and the narrow-passage
+/// reading takes the rim ([`crate::engine::narrow_reach`]); what reaches
+/// here is not built, such as the arc asked alone, a ball standing in
+/// another wall of a floor narrower than it, or feet within the confusion
+/// distance of the arc's ends. A radius past the wall's by more than its
+/// rounding is refused, as no ball of it fits. Only an arc the cap's edges leave tangent at both ends is such a
 /// corner: one meeting its walls at kinks stops the ball there whatever
 /// its radius, and an arc of a half turn or more (a stadium's end) has
 /// walls either side closer than the ball; both are narrow passages.
@@ -443,6 +447,35 @@ pub(crate) fn concave_wider_than_wall(
         // strategies run on through it.
         let toward = (p - rim.circle.centre()).dot(nw) < 0.0;
         let corner = rim.range.1 - rim.range.0 < core::f64::consts::PI - tol.angular();
+        // A wall no taller than the ball's radius: the ball resting on the
+        // floor at the arc's radius or past it touches the wall at its top
+        // edge, or above it, and the round would take the whole wall.
+        if rim.concave
+            && toward
+            && corner
+            && radius >= wall_radius * (1.0 - 4.0 * f64::EPSILON)
+            && let Some(up) = outward(&curved, rim.top, p)
+        {
+            let c = rim.circle.centre();
+            let mut tall = 0.0_f64;
+            for (e, _) in curved.faces[rim.wall].loops.iter().flatten() {
+                if let Some(g) = curved.edges.get(e) {
+                    for v in [g.ends.0, g.ends.1] {
+                        tall = tall.max((curved.points[&v] - c).dot(up));
+                    }
+                }
+            }
+            if tall <= radius + tol.confusion() {
+                return Ok(Some(format!(
+                    "a round of radius {radius} over a concave open arc of radius \
+                     {wall_radius} (a pocket's floor at a corner rounded earlier) whose wall \
+                     stands {tall:.6} above the floor, no taller than the radius: the ball \
+                     touches the walls at their top edges, the rounds would take the whole \
+                     walls, and that is not built; see docs/CAPABILITIES.md, \
+                     fillet.edge-blends"
+                )));
+            }
+        }
         if rim.concave
             && toward
             && corner
@@ -453,8 +486,12 @@ pub(crate) fn concave_wider_than_wall(
                 "a round of radius {radius} over a concave open arc of radius {wall_radius} \
                  (a pocket's floor at a corner rounded earlier) is wider than the corner's \
                  round: no ball of that radius fits inside its wall to touch the floor and the \
-                 wall together along the arc, and the corner where the ball stops against \
-                 both walls is not built; see docs/CAPABILITIES.md, fillet.edge-blends"
+                 wall together along the arc. The ball stops against both walls beside it, \
+                 and that corner is built only with the floor's edges along both walls asked \
+                 at the same radius, the walls planar and square to a planar floor, the \
+                 stopped ball clear of every other wall and its feet on the walls more than \
+                 the confusion distance past the arc's ends; see docs/CAPABILITIES.md, \
+                 fillet.edge-blends"
             )));
         }
     }

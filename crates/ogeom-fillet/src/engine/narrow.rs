@@ -15,13 +15,20 @@
 //! Built for a planar floor with planar walls square to it. Neighbouring
 //! walls meet at a sharp corner of any angle (a concave one: the band runs
 //! on to the next wall's plane and is cut there; a convex one: the ball
-//! pivots on the walls' edge and the spandrel is turned about it), at a
-//! square corner through a corner face tighter than the radius all along
-//! (a circular cylinder square to the floor meeting the walls at kinks, or
-//! an elliptic one; a circular one tangent to both walls is refused before
-//! this, at the request), or across such a face closing two facing walls,
-//! tangent to both; open ends are
-//! flush on end faces square to their edge. Facing walls may stand closer
+//! pivots on the walls' edge and the spandrel is turned about it), through
+//! a corner face tighter than the radius all along (a circular cylinder
+//! square to the floor, tangent to the walls or meeting them at kinks, or
+//! an elliptic one), or across such a face closing two facing walls,
+//! tangent to both. At a corner face between walls neither parallel nor in
+//! line the ball stops against both walls where it stands clear of every
+//! other face ([`stop`]): each band runs from its edge's end and the
+//! corner's piece fills past it. Where that ball would stand in another
+//! wall of the passage, a square corner's bands run on to the next wall's
+//! plane instead, as across any narrow floor, but at a circular corner
+//! face tangent to both walls while the ball stops at another corner of
+//! the loop: that request is read as the wider floor loop it is and
+//! refused by name. Open ends are flush on end faces square to their
+//! edge. Facing walls may stand closer
 //! than the radius, each band then crossing the wall it faces. Pieces are
 //! kept only where nothing else of the solid stands in their room, a
 //! section entering the solid through a wall never comes out into air
@@ -34,7 +41,7 @@
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use ogeom_algo::Built;
-use ogeom_core::{OgeomResult, Tolerances};
+use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, PlaneSurface, SurfaceGeometry};
 use ogeom_math::{Aabb, Axis, Direction, Frame, Plane, Point, Vector};
 use ogeom_topo::{Model, Shape, ShapeType, explore_unique};
@@ -45,6 +52,7 @@ use super::trimmed::{faces_of, outward};
 use super::{Id, id};
 
 mod low;
+mod stop;
 
 /// Which narrow-passage strategy a passage needs at the least. Each
 /// strategy takes what the ones before it take.
@@ -111,7 +119,29 @@ pub(crate) struct Narrow {
     pivots: Vec<Pivot>,
     /// Each corner face's rim edge, with the bands either side of it.
     corners: Vec<(Id, [usize; 2])>,
+    /// The corners where the ball stops against both walls.
+    stops: Vec<stop::Stop>,
     shapes: Vec<(Id, Shape)>,
+}
+
+impl Narrow {
+    /// Whether the ball stops against both walls at a corner of the
+    /// passage.
+    pub(crate) fn stopped(&self) -> bool {
+        !self.stops.is_empty()
+    }
+
+    /// How far the stopped balls pass the corner faces' ends at the
+    /// nearest, `sqrt(r^2 + d^2) - r` for feet `d` past an end: how wide
+    /// the flat at the height of the ball's centre is there.
+    pub(crate) fn pinch(&self) -> f64 {
+        let r = self.radius;
+        self.stops
+            .iter()
+            .flat_map(|s| s.along)
+            .map(|d| r.hypot(d) - r)
+            .fold(f64::INFINITY, f64::min)
+    }
 }
 
 /// A rim edge of the floor: along a planar wall, or round a corner face
@@ -388,6 +418,9 @@ pub(crate) fn reach(
         at.get(&v)
             .and_then(|list| list.iter().copied().find(|j| *j != k))
     };
+    let stops = stops(
+        model, solid, &curved, &rims, &ids, floor, &walls, up, radius, tol,
+    )?;
     let mut needs = Needs::BlendMade;
     let mut tight = false;
     let mut bands: Vec<Band> = Vec::new();
@@ -503,7 +536,22 @@ pub(crate) fn reach(
                         }
                         let square = beyond.dot(out) <= -1.0 + ang;
                         let facing = beyond.dot(*inward) <= -1.0 + ang;
-                        if square {
+                        if stops.iter().any(|s| s.edge == ids[j]) {
+                            // The ball stops against both walls: the band
+                            // runs from its edge's end and the corner's
+                            // piece fills past it.
+                            if !tangent {
+                                needs = needs.max(Needs::WholeFace);
+                            }
+                        } else if square && bend.circle && tangent && !stops.is_empty() {
+                            // A pocket's corner rounded earlier where the
+                            // ball would stand in another wall, while it
+                            // stops at another corner: the request is read
+                            // as the wider floor loop it is and refused by
+                            // name there, as the same corner alone is, not
+                            // mitred beside the stopped corners.
+                            return Ok(None);
+                        } else if square {
                             // The corner face stands within the square
                             // the two bands cover, on their air side.
                             let (lo_i, hi_i) = bend.extent(pv, *inward);
@@ -609,6 +657,7 @@ pub(crate) fn reach(
         bands,
         pivots,
         corners,
+        stops,
         shapes: ids.iter().copied().zip(edges.iter().cloned()).collect(),
     };
     let ours: Vec<usize> = {
@@ -627,6 +676,143 @@ pub(crate) fn reach(
         return Ok(None);
     }
     Ok(Some(narrow))
+}
+
+/// The corners of the rim where the ball stops against both walls beside
+/// a corner face tighter than the radius ([`stop`]), each clear of the
+/// solid's other faces with its room. A corner whose ball enters another
+/// wall of the passage is not one: the walls stand closer than the ball and
+/// the bands meet as in any narrow passage.
+///
+/// # Errors
+///
+/// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction), by
+/// name, where a stopped ball meets the corner face or a face that is not
+/// a wall of the passage, where the room its piece needs holds other faces
+/// of the solid, or where the two balls stopped at a wall's ends touch it
+/// no nearer than its length apart; as reading the faces.
+#[allow(clippy::too_many_arguments, reason = "the passage as `reach` reads it")]
+fn stops(
+    model: &Model,
+    solid: &Shape,
+    curved: &Curved,
+    rims: &[Rim],
+    ids: &[Id],
+    floor: usize,
+    walls: &[usize],
+    up: Vector,
+    radius: f64,
+    tol: Tolerances,
+) -> OgeomResult<Vec<stop::Stop>> {
+    let beside = |v: Id, k: usize| {
+        rims.iter()
+            .enumerate()
+            .find(|(j, rim)| *j != k && (rim.ends().0 == v || rim.ends().1 == v))
+            .map(|(j, _)| j)
+    };
+    let mut found: Vec<(stop::Stop, [usize; 2])> = Vec::new();
+    for (k, rim) in rims.iter().enumerate() {
+        let Rim::Corner { ends, .. } = rim else {
+            continue;
+        };
+        let (Some(i), Some(j)) = (beside(ends.0, k), beside(ends.1, k)) else {
+            continue;
+        };
+        let (
+            Rim::Wall {
+                ends: ea,
+                inward: na,
+            },
+            Rim::Wall {
+                ends: eb,
+                inward: nb,
+            },
+        ) = (&rims[i], &rims[j])
+        else {
+            continue;
+        };
+        let far = |e: &(Id, Id), v: Id| if e.0 == v { e.1 } else { e.0 };
+        let (pa, pb) = (curved.points[&ends.0], curved.points[&ends.1]);
+        let (qa, qb) = (
+            curved.points[&far(ea, ends.0)],
+            curved.points[&far(eb, ends.1)],
+        );
+        let (da, db) = ((qa - pa) / pa.distance(qa), (qb - pb) / pb.distance(qb));
+        let Some((centre, kite, along)) = stop::ball((pa, *na, da), (pb, *nb, db), up, radius, tol)
+        else {
+            continue;
+        };
+        // Walls no taller than the radius: the stopped ball touches them at
+        // their top edges, or above them.
+        let tall = [walls[k], walls[i], walls[j]]
+            .iter()
+            .map(|w| low::height(curved, *w, pa, up))
+            .fold(f64::INFINITY, f64::min);
+        if tall <= radius + tol.confusion() {
+            ogeom_bail!(
+                Construction,
+                "a round of radius {radius} stops against both walls at a corner face \
+                 tighter than the radius, and the walls there stand {tall:.6} above the \
+                 floor, no taller than the radius: the stopped ball touches them at their \
+                 top edges, the rounds would take the whole walls, and that corner is not \
+                 built; see docs/CAPABILITIES.md, fillet.edge-blends"
+            );
+        }
+        let mut at = stop::Stop {
+            edge: ids[k],
+            faces: [walls[k], walls[i], walls[j]],
+            centre,
+            kite,
+            inward: [*na, *nb],
+            along,
+            back: 0.0,
+        };
+        if let stop::Met::Wall = stop::ball_clear(model, curved, &at, floor, walls, radius, tol)? {
+            continue;
+        }
+        let Some(back) = stop::room(model, solid, curved, &at, floor, up, radius, tol)? else {
+            ogeom_bail!(
+                Construction,
+                "a round of radius {radius} stops against both walls at a corner face \
+                 tighter than the radius, its ball centred at ({:.6}, {:.6}, {:.6}), and \
+                 other faces of the solid stand where the fill between the ball and the \
+                 corner meets the walls and the floor: the corner where it stops is not \
+                 built; see docs/CAPABILITIES.md, fillet.edge-blends",
+                centre.x,
+                centre.y,
+                centre.z
+            );
+        };
+        at.back = back;
+        found.push((at, [i, j]));
+    }
+    // Two balls stopped at a wall's two ends touch it apart, or the band
+    // between them would run backward.
+    for (k, rim) in rims.iter().enumerate() {
+        let Rim::Wall { ends, .. } = rim else {
+            continue;
+        };
+        let len = curved.points[&ends.0].distance(curved.points[&ends.1]);
+        let mut taken = 0.0;
+        for (at, beside) in &found {
+            for side in 0..2 {
+                if beside[side] == k {
+                    taken += at.along[side];
+                }
+            }
+        }
+        if taken >= len - tol.confusion() {
+            ogeom_bail!(
+                Construction,
+                "a round of radius {radius} stops against both walls at the corners at \
+                 both ends of a wall {len:.6} long, and the two balls touch that wall \
+                 {taken:.6} along it from the corner faces' ends in all: they meet or \
+                 overlap, and those corners are not built; see docs/CAPABILITIES.md, \
+                 fillet.edge-blends"
+            );
+        }
+    }
+    Ok(found.into_iter().map(|(at, _)| at).collect())
 }
 
 impl Band {
@@ -648,11 +834,45 @@ impl Band {
 }
 
 impl Pivot {
-    /// The cube about the corner the turned spandrel stands in.
-    fn room(&self, radius: f64, margin: f64) -> Option<Aabb> {
-        let h = Vector::new(radius, radius, radius);
-        padded(&[self.at - h, self.at + h], margin)
+    /// The cube about the corner the turned spandrel stands in, square to
+    /// the walls and the floor, its corners numbered as a band's.
+    fn corners(&self, up: Vector, radius: f64) -> [Point; 8] {
+        let across = up.cross(self.from);
+        core::array::from_fn(|i| {
+            let side = |bit: usize| if i & bit == 0 { -radius } else { radius };
+            self.at + self.from * side(4) + across * side(2) + up * side(1)
+        })
     }
+
+    /// The box of that cube.
+    fn room(&self, up: Vector, radius: f64, margin: f64) -> Option<Aabb> {
+        padded(&self.corners(up, radius), margin)
+    }
+}
+
+/// The region outside the box with `corners` (numbered as a band's: the
+/// bits `4`, `2` and `1` set at its far side along each of its three
+/// square edges from the first), grown by `margin` all round.
+fn outside_box(corners: &[Point; 8], margin: f64) -> ogeom_algo::HalfSpaces {
+    use ogeom_algo::HalfSpaces;
+    let mut pieces = Vec::with_capacity(6);
+    for bit in [4, 2, 1] {
+        let edge = corners[bit] - corners[0];
+        let length = edge.magnitude();
+        if length <= 0.0 {
+            continue;
+        }
+        let out = edge / length;
+        pieces.push(HalfSpaces::Below {
+            normal: out,
+            at: corners[0],
+        });
+        pieces.push(HalfSpaces::Below {
+            normal: -out,
+            at: corners[bit],
+        });
+    }
+    HalfSpaces::Any(pieces).shrunk(margin)
 }
 
 /// The box of `points` padded by `margin` all round.
@@ -717,17 +937,20 @@ fn clear(
 ) -> OgeomResult<bool> {
     let margin = narrow.radius * 1e-3 + tol.confusion() * 10.0;
     // Each piece's room, the faces it may reach, the directions its
-    // sections run from the wall into the air, and a pivot's vertex.
+    // sections run from the wall into the air, and a pivot's vertex; and
+    // the room's own box, square to the walls.
     type Room<'a> = (Aabb, &'a [usize], Vec<Vector>, Option<Point>);
     let mut rooms: Vec<Room<'_>> = Vec::new();
+    let mut boxes: Vec<[Point; 8]> = Vec::new();
     for band in &narrow.bands {
         let Some(room) = band.room(narrow.up, narrow.radius, margin) else {
             return Ok(false);
         };
         rooms.push((room, &band.reaches, vec![band.inward], None));
+        boxes.push(band.corners(narrow.up, narrow.radius));
     }
     for pivot in &narrow.pivots {
-        let Some(room) = pivot.room(narrow.radius, margin) else {
+        let Some(room) = pivot.room(narrow.up, narrow.radius, margin) else {
             return Ok(false);
         };
         rooms.push((
@@ -736,12 +959,67 @@ fn clear(
             vec![pivot.from, pivot.to],
             Some(pivot.at),
         ));
+        boxes.push(pivot.corners(narrow.up, narrow.radius));
     }
-    let meets = |b: &Aabb| rooms.iter().any(|(r, _, _, _)| r.intersects(b));
+    // A face or an edge stands in a room where its box meets the room's
+    // and it is not proved by its hull outside the room's own box, which
+    // a box square to the axes overstates on a turned part.
+    let fit = crate::marched::band_fit_target(tol);
+    let meets_face = |face: &Shape| -> OgeomResult<bool> {
+        let bounds = ogeom_algo::shape_bounds(model, face, tol)?;
+        for (k, (room, ..)) in rooms.iter().enumerate() {
+            if room.intersects(&bounds)
+                && ogeom_algo::certify_face_within(
+                    model,
+                    face,
+                    &outside_box(&boxes[k], margin),
+                    fit,
+                    tol,
+                )?
+                .is_err()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let meets_edge = |e: &Id| -> OgeomResult<bool> {
+        let edge = &curved.edges[e];
+        let bounds = ogeom_algo::shape_bounds(model, &edge.shape, tol)?;
+        for (k, (room, ..)) in rooms.iter().enumerate() {
+            if room.intersects(&bounds)
+                && ogeom_algo::certify_curve_within(
+                    &edge.curve,
+                    edge.range,
+                    &outside_box(&boxes[k], margin),
+                    fit,
+                    tol,
+                )?
+                .is_err()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     for (fi, face) in curved.faces.iter().enumerate() {
         if ours.contains(&fi) {
-            for (room, reaches, rays, pivot) in &rooms {
+            for (k, (room, reaches, rays, pivot)) in rooms.iter().enumerate() {
                 if reaches.contains(&fi) || !stands_in(model, curved, fi, room, tol)? {
+                    continue;
+                }
+                // The room's box square to the axes overstates a room
+                // along a slanted wall: a face proved by its hull outside
+                // the room's own box is not in it.
+                if ogeom_algo::certify_face_within(
+                    model,
+                    &face.shape,
+                    &outside_box(&boxes[k], margin),
+                    fit,
+                    tol,
+                )?
+                .is_ok()
+                {
                     continue;
                 }
                 // Another wall of the passage in the room: a section that
@@ -777,7 +1055,7 @@ fn clear(
             }
             continue;
         }
-        if meets(&ogeom_algo::shape_bounds(model, &face.shape, tol)?) {
+        if meets_face(&face.shape)? {
             return Ok(false);
         }
     }
@@ -790,11 +1068,7 @@ fn clear(
             if between.len() == 2 && between.iter().all(|f| ours.contains(f)) {
                 continue;
             }
-            if meets(&ogeom_algo::shape_bounds(
-                model,
-                &curved.edges[e].shape,
-                tol,
-            )?) {
+            if meets_edge(e)? {
                 return Ok(false);
             }
         }
@@ -981,7 +1255,41 @@ fn turned(
     Ok(Some((solid.shape, round_face)))
 }
 
-/// The passage rounded: each band's prism fused into `solid`; `None`
+/// Why [`built`] made nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Declined {
+    /// A band's prism, a pivot's turned spandrel or a stopped corner's
+    /// piece did not build.
+    Piece,
+    /// A boolean fusing a piece into the solid refused.
+    Boolean,
+    /// An edge of the request names no face of what the booleans made.
+    Unnamed,
+    /// What the booleans made added no material, or more than the pieces
+    /// hold.
+    Measure,
+    /// What the booleans made is not a valid solid.
+    Invalid,
+}
+
+impl Declined {
+    /// The stage that declined, for a refusal to name.
+    pub(crate) const fn what(self) -> &'static str {
+        match self {
+            Self::Piece => "a band's prism or the corner's piece does not build",
+            Self::Boolean => {
+                "the boolean fusing a band or the corner's piece into the solid refuses"
+            }
+            Self::Unnamed => "an edge asked names no face of what the booleans make",
+            Self::Measure => {
+                "what the booleans make adds no material, or more than the pieces hold"
+            }
+            Self::Invalid => "what the booleans make is not a valid solid",
+        }
+    }
+}
+
+/// The passage rounded: each band's prism fused into `solid`; why not
 /// where a prism will not build or the result will not prove.
 ///
 /// # Errors
@@ -993,7 +1301,7 @@ pub(crate) fn built(
     edges: &[Shape],
     narrow: &Narrow,
     tol: Tolerances,
-) -> OgeomResult<Option<Built>> {
+) -> OgeomResult<Result<Built, Declined>> {
     let deflection = ogeom_mesh::Deflection::for_tolerances(tol);
     let shape_of = |e: Id| {
         narrow
@@ -1006,15 +1314,19 @@ pub(crate) fn built(
     let mut tools = Vec::with_capacity(narrow.bands.len());
     for (k, band) in narrow.bands.iter().enumerate() {
         let Some((fill, round)) = prism(model, band, narrow.up, narrow.radius, tol)? else {
-            return Ok(None);
+            return Ok(Err(Declined::Piece));
         };
         held += ogeom_algo::volume_properties(model, &fill, deflection, tol)?.mass;
         let mut faces = Vec::new();
         if let Some(edge) = shape_of(band.edge) {
             faces.push((round.clone(), edge));
         }
+        // A band runs over the corner face beside it, and is made from its
+        // rim edge too, except where the ball stops there: the band ends at
+        // the corner face and the corner's piece is made from that edge.
         for (corner, beside) in &narrow.corners {
             if beside.contains(&k)
+                && !narrow.stops.iter().any(|s| s.edge == *corner)
                 && let Some(edge) = shape_of(*corner)
             {
                 faces.push((round.clone(), edge));
@@ -1028,7 +1340,7 @@ pub(crate) fn built(
     }
     for pivot in &narrow.pivots {
         let Some((fill, round)) = turned(model, pivot, narrow.up, narrow.radius, tol)? else {
-            return Ok(None);
+            return Ok(Err(Declined::Piece));
         };
         held += ogeom_algo::volume_properties(model, &fill, deflection, tol)?.mass;
         tools.push(super::fallback::Tool {
@@ -1037,19 +1349,41 @@ pub(crate) fn built(
             faces: vec![(round, pivot.vertex.clone())],
         });
     }
+    for at in &narrow.stops {
+        let Some((fill, faces)) = stop::piece(model, at, narrow.up, narrow.radius, tol)? else {
+            return Ok(Err(Declined::Piece));
+        };
+        let Some(edge) = shape_of(at.edge) else {
+            return Ok(Err(Declined::Piece));
+        };
+        held += ogeom_algo::volume_properties(model, &fill, deflection, tol)?.mass;
+        tools.push(super::fallback::Tool {
+            solid: fill,
+            sense: super::fallback::Sense::Fuse,
+            faces: faces.into_iter().map(|f| (f, edge.clone())).collect(),
+        });
+    }
     let before = ogeom_algo::volume_properties(model, solid, deflection, tol)?.mass;
-    let Some(built) = super::fallback::applied(model, solid, edges, &tools, tol)? else {
-        return Ok(None);
+    let Some(built) = super::fallback::apply(model, solid, &tools, tol)? else {
+        return Ok(Err(Declined::Boolean));
     };
+    if edges.iter().any(|e| built.history.generated(e).is_empty()) {
+        return Ok(Err(Declined::Unnamed));
+    }
+    let mut history = built.history;
+    for e in edges {
+        history.delete(e);
+    }
+    let built = Built::new(built.shape, history);
     let built = super::merged(model, solid, built, tol)?;
     // The fill adds material and no more than its prisms hold.
     let after = ogeom_algo::volume_properties(model, &built.shape, deflection, tol)?.mass;
     let slack = 1e-6 * (1.0 + before.abs());
     if after - before <= slack || after - before > held + slack {
-        return Ok(None);
+        return Ok(Err(Declined::Measure));
     }
     if !ogeom_algo::check(model, &built.shape, tol)?.is_valid() {
-        return Ok(None);
+        return Ok(Err(Declined::Invalid));
     }
-    Ok(Some(built))
+    Ok(Ok(built))
 }
