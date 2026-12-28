@@ -1023,7 +1023,8 @@ fn triangles_stop_the_ball_at_every_corner() {
 /// Corner rounds a millionth under the ball's radius: the stopped ball
 /// passes each arc's end `d^2 / 8` off for feet `d = 1e-6` past it, which
 /// the corner face's hull cannot tell from touching, and that is the
-/// refusal's reason, the gap given.
+/// refusal's reason, the gap given. The gap, 1.25e-13, is a difference of
+/// lengths near 4, so it is read to a few of their roundings.
 #[test]
 fn a_ball_too_near_the_corner_face_to_prove_clear_is_refused_by_name() {
     let mut m = Model::new();
@@ -1033,7 +1034,14 @@ fn a_ball_too_near_the_corner_face_to_prove_clear_is_refused_by_name() {
         panic!("built");
     };
     let e = e.to_string();
-    assert!(e.contains(NOT_PROVED_CLEAR) && e.contains("1.25"), "{e}");
+    assert!(e.contains(NOT_PROVED_CLEAR), "{e}");
+    let gap: f64 = e
+        .split_once("ends ")
+        .and_then(|(_, rest)| rest.split_once(" off"))
+        .and_then(|(gap, _)| gap.parse().ok())
+        .unwrap_or_else(|| panic!("no gap given: {e}"));
+    let rounding = 16.0 * f64::EPSILON * 4.0;
+    assert!((gap - 1.25e-13).abs() < rounding, "{gap:e}: {e}");
 }
 
 /// Each floor edge names the faces made from it: a wall's edge its band's
