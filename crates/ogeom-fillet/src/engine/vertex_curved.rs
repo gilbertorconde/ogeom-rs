@@ -180,6 +180,7 @@ pub(super) fn round(
         walls: &walls,
         extent: 2.0 * tips.iter().map(|t| t.distance(centre)).fold(0.0, f64::max) + radius,
         named: "the ball's corner cell",
+        ball: None,
     };
     // The hosts are the corner's own faces, whether or not an earlier
     // band has taken the vertex from them.

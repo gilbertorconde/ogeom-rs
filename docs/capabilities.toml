@@ -1807,8 +1807,18 @@ mixed requests on a compound keep the refusal. A vertex round sets \
 nothing aside: it is refused by name where another feature of the solid \
 may reach inside the cell it cuts at the corner (a curved face unless its \
 guaranteed bound, or a cylinder's, cone's, sphere's or torus's own surface, \
-is proved clear of the cell), or where its result would \
-not hold as many solids and shells as the solid."""
+is proved clear of the cell, a torus read only at the heights along its \
+axis that the face and the cell both span), or where its result would \
+not hold as many solids and shells as the solid. Where one ball rounds \
+the corner, a face on a sphere with the solid outside it (a pocket or a \
+void) may reach in: the one cut takes from it only space already \
+empty. Such a sphere within 100 confusion distances of touching the \
+boundary of the cut's tool is refused, read in closed form on every \
+carrier of that boundary (each wall's plane, the ball's sphere, each \
+circle where a wall crosses the ball, each line where two walls meet, \
+each point where three meet or such a line crosses the ball), which \
+refuses a little more than what touches the tool itself: the cut would \
+leave the solid's boundary meeting itself at a point."""
 symbols = [
     "ogeom_fillet::BlendRequest",
     "ogeom_fillet::BlendSection",
@@ -2681,12 +2691,24 @@ the constant round's seat is held at every sixteenth. Not read past the \
 build: distance laws check their contacts at the \
 interior sixteenths only, so a distance freed at an edge's end reads \
 what that check lets build, past the face's side at the end itself. \
-BlendRequest::seat answers the seat reading alone for any request \
-BlendRequest::limit reads, without building on the solid as given: \
-limit's seat, by the same \
-code, with the seat reading's own refusal. Where the solid as given \
-refuses the reading and it is read with features set aside, the seat \
-answers only where the request builds at it, the features put back."""
+BlendRequest::seat answers the seat reading for any request \
+BlendRequest::limit reads, confirmed by a build as limit's probes build: \
+the seat where the request builds at it, or else the seat divided by \
+1 + 5e-5 where the request builds there, and otherwise a refusal by name \
+(the reading follows each contact from a few points of its edge, and \
+misses a feature inside a seat face between them and a corner that does \
+not close). It \
+costs the reading and a build, and a second build just below where \
+the seat is refused there: two refused builds where the seat is refused, \
+which on a part with hundreds of features take tens of seconds to \
+minutes. limit reports \
+the same seat. Where the solid as given refuses the reading and it is \
+read with features set aside, the seat is confirmed the same way, the \
+features put back. The probes of one seat or one limit share the copy \
+with the features set aside: it is read from the solid and the edges \
+alone. BlendRequest::seat_reading answers the reading alone, unconfirmed \
+and building nothing, for a size asked at once: a size the request may \
+be refused at."""
 symbols = [
     "ogeom_fillet::BlendRequest",
     "ogeom_fillet::Vary",

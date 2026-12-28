@@ -223,3 +223,40 @@ fn distance_reads_a_scaled_rim_to_its_own_chord() {
         nearest.distance
     );
 }
+
+/// The faces of a box placed at a scale of a hundredth, of two and of
+/// fifty present unit directions, each the box's own face normal: the
+/// placement turns nothing, and scales points, not directions.
+#[test]
+fn a_scaled_face_presents_a_unit_direction() {
+    for scale in [SCALE, 2.0, 50.0] {
+        let mut model = Model::new();
+        let block = ogeom_algo::make_box(&mut model, Frame::WORLD, (1.0, 2.0, 3.0), T)
+            .unwrap()
+            .shape;
+        let placed = ogeom_algo::transformed(
+            &mut model,
+            &block,
+            Transform::scaling(Point::ORIGIN, scale, T).unwrap(),
+        )
+        .unwrap()
+        .shape;
+        let faces = ogeom_topo::explore_unique(&model, &placed, ShapeType::Face).unwrap();
+        assert_eq!(faces.len(), 6);
+        for face in &faces {
+            let (at, normal) = ogeom_algo::face_normal(&model, face, T).unwrap();
+            assert!(
+                (normal.magnitude() - 1.0).abs() <= 1e-15,
+                "{scale}: {normal:?}"
+            );
+            // An axis direction, pointing out of the placed box.
+            let axes = [normal.x, normal.y, normal.z].map(f64::abs);
+            assert!(axes.iter().filter(|c| (**c - 1.0).abs() <= 1e-15).count() == 1);
+            let middle = Point::new(0.5 * scale, scale, 1.5 * scale);
+            assert!(
+                (at - middle).dot(normal) > 0.0,
+                "{scale}: {normal:?} at {at:?}"
+            );
+        }
+    }
+}

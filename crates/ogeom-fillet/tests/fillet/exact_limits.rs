@@ -689,11 +689,10 @@ fn planar_limits_build_below_and_are_refused_above() {
     near("plate corner three round", setback, 2.0);
     assert!(size < setback, "{size} against {setback}");
     assert!(why.contains("rolling corner"), "{why}");
-    let (size, limit, why) = find(&found, "chopped cube corner round");
-    assert!(
-        limit.seat.unwrap() > 1.4 * size,
-        "the corner stops short of the seat: {limit:?}"
-    );
+    // The corner stops well short of the seat read, so no build confirms
+    // the seat.
+    let (_, limit, why) = find(&found, "chopped cube corner round");
+    assert_eq!(limit.seat, None, "{limit:?}");
     assert!(why.contains("builds no round of this kind"), "{why}");
 
     // The floor's side stands 10 under the floor: the convex round's ball

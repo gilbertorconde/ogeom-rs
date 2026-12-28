@@ -7018,14 +7018,19 @@ at the corner is a plane.
   refusals named per blend, each set its probes build (rounds under either
   corner, bevels) set aside alike; building partly, each set likewise; the
   largest size, each probe; the seat reading, read on the copy where the
-  solid as given refuses it and kept only where the request builds at
-  that seat, the features put back (the largest size reads the same
-  seat); setback corners at a vertex
+  solid as given refuses it and, like a seat read on the solid, kept only
+  where the request builds at that seat or at it divided by
+  `1 + LIMIT_TOLERANCE / 2`, the features put back (the largest size reports the same seat);
+  setback corners at a vertex
   (`round_vertex_setback`, `round_vertex_setback_sharp`), set aside over
   the corner's edges; and the rounds engine's own last route (so a request
   whose rounds stand apart in groups, a corner's edges and a hole's rim,
   builds each group on its own copy). The features are set aside once per
-  request; a cancel met on the way is passed on, never read as a refusal.
+  request, and once per seat or largest size: the copy depends on the
+  solid and the edges alone, so the probes of one reading share it (a
+  copy is shared only with a call naming the same model, solid and
+  edges, while the model is held unchanged). A cancel met on the way is
+  passed on, never read as a refusal.
 - A vertex round (`round_vertex`) sets nothing aside. It cuts a cell at
   the corner (the block its one ball, an envelope's tip or ridge, or a
   curved corner's cone is cut from) and fills it, so it reads more than
@@ -7040,8 +7045,23 @@ at the corner is a plane.
   boundary outside, so it is refused unless it is proved clear of the
   cell: its guaranteed bound wholly past one wall or apart from the box
   of a closed cell's corners, or a cylinder, cone, sphere or torus
-  clear of the corners in closed form. Setback corners read
-  the same guard.
+  clear of the corners in closed form, a torus read only at the heights
+  along its axis that the face's bound and the cell both span. Where one
+  ball rounds the corner, its tool lies in the cell and one boolean cut
+  takes it away, so a face on a sphere with the solid outside it (a
+  pocket or a void) is let in: the cut takes from such a face only space
+  already empty, and from the solid what the plain corner's cut takes.
+  A sphere within 100 confusion distances of touching the tool's
+  boundary is refused, as the cut would leave the solid's boundary
+  meeting itself at a point. The sphere is a level set of the distance to
+  its centre, and meets a piece of the boundary other than transversally
+  only at a critical value of that distance on the piece; those values
+  are read in closed form on every carrier of the boundary (each wall's
+  plane, the ball's sphere, each wall's circle on it, each line of two
+  walls, each point of three walls or of such a line on the sphere),
+  which refuses a little more than what touches the tool itself.
+  Setback corners, which sew their cell back, read the guard without
+  that.
 - Elsewhere the request keeps its own refusal.
 
 **Not covered.** A feature beside a requested edge (a hole rim asked with

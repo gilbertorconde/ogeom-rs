@@ -2946,7 +2946,8 @@ pub fn oriented_bounds(
     })
 }
 
-/// The direction a face presents, in space.
+/// The direction a face presents, in space: a unit vector, under any
+/// placement.
 ///
 /// Sampled at the mean of its boundary in parameter space, which for a planar
 /// profile is exact everywhere and for a curved one is representative: a
@@ -3043,7 +3044,11 @@ pub fn face_normal(model: &Model, face: &Shape, tol: Tolerances) -> OgeomResult<
     let point = surface.point_at(u, v, tol)?;
 
     let placement = face.transform(model.datums())?;
+    // A placement scales vectors by its factor; the direction is the
+    // placed normal over that, and is left as placed where it scales by one.
+    let size = placement.scale_factor().abs();
     let placed = placement.apply_vector(normal.vector());
+    let placed = if size == 1.0 { placed } else { placed / size };
     Ok((
         placement.apply(point),
         if face.orientation() == Orientation::Reversed {

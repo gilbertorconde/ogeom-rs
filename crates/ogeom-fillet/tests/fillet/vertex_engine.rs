@@ -405,3 +405,56 @@ fn a_square_pyramid_apex_rounds_the_same_under_every_labelling() {
     }
     labellings_agree(&rounded);
 }
+
+/// A cube of side 40 placed at a scale of a hundredth, of two and of fifty
+/// rounds its corner `(40, 0, 40)` placed, by the ball of radius 8 placed,
+/// as the plain cube does: it sheds `(1 - pi/6) 8^3` times the scale
+/// cubed.
+#[test]
+fn a_scaled_cube_rounds_its_corner_as_the_plain_cube_does() {
+    use core::f64::consts::PI;
+    for scale in [0.01, 2.0, 50.0] {
+        let mut model = Model::new();
+        let cube = ogeom_algo::make_box(&mut model, Frame::WORLD, (40.0, 40.0, 40.0), T)
+            .unwrap()
+            .shape;
+        let placed = ogeom_algo::transformed(
+            &mut model,
+            &cube,
+            ogeom_math::Transform::scaling(Point::ORIGIN, scale, T).unwrap(),
+        )
+        .unwrap()
+        .shape;
+        let corner = Point::new(40.0 * scale, 0.0, 40.0 * scale);
+        let vertex = explore_unique(&model, &placed, ShapeType::Vertex)
+            .unwrap()
+            .into_iter()
+            .find(|v| {
+                let raw = model.node(v).unwrap().data().as_vertex().unwrap().point;
+                let at = v.transform(model.datums()).unwrap().apply(raw);
+                at.distance(corner) <= 1e-9 * scale
+            })
+            .unwrap();
+        let built = ogeom_fillet::round_vertex(&mut model, &placed, &vertex, 8.0 * scale, T)
+            .unwrap_or_else(|e| panic!("scale {scale}: {e}"));
+        let diagnosis = ogeom_algo::check(&model, &built.shape, T).unwrap();
+        assert!(
+            diagnosis.is_valid(),
+            "scale {scale}: {:?}",
+            diagnosis.problems
+        );
+        let cubed = scale.powi(3);
+        let want = (64000.0 - (1.0 - PI / 6.0) * 512.0) * cubed;
+        let deflection = ogeom_mesh::Deflection {
+            chord: 1e-4 * scale,
+            ..ogeom_mesh::Deflection::default()
+        };
+        let got = ogeom_algo::volume_properties(&model, &built.shape, deflection, T)
+            .unwrap()
+            .mass;
+        assert!(
+            (got - want).abs() <= 1e-9 * 64000.0 * cubed,
+            "scale {scale}: {got} against {want}"
+        );
+    }
+}
