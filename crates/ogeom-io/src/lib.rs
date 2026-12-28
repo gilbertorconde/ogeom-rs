@@ -45,6 +45,7 @@ pub mod threemf;
 mod threemf_document;
 pub(crate) mod view_volume;
 pub mod vrml;
+pub(crate) mod windows;
 pub(crate) mod xml;
 
 pub use cloud::{PointCloud, Scalar, XyzColumn, read_pts, read_xyz, write_xyz};

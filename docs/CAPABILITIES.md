@@ -404,7 +404,11 @@ colour its shell or solid shows where that does not reach it from above:
 a palette number (1 to 8) or a colour definition (314), and a
 colour field naming neither, or a definition without three components
 from 0 to 100, is ignored with a warning naming the entity. Free curves
-and points read their directory colours too. A logically dependent (02)
+and points read their directory colours too, a composite curve's pieces
+the colours they show under its hierarchy flag, kept on their edges where
+they differ from the wire's, and their names (a Name property, else the
+label) and levels. A construction entity's colour is not read, with a
+warning naming it. A logically dependent (02)
 manifold solid stands alone unless physically owned (01 or 03). Blanked
 geometry is imported with a warning naming its directory entry. Colour
 follows each entity's hierarchy flag down the physical dependencies
@@ -440,7 +444,21 @@ stating its colour, as a colour
 definition (314) its entities point to, a layer named `level N` as that
 level (several through a definition-levels property, 406 form 1) and any
 other layer as a group (402 form 7), all of which the reader reads back;
-`write_iges_with` can write solids as their trimmed faces (144) instead
+a free curve or point carries its colour, layers and part name as a body
+does, a wire's edge whose own colour differs from the wire's on its piece
+of the composite curve, which then defers (01), every piece carrying the
+wire's level, a coloured wire of one such edge a composite of that one
+piece; a product's colour stands where its part's shapes have none. A
+colour definition carries a colour to a hundredth of a percent and no
+opacity: a component within half that step outside 0 to 1 is written as 0
+or 100 percent; a translucent colour is written opaque and a colour with
+a component further outside not at all, each with a warning, as is each
+assembly instance, which the writer does not write. A body's label holds its part
+name's first eight characters of printable ASCII, so every record keeps
+its eighty columns, and a solid, a free curve and a point carry the
+whole name in a Name property where it is plain ASCII with no comma or
+semicolon; a part or layer name the deck keeps only in part is reported
+by name. `write_iges_with` can write solids as their trimmed faces (144) instead
 of manifold solids, for readers without the B-rep entities.
 - **io.mesh-formats**: The mesh exchange formats: STL, OBJ, PLY, glTF/GLB, 3MF, with welding on import · `covered`
 - **io.native-format**: The native shape interchange format, versioned, with location and triangulation sets · `covered`
@@ -517,4 +535,4 @@ of manifold solids, for readers without the B-rep entities.
 - **topo.traversal**: Exploring a shape: filtered descent, unique enumeration, ancestry maps · `covered`
 - **topo.triangulation-store**: Triangulations as first-class model data: triangles, polygons on them, surface parameters and normals per triangle corner · `covered`
 
-<!-- ledger-checksum: 3284ffa8e4108d56 -->
+<!-- ledger-checksum: c269f902d241a607 -->

@@ -189,6 +189,7 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         moved_charts: FastMap::default(),
         pieces: FastMap::default(),
         band_faces: FastSet::default(),
+        construction_elements: FastSet::default(),
         unnamed_colours: FastSet::default(),
         pole_vertices: Vec::new(),
         piece_key: u64::MAX,
@@ -436,6 +437,9 @@ struct Reader<'a> {
     /// a vertex column only because one rim was split on the other's: each
     /// builds as a band of rings through its common column.
     band_faces: FastSet<u64>,
+    /// The elements of geometric sets read as construction geometry, which
+    /// carries no colour: a style over one is warned of.
+    construction_elements: FastSet<u64>,
     /// The `DRAUGHTING_PRE_DEFINED_COLOUR`s whose name is none of the eight
     /// the standard defines, warned of once each.
     unnamed_colours: FastSet<u64>,

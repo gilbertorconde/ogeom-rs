@@ -279,28 +279,12 @@ impl<'a> Reader<'a> {
                 content.faces.push(face);
             }
             k if CSG_KINDS.contains(&k) => content.solids.extend(self.csg_solids(de, forced)?),
-            _ if wire => {
-                let wire = self.wireframe(de)?;
-                self.force_colour(&wire, forced);
-                content.wires.push(wire);
-            }
-            116 => {
-                let point = self.point(de)?;
-                self.force_colour(&point, forced);
-                content.points.push(point);
-            }
+            _ if wire => content.wires.push(self.wireframe(de, forced)?),
+            116 => content.points.push(self.point(de, forced)?),
             _ => {}
         }
         built.insert(key, content.clone());
         Ok(content)
-    }
-
-    /// A colour forced on a wire or point built for this colour alone, over
-    /// its own.
-    fn force_colour(&mut self, shape: &Shape, forced: Option<Colour>) {
-        if let Some(colour) = forced {
-            self.colours.insert(shape.node(), colour);
-        }
     }
 
     /// A subfigure definition's (308) or network subfigure definition's

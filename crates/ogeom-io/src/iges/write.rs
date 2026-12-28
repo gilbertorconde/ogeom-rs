@@ -63,8 +63,9 @@ pub struct IgesExport {
     /// The deck.
     pub text: String,
     /// One line per construction item with no IGES spelling here, which
-    /// the deck leaves out, and per item whose name the deck carries only
-    /// in part.
+    /// the deck leaves out, per item, part or layer whose name the deck
+    /// carries only in part, per assembly instance, which the deck does not
+    /// carry, and per colour it carries only in part or not at all.
     pub warnings: Vec<String>,
 }
 
@@ -118,13 +119,14 @@ impl IgesOptions {
 /// Write a document as [`write_iges_reported`] does, under `options`.
 ///
 /// Each body carries its colour and layers in its directory entry: the
-/// colour the document gives the body, or else its part's shape, as a
-/// colour definition (314, one per distinct colour, its components in
-/// percent) the entry's colour field points at; a layer named `level N`
+/// colour the document gives the body, else its part's shape, else its
+/// product, as a colour definition (314, one per distinct colour, its
+/// components in percent to a hundredth) the entry's colour field points
+/// at; a layer named `level N`
 /// (the name the reader gives a level) as level `N`, several such through
 /// a definition-levels property (406, form 1); and any other layer as a
 /// group (402, form 7) of its bodies, labelled with the layer's name, cut
-/// to the label's eight columns. A coloured manifold solid with a face of
+/// to the label's eight columns of printable ASCII. A coloured manifold solid with a face of
 /// another colour defers to its faces (hierarchy 01, IGES 5.3, section
 /// 2.2.4.4.9.4), and each face (510) states its colour, its own or else
 /// the body's; an uncoloured solid's faces carry their own. Written as
@@ -132,6 +134,27 @@ impl IgesOptions {
 /// body's. Read back, each face shows the colour it showed, but the
 /// reader may keep it on the body where every face shows it, or on the
 /// faces where they differ.
+///
+/// A free curve or point carries its colour, layers and name as a body
+/// does, the wire, edge or vertex's own colour first. A wire of several
+/// edges goes out as a composite curve (102); where an edge's own colour
+/// differs from the colour the wire shows, the composite defers (01) and
+/// each piece states its edge's colour, else the wire's, and the wire's
+/// level, which the reader reads back onto the edges. A coloured wire of
+/// one edge of another colour is a composite of that one piece.
+///
+/// A body's label is the first eight characters of printable ASCII of its
+/// part's name; a solid, a free curve and a point also carry the whole name
+/// as a Name property (406, form 15) where it is plain ASCII with no comma
+/// or semicolon, and a trimmed surface (144) carries the label alone.
+///
+/// A colour component less than half a hundredth of a percent outside 0 to
+/// 1 is written as 0 or 100 percent. The warnings name what goes out
+/// changed or not at all: a translucent colour, which goes out opaque, a
+/// colour definition stating no opacity; a colour with a component further
+/// outside, which goes out as none; an assembly's instances, each part
+/// going out once, where its own shape stands; and a part or layer name
+/// the deck keeps only in part.
 ///
 /// # Errors
 ///
@@ -153,6 +176,8 @@ pub fn write_iges_with(
         vertex_coords: Vec::new(),
         edge_records: Vec::new(),
         construction_from: usize::MAX,
+        warnings: Vec::new(),
+        warned: ogeom_core::FastSet::default(),
         tol,
     };
 
@@ -167,44 +192,54 @@ pub fn write_iges_with(
         } else {
             crate::bodies::bodies_within(writer.model, shape, "IGES", true)?
         };
-        parts.push((product.name.clone(), shape.clone(), bodies));
+        parts.push((product.name.clone(), shape.clone(), product.colour, bodies));
     }
+    writer.instances_left_out(document);
     if parts.is_empty() && document.construction().is_empty() {
         ogeom_bail!(Construction, "the document holds no part to write as IGES");
     }
-    for (label, part, bodies) in parts {
+    for (label, part, product_colour, bodies) in parts {
+        let sheets = !bodies.shells.is_empty()
+            || !bodies.faces.is_empty()
+            || (options.solids_as_faces && !bodies.solids.is_empty());
+        writer.name_left_out(&label, sheets);
+        let held = Holders {
+            document,
+            part: &part,
+            product_colour,
+        };
         for solid in &bodies.solids {
             if options.solids_as_faces {
                 for face in explore(writer.model, solid, Filter::OfType(ShapeType::Face))? {
                     writer.trimmed_surface(&face, &label)?;
-                    writer.attribute(document, &[&face, solid, &part])?;
+                    writer.attribute(&held, &[&face, solid])?;
                 }
             } else {
                 let faces = writer.solid(solid, &label)?;
                 let written = writer.entities.len() - 1;
-                writer.attribute(document, &[solid, &part])?;
-                writer.colour_faces(document, written, &faces, &[solid, &part]);
+                writer.attribute(&held, &[solid])?;
+                writer.colour_faces(&held, written, &faces, &[solid]);
             }
         }
         for shell in &bodies.shells {
             for face in writer.model.ordered_children_of(shell)? {
                 writer.trimmed_surface(&face, &label)?;
-                writer.attribute(document, &[&face, shell, &part])?;
+                writer.attribute(&held, &[&face, shell])?;
             }
         }
         for face in &bodies.faces {
             writer.trimmed_surface(face, &label)?;
-            writer.attribute(document, &[face, &part])?;
+            writer.attribute(&held, &[face])?;
         }
         for wire in &bodies.wires {
-            writer.wireframe(wire, &label)?;
+            writer.wireframe(&held, wire, &label)?;
         }
         for vertex in &bodies.vertices {
-            writer.free_point(vertex, &label)?;
+            writer.free_point(&held, vertex, &label)?;
         }
     }
     writer.write_groups();
-    let mut warnings = Vec::new();
+    let mut warnings = std::mem::take(&mut writer.warnings);
     writer.construction_from = writer.entities.len();
     for item in document.construction() {
         // An item that fails leaves nothing behind: entities only append,
@@ -226,6 +261,31 @@ pub fn write_iges_with(
         warnings,
     })
 }
+
+/// What gives a body of one part its colour and layers, past the shapes
+/// that hold it inside the part: the part's whole shape, then the
+/// product's own colour.
+struct Holders<'d> {
+    document: &'d ogeom_doc::Document,
+    part: &'d Shape,
+    product_colour: Option<ogeom_doc::Colour>,
+}
+
+impl Holders<'_> {
+    /// The colour the first of `shapes`, then the part's shape, carries,
+    /// else the product's.
+    fn colour(&self, shapes: &[&Shape]) -> Option<ogeom_doc::Colour> {
+        shapes
+            .iter()
+            .chain([&self.part])
+            .find_map(|s| self.document.colour_of(s))
+            .or(self.product_colour)
+    }
+}
+
+/// Edges written as one curve: its entity, none where every edge is
+/// degenerate, and each piece's entity with the edge it was written for.
+type Chained = (Option<usize>, Vec<(usize, Shape)>);
 
 /// One pending entity: directory fields and parameter text.
 struct Pending {
@@ -267,20 +327,37 @@ struct Writer<'a> {
     /// The first entity written for construction geometry; it and every
     /// entity after it carry the construction use flag.
     construction_from: usize,
+    /// What the deck carries only in part or not at all, one line each.
+    warnings: Vec<String>,
+    /// The colours already warned about, by their components' bits.
+    warned: ogeom_core::FastSet<[u64; 4]>,
     tol: Tolerances,
 }
 
 impl Writer<'_> {
     /// Give the body just written (the last entity) the colour and layers
     /// the document gives the first of `shapes` that has them: the body
-    /// itself, then what holds it.
-    fn attribute(&mut self, document: &ogeom_doc::Document, shapes: &[&Shape]) -> OgeomResult<()> {
+    /// itself, then what holds it, then the part (see [`Holders`]).
+    fn attribute(&mut self, held: &Holders<'_>, shapes: &[&Shape]) -> OgeomResult<()> {
         let Some(body) = self.entities.len().checked_sub(1) else {
             return Ok(());
         };
-        let colour = shapes.iter().find_map(|s| document.colour_of(s));
+        self.attribute_entity(held, body, shapes)
+    }
+
+    /// Give entity `body` the colour and layers the document gives the
+    /// first of `shapes` that has them, then the part (see [`Holders`]).
+    fn attribute_entity(
+        &mut self,
+        held: &Holders<'_>,
+        body: usize,
+        shapes: &[&Shape],
+    ) -> OgeomResult<()> {
+        let document = held.document;
+        let colour = held.colour(shapes);
         let layers: Vec<String> = shapes
             .iter()
+            .chain([&held.part])
             .map(|s| document.layers_of(s))
             .find(|l| !l.is_empty())
             .unwrap_or(&[])
@@ -327,10 +404,46 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Warn where part `name` goes out only in part: a Name property
+    /// carries a [`plain`] name, and the label alone, all a trimmed
+    /// surface (144) carries here (one of the part's `sheets`), its first
+    /// eight characters of printable ASCII.
+    fn name_left_out(&mut self, name: &str, sheets: bool) {
+        let label = label_of(name);
+        if label == name {
+            return;
+        }
+        let shown = label.trim_end();
+        if shown.is_empty() {
+            self.warnings.push(format!(
+                "part '{name}' goes out unnamed: it has no visible ASCII character, and a \
+                 label and a Name property carry ASCII alone"
+            ));
+        } else if !plain(name) {
+            self.warnings.push(format!(
+                "part '{name}' keeps only its label '{shown}': a Name property carries plain \
+                 ASCII with no comma or semicolon"
+            ));
+        } else if sheets {
+            self.warnings.push(format!(
+                "part '{name}' keeps only its label '{shown}' on its sheets: a trimmed surface \
+                 (144) carries no Name property here"
+            ));
+        }
+    }
+
     /// The layers that are not levels, each a group (402, form 7) of its
-    /// bodies.
+    /// bodies, labelled with the layer's name, which it keeps only in part
+    /// where the label cannot hold it whole: a warning says so.
     fn write_groups(&mut self) {
         for (name, members) in std::mem::take(&mut self.groups) {
+            let label = label_of(&name);
+            if label != name {
+                self.warnings.push(format!(
+                    "layer '{name}' keeps only the label '{}' as its group's (402) name",
+                    label.trim_end()
+                ));
+            }
             let mut params = format!("{}", members.len());
             for m in &members {
                 params.push_str(&format!(",{}", self.de(*m)));
@@ -340,7 +453,7 @@ impl Writer<'_> {
                 form: 7,
                 transform: None,
                 independent: true,
-                label: name.chars().take(8).collect(),
+                label,
                 params,
             });
         }
@@ -463,7 +576,7 @@ impl Writer<'_> {
             form: 0,
             transform: None,
             independent: true,
-            label: label.chars().take(8).collect(),
+            label: label_of(label),
             params,
         });
         Ok(written)
@@ -476,12 +589,13 @@ impl Writer<'_> {
     /// colour defers (01), and then every face states its colour.
     fn colour_faces(
         &mut self,
-        document: &ogeom_doc::Document,
+        held: &Holders<'_>,
         solid: usize,
         faces: &[(usize, Shape)],
         holders: &[&Shape],
     ) {
-        let body = holders.iter().find_map(|s| document.colour_of(s));
+        let document = held.document;
+        let body = held.colour(holders);
         let own = |face: &Shape| document.colour_of(face);
         let defers = body.is_some()
             && faces
@@ -506,13 +620,42 @@ impl Writer<'_> {
 
     /// The colour field of a directory entry showing `colour`: a pointer
     /// to its colour definition (314, one per distinct colour, its
-    /// components in percent), written the first time.
+    /// components in percent to a hundredth), written the first time. A
+    /// colour definition states no opacity, so a translucent colour goes
+    /// out opaque. A component it states is one that rounds to a hundredth
+    /// of a percent from 0 to 100, which takes in one within half that step
+    /// outside 0 to 1, written as 0 or 100; any other is no colour it
+    /// states, so that colour goes out as none. A colour that goes out opaque
+    /// or as none is warned about once.
     fn colour_field(&mut self, c: ogeom_doc::Colour) -> i64 {
         #[allow(
             clippy::cast_possible_truncation,
-            reason = "a percentage in hundredths"
+            reason = "a percentage in hundredths; a non-finite or huge component is refused below"
         )]
-        let key = [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 10_000.0).round() as i64);
+        let key = [c.r, c.g, c.b].map(|x| (x * 10_000.0).round() as i64);
+        let stated = [c.r, c.g, c.b].iter().all(|x| x.is_finite())
+            && key.iter().all(|k| (0..=10_000).contains(k));
+        if !stated || c.a != 1.0 {
+            let bits = [c.r, c.g, c.b, c.a].map(f64::to_bits);
+            if self.warned.insert(bits) {
+                self.warnings.push(if stated {
+                    format!(
+                        "colour ({}, {}, {}) has opacity {}; an IGES colour definition (314) \
+                         states none, so it goes out opaque",
+                        c.r, c.g, c.b, c.a
+                    )
+                } else {
+                    format!(
+                        "colour ({}, {}, {}) has a component outside 0 to 1, which an IGES \
+                         colour definition (314) cannot state; what it colours goes out uncoloured",
+                        c.r, c.g, c.b
+                    )
+                });
+            }
+            if !stated {
+                return 0;
+            }
+        }
         let entity = match self.colours.get(&key) {
             Some(&e) => e,
             None => {
@@ -537,15 +680,10 @@ impl Writer<'_> {
         -self.de(entity)
     }
 
-    /// A Name property (406 form 15) holding `name`, or `None` for an empty
-    /// name or one a string parameter cannot carry whole here: past ASCII,
-    /// or holding a delimiter, which a record break could fall beside.
+    /// A Name property (406 form 15) holding `name`, or `None` for a name
+    /// that is not [`plain`].
     fn name_property(&mut self, name: &str) -> Option<usize> {
-        let plain = !name.is_empty()
-            && name
-                .chars()
-                .all(|c| (c.is_ascii_graphic() || c == ' ') && c != ',' && c != ';');
-        plain.then(|| {
+        plain(name).then(|| {
             self.push(Pending {
                 kind: 406,
                 form: 15,
@@ -670,7 +808,7 @@ impl Writer<'_> {
                 form: 0,
                 transform: None,
                 independent: true,
-                label: label.chars().take(8).collect(),
+                label: label_of(label),
                 params: format!("{},0,0,0", self.de(surface_entity)),
             });
             return Ok(());
@@ -696,7 +834,7 @@ impl Writer<'_> {
             form: 0,
             transform: None,
             independent: true,
-            label: label.chars().take(8).collect(),
+            label: label_of(label),
             params,
         });
         Ok(())
@@ -713,37 +851,127 @@ impl Writer<'_> {
         self.chained_curve(&edges)
     }
 
-    /// Wireframe, a free wire or edge, as its curve standing independent.
-    fn wireframe(&mut self, shape: &Shape, label: &str) -> OgeomResult<()> {
+    /// Wireframe, a free wire or edge, as its curve standing independent,
+    /// labelled and named as a solid is and coloured and layered as a body
+    /// is. A wire of several edges is a composite curve (102) whose pieces
+    /// are its edges' curves. Where an edge's own colour differs from the
+    /// colour the wire shows, the composite defers (hierarchy 01, IGES
+    /// 5.3, section 2.2.4.4.9.4), so no reader gives the pieces its
+    /// attributes, and each piece states its edge's colour, else the
+    /// wire's, and the wire's level. A wire of one such edge is a
+    /// composite of that one piece, so the wire's colour and the edge's
+    /// both go out.
+    fn wireframe(&mut self, held: &Holders<'_>, shape: &Shape, label: &str) -> OgeomResult<()> {
         let edges = if self.model.kind_of(shape)? == ShapeType::Edge {
             vec![shape.clone()]
         } else {
             self.model.ordered_children_of(shape)?
         };
-        let Some(curve) = self.chained_curve(&edges)? else {
+        let (curve, pieces) = self.chained_pieces(&edges)?;
+        let Some(mut curve) = curve else {
             ogeom_bail!(
                 Construction,
                 "a free wire whose every edge is degenerate cannot be written as IGES"
             );
         };
-        let entity = &mut self.entities[curve];
-        entity.independent = true;
-        entity.label = label.chars().take(8).collect();
+        let shown = held.colour(&[shape]);
+        let own = |edge: &Shape| held.document.colour_of(edge);
+        let differs = |edge: &Shape| own(edge).is_some_and(|c| Some(c) != shown);
+        if let [(piece, edge)] = pieces.as_slice() {
+            if !(shown.is_some() && differs(edge)) {
+                self.stand(curve, label);
+                return self.attribute_entity(held, curve, &[edge, shape]);
+            }
+            curve = self.composite(&[*piece]);
+        }
+        self.stand(curve, label);
+        self.attribute_entity(held, curve, &[shape])?;
+        if !pieces.iter().any(|(_, edge)| differs(edge)) {
+            return Ok(());
+        }
+        self.deferring.insert(curve);
+        let level = self.attributes.get(&curve).map_or(0, |(_, level)| *level);
+        for (entity, edge) in &pieces {
+            let colour = own(edge).or(shown).map_or(0, |c| self.colour_field(c));
+            if colour != 0 || level != 0 {
+                self.attributes.insert(*entity, (colour, level));
+            }
+        }
         Ok(())
     }
 
+    /// A composite curve (102) of `pieces`, in order.
+    fn composite(&mut self, pieces: &[usize]) -> usize {
+        let mut params = format!("{}", pieces.len());
+        for piece in pieces {
+            params.push_str(&format!(",{}", self.de(*piece)));
+        }
+        self.push(Pending {
+            kind: 102,
+            form: 0,
+            transform: None,
+            independent: false,
+            label: String::new(),
+            params,
+        })
+    }
+
     /// A free vertex as a point (116) standing independent, where its
-    /// placement puts it.
-    fn free_point(&mut self, vertex: &Shape, label: &str) -> OgeomResult<()> {
+    /// placement puts it, labelled, named, coloured and layered as a
+    /// free wire is.
+    fn free_point(&mut self, held: &Holders<'_>, vertex: &Shape, label: &str) -> OgeomResult<()> {
         let Some(data) = self.model.node(vertex).and_then(|n| n.data().as_vertex()) else {
             ogeom_bail!(Construction, "vertex node holds no vertex data");
         };
         let at = vertex.transform(self.model.datums())?.apply(data.point);
         let point = self.point_entity(at);
-        let entity = &mut self.entities[point];
+        self.stand(point, label);
+        self.attribute_entity(held, point, &[vertex])
+    }
+
+    /// Stand `entity` independent, labelled with the first eight
+    /// characters of `name` and carrying the whole of it as a Name
+    /// property (406 form 15) where one can.
+    fn stand(&mut self, entity: usize, name: &str) {
+        if let Some(property) = self.name_property(name) {
+            let pointer = self.de(property);
+            let written = &mut self.entities[entity];
+            // A B-spline curve's last defined parameters, its plane's unit
+            // normal, which zero leaves unstated; the property pointers
+            // follow them.
+            if written.kind == 126 {
+                written.params.push_str(",0.,0.,0.");
+            }
+            written.params.push_str(&format!(",0,1,{pointer}"));
+        }
+        let entity = &mut self.entities[entity];
         entity.independent = true;
-        entity.label = label.chars().take(8).collect();
-        Ok(())
+        entity.label = label_of(name);
+    }
+
+    /// Each assembly's instances, which this writer does not write: every
+    /// part goes out once, where its own shape stands. One warning each.
+    fn instances_left_out(&mut self, document: &ogeom_doc::Document) {
+        for (_, product) in document.products() {
+            let ogeom_doc::ProductKind::Assembly { children } = &product.kind else {
+                continue;
+            };
+            for instance in children {
+                let placed = document
+                    .get(instance.product)
+                    .map_or("", |p| p.name.as_str());
+                let name = instance.name.as_deref().unwrap_or(placed);
+                let colour = instance.colour.map_or(String::new(), |c| {
+                    format!(", nor its colour ({}, {}, {})", c.r, c.g, c.b)
+                });
+                self.warnings.push(format!(
+                    "instance '{name}' of '{placed}' in assembly '{}' is not written: the IGES \
+                     writer writes each part once, where its own shape stands, and not its \
+                     placement{colour}",
+                    product.name
+                ));
+            }
+        }
     }
 
     /// A construction item as one independent entity, labelled and named
@@ -776,12 +1004,7 @@ impl Writer<'_> {
                 .params
                 .push_str(&format!(",0,1,{pointer}"));
         }
-        let label: String = item
-            .name
-            .chars()
-            .filter(|c| c.is_ascii_graphic() || *c == ' ')
-            .take(8)
-            .collect();
+        let label = label_of(&item.name);
         let written = &mut self.entities[entity];
         written.independent = true;
         written.label.clone_from(&label);
@@ -920,6 +1143,12 @@ impl Writer<'_> {
     /// Edges as one model-space curve, as [`Self::boundary_curve`] writes a
     /// wire's.
     fn chained_curve(&mut self, edges: &[Shape]) -> OgeomResult<Option<usize>> {
+        Ok(self.chained_pieces(edges)?.0)
+    }
+
+    /// [`Self::chained_curve`], and each piece's entity with the edge it
+    /// was written for.
+    fn chained_pieces(&mut self, edges: &[Shape]) -> OgeomResult<Chained> {
         let mut pieces = Vec::new();
         for edge in edges {
             let forward = edge.orientation() != ogeom_topo::Orientation::Reversed;
@@ -939,26 +1168,17 @@ impl Writer<'_> {
                 let placement = edge.transform(self.model.datums())?;
                 (geometry.clone().transformed(&placement, self.tol)?, *range)
             };
-            pieces.push(self.curve(&curve, range, forward)?);
+            pieces.push((self.curve(&curve, range, forward)?, edge.clone()));
         }
-        match pieces.as_slice() {
-            [] => Ok(None),
-            [only] => Ok(Some(*only)),
+        let curve = match pieces.as_slice() {
+            [] => None,
+            [(only, _)] => Some(*only),
             _ => {
-                let mut params = format!("{}", pieces.len());
-                for piece in &pieces {
-                    params.push_str(&format!(",{}", self.de(*piece)));
-                }
-                Ok(Some(self.push(Pending {
-                    kind: 102,
-                    form: 0,
-                    transform: None,
-                    independent: false,
-                    label: String::new(),
-                    params,
-                })))
+                let entities: Vec<usize> = pieces.iter().map(|(piece, _)| *piece).collect();
+                Some(self.composite(&entities))
             }
-        }
+        };
+        Ok((curve, pieces))
     }
 
     /// A surface with its normal turned over.
@@ -1325,11 +1545,16 @@ impl Writer<'_> {
                 self.curve(t.basis(), (lo + hi - range.1, lo + hi - range.0), !forward)
             }
             Curve::Trimmed(t) => self.curve(t.basis(), range, forward),
-            Curve::BSpline(b) if forward => self.nurbs_curve(b, range),
+            // The stretch inside the spline's knots, or a periodic spline's
+            // piece over it (see [`crate::windows`]).
             Curve::BSpline(b) => {
+                let (b, range) = crate::windows::spline_stretch(b, range, self.tol)?;
+                if forward {
+                    return self.nurbs_curve(&b, range);
+                }
                 // Reversal keeps the domain and mirrors each parameter in it.
-                let (lo, hi) = ogeom_geom::Curve3d::domain(b);
-                let back = reversed_bspline(b)?;
+                let (lo, hi) = ogeom_geom::Curve3d::domain(b.as_ref());
+                let back = reversed_bspline(&b)?;
                 self.nurbs_curve(&back, (lo + hi - range.1, lo + hi - range.0))
             }
             other => {
@@ -1737,6 +1962,25 @@ fn transform_bits(t: &Transform) -> [u64; 3] {
     [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
 }
 
+/// Whether a string parameter carries `name` whole here: it is not empty,
+/// and it is plain ASCII with no delimiter, which a record break could
+/// fall beside.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| (c.is_ascii_graphic() || c == ' ') && c != ',' && c != ';')
+}
+
+/// The label (directory field 18) for `name`: its first eight characters
+/// of printable ASCII, the columns holding one byte each.
+fn label_of(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(8)
+        .collect()
+}
+
 /// A real in the file, the shorter of its positional and exponent
 /// spellings, each the shortest that reads back to the same value, with a
 /// decimal point kept so a reader that types by spelling reads a real.
@@ -1744,6 +1988,9 @@ fn transform_bits(t: &Transform) -> [u64; 3] {
 /// Positional notation alone spells a coefficient of 1.5e-51 in
 /// sixty-nine characters, and a record holds sixty-four.
 fn fmt(v: f64) -> String {
+    // A negative zero goes out as zero, so a deck written from a read deck
+    // spells its zeros as the first did.
+    let v = if v == 0.0 { 0.0 } else { v };
     let positional = {
         let s = format!("{v}");
         if s.contains('.') { s } else { format!("{s}.") }
@@ -1824,6 +2071,7 @@ mod tests {
         }
         assert_eq!(fmt(1.0), "1.");
         assert_eq!(fmt(1e-51), "1.E-51");
+        assert_eq!(fmt(-0.0), "0.");
     }
 
     #[test]

@@ -3935,6 +3935,8 @@ tests = [
     "crates/ogeom/tests/facade/step_geometry_kinds.rs",
     "crates/ogeom/tests/facade/step_pmi_rules.rs",
     "crates/ogeom/tests/facade/step_surface_curves.rs",
+    "crates/ogeom/tests/facade/export_kernel_output.rs",
+    "crates/ogeom-io/tests/io/export_windows.rs",
     "crates/ogeom-io/tests/io/sheet_export.rs",
     "crates/ogeom-io/tests/io/step_annotation_units.rs",
     "crates/ogeom-io/tests/io/step_construction.rs",
@@ -4041,7 +4043,11 @@ colour its shell or solid shows where that does not reach it from above:
 a palette number (1 to 8) or a colour definition (314), and a
 colour field naming neither, or a definition without three components
 from 0 to 100, is ignored with a warning naming the entity. Free curves
-and points read their directory colours too. A logically dependent (02)
+and points read their directory colours too, a composite curve's pieces
+the colours they show under its hierarchy flag, kept on their edges where
+they differ from the wire's, and their names (a Name property, else the
+label) and levels. A construction entity's colour is not read, with a
+warning naming it. A logically dependent (02)
 manifold solid stands alone unless physically owned (01 or 03). Blanked
 geometry is imported with a warning naming its directory entry. Colour
 follows each entity's hierarchy flag down the physical dependencies
@@ -4077,11 +4083,29 @@ stating its colour, as a colour
 definition (314) its entities point to, a layer named `level N` as that
 level (several through a definition-levels property, 406 form 1) and any
 other layer as a group (402 form 7), all of which the reader reads back;
-`write_iges_with` can write solids as their trimmed faces (144) instead
+a free curve or point carries its colour, layers and part name as a body
+does, a wire's edge whose own colour differs from the wire's on its piece
+of the composite curve, which then defers (01), every piece carrying the
+wire's level, a coloured wire of one such edge a composite of that one
+piece; a product's colour stands where its part's shapes have none. A
+colour definition carries a colour to a hundredth of a percent and no
+opacity: a component within half that step outside 0 to 1 is written as 0
+or 100 percent; a translucent colour is written opaque and a colour with
+a component further outside not at all, each with a warning, as is each
+assembly instance, which the writer does not write. A body's label holds its part
+name's first eight characters of printable ASCII, so every record keeps
+its eighty columns, and a solid, a free curve and a point carry the
+whole name in a Name property where it is plain ASCII with no comma or
+semicolon; a part or layer name the deck keeps only in part is reported
+by name. `write_iges_with` can write solids as their trimmed faces (144) instead
 of manifold solids, for readers without the B-rep entities."""
 symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_iges", "ogeom_io::write_iges_reported", "ogeom_io::write_iges_with", "ogeom_io::IgesOptions", "ogeom_io::IgesExport", "ogeom_io::IgesImport", "ogeom_io::IgesReport"]
 tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
+    "crates/ogeom/tests/facade/export_kernel_output.rs",
+    "crates/ogeom-io/tests/io/export_windows.rs",
     "crates/ogeom-io/tests/io/iges_construction.rs",
+    "crates/ogeom-io/tests/io/iges_free_colours.rs",
+    "crates/ogeom-io/tests/io/iges_names.rs",
     "crates/ogeom-io/tests/io/sheet_export.rs",
     "crates/ogeom-io/src/iges/read/tests.rs::hyperbola_and_parabola_conic_arcs_read_as_their_curves",
     "crates/ogeom-io/src/iges/read/tests.rs::a_ruled_surface_reads_as_the_patch_between_its_curves",

@@ -68,6 +68,7 @@ mod earlier_solids;
 mod edge_chains;
 mod evolved;
 mod exact_hlr;
+mod export_kernel_output;
 mod face_mesh_cache;
 mod face_meshes;
 mod face_past_neighbour;

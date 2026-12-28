@@ -166,3 +166,126 @@ fn a_predefined_colour_in_an_overriding_style_reads() {
     let (face, _, _) = face_and_edge_colours(&statements.join(";"));
     assert_eq!(face, Some(ogeom_doc::Colour::rgb(0.0, 0.0, 1.0)));
 }
+
+/// A product's colour on a part whose shape is a compound of two solids
+/// goes out on each solid and reads back on it; a solid with a colour of
+/// its own keeps that, and each keeps the volume its box gives.
+#[test]
+fn a_products_colour_reaches_each_body_of_a_compound_part() {
+    use ogeom_doc::{Colour, Document};
+    use ogeom_math::{Frame, Point};
+    let mut model = ogeom_topo::Model::new();
+    let solids: Vec<_> = [0.0, 10.0, 20.0]
+        .iter()
+        .map(|&x| {
+            ogeom_algo::make_box(
+                &mut model,
+                Frame::about(Point::new(x, 0.0, 0.0), ogeom_math::Direction::Z),
+                (2.0, 3.0, 4.0),
+                T,
+            )
+            .unwrap()
+            .shape
+        })
+        .collect();
+    let compound = ogeom_algo::make_compound(&mut model, &solids)
+        .unwrap()
+        .shape;
+    let mut document = Document::over(model);
+    let part = document.add_part("blocks", compound);
+    let sea = Colour::rgb(0.15, 0.3, 0.9);
+    let red = Colour::rgb(1.0, 0.0, 0.0);
+    document.set_product_colour(part, sea).unwrap();
+    document.set_colour(&solids[2], red);
+    let import = ogeom_io::read_step(&ogeom_io::write_step(&document, T).unwrap(), T).unwrap();
+    let back = &import.document;
+    assert_eq!(import.solids.len(), 3);
+    let colours: Vec<_> = import.solids.iter().map(|s| back.colour_of(s)).collect();
+    assert_eq!(colours, [Some(sea), Some(sea), Some(red)]);
+    for solid in &import.solids {
+        let volume = ogeom_algo::volume_properties(
+            back.model(),
+            solid,
+            ogeom_mesh::Deflection::default(),
+            T,
+        )
+        .unwrap()
+        .mass;
+        assert!((volume - 24.0).abs() <= 1e-9, "{volume}");
+    }
+}
+
+/// A product's colour on a compound part of sheets: a shell coloured
+/// itself keeps its own, a sheet whose every face carries its own colour
+/// is not styled over them, and an uncoloured sheet shows the product's.
+#[test]
+fn a_products_colour_leaves_a_sheet_whose_faces_carry_their_own() {
+    use ogeom_doc::{Colour, Document};
+    use ogeom_geom::{PlaneSurface, SurfaceGeometry};
+    use ogeom_math::{Plane, Point};
+    use ogeom_topo::{Filter, ShapeType, explore};
+    let square = |model: &mut Model, x: f64| {
+        let corners = [
+            Point::new(x, 0.0, 0.0),
+            Point::new(x + 2.0, 0.0, 0.0),
+            Point::new(x + 2.0, 2.0, 0.0),
+            Point::new(x, 2.0, 0.0),
+        ];
+        let wire = ogeom_algo::make_polygon(model, &corners, true, T)
+            .unwrap()
+            .shape;
+        let plane = SurfaceGeometry::Plane(PlaneSurface::new(Plane::new(Frame::WORLD)));
+        ogeom_algo::make_face(model, plane, &[wire], T)
+            .unwrap()
+            .shape
+    };
+    let mut model = Model::new();
+    let first = square(&mut model, 0.0);
+    let shell = ogeom_algo::make_shell(&mut model, &[first]).unwrap().shape;
+    let green_face = square(&mut model, 10.0);
+    let bare_face = square(&mut model, 20.0);
+    let compound =
+        ogeom_algo::make_compound(&mut model, &[shell.clone(), green_face.clone(), bare_face])
+            .unwrap()
+            .shape;
+    let red = Colour::rgb(1.0, 0.0, 0.0);
+    let green = Colour::rgb(0.0, 1.0, 0.0);
+    let blue = Colour::rgb(0.0, 0.0, 1.0);
+    let mut document = Document::over(model);
+    let part = document.add_part("sheets", compound);
+    document.set_product_colour(part, blue).unwrap();
+    document.set_colour(&shell, red);
+    document.set_colour(&green_face, green);
+    let text = ogeom_io::write_step(&document, T).unwrap();
+    assert_eq!(text.matches("STYLED_ITEM(").count(), 3);
+    let import = ogeom_io::read_step(&text, T).unwrap();
+    let back = &import.document;
+    let model = back.model();
+    // Each shell and face of the part with the least x of its corners.
+    let by_x = |kind: ShapeType| {
+        let mut found: Vec<(f64, Option<Colour>)> = Vec::new();
+        for (_, product) in back.products() {
+            let ogeom_doc::ProductKind::Part { shape } = &product.kind else {
+                continue;
+            };
+            for s in explore(model, shape, Filter::OfType(kind)).unwrap() {
+                let x = explore(model, &s, Filter::OfType(ShapeType::Vertex))
+                    .unwrap()
+                    .iter()
+                    .map(|v| model.node(v).unwrap().data().as_vertex().unwrap().point.x)
+                    .fold(f64::INFINITY, f64::min);
+                found.push((x, back.colour_of(&s)));
+            }
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found
+    };
+    assert_eq!(
+        by_x(ShapeType::Shell),
+        [(0.0, Some(red)), (10.0, None), (20.0, Some(blue))]
+    );
+    assert_eq!(
+        by_x(ShapeType::Face),
+        [(0.0, None), (10.0, Some(green)), (20.0, None)]
+    );
+}

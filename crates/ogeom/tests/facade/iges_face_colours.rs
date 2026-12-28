@@ -624,6 +624,88 @@ fn independent_lines_and_points_resolve_their_directory_colours() {
     );
 }
 
+/// A composite curve (102) red over a green piece and an uncoloured one:
+/// deferring (01), the wire shows red and the green piece's edge green;
+/// at global top down (00), red paints both pieces and no edge keeps a
+/// colour of its own. Placed by a subfigure instance, the same holds under
+/// an uncoloured instance, and a blue instance at 00 paints the whole
+/// wire blue. An undefined flag on the composite is warned about, and the
+/// pieces keep their own colours.
+#[test]
+fn a_composite_curves_pieces_show_their_colours_as_its_hierarchy_says() {
+    let pieces = |owned: bool, flag: u8| {
+        [
+            item(110, 0, true, "0.,0.,0.,1.,0.,0.").coloured(3),
+            item(110, 0, true, "1.,0.,0.,1.,1.,0."),
+            item(102, 0, owned, "2,1,3").hierarchy(flag).coloured(2),
+        ]
+    };
+    let placed = |flag: u8, instance: i64| {
+        let mut items = pieces(true, flag).to_vec();
+        items.push(item(308, 0, true, "0,1HD,1,5"));
+        items.push(item(408, 0, false, "7,0.,0.,0.,1.").coloured(instance));
+        items
+    };
+    for (items, wire, edges, warned) in [
+        (pieces(false, 1).to_vec(), RED, [Some(GREEN), None], false),
+        (pieces(false, 0).to_vec(), RED, [None, None], false),
+        (pieces(false, 99).to_vec(), RED, [Some(GREEN), None], true),
+        (placed(1, 0), RED, [Some(GREEN), None], false),
+        (placed(1, 4), BLUE, [None, None], false),
+    ] {
+        let import = ogeom::io::read_iges(&deck(&items), T).unwrap();
+        assert!(import.report.skipped.is_empty(), "{:?}", import.report);
+        assert_eq!(
+            import
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains("colour hierarchy 99")),
+            warned,
+            "{:?}",
+            import.report.warnings
+        );
+        let doc = &import.document;
+        assert_eq!(import.wires.len(), 1);
+        let shown = &import.wires[0];
+        assert_eq!(doc.colour_of(shown), Some(wire));
+        let found: Vec<_> = doc
+            .model()
+            .ordered_children_of(shown)
+            .unwrap()
+            .iter()
+            .map(|e| doc.colour_of(e))
+            .collect();
+        assert_eq!(found, edges);
+    }
+}
+
+/// A colour on a construction entity (use flag 06) is not read, for
+/// construction geometry carries none, and the reader says so by name.
+#[test]
+fn a_colour_on_construction_geometry_is_reported_as_not_read() {
+    let mut document = Document::new();
+    let empty = ogeom::algo::make_compound(document.model_mut(), &[])
+        .unwrap()
+        .shape;
+    let part = document.add_part("rig", empty);
+    document
+        .add_construction(
+            part,
+            "datum",
+            ogeom::doc::ConstructionGeometry::Point(Point::new(1.0, 2.0, 3.0)),
+        )
+        .unwrap();
+    let written = ogeom::io::write_iges(&document, T).unwrap();
+    let import = ogeom::io::read_iges(&recolour(&written, 116, |_| 2), T).unwrap();
+    assert_eq!(import.document.construction().len(), 1);
+    assert!(import.report.skipped.is_empty(), "{:?}", import.report);
+    assert_eq!(
+        import.report.warnings,
+        ["D1: its colour is not read: construction geometry carries no colour"]
+    );
+}
+
 #[test]
 fn blanked_members_and_instances_are_imported_and_named() {
     let items = [

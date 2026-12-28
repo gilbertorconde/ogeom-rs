@@ -174,7 +174,10 @@ impl<'a> Reader<'a> {
                 })
             };
         match read {
-            Ok(Some(geometry)) => Some((name, geometry)),
+            Ok(Some(geometry)) => {
+                self.construction_elements.insert(id);
+                Some((name, geometry))
+            }
             Ok(None) => {
                 self.report.warnings.push(format!(
                     "#{id}: a geometric set's {keyword} is not read: it is not bounded, \
@@ -1326,7 +1329,8 @@ impl<'a> Reader<'a> {
                 Some(shape) => vec![shape.clone()],
                 None => self.edge_shapes(item),
             };
-            if shapes.is_empty() {
+            let construction = self.construction_elements.contains(&item);
+            if shapes.is_empty() && !construction {
                 continue;
             }
             let styles: Vec<u64> = args
@@ -1335,6 +1339,12 @@ impl<'a> Reader<'a> {
                 .map(|list| list.iter().filter_map(Arg::reference).collect())
                 .unwrap_or_default();
             if let Some(colour) = styles.iter().find_map(|&style| self.colour_in(style, 0)) {
+                if construction {
+                    self.report.warnings.push(format!(
+                        "#{id}: the colour it gives construction item #{item} is not read: \
+                         construction geometry carries no colour"
+                    ));
+                }
                 out.extend(shapes.into_iter().map(|shape| (shape, colour)));
             }
         }

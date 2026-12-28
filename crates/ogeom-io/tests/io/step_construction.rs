@@ -704,3 +704,52 @@ fn a_frame_only_view_holds_sweeps_and_trims_past_their_domains() {
         }
     }
 }
+
+/// A colour a file gives an element of a geometric set is not read, for
+/// construction geometry carries none, and the reader says so by name.
+#[test]
+fn a_colour_on_construction_geometry_is_reported_as_not_read() {
+    let mut document = Document::new();
+    let empty = ogeom_algo::make_compound(document.model_mut(), &[])
+        .unwrap()
+        .shape;
+    let part = document.add_part("rig", empty);
+    document
+        .add_construction(
+            part,
+            "datum",
+            ConstructionGeometry::Point(Point::new(1.0, 2.0, 3.0)),
+        )
+        .unwrap();
+    let text = ogeom_io::write_step(&document, T).unwrap();
+    let point = text
+        .lines()
+        .find_map(|l| {
+            l.strip_suffix("=CARTESIAN_POINT('datum',(1.0,2.0,3.0));")
+                .and_then(|id| id.strip_prefix('#'))
+        })
+        .unwrap();
+    let styled = format!(
+        "#9001=COLOUR_RGB('',1.0,0.0,0.0);\n\
+         #9002=FILL_AREA_STYLE_COLOUR('',#9001);\n\
+         #9003=FILL_AREA_STYLE('',(#9002));\n\
+         #9004=SURFACE_STYLE_FILL_AREA(#9003);\n\
+         #9005=SURFACE_SIDE_STYLE('',(#9004));\n\
+         #9006=SURFACE_STYLE_USAGE(.BOTH.,#9005);\n\
+         #9007=PRESENTATION_STYLE_ASSIGNMENT((#9006));\n\
+         #9008=STYLED_ITEM('',(#9007),#{point});\n\
+         ENDSEC;\nEND-ISO-10303-21;"
+    );
+    let text = text.replace("ENDSEC;\nEND-ISO-10303-21;", &styled);
+    let import = ogeom_io::read_step(&text, T).unwrap();
+    assert_eq!(import.document.construction().len(), 1);
+    let warning = format!(
+        "#9008: the colour it gives construction item #{point} is not read: \
+         construction geometry carries no colour"
+    );
+    assert!(
+        import.report.warnings.contains(&warning),
+        "{:?}",
+        import.report.warnings
+    );
+}

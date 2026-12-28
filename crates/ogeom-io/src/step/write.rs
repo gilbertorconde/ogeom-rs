@@ -137,6 +137,8 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     // Each part's top-level representation items: what an instance's
     // colour overrides.
     let mut items_of: FastMap<ProductId, Vec<u64>> = FastMap::default();
+    // Each part's bodies, in the order of its items.
+    let mut bodies_of: FastMap<ProductId, Vec<ogeom_topo::Shape>> = FastMap::default();
     let mut anchor_pds: Option<(u64, u64)> = None;
     let mut owner: FastMap<ogeom_topo::TShapeId, (u64, u64)> = FastMap::default();
     for (id, product) in document.products() {
@@ -189,6 +191,16 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
                 items_of.insert(
                     id,
                     solids[1..].iter().chain(&sheets[1..]).copied().collect(),
+                );
+                bodies_of.insert(
+                    id,
+                    bodies
+                        .solids
+                        .iter()
+                        .chain(&bodies.shells)
+                        .chain(&bodies.faces)
+                        .cloned()
+                        .collect(),
                 );
                 let sr = match (brep, surface) {
                     (Some(brep), Some(surface)) => {
@@ -310,7 +322,7 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
             styled.push(item);
         }
     }
-    for (_, product) in document.products() {
+    for (id, product) in document.products() {
         let Some(colour) = product.colour else {
             continue;
         };
@@ -320,7 +332,28 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
         if node_colours.contains_key(&shape.node()) {
             continue;
         }
-        for &step_id in by_node.get(&shape.node()).map_or(&[][..], Vec::as_slice) {
+        // The part's shape where it was written itself, else each body
+        // written for it that has no colour of its own and a face without
+        // one, which the colour shows on.
+        let own = by_node.get(&shape.node()).map_or(&[][..], Vec::as_slice);
+        let items = items_of.get(&id).map_or(&[][..], Vec::as_slice);
+        let bodies = bodies_of.get(&id).map_or(&[][..], Vec::as_slice);
+        let painted: Vec<u64> = if own.is_empty() {
+            let mut painted = Vec::new();
+            for (&item, body) in items.iter().zip(bodies) {
+                if style_of.contains_key(&item) || node_colours.contains_key(&body.node()) {
+                    continue;
+                }
+                let faces = explore(writer.model, body, Filter::OfType(ShapeType::Face))?;
+                if faces.iter().any(|f| !node_colours.contains_key(&f.node())) {
+                    painted.push(item);
+                }
+            }
+            painted
+        } else {
+            own.to_vec()
+        };
+        for step_id in painted {
             let item = writer.styled_item(step_id, colour);
             style_of.entry(step_id).or_insert(item);
             styled.push(item);
@@ -1356,12 +1389,16 @@ impl Writer<'_> {
                         self.entity(format!("AXIS2_PLACEMENT_3D('{label}',#{origin},#{z},#{x})")),
                     );
                 }
-                G::Curve { curve, range } => {
-                    elements.push(self.construction_curve(curve, *range, &label)?);
-                }
+                G::Curve { curve, range } => elements.push(
+                    self.construction_curve(curve, *range, &label)
+                        .map_err(|e| naming(e, &item.name))?,
+                ),
                 G::Surface { surface, u, v } => {
                     surfaces = true;
-                    elements.push(self.construction_surface(surface, *u, *v, &label)?);
+                    elements.push(
+                        self.construction_surface(surface, *u, *v, &label)
+                            .map_err(|e| naming(e, &item.name))?,
+                    );
                 }
             }
         }
@@ -1390,17 +1427,26 @@ impl Writer<'_> {
 
     /// A construction curve as a `TRIMMED_CURVE` over its range of the
     /// curve written as an edge's would be, trimmed at its end points, and
-    /// at its parameters too where the file states the curve's own.
+    /// at its parameters too where the file states the curve's own: then
+    /// over the stretch [`crate::windows::stated_stretch`] holds inside
+    /// the domain of the curve the file writes.
     fn construction_curve(
         &mut self,
         curve: &Curve,
-        (t0, t1): (f64, f64),
+        range: (f64, f64),
         label: &str,
     ) -> OgeomResult<u64> {
+        let stated = curve_states_parameter(curve);
+        let (curve, (t0, t1)) = if stated {
+            crate::windows::stated_stretch(curve, range, self.tol)?
+        } else {
+            (curve.clone(), range)
+        };
+        let curve = &curve;
         let basis = self.curve(curve, (t0, t1))?;
         let (p0, p1) = (curve.point_at(t0, self.tol)?, curve.point_at(t1, self.tol)?);
         let (p0, p1) = (self.point(p0), self.point(p1));
-        let text = if curve_states_parameter(curve) {
+        let text = if stated {
             format!(
                 "TRIMMED_CURVE('{label}',#{basis},(#{p0},PARAMETER_VALUE({})),(#{p1},PARAMETER_VALUE({})),.T.,.PARAMETER.)",
                 real(t0),
@@ -1414,8 +1460,10 @@ impl Writer<'_> {
 
     /// A construction surface as a `RECTANGULAR_TRIMMED_SURFACE`: over its
     /// window of the surface as a face's would be written, where the file
-    /// states the surface's own parameters; else over the whole of the
-    /// exact spline patch of that window.
+    /// states the surface's own parameters: the surface and its window as
+    /// [`crate::windows::stated_window`] holds them inside the domain of
+    /// what the file writes. Else over the whole of the exact spline patch
+    /// of that window.
     fn construction_surface(
         &mut self,
         surface: &SurfaceGeometry,
@@ -1424,7 +1472,8 @@ impl Writer<'_> {
         label: &str,
     ) -> OgeomResult<u64> {
         let (basis, u, v) = if surface_states_parameters(surface) {
-            (self.surface(surface)?, u, v)
+            let (surface, (u, v)) = crate::windows::stated_window(surface, u, v, self.tol)?;
+            (self.surface(&surface)?, u, v)
         } else {
             let window = ogeom_geom::TrimmedSurface::new(surface.clone(), u, v, self.tol)?;
             let patch = SurfaceGeometry::Trimmed(Box::new(window)).to_bspline(self.tol)?;
@@ -2330,6 +2379,17 @@ fn curve_states_parameter(curve: &Curve) -> bool {
         }
         Curve::Offset(o) => curve_states_parameter(o.basis()),
         _ => false,
+    }
+}
+
+/// `e`, a refusal to write construction item `name`, naming it.
+fn naming(e: ogeom_core::OgeomError, name: &str) -> ogeom_core::OgeomError {
+    use ogeom_core::{Cause, OgeomError as E};
+    let named = |cause: Cause| Cause::from(format!("construction item '{name}': {cause}"));
+    match e {
+        E::Domain(cause) => E::Domain(named(cause)),
+        E::Construction(cause) => E::Construction(named(cause)),
+        other => other,
     }
 }
 
