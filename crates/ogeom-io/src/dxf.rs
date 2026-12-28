@@ -127,42 +127,6 @@ fn push(out: &mut String, pairs: &[(&str, &str)]) {
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_drawing_writes_layers_polylines_and_exact_coordinates() {
-        let visible = vec![vec![
-            Point2::new(0.0, 0.0),
-            Point2::new(10.0, 0.0),
-            Point2::new(10.0, 5.0),
-        ]];
-        let hidden = vec![vec![Point2::new(1.5, 2.25), Point2::new(3.0, 2.25)]];
-        let text = write_dxf(&visible, &hidden);
-
-        assert!(text.starts_with("0\nSECTION"));
-        assert!(text.trim_end().ends_with("EOF"));
-        assert_eq!(text.matches("POLYLINE").count(), 2);
-        assert_eq!(text.matches("VERTEX").count(), 5);
-        assert_eq!(text.matches("SEQEND").count(), 2);
-        // Both layers declared and used, hidden dashed.
-        assert!(text.contains("VISIBLE"));
-        assert!(text.contains("HIDDEN"));
-        assert!(text.contains("DASHED"));
-        // Coordinates exact and point-carrying.
-        assert!(text.contains("10\n10.0\n20\n5.0"));
-        assert!(text.contains("10\n1.5\n20\n2.25"));
-    }
-
-    #[test]
-    fn degenerate_polylines_are_dropped() {
-        let text = write_dxf(&[vec![Point2::new(1.0, 1.0)]], &[vec![]]);
-        assert_eq!(text.matches("POLYLINE").count(), 0);
-    }
-}
-
 /// The polylines a DXF carries, by the layer they were drawn on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DxfDrawing {
@@ -860,5 +824,41 @@ fn polyline(vertices: Vec<(Point2, f64)>, flags: i64, from_below: bool) -> DxfCu
     DxfCurve::Polyline {
         vertices,
         closed: flags & 1 != 0,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drawing_writes_layers_polylines_and_exact_coordinates() {
+        let visible = vec![vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(10.0, 0.0),
+            Point2::new(10.0, 5.0),
+        ]];
+        let hidden = vec![vec![Point2::new(1.5, 2.25), Point2::new(3.0, 2.25)]];
+        let text = write_dxf(&visible, &hidden);
+
+        assert!(text.starts_with("0\nSECTION"));
+        assert!(text.trim_end().ends_with("EOF"));
+        assert_eq!(text.matches("POLYLINE").count(), 2);
+        assert_eq!(text.matches("VERTEX").count(), 5);
+        assert_eq!(text.matches("SEQEND").count(), 2);
+        // Both layers declared and used, hidden dashed.
+        assert!(text.contains("VISIBLE"));
+        assert!(text.contains("HIDDEN"));
+        assert!(text.contains("DASHED"));
+        // Coordinates exact and point-carrying.
+        assert!(text.contains("10\n10.0\n20\n5.0"));
+        assert!(text.contains("10\n1.5\n20\n2.25"));
+    }
+
+    #[test]
+    fn degenerate_polylines_are_dropped() {
+        let text = write_dxf(&[vec![Point2::new(1.0, 1.0)]], &[vec![]]);
+        assert_eq!(text.matches("POLYLINE").count(), 0);
     }
 }

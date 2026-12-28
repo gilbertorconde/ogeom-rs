@@ -405,164 +405,6 @@ pub fn write_vrml(meshes: &[ExportMesh<'_>]) -> String {
     out
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use ogeom_core::Tolerances;
-    use ogeom_math::Frame;
-    use ogeom_topo::Model;
-
-    const T: Tolerances = Tolerances::millimetres();
-
-    fn box_mesh() -> Triangulation {
-        let mut model = Model::new();
-        let solid = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T)
-            .unwrap()
-            .shape;
-        ogeom_mesh::triangulate(&model, &solid, ogeom_mesh::Deflection::default(), T).unwrap()
-    }
-
-    /// A tetrahedron with no normals, as `boolean`, `hollow`, `thicken` and
-    /// `Editable::to_triangulation` give one.
-    fn bare_tetrahedron() -> Triangulation {
-        Triangulation {
-            positions: vec![
-                Point::new(0.0, 0.0, 0.0),
-                Point::new(1.0, 0.0, 0.0),
-                Point::new(0.0, 1.0, 0.0),
-                Point::new(0.0, 0.0, 1.0),
-            ],
-            normals: Vec::new(),
-            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
-            deflection_met: true,
-            ..Triangulation::default()
-        }
-    }
-
-    #[test]
-    fn a_mesh_without_normals_writes_every_vertex_to_ply_and_reads_back() {
-        let tri = bare_tetrahedron();
-        let text = write_ply(&ExportMesh::plain(&tri));
-        assert!(!text.contains("property float nx"));
-        let back = read_ply_bytes(text.as_bytes()).unwrap().mesh();
-        assert_eq!(back.positions, tri.positions);
-        assert_eq!(back.triangles, tri.triangles);
-    }
-
-    #[test]
-    fn a_mesh_without_normals_writes_plain_obj_faces_and_reads_back() {
-        let tri = bare_tetrahedron();
-        let text = write_obj(&[ExportMesh::plain(&tri)]);
-        assert!(!text.contains("vn ") && !text.contains("//"));
-        let back = read_obj(&text).unwrap();
-        assert_eq!(back.positions, tri.positions);
-        assert_eq!(back.triangles, tri.triangles);
-    }
-
-    #[test]
-    fn obj_faces_index_the_normals_of_their_own_mesh_after_a_bare_one() {
-        let bare = bare_tetrahedron();
-        let boxed = box_mesh();
-        let text = write_obj(&[ExportMesh::plain(&bare), ExportMesh::plain(&boxed)]);
-        // The box's first face names its first vertex after the four bare ones
-        // and its first normal, the file's first `vn`.
-        let first_box_face = text
-            .lines()
-            .filter(|l| l.starts_with("f "))
-            .nth(bare.triangles.len())
-            .unwrap();
-        let a = boxed.triangles[0][0] as usize;
-        assert!(first_box_face.starts_with(&format!("f {}//{} ", a + 5, a + 1)));
-        assert_eq!(
-            text.lines().filter(|l| l.starts_with("vn ")).count(),
-            boxed.normals.len()
-        );
-    }
-
-    #[test]
-    fn a_glb_frames_its_chunks_and_counts_its_geometry() {
-        let mesh = box_mesh();
-        let glb = write_glb(&[ExportMesh {
-            mesh: &mesh,
-            colour: Some([0.8, 0.2, 0.1, 1.0]),
-            name: Some("box".into()),
-        }]);
-        // Magic, version, and a total length that matches the file.
-        assert_eq!(&glb[0..4], b"glTF");
-        assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
-        assert_eq!(
-            u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize,
-            glb.len()
-        );
-        // The JSON chunk parses far enough to carry the structure.
-        let json_length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
-        assert_eq!(&glb[16..20], b"JSON");
-        let json = core::str::from_utf8(&glb[20..20 + json_length]).unwrap();
-        assert!(json.contains(r#""version":"2.0""#));
-        assert!(json.contains(r#""POSITION":0"#));
-        assert!(json.contains(r#""indices":2"#));
-        assert!(json.contains("baseColorFactor"));
-        assert!(json.contains(r#""name":"box""#));
-        assert!(json.contains(r#""min":["#), "POSITION carries bounds");
-        // The binary chunk holds what the accessors promise: positions,
-        // normals, indices.
-        let expected =
-            mesh.positions.len() * 12 + mesh.normals.len() * 12 + mesh.triangles.len() * 12;
-        let padded = expected + (4 - expected % 4) % 4;
-        let binary_length =
-            u32::from_le_bytes(glb[20 + json_length..24 + json_length].try_into().unwrap());
-        assert_eq!(binary_length as usize, padded);
-    }
-
-    #[test]
-    fn an_obj_counts_its_records_and_shares_its_index_space() {
-        let mesh = box_mesh();
-        let one = ExportMesh::plain(&mesh);
-        let text = write_obj(&[one.clone(), one]);
-        assert_eq!(
-            text.lines().filter(|l| l.starts_with("v ")).count(),
-            mesh.positions.len() * 2
-        );
-        assert_eq!(
-            text.lines().filter(|l| l.starts_with("f ")).count(),
-            mesh.triangles.len() * 2
-        );
-        // The second mesh's faces reference the second mesh's vertices.
-        let last_face = text.lines().rev().find(|l| l.starts_with("f ")).unwrap();
-        let first_index: usize = last_face
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .split('/')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(first_index > mesh.positions.len());
-    }
-
-    #[test]
-    fn a_ply_declares_what_it_carries() {
-        let mesh = box_mesh();
-        let text = write_ply(&ExportMesh {
-            mesh: &mesh,
-            colour: Some([0.0, 0.5, 1.0, 1.0]),
-            name: None,
-        });
-        assert!(text.starts_with("ply\nformat ascii 1.0\n"));
-        assert!(text.contains(&format!("element vertex {}", mesh.positions.len())));
-        assert!(text.contains(&format!("element face {}", mesh.triangles.len())));
-        assert!(text.contains("property uchar red"));
-        let body_faces = text
-            .lines()
-            .skip_while(|l| *l != "end_header")
-            .filter(|l| l.starts_with("3 "))
-            .count();
-        assert_eq!(body_faces, mesh.triangles.len());
-    }
-}
-
 // --- glTF 2.0, reading -------------------------------------------------------
 
 /// One mesh read back out of a glTF document.
@@ -1361,5 +1203,163 @@ fn component_value(component_type: usize, bytes: &[u8], normalized: bool) -> f64
         }
         5125 => f64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
         _ => f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ogeom_core::Tolerances;
+    use ogeom_math::Frame;
+    use ogeom_topo::Model;
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    fn box_mesh() -> Triangulation {
+        let mut model = Model::new();
+        let solid = ogeom_algo::make_box(&mut model, Frame::WORLD, (2.0, 3.0, 4.0), T)
+            .unwrap()
+            .shape;
+        ogeom_mesh::triangulate(&model, &solid, ogeom_mesh::Deflection::default(), T).unwrap()
+    }
+
+    /// A tetrahedron with no normals, as `boolean`, `hollow`, `thicken` and
+    /// `Editable::to_triangulation` give one.
+    fn bare_tetrahedron() -> Triangulation {
+        Triangulation {
+            positions: vec![
+                Point::new(0.0, 0.0, 0.0),
+                Point::new(1.0, 0.0, 0.0),
+                Point::new(0.0, 1.0, 0.0),
+                Point::new(0.0, 0.0, 1.0),
+            ],
+            normals: Vec::new(),
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+            deflection_met: true,
+            ..Triangulation::default()
+        }
+    }
+
+    #[test]
+    fn a_mesh_without_normals_writes_every_vertex_to_ply_and_reads_back() {
+        let tri = bare_tetrahedron();
+        let text = write_ply(&ExportMesh::plain(&tri));
+        assert!(!text.contains("property float nx"));
+        let back = read_ply_bytes(text.as_bytes()).unwrap().mesh();
+        assert_eq!(back.positions, tri.positions);
+        assert_eq!(back.triangles, tri.triangles);
+    }
+
+    #[test]
+    fn a_mesh_without_normals_writes_plain_obj_faces_and_reads_back() {
+        let tri = bare_tetrahedron();
+        let text = write_obj(&[ExportMesh::plain(&tri)]);
+        assert!(!text.contains("vn ") && !text.contains("//"));
+        let back = read_obj(&text).unwrap();
+        assert_eq!(back.positions, tri.positions);
+        assert_eq!(back.triangles, tri.triangles);
+    }
+
+    #[test]
+    fn obj_faces_index_the_normals_of_their_own_mesh_after_a_bare_one() {
+        let bare = bare_tetrahedron();
+        let boxed = box_mesh();
+        let text = write_obj(&[ExportMesh::plain(&bare), ExportMesh::plain(&boxed)]);
+        // The box's first face names its first vertex after the four bare ones
+        // and its first normal, the file's first `vn`.
+        let first_box_face = text
+            .lines()
+            .filter(|l| l.starts_with("f "))
+            .nth(bare.triangles.len())
+            .unwrap();
+        let a = boxed.triangles[0][0] as usize;
+        assert!(first_box_face.starts_with(&format!("f {}//{} ", a + 5, a + 1)));
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("vn ")).count(),
+            boxed.normals.len()
+        );
+    }
+
+    #[test]
+    fn a_glb_frames_its_chunks_and_counts_its_geometry() {
+        let mesh = box_mesh();
+        let glb = write_glb(&[ExportMesh {
+            mesh: &mesh,
+            colour: Some([0.8, 0.2, 0.1, 1.0]),
+            name: Some("box".into()),
+        }]);
+        // Magic, version, and a total length that matches the file.
+        assert_eq!(&glb[0..4], b"glTF");
+        assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize,
+            glb.len()
+        );
+        // The JSON chunk parses far enough to carry the structure.
+        let json_length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        assert_eq!(&glb[16..20], b"JSON");
+        let json = core::str::from_utf8(&glb[20..20 + json_length]).unwrap();
+        assert!(json.contains(r#""version":"2.0""#));
+        assert!(json.contains(r#""POSITION":0"#));
+        assert!(json.contains(r#""indices":2"#));
+        assert!(json.contains("baseColorFactor"));
+        assert!(json.contains(r#""name":"box""#));
+        assert!(json.contains(r#""min":["#), "POSITION carries bounds");
+        // The binary chunk holds what the accessors promise: positions,
+        // normals, indices.
+        let expected =
+            mesh.positions.len() * 12 + mesh.normals.len() * 12 + mesh.triangles.len() * 12;
+        let padded = expected + (4 - expected % 4) % 4;
+        let binary_length =
+            u32::from_le_bytes(glb[20 + json_length..24 + json_length].try_into().unwrap());
+        assert_eq!(binary_length as usize, padded);
+    }
+
+    #[test]
+    fn an_obj_counts_its_records_and_shares_its_index_space() {
+        let mesh = box_mesh();
+        let one = ExportMesh::plain(&mesh);
+        let text = write_obj(&[one.clone(), one]);
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("v ")).count(),
+            mesh.positions.len() * 2
+        );
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("f ")).count(),
+            mesh.triangles.len() * 2
+        );
+        // The second mesh's faces reference the second mesh's vertices.
+        let last_face = text.lines().rev().find(|l| l.starts_with("f ")).unwrap();
+        let first_index: usize = last_face
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(first_index > mesh.positions.len());
+    }
+
+    #[test]
+    fn a_ply_declares_what_it_carries() {
+        let mesh = box_mesh();
+        let text = write_ply(&ExportMesh {
+            mesh: &mesh,
+            colour: Some([0.0, 0.5, 1.0, 1.0]),
+            name: None,
+        });
+        assert!(text.starts_with("ply\nformat ascii 1.0\n"));
+        assert!(text.contains(&format!("element vertex {}", mesh.positions.len())));
+        assert!(text.contains(&format!("element face {}", mesh.triangles.len())));
+        assert!(text.contains("property uchar red"));
+        let body_faces = text
+            .lines()
+            .skip_while(|l| *l != "end_header")
+            .filter(|l| l.starts_with("3 "))
+            .count();
+        assert_eq!(body_faces, mesh.triangles.len());
     }
 }

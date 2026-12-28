@@ -3706,7 +3706,7 @@ impl LeastSquares {
         let ratio = if closed && n >= 4 {
             let d_start = t[degree + 1] - t[1];
             let d_end = t[n + degree - 1] - t[n - 1];
-            (d_start > 0.0 && d_end > 0.0).then(|| d_end / d_start)
+            (d_start > 0.0 && d_end > 0.0).then_some(d_end / d_start)
         } else {
             None
         };

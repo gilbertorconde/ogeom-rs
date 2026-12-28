@@ -2202,7 +2202,7 @@ impl<'a> Reader<'a> {
         let mut datums: Vec<ogeom_doc::DatumReference> = Vec::new();
         let mut datum_system = false;
         for &r in &datum_refs {
-            match self.datum_system(r).map_err(&fail)? {
+            match self.datum_system(r).map_err(fail)? {
                 Some(frame) => {
                     datums.extend(frame);
                     datum_system = true;

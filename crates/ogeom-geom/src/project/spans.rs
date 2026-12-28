@@ -190,7 +190,7 @@ impl SpanBoxes {
         }
         let net = spline.grid().points();
         let first = net[0].weight;
-        let uniform = net.iter().all(|w| w.weight == first).then(|| 1.0 / first);
+        let uniform = net.iter().all(|w| w.weight == first).then_some(1.0 / first);
         // De Boor blends by ratios in [0, 1], so each step rounds by a few
         // units in the last place of the largest homogeneous coordinate,
         // and the division by the blended weight, no smaller than the least
