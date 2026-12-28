@@ -25,6 +25,7 @@ mod apart;
 mod assemble;
 mod ball_corner;
 pub(crate) mod carried;
+mod chained;
 mod classify;
 mod conic_chain;
 mod conic_tools;
