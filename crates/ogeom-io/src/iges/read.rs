@@ -583,9 +583,16 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         })
         .map(|(de, _)| *de)
         .collect();
+    // Each free curve's and point's name: its Name property, else its
+    // label, kept on its node once the document stands.
+    let mut free_names = Vec::new();
     for de in curve_des {
-        match reader.wireframe(de) {
-            Ok(wire) => wires.push(wire),
+        match reader.wireframe(de, None) {
+            Ok(wire) => {
+                free_names.push((de, wire.clone()));
+                built_from.push((de, wire.clone()));
+                wires.push(wire);
+            }
             Err(e) => reader
                 .report
                 .warnings
@@ -608,8 +615,12 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         .map(|(de, _)| *de)
         .collect();
     for de in point_des {
-        match reader.point(de) {
-            Ok(point) => points.push(point),
+        match reader.point(de, None) {
+            Ok(point) => {
+                free_names.push((de, point.clone()));
+                built_from.push((de, point.clone()));
+                points.push(point);
+            }
             Err(e) => reader
                 .report
                 .warnings
@@ -626,6 +637,11 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
         }
         match reader.construction_item(de) {
             Ok(Some(geometry)) => {
+                if reader.colour_of(de).is_some() {
+                    reader.report.warnings.push(format!(
+                        "D{de}: its colour is not read: construction geometry carries no colour"
+                    ));
+                }
                 let name = reader
                     .long_name(de)
                     .or_else(|| file.entity(de).map(|e| e.label.clone()))
@@ -696,8 +712,25 @@ fn read_parsed(file: &File, library: &Library, tol: Tolerances) -> OgeomResult<I
     // The solids' long names, read before the count below so their Name
     // properties count as read.
     let names: Vec<Option<String>> = solids.iter().map(|(de, _)| reader.long_name(*de)).collect();
+    let free_names: Vec<(Shape, String)> = free_names
+        .into_iter()
+        .filter_map(|(de, shape)| {
+            let name = reader
+                .long_name(de)
+                .or_else(|| file.entity(de).map(|e| e.label.trim().to_owned()))
+                .filter(|n| !n.is_empty())?;
+            Some((shape, name))
+        })
+        .collect();
     let mut document = reader.document(&solids, &names, &sheets, construction);
-    for shape in wires.iter().chain(&points) {
+    for (shape, name) in free_names {
+        document.set_name(&shape, name);
+    }
+    let mut edges = Vec::new();
+    for wire in &wires {
+        edges.extend(document.model().children_of(wire)?);
+    }
+    for shape in wires.iter().chain(&points).chain(&edges) {
         if let Some(&colour) = reader.colours.get(&shape.node()) {
             document.set_colour(shape, colour);
         }

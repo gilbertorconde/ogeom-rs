@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// A curve over a range, with the colour its entity shows where that was
+/// read.
+type Segment = (Curve, (f64, f64), Option<Colour>);
+
 impl<'a> Reader<'a> {
     /// The boundary of a trimmed face as model-space curve segments: from a
     /// curve-on-surface (142), a boundary entity (141), or a bare curve,
@@ -261,12 +265,52 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn curve_segments(&mut self, de: i64) -> OgeomResult<Vec<(Curve, (f64, f64))>> {
-        self.nested(|reader| reader.curve_segments_at(de))
+        let segments = self.painted_segments(de, None)?;
+        Ok(segments.into_iter().map(|(c, r, _)| (c, r)).collect())
     }
 
-    fn curve_segments_at(&mut self, de: i64) -> OgeomResult<Vec<(Curve, (f64, f64))>> {
+    /// [`Self::curve_segments`], each with the colour its entity shows
+    /// where `paint` holds the colour forced on `de` from above, and with
+    /// none, no colour read, where `paint` is `None`. A composite curve's
+    /// colour reaches its pieces as [`Self::colours_at`] says.
+    fn painted_segments(
+        &mut self,
+        de: i64,
+        paint: Option<Option<Colour>>,
+    ) -> OgeomResult<Vec<Segment>> {
+        self.nested(|reader| reader.curve_segments_at(de, paint))
+    }
+
+    /// The colour a composite curve shows and the colour it forces on its
+    /// pieces, as [`Self::colours_at`] reads them. A hierarchy flag the
+    /// specification does not define is warned about, and its pieces keep
+    /// their own colours.
+    fn composite_colours(
+        &mut self,
+        de: i64,
+        forced: Option<Colour>,
+    ) -> (Option<Colour>, Option<Colour>) {
+        match self.colours_at(de, forced) {
+            Ok(split) => split,
+            Err(e) => {
+                self.colour_warning(
+                    de,
+                    ColourWarning::Hierarchy,
+                    format!("{e}; its pieces keep their own colours"),
+                );
+                (self.shown_colour(de, forced), None)
+            }
+        }
+    }
+
+    fn curve_segments_at(
+        &mut self,
+        de: i64,
+        paint: Option<Option<Colour>>,
+    ) -> OgeomResult<Vec<Segment>> {
         let entity = self.entity(de)?;
         if entity.kind == 102 {
+            let below = paint.map(|forced| self.composite_colours(de, forced).1);
             // The composite's matrix carries its constituents on into
             // model space after their own, those it [`carried`]; a point or
             // connect point among them marks where two pieces meet and adds
@@ -281,10 +325,10 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 let moves = carried(child);
-                let segments = self.curve_segments(member)?;
+                let segments = self.painted_segments(member, below)?;
                 if moves && placement != Transform::IDENTITY {
-                    for (curve, range) in segments {
-                        out.push((curve.transformed(&placement, self.tol)?, range));
+                    for (curve, range, colour) in segments {
+                        out.push((curve.transformed(&placement, self.tol)?, range, colour));
                     }
                 } else {
                     out.extend(segments);
@@ -294,6 +338,7 @@ impl<'a> Reader<'a> {
         }
         let path = entity.kind == 106;
         let (curve, range) = self.curve(de)?;
+        let colour = paint.and_then(|forced| self.shown_colour(de, forced));
         // A copious-data path is its segments, each its own straight piece:
         // a trim's corners are where its edges meet, not kinks inside one.
         if path && let Curve::BSpline(polyline) = &curve {
@@ -304,25 +349,34 @@ impl<'a> Reader<'a> {
                     vec![pair[0].point(), pair[1].point()],
                     self.tol,
                 )?;
-                out.push((Curve::from(piece), (0.0, 1.0)));
+                out.push((Curve::from(piece), (0.0, 1.0), colour));
             }
             return Ok(out);
         }
-        Ok(vec![(curve, range)])
+        Ok(vec![(curve, range, colour)])
     }
 
     /// An independent curve as a wire: its segments in the file's order,
     /// each run the way the chain goes, consecutive segments sharing the
     /// vertex where they meet, and a chain that comes back to its start
-    /// closing on its first vertex.
-    pub(super) fn wireframe(&mut self, de: i64) -> OgeomResult<Shape> {
-        let segments = self.curve_segments(de)?;
+    /// closing on its first vertex. The wire takes the colour the curve
+    /// shows under `forced`, the colour forced on it from above, and each
+    /// edge the colour its piece shows where that differs.
+    pub(super) fn wireframe(&mut self, de: i64, forced: Option<Colour>) -> OgeomResult<Shape> {
+        let segments = self.painted_segments(de, Some(forced))?;
+        // Only a composite passes a colour down, so only its hierarchy
+        // flag is read.
+        let shown = if self.entity(de)?.kind == 102 {
+            self.composite_colours(de, forced).0
+        } else {
+            self.shown_colour(de, forced)
+        };
         if segments.is_empty() {
             ogeom_bail!(Construction, "D{de}: a composite curve with no curves");
         }
         let ends: Vec<(Point, Point)> = segments
             .iter()
-            .map(|(c, r)| Ok((c.point_at(r.0, self.tol)?, c.point_at(r.1, self.tol)?)))
+            .map(|(c, r, _)| Ok((c.point_at(r.0, self.tol)?, c.point_at(r.1, self.tol)?)))
             .collect::<OgeomResult<_>>()?;
         let weld = self.tol.confusion() * 100.0;
         // Each segment's sense along the chain from `start`, or how many
@@ -358,7 +412,7 @@ impl<'a> Reader<'a> {
         let mut at_vertex = head.clone();
         let mut edges = Vec::with_capacity(segments.len());
         let n = segments.len();
-        for (i, (((curve, range), (s, e)), forward)) in
+        for (i, (((curve, range, colour), (s, e)), forward)) in
             segments.into_iter().zip(ends).zip(senses).enumerate()
         {
             let next_vertex = if i + 1 == n && closed {
@@ -388,11 +442,14 @@ impl<'a> Reader<'a> {
                 .shape
                 .reversed()
             };
+            if let Some(colour) = colour.filter(|c| Some(*c) != shown) {
+                self.colours.insert(edge.node(), colour);
+            }
             edges.push(edge);
             at_vertex = next_vertex;
         }
         let wire = ogeom_algo::make_wire(&mut self.model, &edges, self.tol)?.shape;
-        if let Some(colour) = self.colour_of(de) {
+        if let Some(colour) = shown {
             self.colours.insert(wire.node(), colour);
         }
         Ok(wire)
@@ -400,11 +457,11 @@ impl<'a> Reader<'a> {
 
     /// A point (116) as a vertex where its placement puts it. The display
     /// symbol it may name is no part of the geometry.
-    pub(super) fn point(&mut self, de: i64) -> OgeomResult<Shape> {
+    pub(super) fn point(&mut self, de: i64, forced: Option<Colour>) -> OgeomResult<Shape> {
         let entity = self.entity(de)?;
         let at = self.placement(entity)?.apply(self.point3(entity, 0));
         let point = make_vertex(&mut self.model, at).shape;
-        if let Some(colour) = self.colour_of(de) {
+        if let Some(colour) = self.shown_colour(de, forced) {
             self.colours.insert(point.node(), colour);
         }
         Ok(point)

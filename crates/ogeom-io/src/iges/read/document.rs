@@ -311,7 +311,7 @@ impl<'a> Reader<'a> {
         found
     }
 
-    fn colour_warning(&mut self, de: i64, kind: ColourWarning, warning: String) {
+    pub(super) fn colour_warning(&mut self, de: i64, kind: ColourWarning, warning: String) {
         if self.colour_warned.insert((de, kind)) {
             self.report.warnings.push(warning);
         }
@@ -345,6 +345,7 @@ fn defined_parameters(entity: &Entity) -> Option<usize> {
     Some(match entity.kind {
         116 => 4,
         110 => 6,
+        102 => 1 + entity.count(0),
         100 => 7,
         104 => 11,
         124 => 12,

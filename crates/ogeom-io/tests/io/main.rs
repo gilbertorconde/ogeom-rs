@@ -4,8 +4,11 @@
 mod brep_cone_trims;
 mod brep_construction;
 mod dxf;
+mod export_windows;
 mod hostile_input;
 mod iges_construction;
+mod iges_free_colours;
+mod iges_names;
 mod native_periodic;
 mod occurrence_colour;
 mod sheet_export;
