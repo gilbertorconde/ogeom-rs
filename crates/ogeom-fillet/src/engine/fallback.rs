@@ -1705,8 +1705,18 @@ pub(crate) fn straight_non_local(
                 })
                 .collect(),
         );
+        // One face reached is all the request needs to know; a face whose
+        // guaranteed bound lies wholly past one of the hull's planes lies
+        // outside the hull, and needs no certificate.
         for face in &faces {
+            if reached {
+                break;
+            }
             if near.iter().any(|f| f.is_same(face)) {
+                continue;
+            }
+            let bound = ogeom_algo::shape_bounds(model, face, tol)?;
+            if wholly_past(&bound, &planes, eps) {
                 continue;
             }
             if ogeom_algo::certify_face_within(model, face, &outside, eps, tol)?.is_err() {
@@ -1751,6 +1761,24 @@ pub(crate) fn straight_non_local(
         history.delete(e);
     }
     Ok(Some(Built::new(built.shape, history)))
+}
+
+/// Whether every corner of `bound` stands more than `eps` past one of
+/// `planes` (each an outward unit normal and its offset): the box, and all
+/// it holds, then lies on the far side of that plane from a hull the
+/// planes bound, a linear function over a box being least at a corner.
+fn wholly_past(bound: &ogeom_math::Aabb, planes: &[(Vector, f64)], eps: f64) -> bool {
+    let (Some(low), Some(high)) = (bound.low(), bound.high()) else {
+        return false;
+    };
+    let finite = [low.x, low.y, low.z, high.x, high.y, high.z]
+        .iter()
+        .all(|c| c.is_finite());
+    let corners = bound.corners();
+    finite
+        && planes
+            .iter()
+            .any(|(n, off)| corners.iter().all(|c| n.dot(c.to_vector()) > off + eps))
 }
 
 /// A planar face's outward unit normal and offset; `None` on another

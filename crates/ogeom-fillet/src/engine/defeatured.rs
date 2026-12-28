@@ -273,6 +273,7 @@ fn runs_through(model: &Model, edge: &Shape, p: Point, tol: Tolerances) -> Ogeom
 /// The shapes of a request standing on the copy [`features_aside`] builds
 /// on: each edge, each face beside one and each vertex at an end of one,
 /// with its image there.
+#[derive(Clone)]
 pub(crate) struct Images(Vec<(Shape, Shape)>);
 
 impl Images {
@@ -339,7 +340,7 @@ pub(crate) fn or_aside(
 
 /// Whether [`features_aside`] of `edges` on `solid` is deferred to the
 /// build that holds it ([`aside_after`]).
-fn deferred(solid: &Shape, edges: &[Shape]) -> bool {
+pub(crate) fn deferred(solid: &Shape, edges: &[Shape]) -> bool {
     let same = |a: &[Shape], b: &[Shape]| {
         a.iter().all(|e| b.iter().any(|x| x.is_same(e)))
             && b.iter().all(|e| a.iter().any(|x| x.is_same(e)))
@@ -363,6 +364,7 @@ fn done<T>(result: OgeomResult<T>) -> OgeomResult<Option<T>> {
 
 /// A solid with the features a request does not stand on taken off
 /// ([`set_aside`]), in a model of its own.
+#[derive(Clone)]
 pub(crate) struct Aside {
     /// The model the copy stands in: the caller's, with the copy added.
     pub(crate) model: Model,
@@ -375,6 +377,120 @@ pub(crate) struct Aside {
     pub(crate) gone: Vec<(Shape, Shape)>,
     /// The request's shapes on the copy.
     pub(crate) images: Images,
+}
+
+/// The copies [`set_aside`] made inside one [`sharing_aside`] scope: the
+/// model's address and the solid the scope was opened for, and each set of
+/// edges and tolerances with what [`set_aside`] gave for them.
+struct Shared {
+    model: usize,
+    solid: Shape,
+    copies: Vec<(Vec<Shape>, Tolerances, Option<Aside>)>,
+}
+
+thread_local! {
+    /// The [`sharing_aside`] scope open now, if any.
+    static SHARED: std::cell::RefCell<Option<Shared>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `run` with [`shared_set_aside`] on `model` and `solid` keeping each copy
+/// it makes for the rest of `run`, so that the probes of one reading set
+/// the features aside once. Inside a scope already open for them, `run`
+/// shares that scope's copies.
+///
+/// This is sound because [`set_aside`] reads nothing but the model, the
+/// solid, the edges and the tolerances, and reads them deterministically:
+/// the scope holds `model` borrowed, so neither it nor its address can
+/// change while the scope is open, each probe builds on a clone of its
+/// own, and a copy is shared only with a call naming the same model by
+/// address, the same solid, the same edges and the same tolerances. What
+/// [`set_aside`] answers is kept, a copy or `None` where no feature comes
+/// off; an error it returns (a cancel among them) is not kept.
+pub(crate) fn sharing_aside<R>(model: &Model, solid: &Shape, run: impl FnOnce() -> R) -> R {
+    struct Close;
+    impl Drop for Close {
+        fn drop(&mut self) {
+            SHARED.with(|s| s.borrow_mut().take());
+        }
+    }
+    let address = core::ptr::from_ref(model) as usize;
+    let open = SHARED.with(|s| s.borrow().is_some());
+    if open {
+        let same = SHARED.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(|shared| shared.model == address && shared.solid.is_same(solid))
+        });
+        if same {
+            return run();
+        }
+        // Another solid's scope: its copies are not this one's, and are
+        // set aside for the inner scope's span.
+        let held = SHARED.with(|s| s.borrow_mut().take());
+        struct Restore(Option<Shared>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let held = self.0.take();
+                SHARED.with(|s| *s.borrow_mut() = held);
+            }
+        }
+        let _restore = Restore(held);
+        return sharing_aside(model, solid, run);
+    }
+    SHARED.with(|s| {
+        *s.borrow_mut() = Some(Shared {
+            model: address,
+            solid: solid.clone(),
+            copies: Vec::new(),
+        });
+    });
+    let _close = Close;
+    run()
+}
+
+/// [`set_aside`] of `edges` on `model`'s `solid` at `tol`, kept for the
+/// rest of a [`sharing_aside`] scope opened for them, or read from it: a
+/// copy or `None` is kept, an error is not.
+///
+/// # Errors
+///
+/// As [`set_aside`].
+pub(crate) fn shared_set_aside(
+    model: &Model,
+    solid: &Shape,
+    edges: &[Shape],
+    tol: Tolerances,
+) -> OgeomResult<Option<Aside>> {
+    let address = core::ptr::from_ref(model) as usize;
+    let same_edges =
+        |a: &[Shape], b: &[Shape]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.is_same(y));
+    let scoped = SHARED.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|shared| shared.model == address && shared.solid.is_same(solid))
+    });
+    if !scoped {
+        return set_aside(model, solid, edges, tol);
+    }
+    let kept = SHARED.with(|s| {
+        s.borrow().as_ref().and_then(|shared| {
+            shared
+                .copies
+                .iter()
+                .find(|(e, t, _)| *t == tol && same_edges(e, edges))
+                .map(|(_, _, aside)| aside.clone())
+        })
+    });
+    if let Some(aside) = kept {
+        return Ok(aside);
+    }
+    let aside = set_aside(model, solid, edges, tol)?;
+    SHARED.with(|s| {
+        if let Some(shared) = s.borrow_mut().as_mut() {
+            shared.copies.push((edges.to_vec(), tol, aside.clone()));
+        }
+    });
+    Ok(aside)
 }
 
 /// `solid` baked where it is placed, and a copy of it with every feature
@@ -543,16 +659,35 @@ pub(crate) fn features_aside(
     if deferred(solid, edges) {
         return Ok(None);
     }
-    let Some(Aside {
+    let Some(aside) = shared_set_aside(model, solid, edges, tol)? else {
+        return Ok(None);
+    };
+    let Some((scratch, built)) = features_aside_on(aside, edges, build, tol)? else {
+        return Ok(None);
+    };
+    *model = scratch;
+    Ok(Some(built))
+}
+
+/// [`features_aside`] on the copy `aside` already made: the request built
+/// there and the features put back, in `aside`'s model.
+///
+/// # Errors
+///
+/// As [`features_aside`].
+pub(crate) fn features_aside_on(
+    aside: Aside,
+    edges: &[Shape],
+    build: OnCopy<'_>,
+    tol: Tolerances,
+) -> OgeomResult<Option<(Model, Built)>> {
+    let Aside {
         model: mut scratch,
         whole,
         copy,
         gone,
         images,
-    }) = set_aside(model, solid, edges, tol)?
-    else {
-        return Ok(None);
-    };
+    } = aside;
     let blended = match build(&mut scratch, &copy.shape, &images) {
         Ok(Some(blended)) => blended,
         Ok(None) | Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => return Ok(None),
@@ -666,8 +801,7 @@ pub(crate) fn features_aside(
     if !ogeom_algo::check(&scratch, &shape, tol)?.is_valid() {
         return Ok(None);
     }
-    *model = scratch;
-    Ok(Some(Built::new(shape, history)))
+    Ok(Some((scratch, Built::new(shape, history))))
 }
 
 /// How far past a feature's bound, in confusion distances, the box

@@ -107,7 +107,8 @@ pub(crate) use contours::{rounds as contour_rounds, rounds_piped as piped_rounds
 pub(crate) use crease_loop::rounds as crease_loop_rounds;
 pub(crate) use cusp_sides::{oblique_rim_rounds, rounds as cusp_side_rounds};
 pub(crate) use defeatured::{
-    Images, aside_after, features_aside, or_aside, set_aside, tools as defeatured_tools,
+    Images, aside_after, deferred as aside_deferred, features_aside, features_aside_on, or_aside,
+    shared_set_aside, sharing_aside, tools as defeatured_tools,
 };
 pub(crate) use fallback::{Sense, Tool, applied as apply_tools, straight_non_local};
 pub(crate) use far_edge::rounds as far_edge_rounds;

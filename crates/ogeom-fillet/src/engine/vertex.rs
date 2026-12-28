@@ -31,9 +31,11 @@ use super::vertex_read::{Corner, OneBall, corner_at};
 /// cell's section by its plane inside its trim; a curved face neither whose
 /// guaranteed bound nor, for a cylinder, cone, sphere or torus, whose own
 /// surface is proved clear of the cell, since a curved face can reach in
-/// through its interior alone. So is a cut that leaves other
-/// than as many solids and shells as the solid had: a boss standing on a
-/// face the cut takes away would be left loose.
+/// through its interior alone. Where one ball rounds the corner, a face on
+/// a sphere with the solid outside it (a pocket or a void) may reach in:
+/// the one cut takes from it only space already empty. A cut that leaves
+/// other than as many solids and shells as the solid had is refused too:
+/// a boss standing on a face the cut takes away would be left loose.
 pub fn round_vertex(
     model: &mut Model,
     solid: &Shape,
@@ -66,6 +68,7 @@ fn round_own(
                 walls: &walls,
                 extent: 2.0 * one.far.distance(one.corner) + radius,
                 named: "the ball's corner cell",
+                ball: Some((one.far, radius)),
             };
             // The corner's own bands, stopped short of it, are carried to
             // the ball: they are the corner's, not another feature.

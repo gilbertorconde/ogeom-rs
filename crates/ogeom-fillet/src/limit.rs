@@ -51,8 +51,13 @@ pub struct BlendLimit {
     /// None where none of the sizes probed for one builds, which does not
     /// prove there is none.
     pub builds_again: Option<f64>,
-    /// The seat reading the search started from, where the seat could be
-    /// read: the size where a contact first leaves its face.
+    /// The seat the search started from, confirmed by its probes as
+    /// [`BlendRequest::seat`](crate::BlendRequest::seat) confirms it: the
+    /// size where a contact first leaves its face where the request builds
+    /// there, or else that size divided by `1 + LIMIT_TOLERANCE / 2`
+    /// ([`LIMIT_TOLERANCE`]) where the request builds there. None where the
+    /// seat cannot be read, holds no size, or neither size builds; the
+    /// search then starts from the seat read all the same.
     pub seat: Option<f64>,
     /// How many builds were probed.
     pub probes: u32,
@@ -274,6 +279,20 @@ pub(crate) fn limit_of(
     aside_seat: impl FnOnce() -> OgeomResult<Option<f64>>,
     tol: Tolerances,
 ) -> OgeomResult<BlendLimit> {
+    crate::engine::sharing_aside(model, solid, || {
+        limit_shared(model, solid, sizing, up_to, aside_seat, tol)
+    })
+}
+
+/// [`limit_of`] inside its [`crate::engine::sharing_aside`] scope.
+fn limit_shared(
+    model: &Model,
+    solid: &Shape,
+    sizing: &BlendSizing<'_>,
+    up_to: f64,
+    aside_seat: impl FnOnce() -> OgeomResult<Option<f64>>,
+    tol: Tolerances,
+) -> OgeomResult<BlendLimit> {
     read_seat(model, solid, sizing, up_to, tol, |seat, floor, builds| {
         let seat = match seat {
             Err(refusal @ (OgeomError::Construction(_) | OgeomError::NotDone(_))) => {
@@ -314,11 +333,44 @@ pub(crate) fn builds_at(
     }
 }
 
+/// The size a seat reading `seat` is confirmed at where the request is
+/// refused at `seat` itself: `seat` divided by `1 + LIMIT_TOLERANCE / 2`,
+/// so that it and `seat` already bracket the limit within
+/// [`LIMIT_TOLERANCE`].
+fn just_below(seat: f64) -> f64 {
+    seat / (1.0 + 0.5 * LIMIT_TOLERANCE)
+}
+
+/// `seat` confirmed by a build, asked as [`builds_at`] asks it: `seat`
+/// where `sizing`'s blend call builds at it, or else [`just_below`] it
+/// where the call builds there; `None` where neither builds.
+///
+/// # Errors
+///
+/// As [`builds_at`].
+pub(crate) fn confirmed_seat(
+    model: &Model,
+    solid: &Shape,
+    sizing: &BlendSizing<'_>,
+    seat: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<f64>> {
+    crate::engine::sharing_aside(model, solid, || {
+        for size in [seat, just_below(seat)] {
+            if builds_at(model, solid, sizing, size, tol)? {
+                return Ok(Some(size));
+            }
+        }
+        Ok(None)
+    })
+}
+
 /// The size where a contact of `sizing`'s blend first leaves its face, at most
 /// `up_to`, read from the seats without building: the reading [`limit_of`]
-/// starts from, its [`BlendLimit::seat`], and the reading behind
-/// [`BlendRequest::seat`](crate::BlendRequest::seat). None where no size
-/// above the confusion distance stays seated.
+/// starts from, and the reading behind [`BlendLimit::seat`] and
+/// [`BlendRequest::seat`](crate::BlendRequest::seat), which each answer it
+/// only as [`confirmed_seat`] confirms it. None where no size above the
+/// confusion distance stays seated.
 ///
 /// # Errors
 ///
@@ -527,10 +579,19 @@ pub(crate) fn builds_or_aside(
         Err(e @ OgeomError::Cancelled) => return Err(e),
         Err(_) => return Ok(false),
     }
-    let mut scratch = model.clone();
-    match crate::engine::features_aside(
-        &mut scratch,
-        solid,
+    if crate::engine::aside_deferred(solid, edges) {
+        return Ok(false);
+    }
+    // The copy is read off `model` itself, which every probe of one
+    // reading shares ([`crate::engine::sharing_aside`]).
+    let aside = match crate::engine::shared_set_aside(model, solid, edges, tol) {
+        Ok(Some(aside)) => aside,
+        Ok(None) => return Ok(false),
+        Err(e @ OgeomError::Cancelled) => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    match crate::engine::features_aside_on(
+        aside,
         edges,
         &mut |model, copy, images| route(model, copy, &|s: &Shape| images.of(s)),
         tol,
@@ -1202,8 +1263,24 @@ pub(crate) fn confirm(
             }
         }
         Some(false) => {
-            let (l, h) = below(&mut probes, start, floor)?;
-            (l, Some(h))
+            // A seat reached exactly at its face's far side can be refused
+            // where the size just below it builds: ask that first.
+            let mut hi = start;
+            let mut found = None;
+            if seat_size == Some(start) && just_below(start) > floor {
+                match probes.ask(just_below(start))? {
+                    Some(true) => found = Some(just_below(start)),
+                    Some(false) => hi = just_below(start),
+                    None => {}
+                }
+            }
+            match found {
+                Some(b) => (Some(b), Some(start)),
+                None => {
+                    let (l, h) = below(&mut probes, hi, floor)?;
+                    (l, Some(h))
+                }
+            }
         }
         None => (None, None),
     };
@@ -1248,11 +1325,24 @@ pub(crate) fn confirm(
             }
         }
     }
+    // The seat is reported only where its own probes built: the first
+    // two unless the seat stands below twice the floor.
+    let seat = match seat_size {
+        Some(s) if s <= up_to => match probes.ask(s)? {
+            Some(true) => Some(s),
+            Some(false) => {
+                let b = just_below(s);
+                (probes.ask(b)? == Some(true)).then_some(b)
+            }
+            None => None,
+        },
+        _ => None,
+    };
     Ok(BlendLimit {
         size: lo,
         refused: hi,
         builds_again,
-        seat: seat_size,
+        seat,
         probes: probes.spent(),
     })
 }
@@ -1307,8 +1397,8 @@ mod tests {
         (m, s, edge, top, front)
     }
 
-    /// [`seat_of`] on `sizing`, checked to build nothing and to be
-    /// [`limit_of`]'s seat, which is checked to count its builds.
+    /// [`seat_of`] on `sizing`, checked to build nothing and, confirmed,
+    /// to be [`limit_of`]'s seat, which is checked to count its builds.
     fn seat_agrees(m: &Model, s: &Shape, sizing: &BlendSizing<'_>, up_to: f64) -> Option<f64> {
         BUILDS.with(|n| n.set(0));
         let seat = seat_of(m, s, sizing, up_to, T).unwrap();
@@ -1316,7 +1406,11 @@ mod tests {
         let limit = limit_of(m, s, sizing, up_to, || Ok(None), T).unwrap();
         assert_eq!(BUILDS.with(Cell::get), limit.probes);
         assert!(limit.probes > 0);
-        assert_eq!(seat, limit.seat);
+        let confirmed = match seat {
+            Some(at) => confirmed_seat(m, s, sizing, at, T).unwrap(),
+            None => None,
+        };
+        assert_eq!(confirmed, limit.seat);
         seat
     }
 

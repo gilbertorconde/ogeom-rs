@@ -722,21 +722,20 @@ impl BlendRequest {
     /// distances the scale on both), and under a law station that
     /// station's value.
     ///
-    /// The seat is read first, as [`seat`](Self::seat) reads it alone;
-    /// then the request is built on a copy of the model,
-    /// first at the
-    /// seat reading (at `up_to` where the seat cannot be read) and a
-    /// [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) past it, then doubling or halving the size until
-    /// one builds and one is refused, and bisecting between the largest size
-    /// that built and the smallest refused until they stand within
-    /// [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) of each other.
-    /// [`LIMIT_SAMPLES`](crate::LIMIT_SAMPLES) sizes evenly
-    /// below the result, and as many spread geometrically from the refusal to
+    /// The seat is read first, as [`seat`](Self::seat) reads it before its
+    /// confirming build; then the request is built on a copy of the model,
+    /// first at the seat reading (at `up_to` where the seat cannot be read) and
+    /// a [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) past it where it builds,
+    /// or at it divided by `1 + LIMIT_TOLERANCE / 2` where it does not, then
+    /// doubling or halving the size until one builds and one is refused, and
+    /// bisecting between the largest size that built and the smallest refused
+    /// until they stand within [`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE) of
+    /// each other. [`LIMIT_SAMPLES`](crate::LIMIT_SAMPLES) sizes evenly below
+    /// the result, and as many spread geometrically from the refusal to
     /// `up_to`, are then probed: a refusal below moves the answer down to the
     /// boundary under it, a build above is reported as
     /// [`BlendLimit::builds_again`]. At most
-    /// [`LIMIT_PROBES`](crate::LIMIT_PROBES) builds are
-    /// probed.
+    /// [`LIMIT_PROBES`](crate::LIMIT_PROBES) builds are probed.
     ///
     /// A reading where the seat brackets the limit costs `2 + 2 ·`
     /// [`LIMIT_SAMPLES`](crate::LIMIT_SAMPLES) builds of the request; one bisected from a factor of
@@ -799,21 +798,26 @@ impl BlendRequest {
         Ok(self.limit(model, solid, vary, up_to, tol)?.size)
     }
 
-    /// The seat reading [`limit`](Self::limit) starts from, read without
-    /// building on the solid as given: the size where a contact of the
-    /// blend first leaves its face, at most `up_to`, in the request's own measure. `None` where no
-    /// size above the confusion distance stays seated. Where the solid as
-    /// given refuses the reading, it is read as the build reads a refused
-    /// request, on a copy with the features none of its edges stands on
-    /// set aside (amendment "features standing apart"), and answers only
-    /// where the request then builds at that seat, the features put back,
-    /// as [`limit`](Self::limit)'s probes build it; otherwise the refusal
-    /// on the solid stands. [`limit`](Self::limit) reads the same seat.
+    /// The seat as it is read, not confirmed by a build: the size where a
+    /// contact of the blend first leaves its face, at most `up_to`, in the
+    /// request's own measure; `None` where no size above the confusion
+    /// distance stays seated. Where the solid as given refuses the reading,
+    /// it is read on a copy with the features none of the request's edges
+    /// stands on set aside, as [`seat`](Self::seat) reads it there.
+    ///
+    /// This is a reading, not a size that builds. It follows each contact
+    /// from a few stations of its edge, so a feature inside a seat face
+    /// between them, or a corner that does not close, goes unseen, and the
+    /// request may be refused at it or well below it. It builds nothing,
+    /// so it is quick enough to ask while a size is being dragged: a
+    /// geometric reading of the edges' faces, plus setting the features
+    /// aside where the solid refuses it. [`seat`](Self::seat) is this
+    /// reading confirmed by a build.
     ///
     /// # Errors
     ///
-    /// As [`limit`](Self::limit).
-    pub fn seat(
+    /// As [`limit`](Self::limit) refuses a request it cannot read.
+    pub fn seat_reading(
         &self,
         model: &Model,
         solid: &Shape,
@@ -830,6 +834,93 @@ impl BlendRequest {
             Err(refused @ (OgeomError::Construction(_) | OgeomError::NotDone(_))) => refused,
             done => return done,
         };
+        match self.aside_reading(model, solid, vary, up_to, tol)? {
+            Some(seat) => Ok(Some(seat)),
+            None => Err(refused),
+        }
+    }
+
+    /// The seat [`limit`](Self::limit) starts from, confirmed by a build:
+    /// the size where a contact of the blend first leaves its face, at most
+    /// `up_to`, in the request's own measure, answered where the request
+    /// builds at it, asked as [`limit`](Self::limit)'s probes ask it (on the
+    /// solid, or with the features none of its edges stands on set aside and
+    /// put back), or else that size divided by `1 + LIMIT_TOLERANCE / 2`
+    /// ([`LIMIT_TOLERANCE`](crate::LIMIT_TOLERANCE)) where the request
+    /// builds there (a contact reaching exactly its face's far side
+    /// leaves no face between). `None` where no size above the confusion
+    /// distance stays seated. Where the solid as given refuses the reading,
+    /// it is read as the build reads a refused request, on a copy with
+    /// those features set aside (amendment "features standing apart"), and
+    /// confirmed the same way; otherwise the refusal on the solid stands.
+    /// [`limit`](Self::limit) reports the same seat in
+    /// [`BlendLimit::seat`].
+    ///
+    /// The reading follows each contact from a few points of its edge, so
+    /// a request can be refused below it for a reason it does not see (a
+    /// feature inside a seat face between those points, a corner that does
+    /// not close).
+    ///
+    /// Cost: the reading ([`seat_reading`](Self::seat_reading)), then a
+    /// build of the request at the seat; where that is refused, a second
+    /// build just below it; where both are refused, both are spent and the
+    /// seat is refused. A refused build is commonly the dearest: it tries
+    /// each of the engine's routes, then again with the features set aside,
+    /// before it gives up. On a plate of 150 to 300 faces, most of them
+    /// holes, a confirmed seat took from under a second to a few seconds
+    /// and a refused one from tens of seconds to minutes; ask
+    /// [`seat_reading`](Self::seat_reading) where a size is wanted at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`limit`](Self::limit); and
+    /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction)
+    /// by name where the request builds neither at the seat read nor just
+    /// below it: [`limit`](Self::limit) then reads the largest size that
+    /// does.
+    pub fn seat(
+        &self,
+        model: &Model,
+        solid: &Shape,
+        vary: Vary,
+        up_to: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<f64>> {
+        crate::engine::sharing_aside(model, solid, || {
+            self.seat_shared(model, solid, vary, up_to, tol)
+        })
+    }
+
+    /// [`seat`](Self::seat) inside its [`crate::engine::sharing_aside`]
+    /// scope.
+    fn seat_shared(
+        &self,
+        model: &Model,
+        solid: &Shape,
+        vary: Vary,
+        up_to: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<f64>> {
+        let read = self.reading(vary, |sizing, unit| {
+            let Some(seat) = crate::limit::seat_of(model, solid, sizing, up_to * unit, tol)? else {
+                return Ok(None);
+            };
+            let confirmed = crate::limit::confirmed_seat(model, solid, sizing, seat, tol)?;
+            Ok(Some((seat / unit, per(confirmed, unit))))
+        });
+        let refused = match read {
+            Ok(None) => return Ok(None),
+            Ok(Some((_, Some(confirmed)))) => return Ok(Some(confirmed)),
+            Ok(Some((seat, None))) => {
+                return Err(refused(format!(
+                    "the seat {seat} read for {} builds neither there nor just below; its \
+                     limit reads the largest size that does",
+                    self.lower()?.what()
+                )));
+            }
+            Err(refused @ (OgeomError::Construction(_) | OgeomError::NotDone(_))) => refused,
+            Err(e) => return Err(e),
+        };
         match self.aside_seat(model, solid, vary, up_to, tol)? {
             Some(seat) => Ok(Some(seat)),
             None => Err(refused),
@@ -838,10 +929,10 @@ impl BlendRequest {
 
     /// The seat read on a copy of `solid` with the features none of the
     /// request's edges stands on set aside, in the request's own measure,
-    /// where the request builds at it on `solid` itself as a build reads it
-    /// (on the solid, or with the features set aside and put back); `None`
+    /// confirmed on `solid` itself as [`seat`](Self::seat) confirms it (on
+    /// the solid, or with the features set aside and put back); `None`
     /// where the copy cannot be made, its seat is refused or holds no size,
-    /// or the request does not build there.
+    /// or the request builds neither at it nor just below.
     ///
     /// # Errors
     ///
@@ -855,30 +946,53 @@ impl BlendRequest {
         up_to: f64,
         tol: Tolerances,
     ) -> OgeomResult<Option<f64>> {
+        let Some(seat) = self.aside_reading(model, solid, vary, up_to, tol)? else {
+            return Ok(None);
+        };
+        match self.reading(vary, |sizing, unit| {
+            Ok(per(
+                crate::limit::confirmed_seat(model, solid, sizing, seat * unit, tol)?,
+                unit,
+            ))
+        }) {
+            Ok(confirmed) => Ok(confirmed),
+            Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The seat read on a copy of `solid` with the features none of the
+    /// request's edges stands on set aside, in the request's own measure,
+    /// unconfirmed; `None` where the copy cannot be made or its seat is
+    /// refused or holds no size.
+    ///
+    /// # Errors
+    ///
+    /// [`OgeomError::Cancelled`] where the work is cancelled; as reading
+    /// the shapes.
+    fn aside_reading(
+        &self,
+        model: &Model,
+        solid: &Shape,
+        vary: Vary,
+        up_to: f64,
+        tol: Tolerances,
+    ) -> OgeomResult<Option<f64>> {
         let edges = self.asked_edges();
-        let Some(aside) = crate::engine::set_aside(model, solid, &edges, tol)? else {
+        let Some(aside) = crate::engine::shared_set_aside(model, solid, &edges, tol)? else {
             return Ok(None);
         };
         let Some(request) = self.on_images(&aside.images) else {
             return Ok(None);
         };
-        let seat = match request.reading(vary, |sizing, unit| {
+        match request.reading(vary, |sizing, unit| {
             Ok(per(
                 crate::limit::seat_of(&aside.model, &aside.copy.shape, sizing, up_to * unit, tol)?,
                 unit,
             ))
         }) {
-            Ok(Some(seat)) => seat,
-            Ok(None) | Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        match self.reading(vary, |sizing, unit| {
-            crate::limit::builds_at(model, solid, sizing, seat * unit, tol)
-        }) {
-            Ok(true) => Ok(Some(seat)),
-            Ok(false) | Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => Ok(None),
+            Ok(seat) => Ok(seat),
+            Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -1410,4 +1524,84 @@ fn outward_normal(
         normal = -normal;
     }
     Ok(Some(normal / normal.magnitude()))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+    use super::*;
+    use ogeom_geom::Curve3d as _;
+    use ogeom_math::{Direction, Frame, Point};
+    use ogeom_topo::{ShapeType, explore_unique};
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// A 20 x 20 x 10 box with a hole of radius 1.5 along z whose wall
+    /// stands 0.02 from the front face under the top front edge, with that
+    /// edge and the front face.
+    fn holed_box() -> (Model, Shape, Shape, Shape) {
+        let mut m = Model::new();
+        let frame = |o: Point| Frame::new(o, Direction::Z, Direction::X, T).unwrap();
+        let block = ogeom_algo::make_box(&mut m, frame(Point::ORIGIN), (20.0, 20.0, 10.0), T)
+            .unwrap()
+            .shape;
+        let drum =
+            ogeom_algo::make_cylinder(&mut m, frame(Point::new(10.0, 1.52, -1.0)), 1.5, 12.0, T)
+                .unwrap()
+                .shape;
+        let holed = ogeom_bool::cut(&mut m, &block, &drum, T).unwrap().shape;
+        let edge = explore_unique(&m, &holed, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .find(|e| {
+                ogeom_algo::placed_edge_curve(&m, e, T)
+                    .unwrap()
+                    .is_some_and(|(c, (a, b))| {
+                        let p = c.point_at(f64::midpoint(a, b), T).unwrap();
+                        p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9
+                    })
+            })
+            .unwrap();
+        let front = explore_unique(&m, &holed, ShapeType::Face)
+            .unwrap()
+            .into_iter()
+            .find(|f| {
+                let b = ogeom_algo::shape_bounds(&m, f, T).unwrap();
+                b.low().unwrap().y.abs() < 1e-6 && b.high().unwrap().y.abs() < 1e-6
+            })
+            .unwrap();
+        (m, holed, edge, front)
+    }
+
+    /// The top face is a strip 0.02 wide between the edge and the hole,
+    /// too thin for the seat reading on the solid, which refuses. With the
+    /// hole set aside the bevel 1000 times as far down the front as along
+    /// the top reads the whole 8 asked, its leg on the top 0.008, short of
+    /// the hole; the bevel builds there with the hole put back, so that
+    /// seat is the answer.
+    #[test]
+    fn a_seat_read_with_the_hole_set_aside_answers_where_it_builds() {
+        let (m, holed, edge, front) = holed_box();
+        let request = BlendRequest::new().edge(
+            edge,
+            Chamfer::Distances {
+                face: front,
+                on_face: 1.0,
+                on_other: 1e-3,
+            },
+        );
+        let direct = request.reading(Vary::Scale, |sizing, unit| {
+            crate::limit::seat_of(&m, &holed, sizing, 8.0 * unit, T)
+        });
+        assert!(
+            matches!(direct, Err(OgeomError::Construction(_))),
+            "{direct:?}"
+        );
+        let aside = request.aside_seat(&m, &holed, Vary::Scale, 8.0, T).unwrap();
+        assert_eq!(aside, Some(8.0));
+        assert_eq!(
+            request.seat(&m, &holed, Vary::Scale, 8.0, T).unwrap(),
+            Some(8.0)
+        );
+    }
 }

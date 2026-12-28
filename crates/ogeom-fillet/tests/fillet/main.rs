@@ -108,6 +108,7 @@ mod round_end_reach;
 mod round_entries;
 mod rounded_corner_booleans;
 mod seam_edges;
+mod seats_confirmed;
 mod setback;
 mod shaved_corner_rim;
 mod sides_across_the_join;

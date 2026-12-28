@@ -217,6 +217,7 @@ pub(super) fn round(
             walls: &walls,
             extent: 2.0 * tip.centre.distance(corner) + radius,
             named: "the ball's corner cell",
+            ball: None,
         };
         super::vertex_setbacks::guard_cell_walls(model, solid, vertex, &cell, &|_| false, tol)?;
         let tool = super::vertex_tools::ball_polytope(model, &walls, tip.centre, radius, tol)?;
@@ -278,6 +279,7 @@ pub(super) fn round(
             walls: &walls,
             extent: 2.0 * v1.distance(corner).max(v2.distance(corner)) + radius,
             named: "the ball's corner cell",
+            ball: None,
         };
         super::vertex_setbacks::guard_cell_walls(model, solid, vertex, &cell, &|_| false, tol)?;
         let faces = [face_on(model, m[a])?, face_on(model, m[c])?];

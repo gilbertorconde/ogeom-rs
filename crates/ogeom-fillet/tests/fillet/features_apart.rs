@@ -834,13 +834,14 @@ fn a_vertex_round_whose_cell_holds_a_boss_is_refused() {
 /// A pocket cut by a ball of radius 0.65 at `(19.5, 4.6, 19.5)`, opening
 /// on the cube's right and top faces beside the edge up `y` from the
 /// corner `(20, 0, 20)`. Its sphere dips 0.05 past the far wall `y = 4`
-/// of the cell a ball of radius 4 cuts at that corner, where the cut would
-/// take some of it, while every edge of it stays outside the cell: its rims
-/// on the two faces reach down to `y = 4.6 - sqrt(0.65^2 - 0.5^2) > 4.18`
-/// and its seam runs at `y = 4.6`. The vertex round refuses by name; the
-/// corner rounds where the pocket is not.
+/// of the cell a ball of radius 4 cuts at that corner, where the cut takes
+/// some of it, while every edge of it stays outside the cell. The solid
+/// lies outside the pocket's sphere, so the one cut takes only space the
+/// pocket already leaves empty: the corner rounds as the plain cube's
+/// does, less the pocket, the same solid as the plain cube rounded and
+/// then cut by the pocket's ball.
 #[test]
-fn a_vertex_round_whose_cell_a_curved_face_dips_into_is_refused() {
+fn a_vertex_round_whose_cell_a_pocket_dips_into_rounds_less_the_pocket() {
     let mut m = Model::new();
     let plain = cube(&mut m, false);
     let ball = ogeom_algo::make_sphere(
@@ -856,14 +857,146 @@ fn a_vertex_round_whose_cell_a_curved_face_dips_into_is_refused() {
     let corner = Point::new(20.0, 0.0, 20.0);
 
     let v = vertex_at(&m, &plain, corner);
-    ogeom_fillet::round_vertex(&mut m, &plain, &v, 4.0, T).unwrap();
+    let rounded = ogeom_fillet::round_vertex(&mut m, &plain, &v, 4.0, T)
+        .unwrap()
+        .shape;
+    let then_cut = ogeom_bool::cut(&mut m, &rounded, &ball, T).unwrap().shape;
 
     let v = vertex_at(&m, &pocketed, corner);
-    let got = ogeom_fillet::round_vertex(&mut m, &pocketed, &v, 4.0, T);
+    let got = ogeom_fillet::round_vertex(&mut m, &pocketed, &v, 4.0, T)
+        .unwrap()
+        .shape;
+    assert!(ogeom_algo::check(&m, &got, T).unwrap().is_valid());
+    let (got, want) = (volume(&m, &got), volume(&m, &then_cut));
+    assert!((got - want).abs() <= 1e-6, "{got} against {want}");
+}
+
+/// The cube of side 40 at the origin.
+fn cube40(m: &mut Model) -> Shape {
+    ogeom_algo::make_box(m, frame(Point::ORIGIN, Direction::Z), (40.0, 40.0, 40.0), T)
+        .unwrap()
+        .shape
+}
+
+/// A boss of radius 3 at `(29, 11)` on the top of the cube of side 40, its
+/// foot rounded by 0.8. Its round's torus reaches 4.6 from the boss's axis
+/// on its far side, but the round's face only from 3 to 3.8, on the
+/// heights from the top up; the block `[32, 40] x [0, 8] x [32, 40]` a
+/// ball of radius 8 rounds the corner `(40, 0, 40)` in stands `3 sqrt 2`
+/// from the axis and meets the torus only at the top's height, where it
+/// stands 3.8 from the axis. The corner rounds as on the plain cube,
+/// taking `(1 - pi/6) 8^3`.
+#[test]
+fn a_vertex_round_builds_beside_a_boss_with_a_rounded_foot() {
+    let mut m = Model::new();
+    let block = cube40(&mut m);
+    let drum = ogeom_algo::make_cylinder(
+        &mut m,
+        frame(Point::new(29.0, 11.0, 39.0), Direction::Z),
+        3.0,
+        4.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let bossed = ogeom_bool::fuse(&mut m, &block, &drum, T).unwrap().shape;
+    let foot = explore_unique(&m, &bossed, ShapeType::Edge)
+        .unwrap()
+        .into_iter()
+        .find(|e| {
+            let (c, (a, b)) = ogeom_algo::placed_edge_curve(&m, e, T).unwrap().unwrap();
+            let p = c.point_at(f64::midpoint(a, b), T).unwrap();
+            (p.z - 40.0).abs() < 1e-9 && ((p.x - 29.0).hypot(p.y - 11.0) - 3.0).abs() < 1e-9
+        })
+        .unwrap();
+    let part = BlendRequest::new()
+        .round([foot], 0.8)
+        .build(&mut m, &bossed, T)
+        .unwrap()
+        .shape;
+    let before = volume(&m, &part);
+    let v = vertex_at(&m, &part, Point::new(40.0, 0.0, 40.0));
+    let rounded = ogeom_fillet::round_vertex(&mut m, &part, &v, 8.0, T)
+        .unwrap()
+        .shape;
+    assert!(ogeom_algo::check(&m, &rounded, T).unwrap().is_valid());
+    let taken = (1.0 - PI / 6.0) * 512.0;
+    let took = before - volume(&m, &rounded);
+    assert!((took - taken).abs() <= 1e-6, "took {took} for {taken}");
+}
+
+/// Spherical pockets beside the corner `(40, 0, 40)` of the cube of side
+/// 40, opening on its right face, and on its top too, each dipping into
+/// the block `[32, 40] x [0, 8] x [32, 40]` a ball of radius 8 rounds the
+/// corner in; and a void of radius 1 inside that block, centred 6.5 from
+/// the ball's centre `(32, 8, 32)` towards the corner, so wholly inside the
+/// ball. The solid lies outside each sphere, so the corner's one cut takes
+/// from it only what the plain cube's does: each rounds as the plain cube
+/// rounded and then cut by the same ball, and keeps its void, the void
+/// leaving `64000 - (1 - pi/6) 8^3 - 4 pi/3`.
+#[test]
+fn a_vertex_round_builds_beside_pockets_and_a_void() {
+    let towards = Vector::new(1.0, -1.0, 1.0) / 3.0_f64.sqrt();
+    let void = Point::new(32.0, 8.0, 32.0) + towards * 6.5;
+    for (centre, radius) in [
+        (Point::new(37.5, 10.2, 36.5), 3.0),
+        (Point::new(38.0, 9.8, 37.8), 2.6),
+        (void, 1.0),
+    ] {
+        let mut m = Model::new();
+        let plain = cube40(&mut m);
+        let ball = ogeom_algo::make_sphere(&mut m, frame(centre, Direction::Z), radius, T)
+            .unwrap()
+            .shape;
+        let part = ogeom_bool::cut(&mut m, &plain, &ball, T).unwrap().shape;
+        let corner = Point::new(40.0, 0.0, 40.0);
+        let v = vertex_at(&m, &plain, corner);
+        let rounded = ogeom_fillet::round_vertex(&mut m, &plain, &v, 8.0, T)
+            .unwrap()
+            .shape;
+        let then_cut = ogeom_bool::cut(&mut m, &rounded, &ball, T).unwrap().shape;
+        let v = vertex_at(&m, &part, corner);
+        let got = ogeom_fillet::round_vertex(&mut m, &part, &v, 8.0, T)
+            .unwrap_or_else(|e| panic!("{centre:?} of radius {radius}: {e}"))
+            .shape;
+        assert!(ogeom_algo::check(&m, &got, T).unwrap().is_valid());
+        let shells = |s: &Shape| explore_unique(&m, s, ShapeType::Shell).unwrap().len();
+        assert_eq!(shells(&got), shells(&part), "{centre:?}");
+        let (got, want) = (volume(&m, &got), volume(&m, &then_cut));
+        assert!(
+            (got - want).abs() <= 1e-6,
+            "{centre:?} of radius {radius}: {got} against {want}"
+        );
+        if centre == void {
+            let want = 64000.0 - (1.0 - PI / 6.0) * 512.0 - 4.0 * PI / 3.0;
+            assert!((got - want).abs() <= 1e-6, "the void: {got} against {want}");
+        }
+    }
+}
+
+/// A void of radius 1 inside the ball of radius 8 that rounds the corner
+/// `(40, 0, 40)` of the cube of side 40, centred 7 from the ball's centre
+/// towards the corner: it touches the ball's sphere from inside, and the
+/// cut would leave the ball's sphere and the void's meeting at one point.
+/// The round refuses by name.
+#[test]
+fn a_vertex_round_refuses_a_void_touching_its_ball() {
+    let towards = Vector::new(1.0, -1.0, 1.0) / 3.0_f64.sqrt();
+    let centre = Point::new(32.0, 8.0, 32.0) + towards * 7.0;
+    let mut m = Model::new();
+    let plain = cube40(&mut m);
+    let ball = ogeom_algo::make_sphere(&mut m, frame(centre, Direction::Z), 1.0, T)
+        .unwrap()
+        .shape;
+    let part = ogeom_bool::cut(&mut m, &plain, &ball, T).unwrap().shape;
+    let v = vertex_at(&m, &part, Point::new(40.0, 0.0, 40.0));
+    let err = ogeom_fillet::round_vertex(&mut m, &part, &v, 8.0, T).unwrap_err();
     assert!(
-        matches!(&got, Err(OgeomError::Construction(e)) if e.to_string().contains("another feature")),
-        "{:?}",
-        got.map(|b| volume(&m, &b.shape))
+        matches!(err, OgeomError::Construction(_))
+            && err
+                .to_string()
+                .contains("lies inside the ball's corner cell"),
+        "{err}"
     );
 }
 
@@ -1056,5 +1189,217 @@ fn a_seat_read_with_a_feature_set_aside_answers_only_where_the_bevel_builds() {
         assert_eq!(limit.seat, Some(seat), "gap {gap}");
         let built = bevel(seat).build(&mut m, &holed, T).unwrap();
         assert!(ogeom_algo::check(&m, &built.shape, T).unwrap().is_valid());
+    }
+}
+
+/// The corner `(40, 0, 40)` of the cube of side 40 rounded by a ball of
+/// radius 8 about `(32, 8, 32)`: the cut's tool is the block
+/// `[32, 40] x [0, 8] x [32, 40]` less the ball. A sphere of radius 0.2
+/// touching a piece of the tool's boundary is refused by name: a wall's
+/// plane (`x = 32`, `y = 8`, `z = 32`), the circle where the wall `x = 32`
+/// crosses the ball, the line where the wall `x = 32` meets the face
+/// `y = 0`, and the block's corner `(32, 0, 40)`. Each case touches its
+/// piece and stands more than 0.03 clear of every other carrier.
+#[test]
+fn a_vertex_round_refuses_a_sphere_touching_its_tool() {
+    for (name, on, along) in touching_offsets() {
+        let centre = on + along * 0.2;
+        let mut m = Model::new();
+        let plain = cube40(&mut m);
+        let ball = ogeom_algo::make_sphere(&mut m, frame(centre, Direction::Z), 0.2, T)
+            .unwrap()
+            .shape;
+        let part = ogeom_bool::cut(&mut m, &plain, &ball, T).unwrap().shape;
+        let v = vertex_at(&m, &part, Point::new(40.0, 0.0, 40.0));
+        let built = ogeom_fillet::round_vertex(&mut m, &part, &v, 8.0, T);
+        assert!(
+            matches!(&built, Err(OgeomError::Construction(_)))
+                && built
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("lies inside the ball's corner cell")),
+            "{name}: {:?}",
+            built.map(|_| ())
+        );
+    }
+}
+
+/// Each touching case: a point of its piece and the unit direction the
+/// sphere's centre stands off it along, 0.2 from the point.
+fn touching_offsets() -> Vec<(&'static str, Point, Vector)> {
+    let r2 = core::f64::consts::FRAC_1_SQRT_2;
+    let r3 = 1.0 / 3.0_f64.sqrt();
+    vec![
+        (
+            "the wall x = 32",
+            Point::new(32.0, 0.6, 39.4),
+            Vector::new(-1.0, 0.0, 0.0),
+        ),
+        (
+            "the wall y = 8",
+            Point::new(39.4, 8.0, 39.4),
+            Vector::new(0.0, 1.0, 0.0),
+        ),
+        (
+            "the wall z = 32",
+            Point::new(39.4, 0.6, 32.0),
+            Vector::new(0.0, 0.0, -1.0),
+        ),
+        (
+            "the circle of the wall x = 32 on the ball",
+            Point::new(32.0, 8.0 - 8.0 * r2, 32.0 + 8.0 * r2),
+            Vector::new(-1.0, -r2, r2) * r2,
+        ),
+        (
+            "the line of the wall x = 32 and the face y = 0",
+            Point::new(32.0, 0.0, 36.0),
+            Vector::new(-r2, r2, 0.0),
+        ),
+        (
+            "the corner (32, 0, 40)",
+            Point::new(32.0, 0.0, 40.0),
+            Vector::new(-r3, r3, -r3),
+        ),
+    ]
+}
+
+/// The volume of the ball of radius `s` about the origin lying past one
+/// plane at `a` from its centre, past two such planes square to each other,
+/// and past three (with `a` below `s`; past two, empty where the planes'
+/// line misses the ball). The one is a cap. The others come from the
+/// divergence theorem with the field `p / 3`: the volume is a third of
+/// `s` times the area of the piece of the sphere, less each offset times
+/// the area of the piece of its plane. A plane's piece is a disc's segment
+/// or the disc past two chords. The sphere's piece, in units of `s^2`, is
+/// by Gauss-Bonnet `2 pi` less the turn at each corner where two of its
+/// circles meet, at angle `acos(-u v / sqrt((1 - u^2)(1 - v^2)))` for
+/// offsets `u s` and `v s`, and less `u` times the angle each circle of
+/// offset `u s` runs through.
+mod past {
+    use core::f64::consts::PI;
+
+    pub fn one(s: f64, a: f64) -> f64 {
+        PI * (s - a).powi(2) * (2.0 * s + a) / 3.0
+    }
+
+    /// The disc of radius `r` past the chord at `b`.
+    fn segment(r: f64, b: f64) -> f64 {
+        r * r * (b / r).acos() - b * (r * r - b * b).sqrt()
+    }
+
+    /// The disc of radius `r` past the chords at `b` and `c`.
+    fn quarter(r: f64, b: f64, c: f64) -> f64 {
+        r * r / 2.0 * ((c / r).acos() - (b / r).asin())
+            - (c * (r * r - c * c).sqrt() + b * (r * r - b * b).sqrt()) / 2.0
+            + b * c
+    }
+
+    fn turn(u: f64) -> f64 {
+        (-u * u / (1.0 - u * u)).acos()
+    }
+
+    pub fn two(s: f64, a: f64) -> f64 {
+        if 2.0 * a * a >= s * s {
+            return 0.0;
+        }
+        let u = a / s;
+        let sweep = 2.0 * (u / (1.0 - u * u).sqrt()).acos();
+        let sphere = 2.0 * PI - 2.0 * turn(u) - 2.0 * u * sweep;
+        let plane = segment((s * s - a * a).sqrt(), a);
+        (s.powi(3) * sphere - 2.0 * a * plane) / 3.0
+    }
+
+    pub fn three(s: f64, a: f64) -> f64 {
+        assert!(3.0 * a * a < s * s, "the corner lies in the ball");
+        let u = a / s;
+        let r = (1.0 - u * u).sqrt();
+        let sweep = (u / r).acos() - (u / r).asin();
+        let sphere = 2.0 * PI - 3.0 * turn(u) - 3.0 * u * sweep;
+        let plane = quarter((s * s - a * a).sqrt(), a, a);
+        (s.powi(3) * sphere - 3.0 * a * plane) / 3.0
+    }
+}
+
+/// The spheres of [`a_vertex_round_refuses_a_sphere_touching_its_tool`]
+/// moved 0.01 nearer their piece and 0.01 farther, so that each stands
+/// 0.01 clear of touching it, on one side or the other. Each builds,
+/// valid, keeping the part's shells and holding `64000 - (1 - pi/6) 8^3`
+/// less what of the sphere lies in what the round keeps, or is refused by
+/// name.
+///
+/// A void off a wall's plane by 0.21 lies wholly in what is kept. Off the
+/// wall by 0.19 it reaches into the cut, and the round would open it: it is
+/// refused for the shell it would lose, as are both off the circle, whose
+/// spheres reach past the wall `x = 32` into the cut. A sphere off the line
+/// `x = 32, y = 0` along the bisector of its two planes stands `a = d /
+/// sqrt 2` from each, `d` its distance from the line: what is kept is the
+/// sphere less the caps past each plane, with the piece past both added
+/// back. One off the corner `(32, 0, 40)` along the diagonal stands `a = d /
+/// sqrt 3` from each of its three planes: what is kept is the sphere less
+/// three caps, with the three pieces past two planes added back and the
+/// piece past all three taken off again. At 0.21 the sphere cuts the
+/// corner's three edges and parts a tip off it, and is refused for the
+/// second solid.
+#[test]
+fn spheres_clear_of_touching_the_tool_build_or_are_refused_by_name() {
+    let s = 0.2;
+    let rounded = 64000.0 - (1.0 - PI / 6.0) * 512.0;
+    let sphere = 4.0 * PI * s * s * s / 3.0;
+    let line = |d: f64| {
+        let a = d * core::f64::consts::FRAC_1_SQRT_2;
+        sphere - 2.0 * past::one(s, a) + past::two(s, a)
+    };
+    let corner = |d: f64| {
+        let a = d / 3.0_f64.sqrt();
+        sphere - 3.0 * past::one(s, a) + 3.0 * past::two(s, a) - past::three(s, a)
+    };
+    let kept = |name: &str, d: f64| -> Option<f64> {
+        if name.starts_with("the wall") {
+            (d > s).then_some(sphere)
+        } else if name.starts_with("the line") {
+            Some(line(d))
+        } else if name.starts_with("the corner") {
+            (d < s).then(|| corner(d))
+        } else {
+            None
+        }
+    };
+    let at = Point::new(40.0, 0.0, 40.0);
+    for (name, on, along) in touching_offsets() {
+        for d in [0.19, 0.21] {
+            let mut m = Model::new();
+            let plain = cube40(&mut m);
+            let centre = on + along * d;
+            let ball = ogeom_algo::make_sphere(&mut m, frame(centre, Direction::Z), s, T)
+                .unwrap()
+                .shape;
+            let part = ogeom_bool::cut(&mut m, &plain, &ball, T).unwrap().shape;
+            let v = vertex_at(&m, &part, at);
+            let built = ogeom_fillet::round_vertex(&mut m, &part, &v, 8.0, T);
+            match (kept(name, d), built) {
+                (Some(kept), Ok(built)) => {
+                    let got = built.shape;
+                    assert!(
+                        ogeom_algo::check(&m, &got, T).unwrap().is_valid(),
+                        "{name} {d}"
+                    );
+                    let shells = |s: &Shape| explore_unique(&m, s, ShapeType::Shell).unwrap().len();
+                    assert_eq!(shells(&got), shells(&part), "{name} {d}");
+                    let (got, want) = (volume(&m, &got), rounded - kept);
+                    assert!(
+                        (got - want).abs() <= 1e-6,
+                        "{name} {d}: {got} against {want}"
+                    );
+                }
+                (None, Err(OgeomError::Construction(e))) => assert!(
+                    e.to_string().contains("another feature stands on"),
+                    "{name} {d}: {e}"
+                ),
+                (want, got) => panic!(
+                    "{name} {d}: {:?} for {want:?}",
+                    got.map(|b| volume(&m, &b.shape))
+                ),
+            }
+        }
     }
 }

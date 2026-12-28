@@ -36,6 +36,7 @@ pub(crate) fn guard(
         walls: &walls,
         extent,
         named: "the setback corner's cell",
+        ball: None,
     };
     guard_cell_walls(model, solid, vertex, &cell, &|_| false, tol)
 }
@@ -54,6 +55,10 @@ pub(crate) struct Cell<'a> {
     pub(crate) extent: f64,
     /// What the refusal calls the cell.
     pub(crate) named: &'static str,
+    /// The ball's centre and radius where the cell is taken from the solid
+    /// by one boolean cut of the cell less that ball, so that a face round
+    /// material the solid lacks may reach in ([`around_a_pocket`]).
+    pub(crate) ball: Option<(Point, f64)>,
 }
 
 /// Refused by name where a face of `solid` that does not meet `vertex`,
@@ -66,8 +71,10 @@ pub(crate) struct Cell<'a> {
 /// cell: its guaranteed bound ([`ogeom_algo::shape_bounds`]) wholly past
 /// one wall or, where the walls close the cell, apart from the box holding
 /// the cell's corners; or a cylinder, cone, sphere or torus standing clear
-/// of the corners in closed form ([`turned_clear`]). Geometry only, nothing
-/// built.
+/// of the corners in closed form ([`turned_clear`]). Where the cell is cut
+/// whole by one boolean ([`Cell::ball`]), a face on a sphere with the
+/// solid outside it, round a pocket or a void, is let through
+/// ([`around_a_pocket`]). Geometry only, nothing built.
 pub(crate) fn guard_cell_walls(
     model: &Model,
     solid: &Shape,
@@ -102,12 +109,22 @@ pub(crate) fn guard_cell_walls(
             if past_a_wall(&bound, cell, near) {
                 continue;
             }
+            let around = || -> OgeomResult<bool> {
+                Ok(match cell.ball {
+                    Some(ball) => around_a_pocket(model, &face, ball, cell.walls, near, tol)?,
+                    None => false,
+                })
+            };
             let Some(corners) = cell_corners(cell, near) else {
+                if around()? {
+                    continue;
+                }
                 return Err(refused());
             };
             let hull: ogeom_math::Aabb = corners.iter().copied().collect();
             if hull.expanded(near).intersects(&bound.expanded(near))
                 && !turned_clear(model, &face, &bound, &corners, near)?
+                && !around()?
             {
                 return Err(refused());
             }
@@ -220,7 +237,13 @@ pub(crate) fn guard_cell_walls(
 /// proved clear of the hull of `corners` in closed form.
 ///
 /// The surface lies within `reach` of its axis over the stretch of it the
-/// face's guaranteed bound spans, or of its centre for a sphere. Where some
+/// face's guaranteed bound spans, or of its centre for a sphere. A torus
+/// of radii `R` and `r` is read only at the heights along its axis that
+/// both the face's bound and the hull span: a point of it at height `h`
+/// from its centre stands `R + r cos v` from the axis with `|h| = r |sin
+/// v|`, so within `R + sqrt(r^2 - d^2)` of it where every such height is
+/// at least `d` from the centre's, and a face reaching no such height is
+/// clear outright. Where some
 /// direction square to the axis (any, from a centre) has every corner
 /// farther along it than `reach`, a plane stands between the two: the hull
 /// is on one side of it and the face on the other. Such a direction is
@@ -243,8 +266,10 @@ fn turned_clear(
     while let SurfaceGeometry::Trimmed(t) = surface {
         surface = t.basis();
     }
-    let placed = face.transform(model.datums())?;
+    let placed = face.transform(model.datums())? * data.location.composed(model.datums())?;
     let size = placed.scale_factor().abs();
+    // A torus's radii, its reach read once the heights are known.
+    let mut tube = None;
     let (centre, axis, reach) = match surface {
         SurfaceGeometry::Sphere(s) => (s.sphere().centre(), None, s.sphere().radius() * size),
         SurfaceGeometry::Cylinder(c) => {
@@ -254,8 +279,9 @@ fn turned_clear(
         }
         SurfaceGeometry::Torus(t) => {
             let t = t.torus();
-            let reach = (t.major_radius() + t.minor_radius()) * size;
-            (t.centre(), Some(t.frame().z()), reach)
+            let (major, minor) = (t.major_radius() * size, t.minor_radius().abs() * size);
+            tube = Some((major, minor));
+            (t.centre(), Some(t.frame().z()), major + minor)
         }
         SurfaceGeometry::Cone(c) => {
             let cone = c.cone();
@@ -289,12 +315,46 @@ fn turned_clear(
             slack = slack.max(v.tolerance.get());
         }
     }
+    let centre = placed.apply(centre);
+    let axis = axis.map(|z| placed.apply_vector(z.vector()));
+    let mut reach = reach;
+    if let (Some((major, minor)), Some(z)) = (tube, axis) {
+        // The heights, from the centre along the axis, of the points of
+        // the surface within the slack of a point of the face in the hull.
+        let length = z.magnitude();
+        if !(length > 0.0 && length.is_finite()) {
+            return Ok(false);
+        }
+        let up = z / length;
+        let span = |points: &[Point]| {
+            points
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                    let h = (*p - centre).dot(up);
+                    (lo.min(h), hi.max(h))
+                })
+        };
+        let (hull_lo, hull_hi) = span(corners);
+        let (face_lo, face_hi) = span(&bound.corners());
+        let off = slack + near;
+        let (lo, hi) = (hull_lo.max(face_lo) - off, hull_hi.min(face_hi) + off);
+        if !(lo.is_finite() && hi.is_finite()) {
+            return Ok(false);
+        }
+        if lo > hi {
+            return Ok(true);
+        }
+        let least = if lo <= 0.0 && hi >= 0.0 {
+            0.0
+        } else {
+            lo.abs().min(hi.abs())
+        };
+        reach = major + (minor * minor - least * least).max(0.0).sqrt();
+    }
     let reach = reach + slack + near;
     if !reach.is_finite() {
         return Ok(false);
     }
-    let centre = placed.apply(centre);
-    let axis = axis.map(|z| placed.apply_vector(z.vector()));
     let square = |v: Vector| match axis {
         Some(z) => v - z * (v.dot(z) / z.dot(z)),
         None => v,
@@ -329,6 +389,166 @@ fn turned_clear(
         }
     }
     Ok(false)
+}
+
+/// Whether `face` lies on a sphere with the solid outside it, a face round
+/// a pocket or a void bounding material the solid lacks, that crosses the
+/// boundary of the corner's tool, `walls` less `ball` (the centre and
+/// radius of the ball the cut leaves), transversally wherever it meets it.
+///
+/// A sphere's normal at every point is its radius from the centre, all
+/// outward or all inward as its frame turns, so its sense read at any one
+/// point, turned by the face's orientation, is the sense over the whole
+/// face. A placement turns, scales or mirrors normal and radius alike and
+/// keeps their product's sign.
+///
+/// This is what makes such a face harmless to a cell cut whole by one
+/// boolean ([`Cell::ball`]): the tool lies inside the cell, the cell
+/// inside the corner's own half spaces, and the cut takes from the solid
+/// what lies in the tool. Inside a pocket there is nothing to take, so the
+/// cut removes, wherever the solid has it, the material the plain
+/// corner's cut removes and nothing else; what lies outside the tool stays
+/// as it was. A cut that leaves a piece loose or a void gone still fails
+/// the count of solids and shells taken after it.
+///
+/// Where the sphere touches the tool's boundary, the cut leaves the
+/// solid's boundary meeting itself at that point, which is no manifold.
+/// The tool's boundary is made of pieces of the walls' planes and of the
+/// ball's sphere (its faces), of the circles where a wall's plane crosses
+/// the ball's sphere and the lines where two walls' planes meet (its
+/// edges), and of the points where three walls' planes meet or a line of
+/// two crosses the ball's sphere (its vertices). The sphere of centre `c`
+/// and radius `s` is the level set `|x - c| = s`, and it meets a smooth
+/// piece other than transversally exactly where `s` is a critical value
+/// of the distance to `c` on that piece; a vertex is met wherever its
+/// distance is `s`. On the whole carriers those values are, in closed
+/// form: a plane's distance to `c`; for the ball's sphere, centres
+/// `delta` apart, `delta + r` and `|delta - r|`; for a circle of radius
+/// `rho` about `q` in a plane `z` from `c`, `c`'s foot in the plane `a`
+/// from `q`, `sqrt((a - rho)^2 + z^2)` and `sqrt((a + rho)^2 + z^2)`
+/// (every point at once where `a` is zero); for a line, its distance to
+/// `c`; for a point, its distance. A piece is part of its carrier, so its
+/// critical values are among the carrier's, and a sphere whose radius
+/// stands more than `near` from every one of them crosses every piece
+/// transversally or misses it. The sphere is refused otherwise: within
+/// `near` of touching any carrier. That refuses a little more than what
+/// touches the tool itself, since a carrier runs past the tool's piece of
+/// it, and a little more than the touching spheres by the margin `near`.
+fn around_a_pocket(
+    model: &Model,
+    face: &Shape,
+    (far, radius): (Point, f64),
+    walls: &[(Vector, Point)],
+    near: f64,
+    tol: Tolerances,
+) -> OgeomResult<bool> {
+    use ogeom_geom::Surface as _;
+    let Some(data) = model.node(face).and_then(|n| n.data().as_face()) else {
+        return Ok(false);
+    };
+    let Some(mut surface) = model.geometry().surface(data.surface) else {
+        return Ok(false);
+    };
+    while let SurfaceGeometry::Trimmed(t) = surface {
+        surface = t.basis();
+    }
+    let SurfaceGeometry::Sphere(sphere) = surface else {
+        return Ok(false);
+    };
+    let ((ua, ub), (va, vb)) = sphere.domain();
+    let (u, v) = (f64::midpoint(ua, ub), f64::midpoint(va, vb));
+    let radial = sphere.point_at(u, v, tol)? - sphere.sphere().centre();
+    let outward = sphere.normal_at(u, v, tol)?.vector().dot(radial);
+    let reversed = face.orientation() == ogeom_topo::Orientation::Reversed;
+    // The sense is all or nothing; a reading this far from a whole radius
+    // either way is no reading.
+    let sure = 0.5 * radial.magnitude();
+    let pocket = if reversed {
+        outward > sure
+    } else {
+        outward < -sure
+    };
+    if !pocket {
+        return Ok(false);
+    }
+    let placed = face.transform(model.datums())? * data.location.composed(model.datums())?;
+    let centre = placed.apply(sphere.sphere().centre());
+    let own = sphere.sphere().radius() * placed.scale_factor().abs();
+    Ok(touched(centre, own, far, radius, walls) > near)
+}
+
+/// How near the sphere about `centre` of radius `own` stands to touching
+/// the boundary of `walls` less the ball about `far` of radius `radius`:
+/// the least gap between `own` and the distance's critical values on
+/// every carrier of that boundary, as [`around_a_pocket`] reads them.
+/// Zero where a wall's normal is not a direction.
+fn touched(centre: Point, own: f64, far: Point, radius: f64, walls: &[(Vector, Point)]) -> f64 {
+    // Each wall as a unit normal and its offset.
+    let mut planes: Vec<(Vector, f64)> = Vec::with_capacity(walls.len());
+    for (n, at) in walls {
+        let length = n.magnitude();
+        if !(length > 0.0 && length.is_finite()) {
+            return 0.0;
+        }
+        let n = *n / length;
+        planes.push((n, n.dot(at.to_vector())));
+    }
+    let mut gap = f64::INFINITY;
+    let mut value = |v: f64| gap = gap.min((own - v).abs());
+    // The ball's sphere.
+    let delta = centre.distance(far);
+    value(delta + radius);
+    value((delta - radius).abs());
+    // The points of a line through `p` along unit `u` on the ball's sphere.
+    let crossings = |p: Point, u: Vector| -> Vec<Point> {
+        let w = p - far;
+        let b = w.dot(u);
+        let disc = b * b - (w.dot(w) - radius * radius);
+        if disc < 0.0 {
+            return Vec::new();
+        }
+        let root = disc.sqrt();
+        vec![p + u * (-b - root), p + u * (-b + root)]
+    };
+    for (i, &(n, off)) in planes.iter().enumerate() {
+        // The wall's plane.
+        let height = n.dot(centre.to_vector()) - off;
+        value(height.abs());
+        // Its circle on the ball's sphere.
+        let h = n.dot(far.to_vector()) - off;
+        if h.abs() <= radius {
+            let rho = (radius * radius - h * h).max(0.0).sqrt();
+            let foot = centre - n * height;
+            let a = foot.distance(far - n * h);
+            value((a - rho).hypot(height));
+            value((a + rho).hypot(height));
+        }
+        for (j, &(m, moff)) in planes.iter().enumerate().skip(i + 1) {
+            // The line two walls share, where they are not parallel.
+            let u = n.cross(m);
+            let length2 = u.dot(u);
+            if length2 <= 1e-24 {
+                continue;
+            }
+            let p = Point::from_vector((m.cross(u) * off + u.cross(n) * moff) / length2);
+            let unit = u / length2.sqrt();
+            let along = p + unit * (centre - p).dot(unit);
+            value(centre.distance(along));
+            for q in crossings(p, unit) {
+                value(centre.distance(q));
+            }
+            for &(k, koff) in planes.iter().skip(j + 1) {
+                // The point three walls share.
+                let det = n.dot(m.cross(k));
+                if det.abs() <= 1e-12 {
+                    continue;
+                }
+                let q = (m.cross(k) * off + k.cross(n) * moff + n.cross(m) * koff) / det;
+                value(centre.distance(Point::from_vector(q)));
+            }
+        }
+    }
+    gap
 }
 
 /// Whether every corner of `bound`, widened by `near`, lies more than
