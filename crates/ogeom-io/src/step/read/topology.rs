@@ -251,11 +251,7 @@ impl<'a> Reader<'a> {
             let Ok(args) = self.face_args(fid) else {
                 continue;
             };
-            let Some(surface) = args
-                .get(2)
-                .and_then(Arg::reference)
-                .and_then(|sid| self.surface(sid).ok().flatten())
-            else {
+            let Some(surface) = self.face_surface(fid).ok().flatten() else {
                 continue;
             };
             let poles = crate::pcurves::chart_poles(&surface, self.tol);
@@ -369,11 +365,7 @@ impl<'a> Reader<'a> {
     /// [`Self::split_band_rims`] for one face.
     fn split_band_rim(&mut self, fid: u64) -> OgeomResult<()> {
         let args = self.face_args(fid)?.to_vec();
-        let Some(surface) = args
-            .get(2)
-            .and_then(Arg::reference)
-            .and_then(|sid| self.surface(sid).ok().flatten())
-        else {
+        let Some(surface) = self.face_surface(fid).ok().flatten() else {
             return Ok(());
         };
         if !surface.is_periodic_u() {
@@ -556,6 +548,105 @@ impl<'a> Reader<'a> {
         ogeom_bail!(Construction, "the band's rims share no vertex column")
     }
 
+    /// The surface face `fid` stands on: its file surface, with an offset
+    /// that spells no analytic surface over its own window read over the
+    /// nappe of its basis the face's loops stand on, as the analytic
+    /// surface it is there ([`ogeom_algo::offset_spelling_by_loops`]): a
+    /// cone's window as a reader states it spans both nappes. Where that
+    /// cone would have a negative reference radius, the offset is read
+    /// with its basis's reference moved along the axis, which moves the
+    /// chart along `v`: how far is kept for the face, and the file's
+    /// pcurves on it are moved with the chart. A loop of one vertex is read
+    /// as that vertex. Read the same way by every pass that looks at the
+    /// face.
+    fn face_surface(&mut self, fid: u64) -> OgeomResult<Option<SurfaceGeometry>> {
+        let args = self.face_args(fid)?;
+        let Some(surface) = self.surface(ref_at(args, 2))? else {
+            return Ok(None);
+        };
+        let SurfaceGeometry::Offset(offset) = &surface else {
+            return Ok(Some(surface));
+        };
+        let mut loops = Vec::new();
+        for bound in args.get(1).and_then(Arg::list).unwrap_or(&[]) {
+            let Some(bound) = bound.reference() else {
+                continue;
+            };
+            let (loop_id, _) = self.bound_args(bound)?;
+            let lone = {
+                let instance = self.instance(loop_id)?;
+                instance
+                    .part("VERTEX_LOOP")
+                    .map(|vertex_loop| vertex_loop.get(1).and_then(Arg::reference).unwrap_or(0))
+            };
+            if let Some(vertex_id) = lone {
+                loops.push(vec![self.vertex(vertex_id)?]);
+                continue;
+            }
+            let Ok(loop_args) = self.args(loop_id, "EDGE_LOOP") else {
+                return Ok(Some(surface));
+            };
+            let mut edges = Vec::new();
+            for oe in loop_args.get(1).and_then(Arg::list).unwrap_or(&[]) {
+                let Some(edge_id) = oe
+                    .reference()
+                    .and_then(|oe| self.args(oe, "ORIENTED_EDGE").ok())
+                    .and_then(|a| a.get(3).and_then(Arg::reference))
+                else {
+                    continue;
+                };
+                let Some(pieces) = self.edge_pieces(edge_id)? else {
+                    return Ok(Some(surface));
+                };
+                edges.extend(pieces.into_iter().map(|(_, (shape, ..))| shape));
+            }
+            loops.push(edges);
+        }
+        if let Some(spelled) =
+            ogeom_algo::offset_spelling_by_loops(&self.model, &loops, offset, self.tol)?
+        {
+            return Ok(Some(spelled));
+        }
+        // The nappe's cone would have a negative reference radius. The
+        // same cone with its reference moved along the axis by `g / tan α`,
+        // `g = |d| cos α`, has reference radius `R + g`, which the offset
+        // grows or shrinks by at most `g`; its point at `v - g / tan α` is
+        // the file's at `v`. The face has no pcurves yet: they are derived
+        // on the moved chart, and the file's moved onto it.
+        if let SurfaceGeometry::Cone(c) = offset.basis() {
+            let cone = c.cone();
+            let (sin, cos) = cone.half_angle().sin_cos();
+            let grow = offset.distance().abs() * cos;
+            let shift = grow * cos / sin;
+            let frame = cone.frame();
+            let moved = ogeom_math::Frame::from_axes(
+                frame.origin() + frame.z().vector() * shift,
+                frame.x(),
+                frame.y(),
+                frame.z(),
+                self.tol,
+            )?;
+            let (v0, v1) = ogeom_geom::Surface::domain(c).1;
+            let basis = ogeom_geom::ConeSurface::new(
+                ogeom_math::Cone::new(
+                    moved,
+                    cone.reference_radius() + grow,
+                    cone.half_angle(),
+                    self.tol,
+                )?,
+                (v0 - shift, v1 - shift),
+            )?;
+            let rebased = ogeom_geom::OffsetSurface::new(basis.into(), offset.distance())?;
+            if let Some(spelled) =
+                ogeom_algo::offset_spelling_by_loops(&self.model, &loops, &rebased, self.tol)?
+            {
+                self.moved_charts.insert(fid, shift);
+                return Ok(Some(spelled));
+            }
+        }
+        Ok(Some(surface))
+    }
+
     fn face(&mut self, id: u64) -> OgeomResult<Option<Shape>> {
         if let Some(shape) = self.faces.get(&id) {
             return Ok(Some(shape.clone()));
@@ -568,7 +659,7 @@ impl<'a> Reader<'a> {
             .iter()
             .filter_map(Arg::reference)
             .collect();
-        let Some(surface) = self.surface(ref_at(args, 2))? else {
+        let Some(surface) = self.face_surface(id)? else {
             return Ok(None);
         };
         let face_forward = !args.get(3).is_some_and(|a| a.is_enum("F"));
@@ -607,6 +698,7 @@ impl<'a> Reader<'a> {
 
         let mut wires = Vec::new();
         let mut annotated: FastSet<u64> = FastSet::default();
+        let mut uncollapsed: Vec<String> = Vec::new();
         for &bound in &ordered {
             let (loop_id, bound_forward) = self.bound_args(bound)?;
             if let Some(vertex_loop) = {
@@ -625,6 +717,37 @@ impl<'a> Reader<'a> {
                 let projection = ogeom_algo::project_on_surface(&surface, at, 32, self.tol)?;
                 let ((ua, ub), _) = surface.domain();
                 let row = projection.parameters.1;
+                // The row must collapse to one point, which the vertex
+                // stands for: were it within the vertex's tolerance and the
+                // face's of a point, any two of its points would stand
+                // within twice their sum of each other, and the rounding of
+                // evaluating them. Points of the row further apart than
+                // that prove it a curve: the vertex stands off the pole or
+                // the apex. A band below reads an apex's or a pole's row
+                // from the vertex in closed form instead; a face built from
+                // these rows is read as the file bounds it, and the report
+                // says so. `check` and the measures judge the solid.
+                let vertex_tol = self
+                    .model
+                    .node(&vertex)
+                    .and_then(|n| n.data().as_vertex())
+                    .map_or(0.0, |v| v.tolerance.get());
+                let allowed = 2.0 * (vertex_tol + self.model.tolerances().confusion());
+                let mut spread = 0.0_f64;
+                let mut size = projection.point.to_vector().magnitude();
+                for u in [ua, f64::midpoint(ua, ub), ub] {
+                    let p = surface.point_at(u, row, self.tol)?;
+                    spread = spread.max(p.distance(projection.point));
+                    size = size.max(p.to_vector().magnitude());
+                }
+                if spread > (64.0 * f64::EPSILON).mul_add(size, allowed) {
+                    uncollapsed.push(format!(
+                        "#{id}: vertex loop #{loop_id} does not collapse to its vertex on \
+                         the face's surface: the row its vertex projects to, {:.2e} from \
+                         it, spans {spread:.2e}; the face is bounded along that row",
+                        projection.distance
+                    ));
+                }
                 let mut data = ogeom_topo::EdgeData::new_in(self.model.tolerances());
                 data.degenerate = true;
                 let edge = self
@@ -897,6 +1020,7 @@ impl<'a> Reader<'a> {
         if !face_forward {
             wires = walked_back(&mut self.model, &wires, self.tol)?;
         }
+        self.report.warnings.append(&mut uncollapsed);
         let mut built = make_face_on(&mut self.model, surface_id, &wires, self.tol)?.shape;
         // A pole crossed a whole turn round, beside a joint a whole period
         // apart where `closed_at_poles` lays no run: the crossing solved
@@ -1264,7 +1388,17 @@ impl<'a> Reader<'a> {
         else {
             return Vec::new();
         };
-        self.file_pcurves(edge_id, surface_id)
+        let stated = self.file_pcurves(edge_id, surface_id);
+        let Some(&shift) = self.moved_charts.get(&face_id) else {
+            return stated;
+        };
+        // The file's parameters on the moved chart, exactly: a translation
+        // keeps each pcurve's own parameter.
+        let moved = ogeom_math::Transform2::translation(ogeom_math::Vector2::new(0.0, -shift));
+        stated
+            .iter()
+            .filter_map(|pcurve| pcurve.transformed(&moved, self.tol).ok())
+            .collect()
     }
 
     /// Count one occurrence of a warning kind toward the summary.
@@ -1403,11 +1537,7 @@ impl<'a> Reader<'a> {
             let Ok(args) = self.face_args(fid) else {
                 continue;
             };
-            let Some(surface) = args
-                .get(2)
-                .and_then(Arg::reference)
-                .and_then(|sid| self.surface(sid).ok().flatten())
-            else {
+            let Some(surface) = self.face_surface(fid).ok().flatten() else {
                 continue;
             };
             surfaces.push(surface);

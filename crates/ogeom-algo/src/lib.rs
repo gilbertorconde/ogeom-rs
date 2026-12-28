@@ -107,9 +107,11 @@ pub use hit::{CurveHit, Hit, curve_hit};
 pub use length::{curve_length, parameter_at_length, points_by_count, points_by_spacing};
 pub use mass::{MassProperties, linear_properties, surface_properties, volume_properties};
 pub use measure::{
-    Obb, Projection, SurfaceProjection, SurfaceSeeds, curve_bounds, face_normal, oriented_bounds,
-    project_on_curve, project_on_planar_curve, project_on_surface, project_on_surface_from,
-    relative_deflection, shape_bounds, surface_bounds, vertex_bounds, widened_to_hold,
+    Obb, Projection, SurfaceProjection, SurfaceSeeds, axial_heights, curve_bounds,
+    face_chart_window, face_normal, offset_spelling_by_loops, offset_spelling_on_face,
+    oriented_bounds, project_on_curve, project_on_planar_curve, project_on_surface,
+    project_on_surface_from, relative_deflection, shape_bounds, surface_bounds, vertex_bounds,
+    widened_to_hold,
 };
 pub use medial::{MedialAxis, medial_axis};
 pub use medial_graph::{MedialBranch, MedialGraph, MedialSite, MedialVertex, medial_graph};

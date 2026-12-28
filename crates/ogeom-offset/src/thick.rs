@@ -870,7 +870,7 @@ fn moved_layer(
             (face.surface.clone(), true, 0.0)
         } else {
             let bound = fit_bound(face.tolerance, distance, tol);
-            moved_surface(face, distance, (target, bound), tol)?
+            moved_surface(model, face, distance, (target, bound), tol)?
         };
         let id = model.geometry_mut().add_surface(geometry.clone());
         surfaces.push(MovedSurface {
@@ -1279,6 +1279,7 @@ pub(crate) fn fit_bound(face_tolerance: f64, distance: f64, tol: Tolerances) -> 
 /// toward `target` and kept within `bound`. Returns the geometry, whether
 /// it is exact, and the fit's measured deviation.
 fn moved_surface(
+    model: &Model,
     face: &SheetFace,
     distance: f64,
     (target, bound): (f64, f64),
@@ -1310,8 +1311,17 @@ fn moved_surface(
             .map(|n| p + n.vector() * along))
     };
 
-    // The exact parallel, measured against the moved points before use.
-    if let Some(parallel) = OffsetSurface::new(base.clone(), total)?.analytic(tol)? {
+    // The exact parallel, measured against the moved points before use:
+    // spelled over the face's own extent, so a cone's nappe is the face's.
+    let offset = OffsetSurface::new(base.clone(), total)?;
+    let parallel = match offset.analytic(tol)? {
+        Some(parallel) => Some(parallel),
+        None => match ogeom_algo::face_chart_window(model, &face.occurrence, tol)? {
+            Some((_, v)) => offset.analytic_over(v, tol)?,
+            None => None,
+        },
+    };
+    if let Some(parallel) = parallel {
         // On a pole the basis normal is any direction the chart happens to
         // give, and says nothing of the offset: the window's rows and
         // columns that are one point are not measured.

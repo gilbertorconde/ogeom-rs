@@ -22,8 +22,20 @@ pub(super) fn analytic_chart_of(
             ogeom_math::Point2::new(l.y.atan2(l.x), l.z)
         }
         SurfaceGeometry::Cone(s) => {
-            let l = s.cone().frame().to_local(p);
-            ogeom_math::Point2::new(l.y.atan2(l.x), l.z)
+            // Past the apex the radius runs negative, and a point stands
+            // half a turn round from its angle.
+            let cone = s.cone();
+            let l = cone.frame().to_local(p);
+            let radius = cone
+                .half_angle()
+                .tan()
+                .mul_add(l.z, cone.reference_radius());
+            let turn = if radius < 0.0 {
+                core::f64::consts::PI
+            } else {
+                0.0
+            };
+            ogeom_math::Point2::new(l.y.atan2(l.x) + turn, l.z)
         }
         SurfaceGeometry::Sphere(s) => {
             let sphere = s.sphere();

@@ -112,6 +112,13 @@ pub(super) fn exact_pcurve(
     if let (Curve::Offset(offset), SurfaceGeometry::Plane(p)) = (curve, surface) {
         return offset_on_plane(offset, range, surface, p.plane(), tol);
     }
+    if let SurfaceGeometry::Offset(_) = surface {
+        let spelled = crate::surface::spelled(surface, tol);
+        return match spelled {
+            std::borrow::Cow::Owned(analytic) => exact_pcurve(curve, range, &analytic, tol),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+    }
     match surface {
         SurfaceGeometry::Plane(p) => on_plane(curve, p.plane(), tol),
         SurfaceGeometry::Cylinder(c) => on_cylinder(curve, range, c.cylinder(), tol),

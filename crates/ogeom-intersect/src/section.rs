@@ -217,6 +217,12 @@ fn sectioned(
             options.tolerance
         );
     }
+    // An offset of an analytic surface is met as that surface, on the
+    // same chart, so its sections and their pcurves are the closed forms.
+    let (a, b) = (
+        &*crate::surface::spelled(a, tol),
+        &*crate::surface::spelled(b, tol),
+    );
 
     // Two equal spline patches are one surface. Deciding that by identity
     // keeps it exact: the sampled measure further down would also call

@@ -20,6 +20,7 @@ mod hug_without_corner;
 mod left_handed;
 mod marched_fuse;
 mod narrow_chart;
+mod offset_faces;
 mod on_face;
 mod pole_joint;
 mod revolution_booleans;

@@ -1635,10 +1635,10 @@ mod surface_tests {
         }
     }
 
-    /// An offset sphere has no normal at its basis's poles, but its points
-    /// there are the poles of the grown sphere: the fit takes that limit,
-    /// meets its tolerance, and states no less than its widest miss from
-    /// the grown sphere, poles included.
+    /// An offset sphere's basis has no normal at its poles, but the offset
+    /// is the grown sphere and is read there as it: the fit meets its
+    /// tolerance and states no less than its widest miss from the grown
+    /// sphere, poles included.
     #[test]
     fn an_offset_sphere_fits_through_its_poles() {
         let sphere: SurfaceGeometry =
@@ -1647,7 +1647,8 @@ mod surface_tests {
             crate::surface::OffsetSurface::new(sphere, 0.5).unwrap(),
         ));
         let ((u0, u1), (v0, v1)) = offset.domain();
-        assert!(offset.point_at(u0, v1, T).is_err(), "no normal at a pole");
+        let top = offset.point_at(u0, v1, T).unwrap();
+        assert!(top.distance(Point::new(0.0, 0.0, 2.5)) < 1e-12, "{top:?}");
         let fitted = offset.fitted_bspline(1e-4, T).unwrap();
         assert!(fitted.met, "stays {}", fitted.error);
         let n = 200;
@@ -1672,18 +1673,59 @@ mod surface_tests {
         }
     }
 
-    /// An offset cone's apex has no limit: the offset points around it lie
-    /// on a circle the offset's width across, whichever way they close in.
-    /// The fit refuses there rather than invent a point.
+    /// An offset of a cone over a window ending at its apex is the cone it
+    /// equals, its frame raised and its radius grown, whose row at the
+    /// apex's height is the circle the offset closes on: the fit meets its
+    /// tolerance there and states no less than its widest miss from that
+    /// cone. The same cone revolved from a line through its apex has no
+    /// analytic spelling: its offset's points round the apex lie on that
+    /// circle, whichever way they close in, and the fit refuses there
+    /// rather than invent a point.
     #[test]
-    fn an_offset_cone_through_its_apex_is_refused() {
+    fn an_offset_cone_through_its_apex_fits_as_the_cone_it_equals() {
         let cone = Cone::new(Frame::WORLD, 1.0, 0.5, T).unwrap();
         let apex = -1.0 / 0.5_f64.tan();
         let basis: SurfaceGeometry = ConeSurface::new(cone, (apex, 1.0)).unwrap().into();
-        let offset = SurfaceGeometry::Offset(Box::new(
-            crate::surface::OffsetSurface::new(basis, 0.25).unwrap(),
+        let offset = crate::surface::OffsetSurface::new(basis, 0.25).unwrap();
+        let twin = offset.analytic(T).unwrap().unwrap();
+        let offset = SurfaceGeometry::Offset(Box::new(offset));
+        let fitted = offset.fitted_bspline(1e-4, T).unwrap();
+        assert!(fitted.met, "stays {}", fitted.error);
+        let ((u0, u1), (v0, v1)) = offset.domain();
+        let n = 100;
+        let mut worst = 0.0_f64;
+        for j in 0..=n {
+            let v = v0 + (v1 - v0) * f64::from(j) / f64::from(n);
+            for i in 0..=n {
+                let u = u0 + (u1 - u0) * f64::from(i) / f64::from(n);
+                let p = fitted.curve.point_at(u, v, T).unwrap();
+                worst = worst.max(p.distance(twin.point_at(u, v, T).unwrap()));
+            }
+        }
+        assert!(
+            worst <= fitted.error,
+            "the fit misses by {worst:.4e} and states {:.4e}",
+            fitted.error
+        );
+        let (sin, cos) = 0.5_f64.sin_cos();
+        let generator = ogeom_math::Axis::new(
+            Point::ORIGIN,
+            Direction::new(ogeom_math::Vector::new(sin, 0.0, cos), T).unwrap(),
+        );
+        let line: crate::curve::Curve = crate::curve::LineCurve::over(generator, 0.0, 2.0)
+            .unwrap()
+            .into();
+        let revolved: SurfaceGeometry = crate::surface::RevolutionSurface::new(
+            line,
+            ogeom_math::Axis::new(Point::ORIGIN, Direction::Z),
+            core::f64::consts::TAU,
+        )
+        .unwrap()
+        .into();
+        let revolved = SurfaceGeometry::Offset(Box::new(
+            crate::surface::OffsetSurface::new(revolved, 0.25).unwrap(),
         ));
-        let refused = offset.fitted_bspline(1e-4, T).unwrap_err();
+        let refused = revolved.fitted_bspline(1e-4, T).unwrap_err();
         assert!(refused.to_string().contains("no limit"), "{refused}");
     }
 

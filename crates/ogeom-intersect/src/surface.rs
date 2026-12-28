@@ -27,6 +27,8 @@
 //! code has to distinguish. A boolean that treats coincidence as "no
 //! intersection" produces a solid with a face missing.
 
+use std::borrow::Cow;
+
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_geom::{Curve, SurfaceGeometry};
 use ogeom_math::{Circle, Direction, Ellipse, Frame, Point, Vector};
@@ -66,6 +68,7 @@ pub fn surface_surface(
     tol: Tolerances,
 ) -> OgeomResult<Meeting> {
     use SurfaceGeometry as S;
+    let (a, b) = (&*spelled(a, tol), &*spelled(b, tol));
     match (a, b) {
         (S::Plane(p), S::Plane(q)) => Ok(plane_plane(
             p.plane(),
@@ -99,6 +102,23 @@ pub fn surface_surface(
              the general marching intersector, which is gated on the benchmark \
              these cases provide the ground truth for"
         ),
+    }
+}
+
+/// `surface` as the analytic surface it is where it is an offset of one
+/// that [`ogeom_geom::OffsetSurface::analytic`] spells, and as it is
+/// otherwise. A spelling is one surface with the offset chart for chart
+/// over the whole window, so a pcurve or a window means on the one what it
+/// means on the other, and the pair finds its closed form. An offset with
+/// no spelling (its basis's normal turning over inside the window, as past
+/// a cone's apex, or a free-form basis) keeps the general path.
+pub(crate) fn spelled(surface: &SurfaceGeometry, tol: Tolerances) -> Cow<'_, SurfaceGeometry> {
+    match surface {
+        SurfaceGeometry::Offset(o) => match o.analytic(tol) {
+            Ok(Some(analytic)) => Cow::Owned(analytic),
+            Ok(None) | Err(_) => Cow::Borrowed(surface),
+        },
+        _ => Cow::Borrowed(surface),
     }
 }
 

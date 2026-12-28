@@ -4,6 +4,8 @@
 mod curvature;
 mod fit_scattered_over;
 mod offset_analytic;
+mod offset_derivatives;
+mod offset_feet;
 mod parameters;
 mod periodic_seams;
 mod spline_cut_alike;

@@ -186,6 +186,7 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         faces: FastMap::default(),
         callout_index: FastMap::default(),
         pcurves: FastMap::default(),
+        moved_charts: FastMap::default(),
         pieces: FastMap::default(),
         band_faces: FastSet::default(),
         unnamed_colours: FastSet::default(),
@@ -421,6 +422,12 @@ struct Reader<'a> {
     /// pass at the head of each solid.
     /// The flag says whether the file stated a pcurve for it.
     pcurves: FastMap<(u64, u64), (PreparedPcurve, bool)>,
+    /// Face → how far along its chart's `v` the surface it is read on
+    /// stands from the file's: a face on an offset of a cone read as a
+    /// cone whose reference is moved along its axis
+    /// (`Reader::face_surface`). The file's pcurves on the face's surface
+    /// are moved by it before they are weighed.
+    moved_charts: FastMap<u64, f64>,
     /// Edge → the pieces it was cut into where its curve runs through a
     /// pole of a face it bounds, each under a key of its own that stands in
     /// for the edge's id wherever a face's bound names it.
