@@ -338,7 +338,10 @@ impl<'a> Reader<'a> {
                     return Ok(Some(basis));
                 }
                 // An analytic basis offsets to the analytic surface it is,
-                // which every downstream path speaks exactly.
+                // which every downstream path speaks exactly. A cone's
+                // window as read spans both its nappes, so its offset
+                // spells only once a face says which nappe it stands on
+                // (`face_surface`).
                 let offset = ogeom_geom::OffsetSurface::new(basis, distance)?;
                 Some(match offset.analytic(self.tol)? {
                     Some(analytic) => analytic,

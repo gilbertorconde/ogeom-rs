@@ -721,28 +721,52 @@ fn refine_foot(
     );
     let mut best = (x.0, x.1, square_distance(x.0, x.1));
 
-    for _ in 0..60 {
+    // An offset steps down its metric (Gauss-Newton) while that descends,
+    // and takes the full step only to finish where it stalls: near its
+    // basis's centres of curvature an offset's curvature turns fast, and
+    // the full step from a seed there can settle on a farther foot than
+    // the metric's from the same seed.
+    let offset = is_offset(surface);
+    let mut metric_first = offset;
+    let mut rounds = 0;
+    loop {
+        if rounds == 60 {
+            if !metric_first {
+                break;
+            }
+            metric_first = false;
+            rounds = 0;
+        }
+        rounds += 1;
         // One evaluation, not three. Every value here comes from the same
         // jet, so they are consistent with each other, which is what a
-        // Newton step needs. A surface with no second derivative (an
-        // offset) steps by Gauss-Newton on its first: the curvature terms
-        // drop out of the Jacobian, which still descends and converges to
-        // the same foot, only more slowly.
-        let jet = match surface.jet_at(x.0, x.1, tol) {
-            Ok(jet) => jet,
-            Err(_) => {
-                let Ok((point, du, dv)) = surface.point_d1_at(x.0, x.1, tol) else {
-                    break;
-                };
-                SurfaceJet {
+        // Newton step needs. A step down the metric reads no second
+        // derivative, and a surface with none at the point (an offset of an
+        // offset with no analytic spelling) steps by Gauss-Newton on its
+        // first: the curvature terms drop out of the Jacobian, which still
+        // descends and converges to the same foot, only more slowly.
+        let first = || {
+            surface
+                .point_d1_at(x.0, x.1, tol)
+                .ok()
+                .map(|(point, du, dv)| SurfaceJet {
                     point,
                     du,
                     dv,
                     d2u: ogeom_math::Vector::ZERO,
                     duv: ogeom_math::Vector::ZERO,
                     d2v: ogeom_math::Vector::ZERO,
-                }
-            }
+                })
+        };
+        // An offset's second derivative costs several of its points, so it
+        // is read only once the first show the foot is not yet found.
+        let jet = if metric_first || offset {
+            first()
+        } else {
+            surface.jet_at(x.0, x.1, tol).ok().or_else(first)
+        };
+        let Some(jet) = jet else {
+            break;
         };
         let SurfaceJet {
             point: p,
@@ -755,10 +779,6 @@ fn refine_foot(
         let gap = p - target;
         // The foot point conditions: (S - target) . Su = 0 and (S - target) . Sv = 0.
         let r = [gap.dot(du), gap.dot(dv)];
-        let j = [
-            [du.dot(du) + gap.dot(d2u), du.dot(dv) + gap.dot(duv)],
-            [du.dot(dv) + gap.dot(duv), dv.dot(dv) + gap.dot(d2v)],
-        ];
 
         // A bounded coordinate sitting on its bound with the residual pushing
         // it further out is pinned: its condition cannot be met inside the
@@ -814,55 +834,135 @@ fn refine_foot(
             break;
         }
 
-        let delta = match (pin_u, pin_v) {
-            (true, true) => break,
-            (true, false) => {
-                if j[1][1].abs() <= f64::EPSILON {
-                    break;
-                }
-                [0.0, r[1] / j[1][1]]
-            }
-            (false, true) => {
-                if j[0][0].abs() <= f64::EPSILON {
-                    break;
-                }
-                [r[0] / j[0][0], 0.0]
-            }
-            (false, false) => {
-                let Some(d) = solve_2x2(j, r) else {
-                    break;
-                };
-                d
-            }
-        };
-        if !delta[0].is_finite() || !delta[1].is_finite() {
+        if pin_u && pin_v {
             break;
         }
-
+        let (d2u, duv, d2v) = if offset && !metric_first {
+            surface.d2_at(x.0, x.1, tol).unwrap_or((d2u, duv, d2v))
+        } else {
+            (d2u, duv, d2v)
+        };
+        let j = [
+            [du.dot(du) + gap.dot(d2u), du.dot(dv) + gap.dot(duv)],
+            [du.dot(dv) + gap.dot(duv), dv.dot(dv) + gap.dot(d2v)],
+        ];
+        // The step solves the system on the free coordinates: Newton's full
+        // one, and on an offset, where that cannot descend, Gauss-Newton's.
+        // On the axis of a surface of revolution the full system is
+        // singular (the gap along the normal cancels the speed round the
+        // axis), and near the axis its step can climb; Gauss-Newton's
+        // matrix is the chart's metric, which is not singular wherever the
+        // chart is regular, and its step always points down the distance.
+        // Where the chart is not regular either (a ball's pole, where `Su`
+        // vanishes), the step is the gradient's over the metric's trace,
+        // which points down too. Any other surface stops where the full
+        // step cannot descend.
+        let solve = |m: [[f64; 2]; 2]| -> Option<[f64; 2]> {
+            let delta = match (pin_u, pin_v) {
+                (true, false) => (m[1][1].abs() > f64::EPSILON).then(|| [0.0, r[1] / m[1][1]]),
+                (false, true) => (m[0][0].abs() > f64::EPSILON).then(|| [r[0] / m[0][0], 0.0]),
+                _ => solve_2x2(m, r),
+            };
+            delta.filter(|d| d[0].is_finite() && d[1].is_finite())
+        };
         // Damping: halve until the distance actually falls. Each candidate is
         // put back inside the domain first, so a step aimed past a bound
         // becomes a step to it.
-        let mut scale = 1.0;
-        let mut accepted = None;
-        for _ in 0..30 {
-            let candidate = (
-                inside(delta[0].mul_add(-scale, x.0), ua, ub, periodic.0),
-                inside(delta[1].mul_add(-scale, x.1), va, vb, periodic.1),
-            );
-            let d = square_distance(candidate.0, candidate.1);
-            if d < best.2 {
-                accepted = Some((candidate, d));
-                break;
+        let descend_from = |from: (f64, f64), delta: [f64; 2]| -> Option<((f64, f64), f64)> {
+            let mut scale = 1.0;
+            for _ in 0..30 {
+                let candidate = (
+                    inside(delta[0].mul_add(-scale, from.0), ua, ub, periodic.0),
+                    inside(delta[1].mul_add(-scale, from.1), va, vb, periodic.1),
+                );
+                let d = square_distance(candidate.0, candidate.1);
+                if d < best.2 {
+                    return Some((candidate, d));
+                }
+                scale *= 0.5;
             }
-            scale *= 0.5;
-        }
-        let Some((next, d)) = accepted else {
+            None
+        };
+        let descend = |delta: [f64; 2]| descend_from(x, delta);
+        let gauss = [[du.dot(du), du.dot(dv)], [du.dot(dv), dv.dot(dv)]];
+        let gradient = || {
+            let trace = du.dot(du) + dv.dot(dv);
+            let free = |pinned: bool, r: f64| if pinned { 0.0 } else { r / trace };
+            let delta = [free(pin_u, r[0]), free(pin_v, r[1])];
+            (trace > f64::MIN_POSITIVE && delta.iter().all(|d| d.is_finite())).then_some(delta)
+        };
+        // At a pole of the chart one tangent vanishes and every point of the
+        // pole's row is the same point, so no step above can choose which
+        // way to leave it: the gap's descent along the other tangent is
+        // read on eight rows across the pole, and the step leaves it down
+        // whichever descends furthest.
+        let leave_pole = || -> Option<((f64, f64), f64)> {
+            let (round_u, (a, b), wraps) = if du.magnitude() <= 1e-9 * dv.magnitude() {
+                (true, (ua, ub), periodic.0)
+            } else if dv.magnitude() <= 1e-9 * du.magnitude() {
+                (false, (va, vb), periodic.1)
+            } else {
+                return None;
+            };
+            if !(b - a).is_finite() {
+                return None;
+            }
+            let mut found: Option<((f64, f64), f64)> = None;
+            let rows = if wraps { 8 } else { 9 };
+            for k in 0..rows {
+                let t = (b - a).mul_add(f64::from(k) / 8.0, a);
+                let from = if round_u { (t, x.1) } else { (x.0, t) };
+                let Ok((point, su, sv)) = surface.point_d1_at(from.0, from.1, tol) else {
+                    continue;
+                };
+                let tangent = if round_u { sv } else { su };
+                let speed = tangent.square_magnitude();
+                if speed <= f64::MIN_POSITIVE {
+                    continue;
+                }
+                let along = (point - target).dot(tangent) / speed;
+                let delta = if round_u { [0.0, along] } else { [along, 0.0] };
+                if let Some(left) = descend_from(from, delta)
+                    && found.is_none_or(|f| left.1 < f.1)
+                {
+                    found = Some(left);
+                }
+            }
+            found
+        };
+        let stepped = if metric_first {
+            solve(gauss).and_then(descend)
+        } else if !offset {
+            solve(j).and_then(descend)
+        } else {
+            solve(j)
+                .and_then(descend)
+                // A surface read without its curvature has the two the same.
+                .or_else(|| {
+                    (gauss != j)
+                        .then(|| solve(gauss).and_then(descend))
+                        .flatten()
+                })
+                .or_else(|| gradient().and_then(descend))
+                .or_else(leave_pole)
+        };
+        let Some((next, d)) = stepped else {
+            if metric_first {
+                metric_first = false;
+                rounds = 0;
+                continue;
+            }
             break;
         };
         let step = (next.0 - x.0).hypot(next.1 - x.1);
         x = next;
         best = (x.0, x.1, d);
         if step <= tol.parametric() {
+            if metric_first {
+                metric_first = false;
+                rounds = 0;
+                continue;
+            }
             break;
         }
     }
@@ -873,6 +973,16 @@ fn refine_foot(
         point,
         distance: point.distance(target),
     })
+}
+
+/// Whether the surface is an offset, or a trim of one, whose foot
+/// [`refine_foot`] steps down the metric first and past the full step.
+fn is_offset(surface: &SurfaceGeometry) -> bool {
+    match surface {
+        SurfaceGeometry::Offset(_) => true,
+        SurfaceGeometry::Trimmed(t) => is_offset(t.basis()),
+        _ => false,
+    }
 }
 
 /// `j * d = r` for a two-by-two system, `None` when it is singular.
@@ -904,8 +1014,7 @@ mod tests {
 
     const T: Tolerances = Tolerances::millimetres();
 
-    /// An offset surface has no second derivative, and its foot is still
-    /// found: a point set off the offset drum along its normal projects
+    /// A point set off an offset drum along its normal projects
     /// back to the parameters it was set off from, at the distance it was
     /// set off by, wherever it lies between the seeds.
     #[test]

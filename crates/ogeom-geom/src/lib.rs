@@ -17,6 +17,7 @@ pub mod curve;
 pub mod curve2d;
 pub mod fit;
 pub mod project;
+mod rounding;
 pub mod surface;
 pub mod traits;
 

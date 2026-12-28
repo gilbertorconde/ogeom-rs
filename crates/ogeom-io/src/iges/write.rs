@@ -557,24 +557,36 @@ impl Writer<'_> {
         })
     }
 
+    /// A face's surface in model space, an offset as the analytic surface
+    /// it equals over the part of its window the face covers where it is
+    /// one ([`ogeom_algo::offset_spelling_on_face`]).
+    fn face_surface(&self, face: &Shape, placement: &Transform) -> OgeomResult<SurfaceGeometry> {
+        let Some(node) = self.model.node(face) else {
+            ogeom_bail!(Dangling, "face is not in this model");
+        };
+        let NodeData::Face(data) = node.data() else {
+            ogeom_bail!(Construction, "face node holds no face data");
+        };
+        let Some(surface) = self.model.geometry().surface(data.surface) else {
+            ogeom_bail!(Dangling, "face refers to a surface not in this model");
+        };
+        let surface = surface.clone().transformed(placement, self.tol)?;
+        if let SurfaceGeometry::Offset(o) = &surface
+            && let Some(spelled) =
+                ogeom_algo::offset_spelling_on_face(self.model, face, o, self.tol)?
+        {
+            return Ok(spelled);
+        }
+        Ok(surface)
+    }
+
     /// A face (510) over its surface written in model space, its loops
     /// running about the file's surface normal, and whether the face faces
     /// against that normal (see [`crate::bodies::turned_in_file`]): the shell's flag for the
     /// face is its orientation, turned once more where it does.
     fn face(&mut self, face: &Shape) -> OgeomResult<(usize, bool)> {
         let placement = face.transform(self.model.datums())?;
-        let surface = {
-            let Some(node) = self.model.node(face) else {
-                ogeom_bail!(Dangling, "face is not in this model");
-            };
-            let NodeData::Face(data) = node.data() else {
-                ogeom_bail!(Construction, "face node holds no face data");
-            };
-            let Some(surface) = self.model.geometry().surface(data.surface) else {
-                ogeom_bail!(Dangling, "face refers to a surface not in this model");
-            };
-            surface.clone().transformed(&placement, self.tol)?
-        };
+        let surface = self.face_surface(face, &placement)?;
         let restated = self.restates(&surface)?;
         let turned = crate::bodies::turned_in_file(&placement, restated);
         let surface_entity = self.surface(&surface)?;
@@ -626,18 +638,7 @@ impl Writer<'_> {
     /// exact B-spline patch with the two parameter directions exchanged.
     fn trimmed_surface(&mut self, face: &Shape, label: &str) -> OgeomResult<()> {
         let placement = face.transform(self.model.datums())?;
-        let surface = {
-            let Some(node) = self.model.node(face) else {
-                ogeom_bail!(Dangling, "face is not in this model");
-            };
-            let NodeData::Face(data) = node.data() else {
-                ogeom_bail!(Construction, "face node holds no face data");
-            };
-            let Some(surface) = self.model.geometry().surface(data.surface) else {
-                ogeom_bail!(Dangling, "face refers to a surface not in this model");
-            };
-            surface.clone().transformed(&placement, self.tol)?
-        };
+        let surface = self.face_surface(face, &placement)?;
         let surface_entity = if face.orientation() == ogeom_topo::Orientation::Reversed {
             self.turned_surface(&surface)?
         } else {

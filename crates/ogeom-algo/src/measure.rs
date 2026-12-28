@@ -1354,7 +1354,7 @@ fn patch_bulge(
         // scene to, so the part draws as a speck. The trim says which part
         // of the net can matter.
         SurfaceGeometry::BSpline(_) | SurfaceGeometry::Extrusion(_) => {
-            let Some(window) = chart_window(model, face, surface_id, surface, tol)? else {
+            let Some(window) = chart_window(model, face, surface_id, surface, false, tol)? else {
                 return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
             };
             return carried(
@@ -1365,7 +1365,8 @@ fn patch_bulge(
         }
         _ => return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY)),
     };
-    let Some(((ua, ub), (va, vb))) = chart_window(model, face, surface_id, surface, tol)? else {
+    let Some(((ua, ub), (va, vb))) = chart_window(model, face, surface_id, surface, false, tol)?
+    else {
         return carried(surface_bounds(surface, tol).unwrap_or(Aabb::EMPTY));
     };
     // Both surfaces read the same way: a ring about the frame's z of
@@ -1908,17 +1909,19 @@ type Window = ((f64, f64), (f64, f64));
 /// A window of a face's chart its trim stays inside, as `(u, v)` ranges:
 /// the union of a guaranteed bound of each pcurve of its boundary, both
 /// images of a seam, holding the points each evaluates to too
-/// ([`chart_reach`]). Across a band whose rims wind round a chart closing
-/// both ways, the band's own strip instead ([`wound_strip`]), widened by
-/// the most any pcurve's evaluation rounds across it. `None` where an edge
-/// has no pcurve on the face's surface, where a bound reaches past what
-/// `f64` holds, or where wires wind round the chart other than as one
-/// band's two rims.
+/// ([`chart_reach`]); `ranged`, a spline's bound is also cut to the piece
+/// its edge runs over ([`chart_parts_over`]). Across a band whose rims
+/// wind round a chart closing both ways, the band's own strip instead
+/// ([`wound_strip`]), widened by the most any pcurve's evaluation rounds
+/// across it. `None` where an edge has no pcurve on the face's surface,
+/// where a bound reaches past what `f64` holds, or where wires wind round
+/// the chart other than as one band's two rims.
 fn chart_window(
     model: &Model,
     face: &Shape,
     surface_id: ogeom_topo::SurfaceId,
     surface: &SurfaceGeometry,
+    ranged: bool,
     tol: Tolerances,
 ) -> OgeomResult<Option<Window>> {
     let mut window: Option<(Point2, Point2)> = None;
@@ -1935,7 +1938,12 @@ fn chart_window(
             rounds[0].max(parts.margin[0]),
             rounds[1].max(parts.margin[1]),
         ];
-        let (lo, hi) = parts.rounded();
+        let (mut lo, mut hi) = parts.rounded();
+        if ranged && let Some((l, h)) = chart_parts_over(pcurve, range, tol)? {
+            // Two bounds of the same points: their overlap holds them.
+            lo = Point2::new(lo.x.max(l.x), lo.y.max(l.y));
+            hi = Point2::new(hi.x.min(h.x), hi.y.min(h.y));
+        }
         window = Some(match window {
             None => (lo, hi),
             Some((a, b)) => (
@@ -1989,6 +1997,497 @@ fn chart_window(
         Strip::Across(_, range) => Some((window.0, widened(range, rounds[1]))),
         Strip::Whole => None,
     })
+}
+
+/// The analytic surface a face on an offset surface stands on: the
+/// offset's spelling over its own window
+/// ([`ogeom_geom::OffsetSurface::analytic`]) where it has one, and else
+/// its spelling over the part of the window the face covers
+/// ([`ogeom_geom::OffsetSurface::analytic_over`]). That part is read off
+/// a guaranteed bound of the face's pcurves on its surface where every
+/// edge has one; where there is no such bound, or it reaches both nappes
+/// of a cone, an offset of a cone or of a trim of one is read off the
+/// face's loops in space ([`offset_spelling_by_loops`]).
+///
+/// `offset` is the face's surface placed as the face is, by the transform
+/// its occurrence carries: the loops are read in that placement, and the
+/// chart window, read off the pcurves on the stored surface, is carried
+/// onto the placed surface's chart, which a scaling rescales. `None` where
+/// neither spells it.
+///
+/// # Errors
+///
+/// As the spelling and the bounds.
+pub fn offset_spelling_on_face(
+    model: &Model,
+    face: &Shape,
+    offset: &ogeom_geom::OffsetSurface,
+    tol: Tolerances,
+) -> OgeomResult<Option<SurfaceGeometry>> {
+    if let Some(spelled) = offset.analytic(tol)? {
+        return Ok(Some(spelled));
+    }
+    if let Some((_, v)) = face_chart_window(model, face, tol)?
+        && let Some(stored) = model
+            .node(face)
+            .and_then(|n| n.data().as_face())
+            .and_then(|f| model.geometry().surface(f.surface))
+    {
+        use ogeom_geom::Surface as _;
+        let (from, to) = (stored.domain().1, offset.domain().1);
+        let (a, b) = (
+            ogeom_geom::carried(v.0, from, to),
+            ogeom_geom::carried(v.1, from, to),
+        );
+        if let Some(spelled) = offset.analytic_over((a.min(b), a.max(b)), tol)? {
+            return Ok(Some(spelled));
+        }
+    }
+    let mut loops = Vec::new();
+    for wire in explore_unique(model, face, ShapeType::Wire)? {
+        loops.push(explore_unique(model, &wire, ShapeType::Edge)?);
+    }
+    offset_spelling_by_loops(model, &loops, offset, tol)
+}
+
+/// A window of a face's chart its trim stays inside, as its `(u, v)`
+/// ranges: the union of a guaranteed bound of each pcurve of its boundary
+/// on the face's surface over the stretch its edge runs over, both images
+/// of a seam, and across a band whose rims wind round a chart closing both
+/// ways the band's own strip. `None` where an edge has no pcurve there or
+/// one that is not bounded so, or where wires wind round the chart other
+/// than as one band's two rims.
+///
+/// # Errors
+///
+/// As the bounds.
+pub fn face_chart_window(
+    model: &Model,
+    face: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<Option<Window>> {
+    let Some(surface_id) = model
+        .node(face)
+        .and_then(|n| n.data().as_face())
+        .map(|f| f.surface)
+    else {
+        return Ok(None);
+    };
+    let Some(stored) = model.geometry().surface(surface_id) else {
+        return Ok(None);
+    };
+    chart_window(model, face, surface_id, stored, true, tol)
+}
+
+/// The analytic surface an offset of a cone, or of a trim of one, equals
+/// over the nappe a face stands on, read off the face's boundary in space;
+/// the offset's spelling over its own window where it has one. For a face
+/// whose edges have no pcurves yet, as while a file is read, or whose
+/// pcurves' bound leaves the nappe open. `loops` holds each loop of the
+/// face: its edges, or the vertex of a loop of one vertex.
+///
+/// On the nappe `σ` (`1` where the cone's signed radius `tan α (v - v₀)`
+/// is positive, `v₀` the apex's height, `-1` past the apex) the basis's
+/// unit normal is `s (cos α e - sin α z)` with `s = hand σ`, so the
+/// offset's point over height `v` stands at height `v - s d sin α` and
+/// signed distance `tan α (v - v₀) + s d cos α` from the axis: on the cone
+/// `K_σ` of half-angle `α` about the axis whose apex stands at
+/// `v₀ - s d / sin α`. The two nappes' cones have their apexes
+/// `2 |d| / |sin α|` apart and meet in one circle, at the basis's apex
+/// height. `σ`'s offset is the part of `K_σ` over the heights `z` with
+/// `z + s d sin α` on `σ`.
+///
+/// An element of the boundary, an edge or a vertex, is found off `K_σ`
+/// where none of its points is within its tolerance of `K_σ`, and off
+/// `σ`'s offset where it is off `K_σ` or its heights all stand, by that
+/// tolerance, beyond that offset's. Both are read off guaranteed bounds of
+/// the whole element in the cone's frame, its heights and its distances
+/// `ρ` from the axis, never off sampled points: a point within `t` of
+/// `K_σ` has `|ρ cos α - |z - apex| |sin α|| <= t`, its distance from the
+/// two generators in its meridian, and interval arithmetic on the
+/// element's heights and distances bounds that over the whole element. A
+/// segment's distances are read from its ends and its point nearest the
+/// axis over its range carried into the frame, to the rounding the slack
+/// holds; a circle's lie within its radius times its tilt off the axis
+/// less its centre's distance from it and its radius plus that distance;
+/// any other curve's are its box's. A tolerance is the element's own,
+/// stretched by a scaled occurrence.
+///
+/// The offset tears along the basis's apex row: from the two nappes it
+/// tends to two different circles there, neither of them on it. A loop of
+/// a face runs on the face's chart without a break, so it lies on one
+/// nappe's offset, and one element of it found off the other's offset
+/// puts the whole loop on that one. A loop is placed on `σ` where an
+/// element is found off the other nappe's offset and none off `K_σ`; each
+/// loop must be placed on one nappe, all on the same `σ`. Then the face, a
+/// region of the chart whose boundary is on `σ`'s side of the apex row, is
+/// on `σ`'s side too, and stands on `K_σ`. A loop's points may reach past
+/// `σ`'s offset along `K_σ`, as a loop of one vertex at the apex of `K_σ`
+/// does where the offset grows away from the axis and stops on a circle of
+/// radius `|d| cos α` short of that apex: the face is read on `K_σ`
+/// continued there. The face's heights over the basis are its boundary's
+/// moved by `s d sin α`: a cone's height has no extreme on it but the
+/// apex. An offset of an offset, or of anything but a cone or its trim, is
+/// `None` here unless it spells over its own window.
+///
+/// `offset` and the loops are read in one placement. `None` where a loop
+/// is placed on neither nappe or on both, as one along the circle where the
+/// two nappes' cones meet, where loops are placed on different nappes,
+/// where a loop is empty, or where an edge of length has no curve in space;
+/// and where the spelling refuses, as where the nappe's cone would have a
+/// negative reference radius
+/// ([`ogeom_geom::OffsetSurface::analytic_over`]).
+///
+/// # Errors
+///
+/// As the spelling and the bounds.
+pub fn offset_spelling_by_loops(
+    model: &Model,
+    loops: &[Vec<Shape>],
+    offset: &ogeom_geom::OffsetSurface,
+    tol: Tolerances,
+) -> OgeomResult<Option<SurfaceGeometry>> {
+    if let Some(spelled) = offset.analytic(tol)? {
+        return Ok(Some(spelled));
+    }
+    let cone = match offset.basis() {
+        SurfaceGeometry::Cone(c) => c.cone(),
+        SurfaceGeometry::Trimmed(t) => match t.basis() {
+            SurfaceGeometry::Cone(c) => c.cone(),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let frame = cone.frame();
+    let mut reaches = Vec::with_capacity(loops.len());
+    let mut loose = 0.0_f64;
+    for bounds in loops {
+        let mut each = Vec::with_capacity(bounds.len());
+        for bound in bounds {
+            let Some(reach) = bound_reach(model, bound, &frame, tol)? else {
+                return Ok(None);
+            };
+            loose = loose.max(reach.loose);
+            each.push(reach);
+        }
+        if each.is_empty() {
+            return Ok(None);
+        }
+        reaches.push(each);
+    }
+    let hand = match frame.handedness() {
+        ogeom_math::Handedness::Right => 1.0,
+        ogeom_math::Handedness::Left => -1.0,
+    };
+    let d = offset.distance();
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let tan = sin / cos;
+    let apex = -cone.reference_radius() / tan;
+    // How far a height over the basis stands into the nappe, past its apex.
+    let into = |nappe: f64, v: f64| nappe * tan.signum() * (v - apex);
+    // The height a point of the nappe's offset stands below its basis's.
+    let shift = |nappe: f64| hand * nappe * d * sin;
+    // The height of the apex of the cone the nappe's offset lies on.
+    let tip = |nappe: f64| apex - hand * nappe * d / sin;
+    let carried = 64.0 * f64::EPSILON * (apex.abs() + (d / sin).abs());
+    // Whether no point of the element is within its tolerance of the
+    // nappe's offset, and whether none is of the cone that offset lies on.
+    let off = |nappe: f64, r: &Reach| {
+        let slack = loose.mul_add(2.0, 64.0 * f64::EPSILON * r.size) + carried;
+        let s = shift(nappe);
+        let beyond = into(nappe, r.low - slack + s).max(into(nappe, r.high + slack + s)) < 0.0;
+        let a = tip(nappe);
+        let farthest = (r.low - a).abs().max((r.high - a).abs());
+        let nearest = (r.low - a).max(a - r.high).max(0.0);
+        let (sin, cos) = (sin.abs(), cos.abs());
+        let least = r.near.mul_add(cos, -(farthest * sin));
+        let most = r.far.mul_add(cos, -(nearest * sin));
+        let off_cone = least > slack || most < -slack;
+        (beyond || off_cone, off_cone)
+    };
+    let placed_on = |nappe: f64, each: &[Reach]| {
+        each.iter().any(|r| off(-nappe, r).0) && !each.iter().any(|r| off(nappe, r).1)
+    };
+    let mut placed = None;
+    for each in &reaches {
+        let nappe = match (placed_on(1.0, each), placed_on(-1.0, each)) {
+            (true, false) => 1.0,
+            (false, true) => -1.0,
+            _ => return Ok(None),
+        };
+        if placed.is_some_and(|p| p != nappe) {
+            return Ok(None);
+        }
+        placed = Some(nappe);
+    }
+    let Some(nappe) = placed else {
+        return Ok(None);
+    };
+    let (low, high) = reaches
+        .iter()
+        .flatten()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
+            (lo.min(r.low), hi.max(r.high))
+        });
+    let s = shift(nappe);
+    let onto = |v: f64| if into(nappe, v) < 0.0 { apex } else { v };
+    // The spelling reads only the nappe off the extent, and heights all
+    // short of the nappe land on the apex, which names neither: the
+    // height one unit of radius into the nappe names it.
+    let inside = apex + nappe / tan;
+    let (a, b) = (onto(low + s), onto(high + s));
+    offset.analytic_over((a.min(inside), b.max(inside)), tol)
+}
+
+/// What an element of a face's boundary, an edge or a vertex, reaches in a
+/// frame: the least and greatest of its heights along `z` and of its
+/// distances from the `z` axis, the largest tolerance it and its vertices
+/// carry, and the largest magnitude it reaches there, which the rounding of
+/// carrying it into the frame scales with.
+#[derive(Clone, Copy)]
+struct Reach {
+    low: f64,
+    high: f64,
+    near: f64,
+    far: f64,
+    loose: f64,
+    size: f64,
+}
+
+impl Reach {
+    /// Nothing reached yet, rounded to the frame's own placement.
+    fn of_frame(frame: &Frame) -> Self {
+        Self {
+            low: f64::INFINITY,
+            high: f64::NEG_INFINITY,
+            near: f64::INFINITY,
+            far: f64::NEG_INFINITY,
+            loose: 0.0,
+            size: frame.origin().to_vector().magnitude(),
+        }
+    }
+
+    /// Also reaching the point `at` of the frame.
+    fn take(&mut self, at: Point) {
+        let rho = at.x.hypot(at.y);
+        self.low = self.low.min(at.z);
+        self.high = self.high.max(at.z);
+        self.near = self.near.min(rho);
+        self.far = self.far.max(rho);
+        self.size = self.size.max(at.to_vector().magnitude());
+    }
+}
+
+/// The distances from the `z` axis a curve given in that axis's frame
+/// reaches over `range`, where they are read closer than its box: a
+/// segment's exactly, from its ends and its point nearest the axis, and a
+/// circle's from its radius `R`, its normal's part `n_z` along the axis
+/// and its centre's distance `c` from it. The circle's points stand off its
+/// centre by vectors of length `R` whose part across the axis is at least
+/// `R |n_z|` long, so they lie between `R |n_z| - c` and `R + c` from the
+/// axis. A trim is read through its basis. `None` for any other curve.
+fn axis_distances(
+    curve: &Curve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, f64)>> {
+    Ok(match curve {
+        Curve::Line(_) => {
+            let (p, q) = (curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?);
+            let (px, py, ax, ay) = (p.x, p.y, q.x - p.x, q.y - p.y);
+            let length = ax.mul_add(ax, ay * ay);
+            let t = if length > 0.0 {
+                (-(px.mul_add(ax, py * ay)) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let near = ax.mul_add(t, px).hypot(ay.mul_add(t, py));
+            Some((near, px.hypot(py).max(q.x.hypot(q.y))))
+        }
+        Curve::Circle(c) => {
+            let circle = c.circle();
+            let centre = circle.centre();
+            let off = centre.x.hypot(centre.y);
+            let tilt = circle.frame().z().vector().z.abs().min(1.0);
+            let radius = circle.radius();
+            Some((radius.mul_add(tilt, -off).max(0.0), radius + off))
+        }
+        Curve::Trimmed(t) => {
+            let (a, b) = t.domain();
+            let range = if t.is_reversed() {
+                (a + b - range.1, a + b - range.0)
+            } else {
+                range
+            };
+            axis_distances(t.basis(), range, tol)?
+        }
+        _ => None,
+    })
+}
+
+/// What an edge or a vertex reaches in `frame` ([`Reach`]). Each edge's
+/// curve is carried into `frame` before it is bounded, a world box turned
+/// into a tilted frame reaching past it, with its range carried with it
+/// where the occurrence's scaling rescales its parameter: a segment by its
+/// ends, rounding being monotone in the parameter, a trim through its
+/// basis, any other curve by its whole guaranteed bound; its distances
+/// from the axis are read as [`axis_distances`] reads them, and else off
+/// that bound. Its vertices are reached too. A tolerance is stretched by
+/// the occurrence's scale where that is above one. `None` where the shape
+/// is neither, or an edge of length has no curve in space.
+fn bound_reach(
+    model: &Model,
+    bound: &Shape,
+    frame: &Frame,
+    tol: Tolerances,
+) -> OgeomResult<Option<Reach>> {
+    fn reach(curve: &Curve, range: (f64, f64), tol: Tolerances) -> OgeomResult<Aabb> {
+        Ok(match curve {
+            Curve::Line(_) => {
+                Aabb::of_corners(curve.point_at(range.0, tol)?, curve.point_at(range.1, tol)?)
+            }
+            Curve::Trimmed(t) => {
+                let (a, b) = t.domain();
+                let range = if t.is_reversed() {
+                    (a + b - range.1, a + b - range.0)
+                } else {
+                    range
+                };
+                reach(t.basis(), range, tol)?
+            }
+            _ => curve_bounds(curve, tol)?,
+        })
+    }
+    // A tolerance is a length in the shape's own space, which a scaled
+    // occurrence stretches.
+    let stretched =
+        |t: f64, placement: &ogeom_math::Transform| t * placement.scale_factor().abs().max(1.0);
+    let mut out = Reach::of_frame(frame);
+    let take_vertex = |out: &mut Reach, vertex: &Shape| -> OgeomResult<bool> {
+        let Some(v) = model.node(vertex).and_then(|n| n.data().as_vertex()) else {
+            return Ok(false);
+        };
+        let placement = vertex.transform(model.datums())?;
+        out.take(frame.to_local(placement.apply(v.point)));
+        out.loose = out.loose.max(stretched(v.tolerance.get(), &placement));
+        Ok(true)
+    };
+    if model
+        .node(bound)
+        .is_some_and(|n| n.data().as_vertex().is_some())
+    {
+        return Ok(take_vertex(&mut out, bound)?.then_some(out));
+    }
+    let Some(data) = model.node(bound).and_then(|n| n.data().as_edge()) else {
+        return Ok(None);
+    };
+    let into = ogeom_math::Transform::to_frame(frame);
+    let placement = bound.transform(model.datums())?;
+    out.loose = stretched(data.tolerance.get(), &placement);
+    let mut drawn = false;
+    for repr in &data.representations {
+        if let EdgeRepr::Curve3d {
+            curve,
+            range,
+            location,
+        } = repr
+            && let Some(geometry) = model.geometry().curve(*curve)
+        {
+            let at = into * placement * location.composed(model.datums())?;
+            let carried = ogeom_geom::Transformable::transformed(geometry, &at, tol)?;
+            // A scaling rescales a curve's parameter where it is a length.
+            let (from, to) = (geometry.domain(), carried.domain());
+            let range = (
+                ogeom_geom::carried(range.0, from, to),
+                ogeom_geom::carried(range.1, from, to),
+            );
+            let held = reach(&carried, range, tol)?;
+            let (Some(lo), Some(hi)) = (held.low(), held.high()) else {
+                return Ok(None);
+            };
+            let (near, far) = match axis_distances(&carried, range, tol)? {
+                Some(distances) => distances,
+                None => {
+                    let across = |lo: f64, hi: f64| {
+                        if lo > 0.0 {
+                            lo
+                        } else if hi < 0.0 {
+                            -hi
+                        } else {
+                            0.0
+                        }
+                    };
+                    (
+                        across(lo.x, hi.x).hypot(across(lo.y, hi.y)),
+                        lo.x.abs().max(hi.x.abs()).hypot(lo.y.abs().max(hi.y.abs())),
+                    )
+                }
+            };
+            out.low = out.low.min(lo.z);
+            out.high = out.high.max(hi.z);
+            out.near = out.near.min(near);
+            out.far = out.far.max(far);
+            out.size = out
+                .size
+                .max(lo.to_vector().magnitude())
+                .max(hi.to_vector().magnitude());
+            drawn = true;
+        }
+    }
+    if !drawn && !data.degenerate {
+        return Ok(None);
+    }
+    for vertex in model.children_of(bound)? {
+        if !take_vertex(&mut out, &vertex)? {
+            return Ok(None);
+        }
+    }
+    Ok((out.low.is_finite() && out.high.is_finite()).then_some(out))
+}
+
+/// The least and greatest heights along `frame`'s `z` that `edges` and
+/// their vertices reach, and the slack about them: twice the largest of
+/// `loose` and their tolerances, and the rounding of carrying them into
+/// `frame`. Each edge's curve is carried into `frame` before it is
+/// bounded: a segment by its ends, a trim through its basis, any other
+/// curve by its whole guaranteed bound. `None` where there is no edge, or
+/// an edge of length has no curve in space.
+///
+/// # Errors
+///
+/// As the bounds.
+pub fn axial_heights(
+    model: &Model,
+    edges: &[Shape],
+    frame: &Frame,
+    loose: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<(f64, f64, f64)>> {
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let mut all = Reach::of_frame(frame);
+    all.loose = loose;
+    for edge in edges {
+        if model.node(edge).and_then(|n| n.data().as_edge()).is_none() {
+            return Ok(None);
+        }
+        let Some(r) = bound_reach(model, edge, frame, tol)? else {
+            return Ok(None);
+        };
+        all.low = all.low.min(r.low);
+        all.high = all.high.max(r.high);
+        all.loose = all.loose.max(r.loose);
+        all.size = all.size.max(r.size);
+    }
+    if !(all.low.is_finite() && all.high.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some((
+        all.low,
+        all.high,
+        all.loose.mul_add(2.0, 64.0 * f64::EPSILON * all.size),
+    )))
 }
 
 /// How the wires of a face bound it across the direction they wind round,
@@ -2238,6 +2737,73 @@ fn planar_bounds(
                 )
             }),
         },
+    })
+}
+
+/// A bound, as [`chart_reach`]'s, of a chart curve over `range` that cuts
+/// a spline to the piece the range covers: the piece's control hull,
+/// widened by what the cut and the evaluation round, as a space curve's
+/// ([`spline_reach`]) in the plane the chart lies in. A trim reads its
+/// basis over the range carried through it, and an offset its basis's
+/// bound grown by the distance and the rounding of the move, as
+/// [`chart_parts`] reads them. `None` for a curve holding no spline, which
+/// [`chart_reach`] bounds as closely.
+///
+/// # Errors
+///
+/// As [`chart_parts`].
+fn chart_parts_over(
+    curve: &PlanarCurve,
+    range: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Option<(Point2, Point2)>> {
+    use ogeom_geom::Curve2d as _;
+    let (lo, hi) = ordered(range.0, range.1);
+    if !lo.is_finite() || !hi.is_finite() {
+        ogeom_bail!(Domain, "chart curve range [{lo}, {hi}] is not finite");
+    }
+    let (a, b) = curve.domain();
+    let (lo, hi) = if curve.is_periodic() {
+        (lo, hi)
+    } else {
+        (lo.clamp(a, b), hi.clamp(a, b))
+    };
+    Ok(match curve {
+        PlanarCurve::BSpline(s) => {
+            let lifted = s
+                .control_points()
+                .iter()
+                .map(|w| ogeom_math::Weighted {
+                    scaled: Point::new(w.scaled.x, w.scaled.y, 0.0),
+                    weight: w.weight,
+                })
+                .collect();
+            let lifted = ogeom_geom::BSplineCurve::rational(s.knots().clone(), lifted)?;
+            let held = spline_reach(&lifted, (lo, hi), tol);
+            held.low()
+                .zip(held.high())
+                .map(|(l, h)| (Point2::new(l.x, l.y), Point2::new(h.x, h.y)))
+        }
+        PlanarCurve::Trimmed(t) => {
+            let on_basis = if t.is_reversed() {
+                (a + b - hi, a + b - lo)
+            } else {
+                (lo, hi)
+            };
+            chart_parts_over(t.basis(), on_basis, tol)?
+        }
+        PlanarCurve::Offset(o) => chart_parts_over(o.basis(), (lo, hi), tol)?.map(|(l, h)| {
+            let d = o.distance().abs();
+            let reach = [l.x, l.y, h.x, h.y]
+                .iter()
+                .fold(0.0_f64, |m, x| m.max(x.abs()));
+            let grow = ROUNDING.mul_add(d + reach, d);
+            (
+                Point2::new(l.x - grow, l.y - grow),
+                Point2::new(h.x + grow, h.y + grow),
+            )
+        }),
+        _ => None,
     })
 }
 

@@ -359,6 +359,13 @@ fn intersect_with<'c>(
     if !options.gap.is_finite() || options.gap <= 0.0 {
         ogeom_bail!(Construction, "a gap of {} is not a distance", options.gap);
     }
+    // A line meets an offset of an analytic surface where it meets that
+    // surface, at the same parameters.
+    if let (Curve::Line(_), SurfaceGeometry::Offset(_)) = (curve, surface)
+        && let std::borrow::Cow::Owned(analytic) = crate::surface::spelled(surface, tol)
+    {
+        return intersect_with(curve, &analytic, options, tol, cells);
+    }
 
     match (curve, surface) {
         (Curve::Line(line), SurfaceGeometry::Plane(p)) => {

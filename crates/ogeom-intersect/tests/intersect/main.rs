@@ -10,6 +10,7 @@ mod bspline_boundary_pcurve;
 mod cone_apex;
 mod hard;
 mod instruments;
+mod offset_surfaces;
 mod plane_cone;
 mod ssi_corpus;
 mod stress;
