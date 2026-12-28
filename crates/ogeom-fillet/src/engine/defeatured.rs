@@ -9,10 +9,12 @@
 //! a curved solid, a strip along one closed edge, one along a cone.
 
 use ogeom_algo::{Built, History};
-use ogeom_core::{FastMap, OgeomError, OgeomResult, Tolerances};
+use ogeom_core::{FastMap, FastSet, OgeomError, OgeomResult, Tolerances};
 use ogeom_geom::Curve3d as _;
 use ogeom_math::Point;
-use ogeom_topo::{Filter, Model, Shape, ShapeType, ancestors_of, explore, explore_unique};
+use ogeom_topo::{Filter, Model, SameKey, Shape, ShapeType, ancestors_of, explore, explore_unique};
+
+use super::chained::Chained;
 
 use super::fallback::{Sense, Tool};
 use super::{Id, id};
@@ -370,7 +372,10 @@ pub(crate) struct Aside {
     pub(crate) model: Model,
     /// The solid baked where it is placed.
     pub(crate) whole: Shape,
-    /// The copy, with the history from the solid as given.
+    /// The copy, with the history from the solid as given: the records
+    /// of the solid's own shapes, and none of the shapes of the copies
+    /// made on the way, the last copy's among them ([`set_aside`] says
+    /// what a build on the copy loses by that).
     pub(crate) copy: Built,
     /// Each face of the solid the copy no longer has, with its face in
     /// `whole`.
@@ -493,12 +498,47 @@ pub(crate) fn shared_set_aside(
     Ok(aside)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The removals [`set_aside`] made on this thread, for the tests.
+    static REMOVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The work of the last [`set_aside`]'s history chain ([`Chained::work`]).
+    static CHAIN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `solid` baked where it is placed, and a copy of it with every feature
 /// none of `edges` stands on taken off (a hole through a face, a boss on
 /// one: the faces on curved surfaces, with those joined to them along
 /// their outer rings), one feature at a time. `None` where the solid is
 /// not one solid of one shell, no feature comes off or one will not, or a
 /// shape of the request has no one image on the copy.
+///
+/// Each removal records every shape of the copy it works on, so the
+/// history from the solid is not folded removal by removal
+/// ([`History::then`] reworks every shape of every copy made before), but
+/// followed for the solid's own shapes ([`Chained`]), each removal
+/// reworking the records it reaches. For each of those shapes that gives
+/// the record the fold gives it, since a step's record of a shape reads
+/// nothing but the earlier record of that shape and the step. The
+/// baking's records are of those shapes too: it keys each by the solid or
+/// a shape reached from it through [`Model::children_of`], whose
+/// placements compose as [`explore`]'s do. What a face of the solid
+/// became through the removals is what its image in the baked solid
+/// became, a trace through a chain being the trace through each step in
+/// turn.
+///
+/// The copies' own shapes lose their records, the baked solid's among
+/// them where the solid is placed. Every shape read through the history
+/// here is one of the solid's, and so is every one [`features_aside_on`]
+/// reads but one kind: following the history on through the blends reads
+/// it at the last copy's own shapes. A face of the last copy that a
+/// removal made and the later removals kept as it stood loses what those
+/// recorded of it: that it came through each as its own exact copy, and
+/// the shells of the copies made after it, which neither the result nor
+/// the solid holds. The removals record nothing else of a shape the copy
+/// keeps. Its `modified` and `copy_of` read the same through the build:
+/// the features put back are booleans, which record a face they keep as
+/// it stands as its own exact copy.
 ///
 /// # Errors
 ///
@@ -542,65 +582,81 @@ pub(crate) fn set_aside(
     };
     let whole = baked.shape.clone();
     // One feature at a time, each the faces joined to a curved face along
-    // their outer rings, on the copy so far.
-    let mut copy = baked.clone();
-    let mut removed = History::new();
+    // their outer rings, on the copy so far. The history from the solid is
+    // followed for the solid's own shapes only ([`Chained`]): every face,
+    // edge and vertex read below is one of them.
+    let mut subjects = vec![solid.clone()];
+    for kind in [
+        ShapeType::Shell,
+        ShapeType::Face,
+        ShapeType::Wire,
+        ShapeType::Edge,
+        ShapeType::Vertex,
+    ] {
+        subjects.extend(explore_unique(model, solid, kind)?);
+    }
+    let mut chain = Chained::new(&baked.history, subjects);
+    let trace = |chain: &Chained, s: &Shape| -> Vec<Shape> {
+        chain.trace(s).map(<[Shape]>::to_vec).unwrap_or_default()
+    };
+    let mut shape = baked.shape;
     let mut pending = far;
     while let Some(first) = pending.first().cloned() {
-        let [here] = copy.history.trace(&first) else {
+        let [here] = &trace(&chain, &first)[..] else {
             return Ok(None);
         };
         let mut near_now: Vec<Shape> = Vec::with_capacity(near.len());
         for n in &near {
-            let [only] = copy.history.trace(n) else {
+            let [only] = &trace(&chain, n)[..] else {
                 return Ok(None);
             };
             near_now.push(only.clone());
         }
-        let Some(taken) = feature(
-            &scratch,
-            &copy.shape,
-            std::slice::from_ref(here),
-            &near_now,
-            tol,
-        )?
+        let Some(taken) = feature(&scratch, &shape, std::slice::from_ref(here), &near_now, tol)?
         else {
             return Ok(None);
         };
-        let Some(off) = done(ogeom_bool::remove_faces(
-            &mut scratch,
-            &copy.shape,
-            &taken,
-            tol,
-        ))?
-        else {
+        let Some(off) = done(ogeom_bool::remove_faces(&mut scratch, &shape, &taken, tol))? else {
             return Ok(None);
         };
-        copy = Built::new(off.shape, copy.history.then(&off.history));
-        removed = removed.then(&off.history);
-        let now = explore_unique(&scratch, &copy.shape, ShapeType::Face)?;
+        #[cfg(test)]
+        REMOVALS.with(|r| r.set(r.get() + 1));
+        chain.then(&off.history);
+        shape = off.shape;
+        let now: FastSet<SameKey> = explore_unique(&scratch, &shape, ShapeType::Face)?
+            .into_iter()
+            .map(SameKey)
+            .collect();
         pending.retain(|f| {
-            copy.history
+            chain
                 .trace(f)
+                .unwrap_or_default()
                 .iter()
-                .any(|t| now.iter().any(|x| x.is_same(t)))
+                .any(|t| now.contains(&SameKey(t.clone())))
         });
         if pending.first().is_some_and(|f| f.is_same(&first)) {
             return Ok(None);
         }
     }
-    let copy_faces = explore_unique(&scratch, &copy.shape, ShapeType::Face)?;
+    #[cfg(test)]
+    CHAIN_WORK.with(|w| w.set(chain.work()));
+    let copy = Built::new(shape, chain.history());
+    let copy_faces: FastSet<SameKey> = explore_unique(&scratch, &copy.shape, ShapeType::Face)?
+        .into_iter()
+        .map(SameKey)
+        .collect();
     // The faces of the solid the copy no longer has: the features', each
-    // read in the baked solid, where the result stands.
+    // read in the baked solid, where the result stands. Each traces on
+    // through the removals from its one image in the baked solid, so what
+    // it became is what that image became.
     let mut gone: Vec<(Shape, Shape)> = Vec::new();
     for face in &faces {
         let [in_whole] = baked.history.trace(face) else {
             return Ok(None);
         };
-        let kept = removed
-            .trace(in_whole)
+        let kept = trace(&chain, face)
             .iter()
-            .any(|t| copy_faces.iter().any(|c| c.is_same(t)));
+            .any(|t| copy_faces.contains(&SameKey(t.clone())));
         if !kept {
             gone.push((face.clone(), in_whole.clone()));
         }
@@ -1176,5 +1232,479 @@ fn plane_of(model: &Model, face: &Shape) -> Option<ogeom_math::Plane> {
     match model.geometry().surface(data.surface) {
         Some(ogeom_geom::SurfaceGeometry::Plane(plane)) => Some(plane.plane()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+mod tests {
+    use super::*;
+    use ogeom_math::{Direction, Frame};
+
+    const T: Tolerances = Tolerances::millimetres();
+
+    /// The inputs [`History::then`] reworks composing `earlier` with
+    /// `later`: every input either speaks of.
+    fn reworked(earlier: &History, later: &History) -> usize {
+        if later.is_empty() {
+            return 0;
+        }
+        let mut inputs: Vec<SameKey> = earlier.inputs().into_iter().map(SameKey).collect();
+        inputs.extend(later.inputs().into_iter().map(SameKey));
+        inputs.into_iter().collect::<FastSet<SameKey>>().len()
+    }
+
+    /// [`set_aside`] as it composed the removals' histories before
+    /// [`Chained`]: the copy's history and the removals' each folded with
+    /// [`History::then`] after every removal, counting into `work` the
+    /// inputs each fold reworks.
+    fn folded(
+        work: &mut usize,
+        model: &Model,
+        solid: &Shape,
+        edges: &[Shape],
+        tol: Tolerances,
+    ) -> OgeomResult<Option<Aside>> {
+        if edges.is_empty()
+            || model.kind_of(solid)? != ShapeType::Solid
+            || model.children_of(solid)?.len() != 1
+        {
+            return Ok(None);
+        }
+        // The faces the blends stand on stay; every other face on a curved
+        // surface is a feature's (a planar face it opens through or stands on
+        // keeps its plane, the feature's rings closed over on the copy).
+        let mut near: Vec<Shape> = Vec::new();
+        for edge in edges {
+            for f in ancestors_of(model, solid, edge, ShapeType::Face)? {
+                if !near.iter().any(|n| n.is_same(&f)) {
+                    near.push(f);
+                }
+            }
+        }
+        let faces = explore_unique(model, solid, ShapeType::Face)?;
+        let far: Vec<Shape> = faces
+            .iter()
+            .filter(|f| plane_of(model, f).is_none() && !near.iter().any(|n| n.is_same(f)))
+            .cloned()
+            .collect();
+        if far.is_empty() {
+            return Ok(None);
+        }
+        let mut scratch = model.clone();
+        let Some(baked) = done(ogeom_algo::baked_where_placed(&mut scratch, solid, tol))? else {
+            return Ok(None);
+        };
+        let whole = baked.shape.clone();
+        // One feature at a time, each the faces joined to a curved face along
+        // their outer rings, on the copy so far.
+        let mut copy = baked.clone();
+        let mut removed = History::new();
+        let mut pending = far;
+        while let Some(first) = pending.first().cloned() {
+            let [here] = copy.history.trace(&first) else {
+                return Ok(None);
+            };
+            let mut near_now: Vec<Shape> = Vec::with_capacity(near.len());
+            for n in &near {
+                let [only] = copy.history.trace(n) else {
+                    return Ok(None);
+                };
+                near_now.push(only.clone());
+            }
+            let Some(taken) = feature(
+                &scratch,
+                &copy.shape,
+                std::slice::from_ref(here),
+                &near_now,
+                tol,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(off) = done(ogeom_bool::remove_faces(
+                &mut scratch,
+                &copy.shape,
+                &taken,
+                tol,
+            ))?
+            else {
+                return Ok(None);
+            };
+            *work += reworked(&copy.history, &off.history) + reworked(&removed, &off.history);
+            copy = Built::new(off.shape, copy.history.then(&off.history));
+            removed = removed.then(&off.history);
+            let now = explore_unique(&scratch, &copy.shape, ShapeType::Face)?;
+            pending.retain(|f| {
+                copy.history
+                    .trace(f)
+                    .iter()
+                    .any(|t| now.iter().any(|x| x.is_same(t)))
+            });
+            if pending.first().is_some_and(|f| f.is_same(&first)) {
+                return Ok(None);
+            }
+        }
+        let copy_faces = explore_unique(&scratch, &copy.shape, ShapeType::Face)?;
+        // The faces of the solid the copy no longer has: the features', each
+        // read in the baked solid, where the result stands.
+        let mut gone: Vec<(Shape, Shape)> = Vec::new();
+        for face in &faces {
+            let [in_whole] = baked.history.trace(face) else {
+                return Ok(None);
+            };
+            let kept = removed
+                .trace(in_whole)
+                .iter()
+                .any(|t| copy_faces.iter().any(|c| c.is_same(t)));
+            if !kept {
+                gone.push((face.clone(), in_whole.clone()));
+            }
+        }
+        let Some(images) = images_on(&scratch, solid, &copy, edges, &near, tol)? else {
+            return Ok(None);
+        };
+        Ok(Some(Aside {
+            model: scratch,
+            whole,
+            copy,
+            gone,
+            images,
+        }))
+    }
+
+    fn frame(origin: Point) -> Frame {
+        Frame::new(origin, Direction::Z, Direction::X, T).unwrap()
+    }
+
+    fn drum(m: &mut Model, at: Point, r: f64, h: f64) -> Shape {
+        ogeom_algo::make_cylinder(m, frame(at), r, h, T)
+            .unwrap()
+            .shape
+    }
+
+    /// A plate `10 nx` by `10 ny`, 5 thick, `holes` of radius 1.5 through
+    /// it on a 10 grid (the first `holes` cells, row by row).
+    fn plate(m: &mut Model, nx: usize, ny: usize, holes: usize) -> Shape {
+        #[allow(clippy::cast_precision_loss, reason = "small counts")]
+        let (w, d) = (10.0 * nx as f64, 10.0 * ny as f64);
+        let mut p = ogeom_algo::make_box(m, frame(Point::ORIGIN), (w, d, 5.0), T)
+            .unwrap()
+            .shape;
+        for k in 0..holes {
+            #[allow(clippy::cast_precision_loss, reason = "small counts")]
+            let at = Point::new(
+                5.0 + 10.0 * (k % nx) as f64,
+                5.0 + 10.0 * (k / nx) as f64,
+                -1.0,
+            );
+            let c = drum(m, at, 1.5, 7.0);
+            p = ogeom_bool::cut(m, &p, &c, T).unwrap().shape;
+        }
+        p
+    }
+
+    /// The edge of `s` whose middle is nearest `q`.
+    fn edge_near(m: &Model, s: &Shape, q: Point) -> Shape {
+        let d = |e: &Shape| {
+            let (c, (a, b)) = ogeom_algo::placed_edge_curve(m, e, T).unwrap().unwrap();
+            c.point_at(f64::midpoint(a, b), T).unwrap().distance(q)
+        };
+        explore_unique(m, s, ShapeType::Edge)
+            .unwrap()
+            .into_iter()
+            .min_by(|a, b| d(a).total_cmp(&d(b)))
+            .unwrap()
+    }
+
+    /// Every shape of `solid`, itself among them.
+    fn shapes_of(m: &Model, solid: &Shape) -> Vec<Shape> {
+        let mut all = vec![solid.clone()];
+        for kind in [
+            ShapeType::Shell,
+            ShapeType::Face,
+            ShapeType::Wire,
+            ShapeType::Edge,
+            ShapeType::Vertex,
+        ] {
+            all.extend(explore_unique(m, solid, kind).unwrap());
+        }
+        all
+    }
+
+    fn same_list(x: &[Shape], y: &[Shape]) -> bool {
+        x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.is_same(q))
+    }
+
+    /// Whether `a` and `b` answer alike for `s` but for what it
+    /// generated: every other query a caller reads a record by.
+    fn same_but_generated(a: &History, b: &History, s: &Shape) -> bool {
+        a.is_deleted(s) == b.is_deleted(s)
+            && same_list(a.modified(s), b.modified(s))
+            && same_list(a.trace(s), b.trace(s))
+            && match (a.copy_of(s), b.copy_of(s)) {
+                (None, None) => true,
+                (Some(x), Some(y)) => x.is_same(y),
+                _ => false,
+            }
+    }
+
+    /// Whether `a` and `b` answer alike for `s`: every query a caller
+    /// reads a record by.
+    fn same_record(a: &History, b: &History, s: &Shape) -> bool {
+        same_but_generated(a, b, s) && same_list(a.generated(s), b.generated(s))
+    }
+
+    /// [`set_aside`] and the fold it replaces on `edges` of `solid`: both
+    /// refuse, or both give the same copy, the same faces gone and the
+    /// same images, and histories answering alike for every shape of
+    /// `solid`, the new one speaking of no other. Where `round` is given,
+    /// the edges rounded at it on both copies ([`features_aside_on`]) give
+    /// the same solid, and histories answering alike for every shape of
+    /// `solid`. For every shape of the result they answer alike but for
+    /// what it generated, where the new one may lack shells, none held by
+    /// the result or the solid: those of the copies made after a face of
+    /// the last copy. Whether the copy was made, the fold's work, and the
+    /// shapes of the result lacking any.
+    fn agrees(
+        m: &Model,
+        solid: &Shape,
+        edges: &[Shape],
+        round: Option<f64>,
+    ) -> (bool, usize, usize) {
+        let mut work = 0;
+        let old = folded(&mut work, m, solid, edges, T).unwrap();
+        let new = set_aside(m, solid, edges, T).unwrap();
+        let (old, new) = match (old, new) {
+            (None, None) => return (false, work, 0),
+            (Some(old), Some(new)) => (old, new),
+            (old, new) => panic!("made: before {}, now {}", old.is_some(), new.is_some()),
+        };
+        let pairs = |x: &[(Shape, Shape)], y: &[(Shape, Shape)]| {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((a, b), (c, d))| a.is_same(c) && b.is_same(d))
+        };
+        assert!(old.whole.is_same(&new.whole));
+        assert!(old.copy.shape.is_same(&new.copy.shape));
+        assert!(pairs(&old.gone, &new.gone));
+        assert!(pairs(&old.images.0, &new.images.0));
+        let shapes = shapes_of(m, solid);
+        for s in &shapes {
+            assert!(same_record(&old.copy.history, &new.copy.history, s));
+        }
+        for s in new.copy.history.inputs() {
+            assert!(
+                shapes.iter().any(|x| x.is_same(&s)),
+                "a record of a shape made on the way"
+            );
+        }
+        let mut lacking = 0;
+        if let Some(radius) = round {
+            let mut on_copy = |model: &mut Model, copy: &Shape, images: &Images| {
+                let images: Vec<Shape> = edges.iter().filter_map(|e| images.of(e)).collect();
+                match crate::BlendRequest::new()
+                    .round(images, radius)
+                    .build(model, copy, T)
+                {
+                    Ok(built) => Ok(Some(built)),
+                    Err(OgeomError::Construction(_) | OgeomError::NotDone(_)) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            };
+            let before = features_aside_on(old, edges, &mut on_copy, T).unwrap();
+            let after = features_aside_on(new, edges, &mut on_copy, T).unwrap();
+            let ((built, before), (_, after)) = (before.unwrap(), after.unwrap());
+            assert!(before.shape.is_same(&after.shape));
+            for s in &shapes {
+                assert!(same_record(&before.history, &after.history, s));
+            }
+            let result = shapes_of(&built, &after.shape);
+            for s in &result {
+                assert!(same_but_generated(&before.history, &after.history, s));
+                let (was, now) = (before.history.generated(s), after.history.generated(s));
+                if same_list(was, now) {
+                    continue;
+                }
+                // What the new one generated, in the fold's order; the rest
+                // shells neither holds.
+                let mut left = was.iter();
+                for g in now {
+                    assert!(
+                        left.any(|w| w.is_same(g)),
+                        "a shape the fold did not generate"
+                    );
+                }
+                for w in was.iter().filter(|w| !now.iter().any(|g| g.is_same(w))) {
+                    assert_eq!(built.kind_of(w).unwrap(), ShapeType::Shell);
+                    assert!(!result.iter().chain(&shapes).any(|x| x.is_same(w)));
+                }
+                lacking += 1;
+            }
+        }
+        (true, work, lacking)
+    }
+
+    fn removals() -> usize {
+        REMOVALS.with(std::cell::Cell::get)
+    }
+
+    /// Holes through a plate beside its front top edge, set aside and the
+    /// edge rounded on the copy, the round small enough to build and the
+    /// one the plate cannot hold.
+    #[test]
+    fn holes_through_a_plate_set_aside_as_the_fold_reads_them() {
+        let mut m = Model::new();
+        let p = plate(&mut m, 3, 2, 6);
+        let e = edge_near(&m, &p, Point::new(15.0, 0.0, 5.0));
+        let before = removals();
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), Some(1.0)).0);
+        // Six removals each, before and now.
+        assert_eq!(removals() - before, 6);
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), None).0);
+    }
+
+    /// Bosses on a plate, blind pockets in it, two holes cut into one
+    /// another and two bosses fused into one: each set aside as the fold
+    /// reads them.
+    #[test]
+    fn bosses_pockets_and_joined_features_set_aside_as_the_fold_reads_them() {
+        let mut m = Model::new();
+        let base = ogeom_algo::make_box(&mut m, frame(Point::ORIGIN), (40.0, 20.0, 5.0), T)
+            .unwrap()
+            .shape;
+        let mut p = base.clone();
+        for x in [10.0, 30.0] {
+            let boss = drum(&mut m, Point::new(x, 10.0, 5.0), 2.0, 3.0);
+            p = ogeom_bool::fuse(&mut m, &p, &boss, T).unwrap().shape;
+        }
+        let e = edge_near(&m, &p, Point::new(20.0, 0.0, 0.0));
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), Some(1.0)).0);
+
+        let mut p = base.clone();
+        for x in [10.0, 30.0] {
+            let pocket = drum(&mut m, Point::new(x, 10.0, 2.0), 2.0, 4.0);
+            p = ogeom_bool::cut(&mut m, &p, &pocket, T).unwrap().shape;
+        }
+        let e = edge_near(&m, &p, Point::new(20.0, 0.0, 0.0));
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), Some(1.0)).0);
+
+        let mut p = base.clone();
+        for x in [18.0, 21.0] {
+            let hole = drum(&mut m, Point::new(x, 10.0, -1.0), 2.0, 7.0);
+            p = ogeom_bool::cut(&mut m, &p, &hole, T).unwrap().shape;
+        }
+        let e = edge_near(&m, &p, Point::new(20.0, 0.0, 0.0));
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), None).0);
+
+        let mut p = base;
+        for x in [18.0, 21.0] {
+            let boss = drum(&mut m, Point::new(x, 10.0, 5.0), 2.0, 3.0);
+            p = ogeom_bool::fuse(&mut m, &p, &boss, T).unwrap().shape;
+        }
+        let e = edge_near(&m, &p, Point::new(20.0, 0.0, 0.0));
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), None).0);
+    }
+
+    /// A hole through the plate beside a boss, touching the boss's foot,
+    /// and the front top edge rounded to all but the plate's thickness on
+    /// the copy. Faces of the last copy the result keeps lack, through the
+    /// build, the shells of the copies made after them, and nothing else.
+    #[test]
+    fn a_face_of_the_last_copy_kept_by_the_build_lacks_only_the_copies_shells() {
+        let mut m = Model::new();
+        let mut p = ogeom_algo::make_box(&mut m, frame(Point::ORIGIN), (30.0, 20.0, 5.0), T)
+            .unwrap()
+            .shape;
+        let boss = drum(&mut m, Point::new(10.0, 10.0, 5.0), 2.0, 3.0);
+        p = ogeom_bool::fuse(&mut m, &p, &boss, T).unwrap().shape;
+        let hole = drum(&mut m, Point::new(14.0, 10.0, -1.0), 2.0, 7.0);
+        p = ogeom_bool::cut(&mut m, &p, &hole, T).unwrap().shape;
+        let e = edge_near(&m, &p, Point::new(15.0, 0.0, 5.0));
+        let (made, _, lacking) = agrees(&m, &p, std::slice::from_ref(&e), Some(4.999_999_901));
+        assert!(made);
+        assert!(lacking > 0);
+    }
+
+    /// A plate with holes placed by `t`, its front top edge rounded on the
+    /// copy: the copy stands in the baked plate, and each face is read in
+    /// both.
+    fn placed_plate_agrees(t: ogeom_math::Transform) {
+        let mut m = Model::new();
+        let p = plate(&mut m, 3, 2, 4);
+        let at = ogeom_topo::Location::of(m.add_datum(t));
+        let p = p.located(at);
+        let e = edge_near(&m, &p, t.apply(Point::new(15.0, 0.0, 5.0)));
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), Some(1.0)).0);
+    }
+
+    #[test]
+    fn a_turned_and_shifted_plate_sets_aside_as_the_fold_reads_it() {
+        use ogeom_math::{Axis, Transform, Vector};
+        placed_plate_agrees(
+            Transform::translation(Vector::new(7.0, -3.0, 2.0))
+                * Transform::rotation(Axis::new(Point::ORIGIN, Direction::Z), 0.4),
+        );
+    }
+
+    #[test]
+    fn a_mirrored_plate_sets_aside_as_the_fold_reads_it() {
+        placed_plate_agrees(ogeom_math::Transform::plane_mirror(
+            Point::new(1.0, 0.0, 0.0),
+            Direction::X,
+        ));
+    }
+
+    /// A hole through a boss and the plate under it, one feature standing
+    /// in the other's top, and a plain box, which has no feature: each
+    /// read as the fold reads it.
+    #[test]
+    fn features_in_one_another_and_none_set_aside_as_the_fold_reads_them() {
+        let mut m = Model::new();
+        let base = ogeom_algo::make_box(&mut m, frame(Point::ORIGIN), (20.0, 20.0, 5.0), T)
+            .unwrap()
+            .shape;
+        let boss = drum(&mut m, Point::new(10.0, 10.0, 5.0), 4.0, 3.0);
+        let mut p = ogeom_bool::fuse(&mut m, &base, &boss, T).unwrap().shape;
+        let hole = drum(&mut m, Point::new(10.0, 10.0, -1.0), 1.5, 10.0);
+        p = ogeom_bool::cut(&mut m, &p, &hole, T).unwrap().shape;
+        let e = edge_near(&m, &p, Point::new(10.0, 0.0, 0.0));
+        assert!(agrees(&m, &p, std::slice::from_ref(&e), None).0);
+
+        let e = edge_near(&m, &base, Point::new(10.0, 0.0, 0.0));
+        assert!(!agrees(&m, &base, std::slice::from_ref(&e), None).0);
+    }
+
+    /// One removal for each hole, and each removal reworks each shape of
+    /// the solid at most once. The fold reworked every shape of every copy
+    /// made before as well, so its work for each removal and each shape of
+    /// the solid grows with the holes.
+    #[test]
+    fn setting_holes_aside_costs_one_removal_and_one_pass_over_the_solid_each() {
+        let mut last_fold = 0.0;
+        for holes in [2, 4, 8] {
+            let mut m = Model::new();
+            let p = plate(&mut m, 4, 2, holes);
+            let e = edge_near(&m, &p, Point::new(20.0, 0.0, 5.0));
+            let before = removals();
+            let aside = set_aside(&m, &p, std::slice::from_ref(&e), T).unwrap();
+            assert!(aside.is_some());
+            assert_eq!(removals() - before, holes);
+            let work = CHAIN_WORK.with(std::cell::Cell::get);
+            let shapes = shapes_of(&m, &p).len();
+            assert!(
+                work <= holes * shapes,
+                "{work} for {holes} holes, {shapes} shapes"
+            );
+            let mut fold = 0;
+            folded(&mut fold, &m, &p, std::slice::from_ref(&e), T)
+                .unwrap()
+                .unwrap();
+            #[allow(clippy::cast_precision_loss, reason = "small counts")]
+            let fold = fold as f64 / (holes * shapes) as f64;
+            assert!(fold > last_fold, "{fold} after {last_fold}");
+            last_fold = fold;
+        }
     }
 }
