@@ -302,8 +302,8 @@ pub mod topo {
         GeometryStore, Location, MeshFinding, Model, ModelParts, NodeData, Orientation, PCurveId,
         PartnerKey, SameKey, Shape, ShapeType, SurfaceId, TShape, TShapeId, Triangulation,
         TriangulationId, Unshared, VertexData, WidenMark, ancestors_of, check_containment,
-        enforce_containment, entity, explore, explore_unique, face_content, location, model, shape,
-        tessellation,
+        curve_content, enforce_containment, entity, explore, explore_unique, face_content,
+        location, model, shape, tessellation,
     };
 }
 

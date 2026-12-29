@@ -100,8 +100,8 @@ impl FaceBoxes {
     }
 }
 
-/// How many shapes keep what was read of them: the few large solids an
-/// operation runs on in turn, the oldest forgotten first.
+/// How many shapes keep what was read of them: the few solids an operation
+/// runs on in turn, the one asked for longest ago forgotten first.
 const SHAPES: usize = 4;
 
 /// What readers keep of a shape and everything below it, forgotten when
@@ -168,19 +168,21 @@ impl KeptReads {
         edits: u64,
         same: impl Fn(&T) -> bool,
     ) -> Option<Arc<T>> {
-        let shapes = self.lock();
-        let kept = shapes
+        let mut shapes = self.lock();
+        let at = shapes
             .iter()
-            .find(|k| k.edits == edits && k.shape == *shape)?;
-        kept.reads.iter().find_map(|read| {
+            .position(|k| k.edits == edits && k.shape == *shape)?;
+        let found = shapes[at].reads.iter().find_map(|read| {
             let read = Arc::clone(read).downcast::<T>().ok()?;
             same(&read).then_some(read)
-        })
+        })?;
+        shapes[at..].rotate_left(1);
+        Some(found)
     }
 
     /// Every read of type `T` that `same` accepts, kept for any shape
-    /// against the geometry as `edits` counts it, the shape kept latest
-    /// first.
+    /// against the geometry as `edits` counts it, the shape kept or found
+    /// latest first.
     pub(crate) fn all<T: Any + Send + Sync>(
         &self,
         edits: u64,

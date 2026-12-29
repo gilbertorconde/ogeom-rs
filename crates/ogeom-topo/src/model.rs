@@ -1312,7 +1312,7 @@ impl Model {
     /// [`Model::undo_widened`], [`Model::unshare`] repointing a child),
     /// when a surface or a pcurve is rewritten in place, and when
     /// [`Model::retain_reachable`] drops the shape. A few shapes keep their
-    /// reads at once, the oldest forgotten first. Keeping walks every node
+    /// reads at once, the one asked for longest ago forgotten first. Keeping walks every node
     /// below the shape once, so it pays for a read that costs more than
     /// that walk.
     ///
@@ -1343,7 +1343,7 @@ impl Model {
     }
 
     /// Every read of type `T` kept now, for any shape, that `same`
-    /// accepts, the shape kept latest first: what [`Model::kept_read`]
+    /// accepts, the shape kept or handed out latest first: what [`Model::kept_read`]
     /// would hand back for its shape. Each was read from its shape's nodes
     /// as they stand, so a part of one that depends only on the nodes below
     /// a face holds for that face in any shape holding it.

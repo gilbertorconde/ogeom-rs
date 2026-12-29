@@ -99,6 +99,7 @@
 mod blends;
 pub use blends::remove_blends;
 
+use crate::section_met;
 use crate::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_algo::{Built, History, make_edge_between, make_solid, make_vertex, sew};
 use ogeom_core::diag::{self, Channel};
@@ -110,7 +111,6 @@ use ogeom_geom::Transformable as _;
 use ogeom_geom::{Curve, SurfaceGeometry};
 use ogeom_intersect::{
     CurveSurfaceOptions, IntersectOptions, SurfaceIntersection, intersect_curve_surface,
-    intersect_surfaces,
 };
 use ogeom_math::Point;
 use ogeom_topo::{Filter, Model, Shape, ShapeType, TShapeId, explore};
@@ -754,7 +754,7 @@ fn wound_recovers(
         for second in &candidates[i + 1..] {
             let sb = placed_surface(model, second, tol)?;
             let Ok(SurfaceIntersection::Along(sections)) =
-                intersect_surfaces(&sa, &sb, IntersectOptions::for_tolerances(tol), tol)
+                section_met(&sa, &sb, IntersectOptions::for_tolerances(tol), tol)
             else {
                 continue;
             };
@@ -991,7 +991,7 @@ fn close_wound(
     for (_, _, sides, points) in creases {
         let sa = surface_of(model, &sides[0])?;
         let sb = surface_of(model, &sides[1])?;
-        let meeting = intersect_surfaces(&sa, &sb, IntersectOptions::for_tolerances(tol), tol)?;
+        let meeting = section_met(&sa, &sb, IntersectOptions::for_tolerances(tol), tol)?;
         let SurfaceIntersection::Along(sections) = meeting else {
             ogeom_bail!(
                 Construction,
@@ -1445,12 +1445,7 @@ fn close_by_extension(
             for earlier in &interrupted[..i] {
                 let other = placed_surface(model, earlier, tol)?;
                 let same = matches!(
-                    intersect_surfaces(
-                        &surface,
-                        &other,
-                        IntersectOptions::for_tolerances(tol),
-                        tol
-                    ),
+                    section_met(&surface, &other, IntersectOptions::for_tolerances(tol), tol),
                     Ok(SurfaceIntersection::Same)
                 );
                 if !same {
@@ -1532,7 +1527,7 @@ fn close_by_extension(
         for second in &leaders[i + 1..] {
             let sb = placed_surface(model, second, tol)?;
             let Ok(SurfaceIntersection::Along(sections)) =
-                intersect_surfaces(&sa, &sb, IntersectOptions::for_tolerances(tol), tol)
+                section_met(&sa, &sb, IntersectOptions::for_tolerances(tol), tol)
             else {
                 continue;
             };

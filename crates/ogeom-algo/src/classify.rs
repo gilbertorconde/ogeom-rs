@@ -1303,11 +1303,6 @@ impl Prepared {
     }
 }
 
-/// The fewest faces a solid has for its prepared boundary to be kept in
-/// the model: below that, preparing it again costs about what keeping it
-/// does.
-const KEPT_FACES: usize = 64;
-
 impl SolidBoundary {
     /// Prepare a solid's boundary for classification at a given ring chord.
     ///
@@ -1336,9 +1331,9 @@ impl SolidBoundary {
 
     /// [`SolidBoundary::of`], or [`SolidBoundary::of_closed`] where
     /// `closed` says the caller has found the shells closed, kept in the
-    /// model for a solid of many faces: a later boundary of the solid
-    /// unchanged, at the same chord and tolerances, shares the faces
-    /// prepared and the rings drawn of them. A solid prepared for the first
+    /// model: a later boundary of the solid unchanged, at the same chord
+    /// and tolerances, shares the faces prepared and the rings drawn of
+    /// them. A solid prepared for the first
     /// time shares each face it holds as a solid kept so holds it (a
     /// boolean's result, the faces it passed through from its operand).
     ///
@@ -1384,8 +1379,7 @@ impl SolidBoundary {
                         );
                     }
                 }
-                let keep = boxed && prepared.faces.len() >= KEPT_FACES;
-                Ok((prepared, keep))
+                Ok((prepared, boxed))
             },
         )?;
         Ok(Self::sharing(prepared))
