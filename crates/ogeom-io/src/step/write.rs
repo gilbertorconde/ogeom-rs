@@ -5,7 +5,8 @@
 //! vocabulary: every entity this writer emits is one the reader parses, so
 //! writing what was read and reading it back is the honest round-trip test.
 //! AP214 edition 3 for the common vocabulary; AP242 edition 1 for datum
-//! systems, tolerance modifiers and linked draughting models.
+//! systems, tolerance modifiers and linked draughting models, and for a
+//! document read from an AP242 file.
 //!
 //! Geometry is written in world coordinates: every face, edge and vertex is
 //! transformed through its occurrence's own placement chain before it is
@@ -89,7 +90,12 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     };
 
     let pmi = document.pmi();
-    let ap242 = !document.views().is_empty()
+    // A document read in AP242 is written back in it, whatever it holds.
+    let ap242 = document
+        .step_schema()
+        .and_then(|schema| schema.get(..6))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AP242_"))
+        || !document.views().is_empty()
         || !pmi.callouts.is_empty()
         || pmi
             .tolerances
@@ -2139,31 +2145,9 @@ impl Writer<'_> {
             for modifier in &reference.modifiers {
                 modifiers.push(match modifier {
                     ogeom_doc::DatumModifier::Simple(word) => {
-                        if !matches!(
-                            word.to_ascii_lowercase().as_str(),
-                            "any_cross_section"
-                                | "any_longitudinal_section"
-                                | "basic"
-                                | "contacting_feature"
-                                | "degree_of_freedom_constraint_u"
-                                | "degree_of_freedom_constraint_v"
-                                | "degree_of_freedom_constraint_w"
-                                | "degree_of_freedom_constraint_x"
-                                | "degree_of_freedom_constraint_y"
-                                | "degree_of_freedom_constraint_z"
-                                | "distance_variable"
-                                | "free_state"
-                                | "least_material_requirement"
-                                | "line"
-                                | "major_diameter"
-                                | "maximum_material_requirement"
-                                | "minor_diameter"
-                                | "orientation"
-                                | "pitch_diameter"
-                                | "plane"
-                                | "point"
-                                | "translation"
-                        ) {
+                        if !SIMPLE_DATUM_REFERENCE_MODIFIERS
+                            .contains(&word.to_ascii_lowercase().as_str())
+                        {
                             ogeom_bail!(
                                 Construction,
                                 "unknown SIMPLE_DATUM_REFERENCE_MODIFIER '{word}'"
@@ -2339,6 +2323,33 @@ fn parts_under(document: &Document, product: ProductId) -> Vec<ProductId> {
     }
     out
 }
+
+/// The words of AP242's `simple_datum_reference_modifier`, lower-case:
+/// the modifiers a datum reference may state by word, read and written.
+pub(super) const SIMPLE_DATUM_REFERENCE_MODIFIERS: [&str; 22] = [
+    "any_cross_section",
+    "any_longitudinal_section",
+    "basic",
+    "contacting_feature",
+    "degree_of_freedom_constraint_u",
+    "degree_of_freedom_constraint_v",
+    "degree_of_freedom_constraint_w",
+    "degree_of_freedom_constraint_x",
+    "degree_of_freedom_constraint_y",
+    "degree_of_freedom_constraint_z",
+    "distance_variable",
+    "free_state",
+    "least_material_requirement",
+    "line",
+    "major_diameter",
+    "maximum_material_requirement",
+    "minor_diameter",
+    "orientation",
+    "pitch_diameter",
+    "plane",
+    "point",
+    "translation",
+];
 
 /// The tolerance kinds AP242 derives from
 /// `geometric_tolerance_with_datum_reference`: their simple form states the

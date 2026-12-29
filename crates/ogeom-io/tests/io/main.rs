@@ -19,6 +19,7 @@ mod step_face_ids;
 mod step_left_out;
 mod step_measures;
 mod step_operators;
+mod step_pmi_reader;
 mod step_units;
 mod step_views;
 mod threemf_document;
