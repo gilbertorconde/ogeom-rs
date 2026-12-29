@@ -1,2 +1,0 @@
-- **Fixed: baking or restating a sphere or a cone keeps its pole and apex tolerances (#1902).**
-  - The rebuilt pole vertex and degenerate edge were made at the model's floor. They now keep the bounds they were widened to, as ordinary edges do.

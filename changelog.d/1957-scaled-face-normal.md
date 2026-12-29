@@ -1,1 +1,0 @@
-- **Fixed: `face_normal` returned a vector as long as the placement's scale for a face placed with a scale, so `round_vertex` refused a cube placed at a scale of 0.01, 2 or 50.** It now returns a unit vector under any placement, and leaves the vector as it was where the placement scales by one.
