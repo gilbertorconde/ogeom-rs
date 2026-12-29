@@ -13,6 +13,8 @@ use ogeom_math::{Aabb, Axis, Frame, Point, Point2, Transform, Vector, solve};
 use ogeom_mesh::Deflection;
 use ogeom_topo::{EdgeRepr, Model, NodeData, SameKey, Shape, ShapeType, explore_unique};
 
+mod helix;
+
 const AXES: [Vector; 3] = [Vector::X, Vector::Y, Vector::Z];
 
 /// Whether a surface is swept by straight lines: a plane, a drum, a cone,
@@ -30,7 +32,18 @@ fn ruled(surface: &ogeom_geom::SurfaceGeometry) -> bool {
 /// its six sides where the shape actually reaches, on an edge, at a vertex
 /// or inside a face.
 ///
-/// Along an edge whose curve has span hulls ([`ogeom_mesh::curve_hull`]) a
+/// Along a circle edge each side is where the circle's frame names it.
+/// Along a helix edge each side is found in closed form (on a cone, by
+/// halving a turn) and moved out past every point evaluated on the edge:
+/// by twice a bound on how far rounding may carry such a point past the
+/// curve along that side, a few units in the last place of the terms the
+/// point sums there, and by how far the side's own reading may stand
+/// short through rounding and, on a cone, how far a piece of the turn left
+/// unhalved may reach past the point found in it, which is within one
+/// more such bound unless the piece is the deepest the halving goes. It
+/// stands no point of the edge short.
+///
+/// Along any other edge whose curve has span hulls ([`ogeom_mesh::curve_hull`]) a
 /// side stands no more than the confusion distance short of the edge and
 /// no farther out than the farthest point found on it, unless a piece
 /// 2^-24 of one of the edge's 64 equal parameter spans long still has its
@@ -330,6 +343,26 @@ fn edge_extremes(
         }
         return Ok(());
     }
+    // A helix leads along each side within a turn of an end of its range,
+    // at a closed-form turning point.
+    if let ogeom_geom::Curve::Helix(h) = geometry {
+        helix::extremes(h, *range, placement, tol, points)?;
+        return Ok(());
+    }
+    searched_extremes(geometry, *range, &at, placement, tol, points)
+}
+
+/// Along a curve over `range`, each coordinate's least and greatest as `at`
+/// places its points: the best of 64 equal spans' ends, searched about,
+/// then raised to the curve's by [`held_extremes`].
+fn searched_extremes(
+    geometry: &ogeom_geom::Curve,
+    range: (f64, f64),
+    at: &dyn Fn(f64) -> OgeomResult<Point>,
+    placement: Transform,
+    tol: Tolerances,
+    points: &mut Vec<Point>,
+) -> OgeomResult<()> {
     const N: usize = 64;
     #[allow(clippy::cast_precision_loss)]
     let step = (range.1 - range.0) / N as f64;
@@ -364,7 +397,7 @@ fn edge_extremes(
             }
         }
     }
-    held_extremes(geometry, &samples, placement, &at, tol, points)
+    held_extremes(geometry, &samples, placement, at, tol, points)
 }
 
 /// How many times a sample span whose hull reaches past a side is halved

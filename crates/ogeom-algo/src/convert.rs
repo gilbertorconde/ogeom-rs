@@ -1265,20 +1265,74 @@ fn fit_pcurve_at(
             }
         }
     }
-    // A closed patch is clamped, not periodic, but its geometry still closes:
-    // a trace crossing the closure jumps by the whole u span. Unwrapped, the
-    // fit sees the continuous curve the edge is; the pcurve may leave [u0,u1]
-    // by a little at the join, which evaluation tolerates.
-    let span = u1 - u0;
-    for i in 1..trace.len() {
-        let mut du = trace[i].x - trace[i - 1].x;
-        while du > span * 0.5 {
-            trace[i].x -= span;
-            du = trace[i].x - trace[i - 1].x;
+    // A closed patch is clamped, not periodic, but its geometry still closes,
+    // in `u`, in `v` or both (a torus): a trace crossing the closure jumps
+    // by the whole span that way. Unwrapped, the fit sees the continuous
+    // curve the edge is; the pcurve may leave the chart by a little at the
+    // join, which evaluation tolerates. A chart that does not close spans
+    // the whole trace, which then never jumps by half of it.
+    let spans = [u1 - u0, v1 - v0];
+    fn coordinate(p: &mut Point2, k: usize) -> &mut f64 {
+        if k == 0 { &mut p.x } else { &mut p.y }
+    }
+    for (k, &span) in spans.iter().enumerate() {
+        if !span.is_finite() || span <= 0.0 {
+            continue;
         }
-        while du < -span * 0.5 {
-            trace[i].x += span;
-            du = trace[i].x - trace[i - 1].x;
+        for i in 1..trace.len() {
+            let before = *coordinate(&mut trace[i - 1], k);
+            let x = coordinate(&mut trace[i], k);
+            *x -= span * ((*x - before) / span).round();
+        }
+    }
+    // A sample on the closure of a patch that closes without repeating
+    // projects to either chart edge, and the unwrapped trace follows the
+    // edge its first sample took, which may leave the whole trace a period
+    // outside the chart. The face's trims sit inside one period of the
+    // chart, so the trace is taken the whole periods round that leave the
+    // least of it outside the chart, and left where it is when that is
+    // none of it or when no other turn leaves less: a trace on the closure
+    // itself, or one crossing the join by rounding, stays on the side its
+    // samples took. A direction `side` pins is left alone, since there the
+    // bias, not the projection, named the side.
+    let repeats = [surface.is_periodic_u(), surface.is_periodic_v()];
+    let charts = [(u0, u1), (v0, v1)];
+    for (k, &span) in spans.iter().enumerate() {
+        let closes = if k == 0 {
+            surface.is_closed_u(tol)
+        } else {
+            surface.is_closed_v(tol)
+        };
+        let pinned = side.is_some_and(|(column, _)| column == (k == 0));
+        if pinned || repeats[k] || !closes || !span.is_finite() || span <= 0.0 {
+            continue;
+        }
+        let (lo, hi) = charts[k];
+        let (least, most) =
+            trace
+                .iter_mut()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    let x = *coordinate(p, k);
+                    (a.min(x), b.max(x))
+                });
+        if !least.is_finite() || !most.is_finite() {
+            continue;
+        }
+        let outside = |turns: f64| {
+            let shift = turns * span;
+            (lo - (least - shift)).max(0.0) + ((most - shift) - hi).max(0.0)
+        };
+        // The turns that bring its low end into the chart, and its high end.
+        let mut turns = 0.0;
+        for candidate in [((least - lo) / span).floor(), ((most - hi) / span).ceil()] {
+            if outside(candidate) < outside(turns) {
+                turns = candidate;
+            }
+        }
+        if turns != 0.0 {
+            for p in &mut trace {
+                *coordinate(p, k) -= turns * span;
+            }
         }
     }
     // Ring corners are shared property: every edge meeting a vertex uses the
@@ -1286,13 +1340,23 @@ fn fit_pcurve_at(
     // exactly instead of to each fit's own rounding. A vertex on the
     // closure has an image on either side of it, and the one projected for
     // the ring need not be the side this edge arrives at: it is taken the
-    // whole periods round that put it where the unwrapped trace stands.
+    // whole periods round, in each direction, that put it where the
+    // unwrapped trace stands.
     let beside = |corner: Point2, at: Point2| -> Point2 {
-        if !span.is_finite() || span <= 0.0 {
-            return corner;
+        let mut placed = corner;
+        for (k, &span) in spans.iter().enumerate() {
+            if !span.is_finite() || span <= 0.0 {
+                continue;
+            }
+            let (c, a) = if k == 0 {
+                (corner.x, at.x)
+            } else {
+                (corner.y, at.y)
+            };
+            let turns = ((a - c) / span).round();
+            *coordinate(&mut placed, k) = turns.mul_add(span, c);
         }
-        let turns = ((at.x - corner.x) / span).round();
-        Point2::new(turns.mul_add(span, corner.x), corner.y)
+        placed
     };
     // A corner on a pole names its row only: the column stays the one the
     // trace arrives along.
@@ -1302,7 +1366,7 @@ fn fit_pcurve_at(
         && let Some(first) = trace.first_mut()
     {
         *first = if at_pole(0) {
-            Point2::new(first.x, start.y)
+            Point2::new(first.x, beside(start, *first).y)
         } else {
             beside(start, *first)
         };
@@ -1311,7 +1375,7 @@ fn fit_pcurve_at(
         && let Some(last) = trace.last_mut()
     {
         *last = if at_pole(last_index) {
-            Point2::new(last.x, end.y)
+            Point2::new(last.x, beside(end, *last).y)
         } else {
             beside(end, *last)
         };
@@ -2309,6 +2373,77 @@ mod tests {
         Deflection {
             chord: 1e-3,
             ..Deflection::default()
+        }
+    }
+
+    /// A seam fitted as a curve along a converted patch's closure: on a
+    /// drum's and a ball's first column and a torus's first column and row,
+    /// the forward pcurve stands on the chart's far edge and the reversed one
+    /// on its near edge, each along the whole seam.
+    #[test]
+    fn a_seam_on_a_closed_patch_takes_both_chart_edges() {
+        use ogeom_geom::{Curve2d as _, Surface as _};
+        use ogeom_topo::explore_unique;
+
+        let cases = [(0, true), (1, true), (1, false), (2, true)];
+        for (build, column) in cases {
+            let mut model = Model::new();
+            let solid = match build {
+                0 => make_cylinder(&mut model, Frame::WORLD, 2.0, 4.0, T),
+                1 => crate::make_torus(&mut model, Frame::WORLD, 3.0, 1.0, T),
+                _ => crate::make_sphere(&mut model, Frame::WORLD, 2.0, T),
+            }
+            .unwrap()
+            .shape;
+            let converted = to_nurbs(&mut model, &solid, T).unwrap().shape;
+            let mut seen = 0;
+            for face in explore_unique(&model, &converted, ShapeType::Face).unwrap() {
+                let id = model.node(&face).unwrap().data().as_face().unwrap().surface;
+                let surface = model.geometry().surface(id).unwrap().clone();
+                if !matches!(surface, SurfaceGeometry::BSpline(_)) {
+                    continue;
+                }
+                let closes = if column {
+                    surface.is_closed_u(T)
+                } else {
+                    surface.is_closed_v(T)
+                };
+                if !closes {
+                    continue;
+                }
+                let ((u0, u1), (v0, v1)) = surface.domain();
+                let points: Vec<Point> = (0..=16)
+                    .map(|i| {
+                        let s = 0.3 + 0.4 * f64::from(i) / 16.0;
+                        if column {
+                            surface.point_at(u0, v0 + (v1 - v0) * s, T).unwrap()
+                        } else {
+                            surface.point_at(u0 + (u1 - u0) * s, v0, T).unwrap()
+                        }
+                    })
+                    .collect();
+                let parameters: Vec<f64> = (0..=16).map(|i| f64::from(i) / 16.0).collect();
+                let seam: Curve = ogeom_geom::fit::fit_points_at(&parameters, &points, 3, 1e-9, T)
+                    .unwrap()
+                    .curve
+                    .into();
+                let (forward, reversed) =
+                    seam_pcurves(&seam, (0.0, 1.0), &surface, 1e-7, T).unwrap();
+                let (near, far) = if column { (u0, u1) } else { (v0, v1) };
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let (f, r) = (
+                        forward.point_at(t, T).unwrap(),
+                        reversed.point_at(t, T).unwrap(),
+                    );
+                    let (f, r) = if column { (f.x, r.x) } else { (f.y, r.y) };
+                    assert!(
+                        (f - far).abs() < 1e-6 && (r - near).abs() < 1e-6,
+                        "solid {build}, column {column}, at {t}: forward {f}, reversed {r}, chart {near}..{far}"
+                    );
+                }
+                seen += 1;
+            }
+            assert!(seen > 0, "solid {build}: no closed spline patch");
         }
     }
 

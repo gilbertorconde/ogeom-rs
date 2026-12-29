@@ -63,7 +63,7 @@ fn z_axis() -> Axis {
 /// Every curved face of `solid` restated on its surface turned `turn` about
 /// world z: the same points, the chart's origin `turn` further round, and
 /// every trim on it moved along its `u` to name the points it named.
-fn rechartered(model: &mut Model, solid: &Shape, turn: f64) {
+pub(crate) fn rechartered(model: &mut Model, solid: &Shape, turn: f64) {
     let rotation = Transform::rotation(z_axis(), turn);
     for face in explore_unique(model, solid, ShapeType::Face).unwrap() {
         let old = model.node(&face).unwrap().data().as_face().unwrap().surface;
@@ -233,7 +233,7 @@ fn converts_to(model: &mut Model, shape: &Shape, volume: f64, area: f64, what: &
     converted
 }
 
-fn held_to(model: &Model, converted: &Shape, volume: f64, area: f64, what: &str) {
+pub(crate) fn held_to(model: &Model, converted: &Shape, volume: f64, area: f64, what: &str) {
     let diagnosis = check(model, converted, T).unwrap();
     assert!(diagnosis.is_valid(), "{what}: {diagnosis}");
     let outside = furthest_outside(model, converted);
