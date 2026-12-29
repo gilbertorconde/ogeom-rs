@@ -105,9 +105,24 @@ pub(crate) fn rounds(
     // meet: convex bands crossing take their cuts' union, where no two
     // bands overlap across a face they share.
     let mut cuts_meet = false;
+    // A box bounded on a mesh may fall short by the mesh's chord.
+    let slack = ogeom_mesh::Deflection::default().chord;
+    let boxes: Vec<Option<ogeom_math::Aabb>> = tools
+        .iter()
+        .map(|(_, tool)| {
+            let bound = ogeom_algo::shape_bounds(&scratch, &tool.solid, tol).ok()?;
+            Some(bound.expanded(slack))
+        })
+        .collect();
     for (i, (gi, ti)) in tools.iter().enumerate() {
-        for (gj, tj) in &tools[..i] {
+        for (j, (gj, tj)) in tools[..i].iter().enumerate() {
             if gi == gj {
+                continue;
+            }
+            // Boxes apart hold solids farther apart still.
+            if let (Some(a), Some(b)) = (&boxes[i], &boxes[j])
+                && a.distance_to_box(b) > tol.confusion()
+            {
                 continue;
             }
             let gap = ogeom_algo::distance_between_shapes(
