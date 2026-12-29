@@ -280,7 +280,10 @@ pub fn make_prism_tapered(
             taper,
             tol,
         )?;
-        return Ok(Built::new(built.shape.moved(&placement), built.history));
+        return Ok(Built::new(
+            built.shape.moved(&placement),
+            built.history.moved(&placement),
+        ));
     }
     let Some(plane) = crate::build::find_plane(model, profile, tol)? else {
         ogeom_bail!(Construction, "a tapered prism sweeps a planar face");
@@ -1838,6 +1841,14 @@ fn flat_revolution(
         let placed = stored
             .clone()
             .transformed(&occurrence.transform(model.datums())?, tol)?;
+        // The pcurve follows the placed curve's parameter, which a scale
+        // rescales: the edge's range is carried across to it, as the
+        // surface's is in `revolution_over_edge`.
+        let (from, to) = (stored.domain(), placed.domain());
+        let range = (
+            ogeom_geom::carried(range.0, from, to),
+            ogeom_geom::carried(range.1, from, to),
+        );
         let Some(pc) = ogeom_intersect::exact_pcurve_of(&placed, &plane_surface, tol) else {
             ogeom_bail!(
                 Construction,

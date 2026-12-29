@@ -11,6 +11,7 @@ mod iges_free_colours;
 mod iges_names;
 mod native_periodic;
 mod occurrence_colour;
+mod placed_solids;
 mod sheet_export;
 mod step_annotation_units;
 mod step_colour;

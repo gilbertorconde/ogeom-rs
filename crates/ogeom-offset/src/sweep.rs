@@ -612,11 +612,24 @@ fn realized_profile_wound(
     let Some(plane) = ogeom_algo::find_plane(model, profile, tol)? else {
         ogeom_bail!(Construction, "a pipe shell sweeps a planar profile");
     };
-    let moved_plane = Plane::through(
-        motion.apply(plane.origin()),
-        Direction::new(motion.apply_vector(plane.normal().vector()), tol)?,
-    );
     let mut wires = realized_rings(model, profile, motion, tol)?;
+    let mut normal = motion.apply_vector(plane.normal().vector());
+    if about.is_none() {
+        // A fitted plane's normal has no sense of its own. The face keeps
+        // its rings as walked, so the plane faces the way the outer ring,
+        // the one enclosing the most, runs counterclockwise about.
+        let mut widest = 0.0_f64;
+        for ring in &wires {
+            let turning = ring_turning(model, ring, normal, tol)?;
+            if turning.abs() > widest.abs() {
+                widest = turning;
+            }
+        }
+        if widest < 0.0 {
+            normal = -normal;
+        }
+    }
+    let moved_plane = Plane::through(motion.apply(plane.origin()), Direction::new(normal, tol)?);
     if let Some(axis) = about {
         for (k, ring) in wires.iter_mut().enumerate() {
             let turning = ring_turning(model, ring, axis, tol)?;

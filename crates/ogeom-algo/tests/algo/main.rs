@@ -13,6 +13,7 @@ mod medial_graph;
 mod multiface_sweep;
 mod nearest_local;
 mod periodic_projection;
+mod placed_profiles;
 mod placed_sewing;
 mod scaled_trims;
 mod seamless_bands;

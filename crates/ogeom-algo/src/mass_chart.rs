@@ -1979,12 +1979,19 @@ fn fit_to_edge(
     else {
         return Ok(Fit::Along);
     };
-    let Some(curve) = model.geometry().curve(*curve) else {
+    let Some(stored) = model.geometry().curve(*curve) else {
         return Ok(Fit::Off);
     };
-    let curve = curve
+    // The edge's placement may scale against the face's, which rescales a
+    // length parameter: its range is carried across with the curve.
+    let curve = stored
         .clone()
         .transformed(&split.unscaled(&edge.transform(model.datums())?)?, tol)?;
+    let (from, to) = (stored.domain(), curve.domain());
+    let range = &(
+        ogeom_geom::carried(range.0, from, to),
+        ogeom_geom::carried(range.1, from, to),
+    );
     let stated = model
         .node(edge)
         .and_then(|n| n.data().as_edge())

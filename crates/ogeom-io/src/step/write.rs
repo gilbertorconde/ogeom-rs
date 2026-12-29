@@ -57,7 +57,9 @@ fn uses_datum_system(t: &ogeom_doc::GeometricTolerance) -> bool {
 /// wireframe representation (a surface among it: a geometrically bounded
 /// surface one) related to the product's, each item named; a part holding
 /// construction geometry and no body is that representation alone.
-/// Assemblies become usage occurrences with their placements; colours
+/// Assemblies become usage occurrences with their placements, a rigid one
+/// as an item-defined transformation between axis placements and one that
+/// scales or mirrors as a Cartesian transformation operator; colours
 /// become styled items over the written solids, sheets and faces (a fill
 /// style) and edges (a curve style). PMI anchors to the written faces and
 /// edges through shape aspects.
@@ -67,9 +69,10 @@ fn uses_datum_system(t: &ogeom_doc::GeometricTolerance) -> bool {
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if a
-/// shape's structure cannot be expressed: a non-rigid instance placement, a
-/// solid with no shell, a part holding wireframe (a wire, edge or vertex
-/// outside every face) or nothing at all, a left-handed construction axis.
+/// shape's structure cannot be expressed: an instance placement whose scale
+/// is not finite and positive, a solid with no shell, a part holding
+/// wireframe (a wire, edge or vertex outside every face) or nothing at all,
+/// a left-handed construction axis.
 pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     NON_FINITE.with(|seen| seen.set(false));
     let mut writer = Writer {
@@ -288,11 +291,15 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
             // placed dummy shape shares the resolution path every traversal
             // uses.
             let at = location_transform(&instance.location, document.model())?;
-            let placed = writer.placement_frame(&at)?;
-            let world = writer.frame(&Frame::WORLD);
-            let idt = writer.entity(format!(
-                "ITEM_DEFINED_TRANSFORMATION('','',#{world},#{placed})"
-            ));
+            let idt = if rigid(&at) {
+                let placed = writer.placement_frame(&at)?;
+                let world = writer.frame(&Frame::WORLD);
+                writer.entity(format!(
+                    "ITEM_DEFINED_TRANSFORMATION('','',#{world},#{placed})"
+                ))
+            } else {
+                writer.transformation_operator(&at)?
+            };
             let rr = writer.entity(format!(
                 "(REPRESENTATION_RELATIONSHIP('','',#{child_sr},#{parent_sr})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{idt})SHAPE_REPRESENTATION_RELATIONSHIP())"
             ));
@@ -569,6 +576,30 @@ impl Writer<'_> {
         let z = self.direction(frame.x().vector().cross(frame.y().vector()));
         let x = self.direction(frame.x().vector());
         self.entity(format!("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})"))
+    }
+
+    /// A placement that scales or mirrors as the transformation operator
+    /// stating it, `p -> origin + scale (p.x u1 + p.y u2 + p.z u3)`: the
+    /// axes are the images of the world's, `u2` against `u3 x u1` where the
+    /// placement mirrors, and an axis placement between frames, which is
+    /// rigid, cannot say it.
+    fn transformation_operator(&mut self, at: &Transform) -> OgeomResult<u64> {
+        let scale = at.scale_factor().abs();
+        if !scale.is_finite() || scale <= 0.0 {
+            ogeom_bail!(
+                Construction,
+                "an instance placement of scale {scale} places nothing STEP can state"
+            );
+        }
+        let axis = |v: Vector| at.apply_vector(v) * (1.0 / scale);
+        let u1 = self.direction(axis(Vector::new(1.0, 0.0, 0.0)));
+        let u2 = self.direction(axis(Vector::new(0.0, 1.0, 0.0)));
+        let u3 = self.direction(axis(Vector::new(0.0, 0.0, 1.0)));
+        let origin = self.point(at.apply(Point::ORIGIN));
+        Ok(self.entity(format!(
+            "CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#{u1},#{u2},#{origin},{},#{u3})",
+            real(scale)
+        )))
     }
 
     /// A rigid transform as the frame it carries the world onto.

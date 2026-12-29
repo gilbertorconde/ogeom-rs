@@ -1880,7 +1880,14 @@ fn face_walks(
         return Ok(FaceWalk::Unread);
     };
     let placement = face.transform(model.datums())?;
-    let placed = surface.clone().transformed(&placement, tol)?;
+    // The stations are in the unplaced surface's chart, which a rigid
+    // placement keeps and a scale stretches under them: they are read on
+    // the surface placed rigidly and carried out by the scale, which turns
+    // no direction.
+    let Some(split) = crate::mass_chart::Split::of(&placement) else {
+        return Ok(FaceWalk::Unread);
+    };
+    let placed = surface.clone().transformed(split.rigid(), tol)?;
     // A reflecting placement turns the placed chart's own normal against
     // the image of the face's, so the flag is read through it.
     let flag = if face.orientation() == ogeom_topo::Orientation::Reversed {
@@ -1905,7 +1912,7 @@ fn face_walks(
             }
             let out = raw / raw.magnitude() * flag;
             let walk = out.cross(inward / inward.magnitude());
-            let station = placed.point_at(at.x, at.y, tol)?;
+            let station = split.point(placed.point_at(at.x, at.y, tol)?);
             let Some(along) = edge_heading(model, &edge, station, curves, tol)? else {
                 return Ok(FaceWalk::Unread);
             };
@@ -2088,7 +2095,7 @@ fn face_walks(
             // direction is read where the edge's curve passes the
             // station, since neither a pcurve's parameter nor its sense
             // need be its curve's.
-            let station = placed.point_at(at.x, at.y, tol)?;
+            let station = split.point(placed.point_at(at.x, at.y, tol)?);
             let Some(along) = edge_heading(model, &edge, station, curves, tol)? else {
                 return Ok(FaceWalk::Unread);
             };
