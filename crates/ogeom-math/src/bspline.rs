@@ -2499,9 +2499,9 @@ pub fn surface_sums<P: Blend>(
 }
 
 /// The quotient rule of [`rational_surface_derivatives`] into `s`, a table
-/// of zeros, from `h`, a homogeneous table up to total order `order` as [`sum_table`] fills it,
-/// `whole` the point summed whole where `h` is summed relative to the
-/// span's first control.
+/// of zeros, from `h`, a homogeneous table up to total order `order` as
+/// [`sum_table`] fills it, `whole` the point summed whole where `h` is
+/// summed relative to the span's first control.
 #[inline(always)]
 fn quotient<P: Blend, S: AsRef<[P]> + AsMut<[P]>>(
     s: &mut [S],
@@ -2741,10 +2741,6 @@ mod surface_tests {
         }
     }
 
-    /// A rational patch whose weights are no powers of two, nor its first
-    /// one, is the same moved a million away. Its controls as stored far out
-    /// are the surface measured, so the near one is made of them, each moved
-    /// back in one rounding of its own size.
     /// A table of fixed size holds, bit for bit, what the grid of the same
     /// order does: near the origin, far from it, and on a degree the fixed
     /// basis rows do not reach.
@@ -2809,6 +2805,10 @@ mod surface_tests {
         }
     }
 
+    /// A rational patch whose weights are no powers of two, nor its first
+    /// one, is the same moved a million away. Its controls as stored far out
+    /// are the surface measured, so the near one is made of them, each moved
+    /// back in one rounding of its own size.
     #[test]
     fn a_rational_patch_of_any_weights_is_the_same_moved_a_million_away() {
         const ROUNDING: f64 = 256.0 * f64::EPSILON;

@@ -1380,9 +1380,9 @@ impl SolidBoundary {
     /// `closed` says the caller has found the shells closed, kept in the
     /// model: a later boundary of the solid unchanged, at the same chord
     /// and tolerances, shares the faces prepared and the rings drawn of
-    /// them. A solid prepared for the first
-    /// time shares each face it holds as a solid kept so holds it (a
-    /// boolean's result, the faces it passed through from its operand).
+    /// them. A solid prepared for the first time shares each face it holds
+    /// as a solid kept so holds it (a boolean's result, the faces it passed
+    /// through from its operand).
     ///
     /// The rings are drawn at the tolerances a point is asked about at,
     /// the first time one comes near: the boundary is to be asked at

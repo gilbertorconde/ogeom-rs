@@ -1,0 +1,6 @@
+- **Changed: fillets that retry their booleans solve each piece of them once.** Same results to the bit; 121 fillet requests on real parts take about a third less time in all, the slowest about half.
+  - Booleans run inside `sharing_sections`, as a fillet's are, share where two curves cross and where an edge pierces a surface as they already share the sections of two surfaces, and the healing after a removed face takes its sections from there too.
+  - `classify_on_face`, `FaceTrim::of` and `classify_in_solid_exact` keep the rings drawn of a face and the boundary prepared of a solid in the model, for the next point asked of the same shape unchanged. `SolidBoundary::of_kept` keeps the boundary of a solid of any size.
+  - Seeding the march between two surfaces samples each surface once for every border that pierces it.
+  - A spline surface's first and second derivatives are summed in a table of fixed size, `bspline::surface_jet` and `bspline::rational_surface_jet`, in place of nested small vectors.
+  - New `curve_content` writes a curve out as bytes that read the same only for the same curve to the bit.

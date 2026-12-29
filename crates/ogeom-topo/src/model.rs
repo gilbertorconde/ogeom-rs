@@ -1324,10 +1324,10 @@ impl Model {
     /// changed ([`Model::node_mut`], [`Model::widen`] growing a tolerance,
     /// [`Model::undo_widened`], [`Model::unshare`] repointing a child),
     /// when a surface or a pcurve is rewritten in place, and when
-    /// [`Model::retain_reachable`] drops the shape. A few shapes
-    /// keep their reads at once, and more faces, the one asked for longest ago forgotten first. Keeping walks every node
-    /// below the shape once, so it pays for a read that costs more than
-    /// that walk.
+    /// [`Model::retain_reachable`] drops the shape. A few shapes keep their
+    /// reads at once, and more faces, the one asked for longest ago
+    /// forgotten first. Keeping walks every node below the shape once, so it
+    /// pays for a read that costs more than that walk.
     ///
     /// # Errors
     ///
