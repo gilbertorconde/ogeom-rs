@@ -432,6 +432,25 @@ impl History {
         self
     }
 
+    /// This history with every image `held` refuses dropped, and an input
+    /// left with no image losing its record: a chain through shapes made on
+    /// the way, told only of the shapes its result holds.
+    #[must_use]
+    pub(crate) fn with_images_only(mut self, mut held: impl FnMut(&Shape) -> bool) -> Self {
+        for images in self
+            .modified
+            .values_mut()
+            .chain(self.generated.values_mut())
+        {
+            images.retain(&mut held);
+        }
+        self.modified.retain(|_, images| !images.is_empty());
+        self.generated.retain(|_, images| !images.is_empty());
+        let modified = &self.modified;
+        self.copied.retain(|key| modified.contains_key(key));
+        self
+    }
+
     /// Fold a sequence of histories into one, in order.
     #[must_use]
     pub fn chain(steps: &[Self]) -> Self {

@@ -61,6 +61,7 @@ mod trim_winding;
 mod upgrade;
 pub mod volume_difference;
 mod winding;
+mod wire_sense;
 
 pub use build::{
     ColumnCut, attach_pcurve, attach_seam, belted_wire, chain_wire_branches, closed_at_poles,

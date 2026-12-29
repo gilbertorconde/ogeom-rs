@@ -83,6 +83,7 @@ mod loop_arcs;
 mod loop_over_rounds;
 mod marched_blend;
 mod marched_fillet;
+mod mirrored_profiles;
 mod mixed_vertex;
 mod narrow_passage;
 mod narrow_strip_choice;
