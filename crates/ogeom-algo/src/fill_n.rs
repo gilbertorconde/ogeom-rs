@@ -261,7 +261,10 @@ pub fn make_filling_n_region(
 /// stands past `region`, the most past any of the region's pieces inside
 /// the hole (or negative infinity with none). Nothing is refined until a
 /// check passes; the caller reads the residual and decides. `tolerance`
-/// is read as [`make_filling_n`] reads it.
+/// is read as [`make_filling_n`] reads it. Over a loop with a rotational
+/// symmetry the grid directions [`make_filling_n`] tries are tried in the
+/// same order, and the first whose fit meets `tolerance` and stays within
+/// `region` is built; where none does, the first direction's fit is.
 ///
 /// # Errors
 ///
@@ -337,238 +340,300 @@ fn filling_with(
 
     // The plane the loop spans, and the loop seen along its normal.
     let outline = loop_points(&sides, &order, tol)?;
-    let frame = frame_of(&outline, tol)?;
-    let chart_outline: Vec<Point2> = outline.iter().map(|p| frame.chart(*p)).collect();
-    if crosses_itself(&chart_outline) {
-        ogeom_bail!(
-            Construction,
-            "the boundary loop crosses itself seen along the normal of the \
-             plane it spans; the hole is not a height field over that plane"
-        );
-    }
-    let interior = constraint_points(model, constraints, tol)?;
-    for (k, (p, _)) in interior.iter().enumerate() {
-        if !inside(&chart_outline, frame.chart(*p)) {
-            ogeom_bail!(
-                Construction,
-                "a point of constraint {k} at {p:?} lies outside the hole seen \
-                 along the normal of the plane the boundary spans"
-            );
-        }
-    }
-
-    // A corner seen smooth along the plane's normal asks a height over the
-    // plane for two slopes at one point, one from each side; the free patch
-    // over a chart drawn from the loop, whose corners are the loop's, takes
-    // it. So does a support standing square to the plane, which asks a
-    // height for an infinite slope: the free patch's derivative across a
-    // side is a vector, which may run square to the plane.
-    let corners = corners_of(&sides, &order, tol)?;
-    tangent_corners(&sides, &order, &corners, tolerance, tol)?;
-    let steepest = steepest_support(&sides, &frame, tol)?;
-    let free =
-        kept_turn(frame.n, &corners) < KEEP || steepest.is_some_and(|(_, lift)| lift < MIN_LIFT);
-    if free && !interior.is_empty() {
-        let why = match steepest {
-            Some((i, lift)) if lift < MIN_LIFT => format!(
-                "side {i}'s support stands at {:.1} degrees to the plane the \
-                 boundary spans, past the {:.1} a height over that plane takes",
-                lift.acos().to_degrees(),
-                MIN_LIFT.acos().to_degrees()
-            ),
-            _ => "a corner of the boundary loop is seen smooth along the normal \
-                  of the plane it spans"
-                .to_owned(),
-        };
-        ogeom_bail!(
-            Construction,
-            "{why}, so the filling is drawn over a chart of the loop's own, \
-             which places no interior constraints"
-        );
-    }
-    let mut traces = Vec::with_capacity(sides.len());
-    let mut lengths = Vec::with_capacity(sides.len());
-    for side in &sides {
-        if !free {
-            traces.push(trace(side, &frame, tolerance, tol)?);
-        }
-        lengths.push(side_length(side, tol)?);
-    }
-    let chart_outline = if free {
-        traces = boundary_chart(&sides, &order, &corners, tolerance, tol)?;
-        traced_outline(&sides, &order, &traces, tol)?
-    } else {
-        chart_outline
-    };
-
-    // The rectangle the patch covers: the hole and a margin round it.
-    let (mut lo, mut hi) = (
-        Point2::new(f64::INFINITY, f64::INFINITY),
-        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-    );
-    for q in &chart_outline {
-        lo = Point2::new(lo.x.min(q.x), lo.y.min(q.y));
-        hi = Point2::new(hi.x.max(q.x), hi.y.max(q.y));
-    }
-    let margin = MARGIN * (hi.x - lo.x).max(hi.y - lo.y);
-    let domain = (
-        (lo.x - margin, hi.x + margin),
-        (lo.y - margin, hi.y + margin),
-    );
-    let (du, dv) = (domain.0.1 - domain.0.0, domain.1.1 - domain.1.0);
-    let size = du.max(dv);
-
-    let smoothing = smoothing_for(&sides, tolerance, size);
+    // A symmetric loop's grid may run along more than one direction that
+    // the loop's symmetry does not carry into one another; each is tried
+    // in a fixed order until one meets the tolerance.
+    let frames = frames_of(&outline, tol)?;
+    let tries = frames.len();
     let mut last_miss = String::new();
-    // The latest fit that met the tolerance.
-    let mut fallback = None;
-    // The first round whose net met every side, within the planes or not,
-    // and its fit, which a hold pass from that net starts from.
-    let mut sides_met: Option<usize> = None;
-    let mut first_met: Option<FirstMet> = None;
-    let nets: Vec<usize> = match fixed {
-        Some(controls) => vec![controls],
-        None => NETS.into_iter().chain(FURTHER).collect(),
-    };
-    let mut region_past = f64::NEG_INFINITY;
-    for (round, base) in nets.into_iter().enumerate() {
-        if round >= NETS.len() && fallback.is_some() {
-            break;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "a control count of a few dozen, from a positive ratio"
-        )]
-        let count = |extent: f64| -> usize {
-            ((base as f64 * extent / size).round() as usize).max(DEGREE + 2)
-        };
-        let controls = (count(du), count(dv));
-        let samples = 4 * controls.0.max(controls.1) + 8;
-
-        let mut factor = None;
-        let fit = if free {
-            let mut conditions = Vec::new();
-            for ((side, length), pcurve) in sides.iter().zip(&lengths).zip(&traces) {
-                free_conditions(
-                    side,
-                    pcurve,
-                    *length / size,
-                    size,
-                    samples,
-                    &mut conditions,
-                    tol,
-                )?;
-            }
-            fit_free(domain, controls, &conditions, smoothing, tol)?
-        } else {
-            let mut conditions = Vec::new();
-            for (side, length) in sides.iter().zip(&lengths) {
-                side_conditions(
-                    side,
-                    *length / size,
-                    size,
-                    samples,
-                    &frame,
-                    &mut conditions,
-                    tol,
-                )?;
-            }
-            for (p, share) in &interior {
-                conditions.push(Condition::partial(
-                    frame.chart(*p),
-                    (0, 0),
-                    [frame.height(*p)],
-                    share.sqrt() / size,
-                ));
-            }
-            let (fit, kept) =
-                fit_height_with(&frame, domain, controls, &conditions, smoothing, None, tol)?;
-            factor = Some(kept);
-            fit
-        };
-        let surface = fit.surface;
-        let reports = measure_sides(&sides, &traces, &surface, 3 * samples + 1, tol)?;
-        let mut constraint_gap = 0.0f64;
-        for (p, _) in &interior {
-            let q = frame.chart(*p);
-            constraint_gap = constraint_gap.max(surface.point_at(q.x, q.y, tol)?.distance(*p));
-        }
-
-        if let Some(miss) = first_miss(&sides, &reports, constraint_gap, tolerance) {
-            last_miss = format!("at {}x{} controls, {miss}", controls.0, controls.1);
-            if fixed.is_none() {
-                continue;
-            }
-        }
-        if sides_met.is_none() {
-            sides_met = Some(round);
-            if let (Some(_), Some(factor)) = (within, factor.take()) {
-                first_met = Some((surface.clone(), reports.clone(), constraint_gap, factor));
-            }
-        }
-        if free && folds(&surface, &chart_outline, domain, tol)? {
-            last_miss = format!(
-                "at {}x{} controls, the patch folds over inside the hole",
-                controls.0, controls.1
-            );
-            continue;
-        }
-        if let Some(region) = within {
-            let (past, at) = past_planes(&surface, &chart_outline, domain, region, tol)?;
-            region_past = past;
-            if past > tolerance && fixed.is_none() {
-                last_miss = format!(
-                    "at {}x{} controls, the patch stands {past} past a plane it is \
-                     held within, at {at:?}",
-                    controls.0, controls.1
+    let mut found = None;
+    // With `fixed`, the first direction's fit where none meets the
+    // tolerance, which is built and reported then.
+    let mut spare = None;
+    for (attempt, frame) in frames.into_iter().enumerate() {
+        // One direction's fit: the fit kept, the traces, how far it stands
+        // past the region, whether it misses the tolerance on a fixed net,
+        // and whether the chart is the loop's own.
+        let tried = (|| -> OgeomResult<_> {
+            let chart_outline: Vec<Point2> = outline.iter().map(|p| frame.chart(*p)).collect();
+            if crosses_itself(&chart_outline) {
+                ogeom_bail!(
+                    Construction,
+                    "the boundary loop crosses itself seen along the normal of the \
+                     plane it spans; the hole is not a height field over that plane"
                 );
+            }
+            let interior = constraint_points(model, constraints, tol)?;
+            for (k, (p, _)) in interior.iter().enumerate() {
+                if !inside(&chart_outline, frame.chart(*p)) {
+                    ogeom_bail!(
+                        Construction,
+                        "a point of constraint {k} at {p:?} lies outside the hole seen \
+                         along the normal of the plane the boundary spans"
+                    );
+                }
+            }
+
+            // A corner seen smooth along the plane's normal asks a height over the
+            // plane for two slopes at one point, one from each side; the free patch
+            // over a chart drawn from the loop, whose corners are the loop's, takes
+            // it. So does a support standing square to the plane, which asks a
+            // height for an infinite slope: the free patch's derivative across a
+            // side is a vector, which may run square to the plane.
+            let corners = corners_of(&sides, &order, tol)?;
+            tangent_corners(&sides, &order, &corners, tolerance, tol)?;
+            let steepest = steepest_support(&sides, &frame, tol)?;
+            let free = kept_turn(frame.n, &corners) < KEEP
+                || steepest.is_some_and(|(_, lift)| lift < MIN_LIFT);
+            if free && !interior.is_empty() {
+                let why = match steepest {
+                    Some((i, lift)) if lift < MIN_LIFT => format!(
+                        "side {i}'s support stands at {:.1} degrees to the plane the \
+                         boundary spans, past the {:.1} a height over that plane takes",
+                        lift.acos().to_degrees(),
+                        MIN_LIFT.acos().to_degrees()
+                    ),
+                    _ => "a corner of the boundary loop is seen smooth along the normal \
+                          of the plane it spans"
+                        .to_owned(),
+                };
+                ogeom_bail!(
+                    Construction,
+                    "{why}, so the filling is drawn over a chart of the loop's own, \
+                     which places no interior constraints"
+                );
+            }
+            let mut traces = Vec::with_capacity(sides.len());
+            let mut lengths = Vec::with_capacity(sides.len());
+            for side in &sides {
+                if !free {
+                    traces.push(trace(side, &frame, tolerance, tol)?);
+                }
+                lengths.push(side_length(side, tol)?);
+            }
+            let chart_outline = if free {
+                traces = boundary_chart(&sides, &order, &corners, tolerance, tol)?;
+                traced_outline(&sides, &order, &traces, tol)?
+            } else {
+                chart_outline
+            };
+
+            // The rectangle the patch covers: the hole and a margin round it.
+            let (mut lo, mut hi) = (
+                Point2::new(f64::INFINITY, f64::INFINITY),
+                Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+            );
+            for q in &chart_outline {
+                lo = Point2::new(lo.x.min(q.x), lo.y.min(q.y));
+                hi = Point2::new(hi.x.max(q.x), hi.y.max(q.y));
+            }
+            let margin = MARGIN * (hi.x - lo.x).max(hi.y - lo.y);
+            let domain = (
+                (lo.x - margin, hi.x + margin),
+                (lo.y - margin, hi.y + margin),
+            );
+            let (du, dv) = (domain.0.1 - domain.0.0, domain.1.1 - domain.1.0);
+            let size = du.max(dv);
+
+            let smoothing = smoothing_for(&sides, tolerance, size);
+            // The latest fit that met the tolerance.
+            let mut fallback = None;
+            // The first round whose net met every side, within the planes or not,
+            // and its fit, which a hold pass from that net starts from.
+            let mut sides_met: Option<usize> = None;
+            let mut first_met: Option<FirstMet> = None;
+            let nets: Vec<usize> = match fixed {
+                Some(controls) => vec![controls],
+                None => NETS.into_iter().chain(FURTHER).collect(),
+            };
+            let mut region_past = f64::NEG_INFINITY;
+            // Whether the fit kept, built whatever it achieved on the fixed
+            // net, misses the tolerance.
+            let mut missed = false;
+            for (round, base) in nets.into_iter().enumerate() {
+                if round >= NETS.len() && fallback.is_some() {
+                    break;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss,
+                    reason = "a control count of a few dozen, from a positive ratio"
+                )]
+                let count = |extent: f64| -> usize {
+                    ((base as f64 * extent / size).round() as usize).max(DEGREE + 2)
+                };
+                let controls = (count(du), count(dv));
+                let samples = 4 * controls.0.max(controls.1) + 8;
+                let mut round_missed = false;
+
+                let mut factor = None;
+                let fit = if free {
+                    let mut conditions = Vec::new();
+                    for ((side, length), pcurve) in sides.iter().zip(&lengths).zip(&traces) {
+                        free_conditions(
+                            side,
+                            pcurve,
+                            *length / size,
+                            size,
+                            samples,
+                            &mut conditions,
+                            tol,
+                        )?;
+                    }
+                    fit_free(domain, controls, &conditions, smoothing, tol)?
+                } else {
+                    let mut conditions = Vec::new();
+                    for (side, length) in sides.iter().zip(&lengths) {
+                        side_conditions(
+                            side,
+                            *length / size,
+                            size,
+                            samples,
+                            &frame,
+                            &mut conditions,
+                            tol,
+                        )?;
+                    }
+                    for (p, share) in &interior {
+                        conditions.push(Condition::partial(
+                            frame.chart(*p),
+                            (0, 0),
+                            [frame.height(*p)],
+                            share.sqrt() / size,
+                        ));
+                    }
+                    let (fit, kept) = fit_height_with(
+                        &frame,
+                        domain,
+                        controls,
+                        &conditions,
+                        smoothing,
+                        None,
+                        tol,
+                    )?;
+                    factor = Some(kept);
+                    fit
+                };
+                let surface = fit.surface;
+                let reports = measure_sides(&sides, &traces, &surface, 3 * samples + 1, tol)?;
+                let mut constraint_gap = 0.0f64;
+                for (p, _) in &interior {
+                    let q = frame.chart(*p);
+                    constraint_gap =
+                        constraint_gap.max(surface.point_at(q.x, q.y, tol)?.distance(*p));
+                }
+
+                if let Some(miss) = first_miss(&sides, &reports, constraint_gap, tolerance) {
+                    last_miss = format!("at {}x{} controls, {miss}", controls.0, controls.1);
+                    if fixed.is_none() {
+                        continue;
+                    }
+                    round_missed = true;
+                }
+                if sides_met.is_none() {
+                    sides_met = Some(round);
+                    if let (Some(_), Some(factor)) = (within, factor.take()) {
+                        first_met =
+                            Some((surface.clone(), reports.clone(), constraint_gap, factor));
+                    }
+                }
+                if free && folds(&surface, &chart_outline, domain, tol)? {
+                    last_miss = format!(
+                        "at {}x{} controls, the patch folds over inside the hole",
+                        controls.0, controls.1
+                    );
+                    continue;
+                }
+                if let Some(region) = within {
+                    let (past, at) = past_planes(&surface, &chart_outline, domain, region, tol)?;
+                    region_past = past;
+                    round_missed |= past > tolerance;
+                    if past > tolerance && fixed.is_none() {
+                        last_miss = format!(
+                            "at {}x{} controls, the patch stands {past} past a plane it is \
+                             held within, at {at:?}",
+                            controls.0, controls.1
+                        );
+                        continue;
+                    }
+                }
+                fallback = Some((surface, reports, constraint_gap));
+                missed = round_missed;
+                // A residual-led net is refined; see [`smoothing_for`].
+                if fit.residual <= smoothing {
+                    break;
+                }
+            }
+            // Where nets met every side but none within the planes, the patch is
+            // held inside them where it strayed past, and fitted again, from the
+            // first such net on: holding it does not bring a side nearer.
+            if let (None, false, Some(region), Some(from), None) =
+                (&fallback, free, within, sides_met, fixed)
+            {
+                let held = HeldFit {
+                    sides: &sides,
+                    lengths: &lengths,
+                    traces: &traces,
+                    frame: &frame,
+                    domain,
+                    size,
+                    interior: &interior,
+                    smoothing,
+                    tolerance,
+                    region,
+                    outline: &chart_outline,
+                    first: first_met.as_ref(),
+                };
+                // Held as the rounds hold it first; where no net holds the patch so,
+                // again with the points still astray held firmer, past the nets the
+                // first pass showed it would only repeat.
+                let mut repeat = Vec::new();
+                match held.fit(from, false, &mut repeat, tol)? {
+                    Ok(found) => fallback = Some(found),
+                    Err(miss) => match held.fit(from, true, &mut repeat, tol)? {
+                        Ok(found) => fallback = Some(found),
+                        Err(firm) => {
+                            last_miss = format!(
+                                "{last_miss}; held within its planes, {miss}; held firmer, {firm}"
+                            );
+                        }
+                    },
+                }
+            }
+            Ok((fallback, traces, region_past, missed, free))
+        })();
+        let (fallback, traces, region_past, missed, free) = match tried {
+            Ok(tried) => tried,
+            // A fixed net's earlier fit stands where a later direction fails.
+            Err(e) => match spare.take() {
+                Some(earlier) => {
+                    found = Some(earlier);
+                    break;
+                }
+                None => return Err(e),
+            },
+        };
+        if let Some(fit) = fallback {
+            if missed && !free {
+                spare.get_or_insert((fit, traces, region_past));
                 continue;
             }
-        }
-        fallback = Some((surface, reports, constraint_gap));
-        // A residual-led net is refined; see [`smoothing_for`].
-        if fit.residual <= smoothing {
+            found = Some((fit, traces, region_past));
             break;
         }
-    }
-    // Where nets met every side but none within the planes, the patch is
-    // held inside them where it strayed past, and fitted again, from the
-    // first such net on: holding it does not bring a side nearer.
-    if let (None, false, Some(region), Some(from), None) =
-        (&fallback, free, within, sides_met, fixed)
-    {
-        let held = HeldFit {
-            sides: &sides,
-            lengths: &lengths,
-            traces: &traces,
-            frame: &frame,
-            domain,
-            size,
-            interior: &interior,
-            smoothing,
-            tolerance,
-            region,
-            outline: &chart_outline,
-            first: first_met.as_ref(),
-        };
-        // Held as the rounds hold it first; where no net holds the patch so,
-        // again with the points still astray held firmer, past the nets the
-        // first pass showed it would only repeat.
-        let mut repeat = Vec::new();
-        match held.fit(from, false, &mut repeat, tol)? {
-            Ok(found) => fallback = Some(found),
-            Err(miss) => match held.fit(from, true, &mut repeat, tol)? {
-                Ok(found) => fallback = Some(found),
-                Err(firm) => {
-                    last_miss =
-                        format!("{last_miss}; held within its planes, {miss}; held firmer, {firm}");
-                }
-            },
+        // Nothing over the loop's own chart reads the grid direction.
+        if free {
+            break;
+        }
+        if tries > 1 {
+            last_miss = format!(
+                "with the grid along direction {} of {tries}, {last_miss}",
+                attempt + 1
+            );
         }
     }
-    let Some((surface, reports, constraint_gap)) = fallback else {
+    let Some(((surface, reports, constraint_gap), traces, region_past)) = found.or(spare) else {
         ogeom_bail!(
             NotDone,
             "the filling misses its tolerance of {tolerance} on the finest net: {last_miss}"
@@ -1021,9 +1086,10 @@ fn loop_points(sides: &[Side], order: &[usize], tol: Tolerances) -> OgeomResult<
 }
 
 /// The plane a closed loop spans: its vector area's normal, which the loop
-/// turns counter-clockwise about, through its centroid, with `e1` along the
-/// loop's widest spread in the plane.
-fn frame_of(outline: &[Point], tol: Tolerances) -> OgeomResult<PlaneFrame> {
+/// turns counter-clockwise about, through its centroid, with `e1` along
+/// each grid direction [`grid_angles`] reads off the loop's spread in the
+/// plane, in the order they are to be tried.
+fn frames_of(outline: &[Point], tol: Tolerances) -> OgeomResult<Vec<PlaneFrame>> {
     let Ok(origin) = Point::centroid(outline) else {
         ogeom_bail!(Construction, "the boundary loop has no points");
     };
@@ -1042,20 +1108,161 @@ fn frame_of(outline: &[Point], tol: Tolerances) -> OgeomResult<PlaneFrame> {
         );
     }
     let n = area * (1.0 / magnitude);
-    let b1 = Direction::new(n, tol)?.any_perpendicular().vector();
-    let b2 = n.cross(b1);
+    // The loop's angles are read about the side of the plane `GENERIC`
+    // stands on, not about `n`, which turns over when the loop is walked
+    // the other way: so the directions chosen do not hang on the walk.
+    // Within rounding of a plane holding `GENERIC` (about 1e-13 of tilt)
+    // that side rests on rounding, and the walk may decide it; a second
+    // fixed direction would only move that window to its own threshold.
+    let up = if n.dot(GENERIC) >= 0.0 { n } else { -n };
+    let b1 = Direction::new(up, tol)?.any_perpendicular().vector();
+    let b2 = up.cross(b1);
+    let seen: Vec<(f64, f64)> = outline
+        .iter()
+        .map(|p| {
+            let d = *p - origin;
+            (d.dot(b1), d.dot(b2))
+        })
+        .collect();
+    // The fixed direction a loop whose spread names no grid direction is
+    // read against: the world's x seen in the plane, or its y where x
+    // stands near the plane's normal.
+    let world = if up.dot(Vector::X).abs() < 0.9 {
+        Vector::X
+    } else {
+        Vector::Y
+    };
+    let angles = grid_angles(&seen, world.dot(b2).atan2(world.dot(b1)));
+    Ok(angles
+        .into_iter()
+        .map(|theta| {
+            let e1 = b1 * theta.cos() + b2 * theta.sin();
+            let e2 = n.cross(e1);
+            PlaneFrame { origin, e1, e2, n }
+        })
+        .collect())
+}
+
+/// A direction off every plane square to a world axis or to the diagonal
+/// of two, which picks the side of a loop's plane its angles are read
+/// about.
+const GENERIC: Vector = Vector::new(0.5257, 0.3249, 0.7862);
+
+/// How far from alike every way a loop's spread must be, as a share of the
+/// most it could be, for that spread to name the patch's grid direction:
+/// far above the rounding of sums of a few hundred points, far below any
+/// loop drawn without a rotational symmetry.
+const SPREAD_MARGIN: f64 = 1e-6;
+
+/// The highest order of symmetry [`grid_angles`] reads a loop's spread for.
+const LAST_ORDER: i32 = 64;
+
+/// Where, as a share of the turn `g` between a symmetric loop's grid
+/// directions that are alike, the choice among them steps from one to the
+/// next, measured from the fixed direction. A loop drawn with a corner or
+/// a side's middle on the world's axes stands at a share of 0 or 1/2 (or
+/// another simple fraction); the golden share keeps the step clear of
+/// those, so the choice for them never rests on rounding.
+const STEP_SHARE: f64 = 0.381_966_011_250_105_15;
+
+/// The angles, in the plane's chart, of the patch's first grid direction
+/// to try, in order, for a loop whose points stand at `seen` about their
+/// centroid. A tensor grid on the loop's bounding rectangle is the same
+/// grid turned a quarter turn, so an angle matters only to a quarter turn;
+/// `world` is the fixed direction read against where the loop's own spread
+/// names none.
+///
+/// With `z = x + i y` the points as complex numbers, the loop's spread of
+/// order `k` is `c_k = sum z^k`, alike every way where `|c_k|` is within
+/// [`SPREAD_MARGIN`] of `sum |z|^k`. The grid runs along:
+///
+/// - the axis of widest spread, `arg(c_2) / 2`, where the second moments
+///   name one: that alone;
+/// - otherwise, for the first order `k` in 4, 3, 5 to [`LAST_ORDER`] whose
+///   spread is not alike every way (a loop with a `k`-fold symmetry), one
+///   of the loop's own directions `(arg(c_k) + 2 pi j) / k`, then the
+///   directions halfway between them;
+/// - otherwise (a circle, or a loop of higher symmetry) `world`, then an
+///   eighth turn on from it.
+///
+/// `k` is read from the outline seen in the plane, not from the loop's
+/// heights over it. Where the heights repeat with that symmetry, the
+/// loop's own directions, a quarter turn and the loop's own turns carry
+/// into one another, so they are alike: each gives the patch of any other
+/// carried by a turn of the loop. They are alike every `g = 2 pi /
+/// lcm(k, 4)` of turn, and the halfway directions stand `g / 2` from them,
+/// alike among themselves but not with the loop's own; neither fills every
+/// loop. Where the heights repeat only every other turn (corners rising
+/// and falling in turn) and `k` is a multiple of 8, directions `g` apart
+/// are not alike, and a turned or mirrored loop may fill with a patch no
+/// turn of its own carries onto the first. Of the loop's own directions the one taken stands within `-0.38 g`
+/// to `0.62 g` of `world` (see [`STEP_SHARE`]), and the halfway one `g / 2`
+/// on from it.
+fn grid_angles(seen: &[(f64, f64)], world: f64) -> Vec<f64> {
     let (mut sxx, mut syy, mut sxy) = (0.0f64, 0.0f64, 0.0f64);
-    for p in outline {
-        let d = *p - origin;
-        let (x, y) = (d.dot(b1), d.dot(b2));
+    for &(x, y) in seen {
         sxx += x * x;
         syy += y * y;
         sxy += x * y;
     }
-    let theta = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-    let e1 = b1 * theta.cos() + b2 * theta.sin();
-    let e2 = n.cross(e1);
-    Ok(PlaneFrame { origin, e1, e2, n })
+    if (2.0 * sxy).hypot(sxx - syy) > SPREAD_MARGIN * (sxx + syy) {
+        return vec![0.5 * (2.0 * sxy).atan2(sxx - syy)];
+    }
+    // Each point as a complex number, its radius a share of the farthest
+    // so `|z|^k` neither overflows nor vanishes at the higher orders; the
+    // powers `z^k` and `|z|^k` are carried up one order at a time.
+    let reach = seen.iter().map(|&(x, y)| x.hypot(y)).fold(0.0f64, f64::max);
+    let unit: Vec<(f64, f64, f64)> = seen
+        .iter()
+        .map(|&(x, y)| (x / reach, y / reach, x.hypot(y) / reach))
+        .collect();
+    let mut power: Vec<(f64, f64, f64)> = vec![(1.0, 0.0, 1.0); unit.len()];
+    // The spread of each order read so far: `c_k` and `sum |z|^k`.
+    let mut sums: Vec<(f64, f64, f64)> = Vec::new();
+    let mut spread = |k: i32| -> Option<f64> {
+        #[expect(clippy::cast_sign_loss, reason = "orders are positive")]
+        let k = k as usize;
+        while sums.len() < k {
+            let (mut re, mut im, mut most) = (0.0f64, 0.0f64, 0.0f64);
+            for (p, u) in power.iter_mut().zip(&unit) {
+                *p = (
+                    p.0.mul_add(u.0, -p.1 * u.1),
+                    p.0.mul_add(u.1, p.1 * u.0),
+                    p.2 * u.2,
+                );
+                re += p.0;
+                im += p.1;
+                most += p.2;
+            }
+            sums.push((re, im, most));
+        }
+        let (re, im, most) = sums[k - 1];
+        (re.hypot(im) > SPREAD_MARGIN * most).then(|| im.atan2(re))
+    };
+    for k in [4, 3].into_iter().chain(5..=LAST_ORDER) {
+        if let Some(angle) = spread(k) {
+            let lcm = if k % 4 == 0 {
+                k
+            } else if k % 2 == 0 {
+                2 * k
+            } else {
+                4 * k
+            };
+            let g = core::f64::consts::TAU / f64::from(lcm);
+            // A loop direction where the fourth moment is least, which
+            // for a fourfold loop runs along its sides; for other orders
+            // one where `z^k` is real and positive.
+            let own = if k == 4 {
+                (angle + core::f64::consts::PI) / 4.0
+            } else {
+                angle / f64::from(k)
+            };
+            let steps = ((own - world) / g + STEP_SHARE).floor();
+            let own = (-steps).mul_add(g, own);
+            return vec![own, 0.5f64.mul_add(g, own)];
+        }
+    }
+    vec![world, world + core::f64::consts::FRAC_PI_4]
 }
 
 /// The loop's corners in its walking order, corner `k` where side
