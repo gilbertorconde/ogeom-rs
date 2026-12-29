@@ -451,6 +451,23 @@ impl History {
         self
     }
 
+    /// This history carried by a placement: every input and every image
+    /// moved by `by`. An operation run on a shape's unplaced twin, its
+    /// result then placed back by `by`, reports so of the placed shape.
+    #[must_use]
+    pub(crate) fn moved(self, by: &ogeom_topo::Location) -> Self {
+        let key = |k: SameKey| SameKey(k.0.moved(by));
+        let images = |(k, v): (SameKey, Vec<Shape>)| {
+            (key(k), v.iter().map(|s| s.moved(by)).collect::<Vec<_>>())
+        };
+        Self {
+            generated: self.generated.into_iter().map(images).collect(),
+            modified: self.modified.into_iter().map(images).collect(),
+            deleted: self.deleted.into_iter().map(key).collect(),
+            copied: self.copied.into_iter().map(key).collect(),
+        }
+    }
+
     /// Fold a sequence of histories into one, in order.
     #[must_use]
     pub fn chain(steps: &[Self]) -> Self {

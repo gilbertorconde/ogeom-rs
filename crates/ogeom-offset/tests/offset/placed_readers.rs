@@ -2,11 +2,14 @@
 //! wire or face that holds them, builds what it builds from the same
 //! inputs drawn where they stand: the helical sweep, the loft to a point,
 //! the multisection pipe, the evolved sweep, bringing a profile onto a
-//! spine, the four-sided filling, the wire offset, the tapered prism and a
-//! face given its pcurves all read edges where they are placed. A prism of
-//! a mirrored profile measures the volume it encloses.
+//! spine, the four-sided filling, the wire offset, the ruled, smooth,
+//! plain and skinned lofts, the pipe shell, the tapered prism and a face
+//! given its pcurves all read edges where they are placed, by a rigid
+//! motion and by one that mirrors and scales as well. A prism of a
+//! mirrored profile measures the volume it encloses.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+use core::cell::Cell;
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use ogeom_core::Tolerances;
@@ -47,7 +50,23 @@ fn polygon(points: &[Point]) -> Vec<Piece> {
         .collect()
 }
 
-/// The placement: a turn about a skew axis over a shift.
+thread_local! {
+    /// What the turn is taken after, on this test's thread: nothing, or
+    /// [`mirror_that_scales`].
+    static BEFORE_TURN: Cell<Transform> = const { Cell::new(Transform::IDENTITY) };
+}
+
+/// A mirror in a skew plane followed by a scale of 1.3.
+fn mirror_that_scales() -> Transform {
+    let mirror = Transform::plane_mirror(
+        Point::new(0.3, 0.0, 0.0),
+        Direction::new(Vector::new(1.0, 0.2, 0.1), T).unwrap(),
+    );
+    Transform::scaling(Point::new(0.2, -0.1, 0.4), 1.3, T).unwrap() * mirror
+}
+
+/// The placement: a turn about a skew axis, after [`BEFORE_TURN`], over a
+/// shift.
 fn placement() -> (Transform, Transform) {
     let outer = Transform::rotation(
         Axis {
@@ -56,7 +75,11 @@ fn placement() -> (Transform, Transform) {
         },
         1.1,
     );
-    (outer, Transform::translation(Vector::new(5.0, -3.0, 2.0)))
+    let before = BEFORE_TURN.with(Cell::get);
+    (
+        outer * before,
+        Transform::translation(Vector::new(5.0, -3.0, 2.0)),
+    )
 }
 
 fn motion() -> Transform {
@@ -78,13 +101,20 @@ fn location(model: &mut Model, transform: Transform) -> Location {
     Location::of(model.add_datum(transform))
 }
 
-/// A wire of `pieces` with `motion` baked into its curves, or a lone edge.
+/// A wire of `pieces` with `motion` baked into its curves, or a lone edge;
+/// each range carried with its curve's parameter, which a scale rescales.
 fn drawn(model: &mut Model, pieces: &[Piece], motion: Transform, as_edge: bool) -> Shape {
     let curves: Vec<(Curve, (f64, f64))> = pieces
         .iter()
         .map(|p| {
             let (curve, range) = curve_of(p);
-            (curve.transformed(&motion, T).unwrap(), range)
+            let moved = curve.transformed(&motion, T).unwrap();
+            let (from, to) = (curve.domain(), moved.domain());
+            let range = (
+                ogeom_geom::carried(range.0, from, to),
+                ogeom_geom::carried(range.1, from, to),
+            );
+            (moved, range)
         })
         .collect();
     if as_edge {
@@ -141,8 +171,15 @@ fn wire(model: &mut Model, pieces: &[Piece], given: Given, as_edge: bool) -> Sha
     }
 }
 
-/// The plane through `origin` square to `normal`, carried by `motion`.
+/// The plane through `origin` square to `normal`, carried by `motion`: a
+/// mirror turns the side a ring runs counterclockwise about, so the plane
+/// faces that side.
 fn plane(origin: Point, normal: Vector, motion: Transform) -> Plane {
+    let normal = if motion.preserves_handedness() {
+        normal
+    } else {
+        -normal
+    };
     let x = if normal.cross(Vector::new(1.0, 0.0, 0.0)).magnitude() > 0.5 {
         Vector::new(1.0, 0.0, 0.0)
     } else {
@@ -295,6 +332,21 @@ fn across(x: f64) -> (Point, Vector) {
 
 #[test]
 fn profiles_and_paths_are_read_where_they_are_placed() {
+    every_case();
+}
+
+#[test]
+fn profiles_and_paths_placed_by_a_mirror_that_scales_are_read_where_they_are_placed() {
+    BEFORE_TURN.with(|before| before.set(mirror_that_scales()));
+    every_case();
+}
+
+/// Whether [`placement`] scales.
+fn scaled() -> bool {
+    (motion().scale_factor().abs() - 1.0).abs() > 1e-12
+}
+
+fn every_case() {
     same_as_baked("a face given its pcurves", &|m, given| {
         Ok(face(m, &level_square(0.0, 2.0), up(), given, true))
     });
@@ -336,7 +388,7 @@ fn profiles_and_paths_are_read_where_they_are_placed() {
         let sections = [wire(m, &start, given, false), wire(m, &end, given, false)];
         ogeom_offset::make_pipe_sections(m, &sections, &spine, false, 1e-3, T).map(|b| b.shape)
     });
-    same_as_baked("an evolved sweep", &|m, given| {
+    let evolved = |m: &mut Model, given: Given| {
         let spine = wire(m, &level_square(0.0, 10.0), given, false);
         let profile = polygon(&[
             Point::new(-5.0, -6.5, 0.0),
@@ -346,7 +398,21 @@ fn profiles_and_paths_are_read_where_they_are_placed() {
         ]);
         let profile = wire(m, &profile, given, false);
         ogeom_offset::make_evolved(m, &spine, &profile, T).map(|b| b.shape)
-    });
+    };
+    if scaled() {
+        // The profile ring is charted on a face, which takes an edge on
+        // its own curve's parameter only: placed with a scale, it is
+        // refused by name.
+        for given in [Given::Placed, Given::Nested] {
+            let refused = evolved(&mut Model::new(), given).unwrap_err().to_string();
+            assert!(
+                refused.contains("placed with a scale"),
+                "an evolved sweep {given:?}: {refused}"
+            );
+        }
+    } else {
+        same_as_baked("an evolved sweep", &evolved);
+    }
     same_as_baked("a profile brought onto a spine", &|m, given| {
         let spine = wire(m, &arc(), given, false);
         let profile = face(m, &level_square(0.0, 1.0), up(), given, false);
@@ -377,11 +443,62 @@ fn profiles_and_paths_are_read_where_they_are_placed() {
         let ring = wire(m, &ring, given, false);
         ogeom_offset::offset_wire(m, &ring, 0.5, Join::Arc, T).map(|b| b.shape)
     });
+    same_as_baked("a ruled loft", &|m, given| {
+        let a = wire(m, &level_square(0.0, 2.0), given, false);
+        let b = wire(m, &level_square(2.0, 1.0), given, false);
+        ogeom_offset::make_loft_solid(m, &[a, b], &[], true, T).map(|b| b.shape)
+    });
+    same_as_baked("a smooth loft", &|m, given| {
+        let a = wire(m, &level_square(0.0, 2.0), given, false);
+        let b = wire(m, &level_square(2.0, 1.0), given, false);
+        let c = wire(m, &level_square(4.0, 1.5), given, false);
+        ogeom_offset::make_loft_solid(m, &[a, b, c], &[], false, T).map(|b| b.shape)
+    });
+    same_as_baked("a plain loft", &|m, given| {
+        let a = wire(m, &level_square(0.0, 2.0), given, false);
+        let b = wire(m, &level_square(2.0, 1.0), given, false);
+        ogeom_offset::make_loft(m, &a, &b, T).map(|b| b.shape)
+    });
+    same_as_baked("a plain loft of circles", &|m, given| {
+        let (a, b) = (ring(m, 0.0, 2.0, given), ring(m, 3.0, 1.0, given));
+        ogeom_offset::make_loft(m, &a, &b, T).map(|b| b.shape)
+    });
+    same_as_baked("a skinned loft", &|m, given| {
+        let sections = [
+            ring(m, 0.0, 2.0, given),
+            ring(m, 3.0, 1.0, given),
+            ring(m, 5.0, 1.5, given),
+        ];
+        ogeom_offset::make_loft_skinned(m, &sections, 1e-3, T).map(|b| b.shape)
+    });
+    same_as_baked("a pipe shell of a face", &|m, given| {
+        let profile = face(m, &level_square(0.0, 1.0), up(), given, false);
+        let line = Piece::Line(Point::ORIGIN, Point::new(0.0, 0.0, 4.0));
+        let spine = wire(m, &[line], given, true);
+        ogeom_offset::make_pipe_shell(m, &profile, &spine, false, 1e-3, T).map(|b| b.shape)
+    });
+    same_as_baked("a pipe shell of a wire round an arc", &|m, given| {
+        let square = polygon(&[
+            Point::new(4.5, 0.0, -0.5),
+            Point::new(5.5, 0.0, -0.5),
+            Point::new(5.5, 0.0, 0.5),
+            Point::new(4.5, 0.0, 0.5),
+        ]);
+        let profile = wire(m, &square, given, false);
+        let spine = wire(m, &arc(), given, true);
+        ogeom_offset::make_pipe_shell(m, &profile, &spine, false, 1e-3, T).map(|b| b.shape)
+    });
     same_as_baked("a tapered prism", &|m, given| {
         let profile = face(m, &level_square(0.0, 2.0), up(), given, false);
         let travel = motion().apply_vector(Vector::new(0.0, 0.0, 3.0));
         ogeom_algo::make_prism_tapered(m, &profile, travel, 0.1, T).map(|b| b.shape)
     });
+}
+
+/// A circle of `radius` about the z axis at `z`, as a wire.
+fn ring(m: &mut Model, z: f64, radius: f64, given: Given) -> Shape {
+    let circle = Piece::Arc(Point::new(0.0, 0.0, z), radius, (0.0, TAU));
+    wire(m, &[circle], given, false)
 }
 
 fn model_edges(model: &Model, wire: &Shape) -> Vec<Shape> {

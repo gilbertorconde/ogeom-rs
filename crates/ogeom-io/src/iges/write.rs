@@ -36,7 +36,7 @@ use ogeom_geom::Surface as _;
 use ogeom_geom::Transformable as _;
 use ogeom_geom::{BSplineCurve, Curve, SurfaceGeometry};
 use ogeom_math::{Frame, Point, Transform};
-use ogeom_topo::{EdgeRepr, Filter, NodeData, Shape, ShapeType, explore};
+use ogeom_topo::{Filter, NodeData, Shape, ShapeType, explore};
 
 /// Write a document's solids and sheets as an IGES file.
 ///
@@ -771,21 +771,39 @@ impl Writer<'_> {
     /// of the boundary's edges.
     ///
     /// The format gives a trimmed surface no sense of its own: its normal is
-    /// its surface's. A reversed face therefore goes out on its surface
-    /// turned over, a plane with its normal negated and anything else as its
-    /// exact B-spline patch with the two parameter directions exchanged.
+    /// its surface's. A face faces its placed chart's normal (`Su × Sv`),
+    /// turned once by a reversed orientation and once by a mirroring
+    /// placement. Where the surface's own spelling states the other normal
+    /// (it states the chart's turned back where [`crate::bodies::restates`]
+    /// says so), the surface goes out turned over: a plane with its normal
+    /// negated, anything else as its exact B-spline patch, its parameter
+    /// directions exchanged where the face faces against the chart.
     fn trimmed_surface(&mut self, face: &Shape, label: &str) -> OgeomResult<()> {
         let placement = face.transform(self.model.datums())?;
         let surface = self.face_surface(face, &placement)?;
-        let surface_entity = if face.orientation() == ogeom_topo::Orientation::Reversed {
+        let reversed = face.orientation() == ogeom_topo::Orientation::Reversed;
+        let mirrored = !placement.preserves_handedness();
+        let against_chart = reversed != mirrored;
+        let restated = self.restates(&surface)?;
+        let surface_entity = if against_chart == restated {
+            self.surface(&surface)?
+        } else if against_chart || matches!(surface, SurfaceGeometry::Plane(_)) {
             self.turned_surface(&surface)?
         } else {
-            self.surface(&surface)?
+            let patch = surface.to_bspline(self.tol)?;
+            self.nurbs_surface(&patch, false)
         };
-        // Stored order, the outer boundary first; the walk of a reversed
-        // face lists its holes first.
+        // Stored order, the outer boundary first. A face's walk keeps it on
+        // the left about the side it faces, which a mirroring placement
+        // turns against the walk placed: there each boundary runs the other
+        // way round.
+        let walked = if mirrored {
+            face.reversed()
+        } else {
+            face.clone()
+        };
         let mut boundaries = Vec::new();
-        for wire in self.model.children_of(face)? {
+        for wire in self.model.children_of(&walked)? {
             if let Some(curve) = self.boundary_curve(&wire)? {
                 // Unspecified creation, no parameter-space curve, the
                 // model-space curve preferred.
@@ -1159,14 +1177,7 @@ impl Writer<'_> {
                 if data.degenerate {
                     continue;
                 }
-                let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
-                    ogeom_bail!(Construction, "an edge with no curve cannot be written");
-                };
-                let Some(geometry) = self.model.geometry().curve(*curve) else {
-                    ogeom_bail!(Dangling, "curve is not in this model");
-                };
-                let placement = edge.transform(self.model.datums())?;
-                (geometry.clone().transformed(&placement, self.tol)?, *range)
+                placed_curve(self.model, edge, self.tol)?
             };
             pieces.push((self.curve(&curve, range, forward)?, edge.clone()));
         }
@@ -1388,18 +1399,7 @@ impl Writer<'_> {
         if let Some(&index) = self.edges.get(&key) {
             return Ok(index);
         }
-        let (curve, range) = {
-            let Some(data) = self.model.node(edge).and_then(|n| n.data().as_edge()) else {
-                ogeom_bail!(Construction, "edge node holds no edge data");
-            };
-            let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
-                ogeom_bail!(Construction, "an edge with no curve cannot be written");
-            };
-            let Some(geometry) = self.model.geometry().curve(*curve) else {
-                ogeom_bail!(Dangling, "curve is not in this model");
-            };
-            (geometry.clone().transformed(&placement, self.tol)?, *range)
-        };
+        let (curve, range) = placed_curve(self.model, edge, self.tol)?;
         let curve_entity = self.curve(&curve, range, true)?;
         let vertices = self.model.children_of(edge)?;
         let (from, to) = match vertices.len() {
@@ -2044,6 +2044,20 @@ fn wrap_params(text: &str) -> Vec<String> {
         lines.push(current);
     }
     lines
+}
+
+/// An edge's curve in model space over its range: its curve's own
+/// location and the edge's placement applied, and the range carried to
+/// the placed curve's parameter, which a scale rescales.
+fn placed_curve(
+    model: &ogeom_topo::Model,
+    edge: &Shape,
+    tol: Tolerances,
+) -> OgeomResult<(Curve, (f64, f64))> {
+    match ogeom_algo::placed_edge_curve(model, edge, tol)? {
+        Some(placed) => Ok(placed),
+        None => ogeom_bail!(Construction, "an edge with no curve cannot be written"),
+    }
 }
 
 #[cfg(test)]

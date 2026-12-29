@@ -125,9 +125,16 @@ pub(super) fn loft_to_point(
             ogeom_bail!(Construction, "a wall of the pyramid is degenerate");
         }
         let mut outward = n / m;
-        if outward.dot(pts[0] - centroid) < 0.0 {
+        // The walk runs round `n`; where that points into the pyramid (a
+        // section wound the other way about the apex, as a mirror leaves
+        // it) the walk is turned round, so the wall's ring runs
+        // counterclockwise about its outward normal.
+        let walk = if outward.dot(pts[0] - centroid) < 0.0 {
             outward = -outward;
-        }
+            walk.iter().rev().map(Shape::reversed).collect()
+        } else {
+            walk
+        };
         let plane = ogeom_math::Plane::through(pts[0], Direction::new(outward, tol)?);
         let mut reach = 1.0_f64;
         for p in pts {
@@ -176,14 +183,26 @@ pub(super) fn loft_to_point(
             ],
         )?);
     }
-    // The base cap: all corners, wound against the walls.
-    let base_walk: Vec<Shape> = (0..count).rev().map(|i| base_edges[i].reversed()).collect();
+    // The base cap: all corners, its ring counterclockwise about its
+    // outward normal, which runs it against the walls.
     faces.push({
         let n = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
         let mut outward = n / n.magnitude();
         if outward.dot(corners[0] - centroid) < 0.0 {
             outward = -outward;
         }
+        // Twice the base's vector area, as its corners run (Newell).
+        let mut winding = Vector::new(0.0, 0.0, 0.0);
+        for i in 0..count {
+            winding += corners[i]
+                .to_vector()
+                .cross(corners[(i + 1) % count].to_vector());
+        }
+        let base_walk: Vec<Shape> = if winding.dot(outward) < 0.0 {
+            (0..count).rev().map(|i| base_edges[i].reversed()).collect()
+        } else {
+            base_edges.clone()
+        };
         let plane = ogeom_math::Plane::through(corners[0], Direction::new(outward, tol)?);
         let mut reach = 1.0_f64;
         for p in &corners {
