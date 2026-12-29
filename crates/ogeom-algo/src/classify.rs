@@ -1290,6 +1290,9 @@ struct Prepared {
     places: std::sync::OnceLock<ogeom_core::FastMap<ogeom_topo::SameKey, u32>>,
     /// The faces' bounds in a tree, built when first asked.
     boxes: std::sync::OnceLock<FaceBoxes>,
+    /// The places among `faces` of those the model kept no box for, each
+    /// bounded from its geometry.
+    unboxed: Vec<usize>,
 }
 
 impl Prepared {
@@ -1299,6 +1302,15 @@ impl Prepared {
             let bounds: Vec<Aabb> = self.faces.iter().map(|f| f.bound).collect();
             FaceBoxes::of(&bounds)
         })
+    }
+
+    /// Whether the model still keeps no box for any face that had none when
+    /// this was prepared. Once it keeps one, a boundary prepared again
+    /// reads that box, and its rays are cast from another centre.
+    fn boxed_as_read(&self, model: &Model) -> bool {
+        self.unboxed
+            .iter()
+            .all(|&i| model.face_bounds(&self.faces[i].face).is_none())
     }
 
     /// The face prepared among these, as the solid holds it.
@@ -1394,27 +1406,33 @@ impl SolidBoundary {
                 p.ring_chord.to_bits() == ring_chord.to_bits()
                     && p.tol == tol
                     && (p.checked || !check_closed)
+                    && p.boxed_as_read(model)
             },
             || {
                 // The faces of a solid prepared and kept at this chord and
                 // these tolerances, however its shells were checked.
                 let kept = model.kept_reads(|p: &Prepared| {
-                    p.ring_chord.to_bits() == ring_chord.to_bits() && p.tol == tol
+                    p.ring_chord.to_bits() == ring_chord.to_bits()
+                        && p.tol == tol
+                        && p.unboxed.is_empty()
                 });
-                let (prepared, boxed, taken) =
+                let (prepared, taken) =
                     Self::prepared(model, solid, ring_chord, check_closed, tol, &kept)?;
                 if taken > 0 {
                     crate::derived::note_derived(taken);
                     if crate::derived::checks_derived_reads() {
-                        let (fresh, fresh_boxed, _) =
+                        let (fresh, _) =
                             Self::prepared(model, solid, ring_chord, check_closed, tol, &[])?;
                         assert!(
-                            boxed == fresh_boxed && prepared.same(&fresh),
+                            prepared.unboxed == fresh.unboxed && prepared.same(&fresh),
                             "a boundary prepared from kept faces differs from its fresh one"
                         );
                     }
                 }
-                Ok((prepared, boxed))
+                // Another thread may have had the model keep a box for one
+                // of them since.
+                let keep = prepared.boxed_as_read(model);
+                Ok((prepared, keep))
             },
         )?;
         Ok(Self::sharing(prepared))
@@ -1439,12 +1457,12 @@ impl SolidBoundary {
         check_closed: bool,
         tol: Tolerances,
     ) -> OgeomResult<Self> {
-        let (prepared, _, _) = Self::prepared(model, solid, ring_chord, check_closed, tol, &[])?;
+        let (prepared, _) = Self::prepared(model, solid, ring_chord, check_closed, tol, &[])?;
         Ok(Self::sharing(std::sync::Arc::new(prepared)))
     }
 
-    /// The faces of `solid` prepared; whether every face's box was the one
-    /// the model keeps for it; and how many faces were taken from `kept`.
+    /// The faces of `solid` prepared, and how many of them were taken from
+    /// `kept`.
     ///
     /// `kept` are faces prepared at the same chord and tolerances, kept
     /// for solids whose nodes stand as they were read: a face one of them
@@ -1457,7 +1475,7 @@ impl SolidBoundary {
         check_closed: bool,
         tol: Tolerances,
         kept: &[std::sync::Arc<Prepared>],
-    ) -> OgeomResult<(Prepared, bool, usize)> {
+    ) -> OgeomResult<(Prepared, usize)> {
         let kind = model.kind_of(solid)?;
         // A compound of solids bounds their union: each lump's shells are
         // boundary, and a ray counts the crossings of all of them.
@@ -1528,7 +1546,9 @@ impl SolidBoundary {
         // Where every face keeps its box, preparing is a read per face. A
         // face without one is bounded from its geometry, which is the cost
         // worth spreading over threads.
-        let boxed = faces.iter().all(|face| model.face_bounds(face).is_some());
+        let unboxed: Vec<usize> = (0..faces.len())
+            .filter(|&i| model.face_bounds(&faces[i]).is_none())
+            .collect();
         let shared: Vec<Option<std::sync::Arc<PreparedFace>>> = faces
             .iter()
             .map(|face| kept.iter().find_map(|k| k.face_of(face)).cloned())
@@ -1538,7 +1558,7 @@ impl SolidBoundary {
             Some(shared) => Ok(std::sync::Arc::clone(shared)),
             None => prepare(face),
         };
-        let prepared = if boxed {
+        let prepared = if unboxed.is_empty() {
             faces
                 .iter()
                 .zip(&shared)
@@ -1572,8 +1592,8 @@ impl SolidBoundary {
                 winding: std::sync::OnceLock::new(),
                 places: std::sync::OnceLock::new(),
                 boxes: std::sync::OnceLock::new(),
+                unboxed,
             },
-            boxed,
             taken,
         ))
     }

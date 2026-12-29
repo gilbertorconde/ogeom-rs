@@ -1334,6 +1334,7 @@ pub(crate) fn fill(
                 // The other face the section must also lie in: a crossing
                 // with this edge outside it stops nothing that is kept, and a
                 // face bounded by thousands of edges would try every one.
+                let mut pierceable = None;
                 let across = if side == 0 {
                     &gb.faces[section.face_b]
                 } else {
@@ -1889,7 +1890,15 @@ pub(crate) fn fill(
                                     section,
                                     placed[k],
                                     (drawn, drange),
-                                    &across.surface,
+                                    pierceable.get_or_insert_with(|| {
+                                        ogeom_intersect::PreparedSurface::new(
+                                            across.surface.clone(),
+                                            ogeom_intersect::CurveSurfaceOptions::for_tolerances(
+                                                tol,
+                                            ),
+                                            tol,
+                                        )
+                                    }),
                                     cc.gap,
                                     tol,
                                 )?
@@ -4660,7 +4669,7 @@ fn pierced_where_leaving(
     section: &SectionRec,
     t: f64,
     (edge, range): (&Curve, (f64, f64)),
-    across: &SurfaceGeometry,
+    across: &ogeom_intersect::PreparedSurface,
     width: f64,
     tol: Tolerances,
 ) -> OgeomResult<Option<f64>> {
@@ -4677,12 +4686,7 @@ fn pierced_where_leaving(
     let sine = along_section.cross(along_edge).magnitude() / lengths;
     let doubt =
         (2.0 * width.max(foot.distance) / sine.max(f64::MIN_POSITIVE)).min(tol.confusion() * 1e5);
-    let met = ogeom_intersect::intersect_curve_surface(
-        edge,
-        across,
-        ogeom_intersect::CurveSurfaceOptions::for_tolerances(tol),
-        tol,
-    )?;
+    let met = across.intersect(edge)?;
     let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
     let Some(pierced) = met
         .crossings
