@@ -65,8 +65,16 @@ struct Jet {
 
 fn jet(surface: &SurfaceGeometry, at: (f64, f64), tol: Tolerances) -> Option<Jet> {
     let p = surface.point_at(at.0, at.1, tol).ok()?;
-    let (du, dv) = surface.d1_at(at.0, at.1, tol).ok()?;
-    let (duu, duv, dvv) = surface.d2_at(at.0, at.1, tol).ok()?;
+    // The point stays its own evaluation: a polynomial patch divides it by
+    // the weights' sum there and not in the jet, a last bit apart.
+    let ogeom_geom::SurfaceJet {
+        du,
+        dv,
+        d2u: duu,
+        duv,
+        d2v: dvv,
+        ..
+    } = surface.jet_at(at.0, at.1, tol).ok()?;
     let cross = du.cross(dv);
     let area = cross.magnitude();
     if area.is_nan() || area <= tol.confusion() {

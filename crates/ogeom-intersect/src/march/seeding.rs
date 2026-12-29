@@ -123,13 +123,10 @@ pub(super) fn seeded(
             .into_iter()
             .chain(rims(border_of, tol))
             .chain(extrusion_borders(border_of, tol));
+        let other =
+            crate::PreparedSurface::new(other.clone(), crate::CurveSurfaceOptions::default(), tol);
         for (border, at) in borders {
-            let Ok(met) = crate::intersect_curve_surface(
-                &border,
-                other,
-                crate::CurveSurfaceOptions::default(),
-                tol,
-            ) else {
+            let Ok(met) = other.intersect(&border) else {
                 continue;
             };
             for piercing in met.crossings {
