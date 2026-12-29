@@ -1,3 +1,4 @@
-- **Fixed: the `.brep` writer states which end of an edge is its start, and whether the edge's curves agree.**
+- **Fixed: the `.brep` writer states which end of an edge is its start, and states every curve of an edge over one range.**
   - Both vertices of a built edge were written in the same sense. Applications that read the format tell the two ends apart by sense, and could reject such a file, down to a plain box. The start is now written forward and the end reversed.
   - An edge whose curves had not been measured against each other was written as if they disagreed. The writer now measures them, by the same check the reader makes, and states what it finds.
+  - A chart over a range other than its edge's curve in space, as on the seam of a sphere or a cone, was written over its own range, though the edge said the ranges were shared. It is now written over the curve's, moved or stretched exactly. A line stretched so is written, and reads back, as a spline of degree one. Where no record states the chart so, an ellipse's say, it keeps its own range, and the edge says that the ranges are not shared.

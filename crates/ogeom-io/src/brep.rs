@@ -53,9 +53,22 @@
 //! instead, so [`write()`] states the start forward (`+`) and the end
 //! reversed (`-`), whatever sense the model holds them in.
 //!
-//! An edge record also states whether the edge's curves agree at each
-//! parameter. [`write()`] states it for an edge that already claims it or
-//! has no length, and otherwise measures the curves, by the same check
+//! ## One parameter along an edge
+//!
+//! An edge here may carry a chart curve over a range of its own, matched
+//! to the range of its curve in space end to end: a sphere's seam runs
+//! from `-pi/2` to `pi/2` in space and from `0` to `pi` in its chart, a
+//! cone's by its slant in space and by its height in its chart. The format
+//! has every curve of an edge read at one parameter, so [`write()`] states
+//! such a chart over the range of the curve in space: moved along its
+//! parameter where the two ranges are as long, and otherwise stretched,
+//! which a line (as a spline of degree one) and a spline take exactly.
+//!
+//! An edge record says whether its curves share their range, and whether
+//! they agree at each parameter. A chart no record states over the curve's
+//! range, an ellipse's say, is written over its own, and the edge says no
+//! to both. Otherwise the ranges are shared, and the curves agree where the
+//! edge already claims it, has no length, or measures so, by the check
 //! [`read`] makes.
 //!
 //! ## Trimmed and offset cones
@@ -167,11 +180,8 @@ pub fn write(model: &Model, root: &Shape, tol: Tolerances) -> OgeomResult<String
     }
 
     let _ = writeln!(out, "Curve2ds {}", tables.pcurves.len());
-    for (id, surface, shift) in &tables.pcurves {
-        let chart = chart(model, *id, *surface, tol)?;
-        let (form, own) = spelled2(&chart, tol)?;
-        let by = if own == *shift { 0.0 } else { own - shift };
-        let Some(stated) = shifted2(&form, by, tol)? else {
+    for (id, surface, parameter) in &tables.pcurves {
+        let Some(stated) = stated_chart(model, *id, *surface, *parameter, tol)? else {
             ogeom_bail!(Construction, "{UNSHIFTED}");
         };
         write_pcurve(&mut out, &stated, 0)?;
@@ -287,26 +297,66 @@ const UNSHIFTED: &str = "an edge has a curve the format states only at a shifted
 /// topology leaves first, and every placement anything refers to.
 ///
 /// A curve is written at a parameter shift (see [`spelled`]), and a chart
-/// curve on its surface at one, so each is keyed by what it is written as.
+/// curve on its surface over a range ([`Parameter`]), so each is keyed by
+/// what it is written as.
 #[derive(Default)]
 struct Tables {
     curves: Vec<(CurveId, f64)>,
-    pcurves: Vec<(PCurveId, SurfaceId, f64)>,
+    pcurves: Vec<(PCurveId, SurfaceId, Parameter)>,
     surfaces: Vec<SurfaceId>,
     locations: Vec<Location>,
     order: Vec<TShapeId>,
     index_of: FastMap<TShapeId, usize>,
     curve_at: FastMap<(CurveId, u64), usize>,
-    pcurve_at: FastMap<(PCurveId, SurfaceId, u64), usize>,
+    pcurve_at: FastMap<(PCurveId, SurfaceId, [u64; 4]), usize>,
     surface_at: FastMap<SurfaceId, usize>,
     location_at: FastMap<Location, usize>,
-    /// The shift each edge's parameter is written at: every one of its
-    /// curves is written at it, so they still agree at each parameter.
+    /// The shift each edge's parameter is written at: its curve in space is
+    /// written at it, and its charts over the range that gives.
     edge_shift: FastMap<TShapeId, f64>,
+    /// The parameter each of an edge's charts is written at, by the chart's
+    /// index among the edge's representations, where it is not the edge's
+    /// own shift.
+    chart_parameter: FastMap<(TShapeId, usize), Parameter>,
+    /// The edges with a chart left over a range that is not their curve's.
+    ranges_differ: FastSet<TShapeId>,
     /// Where each of an edge's charts is written as used: the placement of
     /// the face's surface as seen from the edge, once per use the faces
     /// make of it, by the chart's index among the edge's representations.
     chart_uses: FastMap<TShapeId, Vec<(usize, Location)>>,
+}
+
+/// The parameter a chart curve is written at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Parameter {
+    /// The chart's own, this much further on.
+    Shifted(f64),
+    /// The chart's own range `from`, stretched onto `to`.
+    Stretched { from: (f64, f64), to: (f64, f64) },
+}
+
+impl Parameter {
+    /// The range a chart over `range` is written over.
+    fn range(self, range: (f64, f64)) -> (f64, f64) {
+        match self {
+            Self::Shifted(shift) => (range.0 + shift, range.1 + shift),
+            Self::Stretched { to, .. } => to,
+        }
+    }
+
+    /// The parameter by its bits, for a table to be keyed by. A shift
+    /// states no range to stretch onto, which no stretch does.
+    const fn key(self) -> [u64; 4] {
+        match self {
+            Self::Shifted(shift) => [shift.to_bits(), 0, 0, 0],
+            Self::Stretched { from, to } => [
+                from.0.to_bits(),
+                from.1.to_bits(),
+                to.0.to_bits(),
+                to.1.to_bits(),
+            ],
+        }
+    }
 }
 
 impl Tables {
@@ -337,7 +387,25 @@ impl Tables {
                 if shift != 0.0 {
                     self.edge_shift.insert(shape.node(), shift);
                 }
-                for representation in &data.representations {
+                // The range the edge's curve in space is written over, which
+                // its charts are to share.
+                let onto = data.curve3d().and_then(|r| match r {
+                    EdgeRepr::Curve3d { range, .. } => Some((range.0 + shift, range.1 + shift)),
+                    _ => None,
+                });
+                for (index, representation) in data.representations.iter().enumerate() {
+                    let mut parameter = |charts: &[PCurveId], surface, range| {
+                        let (parameter, shared) =
+                            chart_parameter(model, charts, surface, range, onto, shift, tol)?;
+                        if parameter != Parameter::Shifted(shift) {
+                            self.chart_parameter
+                                .insert((shape.node(), index), parameter);
+                        }
+                        if !shared {
+                            self.ranges_differ.insert(shape.node());
+                        }
+                        OgeomResult::Ok(parameter)
+                    };
                     match representation {
                         EdgeRepr::Curve3d {
                             curve, location, ..
@@ -347,23 +415,25 @@ impl Tables {
                         }
                         EdgeRepr::PCurve {
                             curve,
+                            range,
                             surface,
                             location,
-                            ..
                         } => {
-                            self.take_pcurve(*curve, *surface, shift);
+                            let parameter = parameter(&[*curve], *surface, *range)?;
+                            self.take_pcurve(*curve, *surface, parameter);
                             self.take_surface(*surface);
                             self.take_location(&location.inverted());
                         }
                         EdgeRepr::Seam {
                             forward,
                             reversed,
+                            range,
                             surface,
                             location,
-                            ..
                         } => {
-                            self.take_pcurve(*forward, *surface, shift);
-                            self.take_pcurve(*reversed, *surface, shift);
+                            let parameter = parameter(&[*forward, *reversed], *surface, *range)?;
+                            self.take_pcurve(*forward, *surface, parameter);
+                            self.take_pcurve(*reversed, *surface, parameter);
                             self.take_surface(*surface);
                             self.take_location(&location.inverted());
                         }
@@ -412,11 +482,11 @@ impl Tables {
         }
     }
 
-    fn take_pcurve(&mut self, id: PCurveId, surface: SurfaceId, shift: f64) {
-        let key = (id, surface, shift.to_bits());
+    fn take_pcurve(&mut self, id: PCurveId, surface: SurfaceId, parameter: Parameter) {
+        let key = (id, surface, parameter.key());
         if !self.pcurve_at.contains_key(&key) {
             self.pcurve_at.insert(key, self.pcurves.len());
-            self.pcurves.push((id, surface, shift));
+            self.pcurves.push((id, surface, parameter));
         }
     }
 
@@ -451,9 +521,9 @@ impl Tables {
             .map_or(0, |at| at + 1)
     }
 
-    fn pcurve_number(&self, id: PCurveId, surface: SurfaceId, shift: f64) -> usize {
+    fn pcurve_number(&self, id: PCurveId, surface: SurfaceId, parameter: Parameter) -> usize {
         self.pcurve_at
-            .get(&(id, surface, shift.to_bits()))
+            .get(&(id, surface, parameter.key()))
             .map_or(0, |at| at + 1)
     }
 
@@ -494,19 +564,31 @@ fn write_record(
             // edge drops the claim. So an unclaimed edge is measured here.
             // An edge with no length has no curve in space for a chart to
             // disagree with, so it needs no measuring.
-            let agrees =
-                data.same_parameter() || data.degenerate || agree_on_parameter(model, data, tol);
+            //
+            // The claim and the check match the curves range to range. The
+            // format reads them at one parameter, so neither holds in it
+            // for a chart written over a range of its own.
+            let shared = !tables.ranges_differ.contains(&shape.node());
+            let agrees = shared
+                && (data.same_parameter()
+                    || data.degenerate
+                    || agree_on_parameter(model, data, tol));
             let _ = writeln!(out, "Ed");
             let _ = writeln!(
                 out,
                 " {} {} {} {}",
                 real(data.tolerance.get()),
                 usize::from(agrees),
-                1,
+                usize::from(shared),
                 usize::from(data.degenerate)
             );
             let shift = tables.edge_shift.get(&shape.node()).copied().unwrap_or(0.0);
             for (index, representation) in data.representations.iter().enumerate() {
+                let parameter = tables
+                    .chart_parameter
+                    .get(&(shape.node(), index))
+                    .copied()
+                    .unwrap_or(Parameter::Shifted(shift));
                 // Each use the faces make of a chart is its own line, at
                 // the placement that use names; a chart no face uses is
                 // written as if its face sat where the edge does.
@@ -547,15 +629,16 @@ fn write_record(
                         surface,
                         ..
                     } => {
+                        let range = parameter.range(*range);
                         for seen in seen {
                             let _ = writeln!(
                                 out,
                                 "2 {} {} {} {} {}",
-                                tables.pcurve_number(*curve, *surface, shift),
+                                tables.pcurve_number(*curve, *surface, parameter),
                                 tables.surface_number(*surface),
                                 tables.location_number(seen),
-                                real(range.0 + shift),
-                                real(range.1 + shift)
+                                real(range.0),
+                                real(range.1)
                             );
                         }
                     }
@@ -566,16 +649,17 @@ fn write_record(
                         surface,
                         ..
                     } => {
+                        let range = parameter.range(*range);
                         for seen in seen {
                             let _ = writeln!(
                                 out,
                                 "3 {} {} C0 {} {} {} {}",
-                                tables.pcurve_number(*forward, *surface, shift),
-                                tables.pcurve_number(*reversed, *surface, shift),
+                                tables.pcurve_number(*forward, *surface, parameter),
+                                tables.pcurve_number(*reversed, *surface, parameter),
                                 tables.surface_number(*surface),
                                 tables.location_number(seen),
-                                real(range.0 + shift),
-                                real(range.1 + shift)
+                                real(range.0),
+                                real(range.1)
                             );
                         }
                     }
@@ -1413,6 +1497,139 @@ fn chart(
         chart = Cow::Owned(chart.transformed(&Transform2::translation(moved), tol)?);
     }
     Ok(chart)
+}
+
+/// Chart curve `id` on `surface` as its record states it at `parameter`,
+/// or `None` where no record does.
+fn stated_chart(
+    model: &Model,
+    id: PCurveId,
+    surface: SurfaceId,
+    parameter: Parameter,
+    tol: Tolerances,
+) -> OgeomResult<Option<PlanarCurve>> {
+    let chart = chart(model, id, surface, tol)?;
+    let (form, own) = spelled2(&chart, tol)?;
+    match parameter {
+        Parameter::Shifted(shift) => {
+            let by = if own == shift { 0.0 } else { own - shift };
+            shifted2(&form, by, tol)
+        }
+        Parameter::Stretched { from, to } => {
+            stretched_onto(&form, (from.0 + own, from.1 + own), to, tol)
+        }
+    }
+}
+
+/// The parameter an edge's `charts` on `surface` are written at, both sides
+/// of a seam at one, and whether that is over the range `onto` the edge's
+/// curve in space is written over.
+///
+/// A chart over `range` is read with that curve end to end, so it is moved
+/// onto `onto` where the two are as long and stretched onto it where they
+/// are not. Where no record states it so, it keeps its own range at the
+/// edge's `shift`.
+fn chart_parameter(
+    model: &Model,
+    charts: &[PCurveId],
+    surface: SurfaceId,
+    range: (f64, f64),
+    onto: Option<(f64, f64)>,
+    shift: f64,
+    tol: Tolerances,
+) -> OgeomResult<(Parameter, bool)> {
+    let own = Parameter::Shifted(shift);
+    // An edge with no curve in space has no range to share.
+    let Some(onto) = onto else {
+        return Ok((own, true));
+    };
+    let as_it_stands = own.range(range);
+    if tol.same_parameter(as_it_stands.0, onto.0) && tol.same_parameter(as_it_stands.1, onto.1) {
+        return Ok((own, true));
+    }
+    let (length, wanted) = (range.1 - range.0, onto.1 - onto.0);
+    let parameter = if tol.same_parameter(length, wanted) {
+        Parameter::Shifted(onto.0 - range.0)
+    } else if length > 0.0 && wanted > 0.0 {
+        Parameter::Stretched {
+            from: range,
+            to: onto,
+        }
+    } else {
+        return Ok((own, false));
+    };
+    for id in charts {
+        if stated_chart(model, *id, surface, parameter, tol)?.is_none() {
+            return Ok((own, false));
+        }
+    }
+    Ok((parameter, true))
+}
+
+/// A spelled chart curve with its range `from` stretched evenly onto `to`:
+/// the same points in the same order, where a record states that exactly. A
+/// spline's knots stretch. A line's parameter is its length, so the stretch
+/// of it over `from` is the spline of degree one between its ends. A trim or
+/// an offset follows its basis. A conic's parameter does not stretch, and
+/// gives `None`.
+fn stretched_onto(
+    curve: &PlanarCurve,
+    from: (f64, f64),
+    to: (f64, f64),
+    tol: Tolerances,
+) -> OgeomResult<Option<PlanarCurve>> {
+    // The ends land on the ends to the digit, whatever the rounding between.
+    let onto = |u: f64| {
+        if u == from.0 {
+            to.0
+        } else if u == from.1 {
+            to.1
+        } else {
+            (u - from.0).mul_add((to.1 - to.0) / (from.1 - from.0), to.0)
+        }
+    };
+    Ok(match curve {
+        PlanarCurve::Line(l) => {
+            let ends = vec![l.point_at(from.0, tol)?, l.point_at(from.1, tol)?];
+            let knots = KnotVector::new(vec![to.0, to.0, to.1, to.1], 1)?;
+            Some(BSpline2d::new(knots, ends, tol)?.into())
+        }
+        PlanarCurve::BSpline(b) => {
+            let knots = b.knots().knots().iter().map(|k| onto(*k)).collect();
+            let knots = KnotVector::new(knots, b.knots().degree())?;
+            Some(BSpline2d::rational(knots, b.control_points().to_vec())?.into())
+        }
+        PlanarCurve::Trimmed(t) if !t.is_reversed() => {
+            match stretched_onto(t.basis(), from, to, tol)? {
+                // The stretch of a line covers `from` alone, all of the trim
+                // the edge runs over, and needs no trimming.
+                Some(basis) if is_line(t.basis()) => Some(basis),
+                Some(basis) => {
+                    let (s, e) = t.domain();
+                    Some(Trimmed2d::new(basis, onto(s), onto(e), tol)?.into())
+                }
+                None => None,
+            }
+        }
+        PlanarCurve::Offset(o) => match stretched_onto(o.basis(), from, to, tol)? {
+            Some(basis) => Some(PlanarCurve::Offset(Box::new(Offset2d::new(
+                basis,
+                o.distance(),
+            )?))),
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+/// Whether a chart curve is a line under its trims and offsets.
+fn is_line(curve: &PlanarCurve) -> bool {
+    match curve {
+        PlanarCurve::Line(_) => true,
+        PlanarCurve::Trimmed(t) => is_line(t.basis()),
+        PlanarCurve::Offset(o) => is_line(o.basis()),
+        _ => false,
+    }
 }
 
 /// The shift an edge's parameter is written at: zero, unless one of its
