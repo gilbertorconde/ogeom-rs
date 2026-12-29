@@ -1470,8 +1470,8 @@ fn cap_boundary(
     let off = on_top - frame.origin();
     let radius = (off - axis * axis.dot(off)).magnitude();
     let height = axis.dot(off);
-    // The rim's own frame raised, its handedness kept: the contact circle's
-    // parameter turns as the rim's does, on a mirrored rim too.
+    // The rim's own frame raised: the contact circle's parameter turns as
+    // the rim's does.
     let at = frame.with_origin(frame.origin() + axis * height);
     let contact_circle = ogeom_math::Circle::new(at, radius, tol)?;
     let contact: Curve = CircleCurve::new(contact_circle).into();
@@ -1869,19 +1869,14 @@ fn tool(
         let tangent = CircleCurve::new(rim.circle).d1_at(t0, tol)?;
         let plane = PlaneSurface::new(ogeom_math::Plane::through(p, Direction::new(tangent, tol)?));
         let face = ogeom_algo::make_face(model, plane.into(), &[wire], tol)?.shape;
-        // Turned the way the circle's parameter runs: against its frame's
-        // third axis where the frame is left-handed (a mirrored rim).
-        let frame = rim.circle.frame();
-        let direction = match frame.handedness() {
-            ogeom_math::Handedness::Right => frame.z(),
-            ogeom_math::Handedness::Left => -frame.z(),
-        };
+        // Turned the way the circle's parameter runs, counterclockwise about
+        // its frame's third axis.
         let turned = ogeom_algo::make_revolution(
             model,
             &face,
             Axis {
                 location: rim.circle.centre(),
-                direction,
+                direction: rim.circle.frame().z(),
             },
             t1 - t0,
             tol,

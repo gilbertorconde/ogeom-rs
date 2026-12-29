@@ -37,13 +37,18 @@ fn dir(x: f64, y: f64, z: f64) -> Direction {
 /// A planar face on the `xy` plane bounded by the polygon through `points`,
 /// its edges trimmed on the plane.
 fn polygon_face(model: &mut Model, points: &[(f64, f64)]) -> Shape {
+    polygon_face_on(model, points, Plane::XY)
+}
+
+/// [`polygon_face`] on `plane`, through the `xy` plane's points.
+fn polygon_face_on(model: &mut Model, points: &[(f64, f64)], plane: Plane) -> Shape {
     let points: Vec<Point> = points
         .iter()
         .map(|(x, y)| Point::new(*x, *y, 0.0))
         .collect();
     let wire = make_polygon(model, &points, true, T).unwrap().shape;
     let edges = model.ordered_children_of(&wire).unwrap();
-    let plane = SurfaceGeometry::Plane(PlaneSurface::new(Plane::XY));
+    let plane = SurfaceGeometry::Plane(PlaneSurface::new(plane));
     let face = make_face_with_pcurves(model, plane, &[edges], T)
         .unwrap()
         .shape;
@@ -381,15 +386,24 @@ fn a_square_grown_across_one_edge_by_five_is_ten_by_fifteen() {
 }
 
 /// The face's side is read from its boundary, not from how the boundary
-/// happens to be wound: a clockwise square grows away from itself too,
+/// happens to be wound about the world's `z`: a square walked clockwise
+/// seen from above, on a plane facing down, grows away from itself too,
 /// square to a slanted edge.
 #[test]
 fn a_clockwise_face_grows_away_from_itself_across_a_slanted_edge() {
     let mut model = Model::new();
-    // A unit-diagonal diamond walked clockwise.
+    // A unit-diagonal diamond walked clockwise about `z`, counterclockwise
+    // about its plane's normal.
     let s = 10.0 / 2.0_f64.sqrt();
     let points = [(0.0, 0.0), (-s, s), (0.0, 2.0 * s), (s, s)];
-    let diamond = polygon_face(&mut model, &points);
+    let down = Frame::new(
+        Point::ORIGIN,
+        Direction::new(Vector::new(0.0, 0.0, -1.0), T).unwrap(),
+        Direction::X,
+        T,
+    )
+    .unwrap();
+    let diamond = polygon_face_on(&mut model, &points, Plane::new(down));
     let edge = edge_between(
         &model,
         &diamond,

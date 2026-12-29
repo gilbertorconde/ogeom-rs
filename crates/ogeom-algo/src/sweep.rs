@@ -94,8 +94,10 @@ pub fn make_prism(
     let datum = model.add_datum(Transform::translation(vector));
     let displacement = Location::of(datum);
 
+    let baked = unmirrored(model, profile, tol)?;
+    let profile = baked.as_ref().map_or(profile, |b| &b.shape);
     let rails = &mut Rails::default();
-    match model.kind_of(profile)? {
+    let built = match model.kind_of(profile)? {
         ShapeType::Face => {
             crate::build::trimmed_or_fitted_where_bare(model, profile, tol)?;
             prism_over_face(
@@ -144,7 +146,51 @@ pub fn make_prism(
             "a {other:?} cannot be swept into anything; sweep an edge, a wire, \
              a face, or a shell or compound of faces"
         ),
+    }?;
+    after_bake(model, baked, built)
+}
+
+/// `profile` baked into the world where a face of it is placed by a
+/// reflection, with the bake's history; `None` where none is.
+///
+/// A face placed by a reflection keeps its rings counterclockwise in its
+/// chart, and so runs them clockwise about its normal in the world. A sweep
+/// builds its walls from the rings' walk in the world and its caps from the
+/// profile's rings, and the two must walk each shared edge opposite ways: a
+/// reflected cap would need its rings turned round for the walls to face out,
+/// and its trim would then run against it. Baked, the profile's surfaces and
+/// rings stand in the world as they are used, and both read alike.
+fn unmirrored(model: &mut Model, profile: &Shape, tol: Tolerances) -> OgeomResult<Option<Built>> {
+    for face in ogeom_topo::explore(model, profile, ogeom_topo::Filter::OfType(ShapeType::Face))? {
+        let Some(data) = model.node(&face).and_then(|n| n.data().as_face()) else {
+            continue;
+        };
+        let placement = face.transform(model.datums())? * data.location.composed(model.datums())?;
+        if !placement.preserves_handedness() {
+            return crate::convert::baked_shape(model, profile, tol).map(Some);
+        }
     }
+    Ok(None)
+}
+
+/// `built` from a baked profile, its history read from the profile as given.
+///
+/// The bake's twin of a profile shape the sweep does not keep, such as a face
+/// it rebuilt as a cap, is no image of it: an image is a shape of the result.
+fn after_bake(model: &Model, baked: Option<Built>, built: Built) -> OgeomResult<Built> {
+    let Some(bake) = baked else {
+        return Ok(built);
+    };
+    let held: ogeom_core::FastSet<SameKey> =
+        ogeom_topo::explore(model, &built.shape, ogeom_topo::Filter::All)?
+            .into_iter()
+            .map(SameKey)
+            .collect();
+    let history = bake
+        .history
+        .then(&built.history)
+        .with_images_only(|image| held.contains(&SameKey(image.clone())));
+    Ok(Built::new(built.shape, history))
 }
 
 /// Sweep a planar face into a tapered prism: every wall leans by `taper`.
@@ -1127,8 +1173,10 @@ pub fn make_revolution(
         },
     };
 
+    let baked = unmirrored(model, profile, tol)?;
+    let profile = baked.as_ref().map_or(profile, |b| &b.shape);
     let rails = &mut Rails::default();
-    match model.kind_of(profile)? {
+    let built = match model.kind_of(profile)? {
         ShapeType::Face => {
             revolution_over_face(model, rails, &mut Walls::default(), profile, &turn, tol)
         }
@@ -1172,7 +1220,8 @@ pub fn make_revolution(
             "a {other:?} cannot be revolved into anything; revolve an edge, a \
              wire, a face, or a shell or compound of faces"
         ),
-    }
+    }?;
+    after_bake(model, baked, built)
 }
 
 /// A face revolved into a solid.

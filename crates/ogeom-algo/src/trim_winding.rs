@@ -446,7 +446,7 @@ fn net_turn(
 }
 
 /// What [`bezier_nets`] makes of a pcurve.
-enum Nets {
+pub(crate) enum Nets {
     /// Not a spline, nor a trim of one.
     NotSpline,
     /// A spline whose pieces cannot be read: a weight not positive, a range
@@ -458,7 +458,13 @@ enum Nets {
 
 /// The Bezier pieces of a spline pcurve, or a trim of one, from `from` to
 /// `to` of its own parameter, cut to that range and moved by `shift`.
-fn bezier_nets(curve: &PlanarCurve, from: f64, to: f64, shift: Vector2, tol: Tolerances) -> Nets {
+pub(crate) fn bezier_nets(
+    curve: &PlanarCurve,
+    from: f64,
+    to: f64,
+    shift: Vector2,
+    tol: Tolerances,
+) -> Nets {
     use ogeom_math::bspline::Blend as _;
     match curve {
         PlanarCurve::Trimmed(t) if matches!(t.basis(), PlanarCurve::BSpline(_)) => {

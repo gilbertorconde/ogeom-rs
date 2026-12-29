@@ -6,7 +6,11 @@
 //! "the point at 0" is a specific place that survives the shape being stored,
 //! reloaded and transformed.
 //!
-//! Conics live in their frame's `xy` plane, with the frame's `z` as the normal.
+//! Conics live in their frame's `xy` plane, with the frame's `z` as the normal
+//! they run counterclockwise about. A frame given left-handed, as a mirror
+//! leaves one, is stated by its right-handed twin: the conic's points are read
+//! from `x` and `y` alone, so the twin, with `z = x × y`, states the same conic
+//! at every parameter.
 //!
 //! Evaluation and derivatives are in [`crate::elementary`]; this module holds
 //! the descriptions and the queries that follow directly from them.
@@ -15,7 +19,7 @@
 
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 
-use crate::{Frame, Frame2, Point, Point2, Transform, Transform2};
+use crate::{Frame, Frame2, Handedness, Point, Point2, Transform, Transform2};
 
 /// The complete elliptic integral of the second kind, `E(m)`, for `m` in
 /// `[0, 1]`.
@@ -60,6 +64,15 @@ fn check_positive(name: &str, value: f64, tol: Tolerances) -> OgeomResult<()> {
         ogeom_bail!(Construction, "{name} {value} must be finite and positive");
     }
     Ok(())
+}
+
+/// `frame`, or where it is left-handed, its twin with the same origin, `x`
+/// and `y` and the opposite `z`.
+const fn right_handed(frame: Frame) -> Frame {
+    match frame.handedness() {
+        Handedness::Right => frame,
+        Handedness::Left => frame.with_z_reversed().mirrored(),
+    }
 }
 
 /// A circle in space.
@@ -128,13 +141,20 @@ pub struct Parabola2 {
 impl Circle {
     /// A circle of `radius` in the `xy` plane of `frame`.
     ///
+    /// A left-handed `frame` is stated on its right-handed twin, the same
+    /// origin, `x` and `y` with `z` reversed: every point keeps its
+    /// parameter, and `frame()` returns the twin.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if `radius` is
     /// not finite and positive.
     pub fn new(frame: Frame, radius: f64, tol: Tolerances) -> OgeomResult<Self> {
         check_positive("circle radius", radius, tol)?;
-        Ok(Self { frame, radius })
+        Ok(Self {
+            frame: right_handed(frame),
+            radius,
+        })
     }
 
     /// The circle through three points.
@@ -235,6 +255,10 @@ impl Ellipse {
     /// An ellipse with the given radii in the `xy` plane of `frame`, the major
     /// radius along `x`.
     ///
+    /// A left-handed `frame` is stated on its right-handed twin, the same
+    /// origin, `x` and `y` with `z` reversed: every point keeps its
+    /// parameter, and `frame()` returns the twin.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if either
@@ -258,7 +282,7 @@ impl Ellipse {
         // major: a circle, whose focal distance is zero rather than the
         // root of a negative.
         Ok(Self {
-            frame,
+            frame: right_handed(frame),
             major_radius,
             minor_radius: minor_radius.min(major_radius),
         })
@@ -355,6 +379,10 @@ impl Ellipse {
 impl Hyperbola {
     /// A hyperbola with the given radii in the `xy` plane of `frame`.
     ///
+    /// A left-handed `frame` is stated on its right-handed twin, the same
+    /// origin, `x` and `y` with `z` reversed: every point keeps its
+    /// parameter, and `frame()` returns the twin.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if either
@@ -369,7 +397,7 @@ impl Hyperbola {
         check_positive("major radius", major_radius, tol)?;
         check_positive("minor radius", minor_radius, tol)?;
         Ok(Self {
-            frame,
+            frame: right_handed(frame),
             major_radius,
             minor_radius,
         })
@@ -447,13 +475,20 @@ impl Parabola {
     /// The apex is at the frame origin and the curve opens along `+x`. The
     /// focus sits at distance `focal` from the apex along `+x`.
     ///
+    /// A left-handed `frame` is stated on its right-handed twin, the same
+    /// origin, `x` and `y` with `z` reversed: every point keeps its
+    /// parameter, and `frame()` returns the twin.
+    ///
     /// # Errors
     ///
     /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if `focal` is
     /// not finite and positive. A zero focal length degenerates to a ray.
     pub fn new(frame: Frame, focal: f64, tol: Tolerances) -> OgeomResult<Self> {
         check_positive("focal length", focal, tol)?;
-        Ok(Self { frame, focal })
+        Ok(Self {
+            frame: right_handed(frame),
+            focal,
+        })
     }
 
     /// The frame positioning this parabola.
@@ -790,6 +825,48 @@ mod tests {
     use approx::assert_relative_eq;
 
     const T: Tolerances = Tolerances::millimetres();
+
+    /// A conic given a left-handed frame keeps that frame's origin, `x` and
+    /// `y`, so every point where it was, and turns counterclockwise about
+    /// its frame's `z`, now `x × y`.
+    #[test]
+    fn a_conic_on_a_left_handed_frame_is_stated_on_its_right_handed_twin() {
+        let tilted = Frame::new(
+            Point::new(1.0, -2.0, 0.5),
+            Direction::new(Vector::new(0.3, -0.2, 1.0), T).unwrap(),
+            Direction::new(Vector::new(1.0, 0.4, 0.0), T).unwrap(),
+            T,
+        )
+        .unwrap();
+        let left = tilted.mirrored();
+        assert_eq!(left.handedness(), Handedness::Left);
+        let frames = [
+            Circle::new(left, 2.0, T).unwrap().frame(),
+            Ellipse::new(left, 3.0, 1.0, T).unwrap().frame(),
+            Hyperbola::new(left, 3.0, 1.0, T).unwrap().frame(),
+            Parabola::new(left, 0.5, T).unwrap().frame(),
+        ];
+        let normal = left.x().vector().cross(left.y().vector());
+        for frame in frames {
+            assert_eq!(frame.handedness(), Handedness::Right);
+            assert_eq!(frame.origin(), left.origin());
+            assert_eq!(frame.x(), left.x());
+            assert_eq!(frame.y(), left.y());
+            assert_relative_eq!(
+                (frame.z().vector() - normal).magnitude(),
+                0.0,
+                epsilon = 1e-15
+            );
+        }
+        let mirror = Transform::plane_mirror(Point::ORIGIN, Direction::X);
+        let circle = Circle::new(tilted, 2.0, T).unwrap();
+        let twice = circle
+            .transformed(&mirror, T)
+            .unwrap()
+            .transformed(&mirror, T)
+            .unwrap();
+        assert!(twice.frame().is_equal(&circle.frame(), T));
+    }
 
     #[test]
     fn degenerate_sizes_are_refused() {

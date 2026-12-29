@@ -1520,9 +1520,10 @@ fn check_face(
             }
         }
     }
-    for fault in crate::planar_faces::nesting_faults(model, face, tol)? {
-        use crate::planar_faces::Nesting;
-        let (severity, what) = match fault {
+    use crate::planar_faces::Nesting;
+    let nesting = crate::planar_faces::nesting_faults(model, face, tol)?;
+    for fault in &nesting {
+        let (severity, what) = match *fault {
             Nesting::Outside(hole) => (
                 Severity::Broken,
                 format!(
@@ -1538,7 +1539,7 @@ fn check_face(
                  other: the face has no one outer wire and encloses no single region"
                 ),
             ),
-            Nesting::Crossing(why) => (
+            Nesting::Crossing(ref why) => (
                 Severity::Broken,
                 format!("its wires do not nest ({why}): the face encloses no single region"),
             ),
@@ -1571,7 +1572,7 @@ fn check_face(
                  single region"
                 ),
             ),
-            Nesting::Unproved(why) => (
+            Nesting::Unproved(ref why) => (
                 Severity::Suspect,
                 format!(
                     "how its wires nest is not proved ({why}): the mesher, the classifier \
@@ -1581,7 +1582,9 @@ fn check_face(
         };
         found.note(severity, face, ShapeType::Face, what);
     }
-    for crossing in crate::chart_crossings(model, face, tol)? {
+    let crossings = crate::chart_crossings(model, face, tol)?;
+    let crossed = !crossings.is_empty();
+    for crossing in crossings {
         let at = crossing.at;
         let [(wa, ea), (wb, eb)] = crossing.edges;
         found.note(
@@ -1595,6 +1598,38 @@ fn check_face(
                 at.x, at.y, at.z
             ),
         );
+    }
+    // Which way a wire runs means something only on a boundary that
+    // nests and does not cross itself: one outer wire round holes apart.
+    // A hole wound like its outer wire is named once, above.
+    if crossed || nesting.iter().any(|n| !matches!(n, Nesting::Wound(_))) {
+        return Ok(());
+    }
+    for fault in crate::wire_sense::sense_faults(model, face, tol)? {
+        use crate::wire_sense::Sense;
+        match fault {
+            Sense::Outer(outer) => found.note(
+                Severity::Broken,
+                face,
+                ShapeType::Face,
+                format!(
+                    "its outer wire {outer} runs against the face: walked as the face \
+                     uses it, it keeps the region it bounds on its right in its \
+                     surface's chart, so the face is the outside of its boundary"
+                ),
+            ),
+            Sense::Hole(hole) if !nesting.contains(&Nesting::Wound(hole)) => found.note(
+                Severity::Broken,
+                face,
+                ShapeType::Face,
+                format!(
+                    "its hole {hole} runs the way an outer wire does: walked as the face uses it, \
+                     it keeps the region it cuts away on its left in its surface's \
+                     chart, so it bounds the face on its outside"
+                ),
+            ),
+            Sense::Hole(_) => {}
+        }
     }
     Ok(())
 }
@@ -3719,6 +3754,7 @@ mod tests {
     /// walks each of its four edges the same way as the face beside it:
     /// `check` names those four edges, in the closed box and in a sheet of
     /// that face and one neighbour, where it names the one edge they share.
+    /// The face itself is inside out, and is named for it.
     #[test]
     fn an_edge_both_faces_walk_the_same_way_is_named() {
         let mut model = Model::new();
@@ -3752,7 +3788,14 @@ mod tests {
         let mut ring_nodes: Vec<TShapeId> = ring.iter().map(Shape::node).collect();
         ring_nodes.sort();
         assert_eq!(named, ring_nodes, "{diagnosis}");
-        assert!(diagnosis.is_usable(), "{diagnosis}");
+        let inside_out: Vec<&Problem> = diagnosis
+            .of(Severity::Broken)
+            .into_iter()
+            .filter(|p| p.what.contains("runs against the face"))
+            .collect();
+        assert_eq!(inside_out.len(), 1, "{diagnosis}");
+        assert!(inside_out[0].at.is_same(&walked_back), "{diagnosis}");
+        assert_eq!(diagnosis.of(Severity::Broken).len(), 1, "{diagnosis}");
 
         let beside = faces
             .iter()
@@ -4066,7 +4109,8 @@ mod tests {
     /// ring, each seam occurrence read on the side the face lies against,
     /// runs from one side to the other a whole period the wrong way, which
     /// a boolean through the wall reads as a strand that dangles. The wall
-    /// is named, and nothing else; the drum as built is valid.
+    /// is named, and so is each cap, whose rim now runs against it; the
+    /// drum as built is valid.
     #[test]
     fn rims_turned_over_under_their_uses_leave_the_wall_s_seam_open() {
         let turns: [fn(Frame) -> Frame; 2] = [
@@ -4080,6 +4124,7 @@ mod tests {
                 let diagnosis = check(&model, &turned, T).unwrap();
                 let named = seam_side_findings(&diagnosis);
                 assert_eq!(named.len(), 1, "{diagnosis}");
+                assert_eq!(caps_inside_out(&diagnosis), 2, "{diagnosis}");
                 assert_eq!(named[0].severity, Severity::Broken);
                 let wall = model.node(&named[0].at).unwrap().data().as_face().unwrap();
                 assert!(
@@ -4094,16 +4139,26 @@ mod tests {
         }
     }
 
+    /// How many faces `diagnosis` names inside out.
+    fn caps_inside_out(diagnosis: &Diagnosis) -> usize {
+        diagnosis
+            .problems
+            .iter()
+            .filter(|p| p.what.contains("runs against the face"))
+            .count()
+    }
+
     /// The same turned drum restated as splines: the wall's chart closes
     /// without repeating, so every pcurve stands where its domain puts it
-    /// and the ring is read as stated, as the boolean reads it. It is not
-    /// named.
+    /// and the ring is read as stated, as the boolean reads it. The wall is
+    /// not named; the caps, whose rims run against them, are.
     #[test]
     fn rims_turned_over_on_a_chart_that_does_not_repeat_are_not_named() {
         let (mut model, _, turned) = rims_turned(false, |f| f.mirrored());
         let splines = crate::to_nurbs(&mut model, &turned, T).unwrap().shape;
         let diagnosis = check(&model, &splines, T).unwrap();
         assert!(seam_side_findings(&diagnosis).is_empty(), "{diagnosis}");
+        assert_eq!(caps_inside_out(&diagnosis), 2, "{diagnosis}");
     }
 
     /// A rim stated a whole turn off the wall's window, still running the

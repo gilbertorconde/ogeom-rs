@@ -914,9 +914,18 @@ fn a_ring_closed_within_confusion_far_from_the_spine_keeps_its_winding() {
     .unwrap()
     .shape;
     let hole = m.ordered_children_of(&hole).unwrap();
+    // The outer ring runs clockwise about `x`, the hole counterclockwise: on
+    // a plane facing `-x` each runs as its role asks.
+    let zy = Frame::new(
+        Point::ORIGIN,
+        Direction::new(Vector::new(-1.0, 0.0, 0.0), T).unwrap(),
+        Direction::Y,
+        T,
+    )
+    .unwrap();
     let holed = gapped(
         &mut m,
-        yz,
+        zy,
         &[
             Point::new(0.0, 0.0, 4.0),
             Point::new(0.0, 4.0, 4.0),
