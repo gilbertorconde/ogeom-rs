@@ -21,6 +21,7 @@ use smallvec::SmallVec;
 pub type DerivativeGrid<P> = SmallVec<[SmallVec<[P; 4]>; 4]>;
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 
+use crate::knots::SMALL_ORDER;
 use crate::{KnotVector, Point, Point2, Vector, Vector2};
 
 /// The affine structure a control point needs: scaling and addition.
@@ -2160,6 +2161,78 @@ pub fn surface_derivatives<P: Blend>(
     Ok(out)
 }
 
+/// [`surface_derivatives`] up to total order `R - 1`, bit for bit, in a
+/// table of fixed size: what the innermost loops, which ask for order one
+/// or two at each point, move about at the least cost.
+///
+/// # Errors
+///
+/// As [`surface_derivatives`].
+pub fn surface_jet<P: Blend, const R: usize>(
+    ku: &KnotVector,
+    kv: &KnotVector,
+    grid: &ControlGrid<P>,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<[[P; R]; R]> {
+    let mut out = [[P::zero(); R]; R];
+    if let Some((point, _)) = sum_jet(&mut out, ku, kv, grid, u, v, tol)? {
+        out[0][0] = point;
+    }
+    Ok(out)
+}
+
+/// [`rational_surface_derivatives`] up to total order `R - 1`, bit for
+/// bit, in a table of fixed size, as [`surface_jet`] is.
+///
+/// # Errors
+///
+/// As [`rational_surface_derivatives`].
+pub fn rational_surface_jet<P: Blend, const R: usize>(
+    ku: &KnotVector,
+    kv: &KnotVector,
+    grid: &ControlGrid<Weighted<P>>,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<[[P; R]; R]> {
+    let mut h = [[Weighted::zero(); R]; R];
+    let far = sum_jet(&mut h, ku, kv, grid, u, v, tol)?;
+    let mut out = [[P::zero(); R]; R];
+    quotient(&mut out, &h, far.map(|(point, _)| point), R - 1, tol)?;
+    Ok(out)
+}
+
+/// [`sum_table`] into a table of fixed size.
+#[inline(always)]
+fn sum_jet<P: Blend, const R: usize>(
+    out: &mut [[P; R]; R],
+    ku: &KnotVector,
+    kv: &KnotVector,
+    grid: &ControlGrid<P>,
+    u: f64,
+    v: f64,
+    tol: Tolerances,
+) -> OgeomResult<Option<(P, P)>> {
+    let (p, q) = (ku.degree(), kv.degree());
+    if p >= SMALL_ORDER || q >= SMALL_ORDER {
+        return sum_table(out, ku, kv, grid, u, v, R - 1, tol);
+    }
+    check_grid_shape(ku, kv, grid)?;
+    let (su, sv) = (ku.span(u, tol)?, kv.span(v, tol)?);
+    let (du, dv) = (ku.basis_jet::<R>(su, u), kv.basis_jet::<R>(sv, v));
+    let du = du.each_ref().map(|row| &row[..=p]);
+    let dv = dv.each_ref().map(|row| &row[..=q]);
+    let window = |i: usize| grid.row_window(su - p + i, sv, q);
+    if stands_far(window, p) {
+        let point = far_table(out, &du, &dv, window, R - 1);
+        return Ok(Some((point, window(0)[0])));
+    }
+    plain_table(out, &du, &dv, window, R - 1);
+    Ok(None)
+}
+
 /// A table of zeros for derivatives up to total order `order`.
 #[inline(always)]
 fn zero_table<P: Blend>(order: usize) -> DerivativeGrid<P> {
@@ -2176,7 +2249,7 @@ fn zero_table<P: Blend>(order: usize) -> DerivativeGrid<P> {
 /// filled in place: it is held inline, and each move of it is a copy.
 #[allow(clippy::too_many_arguments)]
 fn sum_table<P: Blend>(
-    out: &mut DerivativeGrid<P>,
+    out: &mut [impl AsMut<[P]>],
     ku: &KnotVector,
     kv: &KnotVector,
     grid: &ControlGrid<P>,
@@ -2213,30 +2286,30 @@ fn stands_far<'a, P: Blend + 'a>(window: impl Fn(usize) -> &'a [P], p: usize) ->
 /// The plain sums of the span's rows, given by `window`, into `out`.
 #[inline(always)]
 fn plain_table<'a, P: Blend + 'a>(
-    out: &mut DerivativeGrid<P>,
-    du: &crate::knots::DerivativeRows,
-    dv: &crate::knots::DerivativeRows,
+    out: &mut [impl AsMut<[P]>],
+    du: &[impl AsRef<[f64]>],
+    dv: &[impl AsRef<[f64]>],
     window: impl Fn(usize) -> &'a [P],
     order: usize,
 ) {
     // All u orders use the same row sums for a given v order. Finish
     // that column before reusing the scratch for the next one.
-    let mut across = SmallVec::<[P; 8]>::with_capacity(du[0].len());
+    let mut across = SmallVec::<[P; 8]>::with_capacity(du[0].as_ref().len());
     for (l, weights_v) in dv.iter().enumerate() {
         across.clear();
-        for i in 0..du[0].len() {
+        for i in 0..du[0].as_ref().len() {
             let mut inner = P::zero();
-            for (&point, &weight_v) in window(i).iter().zip(weights_v) {
+            for (&point, &weight_v) in window(i).iter().zip(weights_v.as_ref()) {
                 inner = inner.add(point.scale(weight_v));
             }
             across.push(inner);
         }
         for (row, weights_u) in out.iter_mut().zip(du).take(order + 1 - l) {
             let mut total = P::zero();
-            for (&value, &weight_u) in across.iter().zip(weights_u) {
+            for (&value, &weight_u) in across.iter().zip(weights_u.as_ref()) {
                 total = total.add(value.scale(weight_u));
             }
-            row[l] = total;
+            row.as_mut()[l] = total;
         }
     }
 }
@@ -2247,21 +2320,21 @@ fn plain_table<'a, P: Blend + 'a>(
 /// would alone.
 #[inline(never)]
 fn far_table<'a, P: Blend + 'a>(
-    out: &mut DerivativeGrid<P>,
-    du: &crate::knots::DerivativeRows,
-    dv: &crate::knots::DerivativeRows,
+    out: &mut [impl AsMut<[P]>],
+    du: &[impl AsRef<[f64]>],
+    dv: &[impl AsRef<[f64]>],
     window: impl Fn(usize) -> &'a [P],
     order: usize,
 ) -> P {
     let first = window(0)[0];
-    let mut across = SmallVec::<[P; 8]>::with_capacity(du[0].len());
+    let mut across = SmallVec::<[P; 8]>::with_capacity(du[0].as_ref().len());
     let mut point = P::zero();
     for (l, weights_v) in dv.iter().enumerate() {
         across.clear();
-        for (i, &weight_u) in du[0].iter().enumerate() {
+        for (i, &weight_u) in du[0].as_ref().iter().enumerate() {
             let mut inner = P::zero();
             let mut whole = P::zero();
-            for (&control, &weight_v) in window(i).iter().zip(weights_v) {
+            for (&control, &weight_v) in window(i).iter().zip(weights_v.as_ref()) {
                 inner = inner.add(control.relative_to(first).scale(weight_v));
                 if l == 0 {
                     whole = whole.add(control.scale(weight_v));
@@ -2274,10 +2347,10 @@ fn far_table<'a, P: Blend + 'a>(
         }
         for (row, weights_u) in out.iter_mut().zip(du).take(order + 1 - l) {
             let mut total = P::zero();
-            for (&value, &weight_u) in across.iter().zip(weights_u) {
+            for (&value, &weight_u) in across.iter().zip(weights_u.as_ref()) {
                 total = total.add(value.scale(weight_u));
             }
-            row[l] = total;
+            row.as_mut()[l] = total;
         }
     }
     point
@@ -2335,7 +2408,9 @@ pub fn rational_surface_derivatives<P: Blend>(
     // no term carries the point itself; the point is the one summed whole.
     let mut h = zero_table(order);
     let far = sum_table(&mut h, ku, kv, grid, u, v, order, tol)?;
-    quotient(&h, far.map(|(point, _)| point), order, tol)
+    let mut out = zero_table(order);
+    quotient(&mut out, &h, far.map(|(point, _)| point), order, tol)?;
+    Ok(out)
 }
 
 /// A surface's derivative table as [`surface_derivatives`] sums it, with
@@ -2387,7 +2462,10 @@ impl<P: Blend> SurfaceSums<Weighted<P>> {
     /// As [`rational_surface_derivatives`].
     pub fn derivatives(&self, tol: Tolerances) -> OgeomResult<DerivativeGrid<P>> {
         let whole = self.origin.map(|_| self.point);
-        quotient(&self.table, whole, self.table.len() - 1, tol)
+        let order = self.table.len() - 1;
+        let mut out = zero_table(order);
+        quotient(&mut out, &self.table, whole, order, tol)?;
+        Ok(out)
     }
 }
 
@@ -2420,18 +2498,19 @@ pub fn surface_sums<P: Blend>(
     Ok(sums)
 }
 
-/// The quotient rule of [`rational_surface_derivatives`] on `h`, a
-/// homogeneous table up to total order `order` as [`sum_table`] fills it,
+/// The quotient rule of [`rational_surface_derivatives`] into `s`, a table
+/// of zeros, from `h`, a homogeneous table up to total order `order` as [`sum_table`] fills it,
 /// `whole` the point summed whole where `h` is summed relative to the
 /// span's first control.
 #[inline(always)]
-fn quotient<P: Blend>(
-    h: &DerivativeGrid<Weighted<P>>,
+fn quotient<P: Blend, S: AsRef<[P]> + AsMut<[P]>>(
+    s: &mut [S],
+    h: &[impl AsRef<[Weighted<P>]>],
     whole: Option<Weighted<P>>,
     order: usize,
     tol: Tolerances,
-) -> OgeomResult<DerivativeGrid<P>> {
-    let w0 = h[0][0].weight;
+) -> OgeomResult<()> {
+    let w0 = h[0].as_ref()[0].weight;
     if w0.abs() <= tol.confusion() {
         ogeom_bail!(
             Numeric,
@@ -2439,40 +2518,37 @@ fn quotient<P: Blend>(
         );
     }
 
-    let mut s: DerivativeGrid<P> =
-        core::iter::repeat_with(|| core::iter::repeat_with(P::zero).take(order + 1).collect())
-            .take(order + 1)
-            .collect();
+    let weight = |i: usize, j: usize| h[i].as_ref()[j].weight;
     for k in 0..=order {
         // Each value reads only lower orders in both directions, so the
         // total order's bound holds the recurrence closed.
         for l in 0..=order - k {
-            let mut value = h[k][l].scaled;
+            let mut value = h[k].as_ref()[l].scaled;
             #[allow(clippy::cast_precision_loss)]
             for i in 1..=k {
                 let c = binomial_coefficient(k, i) as f64;
-                value = value.sub(s[k - i][l].scale(c * h[i][0].weight));
+                value = value.sub(s[k - i].as_ref()[l].scale(c * weight(i, 0)));
             }
             #[allow(clippy::cast_precision_loss)]
             for j in 1..=l {
                 let c = binomial_coefficient(l, j) as f64;
-                value = value.sub(s[k][l - j].scale(c * h[0][j].weight));
+                value = value.sub(s[k].as_ref()[l - j].scale(c * weight(0, j)));
             }
             #[allow(clippy::cast_precision_loss)]
             for i in 1..=k {
                 let ci = binomial_coefficient(k, i) as f64;
                 for j in 1..=l {
                     let cj = binomial_coefficient(l, j) as f64;
-                    value = value.sub(s[k - i][l - j].scale(ci * cj * h[i][j].weight));
+                    value = value.sub(s[k - i].as_ref()[l - j].scale(ci * cj * weight(i, j)));
                 }
             }
-            s[k][l] = value.scale(1.0 / w0);
+            s[k].as_mut()[l] = value.scale(1.0 / w0);
         }
     }
     if let Some(point) = whole {
-        s[0][0] = point.scaled.scale(1.0 / w0);
+        s[0].as_mut()[0] = point.scaled.scale(1.0 / w0);
     }
-    Ok(s)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2669,6 +2745,70 @@ mod surface_tests {
     /// one, is the same moved a million away. Its controls as stored far out
     /// are the surface measured, so the near one is made of them, each moved
     /// back in one rounding of its own size.
+    /// A table of fixed size holds, bit for bit, what the grid of the same
+    /// order does: near the origin, far from it, and on a degree the fixed
+    /// basis rows do not reach.
+    #[test]
+    fn a_jet_of_fixed_size_is_the_derivative_grid_bit_for_bit() {
+        fn same<const R: usize>(jet: &[[Point; R]; R], grid: &DerivativeGrid<Point>) {
+            for (k, row) in jet.iter().enumerate() {
+                for (l, at) in row.iter().enumerate() {
+                    let want = grid[k][l];
+                    assert_eq!(
+                        [at.x, at.y, at.z].map(f64::to_bits),
+                        [want.x, want.y, want.z].map(f64::to_bits),
+                        "the derivative {k}, {l}"
+                    );
+                }
+            }
+        }
+        let tol = Tolerances::millimetres();
+        for degree in [1_usize, 2, 3, 5, 9] {
+            let knots: Vec<f64> = [0.0, 1.0]
+                .iter()
+                .flat_map(|&x| core::iter::repeat_n(x, degree + 1))
+                .collect();
+            let knots = KnotVector::new(knots, degree).unwrap();
+            for away in [0.0, 1e6] {
+                let count = degree + 1;
+                #[allow(clippy::cast_precision_loss)]
+                let points: Vec<Point> = (0..count * count)
+                    .map(|n| {
+                        let (i, j) = ((n / count) as f64, (n % count) as f64);
+                        Point::new(away + i, j, (1.3 * i).sin() * (0.7 * j).cos())
+                    })
+                    .collect();
+                #[allow(clippy::cast_precision_loss)]
+                let weighted: Vec<Weighted<Point>> = points
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &p)| Weighted::new(p, 1.0 + 0.1 * (n % 3) as f64, tol).unwrap())
+                    .collect();
+                let plain = ControlGrid::new(points, count, count).unwrap();
+                let rational = ControlGrid::new(weighted, count, count).unwrap();
+                for (u, v) in [(0.0, 0.0), (0.3, 0.8), (1.0, 0.5)] {
+                    let k = &knots;
+                    same(
+                        &surface_jet::<_, 2>(k, k, &plain, u, v, tol).unwrap(),
+                        &surface_derivatives(k, k, &plain, u, v, 1, tol).unwrap(),
+                    );
+                    same(
+                        &surface_jet::<_, 3>(k, k, &plain, u, v, tol).unwrap(),
+                        &surface_derivatives(k, k, &plain, u, v, 2, tol).unwrap(),
+                    );
+                    same(
+                        &rational_surface_jet::<_, 2>(k, k, &rational, u, v, tol).unwrap(),
+                        &rational_surface_derivatives(k, k, &rational, u, v, 1, tol).unwrap(),
+                    );
+                    same(
+                        &rational_surface_jet::<_, 3>(k, k, &rational, u, v, tol).unwrap(),
+                        &rational_surface_derivatives(k, k, &rational, u, v, 2, tol).unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_rational_patch_of_any_weights_is_the_same_moved_a_million_away() {
         const ROUNDING: f64 = 256.0 * f64::EPSILON;

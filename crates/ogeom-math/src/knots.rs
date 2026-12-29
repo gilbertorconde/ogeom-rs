@@ -36,7 +36,7 @@ pub type BasisValues = SmallVec<[f64; 8]>;
 pub type DerivativeRows = SmallVec<[BasisValues; 4]>;
 
 /// Degrees below this take the fixed-array basis path.
-const SMALL_ORDER: usize = 8;
+pub(crate) const SMALL_ORDER: usize = 8;
 
 /// A non-decreasing knot sequence with an associated degree.
 #[derive(Debug, Clone, PartialEq)]
@@ -394,13 +394,33 @@ impl KnotVector {
     fn basis_derivatives_small(&self, span: usize, u: f64, n: usize) -> DerivativeRows {
         match n {
             0 => smallvec::smallvec![self.basis(span, u)],
-            1 => self.basis_jet::<2>(span, u),
-            2 => self.basis_jet::<3>(span, u),
-            _ => self.basis_table::<SMALL_ORDER, SMALL_ORDER>(span, u, self.degree, n),
+            1 => self.rows_of(&self.basis_jet::<2>(span, u), n),
+            2 => self.rows_of(&self.basis_jet::<3>(span, u), n),
+            _ => self.rows_of(
+                &self.basis_table::<SMALL_ORDER, SMALL_ORDER>(span, u, self.degree, n),
+                n,
+            ),
         }
     }
 
-    fn basis_jet<const R: usize>(&self, span: usize, u: f64) -> DerivativeRows {
+    /// The first `n + 1` of `rows`, each cut to the basis functions the
+    /// span has, zeros past the last of them.
+    fn rows_of<const R: usize>(&self, rows: &[[f64; SMALL_ORDER]; R], n: usize) -> DerivativeRows {
+        let order = self.degree + 1;
+        (0..=n)
+            .map(|k| {
+                rows.get(k).map_or_else(
+                    || BasisValues::from_elem(0.0, order),
+                    |row| BasisValues::from_buf_and_len(*row, order),
+                )
+            })
+            .collect()
+    }
+
+    /// [`KnotVector::basis_derivatives`] up to order `R - 1`, in a fixed
+    /// table with zeros past the `degree + 1` functions of each row. For a
+    /// degree below [`SMALL_ORDER`].
+    pub(crate) fn basis_jet<const R: usize>(&self, span: usize, u: f64) -> [[f64; SMALL_ORDER]; R] {
         match self.degree {
             1 => self.basis_table::<2, R>(span, u, 1, R - 1),
             2 => self.basis_table::<3, R>(span, u, 2, R - 1),
@@ -416,7 +436,7 @@ impl KnotVector {
         u: f64,
         p: usize,
         n: usize,
-    ) -> DerivativeRows {
+    ) -> [[f64; SMALL_ORDER]; R] {
         let order = n.min(p);
         let mut ndu = [[0.0_f64; M]; M];
         ndu[0][0] = 1.0;
@@ -479,15 +499,7 @@ impl KnotVector {
             }
             factor = factor.saturating_mul(p.saturating_sub(k));
         }
-        (0..=n)
-            .map(|k| {
-                if k < R {
-                    BasisValues::from_buf_and_len(rows[k], p + 1)
-                } else {
-                    BasisValues::from_elem(0.0, p + 1)
-                }
-            })
-            .collect()
+        rows
     }
 
     fn basis_derivatives_any(&self, span: usize, u: f64, n: usize) -> DerivativeRows {
