@@ -11,6 +11,842 @@ bump may break the API and a patch bump may not.
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-29
+
+Booleans, blends and conversions give the right solid in more places: narrow lobes of a face's trim are read, faces on offset surfaces are split where a solid crosses them, faces across a closed surface's join keep their volume, and placed, scaled and mirrored shapes sew, bake, measure and blend as they do unplaced. `check` names a face whose trim is inside out.
+
+New: closed sections swept between two rails, sections carried along a spine by certified frames and twist laws, removal of whole round and chamfer chains, edge length limits for surface meshes, typed DXF drawings, and compressed 3MF packages. Mesh, triangle search, STL import, solid reconstruction and hidden-line drawing take less time.
+
+STEP reads measures, transformations and units as the schema states them, writes AP242 where the content needs it, and reads tolerance data by what the file states. `.brep` files say how their trimmed cones are stated, and more of them read.
+
+**Breaking changes:**
+
+- `Deflection` gains `min_edge` and `max_edge`: end a literal with `..Deflection::default()` (#1930).
+- `FixReport` gains `band_seams_made`, `band_seams_skipped` and `placements_dropped`: read the report `fix_shape` gives rather than building one (#1894, #1942).
+- `MeasureKind` gains `Ratio` and `Count` (#1969), and `PipeLaw` gains `SurfaceNormal` and `FaceNormal` (#1897): a `match` on either needs arms for them.
+- `step::parse::Instance` is `#[non_exhaustive]`: it can no longer be built outside the crate, and a pattern on it needs `..` (#1907).
+- `Model::geometry_mut` is no longer `const` (#1894).
+
+**Answers that change:** `check` names a face whose trim is inside out, which used to pass (#1967). A circle, ellipse, hyperbola or parabola given a left-handed frame is stated on its right-handed twin, and `frame()` returns that one (#1967). A document read from AP242 is written as AP242 (#1934).
+
+- **Fixed: setting a solid's features aside grew with the features times the shapes of every copy made on the way (#2042).** A blend refused on the solid as given is tried again with its far features taken off a copy one at a time, and each removal's history was folded into the copy's whole, so every fold reworked every shape of every copy made before. The history is now followed for the solid's own shapes only, each removal reworking the records it reaches, and each of those shapes keeps the record the fold gave it. Setting 288 holes aside beside a refused round takes about 2.5 s where it took minutes; the refused build's remaining time is a boolean that grows with the holes (#2049). The set-aside's history no longer records the shapes of the copies made inside it, the last copy's included. Through it, a build's history of a face of the last copy that the result keeps reads the same `modified` and `copy_of`, and lacks the shells of the copies that the removals generated from it, which neither the result nor the solid holds.
+
+- **Fixed: a part name past ASCII broke the IGES deck (#2039).** The writer copied a part name's first eight characters into the directory label, where a column holds one byte, so a name with accents, CJK or emoji ran the line past 80 bytes and the deck did not read back. The label now holds the name's first eight characters of printable ASCII, for solids, sheets, free curves, points and layer groups. The whole name still goes in a Name property where it is plain ASCII with no comma or semicolon. The write report names each part or layer whose name the deck keeps only in part: one past plain ASCII, one with a comma or semicolon cut to its label, and a sheet's name past its label.
+
+- **Fixed: a boolean with a face on an offset surface splits that face where a solid crosses it (#1993).**
+  - An offset surface refused its second derivative, so a curve on it had none, and the polish of a crossing between two curves dropped every crossing on such a face without a word. A face on an offset was never split by a solid crossing it: `common` returned the whole face and `cut` returned nothing.
+  - An offset surface's second derivative is exact, from its basis's third partials: closed forms for a plane, a drum, a cone, a ball and a ring, the derivative table for a spline patch, and the generating curve's third derivative for a revolution and an extrusion, through trims. An offset curve's and an offset chart curve's second derivative is exact the same way. Each divides by the length of the basis's normal or the offset direction twice over, so near a point where that length vanishes (a ball's pole, a cone's apex) the second derivative is given only where a stated bound on its rounding stays within 1e-8 of its scale, the larger of its own size and the basis's speed over its parameter length, so an offset of a flat or straight spline is given its second derivative of nought; elsewhere it is read off the analytic surface the offset equals, or refused by name. The bound counts what each of the basis's partials loses for its kind and placement: a spline curve's derivatives are sums over control points as large as its placement, so an offset of a spline curve far from the origin is refused by name where its rounding passes the budget. A spline surface's partials far from the origin are summed over its controls taken relative to one of them (#1940), and the bound reads the controls as summed. Only an offset of an offset with no analytic spelling has no second derivative at all.
+  - Where a crossing of two curves cannot be polished because one has no second derivative, the seed is settled with first derivatives alone: a pair of points within the gap is a crossing, a closest approach beyond it is dropped, and a stationary pair between two crossings close by (a line just inside a circle it all but touches) is read past along the direction the first derivatives do not see. Stationarity is read to the rounding of the points and tangents, so a pair far from the origin or on a large curve settles too. A parameter held at its curve's end takes no step and the other is settled alone, so a line passing just beyond a curve's end is missed where it was refused. Only a seed that reaches neither is refused by name. In a sweep of an offset of an offset circle against a line, at sizes from 1e-3 to 1e5, up to 1e8 from the origin and with the line on either side of the gap, every case is crossed or missed as the closed form says.
+  - `OffsetSurface::analytic` spells an offset as the analytic surface it equals at every parameter of its window, or not at all. It used to read which way the offset grows at one point, and so spelled wrongly where the basis's normal turns over inside the window: a cone's window passing its apex, a ring whose tube crosses its axis, a revolved circle crossing the axis. It was also wrong for a window wholly past a cone's apex, where the far nappe's radius shrinks as the near one's grows, and it failed outright for a ring whose tube touches its axis. A cone's window end within the confusion of its apex is at the apex. `OffsetSurface::analytic_over` spells an offset over the heights a face covers, so a face on one nappe of a cone whose window spans both, as a cone read from a file does, is spelled as that nappe's cone. The spelling is read once per surface.
+  - A face on an offset of a plane, a drum, a cone, a ball, a ring or a revolved circle, its normal either way, on an offset of a trim of one of those, and on an offset of such an offset, enters a boolean as the analytic surface the offset equals, on the same chart, so its sections and their chart curves are the closed forms and its pieces lie on that surface. Outside a boolean too, such an offset's sections, a line's crossings with it, and chart curves on it take that surface's closed forms. A face on an offset of a spline, a revolution or an extrusion, or on an offset whose basis's normal turns over inside the surface's window, splits on the general path.
+  - An offset stays readable where its basis has no normal, a ball's pole or a cone's apex, when it spells an analytic surface: it is read there as that surface. A ball whose faces are offsets used to be refused by every boolean as degenerate at its pole.
+  - A half space bounded by an offset of a drum facing its axis grew the drum rather than shrinking it, and an offset of a cone was refused: both are now the surface the offset equals. A half space outside a drum, a ball, a ring or a cone standing on a left-handed frame was cut from a box laid on the wrong side of that frame: outside a drum facing its axis it came out empty. A half space bounded by a cone's far nappe was resolved as the near nappe's; it is now its own, read off the heights of the face's edges in the cone's frame, so a face on a cone whose window spans both nappes but whose edges stay on one is resolved too. One whose face reaches both nappes is refused by name.
+  - Behaviour change: a boolean's pieces of a face on a spelled offset are faces on the analytic surface, no longer on the offset.
+  - Behaviour change: `OffsetSurface::analytic` spells an offset of an offset, and an offset of a trim, where it returned `None`, and returns `None` where the basis's normal turns over inside the window, where it returned a wrong surface. Booleans, half spaces, thickening and the IGES writer read an offset of a cone over the part of its window a face's trims cover. Where the trims leave the nappe open, all but thickening read it off the face's loops in space, and the STEP reader, whose faces have no trims yet when it reads their surfaces, reads it off the loops alone: an edge or vertex found off one nappe's offset, by its heights along the axis or its distances from it, puts its loop on the other nappe's, and a face whose loops all stand on one nappe is the cone that nappe's offset lies on. A loop of one vertex counts as that vertex. Where that cone would have a negative reference radius, the STEP reader reads the face on the same cone with its reference moved along the axis, which moves its chart, and moves the file's pcurves on the face onto that chart; elsewhere such a face keeps its offset, whose chart its pcurves are on. A face also keeps its offset where it reaches both nappes, and where a loop stands on neither (as one along the circle where the two nappes' offsets cross).
+  - Behaviour change: an offset of a ball is evaluated at its basis's poles, and an offset of a cone over a window ending at its apex is evaluated on the apex's row, as the analytic surface each equals; both used to be refused there. A fit of such an offset of a cone to a spline meets its tolerance where it was refused as having no limit at the apex.
+  - Behaviour change: two crossings of a curve pair that stay within the gap of each other all the way between them, to the rounding of the points there, are one contact. Where one of the curves has no second derivative, that holds across a periodic second curve's seam too.
+  - `ogeom_math::bspline::project_derivatives` gives a rational curve's derivatives from homogeneous ones the caller already holds. `ogeom_math::bspline::surface_sums` gives a surface's derivative table as summed, far from the origin relative to the span's first control, with that control and the point summed whole; `SurfaceSums::derivatives` runs a rational surface's quotient rule on it, bit for bit as `rational_surface_derivatives`.
+  - The foot of a point on an offset surface is found where Newton's full step on the foot conditions cannot descend: it falls back to Gauss-Newton's step, where the chart is not regular to the gradient's, and at a pole of the chart, as an offset ball's, to the step along the steepest of eight rows across it. On the axis of a surface of revolution the full step is singular, and near it the step can climb. An offset steps by Gauss-Newton's step first and takes the full step only to finish where that stalls. A point on or near the axis of an offset of a cone, a ball, a ring, a drum or a revolution projects to its foot, and a STEP face on an offset of a cone with its apex as a loop of one vertex lays the apex's degenerate edge on the apex's row (#2025).
+  - A STEP face bounded by a loop of one vertex, where no closed form gives the vertex's row on the face's surface and the row its vertex projects to is shown not to collapse to one point, two of its points standing further apart than twice the vertex's and the model's tolerances and their rounding, is named in the read's report. The face is still read, bounded along that row, as before.
+  - A STEP face on a cone's far nappe bounded by a circle and by the apex as a loop of one vertex reads as that cone. The seam laid between them stood half a turn round from the circle's vertex, so the face had no seam and the solid the wrong volume.
+  - `ogeom_algo::offset_spelling_on_face`, `offset_spelling_by_loops`, `face_chart_window` and `axial_heights` read an offset face's spelling, the spelling off a face's loops, a face's chart window and the heights its edges reach.
+
+- **Fixed: `to_nurbs` of a torus piece across both of its chart's origins gave an invalid solid of the wrong volume (#1992).**
+  - A converted periodic surface closes without repeating in each direction it closes, and a torus, or a circle turned about an axis, closes both ways. A trim re-derived on the converted patch by fitting was unwrapped across the closure, and its ends placed beside the face, in `u` only: a fitted trim ending on the `v` closure, as the intersection curves of a torus piece across its outer equator do, ended on the far edge of the chart, a whole period off.
+  - A fitted trim is now unwrapped in every direction the patch closes, its ends taken the whole periods round, either way, that put them where its trace stands, and on a patch that closes without repeating the whole trace is taken the whole periods round that leave the least of it outside the chart (none, where it already lies inside), so a trace whose first sample fell on the far side of a closure no longer lands a period outside. A seam's two pcurves, whose side is pinned by the caller, are left where they are pinned.
+  - Behaviour change: the issue's piece, a box of side 1.2 about the ring's outer equator, converts valid at the input's volume `0.750169344`, where it converted invalid with a trim outside its chart. Halves of a ring and of a ball cut through their centres by tilted planes, which converted broken or with a trim outside the chart, convert to their closed forms, as do halves of spindle tori, drums and rings turned from a circle, at every chart phase tried.
+
+- **Fixed: a curve on a surface is bounded by its own stretch of the surface, so the common of solids touching on an untrimmed plane is made (#1986).**
+  - `curve_bounds` and `curve_bounds_over` took a `Curve::OnSurface` curve's bound as its whole surface's, and an untrimmed plane has none: the common of a block whose top was split along a rectangle drawn in the plane's chart and a box standing on it failed with "an unbounded plane has no finite bound". The bound is now the surface's over the window of the chart the chart curve covers over the range asked, for every chart curve kind (line, circle, ellipse, hyperbola, spline, trig, trim, offset), widened by what the chart curve's evaluation rounds. The common of those solids is made in every frame and holds nothing.
+  - On a drum, a cone, a patch, a sweep, an offset or a trimmed surface, a curve's bound is cut from the whole surface's to the stretch its chart curve covers. A sphere and a torus keep their whole bound.
+
+- **Fixed: `make_filling_n` left its patch's grid direction to rounding where the loop spreads alike every way (#1984).**
+  - The patch is a height over the plane the loop spans, fitted on a tensor grid whose first direction ran along the widest spread of the loop's outline. For a loop whose second moments are alike every way (a square, a regular polygon, a circle, a loop with a three-fold or higher symmetry), rounding chose that direction, and the patch turned with the order the sides came in and with where the loop stood.
+  - The grid direction now follows a stated rule. Where the second moments name an axis by more than a millionth of their sum, it is that axis alone, as before. Otherwise, for the first order `k` in 4, 3, 5 to 64 whose spread is not alike every way, the loop's own directions (along a four-fold loop's sides; where `z^k` is real for other orders) are tried first, then the directions halfway between them, keeping the first that meets the tolerance: the two are not alike under the loop's turns and a quarter turn, and neither fills every loop. The order is read from the outline seen in the plane. Where the loop's heights over the plane repeat with it, the loop's own directions are all alike, each giving the patch of another turned by one of the loop's own turns; where they repeat only every other turn and `k` is a multiple of 8 (eight or sixteen corners rising and falling in turn), directions read as alike are not. Of the loop's own directions the one taken stands within -0.38 to 0.62 of their spacing from the world's `x` seen in the plane (its `y` where `x` stands near the plane's normal), a step that loops with a corner or a side's middle on the world's axes never stand at. Angles are read about the side of the plane a fixed direction off the world's axial and diagonal planes stands on, not about the loop's own normal, so walking the loop the other way does not change the choice, except within rounding (about 1e-13 of tilt) of a plane holding that direction. A loop alike every way up to order 64 (a circle, or a loop of higher symmetry) gets two fixed directions, the world's and the one an eighth turn on, and may be refused where main filled it in some side orders.
+  - `make_filling_n_fixed` tries the same directions in the same order and builds the first whose fit meets its tolerance and stays within its region, or the first direction's fit where none does or a later one fails; over a chart drawn from the loop itself, which reads no grid direction, it fits once.
+  - Behaviour change: such a loop fills with the same patch, to within 5e-8 on a loop of size 4, from every starting side, with its sides listed either way round and its corners walked either way round, where the patch could differ by its whole grid. A loop whose second moments name an axis, or a four-fold one, fills turned, moved, mirrored or scaled (with its tolerance) with the patch carried along; one with a three-fold or higher symmetry whose heights repeat with it fills with a patch that one of the loop's own turns carries onto it. A loop of eight or sixteen corners rising and falling in turn may not: a wavy octagon mirrored fills 0.98 from its carried patch, a wavy sixteen-cornered loop turned 0.71. A symmetric loop whose own directions miss the tolerance (a twelve-cornered loop rising and falling by 0.3 on a radius of 2) fills along the halfway ones, where main filled it in some side orders and refused it in others. A sixteen-cornered loop rising and falling by 0.1, which main filled at some starts and in some orders, fills at each of seven starts tried, its corners walked either way round, and a 40-cornered loop rising and falling by 0.005, which main filled in 14 of 160 orders at 3 degrees, fills in all 160 at each of three starts. One that both miss is refused after fitting both, at about twice the cost of a refusal before. Loops whose second moments name an axis fill as before.
+
+- **Fixed: the volume of a solid whose band has no seam edge, and the area of a face across a closed chart's join (#1983, #1981).**
+  - A band bounded only by its rim circles (a drum, a tube's bore, a frustum, a ball zone, a torus band or sector, a spline drum) is integrated exactly. Each rim's pcurve ends a period from where it starts, and the face's loops were refused as not closing; the faces' turning was then read from the wire's middle, which lies on the rim itself, and could turn a cap the wrong way. A drum of radius 2 and height 3 measured 12.32 where it holds 12π. The loops now close across the period they step, and the step is integrated as the seam the band has no edge for.
+  - Which strip a band is follows from its edges' senses and the face's orientation, never from the period a pcurve is stated in: the rims must wind opposite ways, and the face is the strip on its material's side. On a torus, whose chart closes both ways, two parallels (or two meridians) bound two strips, and a rim stated a period across moves the strip by whole cells of the chart, which are integrated too. On a cylinder, several bands on one wall are taken where their rims alternate in sense from one end of the wall to the other. A loop that winds both ways round a torus is left to the mesh, as is a solid with a torus band whose faces need the probe to settle which way they face.
+  - A face whose wire winds its chart, and whose loops the closed forms cannot take, leaves the whole solid to the mesh rather than have its side read off the wire's middle.
+  - A face's integral on a chart that closes (a spline patch with its ends joined, a periodic chart) breaks its panels at every copy of the surface's knot lines a period along, not only at the knots inside the domain. A trim across the join and past the next knot integrated across a kink, and the area of a rectangle on a spline drum's join was 4e-4 short; a rectangle across a revolved closed profile's join and a spline cone's join were off in the same way.
+  - A band with a window, and an L-shaped trim across the join, have closed forms where they were left to the mesh.
+  - Deflection 0 means the face was integrated on its own surface: exact to rounding where the pcurves are the edges' own curves, and within what the edges' tolerances allow where a pcurve is fitted.
+  - Still open: a face bounded by one wound loop only (a ball cap with no pole edge), several bands on one torus face, and bands winding both ways are left to the probe and the mesh as before; the mesh, point classification and `check` pair a band's rims as their pcurves are stated, so a torus band with a rim stated a period across, or a seamless band on a spline chart that closes without repeating, reads wrongly there (#1978).
+
+- **Changed: a helix edge's tight box is found in closed form (#1980).**
+  - `tight_bounds` and `extent_along` read a helix edge along each side as `k + rho(t) R cos(t - phi) + c t`. That never stands above the line `rho(t) R + c t`, which it meets at each peak and which runs one way along the whole range, so the side's greatest lies within less than one turn of the range's end on that line's high side. There a helix on a drum leads where `sin(t - phi) = c / (r R)`; on a cone, where the slope vanishes, isolated by halving that turn against a bound on the second derivative. Each side is moved out by a bound on how far rounding may carry any evaluated point of the edge past the curve along that side, a few units in the last place of the terms the point sums there.
+  - The work no longer grows with the number of turns: a helix on a drum is evaluated at no more than seven points per side (for a range on one side of angle zero) however many turns it makes, where before every turn's extreme was refined.
+  - Behaviour change: the box stands out from the curve by that rounding bound: on a helix of radius 10 and pitch 1 about the world's z axis, its sides stand under 1e-13 out and its top under 1e-11 out at a thousand turns, where before they lay on the curve.
+
+- **Fixed: faces bounded by rims that run a whole turn round a closing chart are read as the strip their edges name, wherever their pcurves are stated (#1978).**
+  - The mesh paired such rims by where their pcurves stood. A torus band with a rim stated a period over was meshed as its complement, a cylinder wall with four rims as one band over the wrong rims (area 49.94 for 25.13), and a band on a closed spline patch with no seam paired no rims at all. The rims are now paired from their walked chart areas and their senses: on a torus, the band is the strip to the left of its rims' walk (right for a reversed face), a whole cell over where its rims stand; on a wall that does not close across the band, rims pair in order across it. Faces whose rims do not wind are meshed as before, bit for bit.
+  - Classification, `check` and `make_solid` read the rings the mesh pairs, and now agree with it. A face's bound on a torus or a patch closed both ways covers the band its rims name, not the hull of its pcurves: the exact classifier answered Out from that bound for points inside a barrel whose rim was stated a period over.
+  - `certify_face_within` read a spline face's trim box clamped to the patch's domain, so a trim across a closed patch's join was certified from part of the face. It now reads the box by whole periods, and refuses by name a box it cannot split so.
+  - `normal_projection` lands feet past the chart's join of a face whose trim crosses it or stands a turn over, and a blend reads the face's side of an edge whose pcurve is stated a turn from the rest of the trim. Both missed such faces, or refused.
+
+- **Fixed: baking a scaled or mirrored face lost the narrow lobes of its trim (#1971).**
+  - Baking a placement into a face (`baked_shape`, and every boolean, which bakes its placed inputs) fitted each trim again from samples along the edge, and read the face's window on its surface from samples too. A lobe narrow in parameter fell between the samples: a point inside it classified Out, the mesh and the area of a baked ball face came out up to 7% off, and a `common` with a box over the lobe returned the wrong area or none.
+  - A move, a turn, a uniform scale or a mirror carries each kind of surface to one of the same kind, and its chart by an affine map that the two surfaces' frames and radii settle: a plane's by the change of frame, a cylinder's, cone's, sphere's, torus's angle by a phase and a sense and its height or latitude by a sense and the scale, a revolution's and an extrusion's through their curve's parameter, an offset's and a trim's through their basis, a spline patch's by the identity. The rebuild proves that map from the surfaces, then carries each trim across in its own form and parameterisation (a line stays a line or becomes the degree-one spline between its ends, a spline moves its control points and knots, a circle or an ellipse stays one under a similarity), at the edge's parameter scaled as its curve's. Pole rows are carried too, and so is a seam whose pcurves run over its edge's own range; a seam over another range, as a built cone's and ball's, is stated again on the new surface as before. The kept surface is bounded to the box of the carried trims' hulls, which holds every point of every trim, where the window was read from samples and could cut a lobe off.
+  - Where no such map is proved (an affine map that is not a similarity, a surface placed within its face, a restatement that converts, a pcurve no form here carries, an edge `check` reports suspect because its pcurve describes another stretch of the surface), the rebuild re-derives the pcurve as before.
+  - `restate_geometry` carries the trims the same way onto a surface it is handed back unchanged, or onto one that is the old surface carried by the placement.
+  - Added: `PlanarCurve::affine_image`, a chart curve carried by an affine map of its plane at a parameter moved by an affine map of its own, exactly, or `None` where no form states the image.
+  - Added: `ogeom_mesh::chart_curve_hull`, points whose convex hull holds a chart curve over a range.
+  - Behaviour change: a baked face's trims keep their form, where they came back as fitted B-splines, and its surface's window is the box of their hulls with the same margin as before. Where a trim has no hull, the face lies on the placed surface over its whole domain. An edge carried under a scale above one has its tolerance scaled with it, unless that is the least tolerance, and its vertices' tolerances are widened to the edge's.
+
+- **Fixed: STEP measures read in every form the schema allows, in the unit they name (#1969).**
+  A tolerance magnitude, dimension value, plus-minus bound, datum
+  modifier value or datum target size reads from a plain
+  `LENGTH_MEASURE_WITH_UNIT`, `PLANE_ANGLE_MEASURE_WITH_UNIT`,
+  `RATIO_MEASURE_WITH_UNIT` or `MEASURE_WITH_UNIT`, from a measure
+  representation item, simple or complex, typed or bare, and from a
+  `VALUE_REPRESENTATION_ITEM`, in the units of the representation it is an
+  item of. A value that does not read leaves its annotation out with a
+  warning naming the value and why, and so does a dimension that ends with
+  no value, which STEP cannot write.
+  - Before, a magnitude, a dimension value or a bound read only from an
+    instance with a `MEASURE_WITH_UNIT` part, the complex measure item or
+    the plain `MEASURE_WITH_UNIT`, and only with a typed value, any type
+    being taken for an angle where its name holds `ANGLE` and for a length
+    otherwise. In any other form a magnitude read as 0, a dimension value
+    was dropped and the dimension kept with none, and a bound was dropped
+    and the dimension kept with the other, all with no warning. A datum
+    target size or a datum modifier value read also from a plain
+    `LENGTH_MEASURE_WITH_UNIT` or a simple measure item, typed as a
+    length; in another form the size was not counted and the modifier
+    was dropped.
+  - A value whose type and unit agree on an angle in a measure written as
+    a length reads as that angle, with a warning.
+  - A unit converted from another unit is resolved through that unit, for
+    lengths and angles: a foot stated as 12 inches is 304.8 mm, and a
+    degree stated through another angle unit is pi/180. A chain of more
+    than 16 units, one that comes back to itself, or one whose product is
+    no positive finite number does not resolve, and neither does a unit
+    whose part and SI name state different quantities. Every SI prefix the
+    standard defines scales lengths and angles. A measure naming a unit
+    that does not exist, or whose scaled value is no finite number, is
+    left out by name.
+  - Lengths and angles resolve apart. A shape context whose length unit
+    does not resolve refuses the file by name; one whose angle unit
+    does not refuses the file, naming the unit, only where one of its
+    bodies states an angle, and a file whose bodies state none reads as
+    before. Elsewhere, a unit that does not
+    resolve leaves out only what is read in it.
+  - A ratio or a count is read as written, unscaled, also where the
+    file's contexts disagree; one stated in a length, angle or other
+    quantity's unit is left out by name. `MeasureKind` gains `Ratio` and
+    `Count`, so a `match` on it needs arms for them. STEP writes and reads
+    them back; the native format writes a document holding one at version
+    6, which an older reader refuses by its version, refuses one in a file
+    of a lower version and a kind it does not know, and writes every other
+    document as before.
+  - A dimension is left out with a warning where its values, bounds or
+    angle kind disagree, its plus-minus range is no `TOLERANCE_VALUE`, two
+    plus-minus tolerances bound it, its characteristic is no dimensional
+    size or location or is measured along a path, or a value is qualified as a maximum, minimum or average without
+    a minimum and a maximum together stating its limits. A size or
+    location with a datum feature reads written simple or complex.
+  - A tolerance is left out with a warning where its magnitude, a
+    modifier, a datum modifier or a datum reference does not read, where
+    it is two kinds at once, or where it states what the document holds no
+    form of: a unit size or area, a maximum tolerance, an unequal zone, or
+    a zone defined by a `*_ZONE_DEFINITION` other than the plain
+    `TOLERANCE_ZONE_DEFINITION` (a projected, runout or non-uniform zone),
+    or by a plain one that names a boundary. A plain definition naming no
+    boundary, and a zone stating only its form, keep the tolerance, the
+    form unread.
+  - A datum target is a point, line, rectangle or circle by its
+    description, and must have the sizes that form has; a size named
+    `target diameter`, `target length` or `target width` goes where its
+    name says. A curve target, a circular one included, is left out. A
+    datum with no letter is left out with a warning, and a datum target
+    whose datum does not read goes with it.
+  - A callout whose strokes name points their list does not hold, or whose
+    points are not three numbers, is left out with a warning, and so are
+    the callouts an annotation plane holds where the plane is left out for
+    its units, the warning naming each. An annotation plane that does not
+    read otherwise leaves its callouts read without it, with a warning.
+  - A saved view's camera is held by the representation it is mapped into
+    as well as those listing it, so a camera listed and mapped in
+    different units is left out with a warning; one mapped through an
+    operator into a representation in other units reads (#1970).
+  - `StepReport::scale_mm` counts a `SHAPE_REPRESENTATION_WITH_PARAMETERS`,
+    simple or complex, that holds the part's shape (#1970).
+
+- **Fixed: `check` passed a face whose trim is inside out (#1967).** A planar cap whose only wire ran clockwise against its face read as valid. `check` now names, as broken, an outer wire that keeps the region it bounds on its right in its surface's chart, and a hole that keeps it on its left, on planes and on polynomial B-spline patches whose chart neither repeats nor closes. Each wire's turn is read from the exact signed area it encloses there: segments, circles and ellipses in closed form, polynomial splines up to degree ten by a Gauss rule exact on each knot span, and other splines by an enclosure in their control hulls. A wire is read only where the bound on that area decides its sign, so a sliver narrower than its tolerance, a face on any other surface, a face with a seam, and a pcurve with no such reading stay silent. The reading is in the chart, so a placed, mirrored or scaled face reads as it does unplaced.
+  - A prism or a revolution of a face placed by a reflection built its caps with their rings turned against them, and where the reflection also scaled, the solid had the wrong volume (a revolution's also had broken faces). Such a profile is now baked into the world first: its caps run as they are used and its volume is exact. The sweep's history names, for the profile as given, only shapes the result holds.
+  - **Behaviour change:** `Circle::new`, `Ellipse::new`, `Hyperbola::new` and `Parabola::new` no longer keep a left-handed frame as given, and `frame()` returns the frame they keep. A conic given one, as a mirror leaves it, is now stated on its right-handed twin: the same points at every parameter, its frame's `z` the normal it runs counterclockwise about. The blend engine read such a circle's axis the wrong way and refused a round of a hole's rim in a prism of a baked mirror-placed profile; that round now builds.
+
+- **Fixed: `to_nurbs` takes a periodic surface over the period its face's trims sit in (#1966).**
+  - A periodic surface converts to a spline that closes without repeating. The conversion used to start that spline's chart at the surface's own `u = 0` (and `v = 0`), wherever the face's seam stood. A face seamed half a turn round, or a part of a wall crossing the chart's origin, then had trims half outside the converted chart. `check` passed, and the volume was measured off a mesh or came out near zero.
+  - Each closed direction now converts from the column of the face's seam. A face with no seam that way converts from where its trims leave room, read off the trims' forms: closed-form extremes for lines, conics and trig curves, and a spline's control hull, narrowed by exact subdivision where it is too wide to tell. Trims stated a whole period apart (a ruling at `u = 0` closing an arc that ends at `2π`, a hole stated a turn from its outline) are read as one wire. A seam's column is judged against the seam edge's tolerance in space, so a seam edge stated with a wide tolerance may bend that far. Cylinders, cones, spheres, tori and surfaces of revolution are covered, in both chart directions. The same applies to `to_nurbs_within` and `general_transformed_shape`.
+  - A face a gap short of a whole turn, with no seam, keeps its gap however narrow: a trim the face's own chart states beside the converted chart's closure stays beside it, and only two edges within the parametric tolerance of each other close the face on itself.
+  - A meridian running from pole to pole keeps its own column of the converted chart, not the column its poles happen to project to.
+  - A surface of revolution whose profile closes on itself (a whole ellipse turned) is held to the rows its face's trims use, and converts whole only where the face takes the whole profile.
+  - A wire crossing a cone's apex or a sphere's pole the long way round with no edge there (a cone sector wider than half a turn) converts with a degenerate edge stating that crossing, and comes out valid, where `pole_crossings` states it: the wire's edges are unplaced, it meets at most four poles, and one way round each closes it.
+  - Refused by name, where the result used to be wrong: a face that runs all the way round its surface with no seam edge (a band bounded by two rims and nothing else; give it a seam first, as `fix_shape` does for circular rims), a seam that does not run along one column, trims that reach all the way round without a seam, and an edge with no trim on its face's surface.
+  - `to_nurbs_within` now holds a surface of revolution to the rows its face uses before fitting or converting it, as `to_nurbs` already did.
+
+- **Fixed: a solid holding a slit beside a face no walk reads is measured on its faces (#1962).**
+  `volume_properties` counted a face walking an edge out and back (a slit
+  the booleans leave, or a seam written as an ordinary edge used twice)
+  with the other faces holding that edge, so where one of those could not
+  be walked (a sphere holding its pole) the walks read as disagreeing and
+  the measure fell back to the mesh at the default chord: a pocket's floor
+  loop of radius 4 over corners rounded at 3.995 read its fill as 211.84
+  for a closed form of 190.77. Where an edge's walks do not balance, the
+  walks of a face walking it out and back are now set aside, and the
+  solid is measured on its faces; where they balance they are kept, tying that
+  face to its neighbours as before.
+
+- **Fixed: a pocket's floor loop rounds where the ball stops against both walls (#1962).**
+  A planar floor's loop asked wider than its rounded corners was refused
+  by name, and a pocket whose corner faces met the walls at kinks or were
+  elliptic was built with its bands mitred at the corners, leaving air
+  under the ball that no ball resting on the floor reaches.
+  - At a corner face tighter than the radius all along, between two planar
+    walls square to the floor, the ball resting on the floor rolls along
+    each wall until it touches the other wall's plane too and stops there.
+    The corner is filled with the prism over the kite between the walls'
+    meeting point, the ball's feet on them and its centre's foot, up to
+    the centre's height, less the ball: a sphere and a flat shelf at the
+    centre's height. Each band runs to the corner face and the piece fills
+    past it. Each corner fills `r A - (pi - theta) r^3 / 3`, `A` the
+    kite's area in the air and `theta` the walls' angle, so the result
+    runs on continuously as a kinked arc closes on tangent and as the
+    radius passes the corners' rounds.
+  - Walls at any angle (triangles with 30 and 45 degree corners included),
+    corners of different radii, rounded beside sharp ones, an L with a
+    reflex corner, elliptic corners, two balls stopped at one short wall,
+    and the pocket moved, turned or mirrored build alike. The ball is
+    proved clear of every other face by its surface's hull, and the piece
+    is grown into the solid only where every other face is proved clear
+    of it. A feature apart from the pocket is set aside and put back.
+  - A sharp corner keeps its two bands mitred, as before: at a square
+    corner they fill `r^3 (2/3 - pi/6)` less than the stopped ball's fill
+    at a corner rounded at a radius closing on nothing, so the result
+    jumps by that much per square corner as a corner round grows from
+    nothing.
+  - Refused by name: a stopped ball meeting the corner face or another
+    face, or too close to it for the face's hull to prove it clear, giving
+    how far off it passes; other faces standing where the piece is grown;
+    two stopped balls whose feet on one wall meet or cross; walls no
+    taller than the radius; a fill the boolean does not fuse, which it
+    declines at some corner radii between about 5e-3 and 5e-6 under the
+    radius, naming the step and the width of the flat there; and a
+    circular corner tangent to both walls where the ball would stand in
+    another wall, as an L's narrow end, even while the ball stops at the
+    L's other corners. Several radii in one loop, leaning walls, a curved
+    floor and a boss's foot are not read as stops.
+  - The narrow passage's rooms are read square to the walls, so a passage
+    on a turned part is cleared as it is unturned.
+  - A rim round on a pocket exactly as deep as the radius is refused
+    naming that its walls are no taller than the radius, where it read a
+    range as empty, and a round whose contact falls past a face's side or
+    in an opening of it says so with its setback.
+
+- **Fixed: a periodic B-spline is held to its seam, and the operations that cannot keep it periodic say so (#1960).**
+  - `BSplineCurve::periodic_from_parts`, and the native reader through it, refuse a spline that tears or kinks at its seam, by name. A spline that repeats a period is taken first, as before: its trailing `degree` poles repeat its leading ones (to the confusion, weights to 1e-12) and, newly, so do the knot differences the first and last spans read, to the knots' rounding (`12 eps` times the largest knot). Any other spline is judged by its two ends' derivatives, read from its own controls at the seam in position and in each order the seam knot keeps, each order's jump carried over the parameter length in which the curve at its seam's speed crosses its own extent. It is taken where every jump, with the rounding of the check's own sums, stays within the confusion, so a kink of angle `t` passes only where `L sin t` does, `L` the curve's extent. It is refused otherwise, also where rounding a smooth spline's poles or knots is what tore it. A spline with a knot inserted beside its seam is taken where its ends agree so, though its knots and poles no longer repeat. A ring whose poles repeat but whose knots a writer rounded so that it really tears past the confusion, which was read before, is refused.
+  - `with_knot_inserted`, `elevated` and `split_at` on a periodic spline return its one period over the domain, no longer marked periodic, and the result writes and reads back. `with_knot_inserted` and `split_at` take the parameter as given, never wrapped, and refuse one outside the domain as before.
+  - A periodic spline's `continuity` counts its seam knot.
+  - The certified sweep adds the measured jump at a periodic spine's seam to the error it reports, and refuses by name where the jump alone reaches the tolerance. A tear was taken as exact when its size was within a rounding allowance that grew with the knots' magnitude.
+
+- **Fixed: STEP assemblies leave out only what does not read, and read each part and annotation in its units (#1959).**
+  A placement entity that does not read leaves out only the usages it
+  could place. A usage with no placement of its own is refused only where
+  a placement that names no usage relates, on either side, the parent's
+  or the child's shape representation or one a plain shape relationship
+  links to either, or relates nothing that reads, or where the parent or
+  the child has no shape representation to tell by. The warning names the
+  usage, the part it places and the products left out with it. PMI on a
+  part left out is dropped with a warning naming it. Each
+  representation's shapes are read in its own context's units, and each
+  placement in the units of the representation it is stated in, so an
+  assembly whose parts use different units reads each at its true size; a
+  vertex, edge or face shared by shapes in different units is refused by
+  name. A saved view's camera, a callout, an annotation plane and a datum
+  target's placement are read in the units of the representations holding
+  them, and each tolerance, dimension and datum target size in the unit
+  its measure names, whatever units the shapes are in. One held by
+  representations in different units, or that nothing ties to a unit
+  while the file's contexts disagree, is left out with a warning naming
+  it. `StepReport::scale_mm` is the length unit of the first context of a
+  shape representation holding geometry; a representation holding no
+  geometry no longer sets it.
+
+- **Fixed: `face_normal` returned a vector as long as the placement's scale for a face placed with a scale, so `round_vertex` refused a cube placed at a scale of 0.01, 2 or 50.** It now returns a unit vector under any placement, and leaves the vector as it was where the placement scales by one.
+
+- **Fixed: `BlendRequest::seat` answered sizes no build reaches, and `round_vertex` refused corners beside a rounded boss foot, spherical pockets and voids (#1957).**
+  - `seat` is confirmed by a build, asked as `limit`'s probes ask it: the seat reading where the request builds there, or else the seat divided by `1 + LIMIT_TOLERANCE / 2` (1 + 5e-5) where it builds there, and otherwise refused by name. The reading follows each contact from a few points of its edge, so a hole the contact meets between them, or a corner that does not close, went unseen: a bevel of an L-bracket's three corner edges beside a hole read 5, where the bevel is refused and its limit is 2. `BlendLimit::seat` reports the same confirmed seat, and `limit` asks the size just below the seat first where the seat itself is refused.
+  - New: `BlendRequest::seat_reading`, the reading alone, unconfirmed and building nothing, for a size asked at once. Where the solid reads the seat itself, it answers what `seat` answered before; the request may be refused at it.
+  - The probes of one `seat` or one `limit` set the features aside once and share the copy, which is read from the solid and the edges alone: a refused seat on a plate with 144 holes went from 40 s to 25 s.
+  - A straight bevel that reaches a face it does not end at stops certifying faces once one is reached, and skips a face whose guaranteed bound lies wholly past one of its hull's planes: the seat of a bevel of a plate edge beside 144 holes was confirmed in 1.1 s where it took 2.8 s.
+  - `round_vertex` reads a torus only at the heights along its axis that the face and the corner's cell both span, so a boss's rounded foot standing clear of the cell is no longer refused for its torus's far side. Where one ball rounds the corner, a face on a sphere with the solid outside it, round a pocket or a void, may reach into the cell: the one boolean cut takes from it only space already empty. Such a sphere within 100 confusion distances of touching the boundary of the cut's tool (a wall's plane, the ball's sphere, a wall's circle on it, a line of two walls, a point of three or of such a line on the ball) is refused, read in closed form on each of those carriers whole.
+  - The chart bound of a face trimmed by an offset curve moves the basis's bound by the offset distance along a bound of the normals the piece turns through (a segment, a circle or an ellipse over less than a quarter turn of its parameter, a hyperbola, a polynomial spline), instead of along both axes both ways. The bound is proved, rounding included: a spline's tangent is bounded below by its derivative's control points, and a spline with a repeated control point, or knots so uneven that the rounding could turn the tangent by more than a thousandth of a radian, keeps the old bound.
+  - Behaviour change: `seat` costs one build of the request, or two where the seat itself is refused, on top of the reading. A seat no build confirms is refused by name where it used to be answered, among them rolling corners at a seat the corner does not close at and a two-distance round of a ratio of 1e5 at its face's far side. `BlendLimit::seat` is `None` where the seat is not confirmed.
+
+- **Fixed: directions of any length, and datum targets that do not read (#1954).**
+  `Direction::from_ratios` and `Direction2::from_ratios` take a direction
+  from ratios of any finite length, scaling by a power of two where their
+  squares overflow or underflow, and agree to the bit with `Direction::new`
+  wherever that accepts them under tolerances whose confusion distance is
+  at least `1e-150`. `Vector::normalized` and `Vector2::normalized` no
+  longer return a zero vector where the squares overflow, and name the
+  true magnitude when they refuse; what they accept costs no more than
+  before. `Vector::unit_exponent` and `Vector2::unit_exponent` give a
+  vector scaled to its largest component with the power of two taken out.
+  The STEP reader reads every direction through `from_ratios`. A datum
+  target any part of which does not read is left out with a warning naming
+  the target and what did not read, where it was dropped silently or read
+  without its size; a size written as a plain measure item reads, and a
+  size that is no length is refused. A target whose identifier ends in no
+  number is left out with a warning, and one whose identifier starts with
+  no letter takes that of the datum the file relates it to.
+
+- **Fixed: STEP transformation operators read in the schema's order (#1953).**
+  A `CARTESIAN_TRANSFORMATION_OPERATOR_3D` reads its eight attributes as
+  the schema lists them (two names, a description, axis1, axis2, the
+  origin, the scale, axis3), simple or as a complex instance of its parts.
+  The six-attribute form, which no writer was found to use and which
+  cannot be told apart from a malformed one, is refused by name. The axes
+  are derived as the schema's `base_axis` does: axis1 less its part along
+  axis3, and axis2 standing for the side of the plane square to both, so
+  an operator that mirrors reads as a mirror and a scale as a scale. An
+  operator whose axes leave an axis undefined, whose scale is not
+  positive, or with a part this reader does not know is refused by name.
+  An assembly relationship and a mapped item may place a part by an
+  operator, either way round; one between representations whose length
+  units differ is refused by name. A saved view's camera mapped through
+  an operator reads where the operator is a motion, and is left out with
+  a warning where it mirrors or scales.
+
+- **Added: `.brep` files tell which way their trimmed and offset cones state their trims (#1952).**
+  - A file written by this crate from 0.11.3 to 0.27.0 states a trimmed or an offset cone's window and charts along the axis, the format along the generator, and nothing in a file says which. `ConeTrims::Detect` tells from the file's own geometry: an edge on such a cone states a curve in space and a chart curve, and read the right way the chart curve, lifted through the surface, stays within the edge's tolerance of the curve over its whole range. That is shown by a bound over the range from the curves' forms (a ruling or a circle at a height against a line, a circle or a point, and elsewhere the second derivatives of the curves, the chart and the cone), never from samples.
+  - The whole file is read one way: the way an edge that leaves its chart curve the other way is shown to fit, with no edge shown to leave it. Where the two ways put no stated point further apart than the tolerance read at (a half angle too small to move anything, or charts on the reference circle), or the file has no trimmed or offset cone, it is read as the format states it.
+  - Refused by name: an edge whose curve leaves its chart curve both ways, edges ruling out one way each, and a file whose edges do not tell, such as edges with no curve in space, a face on a trimmed cone with no wire, or tolerances wide enough that both ways fit. `ConeTrims::Ruling` or `ConeTrims::Axis` still reads such a file on the caller's word.
+  - Added: `brep::read_reporting_cone_trims` returns a `ConeTrimsRead` beside the shape: which way it read (`Ruling` or `Axis`, to store and read the same file by again), whether the shape has a trimmed or an offset cone, and whether the caller, the format or the file's edges settled it. `ConeTrims`, `ConeTrimsRead` and `ConeTrimsBy` are `#[non_exhaustive]`.
+  - `brep::read`, `brep::read_numbered` and `brep::read_with_cone_trims` with `Ruling` or `Axis` read as before. The writer is unchanged: it states every cone along the generator, as the format does.
+
+- **Fixed: a face's boundary read without the narrow lobes its samples stepped over (#1950).**
+  - A trim, or an edge in space, is drawn as a polyline whose spans are now each held within the chord by a hull of the curve over the span, not by the points the bisection read, wherever the curve has such a hull and the segment ceiling and length floor let the span be split. The hull is exact for lines and degree-one splines; it is the trapezoid of the end tangents for a conic, the Bezier nets between the knots for a spline (rational ones with positive weights included), a bound on the second derivative for a trigonometric chart curve and a helix, and for an offset the basis's hull moved along the arc of normals its tangents can have (offsets of lines, conics, splines, rational splines, trigonometric curves and trims of them). A periodic spline's range past its knots is read a period at a time. A span whose hull reaches past the chord is split at its middle knot, or at its middle. An offset of a helix, of a surface curve or of an offset has no hull, and its spans are split by readings at their points as before.
+  - A trim is read in space through bounds on its surface's tangent lengths over the box of each piece of its hull, not through the tangents at the span's ends and middle: closed forms on the elementary surfaces, the profile's bounds on a revolution or an extrusion, derivative nets of the patch restricted to the box on a spline surface, the normal's turning added on an offset surface, and on a revolution or an extrusion of a surface curve, its surface's tangent bounds over its chart curve's box times the chart curve's speed. A lobe into a part of the chart where the surface runs faster than at the samples is drawn.
+  - A span with no such bound (an offset of an offset surface, an offset surface whose normal cannot be held off zero over the span, a weight that is not positive) is split where readings at its points stand off the chord, as before, and its face's rings are reported unmet. Point classification on such a face refuses it by name.
+  - Classifying at a chord finer than a mesh's segment ceiling can hold on a wide arc (a hole of radius 10 at a chord of 1e-7, say) draws the ring again under a higher ceiling, up to 2^20 segments, where the ceiling stopped it, and not where the length floor or the parameter's precision did. It used to read a ring stopped at the ceiling, whose chords stood farther off the arc than the band it read, and answered In for points a micron inside the hole.
+  - Classifying a point on a face whose trim makes a narrow lobe over a short stretch of one edge's parameter used to answer Out for points inside the lobe, and the mesh and the surface area left the lobe out. A `common` with a box over such a lobe on a plane, a drum, a ball or a spline patch returned an empty result; it now keeps the lobe where the lobe is deeper than the boolean's own strands stand off their trims.
+  - Classification carries a projected point by a period onto a face's rings on a spline patch that closes on itself without repeating, as the ring walk wraps across the patch's join, and so does the distance to a face. A face whose trim ran across such a join read points past the join as Out.
+  - A face's or an edge's tight box holds every point of each edge whose curve has a hull by that hull, where it used to take the edge's extremes near 64 samples: a common with a box over a lobe that crosses a drum's seam found no faces to meet. Each side stands no more than the confusion distance short of the curve, and past the farthest point found only where a piece 2^-24 of a sample span long still has its hull past it, by at most that hull's reach past the curve. Along a curve with no hull a side is where the search from the samples ends, as before.
+  - A trim's pcurve stated over a range past its spline's knots by less than the parametric confusion is read as its evaluation clamps it, at either end and through a trim.
+  - The boolean's chart outlines, edge bounds, marching windows and arrangement strands hold their trims by the same hulls, within their own chart lengths.
+  - An extrusion of a spline with a kink or a lobe between its grid columns is meshed with its columns held by the curve's hull, and the volume of a solid with such a face is integrated exactly. The faces' turning used to be read at an edge's knot, where the edge has two headings, and the volume fell back to a mesh that lost the lobe.
+  - Still open: a shallow lobe, a few thousandths deep on a plane or in a chart that runs fast, is lost or misjudged by `common`, whose strands stand off their trims by more than that (#1976); and a boolean on a face under a scaled or mirrored placement fits the trims again when it bakes the placement, and loses a narrow lobe (#1971).
+
+- **Fixed: the IGES writer dropped the colours of free curves and points (#1949).**
+  - A free wire, edge or vertex went out with colour field 0 and no warning. Its entries (a line, arc, conic, spline or composite curve, a point) now carry the colour a body would: its own, else its part's shape's, else its product's. A wire edge whose own colour differs from the wire's is written on its piece of the composite curve (102). The composite then defers (hierarchy 01), also where it has no colour of its own, and every piece carries the wire's level. A coloured wire of one edge of another colour is written as a composite of that one piece, so both colours go out. The layers and the part's name go out too: the name as the label and, where it is plain ASCII with no comma or semicolon, as a Name property (406 form 15).
+  - A product's colour, on a part whose shapes have none, is written on that part's solids and sheets too. Before, the IGES writer read only colours set on shapes.
+  - The STEP writer wrote a product's colour only where the part's shape was itself a written solid or sheet. A part whose shape is a compound now has the colour styled on each of its solids and sheets that has no colour of its own and a face without one.
+  - The reader reads back the colour of each composite piece under the composite's hierarchy flag. Where a piece's colour differs from the wire's, it is kept on the piece's edge. A free curve or point also reads back its name (the Name property, else the label) as its node's name, and its levels and groups as layers.
+  - The write report now names what a colour definition (314) cannot carry: opacity (a translucent colour is written opaque) and a component more than half a hundredth of a percent outside 0 to 1 (that colour is not written). A component less far outside is written as 0 or 100 percent. It also names each assembly instance, with its colour if it has one. The IGES writer writes each part once, where its own shape stands, so an instance is not written.
+  - Construction geometry carries no colour. The STEP and IGES readers now warn by name when a file colours a construction item, rather than dropping the colour silently.
+  - Behaviour change: a composite curve with an undefined hierarchy flag is read with a warning, and its pieces keep their own colours.
+  - The IGES writer writes a negative zero as `0.`, so a deck written from a read deck spells its zeros as the first did.
+
+- **Fixed: a surface's bound holds every point the surface evaluates to, wherever it is placed (#1948).**
+  - `surface_bounds` took a spline patch's control points with no margin and the analytic kinds' exact boxes, so a point the kernel evaluates could round past its surface's bound by an ulp: a cylinder, a cone or a sphere tilted far from the origin, a patch whose control points share one large coordinate, rational or not, a revolution about a far axis, and an offset of any of these. Each kind is now bounded in closed form and widened by a margin proved from the operations its evaluation takes, counted in the code's docs. Where evaluation is monotone in the parameters (a plane's corners, an extrusion, an axis only one frame axis has a part in) the bound needs no margin: a plane's bound, and a drum's, a sphere's or a torus's whose frame lies along the world's axes, is as before.
+  - A drum's, a cone's and a torus's bound is now their reach along each world axis (`r hypot(x, y)`, and `R s + r hypot(s, z)` for a torus) rather than the sum of their frame axes' parts, so ones tilted by more than rounding are bounded tighter.
+  - New `surface_bounds_over(surface, window, tol)` bounds a surface over a window of its chart.
+  - A face's bound also holds what its surface's points round past the exact face. A face on a plane, a drum, a cone, a sphere, a torus or an extrusion so far from the origin that its tolerance is below an ulp of its coordinates let such points escape it. Near the origin this grows a face's bound by rounding only. A patch face's bound over its trim's window carries the patch's rounding too.
+  - The seated boolean's slab boxes hold the rounding of the points they bound: a wall net's hull and its spans' hulls, and a spline pcurve's chart window, by what blending rounds; a drum's or a cone's sector by an ulp of its sines and cosines. The STEP writer's framing bound for revolved and offset construction surfaces carries the same margins as `surface_bounds`.
+
+- **Fixed: STEP and IGES wrote stretches and windows past a B-spline's knots (#1947).**
+  - The STEP writer wrote a construction surface's window and a construction curve's stretch as given, so a window past a spline patch's knots went out past them. The same held under an offset or a trim of the patch, for the curve of an extrusion or a revolution, for a spline curve and an offset of one, and for a sphere's latitude past its poles. The export refused only when a saved view had to be fitted. The IGES writer wrote a spline curve's stretch past its knots in the same way, for a construction curve and for an edge.
+  - Each writer now holds the stretch or window it writes inside the domain of the geometry the file writes it over. A stretch past a spline's knots by no more than the kernel evaluates within is written clamped onto them, which is the stretch the kernel evaluates. For a curve that slack is the larger of the parametric tolerance and four ulps of the larger knot; for a surface it is the parametric tolerance. One further past is refused by name: STEP fails the export with a message beginning "construction item '<name>'", and IGES leaves the item out with a warning naming it.
+  - A periodic spline is written unrolled over the one period its knots span. A stretch of it anywhere else is written as the spline's piece over the stretch, cut by knot insertion, whose domain is the stretch. This holds for a stretch across the seam and for one a hair off the period, which stays closed. In STEP, a sweep of a periodic spline, or of an offset of one, whose window leaves the period is written as the same sweep of the spline's piece, keeping the window; so is an offset of such a sweep. A face bounded by edges of a periodic spline across its seam now reads back from IGES.
+  - Behaviour change: STEP construction export refuses a window past a spline's knots or a sphere's poles without a saved view too, and a construction item's refusal message begins "construction item '<name>'". The IGES writer refuses an edge whose range passes a non-periodic spline's knots by more than the kernel evaluates within. Before, it wrote the range, and the reader then held it to the knots or refused the file, by how far the end would move.
+
+- **Fixed: a B-spline's piece over a range is clamped at both ends, and a periodic spline's may cross its seam (#1945).**
+  - `BSplineCurve::segment` raised neither end of a piece that reached an unclamped end knot, so a one-span piece was not a Bézier segment and its poles gave wrong derivatives. Both end knots are now at multiplicity `degree + 1`, and the piece equals the curve over the range in position and every derivative.
+  - The piece's domain is the range itself, held to the curve's domain only where the range overruns it by the evaluator's slack. An end at most `16 eps` times the knot (16 to 32 units in its last place) short of a knot of multiplicity at most `degree - 2` continues the next span over the gap rather than keep a span as narrow as the gap, where that moves the piece by no more than half the confusion. Any other end, and any wider gap, keeps the narrow span, which is the curve there to rounding.
+  - On a periodic spline, a range that crosses the seam, or lies whole periods off the domain, is cut either side of the seam and joined there. It was refused. There an end within `16 eps` times the range's magnitude of any knot, which moving the piece by whole periods could round onto the knot, is continued over the gap where the rule above allows and is otherwise cut at that knot, moving the end by at most that gap.
+  - `BSplineSurface::segment`, `Curve::to_bspline_over` and the plane projection of a spline edge cut through it and gain the same. `BSplineSurface::segment` cuts all its rows, and then all its columns, on one knot vector: where an end just short of a knot would be continued in some rows and not in others, every row keeps the narrow span. `Curve::to_bspline_over` on a spline refuses a range past the domain by name; it returned the whole curve.
+  - New `ogeom_math::bspline::restrict` gives the clamped piece of any spline over part of its domain, cut exactly at its ends, and `ogeom_math::bspline::extend_end_span` moves a clamped end along its end span's own polynomial.
+  - The IGES reader holds a B-spline curve's range (`V0`, `V1`) to its knots where it overruns them by no more than moves the curve's end by 1e-4 mm (a tenth of a micron), bounded from the end span's control points, warns with a count and the largest move where it does, and refuses a larger overrun by name.
+
+- **Fixed: a boolean no longer welds a ring of a face shut along its own edges (#1943).**
+  - A boolean's rebuild welds the ends of the pieces it keeps into shared vertices, within three times the loosest contact edge's or fitted section's tolerance. Where a loose contact, such as the 15 nm lid of a part converted from a mesh, makes that weld wider than a ring of a face kept in the result, the ring's outline and its hole were welded together at some corners or all of them. The face then had two wires sharing edges, and `check` reported it broken: a pad pushed 3 mm into a drafted slab whose walls stand 50 nm inside it, and a block drafted in by 40 nm with a loose lid, fused or cut by a pad.
+  - Where the result has a face whose wires share an edge and does not pass `check`, the rebuild now builds it again from the same arrangement, welding ends only within the floor of a hundred confusions, each junction's reach and each vertex's own tolerance, and puts back what the first build widened. The ring is then one face whose outline and hole share no vertex, in any placement and with either operand first. If the second build does not close, the boolean is refused. If its result still has wires sharing an edge, that is not the weld's doing, and the first result is returned.
+  - Behaviour change: none where the result was valid or no face's wires share an edge; it is built as before. Where the features are tens of nanometres across, well inside the loose tolerances, a result may still close them up, as before: whether it does depends on the placement and the operand order, and both answers are valid and of the right volume. A pad less a block drafted 40 nm, a skin that thin, is refused as leaving nothing in some placements, as before.
+
+- **Fixed: sewing and healing placed shapes where they stand, and keeping a compound's solids (#1942, #1946, #1956).**
+  - Sewing compares edges where they stand. Faces whose placements compose
+    to one transform, through one datum, several datums holding the same
+    transform, or a chain through datums holding the identity, are one
+    place. Under a move, a turn, a mirror, a point mirror and any chain of
+    them, which keep distances, they are sewn as stored and come back
+    under the first face's placement. Two separate datums holding the same
+    move used to leave a box sewn by `sew_measured` open in two shells.
+  - Two copies of one shell put in one place, by two datums holding one
+    transform, by one placement given twice, or by a datum holding the
+    identity beside none, stay two instances: each keeps its own edges and
+    nothing of one is joined to the other. Only a face given again the
+    same way round is another copy; a face given once each way round is
+    one wall between two cells and is sewn to both.
+  - Where placements differ, or they scale, each face standing elsewhere
+    than unplaced is baked first, so a gap asked for and every tolerance
+    stated are distances where the faces stand. Faces all under one scale
+    that the sewing changes nothing of come back as given, so a scaled
+    instance keeps its definition's faces. A baked closed rim keeps its phase: its trim starts at
+    the rim's vertex, the way its curve goes, where it used to start at
+    the chart's first column, so a band whose rim starts half way round
+    came back wound the wrong way, or its shell facing in, under a
+    mirror. A face sewing rebuilds keeps its surface's placement.
+  - `sew_measured` no longer refuses a face baked out of its placement or
+    placed as a whole; it refuses only a closed shell whose faces it
+    turned where the shell cannot be meshed to tell which way it faces.
+  - `check` reports a closed edge whose pcurve starts away from its
+    curve's start, which a nearest-point measure along the curve does not
+    see: outside the edge's tolerance where it claims same parameter, and
+    outside the wider of the edge's and its vertex's otherwise, unless the
+    vertex holds the whole edge, where any start would lie inside it.
+  - `fix_shape` on a compound keeps its solids as they are, the same nodes
+    under the same placements, so their colours and names stay, and sews
+    only its loose faces and shells, nested compounds included, beside
+    them. It used to return a compound of one box solid placed twice as
+    two shells. A loose face given once each way round, as a wall between
+    two cells, is sewn both ways; it used to be dropped as a repeat,
+    leaving both cells open. A repair that would leave fewer solids than it was given
+    is refused by name. A shell with free bounds that sewing closes with
+    no edge left free is taken as sewn even where no edge was joined, as
+    when its faces stand under separate datums putting them in one place.
+  - `FixReport::free_bounds` names each solid's free bounds on its own, so
+    a solid left open beside a loose face that walks the same edges is
+    reported with its opening, where nothing was reported.
+  - New: `FixReport::placements_dropped` counts the placements moving
+    nothing that `fix_shape` drops, an occurrence's, a face's surface's or
+    an edge curve's.
+  - A model moved out of a `Model::atomically` edit and kept no longer
+    copies itself into the finished edit's slot on its first later write;
+    it lets go of the slot instead.
+
+- **Fixed: curve bounds over a range hold reversed trims and conic vertices (#1941).**
+  `curve_bounds_over` carries the range through every trim, mirrored where a
+  trim is reversed, and bounds each kind in closed form: a stretch of a conic
+  holds every point inside it where a world coordinate stands still, a
+  B-spline the control hull of its piece over the range, a helix its rise
+  over the range. `curve_bounds` holds a parabola's or a hyperbola's vertex
+  instead of reading three sampled points, and a branch whose far ends
+  overflow is bounded to infinity there, never `NaN`, as is a surface
+  turned from it.
+  Every bound carries the rounding of the points it holds, a spline's whole
+  hull and a helix far from its origin included, and a box unbounded along
+  an axis stays so when it is turned.
+
+- **Added: `Blend::reach`, `Blend::beside`, `Blend::less_scaled` and `Blend::relative_to`, which `surface_derivatives` sums far spans with (#1940).**
+  `reach` is the largest magnitude among a value's coordinates, a weighted
+  value's weight left out; `beside` says whether one value stands farther
+  from the origin than a factor times its distance from another, for
+  weighted values their points', without a division; `less_scaled`
+  takes a multiple of another value off, each coordinate rounded once; and
+  `relative_to` takes a value relative to another, a weighted control's
+  point moved and its weight kept. The defaults (nought, the test on them, the differences)
+  keep a type's surfaces on the plain sums.
+
+- **Fixed: a point projected onto a surface whose parameter directions stand aslant lands on it (#1940).**
+  `project_on_surface_from`, and the projections that refine through it,
+  stopped once the gap's part along each parameter direction, read alone,
+  was under the confusion distance. Where the two directions stand an
+  angle apart that reads the gap short, by up to the root of one less its
+  cosine, so a point on the surface could land past the confusion off it
+  (up to 1.41 times it beside the pole of a setback corner's sector, a
+  sixth of a turn; 1.14 times was seen there). A later
+  round that rebuilt such a face found an edge farther off it than the
+  edge's tolerance and was refused: on a 20 cube with a corner set back
+  1.01 past radius 1, the round of the arc at the foot of its upright band
+  and the two lines either side. The gap's whole part in the tangent plane
+  is now held under the confusion as well.
+
+- **Fixed: a setback corner is the same whatever order the solid stores its faces in, and wherever the solid stands (#1940).**
+  `round_vertex_setback`, and a request's `setback` corners of one radius,
+  closed the opening between the bands with a patch fitted over a plane
+  whose axes came from the opening's widest spread. Where the opening
+  spreads alike every way, as at a cube's corner with equal setbacks, that
+  axis was left to rounding, and the corner changed with the order of the
+  solid's faces: on a 20 cube at radius 2 set back 5 the solid's volume
+  ran from 7946.48 to 7947.46 by order, and none of those corners had the
+  corner's own symmetry.
+  - The opening is now closed by the transfinite blend of its sides'
+    ribbons over the polygon inscribed in a circle with sides in
+    proportion to theirs, a face on each side, tangent to every band end
+    and face trim within the bands' fit target. The polygon turns and
+    mirrors with the opening, so the patch is the same, each control
+    within a tenth of the confusion tolerance, whatever order the faces
+    are stored in, whichever order a request names its edges in, and on
+    the solid turned or mirrored; a cube's corner with equal radii and
+    setbacks has the corner's three-fold symmetry and its three mirrors.
+    The cube above now has 7944.834 for every order.
+  - Each ribbon bends at its corners as the curve it runs onto does, so
+    the patch meets each corner to second order, and a side's slopes are
+    held back where they would carry it past the opening's middle.
+  - At a convex corner each face's normal is proved within the narrowest
+    cone holding the faces' normals, to the fit target, from the Bernstein
+    coefficients of its normal on each knot rectangle, so the patch
+    nowhere turns past a face; a shallow dimple whose normals stay inside
+    the cone is not excluded (#2005). A corner set back just past its
+    radius no longer turns past its faces. Where it is not proved, the
+    corner is refused by name (`NotDone`).
+  - The patch is built relative to the vertex, its sides first carried
+    onto one corner shared by each two: far from the origin the edges
+    meet only to the rounding of their coordinates, and the blend turned
+    that gap into the twists it reads at the corners. It is then moved to
+    where the solid stands and its fit read again on the surfaces as
+    stored. A corner a million away is the one near the origin moved, but
+    for what rounding there changes in the bands. Where the rounding of
+    its own coordinates turns it past the fit target, as at a corner set
+    back a thousandth past its radius some ten million radii out, it is
+    refused by name (`NotDone`).
+  - A patch of five sides or more that misses the bands' fit target on
+    its net is fitted again on nets twice and four times as fine, as one
+    of three or four sides is.
+  - Each face is proved within the bands' fit target of the vertex's
+    planes, as every corner patch is, its net held inside them where it is
+    not, and then proved free of folds; refused by name (`NotDone`) where
+    it is not. Nothing is proved of the patch against the solid's other
+    faces. The fold and cone proofs take a coefficient only past the
+    rounding its computation may carry.
+  - The blend weighs its sides with their distances to the sixth power,
+    where other vertex patches of five sides or more take the fourth.
+  - The corner's patch is one face per side of the opening (six at a
+    box's corner), meeting each other tangent, where it was one face.
+
+- **Fixed: a spline surface's derivatives stay true far from the origin (#1940).**
+  `surface_derivatives` and `rational_surface_derivatives`, and so every
+  `BSplineSurface`'s `d1_at`, `d2_at`, jet and normal, summed each
+  derivative over the controls themselves. Far from the origin a
+  derivative was the small difference of large terms, and beside a pole,
+  where it shrinks to nothing, it was rounding alone: a setback corner's
+  patch a million away meshed to a million triangles there, and checking
+  the rounded solid took minutes. Where a span's first control stands
+  farther from the origin than 2^16 times its distance from each of the
+  span's controls (for weighted controls, their points'),
+  derivatives are now summed over the controls with that point taken
+  off, as of the surface moved by it, which leaves them the same. For a
+  rational surface the points are moved and the weights kept, each
+  weighted control in one rounding, so the quotient rule carries no
+  multiple of the point, whatever the weights.
+  Nearer, the sums are as before, bit for bit, however small the patch;
+  the point is summed as before everywhere.
+
+- **Fixed: STEP PMI read by the order of a SET, faces shared across a datum, and AP242 rewritten as AP214 (#1934).**
+  - A tolerance's datum references are a SET. Plain `DATUM_REFERENCE`s now give the frame in the order of the precedence each states, least first, where the order the file listed them in decided. A precedence written as a real with no fraction reads as that whole number, and a reference listed twice is one reference. A datum system gives the frame as the list of compartments it holds, as before. Where the set states no one order, the tolerance is left out with a warning naming the references: two at one precedence, a datum system beside another reference, several datum systems, or several references one of which states no whole-number precedence. One reference needs no order and reads as before.
+  - A rectangle datum target's length and width are the sizes named `target length` and `target width`, in any case and spacing, or one of those names and an unnamed size, the other. Two sizes that differ and that the names do not tell apart leave the target out with a warning, where they were read in the order the representation listed them. Equal sizes read either way round.
+  - A common datum (`A-B`) one of whose `DATUM_REFERENCE_ELEMENT`s states modifiers of its own leaves its tolerance out with a warning naming the element, where the modifiers were dropped. The document holds modifiers for the whole common datum only. A compartment or a common datum element that a tolerance names directly, outside a datum system, is read as a datum system's compartment is, its modifiers kept, where they were dropped. A compartment or an element written as a complex instance reads too.
+  - A datum modifier word that `simple_datum_reference_modifier` does not have, typed or bare, and a sized datum modifier at no positive length leave their tolerance out with a warning naming them. They were read, and the document then failed to write. The reader and the writer check one list of words.
+  - The faces of a datum feature, of a datum target and of an annotation on either no longer leak into one another through the datum they share. The walk from an annotation's aspect to its faces stops at a datum or a datum target it reaches. It reads the faces a reached datum's own usages name, and none of a reached target's. A datum's faces are its own and those of its features. A datum established by its targets alone, with neither, is on the faces each related target's own usages name, an AP214 `DATUM_TARGET`'s among them.
+  - A target identified by its number alone, `1`, has read as target 1 of the datum the file relates it to since #1954, and now keeps its own faces. A regression test covers it written and read back.
+  - The document keeps the STEP schema a file was read in: `Document::step_schema` and `Document::set_step_schema`. The writer writes a document whose schema starts `AP242_`, in any case, back in AP242, where one holding nothing that needs AP242 was written in AP214.
+  - Behaviour change, reading: the frames, targets, common datums and modifiers named above are left out with a warning where they were read in the file's order, without their element modifiers, or with a modifier the writer then refused. A bare datum feature whose datum's faces sit on another aspect related to the datum, not on the datum's own usages, reads with no faces: that aspect may be another feature or a target of the datum.
+  - Behaviour change, writing: a document read from an AP242 file is written as AP242, with one identifying aspect per face of a feature, as the writer does for AP242.
+
+- **Added: optional edge sizing for surface triangulation (#1930).**
+  `Deflection::max_edge` bounds world-space triangle edges after placement
+  and welding, or returns `NotDone` if refinement cannot certify the limit
+  within the curve and per-face (1,000,000 triangulation vertices) budgets.
+  `min_edge` stops small splits, not short trim edges. A split the chord or
+  angle asked for and the floor stopped sets `deflection_met` false. A
+  face the floor empties is refused; one that comes out empty without the
+  floor as well is drawn finer as it would be unsized. A ceiling keeps
+  a cylinder's or cone's angular columns as they are unsized, though the
+  mesh around them may differ; a column link longer than it sets `deflection_met` false. A
+  sized shape welds and stitches only between its faces, and no weld,
+  stitch or crack seal draws a side past `max_edge`: a gap that cannot be
+  closed within it stays open (`is_closed` is false).
+  `tessellate` stores nothing when it refuses. Both controls default to
+  `None`. Exhaustive literals need the new fields or
+  `..Deflection::default()`. Sized, a shape's vertices are first joined
+  only where they stand at one point; nearer vertices of different faces
+  are left to the border weld, which keeps to `max_edge`, so a face under
+  the confusion distance is not folded away.
+  - `Triangulation::border_welded_between_with_sources` and
+    `border_stitched_between_with_sources` join only vertices of different
+    pieces of an assembled mesh, every piece on a shared side counted, and
+    keep to an optional `max_edge`. `Triangulation::sealed_within_with_sources`
+    seals cracks as `sealed_with_sources` does, fanning none past `max_edge`.
+    Welds, stitches and seals compare lengths with `ogeom_math::length`.
+  - `Triangulation::welded_coincident_with_sources` merges only vertices
+    at the same position, so no side changes length.
+  - `ogeom_math::length` (`within_length`, `at_least_length`,
+    `compare_length`) decides whether a distance is certainly within or
+    beyond a limit, from enclosures rather than a rounded distance, at any
+    scale `f64` holds.
+  - Sized, `face_boundary`, `face_boundary_in_chart`,
+    `face_boundary_in_chart_met` and `open_chart_ring` keep to the chord and
+    lengths where the face stands, at the points `triangulate_face` draws
+    its border. Unsized, they keep to the chord in the face's own frame, as
+    before. `classify_on_face`, `FaceTrim::of` and `SolidMesh::of` do not
+    read `min_edge` or `max_edge`.
+  - A face edge with no 3D curve now ends on its vertex only within the
+    vertex's tolerance, read where the vertex's own placement puts it.
+
+- **Fixed: IGES colours and boolean face history (#1927).** Colours follow
+  the hierarchy flag down every physical dependency, independently per
+  placement: at 00 a coloured subfigure instance, definition, boolean
+  tree, solid assembly, solid instance or manifold solid paints
+  everything that depends on it physically, whatever hierarchy flags lie
+  below; at 01 its colour reaches nothing, and a manifold solid's colour
+  shows on the body and only on faces with no colour of their own or of
+  their surface;
+  at 02 its hierarchy property (406 form 10) chooses, and without one the
+  colour reaches nothing with a warning naming the entity. Logical
+  members keep their own colours. External files use their own colour
+  definitions. Free
+  curves and points keep their colours, logically dependent solids import,
+  and blanked entities are named in warnings. Fully coloured faces take no
+  unrelated body default. Boolean history traces scaled and reflected
+  operands and no longer attributes a face a tool only touches from
+  outside to it, even where the same tool face cuts elsewhere; a contact
+  patch that continues the tool face's cut, directly or across other
+  such patches, still traces to it. IGES trees
+  keep the corresponding leaf colours and report colour conflicts
+  separately from invalid colour fields. The IGES writer sets a coloured
+  manifold solid whose faces differ in colour to global defer (01) and
+  states every face's colour, as the specification reads it.
+
+- **Added: write a typed DXF drawing directly with `DxfEntities::to_dxf` (#1923).**
+  R2000 output keeps the curves, labels, units and layer names, including
+  dashed and continuous curves on the same layer. Both R2000 writers link
+  layers to the Normal plot style and space records to their layouts, list
+  the DIMSTYLE entry in its table and open the file on model space. ARC and
+  TEXT angles round through degrees; ARC angles are written within one turn,
+  and a sweep within roundoff of none or a full turn, or an angle beyond
+  1e3 radians, is refused. The spline
+  knot tolerance stays below the smallest knot span. The reader keeps LINE
+  endpoints in world coordinates and rejects nonplanar curves, 3D polylines,
+  nonzero polyline vertex heights off the header's elevation (a VERTEX 30 of
+  0 is the 2D default and keeps the header's), periodic splines, fit spline
+  end tangents and malformed plane coordinates instead of flattening or
+  dropping data.
+
+- **Changed: smaller 3MF exports (#1921).** Mesh and document writers
+  compress each ZIP entry with deterministic DEFLATE. Packages requiring
+  ZIP64 are refused by name. The reader accepts stored and deflated entries.
+
+- **Changed: faster triangle BVH builds and batched nearest and ray queries (#1919).**
+  Construction bins all axes in one pass and reuses partition storage.
+  Queries gather nearby work in short runs and stack only deferred siblings.
+
+- **Changed: faster solid reconstruction from triangle meshes (#1917).**
+  Primitive fits reuse sample coordinates while varying radii and cone angles.
+  The final edge check repeats gap measurements only where the first check
+  widened the edge.
+
+- **Changed: faster vertex welding and STL import (#1914).** Exact copies of
+  retained vertices skip the neighbouring cell search. Binary STL reserves
+  space from the checked facet count, and both encodings fill the zero
+  parameters only for the welded mesh.
+
+- **Changed: faster mesh decimation to a triangle count or error budget (#1912).**
+  `mesh::simplify` reuses the neighbourhoods checked for each collapse and
+  records edge order while visiting triangles, preserving the same vertices
+  and triangles in the same order.
+
+- **Changed: faster exact hidden-line drawing on curved faces (#1910).**
+  Silhouette tracing skips groups of segments too far from a seed to cover
+  it, without changing the drawing tolerance.
+
+- **Fixed: STEP declares AP242 for datum systems, tolerance modifiers and linked draughting models (#1907).**
+  Other exports retain AP214. Saved views survive without annotations and
+  keep their projection, window and clipping through STEP and native files.
+  Each camera is written with a CAMERA_USAGE and a mapped item. A camera
+  with only a frame gets a parallel window fitted to the placed bodies,
+  construction geometry and visible strokes. Construction surfaces are
+  bounded over their own window, including offset surfaces, sweeps of
+  offset curves and windows past the surface's domain: a swept line,
+  hyperbola or offset of one runs on past its ends, and a trimmed surface
+  is bounded as its basis, as it is written. Reading skips a view
+  it cannot decode with a warning, and the rest of the file still loads.
+  Complex, hidden-line and planar-window cameras are read, and so are
+  cameras placed by a camera image or a mapped item, simple or complex,
+  moved by the item's target placement. A target within tolerance of the
+  world's frame moves nothing, and a camera a view holds twice is held to
+  the first one found: each later one must lie within the tolerance of
+  it, so for cameras nearly a tolerance apart the file's order decides
+  whether the view reads. A camera mapping with a missing source,
+  origin or target, a target of another kind, a camera image outside a
+  planar box of positive size, or a cycle is skipped with a warning; a
+  broken mapped item that maps no camera gets no camera warning. Complex
+  planes, 2D placements, planar boxes and annotation planes are read. A
+  complex instance written with one part reads that part's attributes,
+  and one listing an entity twice is refused where it is read. The units
+  come from the contexts the shapes cite, then from those anything else
+  cites, asked until the length and angle units are known, and from one
+  nothing cites only where those state no length, with a warning; a
+  repeat in the unit or context that decides refuses the file. Elsewhere,
+  what needs it is left out with one warning naming it, unless the file
+  cannot be read without it, and one nothing reads changes nothing. An
+  assembly usage whose relationship states no transformation stands where
+  a mapped item of the part in the assembly's representation places it,
+  which was not read, and at the origin without one. An assembly usage whose placement does not read, with a part placed only
+  through it, and a datum target whose placement does not read or that
+  states none, are left out with a warning, where they stood at the
+  origin. A placement without a reference direction takes the standard's X less
+  its part along the axis, or Y only where its axis is exactly X or -X,
+  in geometry, cameras and annotation planes alike, where an arbitrary
+  perpendicular was read; so does a transformation operator stating no
+  first axis, which took Y for an axis near X. A placement without a
+  location is refused by name. A volume that is not finite, has no
+  positive extent or is not a right-handed +Z window is refused on
+  writing. A native document with a view volume is written as version 5,
+  and an older header stating a volume is refused.
+  - Changed: `step::parse::Instance` is `#[non_exhaustive]` and says whether the file writes it complex; `Instance::repeated_part` names a keyword two of its parts share.
+
+- **Changed: faster mesh wall thickness and nearest-point queries (#1906).**
+  Rays and medial balls reuse traversal storage across measurements. Balls
+  visit triangles without collecting and sorting them, and a point cloud's
+  nearest neighbour needs no list of candidates.
+
+- **Fixed: a pocket's floor loop rounds at its rounded corners' radius (#1905)**.
+  - Rounding a pocket's upright corners at `R` and then its floor loop at the same `R` was refused. The rim route read the concave corner arcs as convex rims, and the straight floor bands were refused as reaching the part's top once `R` passed half the pocket's depth.
+  - Each corner arc now closes on the piece of a ball its round collapses to, filled onto the solid. The fill's tool stands back into the corner's material, more than twice the band's fit, only where every face of the solid is proved to keep that fit clear of the region behind each part of the arc, so a thin wall, a web before a bore, a ledge or a cutout behind the corner is kept, never filled. A face touching that region on the arc's end planes alone (the straight band rounded first, ending there) is proved to within a hundredth of the fit there, so the same pocket moved, turned, scaled or mirrored, or in walls thinner than a quarter of the radius, builds as it does unplaced. The arc's cap and wall edges are proved on their seats along their whole length, not at sampled points.
+  - A rim rounded after an earlier round whose band ends flush across the strip between the rim and its ball's contact is refused by name (a drum drafted out on a block leaning out, its crease rounded first). It was built by the fitted cone route over the arc alone, leaving out the run-on over the earlier band.
+  - The general route's result is checked before it is returned.
+  - A straight concave band between two planes is cleared against the triangle its fill lies in rather than the cylinder about its spine, its boundary included. A band covering the mouth of a hole or notch in either plane, or a hole whose wire crosses the band's contact line, is not built by rebuilding the planes' loops.
+  - Revolving a circle centred on the axis gives a sphere where its ends on the axis are the sphere's poles and its plane holds the axis to within the confusion distance; otherwise it stays a surface of revolution.
+  - A convex loop over earlier rounds asked wider than them (a box's top loop over its rounded uprights) is refused by name, also on a placed or scaled solid, a compound, or a solid with a void: no ball of that radius touches the cap and the round under the arc together.
+  - A loop over rounds at their radius on a mirrored solid closes on the same balls as on the unmirrored one. The corner's ball piece was turned against the arc where the mirror left its circle's frame left-handed.
+  - An edge's curve is read with its range where the edge is placed, so a scaled edge is not read over its unscaled range.
+  - Rounding a placed solid no longer leaves the baked copy's nodes in the model when the round is refused.
+  - `check` reports a planar face whose wires do not nest: a hole outside or crossing its outer wire (exactly, also at a shallow angle), two holes crossing, or two wires of one area. An edge a face walks once each way in two of its wires is a slit between them and is not read as the wires running along each other. A placed face is read where it stands.
+  - `check` also reports a hole inside another hole, a hole wound the way its outer wire is, slits that close a loop or join two wires twice, and holes touching the outer wire, by themselves or through a chain of holes, so that the face falls apart. One slit, one touch, or holes touching each other once stay valid.
+  - New `ogeom_algo::holds_placements` and `ogeom_algo::certify_curve_within`. `certify_curve_within` reads a range on a periodic B-spline that runs past its domain or across its seam whole, a period's share at a time.
+
+- **Fixed: a boolean section ends inside a cone's rim (#1902).**
+  - A section whose fitted image in a cone's chart ends a hair past the rim now ends on the rim even where the node it closes on is too near to move to. That image used to stay outside the cone's domain.
+
+- **Added: exact removal of round and chamfer chains (#1902).**
+  `boolean::remove_blends` restores straight and circular edges from the
+  neighbours of picked or recognised bands, including tangent joins,
+  slanted planar stops and three-round corner balls. It preserves placed
+  geometry and widened tolerances, and refuses ambiguous intersections,
+  inconsistent corners, sides or end faces that meet too near tangent to
+  place a corner within the confusion distance, and uncertain clearance.
+  `remove_faces` is unchanged.
+
+- **Fixed: baking or restating a sphere or a cone keeps its pole and apex tolerances (#1902).**
+  - The rebuilt pole vertex and degenerate edge were made at the model's floor. They now keep the bounds they were widened to, as ordinary edges do.
+
+- **Fixed: `widened_to_hold` holds points past a tight window (#1902).**
+  - It projected each point onto the window it was widening, so a point past that window came back on its edge and stayed outside. Planes, cylinders and cones are now measured on their unbounded carriers. `remove_blends` on a restated or imported part built faces this way and now measures exactly instead of falling back to a mesh.
+
+- **Changed: Faster B-spline evaluation (#1900).** Linear, quadratic and
+  cubic splines use fixed-size control windows and derivative tables.
+  Surface derivatives reuse one row of scratch across partial orders.
+  The arithmetic order of each result is unchanged.
+
+- **Fixed: blends at a planar corner build beside holes and bosses they do not reach (#1898)**.
+  - A round, bevel or mixed request at a corner of planar faces was refused once the part had any curved face anywhere, for example a hole through a bracket's base. The polyhedral engine that closes a corner of a convex and a concave round, or bevels at such a corner, required the whole solid to be bounded by planes.
+  - A request refused on a single solid is now built on a copy with the features none of its edges stands on taken off, and the features are put back by boolean. Building, building partly, building with refusals named (each set the check probes, under either round corner and for bevels), the largest size, the seat reading and setback corners at a vertex all take this route (a seat read with the features set aside answers only where the request builds at it, the features put back, and the largest size reads the same seat); the rounds engine also tries it last, so a request mixing a corner's edges with a hole's rims builds each group on its own copy. A cancel met while probing is passed on rather than read as a refusal.
+  - The result is kept only where the blends provably stay clear of every feature: each feature's guaranteed box, widened well past the confusion distance, cuts the copy and the blended copy down to the same solid. The blend faces the build records must come through untouched, every feature face must come back one to one, and the result must be one solid with one shell. A hole across a band's contact line, a hole under a convex band, a boss inside a concave fill, and a fill or cut touching a hole's mouth or a boss keep their refusals.
+  - Not covered: a solid with voids, bevels or mixed requests on a compound, and rounding every edge of a bracket with holes. On a turned part the boxes are looser, so a feature the blends miss may still refuse.
+  - `round_vertex` sets no feature aside. It is now refused by name where another feature of the solid may reach inside the cell it cuts at the corner (a planar face with a vertex inside, an edge entering, or its plane's section of the cell in its trim; a curved face unless its guaranteed box, or a cylinder's, cone's, sphere's or torus's own surface, is proved clear of the cell, since a curved face can reach in through its interior alone), and where its result would not hold as many solids and shells as the solid; before, a boss beside the corner could be left as a loose second solid.
+  - `shape_bounds` is now a guaranteed bound of trimmed curved faces. A trimmed spline is bounded over its trimming curves' guaranteed chart window rather than a sampled outline; a closed spline whose window wraps past its seam is bounded over its whole range in that direction. A sphere's or torus's extremes are taken along the world's axes, every stationary point counted (a spindle torus has two maxima along an axis across its hole), so a turned face no longer stops short of its apex. An extreme is left out only where the trim provably excludes it, in every period copy the trimmed window reaches: the face's wires wind round none of them, read from guaranteed hulls of their trimming curves split until each piece stands clear, never from a sampled outline. A whole sphere or torus skips that test. Face and edge locations are honoured, and a reversed trim of an offset curve is bounded where it runs. A face's tolerance widens its boundary too where it is larger than its edges'.
+  - Classifying a point on a periodic face now shifts it by whole turns in both directions together, so a trim drawn across both seams holds the points inside it.
+  - Survey of typical parts: a bracket with holes now rounds its base top with the re-entrant edge and all edges of its base top. On the bracket, bevels of the corner and a round beside a bevel build, each the plain bracket's result less the holes.
+
+- **Added: certified pipe frames and twist laws (#1897).** Carry a section along a regular spine by a support normal, fixed binormal or rotation-minimizing frame, with an optional twist by length. `make_pipe_shell_certified` reports a distance bound and refuses singular frames, loss of support, holes that cross or leave the outer ring, a profile farther off the start plane than the tolerance or with gaps whose closing moves it that far, a spine outside its trimmed support face and possible self-intersection. Spline spines are bounded on their own Bézier pieces, so unclamped and periodic knots certify too, and a range a rounding past the spline's end counts as on it. A sweep across the seam of a periodic spline that tears there is refused by name. Exact prisms and revolutions report the profile's own gaps. A trimmed planar support, convex or not, need only hold the spine's control hull near one convex part of it, so a spine may run along an edge into a reflex corner, far from the origin as near it. Reversed and holed profiles and trimmed spines sweep the same solid as their plain forms. `make_pipe_shell` cuts a reversed or twice-trimmed arc or spline of an open profile, or a periodic spline trimmed across its seam, where it stands at a corner against an arc, not its mirror image, and keeps a sliver past the seam too short to cut on its own.
+
+- **Changed: faster nearest-segment searches in 3D curve intersections (#1895).**
+  A single bounding box can rule out a run of sampled segments while keeping
+  the first nearest segment when distances tie. A box cannot hide a closer
+  segment or an earlier tie when squared distances underflow or overflow.
+
+- **Added: `fix_shape` restores missing seams between circular rims (#1894).**
+  - After sewing loose faces, cylinders and cones with oppositely wound
+    circular rims use a common column within linear resolution or split
+    whole circles on the columns of other rims. A rim's column is where its
+    curve starts, so a vertex standing off along the circle within its
+    tolerance leaves no gap in the band's chart.
+  - The cuts of every band chain are planned together, each circle cut at
+    most once, so the result does not depend on face order; a chain no plan
+    satisfies is refused by name.
+  - A cut keeps pieces only where their chord passes `shortest_kept_piece`,
+    the tolerance of the rim, its vertex and every face holding it; a
+    stagger that would need a shorter one is refused. Small edges collapse
+    against the same reach, so a second pass keeps every cut. A planar cap
+    takes the pieces only when the whole circle lies on it within that
+    reach.
+  - `fix_shape` is atomic: any refusal leaves the model exactly as given.
+    The model is copied only once a repair first writes to it, so a repair
+    with nothing to mend copies nothing. New: `Model::atomically` runs an
+    edit that way. The copy is held by the call, so an edit that replaces
+    the model whole (`*model = scratch`), or unwinds, is put back too. Ids
+    a failed edit handed out are not held back and may be reused.
+    `Model::geometry_mut` is no longer `const`.
+  - Seamless bands take provisional trims for tail, notch and sewing
+    repairs; their exact trims belong to the new surface, and the
+    provisional ones, a stripped tail's included, are neither kept nor
+    counted as fitted edges. `FixReport::band_seams_made` counts repairs,
+    `band_seams_skipped` only seamless two-wire cylinder and cone faces
+    whose wires each go once round but are not both circular or are
+    independently placed.
+  - New: `ring_column_cut` says whether a closed circle rim is on a column,
+    too near it to cut, or where to cut it (`ColumnCut`), and
+    `split_ring_at` cuts it there; `ring_start_point` gives the column a
+    ring starts on.
+  - New: `sew_measured` sews as `sew` does but refuses a closed shell whose
+    faces it turned where the shell cannot be meshed to tell which way it
+    faces. `fix_shape` sews loose faces with it.
+  - New: `Location::moves_nothing` says whether a placement composes to
+    exactly the identity. `fix_shape` drops such placements first, a datum
+    holding the identity as readers make for every instance included,
+    where every occurrence then stands placed exactly as before and no two
+    copies of a face become one, so a loose shell under one heals as
+    unplaced. Sewing counts them as none
+    too, and tells shells and free edges apart by edge and placement, so
+    `Sewn::free_edges` holds each edge where it stands.
+  - New: the seam of a band whose rims share several columns goes on the
+    pair least far round from the carrier's x axis, both rims' angles in
+    (-π, π] taken together, the counterclockwise one on a tie, wherever
+    its wires start.
+
+- **Added: exact two-rail sweeps of closed sections (#1893).**
+  `make_sweep_two_rails_solid` turns and scales a planar loop in parallel
+  planes between two rails, pairing their spline parameters. It bounds
+  the loop's signed area, caps both ends and checks the solid. Every wall
+  pole carries a certified bound on its distance from the exact sweep,
+  covering the inputs' coordinate rounding, the rounding of reading each
+  curve (trimming to its edge, placing, reversing, rescaling its weights
+  and restating its knots over [0, 1]), the profile normal's freedom and
+  every operation, and the sweep is refused when any bound passes
+  confusion. A non-spline edge enters as its computed B-spline form and a
+  placement as its composed transform. It also refuses unresolved profile chords, gaps between
+  walls, rails that do not start in the profile's own plane, rails too far
+  for its poles to fix that plane or any section's height, poles past the
+  modelling range, and rails that cannot be shown to advance together and
+  stay apart. Lofts and rails whose knots differ only by rounding are still
+  matched, but a match that would move a curve past confusion, as beside a
+  very short span, is now refused by name.
+
+- **Fixed: `.brep` files refused for Bezier curves, periodic splines, trims past an open curve's window, and surfaces trimmed in one direction.**
+  - The `.brep` reader refused the whole file over records the format's specification allows: a Bezier curve (record 6, chart or space), refused by number; a spline flagged periodic, whose knots were read as a clamped vector too short for its poles; a trimmed line, hyperbola or parabola in space, or a trimmed line or hyperbola in a chart, reaching past the window the reader built it over, refused as leaving the curve's domain; and a trimmed surface whose untrimmed direction is written at the writing kernel's infinity, `2e100`, with the curves bounding its faces trimmed at that infinity too. A spline record of degree `9223372036854775807` made the reader panic, and trims or offsets nested a thousand deep or so overflowed its stack.
+  - A Bezier curve is read as the one-span B-spline it is, its degree held to the format's 1 to 25. A periodic spline curve or chart curve, of a degree up to 64, is unrolled over the period it states and clamped there by knot insertion, the same spline at every parameter of the period, as the writer writes every spline, non-periodic. An edge running past such a curve's period, across its seam, is refused by name, and a trim past it by its basis's domain. The knots past each end are taken as how far they stand from that end, never laid as numbers a period on, so a step between two knots lost beside a period far wider costs the spline nothing; a knot written again is the knot before it that many more times. A spline surface flagged periodic, either way, and an extrusion or a revolution of a curve built on a periodic record, stay refused, now by name rather than as a knot vector too short: a face on one may cross its seam, which the writer's clamped spline would not carry.
+  - The curve beneath a trim is built to reach as far as the trim, up to the `1e9` window an unbounded surface is read over. A bound at `2e100`, on a trimmed curve or a trimmed surface, over a carrier read unbounded there is read as the carrier's own end; every other bound is kept, so a trim past a spline's knots or that window is still refused. A carrier is open by its kind, a line, a parabola, a hyperbola, a plane, a cylinder or a cone along its axis, a sweep along its direction and where its curve is: a spline whose knots stop on that window keeps its bounds, and a bound past `2e100` is a bound. So is a bound a file states on the very number an open carrier is read to: the carrier is read one float clear of it, and the bound is written back as stated rather than as `2e100`. A trim at `2e100` over a trim stating a bound, there or anywhere, is past it, and refused.
+  - The writer writes a bound at the end a trimmed curve's or a trimmed surface's carrier was read open to as `2e100`, so it reads back as that end rather than as the window it was read over. That end is `1e9`, or along the curve of a sweep the one its curve reads back to, `1e6` for a bare line: a plane or a sweep built over another window keeps the bounds its trim states.
+  - A trimmed cone's `v` window was read as a height along the axis rather than a length along the generator, as its charts are, and so were the charts of a face on an offset of a cone. Both are carried along the generator under any depth of trims and offsets, by the reader and by the writer, which wrote a trimmed cone's window and charts as heights along the axis. A trimmed cone's bounds read back the same to a rounding, and one within the `1e9` window reads back within it: where the two roundings would carry it a float past, it is written the float nearer zero. A chart line on a cone beneath a trim wider than the window a bare line is read over is held to that window, widened to its edge's range, however narrow that range leaves it: stretched along the generator over more, it lost the edge's own stretch of it to rounding.
+  - A spline's degree is held to fewer than its poles before anything is sized by it.
+  - The writer refuses by name a curve, a chart curve or a surface it would write under more than 32 trims and offsets, a sweep's curve counted from its surface's, as the reader does: it writes nothing it would not read.
+  - Added: `brep::read_with_cone_trims` and `brep::ConeTrims`. A file written from 0.11.3 to 0.27.0 states a trimmed or an offset cone's window and charts along the axis, and nothing in it says so; `ConeTrims::Axis` reads such a file as the shape that was written, a bound it states at `1e9` a bound still.
+  - Behaviour change, reading: trims and offsets nested more than 32 deep, which read up to the thousand or so that overflowed the stack, are refused by name.
+  - Behaviour change, reading: a spline curve or surface flagged periodic whose knots spell a whole non-periodic vector, `poles + degree + 1` of them, used to read as that spline, its flag dropped. It is refused, such knots closing no period over its poles as the format has a periodic record do.
+  - Behaviour change, reading: a chart curve that is neither a line nor a spline, a circle say, on a trimmed cone or an offset of a cone used to read as written, off the surface. It is refused, as it is on a bare cone, having no image along the generator.
+  - Behaviour change, reading: a trimmed or offset cone written by an earlier version reads, with `brep::read` and `brep::read_numbered`, with its window and charts scaled by the cosine of the half angle. `brep::read_with_cone_trims` reads it as written.
+  - Behaviour change, reading: a placement that scales a curve whose parameter is a length, a line, a parabola or anything built on one, used to read with the edge's range as stated, which names other points of the curve placed; and one that scales a surface whose chart runs along a length, a plane, a cylinder, a cone, an extrusion or a revolution of a line or a parabola, with the chart curves stated on it as written. Both are refused by name, and so are a face a shell places at another scale than its edges, when an edge has a chart on it; a face whose wire places an edge at another scale than its surface, when the edge states a chart there or is a line or a parabola charted from the face's plane; and a surface placed at a scale with a window a trim leaves open along a length, which would be written back as a bound. A scaling of a circle, an ellipse, a hyperbola, a spline, a sphere or a torus reads as before, and so does one of a surface its face places with no chart curve stated on it and no window left open, and one that places a whole face, its edges with its surface.
+  - A placement scales when its scale is further than `1e-12` from one, the one boundary every such refusal is judged against; a composed placement's scale is that of its factors as written, multiplied out. A rotation or a mirror written at thirteen digits or more has rows rounded to a scale within that. Such a placement is read at no scale at all, so a length under it keeps every digit, and a line or a surface left open under it is written open again and reads back; so is a composed one whose factors' scales multiply out to one, or to a rounding from it. A rotation or a mirror written coarser, to a scale further off, is the scaling it states: a circle reads under it at that scale, and a line or a charted plane is refused.
+  - A periodic spline with a knot below the one before it states no period and is refused by name; one written so made the reader panic, or read as a curve over other knots.
+  - A composed placement takes a factor's power by repeated squaring, either way: a power in the millions took as many steps, and the lowest whole number the format can write made the reader panic. A power past 2147483647, what one entry of a chain of placements holds, is refused by name. A placement named again beside itself is one factor at the sum of its powers, so one raised to a power and straight back costs no rounding. A placement whose factors make a chain of more than 64 is read as one placement, at their product. A composed placement's rows are held as near orthonormal as a placement's read alone, and its translation to a number: rows a little off, sheared further by each product, and a translation carried past every number are refused.
+  - Behaviour change, reading: a composed placement whose product drifts further from orthonormal than a placement read alone may stand is refused, where it read as written. Rotations written at thirteen digits or more stay as near orthonormal as that over 64 levels and powers up to a thousand; ones written at ten to twelve digits are refused once raised to a power in the hundreds or the thousands, in the tens over some twenty levels, and ones written at nine digits from two levels on. Apart from that, a line or a charted plane under a product of rounded rotations is refused once the product's scale is further than `1e-12` from one, as rotations written at thirteen digits reach from a power in the tens over some forty levels, and ones written at fifteen or more at a power of a thousand over as many. Rotations written at fifteen digits or more, at powers of one or two, read at every depth measured up to 64.
+  - A placement within `1e-12` of the identity was left out of a composed one at any power, though raised to one in the millions it turns: it is read as the turn it makes.
+  - A placement that scales is refused over a length it carries to other parameters even where the stretch keeps its width to the digit, as one far from the curve's origin does under a scale very near one.
+
 ## [0.27.0] - 2026-12-21
 
 Guided lofts can follow a face's curvature at an end or meet a face along a side rail. A shell can have a different thickness on each wall, a draft can pull both ways from a parting line, and moving a face past its neighbours can turn a boss into a pocket. Defeaturing finds slots by width and pockets, cut-outs and pads by their outlines.
