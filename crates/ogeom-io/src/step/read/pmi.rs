@@ -65,23 +65,43 @@ impl<'a> Reader<'a> {
                 parts_of.entry(a).or_default().push(b);
             }
         }
+        // A datum and a datum target are where the walk stops: a datum
+        // relates every feature and target of it, and walked through, each
+        // would take the others' faces. A datum reached keeps the faces
+        // its own usages name; a target reached keeps its faces to itself.
+        let datum_ids: FastSet<u64> = self.ids_with("DATUM").into_iter().collect();
+        let mut target_ids: FastSet<u64> = FastSet::default();
+        for keyword in ["DATUM_TARGET", "PLACED_DATUM_TARGET_FEATURE"] {
+            target_ids.extend(self.ids_with(keyword));
+        }
         let items_for = |aspect: u64| -> Vec<ogeom_topo::TShapeId> {
             // Three relationship steps: a composite aspect holds components,
             // a derived aspect sits behind a composite, and a datum one link
             // behind its features: the deepest chain real files exhibit.
-            let mut reach = vec![aspect];
-            for _ in 0..3 {
-                let mut next = reach.clone();
-                for a in &reach {
-                    next.extend(adjacency.get(a).into_iter().flatten().copied());
-                }
-                next.sort_unstable();
-                next.dedup();
-                reach = next;
-            }
+            // A datum or a target reached from elsewhere is not walked
+            // through; a datum's own faces are read, a target's are not.
+            let mut reach: FastSet<u64> = FastSet::default();
+            reach.insert(aspect);
+            let mut frontier = vec![aspect];
             let mut out: Vec<ogeom_topo::TShapeId> = Vec::new();
-            for a in reach {
-                out.extend(aspect_items.get(&a).into_iter().flatten().copied());
+            for step in 0..=3 {
+                let mut next = Vec::new();
+                for &a in &frontier {
+                    let start = a == aspect;
+                    if !start && target_ids.contains(&a) {
+                        continue;
+                    }
+                    out.extend(aspect_items.get(&a).into_iter().flatten().copied());
+                    if step == 3 || (!start && datum_ids.contains(&a)) {
+                        continue;
+                    }
+                    for &b in adjacency.get(&a).into_iter().flatten() {
+                        if reach.insert(b) {
+                            next.push(b);
+                        }
+                    }
+                }
+                frontier = next;
             }
             out.sort_unstable();
             out.dedup();
@@ -193,10 +213,23 @@ impl<'a> Reader<'a> {
                     }
                 }
             };
+            // A datum established by its targets alone, with no faces of its
+            // own or of a feature, is on the faces its targets name, each
+            // target's own.
+            let mut items = items_for(id);
+            if items.is_empty() {
+                for related in adjacency.get(&id).into_iter().flatten() {
+                    if target_ids.contains(related) {
+                        items.extend(aspect_items.get(related).into_iter().flatten().copied());
+                    }
+                }
+                items.sort_unstable();
+                items.dedup();
+            }
             annotation_ids.insert(id, ogeom_doc::Annotated::Datum(pmi.datums.len()));
             pmi.datums.push(ogeom_doc::Datum {
                 label: letter,
-                items: items_for(id),
+                items,
             });
         }
 
@@ -942,7 +975,7 @@ impl<'a> Reader<'a> {
         let sized = |name: &str| {
             lengths
                 .iter()
-                .find(|(named, _)| named.eq_ignore_ascii_case(name))
+                .find(|(named, _)| spaced(named).eq_ignore_ascii_case(name))
                 .map(|&(_, value)| value)
         };
         // A curve target, a circular one included, is a line on the part,
@@ -976,15 +1009,14 @@ impl<'a> Reader<'a> {
             "circle" => ogeom_doc::DatumTargetKind::Circle {
                 diameter: sized("target diameter").unwrap_or_else(|| at(0)),
             },
-            "rectangle" => match (sized("target length"), sized("target width")) {
-                (Some(length), Some(width)) => {
-                    ogeom_doc::DatumTargetKind::Rectangle { length, width }
-                }
-                _ => ogeom_doc::DatumTargetKind::Rectangle {
-                    length: at(0),
-                    width: at(1),
-                },
-            },
+            "rectangle" => {
+                let (length, width) = rectangle_sizes(&lengths).ok_or_else(|| {
+                    "it is a rectangle target whose sizes are not named 'target length' and \
+                     'target width'"
+                        .to_owned()
+                })?;
+                ogeom_doc::DatumTargetKind::Rectangle { length, width }
+            }
             "line" => ogeom_doc::DatumTargetKind::Line {
                 length: sized("target length").unwrap_or_else(|| at(0)),
             },
@@ -2196,27 +2228,7 @@ impl<'a> Reader<'a> {
         let magnitude = self
             .length_value(magnitude_ref, None)
             .map_err(|why| fail(format!("its magnitude #{magnitude_ref} {why}")))?;
-        // A datum system states the whole frame, in precedence order and
-        // with each reference's modifiers; any other reference is one
-        // datum, or one common datum.
-        let mut datums: Vec<ogeom_doc::DatumReference> = Vec::new();
-        let mut datum_system = false;
-        for &r in &datum_refs {
-            match self.datum_system(r).map_err(fail)? {
-                Some(frame) => {
-                    datums.extend(frame);
-                    datum_system = true;
-                }
-                None => match self.datum_letter(r, 0) {
-                    Some(letter) => datums.push(letter.into()),
-                    None => {
-                        return Err(fail(format!(
-                            "its datum reference #{r} reaches no datum letter"
-                        )));
-                    }
-                },
-            }
-        }
+        let (datums, datum_system) = self.datum_frame(&datum_refs).map_err(fail)?;
         Ok(ogeom_doc::GeometricTolerance {
             kind,
             name,
@@ -2228,22 +2240,126 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// The references of a datum system, primary first: each compartment's
-    /// datum (a common datum's letters hyphen-joined) and its modifiers.
-    /// `Ok(None)` when `id` is no datum system.
+    /// The datum reference frame a tolerance's datum references `refs`
+    /// state, primary first, and whether a datum system states it.
+    ///
+    /// The references are a SET, which orders nothing, and one listed
+    /// twice is one reference: a datum system states the frame as its list
+    /// of compartments, and plain references each state their precedence,
+    /// the least first, a whole number written as a real among them. One
+    /// reference needs no order. A compartment or a common datum element
+    /// named directly reads as a datum system's compartment does,
+    /// modifiers and all.
     ///
     /// # Errors
     ///
-    /// Where a compartment, its datum or one of its modifiers does not
-    /// read: the frame without it would be another frame.
-    fn datum_system(&mut self, id: u64) -> Result<Option<Vec<ogeom_doc::DatumReference>>, String> {
-        let compartments: Vec<u64> = {
+    /// Where a reference does not read, two state one precedence, a
+    /// datum system stands beside another reference, or one of several
+    /// states no whole-number precedence: the frame read in the order
+    /// they are listed would be another frame.
+    fn datum_frame(
+        &mut self,
+        refs: &[u64],
+    ) -> Result<(Vec<ogeom_doc::DatumReference>, bool), String> {
+        let mut refs = refs.to_vec();
+        refs.sort_unstable();
+        refs.dedup();
+        let mut systems = Vec::new();
+        let mut ranked: Vec<(i64, u64)> = Vec::new();
+        let mut unranked = Vec::new();
+        for &r in &refs {
             let instance = self
-                .instance(id)
-                .map_err(|e| format!("its datum reference #{id}, {}", self.unread(id, &e)))?;
-            let Some(args) = instance.part("DATUM_SYSTEM") else {
-                return Ok(None);
+                .instance(r)
+                .map_err(|e| format!("its datum reference #{r}, {}", self.unread(r, &e)))?;
+            if instance.part("DATUM_SYSTEM").is_some() {
+                systems.push(r);
+            } else if let Some(args) = instance.part("DATUM_REFERENCE") {
+                match args.first().and_then(whole_number) {
+                    Some(precedence) => ranked.push((precedence, r)),
+                    None => unranked.push(r),
+                }
+            } else {
+                unranked.push(r);
+            }
+        }
+        let named = |ids: &[u64]| -> String {
+            let ids: Vec<String> = ids.iter().map(|r| format!("#{r}")).collect();
+            match ids.as_slice() {
+                [] => String::new(),
+                [one] => one.clone(),
+                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            }
+        };
+        if let [system] = systems.as_slice() {
+            if refs.len() > 1 {
+                return Err(format!(
+                    "its datum references {} hold the datum system #{system} beside others, \
+                     which a SET states in no order",
+                    named(&refs)
+                ));
+            }
+            let frame = self.datum_system(*system)?;
+            return Ok((frame, true));
+        }
+        if !systems.is_empty() {
+            return Err(format!(
+                "its datum references {} are several datum systems, which a SET states in no \
+                 order",
+                named(&refs)
+            ));
+        }
+        if refs.len() > 1 && !unranked.is_empty() {
+            let verb = if unranked.len() == 1 {
+                "states"
+            } else {
+                "state"
             };
+            return Err(format!(
+                "its datum references {} are several, and {} {verb} no whole-number \
+                 precedence to order them by",
+                named(&refs),
+                named(&unranked)
+            ));
+        }
+        ranked.sort_unstable();
+        if let Some(pair) = ranked.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            let (low, high) = (pair[0].1.min(pair[1].1), pair[0].1.max(pair[1].1));
+            return Err(format!(
+                "its datum references #{low} and #{high} both state precedence {}",
+                pair[0].0
+            ));
+        }
+        let mut frame = Vec::with_capacity(refs.len());
+        for r in ranked.into_iter().map(|(_, r)| r).chain(unranked) {
+            let general = self.instances.unchecked(r).is_some_and(|i| {
+                i.part("DATUM_REFERENCE_COMPARTMENT").is_some()
+                    || i.part("DATUM_REFERENCE_ELEMENT").is_some()
+            });
+            if general {
+                frame.push(self.compartment(r)?);
+                continue;
+            }
+            match self.datum_letter(r, 0) {
+                Some(letter) => frame.push(letter.into()),
+                None => return Err(format!("its datum reference #{r} reaches no datum letter")),
+            }
+        }
+        Ok((frame, false))
+    }
+
+    /// The references of a datum system, primary first: each compartment's
+    /// datum (a common datum's letters hyphen-joined) and its modifiers.
+    ///
+    /// # Errors
+    ///
+    /// Where `id` lists no compartments, or a compartment, its datum or one
+    /// of its modifiers does not read: the frame without it would be
+    /// another frame.
+    fn datum_system(&mut self, id: u64) -> Result<Vec<ogeom_doc::DatumReference>, String> {
+        let compartments: Vec<u64> = {
+            let args = self
+                .args(id, "DATUM_SYSTEM")
+                .map_err(|e| format!("its datum system #{id} is not read: {e}"))?;
             let Some(list) = args.get(4).and_then(Arg::list) else {
                 return Err(format!("its datum system #{id} lists no compartments"));
             };
@@ -2251,77 +2367,165 @@ impl<'a> Reader<'a> {
         };
         let mut out = Vec::with_capacity(compartments.len());
         for compartment in compartments {
-            let args = self
-                .args(compartment, "DATUM_REFERENCE_COMPARTMENT")
-                .map_err(|e| format!("its datum system #{id} names #{compartment}: {e}"))?;
-            let unread =
-                || format!("its datum compartment #{compartment} names no datum that reads");
-            let label = match args.get(4) {
-                Some(Arg::Ref(base)) => self.datum_letter(*base, 0).ok_or_else(unread)?,
-                Some(Arg::List(elements)) => self.common_datum(elements).ok_or_else(unread)?,
-                // The typed list is written with its own parentheses,
-                // `COMMON_DATUM_LIST((#a,#b))`, or with the list's elements
-                // as the typed value's arguments.
-                Some(Arg::Typed(t)) if t.0 == "COMMON_DATUM_LIST" => {
-                    let elements = match t.1.as_slice() {
-                        [Arg::List(elements)] => elements.as_slice(),
-                        elements => elements,
+            let part = self
+                .instances
+                .unchecked(compartment)
+                .is_some_and(|i| i.part("DATUM_REFERENCE_COMPARTMENT").is_some());
+            if !part {
+                let what = self.instances.unchecked(compartment).map_or_else(
+                    || "which does not exist".to_owned(),
+                    |i| format!("a {}", i.keyword()),
+                );
+                return Err(format!(
+                    "its datum system #{id} names #{compartment}, {what}, where a compartment \
+                     belongs"
+                ));
+            }
+            out.push(self.compartment(compartment)?);
+        }
+        Ok(out)
+    }
+
+    /// One compartment of a datum system, or a common datum element named
+    /// as one: its datum (a common datum's letters hyphen-joined) and its
+    /// modifiers.
+    ///
+    /// # Errors
+    ///
+    /// Where its datum or one of its modifiers does not read, or a member
+    /// of its common datum states modifiers of its own, which the document
+    /// holds no form of.
+    fn compartment(&mut self, compartment: u64) -> Result<ogeom_doc::DatumReference, String> {
+        let (base, stated) = {
+            let instance = self.instance(compartment).map_err(|e| {
+                format!(
+                    "its datum compartment #{compartment}, {}",
+                    self.unread(compartment, &e)
+                )
+            })?;
+            let own = general_reference(instance).unwrap_or(&[]);
+            (own.first().cloned(), own.get(1).cloned())
+        };
+        let unread = || format!("its datum compartment #{compartment} names no datum that reads");
+        let label = match base {
+            Some(Arg::Ref(base)) => self.datum_letter(base, 0).ok_or_else(unread)?,
+            Some(Arg::List(elements)) => self.common_datum(&elements)?.ok_or_else(unread)?,
+            // The typed list is written with its own parentheses,
+            // `COMMON_DATUM_LIST((#a,#b))`, or with the list's elements
+            // as the typed value's arguments.
+            Some(Arg::Typed(t)) if t.0 == "COMMON_DATUM_LIST" => {
+                let elements = match t.1.as_slice() {
+                    [Arg::List(elements)] => elements.clone(),
+                    elements => elements.to_vec(),
+                };
+                self.common_datum(&elements)?.ok_or_else(unread)?
+            }
+            _ => return Err(unread()),
+        };
+        let modifiers = self.datum_modifiers(compartment, stated.as_ref())?;
+        Ok(ogeom_doc::DatumReference { label, modifiers })
+    }
+
+    /// The modifiers `stated` on the general datum reference `id`.
+    ///
+    /// # Errors
+    ///
+    /// Where they are no list or one is no modifier this reads.
+    fn datum_modifiers(
+        &mut self,
+        id: u64,
+        stated: Option<&Arg>,
+    ) -> Result<Vec<ogeom_doc::DatumModifier>, String> {
+        let stated = match stated {
+            None | Some(Arg::Null) => &[][..],
+            Some(Arg::List(list)) => list.as_slice(),
+            Some(_) => {
+                return Err(format!(
+                    "its datum compartment #{id} states modifiers that are no list"
+                ));
+            }
+        };
+        let mut modifiers = Vec::with_capacity(stated.len());
+        let word = |word: &str| {
+            let word = word.to_ascii_lowercase();
+            if crate::step::write::SIMPLE_DATUM_REFERENCE_MODIFIERS.contains(&word.as_str()) {
+                Ok(ogeom_doc::DatumModifier::Simple(word))
+            } else {
+                Err(format!(
+                    "its datum compartment #{id} states the modifier .{}., which no simple \
+                     datum reference modifier is",
+                    word.to_ascii_uppercase()
+                ))
+            }
+        };
+        for modifier in stated {
+            match modifier {
+                Arg::Typed(typed) if typed.0 == "SIMPLE_DATUM_REFERENCE_MODIFIER" => {
+                    let Some(Arg::Enum(stated)) = typed.1.first() else {
+                        return Err(format!(
+                            "its datum compartment #{id} states a modifier that is no word"
+                        ));
                     };
-                    self.common_datum(elements).ok_or_else(unread)?
+                    modifiers.push(word(stated)?);
                 }
-                _ => return Err(unread()),
-            };
-            let mut modifiers = Vec::new();
-            let stated = match args.get(5) {
-                None | Some(Arg::Null) => &[][..],
-                Some(Arg::List(list)) => list.as_slice(),
-                Some(_) => {
+                Arg::Enum(stated) => modifiers.push(word(stated)?),
+                Arg::Ref(valued) => modifiers.push(self.datum_modifier_with_value(*valued)?),
+                _ => {
                     return Err(format!(
-                        "its datum compartment #{compartment} states modifiers that are no list"
+                        "its datum compartment #{id} states a modifier that is no modifier"
                     ));
                 }
-            };
-            for modifier in stated {
-                match modifier {
-                    Arg::Typed(typed) if typed.0 == "SIMPLE_DATUM_REFERENCE_MODIFIER" => {
-                        let Some(Arg::Enum(word)) = typed.1.first() else {
-                            return Err(format!(
-                                "its datum compartment #{compartment} states a modifier that is \
-                                 no word"
-                            ));
-                        };
-                        modifiers.push(ogeom_doc::DatumModifier::Simple(word.to_lowercase()));
-                    }
-                    Arg::Enum(word) => {
-                        modifiers.push(ogeom_doc::DatumModifier::Simple(word.to_lowercase()));
-                    }
-                    Arg::Ref(valued) => modifiers.push(self.datum_modifier_with_value(*valued)?),
-                    _ => {
-                        return Err(format!(
-                            "its datum compartment #{compartment} states a modifier that is \
-                             no modifier"
-                        ));
-                    }
-                }
             }
-            out.push(ogeom_doc::DatumReference { label, modifiers });
         }
-        Ok(Some(out))
+        Ok(modifiers)
     }
 
     /// A common datum's letters, hyphen-joined: one element per
-    /// constituent, each naming its datum as a compartment does.
-    fn common_datum(&mut self, elements: &[Arg]) -> Option<String> {
+    /// constituent, each naming its datum as a compartment does. `None`
+    /// where one names no datum that reads.
+    ///
+    /// # Errors
+    ///
+    /// Where an element states modifiers of its own: the document holds a
+    /// common datum's modifiers for the whole of it, and an element's
+    /// left out would make it another datum.
+    fn common_datum(&mut self, elements: &[Arg]) -> Result<Option<String>, String> {
         let mut letters = Vec::with_capacity(elements.len());
         for element in elements {
-            let element = element.reference()?;
-            let datum = match self.args(element, "DATUM_REFERENCE_ELEMENT") {
-                Ok(args) => args.get(4).and_then(Arg::reference)?,
-                Err(_) => element,
+            let Some(element) = element.reference() else {
+                return Ok(None);
             };
-            letters.push(self.datum_letter(datum, 0)?);
+            let general = self
+                .instance(element)
+                .ok()
+                .filter(|i| i.part("DATUM_REFERENCE_ELEMENT").is_some())
+                .and_then(general_reference);
+            let datum = match general {
+                Some(args) => {
+                    let own = match args.get(1) {
+                        None | Some(Arg::Null) => false,
+                        Some(Arg::List(list)) => !list.is_empty(),
+                        Some(_) => true,
+                    };
+                    if own {
+                        return Err(format!(
+                            "its common datum element #{element} states modifiers of its \
+                             own, which the document holds no form of"
+                        ));
+                    }
+                    match args.first().and_then(Arg::reference) {
+                        Some(datum) => datum,
+                        None => return Ok(None),
+                    }
+                }
+                None => element,
+            };
+            match self.datum_letter(datum, 0) {
+                Some(letter) => letters.push(letter),
+                None => return Ok(None),
+            }
         }
-        (!letters.is_empty()).then(|| letters.join("-"))
+        Ok((!letters.is_empty()).then(|| letters.join("-")))
     }
 
     /// A `DATUM_REFERENCE_MODIFIER_WITH_VALUE`: its kind and its length.
@@ -2346,6 +2550,11 @@ impl<'a> Reader<'a> {
         let value = self.length_value(measure, None).map_err(|why| {
             format!("its datum modifier #{id} has the value #{measure}, which {why}")
         })?;
+        if value <= 0.0 {
+            return Err(format!(
+                "its datum modifier #{id} has the value #{measure}, which is no positive length"
+            ));
+        }
         Ok(ogeom_doc::DatumModifier::WithValue { kind, value })
     }
 
@@ -2394,6 +2603,75 @@ impl<'a> Reader<'a> {
         refs.into_iter()
             .find_map(|r| self.datum_letter(r, depth + 1))
     }
+}
+
+/// The whole number `arg` states: an integer, or a real with no fraction
+/// within the integers a precedence can be.
+fn whole_number(arg: &Arg) -> Option<i64> {
+    match *arg {
+        Arg::Int(n) => Some(n),
+        Arg::Real(x) if x.fract() == 0.0 && x.abs() < 1e15 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a whole number checked to fit"
+            )]
+            let n = x as i64;
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
+/// A general datum reference's own attributes, its base and its
+/// modifiers, of a compartment or a common datum element: on their own
+/// part in the complex form, after the shape aspect's in the simple one.
+fn general_reference(instance: &Instance) -> Option<&[Arg]> {
+    if instance.complex {
+        return instance.part("GENERAL_DATUM_REFERENCE");
+    }
+    ["DATUM_REFERENCE_COMPARTMENT", "DATUM_REFERENCE_ELEMENT"]
+        .iter()
+        .find_map(|k| instance.part(k))
+        .and_then(|args| args.get(SHAPE_ASPECT_ATTRIBUTES..))
+}
+
+/// A rectangle target's length and width from its two sizes, each with
+/// the name it carries. The representation lists its items as a SET, so
+/// only the names say which is which: `target length` and `target width`,
+/// or one of them and an unnamed size, the other. Two sizes the names do
+/// not tell apart are one rectangle only where they are equal.
+fn rectangle_sizes(sizes: &[(String, f64)]) -> Option<(f64, f64)> {
+    let [(first, a), (second, b)] = sizes else {
+        return None;
+    };
+    // Spaces around and between the words name nothing.
+    let (first, second) = (spaced(first), spaced(second));
+    let named = |name: &str| {
+        if name.eq_ignore_ascii_case("target length") {
+            Some(true)
+        } else if name.eq_ignore_ascii_case("target width") {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    match (named(&first), named(&second)) {
+        (Some(true), Some(false)) => Some((*a, *b)),
+        (Some(false), Some(true)) => Some((*b, *a)),
+        (Some(true), None) | (None, Some(false)) if first.is_empty() || second.is_empty() => {
+            Some((*a, *b))
+        }
+        (Some(false), None) | (None, Some(true)) if first.is_empty() || second.is_empty() => {
+            Some((*b, *a))
+        }
+        _ if a == b => Some((*a, *b)),
+        _ => None,
+    }
+}
+
+/// `name` with its words one space apart and nothing around them.
+fn spaced(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether `instance` is a mapped item, a camera image among them.

@@ -169,7 +169,7 @@ pub struct StepImport {
 /// structure is broken in a way topology cannot represent. Faces the reader cannot complete become
 /// warnings, not errors; the report says exactly what was compromised.
 pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
-    let (_, instances) = super::parse::parse_instances(text)?;
+    let (header, instances) = super::parse::parse_instances(text)?;
     let mut reader = Reader {
         instances: &instances,
         model: Model::new(),
@@ -335,7 +335,8 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         .filter_map(|(&id, face)| Some((id, held.get(&face.node())?.clone())))
         .collect();
     faces.sort_unstable_by_key(|&(id, _)| id);
-    let document = reader.document(&by_item, &solids, &shells, construction)?;
+    let mut document = reader.document(&by_item, &solids, &shells, construction)?;
+    document.set_step_schema(file_schema(&header));
     // Whatever was read outside a body, a construction set or a
     // representation of its own was read in the file's units.
     if let Some(why) = reader.unresolved_angle_read() {
@@ -1941,6 +1942,19 @@ fn item_name(instance: &Instance) -> String {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// The first schema the header's `FILE_SCHEMA` names, without the object
+/// identifier that may follow it, in capitals.
+fn file_schema(header: &super::parse::Header) -> Option<String> {
+    let (_, args) = header
+        .iter()
+        .find(|(keyword, _)| keyword == "FILE_SCHEMA")?;
+    let Some(Arg::Str(first)) = args.first()?.list()?.first() else {
+        return None;
+    };
+    let name = first.trim().split(['{', ' ']).next()?;
+    (!name.is_empty()).then(|| name.to_ascii_uppercase())
 }
 
 /// The reference in argument `i`, or 0 (which names no entity, so the lookup

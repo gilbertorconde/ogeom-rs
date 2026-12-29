@@ -132,6 +132,9 @@ pub struct Document {
     view_volumes: FastMap<usize, crate::view::ViewVolume>,
     notes: Vec<crate::view::Note>,
     construction: Vec<crate::construction::Construction>,
+    /// The STEP schema the document was read in, as its `FILE_SCHEMA`
+    /// names it. Not part of an undo's state: no edit changes it.
+    step_schema: Option<String>,
     /// Document states an undo can return to, oldest first, and how far
     /// back through them the caller currently stands.
     history: Vec<State>,
@@ -824,6 +827,23 @@ impl Document {
     /// The PMI, for annotating.
     pub const fn pmi_mut(&mut self) -> &mut crate::pmi::Pmi {
         &mut self.pmi
+    }
+
+    /// The STEP schema the document was read in, as the file's
+    /// `FILE_SCHEMA` names it without its object identifier:
+    /// `AUTOMOTIVE_DESIGN`, `AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF`.
+    /// `None` for a document no STEP file was read into. The STEP writer
+    /// writes a document whose schema starts `AP242_`, in any case, in
+    /// AP242.
+    #[must_use]
+    pub fn step_schema(&self) -> Option<&str> {
+        self.step_schema.as_deref()
+    }
+
+    /// Say which STEP schema the document was read in, or none, as
+    /// [`Document::step_schema`] gives it back.
+    pub fn set_step_schema(&mut self, schema: Option<String>) {
+        self.step_schema = schema;
     }
 
     // --- attributes ---------------------------------------------------------
