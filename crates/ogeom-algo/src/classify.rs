@@ -153,10 +153,10 @@ fn classify_point(
     loop {
         let rings = if requested.is_some() {
             // A plane with many holes need only draw the nearby ones.
-            Rings::of(model, face, surface, deflection, tol)?
+            Rings::of_kept(model, face, surface, deflection, tol)?
         } else {
             match ogeom_mesh::face_boundary_in_chart_held(model, face, deflection, tol)? {
-                Ok(rings) => Rings::All(rings, Periods::of(surface, tol)),
+                Ok(rings) => std::sync::Arc::new(Rings::All(rings, Periods::of(surface, tol))),
                 Err(shortfall) => ogeom_bail!(
                     Construction,
                     "the face trim did not meet the chord needed to classify a contact: {}",
@@ -190,7 +190,7 @@ fn classify_point(
 pub struct FaceTrim<'m> {
     face: &'m Shape,
     surface: &'m ogeom_geom::SurfaceGeometry,
-    rings: Rings,
+    rings: std::sync::Arc<Rings>,
     deflection: Deflection,
     /// Where the trim is one ring lying along the sides of its chart box
     /// (a ball's or a whole drum side's window), that box.
@@ -308,7 +308,7 @@ impl<'m> FaceTrim<'m> {
         let Some(surface) = model.geometry().surface(data.surface) else {
             ogeom_bail!(Dangling, "face refers to a surface not in this model");
         };
-        let rings = Rings::of(model, face, surface, deflection, tol)?;
+        let rings = Rings::of_kept(model, face, surface, deflection, tol)?;
         Ok(Self::from_rings(face, surface, deflection, rings))
     }
 
@@ -316,9 +316,9 @@ impl<'m> FaceTrim<'m> {
         face: &'m Shape,
         surface: &'m ogeom_geom::SurfaceGeometry,
         deflection: Deflection,
-        rings: Rings,
+        rings: std::sync::Arc<Rings>,
     ) -> Self {
-        let window = match &rings {
+        let window = match &*rings {
             Rings::All(all, _) => ChartWindow::of(all),
             Rings::Open { .. } => None,
         };
@@ -390,7 +390,7 @@ impl<'m> FaceTrim<'m> {
         if first == Containment::In {
             return Ok((first, (folded.x, folded.y)));
         }
-        let Some(twin) = (match self.rings {
+        let Some(twin) = (match &*self.rings {
             Rings::All(..) => revolution_twin(self.surface, Point2::new(at.0, at.1), tol),
             Rings::Open { .. } => None,
         }) else {
@@ -679,7 +679,7 @@ pub fn classify_in_solid_exact_banded(
     ring_chord: f64,
     tol: Tolerances,
 ) -> OgeomResult<Containment> {
-    SolidBoundary::of(model, solid, ring_chord, tol)?.holds(model, point, tol)
+    SolidBoundary::of_kept(model, solid, ring_chord, false, tol)?.holds(model, point, tol)
 }
 
 /// One face of a prepared boundary, with everything about it that does not
@@ -786,7 +786,42 @@ impl Hole {
     }
 }
 
+/// A face's rings kept in the model, with what they were drawn at.
+struct KeptRings {
+    deflection: Deflection,
+    tol: Tolerances,
+    rings: std::sync::Arc<Rings>,
+}
+
 impl Rings {
+    /// [`Rings::of`], kept in the model: a face asked about at many points
+    /// one after another is drawn once for all of them.
+    fn of_kept(
+        model: &Model,
+        face: &Shape,
+        surface: &ogeom_geom::SurfaceGeometry,
+        deflection: Deflection,
+        tol: Tolerances,
+    ) -> OgeomResult<std::sync::Arc<Self>> {
+        let kept = model.kept_read(
+            face,
+            |k: &KeptRings| k.deflection == deflection && k.tol == tol,
+            || {
+                let rings = Self::of(model, face, surface, deflection, tol)?;
+                let rings = std::sync::Arc::new(rings);
+                Ok((
+                    KeptRings {
+                        deflection,
+                        tol,
+                        rings,
+                    },
+                    true,
+                ))
+            },
+        )?;
+        Ok(std::sync::Arc::clone(&kept.rings))
+    }
+
     /// A face's rings as [`face_boundary_in_chart_met`](ogeom_mesh::face_boundary_in_chart_met) draws them: a plane's with
     /// several wires one wire at a time, where each hole's box can be read
     /// from its pcurves and is smaller than the outer ring, so the outer
@@ -1627,24 +1662,18 @@ impl SolidBoundary {
         deflection: Deflection,
         tol: Tolerances,
     ) -> OgeomResult<FaceTrim<'m>> {
-        if let Some(Some((drawn, rings, periods))) =
-            self.with_probe_face(face, |entry| entry.trim.take())
+        if let Some(Some((drawn, rings))) = self.with_probe_face(face, |entry| entry.trim.take())
             && drawn == deflection
         {
-            return Ok(FaceTrim::from_rings(
-                face,
-                surface,
-                drawn,
-                Rings::All(rings, periods),
-            ));
+            return Ok(FaceTrim::from_rings(face, surface, drawn, rings));
         }
         FaceTrim::of(model, face, deflection, tol)
     }
 
     pub(crate) fn keep_probe_trim(&self, trim: FaceTrim<'_>) {
-        if let Rings::All(rings, periods) = trim.rings {
+        if matches!(*trim.rings, Rings::All(..)) {
             self.with_probe_face(trim.face, |entry| {
-                entry.trim = Some((trim.deflection, rings, periods))
+                entry.trim = Some((trim.deflection, trim.rings));
             });
         }
     }
@@ -2404,7 +2433,7 @@ struct Kept {
 #[derive(Debug)]
 struct ProbeFace {
     content: ProbeContent,
-    trim: Option<(Deflection, Vec<Vec<Point2>>, Periods)>,
+    trim: Option<(Deflection, std::sync::Arc<Rings>)>,
     tol: Tolerances,
     chord: f64,
     face: std::sync::Arc<PreparedFace>,
