@@ -49,9 +49,9 @@
 //!
 //! An edge in this kernel tells its start from its end by their order: the
 //! start is its first vertex and the end its last, and either may be held
-//! in any sense. Applications that read the format go by the sense
-//! instead, so [`write()`] states the start forward (`+`) and the end
-//! reversed (`-`), whatever sense the model holds them in.
+//! in any sense. A file tells the two by their sense instead, so
+//! [`write()`] states the start forward (`+`) and the end reversed (`-`),
+//! whatever sense the model holds them in.
 //!
 //! ## One parameter along an edge
 //!
@@ -240,9 +240,9 @@ pub fn write(model: &Model, root: &Shape, tol: Tolerances) -> OgeomResult<String
         let _ = writeln!(out, "\n0001000");
         let mut line = String::new();
         // An edge has at most two vertices, its start first and its end
-        // last, and either may be held in any sense. Readers of the format
-        // tell the two apart by sense, so the start is stated forward and
-        // the end reversed. Every other shape's children keep their own.
+        // last, and either may be held in any sense. The file tells the two
+        // by sense, so the start is stated forward and the end reversed.
+        // Every other shape's children keep their own.
         let is_edge = matches!(node.data(), NodeData::Edge(_));
         for (position, child) in node.children().iter().enumerate() {
             let sense = match position {
@@ -1543,12 +1543,17 @@ fn chart_parameter(
     let Some(onto) = onto else {
         return Ok((own, true));
     };
+    // A parameter is an angle on some curves and a length on others, and a
+    // length is told apart in the model's unit: the closer of the two
+    // thresholds holds for either.
+    let apart = tol.parametric().min(tol.parametric_length());
+    let same = |a: f64, b: f64| (a - b).abs() <= apart;
     let as_it_stands = own.range(range);
-    if tol.same_parameter(as_it_stands.0, onto.0) && tol.same_parameter(as_it_stands.1, onto.1) {
+    if same(as_it_stands.0, onto.0) && same(as_it_stands.1, onto.1) {
         return Ok((own, true));
     }
     let (length, wanted) = (range.1 - range.0, onto.1 - onto.0);
-    let parameter = if tol.same_parameter(length, wanted) {
+    let parameter = if same(length, wanted) {
         Parameter::Shifted(onto.0 - range.0)
     } else if length > 0.0 && wanted > 0.0 {
         Parameter::Stretched {

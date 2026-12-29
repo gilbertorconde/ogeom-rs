@@ -159,7 +159,7 @@ fn an_edge_is_written_from_its_start_to_its_end() {
 /// parameter over the range of the curve in space, as the format has them
 /// read, and how many charts were read so. A chart over a range of its own
 /// fails outright.
-fn apart_at_one_parameter(model: &Model, shape: &Shape) -> (f64, usize) {
+fn apart_at_one_parameter(model: &Model, shape: &Shape, tol: Tolerances) -> (f64, usize) {
     use ogeom::geom::{Curve2d as _, Curve3d as _, Surface as _};
     use ogeom::topo::EdgeRepr;
     let (mut worst, mut charts) = (0.0_f64, 0);
@@ -187,7 +187,7 @@ fn apart_at_one_parameter(model: &Model, shape: &Shape) -> (f64, usize) {
                 _ => continue,
             };
             assert!(
-                T.same_parameter(own.0, range.0) && T.same_parameter(own.1, range.1),
+                tol.same_parameter(own.0, range.0) && tol.same_parameter(own.1, range.1),
                 "a chart over {own:?} on a curve over {range:?}"
             );
             let on = model.geometry().surface(surface).unwrap();
@@ -196,9 +196,9 @@ fn apart_at_one_parameter(model: &Model, shape: &Shape) -> (f64, usize) {
                 let chart = model.geometry().pcurve(side).unwrap();
                 for k in 0..=10 {
                     let t = (range.1 - range.0).mul_add(f64::from(k) / 10.0, range.0);
-                    let uv = chart.point_at(t, T).unwrap();
-                    let lifted = on.point_at(uv.x, uv.y, T).unwrap();
-                    worst = worst.max(lifted.distance(space.point_at(t, T).unwrap()));
+                    let uv = chart.point_at(t, tol).unwrap();
+                    let lifted = on.point_at(uv.x, uv.y, tol).unwrap();
+                    worst = worst.max(lifted.distance(space.point_at(t, tol).unwrap()));
                 }
             }
         }
@@ -209,8 +209,7 @@ fn apart_at_one_parameter(model: &Model, shape: &Shape) -> (f64, usize) {
 /// A sphere's seam is charted a quarter turn on from its curve, and a
 /// cone's by its height, not its slant. The file states both over their
 /// curve's own range, so each edge read back holds together at one
-/// parameter, and the solid is the one written: its volume is the closed
-/// form's.
+/// parameter, and the solid read back has the closed form's volume.
 #[test]
 fn charts_are_written_over_the_range_of_their_edge_s_curve() {
     use core::f64::consts::PI;
@@ -244,17 +243,15 @@ fn charts_are_written_over_the_range_of_their_edge_s_curve() {
             assert_eq!((flags.as_str(), signs.as_str()), ("1 1", "+-"), "{name}");
         }
         let (back, read) = ogeom::io::brep::read(&text, T).unwrap();
-        let (apart, charts) = apart_at_one_parameter(&back, &read);
+        let (apart, charts) = apart_at_one_parameter(&back, &read, T);
         assert!(charts > 0, "{name}: it has charts to hold together");
-        assert!(apart < 1e-9, "{name}: its curves are {apart} apart");
+        // Every shape here is analytic, so its curves meet and its volume is
+        // the formula's to rounding: a hundred times and more what either
+        // measures, and far below the confusion.
+        assert!(apart < 1e-12, "{name}: its curves are {apart} apart");
         let now = volume(&back, &read);
-        // The volume is meshed to the default deflection where it has no
-        // closed form, so it is held to the shape written, and that to the
-        // closed form as closely as it was before it was written.
-        let was = volume(&model, shape);
-        assert!((now - was).abs() < exact * 1e-9, "{name}: {now} for {was}");
         assert!(
-            (now - exact).abs() < exact * 1e-3,
+            (now - exact).abs() < exact * 1e-12,
             "{name}: {now} for {exact}"
         );
         let again = ogeom::io::brep::write(&back, &read, T).unwrap();
@@ -265,6 +262,25 @@ fn charts_are_written_over_the_range_of_their_edge_s_curve() {
             "{name}: the text is a fixed point"
         );
     }
+}
+
+/// A cone in metres that narrows by three microns over six millimetres:
+/// its slant is longer than its height by three quarters of a nanometre,
+/// past the metre's confusion though within a parameter's. The chart is
+/// written over the slant all the same, and the seam holds together to
+/// the confusion of the unit.
+#[test]
+fn a_chart_s_range_is_told_from_its_curve_s_in_the_model_s_unit() {
+    let metres = Tolerances::metres();
+    let mut model = Model::with_tolerances(metres);
+    let cone = ogeom::algo::make_cone(&mut model, Frame::WORLD, 5e-3, 4.997e-3, 6e-3, metres)
+        .unwrap()
+        .shape;
+    let text = ogeom::io::brep::write(&model, &cone, metres).unwrap();
+    let (back, read) = ogeom::io::brep::read(&text, metres).unwrap();
+    let (apart, charts) = apart_at_one_parameter(&back, &read, metres);
+    assert!(charts > 0, "the cone has charts to hold together");
+    assert!(apart < metres.confusion(), "its curves are {apart} apart");
 }
 
 /// An ellipse's parameter does not move within its record, so a chart
