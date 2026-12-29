@@ -383,12 +383,460 @@ impl<'a> Reader<'a> {
             let part = document.add_part(name, empty);
             self.add_construction(&mut document, part, items);
         }
+        let parts = crate::step::datums::Parts::of(&document);
+        self.drop_unheld_items(&parts, &mut pmi);
+        self.settle_datums(&parts, &mut pmi);
         for (shape, colour) in colours {
             document.set_colour(&shape, colour);
         }
+        let mut views = self.read_views();
+        self.drop_unwritable_locations(&document, &parts, &mut pmi, &mut views);
         *document.pmi_mut() = pmi;
-        self.read_views(&mut document);
+        for (view, volume) in views {
+            match volume {
+                Some(volume) => document.add_view_with_volume(view, volume),
+                None => document.add_view(view),
+            };
+        }
         Ok(document)
+    }
+
+    /// Take out of each annotation the faces and edges no part holds: the
+    /// writer has no representation to name them through, so written and
+    /// read again the annotation would be without them.
+    ///
+    /// A datum left with no faces is on its targets' faces: those the file
+    /// relates to it, and, where no other datum states its letter, every
+    /// target of the letter, which the letter resolves to it. Written, the
+    /// target is related to its datum, so the datum reads back on the same
+    /// faces.
+    fn drop_unheld_items(&mut self, parts: &crate::step::datums::Parts, pmi: &mut ogeom_doc::Pmi) {
+        let keep = |items: &mut Vec<ogeom_topo::TShapeId>| {
+            items.retain(|item| parts.holds(*item));
+        };
+        for tolerance in &mut pmi.tolerances {
+            keep(&mut tolerance.items);
+        }
+        for dimension in &mut pmi.dimensions {
+            for end in &mut dimension.features {
+                keep(end);
+            }
+        }
+        for target in &mut pmi.targets {
+            keep(&mut target.items);
+        }
+        let mut stating: FastMap<String, usize> = FastMap::default();
+        for datum in &pmi.datums {
+            *stating.entry(datum.label.clone()).or_default() += 1;
+        }
+        for (at, datum) in pmi.datums.iter_mut().enumerate() {
+            keep(&mut datum.items);
+            if !datum.items.is_empty() {
+                continue;
+            }
+            let id = self.named.datums.get(at).copied();
+            let alone = stating.get(&datum.label) == Some(&1);
+            for (t, target) in pmi.targets.iter().enumerate() {
+                let related = self
+                    .named
+                    .targets
+                    .get(t)
+                    .is_some_and(|(_, related)| id.is_some_and(|id| related.contains(&id)));
+                if related || (alone && target.datum == datum.label) {
+                    datum.items.extend(target.items.iter().copied());
+                }
+            }
+            datum.items.sort_unstable();
+            datum.items.dedup();
+        }
+    }
+
+    /// Settle the datums against the parts built, by the rule the writer
+    /// writes by (see `step::datums`): a datum is identified by its letter
+    /// and its part (`DATUM.ur1`), and a reference to a letter resolves to
+    /// the datum of that letter on exactly one of the referring
+    /// annotation's parts, and otherwise to the document's only datum of
+    /// the letter.
+    ///
+    /// Datums of one letter on the same faces, or on one part alone, the
+    /// same part, are one datum, holding the faces of each. A datum the
+    /// rule places on no part is left out, with a warning naming why. A
+    /// tolerance or a target is left out, with a warning, where the rule
+    /// does not lead back to the very datum the file names. A callout
+    /// drawing what is left out goes with it, and one drawing a merged
+    /// datum draws the one kept.
+    fn settle_datums(&mut self, parts: &crate::step::datums::Parts, pmi: &mut ogeom_doc::Pmi) {
+        use crate::step::datums::datum_keys;
+        use ogeom_doc::Annotated;
+        if pmi.datums.is_empty()
+            && pmi.targets.is_empty()
+            && pmi.tolerances.iter().all(|t| t.datums.is_empty())
+        {
+            return;
+        }
+        let named = std::mem::take(&mut self.named);
+        let mut warnings = Vec::new();
+
+        // Each datum read, by the datum it is now, and the DATUM each
+        // datum now is was read as.
+        let mut to_datum: Vec<Option<usize>> = (0..pmi.datums.len()).map(Some).collect();
+        let mut files: Vec<u64> = (0..pmi.datums.len())
+            .map(|at| named.datums.get(at).copied().unwrap_or(0))
+            .collect();
+        // Leaving datums out frees the parts they were refused for, so the
+        // rule runs again until it places every datum there is.
+        let keys = loop {
+            let keys = datum_keys(pmi, parts);
+            let n = pmi.datums.len();
+            if keys.unplaced.is_empty() && (0..n).all(|at| keys.one_with[at] == at) {
+                break keys;
+            }
+            let mut keep = vec![true; n];
+            for (at, why) in &keys.unplaced {
+                if keep[*at] {
+                    warnings.push(format!(
+                        "#{}: datum '{}' is left out: {why}",
+                        files[*at], pmi.datums[*at].label
+                    ));
+                }
+                keep[*at] = false;
+            }
+            let faces = |items: &[ogeom_topo::TShapeId]| {
+                let mut items = items.to_vec();
+                items.sort_unstable();
+                items.dedup();
+                items
+            };
+            for at in 0..n {
+                let with = keys.one_with[at];
+                if with == at || !keep[at] {
+                    continue;
+                }
+                keep[at] = false;
+                if faces(&pmi.datums[at].items) == faces(&pmi.datums[with].items) {
+                    continue;
+                }
+                warnings.push(format!(
+                    "#{}: datum '{}' is one with #{}: both lie on the part '{}' alone, and a \
+                     part holds one datum per letter",
+                    files[at],
+                    pmi.datums[at].label,
+                    files[with],
+                    keys.products[with].map_or("", |p| parts.name(p))
+                ));
+                let extra: Vec<ogeom_topo::TShapeId> = pmi.datums[at]
+                    .items
+                    .iter()
+                    .copied()
+                    .filter(|item| !pmi.datums[with].items.contains(item))
+                    .collect();
+                pmi.datums[with].items.extend(extra);
+            }
+            let mut next = 0;
+            let index: Vec<Option<usize>> = keep
+                .iter()
+                .map(|&k| {
+                    k.then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect();
+            let now: Vec<Option<usize>> = (0..n)
+                .map(|at| {
+                    let with = keys.one_with[at];
+                    if keep[with] { index[with] } else { None }
+                })
+                .collect();
+            for slot in &mut to_datum {
+                *slot = slot.and_then(|at| now[at]);
+            }
+            let mut kept = keep.iter();
+            pmi.datums.retain(|_| kept.next().copied().unwrap_or(true));
+            let mut kept = keep.iter();
+            files.retain(|_| kept.next().copied().unwrap_or(true));
+        };
+        let by_file: FastMap<u64, Option<usize>> = named
+            .datums
+            .iter()
+            .enumerate()
+            .map(|(at, &id)| (id, to_datum.get(at).copied().flatten()))
+            .collect();
+
+        // What a reference resolves to against what the file names: `Err`
+        // with why the annotation is left out.
+        let check = |label: &str,
+                     on: &[usize],
+                     resolved: Option<Vec<usize>>,
+                     ids: Option<&[u64]>|
+         -> Result<(), String> {
+            let expected: Option<Vec<Option<usize>>> =
+                ids.filter(|ids| !ids.is_empty()).map(|ids| {
+                    ids.iter()
+                        .map(|id| by_file.get(id).copied().flatten())
+                        .collect()
+                });
+            if let Some(expected) = &expected
+                && expected.iter().any(Option::is_none)
+            {
+                return Err(format!(
+                    "it references datum '{label}', which the document does not hold"
+                ));
+            }
+            let Some(resolved) = resolved else {
+                return Err(format!(
+                    "it references datum '{label}', which resolves to none: {}",
+                    keys.why_not(label, on)
+                ));
+            };
+            match expected {
+                Some(expected)
+                    if expected
+                        .iter()
+                        .copied()
+                        .ne(resolved.iter().copied().map(Some)) =>
+                {
+                    let name = |ids: &mut dyn Iterator<Item = u64>| {
+                        ids.map(|id| format!("#{id}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    Err(format!(
+                        "it references datum '{label}' as {}, where the letter on its parts \
+                         is {}",
+                        name(&mut ids.unwrap_or(&[]).iter().copied()),
+                        name(&mut resolved.iter().map(|&i| files[i]))
+                    ))
+                }
+                _ if resolved
+                    .iter()
+                    .any(|&i| keys.products[i] != keys.products[resolved[0]]) =>
+                {
+                    Err(format!(
+                        "its common datum `{label}` joins datums of two parts, which \
+                         DATUM_REFERENCE_ELEMENT.wr3 and GENERAL_DATUM_REFERENCE.wr5 forbid"
+                    ))
+                }
+                _ => Ok(()),
+            }
+        };
+
+        let mut tolerances = Vec::with_capacity(pmi.tolerances.len());
+        for (at, tolerance) in pmi.tolerances.iter().enumerate() {
+            let on = parts.of_items(&tolerance.items);
+            let refs = named.tolerances.get(at);
+            let fault = tolerance
+                .datums
+                .iter()
+                .enumerate()
+                .find_map(|(r, reference)| {
+                    let ids = refs.and_then(|(_, ids)| ids.get(r)).map(Vec::as_slice);
+                    let resolved = keys.members(&reference.label, &on);
+                    check(&reference.label, &on, resolved, ids).err()
+                });
+            if let Some(why) = &fault {
+                let id = refs.map_or(0, |(id, _)| *id);
+                warnings.push(format!(
+                    "#{id}: geometric tolerance '{}' is left out: {why}",
+                    tolerance.name
+                ));
+            }
+            tolerances.push(fault.is_none());
+        }
+        let mut targets = Vec::with_capacity(pmi.targets.len());
+        for (at, target) in pmi.targets.iter().enumerate() {
+            let on = parts.of_items(&target.items);
+            let named_target = named.targets.get(at);
+            let resolved = keys.resolve(&target.datum, &on).map(|i| vec![i]);
+            // The file may relate a target to several DATUMs: it is a target
+            // of the one the rule resolves to where that is among them.
+            let related = named_target.map_or(&[][..], |(_, d)| d.as_slice());
+            let ids: Vec<u64> = match related.iter().find(|id| {
+                resolved
+                    .as_deref()
+                    .and_then(<[usize]>::first)
+                    .is_some_and(|&r| by_file.get(*id).copied().flatten() == Some(r))
+            }) {
+                Some(&id) => vec![id],
+                None => related.to_vec(),
+            };
+            let ids = (!ids.is_empty()).then_some(ids);
+            if let Err(why) = check(&target.datum, &on, resolved, ids.as_deref()) {
+                let id = named_target.map_or(0, |(id, _)| *id);
+                warnings.push(format!("#{id}: a datum target is left out: {why}"));
+                targets.push(false);
+            } else {
+                targets.push(true);
+            }
+        }
+        let renumber = |kept: &[bool]| -> Vec<Option<usize>> {
+            let mut next = 0;
+            kept.iter()
+                .map(|&k| {
+                    k.then(|| {
+                        next += 1;
+                        next - 1
+                    })
+                })
+                .collect()
+        };
+        let to_tolerance = renumber(&tolerances);
+        let mut kept = tolerances.iter();
+        pmi.tolerances
+            .retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = targets.iter();
+        pmi.targets.retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = tolerances.iter();
+        let named_tolerances: Vec<(u64, Vec<Vec<u64>>)> = named
+            .tolerances
+            .into_iter()
+            .filter(|_| kept.next().copied().unwrap_or(true))
+            .collect();
+        let mut kept = targets.iter();
+        let named_targets: Vec<(u64, Vec<u64>)> = named
+            .targets
+            .into_iter()
+            .filter(|_| kept.next().copied().unwrap_or(true))
+            .collect();
+        self.named = super::pmi::Named {
+            datums: files,
+            tolerances: named_tolerances,
+            targets: named_targets,
+        };
+
+        let mut to_callout = Vec::with_capacity(pmi.callouts.len());
+        let mut callouts = Vec::with_capacity(pmi.callouts.len());
+        for mut callout in std::mem::take(&mut pmi.callouts) {
+            let annotates = match callout.annotates {
+                Some(Annotated::Datum(i)) => to_datum
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|i| Some(Annotated::Datum(i))),
+                Some(Annotated::Tolerance(i)) => to_tolerance
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|i| Some(Annotated::Tolerance(i))),
+                other => Some(other),
+            };
+            match annotates {
+                Some(annotates) => {
+                    callout.annotates = annotates;
+                    to_callout.push(Some(callouts.len()));
+                    callouts.push(callout);
+                }
+                None => {
+                    warnings.push(format!(
+                        "callout '{}' is dropped: what it draws is left out",
+                        callout.name
+                    ));
+                    to_callout.push(None);
+                }
+            }
+        }
+        pmi.callouts = callouts;
+        self.callout_index = std::mem::take(&mut self.callout_index)
+            .into_iter()
+            .filter_map(|(id, i)| Some((id, to_callout.get(i).copied().flatten()?)))
+            .collect();
+        warnings.sort();
+        self.report.warnings.extend(warnings);
+    }
+
+    /// Take out of `pmi` every location whose ends lie on two parts, where
+    /// the document is written in AP242, with a warning naming why: AP242
+    /// has no form of one (`DIMENSIONAL_LOCATION.wr2`). It is written in
+    /// AP242 when read in it, or when what else it holds is beyond AP214;
+    /// a location beyond AP214 itself has no form in either. A callout
+    /// drawing one goes with it, and the views showing that callout no
+    /// longer list it.
+    fn drop_unwritable_locations(
+        &mut self,
+        document: &ogeom_doc::Document,
+        parts: &crate::step::datums::Parts,
+        pmi: &mut ogeom_doc::Pmi,
+        views: &mut [(ogeom_doc::View, Option<ogeom_doc::ViewVolume>)],
+    ) {
+        use crate::step::{datums, write};
+        let parts_held = document
+            .products()
+            .filter(|(_, p)| matches!(p.kind, ogeom_doc::ProductKind::Part { .. }))
+            .count();
+        if parts_held < 2 || !pmi.dimensions.iter().any(|d| d.location) {
+            return;
+        }
+        let crossing = datums::cross_part_locations(pmi, parts);
+        if crossing.is_empty() {
+            return;
+        }
+        let mut rest = pmi.clone();
+        for &at in crossing.iter().rev() {
+            rest.dimensions.remove(at);
+        }
+        let names: Vec<&str> = views.iter().map(|(view, _)| view.name.as_str()).collect();
+        let because = write::ap242_reason(self.schema.as_deref(), &names, &rest);
+        let mut dropped = vec![false; pmi.dimensions.len()];
+        for &at in &crossing {
+            let dimension = &pmi.dimensions[at];
+            let one = std::slice::from_ref(dimension);
+            let own = write::ap242_reason(
+                None,
+                &[],
+                &ogeom_doc::Pmi {
+                    dimensions: one.to_vec(),
+                    ..ogeom_doc::Pmi::new()
+                },
+            );
+            let Some(why) = because.clone().or(own) else {
+                continue;
+            };
+            dropped[at] = true;
+            self.report.warnings.push(format!(
+                "dimension '{}' is left out: its ends lie on two parts, which \
+                 DIMENSIONAL_LOCATION.wr2 forbids in AP242, the schema the document is \
+                 written in because {why}",
+                dimension.name
+            ));
+        }
+        let mut next = 0;
+        let to_dimension: Vec<Option<usize>> = dropped
+            .iter()
+            .map(|&gone| {
+                (!gone).then(|| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect();
+        let mut kept = dropped.iter();
+        pmi.dimensions
+            .retain(|_| !kept.next().copied().unwrap_or(false));
+        let mut to_callout = Vec::with_capacity(pmi.callouts.len());
+        let mut callouts = Vec::with_capacity(pmi.callouts.len());
+        for mut callout in std::mem::take(&mut pmi.callouts) {
+            if let Some(ogeom_doc::Annotated::Dimension(i)) = callout.annotates {
+                let Some(i) = to_dimension.get(i).copied().flatten() else {
+                    self.report.warnings.push(format!(
+                        "callout '{}' is dropped: the dimension it draws is left out",
+                        callout.name
+                    ));
+                    to_callout.push(None);
+                    continue;
+                };
+                callout.annotates = Some(ogeom_doc::Annotated::Dimension(i));
+            }
+            to_callout.push(Some(callouts.len()));
+            callouts.push(callout);
+        }
+        pmi.callouts = callouts;
+        for (view, _) in views {
+            view.callouts = view
+                .callouts
+                .iter()
+                .filter_map(|&i| to_callout.get(i).copied().flatten())
+                .collect();
+        }
     }
 
     /// Take out of `pmi` every annotation on a part that is left out, with a
@@ -474,8 +922,25 @@ impl<'a> Reader<'a> {
             .iter()
             .map(|d| keep("datum", &d.label, &d.items, &mut warnings))
             .collect();
-        pmi.targets
-            .retain(|t| keep("datum target", &t.identifier(), &t.items, &mut warnings));
+        let targets: Vec<bool> = pmi
+            .targets
+            .iter()
+            .map(|t| keep("datum target", &t.identifier(), &t.items, &mut warnings))
+            .collect();
+        let mut kept = targets.iter();
+        pmi.targets.retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = targets.iter();
+        self.named
+            .targets
+            .retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = tolerances.iter();
+        self.named
+            .tolerances
+            .retain(|_| kept.next().copied().unwrap_or(true));
+        let mut kept = datums.iter();
+        self.named
+            .datums
+            .retain(|_| kept.next().copied().unwrap_or(true));
         let (to_dimension, to_tolerance, to_datum) = (
             renumber(&dimensions),
             renumber(&tolerances),

@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// The file's instances the datums, tolerances and targets read are, each
+/// list in the order of the PMI's own, with the DATUM instances each
+/// tolerance reference and each target names: what the file says a
+/// letter means where several parts state it.
+#[derive(Default)]
+pub(super) struct Named {
+    /// Each datum's DATUM instance.
+    pub(super) datums: Vec<u64>,
+    /// Each tolerance's instance, and for each of its references the DATUM
+    /// instances it names, a common datum's in order.
+    pub(super) tolerances: Vec<(u64, Vec<Vec<u64>>)>,
+    /// Each target's instance and the DATUM instances the file relates it
+    /// to, by instance number.
+    pub(super) targets: Vec<(u64, Vec<u64>)>,
+}
+
+/// The DATUM instances each reference of a datum frame names, a common
+/// datum's in order.
+type NamedFrame = Vec<Vec<u64>>;
+
+/// A tolerance read, with the DATUM instances its references name.
+type ReadTolerance = (ogeom_doc::GeometricTolerance, NamedFrame);
+
+/// A datum frame read: its references, whether a datum system states it,
+/// and the DATUM instances they name.
+type ReadFrame = (Vec<ogeom_doc::DatumReference>, bool, NamedFrame);
+
 impl<'a> Reader<'a> {
     // --- semantic PMI --------------------------------------------------------
 
@@ -173,7 +200,8 @@ impl<'a> Reader<'a> {
         gts.sort_unstable();
         for id in gts {
             match self.tolerance(id, &zones, &items_for) {
-                Ok(tolerance) => {
+                Ok((tolerance, datums)) => {
+                    self.named.tolerances.push((id, datums));
                     annotation_ids
                         .insert(id, ogeom_doc::Annotated::Tolerance(pmi.tolerances.len()));
                     pmi.tolerances.push(tolerance);
@@ -227,6 +255,7 @@ impl<'a> Reader<'a> {
                 items.dedup();
             }
             annotation_ids.insert(id, ogeom_doc::Annotated::Datum(pmi.datums.len()));
+            self.named.datums.push(id);
             pmi.datums.push(ogeom_doc::Datum {
                 label: letter,
                 items,
@@ -251,6 +280,8 @@ impl<'a> Reader<'a> {
                     ));
                     continue;
                 }
+                let datums = self.related_datums(id);
+                self.named.targets.push((id, datums));
                 pmi.targets.push(target);
             }
         }
@@ -271,17 +302,13 @@ impl<'a> Reader<'a> {
     /// itself. The camera gives the frame and the volume; the callout items
     /// give the subset. Each view is decoded on its own: one that cannot be
     /// is skipped with a warning, and the rest of the file still reads.
-    pub(super) fn read_views(&mut self, document: &mut ogeom_doc::Document) {
+    pub(super) fn read_views(&mut self) -> Vec<(ogeom_doc::View, Option<ogeom_doc::ViewVolume>)> {
+        let mut views = Vec::new();
         let mut models = self.ids_with("DRAUGHTING_MODEL");
         models.sort_unstable();
         for id in models {
             match self.saved_view(id) {
-                Ok(Some((view, Some(volume)))) => {
-                    document.add_view_with_volume(view, volume);
-                }
-                Ok(Some((view, None))) => {
-                    document.add_view(view);
-                }
+                Ok(Some(view)) => views.push(view),
                 Ok(None) => {}
                 Err(e) => self
                     .report
@@ -289,6 +316,7 @@ impl<'a> Reader<'a> {
                     .push(format!("#{id}: a saved view is not read: {e}")),
             }
         }
+        views
     }
 
     /// One draughting model as a saved view, `None` when it is no view.
@@ -884,10 +912,28 @@ impl<'a> Reader<'a> {
                 "its identifier '{target_id}' ends in no target number"
             ));
         };
+        // Else its letter is its datum's: each DATUM a shape aspect
+        // relationship relates it to, either way round, states one letter,
+        // or else one its own attributes reach.
         let datum = if letter.is_empty() {
-            match self.target_datum(id) {
-                Some(letter) => letter,
-                None => return Err("no datum it is a target of reads".to_owned()),
+            let mut letters: Vec<String> = Vec::new();
+            for datum in self.related_datums(id) {
+                letters.extend(self.datum_letter(datum, 0));
+            }
+            letters.sort_unstable();
+            letters.dedup();
+            match letters.as_slice() {
+                [one] => one.clone(),
+                [] => match self.datum_letter(id, 0) {
+                    Some(letter) => letter,
+                    None => return Err("no datum it is a target of reads".to_owned()),
+                },
+                several => {
+                    return Err(format!(
+                        "it is a target of datums of several letters, '{}'",
+                        several.join("', '")
+                    ));
+                }
             }
         } else {
             letter.to_owned()
@@ -1025,22 +1071,26 @@ impl<'a> Reader<'a> {
         let Some(frame) = frame else {
             return Err("it states no placement".to_owned());
         };
-        Ok(ogeom_doc::DatumTarget {
+        let target = ogeom_doc::DatumTarget {
             datum,
             index,
             kind,
             at: frame.origin(),
             frame: Some(frame),
             items: items_for(id),
-        })
+        };
+        match crate::step::write::target_fault(&target) {
+            Some(why) => Err(why),
+            None => Ok(target),
+        }
     }
 
-    /// The letter of the datum target `id` is a target of: the datum a
-    /// shape aspect relationship relates it to, either way round, the
-    /// lowest-numbered first, or else one its own attributes reach.
-    fn target_datum(&mut self, id: u64) -> Option<String> {
+    /// The DATUMs stating a letter a shape aspect relationship relates
+    /// aspect `id` to, either way round, by instance number.
+    fn related_datums(&mut self, id: u64) -> Vec<u64> {
         let mut relationships = self.ids_with("SHAPE_ASPECT_RELATIONSHIP");
         relationships.sort_unstable();
+        let mut out = Vec::new();
         for relationship in relationships {
             let Ok(args) = self.args(relationship, "SHAPE_ASPECT_RELATIONSHIP") else {
                 continue;
@@ -1057,11 +1107,13 @@ impl<'a> Reader<'a> {
                 .instances
                 .unchecked(other)
                 .is_some_and(|i| i.part("DATUM").is_some());
-            if is_datum && let Some(letter) = self.datum_letter(other, 0) {
-                return Some(letter);
+            if is_datum && self.datum_letter(other, 0).is_some() {
+                out.push(other);
             }
         }
-        self.datum_letter(id, 0)
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// The drawn annotations: callouts, their polylines, their planes, and
@@ -1596,6 +1648,17 @@ impl<'a> Reader<'a> {
         items_for: &dyn Fn(u64) -> Vec<ogeom_topo::TShapeId>,
     ) -> Result<ogeom_doc::Dimension, String> {
         let (name, location, angular, aspects) = self.dimension_shape(dim)?;
+        if self.ap242
+            && location
+            && let [Some(a), Some(b)] = [aspects.first(), aspects.get(1)]
+                .map(|aspect| aspect.and_then(|&aspect| self.of_shape(aspect)))
+            && a != b
+        {
+            return Err(format!(
+                "its ends are aspects of two products, #{a} and #{b}, which \
+                 DIMENSIONAL_LOCATION.wr2 forbids in AP242"
+            ));
+        }
         let instance = self
             .instance(rep)
             .map_err(|e| format!("its representation #{rep}, {}", self.unread(rep, &e)))?;
@@ -1694,7 +1757,7 @@ impl<'a> Reader<'a> {
             ));
         }
         let features = aspects.into_iter().map(items_for).collect();
-        Ok(ogeom_doc::Dimension {
+        let dimension = ogeom_doc::Dimension {
             name,
             values: values.into_iter().map(|(_, value, _)| value).collect(),
             kind,
@@ -1702,7 +1765,11 @@ impl<'a> Reader<'a> {
             minus: bounds.map(|(_, (lower, _, _))| lower),
             features,
             location,
-        })
+        };
+        match crate::step::write::dimension_fault(&dimension) {
+            Some(why) => Err(why),
+            None => Ok(dimension),
+        }
     }
 
     /// The limit a qualifier of item `id` says its value is: `maximum`,
@@ -2113,7 +2180,8 @@ impl<'a> Reader<'a> {
         out
     }
 
-    /// The geometric tolerance `id` states.
+    /// The geometric tolerance `id` states, and the DATUM instances each of
+    /// its references names.
     ///
     /// # Errors
     ///
@@ -2126,7 +2194,7 @@ impl<'a> Reader<'a> {
         id: u64,
         zones: &FastMap<u64, Vec<(u64, String)>>,
         items_for: &dyn Fn(u64) -> Vec<ogeom_topo::TShapeId>,
-    ) -> Result<ogeom_doc::GeometricTolerance, (String, String)> {
+    ) -> Result<ReadTolerance, (String, String)> {
         let instance = self
             .instance(id)
             .map_err(|e| (String::new(), format!("it is not read: {e}")))?;
@@ -2228,20 +2296,25 @@ impl<'a> Reader<'a> {
         let magnitude = self
             .length_value(magnitude_ref, None)
             .map_err(|why| fail(format!("its magnitude #{magnitude_ref} {why}")))?;
-        let (datums, datum_system) = self.datum_frame(&datum_refs).map_err(fail)?;
-        Ok(ogeom_doc::GeometricTolerance {
+        let (datums, datum_system, named) = self.datum_frame(&datum_refs).map_err(fail)?;
+        let tolerance = ogeom_doc::GeometricTolerance {
             kind,
             name,
             magnitude,
-            modifiers,
+            modifiers: crate::step::write::tolerance_modifier_set(&modifiers),
             datums,
             datum_system,
             items: aspect.map(items_for).unwrap_or_default(),
-        })
+        };
+        match crate::step::write::tolerance_fault(&tolerance) {
+            Some(why) => Err((tolerance.name, why)),
+            None => Ok((tolerance, named)),
+        }
     }
 
     /// The datum reference frame a tolerance's datum references `refs`
-    /// state, primary first, and whether a datum system states it.
+    /// state, primary first, whether a datum system states it, and the
+    /// DATUM instances each reference names.
     ///
     /// The references are a SET, which orders nothing, and one listed
     /// twice is one reference: a datum system states the frame as its list
@@ -2257,10 +2330,7 @@ impl<'a> Reader<'a> {
     /// datum system stands beside another reference, or one of several
     /// states no whole-number precedence: the frame read in the order
     /// they are listed would be another frame.
-    fn datum_frame(
-        &mut self,
-        refs: &[u64],
-    ) -> Result<(Vec<ogeom_doc::DatumReference>, bool), String> {
+    fn datum_frame(&mut self, refs: &[u64]) -> Result<ReadFrame, String> {
         let mut refs = refs.to_vec();
         refs.sort_unstable();
         refs.dedup();
@@ -2298,8 +2368,8 @@ impl<'a> Reader<'a> {
                     named(&refs)
                 ));
             }
-            let frame = self.datum_system(*system)?;
-            return Ok((frame, true));
+            let (frame, named) = self.datum_system(*system)?;
+            return Ok((frame, true, named));
         }
         if !systems.is_empty() {
             return Err(format!(
@@ -2330,21 +2400,26 @@ impl<'a> Reader<'a> {
             ));
         }
         let mut frame = Vec::with_capacity(refs.len());
+        let mut named = Vec::with_capacity(refs.len());
         for r in ranked.into_iter().map(|(_, r)| r).chain(unranked) {
             let general = self.instances.unchecked(r).is_some_and(|i| {
                 i.part("DATUM_REFERENCE_COMPARTMENT").is_some()
                     || i.part("DATUM_REFERENCE_ELEMENT").is_some()
             });
+            let start = self.datum_trail.len();
             if general {
                 frame.push(self.compartment(r)?);
-                continue;
+            } else {
+                match self.datum_letter(r, 0) {
+                    Some(letter) => frame.push(letter.into()),
+                    None => {
+                        return Err(format!("its datum reference #{r} reaches no datum letter"));
+                    }
+                }
             }
-            match self.datum_letter(r, 0) {
-                Some(letter) => frame.push(letter.into()),
-                None => return Err(format!("its datum reference #{r} reaches no datum letter")),
-            }
+            named.push(self.datum_trail.split_off(start));
         }
-        Ok((frame, false))
+        Ok((frame, false, named))
     }
 
     /// The references of a datum system, primary first: each compartment's
@@ -2355,7 +2430,10 @@ impl<'a> Reader<'a> {
     /// Where `id` lists no compartments, or a compartment, its datum or one
     /// of its modifiers does not read: the frame without it would be
     /// another frame.
-    fn datum_system(&mut self, id: u64) -> Result<Vec<ogeom_doc::DatumReference>, String> {
+    fn datum_system(
+        &mut self,
+        id: u64,
+    ) -> Result<(Vec<ogeom_doc::DatumReference>, NamedFrame), String> {
         let compartments: Vec<u64> = {
             let args = self
                 .args(id, "DATUM_SYSTEM")
@@ -2366,6 +2444,7 @@ impl<'a> Reader<'a> {
             list.iter().filter_map(Arg::reference).collect()
         };
         let mut out = Vec::with_capacity(compartments.len());
+        let mut named = Vec::with_capacity(compartments.len());
         for compartment in compartments {
             let part = self
                 .instances
@@ -2381,9 +2460,11 @@ impl<'a> Reader<'a> {
                      belongs"
                 ));
             }
+            let start = self.datum_trail.len();
             out.push(self.compartment(compartment)?);
+            named.push(self.datum_trail.split_off(start));
         }
-        Ok(out)
+        Ok((out, named))
     }
 
     /// One compartment of a datum system, or a common datum element named
@@ -2477,7 +2558,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        Ok(modifiers)
+        Ok(crate::step::write::datum_modifier_set(&modifiers))
     }
 
     /// A common datum's letters, hyphen-joined: one element per
@@ -2491,6 +2572,7 @@ impl<'a> Reader<'a> {
     /// left out would make it another datum.
     fn common_datum(&mut self, elements: &[Arg]) -> Result<Option<String>, String> {
         let mut letters = Vec::with_capacity(elements.len());
+        let mut shapes: Vec<(u64, u64)> = Vec::new();
         for element in elements {
             let Some(element) = element.reference() else {
                 return Ok(None);
@@ -2520,12 +2602,35 @@ impl<'a> Reader<'a> {
                 }
                 None => element,
             };
+            if let Some(of) = self.of_shape(datum) {
+                shapes.push((datum, of));
+            }
             match self.datum_letter(datum, 0) {
                 Some(letter) => letters.push(letter),
                 None => return Ok(None),
             }
         }
+        if let [(first, of), ..] = shapes[..]
+            && let Some(&(other, _)) = shapes.iter().find(|&&(_, o)| o != of)
+        {
+            return Err(format!(
+                "its common datum joins #{first} and #{other}, datums of two products, which \
+                 DATUM_REFERENCE_ELEMENT.wr3 and GENERAL_DATUM_REFERENCE.wr5 forbid"
+            ));
+        }
         Ok((!letters.is_empty()).then(|| letters.join("-")))
+    }
+
+    /// The product definition shape the file says shape aspect `id` is an
+    /// aspect of.
+    fn of_shape(&self, id: u64) -> Option<u64> {
+        let instance = self.instances.unchecked(id)?;
+        let args = if instance.complex {
+            instance.part("SHAPE_ASPECT")?
+        } else {
+            &instance.parts.first()?.1
+        };
+        args.get(2)?.reference()
     }
 
     /// A `DATUM_REFERENCE_MODIFIER_WITH_VALUE`: its kind and its length.
@@ -2589,6 +2694,7 @@ impl<'a> Reader<'a> {
             (letter, members, refs)
         };
         if let Some(letter) = letter {
+            self.datum_trail.push(id);
             return Some(letter);
         }
         if !members.is_empty() {

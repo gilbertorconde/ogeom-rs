@@ -122,7 +122,7 @@ fn camera_without_annotations_keeps_its_window_and_section() {
         .shape;
     document.add_part("block", block);
     let plain = ogeom::io::write_step(&document, T).unwrap();
-    assert!(plain.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'))"));
+    assert!(plain.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 3 1 1 }'))"));
     let volume = ViewVolume {
         central: true,
         projection_point: Point::new(0.0, 0.0, 12.0),

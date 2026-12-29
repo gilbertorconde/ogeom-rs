@@ -135,8 +135,9 @@ fn the_nist_part_reads_its_annotations_semantically() {
 
 /// Material-condition modifiers and a composite datum reference survive
 /// the writer: the modifiers force the complex tolerance form, the
-/// hyphen-joined label a compartment binding two datums into one, and the
-/// reader hands both back as they went in.
+/// hyphen-joined label a compartment binding two datums into one. The
+/// reader hands the label back as it went in, and the modifiers as the set
+/// they are, once each in word order.
 #[test]
 fn modifiers_and_composite_datums_survive_the_writer() {
     let text = corpus("nist_ctc_01_asme1_ap242-e1.stp");
@@ -149,7 +150,11 @@ fn modifiers_and_composite_datums_survive_the_writer() {
             .iter_mut()
             .find(|t| t.kind == "perpendicularity")
             .expect("the part carries a perpendicularity");
-        tolerance.modifiers = vec!["maximum_material_requirement".into(), "free_state".into()];
+        tolerance.modifiers = vec![
+            "maximum_material_requirement".into(),
+            "free_state".into(),
+            "maximum_material_requirement".into(),
+        ];
         tolerance.datums = vec!["A-B".into(), "C".into()];
     }
     let written = ogeom::io::write_step(&first.document, T).unwrap();
@@ -163,7 +168,7 @@ fn modifiers_and_composite_datums_survive_the_writer() {
         .expect("the perpendicularity survives");
     assert_eq!(
         tolerance.modifiers,
-        ["maximum_material_requirement", "free_state"]
+        ["free_state", "maximum_material_requirement"]
     );
     assert_eq!(tolerance.datums, ["A-B", "C"]);
     assert!((tolerance.magnitude - 1.5).abs() < 1e-12);
@@ -449,7 +454,7 @@ fn edge_colours_and_edge_pmi_round_trip() {
     });
 
     let text = ogeom::io::write_step(&document, T).unwrap();
-    assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'))"));
+    assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 3 1 1 }'))"));
     assert_eq!(text.matches("CURVE_STYLE(").count(), 1);
     let import = ogeom::io::read_step(&text, T).unwrap();
     let back = &import.document;

@@ -14,15 +14,16 @@ use ogeom_doc::{DatumTargetKind, Pmi};
 use ogeom_io::StepImport;
 use ogeom_topo::TShapeId;
 
-const T: Tolerances = Tolerances::millimetres();
+pub(crate) const T: Tolerances = Tolerances::millimetres();
 
-const AP242: &str = "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }";
-const AP214: &str = "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }";
+pub(crate) const AP242: &str =
+    "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }";
+pub(crate) const AP214: &str = "AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }";
 
 /// Two 10 by 10 squares side by side in one open shell of part `#12`:
 /// `#70` over x from 0 to 10, `#71` from 10 to 20, both in `#15`. The
 /// product definition shape is `#13`, the millimetre `#3`, the context `#7`.
-const SQUARES: &str = "#1=APPLICATION_CONTEXT('mechanical design');
+pub(crate) const SQUARES: &str = "#1=APPLICATION_CONTEXT('mechanical design');
 #3=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
 #4=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
 #5=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
@@ -93,7 +94,7 @@ const SQUARES: &str = "#1=APPLICATION_CONTEXT('mechanical design');
 
 /// Datum `A` on the left square, through datum feature `#100`, and datum
 /// `B` on the right one, through `#110`: the datums `#102` and `#112`.
-const DATUMS: &str = "#100=DATUM_FEATURE('','',#13,.T.);
+pub(crate) const DATUMS: &str = "#100=DATUM_FEATURE('','',#13,.T.);
 #101=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#100,#15,#70);
 #102=DATUM('','',#13,.F.,'A');
 #103=SHAPE_ASPECT_RELATIONSHIP('','',#100,#102);
@@ -104,7 +105,7 @@ const DATUMS: &str = "#100=DATUM_FEATURE('','',#13,.T.);
 ";
 
 /// The exchange in `schema` holding [`SQUARES`] and `pmi`.
-fn step(schema: &str, pmi: &str) -> String {
+pub(crate) fn step(schema: &str, pmi: &str) -> String {
     format!(
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
          FILE_NAME('','',(''),(''),'','','');\nFILE_SCHEMA(('{schema}'));\n\
@@ -152,7 +153,7 @@ fn both(text: &str) -> Vec<(String, Numbering)> {
 }
 
 /// The node of the face the file numbers `id`.
-fn face(import: &StepImport, id: u64) -> TShapeId {
+pub(crate) fn face(import: &StepImport, id: u64) -> TShapeId {
     import
         .faces
         .iter()
@@ -163,7 +164,7 @@ fn face(import: &StepImport, id: u64) -> TShapeId {
 }
 
 /// What `import`'s document reads back as once written and read again.
-fn rewritten(import: &StepImport) -> (String, StepImport) {
+pub(crate) fn rewritten(import: &StepImport) -> (String, StepImport) {
     let text = ogeom_io::write_step(&import.document, T).unwrap();
     let again = ogeom_io::read_step(&text, T).unwrap();
     (text, again)
@@ -186,7 +187,7 @@ fn frames(pmi: &Pmi) -> Vec<(String, Vec<String>)> {
 }
 
 /// Whether a warning starts with `want`.
-fn warned(import: &StepImport, want: &str) -> bool {
+pub(crate) fn warned(import: &StepImport, want: &str) -> bool {
     import.report.warnings.iter().any(|w| w.starts_with(want))
 }
 

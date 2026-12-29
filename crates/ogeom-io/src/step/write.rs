@@ -26,6 +26,8 @@
 //! carries its curve alone and a reader derives the pcurves.
 
 use ogeom_core::FastMap;
+
+use super::datums::{Parts, datum_keys};
 use ogeom_core::{OgeomResult, Tolerances, ogeom_bail};
 use ogeom_doc::{Document, ProductId, ProductKind};
 use ogeom_geom::Curve2d as _;
@@ -37,6 +39,59 @@ use ogeom_math::{Frame, Handedness, Point, Point2, Transform, Vector};
 use ogeom_topo::{EdgeRepr, Filter, Model, NodeData, Shape, ShapeType, SurfaceId, explore};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+/// Why `document` is written in AP242, if it is: it was read in AP242,
+/// which it is written back in whatever it holds, or it holds what AP214
+/// has no valid form of.
+fn ap242_because(document: &Document) -> Option<String> {
+    let views: Vec<&str> = document.views().iter().map(|v| v.name.as_str()).collect();
+    ap242_reason(document.step_schema(), &views, document.pmi())
+}
+
+/// Why a document read in `schema`, holding the saved views `views` and
+/// `pmi`, is written in AP242, if it is. Of several causes the one named
+/// is the first by kind (the schema read, a view, a callout, a
+/// tolerance's modifiers, its datum system, its kind or count of datums,
+/// a dimension's values) and then by name, whatever order the document
+/// holds them in.
+pub(super) fn ap242_reason(
+    schema: Option<&str>,
+    views: &[&str],
+    pmi: &ogeom_doc::Pmi,
+) -> Option<String> {
+    if let Some(schema) = schema.filter(|schema| {
+        schema
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("AP242_"))
+    }) {
+        return Some(format!("the document was read in {schema}"));
+    }
+    let mut causes: Vec<(u8, &str, String)> = Vec::new();
+    for view in views {
+        causes.push((1, view, format!("it holds the saved view '{view}'")));
+    }
+    for callout in &pmi.callouts {
+        let text = format!("it holds the callout '{}'", callout.name);
+        causes.push((2, &callout.name, text));
+    }
+    for t in &pmi.tolerances {
+        let (rank, why) = if !t.modifiers.is_empty() {
+            (3, "states modifiers")
+        } else if uses_datum_system(t) {
+            (4, "references a datum system")
+        } else if beyond_ap214_tolerance(t) {
+            (5, "is one AP214 cannot state")
+        } else {
+            continue;
+        };
+        causes.push((rank, &t.name, format!("the tolerance '{}' {why}", t.name)));
+    }
+    for d in pmi.dimensions.iter().filter(|d| beyond_ap214_dimension(d)) {
+        let text = format!("the dimension '{}' has values AP214 cannot state", d.name);
+        causes.push((6, &d.name, text));
+    }
+    causes.into_iter().min().map(|(_, _, text)| text)
+}
 
 fn uses_datum_system(t: &ogeom_doc::GeometricTolerance) -> bool {
     !t.datums.is_empty()
@@ -84,27 +139,23 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
         edges: FastMap::default(),
         written_nodes: Vec::new(),
         written_edges: Vec::new(),
+        part_faces: Vec::new(),
+        earlier_faces: FastMap::default(),
+        faces_again: Vec::new(),
         curve_font: None,
         surface_curves: BTreeMap::new(),
         parametric_context: None,
         ratio_unit: None,
         ap242: false,
+        ap242_because: String::new(),
         tol,
     };
 
     let pmi = document.pmi();
-    // A document read in AP242 is written back in it, whatever it holds.
-    let ap242 = document
-        .step_schema()
-        .and_then(|schema| schema.get(..6))
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AP242_"))
-        || !document.views().is_empty()
-        || !pmi.callouts.is_empty()
-        || pmi
-            .tolerances
-            .iter()
-            .any(|t| !t.modifiers.is_empty() || uses_datum_system(t));
+    let because = ap242_because(document);
+    let ap242 = because.is_some();
     writer.ap242 = ap242;
+    writer.ap242_because = because.unwrap_or_default();
     let (context, schema, year, oid) = if ap242 {
         (
             "managed model based 3d engineering",
@@ -117,7 +168,7 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
             "automotive design",
             "AUTOMOTIVE_DESIGN",
             2010,
-            "1 0 10303 214 1 1 1 1",
+            "1 0 10303 214 3 1 1",
         )
     };
     let app = writer.entity(format!("APPLICATION_CONTEXT('{context}')"));
@@ -149,7 +200,13 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
     // Each part's bodies, in the order of its items.
     let mut bodies_of: FastMap<ProductId, Vec<ogeom_topo::Shape>> = FastMap::default();
     let mut anchor_pds: Option<(u64, u64)> = None;
-    let mut owner: FastMap<ogeom_topo::TShapeId, (u64, u64)> = FastMap::default();
+    // Each written face and edge: the product definition shape of each
+    // part holding it, in the order written, the representation holding it
+    // there, and the entity it was written as, which that representation's
+    // items reach.
+    let mut owner: FastMap<ogeom_topo::TShapeId, Vec<(u64, u64, u64)>> = FastMap::default();
+    // Each product's definition shape, by its place among the products.
+    let mut pds_of: Vec<u64> = Vec::new();
     for (id, product) in document.products() {
         let name = escape(&product.name);
         let p = writer.entity(format!("PRODUCT('{name}','{name}','',(#{pctx}))"));
@@ -161,7 +218,9 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
 
         let world = writer.frame(&Frame::WORLD);
         let construction: Vec<&ogeom_doc::Construction> = document.construction_of(id).collect();
-        let written_before = (writer.written_nodes.len(), writer.written_edges.len());
+        // Each piece of topology this part writes, as written, with the
+        // representation whose items reach it.
+        let mut held: Vec<(ogeom_topo::TShapeId, u64, u64)> = Vec::new();
         let sr = match &product.kind {
             ProductKind::Part { shape } => {
                 // A part carrying construction geometry may hold no body.
@@ -170,10 +229,19 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
                 } else {
                     crate::bodies::bodies_within(writer.model, shape, "STEP", false)?
                 };
+                let mark = |w: &Writer| {
+                    (
+                        w.written_nodes.len(),
+                        w.written_edges.len(),
+                        w.faces_again.len(),
+                    )
+                };
+                let before_solids = mark(&writer);
                 let mut solids = vec![world];
                 for solid in &bodies.solids {
                     solids.push(writer.solid(solid)?);
                 }
+                let before_sheets = mark(&writer);
                 let mut sheets = vec![world];
                 for shell in &bodies.shells {
                     sheets.push(writer.surface_model(shell, false)?);
@@ -196,6 +264,20 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
                         "MANIFOLD_SURFACE_SHAPE_REPRESENTATION('{name}',({list}),#{gctx})"
                     ))
                 });
+                let after_sheets = mark(&writer);
+                for (from, to, rep) in [
+                    (before_solids, before_sheets, brep),
+                    (before_sheets, after_sheets, surface),
+                ] {
+                    let Some(rep) = rep else { continue };
+                    for &(node, written) in writer.written_nodes[from.0..to.0]
+                        .iter()
+                        .chain(&writer.written_edges[from.1..to.1])
+                        .chain(&writer.faces_again[from.2..to.2])
+                    {
+                        held.push((node, written, rep));
+                    }
+                }
                 let geometric = writer.construction(&construction, &name, gctx)?;
                 items_of.insert(
                     id,
@@ -248,19 +330,27 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
         sr_of.insert(id, sr);
         let pds = writer.entity(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
         writer.entity(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{sr})"));
+        pds_of.push(pds);
         if matches!(product.kind, ProductKind::Part { .. }) {
             if anchor_pds.is_none() {
                 anchor_pds = Some((pds, sr));
             }
             // Each piece of this part's topology is the part's to anchor
-            // PMI on, the first part that wrote it keeping it.
-            let (nodes, edges) = written_before;
-            for &(node, _) in writer.written_nodes[nodes..]
-                .iter()
-                .chain(&writer.written_edges[edges..])
-            {
-                owner.entry(node).or_insert((pds, sr));
+            // PMI on.
+            for (node, written, rep) in held {
+                let holders = owner.entry(node).or_default();
+                if !holders.iter().any(|h| h.0 == pds) {
+                    holders.push((pds, rep, written));
+                }
             }
+        }
+        writer.faces_again.clear();
+        for (key, placement, id) in std::mem::take(&mut writer.part_faces) {
+            writer
+                .earlier_faces
+                .entry(key)
+                .or_default()
+                .push((placement, id));
         }
     }
 
@@ -419,7 +509,7 @@ pub fn write_step(document: &Document, tol: Tolerances) -> OgeomResult<String> {
                 "PMI needs at least one part to anchor its aspects to"
             );
         };
-        writer.pmi(document, (pds, absr), &owner, lu, au, gctx)?;
+        writer.pmi(document, (pds, absr), &owner, &pds_of, (lu, au, gctx))?;
     }
 
     let mut out = String::new();
@@ -463,6 +553,15 @@ struct Writer<'a> {
     /// Every `EDGE_CURVE` written, with its edge node: one per placement
     /// of the edge.
     written_edges: Vec<(ogeom_topo::TShapeId, u64)>,
+    /// The faces the part being written has written, by node and sense,
+    /// with their placement and entity id.
+    part_faces: Vec<((ogeom_topo::TShapeId, bool), Transform, u64)>,
+    /// The faces earlier parts wrote: a face another part holds too is
+    /// written once, and both parts' shells name it, so reading the file
+    /// finds it on both.
+    earlier_faces: FastMap<(ogeom_topo::TShapeId, bool), Vec<(Transform, u64)>>,
+    /// The faces the part being written names that an earlier part wrote.
+    faces_again: Vec<(ogeom_topo::TShapeId, u64)>,
     /// The one curve font every edge style shares, once written.
     curve_font: Option<u64>,
     /// Every `EDGE_CURVE` written, by its entity id, with the pcurves its
@@ -475,6 +574,8 @@ struct Writer<'a> {
     ratio_unit: Option<u64>,
     /// Whether the file is written as AP242 rather than AP214.
     ap242: bool,
+    /// What made the file AP242, for a refusal AP242 alone makes.
+    ap242_because: String,
     tol: Tolerances,
 }
 
@@ -699,6 +800,18 @@ impl Writer<'_> {
 
     fn face(&mut self, face: &Shape) -> OgeomResult<u64> {
         let placement = face.transform(self.model.datums())?;
+        let key = (
+            face.node(),
+            face.orientation() == ogeom_topo::Orientation::Reversed,
+        );
+        if let Some(&(_, id)) = self
+            .earlier_faces
+            .get(&key)
+            .and_then(|written| written.iter().find(|(at, _)| *at == placement))
+        {
+            self.faces_again.push((face.node(), id));
+            return Ok(id);
+        }
         let (surface, held) = {
             let Some(node) = self.model.node(face) else {
                 ogeom_bail!(Dangling, "face is not in this model");
@@ -763,6 +876,7 @@ impl Writer<'_> {
         let sense = if forward == turned { ".F." } else { ".T." };
         let id = self.entity(format!("ADVANCED_FACE('',({list}),#{surface_id},{sense})"));
         self.written_nodes.push((face.node(), id));
+        self.part_faces.push((key, placement, id));
         Ok(id)
     }
 
@@ -1532,82 +1646,122 @@ impl Writer<'_> {
         &mut self,
         document: &Document,
         anchor: (u64, u64),
-        owner: &FastMap<ogeom_topo::TShapeId, (u64, u64)>,
-        lu: u64,
-        au: u64,
-        gctx: u64,
+        owner: &FastMap<ogeom_topo::TShapeId, Vec<(u64, u64, u64)>>,
+        pds_of: &[u64],
+        (lu, au, gctx): (u64, u64, u64),
     ) -> OgeomResult<()> {
         let pmi = document.pmi();
-        let by_node: FastMap<ogeom_topo::TShapeId, u64> = self
-            .written_nodes
-            .iter()
-            .chain(&self.written_edges)
-            .copied()
-            .collect();
-        // The part whose topology the items are: the product definition an
-        // aspect of them hangs from, and the representation holding them.
-        let part_of = |items: &[ogeom_topo::TShapeId]| -> (u64, u64) {
-            items
-                .iter()
-                .find_map(|item| owner.get(item))
-                .copied()
-                .unwrap_or(anchor)
+        let parts = Parts::of(document);
+        // The product definition shape of the first part by name holding
+        // any of the items: what an aspect of them hangs from. Items no
+        // part holds constrain nothing.
+        let owned = |items: &[ogeom_topo::TShapeId]| -> Option<u64> {
+            parts
+                .first_of(&parts.of_items(items))
+                .map(|part| pds_of[part])
         };
+        let part_of = |items: &[ogeom_topo::TShapeId]| owned(items).unwrap_or(anchor.0);
         // Each usage has a unique definition in AP242: for a group, one
         // identifying aspect per item, related to the parent feature. AP214
         // allows a datum feature or target one relationship only, the one
-        // to its datum, so there the usages share the feature.
-        let identify = |w: &mut Self, aspect: u64, items: &[ogeom_topo::TShapeId]| {
-            let (pds, absr) = part_of(items);
-            for item in items {
-                if let Some(&step_id) = by_node.get(item) {
-                    let aspect = if w.ap242 && items.len() > 1 {
-                        let child = w.entity(format!("SHAPE_ASPECT('','',#{pds},.T.)"));
-                        w.entity(format!(
-                            "SHAPE_ASPECT_RELATIONSHIP('','',#{aspect},#{child})"
-                        ));
-                        child
-                    } else {
-                        aspect
-                    };
+        // to its datum, so there the usages share the feature. Each usage
+        // names a representation holding its own item, the aspect's part's
+        // where that holds it, else the first part's written. The usages go
+        // in the order their items were written, which the order the
+        // document lists them in does not change.
+        let identify = |w: &mut Self, aspect: u64, on: u64, items: &[ogeom_topo::TShapeId]| {
+            let mut usages: Vec<(u64, u64, u64)> = items
+                .iter()
+                .filter_map(|item| {
+                    let holders = owner.get(item).map_or(&[][..], Vec::as_slice);
+                    holders.iter().find(|h| h.0 == on).or(holders.first())
+                })
+                .map(|&(pds, absr, step_id)| (step_id, pds, absr))
+                .collect();
+            usages.sort_unstable();
+            usages.dedup();
+            for (step_id, pds, absr) in usages {
+                let aspect = if w.ap242 && items.len() > 1 {
+                    let child = w.entity(format!("SHAPE_ASPECT('','',#{pds},.T.)"));
                     w.entity(format!(
-                        "GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{aspect},#{absr},#{step_id})"
+                        "SHAPE_ASPECT_RELATIONSHIP('','',#{aspect},#{child})"
                     ));
-                }
+                    child
+                } else {
+                    aspect
+                };
+                w.entity(format!(
+                    "GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{aspect},#{absr},#{step_id})"
+                ));
             }
         };
-        let aspect_for = |w: &mut Self, items: &[ogeom_topo::TShapeId]| -> u64 {
-            let (pds, _) = part_of(items);
+        let aspect_on = |w: &mut Self, pds: u64, items: &[ogeom_topo::TShapeId]| -> u64 {
             let aspect = w.entity(format!("SHAPE_ASPECT('','',#{pds},.T.)"));
-            identify(w, aspect, items);
+            identify(w, aspect, pds, items);
             aspect
         };
+        let aspect_for = |w: &mut Self, items: &[ogeom_topo::TShapeId]| -> u64 {
+            aspect_on(w, part_of(items), items)
+        };
+        let keys = datum_keys(pmi, &parts);
 
         // Which STEP id each annotation was written as, so the presentation
         // below can point a callout at the annotation it draws.
         let mut annotation_ids: FastMap<ogeom_doc::Annotated, u64> = FastMap::default();
-        let mut datum_ids: FastMap<&str, u64> = FastMap::default();
-        for datum in &pmi.datums {
+        // A datum is identified by its letter and its product
+        // (`DATUM.ur1`), and a reference to a letter resolves through both.
+        if let Some(again) = (0..pmi.datums.len()).find(|&at| keys.one_with[at] != at) {
+            let label = &pmi.datums[again].label;
+            let first = &pmi.datums[keys.one_with[again]];
+            let faces = |items: &[ogeom_topo::TShapeId]| {
+                let mut items = items.to_vec();
+                items.sort_unstable();
+                items.dedup();
+                items
+            };
+            if faces(&first.items) == faces(&pmi.datums[again].items) {
+                ogeom_bail!(
+                    Construction,
+                    "two datums '{label}' lie on the same faces, so a reference to the letter \
+                     could mean either"
+                );
+            }
+            ogeom_bail!(
+                Construction,
+                "two datums '{label}' are on one product, '{}', so a reference to the letter \
+                 could mean either; AP242's DATUM.ur1 forbids them",
+                keys.products[again].map_or("", |p| parts.name(p))
+            );
+        }
+        if let Some((at, why)) = keys.unplaced.first() {
+            ogeom_bail!(
+                Construction,
+                "the datum '{}' is on no product: {why}",
+                pmi.datums[*at].label
+            );
+        }
+        // Each datum, by its index, with the product definition shape it
+        // is an aspect of.
+        let mut datum_ids: Vec<(u64, u64)> = Vec::with_capacity(pmi.datums.len());
+        for (at, datum) in pmi.datums.iter().enumerate() {
             let label = escape(&datum.label);
-            let (pds, _) = part_of(&datum.items);
+            if label.is_empty() {
+                ogeom_bail!(Construction, "a DATUM states no letter");
+            }
+            let pds = keys.products[at].map_or(anchor.0, |p| pds_of[p]);
             let id = self.entity(format!("DATUM('','',#{pds},.F.,'{label}')"));
             let feature = self.entity(format!("DATUM_FEATURE('','',#{pds},.T.)"));
-            identify(self, feature, &datum.items);
+            identify(self, feature, pds, &datum.items);
             self.entity(format!("SHAPE_ASPECT_RELATIONSHIP('','',#{feature},#{id})"));
-            if label.is_empty() || datum_ids.insert(datum.label.as_str(), id).is_some() {
-                ogeom_bail!(Construction, "empty or duplicate DATUM label '{label}'");
-            }
-            annotation_ids.insert(ogeom_doc::Annotated::Datum(datum_ids.len() - 1), id);
+            datum_ids.push((id, pds));
+            annotation_ids.insert(ogeom_doc::Annotated::Datum(at), id);
         }
 
         for (at, dimension) in pmi.dimensions.iter().enumerate() {
-            let name = escape(&dimension.name);
-            if dimension.values.is_empty() {
-                ogeom_bail!(
-                    Construction,
-                    "SHAPE_DIMENSION_REPRESENTATION '{name}' has no values"
-                );
+            if let Some(why) = dimension_fault(dimension) {
+                ogeom_bail!(Construction, "{why}");
             }
+            let name = escape(&dimension.name);
             let angular = dimension.kind == ogeom_doc::MeasureKind::Angle;
             let dim = if dimension.location {
                 // A location runs between two features; each keeps its own
@@ -1615,8 +1769,41 @@ impl Writer<'_> {
                 let empty = Vec::new();
                 let first = dimension.features.first().unwrap_or(&empty);
                 let second = dimension.features.get(1).unwrap_or(first);
-                let a = aspect_for(self, first);
-                let b = aspect_for(self, second);
+                // AP242 relates the two ends' aspects of one product only
+                // (DIMENSIONAL_LOCATION.wr2); between products it asks for
+                // the assembly path to each, which the document does not
+                // hold. An end with nothing written constrains nothing and
+                // goes on the other's product.
+                let (end_a, end_b) = (parts.of_items(first), parts.of_items(second));
+                let common: Vec<usize> = end_a
+                    .iter()
+                    .copied()
+                    .filter(|p| end_b.contains(p))
+                    .collect();
+                let crosses = !end_a.is_empty() && !end_b.is_empty() && common.is_empty();
+                if self.ap242 && crosses {
+                    ogeom_bail!(
+                        Construction,
+                        "DIMENSIONAL_LOCATION '{}' runs between features of two products, which \
+                         DIMENSIONAL_LOCATION.wr2 forbids in AP242, the schema written because {}",
+                        dimension.name,
+                        self.ap242_because
+                    );
+                }
+                let (on_a, on_b) = if crosses {
+                    (owned(first), owned(second))
+                } else {
+                    let on = parts
+                        .first_of(&common)
+                        .or_else(|| parts.first_of(&end_a))
+                        .or_else(|| parts.first_of(&end_b))
+                        .map(|p| pds_of[p]);
+                    (on, on)
+                };
+                let on_a = on_a.unwrap_or(anchor.0);
+                let on_b = on_b.unwrap_or(anchor.0);
+                let a = aspect_on(self, on_a, first);
+                let b = aspect_on(self, on_b, second);
                 if angular {
                     self.entity(format!("ANGULAR_LOCATION('{name}','',#{a},#{b},.EQUAL.)"))
                 } else {
@@ -1653,47 +1840,42 @@ impl Writer<'_> {
             }
         }
 
+        // Each datum system written, by its reference list: AP242's
+        // unique_datum_system forbids two with equal constituents.
+        let mut systems: FastMap<String, u64> = FastMap::default();
         for (at, tolerance) in pmi.tolerances.iter().enumerate() {
+            if let Some(why) = tolerance_fault(tolerance) {
+                ogeom_bail!(Construction, "{why}");
+            }
             let aspect = aspect_for(self, &tolerance.items);
             let name = escape(&tolerance.name);
             let magnitude =
                 self.measure(tolerance.magnitude, ogeom_doc::MeasureKind::Length, lu, au);
             let keyword = format!("{}_TOLERANCE", tolerance.kind.to_uppercase());
             let requires_datums = REFERENCES_DATUMS.contains(&keyword.as_str());
-            if !requires_datums
-                && !matches!(
-                    keyword.as_str(),
-                    "CYLINDRICITY_TOLERANCE"
-                        | "FLATNESS_TOLERANCE"
-                        | "LINE_PROFILE_TOLERANCE"
-                        | "POSITION_TOLERANCE"
-                        | "ROUNDNESS_TOLERANCE"
-                        | "STRAIGHTNESS_TOLERANCE"
-                        | "SURFACE_PROFILE_TOLERANCE"
-                )
-            {
-                ogeom_bail!(Construction, "unknown geometric tolerance '{keyword}'");
-            }
-            if tolerance.magnitude < 0.0 || (requires_datums && tolerance.datums.is_empty()) {
-                ogeom_bail!(
-                    Construction,
-                    "{keyword} needs a nonnegative magnitude and its required datums"
-                );
+            // Each reference's datums, its letter resolved on the
+            // tolerance's own parts.
+            let on = parts.of_items(&tolerance.items);
+            let mut resolved = Vec::with_capacity(tolerance.datums.len());
+            for reference in &tolerance.datums {
+                let Some(members) = keys.members(&reference.label, &on) else {
+                    ogeom_bail!(
+                        Construction,
+                        "the tolerance '{}' references datum '{}', which resolves to none: {}",
+                        tolerance.name,
+                        reference.label,
+                        keys.why_not(&reference.label, &on)
+                    );
+                };
+                resolved.push((members, reference));
             }
             let refs = if uses_datum_system(tolerance) {
-                let (pds, _) = part_of(&tolerance.items);
-                let id = self.datum_system(&tolerance.datums, &datum_ids, pds, lu, au)?;
+                let id = self.datum_system(&resolved, &datum_ids, &mut systems, lu, au)?;
                 format!("#{id}")
             } else {
-                let mut refs = Vec::with_capacity(tolerance.datums.len());
-                for (index, datum) in tolerance.datums.iter().enumerate() {
-                    let Some(id) = datum_ids.get(datum.label.as_str()) else {
-                        ogeom_bail!(
-                            Construction,
-                            "DATUM_REFERENCE names missing datum '{}'",
-                            datum.label
-                        );
-                    };
+                let mut refs = Vec::with_capacity(resolved.len());
+                for (index, (members, _)) in resolved.iter().enumerate() {
+                    let (id, _) = datum_ids[members[0]];
                     refs.push(self.entity(format!("DATUM_REFERENCE({},#{id})", index + 1)));
                 }
                 reference_list(&refs)
@@ -1721,8 +1903,8 @@ impl Writer<'_> {
                 ];
                 if !tolerance.modifiers.is_empty() {
                     let mut words = Vec::with_capacity(tolerance.modifiers.len());
-                    for modifier in &tolerance.modifiers {
-                        let word = modifier.to_ascii_lowercase();
+                    // A SET: each written once, in a fixed order.
+                    for word in tolerance_modifier_set(&tolerance.modifiers) {
                         if !matches!(
                             word.as_str(),
                             "any_cross_section"
@@ -1743,7 +1925,7 @@ impl Writer<'_> {
                         ) {
                             ogeom_bail!(
                                 Construction,
-                                "unknown GEOMETRIC_TOLERANCE_MODIFIER '{modifier}'"
+                                "unknown GEOMETRIC_TOLERANCE_MODIFIER '{word}'"
                             );
                         }
                         words.push(format!(".{}.", word.to_ascii_uppercase()));
@@ -1762,26 +1944,45 @@ impl Writer<'_> {
             annotation_ids.insert(ogeom_doc::Annotated::Tolerance(at), written);
         }
 
-        // Datum targets: the pads a datum is established at. The identifier
-        // is the letter and the number the drawing shows (`A1`), and the
-        // placement and sizes go in a shape representation the target's own
-        // property definition names, which is where the reader looks for them.
+        // Datum targets: the pads a datum is established at. AP242's
+        // recommended practice identifies a target by its number alone, the
+        // letter being its datum's; AP214 by the letter and the number the
+        // drawing shows (`A1`). The placement and sizes go in a shape
+        // representation the target's own property definition names, which
+        // is where the reader looks for them.
         for target in &pmi.targets {
+            if let Some(why) = target_fault(target) {
+                ogeom_bail!(Construction, "{why}");
+            }
             let identifier = escape(&target.identifier());
+            let target_id = if self.ap242 {
+                target.index.to_string()
+            } else {
+                identifier.clone()
+            };
             let description = match target.kind {
                 ogeom_doc::DatumTargetKind::Point => "point",
                 ogeom_doc::DatumTargetKind::Line { .. } => "line",
                 ogeom_doc::DatumTargetKind::Rectangle { .. } => "rectangle",
                 ogeom_doc::DatumTargetKind::Circle { .. } => "circle",
             };
-            let (pds, _) = part_of(&target.items);
-            let id = self.entity(format!(
-                "PLACED_DATUM_TARGET_FEATURE('','{description}',#{pds},.T.,'{identifier}')"
-            ));
-            identify(self, id, &target.items);
-            let Some(datum_id) = datum_ids.get(target.datum.as_str()) else {
-                ogeom_bail!(Construction, "DATUM_TARGET '{identifier}' has no datum");
+            // A target's letter resolves on its own parts; one with
+            // nothing written goes on its datum's product.
+            let on = parts.of_items(&target.items);
+            let Some(datum) = keys.resolve(&target.datum, &on) else {
+                ogeom_bail!(
+                    Construction,
+                    "DATUM_TARGET '{identifier}' is of datum '{}', which resolves to none: {}",
+                    target.datum,
+                    keys.why_not(&target.datum, &on)
+                );
             };
+            let (datum_id, datum_pds) = datum_ids[datum];
+            let pds = parts.first_of(&on).map_or(datum_pds, |p| pds_of[p]);
+            let id = self.entity(format!(
+                "PLACED_DATUM_TARGET_FEATURE('','{description}',#{pds},.T.,'{target_id}')"
+            ));
+            identify(self, id, pds, &target.items);
             self.entity(format!(
                 "SHAPE_ASPECT_RELATIONSHIP('','',#{id},#{datum_id})"
             ));
@@ -2128,13 +2329,23 @@ impl Writer<'_> {
     }
 
     /// An AP242 datum system: one compartment per reference, in precedence
-    /// order, each naming its datum (a common datum through one element
-    /// per constituent) and carrying its modifiers.
+    /// order, each naming its datum (a common datum through one element per
+    /// constituent) and carrying its modifiers. A compartment and its
+    /// elements are aspects of their datum's product
+    /// (`GENERAL_DATUM_REFERENCE.wr5`, `DATUM_REFERENCE_ELEMENT.wr3`), so a
+    /// common datum joins datums of one product only; the system is an
+    /// aspect of its primary datum's. Each reference comes with the datums
+    /// its letters resolve to. Tolerances stating one frame (the same
+    /// datums, in order, each with the same modifier set) share one system,
+    /// `written` holding each by that: `unique_datum_system` forbids two
+    /// with equal constituents, and a compartment or an element belongs to
+    /// one owner only. A reference's modifiers are a SET, written once each
+    /// in a fixed order.
     fn datum_system(
         &mut self,
-        references: &[ogeom_doc::DatumReference],
-        datum_ids: &FastMap<&str, u64>,
-        pds: u64,
+        references: &[(Vec<usize>, &ogeom_doc::DatumReference)],
+        datum_ids: &[(u64, u64)],
+        written: &mut FastMap<String, u64>,
         lu: u64,
         au: u64,
     ) -> OgeomResult<u64> {
@@ -2145,35 +2356,44 @@ impl Writer<'_> {
                 references.len()
             );
         }
+        let key = system_key(references);
+        if let Some(&system) = written.get(&key) {
+            return Ok(system);
+        }
+        let mut primary = None;
         let mut compartments: Vec<String> = Vec::with_capacity(references.len());
-        for reference in references {
-            let base = if let Some(&id) = datum_ids.get(reference.label.as_str()) {
-                format!("#{id}")
+        for (members, reference) in references {
+            let (base, of) = if let [only] = members.as_slice() {
+                let (id, of) = datum_ids[*only];
+                (format!("#{id}"), of)
             } else {
-                let mut elements: Vec<String> = Vec::new();
-                for label in reference.label.split('-') {
-                    let Some(&id) = datum_ids.get(label) else {
-                        ogeom_bail!(
-                            Construction,
-                            "the datum system references `{}`, which no datum is",
-                            reference.label
-                        );
-                    };
-                    let element =
-                        self.entity(format!("DATUM_REFERENCE_ELEMENT('',$,#{pds},.F.,#{id},$)"));
-                    elements.push(format!("#{element}"));
-                }
-                if elements.len() < 2 {
+                let constituents: Vec<(u64, u64)> = members.iter().map(|&i| datum_ids[i]).collect();
+                let Some(&(_, of)) = constituents.first() else {
                     ogeom_bail!(
                         Construction,
                         "the datum system references `{}`, which no datum is",
                         reference.label
                     );
+                };
+                if constituents.iter().any(|&(_, other)| other != of) {
+                    ogeom_bail!(
+                        Construction,
+                        "the common datum `{}` joins datums of two products, which \
+                         DATUM_REFERENCE_ELEMENT.wr3 and GENERAL_DATUM_REFERENCE.wr5 forbid",
+                        reference.label
+                    );
                 }
-                format!("COMMON_DATUM_LIST(({}))", elements.join(","))
+                let mut elements: Vec<String> = Vec::new();
+                for (id, _) in constituents {
+                    let element =
+                        self.entity(format!("DATUM_REFERENCE_ELEMENT('',$,#{of},.F.,#{id},$)"));
+                    elements.push(format!("#{element}"));
+                }
+                (format!("COMMON_DATUM_LIST(({}))", elements.join(",")), of)
             };
             let mut modifiers: Vec<String> = Vec::with_capacity(reference.modifiers.len());
-            for modifier in &reference.modifiers {
+            // The modifiers are a SET: each written once, in a fixed order.
+            for modifier in &datum_modifier_set(&reference.modifiers) {
                 modifiers.push(match modifier {
                     ogeom_doc::DatumModifier::Simple(word) => {
                         if !SIMPLE_DATUM_REFERENCE_MODIFIERS
@@ -2211,15 +2431,21 @@ impl Writer<'_> {
                 format!("({})", modifiers.join(","))
             };
             let compartment = self.entity(format!(
-                "DATUM_REFERENCE_COMPARTMENT('',$,#{pds},.F.,{base},{modifiers})"
+                "DATUM_REFERENCE_COMPARTMENT('',$,#{of},.F.,{base},{modifiers})"
             ));
             compartments.push(format!("#{compartment}"));
+            primary.get_or_insert(of);
         }
         let list = compartments.join(",");
         let number = self.entities.len() + 1;
-        Ok(self.entity(format!(
+        let Some(pds) = primary else {
+            ogeom_bail!(Construction, "a datum system holds no reference");
+        };
+        let system = self.entity(format!(
             "DATUM_SYSTEM('System {number}',$,#{pds},.F.,({list}))"
-        )))
+        ));
+        written.insert(key, system);
+        Ok(system)
     }
 
     /// A measure representation item, in the document's own units.
@@ -2395,6 +2621,178 @@ const REFERENCES_DATUMS: [&str; 8] = [
     "SYMMETRY_TOLERANCE",
     "TOTAL_RUNOUT_TOLERANCE",
 ];
+
+/// The form tolerance kinds, which control a feature's shape alone: in
+/// both schemas each kind's `wr1` forbids it a datum reference.
+const FORM_TOLERANCES: [&str; 4] = [
+    "CYLINDRICITY_TOLERANCE",
+    "FLATNESS_TOLERANCE",
+    "ROUNDNESS_TOLERANCE",
+    "STRAIGHTNESS_TOLERANCE",
+];
+
+/// Why neither schema can state `tolerance`, if so: a kind neither has, a
+/// negative magnitude, a kind that references datums without one, or a
+/// form tolerance with one. The reader leaves such a tolerance out.
+pub(super) fn tolerance_fault(tolerance: &ogeom_doc::GeometricTolerance) -> Option<String> {
+    let keyword = format!("{}_TOLERANCE", tolerance.kind.to_uppercase());
+    let requires_datums = REFERENCES_DATUMS.contains(&keyword.as_str());
+    let form = FORM_TOLERANCES.contains(&keyword.as_str());
+    if !requires_datums
+        && !form
+        && !matches!(
+            keyword.as_str(),
+            "LINE_PROFILE_TOLERANCE" | "POSITION_TOLERANCE" | "SURFACE_PROFILE_TOLERANCE"
+        )
+    {
+        return Some(format!("unknown geometric tolerance '{keyword}'"));
+    }
+    if tolerance.magnitude < 0.0 || (requires_datums && tolerance.datums.is_empty()) {
+        return Some(format!(
+            "{keyword} needs a nonnegative magnitude and its required datums"
+        ));
+    }
+    if form && !tolerance.datums.is_empty() {
+        return Some(format!(
+            "{keyword} '{}' references datums, which {keyword}.wr1 forbids a form tolerance",
+            tolerance.name
+        ));
+    }
+    None
+}
+
+/// Why neither schema can state `dimension`, if so: it has no value, or
+/// its plus-minus tolerance's upper bound is not above its lower, which
+/// `TOLERANCE_VALUE.wr1` forbids. The reader leaves such a dimension out.
+pub(super) fn dimension_fault(dimension: &ogeom_doc::Dimension) -> Option<String> {
+    let name = &dimension.name;
+    if dimension.values.is_empty() {
+        return Some(format!(
+            "SHAPE_DIMENSION_REPRESENTATION '{name}' has no values"
+        ));
+    }
+    if dimension.plus.is_some() || dimension.minus.is_some() {
+        let (lower, upper) = (
+            dimension.minus.unwrap_or(0.0),
+            dimension.plus.unwrap_or(0.0),
+        );
+        if upper.partial_cmp(&lower) != Some(std::cmp::Ordering::Greater) {
+            return Some(format!(
+                "the TOLERANCE_VALUE of dimension '{name}' has the upper bound {upper}, not \
+                 above its lower bound {lower}, which TOLERANCE_VALUE.wr1 forbids"
+            ));
+        }
+    }
+    None
+}
+
+/// Why `target` cannot be written, if so: a size that is not a positive
+/// length. Neither schema bounds a target's sizes, but a pad of no extent,
+/// or of a negative one, is no pad. The reader leaves such a target out.
+pub(super) fn target_fault(target: &ogeom_doc::DatumTarget) -> Option<String> {
+    let sizes = match target.kind {
+        ogeom_doc::DatumTargetKind::Point => vec![],
+        ogeom_doc::DatumTargetKind::Line { length } => vec![("length", length)],
+        ogeom_doc::DatumTargetKind::Rectangle { length, width } => {
+            vec![("length", length), ("width", width)]
+        }
+        ogeom_doc::DatumTargetKind::Circle { diameter } => vec![("diameter", diameter)],
+    };
+    let (size, value) = sizes
+        .into_iter()
+        .find(|&(_, value)| !(value.is_finite() && value > 0.0))?;
+    Some(format!(
+        "PLACED_DATUM_TARGET_FEATURE '{}' has the {size} {value}, where a target's size is a \
+         positive length",
+        target.identifier()
+    ))
+}
+
+/// Whether AP214 has no valid form for `tolerance` where AP242 has one:
+/// more datum references than the kind's AP214 `wr1` allows, or a line
+/// profile, whose AP214 `wr2` asks for an affected plane the document
+/// holds no form of.
+fn beyond_ap214_tolerance(tolerance: &ogeom_doc::GeometricTolerance) -> bool {
+    let references = tolerance.datums.len();
+    match tolerance.kind.to_ascii_lowercase().as_str() {
+        "concentricity" => references > 1,
+        "angularity" | "circular_runout" | "coaxiality" | "parallelism" | "total_runout" => {
+            references > 2
+        }
+        "perpendicularity" | "position" | "surface_profile" | "symmetry" => references > 3,
+        "line_profile" => true,
+        _ => false,
+    }
+}
+
+/// Whether AP214 has no valid form for `dimension` where AP242 has one:
+/// AP214's `SHAPE_DIMENSION_REPRESENTATION` holds at most three values
+/// (`wr2`), each real one positive (`wr3`). A count is no real.
+fn beyond_ap214_dimension(dimension: &ogeom_doc::Dimension) -> bool {
+    dimension.values.len() > 3
+        || (dimension.kind != ogeom_doc::MeasureKind::Count
+            && dimension
+                .values
+                .iter()
+                .any(|v| v.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)))
+}
+
+/// A datum reference modifier's place in [`datum_modifier_set`]: its
+/// word, or its kind and the bits of its value.
+fn modifier_key(modifier: &ogeom_doc::DatumModifier) -> String {
+    match modifier {
+        ogeom_doc::DatumModifier::Simple(word) => word.to_ascii_lowercase(),
+        ogeom_doc::DatumModifier::WithValue { kind, value } => {
+            format!("{}={:x}", kind.word(), value.to_bits())
+        }
+    }
+}
+
+/// The modifiers of a datum reference as the SET the schema makes them:
+/// each once, simple words lower-case, ordered by word and then by kind
+/// and value, so references stating one set in any order compare equal.
+pub(super) fn datum_modifier_set(
+    modifiers: &[ogeom_doc::DatumModifier],
+) -> Vec<ogeom_doc::DatumModifier> {
+    let mut set: Vec<(String, ogeom_doc::DatumModifier)> = modifiers
+        .iter()
+        .map(|modifier| {
+            let modifier = match modifier {
+                ogeom_doc::DatumModifier::Simple(word) => {
+                    ogeom_doc::DatumModifier::Simple(word.to_ascii_lowercase())
+                }
+                other => other.clone(),
+            };
+            (modifier_key(&modifier), modifier)
+        })
+        .collect();
+    set.sort_by(|a, b| a.0.cmp(&b.0));
+    set.dedup_by(|a, b| a.0 == b.0);
+    set.into_iter().map(|(_, modifier)| modifier).collect()
+}
+
+/// A tolerance's modifier words as the SET the schema makes them: each
+/// once, lower-case, in word order.
+pub(super) fn tolerance_modifier_set(words: &[String]) -> Vec<String> {
+    let mut set: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+    set.sort_unstable();
+    set.dedup();
+    set
+}
+
+/// A datum system's identity by value: each reference's datums, by
+/// their index, and its modifier set, in precedence order.
+fn system_key(references: &[(Vec<usize>, &ogeom_doc::DatumReference)]) -> String {
+    let mut key = String::new();
+    for (datums, reference) in references {
+        let set: Vec<String> = datum_modifier_set(&reference.modifiers)
+            .iter()
+            .map(modifier_key)
+            .collect();
+        let _ = write!(key, "{datums:?}{set:?};");
+    }
+    key
+}
 
 /// Whether a placement keeps every surface's parameters: no scale, no
 /// mirror.
