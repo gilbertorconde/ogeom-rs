@@ -66,18 +66,89 @@ fn a_drilled_block_survives_the_round_trip() {
         "and it is the same solid: {now} against {was}"
     );
 
-    // And the text is a fixed point from there: write, read, write again,
-    // and the bytes are identical, so the format carries everything the
-    // reader put back and the reader takes everything the format carries.
-    //
-    // The comparison starts at the *second* text rather than the first,
-    // because one flag legitimately changes on the way in: the boolean's
-    // own edges never had their same-parameter claim re-established, and
-    // the reader measures the representations and establishes it.
+    // And the text is a fixed point: write, read, write again, and the bytes
+    // are identical, so the format carries everything the reader put back and
+    // the reader takes everything the format carries.
     let again = ogeom::io::brep::write(&back, &shape, T).unwrap();
-    let (twice, shape) = ogeom::io::brep::read(&again, T).unwrap();
-    let third = ogeom::io::brep::write(&twice, &shape, T).unwrap();
-    assert_eq!(third, again, "the text is a fixed point");
+    assert_eq!(again, text, "the text is a fixed point");
+}
+
+/// The edge records of a file: the same-parameter flag each states, and the
+/// signs its vertices are listed with.
+fn edge_records(text: &str) -> Vec<(String, String)> {
+    let mut lines = text.lines().skip_while(|line| !line.starts_with("TShapes"));
+    let mut found = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.trim() != "Ed" {
+            continue;
+        }
+        let head = lines.next().unwrap();
+        let flag = head.split_whitespace().nth(1).unwrap().to_owned();
+        let ends = lines.find(|line| line.trim_end().ends_with('*')).unwrap();
+        let signs = ends
+            .split_whitespace()
+            .filter_map(|word| word.chars().next())
+            .filter(|sign| "+-ie".contains(*sign))
+            .collect();
+        found.push((flag, signs));
+    }
+    found
+}
+
+/// Every edge record states its start forward and its end reversed, and that
+/// its curves agree, on shapes from each kind of builder: a primitive, a
+/// boolean, a blend, and a ball, whose poles are edges with no length.
+#[test]
+fn an_edge_is_written_from_its_start_to_its_end() {
+    let mut model = Model::new();
+    let block = ogeom::algo::make_box(&mut model, Frame::WORLD, (40.0, 30.0, 12.0), T)
+        .unwrap()
+        .shape;
+    let bore = ogeom::algo::make_cylinder(
+        &mut model,
+        Frame::new(Point::new(30.0, 15.0, -1.0), Direction::Z, Direction::X, T).unwrap(),
+        4.0,
+        14.0,
+        T,
+    )
+    .unwrap()
+    .shape;
+    let drilled = ogeom::boolean::cut(&mut model, &block, &bore, T)
+        .unwrap()
+        .shape;
+    let edge = explore_unique(&model, &drilled, ShapeType::Edge).unwrap()[0].clone();
+    let rounded = ogeom::fillet::BlendRequest::new()
+        .round([edge], 2.0)
+        .build(&mut model, &drilled, T)
+        .unwrap()
+        .shape;
+    let ball = ogeom::algo::make_sphere(&mut model, Frame::WORLD, 5.0, T)
+        .unwrap()
+        .shape;
+
+    for (name, shape) in [
+        ("a block", &block),
+        ("a drilled block", &drilled),
+        ("a rounded block", &rounded),
+        ("a ball", &ball),
+    ] {
+        let text = ogeom::io::brep::write(&model, shape, T).unwrap();
+        let records = edge_records(&text);
+        assert_eq!(
+            records.len(),
+            explore_unique(&model, shape, ShapeType::Edge)
+                .unwrap()
+                .iter()
+                .map(Shape::node)
+                .collect::<ogeom::core::FastSet<_>>()
+                .len(),
+            "{name}: one record per edge"
+        );
+        for (flag, signs) in &records {
+            assert_eq!(signs, "+-", "{name}: an edge's start, then its end");
+            assert_eq!(flag, "1", "{name}: its curves agree, and the file says so");
+        }
+    }
 }
 
 #[test]

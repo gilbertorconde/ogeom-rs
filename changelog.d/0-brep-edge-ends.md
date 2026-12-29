@@ -1,0 +1,3 @@
+- **Fixed: the `.brep` writer states which end of an edge is its start, and whether the edge's curves agree.**
+  - Both vertices of a built edge were written in the same sense. Applications that read the format tell the two ends apart by sense, and could reject such a file, down to a plain box. The start is now written forward and the end reversed.
+  - An edge whose curves had not been measured against each other was written as if they disagreed. The writer now measures them, by the same check the reader makes, and states what it finds.

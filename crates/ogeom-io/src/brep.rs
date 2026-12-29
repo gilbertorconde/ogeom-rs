@@ -45,6 +45,19 @@
 //! edge is written at the same shift, and the chart of a surface swept from
 //! it moves with it, so the edge's curves still agree at each parameter.
 //!
+//! ## The two ends of an edge
+//!
+//! An edge in this kernel tells its start from its end by their order: the
+//! start is its first vertex and the end its last, and either may be held
+//! in any sense. Applications that read the format go by the sense
+//! instead, so [`write()`] states the start forward (`+`) and the end
+//! reversed (`-`), whatever sense the model holds them in.
+//!
+//! An edge record also states whether the edge's curves agree at each
+//! parameter. [`write()`] states it for an edge that already claims it or
+//! has no length, and otherwise measures the curves, by the same check
+//! [`read`] makes.
+//!
 //! ## Trimmed and offset cones
 //!
 //! The format states a cone's `v`, its window and its charts along the
@@ -216,11 +229,21 @@ pub fn write(model: &Model, root: &Shape, tol: Tolerances) -> OgeomResult<String
         // scratch paper. Orientable is the one that is always true here.
         let _ = writeln!(out, "\n0001000");
         let mut line = String::new();
-        for child in node.children() {
+        // An edge has at most two vertices, its start first and its end
+        // last, and either may be held in any sense. Readers of the format
+        // tell the two apart by sense, so the start is stated forward and
+        // the end reversed. Every other shape's children keep their own.
+        let is_edge = matches!(node.data(), NodeData::Edge(_));
+        for (position, child) in node.children().iter().enumerate() {
+            let sense = match position {
+                0 if is_edge => Orientation::Forward,
+                _ if is_edge => Orientation::Reversed,
+                _ => child.orientation(),
+            };
             let _ = write!(
                 line,
                 "{}{} {} ",
-                match child.orientation() {
+                match sense {
                     Orientation::Forward => "+",
                     Orientation::Reversed => "-",
                     Orientation::Internal => "i",
@@ -466,12 +489,19 @@ fn write_record(
             let _ = writeln!(out, "0 0");
         }
         NodeData::Edge(data) => {
+            // A missing claim means nobody has measured the edge's curves,
+            // not that they disagree: an operation that adds a chart to an
+            // edge drops the claim. So an unclaimed edge is measured here.
+            // An edge with no length has no curve in space for a chart to
+            // disagree with, so it needs no measuring.
+            let agrees =
+                data.same_parameter() || data.degenerate || agree_on_parameter(model, data, tol);
             let _ = writeln!(out, "Ed");
             let _ = writeln!(
                 out,
                 " {} {} {} {}",
                 real(data.tolerance.get()),
-                usize::from(data.same_parameter()),
+                usize::from(agrees),
                 1,
                 usize::from(data.degenerate)
             );
