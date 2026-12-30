@@ -158,7 +158,7 @@ pub(super) fn add_interior_points(
             return (columns, samples);
         };
         let before = columns.len();
-        if !crate::span_hull::hold_curve_spans(
+        if !ogeom_geom::span_hull::hold_curve_spans(
             extrusion.curve(),
             &mut columns,
             deflection.chord,
