@@ -4120,7 +4120,15 @@ its eighty columns, and a solid, a free curve and a point carry the
 whole name in a Name property where it is plain ASCII with no comma or
 semicolon; a part or layer name the deck keeps only in part is reported
 by name. `write_iges_with` can write solids as their trimmed faces (144) instead
-of manifold solids, for readers without the B-rep entities."""
+of manifold solids, for readers without the B-rep entities. The reader
+sews such faces back into the solid they bound: a boundary that walks a
+seam one way and back reads as one edge used twice, a whole circle or
+ellipse keeps the sense its file states, a closed shell facing into
+what it encloses and lying inside one facing out, every face of it shown
+clear of every face of that one by bounds that move with the shells, is
+the void it bounds there, any other closed shell is a solid of its own, a
+shell facing in among them named in a warning, and a surface sewing finds
+to enclose nothing is left out by name."""
 symbols = ["ogeom_io::read_iges", "ogeom_io::read_iges_file", "ogeom_io::write_iges", "ogeom_io::write_iges_reported", "ogeom_io::write_iges_with", "ogeom_io::IgesOptions", "ogeom_io::IgesExport", "ogeom_io::IgesImport", "ogeom_io::IgesReport"]
 tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
     "crates/ogeom/tests/facade/export_kernel_output.rs",
@@ -4136,6 +4144,9 @@ tests = ["crates/ogeom/tests/facade/iges_roundtrip.rs",
     "crates/ogeom-io/src/iges/read/tests.rs::a_parameter_space_trim_lifts_through_a_revolved_ellipse",
     "crates/ogeom/tests/facade/iges_surface_decks.rs",
     "crates/ogeom/tests/facade/iges_face_colours.rs",
+    "crates/ogeom/tests/facade/iges_trimmed_round_trips.rs",
+    "crates/ogeom-io/tests/io/iges_trimmed_decks.rs",
+    "crates/ogeom-io/tests/io/placed_solids.rs",
 ]
 
 [[capability]]

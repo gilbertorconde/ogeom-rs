@@ -24,6 +24,7 @@ use ogeom_topo::{EdgeData, EdgeRepr, FaceData, Location, Model, Shape, ShapeType
 
 use crate::history::{Built, History};
 
+mod apart;
 mod chart_branch;
 mod edge;
 mod face;
@@ -34,7 +35,7 @@ mod ring_band;
 mod solid;
 mod wire;
 
-pub use chart_branch::{belted_wire, chain_wire_branches, closed_at_poles};
+pub use chart_branch::{belted_wire, chain_wire_branches, closed_at_poles, pole_rows};
 pub(crate) use edge::charted_edge_curve;
 pub use edge::{edge_vertices, make_edge, make_edge_between, make_vertex, placed_edge_curve};
 pub(crate) use face::make_face_placed_on;
@@ -57,7 +58,8 @@ pub use ring_band::{
 #[cfg(test)]
 use solid::enclosed_volume;
 pub use solid::{
-    is_shell_closed, make_compound, make_compsolid, make_shell, make_solid, outer_solid,
+    NestedSolid, is_shell_closed, make_compound, make_compsolid, make_shell, make_solid,
+    nested_solids, outer_solid,
 };
 pub use wire::{edges_turn, find_plane, is_wire_closed, make_polygon, make_wire};
 pub(crate) use wire::{one_point, walked_back, wire_turn};

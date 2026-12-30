@@ -46,6 +46,41 @@ pub(crate) fn shifted_to_meet(
     slid_to_meet(image, start, previous, surface, true, tol)
 }
 
+/// An image whose walk leaves the pole `at` the walk arrived on, slid by
+/// whole periods of its `u` so the face lies on the walk's left: from a
+/// pole the face lies `above` (its row the face's low side) the walk runs
+/// along the row toward `+u` to the image, and toward `-u` from one the
+/// face lies below. The run is at most a period, and a run of none is a
+/// whole one: an image leaving on the column the walk arrived by turns
+/// back round the pole, which is what the face does there.
+pub(crate) fn off_pole(
+    image: &PlanarCurve,
+    start: f64,
+    at: ogeom_math::Point2,
+    above: bool,
+    surface: &SurfaceGeometry,
+    tol: Tolerances,
+) -> OgeomResult<PlanarCurve> {
+    use ogeom_geom::Curve2d as _;
+    use ogeom_geom::Surface as _;
+    let ((ua, ub), _) = surface.domain();
+    let period = ub - ua;
+    let from = image.point_at(start, tol)?;
+    let toward = if above { 1.0 } else { -1.0 };
+    let mut run = (toward * (from.x - at.x)).rem_euclid(period);
+    if run <= tol.parametric() || period - run <= tol.parametric() {
+        run = period;
+    }
+    let shift = at.x + toward * run - from.x;
+    if shift.abs() <= tol.parametric() {
+        return Ok(image.clone());
+    }
+    image.transformed(
+        &ogeom_math::Transform2::translation(ogeom_math::Vector2::new(shift, 0.0)),
+        tol,
+    )
+}
+
 /// [`shifted_to_meet`] across the closing lines alone: a wire's first
 /// image, which nothing before it placed, moved to meet where the wire's
 /// last one ends when it lies wholly on a line a closed chart closes
@@ -438,7 +473,7 @@ pub(crate) fn seam_other_side(
     image.transformed(&ogeom_math::Transform2::translation(shift), tol)
 }
 
-/// An image a wire walks once along a seam column of a periodic chart,
+/// An image a wire walks along a seam column of a chart closed across it,
 /// moved onto the column the face lies against: the face's interior is on
 /// the left of its walked boundary in the chart, so walking the column
 /// toward `+v` the face lies at smaller `u` and the column is the chart's
@@ -463,7 +498,7 @@ pub(crate) fn onto_inner_column(
     let mid = image.point_at(f64::midpoint(range.0, range.1), tol)?;
     let (start, end) = if backwards { (b, a) } else { (a, b) };
     let near = |x: f64, y: f64| (x - y).abs() <= tol.parametric();
-    let shift = if surface.is_periodic_u()
+    let shift = if (surface.is_periodic_u() || surface.is_closed_u(tol))
         && near(a.x, b.x)
         && near(a.x, mid.x)
         && (near(a.x, ua) || near(a.x, ub))
@@ -472,7 +507,7 @@ pub(crate) fn onto_inner_column(
         // Toward +v the face lies toward -u: the high column.
         let column = if end.y > start.y { ub } else { ua };
         ogeom_math::Vector2::new(column - a.x, 0.0)
-    } else if surface.is_periodic_v()
+    } else if (surface.is_periodic_v() || surface.is_closed_v(tol))
         && near(a.y, b.y)
         && near(a.y, mid.y)
         && (near(a.y, va) || near(a.y, vb))

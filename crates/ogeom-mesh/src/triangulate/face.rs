@@ -895,7 +895,15 @@ fn confine_loose_nodes(
         (-1..=1).any(|dx| {
             (-1..=1).any(|dy| {
                 (-1..=1).any(|dz| {
-                    grid.get(&[x + dx, y + dy, z + dz])
+                    // Far enough out the cell numbers saturate, and the
+                    // corners there share cells and are told apart by
+                    // distance.
+                    let cell = [
+                        x.saturating_add(dx),
+                        y.saturating_add(dy),
+                        z.saturating_add(dz),
+                    ];
+                    grid.get(&cell)
                         .is_some_and(|ps| ps.iter().any(|p| p.distance(at) <= tol.confusion()))
                 })
             })

@@ -2046,3 +2046,193 @@ mod solid_tests {
         }
     }
 }
+
+/// A pyramid's side as a degree-one patch over `u` in `[0, 4]` and `v` in
+/// `[0, 1]`: its `v = 0` row is the apex, its `v = 1` row the square
+/// `(±1, ±1, 1)` walked round once, its first column again last.
+fn pyramid() -> ogeom_geom::BSplineSurface {
+    use ogeom_math::{ControlGrid, KnotVector};
+    let rim = [
+        Point::new(1.0, 1.0, 1.0),
+        Point::new(-1.0, 1.0, 1.0),
+        Point::new(-1.0, -1.0, 1.0),
+        Point::new(1.0, -1.0, 1.0),
+        Point::new(1.0, 1.0, 1.0),
+    ];
+    let points: Vec<Point> = rim.iter().flat_map(|&q| [Point::ORIGIN, q]).collect();
+    let u = KnotVector::new(vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0], 1).unwrap();
+    let v = KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap();
+    ogeom_geom::BSplineSurface::new(u, v, &ControlGrid::new(points, 5, 2).unwrap(), T).unwrap()
+}
+
+/// A ring of one use round a pole, standing within a millionth of the
+/// chart's span of the pole's row and far inside its vertex's tolerance
+/// of the pole: its two ends are one image's, and a run between them
+/// would walk back over the ring and leave a loop enclosing nothing. No
+/// run is laid, on a patch or on a sphere, walked either way.
+#[test]
+fn a_ring_of_one_use_beside_a_pole_gets_no_run() {
+    use ogeom_geom::{Line2d, SphereSurface, SurfaceGeometry};
+    use ogeom_math::{Point2, Sphere};
+    // On the pyramid, the square ring at `v0`; on a unit sphere, the
+    // latitude circle `v0` short of the north pole.
+    let v0 = 2e-6;
+    let rings: [(SurfaceGeometry, Curve, (f64, f64), f64); 2] = {
+        let patch = pyramid();
+        let ring = patch.iso_v_curve(v0, T).unwrap();
+        let latitude = core::f64::consts::FRAC_PI_2 - v0;
+        let frame = Frame::new(
+            Point::new(0.0, 0.0, latitude.sin()),
+            ogeom_math::Direction::Z,
+            ogeom_math::Direction::X,
+            T,
+        )
+        .unwrap();
+        let circle = CircleCurve::new(Circle::new(frame, latitude.cos(), T).unwrap());
+        [
+            (patch.into(), ring.into(), (0.0, 4.0), v0),
+            (
+                SphereSurface::new(Sphere::new(Frame::WORLD, 1.0, T).unwrap()).into(),
+                circle.into(),
+                (0.0, core::f64::consts::TAU),
+                latitude,
+            ),
+        ]
+    };
+    for (surface, ring, (u0, u1), v) in rings {
+        for backwards in [false, true] {
+            let mut model = Model::new();
+            let start = ring.point_at(ring.domain().0, T).unwrap();
+            let vertex = model.add_vertex(VertexData::with_tolerance(start, 1e-3).unwrap());
+            let surface_id = model.geometry_mut().add_surface(surface.clone());
+            let domain = ring.domain();
+            let edge = make_edge_between(&mut model, ring.clone(), domain, &vertex, &vertex, T)
+                .unwrap()
+                .shape;
+            attach_pcurve(
+                &mut model,
+                &edge,
+                Line2d::segment(Point2::new(u0, v), Point2::new(u1, v), T)
+                    .unwrap()
+                    .into(),
+                surface_id,
+                Location::identity(),
+                domain,
+            )
+            .unwrap();
+            let used = if backwards { edge.reversed() } else { edge };
+            let closed =
+                closed_at_poles(&mut model, surface_id, std::slice::from_ref(&used), T).unwrap();
+            assert_eq!(closed.len(), 1, "a run is laid round a ring of one use");
+            assert!(closed[0].is_same(&used));
+        }
+    }
+}
+
+/// A wire down one end column of a degree-one patch to `v = 5e-7`, across
+/// the chart to the other end column, back up and along the top, its
+/// vertex at the bottom stating 1e-6. Whether the stretch between the two
+/// bottom ends is the pole's is read off the control points: where the
+/// `v = 0` row is one point, the run is laid and states as its tolerance
+/// the farthest the patch strays from the vertex over it; where the row
+/// alternates between that point
+/// and one 1e-3 beside it, every even sixteenth of the side still at the
+/// point, the side is not drawn to a point and no run is laid.
+#[test]
+fn a_run_beside_a_spline_pole_is_read_off_the_control_points() {
+    use ogeom_geom::{BSplineSurface, Line2d, SurfaceGeometry};
+    use ogeom_math::{ControlGrid, KnotVector, Point2};
+    let y0 = 5e-7;
+    for beside in [1e-3, 0.0] {
+        let mut model = Model::new();
+        // The top row: a circle of radius one half at height one, from
+        // angle 0 to 2 pi in sixteenths, each control point on it.
+        let top = |i: usize| {
+            #[allow(clippy::cast_precision_loss)]
+            let a = core::f64::consts::PI * i as f64 / 8.0;
+            Point::new(0.5 * a.cos(), 0.5 * a.sin(), 1.0)
+        };
+        let bottom = |i: usize| Point::new(if i % 2 == 1 { beside } else { 0.0 }, 0.0, 0.0);
+        let points: Vec<Point> = (0..17).flat_map(|i| [bottom(i), top(i)]).collect();
+        let mut u_knots = vec![0.0];
+        #[allow(clippy::cast_precision_loss)]
+        u_knots.extend((0..17).map(|i| i as f64));
+        u_knots.push(16.0);
+        let patch = BSplineSurface::new(
+            KnotVector::new(u_knots, 1).unwrap(),
+            KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap(),
+            &ControlGrid::new(points, 17, 2).unwrap(),
+            T,
+        )
+        .unwrap();
+        let at = |u: f64, v: f64| {
+            use ogeom_geom::Surface as _;
+            patch.point_at(u, v, T).unwrap()
+        };
+        let surface_id = model
+            .geometry_mut()
+            .add_surface(SurfaceGeometry::from(patch.clone()));
+        let low = model.add_vertex(VertexData::with_tolerance(at(0.0, y0), 1e-6).unwrap());
+        let high = model.add_vertex(VertexData::new(at(0.0, 1.0)));
+        let line = |model: &mut Model, s: (f64, f64), e: (f64, f64), a: &Shape, b: &Shape| {
+            let (pa, pb) = (at(s.0, s.1), at(e.0, e.1));
+            let length = pa.distance(pb);
+            let edge = make_edge_between(model, segment(pa, pb), (0.0, length), a, b, T)
+                .unwrap()
+                .shape;
+            attach_pcurve(
+                model,
+                &edge,
+                Line2d::segment(Point2::new(s.0, s.1), Point2::new(e.0, e.1), T)
+                    .unwrap()
+                    .into(),
+                surface_id,
+                Location::identity(),
+                (0.0, Point2::new(s.0, s.1).distance(Point2::new(e.0, e.1))),
+            )
+            .unwrap();
+            edge
+        };
+        // Down the `u = 0` column, up the `u = 16` one, then back along
+        // the top ring, which closes on itself.
+        let down = line(&mut model, (0.0, 1.0), (0.0, y0), &high, &low);
+        let up = line(&mut model, (16.0, y0), (16.0, 1.0), &low, &high);
+        let ring = patch.iso_v_curve(1.0, T).unwrap();
+        let top = make_edge_between(&mut model, ring.into(), (0.0, 16.0), &high, &high, T)
+            .unwrap()
+            .shape;
+        attach_pcurve(
+            &mut model,
+            &top,
+            Line2d::segment(Point2::new(0.0, 1.0), Point2::new(16.0, 1.0), T)
+                .unwrap()
+                .into(),
+            surface_id,
+            Location::identity(),
+            (0.0, 16.0),
+        )
+        .unwrap();
+        let edges = [down, up, top.reversed()];
+        let closed = closed_at_poles(&mut model, surface_id, &edges, T).unwrap();
+        if beside > 0.0 {
+            assert_eq!(
+                closed.len(),
+                3,
+                "a run is laid beside a side not drawn to a point"
+            );
+            continue;
+        }
+        assert_eq!(closed.len(), 4, "no run is laid beside the pole");
+        let pole = model.node(&closed[1]).unwrap().data().as_edge().unwrap();
+        assert!(pole.degenerate);
+        // Over the run the patch is `t q(u)` for `t` up to `y0`, `q` the
+        // top ring, and its distance from the vertex `y0 q(0)` is convex
+        // in `t`: greatest at the pole, `y0 |q(0)|`, where `|q(0)|` is
+        // the square root of 1.25.
+        approx::assert_relative_eq!(
+            pole.tolerance.get(),
+            y0 * 1.25_f64.sqrt(),
+            max_relative = 1e-9
+        );
+    }
+}

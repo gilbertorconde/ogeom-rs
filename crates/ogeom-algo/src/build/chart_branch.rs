@@ -2,6 +2,39 @@
 
 use super::*;
 
+/// The rows `v = c` of a chart periodic in `u` that its surface draws
+/// together to one point each, low row first: a sphere's poles, a cone's
+/// apex, the ends of a whole turn's profile that stand on its axis. Read
+/// off the surface's own description, not off points of it; any other
+/// surface has none named here.
+pub fn pole_rows(surface: &SurfaceGeometry, tol: Tolerances) -> Vec<f64> {
+    use ogeom_geom::Surface as _;
+    if !surface.is_periodic_u() {
+        return Vec::new();
+    }
+    match surface {
+        SurfaceGeometry::Sphere(_) => {
+            let half = core::f64::consts::FRAC_PI_2;
+            vec![-half, half]
+        }
+        SurfaceGeometry::Cone(cone) => vec![cone.apex_height()],
+        SurfaceGeometry::Revolution(turned) => {
+            let (lo, hi) = turned.curve().domain();
+            let axis = turned.axis();
+            [lo, hi]
+                .into_iter()
+                .filter(|&v| {
+                    turned
+                        .curve()
+                        .point_at(v, tol)
+                        .is_ok_and(|p| p.distance(axis.project(p)) <= tol.confusion())
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Put a face's wires on one branch of a periodic chart.
 ///
 /// An exchange file's pcurves, or a fit of them, answer with whatever
@@ -180,7 +213,13 @@ pub fn chain_wire_branches(
 /// file has no edge for that stretch, and without one the boundary does not
 /// close in the chart. Between consecutive uses that share a vertex and
 /// whose images sit apart on a stretch the surface maps to that one point, a
-/// degenerate edge is put in, its pcurve the straight run across. A wire
+/// degenerate edge is put in, its pcurve the straight run across. On a
+/// B-spline patch, beside a side of the chart whose control points all
+/// stand within the confusion distance of one point, where a fitted image
+/// stops short of the side, the stretch need only stand within the shared
+/// vertex's tolerance of it, bounded by the control points of the patch
+/// over the stretch; the edge put in states that bound as its tolerance.
+/// A wire of one use gets no such stretch. A wire
 /// whose images break anywhere else (an image a period off its neighbours,
 /// which the mesher folds back) has no run to trust, and comes back as it
 /// is, as does one with a use that has no image on `surface`.
@@ -241,9 +280,37 @@ pub fn closed_at_poles(
                 .is_ok_and(|q| q.distance(at) <= tol.confusion())
         })
     };
+    // On a B-spline patch, the side of the chart a run lies beside, read
+    // off its ends: within a millionth of the chart's span of one end of
+    // the domain, `v = c` (`along_u`) or `u = c`. A fitted image reaches
+    // the pole only as near as its fit, and the run between two such
+    // images lies along the pole's side rather than on it. A wire of one
+    // use has no such run: its two ends are one image's, and a run between
+    // them walks back over the ring.
+    let spline = match &geometry {
+        SurfaceGeometry::BSpline(spline) if edges.len() > 1 => Some(spline),
+        _ => None,
+    };
+    let beside_pole = |from: Point2, to: Point2| -> Option<(bool, f64)> {
+        spline?;
+        let near = |a: f64, c: f64| (a - c).abs() <= span * 1e-6;
+        [va, vb]
+            .into_iter()
+            .find(|&c| near(from.y, c) && near(to.y, c))
+            .map(|c| (true, c))
+            .or_else(|| {
+                [ua, ub]
+                    .into_iter()
+                    .find(|&c| near(from.x, c) && near(to.x, c))
+                    .map(|c| (false, c))
+            })
+    };
     // Each junction: whether the images meet there, or which pole run
     // closes it.
-    let mut runs: Vec<Option<(Shape, Point2, Point2)>> = Vec::with_capacity(edges.len());
+    // A run's vertex, its ends in the chart, and how far it strays from the
+    // vertex where that is not within the confusion distance.
+    type Run = (Shape, Point2, Point2, Option<f64>);
+    let mut runs: Vec<Option<Run>> = Vec::with_capacity(edges.len());
     for (i, edge) in edges.iter().enumerate() {
         let j = (i + 1) % edges.len();
         // A miss that small is fitting slop between images that meet, and
@@ -270,19 +337,52 @@ pub fn closed_at_poles(
         ) else {
             return Ok(edges.to_vec());
         };
-        if arriving.node() != leaving.node() || !collapses(from, to) {
+        if arriving.node() != leaving.node() {
             return Ok(edges.to_vec());
         }
-        runs.push(Some((arriving, from, to)));
+        // Beside a pole, the run is the pole's where the patch over the
+        // run's rectangle, and the side it lies beside, stand within the
+        // tolerance the shared vertex states of that vertex: a B-spline
+        // patch with positive weights lies in the hull of its control
+        // points, so the farthest of them from the vertex bounds how far
+        // the run strays from it.
+        let stray = if collapses(from, to) {
+            None
+        } else if let (Some(spline), Some((along_u, c))) = (spline, beside_pole(from, to)) {
+            let Some(vertex) = model.node(&arriving).and_then(|n| n.data().as_vertex()) else {
+                return Ok(edges.to_vec());
+            };
+            let at = arriving.transform(model.datums())?.apply(vertex.point);
+            let place = edge.transform(model.datums())?;
+            let within = vertex.tolerance.get().max(tol.confusion());
+            match run_stray(
+                spline,
+                along_u,
+                c,
+                (from, to),
+                |p| place.apply(p).distance(at),
+                within,
+                tol,
+            ) {
+                Some(stray) => Some(stray),
+                None => return Ok(edges.to_vec()),
+            }
+        } else {
+            return Ok(edges.to_vec());
+        };
+        runs.push(Some((arriving, from, to, stray)));
     }
     let mut out = Vec::with_capacity(edges.len() + 2);
     for (edge, run) in edges.iter().zip(runs) {
         out.push(edge.clone());
-        let Some((at, from, to)) = run else {
+        let Some((at, from, to, stray)) = run else {
             continue;
         };
         let mut data = EdgeData::new_in(tol);
         data.degenerate = true;
+        if let Some(stray) = stray {
+            data.tolerance = ogeom_core::Tolerance::new_in(stray, tol)?;
+        }
         let pole = model.add_edge(data, &[at.clone(), at])?;
         attach_pcurve(
             model,
@@ -295,6 +395,88 @@ pub fn closed_at_poles(
         out.push(pole);
     }
     Ok(out)
+}
+
+/// How far from a vertex, by `distance`, a run from `from` to `to` in
+/// `spline`'s chart strays, where it lies beside the side `v = c`
+/// (`along_u`) or `u = c`, that side is drawn to one point, and the bound
+/// comes within `within`: the greatest distance over the control points
+/// of the patches cut to the rectangle the run and the side span, in up
+/// to 64 pieces along the side, or of the side's own curve where the run
+/// lies on the side. A patch, or a curve, whose weights are all
+/// positive lies in the hull of its control points, and the distance from
+/// a point is convex, so its greatest over the hull is at a control point;
+/// for the same reason the side is drawn to within the confusion distance
+/// of a point where its control points all stand that near their first.
+/// `None` where the side is not drawn to a point, the bound does not come
+/// within `within`, the rectangle leaves the domain or has no width along
+/// the side, or a weight is not positive.
+fn run_stray(
+    spline: &ogeom_geom::BSplineSurface,
+    along_u: bool,
+    c: f64,
+    (from, to): (Point2, Point2),
+    distance: impl Fn(ogeom_math::Point) -> f64,
+    within: f64,
+    tol: Tolerances,
+) -> Option<f64> {
+    let (along, across) = if along_u {
+        ((from.x, to.x), (from.y, to.y))
+    } else {
+        ((from.y, to.y), (from.x, to.x))
+    };
+    let along = (along.0.min(along.1), along.0.max(along.1));
+    let across = (across.0.min(across.1).min(c), across.0.max(across.1).max(c));
+    if along.1 <= along.0 {
+        return None;
+    }
+    let farthest = |points: &[ogeom_math::Weighted<ogeom_math::Point>]| {
+        points.iter().try_fold(0.0_f64, |far, w| {
+            (w.weight > 0.0).then(|| far.max(distance(w.point())))
+        })
+    };
+    let side = if along_u {
+        spline.iso_v_curve(c, tol)
+    } else {
+        spline.iso_u_curve(c, tol)
+    }
+    .ok()?;
+    let row = side.control_points();
+    let first = row.first()?.point();
+    let drawn = row
+        .iter()
+        .all(|w| w.weight > 0.0 && w.point().distance(first) <= tol.confusion());
+    if !drawn {
+        return None;
+    }
+    if across.1 <= across.0 {
+        return farthest(row).filter(|&far| far <= within);
+    }
+    // The hull of a patch over a narrower rectangle lies nearer it, so the
+    // run is cut along the side into halves, quarters and so on until the
+    // bound is within reach or the pieces are a sixty-fourth of the run.
+    for pieces in [1_u32, 2, 4, 8, 16, 32, 64] {
+        let step = (along.1 - along.0) / f64::from(pieces);
+        let mut far = 0.0_f64;
+        for k in 0..pieces {
+            let lo = step.mul_add(f64::from(k), along.0);
+            let hi = if k + 1 == pieces { along.1 } else { lo + step };
+            let (u, v) = if along_u {
+                ((lo, hi), across)
+            } else {
+                (across, (lo, hi))
+            };
+            let patch = spline.segment(u, v, tol).ok()?;
+            far = far.max(farthest(patch.grid().points())?);
+            if far > within && pieces < 64 {
+                break;
+            }
+        }
+        if far <= within {
+            return Some(far);
+        }
+    }
+    None
 }
 
 /// The one wire a face on a B-spline closed round in `u` takes when its

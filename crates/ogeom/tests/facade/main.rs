@@ -94,6 +94,7 @@ mod helix;
 mod iges_face_colours;
 mod iges_roundtrip;
 mod iges_surface_decks;
+mod iges_trimmed_round_trips;
 mod instanced;
 mod local_boolean;
 mod loft;

@@ -193,9 +193,45 @@ fn a_spline_revolution(m: &mut Model) -> Exact {
     )
 }
 
+/// A cone of radius 1.5 run up 3 to its apex: a third of its drum, the
+/// centre a quarter of the way up.
+fn a_pointed_cone(m: &mut Model) -> Exact {
+    let shape = ogeom_algo::make_cone(m, seat(), 1.5, 0.0, 3.0, T)
+        .unwrap()
+        .shape;
+    (shape, PI * 2.25, Point::new(1.0, 2.0, 0.5 + 0.75))
+}
+
+/// The spline region turned a whole turn about the x axis, which its
+/// straight side lies on: a dome whose profile meets the axis at both
+/// ends, so its wall's chart has a pole at each. By Pappus the volume is
+/// 2π times the moment `∫∫ y dA`, and the centre stands on the axis at
+/// `∫∫ xy dA / ∫∫ y dA`.
+fn a_spline_dome(m: &mut Model) -> Exact {
+    let (face, [_, _, my, mxy]) = spline_region(m);
+    let axis = Axis::new(Point::ORIGIN, Direction::X);
+    let shape = ogeom_algo::make_revolution(m, &face, axis, TAU, T)
+        .unwrap()
+        .shape;
+    (shape, TAU * my, Point::new(mxy / my, 0.0, 0.0))
+}
+
+/// `solid` with every surface and curve in its exact B-spline form.
+fn as_splines(m: &mut Model, solid: Solid) -> Exact {
+    let (shape, volume, centre) = solid(m);
+    let shape = ogeom_algo::to_nurbs(m, &shape, T).unwrap().shape;
+    (shape, volume, centre)
+}
+
 type Solid = fn(&mut Model) -> Exact;
 
-const SOLIDS: [(&str, Solid); 9] = [
+const SOLIDS: [(&str, Solid); 15] = [
+    ("pointed cone", a_pointed_cone),
+    ("spline dome", a_spline_dome),
+    ("box as splines", |m| as_splines(m, a_box)),
+    ("cylinder as splines", |m| as_splines(m, a_cylinder)),
+    ("sphere as splines", |m| as_splines(m, a_sphere)),
+    ("torus as splines", |m| as_splines(m, a_torus)),
     ("box", a_box),
     ("cylinder", a_cylinder),
     ("cone", a_cone),
@@ -308,14 +344,8 @@ fn a_placed_solid_reads_back_from_iges_where_and_as_large_as_it_is_placed() {
 /// go out turned back.
 #[test]
 fn a_placed_solid_written_as_trimmed_surfaces_reads_back_facing_out() {
-    // A sphere and an elliptic prism do not come back from trimmed
-    // surfaces unplaced either, so they are left out here.
-    let solids: Vec<_> = SOLIDS
-        .into_iter()
-        .filter(|(name, _)| !matches!(*name, "sphere" | "elliptic prism"))
-        .collect();
     let options = ogeom_io::IgesOptions::default().with_solids_as_faces(true);
-    each_placed(&solids, |case, document, _, volume, centre| {
+    each_placed(&SOLIDS, |case, document, _, volume, centre| {
         let written = ogeom_io::write_iges_with(document, options, T).unwrap();
         let import = ogeom_io::read_iges(&written.text, T).unwrap();
         assert_eq!(

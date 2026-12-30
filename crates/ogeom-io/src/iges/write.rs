@@ -1458,6 +1458,10 @@ impl Writer<'_> {
             let sign = if counter_clockwise { 1.0 } else { -1.0 };
             (sign * angle(s), sign * angle(e), counter_clockwise)
         };
+        // A whole turn ends where it starts, to the bit: the end's sine and
+        // cosine at a turn past the start round to another point, which
+        // would state a gap of a few tenths of a femtometre.
+        let whole = (range.1 - range.0).abs() >= core::f64::consts::TAU - self.tol.parametric();
         match curve {
             Curve::Line(line) => {
                 let (from, to) = if forward { range } else { (range.1, range.0) };
@@ -1490,6 +1494,7 @@ impl Writer<'_> {
                     circle.frame().with_z_reversed()
                 };
                 let transform = self.transform_entity(&frame);
+                let e = if whole { s } else { e };
                 let params = format!(
                     "0.,0.,0.,{},{},{},{}",
                     fmt(r * s.cos()),
@@ -1518,7 +1523,7 @@ impl Writer<'_> {
                 let transform = self.transform_entity(&frame);
                 let at = |t: f64| (a * t.cos(), b * t.sin());
                 let (sx, sy) = at(s);
-                let (ex, ey) = at(e);
+                let (ex, ey) = if whole { (sx, sy) } else { at(e) };
                 // x²/a² + y²/b² − 1 = 0, spelt in the general coefficients.
                 let params = format!(
                     "{},0.,{},0.,0.,-1.,0.,{},{},{},{}",

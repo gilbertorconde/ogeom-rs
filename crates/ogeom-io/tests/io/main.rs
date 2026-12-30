@@ -9,6 +9,7 @@ mod hostile_input;
 mod iges_construction;
 mod iges_free_colours;
 mod iges_names;
+mod iges_trimmed_decks;
 mod native_periodic;
 mod occurrence_colour;
 mod placed_solids;
