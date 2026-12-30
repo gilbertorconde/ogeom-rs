@@ -2045,24 +2045,16 @@ impl Surface for BSplineSurface {
         // table, without the quotient rule's second table and its loops.
         // Every normal of every spline face comes through here.
         if !self.rational {
-            let d = bspline::surface_derivatives(
-                &self.u_knots,
-                &self.v_knots,
-                &self.grid,
-                u,
-                v,
-                1,
-                tol,
-            )?;
+            let d =
+                bspline::surface_jet::<_, 2>(&self.u_knots, &self.v_knots, &self.grid, u, v, tol)?;
             return Ok((d[1][0].scaled.to_vector(), d[0][1].scaled.to_vector()));
         }
-        let d = bspline::rational_surface_derivatives(
+        let d = bspline::rational_surface_jet::<_, 2>(
             &self.u_knots,
             &self.v_knots,
             &self.grid,
             u,
             v,
-            1,
             tol,
         )?;
         Ok((d[1][0].to_vector(), d[0][1].to_vector()))
@@ -2071,28 +2063,20 @@ impl Surface for BSplineSurface {
     fn d2_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<(Vector, Vector, Vector)> {
         let (u, v) = self.normalize_parameters(u, v, tol)?;
         if !self.rational {
-            let d = bspline::surface_derivatives(
-                &self.u_knots,
-                &self.v_knots,
-                &self.grid,
-                u,
-                v,
-                2,
-                tol,
-            )?;
+            let d =
+                bspline::surface_jet::<_, 3>(&self.u_knots, &self.v_knots, &self.grid, u, v, tol)?;
             return Ok((
                 d[2][0].scaled.to_vector(),
                 d[1][1].scaled.to_vector(),
                 d[0][2].scaled.to_vector(),
             ));
         }
-        let d = bspline::rational_surface_derivatives(
+        let d = bspline::rational_surface_jet::<_, 3>(
             &self.u_knots,
             &self.v_knots,
             &self.grid,
             u,
             v,
-            2,
             tol,
         )?;
         Ok((
@@ -2105,13 +2089,12 @@ impl Surface for BSplineSurface {
     fn point_d1_at(&self, u: f64, v: f64, tol: Tolerances) -> OgeomResult<(Point, Vector, Vector)> {
         let (u, v) = self.normalize_parameters(u, v, tol)?;
         if self.rational {
-            let d = bspline::rational_surface_derivatives(
+            let d = bspline::rational_surface_jet::<_, 2>(
                 &self.u_knots,
                 &self.v_knots,
                 &self.grid,
                 u,
                 v,
-                1,
                 tol,
             )?;
             return Ok((
@@ -2120,8 +2103,7 @@ impl Surface for BSplineSurface {
                 d[0][1].to_vector(),
             ));
         }
-        let d =
-            bspline::surface_derivatives(&self.u_knots, &self.v_knots, &self.grid, u, v, 1, tol)?;
+        let d = bspline::surface_jet::<_, 2>(&self.u_knots, &self.v_knots, &self.grid, u, v, tol)?;
         Ok((
             Point::ORIGIN + d[0][0].scaled.to_vector(),
             d[1][0].scaled.to_vector(),
@@ -2135,20 +2117,17 @@ impl Surface for BSplineSurface {
         // and sums its control grid three times for the same numbers.
         let (u, v) = self.normalize_parameters(u, v, tol)?;
         let d = if self.rational {
-            bspline::rational_surface_derivatives(
+            bspline::rational_surface_jet::<_, 3>(
                 &self.u_knots,
                 &self.v_knots,
                 &self.grid,
                 u,
                 v,
-                2,
                 tol,
             )?
         } else {
-            bspline::surface_derivatives(&self.u_knots, &self.v_knots, &self.grid, u, v, 2, tol)?
-                .into_iter()
-                .map(|row| row.into_iter().map(|w| w.scaled).collect())
-                .collect()
+            bspline::surface_jet::<_, 3>(&self.u_knots, &self.v_knots, &self.grid, u, v, tol)?
+                .map(|row| row.map(|w| w.scaled))
         };
         Ok(crate::SurfaceJet {
             point: Point::ORIGIN + d[0][0].to_vector(),

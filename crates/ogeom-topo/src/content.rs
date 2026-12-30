@@ -162,6 +162,16 @@ fn knots(out: &mut Vec<u8>, knots: &KnotVector) {
     bits(out, knots.knots());
 }
 
+/// Everything a curve in space is made of, written out as bytes as
+/// [`face_content`] writes the curves of a face: two curves read the same
+/// only where they are the same to the bit.
+#[must_use]
+pub fn curve_content(curve: &Curve) -> Vec<u8> {
+    let mut out = Vec::new();
+    space_curve(&mut out, curve);
+    out
+}
+
 /// A curve in space; a spline by its bits, its control points being the
 /// bulk of what a face holds.
 fn space_curve(out: &mut Vec<u8>, curve: &Curve) {

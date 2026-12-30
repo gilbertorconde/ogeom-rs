@@ -153,10 +153,10 @@ fn classify_point(
     loop {
         let rings = if requested.is_some() {
             // A plane with many holes need only draw the nearby ones.
-            Rings::of(model, face, surface, deflection, tol)?
+            Rings::of_kept(model, face, surface, deflection, tol)?
         } else {
             match ogeom_mesh::face_boundary_in_chart_held(model, face, deflection, tol)? {
-                Ok(rings) => Rings::All(rings, Periods::of(surface, tol)),
+                Ok(rings) => std::sync::Arc::new(Rings::All(rings, Periods::of(surface, tol))),
                 Err(shortfall) => ogeom_bail!(
                     Construction,
                     "the face trim did not meet the chord needed to classify a contact: {}",
@@ -190,7 +190,7 @@ fn classify_point(
 pub struct FaceTrim<'m> {
     face: &'m Shape,
     surface: &'m ogeom_geom::SurfaceGeometry,
-    rings: Rings,
+    rings: std::sync::Arc<Rings>,
     deflection: Deflection,
     /// Where the trim is one ring lying along the sides of its chart box
     /// (a ball's or a whole drum side's window), that box.
@@ -308,7 +308,7 @@ impl<'m> FaceTrim<'m> {
         let Some(surface) = model.geometry().surface(data.surface) else {
             ogeom_bail!(Dangling, "face refers to a surface not in this model");
         };
-        let rings = Rings::of(model, face, surface, deflection, tol)?;
+        let rings = Rings::of_kept(model, face, surface, deflection, tol)?;
         Ok(Self::from_rings(face, surface, deflection, rings))
     }
 
@@ -316,9 +316,9 @@ impl<'m> FaceTrim<'m> {
         face: &'m Shape,
         surface: &'m ogeom_geom::SurfaceGeometry,
         deflection: Deflection,
-        rings: Rings,
+        rings: std::sync::Arc<Rings>,
     ) -> Self {
-        let window = match &rings {
+        let window = match &*rings {
             Rings::All(all, _) => ChartWindow::of(all),
             Rings::Open { .. } => None,
         };
@@ -390,7 +390,7 @@ impl<'m> FaceTrim<'m> {
         if first == Containment::In {
             return Ok((first, (folded.x, folded.y)));
         }
-        let Some(twin) = (match self.rings {
+        let Some(twin) = (match &*self.rings {
             Rings::All(..) => revolution_twin(self.surface, Point2::new(at.0, at.1), tol),
             Rings::Open { .. } => None,
         }) else {
@@ -679,7 +679,7 @@ pub fn classify_in_solid_exact_banded(
     ring_chord: f64,
     tol: Tolerances,
 ) -> OgeomResult<Containment> {
-    SolidBoundary::of(model, solid, ring_chord, tol)?.holds(model, point, tol)
+    SolidBoundary::of_kept(model, solid, ring_chord, false, tol)?.holds(model, point, tol)
 }
 
 /// One face of a prepared boundary, with everything about it that does not
@@ -786,7 +786,42 @@ impl Hole {
     }
 }
 
+/// A face's rings kept in the model, with what they were drawn at.
+struct KeptRings {
+    deflection: Deflection,
+    tol: Tolerances,
+    rings: std::sync::Arc<Rings>,
+}
+
 impl Rings {
+    /// [`Rings::of`], kept in the model: a face asked about at many points
+    /// one after another is drawn once for all of them.
+    fn of_kept(
+        model: &Model,
+        face: &Shape,
+        surface: &ogeom_geom::SurfaceGeometry,
+        deflection: Deflection,
+        tol: Tolerances,
+    ) -> OgeomResult<std::sync::Arc<Self>> {
+        let kept = model.kept_read(
+            face,
+            |k: &KeptRings| k.deflection == deflection && k.tol == tol,
+            || {
+                let rings = Self::of(model, face, surface, deflection, tol)?;
+                let rings = std::sync::Arc::new(rings);
+                Ok((
+                    KeptRings {
+                        deflection,
+                        tol,
+                        rings,
+                    },
+                    true,
+                ))
+            },
+        )?;
+        Ok(std::sync::Arc::clone(&kept.rings))
+    }
+
     /// A face's rings as [`face_boundary_in_chart_met`](ogeom_mesh::face_boundary_in_chart_met) draws them: a plane's with
     /// several wires one wire at a time, where each hole's box can be read
     /// from its pcurves and is smaller than the outer ring, so the outer
@@ -1249,12 +1284,16 @@ struct Prepared {
     /// first asks.
     solid: Shape,
     /// Its faces meshed at [`Prepared::winding_chord`], or `None` where
-    /// they would not mesh.
-    winding: std::sync::OnceLock<Option<std::sync::Arc<crate::winding::WindingMesh>>>,
+    /// they would not mesh; unset until asked, and left unset by a meshing
+    /// cancelled part way.
+    winding: std::sync::Mutex<Option<Option<std::sync::Arc<crate::winding::WindingMesh>>>>,
     /// Each face's place among `faces`, found when first asked.
     places: std::sync::OnceLock<ogeom_core::FastMap<ogeom_topo::SameKey, u32>>,
     /// The faces' bounds in a tree, built when first asked.
     boxes: std::sync::OnceLock<FaceBoxes>,
+    /// The places among `faces` of those the model kept no box for, each
+    /// bounded from its geometry.
+    unboxed: Vec<usize>,
 }
 
 impl Prepared {
@@ -1264,6 +1303,15 @@ impl Prepared {
             let bounds: Vec<Aabb> = self.faces.iter().map(|f| f.bound).collect();
             FaceBoxes::of(&bounds)
         })
+    }
+
+    /// Whether the model still keeps no box for any face that had none when
+    /// this was prepared. Once it keeps one, a boundary prepared again
+    /// reads that box, and its rays are cast from another centre.
+    fn boxed_as_read(&self, model: &Model) -> bool {
+        self.unboxed
+            .iter()
+            .all(|&i| model.face_bounds(&self.faces[i].face).is_none())
     }
 
     /// The face prepared among these, as the solid holds it.
@@ -1303,11 +1351,6 @@ impl Prepared {
     }
 }
 
-/// The fewest faces a solid has for its prepared boundary to be kept in
-/// the model: below that, preparing it again costs about what keeping it
-/// does.
-const KEPT_FACES: usize = 64;
-
 impl SolidBoundary {
     /// Prepare a solid's boundary for classification at a given ring chord.
     ///
@@ -1336,11 +1379,11 @@ impl SolidBoundary {
 
     /// [`SolidBoundary::of`], or [`SolidBoundary::of_closed`] where
     /// `closed` says the caller has found the shells closed, kept in the
-    /// model for a solid of many faces: a later boundary of the solid
-    /// unchanged, at the same chord and tolerances, shares the faces
-    /// prepared and the rings drawn of them. A solid prepared for the first
-    /// time shares each face it holds as a solid kept so holds it (a
-    /// boolean's result, the faces it passed through from its operand).
+    /// model: a later boundary of the solid unchanged, at the same chord
+    /// and tolerances, shares the faces prepared and the rings drawn of
+    /// them. A solid prepared for the first time shares each face it holds
+    /// as a solid kept so holds it (a boolean's result, the faces it passed
+    /// through from its operand).
     ///
     /// The rings are drawn at the tolerances a point is asked about at,
     /// the first time one comes near: the boundary is to be asked at
@@ -1364,27 +1407,32 @@ impl SolidBoundary {
                 p.ring_chord.to_bits() == ring_chord.to_bits()
                     && p.tol == tol
                     && (p.checked || !check_closed)
+                    && p.boxed_as_read(model)
             },
             || {
                 // The faces of a solid prepared and kept at this chord and
                 // these tolerances, however its shells were checked.
                 let kept = model.kept_reads(|p: &Prepared| {
-                    p.ring_chord.to_bits() == ring_chord.to_bits() && p.tol == tol
+                    p.ring_chord.to_bits() == ring_chord.to_bits()
+                        && p.tol == tol
+                        && p.unboxed.is_empty()
                 });
-                let (prepared, boxed, taken) =
+                let (prepared, taken) =
                     Self::prepared(model, solid, ring_chord, check_closed, tol, &kept)?;
                 if taken > 0 {
                     crate::derived::note_derived(taken);
                     if crate::derived::checks_derived_reads() {
-                        let (fresh, fresh_boxed, _) =
+                        let (fresh, _) =
                             Self::prepared(model, solid, ring_chord, check_closed, tol, &[])?;
                         assert!(
-                            boxed == fresh_boxed && prepared.same(&fresh),
+                            prepared.unboxed == fresh.unboxed && prepared.same(&fresh),
                             "a boundary prepared from kept faces differs from its fresh one"
                         );
                     }
                 }
-                let keep = boxed && prepared.faces.len() >= KEPT_FACES;
+                // Another thread may have had the model keep a box for one
+                // of them since.
+                let keep = prepared.boxed_as_read(model);
                 Ok((prepared, keep))
             },
         )?;
@@ -1410,12 +1458,12 @@ impl SolidBoundary {
         check_closed: bool,
         tol: Tolerances,
     ) -> OgeomResult<Self> {
-        let (prepared, _, _) = Self::prepared(model, solid, ring_chord, check_closed, tol, &[])?;
+        let (prepared, _) = Self::prepared(model, solid, ring_chord, check_closed, tol, &[])?;
         Ok(Self::sharing(std::sync::Arc::new(prepared)))
     }
 
-    /// The faces of `solid` prepared; whether every face's box was the one
-    /// the model keeps for it; and how many faces were taken from `kept`.
+    /// The faces of `solid` prepared, and how many of them were taken from
+    /// `kept`.
     ///
     /// `kept` are faces prepared at the same chord and tolerances, kept
     /// for solids whose nodes stand as they were read: a face one of them
@@ -1428,7 +1476,7 @@ impl SolidBoundary {
         check_closed: bool,
         tol: Tolerances,
         kept: &[std::sync::Arc<Prepared>],
-    ) -> OgeomResult<(Prepared, bool, usize)> {
+    ) -> OgeomResult<(Prepared, usize)> {
         let kind = model.kind_of(solid)?;
         // A compound of solids bounds their union: each lump's shells are
         // boundary, and a ray counts the crossings of all of them.
@@ -1499,7 +1547,9 @@ impl SolidBoundary {
         // Where every face keeps its box, preparing is a read per face. A
         // face without one is bounded from its geometry, which is the cost
         // worth spreading over threads.
-        let boxed = faces.iter().all(|face| model.face_bounds(face).is_some());
+        let unboxed: Vec<usize> = (0..faces.len())
+            .filter(|&i| model.face_bounds(&faces[i]).is_none())
+            .collect();
         let shared: Vec<Option<std::sync::Arc<PreparedFace>>> = faces
             .iter()
             .map(|face| kept.iter().find_map(|k| k.face_of(face)).cloned())
@@ -1509,7 +1559,7 @@ impl SolidBoundary {
             Some(shared) => Ok(std::sync::Arc::clone(shared)),
             None => prepare(face),
         };
-        let prepared = if boxed {
+        let prepared = if unboxed.is_empty() {
             faces
                 .iter()
                 .zip(&shared)
@@ -1540,11 +1590,11 @@ impl SolidBoundary {
                 ring_chord,
                 checked: check_closed,
                 solid: solid.clone(),
-                winding: std::sync::OnceLock::new(),
+                winding: std::sync::Mutex::new(None),
                 places: std::sync::OnceLock::new(),
                 boxes: std::sync::OnceLock::new(),
+                unboxed,
             },
-            boxed,
             taken,
         ))
     }
@@ -1633,24 +1683,18 @@ impl SolidBoundary {
         deflection: Deflection,
         tol: Tolerances,
     ) -> OgeomResult<FaceTrim<'m>> {
-        if let Some(Some((drawn, rings, periods))) =
-            self.with_probe_face(face, |entry| entry.trim.take())
+        if let Some(Some((drawn, rings))) = self.with_probe_face(face, |entry| entry.trim.take())
             && drawn == deflection
         {
-            return Ok(FaceTrim::from_rings(
-                face,
-                surface,
-                drawn,
-                Rings::All(rings, periods),
-            ));
+            return Ok(FaceTrim::from_rings(face, surface, drawn, rings));
         }
         FaceTrim::of(model, face, deflection, tol)
     }
 
     pub(crate) fn keep_probe_trim(&self, trim: FaceTrim<'_>) {
-        if let Rings::All(rings, periods) = trim.rings {
+        if matches!(*trim.rings, Rings::All(..)) {
             self.with_probe_face(trim.face, |entry| {
-                entry.trim = Some((trim.deflection, rings, periods))
+                entry.trim = Some((trim.deflection, trim.rings));
             });
         }
     }
@@ -2350,13 +2394,24 @@ impl SolidBoundary {
         let finest = (prepared.diagonal * WINDING_FINEST).max(tol.confusion() * 1e3);
         let mesh = |chord: f64| {
             WindingMesh::of(model, &prepared.solid, chord, Some(self.kept.meshes()), tol)
-                .ok()
                 .map(std::sync::Arc::new)
         };
-        let mut meshed = prepared
-            .winding
-            .get_or_init(|| mesh(prepared.winding_chord(tol)))
-            .clone()?;
+        let first = {
+            let mut kept = prepared
+                .winding
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(first) = &*kept {
+                first.clone()
+            } else {
+                match mesh(prepared.winding_chord(tol)) {
+                    // Nothing the solid is: the next to ask meshes it.
+                    Err(ogeom_core::OgeomError::Cancelled) => return None,
+                    meshed => kept.insert(meshed.ok()).clone(),
+                }
+            }
+        };
+        let mut meshed = first?;
         for asked in 1..=meshes {
             match meshed.wind(point) {
                 Wound::Reads(read) => return Some(read),
@@ -2366,7 +2421,7 @@ impl SolidBoundary {
                     if asked == meshes || chord < finest || chord >= meshed.chord() {
                         return None;
                     }
-                    meshed = mesh(chord)?;
+                    meshed = mesh(chord).ok()?;
                 }
             }
         }
@@ -2410,7 +2465,7 @@ struct Kept {
 #[derive(Debug)]
 struct ProbeFace {
     content: ProbeContent,
-    trim: Option<(Deflection, Vec<Vec<Point2>>, Periods)>,
+    trim: Option<(Deflection, std::sync::Arc<Rings>)>,
     tol: Tolerances,
     chord: f64,
     face: std::sync::Arc<PreparedFace>,
@@ -3997,6 +4052,57 @@ mod tests {
         );
         assert_eq!(boundary.holds(&model, on, T).unwrap(), Containment::On);
         assert_eq!(meshed.holds(on, T).unwrap(), Containment::On);
+    }
+
+    /// A winding mesh cancelled part way is not taken for a solid that
+    /// will not mesh: the kept boundary reads the point once asked again.
+    #[test]
+    fn a_kept_boundary_asked_again_after_a_cancelled_winding_mesh_reads_the_point() {
+        let mut model = Model::new();
+        let apex = Point::new(0.3, 0.2, 0.1);
+        let solid = every_ray_through_a_vertex(&mut model, apex);
+        let chord = T.confusion() * 1e4;
+        let boundary = SolidBoundary::of_kept(&model, &solid, chord, true, T).unwrap();
+
+        let watch = ogeom_core::progress::Watch::new();
+        watch.canceller().cancel();
+        let read = ogeom_core::progress::watched(&watch, || boundary.wound(&model, apex, T));
+        assert_eq!(read, None);
+
+        let again = SolidBoundary::of_kept(&model, &solid, chord, true, T).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&again.prepared, &boundary.prepared));
+        assert_eq!(again.wound(&model, apex, T), Some(Containment::In));
+    }
+
+    /// A boundary kept for a solid whose faces had no kept box is prepared
+    /// again once one of them has one, as a fresh one would be.
+    #[test]
+    fn a_boundary_kept_before_its_faces_boxes_is_prepared_again_after_them() {
+        let mut model = Model::new();
+        let solid = crate::make_cylinder(&mut model, ogeom_math::Frame::WORLD, 1.0, 2.0, T)
+            .unwrap()
+            .shape;
+        let faces = ogeom_topo::explore_unique(&model, &solid, ShapeType::Face).unwrap();
+        assert!(faces.iter().all(|f| model.face_bounds(f).is_none()));
+        let chord = T.confusion() * 1e4;
+        let kept = |model: &Model| SolidBoundary::of_kept(model, &solid, chord, false, T).unwrap();
+
+        let before = kept(&model);
+        assert!(std::sync::Arc::ptr_eq(
+            &before.prepared,
+            &kept(&model).prepared
+        ));
+        for face in &faces {
+            crate::face_bounds(&model, face).unwrap();
+        }
+        let after = kept(&model);
+        assert!(!std::sync::Arc::ptr_eq(&before.prepared, &after.prepared));
+        let fresh = SolidBoundary::of(&model, &solid, chord, T).unwrap();
+        assert!(after.prepared.same(&fresh.prepared));
+        assert!(std::sync::Arc::ptr_eq(
+            &after.prepared,
+            &kept(&model).prepared
+        ));
     }
 
     /// A boundary with a face missing winds a fraction of a turn about a

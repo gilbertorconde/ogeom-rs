@@ -287,7 +287,7 @@ pub struct PreparedSurface {
     tol: Tolerances,
     cells: std::sync::OnceLock<(Vec<Cell>, CellTree)>,
     /// A spline's Bézier patches, for straight curves.
-    patches: std::sync::OnceLock<Option<crate::bezier_clip::Patches>>,
+    patches: std::sync::OnceLock<OgeomResult<Option<crate::bezier_clip::Patches>>>,
 }
 
 impl PreparedSurface {
@@ -328,7 +328,9 @@ impl PreparedSurface {
             && options.gap > 0.0
             && let Some(patches) = self
                 .patches
-                .get_or_init(|| crate::bezier_clip::Patches::of(spline, tol).ok().flatten())
+                .get_or_init(|| crate::bezier_clip::Patches::of(spline, tol))
+                .as_ref()
+                .map_err(Clone::clone)?
         {
             return clipped(curve, surface, patches, options, tol);
         }
