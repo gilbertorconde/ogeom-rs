@@ -101,7 +101,7 @@ fn datum_features_keep_to_the_relationships_each_protocol_allows() {
         items: vec![faces[2], faces[3]],
     });
     let text = ogeom::io::write_step(&document, T).unwrap();
-    assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'))"));
+    assert!(text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 3 1 1 }'))"));
     let e = entities(&text);
     let relationships = all(&e, "SHAPE_ASPECT_RELATIONSHIP");
     let features: Vec<u64> = all(&e, "DATUM_FEATURE")

@@ -82,7 +82,8 @@ pub struct GeometricTolerance {
     pub magnitude: f64,
     /// Zone and material-condition modifiers, as lower-case words:
     /// `maximum_material_requirement`, `unequally_disposed`, …: the
-    /// exchange vocabulary for Ⓜ, Ⓤ and their kin.
+    /// exchange vocabulary for Ⓜ, Ⓤ and their kin. A set: written once
+    /// each, and read each once, in word order.
     pub modifiers: Vec<String>,
     /// The datums the tolerance references, in precedence order: the
     /// datum reference frame, primary first. A composite reference (two
@@ -104,10 +105,14 @@ pub struct GeometricTolerance {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DatumReference {
     /// The datum's letter, or a common datum's letters hyphen-joined: `A`,
-    /// `A-B`.
+    /// `A-B`. Each letter means the datum of it on exactly one of the
+    /// tolerance's parts, else the document's only datum of it (see
+    /// [`Datum`]).
     pub label: String,
     /// How the datum is simulated in this frame: at its maximum or least
-    /// material boundary, free state, projected, …
+    /// material boundary, free state, projected, … A set: written once
+    /// each, and read each once, in the order of their words, a sized
+    /// one's word being its kind's.
     pub modifiers: Vec<DatumModifier>,
 }
 
@@ -226,6 +231,43 @@ impl DatumModifierKind {
 }
 
 /// A datum: a letter naming a feature other annotations reference.
+///
+/// A datum is identified by its letter and the part it is on, so several
+/// parts may each state the letter `A`; one part states a letter once.
+/// An annotation's parts are all the parts holding any of its faces, a
+/// face several parts hold counting for each. A reference to a letter,
+/// from a tolerance or a datum target, means the datum of that letter on
+/// exactly one of the annotation's parts; where none of them holds one,
+/// the document's only datum of the letter; where two or more do, none,
+/// and writing the document is refused.
+///
+/// A datum is on a part its faces lie on, and a part holds one datum of a
+/// letter. The datums of one letter are placed together, from the parts
+/// their faces lie on and the products' names alone:
+///
+/// 1. A datum whose faces lie on one part alone is on it.
+/// 2. Where the parts left are too few for the datums on them, each datum
+///    that some placement of as many as can be placed leaves out is on
+///    none, and the parts those datums could be on hold none of the
+///    others.
+/// 3. Each other datum can be on the parts some placement of all of them
+///    puts it on. One left a single such part is on it.
+/// 4. Two or more datums that can each be on only the same parts are on
+///    none: nothing tells which is on which.
+/// 5. The others are placed one at a time, first the datum whose parts,
+///    compared by product name in name order, come first. Each takes the
+///    first part by name that still leaves every datum not yet placed a
+///    part, those step 4 left out included. Where two such parts share
+///    that name, or two datums' parts have the same names, it is on none.
+///
+/// So where every datum can be placed, only steps 4 and 5 leave any out.
+/// A datum on no part is refused by the writer and left out by the
+/// reader, naming why. Two datums of one letter on the same faces, or on
+/// one part alone, are one datum: writing them is refused, and reading
+/// merges them. A datum with no faces is on the first part by name of
+/// what it goes with: its common datum partners, its targets, or the
+/// tolerances referencing it. Where two of those parts share the first
+/// name, or another datum states its letter, it is on none.
 #[derive(Debug, Clone)]
 pub struct Datum {
     /// The letter: `A`, `B`, …
@@ -306,7 +348,9 @@ pub enum DatumTargetKind {
 /// One datum target: which datum, which target of it, and where.
 #[derive(Debug, Clone)]
 pub struct DatumTarget {
-    /// The datum's letter: `A` for `A1`.
+    /// The datum's letter: `A` for `A1`, meaning the datum of it on
+    /// exactly one of the target's parts, else the document's only datum
+    /// of it (see [`Datum`]).
     pub datum: String,
     /// The target's own number: `1` for `A1`.
     pub index: u32,

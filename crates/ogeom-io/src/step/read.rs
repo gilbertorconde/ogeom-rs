@@ -162,6 +162,23 @@ pub struct StepImport {
 /// surface representations read as construction geometry, named, under the
 /// product each representation belongs to.
 ///
+/// PMI reads into a document the writer can write back: each annotation
+/// the writer would refuse is left out with a warning naming why. Some of
+/// these come from valid files. A location between features of two parts
+/// is valid in AP214, but AP242 states it only through assembly paths the
+/// document does not hold (`DIMENSIONAL_LOCATION.wr2`). So wherever the
+/// document is written in AP242 (read from AP242, or holding content
+/// AP214 has no form of, or the location's own values being such), the
+/// location is left out on reading. Datums are settled the way the
+/// document identifies them, by letter and part (see
+/// [`ogeom_doc::Datum`]): datums of one letter on the same faces, or on
+/// one part alone, read as one datum holding the faces of each; a datum
+/// the rule places on no part is left out, naming why; and a tolerance or
+/// a target whose letter does not resolve to the very datum the file names
+/// is left out. Which of them are kept depends on the sets of faces and
+/// the products' names only, not on the file's instance numbering or
+/// order.
+///
 /// # Errors
 ///
 /// [`OgeomError::Construction`](ogeom_core::OgeomError::Construction) if the file does
@@ -185,6 +202,8 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
         edges: FastMap::default(),
         faces: FastMap::default(),
         callout_index: FastMap::default(),
+        named: pmi::Named::default(),
+        datum_trail: Vec::new(),
         pcurves: FastMap::default(),
         moved_charts: FastMap::default(),
         pieces: FastMap::default(),
@@ -207,6 +226,8 @@ pub fn read_step(text: &str, tol: Tolerances) -> OgeomResult<StepImport> {
             angle: Ok(1.0),
         },
         depth: 0,
+        ap242: file_schema(&header).is_some_and(|schema| schema.starts_with("AP242_")),
+        schema: file_schema(&header),
         tol,
     };
     let (length, angle) = reader.units()?;
@@ -402,6 +423,11 @@ enum PreparedPcurve {
 
 struct Reader<'a> {
     instances: &'a Instances,
+    /// Whether the file is written in AP242, whose rules some PMI is read
+    /// against.
+    ap242: bool,
+    /// The schema the file names, which the document is written back in.
+    schema: Option<String>,
     model: Model,
     report: StepReport,
     /// Radians per angle unit of the units in force, degrees being common,
@@ -420,6 +446,13 @@ struct Reader<'a> {
     faces: FastMap<u64, Shape>,
     /// STEP id → index into the callouts just built, for the views pass.
     callout_index: FastMap<u64, usize>,
+    /// The file's instances each datum, tolerance and target read is,
+    /// and the datums they name, for settling datums once the parts are
+    /// built.
+    named: pmi::Named,
+    /// The DATUM instances [`Reader::datum_letter`] took letters from, in
+    /// the order of the letters.
+    datum_trail: Vec<u64>,
     /// `(face, edge)` → the pcurve already derived for it, from the parallel
     /// pass at the head of each solid.
     /// The flag says whether the file stated a pcurve for it.

@@ -6,6 +6,7 @@
 //! topology, counting what it walked past and warning about what it
 //! compromised.
 
+mod datums;
 pub mod parse;
 pub mod read;
 pub mod write;
