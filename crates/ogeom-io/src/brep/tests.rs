@@ -360,3 +360,312 @@ fn only_an_edge_s_start_and_end_are_stated_by_their_place() {
         assert_eq!(senses(&model, &e), expected);
     }
 }
+
+/// Whether `edge` claims its curves agree at each parameter.
+fn claims(model: &Model, edge: &Shape) -> bool {
+    model
+        .node(edge)
+        .unwrap()
+        .data()
+        .as_edge()
+        .unwrap()
+        .same_parameter()
+}
+
+/// `chart` over `range` as the spline of degree one through its points at
+/// every sixteenth of the range, the second raised by `bump` in `v`: on
+/// the chart at every eighth, the stations a sampled reading looks at,
+/// and `bump` off it between the first two.
+fn bumped(chart: &PlanarCurve, range: (f64, f64), bump: f64) -> PlanarCurve {
+    use ogeom_geom::Curve2d as _;
+    let at = |k: u32| (range.1 - range.0).mul_add(f64::from(k) / 16.0, range.0);
+    let mut knots = vec![range.0];
+    knots.extend((0..=16).map(at));
+    knots.push(range.1);
+    let mut points: Vec<Point2> = (0..=16)
+        .map(|k| chart.point_at(at(k), T).unwrap())
+        .collect();
+    points[1].y += bump;
+    BSpline2d::new(KnotVector::new(knots, 1).unwrap(), points, T)
+        .unwrap()
+        .into()
+}
+
+/// The chart `edge` holds on `surface` and its range, plain or the side
+/// of a seam `behind` names.
+fn chart_of(model: &Model, edge: &Shape, behind: bool) -> (ogeom_topo::PCurveId, (f64, f64)) {
+    let data = model.node(edge).unwrap().data().as_edge().unwrap();
+    data.representations
+        .iter()
+        .find_map(|r| match r {
+            EdgeRepr::PCurve { curve, range, .. } if !behind => Some((*curve, *range)),
+            EdgeRepr::Seam {
+                forward,
+                reversed,
+                range,
+                ..
+            } => Some((if behind { *reversed } else { *forward }, *range)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// An edge whose record does not say its curves agree is read so unless a
+/// closed form shows they do. The line along `x` over `0..8` with its chart
+/// on the plane raised 0.3 between the stations a sampled reading looks at
+/// is read as not agreeing, alone and as a side of a square; on its line
+/// the chart is shown to agree, and the square's other sides are too.
+#[test]
+fn an_edge_whose_record_says_no_is_read_agreeing_only_where_shown() {
+    use ogeom_algo::{make_face, make_polygon};
+    for (bump, expected) in [(0.3, false), (0.0, true)] {
+        // Alone: no face binds the chart, and the record says what the
+        // edge is.
+        let mut model = Model::new();
+        let straight = chart([0.0, 0.0], [8.0, 0.0], (0.0, 8.0));
+        let e = edge(
+            &mut model,
+            (
+                line_along([0.0; 3], Direction::X),
+                (0.0, 8.0),
+                Location::identity(),
+            ),
+            (
+                Side::Plain(bumped(&straight, (0.0, 8.0), bump)),
+                (0.0, 8.0),
+                plane_at(0.0),
+                Location::identity(),
+            ),
+        );
+        let text = super::write(&model, &e, T).unwrap();
+        let (back, read) = super::read(&text, T).unwrap();
+        assert_eq!(claims(&back, &read), expected, "alone, bump {bump}");
+
+        // A side of the square from `(0, 0)` to `(8, 8)`.
+        let mut model = Model::new();
+        let corners = [
+            Point::new(0.0, 0.0, 0.0),
+            Point::new(8.0, 0.0, 0.0),
+            Point::new(8.0, 8.0, 0.0),
+            Point::new(0.0, 8.0, 0.0),
+        ];
+        let wire = make_polygon(&mut model, &corners, true, T).unwrap().shape;
+        let face = make_face(&mut model, plane_at(0.0), &[wire], T)
+            .unwrap()
+            .shape;
+        // Its side along `x` charted by hand, the plane's chart being
+        // the plane's own frame.
+        let surface = model.node(&face).unwrap().data().as_face().unwrap().surface;
+        let sides = ogeom_topo::explore_unique(&model, &face, ogeom_topo::ShapeType::Edge).unwrap();
+        let along_x = |model: &Model, e: &Shape| {
+            use ogeom_geom::Curve3d as _;
+            let data = model.node(e).unwrap().data().as_edge().unwrap();
+            let Some(EdgeRepr::Curve3d { curve, range, .. }) = data.curve3d() else {
+                return false;
+            };
+            let curve = model.geometry().curve(*curve).unwrap();
+            let (a, b) = (
+                curve.point_at(range.0, T).unwrap(),
+                curve.point_at(range.1, T).unwrap(),
+            );
+            *range == (0.0, 8.0) && a == Point::ORIGIN && b == Point::new(8.0, 0.0, 0.0)
+        };
+        let side = sides.iter().find(|e| along_x(&model, e)).unwrap().clone();
+        let chart = model
+            .geometry_mut()
+            .add_pcurve(bumped(&straight, (0.0, 8.0), bump));
+        let Some(ogeom_topo::NodeData::Edge(data)) =
+            model.node_mut(&side).map(ogeom_topo::TShape::data_mut)
+        else {
+            panic!("a side is an edge");
+        };
+        data.add(EdgeRepr::PCurve {
+            curve: chart,
+            range: (0.0, 8.0),
+            surface,
+            location: Location::identity(),
+        });
+        let text = super::write(&model, &face, T).unwrap();
+        let (back, read) = super::read(&text, T).unwrap();
+        let sides = ogeom_topo::explore_unique(&back, &read, ogeom_topo::ShapeType::Edge).unwrap();
+        let agreeing = sides.iter().filter(|e| claims(&back, e)).count();
+        let expected = if expected { 4 } else { 3 };
+        assert_eq!(agreeing, expected, "in the square, bump {bump}");
+    }
+}
+
+/// An edge whose record says its curves agree is taken at its word unless
+/// one of nine stations across the range shows a chart apart, on either
+/// side of a seam: a cylinder's seam with the side behind turned a tenth
+/// further at the first station past its start stands one off its line
+/// there.
+#[test]
+fn an_edge_whose_record_says_yes_is_refuted_by_a_station_apart_on_either_side() {
+    let mut model = Model::new();
+    let solid = ogeom_algo::make_cylinder(&mut model, Frame::WORLD, 10.0, 10.0, T)
+        .unwrap()
+        .shape;
+    let edges = ogeom_topo::explore_unique(&model, &solid, ogeom_topo::ShapeType::Edge).unwrap();
+    let seam = |model: &Model, e: &Shape| {
+        model
+            .node(e)
+            .unwrap()
+            .data()
+            .as_edge()
+            .unwrap()
+            .representations
+            .iter()
+            .any(|r| matches!(r, EdgeRepr::Seam { .. }))
+    };
+    let at = edges.iter().find(|e| seam(&model, e)).unwrap();
+    let (id, range) = chart_of(&model, at, true);
+    // Turned by a tenth at the station an eighth along, the second point
+    // of a spline through every eighth.
+    let behind = {
+        use ogeom_geom::Curve2d as _;
+        let chart = model.geometry().pcurve(id).unwrap();
+        let t = |k: u32| (range.1 - range.0).mul_add(f64::from(k) / 8.0, range.0);
+        let mut knots = vec![range.0];
+        knots.extend((0..=8).map(t));
+        knots.push(range.1);
+        let mut points: Vec<Point2> = (0..=8).map(|k| chart.point_at(t(k), T).unwrap()).collect();
+        points[1].x += 0.1;
+        BSpline2d::new(KnotVector::new(knots, 1).unwrap(), points, T).unwrap()
+    };
+    *model.geometry_mut().pcurve_mut(id).unwrap() = behind.into();
+    let text = super::write(&model, &solid, T).unwrap();
+    // The seam's record, the one stating a chart on each side, said to
+    // agree.
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let record = (0..lines.len())
+        .find(|&i| {
+            lines[i] == "Ed"
+                && lines[i + 2..]
+                    .iter()
+                    .take_while(|l| l.as_str() != "0")
+                    .any(|l| l.starts_with("3 "))
+        })
+        .unwrap();
+    let mut words: Vec<String> = lines[record + 1]
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(words[1], "0");
+    words[1] = "1".to_owned();
+    lines[record + 1] = format!(" {}", words.join(" "));
+    let (back, read) = super::read(&lines.join("\n"), T).unwrap();
+    let edges = ogeom_topo::explore_unique(&back, &read, ogeom_topo::ShapeType::Edge).unwrap();
+    let at = edges.iter().find(|e| seam(&back, e)).unwrap();
+    assert!(!claims(&back, at));
+}
+
+/// Text written from what was read from text: the file of `text` read and
+/// written again.
+fn again(text: &str) -> String {
+    let (model, shape) = super::read(text, T).unwrap();
+    super::write(&model, &shape, T).unwrap()
+}
+
+/// A revolution's cone charts run along the axis here and along the
+/// ruling in the file, each `v` carried by the cosine of the half angle.
+/// Divided out and multiplied back, it may land a unit off; the number
+/// written is one that reads back as itself, so a file read and written
+/// again is the file. The quadrilateral `(1, 0), (5, 0), (5, 3), (2, 6)`
+/// on the plane `z = 0` sweeps two cones about `y`, turned whole or two
+/// radians.
+#[test]
+fn a_revolved_cone_s_charts_read_back_as_written() {
+    use ogeom_math::{Axis, Plane};
+    for angle in [TAU, 2.0] {
+        let mut model = Model::new();
+        let corners = [
+            Point::new(1.0, 0.0, 0.0),
+            Point::new(5.0, 0.0, 0.0),
+            Point::new(5.0, 3.0, 0.0),
+            Point::new(2.0, 6.0, 0.0),
+        ];
+        let wire = ogeom_algo::make_polygon(&mut model, &corners, true, T)
+            .unwrap()
+            .shape;
+        let plane = PlaneSurface::new(Plane::new(Frame::WORLD)).into();
+        let face = ogeom_algo::make_face(&mut model, plane, &[wire], T)
+            .unwrap()
+            .shape;
+        let axis = Axis::new(Point::ORIGIN, Direction::Y);
+        let solid = ogeom_algo::make_revolution(&mut model, &face, axis, angle, T)
+            .unwrap()
+            .shape;
+        let second = again(&super::write(&model, &solid, T).unwrap());
+        assert_eq!(again(&second), second, "turned {angle}");
+    }
+}
+
+/// A chart on a cone may be a trim run backwards along its basis. Every
+/// chart of a frustum restated so, at the same points and parameters, is
+/// written, and reads back as the frustum: radii 5 and 2 over a height of
+/// 10 enclose `10 pi (25 + 10 + 4) / 3`.
+#[test]
+fn a_cone_s_chart_that_is_a_reversed_trim_is_written() {
+    use ogeom_geom::{Curve2d as _, Reversible as _, Trimmed2d};
+    let mut model = Model::new();
+    let at = Frame::about(Point::new(1.0, 2.0, 3.0), Direction::Z);
+    let solid = ogeom_algo::make_cone(&mut model, at, 5.0, 2.0, 10.0, T)
+        .unwrap()
+        .shape;
+    let mut on_the_cone = Vec::new();
+    for edge in ogeom_topo::explore_unique(&model, &solid, ogeom_topo::ShapeType::Edge).unwrap() {
+        let data = model.node(&edge).unwrap().data().as_edge().unwrap();
+        for representation in &data.representations {
+            let (charts, surface) = match representation {
+                EdgeRepr::PCurve { curve, surface, .. } => (vec![*curve], *surface),
+                EdgeRepr::Seam {
+                    forward,
+                    reversed,
+                    surface,
+                    ..
+                } => (vec![*forward, *reversed], *surface),
+                _ => continue,
+            };
+            if matches!(
+                model.geometry().surface(surface),
+                Some(SurfaceGeometry::Cone(_))
+            ) {
+                on_the_cone.extend(charts);
+            }
+        }
+    }
+    assert_eq!(on_the_cone.len(), 4);
+    for id in on_the_cone {
+        let chart = model.geometry_mut().pcurve_mut(id).unwrap();
+        let (a, b) = chart.domain();
+        let (a, b) = (a.max(-1e3), b.min(1e3));
+        let within = Trimmed2d::new(chart.clone(), a, b, T).unwrap();
+        let forward = PlanarCurve::from(within);
+        let backward = Trimmed2d::new(flat(&forward).reversed(), a, b, T).unwrap();
+        *chart = PlanarCurve::from(backward).reversed();
+        for u in [a, 0.25 * a + 0.75 * b, b] {
+            let apart = chart
+                .point_at(u, T)
+                .unwrap()
+                .distance(forward.point_at(u, T).unwrap());
+            assert!(apart < 1e-12, "{apart}");
+        }
+    }
+
+    let text = super::write(&model, &solid, T).unwrap();
+    let (back, read) = super::read(&text, T).unwrap();
+    let volume =
+        ogeom_algo::volume_properties(&back, &read, ogeom_mesh::Deflection::default(), T).unwrap();
+    let exact = 130.0 * core::f64::consts::PI;
+    assert_eq!(volume.deflection, 0.0);
+    assert!((volume.mass - exact).abs() < 1e-10, "{}", volume.mass);
+    assert!(ogeom_algo::check(&back, &read, T).unwrap().is_valid());
+}
+
+/// A trimmed line, as the spline of degree one through its ends.
+fn flat(chart: &PlanarCurve) -> PlanarCurve {
+    use ogeom_geom::Curve2d as _;
+    let (a, b) = chart.domain();
+    let [p, q] = [a, b].map(|u| chart.point_at(u, T).unwrap());
+    self::chart([p.x, p.y], [q.x, q.y], (a, b))
+}

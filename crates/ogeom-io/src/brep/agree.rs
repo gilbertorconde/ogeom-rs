@@ -1,9 +1,11 @@
 //! Whether an edge's curves are shown to agree at each parameter of its
-//! curve in space's range, for the writer's same-parameter flag.
+//! curve in space's range, for the writer's same-parameter flag and the
+//! claim the reader makes.
 //!
 //! A file's flag tells the application that reads it that it need not
-//! measure the edge, so [`proven`] says yes only where a closed form shows
-//! it, never from samples. `D(t)` is the edge's curve in space less a chart
+//! measure the edge, and the claim read tells every algorithm here the
+//! same, so [`proven`] says yes only where a closed form shows it, never
+//! from samples. `D(t)` is the edge's curve in space less a chart
 //! curve lifted through its surface, both in the edge's frame, where the
 //! edge's tolerance is stated: the curve placed by its own record, the
 //! lifted chart by each placement the file writes it at. The two are
@@ -25,7 +27,11 @@
 //! curve), lifts to its basis curve's pieces. On a cylinder, a cone, a
 //! sphere or a torus a chart within a hair of such a line is lifted as the
 //! line through the middle of its hull, plus the surface's speed across it
-//! times half the hull's width; anywhere else the line must be exact.
+//! times half the hull's width; anywhere else the line must be exact. A
+//! chart on a trim lifts through the surface trimmed, and one on an offset
+//! of an analytic surface through the analytic surface the offset is over
+//! the chart's reach, its frame and radii a rounding of the offset's size
+//! off.
 //!
 //! Both sides are then cut at each other's breaks. On each cut, two
 //! polynomial pieces raised to one degree differ by the polynomial of
@@ -35,11 +41,12 @@
 //! what their angular rates part by, at most `|A|` plus the largest
 //! singular value of `[B C]` plus that part, and a ring of no size is a
 //! point. Any other pair (a ring against a polynomial), a rational spline,
-//! an offset, a hyperbola, a number that is not finite, or a parameter
-//! past a domain that does not repeat, shows nothing, and the edge is not
-//! proven. A line, and the closed `v` window of a cylinder, a cone or a
-//! sphere, may be read up to the parametric tolerance past its end, which
-//! an evaluation clamps: the bound adds the step times the speed there.
+//! an offset curve, any other offset surface, a hyperbola, a number that
+//! is not finite, or a parameter past a domain that does not repeat, shows
+//! nothing, and the edge is not proven. A line, and the closed `v` window
+//! of a cylinder, a cone or a sphere, may be read up to the parametric
+//! tolerance past its end, which an evaluation clamps: the bound adds the
+//! step times the speed there.
 //!
 //! Arithmetic is trusted to a rounding. Each bound adds sixty-four units
 //! of rounding on the size and the speed of what it compares, on the
@@ -1064,7 +1071,18 @@ fn lift_piece(
             inside()?;
             lift_piece(t.basis(), piece, slack, tol)
         }
-        SurfaceGeometry::Offset(_) => None,
+        // An offset of an analytic surface is the analytic surface it
+        // spells at every parameter the piece reaches. The spelling's frame
+        // and radii are the basis's moved by the distance, each a rounding
+        // off.
+        SurfaceGeometry::Offset(o) => {
+            let spelled = o.analytic_over((v_lo, v_hi), tol).ok()??;
+            let mut lifted = lift_piece(&spelled, piece, slack, tol)?;
+            for p in &mut lifted {
+                p.blur += ROUNDING * (o.distance().abs() + p.shape.size());
+            }
+            Some(lifted)
+        }
     }
 }
 
