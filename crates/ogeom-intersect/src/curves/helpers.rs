@@ -43,6 +43,30 @@ pub(super) fn segments_cross_2d(a: (Point2, Point2), b: (Point2, Point2)) -> Opt
     Some((t, s))
 }
 
+/// The distance from `p` to the segment `(a, b)`.
+pub(super) fn point_segment_distance_2d(p: Point2, (a, b): (Point2, Point2)) -> f64 {
+    let ab = b - a;
+    let length2 = ab.dot(ab);
+    let t = if length2 > 0.0 {
+        ((p - a).dot(ab) / length2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (a + ab * t).distance(p)
+}
+
+/// The distance between two planar segments: none where they cross or
+/// touch.
+pub(super) fn segments_gap_2d(a: (Point2, Point2), b: (Point2, Point2)) -> f64 {
+    if segments_cross_2d(a, b).is_some() {
+        return 0.0;
+    }
+    point_segment_distance_2d(a.0, b)
+        .min(point_segment_distance_2d(a.1, b))
+        .min(point_segment_distance_2d(b.0, a))
+        .min(point_segment_distance_2d(b.1, a))
+}
+
 /// The distance from `p` to the curve `b`, through its samples and a local
 /// polish on the nearest segment's parameter span.
 pub(super) fn distance_to_curve_3d(
@@ -235,21 +259,6 @@ pub(super) fn sort_crossings<P>(crossings: &mut [Crossing<P>]) {
             .partial_cmp(&y.on_a)
             .unwrap_or(core::cmp::Ordering::Equal)
     });
-}
-
-pub(super) fn push_unique_2d(
-    crossings: &mut Vec<Crossing<Point2>>,
-    found: Crossing<Point2>,
-    tol: Tolerances,
-) {
-    let reach = tol.confusion() * 100.0;
-    if crossings
-        .iter()
-        .any(|c| c.point.distance(found.point) <= reach)
-    {
-        return;
-    }
-    crossings.push(found);
 }
 
 /// How close two polished crossings stand, with the first curve staying

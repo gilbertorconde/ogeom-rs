@@ -18,6 +18,7 @@ pub mod curve2d;
 pub mod fit;
 pub mod project;
 mod rounding;
+pub mod span_hull;
 pub mod surface;
 pub mod traits;
 
