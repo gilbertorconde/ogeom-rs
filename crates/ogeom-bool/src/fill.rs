@@ -2,6 +2,7 @@
 //! curves it splits, windows and marches.
 
 use super::*;
+use ogeom_intersect::{CurveCurveOptions, intersect_curves};
 
 /// A section between two surfaces, asked once and answered to every face
 /// pair that asks it again.
@@ -21,7 +22,56 @@ pub(crate) type Met =
 /// equality of numbers passes over, counts, and a NaN, equal to nothing,
 /// is never shared.
 #[derive(Default)]
-pub(crate) struct MetBefore(std::sync::Mutex<ogeom_core::FastMap<u64, Vec<(Asked, Met)>>>);
+pub(crate) struct MetBefore {
+    sections: std::sync::Mutex<ogeom_core::FastMap<u64, Vec<(Asked, Met)>>>,
+    crossings: std::sync::Mutex<ogeom_core::FastMap<Box<[u8]>, CurvesMet>>,
+    pierced: std::sync::Mutex<ogeom_core::FastMap<Box<str>, std::sync::Arc<Pierced>>>,
+}
+
+/// A surface made ready for the curves that pierce it, and where each one
+/// asked did, by its [`curve_content`](ogeom_topo::curve_content).
+struct Pierced {
+    surface: ogeom_intersect::PreparedSurface,
+    met: std::sync::Mutex<ogeom_core::FastMap<Box<[u8]>, CurveMet>>,
+}
+
+/// Where a curve meets a surface, as [`Pierced`] keeps it.
+type CurveMet = std::sync::Arc<ogeom_intersect::CurveSurfaceIntersection>;
+
+impl Pierced {
+    fn of(surface: &SurfaceGeometry, tol: Tolerances) -> Self {
+        let options = ogeom_intersect::CurveSurfaceOptions::for_tolerances(tol);
+        Self {
+            surface: ogeom_intersect::PreparedSurface::new(surface.clone(), options, tol),
+            met: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Where `curve` meets the surface, as
+    /// [`PreparedSurface::intersect`](ogeom_intersect::PreparedSurface::intersect)
+    /// answers: the answer stored for the same curve to the bit, or a fresh
+    /// one, stored for the next asker. A refusal is not kept, nor an answer
+    /// found while the work was being cancelled.
+    fn by(&self, curve: &Curve) -> OgeomResult<CurveMet> {
+        let store = || {
+            self.met
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let asked = ogeom_topo::curve_content(curve);
+        if let Some(met) = store().get(asked.as_slice()) {
+            return Ok(std::sync::Arc::clone(met));
+        }
+        let met = std::sync::Arc::new(self.surface.intersect(curve)?);
+        if ogeom_core::progress::checkpoint().is_ok() {
+            store().insert(asked.into_boxed_slice(), std::sync::Arc::clone(&met));
+        }
+        Ok(met)
+    }
+}
+
+/// Where two curves meet, as [`MetBefore`] keeps it.
+type CurvesMet = std::sync::Arc<ogeom_intersect::CurveIntersection<Point>>;
 
 /// The inputs of one section, as [`MetBefore`] keeps them.
 #[derive(Debug, PartialEq)]
@@ -115,7 +165,7 @@ impl MetBefore {
             || ogeom_core::progress::checkpoint().is_err();
         if solved && cancelled {
             let mut store = self
-                .0
+                .sections
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(bucket) = store.get_mut(&hash) {
@@ -127,7 +177,7 @@ impl MetBefore {
 
     fn entry(&self, hash: u64, asking: &Asking<'_>) -> Met {
         let mut store = self
-            .0
+            .sections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bucket = store.entry(hash).or_default();
@@ -146,6 +196,100 @@ impl MetBefore {
             met.clone(),
         ));
         met
+    }
+
+    /// Where `a` and `b` meet, as [`intersect_curves`] answers: the answer
+    /// stored for the same two curves, options and tolerances to the bit,
+    /// or a fresh one, stored for the next asker.
+    ///
+    /// A pair with a line or conic on each side has a closed form that
+    /// costs less than the lookup, and is asked each time. A refusal is not
+    /// kept, nor an answer found while the work was being cancelled.
+    fn curves(
+        &self,
+        a: &Curve,
+        b: &Curve,
+        options: CurveCurveOptions,
+        tol: Tolerances,
+    ) -> OgeomResult<CurvesMet> {
+        let closed_form =
+            |c: &Curve| matches!(c, Curve::Line(_) | Curve::Circle(_) | Curve::Ellipse(_));
+        if closed_form(a) && closed_form(b) {
+            return intersect_curves(a, b, options, tol).map(std::sync::Arc::new);
+        }
+        let first = ogeom_topo::curve_content(a);
+        let mut asked = first.len().to_le_bytes().to_vec();
+        asked.extend(first);
+        asked.extend(ogeom_topo::curve_content(b));
+        asked.extend_from_slice(format!("{options:?}{tol:?}").as_bytes());
+        let store = || {
+            self.crossings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(met) = store().get(asked.as_slice()) {
+            return Ok(std::sync::Arc::clone(met));
+        }
+        // Solved outside the lock: two threads missing the same pair both
+        // solve it, to the same answer.
+        let met = std::sync::Arc::new(intersect_curves(a, b, options, tol)?);
+        if ogeom_core::progress::checkpoint().is_ok() {
+            store().insert(asked.into_boxed_slice(), std::sync::Arc::clone(&met));
+        }
+        Ok(met)
+    }
+}
+
+/// `surface` made ready for the curves that pierce it at `tol`: the one
+/// `seen` keeps for the same surface and tolerances, written out alike to
+/// the bit, or a new one, kept there where there is one.
+fn pierced(
+    seen: Option<&MetBefore>,
+    surface: &SurfaceGeometry,
+    tol: Tolerances,
+) -> std::sync::Arc<Pierced> {
+    let fresh = || std::sync::Arc::new(Pierced::of(surface, tol));
+    let Some(seen) = seen else {
+        return fresh();
+    };
+    let asked = format!("{tol:?}{surface:?}").into_boxed_str();
+    let mut store = seen
+        .pierced
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(store.entry(asked).or_insert_with(fresh))
+}
+
+/// [`MetBefore::curves`] of `seen`, or solved afresh where there is none.
+fn curves_met(
+    seen: Option<&MetBefore>,
+    (a, b): (&Curve, &Curve),
+    options: CurveCurveOptions,
+    tol: Tolerances,
+) -> OgeomResult<CurvesMet> {
+    match seen {
+        Some(seen) => seen.curves(a, b, options, tol),
+        None => intersect_curves(a, b, options, tol).map(std::sync::Arc::new),
+    }
+}
+
+/// The section between two whole surfaces, as
+/// [`intersect_surfaces`](ogeom_intersect::intersect_surfaces) answers it,
+/// taken from the enclosing [`sharing_sections`] or boolean where one was
+/// asked it before.
+pub(crate) fn section_met(
+    a: &SurfaceGeometry,
+    b: &SurfaceGeometry,
+    options: ogeom_intersect::IntersectOptions,
+    tol: Tolerances,
+) -> OgeomResult<ogeom_intersect::SurfaceIntersection> {
+    let solve = || ogeom_intersect::intersect_surfaces(a, b, options, tol);
+    let seen = MET_BEFORE
+        .with(|seen| seen.borrow().clone())
+        .or_else(|| SHARED.with(|shared| shared.borrow().clone()));
+    match seen {
+        Some(seen) => seen.answer(((a, b), (None, None), options, tol), solve),
+        None => solve(),
     }
 }
 
@@ -179,7 +323,10 @@ thread_local! {
 ///
 /// What sharing costs is memory, held until `f` returns: for each distinct
 /// pair of surfaces asked, a copy of the two surfaces (a B-spline's control
-/// net included) and the section curves found between them.
+/// net included) and the section curves found between them; for each
+/// distinct pair of curves crossed, both curves written out and their
+/// crossings; and for each surface an edge was pierced by, a copy of it
+/// with the cells or patches it was sampled into.
 pub fn sharing_sections<T>(f: impl FnOnce() -> T) -> T {
     struct Forget;
     impl Drop for Forget {
@@ -234,10 +381,7 @@ pub(crate) fn fill(
     Vec<Vec<usize>>,
     Vec<Junction>,
 )> {
-    use ogeom_intersect::{
-        CurveCurveOptions, IntersectOptions, SurfaceIntersection, intersect_curves,
-        intersect_surfaces_within,
-    };
+    use ogeom_intersect::{IntersectOptions, SurfaceIntersection, intersect_surfaces_within};
     // Read here, on the caller's thread: the sections are paved on worker
     // threads, which do not share it.
     let within_stated = crate::pieces::stated();
@@ -1264,6 +1408,7 @@ pub(crate) fn fill(
                 } else {
                     &ga.faces[section.face_a]
                 };
+                let mut pierceable = None;
                 for (ei, e) in own.edges.iter().enumerate() {
                     if !admit_all && !e.bound.expanded(reach).intersects(&across.bound) {
                         continue;
@@ -1292,7 +1437,8 @@ pub(crate) fn fill(
                         gap: cc.gap.max(edge_reach),
                         ..cc
                     };
-                    let found = intersect_curves(&section.curve, drawn, cc, tol)?;
+                    let found =
+                        curves_met(met_before.as_deref(), (&section.curve, drawn), cc, tol)?;
                     // Met at the edge's widened reach, an exact section that
                     // dips under an exact edge's curve by no more than that
                     // reach reads as touching it, the touch spread along the
@@ -1329,9 +1475,9 @@ pub(crate) fn fill(
                             }
                         }
                         if !touches.is_empty() {
-                            let narrow = intersect_curves(
-                                &section.curve,
-                                drawn,
+                            let narrow = curves_met(
+                                met_before.as_deref(),
+                                (&section.curve, drawn),
                                 CurveCurveOptions {
                                     gap: reach.max(CurveCurveOptions::default().gap),
                                     ..cc
@@ -1340,7 +1486,8 @@ pub(crate) fn fill(
                             )?;
                             let met: Vec<ogeom_intersect::Crossing<Point>> = narrow
                                 .crossings
-                                .into_iter()
+                                .iter()
+                                .copied()
                                 .filter(|n| {
                                     n.reach <= 0.0
                                         && n.gap <= reach
@@ -1812,7 +1959,9 @@ pub(crate) fn fill(
                                     section,
                                     placed[k],
                                     (drawn, drange),
-                                    &across.surface,
+                                    pierceable.get_or_insert_with(|| {
+                                        pierced(met_before.as_deref(), &across.surface, tol)
+                                    }),
                                     cc.gap,
                                     tol,
                                 )?
@@ -1973,7 +2122,12 @@ pub(crate) fn fill(
                     gap: both.max(CurveCurveOptions::default().gap),
                     ..CurveCurveOptions::default()
                 };
-                let found = intersect_curves(&section.curve, &other.curve, cc2, tol)?;
+                let found = curves_met(
+                    met_before.as_deref(),
+                    (&section.curve, &other.curve),
+                    cc2,
+                    tol,
+                )?;
                 for crossing in &found.crossings {
                     if crossing.gap > both {
                         continue;
@@ -3437,7 +3591,7 @@ pub(crate) fn fill(
             if !contact.bound.expanded(reach).intersects(&e.bound) {
                 continue;
             }
-            let found = intersect_curves(&contact.curve, &e.curve, cc, tol)?;
+            let found = curves_met(met_before.as_deref(), (&contact.curve, &e.curve), cc, tol)?;
             for crossing in &found.crossings {
                 if crossing.gap > reach {
                     continue;
@@ -4578,7 +4732,7 @@ fn pierced_where_leaving(
     section: &SectionRec,
     t: f64,
     (edge, range): (&Curve, (f64, f64)),
-    across: &SurfaceGeometry,
+    across: &Pierced,
     width: f64,
     tol: Tolerances,
 ) -> OgeomResult<Option<f64>> {
@@ -4595,12 +4749,7 @@ fn pierced_where_leaving(
     let sine = along_section.cross(along_edge).magnitude() / lengths;
     let doubt =
         (2.0 * width.max(foot.distance) / sine.max(f64::MIN_POSITIVE)).min(tol.confusion() * 1e5);
-    let met = ogeom_intersect::intersect_curve_surface(
-        edge,
-        across,
-        ogeom_intersect::CurveSurfaceOptions::for_tolerances(tol),
-        tol,
-    )?;
+    let met = across.by(edge)?;
     let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
     let Some(pierced) = met
         .crossings
@@ -4680,6 +4829,86 @@ mod met_before_tests {
         for (n, asking) in other.into_iter().enumerate() {
             assert_eq!(ask(asking), n + 2);
         }
+    }
+
+    /// A crossing asked again of the same two curves to the bit is handed
+    /// back; other curves, the same two the other way round, another gap or
+    /// other tolerances are solved afresh, and two lines are not kept.
+    #[test]
+    fn a_crossing_is_shared_only_where_every_input_is_the_same_to_the_bit() {
+        let tol = Tolerances::millimetres();
+        let spline = |y: f64| {
+            let control = [(0.0, y), (1.0, 2.0), (2.0, -1.0), (3.0, 1.0)]
+                .map(|(x, y)| Point::new(x, y, 0.0))
+                .to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let knots = ogeom_math::KnotVector::new(knots, 3).unwrap();
+            Curve::BSpline(ogeom_geom::BSplineCurve::new(knots, control, tol).unwrap())
+        };
+        let line = Curve::Line(
+            ogeom_geom::LineCurve::segment(
+                Point::new(0.0, 0.5, 0.0),
+                Point::new(3.0, 0.5, 0.0),
+                tol,
+            )
+            .unwrap(),
+        );
+        let options = CurveCurveOptions::default();
+        let seen = MetBefore::default();
+        let first = seen.curves(&line, &spline(0.0), options, tol).unwrap();
+        assert!(!first.crossings.is_empty(), "the two curves cross");
+        let same = |met: CurvesMet| std::sync::Arc::ptr_eq(&met, &first);
+        assert!(same(
+            seen.curves(&line, &spline(0.0), options, tol).unwrap()
+        ));
+        let looser = CurveCurveOptions {
+            gap: options.gap * 2.0,
+            ..options
+        };
+        let finer = tol.read_at(tol.scale() / 10.0).unwrap();
+        for met in [
+            seen.curves(&line, &spline(-0.0), options, tol),
+            seen.curves(&spline(0.0), &line, options, tol),
+            seen.curves(&line, &spline(0.0), looser, tol),
+            seen.curves(&line, &spline(0.0), options, finer),
+        ] {
+            assert!(!same(met.unwrap()));
+        }
+        let kept = seen.crossings.lock().unwrap().len();
+        seen.curves(&line, &line, options, tol).unwrap();
+        assert_eq!(seen.crossings.lock().unwrap().len(), kept);
+    }
+
+    /// A surface asked to be pierced again is the one made ready before, and
+    /// a curve that pierced it is answered from then; a surface whose window
+    /// differs only in a zero's sign, or other tolerances, make another.
+    #[test]
+    fn a_piercing_is_shared_only_on_the_same_surface_by_the_same_curve() {
+        let tol = Tolerances::millimetres();
+        let plane = |u0: f64| {
+            SurfaceGeometry::Plane(PlaneSurface::over(Plane::XY, (u0, 1.0), (0.0, 1.0)).unwrap())
+        };
+        let edge = |x: f64| {
+            let (from, to) = (Point::new(x, 0.5, -1.0), Point::new(x, 0.5, 1.0));
+            Curve::Line(ogeom_geom::LineCurve::segment(from, to, tol).unwrap())
+        };
+        let seen = MetBefore::default();
+        let first = pierced(Some(&seen), &plane(0.0), tol);
+        let same = |other: &std::sync::Arc<Pierced>| std::sync::Arc::ptr_eq(other, &first);
+        assert!(same(&pierced(Some(&seen), &plane(0.0), tol)));
+        assert!(!same(&pierced(Some(&seen), &plane(-0.0), tol)));
+        let finer = tol.read_at(tol.scale() / 10.0).unwrap();
+        assert!(!same(&pierced(Some(&seen), &plane(0.0), finer)));
+        assert!(!same(&pierced(None, &plane(0.0), tol)));
+
+        let met = first.by(&edge(0.5)).unwrap();
+        assert_eq!(met.crossings.len(), 1);
+        assert!(met.crossings[0].point.distance(Point::new(0.5, 0.5, 0.0)) <= tol.confusion());
+        assert!(std::sync::Arc::ptr_eq(&met, &first.by(&edge(0.5)).unwrap()));
+        assert!(!std::sync::Arc::ptr_eq(
+            &met,
+            &first.by(&edge(0.25)).unwrap()
+        ));
     }
 
     /// Two questions filed under one hash share an answer only when they

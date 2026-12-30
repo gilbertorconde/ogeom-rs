@@ -100,9 +100,16 @@ impl FaceBoxes {
     }
 }
 
-/// How many shapes keep what was read of them: the few large solids an
-/// operation runs on in turn, the oldest forgotten first.
+/// How many shapes keep what was read of them: the few solids an operation
+/// runs on in turn, the one asked for longest ago forgotten first.
 const SHAPES: usize = 4;
+
+/// How many faces keep what was read of them: those about one place of a
+/// shape, asked about in turn.
+const FACES: usize = 64;
+
+/// How many reads one shape keeps, the first kept forgotten first.
+const READS: usize = 8;
 
 /// What readers keep of a shape and everything below it, forgotten when
 /// any node below it is changed or the geometry is rewritten in place.
@@ -110,9 +117,10 @@ const SHAPES: usize = 4;
 /// Filled through a shared reference, as the face boxes are. A node is
 /// changed only through the exclusive reference that forgets every shape
 /// holding it, so what is kept was read from the nodes as they stand.
-#[derive(Default)]
 pub(crate) struct KeptReads {
     shapes: Mutex<Vec<KeptShape>>,
+    /// How many shapes keep their reads at once.
+    room: usize,
 }
 
 /// One shape and what was read of it.
@@ -130,24 +138,36 @@ impl Clone for KeptReads {
     fn clone(&self) -> Self {
         Self {
             shapes: Mutex::new(self.lock().clone()),
+            room: self.room,
         }
     }
 }
 
+/// Says nothing of what is kept: a reader fills the store through a shared
+/// reference, and a model only read is written as it was before.
 impl core::fmt::Debug for KeptReads {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let shapes = self.lock();
-        f.debug_struct("KeptReads")
-            .field("shapes", &shapes.len())
-            .field(
-                "reads",
-                &shapes.iter().map(|s| s.reads.len()).sum::<usize>(),
-            )
-            .finish()
+        f.debug_struct("KeptReads").finish_non_exhaustive()
     }
 }
 
 impl KeptReads {
+    /// An empty store for solids and shells.
+    pub(crate) const fn of_shapes() -> Self {
+        Self {
+            shapes: Mutex::new(Vec::new()),
+            room: SHAPES,
+        }
+    }
+
+    /// An empty store for faces.
+    pub(crate) const fn of_faces() -> Self {
+        Self {
+            shapes: Mutex::new(Vec::new()),
+            room: FACES,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<KeptShape>> {
         self.shapes
             .lock()
@@ -168,19 +188,21 @@ impl KeptReads {
         edits: u64,
         same: impl Fn(&T) -> bool,
     ) -> Option<Arc<T>> {
-        let shapes = self.lock();
-        let kept = shapes
+        let mut shapes = self.lock();
+        let at = shapes
             .iter()
-            .find(|k| k.edits == edits && k.shape == *shape)?;
-        kept.reads.iter().find_map(|read| {
+            .position(|k| k.edits == edits && k.shape == *shape)?;
+        let found = shapes[at].reads.iter().find_map(|read| {
             let read = Arc::clone(read).downcast::<T>().ok()?;
             same(&read).then_some(read)
-        })
+        })?;
+        shapes[at..].rotate_left(1);
+        Some(found)
     }
 
     /// Every read of type `T` that `same` accepts, kept for any shape
-    /// against the geometry as `edits` counts it, the shape kept latest
-    /// first.
+    /// against the geometry as `edits` counts it, the shape kept or found
+    /// latest first.
     pub(crate) fn all<T: Any + Send + Sync>(
         &self,
         edits: u64,
@@ -233,7 +255,7 @@ impl KeptReads {
         let at = if let Some(at) = shapes.iter().position(|k| k.shape == *shape) {
             at
         } else {
-            if shapes.len() >= SHAPES {
+            if shapes.len() >= self.room {
                 shapes.remove(0);
             }
             shapes.push(KeptShape {
@@ -246,6 +268,9 @@ impl KeptReads {
         };
         let reads = &mut shapes[at].reads;
         reads.retain(|r| !Arc::clone(r).downcast::<T>().is_ok_and(|r| same(&r)));
+        if reads.len() >= READS {
+            reads.remove(0);
+        }
         reads.push(read);
     }
 

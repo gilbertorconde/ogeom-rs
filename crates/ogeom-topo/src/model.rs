@@ -219,13 +219,25 @@ struct Node {
 
 /// The topology nodes, looked up by the handles shapes carry, and what
 /// readers keep of the shapes they make up.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Nodes {
     arena: Arena<Node>,
     /// Forgotten for every shape holding a node handed out by
     /// [`Nodes::get_mut`]: once a node is bound on arrival, its data and
     /// children change only there.
     reads: KeptReads,
+    /// As `reads`, for the faces.
+    face_reads: KeptReads,
+}
+
+impl Default for Nodes {
+    fn default() -> Self {
+        Self {
+            arena: Arena::default(),
+            reads: KeptReads::of_shapes(),
+            face_reads: KeptReads::of_faces(),
+        }
+    }
 }
 
 /// A node's key in the arena, from its handle.
@@ -264,6 +276,7 @@ impl Nodes {
     #[inline]
     fn get_mut(&mut self, id: TShapeId) -> Option<&mut TShape> {
         self.reads.forget(id.index());
+        self.face_reads.forget(id.index());
         self.entry_mut(id).map(|node| &mut node.shape)
     }
 
@@ -920,9 +933,9 @@ impl Model {
             .arena
             .retain(|key, _| reach.nodes.contains(&key.index()));
         // A shape kept holds every node below it, which it reaches.
-        self.nodes
-            .reads
-            .retain(|shape| reach.nodes.contains(&shape.node().index()));
+        let reached = |shape: &Shape| reach.nodes.contains(&shape.node().index());
+        self.nodes.reads.retain(reached);
+        self.nodes.face_reads.retain(reached);
         let mut kept_boxes: Vec<u32> = Vec::new();
         self.any_held = false;
         for (_, node) in self.nodes.iter_mut() {
@@ -1312,9 +1325,9 @@ impl Model {
     /// [`Model::undo_widened`], [`Model::unshare`] repointing a child),
     /// when a surface or a pcurve is rewritten in place, and when
     /// [`Model::retain_reachable`] drops the shape. A few shapes keep their
-    /// reads at once, the oldest forgotten first. Keeping walks every node
-    /// below the shape once, so it pays for a read that costs more than
-    /// that walk.
+    /// reads at once, and more faces, the one asked for longest ago
+    /// forgotten first. Keeping walks every node below the shape once, so it
+    /// pays for a read that costs more than that walk.
     ///
     /// # Errors
     ///
@@ -1326,7 +1339,14 @@ impl Model {
         read: impl FnOnce() -> OgeomResult<(T, bool)>,
     ) -> OgeomResult<std::sync::Arc<T>> {
         let edits = self.geometry.edits();
-        let reads = &self.nodes.reads;
+        let is_face = self
+            .node(shape)
+            .is_some_and(|node| node.kind() == ShapeType::Face);
+        let reads = if is_face {
+            &self.nodes.face_reads
+        } else {
+            &self.nodes.reads
+        };
         if let Some(kept) = reads.find(shape, edits, &same) {
             return Ok(kept);
         }
@@ -1342,8 +1362,8 @@ impl Model {
         Ok(found)
     }
 
-    /// Every read of type `T` kept now, for any shape, that `same`
-    /// accepts, the shape kept latest first: what [`Model::kept_read`]
+    /// Every read of type `T` kept now, for any shape but a face, that `same`
+    /// accepts, the shape kept or handed out latest first: what [`Model::kept_read`]
     /// would hand back for its shape. Each was read from its shape's nodes
     /// as they stand, so a part of one that depends only on the nodes below
     /// a face holds for that face in any shape holding it.
@@ -3083,6 +3103,33 @@ mod tests {
             )
             .unwrap();
         (kept.0.clone(), kept.1, asked.get())
+    }
+
+    /// Faces asked about in turn each keep their read, more of them than
+    /// other shapes do, and an edit below one forgets that one alone.
+    #[test]
+    fn faces_asked_in_turn_keep_their_reads_side_by_side() {
+        let mut model = Model::new();
+        let faces: Vec<Shape> = (0..20).map(|_| square(&mut model)).collect();
+        let read = |model: &Model| -> Vec<bool> {
+            faces.iter().map(|face| kept_walk(model, face).2).collect()
+        };
+        assert_eq!(read(&model), vec![true; 20]);
+        assert_eq!(read(&model), vec![false; 20]);
+        let vertex = explore_unique(&model, &faces[7], ShapeType::Vertex).unwrap()[0].clone();
+        model.widen(&vertex, Tolerance::new(0.5).unwrap()).unwrap();
+        let again: Vec<bool> = (0..20).map(|i| i == 7).collect();
+        assert_eq!(read(&model), again);
+    }
+
+    /// Keeping what is read of a face leaves the model written as it was.
+    #[test]
+    fn a_model_only_read_is_written_as_before() {
+        let mut model = Model::new();
+        let face = square(&mut model);
+        let before = format!("{model:?}");
+        assert!(kept_walk(&model, &face).2);
+        assert_eq!(format!("{model:?}"), before);
     }
 
     #[test]

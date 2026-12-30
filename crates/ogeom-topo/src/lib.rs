@@ -37,7 +37,7 @@ pub mod model;
 pub mod shape;
 pub mod tessellation;
 
-pub use content::face_content;
+pub use content::{curve_content, face_content};
 pub use entity::{
     CurveId, EdgeData, EdgeRepr, FaceData, GeometryStore, NodeData, PCurveId, SurfaceId,
     TriangulationId, VertexData, check_containment, enforce_containment,
